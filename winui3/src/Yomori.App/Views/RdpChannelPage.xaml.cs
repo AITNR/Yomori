@@ -182,6 +182,10 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         // 运行信息栏的宽度跟着页面宽度走（见 ApplyEventsColumnWidth）：
         // 固定值在最小窗口（960）下会把画面挤没，在大屏上又白占地方。
         SizeChanged += (_, _) => ApplyEventsColumnWidth();
+        Unloaded += (_, _) =>
+        {
+            StopMstscaxBoundsTimer();
+        };
 
         ExternalLogList.AddHandler(UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(OnLogPointerWheel), true);
@@ -281,6 +285,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _pageAlive = true;
         SyncExternalLogs();
         RefreshSurface();
+        if (VM.IsMstscaxMode) StartMstscaxBoundsTimer();
         RaiseAllChanged();
 
         // 与主控端 1Hz 轮询同节奏刷新展示，避免每通道再开一套通知机制
@@ -309,6 +314,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _pageAlive = false;
+        StopMstscaxBoundsTimer();
         _refreshTimer?.Stop();
         _refreshTimer = null;
 
@@ -334,6 +340,19 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// </summary>
     private void RefreshSurface()
     {
+        var showMstscax = VM.IsMstscaxMode && PreviewChannel is not null;
+        MstscaxAnchor.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
+        Cell0.Visibility = showMstscax ? Visibility.Collapsed : Visibility.Visible;
+        if (showMstscax)
+        {
+            Cell0.SetClient(null);
+            SurfaceEmptyHint.Visibility = Visibility.Collapsed;
+            StartMstscaxBoundsTimer();
+            SyncMstscaxBounds();
+            return;
+        }
+        StopMstscaxBoundsTimer();
+
         if (string.IsNullOrEmpty(_channelId))
         {
             Cell0.Assign(string.Empty, string.Empty);
@@ -358,10 +377,66 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
     }
 
+    private DispatcherQueueTimer? _mstscaxBoundsTimer;
+
+    private RdpChannel? MstscChannel => VM.Config.Rdp.Channels.FirstOrDefault(c =>
+        string.Equals(c.Id, _channelId, StringComparison.OrdinalIgnoreCase));
+
+    private RdpChannel? PreviewChannel => MstscChannel ?? (_channelId == "__settings__"
+        ? new RdpChannel { Id = _channelId, Host = VM.RdpSettings.TargetHost, User = VM.RdpSettings.TargetUser }
+        : _session is { Channel: { } sessionChannel }
+            ? new RdpChannel { Id = _channelId, Host = sessionChannel.Host, User = sessionChannel.User }
+            : null);
+
+    private void StopMstscaxBoundsTimer()
+    {
+        _mstscaxBoundsTimer?.Stop();
+        _mstscaxBoundsTimer = null;
+        if (!string.IsNullOrEmpty(_channelId))
+            VM.SetMstscaxBounds(_channelId, App.MainWindow?.NativeHandle ?? IntPtr.Zero, 0, 0, 0, 0, visible: false);
+    }
+
+    private void StartMstscaxBoundsTimer()
+    {
+        if (_mstscaxBoundsTimer is not null || !_pageAlive || !IsLoaded) return;
+        _mstscaxBoundsTimer = DispatcherQueue.CreateTimer();
+        _mstscaxBoundsTimer.Interval = TimeSpan.FromMilliseconds(150);
+        _mstscaxBoundsTimer.Tick += (_, _) => SyncMstscaxBounds();
+        _mstscaxBoundsTimer.Start();
+    }
+
+    private void SyncMstscaxBounds()
+    {
+        var surface = VM.GetMstscaxSurface(_channelId);
+        if (!_pageAlive || !IsLoaded || !VM.IsMstscaxMode || PreviewChannel is null ||
+            XamlRoot is not { } root || App.MainWindow is not { } window || surface is null)
+        {
+            if (!string.IsNullOrEmpty(_channelId))
+                VM.SetMstscaxBounds(_channelId, App.MainWindow?.NativeHandle ?? IntPtr.Zero, 0, 0, 0, 0, visible: false);
+            return;
+        }
+
+        var scale = root.RasterizationScale;
+        var origin = MstscaxAnchor.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point());
+        var width = (int)Math.Round(MstscaxAnchor.ActualWidth * scale);
+        var height = (int)Math.Round(MstscaxAnchor.ActualHeight * scale);
+        VM.SetMstscaxBounds(_channelId, window.NativeHandle,
+            (int)Math.Round(origin.X * scale), (int)Math.Round(origin.Y * scale), width, height,
+            visible: width > 0 && height > 0 && MstscaxAnchor.Visibility == Visibility.Visible);
+        if (width > 0 && height > 0 && MstscaxAnchor.Visibility == Visibility.Visible)
+            surface.SampleFrame(VM.AppendLog);
+    }
     // ---------------- 交互 ----------------
 
     private void OnConnectPreviewClicked(object sender, RoutedEventArgs e)
-        => VM.ConnectChannelSurface(_channelId);
+    {
+        RefreshSurface();
+        SyncMstscaxBounds();
+        var scale = XamlRoot?.RasterizationScale ?? 1.0;
+        var width = (int)Math.Round(MstscaxAnchor.ActualWidth * scale);
+        var height = (int)Math.Round(MstscaxAnchor.ActualHeight * scale);
+        VM.ConnectChannelSurface(_channelId, width, height);
+    }
 
     private void OnOpenBridgeClicked(object sender, RoutedEventArgs e)
     {

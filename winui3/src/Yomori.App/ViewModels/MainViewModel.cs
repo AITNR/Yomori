@@ -3806,6 +3806,8 @@ public sealed class MainViewModel : ObservableObject
         }
 
         Config.Rdp.Channels.Remove(channel);
+        _channelMstsc.Remove(channel.Id);
+        DisposeMstscaxSurface(channel.Id);
         SaveConfig();
         ReloadChannels();
 
@@ -4422,11 +4424,24 @@ public sealed class MainViewModel : ObservableObject
         NotifyUuFixRelevantAction("连接通道");
         NotifyWorkingSetTrim("连接通道");
 
-        if (!IsEmbeddedMode)
+        if (IsMstscaxMode)
         {
-            // 独立窗口模式的画面不在应用里，走常规连接入口即可。
+            if (!StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero, _mstscaxConnectWidth, _mstscaxConnectHeight, out var mstscaxMessage))
+            {
+                AppendSurfaceLog(channel.Id, $"mstscax 连接失败：{mstscaxMessage}");
+                _ = DialogHelper.ShowMessageAsync("mstscax 连接失败", mstscaxMessage);
+            }
+            else
+            {
+                AppendSurfaceLog(channel.Id, "mstscax ActiveX 已连接，可在通道页内直接操作远程桌面。");
+            }
+            return;
+        }
+
+        if (!IsEmbeddedMode && !IsMstscaxMode)
+        {
             // 用 Now 版：单会话策略已经在外面问过了，别再弹第二次。
-            ConnectSurfaceNow();
+            ConnectSurfaceNow(channel);
             return;
         }
 
@@ -4547,21 +4562,25 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>真正的连接动作（<b>不做</b>单会话策略检查，调用方负责先确认）。</summary>
-    public void ConnectSurfaceNow()
+    public void ConnectSurfaceNow() => ConnectSurfaceNow(null);
+
+    private void ConnectSurfaceNow(RdpChannel? channel)
     {
         if (IsRdpBusy)
         {
             return;
         }
 
-        var host = RdpTargets.Normalize(RdpSettings.TargetHost);
+        var host = RdpTargets.Normalize(channel?.Host ?? RdpSettings.TargetHost);
+        var user = channel?.User ?? RdpSettings.TargetUser;
         var isLocal = RdpTargets.IsLocal(host);
 
         if (isLocal && !RdpSessionService.CheckReadiness(
-                host, RdpSettings.TargetUser, RdpSettings.CredentialSaved, RdpSettings.BridgePath).UserExists)
+                host, user, channel?.CredentialSaved ?? RdpSettings.CredentialSaved,
+                channel?.BridgePath ?? RdpSettings.BridgePath).UserExists)
         {
             _ = DialogHelper.ShowMessageAsync("无法连接",
-                $"本机不存在账户「{RdpSettings.TargetUser}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
+                $"本机不存在账户「{user}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
             return;
         }
 
@@ -4604,9 +4623,14 @@ public sealed class MainViewModel : ObservableObject
 
             // 已经登录着就不用再连了 —— 客户端版再连一次只会把那个桌面接管过来，
             // 当前桌面反而被锁定。这里直接当成"已连接"处理。
-            if (isLocal && RdpSessionService.TryGetReusableSession(RdpSettings.TargetUser, out var existing))
+            if (isLocal && RdpSessionService.TryGetReusableSession(user, out var existing))
             {
-                var label = $"账户「{RdpSettings.TargetUser}」已经登录（会话 {existing!.Id}，{existing.StateText}）";
+                if (channel is not null && RdpSessionService.EnumerateSessions().Count(session =>
+                    session.IsActive && string.Equals(session.UserName, user, StringComparison.OrdinalIgnoreCase)) == 1)
+                {
+                    RegisterChannelMstsc(channel, RdpTargets.Normalize(host), existing!.Id);
+                }
+                var label = $"账户「{user}」已经登录（会话 {existing!.Id}，{existing.StateText}）";
                 RdpStatusText = $"{label}，已复用现有会话";
                 AppendLog($"[远程桌面] {label}，本次不再新建连接。");
                 AppendLog("[远程桌面] Windows 客户端版同时只允许一个交互式会话，重复连接会顶掉你正在使用的那个桌面。");
@@ -4614,8 +4638,10 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
 
-            var (width, height) = RdpResolutionSize();
-            var started = RdpSessionService.Connect(host, out var message, width, height);
+            var (width, height) = channel is null ? RdpResolutionSize() : (channel.DesktopWidth, channel.DesktopHeight);
+            var started = channel is null
+                ? StartSettingsMstsc(host, out var message, width, height)
+                : StartChannelMstsc(channel, host, out message);
             if (!started)
             {
                 RdpStatusText = "连接失败";
@@ -4632,6 +4658,202 @@ public sealed class MainViewModel : ObservableObject
         {
             IsRdpBusy = false;
         }
+    }
+
+    private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client)> _channelMstsc
+        = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MstscaxSurface> _channelMstscax
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    private int _mstscaxConnectWidth;
+    private int _mstscaxConnectHeight;
+
+    public void ConnectChannelSurface(string channelId, int width, int height)
+    {
+        _mstscaxConnectWidth = width;
+        _mstscaxConnectHeight = height;
+        ConnectChannelSurface(channelId);
+    }
+
+    private MstscaxSurface? GetOrCreateMstscaxSurface(string channelId, IntPtr parentHwnd, int width, int height, out string error)
+    {
+        error = string.Empty;
+        if (_channelMstscax.TryGetValue(channelId, out var existing)) return existing;
+        if (parentHwnd == IntPtr.Zero || width <= 0 || height <= 0) { error = "有效画面区域尺寸尚未就绪。"; return null; }
+        var surface = new MstscaxSurface();
+        if (!surface.CreateHost(width, height, parentHwnd, AppendLog))
+        {
+            error = surface.LastError;
+            surface.Dispose();
+            return null;
+        }
+        _channelMstscax[channelId] = surface;
+        return surface;
+    }
+    public void SyncMstscaxBounds(string channelId, IntPtr parentHwnd,
+        int x, int y, int width, int height, bool visible)
+    {
+        SetMstscaxBounds(channelId, parentHwnd, x, y, width, height, visible);
+    }
+
+    public void SetMstscaxBounds(string channelId, IntPtr parentHwnd,
+        int x, int y, int width, int height, bool visible)
+    {
+        if (!_channelMstscax.TryGetValue(channelId, out var surface))
+        {
+            if (!visible) return;
+            surface = GetOrCreateMstscaxSurface(channelId, parentHwnd, width, height, out var error);
+            if (surface is null)
+            {
+                if (!string.IsNullOrWhiteSpace(error)) AppendLog($"[mstscax] {error}");
+                return;
+            }
+        }
+        surface.SetWindowBounds(x, y, width, height, visible);
+    }
+
+    private bool StartMstscaxChannel(string channelId, IntPtr parentHwnd, int width, int height, out string message)
+    {
+        message = string.Empty;
+        var channel = channelId == "__settings__"
+            ? ChannelFromSettings()
+            : Config.Rdp.Channels.FirstOrDefault(item =>
+                string.Equals(item.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel is null)
+        {
+            message = "找不到会话通道配置。";
+            return false;
+        }
+
+        // 批量任务入口可能尚无页面矩形：使用目标分辨率创建有效原生窗口，
+        // 页面加载后 bounds timer 再移动/缩放至实际可见锚点。
+        if (width <= 0) width = Math.Max(1, channel.DesktopWidth);
+        if (height <= 0) height = Math.Max(1, channel.DesktopHeight);
+
+        var password = RdpSessionService.TryLoadPassword(channel.Host, channel.User);
+        if (string.IsNullOrEmpty(password))
+        {
+            message = $"通道「{channel.DisplayName}」尚未保存此账户的凭据，请先保存用户名和密码。";
+            return false;
+        }
+
+        var surface = GetOrCreateMstscaxSurface(channelId, parentHwnd, width, height, out message);
+        if (surface is null) return false;
+        if (surface.State is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected) return true;
+
+        var (address, port) = RdpSessionService.SplitHostPort(RdpTargets.Normalize(channel.Host));
+        var userName = channel.User.Trim();
+        var slash = userName.LastIndexOf('\\');
+        var domain = slash > 0 ? userName[..slash] : string.Empty;
+        if (slash > 0) userName = userName[(slash + 1)..];
+
+        if (!surface.Configure(new MstscaxConnectOptions
+            {
+                Server = address,
+                Port = port > 0 ? port : 3389,
+                UserName = userName,
+                Domain = domain,
+                Password = password,
+                DesktopWidth = channel.DesktopWidth,
+                DesktopHeight = channel.DesktopHeight,
+                SmartSizing = true,
+            }, AppendLog))
+        {
+            message = surface.LastError;
+            return false;
+        }
+
+        if (!surface.Connect(AppendLog))
+        {
+            message = surface.LastError;
+            return false;
+        }
+
+        AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
+        return true;
+    }
+
+    public MstscaxSurface? GetMstscaxSurface(string channelId)
+        => _channelMstscax.TryGetValue(channelId, out var surface) ? surface : null;
+
+    public void DisposeMstscaxSurface(string channelId)
+    {
+        if (_channelMstscax.Remove(channelId, out var surface)) surface.Dispose();
+    }
+
+    public void DisposeAllMstscaxSurfaces()
+    {
+        foreach (var channelId in _channelMstscax.Keys.ToArray()) DisposeMstscaxSurface(channelId);
+    }
+
+    public void DisconnectMstscaxSurface(string channelId)
+    {
+        if (_channelMstscax.TryGetValue(channelId, out var surface)) surface.Disconnect(AppendLog);
+    }
+
+    private bool StartChannelMstsc(RdpChannel channel, string host, out string message)
+    {
+        _channelMstsc.Remove(channel.Id);
+        var started = RdpSessionService.Connect(host, out message, out var client,
+            channel.DesktopWidth, channel.DesktopHeight, channel.Id, channel.User);
+        RegisterChannelMstsc(channel, host, client);
+        return started;
+    }
+
+    private bool StartSettingsMstsc(string host, out string message, int width, int height)
+    {
+        var channel = ChannelFromSettings();
+        _channelMstsc.Remove(channel.Id);
+        var started = RdpSessionService.Connect(host, out message, out var client,
+            width, height, channel.Id, channel.User);
+        RegisterChannelMstsc(channel, host, client);
+        return started;
+    }
+
+    private bool RegisterChannelMstsc(RdpChannel channel, string host, MstscClientIdentity? client)
+    {
+        if (client is { } identity)
+        {
+            foreach (var id in _channelMstsc.Where(pair => pair.Value.Client == identity).Select(pair => pair.Key).ToArray())
+                _channelMstsc.Remove(id);
+            _channelMstsc[channel.Id] = (RdpTargets.Normalize(host), channel.User, identity);
+            return true;
+        }
+        return false;
+    }
+
+    private bool RegisterChannelMstsc(RdpChannel channel, string host, uint sessionId)
+    {
+        var processIds = RdpSessionService.FindMstscProcessIdsForSession(sessionId);
+        if (processIds.Count != 1) return false;
+        try
+        {
+            using var process = Process.GetProcessById(processIds[0]);
+            return RegisterChannelMstsc(channel, host, MstscClientIdentity.TryCapture(process));
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
+    }
+
+    internal MstscClientIdentity? GetChannelMstsc(RdpChannel channel)
+    {
+        if (_channelMstsc.TryGetValue(channel.Id, out var entry)
+            && string.Equals(entry.Host, RdpTargets.Normalize(channel.Host), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(entry.User, channel.User, StringComparison.OrdinalIgnoreCase)
+            && MstscWindowPreview.FindWindow(entry.Client) != 0)
+        {
+            return entry.Client;
+        }
+
+        if (RdpTargets.IsLocal(channel.Host) &&
+            RdpSessionService.TryGetReusableSession(channel.User, out var session) && session is not null &&
+            RdpSessionService.EnumerateSessions().Count(active =>
+                active.IsActive && string.Equals(active.UserName, session.UserName, StringComparison.OrdinalIgnoreCase)) == 1)
+        {
+            RegisterChannelMstsc(channel, RdpTargets.Normalize(channel.Host), session.Id);
+            if (_channelMstsc.TryGetValue(channel.Id, out var current)) return current.Client;
+        }
+
+        return null;
     }
 
     /// <summary>断开目标会话（任务与收尾设置不受影响）。</summary>
@@ -4656,6 +4878,14 @@ public sealed class MainViewModel : ObservableObject
             }
 
             RdpStatusText = "内嵌连接已断开（目标会话保留）";
+            RefreshRdpReadiness();
+            return;
+        }
+
+        if (IsMstscaxMode)
+        {
+            foreach (var surface in _channelMstscax.Values) surface.Disconnect(AppendLog);
+            RdpStatusText = "mstscax ActiveX 已断开";
             RefreshRdpReadiness();
             return;
         }
@@ -5040,6 +5270,7 @@ public sealed class MainViewModel : ObservableObject
 
     /// <summary>当前是否为内嵌连接模式（client_mode = embedded）。</summary>
     public bool IsEmbeddedMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Embedded;
+    public bool IsMstscaxMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Mstscax;
 
     /// <summary>最近建立 / 操作的那条内嵌连接实例（null = 当前无任何内嵌画面）。</summary>
     public RdpEmbeddedClient? ActiveEmbedClient => GetSurfaceClient(_embedActiveKey);
@@ -6650,7 +6881,7 @@ public sealed class MainViewModel : ObservableObject
         // 而这对"把任务跑起来"毫无帮助 —— 代理直接在那个已有会话里跑就行。
         // 内嵌模式例外：画面要嵌进窗口就必须真正建立连接（重连会接回同一会话，无副作用）。
         RdpSessionInfo? reusableSession = null;
-        var hasReusableSession = !IsEmbeddedMode
+        var hasReusableSession = !IsEmbeddedMode && !IsMstscaxMode
             && isLocal
             && RdpSessionService.TryGetReusableSession(user, out reusableSession);
 
@@ -6658,6 +6889,7 @@ public sealed class MainViewModel : ObservableObject
         // 已连上的通道直接复用，未连的才新建（原生侧上限 YCN_MAX_SESSIONS = 8，与并发上限一致）。
         var usesEmbedded = IsEmbeddedMode && !HasSurface(channel.Id);
         var reuseEmbedded = IsEmbeddedMode && HasSurface(channel.Id);
+        var usesMstscax = IsMstscaxMode;
 
         if (reuseEmbedded)
         {
@@ -6685,12 +6917,24 @@ public sealed class MainViewModel : ObservableObject
             AppendChannelLog(session, "内嵌模式下任务画面显示在该通道页里；也可以随时点全屏接管键盘操作。");
             AppendChannelLog(session, "提示：任务跑在目标会话里，断开内嵌连接等于「断开连接」——会话与进程保留，任务继续跑。");
         }
+        else if (usesMstscax)
+        {
+            if (!StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero, _mstscaxConnectWidth, _mstscaxConnectHeight, out var mstscaxMessage))
+            {
+                _ = DialogHelper.ShowMessageAsync("mstscax 连接失败", mstscaxMessage);
+                session.SetStatusText("连接失败");
+                MirrorSessionIfActive(session);
+                session.MarkCompletionReported();
+                FinishRunPart();
+                return;
+            }
+            AppendChannelLog(session, "mstscax ActiveX 远程桌面已嵌入本通道页，可直接操作。");
+        }
         else
         {
             // 用系统自带的远程桌面（mstsc）打开独立窗口。
             // .rdp 文件名带通道 id —— 否则两条通道会互相覆盖同一份会话文件。
-            var started = RdpSessionService.Connect(
-                host, out var connectMessage, channel.DesktopWidth, channel.DesktopHeight, channel.Id);
+            var started = StartChannelMstsc(channel, host, out var connectMessage);
 
             if (!started)
             {

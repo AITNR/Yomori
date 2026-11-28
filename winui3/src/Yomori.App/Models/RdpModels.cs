@@ -11,24 +11,31 @@ namespace Yomori.Models;
 /// <summary>
 /// 远程桌面连接方式（计划书 §5.6 client_mode）：
 /// mstsc = 系统自带远程桌面独立窗口（默认，永久回退路径）；
-/// embedded = FreeRDP 内嵌画面（画面与输入嵌进Yomori窗口）。
+/// embedded = FreeRDP 内嵌画面；mstscax = 系统 ActiveX 控件内嵌并直接接收输入。
 /// </summary>
 public static class ClientModes
 {
     public const string Mstsc = "mstsc";
     public const string Embedded = "embedded";
+    public const string Mstscax = "mstscax";
 
     public static readonly IReadOnlyList<KeyValuePair<string, string>> Items =
         new List<KeyValuePair<string, string>>
         {
             new(Mstsc, "独立远程桌面窗口（mstsc，稳定）"),
+            new(Mstscax, "内嵌远程桌面控件（mstscax，可操作）"),
             new(Embedded, "内嵌到Yomori窗口"),
         };
 
     public static string Normalize(string? value)
     {
         var text = (value ?? string.Empty).Trim().ToLowerInvariant();
-        return text == Embedded ? Embedded : Mstsc;
+        return text switch
+        {
+            Embedded => Embedded,
+            Mstscax => Mstscax,
+            _ => Mstsc,
+        };
     }
 }
 

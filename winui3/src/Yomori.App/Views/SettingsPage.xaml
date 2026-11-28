@@ -208,18 +208,17 @@
                         <StackPanel Spacing="12">
                             <TextBlock Text="连接方式" FontWeight="SemiBold" />
 
-                            <ComboBox Header="连接方式"
-                                      ItemsSource="{x:Bind VM.ClientModeItems}"
+                            <ComboBox x:Name="ClientModeCombo" Header="连接方式"
                                       DisplayMemberPath="Value"
                                       SelectedValuePath="Key"
-                                      SelectedValue="{x:Bind VM.RdpSettings.ClientMode, Mode=TwoWay}"
+                                      SelectionChanged="OnClientModeChanged"
                                       HorizontalAlignment="Stretch" />
 
                             <ToggleSwitch Header="内嵌模式下在本机播放远端声音"
                                           IsOn="{x:Bind VM.RdpSettings.AudioEnabled, Mode=TwoWay}" />
 
                             <TextBlock TextWrapping="Wrap" Opacity="0.65" FontSize="12"
-                                       Text="选「内嵌」时画面显示在「会话通道」的多画面页与各通道子页里，鼠标键盘可直接操作；选「独立窗口」时用系统 mstsc 开窗口（稳定，永久可用）。改连接方式后下次连接生效。" />
+                                       Text="选「内嵌 FreeRDP」时画面显示在多画面页与各通道页；选「内嵌 mstscax」时使用系统远程桌面 ActiveX 控件并可直接操作；选「独立窗口」时打开 mstsc。改动在下次连接生效。" />
 
                             <NumberBox Header="等待目标会话建立的超时（秒）"
                                        Minimum="15"
