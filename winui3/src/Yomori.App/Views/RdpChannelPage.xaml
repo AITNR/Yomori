@@ -61,6 +61,7 @@
             <Border Grid.Column="0" Padding="0" Style="{StaticResource YomoriCardStyle}">
                 <Grid>
                     <views:RdpSurfaceCell x:Name="Cell0" Margin="6" />
+                    <Grid x:Name="MstscaxAnchor" Margin="6" Background="Black" Visibility="Collapsed" />
 
                     <!-- 通道不存在 / 已从配置删除时的空态 -->
                     <StackPanel x:Name="SurfaceEmptyHint"

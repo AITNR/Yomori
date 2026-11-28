@@ -54,6 +54,7 @@ public sealed partial class SettingsPage : Page
 
     /// <summary>页面是否已经卸载。卸载之后不能再往控件上写（会摸到失效元素）。</summary>
     private bool _unloaded;
+    private bool _syncingClientMode;
 
     /// <summary>
     /// 首次 Loaded 才自动检测。
@@ -343,6 +344,7 @@ public sealed partial class SettingsPage : Page
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
         };
+        Loaded += (_, _) => _unloaded = false;
 
         Loaded += OnPageLoaded;
 
@@ -353,6 +355,8 @@ public sealed partial class SettingsPage : Page
         SyncRenderBackendSelection();
         DecodeBackendCombo.ItemsSource = DecodeBackends.Items;
         SyncDecodeBackendSelection();
+        ClientModeCombo.ItemsSource = VM.ClientModeItems;
+        SyncClientModeSelection();
 
         // 预检的通道下拉完全在代码里管：绑 TwoWay 会在列表还是空的时候把
         // SelectedItem 的赋值丢掉，甚至把 null 回写进 VM.SelectedChannel。
@@ -1542,6 +1546,9 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnPageLoaded(object sender, RoutedEventArgs e)
     {
+        SyncClientModeSelection();
+        SyncRenderBackendSelection();
+        SyncDecodeBackendSelection();
         if (_rdpAutoDetectDone)
         {
             // 改主题会让根元素 RequestedTheme 变化、内容树重建，Loaded 再来一次。
@@ -1564,6 +1571,43 @@ public sealed partial class SettingsPage : Page
     /// ItemsSource 后，Items 还空着时那次赋值会被丢弃；构造函数和 Loaded 各补一次。
     /// 空配置一律归一成 auto（D3D11），所以不会出现"没有选中项"的状态。
     /// </summary>
+    private void SyncClientModeSelection()
+    {
+        var mode = ClientModes.Normalize(VM.RdpSettings.ClientMode);
+        var index = -1;
+        for (var i = 0; i < ClientModeCombo.Items.Count; i++)
+        {
+            if (ClientModeCombo.Items[i] is KeyValuePair<string, string> item && item.Key == mode)
+            {
+                index = i;
+                break;
+            }
+        }
+
+        _syncingClientMode = true;
+        try
+        {
+            ClientModeCombo.SelectedIndex = index;
+        }
+        finally
+        {
+            _syncingClientMode = false;
+        }
+    }
+
+    private void OnClientModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingClientMode || _unloaded || !IsLoaded ||
+            ClientModeCombo.SelectedItem is not KeyValuePair<string, string> item ||
+            ClientModes.Normalize(VM.RdpSettings.ClientMode) == item.Key)
+        {
+            return;
+        }
+
+        VM.RdpSettings.ClientMode = item.Key;
+        VM.SaveConfig();
+    }
+
     private void SyncRenderBackendSelection()
     {
         var key = RenderBackends.Normalize(VM.RdpSettings.RenderBackend);

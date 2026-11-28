@@ -245,6 +245,22 @@ public static class RdpSessionService
         return session is not null && session.IsActive;
     }
 
+    internal static List<int> FindMstscProcessIdsForSession(uint sessionId)
+    {
+        var processIds = new HashSet<int>();
+        NativeMethods.EnumWindows((hwnd, _) =>
+        {
+            NativeMethods.GetWindowThreadProcessId(hwnd, out var processId);
+            if (processId == 0 || !NativeMethods.IsWindowVisible(hwnd)) return true;
+            if (!NativeMethods.ProcessIdToSessionId(processId, out var processSessionId) || processSessionId != sessionId) return true;
+            var className = new StringBuilder(64);
+            if (NativeMethods.GetClassName(hwnd, className, className.Capacity) > 0 && className.ToString() == "TscShellContainerClass")
+                processIds.Add((int)processId);
+            return true;
+        }, IntPtr.Zero);
+        return processIds.ToList();
+    }
+
     /// <summary>
     /// 等待目标用户的会话变成 Active（远程桌面连接后需要几十秒登录）。
     /// </summary>
@@ -594,19 +610,30 @@ public static class RdpSessionService
     /// <param name="sessionKey">通道 id；多通道并行时用来分隔各自的 .rdp 文件。</param>
     public static bool Connect(
         string? targetHost, out string message, int width = 0, int height = 0, string? sessionKey = null)
+        => Connect(targetHost, out message, out _, width, height, sessionKey, user: null);
+
+    internal static bool Connect(string? targetHost, out string message, out MstscClientIdentity? client,
+        int width, int height, string? sessionKey, string? user)
     {
+        client = null;
         message = string.Empty;
         var host = RdpTargets.Normalize(targetHost);
         try
         {
+            var trackClient = user is not null;
+            if (user?.IndexOfAny(['\r', '\n', '\0']) >= 0 || host.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            {
+                message = "远程桌面目标或账户含有无效字符。";
+                return false;
+            }
             var (address, port) = SplitHostPort(host);
 
             // 有指定分辨率就写一份 .rdp，让 mstsc 按尺寸开窗口；
             // 自适应（0×0）时直接命令行连，交给 mstsc 用默认尺寸。
             string? sessionFile = null;
-            if (width > 0 && height > 0)
+            if (trackClient || (width > 0 && height > 0))
             {
-                sessionFile = WriteSessionFile(address, port, width, height, sessionKey, out var writeError);
+                sessionFile = WriteSessionFile(address, port, width, height, sessionKey, out var writeError, user);
                 if (sessionFile is null)
                 {
                     message = writeError;
@@ -614,9 +641,33 @@ public static class RdpSessionService
                 }
             }
 
-            var startInfo = new ProcessStartInfo("mstsc")
+            var hasSavedCredential = false;
+            if (trackClient && !string.IsNullOrWhiteSpace(user))
             {
-                UseShellExecute = true,
+                var password = TryLoadPassword(host, user);
+                if (password is not null)
+                {
+                    if (!SetMstscCredential(host, user, password))
+                    {
+                        message = $"无法为「{user}」更新远程桌面凭据。请检查 Windows 凭据管理器后重试。";
+                        return false;
+                    }
+
+                    hasSavedCredential = true;
+                }
+            }
+
+            // 只有为当前目标账户确认写入了 MSTSC 凭据，才可关闭凭据提示。
+            // 否则沿用 .rdp 文件里的目标用户名并要求用户确认密码，避免静默使用旧账户。
+            if (sessionFile is not null && trackClient)
+            {
+                var content = BuildSessionContent(address, port, width, height, user, hasSavedCredential);
+                File.WriteAllText(sessionFile, content, new UTF8Encoding(false));
+            }
+
+            var startInfo = new ProcessStartInfo(trackClient ? Path.Combine(Environment.SystemDirectory, "mstsc.exe") : "mstsc")
+            {
+                UseShellExecute = !trackClient,
             };
 
             if (sessionFile is not null)
@@ -633,6 +684,11 @@ public static class RdpSessionService
             {
                 message = "无法启动远程桌面客户端（mstsc）。";
                 return false;
+            }
+
+            if (trackClient)
+            {
+                client = MstscClientIdentity.TryCapture(process);
             }
 
             message = width > 0 && height > 0
@@ -703,7 +759,11 @@ public static class RdpSessionService
     ///
     /// 抽成纯函数是为了能单独测；落盘由 <see cref="WriteSessionFile"/> 负责。
     /// </summary>
-    internal static string BuildSessionContent(string address, int port, int width, int height)
+    internal static string BuildSessionContent(string address, int port, int width, int height, string? user = null)
+        => BuildSessionContent(address, port, width, height, user, hasSavedCredential: true);
+
+    private static string BuildSessionContent(
+        string address, int port, int width, int height, string? user, bool hasSavedCredential)
     {
         var builder = new StringBuilder();
         builder.AppendLine("full address:s:" + address);
@@ -717,28 +777,30 @@ public static class RdpSessionService
         // 而全屏下远程桌面尺寸由客户端显示器决定 ——
         // desktopwidth / desktopheight 直接被忽略，画面永远铺满整个屏幕。
         builder.AppendLine("screen mode id:i:1");
+        if (!string.IsNullOrWhiteSpace(user))
+        {
+            builder.AppendLine("username:s:" + user);
+        }
 
-        builder.AppendLine($"desktopwidth:i:{width}");
-        builder.AppendLine($"desktopheight:i:{height}");
+        if (width > 0 && height > 0)
+        {
+            builder.AppendLine($"desktopwidth:i:{width}");
+            builder.AppendLine($"desktopheight:i:{height}");
+            builder.AppendLine("dynamic resolution:i:0");
+            builder.AppendLine("smart sizing:i:1");
+        }
 
-        // 【必须】关掉动态分辨率。
-        // 打开时远程桌面会跟随客户端窗口尺寸自适应，等于把上面的宽高又覆盖掉。
-        // 这里要的是「按档位固定尺寸」，所以关掉。
-        builder.AppendLine("dynamic resolution:i:0");
-
-        // 【必须】关掉多显示器。
-        // 用户可能在某次会话里勾过「在所有显示器上使用我的会话」，
-        // 那项一旦被继承，固定分辨率同样失效（画面会横跨多个屏幕）。
         builder.AppendLine("use multimon:i:0");
-
-        // 智能缩放：窗口比远程桌面小时整体缩放显示，不出现滚动条
-        builder.AppendLine("smart sizing:i:1");
-
-        // 凭据走凭据管理器，这里不写用户名，避免和保存的凭据冲突
-        builder.AppendLine("prompt for credentials:i:0");
+        builder.AppendLine($"prompt for credentials:i:{(hasSavedCredential ? 0 : 1)}");
         builder.AppendLine("authentication level:i:2");
 
         return builder.ToString();
+    }
+
+    private static bool SetMstscCredential(string host, string user, string password)
+    {
+        CmdKey($"/generic:{host}", $"/user:{user}", $"/pass:{password}");
+        return CmdKey($"/generic:TERMSRV/{host}", $"/user:{user}", $"/pass:{password}");
     }
 
     /// <summary>
@@ -747,14 +809,14 @@ public static class RdpSessionService
     /// </summary>
     /// <param name="sessionKey">通道 id；多通道并行时各自一份文件，避免互相覆盖。</param>
     internal static string? WriteSessionFile(
-        string address, int port, int width, int height, string? sessionKey, out string error)
+        string address, int port, int width, int height, string? sessionKey, out string error, string? user = null)
     {
         error = string.Empty;
         try
         {
             var path = SessionFilePathFor(sessionKey);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, BuildSessionContent(address, port, width, height), new UTF8Encoding(false));
+            File.WriteAllText(path, BuildSessionContent(address, port, width, height, user), new UTF8Encoding(false));
             return path;
         }
         catch (Exception ex)

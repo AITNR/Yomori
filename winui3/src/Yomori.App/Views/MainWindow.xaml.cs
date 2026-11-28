@@ -28,6 +28,8 @@ namespace Yomori;
 
 public sealed partial class MainWindow : Window
 {
+    internal IntPtr NativeHandle => WinRT.Interop.WindowNative.GetWindowHandle(this);
+
     /// <summary>
     /// 拖拽改大小/挪位置时 AppWindow.Changed 会连续触发，这里等手停下来再落盘，
     /// 免得一次拖拽往 config.json 写几十遍。
@@ -181,6 +183,7 @@ public sealed partial class MainWindow : Window
             _tray = null;
 
             VM.DisposeEmbedClient();
+            VM.DisposeAllMstscaxSurfaces();
         };
 
         if (Content is FrameworkElement root)

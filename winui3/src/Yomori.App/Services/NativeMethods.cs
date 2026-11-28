@@ -8,6 +8,115 @@ namespace Yomori.Services;
 /// <summary>调度器需要的 Windows API。仅 P/Invoke 声明，不含业务逻辑。</summary>
 internal static class NativeMethods
 {
+    public const uint LoadWithAlteredSearchPath = 0x00000008;
+
+    [DllImport("d2d1.dll", EntryPoint = "D2D1CreateDevice")]
+    public static extern int D2D1CreateDevice(IntPtr dxgiDevice, IntPtr creationProperties, out IntPtr d2dDevice);
+
+    [DllImport("combase.dll", CharSet = CharSet.Unicode)]
+    public static extern int WindowsCreateString(string source, int length, out IntPtr hstring);
+
+    [DllImport("combase.dll")]
+    public static extern int WindowsDeleteString(IntPtr hstring);
+
+    [DllImport("combase.dll", CharSet = CharSet.Unicode)]
+    public static extern int RoGetActivationFactory(IntPtr hstring, ref Guid iid, out IntPtr factory);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = true)]
+    public static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+    public const uint WsChild = 0x40000000;
+    public const uint WsVisible = 0x10000000;
+    public const uint WsClipChildren = 0x02000000;
+    public const uint WsPopup = 0x80000000;
+    public const int SwShowNoActivate = 8;
+    public const string AtlAxWindowClass = "AtlAxWin";
+    public const uint WsExLayered = 0x00080000;
+
+    [DllImport("ole32.dll")]
+    public static extern int OleInitialize(IntPtr reserved);
+
+    [DllImport("atl.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AtlAxWinInit();
+
+    [DllImport("atl.dll", CharSet = CharSet.Unicode)]
+    public static extern int AtlAxGetControl(IntPtr hwnd, out IntPtr control);
+
+    [DllImport("atl.dll", CharSet = CharSet.Unicode)]
+    public static extern int AtlAxAttachControl(IntPtr control, IntPtr hwnd, IntPtr unknown);
+
+    [DllImport("atl.dll", CharSet = CharSet.Unicode)]
+    public static extern int AtlAxCreateControlEx(string controlName, IntPtr hwnd, IntPtr stream,
+        IntPtr unknown, out IntPtr control, ref Guid eventIid, IntPtr eventSink);
+
+    public delegate bool EnumChildProc(IntPtr hwnd, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr parameter);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassNameW(IntPtr hwnd, StringBuilder className, int maxCount);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr GetModuleHandleW(string? moduleName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowExW(uint exStyle, string className, string windowName,
+        uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+
+    public const uint PwRenderFullContent = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+
+    public const uint LwaAlpha = 0x00000002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint colorKey, byte alpha, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int width, int height, bool repaint);
+
+    public const uint SwpNoZOrder = 0x0004;
+    public const uint SwpNoMove = 0x0002;
+    public const uint SwpNoActivate = 0x0010;
+    public const uint SwpFrameChanged = 0x0020;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ShowWindow(IntPtr hwnd, int command);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DestroyWindow(IntPtr hwnd);
+
     public const uint WaitObject0 = 0x00000000;
     public const uint WaitTimeout = 0x00000102;
     public const uint Infinite = 0xFFFFFFFF;
@@ -28,6 +137,10 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindow(IntPtr hwnd);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowTextLengthW(IntPtr hWnd);
 
@@ -36,6 +149,13 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
 
     /// <summary>WM_CLOSE：请求窗口按"用户点了关闭"的正常流程退出。</summary>
     public const uint WmClose = 0x0010;
