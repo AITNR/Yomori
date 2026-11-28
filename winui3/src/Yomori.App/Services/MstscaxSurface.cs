@@ -76,7 +76,10 @@ public sealed class MstscaxSurface : IDisposable
     private IntPtr _parentHwnd;
     private MstscaxSurfaceState _state = MstscaxSurfaceState.Idle;
     private bool _disposed;
+    private bool _hasForcedFirstFrameRefresh;
     private bool _connectedEventRaised;
+    private bool _connectedRefreshPending;
+    private DateTime _lastParentRefreshAttemptUtc;
     private Action? _connectedDispatchSink;
     private Action<string>? _connectionLog;
 
@@ -116,6 +119,12 @@ public sealed class MstscaxSurface : IDisposable
         _frameSampleCount++;
         Log(log, $"[mstscax-frame] sample={_frameSampleCount} hwnd=0x{_controlHwnd:X} state={_state} " +
                   $"{sample.Describe()} HasContent={sample.HasContent}");
+        if (!_hasForcedFirstFrameRefresh && sample.HasContent &&
+            _state is (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected))
+        {
+            _hasForcedFirstFrameRefresh = true;
+            _hasForcedFirstFrameRefresh = TryRefreshParentWindow(log, "first nonblank sample");
+        }
     }
 
     /// <summary>
@@ -463,7 +472,7 @@ public sealed class MstscaxSurface : IDisposable
         if (_ocx is null) return;
         try
         {
-
+            _connectionLog = log;
             _connectedDispatchSink = OnConnectedDispatch;
             ComEventsHelper.Combine(_ocx, IidMsTscAxEvents, 2, _connectedDispatchSink);
             Log(log, "[mstscax] 已订阅 OnConnected 事件");
@@ -480,10 +489,34 @@ public sealed class MstscaxSurface : IDisposable
     {
         if (_disposed) return;
         _connectedEventRaised = true;
-
+        _connectedRefreshPending = true;
         _state = MstscaxSurfaceState.Connected;
         Log(_connectionLog, "[mstscax] 收到 OnConnected 事件");
         Connected?.Invoke();
+    }
+
+    private bool TryRefreshParentWindow(Action<string>? log, string reason)
+    {
+        var parent = _parentHwnd;
+        if (DateTime.UtcNow - _lastParentRefreshAttemptUtc < TimeSpan.FromSeconds(1) ||
+            parent == IntPtr.Zero || _hostHidden || _lastHostBounds is null ||
+            NativeMethods.IsIconic(parent) || !NativeMethods.IsWindowVisible(_hostHwnd) ||
+            !NativeMethods.GetWindowRect(parent, out var rect)) return false;
+
+        // The reference refreshes the top-level WinUI window that owns the layered child.
+        var width = rect.Right - rect.Left;
+        var height = rect.Bottom - rect.Top;
+        if (width <= 1 || height <= 1) return false;
+
+        _lastParentRefreshAttemptUtc = DateTime.UtcNow;
+        const uint flags = NativeMethods.SwpNoZOrder | NativeMethods.SwpNoMove |
+                           NativeMethods.SwpNoActivate | NativeMethods.SwpFrameChanged;
+        var shrinkOk = NativeMethods.SetWindowPos(parent, IntPtr.Zero, 0, 0, width - 1, height - 1, flags);
+        var shrinkError = shrinkOk ? 0 : Marshal.GetLastWin32Error();
+        var restoreOk = NativeMethods.SetWindowPos(parent, IntPtr.Zero, 0, 0, width, height, flags);
+        var restoreError = restoreOk ? 0 : Marshal.GetLastWin32Error();
+        Log(log, $"[mstscax] parent refresh hwnd=0x{parent:X} reason={reason} shrink={shrinkOk} ({shrinkError}) restore={restoreOk} ({restoreError})");
+        return true;
     }
 
     /// <summary>发起连接。成功后 <see cref="State"/> 为 <see cref="MstscaxSurfaceState.Connecting"/>，
@@ -493,6 +526,8 @@ public sealed class MstscaxSurface : IDisposable
         if (_ocx is null || _ocxType is null) { Fail("控件未创建", log); return false; }
 
         _connectedEventRaised = false;
+        _connectedRefreshPending = false;
+        _hasForcedFirstFrameRefresh = false;
         if (!MstscaxInterop.TryCall(_ocx, _ocxType, "Connect", null, log))
         {
             Fail("Connect 调用失败", log);
@@ -537,6 +572,7 @@ public sealed class MstscaxSurface : IDisposable
     {
         if (_ocx is null || _ocxType is null) { return; }
 
+        _connectedRefreshPending = false;
         MstscaxInterop.TryCall(_ocx, _ocxType, "Disconnect", null, log);
         if (_state is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Connecting)
         {
@@ -580,6 +616,12 @@ public sealed class MstscaxSurface : IDisposable
         {
             NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
             _hostHidden = false;
+        }
+
+        if (_connectedRefreshPending)
+        {
+            _connectedRefreshPending = false;
+            _connectedRefreshPending = !TryRefreshParentWindow(_connectionLog, "OnConnected");
         }
     }
 
