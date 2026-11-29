@@ -5387,6 +5387,16 @@ public sealed class MainViewModel : ObservableObject
     public bool IsEmbeddedMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Embedded;
     public bool IsMstscaxMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Mstscax;
 
+    /// <summary>
+    /// 画面静态帧缓存：通道 → （清晰, 模糊）。
+    ///
+    /// <para>放在 VM 而不是页面里，是为了**跨页面导航保留**：页面切换会重建视觉树，
+    /// 页面字段里的 ImageSource 跟着没了；存在这里才能让「离开时留一张模糊图、
+    /// 回来时从模糊渐变到清晰」成立。</para>
+    /// </summary>
+    public Dictionary<string, (Microsoft.UI.Xaml.Media.ImageSource Sharp, Microsoft.UI.Xaml.Media.ImageSource Blurred)> SurfaceFreezeCache { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>最近建立 / 操作的那条内嵌连接实例（null = 当前无任何内嵌画面）。</summary>
     public RdpEmbeddedClient? ActiveEmbedClient => GetSurfaceClient(_embedActiveKey);
 

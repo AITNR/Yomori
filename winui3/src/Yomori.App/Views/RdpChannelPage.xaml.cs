@@ -236,6 +236,18 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         {
             StopMstscaxBoundsTimer();
 
+        // 离开前把「离开前那一帧」留在原位：新页面盖上来之前能看到一眼，而不是瞬间变黑
+        if (VM.IsMstscaxMode && VM.SurfaceFreezeCache.TryGetValue(_channelId, out var leaving))
+        {
+            MstscaxSharpFrame.Source = leaving.Sharp;
+            MstscaxSharpFrame.Opacity = 1;
+            MstscaxSharpFrame.Visibility = Visibility.Visible;
+            MstscaxFreezeFrame.Source = leaving.Blurred;
+            MstscaxFreezeFrame.Opacity = 1;
+            MstscaxFreezeFrame.Visibility = Visibility.Visible;
+            MstscaxAnchor.Visibility = Visibility.Visible;
+        }
+
         MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
         _freezeCacheTimer?.Stop();
         _freezeCacheTimer = null;
@@ -351,6 +363,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
             MstscaxAnchor.SizeChanged += OnMstscaxAnchorSizeChanged;
             StartFreezeCacheTimer();
+
+            // 回来时先用「离开前那一帧」顶上，再渐变到真实画面
+            BeginReturnTransition();
         }
         RaiseAllChanged();
 
@@ -700,31 +715,41 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _freezeCacheTimer.Start();
     }
 
-    private async void RefreshFreezeCache()
+    /// <summary>
+    /// 刷新静态帧缓存（清晰 + 模糊两份）。
+    ///
+    /// <para>三段式：UI 抓图 → 后台缩放/模糊/编码 → **显式 enqueue 回 UI** 解码。</para>
+    ///
+    /// <para>为什么不能 <c>await Task.Run(...)</c> 后直接解码：WinUI 3 桌面版的 await 续体
+    /// 不保证回 UI 线程（实测 <c>RPC_E_WRONG_THREAD / 0x8001010E</c>），
+    /// 而 <c>BitmapImage.SetSourceAsync</c> 只认 UI 线程。</para>
+    /// </summary>
+    private void RefreshFreezeCache()
     {
+        // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _cacheBusy, 1, 0) != 0)
+        {
+            return;
+        }
+
         try
         {
-            // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图
-            if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
-            {
-                return;
-            }
-
-            var window = App.MainWindow;
-            if (window is null)
-            {
-                return;
-            }
-
             var surface = VM.GetMstscaxSurface(_channelId);
             if (surface is null || surface.ControlHwnd == IntPtr.Zero)
             {
+                Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
             }
 
-            // 只抓画面本身（控件窗口矩形），不抓格子留白
+            // 只抓画面本身（控件窗口矩形）
             if (!NativeMethods.GetWindowRect(surface.ControlHwnd, out var windowRect))
             {
+                Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
             }
 
@@ -732,34 +757,114 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             var height = windowRect.Bottom - windowRect.Top;
             if (width <= 0 || height <= 0)
             {
+                Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
             }
 
             var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
-            var screen = CaptureRegion(rect);
+
+            // ① UI 线程抓图（独立位图：复用缓冲会和后台读者打架）
+            var screen = CaptureScreenSnapshot(rect);
             if (screen is null)
             {
+                Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
             }
 
+            var dispatcher = DispatcherQueue;
             var local = new Rectangle(0, 0, width, height);
-            var pair = CropAndEncodeFreezePair(screen, local);
-            if (pair is null)
+
+            // ② 后台编码 → ③ enqueue 回 UI 解码
+            _ = Task.Run(() =>
             {
-                return;
+                (byte[] Sharp, byte[] Blurred)? pair;
+                try
+                {
+                    pair = CropAndEncodeFreezePair(screen, local);
+                }
+                catch (Exception ex)
+                {
+                    App.ViewModel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
+                    pair = null;
+                }
+                finally
+                {
+                    screen.Dispose();
+                }
+
+                if (pair is null)
+                {
+                    Interlocked.Exchange(ref _cacheBusy, 0);
+                    return;
+                }
+
+                var queued = dispatcher.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        var sharp = await DecodeFreezeImageAsync(pair.Value.Sharp);
+                        var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
+                        if (sharp is null || blurred is null)
+                        {
+                            App.ViewModel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
+                            return;
+                        }
+
+                        if (!_pageAlive || _hostsFrozen)
+                        {
+                            return;
+                        }
+
+                        _sharpSource = sharp;
+                        _blurredSource = blurred;
+                        // 存到 VM：页面重建后还能做「回来时模糊 → 清晰」的渐变
+                        VM.SurfaceFreezeCache[_channelId] = (sharp, blurred);
+                    }
+                    catch (Exception ex)
+                    {
+                        App.ViewModel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _cacheBusy, 0);
+                    }
+                });
+
+                if (!queued)
+                {
+                    Interlocked.Exchange(ref _cacheBusy, 0);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            App.ViewModel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
+            Interlocked.Exchange(ref _cacheBusy, 0);
+        }
+    }
+
+    /// <summary>缓存刷新是否在跑（1 = 在跑）。</summary>
+    private int _cacheBusy;
+
+    /// <summary>抓一块区域成独立位图（调用方 Dispose），给后台线程用。</summary>
+    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds)
+    {
+        try
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                return null;
             }
 
-            var sharp = await DecodeFreezeImageAsync(pair.Value.Sharp);
-            var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
-            if (sharp is not null && blurred is not null)
-            {
-                _sharpSource = sharp;
-                _blurredSource = blurred;
-            }
+            var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+            return bitmap;
         }
         catch
         {
-            // 缓存失败不影响功能，下一拍再试
+            return null;
         }
     }
 
@@ -798,6 +903,63 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         App.ViewModel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
 
         StartFreezeKeyWatcher();
+    }
+
+    /// <summary>
+    /// 回到页面时的过渡：先铺「模糊 + 清晰」两层缓存，再让模糊层淡出（800ms），
+    /// 露出清晰缓存；完成后把画面交给真实宿主（两者内容一致，看不出切换）。
+    /// </summary>
+    private void BeginReturnTransition()
+    {
+        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var cache))
+        {
+            return;
+        }
+
+        _sharpSource = cache.Sharp;
+        _blurredSource = cache.Blurred;
+
+        MstscaxSharpFrame.Source = cache.Sharp;
+        MstscaxSharpFrame.Opacity = 1;
+        MstscaxSharpFrame.Visibility = Visibility.Visible;
+
+        MstscaxFreezeFrame.Source = cache.Blurred;
+        MstscaxFreezeFrame.Opacity = 1;
+        MstscaxFreezeFrame.Visibility = Visibility.Visible;
+
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        // 过渡期间宿主保持隐藏，否则它会盖住这两层（airspace）
+        _hostsFrozen = true;
+
+        _freezeTransition?.Stop();
+        var fade = new DoubleAnimation
+        {
+            From = 1,
+            To = 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(800)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, MstscaxFreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            if (!_pageAlive)
+            {
+                return;
+            }
+
+            _hostsFrozen = false;
+            HideFreezeTransition();
+            SyncMstscaxBounds();
+        };
+
+        _freezeTransition = board;
+        board.Begin();
     }
 
     /// <summary>退出冻结：撤静态帧，宿主摆回画面区。</summary>

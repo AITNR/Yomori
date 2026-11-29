@@ -146,6 +146,56 @@ public sealed partial class RdpSurfaceCell : UserControl
         board.Begin();
     }
 
+    /// <summary>
+    /// 回到页面时的过渡：铺「清晰 + 模糊」两层，模糊层从 1 淡到 0（800ms），
+    /// 露出的就是清晰缓存。与 <see cref="ShowFreezeTransition"/> 方向相反 ——
+    /// 那个是「变糊」，这个是「变清楚」。
+    /// </summary>
+    public void ShowReturnTransition(ImageSource sharp, ImageSource blurred)
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        SharpFrame.Source = sharp;
+        SharpFrame.Opacity = 1;
+        SharpFrame.Visibility = Visibility.Visible;
+
+        FreezeFrame.Source = blurred;
+        FreezeFrame.Opacity = 1;
+        FreezeFrame.Visibility = Visibility.Visible;
+
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 1,
+            To = 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(800)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, FreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) => ClearFreezeFrames();
+
+        _freezeTransition = board;
+        board.Begin();
+    }
+
+    /// <summary>只撤两层静态帧（不碰锚点可见性与宿主）。</summary>
+    private void ClearFreezeFrames()
+    {
+        SharpFrame.Visibility = Visibility.Collapsed;
+        SharpFrame.Source = null;
+        SharpFrame.Opacity = 1;
+        FreezeFrame.Visibility = Visibility.Collapsed;
+        FreezeFrame.Source = null;
+        FreezeFrame.Opacity = 0;
+    }
+
     /// <summary>拖动结束：撤掉两层静态帧，画面交回原生宿主。</summary>
     public void HideFreezeFrame()
     {
