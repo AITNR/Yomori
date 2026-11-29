@@ -188,6 +188,10 @@ public static class DialogHelper
         }
 
         await Gate.WaitAsync();
+
+        // 原生子窗口（mstscax 宿主）恒在 XAML 之上，不先藏起来对话框会被画面压住。
+        // 嵌套弹窗由闸门自己按引用计数处理。
+        MstscaxVisibilityGate.Enter();
         try
         {
             // ⚠️ 这里**不能**插 await Task.Delay 之类的异步等待：WinUI 3 没有
@@ -204,6 +208,7 @@ public static class DialogHelper
         }
         finally
         {
+            MstscaxVisibilityGate.Exit();
             Gate.Release();
         }
     }

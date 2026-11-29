@@ -95,7 +95,11 @@ public sealed partial class RdpSurfaceCell : UserControl
         _mstscaxMode = on;
         MstscaxAnchor.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         SurfaceView.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
-        MuteButton.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+
+        // 静音两种承载都支持了：mstscax 走宿主进程的 WASAPI 会话，FreeRDP 走 rdpsnd。
+        // 以前 mstscax 模式确实做不到（同进程多路共用一个会话），所以这里会藏掉它；
+        // 「一通道一进程」之后按 PID 就能单独静音，不再需要隐藏。
+        MuteButton.Visibility = Visibility.Visible;
     }
 
     /// <summary>淡入过渡的 Storyboard（必须挂字段，局部变量会被 GC，动画就停在中途）。</summary>
@@ -227,6 +231,11 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         LockButton.IsEnabled = connected;
         DisconnectButton.IsEnabled = connected;
+        MuteButton.IsEnabled = connected;
+
+        // 静音状态在这里补一次：以前这个方法只管锁定，静音图标一直停在初值，
+        // 换了页面回来就跟配置对不上。
+        ApplyMuteChrome(VM.IsSurfaceMuted(_channelId));
         // 多画面里不给全屏（会盖掉别的路），也不给弹窗（mstscax 的弹窗=overlay 全屏）
         FullScreenButton.IsEnabled = false;
         PopOutButton.IsEnabled = false;

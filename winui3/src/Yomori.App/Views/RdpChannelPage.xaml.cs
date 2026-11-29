@@ -398,6 +398,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 主窗口不能带着全屏状态被导航走 —— 页面上已经没有退出全屏的入口了
         _mstscaxFullScreen?.Exit();
+
+        // 画面宿主是原生窗口，不会随 XAML 页面一起消失。
+        // 不显式藏起来它就一直留在原来的屏幕位置，切到别的页面就是一块黑底盖在界面上。
+        if (!string.IsNullOrEmpty(_channelId) && App.MainWindow is { } hostWindow)
+        {
+            VM.SetMstscaxBounds(_channelId, hostWindow.NativeHandle, 0, 0, 0, 0, visible: false);
+        }
         _mstscaxLayoutTimer?.Stop();
         _mstscaxLayoutTimer = null;
 
@@ -561,6 +568,15 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         MstscaxLockButton.Foreground = locked ? AccentFg : NormalFg;
         MstscaxLockButton.BorderBrush = locked ? AccentBorder : null;
 
+        // 静音：图标两态 + 生效态强调色（与锁定的表达方式一致）
+        var muted = VM.IsSurfaceMuted(_channelId);
+        MstscaxMuteIconSound.Visibility = muted ? Visibility.Collapsed : Visibility.Visible;
+        MstscaxMuteIconMuted.Visibility = muted ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxMuteButton.Background = muted ? AccentTint : null;
+        MstscaxMuteButton.Foreground = muted ? AccentFg : NormalFg;
+        MstscaxMuteButton.BorderBrush = muted ? AccentBorder : null;
+        MstscaxMuteButton.IsEnabled = live;
+
         ToolTipService.SetToolTip(MstscaxLockButton, locked
             ? "已锁定：鼠标与键盘不再送进这一路，点一下解锁"
             : "锁定画面输入：停用这一路的鼠标与键盘，防止误操作。远端会话与脚本不受影响");
@@ -631,6 +647,18 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight);
     }
 
+    private void OnMstscaxMuteClicked(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_channelId))
+        {
+            return;
+        }
+
+        var next = !VM.IsSurfaceMuted(_channelId);
+        VM.SetSurfaceMuted(_channelId, next);
+        UpdateMstscaxChrome();
+    }
+
     private void OnMstscaxDisconnectClicked(object sender, RoutedEventArgs e)
     {
         // 先退全屏：断开后画面没了，还留在全屏里只会看到黑屏
@@ -662,6 +690,17 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         if (entered)
         {
             return;
+        }
+
+        // 退出全屏的瞬间就先摆回画面区。
+        //
+        // overlay 退出时把宿主还原到主窗口，此刻它还带着全屏尺寸；
+        // 只等下面 120 ms 的布局定时器的话，这段时间能看到「画面铺满整个程序」闪一下。
+        // 这里同步摆一次把窗口尺寸收回去，定时器再兜一次（纠正布局还没稳定时的偏差）。
+        if (IsLoaded && _pageAlive)
+        {
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
         }
 
         _mstscaxLayoutTimer?.Stop();

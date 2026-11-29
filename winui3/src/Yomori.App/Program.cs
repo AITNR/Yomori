@@ -210,6 +210,18 @@ public static class Program
             return;
         }
 
+        // 通道宿主（<c>--rdp-host</c>）：一个通道一个进程，承载该通道的 mstscax。
+        //
+        // 与代理同样在 Application.Start 之前分流、不进 WinUI —— 宿主只做「建窗口 +
+        // 承载 ActiveX + 渲染」，不需要 XAML 运行时。
+        //
+        // 必须放在单实例闸门之前：宿主要按通道开多个，若走 SingleInstance.TryClaim，
+        // 第二个宿主会被交接逻辑叫回主控、根本起不来。
+        if (RdpHostMain.IsInvocation(args))
+        {
+            Environment.Exit(RdpHostMain.Run(args));
+        }
+
         // 安装时自动部署（安装程序在文件铺完后调 `Yomori.exe --deploy-agent`）。
         //
         // 三条约束都跟"无人值守"有关：

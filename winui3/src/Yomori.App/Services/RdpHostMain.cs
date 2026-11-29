@@ -1,0 +1,807 @@
+// -*- coding: utf-8 -*-
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+/// <summary>
+/// RDP 通道宿主进程入口（<c>--rdp-host</c>）。
+///
+/// <para><b>为什么单独一个进程：</b>同一进程内并存两个 mstscax 实例会在控件自身的渲染线程里
+/// 跳到空函数指针（<c>0xC0000005</c> / <c>rip=0</c>），2026-11-29 用调试器抓到两份逐帧一致的转储。
+/// 单实例运行 17 分钟无异常，双实例最短 1 分 05 秒即崩 —— 结论是控件内部存在进程级共享状态。
+/// 一个通道一个宿主进程，既消除该共享，也顺带让音频会话可按进程独立静音。</para>
+///
+/// <para><b>为什么不进 WinUI：</b>本进程只做「建窗口 + 承载 ActiveX + 渲染」，
+/// 不引用任何 XAML 类型。与 <c>--rdp-agent</c> 同样在 <c>Application.Start</c> 之前分流，
+/// 省掉数十 MB 的 XAML 运行时开销。</para>
+///
+/// <para><b>窗口形态：</b>宿主窗口为顶层 <c>WS_POPUP</c>，<b>不是</b>主控的子窗口。
+/// 跨进程 <c>SetParent</c> 会把两个进程的 GUI 线程并进同一输入队列，主控卡顿时画面跟着冻，
+/// 隔离就只剩一半。位置由主控经 IPC 下发屏幕坐标，本进程自行 <c>SetWindowPos</c>。</para>
+/// </summary>
+internal static class RdpHostMain
+{
+    /// <summary>命令行开关。</summary>
+    public const string SwitchName = "--rdp-host";
+
+    /// <summary>可选：<c>--geom x,y,w,h</c>，不传则按通道分辨率居中显示。</summary>
+    private const string GeometrySwitch = "--geom";
+
+    /// <summary>主控窗口句柄：作为本窗口的 owner。owned 窗口恒在 owner 之上，且随 owner 最小化。</summary>
+    public const string OwnerSwitch = "--owner";
+
+    /// <summary>1 Hz 状态轮询（控件的 Connected 属性不可信，靠 Poll 做跃迁判定）。</summary>
+    private const int PollTimerId = 1;
+
+    private const int PollIntervalMs = 1000;
+
+    /// <summary>
+    /// 跟随定时器：按主控窗口当前位置重算宿主屏幕坐标。
+    ///
+    /// <para>拖动/缩放主控时，若靠主控每帧发 IPC 来定位，链路里每一环都加一帧延迟，
+    /// 画面会明显追不上窗口。改成宿主自己按 16 ms 节奏重算：主控零消息，
+    /// 跟随精度只受定时器精度限制（Windows 定时器典型 15.6 ms）。</para>
+    /// </summary>
+    private const int FollowTimerId = 2;
+
+    private const int FollowIntervalMs = 16;
+
+    /// <summary>IPC 唤醒消息（WM_APP + 1）。由管道读线程 PostThreadMessage 投递到消息泵。</summary>
+    private const uint WmIpcWake = 0x8000 + 1;
+
+    private static StreamWriter? s_log;
+
+    private static string s_channelId = string.Empty;
+    private static NamedPipeClientStream? s_pipe;
+    private static StreamWriter? s_pipeOut;
+    private static readonly object s_pipeLock = new();
+    private static readonly ConcurrentQueue<MstscaxHostIpc.Command> s_pending = new();
+    private static uint s_mainThreadId;
+    private static bool s_ipcOnline;
+    private static MstscaxSurfaceState s_lastState = MstscaxSurfaceState.Idle;
+
+    // ---- 跟随定位状态（主控客户区相对矩形 → 实时屏幕坐标）----
+    private static MstscaxSurface? s_surface;
+    private static IntPtr s_ownerHwnd;
+    private static int s_relX;
+    private static int s_relY;
+    private static int s_relCx;
+    private static int s_relCy;
+    private static bool s_boundsVisible;
+    private static int s_lastScreenX = int.MinValue;
+    private static int s_lastScreenY = int.MinValue;
+    private static int s_lastCx = int.MinValue;
+    private static int s_lastCy = int.MinValue;
+
+    /// <summary>连上之后补刷父窗口的次数（最多 3 次，之后停手）。</summary>
+    private static int s_parentRefreshCount;
+
+    /// <summary>收到了 connect 指令但窗口还没定位，等 bounds 到达后再连。</summary>
+    private static bool s_pendingConnect;
+
+    public static bool IsInvocation(string[] args)
+    {
+        foreach (var arg in args)
+        {
+            if (string.Equals(arg, SwitchName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static int Run(string[] args)
+    {
+        var channelId = GetOption(args, SwitchName);
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            Console.Error.WriteLine("用法：Yomori.exe --rdp-host <channelId> [--geom x,y,w,h]");
+            return 2;
+        }
+
+        s_channelId = channelId;
+        OpenLog(channelId);
+        Log($"=== rdp-host 启动 === channel={channelId} pid={Environment.ProcessId}");
+
+        try
+        {
+            return RunCore(channelId, args);
+        }
+        catch (Exception ex)
+        {
+            Log($"!! 未处理异常：{ex.GetType().Name}: {ex.Message}");
+            Log(ex.StackTrace ?? string.Empty);
+            return 1;
+        }
+        finally
+        {
+            CloseLog();
+        }
+    }
+
+    private static int RunCore(string channelId, string[] args)
+    {
+        // 单实例约束：同一通道只允许一个宿主，避免重复连接触发服务端会话互踢
+        using var single = new Mutex(true, @"Global\yomori-rdp-host-" + channelId, out var isFirst);
+        if (!isFirst)
+        {
+            Log($"!! 通道 {channelId} 已有宿主进程在运行，本实例退出。");
+            return 3;
+        }
+
+        var config = new ConfigManager(AppPaths.ConfigPath).Load();
+        var channel = config.Rdp.Channels.Find(c =>
+            string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel is null)
+        {
+            Log($"!! 配置里找不到通道 {channelId}");
+            return 4;
+        }
+
+        Log($"通道「{channel.DisplayName}」 host={channel.Host} user={channel.User} " +
+            $"desktop={channel.DesktopWidth}x{channel.DesktopHeight}");
+
+        var password = RdpSessionService.TryLoadPassword(channel.Host, channel.User);
+        if (string.IsNullOrEmpty(password))
+        {
+            Log("!! 未能从凭据管理器取到密码，无法连接。");
+            return 5;
+        }
+
+        var (address, port) = RdpSessionService.SplitHostPort(RdpTargets.Normalize(channel.Host));
+        var connectAddress = RdpTargets.ForMstscClient(address);
+        if (!string.Equals(connectAddress, address, StringComparison.OrdinalIgnoreCase))
+        {
+            Log($"目标 {address} 直接自连会被 Windows 拒绝，改用同段环回 {connectAddress}。");
+            address = connectAddress;
+        }
+
+        var userName = channel.User.Trim();
+        var slash = userName.LastIndexOf('\\');
+        var domain = slash > 0 ? userName[..slash] : string.Empty;
+        if (slash > 0) userName = userName[(slash + 1)..];
+
+        var surface = new MstscaxSurface();
+        s_surface = surface;
+
+        // 关键：宿主窗口从**创建那一刻**就以主控窗口为父窗口（WS_CHILD），
+        // 而不是建好之后再 SetParent。
+        //
+        // mstscax 不接受被搬父窗口 —— 建好连接之后再 reparent，它的渲染表面直接作废（实测黑屏）。
+        // 反过来，带着父窗口一起 CreateWindowEx 就没有「搬家」这个动作，
+        // 控件从出生到连接全程在同一个父子关系里，与主控内嵌形态完全一致。
+        var ownerHwnd = ParseOwner(args);
+        s_ownerHwnd = ownerHwnd;
+
+        if (!surface.CreateHost(channel.DesktopWidth, channel.DesktopHeight, ownerHwnd, Log))
+        {
+            Log($"!! 建宿主窗口失败：{surface.LastError}");
+            surface.Dispose();
+            return 6;
+        }
+
+        Log(ownerHwnd != IntPtr.Zero
+            ? $"宿主窗口已作为主控窗口 0x{ownerHwnd.ToInt64():X} 的子窗口创建"
+            : "未指定主控窗口，宿主以独立顶层窗口运行（调试模式）");
+
+        Log($"宿主窗口 0x{surface.HostHwnd.ToInt64():X}，控件 0x{surface.ControlHwnd.ToInt64():X}");
+
+        if (!surface.Configure(new MstscaxConnectOptions
+            {
+                Server = address,
+                Port = port > 0 ? port : 3389,
+                UserName = userName,
+                Domain = domain,
+                Password = password,
+                DesktopWidth = channel.DesktopWidth,
+                DesktopHeight = channel.DesktopHeight,
+                SmartSizing = true,
+            }, Log))
+        {
+            Log($"!! 下发连接参数失败：{surface.LastError}");
+            surface.Dispose();
+            return 7;
+        }
+
+        // 不在这里发起连接。
+        //
+        // Connect 要求窗口已经位于最终位置：宿主刚建好时窗口还在屏幕外（等主控下发锚点），
+        // 此时 Connect 会抛 TargetInvocationException 0x80131604。
+        // 更糟的是主控的 StartMstscaxChannel 还会另发一次 connect 指令 ——
+        // 于是「宿主自连成功 + 指令再连一次」变成重复连接，后者必然失败，
+        // surface 转 Failed 后主控丢弃重建，形成「连接失败 → 重建 → 再失败」的死循环。
+        // 现在统一由 connect 指令驱动，且延迟到 bounds 应用之后（见 ExecuteCommands）。
+
+        // 定位：有 --geom 用给定的，否则按通道分辨率在光标所在显示器居中
+        if (!TryApplyGeometry(surface, args, channel))
+        {
+            Log("位置设置失败，窗口保持在默认位置。");
+        }
+
+        surface.Connected += () =>
+        {
+            Log("控件上报 Connected");
+            SendEvent("state", "connected");
+        };
+        surface.Disconnected += reason =>
+        {
+            Log($"控件上报 Disconnected：{reason}");
+            SendEvent("state", "disconnected", reason);
+        };
+
+        // 接管主控下发的指令。连不上则退回独立调试模式（单独跑宿主排查画面问题时会用到）。
+        StartIpc(surface);
+
+        RunMessageLoop(surface);
+
+        Log("消息循环结束，开始释放。");
+        surface.Dispose();
+        Log("=== rdp-host 退出 ===");
+        return 0;
+    }
+
+    /// <summary>
+    /// 把宿主窗口挂到主控窗口名下（owner 关系）。
+    ///
+    /// <para><b>为什么必须设：</b>宿主是独立顶层窗口，不设 owner 时它和主控在 z 序上互不隶属 ——
+    /// 用户点一下主控，主控提到前面就把画面整块盖住（表现为「画面区只有黑底」）。
+    /// owned 窗口按窗口管理器规则恒排在 owner 之上，设完之后画面不会再被主控盖住；
+    /// 同时 owner 最小化时 owned 窗口自动隐藏，不需要额外同步。</para>
+    ///
+    /// <para>句柄由主控经命令行传入（同一桌面会话内句柄跨进程有效）。</para>
+    /// </summary>
+    private static void ApplyOwner(MstscaxSurface surface, string[] args)
+    {
+        var raw = GetOption(args, OwnerSwitch);
+        if (string.IsNullOrWhiteSpace(raw) || !long.TryParse(raw, out var value) || value == 0)
+        {
+            Log("[owner] 未指定主控窗口，宿主作为独立窗口运行（z 序不受主控约束）。");
+            return;
+        }
+
+        var owner = new IntPtr(value);
+        if (!NativeMethods.IsWindow(owner))
+        {
+            Log($"[owner] 主控窗口 0x{value:X} 无效，跳过归属设置。");
+            return;
+        }
+
+        s_ownerHwnd = owner;
+
+        Marshal.SetLastPInvokeError(0);
+        HostNative.SetWindowLongPtrW(surface.HostHwnd, HostNative.GwlpParent, owner);
+        var err = Marshal.GetLastWin32Error();
+        if (err != 0)
+        {
+            Log($"[owner] SetWindowLongPtr 失败 err={err}");
+            return;
+        }
+
+        // 改 owner 之后让窗口管理器重排一次 z 序
+        NativeMethods.SetWindowPos(surface.HostHwnd, IntPtr.Zero, 0, 0, 0, 0,
+            HostNative.SwpNoMove | HostNative.SwpNoSize | HostNative.SwpNoActivate);
+
+        Log($"[owner] 宿主已归属主控窗口 0x{value:X}（画面恒在其上，随其最小化）");
+    }
+
+    /// <summary>从命令行取主控窗口句柄；无效或未指定时返回 <see cref="IntPtr.Zero"/>。</summary>
+    private static IntPtr ParseOwner(string[] args)
+    {
+        var raw = GetOption(args, OwnerSwitch);
+        if (string.IsNullOrWhiteSpace(raw) || !long.TryParse(raw, out var value) || value == 0)
+        {
+            return IntPtr.Zero;
+        }
+
+        var owner = new IntPtr(value);
+        if (!NativeMethods.IsWindow(owner))
+        {
+            Log($"[owner] 主控窗口 0x{value:X} 无效，改为独立窗口运行。");
+            return IntPtr.Zero;
+        }
+
+        return owner;
+    }
+
+    private static bool TryApplyGeometry(MstscaxSurface surface, string[] args, RdpChannel channel)
+    {
+        var geom = GetOption(args, GeometrySwitch);
+        int x, y, w, h;
+
+        if (!string.IsNullOrWhiteSpace(geom))
+        {
+            var parts = geom.Split(',');
+            if (parts.Length == 4 &&
+                int.TryParse(parts[0], out x) && int.TryParse(parts[1], out y) &&
+                int.TryParse(parts[2], out w) && int.TryParse(parts[3], out h))
+            {
+                surface.SetWindowBounds(x, y, w, h, true);
+                Log($"[geom] {w}x{h} @({x},{y})");
+                return true;
+            }
+
+            Log($"[geom] 参数无效：{geom}");
+        }
+
+        // 默认：按通道分辨率、在光标所在显示器居中
+        w = Math.Max(320, channel.DesktopWidth);
+        h = Math.Max(240, channel.DesktopHeight);
+        if (!HostNative.GetCursorPos(out var pt)) { x = 100; y = 100; }
+        else { x = Math.Max(0, pt.X - w / 2); y = Math.Max(0, pt.Y - h / 2); }
+
+        surface.SetWindowBounds(x, y, w, h, true);
+        Log($"[geom] 默认 {w}x{h} @({x},{y})");
+        return true;
+    }
+
+    /// <summary>
+    /// 自建消息泵。宿主进程没有 XAML，也没有任何窗口来接收 <c>WM_QUIT</c>，
+    /// 因此用线程定时器驱动 1 Hz 轮询，靠宿主窗口是否还存在判断退出。
+    /// </summary>
+    private static void RunMessageLoop(MstscaxSurface surface)
+    {
+        var timer = HostNative.SetTimer(IntPtr.Zero, (IntPtr)PollTimerId, PollIntervalMs, IntPtr.Zero);
+        if (timer == IntPtr.Zero)
+        {
+            Log($"!! SetTimer 失败 err={Marshal.GetLastWin32Error()}，状态不会刷新。");
+        }
+
+        var followTimer = HostNative.SetTimer(IntPtr.Zero, (IntPtr)FollowTimerId, FollowIntervalMs, IntPtr.Zero);
+        if (followTimer == IntPtr.Zero)
+        {
+            Log($"!! 跟随定时器创建失败 err={Marshal.GetLastWin32Error()}，拖动主控时画面不会跟随。");
+        }
+
+        try
+        {
+            while (true)
+            {
+                var r = HostNative.GetMessageW(out var msg, IntPtr.Zero, 0, 0);
+                if (r == 0)
+                {
+                    Log("收到 WM_QUIT。");
+                    break;
+                }
+
+                if (r < 0)
+                {
+                    Log($"!! GetMessage 失败 err={Marshal.GetLastWin32Error()}");
+                    break;
+                }
+
+                if (msg.message == WmIpcWake && msg.hwnd == IntPtr.Zero)
+                {
+                    if (!ExecuteCommands(surface))
+                    {
+                        Log("收到 shutdown 指令，退出消息循环。");
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (msg.message == HostNative.WmTimer && msg.hwnd == IntPtr.Zero)
+                {
+                    if ((int)msg.wParam.ToInt64() == FollowTimerId)
+                    {
+                        ApplyFollowBounds(force: false);
+                        continue;
+                    }
+
+                    surface.Poll(Log);
+
+                    if (surface.State != s_lastState)
+                    {
+                        s_lastState = surface.State;
+                        SendEvent("state", Wire(surface.State));
+                    }
+
+                    // 分层子窗口里的 mstscax 连上后不会主动把首帧推上去，父窗口不重绘就一直黑着
+                    // （表现：连接后要拖一下窗口才有画面）。这里每秒补刷一次，成功 3 次即停；
+                    // 用「定时刷新」而不是「抓帧判首帧」，是为了不碰控件的渲染表面。
+                    if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount < 3)
+                    {
+                        if (surface.ForceRefreshParentWindow(Log))
+                        {
+                            s_parentRefreshCount++;
+                        }
+                    }
+
+                    if (surface.HostHwnd == IntPtr.Zero || !NativeMethods.IsWindow(surface.HostHwnd))
+                    {
+                        Log("宿主窗口已不存在，退出消息循环。");
+                        break;
+                    }
+
+                    continue;
+                }
+
+                HostNative.TranslateMessage(ref msg);
+                HostNative.DispatchMessageW(ref msg);
+            }
+        }
+        finally
+        {
+            if (timer != IntPtr.Zero)
+            {
+                HostNative.KillTimer(IntPtr.Zero, (IntPtr)PollTimerId);
+            }
+
+            if (followTimer != IntPtr.Zero)
+            {
+                HostNative.KillTimer(IntPtr.Zero, (IntPtr)FollowTimerId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 按主控窗口的当前位置重算宿主的屏幕矩形。
+    ///
+    /// <para>锚点矩形是「相对主控客户区」存的，这里用 <c>ClientToScreen</c> 现算屏幕坐标 ——
+    /// 主控被拖动或缩放时不需要发任何消息，宿主自己跟上。</para>
+    ///
+    /// <para>只在确有位差时调用 <c>SetWindowPos</c>，避免每 16 ms 都触发一次窗口重排。</para>
+    /// </summary>
+    private static void ApplyFollowBounds(bool force)
+    {
+        var surface = s_surface;
+        if (surface is null || surface.HostHwnd == IntPtr.Zero) return;
+        if (!s_boundsVisible) return;
+        if (s_ownerHwnd == IntPtr.Zero || s_relCx <= 0 || s_relCy <= 0) return;
+
+        // 已经是主控的子窗口：位置由父窗口坐标系决定，绝不能再按屏幕坐标搬它。
+        // 常规路径下主控会做跨进程 SetParent，本方法只是「没挂成功」时的兜底。
+        if (IsChildWindow(surface.HostHwnd)) return;
+
+        var pt = new NativeMethods.POINT { X = s_relX, Y = s_relY };
+        if (!HostNative.ClientToScreen(s_ownerHwnd, ref pt)) return;
+        if (!force &&
+            pt.X == s_lastScreenX && pt.Y == s_lastScreenY &&
+            s_relCx == s_lastCx && s_relCy == s_lastCy)
+        {
+            return;
+        }
+
+        NativeMethods.SetWindowPos(surface.HostHwnd, IntPtr.Zero, pt.X, pt.Y, s_relCx, s_relCy,
+            HostNative.SwpNoZOrder | HostNative.SwpNoActivate | HostNative.SwpNoOwnerZOrder);
+
+        s_lastScreenX = pt.X;
+        s_lastScreenY = pt.Y;
+        s_lastCx = s_relCx;
+        s_lastCy = s_relCy;
+    }
+
+    /// <summary>宿主窗口是否已被主控收成子窗口（<c>WS_CHILD</c>）。</summary>
+    private static bool IsChildWindow(IntPtr hwnd)
+    {
+        var style = HostNative.GetWindowLongPtrW(hwnd, HostNative.GwlStyle).ToInt64();
+        return (style & HostNative.WsChild) != 0;
+    }
+
+    private static string? GetOption(string[] args, string name)
+    {
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+            {
+                return args[i + 1];
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 连接主控管道并启动读线程。
+    ///
+    /// <para>连不上不算失败：宿主仍可独立运行，只是收不到位置与指令
+    /// （单独排查画面问题时会这样用）。连上之后，管道断开即视为主控已退出或崩溃，
+    /// 宿主必须跟着退出，不能留下孤儿窗口。</para>
+    /// </summary>
+    private static void StartIpc(MstscaxSurface surface)
+    {
+        s_mainThreadId = HostNative.GetCurrentThreadId();
+
+        NamedPipeClientStream? client = null;
+        try
+        {
+            client = MstscaxHostIpc.CreateClient(s_channelId);
+            client.Connect((int)MstscaxHostIpc.ConnectTimeout.TotalMilliseconds);
+        }
+        catch (Exception ex)
+        {
+            Log($"[ipc] 主控管道不可用（{ex.GetType().Name}: {ex.Message}），以独立调试模式运行。");
+            try { client?.Dispose(); } catch { }
+            return;
+        }
+
+        s_pipe = client;
+        s_pipeOut = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
+        s_ipcOnline = true;
+        Log($"[ipc] 已连上主控管道 {MstscaxHostIpc.PipeName(s_channelId)}");
+
+        SendEvent("ready", null, null,
+            surface.HostHwnd.ToInt64(), surface.ControlHwnd.ToInt64());
+
+        var reader = new StreamReader(client, Encoding.UTF8);
+        _ = Task.Run(() => ReadLoop(reader));
+    }
+
+    /// <summary>
+    /// 管道读线程。只做「入队 + 唤醒消息泵」，不直接碰控件 ——
+    /// 所有对 surface 的调用都必须在消息泵线程上执行。
+    /// </summary>
+    private static void ReadLoop(StreamReader reader)
+    {
+        try
+        {
+            while (true)
+            {
+                var line = reader.ReadLine();
+                if (line is null) break;
+
+                var cmd = MstscaxHostIpc.Read<MstscaxHostIpc.Command>(line);
+                if (cmd is null)
+                {
+                    Log($"[ipc] 无法解析的指令：{line}");
+                    continue;
+                }
+
+                s_pending.Enqueue(cmd);
+                if (s_mainThreadId != 0)
+                {
+                    HostNative.PostThreadMessageW(s_mainThreadId, WmIpcWake, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[ipc] 读循环异常：{ex.GetType().Name}: {ex.Message}");
+        }
+
+        Log("[ipc] 主控连接已断开，宿主准备退出。");
+        s_ipcOnline = false;
+        if (s_mainThreadId != 0)
+        {
+            HostNative.PostThreadMessageW(s_mainThreadId, HostNative.WmQuit, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    /// <summary>在消息泵线程上执行排队中的指令。返回 false 表示要求退出。</summary>
+    private static bool ExecuteCommands(MstscaxSurface surface)
+    {
+        while (s_pending.TryDequeue(out var cmd))
+        {
+            switch (cmd.Kind)
+            {
+                case "bounds":
+                    // 主控已把本窗口挂成跨进程子窗口，这里直接按父窗口客户区坐标摆放，
+                    // 跟随/裁剪/最小化都由窗口管理器负责。
+                    // 相对矩形仍记一份：万一没挂成功（独立调试模式）由跟随定时器兜底。
+                    s_relX = cmd.X;
+                    s_relY = cmd.Y;
+                    s_relCx = cmd.Cx;
+                    s_relCy = cmd.Cy;
+                    s_boundsVisible = cmd.Value;
+
+                    surface.SetWindowBounds(cmd.X, cmd.Y, cmd.Cx, cmd.Cy, cmd.Value);
+
+                    if (!cmd.Value)
+                    {
+                        s_lastScreenX = int.MinValue;
+                    }
+
+                    Log($"[cmd] bounds {cmd.Cx}x{cmd.Cy} @({cmd.X},{cmd.Y}) visible={cmd.Value}");
+
+                    // 之前挂起的连接：窗口现在已经在锚点位置上，可以连了
+                    if (s_pendingConnect && cmd.Value && s_relCx > 0)
+                    {
+                        s_pendingConnect = false;
+                        Log("[cmd] 窗口位置已到位，补发连接");
+                        surface.Connect(Log);
+                    }
+
+                    break;
+
+                case "input":
+                    surface.SetInputEnabled(cmd.Value, Log);
+                    break;
+
+                case "connect":
+                    // 窗口还没定位就先把连接挂起：等 bounds 到达（见下面的分支）再连。
+                    // 否则控件会在屏幕外的窗口上连接，直接失败。
+                    if (s_relCx > 0 && s_boundsVisible)
+                    {
+                        surface.Connect(Log);
+                    }
+                    else
+                    {
+                        s_pendingConnect = true;
+                        Log("[cmd] connect 挂起：等待主控下发窗口位置");
+                    }
+
+                    break;
+
+                case "disconnect":
+                    surface.Disconnect(Log);
+                    break;
+
+                case "fullscreen":
+                    // 全屏 = 主控算好整块屏幕矩形下发，宿主只负责摆窗口（S2 再补置顶与键盘接管）
+                    surface.SetWindowBounds(cmd.X, cmd.Y, cmd.Cx, cmd.Cy, true);
+                    Log($"[cmd] fullscreen={cmd.Value} {cmd.Cx}x{cmd.Cy} @({cmd.X},{cmd.Y})");
+                    break;
+
+                case "mute":
+                    // 由宿主施加到**自己的**音频会话：一通道一进程，一份会话，
+                    // 静这一路不会影响另一路（进程内形态做不到这点）。
+                    if (ProcessAudioMute.SetOwnMute(cmd.Value, out var muteError))
+                    {
+                        Log($"[cmd] 本通道音频已{(cmd.Value ? "静音" : "取消静音")}");
+                    }
+                    else
+                    {
+                        Log($"[cmd] 静音失败：{muteError}");
+                    }
+
+                    break;
+
+                case "shutdown":
+                    return false;
+
+                default:
+                    Log($"[cmd] 未知指令：{cmd.Kind}");
+                    break;
+            }
+        }
+
+        return true;
+    }
+
+    private static void SendEvent(string kind, string? value = null, string? text = null,
+        long hostHwnd = 0, long controlHwnd = 0)
+    {
+        if (!s_ipcOnline || s_pipeOut is null) return;
+
+        try
+        {
+            var payload = MstscaxHostIpc.Write(new MstscaxHostIpc.Event
+            {
+                Kind = kind,
+                Value = value,
+                Text = text,
+                HostHwnd = hostHwnd,
+                ControlHwnd = controlHwnd,
+            });
+
+            lock (s_pipeLock)
+            {
+                s_pipeOut.WriteLine(payload);
+            }
+        }
+        catch
+        {
+            // 管道写失败等同于断开；读线程会收到 EOF 并触发退出
+            s_ipcOnline = false;
+        }
+    }
+
+    private static string Wire(MstscaxSurfaceState state) => state switch
+    {
+        MstscaxSurfaceState.Hosting => "hosting",
+        MstscaxSurfaceState.Connecting => "connecting",
+        MstscaxSurfaceState.Connected => "connected",
+        MstscaxSurfaceState.Disconnected => "disconnected",
+        MstscaxSurfaceState.Failed => "failed",
+        _ => "idle",
+    };
+
+    private static void OpenLog(string channelId)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppPaths.LogDir);
+            var path = Path.Combine(AppPaths.LogDir, $"rdp-host-{channelId}.log");
+            s_log = new StreamWriter(path, append: true, new UTF8Encoding(false)) { AutoFlush = true };
+        }
+        catch
+        {
+            s_log = null;
+        }
+    }
+
+    private static void CloseLog()
+    {
+        try { s_log?.Dispose(); } catch { }
+        s_log = null;
+    }
+
+    private static void Log(string message)
+    {
+        var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}";
+        try { Console.WriteLine(line); } catch { }
+        try { s_log?.WriteLine(line); } catch { }
+    }
+
+    /// <summary>
+    /// 消息泵所需的 Win32 声明。
+    ///
+    /// <para><c>NativeMethods</c> 里那套（<c>PeekMessageW</c> / <c>TranslateMessage</c> /
+    /// <c>DispatchMessageW</c> / <c>MSG</c>）已随代理宿主一并删除 —— 代理是纯后台进程，
+    /// 不开窗也不收消息。宿主进程反过来必须要消息泵，故就近声明，不去动那个共享文件。</para>
+    /// </summary>
+    private static class HostNative
+    {
+        public const uint WmTimer = 0x0113;
+        public const uint WmQuit = 0x0012;
+
+        /// <summary>GWLP_HWNDPARENT：顶层窗口下即为 owner 窗口。</summary>
+        public const int GwlpParent = -8;
+
+        /// <summary>GWL_STYLE。</summary>
+        public const int GwlStyle = -16;
+
+        public const long WsChild = 0x40000000L;
+
+        public const uint SwpNoSize = 0x0001;
+        public const uint SwpNoMove = 0x0002;
+        public const uint SwpNoZOrder = 0x0004;
+        public const uint SwpNoActivate = 0x0010;
+        public const uint SwpNoOwnerZOrder = 0x0200;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public NativeMethods.POINT pt;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetMessageW(out MSG msg, IntPtr hwnd, uint filterMin, uint filterMax);
+
+        [DllImport("user32.dll")]
+        public static extern bool TranslateMessage(ref MSG msg);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr DispatchMessageW(ref MSG msg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, int elapse, IntPtr proc);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out NativeMethods.POINT pt);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostThreadMessageW(uint threadId, uint message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowLongPtrW(IntPtr hwnd, int index, IntPtr value);
+
+        [DllImport("user32.dll")]
+        public static extern bool ClientToScreen(IntPtr hwnd, ref NativeMethods.POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
+    }
+}

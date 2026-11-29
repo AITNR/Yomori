@@ -137,6 +137,11 @@ public sealed class MainViewModel : ObservableObject
         _logger = new FileLogger(AppPaths.LogDir);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
 
+        // 弹窗遮挡闸门：原生子窗口恒在 XAML 之上，对话框弹出前必须先把画面藏起来，
+        // 否则设置页、确认框都会被画面压住（airspace 限制，内嵌形态一直如此）。
+        MstscaxVisibilityGate.Suspended += SuspendAllMstscaxHosts;
+        MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
+
         Config = _configManager.Load();
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
@@ -4662,8 +4667,18 @@ public sealed class MainViewModel : ObservableObject
 
     private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client)> _channelMstsc
         = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, MstscaxSurface> _channelMstscax
+    private readonly Dictionary<string, IMstscaxSurface> _channelMstscax
         = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 诊断开关：<c>--mstscax-inproc</c> 退回进程内承载。
+    ///
+    /// <para>默认走独立宿主进程。同一进程并存两个 mstscax 会让控件的渲染线程跳到空指针
+    /// （2026-11-29 两份转储栈逐帧一致，<c>rip=0</c>），单实例则稳定；此开关只用于对照排查。</para>
+    /// </summary>
+    private static readonly bool s_mstscaxInProc =
+        Array.Exists(Environment.GetCommandLineArgs(),
+            a => string.Equals(a, "--mstscax-inproc", StringComparison.OrdinalIgnoreCase));
 
     private int _mstscaxConnectWidth;
     private int _mstscaxConnectHeight;
@@ -4675,20 +4690,69 @@ public sealed class MainViewModel : ObservableObject
         ConnectChannelSurface(channelId);
     }
 
-    private MstscaxSurface? GetOrCreateMstscaxSurface(string channelId, IntPtr parentHwnd, int width, int height, out string error)
+    private IMstscaxSurface? GetOrCreateMstscaxSurface(string channelId, IntPtr parentHwnd, int width, int height, out string error)
     {
         error = string.Empty;
-        if (_channelMstscax.TryGetValue(channelId, out var existing)) return existing;
+
+        if (_channelMstscax.TryGetValue(channelId, out var existing))
+        {
+            // 画面已失效（宿主进程崩溃、或连接失败）：丢掉重来，否则永远是个死实例，
+            // 页面怎么点都连不上 —— 这条路径在宿主崩溃后是唯一的恢复入口。
+            if (existing.State == MstscaxSurfaceState.Failed)
+            {
+                AppendLog($"[mstscax] 通道「{channelId}」画面已失效（{existing.LastError}），重新创建承载。");
+                try { existing.Dispose(); } catch { }
+                _channelMstscax.Remove(channelId);
+            }
+            else
+            {
+                return existing;
+            }
+        }
+
         if (parentHwnd == IntPtr.Zero || width <= 0 || height <= 0) { error = "有效画面区域尺寸尚未就绪。"; return null; }
-        var surface = new MstscaxSurface();
+
+        IMstscaxSurface surface = s_mstscaxInProc
+            ? new MstscaxSurface()
+            : new RemoteMstscaxSurface(channelId);
+
         if (!surface.CreateHost(width, height, parentHwnd, AppendLog))
         {
             error = surface.LastError;
             surface.Dispose();
             return null;
         }
+
+        // 连上之后补一次静音：音频会话要等媒体流建立才存在，
+        // 连接前无法施加，配置里的静音状态只能在这时候补。
+        surface.Connected += () =>
+            _dispatcher.TryEnqueue(() => ApplyPendingMute(channelId));
+
         _channelMstscax[channelId] = surface;
         return surface;
+    }
+
+    /// <summary>
+    /// 把配置里记录的「静音」状态施加到该通道。
+    ///
+    /// <para>宿主刚连上时音频会话往往还没建立（远端还没出声），所以等两秒再补一次；
+    /// 失败只记日志，不打扰用户 —— 他随时可以自己点静音按钮。</para>
+    /// </summary>
+    private void ApplyPendingMute(string channelId)
+    {
+        if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
+
+        var surface = GetMstscaxSurface(channelId);
+        if (surface is null) return;
+
+        if (surface.SetLocalMuted(true, AppendLog)) return;
+
+        _ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
+                GetMstscaxSurface(channelId)?.SetLocalMuted(true, AppendLog);
+            }));
     }
     public void SyncMstscaxBounds(string channelId, IntPtr parentHwnd,
         int x, int y, int width, int height, bool visible)
@@ -4823,7 +4887,7 @@ public sealed class MainViewModel : ObservableObject
         return true;
     }
 
-    public MstscaxSurface? GetMstscaxSurface(string channelId)
+    public IMstscaxSurface? GetMstscaxSurface(string channelId)
         => _channelMstscax.TryGetValue(channelId, out var surface) ? surface : null;
 
     public void DisposeMstscaxSurface(string channelId)
@@ -4834,6 +4898,26 @@ public sealed class MainViewModel : ObservableObject
     public void DisposeAllMstscaxSurfaces()
     {
         foreach (var channelId in _channelMstscax.Keys.ToArray()) DisposeMstscaxSurface(channelId);
+    }
+
+    /// <summary>弹窗即将弹出：把所有通道画面藏起来（原生子窗口会压住对话框）。</summary>
+    private void SuspendAllMstscaxHosts()
+    {
+        foreach (var surface in _channelMstscax.Values)
+        {
+            try { surface.SuspendForDialog(); }
+            catch (Exception ex) { AppendLog($"[mstscax] 隐藏画面失败：{ex.GetType().Name}"); }
+        }
+    }
+
+    /// <summary>弹窗关闭：把画面放回原处。</summary>
+    private void ResumeAllMstscaxHosts()
+    {
+        foreach (var surface in _channelMstscax.Values)
+        {
+            try { surface.ResumeFromDialog(); }
+            catch (Exception ex) { AppendLog($"[mstscax] 恢复画面失败：{ex.GetType().Name}"); }
+        }
     }
 
     public void DisconnectMstscaxSurface(string channelId)
@@ -5282,6 +5366,23 @@ public sealed class MainViewModel : ObservableObject
     public bool SetSurfaceMuted(string? channelId, bool muted)
     {
         var key = channelId ?? string.Empty;
+
+        // mstscax 路径：按宿主进程静音。
+        // 一通道一进程之后每路有独立的 WASAPI 会话，静这一路不会影响另一路 ——
+        // 这正是当初选「一进程一路」的直接收益。
+        if (_channelMstscax.TryGetValue(key, out var surface))
+        {
+            var applied = surface.SetLocalMuted(muted, AppendLog);
+            PersistSurfaceToggle(key, channel => channel.LocalMuted = muted);
+            AppendSurfaceLog(key, applied
+                ? (muted
+                    ? "已静音：这条通道的远端声音不在本机播放（远端照常出声）。"
+                    : "已取消静音：恢复在本机播放这条通道的远端声音。")
+                : "静音未生效：宿主进程可能还没建立音频会话，等画面连上后再点一次。");
+            SurfaceRefreshRequested?.Invoke();
+            return applied ? muted : !muted;
+        }
+
         if (!_embeds.TryGetValue(key, out var conn) || conn.Client is null)
         {
             return false;

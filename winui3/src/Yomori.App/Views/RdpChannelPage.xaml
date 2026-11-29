@@ -87,6 +87,28 @@
                                    TextTrimming="CharacterEllipsis" />
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                            <!-- 静音：本机不放这一路的声音，远端照常发声。
+                                 一通道一宿主进程后每路有独立的音频会话，可以单独静音
+                                 （进程内形态下两路共用一个会话，静一路等于全静）。 -->
+                            <Button x:Name="MstscaxMuteButton"
+                                    Click="OnMstscaxMuteClicked"
+                                    Width="34" Height="30" Padding="0"
+                                    ToolTipService.ToolTip="本机静音：远端照常发声，只是这台机器不放这条通道的声音">
+                                <Grid>
+                                    <FontIcon x:Name="MstscaxMuteIconSound"
+                                              Glyph="&#xE767;"
+                                              FontSize="16"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                                    <FontIcon x:Name="MstscaxMuteIconMuted"
+                                              Glyph="&#xE74F;"
+                                              FontSize="16"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              Visibility="Collapsed" />
+                                </Grid>
+                            </Button>
+
                             <!-- 锁定：两态图标（与 FreeRDP 顶条同款）。
                                  未锁定显示开锁 E785；已锁定显示闭锁 E72E + 淡强调色底。 -->
                             <Button x:Name="MstscaxLockButton"

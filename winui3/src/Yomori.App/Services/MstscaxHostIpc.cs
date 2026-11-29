@@ -1,0 +1,88 @@
+// -*- coding: utf-8 -*-
+using System;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Yomori.Services;
+
+/// <summary>
+/// 主控 ↔ 通道宿主（<c>--rdp-host</c>）的 IPC 协议。
+///
+/// <para><b>为什么是命名管道而不是窗口消息：</b>宿主窗口由 ATL 类管理，其 WndProc 不在本进程控制之下，
+/// 没法挂自定义消息处理；管道双向、跨进程、按通道隔离，且不需要共享内存与安全描述符
+/// （<c>Global\</c> 共享内存要 <c>SeCreateGlobalPrivilege</c>，代理侧拿不到，宿主同样不愿背）。</para>
+///
+/// <para><b>方向约定：</b>主控是<b>服务端</b>（先创建管道再拉起子进程），宿主是客户端。
+/// 这样避免了"子进程先起来但管道还没建"的竞态。</para>
+///
+/// <para><b>报文格式：</b>每行一个 JSON 对象，UTF-8，以 <c>\n</c> 分隔。</para>
+/// </summary>
+internal static class MstscaxHostIpc
+{
+    /// <summary>管道名按通道区分，保证一通道一宿主一管道。</summary>
+    public static string PipeName(string channelId) => "yomori-rdp-host-" + channelId;
+
+    /// <summary>宿主连接主控的等待上限。超时即认为主控不在，宿主退回独立调试模式。</summary>
+    public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
+
+    public static readonly JsonSerializerOptions Json = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public static NamedPipeServerStream CreateServer(string channelId) =>
+        new(PipeName(channelId), PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+
+    public static NamedPipeClientStream CreateClient(string channelId) =>
+        new(".", PipeName(channelId), PipeDirection.InOut, PipeOptions.Asynchronous);
+
+    public static T? Read<T>(string line) where T : class
+    {
+        if (string.IsNullOrWhiteSpace(line)) return null;
+        try { return JsonSerializer.Deserialize<T>(line, Json); }
+        catch { return null; }
+    }
+
+    public static string Write<T>(T message) => JsonSerializer.Serialize(message, Json);
+
+    /// <summary>
+    /// 主控 → 宿主的指令。用单一 DTO 承载全部字段（<see cref="Kind"/> 决定哪些有效），
+    /// 避免为每种指令维护一个类型与一份解析分支。
+    /// </summary>
+    internal sealed class Command
+    {
+        /// <summary>bounds / input / connect / disconnect / fullscreen / shutdown / mute / updateDisplay</summary>
+        public string Kind { get; set; } = string.Empty;
+
+        public int X { get; set; }
+        public int Y { get; set; }
+        public int Cx { get; set; }
+        public int Cy { get; set; }
+
+        /// <summary>bounds 的可见性；input 的目标状态；fullscreen 的进入/退出；mute 的静音状态。</summary>
+        public bool Value { get; set; } = true;
+    }
+
+    /// <summary>宿主 → 主控的事件。</summary>
+    internal sealed class Event
+    {
+        /// <summary>ready / state / log / firstFrame / exited</summary>
+        public string Kind { get; set; } = string.Empty;
+
+        /// <summary>state 的取值：connecting / connected / disconnected / failed。</summary>
+        public string? Value { get; set; }
+
+        /// <summary>log 的正文 / state 的原因说明。</summary>
+        public string? Text { get; set; }
+
+        /// <summary>ready 时的宿主窗口与控件句柄（仅诊断用途，主控不再依赖它做父子关系）。</summary>
+        public long HostHwnd { get; set; }
+        public long ControlHwnd { get; set; }
+    }
+}

@@ -172,6 +172,19 @@ public sealed partial class RdpMultiViewPage : Page
         LayoutUpdated -= OnLayoutUpdatedForHosts;
         _hostRectCache.Clear();
 
+        // 画面宿主是原生窗口，不随 XAML 页面消失 —— 离开前全部藏起来，
+        // 否则会留在原屏幕位置，变成盖在下一个页面上的黑块。
+        if (App.MainWindow is { } hostWindow)
+        {
+            foreach (var cell in _cells)
+            {
+                if (cell.ChannelId.Length > 0)
+                {
+                    VM.SetMstscaxBounds(cell.ChannelId, hostWindow.NativeHandle, 0, 0, 0, 0, visible: false);
+                }
+            }
+        }
+
         foreach (var cell in _cells)
         {
             cell.MstscaxHostTarget.SizeChanged -= OnHostSizeChanged;

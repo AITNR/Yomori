@@ -69,7 +69,7 @@ public sealed class MstscaxConnectOptions
 /// DWM 合成顺序压过 GDI 子窗口 Z-order，任何 WS_CHILD 放进去都不可见。所以宿主窗口必须独立，
 /// 由上层将真实子窗口定位到 WinUI 视觉锚点，控件直接接收键鼠输入。</para>
 /// </summary>
-public sealed class MstscaxSurface : IDisposable
+public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 {
     private object? _ocx;
     private Type? _ocxType;
@@ -125,20 +125,65 @@ public sealed class MstscaxSurface : IDisposable
     private DateTime _lastFrameSampleUtc;
     private int _frameSampleCount;
 
-    /// <summary>低频采样 ActiveX 子窗口，区分控件输出与 DComp 呈现问题。</summary>
+    /// <summary>
+    /// 宿主窗口建好后的临时位置（父窗口之外）。
+    ///
+    /// <para>mstscax 的 <c>Connect</c> 要求窗口可见，但又不能让它以默认尺寸出现在界面上，
+    /// 所以先显示在窗口外，等首次 <see cref="SetWindowBounds"/> 搬回来。</para>
+    /// </summary>
+    private const int OffscreenOffset = -32000;
+
+    /// <summary>首帧确认完毕后永久停采（抓帧会与控件渲染线程抢表面）。</summary>
+    private bool _frameProbeDone;
+
+    /// <summary>迟迟确认不了画面时的采样上限，避免无限抓下去。</summary>
+    private const int MaxFrameSamples = 60;
+
+    /// <summary>
+    /// 采样 ActiveX 子窗口 —— 只做到「首帧确认」为止。
+    ///
+    /// <para><b>为什么不再持续采样：</b><see cref="MstscaxFrameProbe.Capture"/> 走的是
+    /// <c>PrintWindow</c> + <c>PW_RENDERFULLCONTENT</c>，本质是对 mstscax 的窗口发同步
+    /// <c>WM_PRINT</c> 去读它的合成表面，与控件自己的渲染线程抢同一块 surface。
+    /// 2026-11-29 的四次崩溃全部落在 mstscax 的工作线程里（rip=0 跳空指针，
+    /// 见 dump <c>yomori_crash_20261129_213512</c>），抓帧是头号嫌疑。</para>
+    ///
+    /// <para>这里保留的唯一职责：连接后强制刷新一次主窗口，否则画面不出来。</para>
+    /// </summary>
     public void SampleFrame(Action<string>? log)
     {
-        if (_controlHwnd == IntPtr.Zero || DateTime.UtcNow - _lastFrameSampleUtc < TimeSpan.FromSeconds(5)) return;
+        if (_frameProbeDone || _controlHwnd == IntPtr.Zero) return;
+
+        if (_frameSampleCount >= MaxFrameSamples)
+        {
+            _frameProbeDone = true;
+            Log(log, $"[mstscax-frame] 采样 {MaxFrameSamples} 次仍未确认首帧，停止采样");
+            return;
+        }
+
+        if (DateTime.UtcNow - _lastFrameSampleUtc < TimeSpan.FromSeconds(5)) return;
         _lastFrameSampleUtc = DateTime.UtcNow;
+
         var sample = MstscaxFrameProbe.Capture(_controlHwnd);
         _frameSampleCount++;
         Log(log, $"[mstscax-frame] sample={_frameSampleCount} hwnd=0x{_controlHwnd:X} state={_state} " +
                   $"{sample.Describe()} HasContent={sample.HasContent}");
-        if (!_hasForcedFirstFrameRefresh && sample.HasContent &&
+
+        if (_hasForcedFirstFrameRefresh)
+        {
+            _frameProbeDone = true;
+            return;
+        }
+
+        if (sample.HasContent &&
             _state is (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected))
         {
-            _hasForcedFirstFrameRefresh = true;
             _hasForcedFirstFrameRefresh = TryRefreshParentWindow(log, "first nonblank sample");
+            if (_hasForcedFirstFrameRefresh)
+            {
+                _frameProbeDone = true;
+                Log(log, "[mstscax-frame] 首帧确认完成，停止采样（不再与控件渲染线程抢表面）");
+            }
 
             // ⚠️ 这里曾试过「InvalidateRect + UpdateWindow + SetFocus 控件 + DwmFlush」预热合成表面，
             // 想消掉「画面出现后第一次点击闪一帧白」。实测**反而更糟**：白帧从一帧变成三秒
@@ -314,7 +359,20 @@ public sealed class MstscaxSurface : IDisposable
             }
         }
 
+        // 建好之后**先挪到窗口外，再显示**。
+        //
+        // ① 不能干脆不显示：mstscax 的 Connect 要求窗口处于可见状态，
+        //    在隐藏窗口上调用会直接失败（TargetInvocationException 0x80131604）——
+        //    随后 surface 变 Failed、主控丢弃重建，变成「连接失败 → 重建 → 再失败」的死循环。
+        // ② 也不能原地显示：此刻窗口还是默认位置/尺寸（父窗口左上角 1920x1080），
+        //    会先露出一帧黑底再被搬走 —— 多画面页切页时看到的就是这个。
+        // 挪到父窗口之外的坐标既满足「可见」，又不会让用户看到；
+        // 首次 SetWindowBounds 再把它搬进锚点区。
+        NativeMethods.SetWindowPos(_hostHwnd, IntPtr.Zero, OffscreenOffset, OffscreenOffset, width, height,
+            NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
         NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
+        _hostHidden = false;
+
         Log(log, $"[mstscax] 宿主窗口 0x{_hostHwnd:X} {width}x{height} mode={(belowHwnd != IntPtr.Zero ? "layered-child" : "popup")} style=0x{style:X8} exStyle=0x{extendedStyle:X8}");
 
         // ① ATL 自建成功 → 直接用 AtlAxGetControl 拿控件对象
@@ -493,6 +551,17 @@ public sealed class MstscaxSurface : IDisposable
         // （社区经验 + 本机实测白屏都指向这一点）。
         ok &= MstscaxInterop.TrySet(advanced, advType, "EnableCredSspSupport", true, log);
 
+        // 音频重定向到本机播放：0 = 在本机播放，1 = 留在远程计算机，2 = 不播放。
+        //
+        // 之前一直没设过这一项。而「按通道静音」的前提是本机确实在播这条通道的声音 ——
+        // WASAPI 的音频会话要等媒体流建立才出现，没有会话就无从静音（点了只会得到
+        // 「该进程当前没有音频会话」）。显式开成 0，行为才可控。
+        //
+        // ⚠️ 只设 AudioRedirectionMode。同一个接口上的 AudioRedirectionQuality 在本机的
+        // 控件版本里不存在（DISP_E_UNKNOWNNAME 0x80020006），写进去会让整条连接失败。
+        // 音频质量保留控件默认即可。
+        ok &= MstscaxInterop.TrySet(advanced, advType, "AudioRedirectionMode", 0, log);
+
         DesktopWidth = options.DesktopWidth;
         DesktopHeight = options.DesktopHeight;
 
@@ -522,8 +591,20 @@ public sealed class MstscaxSurface : IDisposable
         var smartBack = MstscaxInterop.TryGet(advanced, advType, "SmartSizing", null);
         var widthBack = MstscaxInterop.TryGet(_ocx, _ocxType, "DesktopWidth", null);
         var heightBack = MstscaxInterop.TryGet(_ocx, _ocxType, "DesktopHeight", null);
+
+        // 音频重定向回读：写成功不等于控件接受（IDispatch 常返回 S_OK 却忽略）。
+        // 值应为 0；若读回 1 或 2 说明本机根本收不到这条通道的声音，静音也就无从谈起。
+        var audioBack = MstscaxInterop.TryGet(advanced, advType, "AudioRedirectionMode", null);
+
         Log(log, $"[mstscax] 回读 Server='{serverBack}' UserName='{userBack}' EnableCredSspSupport={credSspBack} " +
-                 $"SmartSizing={smartBack} Desktop={widthBack}x{heightBack}");
+                 $"SmartSizing={smartBack} Desktop={widthBack}x{heightBack} AudioRedirectionMode={audioBack}");
+
+        if (!ok)
+        {
+            // 失败时留个原因：否则宿主只会打印「下发连接参数失败：」后面空着，
+            // 排查时看不出是哪一项被控件拒了（具体项在运行日志里）。
+            LastError = "连接参数下发失败（具体项见运行日志）";
+        }
 
         return ok;
     }
@@ -554,6 +635,28 @@ public sealed class MstscaxSurface : IDisposable
         _state = MstscaxSurfaceState.Connected;
         Log(_connectionLog, "[mstscax] 收到 OnConnected 事件");
         Connected?.Invoke();
+    }
+
+    /// <summary>
+    /// 强制刷新一次父窗口。
+    ///
+    /// <para><b>为什么需要它：</b>分层子窗口（<c>WS_EX_LAYERED</c>）里的 mstscax 连上之后
+    /// 不会自己把第一帧推上去，父窗口不重绘就一直黑着 —— 表现为「连接后要拖一下窗口才有画面」。
+    /// 抓帧路线能判出首帧，但抓帧本身会与控件渲染线程抢表面，所以改成「连上之后定时刷新几次」。</para>
+    ///
+    /// <para>内部有 1 秒节流，连续调用不会真的连续抖动窗口。</para>
+    /// </summary>
+    public bool ForceRefreshParentWindow(Action<string>? log)
+        => TryRefreshParentWindow(log, "connected-refresh");
+
+    /// <summary>
+    /// 进程内形态无法按通道静音：WASAPI 音频会话按进程归属，多路共用一个会话，静一路等于全静。
+    /// 需要按通道静音时请走宿主进程承载（默认路径）。
+    /// </summary>
+    public bool SetLocalMuted(bool muted, Action<string>? log)
+    {
+        Log(log, "[mstscax] 进程内承载无法按通道静音（多路共用一个音频会话），请使用独立宿主进程。");
+        return false;
     }
 
     private bool TryRefreshParentWindow(Action<string>? log, string reason)
@@ -769,23 +872,94 @@ public sealed class MstscaxSurface : IDisposable
     /// 缓存还以为窗口在旧位置，页面请求同一个矩形时会被判成「没变」而跳过，
     /// 窗口就停在被改坏的地方不动（表现为退出全屏后画面一片黑）。</para>
     /// </summary>
+    /// <summary>
+    /// 窗口此刻是否真的就在这个矩形上。
+    ///
+    /// <para>child 窗口的 <c>GetWindowRect</c> 给的是屏幕坐标，而入参是父窗口客户区坐标，
+    /// 所以要先把父客户区原点换算到屏幕再比。</para>
+    /// </summary>
+    private bool WindowMatchesBounds((int X, int Y, int Width, int Height) bounds)
+    {
+        if (_hostHwnd == IntPtr.Zero) return false;
+        if (!NativeMethods.GetWindowRect(_hostHwnd, out var rect)) return false;
+
+        if (rect.Right - rect.Left != bounds.Width || rect.Bottom - rect.Top != bounds.Height)
+        {
+            return false;
+        }
+
+        var originX = 0;
+        var originY = 0;
+        if (_parentHwnd != IntPtr.Zero)
+        {
+            var pt = new NativeMethods.POINT { X = 0, Y = 0 };
+            if (NativeMethods.ClientToScreen(_parentHwnd, ref pt))
+            {
+                originX = pt.X;
+                originY = pt.Y;
+            }
+        }
+
+        return rect.Left - originX == bounds.X && rect.Top - originY == bounds.Y;
+    }
+
     public void InvalidateBoundsCache() => _lastHostBounds = null;
+
+    /// <summary>弹窗期间的待恢复矩形（由 <see cref="SuspendForDialog"/> 记下）。</summary>
+    private (int X, int Y, int Width, int Height)? _dialogSuspendedBounds;
+
+    /// <summary>弹窗要盖住画面：藏起宿主窗口并记住矩形。</summary>
+    public void SuspendForDialog()
+    {
+        _dialogSuspendedBounds = _lastHostBounds;
+
+        if (_hostHwnd != IntPtr.Zero && !_hostHidden)
+        {
+            NativeMethods.ShowWindow(_hostHwnd, 0);
+            _hostHidden = true;
+        }
+    }
+
+    /// <summary>弹窗关闭：按记下的矩形重新显示。</summary>
+    public void ResumeFromDialog()
+    {
+        if (_dialogSuspendedBounds is not { } bounds) return;
+        _dialogSuspendedBounds = null;
+
+        // 清缓存：否则同矩形会被判成「没变」而跳过，画面停在隐藏状态
+        _lastHostBounds = null;
+        SetWindowBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, true);
+    }
 
     public void SetWindowBounds(int x, int y, int width, int height, bool visible)
     {
         if (_hostHwnd == IntPtr.Zero) return;
         if (!visible || width <= 0 || height <= 0)
         {
-            if (!_hostHidden)
+            // 不能只看 _hostHidden：全屏 overlay 会把窗口搬来搬去，可见性可能被外部改过，
+            // 标记却还停在旧值 —— 那样这次的隐藏会被跳过，窗口就留在屏幕上变成黑块。
+            var visibleNow = NativeMethods.IsWindowVisible(_hostHwnd);
+            if (!_hostHidden || visibleNow)
             {
                 NativeMethods.ShowWindow(_hostHwnd, 0);
-                _hostHidden = true;
+                if (visibleNow)
+                {
+                    Log(_connectionLog, "[mstscax] 已隐藏宿主窗口");
+                }
             }
+
+            _hostHidden = true;
             return;
         }
 
         var bounds = (X: x, Y: y, Width: width, Height: height);
-        if (_lastHostBounds != bounds)
+
+        // 去重要同时核对窗口的真实位置。
+        //
+        // 只比缓存是不够的：全屏时宿主窗口被 overlay 搬走并改过尺寸，缓存里却还是旧矩形；
+        // 退出全屏后主控下发的恰好是「同一个矩形」，于是被判成没变、跳过 MoveWindow，
+        // 窗口就停在全屏尺寸上（表现为退出全屏后画面铺满整个程序）。
+        if (_lastHostBounds != bounds || !WindowMatchesBounds(bounds))
         {
             var sizeChanged = _lastHostBounds is not { } previous || previous.Width != width || previous.Height != height;
 
@@ -808,10 +982,15 @@ public sealed class MstscaxSurface : IDisposable
             }
         }
 
-        if (_hostHidden)
+        if (_hostHidden || !NativeMethods.IsWindowVisible(_hostHwnd))
         {
+            var wasHidden = !NativeMethods.IsWindowVisible(_hostHwnd);
             NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
             _hostHidden = false;
+            if (wasHidden)
+            {
+                Log(_connectionLog, $"[mstscax] 已显示宿主窗口 {width}x{height} @({x},{y})");
+            }
 
             // 隐藏再显示后控件不会自动重画，补一次 GDI 重绘即可
             // （多画面页长期验证过这条路径是够的；不需要尺寸抖动）
