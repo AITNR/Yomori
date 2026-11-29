@@ -123,13 +123,14 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBox Grid.Column="0"
+                                     x:Name="ChannelHostBox"
                                      Header="目标主机"
-                                     PlaceholderText="127.0.0.1（可填 IP、主机名，或带端口如 192.168.1.20:3390）"
+                                     PlaceholderText="127.0.0.2（可填 IP、主机名，或带端口如 192.168.1.20:3390）"
                                      Text="{x:Bind VM.SelectedChannel.Host, Mode=TwoWay}"
                                      LostFocus="OnChannelFieldLostFocus" />
                             <Button Grid.Column="1" Content="用本机" VerticalAlignment="Bottom"
                                     Click="OnUseLocalHost"
-                                    ToolTipService.ToolTip="填回 127.0.0.1，切本机另一个账户" />
+                                    ToolTipService.ToolTip="填 127.0.0.2（本机环回别名），切本机另一个账户" />
                         </Grid>
 
                         <!-- 目标账户：本机通道**只许下拉选择**（扫描结果里选，不能手打 —— 打错只会在连接阶段

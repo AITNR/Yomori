@@ -2,6 +2,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using Yomori.Models;
 
 namespace Yomori.Services;
 
@@ -30,7 +31,8 @@ public enum MstscaxSurfaceState
 /// <summary>一路 mstscax 会话的连接参数。密码字段只用于一次性下发，不持久化。</summary>
 public sealed class MstscaxConnectOptions
 {
-    public string Server { get; set; } = "127.0.0.1";
+    // 默认值取环回别名（127.0.0.2）：控件同样拒绝连向本机 127.0.0.1。
+    public string Server { get; set; } = RdpTargets.DefaultHost;
     public int Port { get; set; } = 3389;
     public int DesktopWidth { get; set; } = 1280;
     public int DesktopHeight { get; set; } = 720;

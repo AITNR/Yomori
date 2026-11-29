@@ -252,12 +252,45 @@ public static class RdpResolutions
 
 /// <summary>
 /// 远程桌面目标主机的写法约定与归一化。
-/// 既支持本机环回（127.0.0.1，切本机另一个账户），也支持局域网 / 公网 IP 或主机名。
+/// 既支持本机环回（127.0.0.2，切本机另一个账户），也支持局域网 / 公网 IP 或主机名。
 /// </summary>
 public static class RdpTargets
 {
-    /// <summary>默认值：本机环回。</summary>
-    public const string DefaultHost = "127.0.0.1";
+    /// <summary>
+    /// 默认值：本机环回别名 127.0.0.2。
+    ///
+    /// <para>不用 127.0.0.1 的原因见 <see cref="MstscLoopbackAlias"/>：Windows 的 RDP 客户端
+    /// 会识别「连向本机 127.0.0.1」并拒绝/挂起，配成 127.0.0.1 的通道会一直停在连接中。
+    /// 因此 <see cref="Normalize"/> 把一切环回写法统一改写成这个别名 —— 界面上、
+    /// 配置里都不再允许出现 127.0.0.1。</para>
+    /// </summary>
+    public const string DefaultHost = "127.0.0.2";
+
+    /// <summary>旧版本使用的环回写法。只在凭据键回退时出现，界面与配置都不应再写入它。</summary>
+    public const string LegacyLoopbackHost = "127.0.0.1";
+
+    /// <summary>
+    /// mstsc / mstscax 连本机时实际使用的环回别名（即 <see cref="DefaultHost"/>）。
+    ///
+    /// Windows 的 RDP 客户端会识别「连向本机 127.0.0.1」并拒绝/挂起（界面一直停在
+    /// Connecting，画面纯白），这正是安装版升级后旧配置里 127.0.0.1 连不上、
+    /// 而手动填 127.0.0.2 就正常的原因。127.0.0.2 同属 127/8 环回段，
+    /// 流量仍只在本机内部，只是绕开了客户端的自连检测。
+    /// </summary>
+    public const string MstscLoopbackAlias = DefaultHost;
+
+    /// <summary>
+    /// 把交给 mstsc / mstscax 的目标地址换成可用的环回别名。
+    ///
+    /// 归一化之后的地址已经是别名了，这里只是兜底：任何绕过 <see cref="Normalize"/>
+    /// 的调用点（旧代码、直接读配置的调试脚本）仍能拿到可连的地址。
+    /// 只处理地址本身（不含端口）。
+    /// </summary>
+    public static string ForMstscClient(string? address)
+    {
+        var text = (address ?? string.Empty).Trim();
+        return IsLoopbackName(text) ? MstscLoopbackAlias : text;
+    }
 
     /// <summary>Agent 模式的命令行开关。</summary>
     public const string AgentArgument = "--rdp-agent";
@@ -297,7 +330,11 @@ public static class RdpTargets
 
     /// <summary>
     /// 归一化用户填写的目标主机：去空白、去 rdp:// 前缀、去结尾斜杠；
-    /// 空值回落到本机环回。保留端口（例如 192.168.1.20:3390）。
+    /// 空值回落到本机环回；一切环回写法统一换成 127.0.0.2。
+    /// 保留端口（例如 192.168.1.20:3390、127.0.0.2:3390）。
+    ///
+    /// <para>这是主机写入的唯一入口 —— 界面输入、config.json 反序列化、按钮填值、
+    /// 空值回落全部经过它，所以「127.0.0.1 填不进来」在这一层就成立，不用每个调用点各挡一遍。</para>
     /// </summary>
     public static string Normalize(string? value)
     {
@@ -313,7 +350,46 @@ public static class RdpTargets
         }
 
         text = text.Trim().TrimEnd('/', '\\').Trim();
-        return text.Length == 0 ? DefaultHost : text;
+        return text.Length == 0 ? DefaultHost : CanonicalLoopback(text);
+    }
+
+    /// <summary>是否是本机环回的写法之一（不含端口）。</summary>
+    private static bool IsLoopbackName(string? host)
+    {
+        var text = (host ?? string.Empty).Trim();
+        return text.Equals(LegacyLoopbackHost, StringComparison.OrdinalIgnoreCase)
+            || text.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || text.Equals("::1", StringComparison.Ordinal)
+            || text.Equals(".", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 把环回写法（含端口）换成 <see cref="MstscLoopbackAlias"/>：
+    /// 127.0.0.1 / localhost / ::1 / [::1] / . 各种写法都收口到同一个地址，
+    /// 端口原样保留。非环回地址一律原样返回。
+    /// </summary>
+    private static string CanonicalLoopback(string text)
+    {
+        // 方括号写法：[::1] 或 [::1]:3390 —— 冒号在 ] 之后才是端口分隔符
+        if (text.StartsWith('['))
+        {
+            var close = text.IndexOf(']');
+            if (close > 0 && IsLoopbackName(text[1..close]))
+            {
+                return MstscLoopbackAlias + text[(close + 1)..];
+            }
+
+            return text;
+        }
+
+        // 只有一个冒号才当「地址:端口」；多个冒号是裸 IPv6，整体当主机名
+        var colon = text.LastIndexOf(':');
+        if (colon > 0 && colon == text.IndexOf(':'))
+        {
+            return IsLoopbackName(text[..colon]) ? MstscLoopbackAlias + text[colon..] : text;
+        }
+
+        return IsLoopbackName(text) ? MstscLoopbackAlias : text;
     }
 
     /// <summary>目标是否指向本机（决定预检能不能查账户 / 会话 / Agent）。</summary>
@@ -586,7 +662,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
 
     /// <summary>
     /// 远程桌面目标主机：IP、主机名，可带端口（例如 192.168.1.20:3390）。
-    /// 默认 127.0.0.1（本机环回，用来切本机另一个账户）。
+    /// 默认 127.0.0.2（本机环回别名，用来切本机另一个账户）。
     /// </summary>
     [JsonPropertyName("target_host")]
     public string TargetHost

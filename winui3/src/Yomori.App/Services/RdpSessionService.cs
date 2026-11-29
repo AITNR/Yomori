@@ -510,11 +510,53 @@ public static class RdpSessionService
         RunHidden("cmdkey", $"/delete:TERMSRV/{host}");
 
         RdpCredentialStore.Delete(host, targetUser);
+
+        // 环回地址的老键也要一起清 —— 只删别名的话，读取时那条回退会把旧密码又捞出来，
+        // 界面会显示「已清除」，实际仍标着「凭据已保存」。
+        var legacyHost = LegacyLoopbackVariant(host);
+        if (legacyHost is not null)
+        {
+            RunHidden("cmdkey", $"/delete:{legacyHost}");
+            RunHidden("cmdkey", $"/delete:TERMSRV/{legacyHost}");
+            RdpCredentialStore.Delete(legacyHost, targetUser);
+        }
     }
 
-    /// <summary>取出之前保存的目标账户密码，交给内嵌客户端用；没有就返回 null。</summary>
-    public static string? TryLoadPassword(string? targetHost, string? targetUser = null) =>
-        RdpCredentialStore.Read(RdpTargets.Normalize(targetHost), targetUser);
+    /// <summary>
+    /// 取出之前保存的目标账户密码，交给内嵌客户端用；没有就返回 null。
+    ///
+    /// <para>主机在 127.0.0.2 上查不到时回退查 127.0.0.1：旧版本把本机通道配成 127.0.0.1，
+    /// 凭据键也跟着是 127.0.0.1，升级后地址被归一化成别名，不回退的话所有老密码都会「凭空消失」。</para>
+    /// </summary>
+    public static string? TryLoadPassword(string? targetHost, string? targetUser = null)
+    {
+        var host = RdpTargets.Normalize(targetHost);
+        var found = RdpCredentialStore.Read(host, targetUser);
+        if (found is not null)
+        {
+            return found;
+        }
+
+        var legacyHost = LegacyLoopbackVariant(host);
+        return legacyHost is null ? null : RdpCredentialStore.Read(legacyHost, targetUser);
+    }
+
+    /// <summary>
+    /// 环回别名换成旧写法（127.0.0.1），供凭据回退用；非环回地址返回 null。
+    /// 端口原样保留（127.0.0.2:3390 → 127.0.0.1:3390）。
+    /// </summary>
+    private static string? LegacyLoopbackVariant(string host)
+    {
+        var (address, port) = SplitHostPort(host);
+        if (!string.Equals(address, RdpTargets.MstscLoopbackAlias, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return port > 0
+            ? $"{RdpTargets.LegacyLoopbackHost}:{port}"
+            : RdpTargets.LegacyLoopbackHost;
+    }
 
     /// <summary>
     /// 凭据是否已保存。
@@ -523,10 +565,8 @@ public static class RdpSessionService
     /// cmdkey 那条是给 mstsc 兜底用的，删掉之后它可能残留，拿它判断会出现
     /// "界面说已保存、实际连不上" 的假阳性，所以这里不用它。
     /// </summary>
-    public static bool HasCredential(string? targetHost, string? targetUser = null)
-    {
-        return RdpCredentialStore.Exists(RdpTargets.Normalize(targetHost), targetUser);
-    }
+    public static bool HasCredential(string? targetHost, string? targetUser = null) =>
+        TryLoadPassword(targetHost, targetUser) is not null;
 
     private static bool CmdKey(params string[] arguments)
     {
@@ -627,6 +667,10 @@ public static class RdpSessionService
                 return false;
             }
             var (address, port) = SplitHostPort(host);
+            // Normalize 已把环回写法收口到 127.0.0.2；这里再兜一次底，防止绕过归一化的调用点
+            // 把 127.0.0.1 直接送进 mstsc（那会一直停在 Connecting / 白屏）。
+            address = RdpTargets.ForMstscClient(address);
+            var connectHost = port > 0 ? $"{address}:{port}" : address;
 
             // 有指定分辨率就写一份 .rdp，让 mstsc 按尺寸开窗口；
             // 自适应（0×0）时直接命令行连，交给 mstsc 用默认尺寸。
@@ -647,7 +691,7 @@ public static class RdpSessionService
                 var password = TryLoadPassword(host, user);
                 if (password is not null)
                 {
-                    if (!SetMstscCredential(host, user, password))
+                    if (!SetMstscCredential(connectHost, user, password))
                     {
                         message = $"无法为「{user}」更新远程桌面凭据。请检查 Windows 凭据管理器后重试。";
                         return false;
@@ -676,7 +720,7 @@ public static class RdpSessionService
             }
             else
             {
-                startInfo.ArgumentList.Add($"/v:{host}");
+                startInfo.ArgumentList.Add($"/v:{connectHost}");
             }
 
             using var process = Process.Start(startInfo);

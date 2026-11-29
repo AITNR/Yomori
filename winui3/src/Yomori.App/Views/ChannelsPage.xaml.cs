@@ -652,6 +652,23 @@ public sealed partial class ChannelsPage : Page
     /// </summary>
     private void OnChannelFieldLostFocus(object sender, RoutedEventArgs e)
     {
+        // 目标主机：把环回写法当场纠正成 127.0.0.2 并回显。
+        // 只靠 Host 的 setter 不够 —— 用户原本就填着 127.0.0.2 时手打 127.0.0.1，
+        // 归一化结果与原值相等，SetProperty 认为没变化、不会通知绑定，框里会一直留着 127.0.0.1。
+        if (ReferenceEquals(sender, ChannelHostBox))
+        {
+            var canonical = RdpTargets.Normalize(ChannelHostBox.Text);
+            if (!string.Equals(ChannelHostBox.Text, canonical, StringComparison.Ordinal))
+            {
+                ChannelHostBox.Text = canonical;
+            }
+
+            if (VM.SelectedChannel is { } current)
+            {
+                current.Host = canonical;
+            }
+        }
+
         VM.PersistChannelEdits();
         SyncChannelChrome();
 
@@ -659,7 +676,7 @@ public sealed partial class ChannelsPage : Page
         ApplyLocalUserItems();
     }
 
-    /// <summary>把该通道的主机填回本机环回。</summary>
+    /// <summary>把该通道的主机填回本机环回别名（127.0.0.2 —— RDP 客户端不接受自连 127.0.0.1）。</summary>
     private void OnUseLocalHost(object sender, RoutedEventArgs e)
     {
         var channel = VM.SelectedChannel;
@@ -668,7 +685,8 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-        channel.Host = RdpTargets.DefaultHost;
+        channel.Host = RdpTargets.MstscLoopbackAlias;
+        ChannelHostBox.Text = channel.Host;
         VM.PersistChannelEdits();
         VM.RefreshChannelReadiness();
         SyncChannelChrome();

@@ -57,7 +57,7 @@ public sealed class RdpChannel : ObservableObject, ICloneable
         }
     }
 
-    /// <summary>目标主机：IP / 主机名，可带端口（默认 127.0.0.1 本机环回）。</summary>
+    /// <summary>目标主机：IP / 主机名，可带端口（默认 127.0.0.2 本机环回别名）。</summary>
     [JsonPropertyName("host")]
     public string Host
     {

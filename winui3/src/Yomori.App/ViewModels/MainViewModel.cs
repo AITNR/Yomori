@@ -4742,6 +4742,12 @@ public sealed class MainViewModel : ObservableObject
         if (surface.State is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected) return true;
 
         var (address, port) = RdpSessionService.SplitHostPort(RdpTargets.Normalize(channel.Host));
+        var connectAddress = RdpTargets.ForMstscClient(address);
+        if (!string.Equals(connectAddress, address, StringComparison.OrdinalIgnoreCase))
+        {
+            AppendLog($"[mstscax] 目标 {address} 直接自连会被 Windows 拒绝，改用同段环回 {connectAddress} 连接。");
+            address = connectAddress;
+        }
         var userName = channel.User.Trim();
         var slash = userName.LastIndexOf('\\');
         var domain = slash > 0 ? userName[..slash] : string.Empty;
@@ -6697,7 +6703,7 @@ public sealed class MainViewModel : ObservableObject
                 $"通道「{tag}」的目标 {host} 是远程主机，对方读不到本机的指令文件。\n\n" +
                 "请先在该通道的「指令桥目录」里填一个两台机器都能读写的共享位置（例如 \\\\192.168.1.20\\YomoriBridge），" +
                 "并在对方机器上也部署会话代理、指向同一个目录。\n\n" +
-                "如果只想切本机另一个账户，把远程主机改回 127.0.0.1 就行。");
+                "如果只想切本机另一个账户，点「目标主机」右边的「用本机」填成 127.0.0.2 就行。");
             return false;
         }
 
