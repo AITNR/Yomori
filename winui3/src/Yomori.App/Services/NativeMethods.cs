@@ -74,6 +74,14 @@ internal static class NativeMethods
     [StructLayout(LayoutKind.Sequential)]
     public struct NativeRect { public int Left, Top, Right, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
+
+    /// <summary>客户区原点 → 屏幕坐标。抓图要用它对齐：GetWindowRect 含标题栏/边框，会偏。</summary>
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
@@ -123,6 +131,7 @@ internal static class NativeMethods
 
     public const uint SeeMaskNoCloseProcess = 0x00000040;
     public const int SwShowNormal = 1;
+    public const int SwHide = 0;
 
     public const byte VkReturn = 0x0D;
     public const uint KeyEventFKeyUp = 0x0002;
@@ -136,6 +145,51 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    /// <summary>
+    /// 启用 / 禁用窗口及其子窗口的输入。
+    /// mstscax 画面的「锁定输入」在控件 Enabled 属性不可用时用它兜底 ——
+    /// 禁用后宿主的鼠标与键盘消息都不再进入控件，画面本身仍在刷新。
+    /// </summary>
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EnableWindow(IntPtr hWnd, [MarshalAs(UnmanagedType.Bool)] bool enable);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowEnabled(IntPtr hWnd);
+
+    /// <summary><c>GCLP_HBRBACKGROUND</c>：窗口所属类的背景刷索引。</summary>
+    public const int GclpHbrBackground = -10;
+
+    /// <summary>
+    /// 改窗口所属类的背景刷。
+    /// 宿主窗口（<c>AtlAxWin</c>）默认用白刷擦背景，控件首次重绘会闪一帧白 —— 换成黑色即可。
+    /// 注意这是**类级**修改，影响本进程内所有同类窗口（这里只有 mstscax 宿主）。
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetClassLongPtrW(IntPtr hwnd, int index, IntPtr value);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateSolidBrush(uint color);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, [MarshalAs(UnmanagedType.Bool)] bool erase);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool UpdateWindow(IntPtr hwnd);
+
+    /// <summary>让 DWM 立刻完成一次合成并等待它结束（约一帧）。用于预热分层窗口的合成表面。</summary>
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetFocus(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

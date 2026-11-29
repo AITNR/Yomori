@@ -73,29 +73,87 @@ public static class MstscaxFrameProbe
             return new MstscaxFrameSample(false, w, h, 0, 0);
         }
 
+        var bmp = CaptureBitmap(controlHwnd, log);
+        if (bmp is null)
+        {
+            return new MstscaxFrameSample(false, w, h, 0, 0);
+        }
+
+        using (bmp)
+        {
+            return Analyze(bmp, bmp.Width, bmp.Height);
+        }
+    }
+
+    /// <summary>
+    /// 抓一帧控件画面，返回位图（调用方负责 Dispose）。
+    ///
+    /// <para>与 <see cref="Capture"/> 的区别：那个只做统计判据，这个把像素交出来 ——
+    /// 全屏放大层要拿它当帧源。同进程调用 <c>PrintWindow</c> 不受 UIPI 限制，
+    /// 也不受「窗口被遮挡」影响（取的是窗口内容，不是屏幕像素）。</para>
+    /// </summary>
+    public static Bitmap? CaptureBitmap(IntPtr controlHwnd, Action<string>? log = null)
+    {
+        if (controlHwnd == IntPtr.Zero) { return null; }
+        if (!NativeMethods.GetClientRect(controlHwnd, out var rc)) { return null; }
+
+        var w = rc.Right - rc.Left;
+        var h = rc.Bottom - rc.Top;
+        if (w <= 0 || h <= 0) { return null; }
+
         try
         {
-            using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bmp))
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using var g = Graphics.FromImage(bmp);
+            var hdc = g.GetHdc();
+            try
             {
-                var hdc = g.GetHdc();
-                try
+                if (!NativeMethods.PrintWindow(controlHwnd, hdc, NativeMethods.PwRenderFullContent))
                 {
-                    if (!NativeMethods.PrintWindow(controlHwnd, hdc, NativeMethods.PwRenderFullContent))
-                    {
-                        // 失败不致命：有些阶段控件还没开始渲染，下一拍再试
-                        log?.Invoke("[frame] PrintWindow 返回 false（控件尚未渲染？）");
-                    }
+                    log?.Invoke("[frame] PrintWindow 返回 false（控件尚未渲染？）");
                 }
-                finally { g.ReleaseHdc(hdc); }
             }
+            finally { g.ReleaseHdc(hdc); }
 
-            return Analyze(bmp, w, h);
+            return bmp;
         }
         catch (Exception ex)
         {
-            log?.Invoke($"[frame] 采样异常: {ex.GetType().Name}: {ex.Message}");
-            return new MstscaxFrameSample(false, w, h, 0, 0);
+            log?.Invoke($"[frame] 抓帧异常: {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 从**屏幕像素**抓一帧控件画面（按窗口的屏幕矩形）。
+    ///
+    /// <para><b>为什么不用 PrintWindow：</b>它会给目标窗口发 <c>WM_PRINT</c>，
+    /// 而 mstscax 是 STA 控件、跑在 UI 线程上 —— 高频调用（放大层 15–20fps）会把那个线程
+    /// 压到没有响应，表现就是整个界面卡死、进程还在。屏幕抓取只是 GDI 读像素，不发消息。</para>
+    ///
+    /// <para>前置条件：控件窗口在屏幕上（不能被最小化），且**遮挡它的窗口要对自己排除捕获**
+    /// （<c>SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)</c>），否则抓到的是遮挡层自己。</para>
+    /// </summary>
+    public static Bitmap? CaptureBitmapFromScreen(IntPtr controlHwnd, Action<string>? log = null)
+    {
+        if (controlHwnd == IntPtr.Zero) { return null; }
+        if (!NativeMethods.GetWindowRect(controlHwnd, out var rc)) { return null; }
+
+        var w = rc.Right - rc.Left;
+        var h = rc.Bottom - rc.Top;
+        if (w <= 0 || h <= 0) { return null; }
+
+        try
+        {
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using var g = Graphics.FromImage(bmp);
+            g.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+            return bmp;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[frame] 屏幕抓取异常: {ex.GetType().Name}: {ex.Message}");
+            return null;
         }
     }
 

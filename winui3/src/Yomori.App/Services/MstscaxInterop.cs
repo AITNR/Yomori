@@ -54,6 +54,64 @@ internal static class MstscaxInterop
     /// put|get_PortableSalt / put|get_BinaryPassword / put|get_BinarySalt / ResetPassword / …</summary>
     private const int SlotPutClearTextPassword = 3;
 
+    /// <summary>
+    /// <c>IID_IMsRdpExtendedSettings</c>（MS Learn: 302D8188-0052-4807-806A-362B628F9AC5）。
+    ///
+    /// <para>命名属性集合。全项目只有它一个入口能写 <c>EnableZoom</c> ——
+    /// 而 <c>EnableZoom</c> 决定了 SmartSizing 能不能把画面**放大**到远端分辨率之上。</para>
+    /// </summary>
+    internal static readonly Guid IidExtendedSettings = new("302D8188-0052-4807-806A-362B628F9AC5");
+
+    /// <summary>
+    /// <c>IMsRdpExtendedSettings</c> 的 vtable 只有两个方法（都在 IUnknown 之后）：
+    /// <c>put_Property(BSTR, VARIANT*)</c> / <c>get_Property(BSTR, VARIANT*)</c>。
+    /// </summary>
+    [ComImport]
+    [Guid("302D8188-0052-4807-806A-362B628F9AC5")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMsRdpExtendedSettings
+    {
+        [PreserveSig]
+        int put_Property([MarshalAs(UnmanagedType.BStr)] string name,
+            [In, MarshalAs(UnmanagedType.Struct)] ref object value);
+
+        [PreserveSig]
+        int get_Property([MarshalAs(UnmanagedType.BStr)] string name,
+            [MarshalAs(UnmanagedType.Struct)] out object value);
+    }
+
+    /// <summary>
+    /// 写一个扩展命名属性（<c>IMsRdpExtendedSettings::put_Property</c>）。
+    ///
+    /// <para><b>为什么要它：</b><c>SmartSizing</c> 默认只允许**缩小** —— 显示区域比远端桌面大时，
+    /// mstscax 会按原像素居中绘制，四周留背景（全屏看上去就是「窗口全屏了但画面没铺满」）。
+    /// 微软文档明确：向 <c>EnableZoom</c> 写 True 之后，SmartSizing 才允许把画面放大到
+    /// 本机分辨率之上。该属性**必须在 Connect 之前写**，且只写不读。</para>
+    /// </summary>
+    internal static bool TrySetExtendedProperty(object ocx, string name, object value, Action<string>? log = null)
+    {
+        try
+        {
+            if (ocx is not IMsRdpExtendedSettings settings)
+            {
+                log?.Invoke("[mstscax] 控件不支持 IMsRdpExtendedSettings（写不了扩展属性）");
+                return false;
+            }
+
+            var boxed = value;
+            var hr = settings.put_Property(name, ref boxed);
+            log?.Invoke(hr == 0
+                ? $"[mstscax] 扩展属性 {name}={value} 已写入"
+                : $"[mstscax] 写扩展属性 {name} 失败 0x{hr:X8}");
+            return hr == 0;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[mstscax] 写扩展属性 {name} 异常: {ex.GetType().Name} 0x{ex.HResult:X8}");
+            return false;
+        }
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int PutClearTextPasswordFn(IntPtr self, IntPtr clearTextPassword);
 

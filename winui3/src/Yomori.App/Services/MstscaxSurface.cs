@@ -85,6 +85,19 @@ public sealed class MstscaxSurface : IDisposable
     private Action? _connectedDispatchSink;
     private Action<string>? _connectionLog;
 
+    // AdvancedSettings 是控件的另一个 COM 对象，取一次留着复用：
+    // 宿主尺寸变化时要重新下发 SmartSizing，每次重取会多一次 IDispatch 往返。
+    private object? _advanced;
+    private Type? _advancedType;
+    private bool _smartSizing = true;
+    private int _smartSizingReapplies;
+
+    /// <summary>
+    /// 宿主窗口类的黑色背景刷（类级，进程内共享，只需建一次）。
+    /// 用来顶替 AtlAxWin 默认的白刷，消除「首次点击画面闪一帧白」。
+    /// </summary>
+    private static IntPtr s_hostBackgroundBrush;
+
     private static readonly Guid IidMsTscAxEvents = new("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
 
     /// <summary>ATL ActiveX 原生宿主窗口。</summary>
@@ -126,6 +139,12 @@ public sealed class MstscaxSurface : IDisposable
         {
             _hasForcedFirstFrameRefresh = true;
             _hasForcedFirstFrameRefresh = TryRefreshParentWindow(log, "first nonblank sample");
+
+            // ⚠️ 这里曾试过「InvalidateRect + UpdateWindow + SetFocus 控件 + DwmFlush」预热合成表面，
+            // 想消掉「画面出现后第一次点击闪一帧白」。实测**反而更糟**：白帧从一帧变成三秒
+            // （强制重绘把还没画好内容的白色表面留住了）。已撤回，保持原样。
+            // 白闪的根因是分层窗口（WS_EX_LAYERED 必需）在控件首次获得焦点做整块重绘时
+            // 露出未就绪的表面，属于这个内嵌形态的固有限制。
         }
     }
 
@@ -207,6 +226,9 @@ public sealed class MstscaxSurface : IDisposable
         // ✅ 采用 castorix（微软 issue #4670 里的可运行示例）的写法：
         //    **窗口文本直接传 ProgID**，让 ATL 在 WM_CREATE 里自己把控件建出来并完成激活。
         //    先试这条路；失败再退回「空宿主 + AtlAxCreateControlEx」。
+        // ⚠️ WS_EX_LAYERED 是必需的：去掉之后画面整个不显示（实测 2026-11-29）。
+        // 原因应是 WinUI 的 DComp 合成路径只认分层子窗口，普通子窗口会被 XAML 层盖住。
+        // 白闪问题不能靠去 layered 解决，改用「首次出画面后预热一次 DWM 合成」（见 SampleFrame）。
         var extendedStyle = belowHwnd != IntPtr.Zero ? NativeMethods.WsExLayered : 0u;
         var created = false;
         foreach (var (windowText, _) in MstscaxInterop.Candidates)
@@ -268,6 +290,28 @@ public sealed class MstscaxSurface : IDisposable
             !NativeMethods.SetLayeredWindowAttributes(_hostHwnd, 0, 255, NativeMethods.LwaAlpha))
         {
             Log(log, $"[mstscax] SetLayeredWindowAttributes 失败 err={Marshal.GetLastWin32Error()}");
+        }
+
+        // 宿主窗口（AtlAxWin 类）默认用系统**白刷**擦背景：控件第一次获得焦点重绘时，
+        // 系统先把整块客户区擦成白色再画内容 —— 用户看到的就是「画面出现后第一次点击闪一帧白」。
+        // 把类背景刷换成黑色，擦出来的就是黑底，视觉上完全无感（远端桌面本身接近黑）。
+        if (belowHwnd != IntPtr.Zero)
+        {
+            s_hostBackgroundBrush = s_hostBackgroundBrush == IntPtr.Zero
+                ? NativeMethods.CreateSolidBrush(0)
+                : s_hostBackgroundBrush;
+
+            if (s_hostBackgroundBrush != IntPtr.Zero)
+            {
+                NativeMethods.SetClassLongPtrW(_hostHwnd, NativeMethods.GclpHbrBackground, s_hostBackgroundBrush);
+
+                // 控件自己的窗口（ATL:xxxx 动态类）也换黑刷：它才是真正画画面的那一层，
+                // 首次重绘时同样会先擦背景 —— 白刷就闪白。
+                if (_controlHwnd != IntPtr.Zero)
+                {
+                    NativeMethods.SetClassLongPtrW(_controlHwnd, NativeMethods.GclpHbrBackground, s_hostBackgroundBrush);
+                }
+            }
         }
 
         NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
@@ -431,15 +475,26 @@ public sealed class MstscaxSurface : IDisposable
         }
 
         var advType = advanced.GetType();
+        _advanced = advanced;
+        _advancedType = advType;
         ok &= MstscaxInterop.TrySet(advanced, advType, "RDPPort", options.Port, log);
         if (!options.MinimalSettings)
         {
+            _smartSizing = options.SmartSizing;
             ok &= MstscaxInterop.TrySet(advanced, advType, "SmartSizing", options.SmartSizing, log);
         }
+
+        // ⚠️ SmartSizing 默认只允许**缩小**：显示区域比远端桌面大时，控件按原像素居中，
+        // 四周留背景 —— 全屏看上去就是「窗口全屏了但画面没铺满」。微软文档写明：向 EnableZoom
+        // 写 True 之后，SmartSizing 才允许把画面放大到本机分辨率之上。必须在 Connect 之前写。
+        MstscaxInterop.TrySetExtendedProperty(_ocx, "EnableZoom", true, log);
 
         // ⚠️ 必须开 CredSSP：关着的时候，要求 NLA 的服务器即使连上也只给一片空白
         // （社区经验 + 本机实测白屏都指向这一点）。
         ok &= MstscaxInterop.TrySet(advanced, advType, "EnableCredSspSupport", true, log);
+
+        DesktopWidth = options.DesktopWidth;
+        DesktopHeight = options.DesktopHeight;
 
         // 认证级别与 FullScreen 暂时都不设 ——
         // 23:07 那次「会话真的建出来了（zdh ID 2）」用的就是这套最小配置，
@@ -464,7 +519,11 @@ public sealed class MstscaxSurface : IDisposable
         var serverBack = MstscaxInterop.TryGet(_ocx, _ocxType, "Server", null) as string;
         var userBack = MstscaxInterop.TryGet(_ocx, _ocxType, "UserName", null) as string;
         var credSspBack = MstscaxInterop.TryGet(advanced, advType, "EnableCredSspSupport", null);
-        Log(log, $"[mstscax] 回读 Server='{serverBack}' UserName='{userBack}' EnableCredSspSupport={credSspBack}");
+        var smartBack = MstscaxInterop.TryGet(advanced, advType, "SmartSizing", null);
+        var widthBack = MstscaxInterop.TryGet(_ocx, _ocxType, "DesktopWidth", null);
+        var heightBack = MstscaxInterop.TryGet(_ocx, _ocxType, "DesktopHeight", null);
+        Log(log, $"[mstscax] 回读 Server='{serverBack}' UserName='{userBack}' EnableCredSspSupport={credSspBack} " +
+                 $"SmartSizing={smartBack} Desktop={widthBack}x{heightBack}");
 
         return ok;
     }
@@ -583,8 +642,134 @@ public sealed class MstscaxSurface : IDisposable
         }
     }
 
+    /// <summary>
+    /// 关掉这一路：断开 → 销毁宿主 → 释放控件。
+    ///
+    /// <para>只调 <see cref="Disconnect"/> 是不够的：控件内部线程与 GDI 对象不会回收，
+    /// 页面上留一片黑底，句柄还挂着（实测残留数百）。这里走完整释放。</para>
+    /// </summary>
+    public void CloseSession(Action<string>? log)
+    {
+        if (_disposed) { return; }
+        Log(log, "[mstscax] 关闭画面会话：断开并销毁宿主与控件");
+        try { Disconnect(log); } catch { }
+        Dispose();
+    }
+
+    // ---------------- 输入锁定 ----------------
+
+    /// <summary>
+    /// 本机是否还能把输入送进画面（false = 已锁定）。
+    ///
+    /// <para>锁定只停**输入**：画面照常刷新、会话照常保持、远端进程照常跑。</para>
+    /// </summary>
+    public bool InputEnabled { get; private set; } = true;
+
+    /// <summary>
+    /// 锁定 / 解锁本机输入。
+    ///
+    /// <para>两条路按可靠性降级：</para>
+    /// <list type="number">
+    /// <item>控件自身的 <c>Enabled</c> 属性 —— 语义最正，mstscax 自己进入不处理输入的状态；</item>
+    /// <item><c>EnableWindow(宿主, FALSE)</c> —— 控件属性不可用时兜底。宿主被禁用后
+    ///      鼠标键盘消息都到不了控件，代价是画面会带上禁用外观。</item>
+    /// </list>
+    ///
+    /// <para>解锁按钮在画面之外的 XAML 里，不受宿主禁用影响，所以锁上还能解开。</para>
+    /// </summary>
+    public bool SetInputEnabled(bool enabled, Action<string>? log)
+    {
+        if (_hostHwnd == IntPtr.Zero) { return false; }
+
+        if (_ocx is not null && _ocxType is not null &&
+            MstscaxInterop.TrySet(_ocx, _ocxType, "Enabled", enabled, null))
+        {
+            InputEnabled = enabled;
+            Log(log, $"[mstscax] 画面输入已{(enabled ? "解锁" : "锁定")}（控件 Enabled）");
+            return true;
+        }
+
+        // ⚠️ EnableWindow 的返回值是「调用前窗口是否处于启用状态」，不是成功标志。
+        // 重复锁定时它会返回 FALSE（因为之前就已经禁用了），按返回值判断会误报失败。
+        NativeMethods.EnableWindow(_hostHwnd, enabled);
+        var applied = NativeMethods.IsWindowEnabled(_hostHwnd) == enabled;
+        InputEnabled = applied;
+        Log(log, applied
+            ? $"[mstscax] 画面输入已{(enabled ? "解锁" : "锁定")}（EnableWindow）"
+            : $"[mstscax] 锁定画面输入失败：宿主启用状态没有变成 {enabled}");
+        return applied;
+    }
+
+    /// <summary>当前下发给远端的桌面尺寸（<see cref="Configure"/> 时记录，动态改尺寸后同步更新）。</summary>
+    public int DesktopWidth { get; private set; }
+
+    public int DesktopHeight { get; private set; }
+
+    /// <summary>
+    /// 请求远端会话按新尺寸重新协商分辨率（RDP 动态分辨率，<c>IMsRdpClient9::UpdateSessionDisplaySettings</c>）。
+    ///
+    /// <para><b>为什么必须有它：</b>控件只会**缩小**画面（SmartSizing），一旦显示区域大于远端桌面
+    /// 分辨率，它就按原像素居中、四周留背景 —— 全屏看上去就是「窗口全屏了，画面没铺满」。
+    /// 想真正铺满，只能把远端桌面改成显示区域的尺寸。</para>
+    ///
+    /// <para>走 IDispatch 名字调用：成功就没有黑屏；接口不可用（老版本 / 非 dual）返回 false，
+    /// 由上层退回「重建连接」。</para>
+    /// </summary>
+    public bool TryUpdateSessionDisplay(int width, int height, Action<string>? log)
+    {
+        if (_ocx is null || _ocxType is null || width <= 0 || height <= 0) { return false; }
+
+        // 参数：宽、高、物理宽、物理高、方向(0=横)、桌面缩放因子、设备缩放因子（百分比）
+        var args = new object[] { width, height, width, height, 0, 100, 100 };
+        if (!MstscaxInterop.TryCall(_ocx, _ocxType, "UpdateSessionDisplaySettings", args, null))
+        {
+            Log(log, "[mstscax] 控件不支持动态分辨率（UpdateSessionDisplaySettings 不可用）");
+            return false;
+        }
+
+        DesktopWidth = width;
+        DesktopHeight = height;
+        Log(log, $"[mstscax] 已请求远端按 {width}x{height} 重新协商分辨率");
+        return true;
+    }
+
+    /// <summary>
+    /// 重新下发 SmartSizing，让控件按当前客户区等比缩放画面。
+    ///
+    /// <para><b>为什么要补发：</b>MSDN 明确「与大多数属性不同，可以在连接控件时设置」，
+    /// 但控件只在收到这个属性时重排一次 —— 宿主窗口随后被放大（例如全屏），
+    /// 它不会自己跟着缩放，画面就停在原分辨率居中、四周留背景。</para>
+    ///
+    /// <para>⚠️ 已知限制：部分 msrdp 版本对「放大到超过远端桌面分辨率」不真正放大，
+    /// 只对缩小有效。那种情况只能改远端会话分辨率（要重连）。</para>
+    /// </summary>
+    private void ReapplySmartSizing(Action<string>? log)
+    {
+        if (_disposed || !_smartSizing || _advanced is null || _advancedType is null)
+        {
+            return;
+        }
+
+        if (!MstscaxInterop.TrySet(_advanced, _advancedType, "SmartSizing", true, log))
+        {
+            Log(log, "[mstscax] 尺寸变化后重发 SmartSizing 失败");
+            return;
+        }
+
+        _smartSizingReapplies++;
+    }
+
     private (int X, int Y, int Width, int Height)? _lastHostBounds;
     private bool _hostHidden;
+
+    /// <summary>
+    /// 清掉宿主位置缓存，逼下一次 <see cref="SetWindowBounds"/> 真的调 <c>MoveWindow</c>。
+    ///
+    /// <para>宿主被外部搬动过（全屏窗口 reparent 进出）之后必须调一次：
+    /// 缓存还以为窗口在旧位置，页面请求同一个矩形时会被判成「没变」而跳过，
+    /// 窗口就停在被改坏的地方不动（表现为退出全屏后画面一片黑）。</para>
+    /// </summary>
+    public void InvalidateBoundsCache() => _lastHostBounds = null;
 
     public void SetWindowBounds(int x, int y, int width, int height, bool visible)
     {
@@ -602,22 +787,41 @@ public sealed class MstscaxSurface : IDisposable
         var bounds = (X: x, Y: y, Width: width, Height: height);
         if (_lastHostBounds != bounds)
         {
+            var sizeChanged = _lastHostBounds is not { } previous || previous.Width != width || previous.Height != height;
+
             // 宿主坐标相对于主窗口，控件坐标相对于宿主。
             // 同一次同步只移动宿主一次，避免随后的尺寸更新将宿主移回 (0, 0)。
             if (!NativeMethods.MoveWindow(_hostHwnd, x, y, width, height, true)) return;
 
-            if ((_lastHostBounds is not { } previous || previous.Width != width || previous.Height != height) &&
-                _controlHwnd != IntPtr.Zero)
+            if (sizeChanged && _controlHwnd != IntPtr.Zero)
             {
                 NativeMethods.MoveWindow(_controlHwnd, 0, 0, width, height, true);
             }
+
             _lastHostBounds = bounds;
+
+            // ⚠️ 只在**尺寸**变化时补发：控件收下 SmartSizing 后只重排一次，
+            // 宿主随后被放大（全屏）时它不会自己跟着缩，画面就停在原分辨率居中。
+            if (sizeChanged)
+            {
+                ReapplySmartSizing(_connectionLog);
+            }
         }
 
         if (_hostHidden)
         {
             NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
             _hostHidden = false;
+
+            // 隐藏再显示后控件不会自动重画，补一次 GDI 重绘即可
+            // （多画面页长期验证过这条路径是够的；不需要尺寸抖动）
+            NativeMethods.InvalidateRect(_hostHwnd, IntPtr.Zero, true);
+            NativeMethods.UpdateWindow(_hostHwnd);
+            if (_controlHwnd != IntPtr.Zero)
+            {
+                NativeMethods.InvalidateRect(_controlHwnd, IntPtr.Zero, true);
+                NativeMethods.UpdateWindow(_controlHwnd);
+            }
         }
 
         if (_connectedRefreshPending)

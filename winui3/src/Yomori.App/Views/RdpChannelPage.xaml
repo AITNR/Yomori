@@ -14,14 +14,14 @@
     xmlns:models="using:Yomori.Models"
     xmlns:views="using:Yomori.Views">
 
-    <Grid Padding="16,12" RowSpacing="10">
+    <Grid x:Name="RootGrid" Padding="16,12" RowSpacing="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" MinHeight="220" />
         </Grid.RowDefinitions>
 
         <!-- ===== 通道头：目标与快捷操作 ===== -->
-        <Border Grid.Row="0" Padding="14,10" Style="{StaticResource YomoriCardStyle}">
+        <Border x:Name="ChannelHeader" Grid.Row="0" Padding="14,10" Style="{StaticResource YomoriCardStyle}">
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -60,17 +60,107 @@
             <!-- 画面区：本通道一格（占满整块，可全屏） -->
             <Border Grid.Column="0" Padding="0" Style="{StaticResource YomoriCardStyle}">
                 <Grid>
-                    <views:RdpSurfaceCell x:Name="Cell0" Margin="6" />
-                    <Grid x:Name="MstscaxAnchor" Margin="6" Background="Black" Visibility="Collapsed" />
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
 
-                    <!-- 通道不存在 / 已从配置删除时的空态 -->
-                    <StackPanel x:Name="SurfaceEmptyHint"
-                                HorizontalAlignment="Center" VerticalAlignment="Center"
-                                Spacing="10" MaxWidth="460"
-                                Visibility="Collapsed">
-                        <TextBlock x:Name="SurfaceEmptyText"
-                                   TextWrapping="Wrap" TextAlignment="Center" Opacity="0.75" />
-                    </StackPanel>
+                    <!-- mstscax 操作条（锁定 / 全屏 / 断开）。
+                         样式对齐 FreeRDP 模式的 TopBar：左状态、右图标按钮（34×30）。
+                         ⚠️ 为什么单独占一行、不能浮在画面上：mstscax 的画面是**真实 HWND**，
+                         WinUI 的内容经 DirectComposition 合成，DWM 的合成顺序压过 GDI 子窗口的
+                         Z-order —— 任何压在上面的 XAML 按钮都会被画面遮住。 -->
+                    <Grid x:Name="MstscaxToolbar" Grid.Row="0"
+                          Margin="6,6,6,0" Padding="8,6"
+                          Background="{ThemeResource LayerFillColorDefaultBrush}"
+                          CornerRadius="6"
+                          Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock x:Name="MstscaxStateText" Grid.Column="0"
+                                   Text="未连接"
+                                   Opacity="0.7" FontSize="12"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                            <!-- 锁定：两态图标（与 FreeRDP 顶条同款）。
+                                 未锁定显示开锁 E785；已锁定显示闭锁 E72E + 淡强调色底。 -->
+                            <Button x:Name="MstscaxLockButton"
+                                    Click="OnMstscaxLockClicked"
+                                    Width="34" Height="30" Padding="0"
+                                    ToolTipService.ToolTip="锁定画面输入：停用这一路的鼠标与键盘，防止误操作；再点一次解锁。远端会话与脚本不受影响">
+                                <Grid>
+                                    <FontIcon x:Name="MstscaxLockIconUnlocked"
+                                              Glyph="&#xE785;"
+                                              FontSize="16"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                                    <FontIcon x:Name="MstscaxLockIconPadlock"
+                                              Glyph="&#xE72E;"
+                                              FontSize="16"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              Visibility="Collapsed" />
+                                </Grid>
+                            </Button>
+
+                            <!-- 全屏：E740 全屏 / E73F 退出全屏 -->
+                            <Button x:Name="MstscaxFullScreenButton"
+                                    Click="OnMstscaxFullScreenClicked"
+                                    Width="34" Height="30" Padding="0"
+                                    ToolTipService.ToolTip="全屏显示这一路画面（独立窗口，F11 退出）">
+                                <FontIcon x:Name="MstscaxFullScreenIcon"
+                                          Glyph="&#xE740;"
+                                          FontSize="16"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
+
+                            <!-- 断开：链条断开（E71B），与 FreeRDP 顶条的断开图标一致。
+                                 破坏性操作，沉在最右。 -->
+                            <Button x:Name="MstscaxDisconnectButton"
+                                    Click="OnMstscaxDisconnectClicked"
+                                    Width="34" Height="30" Padding="0"
+                                    ToolTipService.ToolTip="断开这一路的连接（会话保留在远端，下次可再连上）">
+                                <FontIcon Glyph="&#xE71B;"
+                                          FontSize="16"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Grid.Row="1">
+                        <views:RdpSurfaceCell x:Name="Cell0" Margin="6" />
+                        <Grid x:Name="MstscaxAnchor" Margin="6" Background="Black" Visibility="Collapsed" />
+
+                        <!-- 拖动期间的静态帧（与多画面同一套）：先清晰、再淡入模糊。
+                             放在锚点之后，Z 序本来就在上面。 -->
+                        <Image x:Name="MstscaxSharpFrame"
+                               Margin="6"
+                               Stretch="Uniform"
+                               IsHitTestVisible="False"
+                               Visibility="Collapsed" />
+                        <Image x:Name="MstscaxFreezeFrame"
+                               Margin="6"
+                               Stretch="Uniform"
+                               IsHitTestVisible="False"
+                               Opacity="0"
+                               Visibility="Collapsed" />
+
+                        <!-- 通道不存在 / 已从配置删除时的空态 -->
+                        <StackPanel x:Name="SurfaceEmptyHint"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    Spacing="10" MaxWidth="460"
+                                    Visibility="Collapsed">
+                            <TextBlock x:Name="SurfaceEmptyText"
+                                       TextWrapping="Wrap" TextAlignment="Center" Opacity="0.75" />
+                        </StackPanel>
+                    </Grid>
                 </Grid>
             </Border>
 

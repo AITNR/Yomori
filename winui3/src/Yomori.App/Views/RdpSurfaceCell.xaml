@@ -18,6 +18,31 @@
                            HorizontalAlignment="Stretch"
                            VerticalAlignment="Stretch" />
 
+            <!-- mstscax 后端的画面锚点：页面会把真实 HWND 宿主摆到这块矩形上。
+                 与 RdpView 二选一显示（SetMstscaxMode 切换）。
+                 顶部留 42 给 TopBar —— 原生 HWND 永远画在 XAML 之上，
+                 不留出来会把顶条整条盖掉。 -->
+            <Grid x:Name="MstscaxAnchor"
+                  Margin="1,42,1,1"
+                  Background="Black"
+                  Visibility="Collapsed" />
+
+            <!-- 拖动期间的冻结层（两层叠放做「清晰 → 模糊」的过渡）：
+                 SharpFrame = 清晰缓存帧，进冻结时先显示它；
+                 FreezeFrame = 模糊缓存帧，Opacity 从 0 淡入盖住清晰帧。
+                 淡入完成后清晰层折叠，只剩模糊帧。松手两个都撤。 -->
+            <Image x:Name="SharpFrame"
+                   Margin="1,42,1,1"
+                   Stretch="Uniform"
+                   IsHitTestVisible="False"
+                   Visibility="Collapsed" />
+            <Image x:Name="FreezeFrame"
+                   Margin="1,42,1,1"
+                   Stretch="Uniform"
+                   IsHitTestVisible="False"
+                   Opacity="0"
+                   Visibility="Collapsed" />
+
             <!-- 顶部信息条：通道名 + 状态 + 操作 -->
             <Grid x:Name="TopBar"
                   VerticalAlignment="Top"

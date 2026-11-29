@@ -498,9 +498,52 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        // 全屏期间连去抖计时器都不启动：退出全屏后它会在下一拍把全屏尺寸写盘
+        if (SuppressPlacementPersist)
+        {
+            return;
+        }
+
         // 重复调用即刷新倒计时：手停下 PlacementSaveDebounceMs 后才真正写盘
         _placementSaveTimer.Stop();
         _placementSaveTimer.Start();
+    }
+
+    /// <summary>
+    /// 临时全屏（mstscax 画面全屏）期间禁止落盘窗口几何。
+    ///
+    /// <para>为什么必须拦：全屏时 <c>AppWindow.Presenter</c> 是 <c>FullScreenPresenter</c>，
+    /// 下面那句 <c>as OverlappedPresenter</c> 拿到 null，switch 一路走到 default ——
+    /// 于是**全屏尺寸会被当成正常窗口尺寸写进 config.json**，下次启动窗口就比屏幕还大。
+    /// 只加这个标志不够，<see cref="OnAppWindowChanged"/> 那边也要一起跳过，否则去抖计时器
+    /// 仍会在退出全屏后补一拍。</para>
+    /// </summary>
+    public bool SuppressPlacementPersist { get; set; }
+
+    /// <summary>
+    /// 切回 Overlapped presenter 后重建最小尺寸约束。
+    ///
+    /// <para><c>SetPresenter</c> 会换掉 presenter 实例，之前设的 <c>PreferredMinimum*</c>
+    /// 跟着丢了 —— 不重建的话，全屏回来后窗口能被拖成一条缝。</para>
+    /// </summary>
+    public void RestoreOverlappedMinimums()
+    {
+        if (AppWindow.Presenter is not OverlappedPresenter presenter)
+        {
+            return;
+        }
+
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+        var work = area?.WorkArea ?? default;
+        if (work.Width > 0)
+        {
+            presenter.PreferredMinimumWidth = Math.Min(WindowPlacement.MinWidth, work.Width);
+        }
+
+        if (work.Height > 0)
+        {
+            presenter.PreferredMinimumHeight = Math.Min(WindowPlacement.MinHeight, work.Height);
+        }
     }
 
     /// <summary>
@@ -510,6 +553,13 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void PersistWindowPlacement()
     {
+        // 全屏（mstscax 画面）期间不落盘：presenter 不是 Overlapped 时下面的 switch
+        // 会把全屏尺寸当正常尺寸写进去。
+        if (SuppressPlacementPersist)
+        {
+            return;
+        }
+
         try
         {
             var presenter = AppWindow.Presenter as OverlappedPresenter;
@@ -557,6 +607,10 @@ public sealed partial class MainWindow : Window
         }
 
         args.Cancel = true;
+
+        // 先退掉 mstscax 的全屏：主窗口带着 FullScreen presenter 弹确认框，
+        // 对话框会显示异常 —— 用户看到的就是「点了关闭没反应」。
+        MstscaxFullScreenCoordinator.ExitActive();
 
         // 弹窗已经开着时用户又点了一次关闭（或连点）：直接忽略这次，别再排一个
         if (_closeDialogOpen)
@@ -611,6 +665,13 @@ public sealed partial class MainWindow : Window
             }
 
             ApplyCloseOutcome(actual);
+        }
+        catch (Exception ex)
+        {
+            // 关闭路径出错最糟的表现就是「点了没反应」—— 用户只能强杀，然后可能带出一堆副作用。
+            // 这里的兜底是收进状态栏，让程序至少有一个明确的去处。
+            try { VM.AppendLog($"[关闭] 处理失败：{ex.GetType().Name}: {ex.Message}"); } catch { }
+            try { HideToTray(); } catch { }
         }
         finally
         {

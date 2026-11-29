@@ -4709,10 +4709,46 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
         }
+        // 按远端桌面比例等比内缩：直接把宿主铺满锚点会让 SmartSizing **拉伸**画面
+        // （格子 / 画面区的宽高比一般不是远端比例），表现为「画面变形铺满」。
+        // 先算等比矩形再居中，多出来的部分由 XAML 的黑底充当 letterbox。
+        if (visible)
+        {
+            (x, y, width, height) = FitMstscaxAspect(channelId, x, y, width, height);
+        }
+
         surface.SetWindowBounds(x, y, width, height, visible);
     }
 
-    private bool StartMstscaxChannel(string channelId, IntPtr parentHwnd, int width, int height, out string message)
+    /// <summary>
+    /// 把锚点矩形按该通道的远端分辨率做等比内缩并居中。
+    /// 远端尺寸取不到（通道已删除等）时原样返回，不做猜测。
+    /// </summary>
+    private (int X, int Y, int Width, int Height) FitMstscaxAspect(
+        string channelId, int x, int y, int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+        {
+            return (x, y, width, height);
+        }
+
+        var channel = Config.Rdp.Channels.FirstOrDefault(c =>
+            string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        var remoteWidth = channel?.DesktopWidth ?? 0;
+        var remoteHeight = channel?.DesktopHeight ?? 0;
+        if (remoteWidth <= 0 || remoteHeight <= 0)
+        {
+            return (x, y, width, height);
+        }
+
+        var scale = Math.Min((double)width / remoteWidth, (double)height / remoteHeight);
+        var fitWidth = Math.Max(1, (int)Math.Round(remoteWidth * scale));
+        var fitHeight = Math.Max(1, (int)Math.Round(remoteHeight * scale));
+        return (x + (width - fitWidth) / 2, y + (height - fitHeight) / 2, fitWidth, fitHeight);
+    }
+
+    private bool StartMstscaxChannel(string channelId, IntPtr parentHwnd, int width, int height, out string message,
+        int desktopWidthOverride = 0, int desktopHeightOverride = 0)
     {
         message = string.Empty;
         var channel = channelId == "__settings__"
@@ -4760,8 +4796,9 @@ public sealed class MainViewModel : ObservableObject
                 UserName = userName,
                 Domain = domain,
                 Password = password,
-                DesktopWidth = channel.DesktopWidth,
-                DesktopHeight = channel.DesktopHeight,
+                // 全屏 / 退出全屏时按目标显示区域重连，走 override；平时用通道配置的分辨率
+                DesktopWidth = desktopWidthOverride > 0 ? desktopWidthOverride : channel.DesktopWidth,
+                DesktopHeight = desktopHeightOverride > 0 ? desktopHeightOverride : channel.DesktopHeight,
                 SmartSizing = true,
             }, AppendLog))
         {
@@ -4773,6 +4810,13 @@ public sealed class MainViewModel : ObservableObject
         {
             message = surface.LastError;
             return false;
+        }
+
+        // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
+        // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
+        if (channel.InputLocked)
+        {
+            surface.SetInputEnabled(false, AppendLog);
         }
 
         AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
@@ -4796,6 +4840,71 @@ public sealed class MainViewModel : ObservableObject
     {
         if (_channelMstscax.TryGetValue(channelId, out var surface)) surface.Disconnect(AppendLog);
     }
+
+    // ---------------- mstscax 画面操作（锁定 / 断开；全屏由页面自己编排） ----------------
+
+    /// <summary>这条通道有没有可用的 mstscax 画面（宿主已建）。</summary>
+    public bool HasMstscaxSession(string? channelId)
+        => _channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
+           && surface.HostHwnd != IntPtr.Zero;
+
+    /// <summary>这条通道的 mstscax 会话状态；没有会话时返回 null。</summary>
+    public MstscaxSurfaceState? MstscaxState(string? channelId)
+        => _channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) ? surface.State : null;
+
+    /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
+    public bool IsMstscaxInputLocked(string? channelId)
+        => (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) && !surface.InputEnabled)
+           || SurfaceChannelPreference(channelId)?.InputLocked == true;
+
+    /// <summary>
+    /// 锁定 / 解锁这条通道的 mstscax 画面输入。
+    /// 返回设置后的实际状态；<c>null</c> 表示这一路还没有可用画面（调用方负责提示）。
+    ///
+    /// <para>状态同时写回 <see cref="RdpChannel.InputLocked"/>，重连 / 重启后按它恢复 ——
+    /// 与 FreeRDP 模式的那条语义保持一致。</para>
+    /// </summary>
+    public bool? SetMstscaxInputLocked(string? channelId, bool locked)
+    {
+        var key = channelId ?? string.Empty;
+        if (!_channelMstscax.TryGetValue(key, out var surface) || surface.HostHwnd == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        if (!surface.SetInputEnabled(!locked, AppendLog))
+        {
+            return null;
+        }
+
+        PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
+        AppendLog(locked
+            ? "已锁定画面输入：鼠标与键盘不再送进这一路（画面照常刷新，远端不受影响）。"
+            : "已解锁画面输入：鼠标与键盘恢复。");
+        SurfaceRefreshRequested?.Invoke();
+        return locked;
+    }
+
+    /// <summary>
+    /// 断开并彻底收掉这一路 mstscax：宿主与控件一起销毁，按钮回到「连接」。
+    ///
+    /// <para>与 <see cref="DisconnectMstscaxSurface"/> 的区别：那个只断链、留着宿主可以再连；
+    /// 这个连宿主一起释放，专供界面上的「断开」按钮。</para>
+    /// </summary>
+    public void CloseMstscaxChannel(string? channelId)
+    {
+        var key = channelId ?? string.Empty;
+        if (!_channelMstscax.TryGetValue(key, out var surface))
+        {
+            return;
+        }
+
+        AppendLog($"[mstscax] 断开通道「{SurfaceDisplayName(key)}」的画面会话。");
+        _channelMstscax.Remove(key);
+        surface.CloseSession(AppendLog);
+        SurfaceRefreshRequested?.Invoke();
+    }
+
 
     private bool StartChannelMstsc(RdpChannel channel, string host, out string message)
     {

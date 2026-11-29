@@ -3,6 +3,7 @@ using System;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -19,6 +20,9 @@ public sealed partial class RdpSurfaceCell : UserControl
 {
     private RdpEmbeddedClient? _client;
     private string _channelId = string.Empty;
+
+    /// <summary>本格是否显示 mstscax 后端（画面是原生 HWND，顶条改由页面驱动）。</summary>
+    private bool _mstscaxMode;
 
     // 上一次设置过的 tooltip 文案。1Hz 刷新每秒都会走一遍 UpdateChrome，
     // 而 ToolTipService.SetToolTip 每次都会重建 ToolTip 对象；指针恰好停在该按钮上时，
@@ -66,6 +70,119 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>「弹出独立窗口」被点击。</summary>
     public event EventHandler<string>? PopOutRequested;
 
+    /// <summary>mstscax 模式下「锁定」被点击（由页面把锁定转给该通道的宿主窗口）。</summary>
+    public event EventHandler<string>? MstscaxLockRequested;
+
+    /// <summary>mstscax 模式的画面锚点：页面把原生宿主摆到这块矩形上。</summary>
+    public FrameworkElement MstscaxHostTarget => MstscaxAnchor;
+
+    /// <summary>本格此刻是否 mstscax 后端。</summary>
+    public bool IsMstscaxMode => _mstscaxMode;
+
+    /// <summary>
+    /// 切换画面后端：mstscax 用原生锚点，FreeRDP 用 <see cref="RdpView"/>。
+    ///
+    /// <para>mstscax 模式隐藏静音按钮 —— 那是进程级音频会话，做不到按通道静音，
+    /// 摆在那儿只会误导。</para>
+    /// </summary>
+    public void SetMstscaxMode(bool on)
+    {
+        if (_mstscaxMode == on)
+        {
+            return;
+        }
+
+        _mstscaxMode = on;
+        MstscaxAnchor.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        SurfaceView.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        MuteButton.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>淡入过渡的 Storyboard（必须挂字段，局部变量会被 GC，动画就停在中途）。</summary>
+    private Storyboard? _freezeTransition;
+
+    /// <summary>
+    /// 进入拖动冻结：先显示清晰缓存帧，再让模糊帧淡入盖住它（280ms），
+    /// 这样是「画面慢慢模糊」而不是「啪一下变糊」。
+    /// </summary>
+    public void ShowFreezeTransition(ImageSource sharp, ImageSource blurred)
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        SharpFrame.Source = sharp;
+        SharpFrame.Opacity = 1;
+        SharpFrame.Visibility = Visibility.Visible;
+
+        FreezeFrame.Source = blurred;
+        FreezeFrame.Opacity = 0;
+        FreezeFrame.Visibility = Visibility.Visible;
+
+        // 锚点保持可见：它是黑底，当 letterbox 背景
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = new Duration(TimeSpan.FromMilliseconds(280)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            // Opacity 是依赖动画，但这里要的是真实观感，允许它走 UI 线程
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, FreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            // 模糊帧已经完全盖住，清晰层可以收了（省一层合成）
+            SharpFrame.Visibility = Visibility.Collapsed;
+            SharpFrame.Source = null;
+        };
+
+        _freezeTransition = board;
+        board.Begin();
+    }
+
+    /// <summary>拖动结束：撤掉两层静态帧，画面交回原生宿主。</summary>
+    public void HideFreezeFrame()
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        SharpFrame.Visibility = Visibility.Collapsed;
+        SharpFrame.Source = null;
+        SharpFrame.Opacity = 1;
+
+        FreezeFrame.Visibility = Visibility.Collapsed;
+        FreezeFrame.Source = null;
+        FreezeFrame.Opacity = 0;
+
+        if (_mstscaxMode)
+        {
+            MstscaxAnchor.Visibility = Visibility.Visible;
+        }
+    }
+
+    /// <summary>
+    /// mstscax 模式下刷新顶条：状态文字、按钮可用性、锁定强调色。
+    /// FreeRDP 那套 <see cref="UpdateChrome"/> 依赖 <c>RdpEmbeddedClient</c>，这里不能用。
+    /// </summary>
+    public void ApplyMstscaxChrome(bool connected, bool locked, string stateText)
+    {
+        Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
+        StateText.Text = stateText;
+
+        LockButton.IsEnabled = connected;
+        DisconnectButton.IsEnabled = connected;
+        // 多画面里不给全屏（会盖掉别的路），也不给弹窗（mstscax 的弹窗=overlay 全屏）
+        FullScreenButton.IsEnabled = false;
+        PopOutButton.IsEnabled = false;
+
+        ApplyLockChrome(locked);
+    }
     /// <summary>全屏被请求（浮层按钮 / F11）。</summary>
     public event EventHandler<string>? FullScreenRequested;
 
@@ -140,6 +257,12 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>刷新状态文案与按钮可用性（1Hz 由页面调）。</summary>
     public void UpdateChrome()
     {
+        // mstscax 后端的顶条由页面通过 ApplyMstscaxChrome 驱动（没有 RdpEmbeddedClient）
+        if (_mstscaxMode)
+        {
+            return;
+        }
+
         var hasClient = _client is not null;
 
         Placeholder.Visibility = hasClient ? Visibility.Collapsed : Visibility.Visible;
@@ -224,6 +347,13 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// </summary>
     private void OnLockClicked(object sender, RoutedEventArgs e)
     {
+        // mstscax 后端：锁定由页面驱动（宿主窗口 EnableWindow），这里只抛事件
+        if (_mstscaxMode)
+        {
+            MstscaxLockRequested?.Invoke(this, _channelId);
+            return;
+        }
+
         // 让画面控件自己切（它会顺手把可能卡住的键/鼠标按钮释放掉）
         SurfaceView.IsInputLocked = !SurfaceView.IsInputLocked;
         VM.SetSurfaceInputLocked(_channelId, SurfaceView.IsInputLocked);

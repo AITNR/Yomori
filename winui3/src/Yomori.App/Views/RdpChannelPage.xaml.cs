@@ -2,12 +2,27 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Drawing.Drawing2D;
+using Bitmap = System.Drawing.Bitmap;
+using Graphics = System.Drawing.Graphics;
+using Rectangle = System.Drawing.Rectangle;
+using Size = System.Drawing.Size;
+using CopyPixelOperation = System.Drawing.CopyPixelOperation;
+using GraphicsUnit = System.Drawing.GraphicsUnit;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Linq;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Storage.Streams;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
@@ -114,10 +129,45 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
 
+    // ---------------- 拖动冻结（单通道版） ----------------
+
+    /// <summary>清晰缓存帧（拖动过渡的第一帧）。</summary>
+    private ImageSource? _sharpSource;
+
+    /// <summary>模糊缓存帧（过渡后显示的就是它）。</summary>
+    private ImageSource? _blurredSource;
+
+    /// <summary>缓存刷新定时器（750ms）。</summary>
+    private DispatcherQueueTimer? _freezeCacheTimer;
+
+    /// <summary>拖动冻结中：宿主已藏，画面区显示静态帧。</summary>
+    private bool _hostsFrozen;
+
+    /// <summary>盯着左键的定时器，松开才解冻。</summary>
+    private DispatcherQueueTimer? _freezeKeyWatcher;
+
+    /// <summary>本次冻结开始时刻，8 秒兜底。</summary>
+    private long _freezeWatchStart;
+
+    /// <summary>抓图复用缓冲（避免每 750ms 分配一张几 MB 的位图）。</summary>
+    private Bitmap? _captureBuffer;
+
+    /// <summary>过渡动画保活（Storyboard 不自持引用）。</summary>
+    private Storyboard? _freezeTransition;
+
     /// <summary>
     /// 全屏编排（全屏窗口 + 键盘接管 + 宿主渲染挂起），宿主固定为唯一那一格。
+    /// 这是 FreeRDP 那条链的做法（第二个渲染窗口）。
     /// </summary>
     private RdpFullScreenCoordinator? _fullScreen;
+
+    /// <summary>
+    /// mstscax 的全屏：只能是**主窗口切 FullScreen presenter**（同 FreeRDP 的第二个窗口方案不适用）。
+    /// </summary>
+    private MstscaxFullScreenCoordinator? _mstscaxFullScreen;
+
+    /// <summary>全屏切换后延迟一次同步宿主位置（等布局稳定）。</summary>
+    private DispatcherQueueTimer? _mstscaxLayoutTimer;
 
     /// <summary>运行信息栏展开时的宽度上限（px）。实际宽度按页面宽度比例算，见 ApplyEventsColumnWidth。</summary>
     private const double ExpandedEventsColumnWidthMax = 420;
@@ -185,6 +235,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         Unloaded += (_, _) =>
         {
             StopMstscaxBoundsTimer();
+
+        MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
+        _freezeCacheTimer?.Stop();
+        _freezeCacheTimer = null;
+        _freezeKeyWatcher?.Stop();
+        _freezeKeyWatcher = null;
+        UnfreezeHosts();
         };
 
         ExternalLogList.AddHandler(UIElement.PointerWheelChangedEvent,
@@ -202,6 +259,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 画面上的 F11 也走同一条全屏路径（浮层按钮只是显式入口）
         _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.ViewModel.AppendLog, OnFullScreenStateChanged);
+
+        // mstscax 全屏走主窗口 presenter（画面宿主离不开主窗口），与上面那条独立窗口路径互不干扰
+        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.ViewModel.AppendLog, OnMstscaxFullScreenChanged);
 
         // 本页只有一格，全屏按钮常开
         Cell0.ShowFullScreenButton = true;
@@ -285,7 +345,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _pageAlive = true;
         SyncExternalLogs();
         RefreshSurface();
-        if (VM.IsMstscaxMode) StartMstscaxBoundsTimer();
+        if (VM.IsMstscaxMode)
+        {
+            StartMstscaxBoundsTimer();
+            MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
+            MstscaxAnchor.SizeChanged += OnMstscaxAnchorSizeChanged;
+            StartFreezeCacheTimer();
+        }
         RaiseAllChanged();
 
         // 与主控端 1Hz 轮询同节奏刷新展示，避免每通道再开一套通知机制
@@ -314,6 +380,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _pageAlive = false;
+
+        // 主窗口不能带着全屏状态被导航走 —— 页面上已经没有退出全屏的入口了
+        _mstscaxFullScreen?.Exit();
+        _mstscaxLayoutTimer?.Stop();
+        _mstscaxLayoutTimer = null;
+
         StopMstscaxBoundsTimer();
         _refreshTimer?.Stop();
         _refreshTimer = null;
@@ -342,15 +414,25 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     {
         var showMstscax = VM.IsMstscaxMode && PreviewChannel is not null;
         MstscaxAnchor.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxToolbar.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
         Cell0.Visibility = showMstscax ? Visibility.Collapsed : Visibility.Visible;
         if (showMstscax)
         {
             Cell0.SetClient(null);
             SurfaceEmptyHint.Visibility = Visibility.Collapsed;
+            UpdateMstscaxChrome();
             StartMstscaxBoundsTimer();
             SyncMstscaxBounds();
             return;
         }
+
+        // 退出 mstscax 模式时如果还挂着全屏，先退出来 —— 否则主窗口会一直卡在全屏，
+        // 而画面上已经没有东西可看（FreeRDP 那条链有自己的窗口，不受影响）。
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+        }
+
         StopMstscaxBoundsTimer();
 
         if (string.IsNullOrEmpty(_channelId))
@@ -407,6 +489,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void SyncMstscaxBounds()
     {
+        // 全屏期间宿主已经被搬进独立窗口，这里再按画面区拉一次会把它拽回来
+        // 冻结期间宿主是故意藏着的（显示静态帧），同理不能动
+        if (_mstscaxFullScreen?.IsFullScreen == true || _hostsFrozen)
+        {
+            return;
+        }
+
         var surface = VM.GetMstscaxSurface(_channelId);
         if (!_pageAlive || !IsLoaded || !VM.IsMstscaxMode || PreviewChannel is null ||
             XamlRoot is not { } root || App.MainWindow is not { } window || surface is null)
@@ -426,6 +515,599 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         if (width > 0 && height > 0 && MstscaxAnchor.Visibility == Visibility.Visible)
             surface.SampleFrame(VM.AppendLog);
     }
+
+    // ---------------- mstscax 操作条（锁定 / 全屏 / 断开） ----------------
+
+    /// <summary>
+    /// 刷新操作条：按钮可用性 + 锁定态文案 + 会话状态。
+    /// 幂等（只改属性），1Hz 刷新与 SurfaceRefreshRequested 都会调。
+    /// </summary>
+    private void UpdateMstscaxChrome()
+    {
+        if (MstscaxToolbar.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var state = VM.MstscaxState(_channelId);
+        var live = state is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Connecting;
+
+        MstscaxLockButton.IsEnabled = live;
+        MstscaxDisconnectButton.IsEnabled = VM.HasMstscaxSession(_channelId);
+
+        // 图标按钮（与 FreeRDP 顶条一致）：状态变化改图标可见性与强调色，不塞文字
+        var locked = VM.IsMstscaxInputLocked(_channelId);
+        // 图标 = 这把锁现在的状态：没锁时是开着的锁（E785），锁上了就是闭锁（E72E）
+        MstscaxLockIconUnlocked.Visibility = locked ? Visibility.Collapsed : Visibility.Visible;
+        MstscaxLockIconPadlock.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+
+        // 锁定是「当前生效」的状态，用淡强调色标出来，避免用户忘了自己锁着
+        MstscaxLockButton.Background = locked ? AccentTint : null;
+        MstscaxLockButton.Foreground = locked ? AccentFg : NormalFg;
+        MstscaxLockButton.BorderBrush = locked ? AccentBorder : null;
+
+        ToolTipService.SetToolTip(MstscaxLockButton, locked
+            ? "已锁定：鼠标与键盘不再送进这一路，点一下解锁"
+            : "锁定画面输入：停用这一路的鼠标与键盘，防止误操作。远端会话与脚本不受影响");
+
+        // 全屏里这个按钮就是 F11 之外唯一的退出入口，图标与提示都要跟着状态走
+        var fullScreen = _mstscaxFullScreen?.IsFullScreen == true;
+        MstscaxFullScreenIcon.Glyph = fullScreen ? "\uE73F" : "\uE740";
+        ToolTipService.SetToolTip(MstscaxFullScreenButton, fullScreen
+            ? "退出全屏，回到内嵌显示（也可以按 F11）"
+            : "全屏显示这一路画面（独立窗口，F11 退出）");
+        MstscaxFullScreenButton.IsEnabled = fullScreen || state is MstscaxSurfaceState.Connected;
+
+        MstscaxStateText.Text = state switch
+        {
+            MstscaxSurfaceState.Connected => "已连接",
+            MstscaxSurfaceState.Connecting => "连接中…",
+            MstscaxSurfaceState.Hosting => "待连接",
+            MstscaxSurfaceState.Disconnected => "已断开",
+            MstscaxSurfaceState.Failed => "连接失败",
+            _ => "未连接",
+        };
+    }
+
+    private void OnMstscaxLockClicked(object sender, RoutedEventArgs e)
+    {
+        var locked = !VM.IsMstscaxInputLocked(_channelId);
+        if (VM.SetMstscaxInputLocked(_channelId, locked) is null)
+        {
+            VM.AppendLog("这一路还没有可用的画面，先点「连接本通道」。");
+        }
+
+        UpdateMstscaxChrome();
+    }
+
+    private void OnMstscaxFullScreenClicked(object sender, RoutedEventArgs e)
+    {
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+            return;
+        }
+
+        if (VM.MstscaxState(_channelId) is not MstscaxSurfaceState.Connected)
+        {
+            VM.AppendLog("画面还没连上，无法全屏。");
+            return;
+        }
+
+        var surface = VM.GetMstscaxSurface(_channelId);
+        var channel = Channel;
+        if (surface is null || channel is null || surface.HostHwnd == IntPtr.Zero)
+        {
+            VM.AppendLog("画面宿主还没就绪，无法全屏。");
+            return;
+        }
+
+        // 远端分辨率用通道配置的值（不是屏幕尺寸），全屏窗口按这个比例等比放大
+        _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight);
+    }
+
+    private void OnMstscaxDisconnectClicked(object sender, RoutedEventArgs e)
+    {
+        // 先退全屏：断开后画面没了，还留在全屏里只会看到黑屏
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+        }
+
+        VM.CloseMstscaxChannel(_channelId);
+        UpdateMstscaxChrome();
+    }
+
+    /// <summary>
+    /// mstscax 全屏切换后的界面收尾。
+    ///
+    /// <para>全屏现在是**独立窗口**（<see cref="MstscaxOverlayWindow"/>），主窗口的尺寸、
+    /// 位置、布局一概不动 —— 所以这里只切按钮文案；退出时把宿主按画面区重新摆一次
+    /// （reparent 回来时它带的是全屏时留下的位置）。</para>
+    /// </summary>
+    private void OnMstscaxFullScreenChanged(bool entered)
+    {
+        if (!_pageAlive)
+        {
+            return;
+        }
+
+        UpdateMstscaxChrome();
+
+        if (entered)
+        {
+            return;
+        }
+
+        _mstscaxLayoutTimer?.Stop();
+        var timer = DispatcherQueue.CreateTimer();
+        _mstscaxLayoutTimer = timer;   // 挂字段：局部变量会被 GC，Tick 就再也不来
+        timer.Interval = TimeSpan.FromMilliseconds(120);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (!_pageAlive || !IsLoaded)
+            {
+                return;
+            }
+
+            // 宿主被 reparent 回来时位置是全屏时留下的，缓存还以为在画面区 —— 先清掉再摆
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
+        };
+        timer.Start();
+    }
+
+    // ---------------- 强调色（与 RdpSurfaceCell 顶条保持一致） ----------------
+
+    private static Brush NormalFg =>
+        ThemeBrush("TextFillColorSecondaryBrush", C(0xB3, 0xB3, 0xB3));
+
+    private static Brush AccentFg =>
+        ThemeBrush("AccentTextFillColorPrimaryBrush", C(0x00, 0x78, 0xD4));
+
+    private static Brush AccentTint =>
+        ThemeBrush("AccentFillColorSecondaryBrush", C(0x30, 0x78, 0xD4, 0x40));
+
+    private static Brush AccentBorder =>
+        ThemeBrush("AccentControlBorderBrush", C(0x00, 0x78, 0xD4, 0x80));
+
+    private static Windows.UI.Color C(byte r, byte g, byte b, byte a = 0xFF)
+        => Windows.UI.Color.FromArgb(a, r, g, b);
+
+    /// <summary>取主题画刷；取不到就用兜底色（避免因缺资源整页崩）。</summary>
+    private static Brush ThemeBrush(string key, Windows.UI.Color fallback)
+    {
+        if (Application.Current.Resources.TryGetValue(key, out var v) && v is Brush b)
+        {
+            return b;
+        }
+
+        return new SolidColorBrush(fallback);
+    }
+
+    // ---------------- 拖动冻结实现（单通道） ----------------
+
+    /// <summary>750ms 刷新一次静态帧缓存（清晰 + 模糊两份）。</summary>
+    private void StartFreezeCacheTimer()
+    {
+        _freezeCacheTimer?.Stop();
+        _freezeCacheTimer = DispatcherQueue.CreateTimer();
+        _freezeCacheTimer.Interval = TimeSpan.FromMilliseconds(750);
+        _freezeCacheTimer.IsRepeating = true;
+        _freezeCacheTimer.Tick += (_, _) => RefreshFreezeCache();
+        _freezeCacheTimer.Start();
+    }
+
+    private async void RefreshFreezeCache()
+    {
+        try
+        {
+            // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图
+            if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+            {
+                return;
+            }
+
+            var window = App.MainWindow;
+            if (window is null)
+            {
+                return;
+            }
+
+            var surface = VM.GetMstscaxSurface(_channelId);
+            if (surface is null || surface.ControlHwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            // 只抓画面本身（控件窗口矩形），不抓格子留白
+            if (!NativeMethods.GetWindowRect(surface.ControlHwnd, out var windowRect))
+            {
+                return;
+            }
+
+            var width = windowRect.Right - windowRect.Left;
+            var height = windowRect.Bottom - windowRect.Top;
+            if (width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
+            var screen = CaptureRegion(rect);
+            if (screen is null)
+            {
+                return;
+            }
+
+            var local = new Rectangle(0, 0, width, height);
+            var pair = CropAndEncodeFreezePair(screen, local);
+            if (pair is null)
+            {
+                return;
+            }
+
+            var sharp = await DecodeFreezeImageAsync(pair.Value.Sharp);
+            var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
+            if (sharp is not null && blurred is not null)
+            {
+                _sharpSource = sharp;
+                _blurredSource = blurred;
+            }
+        }
+        catch
+        {
+            // 缓存失败不影响功能，下一拍再试
+        }
+    }
+
+    /// <summary>画面区尺寸变了（拖边框 / 拖分隔条）→ 进入冻结。</summary>
+    private void OnMstscaxAnchorSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        {
+            return;
+        }
+
+        FreezeWithCache();
+    }
+
+    /// <summary>进冻结：立刻藏宿主 + 显示缓存（清晰 → 淡入模糊）。全是同步操作，零延迟。</summary>
+    private void FreezeWithCache()
+    {
+        if (_sharpSource is null || _blurredSource is null)
+        {
+            return;
+        }
+
+        _hostsFrozen = true;
+
+        ShowFreezeTransition(_sharpSource, _blurredSource);
+
+        // ⚠️ 必须走 VM 的 SetMstscaxBounds(visible:false)，不能自己调 ShowWindow：
+        // MstscaxSurface 内部用 _hostHidden 记录「我隐藏过」，解冻时靠它决定要不要 ShowWindow。
+        // 绕过状态机的话 _hostHidden 仍是 false，解冻时它就认为「本来就可见」，
+        // 不执行恢复 —— 宿主永远藏着（2026-11-29 单通道拖动后黑屏的根因）。
+        VM.SetMstscaxBounds(_channelId,
+            App.MainWindow?.NativeHandle ?? IntPtr.Zero,
+            0, 0, 0, 0,
+            visible: false);
+
+        App.ViewModel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
+
+        StartFreezeKeyWatcher();
+    }
+
+    /// <summary>退出冻结：撤静态帧，宿主摆回画面区。</summary>
+    private void UnfreezeHosts()
+    {
+        if (!_hostsFrozen)
+        {
+            return;
+        }
+
+        // 先置位：下面任何一步抛异常都不会让状态卡在「冻结中」
+        _hostsFrozen = false;
+        App.ViewModel.AppendLog("[冻结] 解冻开始");
+
+        // 撤静态帧与恢复宿主**分开兜**：动画 Stop() 在页面卸载 / 动画已完成时可能抛，
+        // 一次异常就会跳过后面的 SyncMstscaxBounds —— 表现就是画面永久黑着不回来。
+        try
+        {
+            HideFreezeTransition();
+        }
+        catch (Exception ex)
+        {
+            App.ViewModel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            // 宿主是在隐藏状态下被挪过的，位置缓存不可信
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
+            App.ViewModel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
+        }
+        catch (Exception ex)
+        {
+            App.ViewModel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void StartFreezeKeyWatcher()
+    {
+        _freezeKeyWatcher ??= DispatcherQueue.CreateTimer();
+        _freezeKeyWatcher.Stop();
+        _freezeKeyWatcher.Interval = TimeSpan.FromMilliseconds(60);
+        _freezeKeyWatcher.IsRepeating = true;
+        _freezeKeyWatcher.Tick -= OnFreezeKeyTick;
+        _freezeKeyWatcher.Tick += OnFreezeKeyTick;
+        _freezeWatchStart = Environment.TickCount64;
+        _freezeKeyWatcher.Start();
+    }
+
+    private void OnFreezeKeyTick(DispatcherQueueTimer sender, object args)
+    {
+        var stillDown = (GetAsyncKeyState(VkLeftButton) & 0x8000) != 0;
+        if (stillDown && Environment.TickCount64 - _freezeWatchStart < 8000)
+        {
+            return;
+        }
+
+        sender.Stop();
+        UnfreezeHosts();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    private const int VkLeftButton = 0x01;
+
+    /// <summary>先清晰、再淡入模糊（280ms）。</summary>
+    private void ShowFreezeTransition(ImageSource sharp, ImageSource blurred)
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        MstscaxSharpFrame.Source = sharp;
+        MstscaxSharpFrame.Opacity = 1;
+        MstscaxSharpFrame.Visibility = Visibility.Visible;
+
+        MstscaxFreezeFrame.Source = blurred;
+        MstscaxFreezeFrame.Opacity = 0;
+        MstscaxFreezeFrame.Visibility = Visibility.Visible;
+
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = new Duration(TimeSpan.FromMilliseconds(280)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, MstscaxFreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            MstscaxSharpFrame.Visibility = Visibility.Collapsed;
+            MstscaxSharpFrame.Source = null;
+        };
+
+        _freezeTransition = board;
+        board.Begin();
+    }
+
+    private void HideFreezeTransition()
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        MstscaxSharpFrame.Visibility = Visibility.Collapsed;
+        MstscaxSharpFrame.Source = null;
+        MstscaxSharpFrame.Opacity = 1;
+
+        MstscaxFreezeFrame.Visibility = Visibility.Collapsed;
+        MstscaxFreezeFrame.Source = null;
+        MstscaxFreezeFrame.Opacity = 0;
+    }
+
+    /// <summary>抓屏幕一块区域到复用缓冲区（返回的对象不要 Dispose）。</summary>
+    private Bitmap? CaptureRegion(Rectangle bounds)
+    {
+        try
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                return null;
+            }
+
+            if (_captureBuffer is null ||
+                _captureBuffer.Width != bounds.Width ||
+                _captureBuffer.Height != bounds.Height)
+            {
+                _captureBuffer?.Dispose();
+                _captureBuffer = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            }
+
+            using var graphics = Graphics.FromImage(_captureBuffer);
+            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+            return _captureBuffer;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>裁 + 缩到 1/2，生成清晰与模糊两张 PNG。</summary>
+    private static (byte[] Sharp, byte[] Blurred)? CropAndEncodeFreezePair(Bitmap source, Rectangle rect)
+    {
+        try
+        {
+            var sourceRect = Rectangle.Intersect(rect, new Rectangle(0, 0, source.Width, source.Height));
+            if (sourceRect.Width < 8 || sourceRect.Height < 8)
+            {
+                return null;
+            }
+
+            var width = Math.Max(8, sourceRect.Width / 2);
+            var height = Math.Max(8, sourceRect.Height / 2);
+
+            using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(small))
+            {
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                graphics.DrawImage(source, new Rectangle(0, 0, width, height), sourceRect, GraphicsUnit.Pixel);
+            }
+
+            byte[] sharp;
+            using (var stream = new MemoryStream())
+            {
+                small.Save(stream, ImageFormat.Png);
+                sharp = stream.ToArray();
+            }
+
+            BoxBlur(small, radius: 6, passes: 3);
+            using (var stream = new MemoryStream())
+            {
+                small.Save(stream, ImageFormat.Png);
+                return (sharp, stream.ToArray());
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>三次箱式模糊近似高斯（原地，滑动窗口 O(1)/像素）。</summary>
+    private static void BoxBlur(Bitmap bitmap, int radius, int passes)
+    {
+        var width = bitmap.Width;
+        var height = bitmap.Height;
+        if (width <= 1 || height <= 1 || radius <= 0)
+        {
+            return;
+        }
+
+        radius = Math.Min(radius, Math.Min(width, height) / 2);
+        if (radius <= 0)
+        {
+            return;
+        }
+
+        var rect = new Rectangle(0, 0, width, height);
+        var data = bitmap.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        try
+        {
+            var stride = data.Stride;
+            var buffer = new byte[stride * height];
+            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+
+            var scratch = new byte[buffer.Length];
+            for (var pass = 0; pass < passes; pass++)
+            {
+                BlurAxis(buffer, scratch, width, height, stride, radius, horizontal: true);
+                BlurAxis(scratch, buffer, width, height, stride, radius, horizontal: false);
+            }
+
+            Marshal.Copy(buffer, 0, data.Scan0, buffer.Length);
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    private static void BlurAxis(byte[] source, byte[] destination, int width, int height, int stride, int radius, bool horizontal)
+    {
+        var window = radius * 2 + 1;
+
+        if (horizontal)
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var rowStart = y * stride;
+                for (var channel = 0; channel < 4; channel++)
+                {
+                    var sum = 0;
+                    for (var k = -radius; k <= radius; k++)
+                    {
+                        var x = Math.Clamp(k, 0, width - 1);
+                        sum += source[rowStart + x * 4 + channel];
+                    }
+
+                    for (var x = 0; x < width; x++)
+                    {
+                        destination[rowStart + x * 4 + channel] = (byte)(sum / window);
+
+                        var outX = Math.Clamp(x - radius, 0, width - 1);
+                        var inX = Math.Clamp(x + radius + 1, 0, width - 1);
+                        sum += source[rowStart + inX * 4 + channel] - source[rowStart + outX * 4 + channel];
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (var x = 0; x < width; x++)
+            {
+                for (var channel = 0; channel < 4; channel++)
+                {
+                    var sum = 0;
+                    for (var k = -radius; k <= radius; k++)
+                    {
+                        var y = Math.Clamp(k, 0, height - 1);
+                        sum += source[y * stride + x * 4 + channel];
+                    }
+
+                    for (var y = 0; y < height; y++)
+                    {
+                        destination[y * stride + x * 4 + channel] = (byte)(sum / window);
+
+                        var outY = Math.Clamp(y - radius, 0, height - 1);
+                        var inY = Math.Clamp(y + radius + 1, 0, height - 1);
+                        sum += source[inY * stride + x * 4 + channel] - source[outY * stride + x * 4 + channel];
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>PNG 字节 → XAML 位图。</summary>
+    private static async Task<BitmapImage?> DecodeFreezeImageAsync(byte[] png)
+    {
+        try
+        {
+            using var stream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(stream))
+            {
+                writer.WriteBytes(png);
+                await writer.StoreAsync();
+                await writer.FlushAsync();
+                writer.DetachStream();
+            }
+
+            stream.Seek(0);
+            var image = new BitmapImage();
+            await image.SetSourceAsync(stream);
+            return image;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     // ---------------- 交互 ----------------
 
     private void OnConnectPreviewClicked(object sender, RoutedEventArgs e)
