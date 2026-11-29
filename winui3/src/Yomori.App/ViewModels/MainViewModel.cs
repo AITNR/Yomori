@@ -4853,6 +4853,76 @@ public sealed class MainViewModel : ObservableObject
         => _channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) ? surface.State : null;
 
     /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
+    /// <summary>
+    /// 某通道目标机上的**会话代理**此刻是否在线。
+    ///
+    /// <para>UI 线程只读内存缓存，过期就在后台刷新 —— 读桥接状态文件要走
+    /// <see cref="RdpBridge"/> 的静态锁并访问磁盘，杀软扫描时能阻塞上百毫秒，
+    /// 而画面顶条是 1Hz × 每格一次地调用它。</para>
+    ///
+    /// <para>返回 <c>null</c> = 还没有结果（首次调用会触发后台刷新）。</para>
+    /// </summary>
+    public bool? IsChannelAgentOnline(string? channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return null;
+        }
+
+        var channel = Config.Rdp.Channels.FirstOrDefault(c =>
+            string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel is null)
+        {
+            return null;
+        }
+
+        if (_channelAgentOnlineCache.TryGetValue(channel.Id, out var cached))
+        {
+            if (!cached.Refreshing &&
+                DateTime.UtcNow - cached.CheckedAt > TimeSpan.FromMilliseconds(900))
+            {
+                ScheduleChannelAgentOnlineRefresh(channel, cached);
+            }
+
+            return cached.Online;
+        }
+
+        ScheduleChannelAgentOnlineRefresh(channel, null);
+        return null;
+    }
+
+    /// <summary>排队一次后台刷新（同一通道同时只允许一个在跑）。</summary>
+    private void ScheduleChannelAgentOnlineRefresh(
+        RdpChannel channel,
+        (bool Online, DateTime CheckedAt, bool Refreshing)? previous)
+    {
+        _channelAgentOnlineCache[channel.Id] = (
+            previous?.Online ?? false,
+            previous?.CheckedAt ?? DateTime.MinValue,
+            true);
+
+        _ = Task.Run(() =>
+        {
+            bool online;
+            try
+            {
+                var bridgeDir = RdpChannelPaths.BridgeDirFor(channel);
+                var status = RdpBridge.For(bridgeDir).TryReadStatus();
+                online = RdpSessionService.IsAgentOnline(status, channel.User, DateTimeOffset.Now);
+            }
+            catch
+            {
+                online = false;
+            }
+
+            _channelAgentOnlineCache[channel.Id] = (online, DateTime.UtcNow, false);
+        });
+    }
+
+    /// <summary>按通道记的代理在线结果（900ms 有效，后台刷新）。</summary>
+    private readonly Dictionary<string, (bool Online, DateTime CheckedAt, bool Refreshing)> _channelAgentOnlineCache
+        = new(StringComparer.OrdinalIgnoreCase);
+
     public bool IsMstscaxInputLocked(string? channelId)
         => (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) && !surface.InputEnabled)
            || SurfaceChannelPreference(channelId)?.InputLocked == true;

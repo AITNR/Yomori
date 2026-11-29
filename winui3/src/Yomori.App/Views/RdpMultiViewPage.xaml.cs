@@ -294,7 +294,7 @@ public sealed partial class RdpMultiViewPage : Page
                 cell.ApplyMstscaxChrome(
                     VM.MstscaxState(id) is MstscaxSurfaceState.Connected,
                     VM.IsMstscaxInputLocked(id),
-                    DescribeMstscaxState(id));
+                    DescribeChannelState(id));
                 continue;
             }
 
@@ -1304,15 +1304,33 @@ public sealed partial class RdpMultiViewPage : Page
         VM.SetMstscaxBounds(channelId, window.NativeHandle, 0, 0, 0, 0, visible: false);
     }
 
-    private string DescribeMstscaxState(string channelId) => VM.MstscaxState(channelId) switch
+    /// <summary>
+    /// 格子顶条的状态文字：**画面（RDP）状态 + 目标机会话代理状态**。
+    ///
+    /// <para>两者分开看很重要：画面连着但代理没起（连的是上次残留的会话）、
+    /// 代理在跑但画面没连（可以连），是两种完全不同的处境。</para>
+    /// </summary>
+    private string DescribeChannelState(string channelId)
     {
-        MstscaxSurfaceState.Connected => "已连接",
-        MstscaxSurfaceState.Connecting => "连接中…",
-        MstscaxSurfaceState.Hosting => "待连接",
-        MstscaxSurfaceState.Disconnected => "已断开",
-        MstscaxSurfaceState.Failed => "连接失败",
-        _ => "未连接",
-    };
+        var rdp = VM.MstscaxState(channelId) switch
+        {
+            MstscaxSurfaceState.Connected => "已连接",
+            MstscaxSurfaceState.Connecting => "连接中…",
+            MstscaxSurfaceState.Hosting => "待连接",
+            MstscaxSurfaceState.Disconnected => "已断开",
+            MstscaxSurfaceState.Failed => "连接失败",
+            _ => "未连接",
+        };
+
+        var agent = VM.IsChannelAgentOnline(channelId) switch
+        {
+            true => "代理在线",
+            false => "代理离线",
+            _ => "代理…",
+        };
+
+        return $"{rdp} · {agent}";
+    }
 
     /// <summary>「弹出窗口」：把这路画面交到一个普通独立窗口，用户自己并排摆放。</summary>
     private void OnCellPopOut(object? sender, string channelId) => PopOutSurface(channelId);

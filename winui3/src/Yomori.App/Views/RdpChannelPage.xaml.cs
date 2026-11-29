@@ -573,7 +573,8 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             : "全屏显示这一路画面（独立窗口，F11 退出）");
         MstscaxFullScreenButton.IsEnabled = fullScreen || state is MstscaxSurfaceState.Connected;
 
-        MstscaxStateText.Text = state switch
+        // 状态文字 = 画面（RDP）状态 + 目标机会话代理状态
+        var rdpText = state switch
         {
             MstscaxSurfaceState.Connected => "已连接",
             MstscaxSurfaceState.Connecting => "连接中…",
@@ -582,6 +583,15 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             MstscaxSurfaceState.Failed => "连接失败",
             _ => "未连接",
         };
+
+        var agentText = VM.IsChannelAgentOnline(_channelId) switch
+        {
+            true => "代理在线",
+            false => "代理离线",
+            _ => "代理…",
+        };
+
+        MstscaxStateText.Text = $"{rdpText} · {agentText}";
     }
 
     private void OnMstscaxLockClicked(object sender, RoutedEventArgs e)
