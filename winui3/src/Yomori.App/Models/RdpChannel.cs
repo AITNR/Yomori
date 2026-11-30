@@ -25,6 +25,7 @@ public sealed class RdpChannel : ObservableObject, ICloneable
     private string _host = RdpTargets.DefaultHost;
     private string _user = string.Empty;
     private string _bridgePath = string.Empty;
+    private int _agentPort;
     private bool _credentialSaved;
     private string _sessionFinish = SessionFinishModes.Keep;
     private int _desktopWidth = RdpResolutions.DefaultWidth;
@@ -96,6 +97,18 @@ public sealed class RdpChannel : ObservableObject, ICloneable
     {
         get => _bridgePath;
         set => SetProperty(ref _bridgePath, (value ?? string.Empty).Trim());
+    }
+
+    /// <summary>
+    /// 该通道主控侧 TCP 监听端口。创建时分配一次并落盘，之后**永不按列表序号复算** ——
+    /// 删通道会让后面的端口错位，已部署代理的 --connect 参数却还指向旧端口。
+    /// 0 = 老配置尚未分配，由 <see cref="RdpConfig.Sanitize"/> 补齐。
+    /// </summary>
+    [JsonPropertyName("agent_port")]
+    public int AgentPort
+    {
+        get => _agentPort;
+        set => SetProperty(ref _agentPort, value is >= 0 and <= 65535 ? value : 0);
     }
 
     /// <summary>该通道的凭据是否已存入 Windows 凭据管理器（按 host|user 一条）。</summary>

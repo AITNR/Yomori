@@ -652,10 +652,15 @@ public static class RdpHeartbeat
 /// </summary>
 public sealed class RdpConfig : ObservableObject, ICloneable
 {
+    /// <summary>TCP 代理端口起点；23100 已被主控 MCP 服务占用。</summary>
+    public const int AgentPortStart = 23200;
+    public const int AgentPortEnd = 23999;
+
     private bool _enabled = true;
     private string _targetHost = RdpTargets.DefaultHost;
     private string _bridgePath = string.Empty;
     private string _targetUser = string.Empty;
+    private int _targetAgentPort = AgentPortStart;
     private string _sessionFinish = SessionFinishModes.Keep;
     private bool _notifyOnTaskDone = true;
     private bool _notifyOnChannelDone = true;
@@ -723,6 +728,18 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     {
         get => _targetUser;
         set => SetProperty(ref _targetUser, value);
+    }
+
+    /// <summary>
+    /// 旧版单通道设置（没有通道列表时）用的 TCP 监听端口。
+    /// 与通道端口同池分配，避免两个代理抢同一个端口。
+    /// </summary>
+    [JsonPropertyName("target_agent_port")]
+    public int TargetAgentPort
+    {
+        get => _targetAgentPort;
+        set => SetProperty(ref _targetAgentPort,
+            value is >= AgentPortStart and <= AgentPortEnd ? value : AgentPortStart);
     }
 
     /// <summary>凭据是否已存入 Windows 凭据管理器。</summary>
@@ -979,11 +996,20 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         DesktopHeight = RdpResolutions.Normalize(DesktopHeight, RdpResolutions.MinHeight, RdpResolutions.MaxHeight);
 
         Channels ??= new List<RdpChannel>();
+
+        // TCP 端口一次性分配：只给 0 / 越界的重新分配，已落盘的端口原样保留。
+        // 绝不能按列表序号推导 —— 删一条通道会让后面所有代理的 --connect 参数失效。
+        var usedPorts = new HashSet<int>();
+        TargetAgentPort = NormalizeAgentPort(TargetAgentPort, usedPorts);
+        usedPorts.Add(TargetAgentPort);
+
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < Channels.Count; i++)
         {
             var channel = Channels[i] ??= new RdpChannel();
             channel.Sanitize(i + 1);
+            channel.AgentPort = NormalizeAgentPort(channel.AgentPort, usedPorts);
+            usedPorts.Add(channel.AgentPort);
 
             // id 撞车（手改配置 / 复制粘贴整段）→ 换一个，否则任务指向哪个通道就有歧义了
             while (!seenIds.Add(channel.Id))
@@ -991,6 +1017,21 @@ public sealed class RdpConfig : ObservableObject, ICloneable
                 channel.Id = RdpChannel.NewId();
             }
         }
+    }
+
+    private static int NormalizeAgentPort(int candidate, HashSet<int> used)
+    {
+        if (candidate is >= AgentPortStart and <= AgentPortEnd && used.Add(candidate))
+        {
+            return candidate;
+        }
+
+        for (var port = AgentPortStart; port <= AgentPortEnd; port++)
+        {
+            if (!used.Contains(port)) return port;
+        }
+
+        return candidate is >= AgentPortStart and <= AgentPortEnd ? candidate : AgentPortStart;
     }
 
     /// <summary>

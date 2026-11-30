@@ -6917,6 +6917,7 @@ public sealed class MainViewModel : ObservableObject
         Host = RdpSettings.TargetHost,
         User = RdpSettings.TargetUser,
         BridgePath = RdpSettings.BridgePath,
+        AgentPort = RdpSettings.TargetAgentPort,
         CredentialSaved = RdpSettings.CredentialSaved,
         DesktopWidth = RdpSettings.DesktopWidth,
         DesktopHeight = RdpSettings.DesktopHeight,

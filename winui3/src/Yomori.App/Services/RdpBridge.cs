@@ -29,7 +29,7 @@ namespace Yomori.Services;
 /// （同一个 command.json 会被多个代理抢读，任务就串了）。
 /// 目录由 <see cref="RdpChannelPaths"/> 按通道/用户名派生，两端各自推算出同一个路径。
 /// </summary>
-public sealed class RdpBridge
+public sealed class RdpBridge : IRdpChannelGateway
 {
     private const int MaxEvents = 500;
     private const int ReadRetry = 5;

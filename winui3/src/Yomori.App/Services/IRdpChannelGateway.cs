@@ -1,0 +1,40 @@
+// -*- coding: utf-8 -*-
+// 通道执行链路的传输抽象（P0.5d）。
+//
+// RdpChannelSession / MainViewModel 只通过这些方法下发与读取一次任务：
+// 文件桥（RdpBridge）与 TCP 会话（AgentSessionGateway）各自实现一份。
+// 这样"换通讯方式"不必把状态机、完成判定、停止重发重写一遍。
+//
+// ⚠️ 纯 BCL：Services 目录会被 Yomori.Agent 工程「链接 + 排除」复用编译，
+// 本文件不能出现 Microsoft.UI.Xaml / WinUI 任何类型。
+
+using System.Collections.Generic;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+public interface IRdpChannelGateway
+{
+    /// <summary>最近一次写入失败的原因（界面提示与排障用）。</summary>
+    string LastError { get; }
+
+    /// <summary>下发目标的可读描述（文件桥是路径，TCP 是 host:port）。</summary>
+    string CommandPath { get; }
+
+    void EnsureDirectory();
+
+    bool WriteCommand(RdpCommand command);
+
+    /// <summary>复位本通道的状态累加器，并记下本轮指令归属。</summary>
+    void ResetStatus(string commandId);
+
+    RdpStatus? TryReadStatus();
+
+    /// <summary>
+    /// 读取实时日志。<paramref name="byteOffset"/> 在文件桥下是字节偏移，
+    /// 在 TCP 网关下是「已消费的最大 Seq」—— 调用方只当它是不透明游标，不要自己算。
+    /// </summary>
+    bool TryReadLiveLogs(string commandId, ref long byteOffset, out List<RdpLiveLog> logs);
+
+    bool WriteStop(string commandId, bool emergency);
+}
