@@ -1593,6 +1593,22 @@ public sealed partial class SettingsPage : Page
         {
             _syncingClientMode = false;
         }
+
+        SyncDecodeCardVisibility();
+    }
+
+    /// <summary>
+    /// 「画面与解码」卡片只在 FreeRDP 内嵌（client_mode=embedded）下有意义：
+    /// 解码后端、渲染后端、GFX、AVC444 低色度都是 FreeRDP 客户端的参数，
+    /// mstscax（系统控件）与独立 mstsc 窗口都不读这些配置，留着只会误导。
+    /// 构造与 Loaded 各调一次 SyncClientModeSelection，用户切换时走 OnClientModeChanged，
+    /// 三条路径都经这里，不会出现「配置已切、卡片还在」的状态。
+    /// </summary>
+    private void SyncDecodeCardVisibility()
+    {
+        DecodeCard.Visibility = ClientModes.Normalize(VM.RdpSettings.ClientMode) == ClientModes.Embedded
+            ? Microsoft.UI.Xaml.Visibility.Visible
+            : Microsoft.UI.Xaml.Visibility.Collapsed;
     }
 
     private void OnClientModeChanged(object sender, SelectionChangedEventArgs e)
@@ -1605,6 +1621,7 @@ public sealed partial class SettingsPage : Page
         }
 
         VM.RdpSettings.ClientMode = item.Key;
+        SyncDecodeCardVisibility();
         VM.SaveConfig();
     }
 

@@ -218,7 +218,7 @@
                                           IsOn="{x:Bind VM.RdpSettings.AudioEnabled, Mode=TwoWay}" />
 
                             <TextBlock TextWrapping="Wrap" Opacity="0.65" FontSize="12"
-                                       Text="选「内嵌 FreeRDP」时画面显示在多画面页与各通道页；选「内嵌 mstscax」时使用系统远程桌面 ActiveX 控件并可直接操作；选「独立窗口」时打开 mstsc。改动在下次连接生效。" />
+                                       Text="默认「内嵌远程桌面控件」（mstscax），可直接操作；选「内嵌到Yomori窗口（FreeRDP）」时画面显示在多画面页与各通道页；选「独立窗口」时打开 mstsc。改动在下次连接生效。" />
 
                             <NumberBox Header="等待目标会话建立的超时（秒）"
                                        Minimum="15"
@@ -228,8 +228,10 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- 画面与解码 -->
-                    <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
+                    <!-- 画面与解码：解码 / 渲染 / GFX / AVC444 都是 FreeRDP 内嵌路径的参数，
+                         mstscax 与独立 mstsc 模式下不生效，整卡隐藏。显隐由代码在
+                         SyncClientModeSelection / OnClientModeChanged 里切换。 -->
+                    <Border x:Name="DecodeCard" Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
                             <TextBlock Text="画面与解码" FontWeight="SemiBold" />
 

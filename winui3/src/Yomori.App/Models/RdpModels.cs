@@ -10,8 +10,9 @@ namespace Yomori.Models;
 
 /// <summary>
 /// 远程桌面连接方式（计划书 §5.6 client_mode）：
-/// mstsc = 系统自带远程桌面独立窗口（默认，永久回退路径）；
-/// embedded = FreeRDP 内嵌画面；mstscax = 系统 ActiveX 控件内嵌并直接接收输入。
+/// mstscax = 系统 ActiveX 控件内嵌并直接接收输入（默认，2026-11-30 起）；
+/// embedded = FreeRDP 内嵌画面；mstsc = 系统自带远程桌面独立窗口（永久回退路径）。
+/// 注意「默认」与「非法值回退」是两回事：Normalize 对空值/非法值仍回退 mstsc。
 /// </summary>
 public static class ClientModes
 {
@@ -23,8 +24,8 @@ public static class ClientModes
         new List<KeyValuePair<string, string>>
         {
             new(Mstsc, "独立远程桌面窗口（mstsc，稳定）"),
-            new(Mstscax, "内嵌远程桌面控件（mstscax，可操作）"),
-            new(Embedded, "内嵌到Yomori窗口"),
+            new(Mstscax, "内嵌远程桌面控件（mstscax，默认，可操作）"),
+            new(Embedded, "内嵌到Yomori窗口（FreeRDP）"),
         };
 
     public static string Normalize(string? value)
@@ -632,7 +633,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private int _connectTimeoutSeconds = 120;
     private bool _credentialSaved;
     private bool _embedRemoteDesktop;
-    private string _clientMode = ClientModes.Embedded;
+    private string _clientMode = ClientModes.Mstscax;
     private bool _audioEnabled = true;
     private bool _gfxEnabled = true;
     private bool _lowChromaAvc444 = true;
@@ -820,7 +821,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         set => SetProperty(ref _embedRemoteDesktop, value);
     }
 
-    /// <summary>连接方式：内嵌 FreeRDP 画面（默认）或 mstsc 独立窗口（client_mode，计划书 §5.6）。</summary>
+    /// <summary>连接方式：mstscax 内嵌控件（默认）、内嵌 FreeRDP 画面或 mstsc 独立窗口（client_mode，计划书 §5.6）。</summary>
     [JsonPropertyName("client_mode")]
     public string ClientMode
     {
