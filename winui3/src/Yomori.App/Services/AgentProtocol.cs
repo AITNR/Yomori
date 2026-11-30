@@ -281,7 +281,9 @@ public static class AgentProtocol
     {
         var fields = new Dictionary<string, object?>
         {
-            ["type"] = frame.Type,
+            // 按帧类型自动确定 type，不依赖调用方记得给对象设 Type。
+            // ping/pong 共用 PingFrame，只能取对象自己的值。
+            ["type"] = TypeOf(frame),
             ["id"] = frame.Id,
         };
 
@@ -376,6 +378,25 @@ public static class AgentProtocol
 
         return JsonSerializer.Serialize(fields, WriteOptions);
     }
+
+    private static string TypeOf(AgentFrame frame) => frame switch
+    {
+        ChallengeFrame => AgentMessageTypes.Challenge,
+        AuthFrame => AgentMessageTypes.Auth,
+        HelloFrame => AgentMessageTypes.Hello,
+        HelloOkFrame => AgentMessageTypes.HelloOk,
+        HelloRejectFrame => AgentMessageTypes.HelloReject,
+        CommandFrame => AgentMessageTypes.Command,
+        AckFrame => AgentMessageTypes.Ack,
+        StatusFrame => AgentMessageTypes.Status,
+        LogFrame => AgentMessageTypes.Log,
+        StopFrame => AgentMessageTypes.Stop,
+        StatsFrame => AgentMessageTypes.Stats,
+        ShotFrame => AgentMessageTypes.Shot,
+        PingFrame => string.IsNullOrEmpty(frame.Type) ? AgentMessageTypes.Ping : frame.Type,
+        ByeFrame => AgentMessageTypes.Bye,
+        _ => throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}"),
+    };
 
     public static AgentFrame Deserialize(string line)
     {

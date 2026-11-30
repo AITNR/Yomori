@@ -140,6 +140,9 @@ public sealed class AgentSessionClient : IDisposable
         _stream = _tcp.GetStream();
         _reader = new AgentFrameReader(_stream);
         _writer = new AgentFrameWriter(_stream);
+        // 握手消息（auth/hello）也要走 Send，连接建立后就必须允许写；
+        // 放在握手全部成功之后再置位会把 auth/hello 自己丢掉。
+        _connected = true;
 
         var challenge = await Task.Run(() => _reader.ReadFrame(), linked.Token).ConfigureAwait(false);
         if (challenge is not ChallengeFrame challengeFrame)
@@ -210,7 +213,7 @@ public sealed class AgentSessionClient : IDisposable
         var writer = _writer;
         if (writer is null || !_connected)
         {
-            _log($"丢弃协议消息 {frame.Type}：会话未连接。");
+            _log($"丢弃协议消息 {frame.GetType().Name}：会话未连接。");
             return;
         }
 
@@ -221,7 +224,7 @@ public sealed class AgentSessionClient : IDisposable
         catch (Exception ex)
         {
             _connected = false;
-            _log($"发送协议消息 {frame.Type} 失败：{ex.GetType().Name}: {ex.Message}");
+            _log($"发送协议消息 {frame.GetType().Name} 失败：{ex.GetType().Name}: {ex.Message}");
         }
     }
 

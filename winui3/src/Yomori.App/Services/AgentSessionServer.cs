@@ -1,0 +1,352 @@
+// -*- coding: utf-8 -*-
+// 主控侧 TCP 会话服务端（P0.5c）。
+//
+// 一个实例对应一个账户（一个端口）：这样在 challenge 阶段就能确定该用哪份 agent.key，
+// 不需要等 hello 上报账户名再回头查密钥。
+//
+// 安全纪律：
+//   1. 只绑 127.0.0.1；
+//   2. 认证失败只回 hello_reject，不做任何命令下发；
+//   3. 同一账户只保留一条会话，新连接顶掉旧连接（旧连接收到 bye）；
+//   4. 写端单线程独占，见 AgentFrameWriter。
+
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Threading.Channels;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+public sealed class AgentSessionServer : IDisposable
+{
+    private const int HandshakeTimeoutMs = 5000;
+
+    private readonly int _port;
+    private readonly string _slug;
+    private readonly string _keyPath;
+    private readonly Action<string> _log;
+    private readonly Channel<StatusFrame> _statuses = Channel.CreateUnbounded<StatusFrame>();
+    private readonly Channel<LogFrame> _logs = Channel.CreateUnbounded<LogFrame>();
+    private readonly Channel<StatsFrame> _stats = Channel.CreateUnbounded<StatsFrame>();
+    private readonly Channel<ShotFrame> _shots = Channel.CreateUnbounded<ShotFrame>();
+    private readonly object _gate = new();
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private Task? _acceptTask;
+    private AgentSession? _session;
+    private int _authFailures;
+    private DateTime _cooldownUntil = DateTime.MinValue;
+
+    public AgentSessionServer(int port, string slug, string keyPath, Action<string> log)
+    {
+        _port = port;
+        _slug = slug;
+        _keyPath = keyPath;
+        _log = log;
+    }
+
+    public ChannelReader<StatusFrame> Statuses => _statuses.Reader;
+    public ChannelReader<LogFrame> Logs => _logs.Reader;
+    public ChannelReader<StatsFrame> Stats => _stats.Reader;
+    public ChannelReader<ShotFrame> Shots => _shots.Reader;
+
+    /// <summary>会话是否建立且 20 秒内有消息。</summary>
+    public bool IsOnline
+    {
+        get
+        {
+            var session = _session;
+            return session is not null && session.IsFresh;
+        }
+    }
+
+    public string? AgentVersion => _session?.Version;
+    public string? Integrity => _session?.Integrity;
+    public string? Implementation => _session?.Implementation;
+    public StatusFrame? LastStatus => _session?.LastStatus;
+
+    public void Start()
+    {
+        _cts = new CancellationTokenSource();
+        try
+        {
+            _listener = new TcpListener(IPAddress.Loopback, _port);
+            _listener.Start();
+        }
+        catch (SocketException ex)
+        {
+            throw new InvalidOperationException(
+                $"代理监听端口 {_port}（账户 {_slug}）无法绑定：{ex.SocketErrorCode}。请在通道设置里改端口。", ex);
+        }
+
+        _acceptTask = Task.Factory.StartNew(
+            () => AcceptLoopAsync(_cts!.Token).GetAwaiter().GetResult(),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            TcpClient? tcp = null;
+            try
+            {
+                tcp = await _listener!.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                _ = Task.Run(() => HandleClientAsync(tcp, token));
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                _log($"接受代理连接失败：{ex.GetType().Name}: {ex.Message}");
+                tcp?.Dispose();
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient tcp, CancellationToken token)
+    {
+        try
+        {
+            var key = AgentKeyStore.ReadKey(_keyPath);
+            if (key is null)
+            {
+                _log($"拒绝代理连接：未配置 {_slug} 的 agent.key。");
+                tcp.Dispose();
+                return;
+            }
+
+            if (DateTime.Now < _cooldownUntil)
+            {
+                _log($"代理认证冷却中，拒绝 {_slug} 的连接。");
+                tcp.Dispose();
+                return;
+            }
+
+            using var timeout = new CancellationTokenSource(HandshakeTimeoutMs);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
+
+            var stream = tcp.GetStream();
+            var reader = new AgentFrameReader(stream);
+            var writer = new AgentFrameWriter(stream);
+
+            var nonce = RandomNumberGenerator.GetBytes(32);
+            writer.Write(new ChallengeFrame { Nonce = Convert.ToBase64String(nonce) });
+
+            var auth = await Task.Run(() => reader.ReadFrame(), linked.Token).ConfigureAwait(false);
+            if (auth is not AuthFrame authFrame)
+            {
+                await RejectAsync(writer, "握手首帧不是 auth").ConfigureAwait(false);
+                return;
+            }
+
+            var expected = AgentKeyStore.ComputeMac(
+                key, nonce, Convert.FromBase64String(authFrame.AgentNonce));
+            var actual = Convert.FromBase64String(authFrame.Mac);
+            if (!AgentKeyStore.FixedTimeEquals(expected, actual))
+            {
+                // 单次失败也要留痕：连续三次才写冷却日志会让运维在排查「代理连不上」时
+                // 完全看不到真正的拒绝原因。只写原因，不写 nonce / MAC / 密码。
+                _log($"拒绝代理连接：{_slug} 认证失败。");
+                RegisterAuthFailure();
+                // 代理按协议在 auth 后紧接着发 hello。若不先把在途的 hello 读干净，
+                // 带未读入站数据关闭 socket 会发 RST，客户端还没读到 hello_reject
+                // 就先收到 connection reset，拒绝原因彻底丢失。
+                await DrainPendingFrameAsync(reader, linked.Token).ConfigureAwait(false);
+                await RejectAsync(writer, "认证失败").ConfigureAwait(false);
+                return;
+            }
+
+            var hello = await Task.Run(() => reader.ReadFrame(), linked.Token).ConfigureAwait(false);
+            if (hello is not HelloFrame helloFrame)
+            {
+                await RejectAsync(writer, "握手第二帧不是 hello").ConfigureAwait(false);
+                return;
+            }
+
+            if (!string.Equals(helloFrame.User, _slug, StringComparison.OrdinalIgnoreCase))
+            {
+                _log($"拒绝代理连接：{_slug} 账户不匹配，收到 {helloFrame.User}。");
+                RegisterAuthFailure();
+                await RejectAsync(writer, $"账户不匹配：期望 {_slug}，收到 {helloFrame.User}").ConfigureAwait(false);
+                return;
+            }
+
+            _authFailures = 0;
+            var session = new AgentSession(tcp, stream, writer, helloFrame);
+            var old = _session;
+            _session = session;
+            old?.Close("被新连接替换");
+
+            writer.Write(new HelloOkFrame
+            {
+                ServerVersion = "3.0.0",
+                HeartbeatSeconds = 10,
+            });
+
+            _log($"代理已连接：{_slug} · {helloFrame.AgentVersion} · {helloFrame.Impl} · {helloFrame.Integrity}。");
+
+            await ReadLoopAsync(session, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _log($"代理会话异常：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_session?.Tcp == tcp) _session = null;
+            }
+            tcp.Dispose();
+        }
+    }
+
+    private async Task ReadLoopAsync(AgentSession session, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            var frame = await Task.Run(() => session.Reader.ReadFrame(), token).ConfigureAwait(false);
+            if (frame is null) return;
+
+            session.Touch();
+            switch (frame)
+            {
+                case StatusFrame status:
+                    session.LastStatus = status;
+                    session.RecordTerminal(status.Id, status.Phase);
+                    await _statuses.Writer.WriteAsync(status, token).ConfigureAwait(false);
+                    break;
+                case LogFrame log:
+                    await _logs.Writer.WriteAsync(log, token).ConfigureAwait(false);
+                    break;
+                case StatsFrame stats:
+                    await _stats.Writer.WriteAsync(stats, token).ConfigureAwait(false);
+                    break;
+                case ShotFrame shot:
+                    await _shots.Writer.WriteAsync(shot, token).ConfigureAwait(false);
+                    break;
+                case PingFrame ping:
+                    session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
+                    break;
+                case AckFrame:
+                    break;
+                default:
+                    _log($"忽略来自代理的消息：{frame.Type}");
+                    break;
+            }
+        }
+    }
+
+    private void RegisterAuthFailure()
+    {
+        _authFailures++;
+        if (_authFailures >= 3)
+        {
+            _cooldownUntil = DateTime.Now.AddSeconds(30);
+            _authFailures = 0;
+            _log($"{_slug} 代理认证连续失败 3 次，冷却 30 秒。");
+        }
+    }
+
+    /// <summary>读完在途帧再拒绝，避免关闭 socket 时因未读入站数据发 RST。</summary>
+    private static async Task DrainPendingFrameAsync(AgentFrameReader reader, CancellationToken token)
+    {
+        try
+        {
+            _ = await Task.Run(() => reader.ReadFrame(), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { /* 客户端不按协议补发 hello 时也不耽误拒绝 */ }
+    }
+
+    private static async Task RejectAsync(AgentFrameWriter writer, string reason)
+    {
+        writer.Write(new HelloRejectFrame { Reason = reason });
+        await Task.CompletedTask.ConfigureAwait(false);
+    }
+
+    public bool SendCommand(CommandFrame command)
+    {
+        var session = _session;
+        if (session is null || !session.IsFresh)
+        {
+            _log($"无法下发指令：{_slug} 的代理未连接。");
+            return false;
+        }
+        session.Send(command);
+        return true;
+    }
+
+    public bool SendStop(string id, bool emergency)
+    {
+        var session = _session;
+        if (session is null || !session.IsFresh) return false;
+        session.Send(new StopFrame { Id = id, Emergency = emergency });
+        return true;
+    }
+
+    public void Dispose()
+    {
+        try { _cts?.Cancel(); } catch { /* 忽略 */ }
+        try { _listener?.Stop(); } catch { /* 忽略 */ }
+        _session?.Close("服务端关闭");
+        try { _acceptTask?.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
+        _cts?.Dispose();
+    }
+
+    private sealed class AgentSession
+    {
+        private DateTime _lastMessageAt = DateTime.Now;
+        private readonly AgentFrameWriter _writer;
+
+        public AgentSession(TcpClient tcp, NetworkStream stream, AgentFrameWriter writer, HelloFrame hello)
+        {
+            Tcp = tcp;
+            Reader = new AgentFrameReader(stream);
+            _writer = writer;
+            Version = hello.AgentVersion;
+            Implementation = hello.Impl;
+            Integrity = hello.Integrity;
+            Pid = hello.Pid;
+            LastCommandId = hello.LastCommandId;
+            LastPhase = hello.LastPhase;
+        }
+
+        public TcpClient Tcp { get; }
+        public AgentFrameReader Reader { get; }
+        public string Version { get; }
+        public string Implementation { get; }
+        public string Integrity { get; }
+        public int Pid { get; }
+        public string LastCommandId { get; }
+        public string LastPhase { get; }
+        public StatusFrame? LastStatus { get; set; }
+        public bool IsFresh => DateTime.Now - _lastMessageAt <= TimeSpan.FromSeconds(20);
+
+        public void Touch() => _lastMessageAt = DateTime.Now;
+
+        public void Send(AgentFrame frame) => _writer.Write(frame);
+
+        public void RecordTerminal(string id, string phase)
+        {
+            // 只记最近一次终态，用于用户重复下发同一批次时的提示。
+            if (id.Length == 0) return;
+            LastCommandIdField = id;
+            LastPhaseField = phase;
+        }
+
+        public string LastCommandIdField { get; private set; } = "";
+        public string LastPhaseField { get; private set; } = "";
+
+        public void Close(string reason)
+        {
+            try { Send(new ByeFrame { Reason = reason }); } catch { /* 忽略 */ }
+            try { Tcp.Dispose(); } catch { /* 忽略 */ }
+        }
+    }
+}
