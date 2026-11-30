@@ -209,12 +209,18 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
 | 1 | `stats.records` 带脚本名 | 未实现：`records` 只有 `RuntimeHistoryItem`，没有脚本名字段 | 未实现（按 P0 冻结样本） | 主控若直接按现格式落盘，所有脚本的耗时会并成一条，统计页只剩一行 | P5 扩字段并同步黄金样本后再落盘；在此之前网关只缓冲不落盘 |
-| 2 | 任务执行 | 已实现（`RdpAgentRunner`） | 未实现：P1 骨架收到 `command` 只回 `phase=error` 的状态 | Rust 代理执行任何任务都会失败 | P4 实现 script/wait/finish；在此之前不得用 `agent_impl=rust` 部署 |
-| 3 | 完整性级别探测 | 已实现（令牌查询） | 未实现：P1 从 `YOMORI_AGENT_INTEGRITY` 读取，默认 `unknown` | 状态灯显示「未知」，分不清已提权/未提权 | P6 接 Win32 令牌查询 |
-| 4 | 运行日志本地时间 | 已实现（本地时间） | 未实现：P1 用 UTC 时间戳 | 排查日志时时间与系统本地时间差一个时区 | P5 引入 `chrono` 后对齐 |
-| 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | 未实现：P3 `logtail` 只抽原始行 + 级别，`log` 消息的 `compact` 恒为 false、`kind` 恒为 `Plain` | 面板上看到的是脚本原始行，没有 MaaEnd / BetterGI / March7th 的单行精简与中文任务名 | P4/P5 决定放主控侧做还是移植；在此之前 Rust 代理的日志形态等于 C# 的 `view=raw` |
+| 2 | 任务执行 | 已实现（`RdpAgentRunner`） | **已实现**（P4：`runner.rs`，script / wait / finish + 并发组 + 超时 + 停止清树） | — | 已随 `2af63d5` 起的 P4 批次落地 |
+| 3 | 完整性级别探测 | 已实现（令牌查询） | 未实现：从 `YOMORI_AGENT_INTEGRITY` 读取，默认 `unknown` | 状态灯显示「未知」，分不清已提权/未提权 | P6 接 Win32 令牌查询 |
+| 4 | 运行日志本地时间 | 已实现（本地时间） | **已实现**（`time.rs`：本地时区 + ISO 8601 七位小数） | — | P4 顺带对齐，`log.rs` 与 `updatedAt` 共用同一实现 |
+| 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | 未实现：P3 `logtail` 只抽原始行 + 级别，`log` 消息的 `compact` 恒为 false、`kind` 恒为 `Plain` | 面板上看到的是脚本原始行，没有 MaaEnd / BetterGI / March7th 的单行精简与中文任务名 | P5 决定放主控侧做还是移植；在此之前 Rust 代理的日志形态等于 C# 的 `view=raw` |
 | 6 | 日志心跳与中断提示 | 已实现（`ExternalLogTail.Tick`） | 未实现：P3 没有 `tick` 入口 | 脚本长时间无输出时，面板不会补「仍在运行 / 日志中断」提示 | P5 随 `log` 消息节拍一起补 |
 | 7 | 超长行截断点落在代理对中间 | C# 会留下孤立高位代理（再编码为替换字符） | Rust 退一个码元保住完整字符 | 只在含 emoji 且恰好超 300 码元的行上差一个字符 | 不修（C# 侧行为本身是缺陷，Rust 侧保持正确） |
+| 8 | 超时截图 | 已实现（`CaptureTimeoutScreenshot` → PNG） | 未实现：`shot` 帧与 GDI 抓屏都没有（命令里的 `enableTimeoutScreenshot` 被接受但不生效） | 超时后主控收不到现场截图，只能看日志 | P5 实现 `shot.rs` |
+| 9 | 收尾动作真执行（断开 / 注销） | 已实现（`WTSDisconnectSession` / `WTSLogoffSession`） | 未实现：只登记动作并写日志，连接保持 | 配了「注销通道」也不会注销，会话一直留着 | P5 接 `wtsapi32` |
+| 10 | 自动关机 | 已实现（`ShutdownService`，带可取消倒计时） | 已实现（`shutdown /s /t <n>`） | 无「主界面倒计时确认」这一层，取消要用 `shutdown /a` | 不修（代理没有交互界面，C# 代理侧也是直接排定） |
+| 11 | 按关键词清理（launcher / main / game / process_keywords / window_keywords） | 已实现（`CleanupProcessesForTasks` 多层清理 + 复查） | **部分实现**：只清理脚本进程整树、已登记后代、监控命中的真实镜像名 | 停止后，配置里登记的游戏/平台进程若不在脚本的进程树里，不会被关掉 | P4-补：按 `process_names_for` + 窗口 PID 兜底；在此之前停止可能留下游戏进程 |
+| 12 | 同一时刻收到第二条 `command` | 串行排队（读到就跑，前一条跑完才处理下一条） | 立即回 `ack{ok:false}` 并写日志拒绝 | 主控若在一轮未结束时再下发，Rust 侧会拒收而不是排队 | 不修（主控有开跑闸门，正常不会撞上）；真需要时改成排队 |
+| 13 | 超时分支的端到端验证 | — | 只有代码路径对齐，无自动化用例（`timeout_minutes` 最小 1 分钟，单条用例要等满 60 秒） | 无（行为按 C# 逐分支复刻） | 真机矩阵（P8）时人工验一次 |
 
 ---
 

@@ -1,0 +1,1615 @@
+// 任务执行器：队列、并发组、超时、停止、收尾登记（对应 C# `ScriptRunner`）。
+//
+// 四条纪律：
+//   1. 读 socket 的线程绝不参与执行 —— 本模块只被任务线程调用（计划书 4.3）；
+//   2. 停止是**可取消等待**，不是 `sleep`：点停止后最坏 250ms 就该有反应；
+//   3. 收尾任务只登记动作、不真执行（注销会把写盘一起带走），由调用方在队列收束后做；
+//   4. 异常 ≠ 停止：停止路径不能把整轮写成"异常"。
+
+use crate::log::AgentLog;
+use crate::monitor::{self, MonitorSpec};
+use crate::proc::{self, ProcessOwner, SnapshotEntry};
+use crate::proto::{CandidateProcess, Frame, TaskEvent};
+use crate::task::{self, concurrent_policy, finish_mode, timeout_action, wait_mode, TaskSpec};
+use crate::time;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// 任务运行期间回传脉搏事件的间隔（秒）。没有它，主控只能看到一个静止的"运行中"。
+const PULSE_INTERVAL_SECONDS: i32 = 60;
+
+/// 监控目标连续消失多久算"跑完了"。给更新 / 闪退留缓冲，避免误判。
+const MONITOR_ABSENT_GRACE_SECONDS: f64 = 15.0;
+
+/// 直接进程已退出、监控目标始终没出现的最长等待（秒）。
+const MONITOR_DETECT_DEADLINE_SECONDS: f64 = 180.0;
+
+/// 启动确认窗口（秒）：进程稳定活过它才算启动成功。
+const LAUNCH_CONFIRM_SECONDS: f64 = 2.0;
+
+/// 直接进程秒退后，确认"是否被新进程接力"的最长等待（秒）。
+const LAUNCH_RELAY_GRACE_SECONDS: f64 = 10.0;
+
+/// 后代登记节拍（秒）。一次 Toolhelp32 快照 2-5ms，2 秒摊薄可忽略；
+/// 而"启动器 → 游戏"这一跳的可观测窗口实测约 5 秒，够用。
+const DESCENDANT_SWEEP_SECONDS: f64 = 2.0;
+
+const POLL_MILLIS: u64 = 250;
+
+/// `events[]` 上限（协议 5.5 #3）。超出丢最旧。
+const EVENT_LIMIT: usize = 500;
+
+/// 单个任务最多给几个候选进程。
+const CANDIDATE_LIMIT: usize = 12;
+
+/// 一条任务都不跑、只有等待任务时的进度节拍——直接复用轮询周期。
+
+// ---------------- 停止信号 ----------------
+
+/// 可取消的等待。`wait()` 等到超时或被停止打断，等价于 C# 的 `_stopSignal.Wait(ms)`。
+pub struct StopFlag {
+    stopped: Mutex<bool>,
+    signal: Condvar,
+    emergency: AtomicBool,
+}
+
+impl StopFlag {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: Mutex::new(false),
+            signal: Condvar::new(),
+            emergency: AtomicBool::new(false),
+        })
+    }
+
+    pub fn request(&self, emergency: bool) {
+        if emergency {
+            self.emergency.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut stopped) = self.stopped.lock() {
+            *stopped = true;
+        }
+        self.signal.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.lock().map(|flag| *flag).unwrap_or(true)
+    }
+
+    pub fn is_emergency(&self) -> bool { self.emergency.load(Ordering::SeqCst) }
+
+    /// 等 `timeout` 或停止请求。返回 true = 已停止。
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let Ok(stopped) = self.stopped.lock() else { return true };
+        if *stopped {
+            return true;
+        }
+        let (guard, _) = match self.signal.wait_timeout(stopped, timeout) {
+            Ok(result) => result,
+            Err(_) => return true,
+        };
+        *guard
+    }
+}
+
+// ---------------- 配置与结果 ----------------
+
+pub struct RunnerConfig {
+    pub command_id: String,
+    pub agent_user: String,
+    pub agent_version: String,
+    pub shutdown_after_done: bool,
+    pub shutdown_delay_seconds: i32,
+    pub enable_timeout_screenshot: bool,
+    pub pre_wait_done_for_order: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Continue,
+    StopRequested,
+    StopAll,
+}
+
+pub struct RunSummary {
+    pub stopped: bool,
+    pub had_error: bool,
+    pub summary: String,
+    /// 收尾任务登记的动作（`keep` / `disconnect` / `logoff`），由调用方在队列收束后执行。
+    pub session_finish: &'static str,
+}
+
+// ---------------- 执行状态 ----------------
+
+#[derive(Default)]
+struct StatusState {
+    phase: String,
+    status_text: String,
+    current_task: String,
+    progress: i32,
+    total: i32,
+    elapsed_seconds: i32,
+    events: Vec<TaskEvent>,
+}
+
+struct TrackedProcess {
+    owner: ProcessOwner,
+    pid: u32,
+    names: Vec<String>,
+    /// 归属任务名。P5 的统计与清理报告要按任务归组，这里先登记着。
+    #[allow(dead_code)]
+    task: String,
+}
+
+#[derive(Default)]
+struct ExecState {
+    status: StatusState,
+    tracked: Vec<TrackedProcess>,
+    descendants: Vec<SnapshotEntry>,
+    /// 监控实际命中的真实镜像名（配置里常写中文窗口标题，按名字杀不掉）。
+    learned_images: HashSet<String>,
+    /// 本轮新出现的进程候选：(任务名, 进程)。
+    candidates: Vec<(String, SnapshotEntry)>,
+    had_error: bool,
+    session_finish: &'static str,
+    /// `log` 帧的自增序号。P5 接实时日志时用（外部日志抽水 → log 帧）。
+    #[allow(dead_code)]
+    live_log_seq: i64,
+    /// 上次回传脉搏时的秒数；任务切换时归零。
+    pulse_second: i32,
+}
+
+// ---------------- Runner ----------------
+
+pub struct Runner {
+    config: RunnerConfig,
+    tx: Sender<Frame>,
+    log: Arc<AgentLog>,
+    stop: Arc<StopFlag>,
+    state: Mutex<ExecState>,
+}
+
+impl Runner {
+    pub fn new(
+        config: RunnerConfig,
+        tx: Sender<Frame>,
+        log: Arc<AgentLog>,
+        stop: Arc<StopFlag>,
+    ) -> Arc<Self> {
+        Arc::new(Self { config, tx, log, stop, state: Mutex::new(ExecState::default()) })
+    }
+
+    pub fn stop_flag(&self) -> Arc<StopFlag> { Arc::clone(&self.stop) }
+
+    /// 当前状态快照（重连后补发用，见协议 3.12.2）。
+    pub fn status_frame(&self) -> Frame {
+        let state = self.state.lock().unwrap();
+        self.build_status(&state)
+    }
+
+    // ---------------- 状态与日志 ----------------
+
+    fn build_status(&self, state: &ExecState) -> Frame {
+        let mut events = state.status.events.clone();
+        if events.len() > EVENT_LIMIT {
+            events.drain(0..events.len() - EVENT_LIMIT);
+        }
+
+        Frame::Status {
+            id: self.config.command_id.clone(),
+            agent_user: self.config.agent_user.clone(),
+            agent_version: self.config.agent_version.clone(),
+            phase: state.status.phase.clone(),
+            status_text: state.status.status_text.clone(),
+            current_task: state.status.current_task.clone(),
+            progress: state.status.progress,
+            total: state.status.total,
+            elapsed_seconds: state.status.elapsed_seconds,
+            updated_at: time::now_iso8601(),
+            machine: machine_name(),
+            events,
+            live_log_protocol: 1,
+            live_log_error: String::new(),
+            candidate_processes: state
+                .candidates
+                .iter()
+                .map(|(task_name, entry)| CandidateProcess {
+                    task: task_name.clone(),
+                    name: entry.name.clone(),
+                    pid: entry.pid as i32,
+                })
+                .collect(),
+        }
+    }
+
+    fn update(&self, apply: impl FnOnce(&mut ExecState)) -> Frame {
+        let mut state = self.state.lock().unwrap();
+        apply(&mut state);
+        self.build_status(&state)
+    }
+
+    /// 改状态并把整条 status 推给主控。
+    ///
+    /// 每次都推整条（不节流）：C# 那边也是每处 `Update` 就重写整个 `status.json`，
+    /// 主控读到的语义完全一致。真正高频的是 `log`，它走独立通道。
+    fn push_status(&self, apply: impl FnOnce(&mut ExecState)) {
+        let frame = self.update(apply);
+        let _ = self.tx.send(frame);
+    }
+
+    fn raise_status(&self, text: &str) {
+        self.push_status(|state| state.status.status_text = text.to_string());
+    }
+
+    fn raise_progress(&self, current: i32, total: i32) {
+        self.push_status(|state| {
+            state.status.progress = current;
+            state.status.total = total;
+        });
+    }
+
+    fn raise_task_started(&self, name: &str, index: i32, total: i32) {
+        self.push_status(|state| {
+            state.status.current_task = name.to_string();
+            state.status.progress = index;
+            state.status.total = total;
+            state.status.elapsed_seconds = 0;
+        });
+    }
+
+    fn raise_elapsed(&self, seconds: i32) {
+        self.push_status(|state| {
+            // 任务切换时 ScriptRunner 会把计时归零（RaiseElapsed(0)），脉搏也要跟着重置，
+            // 否则新任务的脉搏要等很久才会出现。
+            if seconds < state.status.elapsed_seconds {
+                state.pulse_second = 0;
+            }
+            state.status.elapsed_seconds = seconds;
+
+            // 【脉搏】运行期间每 60 秒回一条事件。没有它，主控在任务执行期间只能
+            // 看到一个静止的"运行中"，判断不出是还在跑还是已经卡死。
+            if seconds - state.pulse_second >= PULSE_INTERVAL_SECONDS {
+                state.pulse_second = seconds;
+                let name = if state.status.current_task.is_empty() {
+                    "（未知任务）".to_string()
+                } else {
+                    state.status.current_task.clone()
+                };
+                let message = format!("仍在运行，已耗时 {}", time::format_seconds(seconds as i64));
+                let index = state.status.progress;
+                let total = state.status.total;
+                push_event(state, "log", &message, &name, index, total, seconds, false);
+            }
+        });
+    }
+
+    fn raise_task_completed(
+        &self,
+        name: &str,
+        index: i32,
+        total: i32,
+        elapsed: i32,
+        status: &str,
+        abnormal: bool,
+    ) {
+        self.push_status(|state| {
+            let message = format!("{status}（{}）", time::format_seconds(elapsed as i64));
+            push_event(state, "task_done", &message, name, index, total, elapsed, abnormal);
+            state.status.progress = index;
+            state.status.total = total;
+        });
+    }
+
+    /// 关键节点事件（`finished` / `log` 等）。消息为空时只改状态版本文案。
+    fn append_event(&self, kind: &str, message: &str, abnormal: bool) {
+        self.push_status(|state| {
+            let index = state.status.progress;
+            let total = state.status.total;
+            let elapsed = state.status.elapsed_seconds;
+            let task_name = state.status.current_task.clone();
+            push_event(state, kind, message, &task_name, index, total, elapsed, abnormal);
+        });
+    }
+
+    fn log(&self, text: &str) {
+        self.log.line(text);
+
+        // 只有关键节点进事件流，避免把上千行日志塞进 status。
+        if text.contains("已超时") || text.contains("启动失败") || text.contains("异常") {
+            self.append_event("log", text, false);
+        }
+    }
+
+    fn mark_task_error(&self, message: &str) {
+        self.state.lock().unwrap().had_error = true;
+        self.append_event("log", message, true);
+    }
+
+    fn had_error(&self) -> bool { self.state.lock().unwrap().had_error }
+
+    // ---------------- 主循环 ----------------
+
+    pub fn run(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
+        let queue = task::plan(tasks);
+        let total = queue.len() as i32;
+
+        self.push_status(|state| {
+            state.status.phase = "running".to_string();
+            state.status.status_text = "已接管指令，准备执行".to_string();
+            state.status.total = total;
+            state.status.progress = 0;
+        });
+
+        if total == 0 {
+            let message = "没有启用的任务，执行结束。";
+            self.log(message);
+            self.raise_status("已完成");
+            self.append_event("finished", message, false);
+            return self.finish(false, "没有可执行的任务");
+        }
+
+        self.log(&format!("开始执行任务队列，共 {total} 个启用任务。"));
+        self.raise_progress(0, total);
+
+        let mut stopped = false;
+        let mut index = 0usize;
+
+        while index < queue.len() {
+            if self.stop.is_stopped() {
+                stopped = true;
+                self.log("检测到停止请求，后续任务不再执行。");
+                break;
+            }
+
+            let task = &queue[index];
+            let group_name = task.concurrent_group.trim().to_string();
+
+            if !group_name.is_empty() {
+                let mut group: Vec<&TaskSpec> = vec![task];
+                let mut next = index + 1;
+                while next < queue.len() && queue[next].concurrent_group.trim() == group_name {
+                    group.push(&queue[next]);
+                    next += 1;
+                }
+
+                self.raise_progress(index as i32 + 1, total);
+                self.raise_status("并发运行中");
+                self.raise_elapsed(0);
+
+                let outcome = self.run_concurrent_group(&group_name, &group, index as i32 + 1, total);
+                index = next;
+
+                if outcome != RunOutcome::Continue {
+                    stopped = true;
+                    break;
+                }
+            } else {
+                self.raise_progress(index as i32 + 1, total);
+                self.raise_task_started(&task.display_name(), index as i32 + 1, total);
+                self.raise_status("运行中");
+                self.raise_elapsed(0);
+
+                let outcome = self.run_one_task(task, index as i32 + 1, total);
+                index += 1;
+
+                if outcome != RunOutcome::Continue {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if stopped {
+            // 统一收尾必须在清空登记表之前：常规停止在「启动确认被停止打断」那条路上
+            // 只放弃等待、不做清理，这里不兜就会留下"点了停止，游戏还在跑"。
+            self.cleanup_for_stop();
+            self.raise_status("已停止");
+            self.log("任务队列已停止。");
+            return self.finish(true, "已停止（本轮未跑完）");
+        }
+
+        let had_error = self.had_error();
+        if had_error {
+            self.raise_status("已完成（有异常）");
+            self.raise_progress(total, total);
+            self.log("任务队列执行结束，但存在启动失败、脚本缺失、超时强退等异常。");
+        } else {
+            self.raise_status("已完成");
+            self.raise_progress(total, total);
+            self.log("所有任务执行完成。");
+        }
+
+        if self.config.shutdown_after_done {
+            let delay = if self.config.shutdown_delay_seconds == 0 {
+                60
+            } else {
+                self.config.shutdown_delay_seconds
+            };
+            let delay = delay.max(1);
+            self.log(&format!("已启用自动关机，{delay} 秒后关机（可在目标会话执行 shutdown /a 取消）。"));
+            schedule_shutdown(delay);
+        } else {
+            self.log("未启用自动关机。");
+        }
+
+        // 停止不是异常：只有真异常（启动失败 / 脚本缺失 / 超时强退）才把整轮写成有异常。
+        let summary = if had_error { "已完成（有异常）" } else { "全部任务已完成" };
+        self.finish(false, summary)
+    }
+
+    fn finish(&self, stopped: bool, summary: &str) -> RunSummary {
+        let session_finish = self.state.lock().unwrap().session_finish;
+        let had_error = self.had_error();
+
+        // 终态先发，调用方随后才做会话处置（协议 3.9：不能等原生回调）。
+        self.push_status(|state| {
+            state.status.phase = "done".to_string();
+            state.status.status_text = summary.to_string();
+            state.status.current_task = String::new();
+        });
+        self.append_event("finished", summary, had_error);
+
+        if session_finish != finish_mode::KEEP {
+            self.log(&format!("[收尾] 本通道任务已结束，按收尾任务配置执行：{}。",
+                finish_mode::describe(session_finish)));
+        }
+
+        RunSummary { stopped, had_error, summary: summary.to_string(), session_finish }
+    }
+
+    // ---------------- 并发组 ----------------
+
+    fn run_concurrent_group(
+        self: &Arc<Self>,
+        group_name: &str,
+        group: &[&TaskSpec],
+        start_index: i32,
+        total: i32,
+    ) -> RunOutcome {
+        let policy = concurrent_policy::normalize(&group[0].concurrent_policy);
+        self.log(&format!("开始并发组「{group_name}」，共 {} 个任务，策略：{}。",
+            group.len(), concurrent_policy::label(policy)));
+        self.raise_task_started(&format!("并发组：{group_name}"), start_index, total);
+
+        let wait_first = policy == concurrent_policy::WAIT_FIRST;
+        if wait_first {
+            self.log(&format!(
+                "并发组「{group_name}」采用只等待组首任务策略；组首任务完成后会继续后续队列，其它同组任务可能仍在运行。"));
+        }
+
+        let outcomes: Arc<Mutex<Vec<(usize, RunOutcome)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+
+        for (offset, task) in group.iter().enumerate() {
+            if self.stop.is_stopped() {
+                return RunOutcome::StopRequested;
+            }
+
+            let runner = Arc::clone(self);
+            let outcomes = Arc::clone(&outcomes);
+            let task = (*task).clone();
+            let index = start_index + offset as i32;
+
+            handles.push(std::thread::spawn(move || {
+                let outcome = runner.run_one_task(&task, index, total);
+                if let Ok(mut list) = outcomes.lock() {
+                    list.push((offset, outcome));
+                }
+            }));
+
+            // 组内逐个起，留 200ms 让前一个先把进程拉起来：同时启动多个启动器
+            // 会撞窗口类 / 单实例锁，C# 侧也是同样的节拍。
+            if self.stop.wait(Duration::from_millis(200)) {
+                return RunOutcome::StopRequested;
+            }
+        }
+
+        if wait_first {
+            // 只等组首：其余任务继续在后台跑，不阻塞后续队列。
+            // 这里**不能**用 thread::scope —— 它会等所有线程结束，"只等组首"就没了。
+            if let Some(first) = handles.into_iter().next() {
+                let _ = first.join();
+            }
+
+            self.log(&format!("并发组「{group_name}」组首任务已完成，继续后续队列。"));
+            let first_outcome = outcomes
+                .lock()
+                .ok()
+                .and_then(|list| list.iter().find(|(offset, _)| *offset == 0).map(|(_, outcome)| *outcome));
+            return first_outcome.unwrap_or(RunOutcome::Continue);
+        }
+
+        loop {
+            if self.stop.is_stopped() {
+                return RunOutcome::StopRequested;
+            }
+            let done = outcomes.lock().map(|list| list.len()).unwrap_or(0);
+            if done >= group.len() {
+                break;
+            }
+            self.stop.wait(Duration::from_millis(250));
+        }
+
+        let stop_all = outcomes
+            .lock()
+            .map(|list| list.iter().any(|(_, outcome)| *outcome != RunOutcome::Continue))
+            .unwrap_or(false);
+
+        if stop_all {
+            return RunOutcome::StopAll;
+        }
+
+        self.log(&format!("并发组「{group_name}」全部任务已完成。"));
+        RunOutcome::Continue
+    }
+
+    // ---------------- 单任务 ----------------
+
+    fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+        // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
+        let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
+        let outcome = self.run_one_task_core(task, index, total);
+        self.record_candidates(task, &before);
+        outcome
+    }
+
+    fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+        if task.is_wait() {
+            return self.run_wait_task(task, index, total);
+        }
+
+        if task.is_finish() {
+            return self.run_finish_task(task, index, total);
+        }
+
+        let name = task.display_name();
+        let script_text = task.script_path.trim().to_string();
+        let timeout_seconds = task.timeout_seconds();
+
+        self.log(&format!("开始执行任务：{name}"));
+        self.log(&session_marker(&name, "START"));
+        self.log(&format!("脚本路径：{script_text}"));
+        if task.use_args && !task.args.trim().is_empty() {
+            self.log(&format!("启动参数：{}", task.args.trim()));
+        }
+
+        let monitor_spec = monitor::build(task);
+        let fire_and_continue = wait_mode::normalize(&task.wait_mode) == wait_mode::FIRE_AND_CONTINUE;
+
+        if fire_and_continue {
+            self.log("等待模式：启动后不等待；此任务启动成功后会立即进入后续任务。");
+        } else {
+            self.log(&format!(
+                "监控模式：{}。监控目标出现后开始等待，连续消失 {} 秒后继续下一个任务；超时仅作为兜底。",
+                monitor_spec.describe(), MONITOR_ABSENT_GRACE_SECONDS as i32));
+        }
+
+        if !task.concurrent_group.trim().is_empty() {
+            self.log(&format!("并发组：{}，组策略：{}",
+                task.concurrent_group.trim(), concurrent_policy::label(&task.concurrent_policy)));
+        }
+
+        if script_text.is_empty() {
+            let message = format!("任务「{name}」脚本路径为空，已跳过。");
+            self.log(&message);
+            self.mark_task_error(&message);
+            self.raise_task_completed(&name, index, total, 0, "脚本路径为空，已跳过", true);
+            return RunOutcome::Continue;
+        }
+
+        let script_path = match expand_path(&script_text) {
+            Some(path) => path,
+            None => {
+                let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
+                self.log(&message);
+                self.mark_task_error(&message);
+                self.raise_task_completed(&name, index, total, 0, "脚本路径非法，已跳过", true);
+                return RunOutcome::Continue;
+            }
+        };
+
+        if !std::path::Path::new(&script_path).exists() {
+            let message = format!("任务「{name}」脚本不存在，已跳过：{script_path}");
+            self.log(&message);
+            self.mark_task_error(&message);
+            self.raise_task_completed(&name, index, total, 0, "脚本不存在，已跳过", true);
+            return RunOutcome::Continue;
+        }
+
+        let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
+                self.log(&message);
+                self.mark_task_error(&message);
+                self.raise_task_completed(&name, index, total, 0, "构建启动命令失败，已跳过", true);
+                return RunOutcome::Continue;
+            }
+        };
+
+        let working_directory = std::path::Path::new(&script_path)
+            .parent()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let owner = match proc::start_process(&file_name, &arguments, &working_directory) {
+            Ok(owner) => owner,
+            Err(error) => {
+                let message = match &error {
+                    // 740：目标要求管理员而自己不是。必须写明原因，否则日志看起来像"莫名其妙启动失败"。
+                    proc::StartError::NeedElevation(_) => format!(
+                        "任务「{name}」启动失败，已跳过：目标要求管理员权限（WinError 740），\
+                         而当前代理未以管理员身份运行。请给代理开启提权，或用 runas 手动启动一次。"),
+                    other => format!("任务「{name}」启动失败，已跳过：{other}"),
+                };
+                self.log(&message);
+                self.mark_task_error(&message);
+                self.raise_task_completed(&name, index, total, 0, "启动失败，已跳过", true);
+                return RunOutcome::Continue;
+            }
+        };
+
+        let pid = owner.pid();
+        let process_names = process_names_for(task, &script_path);
+        self.track(owner, pid, process_names.clone(), &name);
+
+        self.log(&format!("任务「{name}」已启动，PID：{pid}"));
+        if !process_names.is_empty() {
+            self.log(&format!("已登记可强制结束的同名进程：{}", process_names.join(", ")));
+        }
+
+        let started = Instant::now();
+
+        if !self.confirm_launch_success(task, pid, &name, started, &monitor_spec) {
+            if self.stop.is_stopped() {
+                // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
+                // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
+                self.log(&format!("任务「{name}」在启动确认阶段被停止请求打断，交给统一收尾清理。"));
+                return RunOutcome::StopRequested;
+            }
+
+            self.untrack(pid);
+            let elapsed = started.elapsed().as_secs() as i32;
+            self.raise_task_completed(&name, index, total, elapsed, "启动失败或提前退出", true);
+            return RunOutcome::Continue;
+        }
+
+        if fire_and_continue {
+            self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
+            self.untrack(pid);
+            self.raise_task_completed(&name, index, total, 0, "已启动（启动后不等待）", false);
+            return RunOutcome::Continue;
+        }
+
+        if task.confirm_enter_delay_seconds > 0 {
+            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
+        }
+
+        let mut last_emit_second = -1;
+        let mut monitor_seen = false;
+        let mut monitor_wait_logged = false;
+        let mut monitor_absent_since: Option<f64> = None;
+        let mut last_sweep = started.elapsed();
+
+        loop {
+            if self.stop.is_stopped() {
+                self.log(&format!("任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。"));
+                self.cleanup_for_stop();
+                return RunOutcome::StopRequested;
+            }
+
+            let exit_code = self.poll_tracked(pid);
+            let now = started.elapsed().as_secs_f64();
+
+            if (started.elapsed() - last_sweep).as_secs_f64() >= DESCENDANT_SWEEP_SECONDS {
+                last_sweep = started.elapsed();
+                self.learn_script_descendants(&[pid]);
+            }
+
+            match monitor_spec.kind {
+                monitor::MonitorKind::Window
+                | monitor::MonitorKind::Process
+                | monitor::MonitorKind::Cmdline => {
+                    let hit = monitor_spec.present();
+                    let label = monitor_spec.label;
+
+                    match hit {
+                        Some(keyword) => {
+                            monitor_absent_since = None;
+                            if !monitor_seen {
+                                monitor_seen = true;
+                                self.log(&format!("检测到{label}「{keyword}」，现在开始等待它消失。"));
+                                self.learn_monitor_image_names(task);
+                            }
+                        }
+                        None if monitor_seen => {
+                            if monitor_absent_since.is_none() {
+                                monitor_absent_since = Some(now);
+                                self.log(&format!(
+                                    "{label}暂时消失，开始 {} 秒确认，避免更新/闪退造成误判。",
+                                    MONITOR_ABSENT_GRACE_SECONDS as i32));
+                            } else if now - monitor_absent_since.unwrap_or(now) >= MONITOR_ABSENT_GRACE_SECONDS {
+                                return self.finish_task_with_log(
+                                    task, pid, &name, index, total, started,
+                                    &format!("{label}已连续消失 {} 秒", MONITOR_ABSENT_GRACE_SECONDS as i32),
+                                    false);
+                            }
+                        }
+                        None => {
+                            if exit_code.is_some() {
+                                if !monitor_wait_logged {
+                                    monitor_wait_logged = true;
+                                    self.log(&format!(
+                                        "直接启动进程已结束，仍在等待{label}出现：{}。",
+                                        monitor_spec.keywords.join(", ")));
+                                }
+
+                                if now >= MONITOR_DETECT_DEADLINE_SECONDS {
+                                    let keywords = monitor_spec.keywords.join(", ");
+                                    let message = format!(
+                                        "直接进程已结束，{} 秒内未检测到{label}「{keywords}」，按提醒处理：可能是配置不匹配",
+                                        MONITOR_DETECT_DEADLINE_SECONDS as i32);
+                                    self.log(&message);
+                                    return self.finish_task_with_log(
+                                        task, pid, &name, index, total, started, &message, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                monitor::MonitorKind::Direct => {
+                    if let Some(code) = exit_code {
+                        return self.finish_task_with_log(
+                            task, pid, &name, index, total, started,
+                            &format!("正常结束，退出码：{code}"), false);
+                    }
+                }
+            }
+
+            let elapsed = now as i32;
+            if elapsed != last_emit_second {
+                last_emit_second = elapsed;
+                self.raise_elapsed(elapsed);
+            }
+
+            if timeout_seconds > 0 && elapsed >= timeout_seconds {
+                self.raise_status("超时处理中");
+                let timeout_message = format!(
+                    "任务「{name}」已超时，最大运行时间：{} 分钟，超时处理方式：{}。",
+                    task.timeout_minutes, timeout_action::label(&task.timeout_action));
+                self.log(&timeout_message);
+
+                let outcome = self.handle_timeout(task, pid, &name);
+                self.mark_task_error(&timeout_message);
+                self.raise_task_completed(&name, index, total, elapsed,
+                    &format!("超时处理：{}", timeout_action::label(&task.timeout_action)), true);
+                return outcome;
+            }
+
+            self.stop.wait(Duration::from_millis(POLL_MILLIS));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_task_with_log(
+        &self,
+        _task: &TaskSpec,
+        pid: u32,
+        name: &str,
+        index: i32,
+        total: i32,
+        started: Instant,
+        status: &str,
+        abnormal: bool,
+    ) -> RunOutcome {
+        let elapsed = started.elapsed().as_secs() as i32;
+        self.raise_elapsed(elapsed);
+        self.log(&session_marker(name, "END"));
+        self.log(&format!("任务「{name}」{status}，耗时：{}。", time::format_seconds(elapsed as i64)));
+        self.untrack(pid);
+        self.raise_task_completed(name, index, total, elapsed, status, abnormal);
+        RunOutcome::Continue
+    }
+
+    fn confirm_launch_success(
+        &self,
+        task: &TaskSpec,
+        pid: u32,
+        name: &str,
+        started: Instant,
+        monitor_spec: &MonitorSpec,
+    ) -> bool {
+        while started.elapsed().as_secs_f64() < LAUNCH_CONFIRM_SECONDS {
+            if self.stop.is_stopped() {
+                return false;
+            }
+
+            if let Some(exit_code) = self.poll_tracked(pid) {
+                if let Some(keyword) = monitor_spec.present() {
+                    self.log(&format!(
+                        "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定启动成功。",
+                        monitor_spec.label));
+                    return true;
+                }
+
+                // 直接进程秒退 ≠ 启动失败：提权重启（runas 后原进程带 553 退出）、
+                // 单实例转发都会让原进程立刻退出、由新进程接手。
+                if self.try_confirm_relay_launch(task, name, started, monitor_spec) {
+                    return true;
+                }
+
+                let message = format!(
+                    "工作出现了问题！！！任务「{name}」运行出现问题或者提前退出了，退出码：{exit_code}。");
+                self.log(&message);
+                self.mark_task_error(&message);
+                return false;
+            }
+
+            self.stop.wait(Duration::from_millis(200));
+        }
+
+        self.log(&format!("任务「{name}」启动确认通过：进程稳定运行超过 {} 秒。",
+            LAUNCH_CONFIRM_SECONDS as i32));
+        true
+    }
+
+    fn try_confirm_relay_launch(
+        &self,
+        task: &TaskSpec,
+        name: &str,
+        started: Instant,
+        monitor_spec: &MonitorSpec,
+    ) -> bool {
+        if monitor_spec.is_direct() {
+            return false;
+        }
+
+        let mut relay_names = process_names_for(task, task.script_path.trim());
+        if relay_names.is_empty() {
+            if let Some(stem) = std::path::Path::new(task.script_path.trim()).file_stem() {
+                relay_names.push(stem.to_string_lossy().to_string());
+            }
+        }
+
+        while started.elapsed().as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
+            if self.stop.is_stopped() {
+                return false;
+            }
+
+            if let Some(keyword) = monitor_spec.present() {
+                self.log(&format!(
+                    "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定为提权/单实例接力成功。",
+                    monitor_spec.label));
+                return true;
+            }
+
+            for candidate in &relay_names {
+                if proc::is_process_name_running(candidate) {
+                    self.log(&format!(
+                        "任务「{name}」直接进程已退出，但检测到同名进程「{candidate}」在运行，判定为提权/单实例接力成功。"));
+                    return true;
+                }
+            }
+
+            self.stop.wait(Duration::from_millis(300));
+        }
+
+        false
+    }
+
+    // ---------------- 等待 / 收尾任务 ----------------
+
+    fn run_wait_task(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+        let name = task.display_name();
+        let seconds = task.wait_seconds.clamp(0, 3600);
+
+        self.log(&format!("开始执行任务：{name}（等待任务）"));
+        self.log(&session_marker(&name, "START"));
+
+        if self.config.pre_wait_done_for_order > 0
+            && task.order == self.config.pre_wait_done_for_order
+        {
+            self.log("[等待] 本条已在通道连接前等待过，跳过重复等待。");
+            self.raise_task_completed(&name, index, total, 0, "已在连接前等待", false);
+            return RunOutcome::Continue;
+        }
+
+        if task.is_before_connect() {
+            self.log("[等待] 配置为「连接前」，但本次未在连接前执行（不是本通道首条，或主控端未安排），按队列内等待处理。");
+        }
+
+        if seconds <= 0 {
+            self.log("[等待] 时长为 0，不等待。");
+            self.raise_task_completed(&name, index, total, 0, "未设置等待时长", false);
+            return RunOutcome::Continue;
+        }
+
+        self.log(&format!("[等待] 等待 {seconds} 秒。"));
+        self.raise_status(&format!("等待 {seconds} 秒"));
+
+        let started = Instant::now();
+        // 分片等待：既让停止能立刻打断，也让耗时每秒刷一次。
+        while started.elapsed().as_secs() < seconds as u64 {
+            if self.stop.is_stopped() {
+                self.log("[等待] 等待被停止请求打断。");
+                return RunOutcome::StopRequested;
+            }
+            self.raise_elapsed(started.elapsed().as_secs() as i32);
+            self.stop.wait(Duration::from_millis(POLL_MILLIS));
+        }
+
+        if self.stop.is_stopped() {
+            self.log("[等待] 等待被停止请求打断。");
+            return RunOutcome::StopRequested;
+        }
+
+        let elapsed = started.elapsed().as_secs() as i32;
+        self.log(&format!("[等待] 等待结束，用时 {elapsed} 秒。"));
+        self.raise_task_completed(&name, index, total, elapsed, "等待完成", false);
+        RunOutcome::Continue
+    }
+
+    fn run_finish_task(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+        let name = task.display_name();
+        let action = finish_mode::normalize(&task.post_task_action);
+
+        self.log(&format!("开始执行任务：{name}（收尾任务）"));
+        self.log(&session_marker(&name, "START"));
+        self.log(&format!("[收尾] 本通道跑完后：{}。", finish_mode::describe(action)));
+
+        self.state.lock().unwrap().session_finish = action;
+
+        self.raise_task_completed(&name, index, total, 0, "已登记收尾", false);
+        RunOutcome::Continue
+    }
+
+    // ---------------- 超时 ----------------
+
+    fn handle_timeout(&self, task: &TaskSpec, pid: u32, name: &str) -> RunOutcome {
+        match timeout_action::normalize(&task.timeout_action) {
+            timeout_action::SKIP_AND_CONTINUE => {
+                self.log(&format!(
+                    "任务「{name}」超时：按照配置不结束当前脚本，直接继续下一个任务。注意：这可能导致多个脚本同时运行。"));
+                self.untrack(pid);
+                self.raise_status("运行中");
+                RunOutcome::Continue
+            }
+            timeout_action::STOP_ALL => {
+                self.log(&format!("任务「{name}」超时：正在停止全部任务，并按统一清理顺序收尾当前任务。"));
+                self.terminate_tracked_tree(pid, "超时处理");
+                self.untrack(pid);
+                RunOutcome::StopAll
+            }
+            _ => {
+                self.log(&format!(
+                    "任务「{name}」超时：正在按启动脚本进程 → 目标进程 → 游戏窗口/扩展进程顺序强制收尾，然后继续下一个任务。"));
+                self.terminate_tracked_tree(pid, "超时处理");
+                self.untrack(pid);
+                self.raise_status("运行中");
+                RunOutcome::Continue
+            }
+        }
+    }
+
+    // ---------------- 进程登记与清理 ----------------
+
+    fn track(&self, owner: ProcessOwner, pid: u32, names: Vec<String>, task: &str) {
+        self.state.lock().unwrap().tracked.push(TrackedProcess {
+            owner,
+            pid,
+            names,
+            task: task.to_string(),
+        });
+    }
+
+    fn untrack(&self, pid: u32) {
+        // Drop 会 CloseHandle，不能留在表里等最后一并释放。
+        self.state.lock().unwrap().tracked.retain(|item| item.pid != pid);
+    }
+
+    fn poll_tracked(&self, pid: u32) -> Option<i32> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .tracked
+            .iter_mut()
+            .find(|item| item.pid == pid)
+            .and_then(|item| item.owner.poll())
+    }
+
+    /// 结束一个已登记进程的整棵树（五步终止，结论靠复查）。
+    fn terminate_tracked_tree(&self, pid: u32, scope: &str) {
+        self.learn_script_descendants(&[pid]);
+
+        // 先取出句柄的地址做终止动作，再把锁放掉写日志 —— 终止要几秒，不能一直占着锁。
+        let (names, detail) = {
+            let state = self.state.lock().unwrap();
+            match state.tracked.iter().find(|item| item.pid == pid) {
+                Some(item) => {
+                    let names = item.names.join(", ");
+                    let result = item.owner.terminate_tree();
+                    (names, result.detail)
+                }
+                None => (String::new(), "进程已不在登记表".to_string()),
+            }
+        };
+        self.log(&format!("{scope}：正在终止脚本进程 PID {pid}（{names}）；{detail}"));
+
+        // 紧接着收脚本进程派生的后代 —— 它才是"真正干活的引擎"，
+        // 留到后面收等于白给了一个把游戏重新拉起来的时间窗。
+        let descendants = self.state.lock().unwrap().descendants.clone();
+        let mut killed = 0usize;
+        for item in &descendants {
+            if is_shared_host(&item.name) {
+                // 它们会随宿主退出，单独结束每个要白等约 2 秒。
+                continue;
+            }
+            let result = proc::terminate_process_tree(item.pid);
+            if result.ok {
+                killed += 1;
+            } else {
+                self.log(&format!("{scope}：后代 {} 未能清干净：{}", item.display(), result.detail));
+            }
+        }
+
+        if killed > 0 {
+            self.log(&format!("{scope}：已清理脚本后代 {killed} 个。"));
+        }
+        self.state.lock().unwrap().descendants.clear();
+    }
+
+    /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名。
+    fn cleanup_for_stop(&self) {
+        let pids: Vec<u32> = self.state.lock().unwrap().tracked.iter().map(|item| item.pid).collect();
+        for pid in pids {
+            self.terminate_tracked_tree(pid, "停止执行");
+            self.untrack(pid);
+        }
+
+        // 已登记但没进程句柄的后代（中间层早退，句柄已经没有了）
+        let leftovers: Vec<SnapshotEntry> = self.state.lock().unwrap().descendants.clone();
+        let mut killed = 0usize;
+        for item in &leftovers {
+            if is_shared_host(&item.name) {
+                continue;
+            }
+            let result = proc::terminate_process_tree(item.pid);
+            if result.ok {
+                killed += 1;
+            } else {
+                self.log(&format!("停止执行：后代 {} 未能清干净：{}", item.display(), result.detail));
+            }
+        }
+        if !leftovers.is_empty() {
+            self.state.lock().unwrap().descendants.clear();
+        }
+        if killed > 0 {
+            self.log(&format!("停止执行：已清理脚本后代 {killed} 个。"));
+        }
+
+        // 配置里常写中文窗口标题，而真实镜像名是英文 —— 监控命中时学到的名字最可靠。
+        let learned: Vec<String> = self.state.lock().unwrap().learned_images.iter().cloned().collect();
+        for name in learned {
+            if !proc::is_process_name_running(&name) {
+                continue;
+            }
+            for item in proc::snapshot_processes() {
+                if !proc::bare_image_name(&item.name).eq_ignore_ascii_case(&proc::bare_image_name(&name)) {
+                    continue;
+                }
+                let result = proc::terminate_process_tree(item.pid);
+                if !result.ok {
+                    self.log(&format!("停止执行：{name}（PID {}）未能清干净：{}", item.pid, result.detail));
+                }
+            }
+        }
+    }
+
+    /// 增量登记脚本后代。中间层（启动器）拉起游戏后自己就退了，
+    /// 等按停止时它早不在进程表里，所以必须在执行期间反复爬。
+    fn learn_script_descendants(&self, extra_roots: &[u32]) {
+        let snapshot = proc::snapshot_processes();
+        if snapshot.is_empty() {
+            return;
+        }
+
+        let mut roots: Vec<u32> = extra_roots.to_vec();
+        {
+            let state = self.state.lock().unwrap();
+            roots.extend(state.tracked.iter().map(|item| item.pid));
+            roots.extend(state.descendants.iter().map(|item| item.pid));
+        }
+        roots.sort_unstable();
+        roots.dedup();
+
+        let mut known: HashSet<u32> = {
+            let state = self.state.lock().unwrap();
+            state.descendants.iter().map(|item| item.pid).collect()
+        };
+        known.extend(roots.iter().copied());
+
+        let mut fresh: Vec<SnapshotEntry> = Vec::new();
+        for root in &roots {
+            for item in proc::descendants_of(*root, &snapshot) {
+                if known.insert(item.pid) {
+                    fresh.push(item);
+                }
+            }
+        }
+
+        if fresh.is_empty() {
+            return;
+        }
+
+        let names: Vec<String> = fresh.iter().map(|item| item.display()).collect();
+        self.state.lock().unwrap().descendants.extend(fresh);
+        self.log(&format!("已登记脚本后代 {} 个：{}", names.len(), names.join("、")));
+    }
+
+    /// 监控命中时目标真的起来了，此刻它的真实镜像名可查 —— 记下来，停止时按它清理。
+    ///
+    /// 只有窗口关键词才有反查入口（靠窗口标题找 PID 必须先有标题片段）；
+    /// 配置里常写「原神」这种中文标题，而真实镜像名是 `YuanShen`，按名字杀注定打不中。
+    fn learn_monitor_image_names(&self, task: &TaskSpec) {
+        if task.window_keywords.is_empty() {
+            return;
+        }
+
+        let snapshot = proc::snapshot_processes();
+        let mut learned: Vec<String> = Vec::new();
+
+        for keyword in &task.window_keywords {
+            for pid in monitor::window_pids_by_keyword(keyword) {
+                let Some(item) = snapshot.iter().find(|item| item.pid == pid) else { continue };
+                let bare = proc::bare_image_name(&item.name);
+                if bare.is_empty() || learned.iter().any(|known| known.eq_ignore_ascii_case(&bare)) {
+                    continue;
+                }
+                learned.push(bare);
+            }
+        }
+
+        if learned.is_empty() {
+            return;
+        }
+
+        {
+            let mut state = self.state.lock().unwrap();
+            state.learned_images.extend(learned.iter().cloned());
+        }
+        self.log(&format!("已记下监控命中的真实进程名：{} —— 停止时按它清理与复查，不再依赖窗口标题。",
+            learned.join("、")));
+    }
+
+    // ---------------- 候选进程 ----------------
+
+    /// 只记录、不写配置：这些名字会被拿去填「游戏进程」，而那一栏是按名全局匹配杀进程的。
+    fn record_candidates(&self, task: &TaskSpec, before: &HashSet<u32>) {
+        if before.is_empty() {
+            // 开工前拍不到快照（系统受限），此时"差集"就是全量进程表 —— 宁可没有候选。
+            return;
+        }
+
+        let after = proc::snapshot_processes();
+        if after.is_empty() {
+            return;
+        }
+
+        let mut excluded: HashSet<u32> = {
+            let state = self.state.lock().unwrap();
+            let mut set: HashSet<u32> = state.tracked.iter().map(|item| item.pid).collect();
+            set.extend(state.descendants.iter().map(|item| item.pid));
+            set
+        };
+
+        let tool_names: HashSet<String> = process_names_for(task, task.script_path.trim())
+            .into_iter()
+            .map(|name| proc::bare_image_name(&name).to_lowercase())
+            .collect();
+
+        let mut picked: Vec<SnapshotEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for item in after {
+            if item.pid == 0 || before.contains(&item.pid) || excluded.contains(&item.pid) {
+                continue;
+            }
+
+            let bare = proc::bare_image_name(&item.name);
+            let lower = bare.to_lowercase();
+            if bare.is_empty()
+                || is_blocked_candidate(&lower)
+                || tool_names.contains(&lower)
+                || !seen.insert(lower)
+            {
+                continue;
+            }
+
+            picked.push(item);
+            if picked.len() >= CANDIDATE_LIMIT {
+                break;
+            }
+        }
+
+        excluded.clear();
+        if picked.is_empty() {
+            return;
+        }
+
+        let names: Vec<String> = picked.iter().map(|item| item.name.clone()).collect();
+        let task_name = task.display_name();
+        {
+            let mut state = self.state.lock().unwrap();
+            for item in picked {
+                state.candidates.push((task_name.clone(), item));
+            }
+        }
+
+        self.log(&format!("本次运行新出现 {} 个进程，可作为「游戏进程」候选：{}",
+            names.len(), names.join("、")));
+    }
+
+    // ---------------- 自动回车 ----------------
+
+    /// 启动确认框出现后按一次回车。
+    ///
+    /// 用可取消等待代替 sleep：用户点停止时这条定时任务不该还赖在原处，
+    /// 更不该在停止之后往别人的窗口里送一个回车。
+    fn schedule_press_enter(&self, delay_seconds: i32, task_name: &str) {
+        let stop = Arc::clone(&self.stop);
+        let log = Arc::clone(&self.log);
+        let task_name = task_name.to_string();
+
+        std::thread::spawn(move || {
+            if stop.wait(Duration::from_secs(delay_seconds.max(0) as u64)) {
+                return;
+            }
+            press_enter();
+            log.line(&format!("任务「{task_name}」已按配置在 {delay_seconds} 秒后发送一次回车。"));
+        });
+    }
+}
+
+// ---------------- 辅助 ----------------
+
+fn machine_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// 公共宿主：它们随宿主进程一起退出，逐个 `taskkill` 每个要白等约 2 秒。
+fn is_shared_host(image_name: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "conhost", "msedgewebview2", "werfault", "runtimebroker",
+        "dllhost", "taskhostw", "sihost", "ctfmon",
+        "textinputhost", "applicationframehost", "searchapp",
+        "startmenuexperiencehost", "shellexperiencehost",
+        "backgroundtaskhost", "wmiprvse", "dwm",
+    ];
+    let bare = proc::bare_image_name(image_name);
+    HOSTS.iter().any(|name| name.eq_ignore_ascii_case(&bare))
+}
+
+fn session_marker(task_name: &str, marker: &str) -> String {
+    format!("===== SESSION {} : {task_name} =====", marker.trim().to_uppercase())
+}
+
+fn push_event(
+    state: &mut ExecState,
+    kind: &str,
+    message: &str,
+    task_name: &str,
+    index: i32,
+    total: i32,
+    elapsed_seconds: i32,
+    abnormal: bool,
+) {
+    let seq = state.status.events.last().map(|event| event.seq + 1).unwrap_or(1);
+    state.status.events.push(TaskEvent {
+        seq,
+        kind: kind.to_string(),
+        time: time::now_hhmmss(),
+        task_name: task_name.to_string(),
+        message: message.to_string(),
+        index,
+        total,
+        elapsed_seconds,
+        is_abnormal: abnormal,
+    });
+
+    if state.status.events.len() > EVENT_LIMIT {
+        let overflow = state.status.events.len() - EVENT_LIMIT;
+        state.status.events.drain(0..overflow);
+    }
+}
+
+/// 展开 `%VAR%`（任务配置里的脚本路径常这么写）。
+fn expand_path(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut result = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                if name.is_empty() {
+                    result.push('%');
+                    rest = &after[0..];
+                    continue;
+                }
+                match std::env::var(name) {
+                    Ok(value) => result.push_str(&value),
+                    // 变量不存在就原样保留，与 .NET 的 ExpandEnvironmentVariables 一致。
+                    Err(_) => {
+                        result.push('%');
+                        result.push_str(name);
+                        result.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                result.push('%');
+                rest = after;
+            }
+        }
+    }
+    result.push_str(rest);
+
+    Some(result)
+}
+
+/// 脚本 → (可执行文件, 参数)。
+///
+/// `.bat` / `.cmd` 必须经 `cmd /d /c`，`.py` 走 `python`：直接 CreateProcess 一个
+/// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
+fn build_command(script_path: &str, use_args: bool, args: &str) -> Result<(String, String), String> {
+    let arg_text = if use_args { args.trim() } else { "" };
+    let extension = std::path::Path::new(script_path)
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let extra = split_arguments(arg_text);
+
+    match extension.as_str() {
+        "bat" | "cmd" => {
+            let mut parts = vec!["/d".to_string(), "/c".to_string(), script_path.to_string()];
+            parts.extend(extra);
+            Ok(("cmd.exe".to_string(), quote_join(&parts)))
+        }
+        "py" => {
+            let python = std::env::var("AUTO_DAILY_PYTHON").unwrap_or_else(|_| "python".to_string());
+            let mut parts = vec![script_path.to_string()];
+            parts.extend(extra);
+            Ok((python, quote_join(&parts)))
+        }
+        _ => Ok((script_path.to_string(), quote_join(&extra))),
+    }
+}
+
+fn quote_join(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| {
+            if part.is_empty() {
+                "\"\"".to_string()
+            } else if part.contains(' ') || part.contains('\t') || part.contains('"') {
+                format!("\"{}\"", part.replace('"', "\\\""))
+            } else {
+                part.clone()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// 参数切分：与 `CommandLine.Split` 同口径（Windows 风格，保留引号内空格）。
+fn split_arguments(text: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    result.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
+/// 任务要按名字清理时用哪些镜像名。
+fn process_names_for(task: &TaskSpec, script_path: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+
+    let push = |names: &mut Vec<String>, value: &str| {
+        let text = value.trim();
+        if text.is_empty() {
+            return;
+        }
+        let bare = proc::bare_image_name(text);
+        if bare.is_empty() {
+            return;
+        }
+        if !names.iter().any(|known: &String| known.eq_ignore_ascii_case(&bare)) {
+            names.push(bare);
+        }
+    };
+
+    if !script_path.trim().is_empty() {
+        if let Some(stem) = std::path::Path::new(script_path.trim()).file_stem() {
+            push(&mut names, &stem.to_string_lossy());
+        }
+    }
+
+    push(&mut names, &task.launcher_process);
+    push(&mut names, &task.main_process);
+    push(&mut names, &task.game_process);
+    for keyword in &task.process_keywords {
+        push(&mut names, keyword);
+    }
+
+    names
+}
+
+/// 出现在候选里只会误导用户的进程名：系统/公共宿主、以及本程序自己。
+fn is_blocked_candidate(bare_lower: &str) -> bool {
+    const BLOCKLIST: &[&str] = &[
+        // 内核 / 会话宿主
+        "system", "idle", "smss", "csrss", "wininit", "winlogon",
+        "services", "lsass", "svchost", "fontdrvhost", "dwm",
+        // 桌面外壳与交互宿主
+        "explorer", "sihost", "ctfmon", "conhost", "dllhost",
+        "runtimebroker", "taskhostw", "searchapp", "startmenuexperiencehost",
+        "shellexperiencehost", "backgroundtaskhost", "applicationframehost",
+        "textinputhost", "werfault", "wmiprvse", "taskmgr",
+        // 本程序自己
+        "yomori", "yomori.agent", "msedgewebview2",
+        // 运行时与脚本宿主
+        "cmd", "powershell", "pwsh", "python", "pythonw",
+        "node", "java", "javaw", "dotnet",
+        // 系统服务
+        "rtkauduservice64", "searchprotocolhost", "searchfilterhost",
+        "searchindexer", "sppsvc", "spoolsv", "audiodg",
+        "msmpeng", "securityhealthservice", "securityhealthsystray",
+        "smartscreen", "wudfhost", "useroobebroker", "dcomlaunch",
+        "igfxem", "nvcontainer", "nvngx_update", "nvsphelper64",
+        // 游戏栏与浏览器
+        "gamebar", "gamebarftserver", "gamebarpresencewriter",
+        "xboxgamebarwidgets", "msedge", "chrome", "firefox",
+        // 本程序自己起的检测进程
+        "tasklist",
+    ];
+    BLOCKLIST.iter().any(|name| name.eq_ignore_ascii_case(bare_lower))
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn keybd_event(key: u8, scan: u8, flags: u32, extra: usize);
+}
+
+const VK_RETURN: u8 = 0x0D;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+fn press_enter() {
+    unsafe {
+        keybd_event(VK_RETURN, 0, 0, 0);
+        keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+fn schedule_shutdown(delay_seconds: i32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let _ = std::process::Command::new("shutdown")
+        .args(["/s", "/t", &delay_seconds.max(1).to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_flag_wakes_waiter_immediately() {
+        let flag = StopFlag::new();
+        let started = Instant::now();
+        let stopped = flag.wait(Duration::from_secs(5));
+        assert!(!stopped, "没人请求停止时不该返回 true");
+        assert!(started.elapsed() >= Duration::from_secs(4), "等待被提前打断");
+
+        let flag = StopFlag::new();
+        let clone = Arc::clone(&flag);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            clone.request(false);
+        });
+        assert!(flag.wait(Duration::from_secs(5)), "停止后必须立刻返回");
+        assert!(started.elapsed() < Duration::from_secs(2), "响应太慢");
+        assert!(!flag.is_emergency());
+    }
+
+    #[test]
+    fn emergency_is_sticky() {
+        let flag = StopFlag::new();
+        flag.request(true);
+        assert!(flag.is_stopped());
+        assert!(flag.is_emergency());
+    }
+
+    #[test]
+    fn build_command_routes_by_extension() {
+        // 无空格的参数不加引号 —— 与 C# `CommandLine.QuoteJoin` 同口径，只在必要时才包。
+        let (file, args) = build_command(r"C:\a\b.bat", true, "--x 1").unwrap();
+        assert_eq!(file, "cmd.exe");
+        assert_eq!(args, r"/d /c C:\a\b.bat --x 1");
+
+        // 带空格的路径必须包起来，否则 CreateProcess 会把它拆成两段
+        let (_, args) = build_command(r"C:\a b\c.bat", false, "").unwrap();
+        assert_eq!(args, r#"/d /c "C:\a b\c.bat""#);
+
+        let (file, args) = build_command(r"C:\a\b.exe", true, "").unwrap();
+        assert_eq!(file, r"C:\a\b.exe");
+        assert_eq!(args, "");
+
+        let (file, _) = build_command(r"C:\a\b.py", false, "--ignored").unwrap();
+        assert!(file == "python" || file.ends_with("python.exe"), "实际是 {file}");
+    }
+
+    #[test]
+    fn expand_path_resolves_percent_variables() {
+        assert_eq!(expand_path(r"%SystemRoot%\x.exe").unwrap(), r"C:\WINDOWS\x.exe");
+        // 不存在的变量原样保留，与 .NET 一致
+        assert_eq!(expand_path(r"%NO_SUCH_VAR_9F2%\x").unwrap(), r"%NO_SUCH_VAR_9F2%\x");
+        assert!(expand_path("   ").is_none());
+    }
+
+    #[test]
+    fn percent_in_middle_is_preserved() {
+        assert_eq!(expand_path("100%ok").unwrap(), "100%ok");
+        assert_eq!(expand_path("a%%b").unwrap(), "a%%b");
+    }
+
+    #[test]
+    fn process_names_strip_extension_and_dedupe() {
+        let mut task: TaskSpec = serde_json::from_str(
+            r#"{"script_path":"C:\\a\\Run.exe","launcher_process":"Launch.exe",
+                "main_process":"Main","game_process":"","process_keywords":["Extra.exe"]}"#,
+        )
+        .unwrap();
+        task.sanitize(1);
+
+        let names = process_names_for(&task, r"C:\a\Run.exe");
+        assert_eq!(names, vec!["Run", "Launch", "Main", "Extra"]);
+    }
+
+    #[test]
+    fn candidate_blocklist_covers_hosts_and_tools() {
+        assert!(is_blocked_candidate("conhost"));
+        assert!(is_blocked_candidate("msedge"));
+        assert!(is_blocked_candidate("yomori.agent"));
+        assert!(!is_blocked_candidate("yuanshen"));
+    }
+
+    #[test]
+    fn arguments_split_keeps_quoted_spaces() {
+        assert_eq!(split_arguments("--a \"b c\" --d"), vec!["--a", "b c", "--d"]);
+        assert_eq!(quote_join(&["b c".to_string()]), "\"b c\"");
+    }
+}

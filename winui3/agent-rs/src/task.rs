@@ -141,6 +141,14 @@ pub fn normalize_keywords(items: &[String]) -> Vec<String> {
     result
 }
 
+/// 文本形态的多值字段（清理登记三栏）：按中英文逗号 / 分号 / 换行切。
+pub fn split_text(text: &str) -> Vec<String> {
+    text.replace(['\n', '\r', '，', ',', '；'], ";")
+        .split(';')
+        .map(|item| item.to_string())
+        .collect()
+}
+
 /// 兼容 "A;B" 这种字符串写法（老配置 / 手改的 json）。
 fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
@@ -149,11 +157,7 @@ where
     let value = Option::<Value>::deserialize(deserializer)?;
     Ok(match value {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(text)) => text
-            .replace(['\n', '\r', '，', ',', '；'], ";")
-            .split(';')
-            .map(|item| item.to_string())
-            .collect(),
+        Some(Value::String(text)) => split_text(&text),
         Some(Value::Array(items)) => items
             .into_iter()
             .map(|item| match item {
@@ -207,6 +211,14 @@ pub struct TaskSpec {
     pub process_keywords: Vec<String>,
     #[serde(default, deserialize_with = "one_or_many")]
     pub window_keywords: Vec<String>,
+
+    // 清理登记：三栏都允许分号分隔的多个名字（一个游戏常要连同平台进程一起收尾）
+    #[serde(default)]
+    pub launcher_process: String,
+    #[serde(default)]
+    pub main_process: String,
+    #[serde(default)]
+    pub game_process: String,
 
     // 外部日志（P3 的 logtail 用它；字段全有默认值，老配置缺键 = 功能关闭）
     #[serde(default)]
@@ -264,6 +276,10 @@ impl TaskSpec {
         self.concurrent_group = self.concurrent_group.trim().to_string();
         self.process_keywords = normalize_keywords(&self.process_keywords);
         self.window_keywords = normalize_keywords(&self.window_keywords);
+        // 清理登记三栏是分号分隔的文本（不是数组），规整后写回文本形态。
+        self.launcher_process = normalize_keywords(&split_text(&self.launcher_process)).join("; ");
+        self.main_process = normalize_keywords(&split_text(&self.main_process)).join("; ");
+        self.game_process = normalize_keywords(&split_text(&self.game_process)).join("; ");
         self.external_log_path = self.external_log_path.trim().to_string();
         self.external_log_keywords = normalize_keywords(&self.external_log_keywords);
     }

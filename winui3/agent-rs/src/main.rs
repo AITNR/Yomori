@@ -57,5 +57,5 @@ fn main() {
         user,
         version: "3.0.0",
         integrity,
-    }, &log);
+    }, log);
 }
