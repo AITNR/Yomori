@@ -1,0 +1,287 @@
+// TCP/NDJSON 协议帧（v1，见 docs/agent-protocol.md）。
+//
+// 纪律：
+//   1. 字段名与顺序都是协议的一部分，serde 结构体字段顺序必须照着 P0 黄金样本写；
+//   2. 信封 camelCase，command.tasks[] / events / records 内层沿用 C# 模型的键名
+//      （事件是 PascalCase，见 tests/fixtures/agent/status-running.ndjson）；
+//   3. 帧尾只能有一个 \n，不允许 \r。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read};
+
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_SHOT_LINE_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct TaskEvent {
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub task_name: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub index: i32,
+    #[serde(default)]
+    pub total: i32,
+    #[serde(default)]
+    pub elapsed_seconds: i32,
+    #[serde(default)]
+    pub is_abnormal: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct CandidateProcess {
+    #[serde(default)]
+    pub task: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub pid: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Frame {
+    Challenge {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        nonce: String,
+    },
+    Auth {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        mac: String,
+        #[serde(rename = "agentNonce", default)]
+        agent_nonce: String,
+    },
+    Hello {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "agentVersion", default)]
+        agent_version: String,
+        #[serde(rename = "impl", default)]
+        implementation: String,
+        #[serde(default)]
+        user: String,
+        #[serde(rename = "sessionId", default)]
+        session_id: i32,
+        #[serde(default)]
+        integrity: String,
+        #[serde(default)]
+        pid: i32,
+        #[serde(rename = "lastCommandId", default)]
+        last_command_id: String,
+        #[serde(rename = "lastPhase", default)]
+        last_phase: String,
+    },
+    HelloOk {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "serverVersion", default)]
+        server_version: String,
+        #[serde(rename = "heartbeatSeconds", default)]
+        heartbeat_seconds: i32,
+    },
+    HelloReject {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    Command {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "createdAt", default)]
+        created_at: String,
+        #[serde(rename = "controllerUser", default)]
+        controller_user: String,
+        #[serde(default)]
+        tasks: Vec<Value>,
+        #[serde(rename = "shutdownAfterDone", default)]
+        shutdown_after_done: bool,
+        #[serde(rename = "shutdownDelaySeconds", default)]
+        shutdown_delay_seconds: i32,
+        #[serde(rename = "enableTimeoutScreenshot", default)]
+        enable_timeout_screenshot: bool,
+        #[serde(rename = "preWaitDoneForOrder", default)]
+        pre_wait_done_for_order: i32,
+        #[serde(rename = "notifyOnTaskDone", default)]
+        notify_on_task_done: bool,
+        #[serde(rename = "notifyOnAllDone", default)]
+        notify_on_all_done: bool,
+    },
+    Ack {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        ok: bool,
+    },
+    Status {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "agentUser", default)]
+        agent_user: String,
+        #[serde(rename = "agentVersion", default)]
+        agent_version: String,
+        #[serde(default)]
+        phase: String,
+        #[serde(rename = "statusText", default)]
+        status_text: String,
+        #[serde(rename = "currentTask", default)]
+        current_task: String,
+        #[serde(default)]
+        progress: i32,
+        #[serde(default)]
+        total: i32,
+        #[serde(rename = "elapsedSeconds", default)]
+        elapsed_seconds: i32,
+        #[serde(rename = "updatedAt", default)]
+        updated_at: String,
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        events: Vec<TaskEvent>,
+        #[serde(rename = "liveLogProtocol", default)]
+        live_log_protocol: i32,
+        #[serde(rename = "liveLogError", default)]
+        live_log_error: String,
+        #[serde(rename = "candidateProcesses", default)]
+        candidate_processes: Vec<CandidateProcess>,
+    },
+    Log {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        seq: i64,
+        #[serde(default)]
+        time: String,
+        #[serde(rename = "taskName", default)]
+        task_name: String,
+        #[serde(default)]
+        message: String,
+        #[serde(default = "default_level")]
+        level: String,
+        #[serde(rename = "isAbnormal", default)]
+        is_abnormal: bool,
+        #[serde(default)]
+        compact: bool,
+        #[serde(default)]
+        kind: String,
+    },
+    Stop {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        emergency: bool,
+    },
+    Stats {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        records: Vec<Value>,
+    },
+    Shot {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "taskName", default)]
+        task_name: String,
+        #[serde(default = "default_mime")]
+        mime: String,
+        #[serde(default)]
+        width: i32,
+        #[serde(default)]
+        height: i32,
+        #[serde(default)]
+        data: String,
+    },
+    Ping {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        t: i64,
+    },
+    Pong {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        t: i64,
+    },
+    Bye {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+fn default_level() -> String { "info".to_string() }
+fn default_mime() -> String { "image/png".to_string() }
+
+impl Frame {
+    pub fn to_line(&self) -> Result<String, String> {
+        let line = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        let limit = match self {
+            Frame::Shot { .. } => MAX_SHOT_LINE_BYTES,
+            _ => MAX_LINE_BYTES,
+        };
+        if line.as_bytes().len() > limit {
+            return Err(format!("帧超过 {} 字节上限", limit));
+        }
+        Ok(line)
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Frame::Challenge { id, .. }
+            | Frame::Auth { id, .. }
+            | Frame::Hello { id, .. }
+            | Frame::HelloOk { id, .. }
+            | Frame::HelloReject { id, .. }
+            | Frame::Command { id, .. }
+            | Frame::Ack { id, .. }
+            | Frame::Status { id, .. }
+            | Frame::Log { id, .. }
+            | Frame::Stop { id, .. }
+            | Frame::Stats { id, .. }
+            | Frame::Shot { id, .. }
+            | Frame::Ping { id, .. }
+            | Frame::Pong { id, .. }
+            | Frame::Bye { id, .. } => id,
+        }
+    }
+}
+
+pub fn parse_line(line: &str) -> Result<Frame, String> {
+    let bytes = line.as_bytes();
+    if bytes.len() > MAX_SHOT_LINE_BYTES {
+        return Err("帧超过 12 MB 上限".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("空帧".to_string());
+    }
+    serde_json::from_str(line).map_err(|e| format!("协议帧解析失败：{}", e))
+}
+
+/// 阻塞读一行帧。read_line 内部处理拆包；粘包靠下一次 read_frame 处理。
+pub fn read_frame<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Frame>, String> {
+    let mut line = String::new();
+    let count = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') {
+        return Err("连接关闭时残留未以换行结束的字节".to_string());
+    }
+    let line = line.trim_end_matches('\n').trim_end_matches('\r');
+    parse_line(line).map(Some)
+}

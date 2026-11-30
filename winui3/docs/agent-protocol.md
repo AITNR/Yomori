@@ -209,6 +209,9 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
 | 1 | `stats.records` 带脚本名 | 未实现：`records` 只有 `RuntimeHistoryItem`，没有脚本名字段 | 未实现（按 P0 冻结样本） | 主控若直接按现格式落盘，所有脚本的耗时会并成一条，统计页只剩一行 | P5 扩字段并同步黄金样本后再落盘；在此之前网关只缓冲不落盘 |
+| 2 | 任务执行 | 已实现（`RdpAgentRunner`） | 未实现：P1 骨架收到 `command` 只回 `phase=error` 的状态 | Rust 代理执行任何任务都会失败 | P4 实现 script/wait/finish；在此之前不得用 `agent_impl=rust` 部署 |
+| 3 | 完整性级别探测 | 已实现（令牌查询） | 未实现：P1 从 `YOMORI_AGENT_INTEGRITY` 读取，默认 `unknown` | 状态灯显示「未知」，分不清已提权/未提权 | P6 接 Win32 令牌查询 |
+| 4 | 运行日志本地时间 | 已实现（本地时间） | 未实现：P1 用 UTC 时间戳 | 排查日志时时间与系统本地时间差一个时区 | P5 引入 `chrono` 后对齐 |
 
 ---
 

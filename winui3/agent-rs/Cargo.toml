@@ -1,0 +1,18 @@
+[package]
+name = "yomori-agent"
+version = "3.0.0"
+edition = "2021"
+description = "Yomori session agent (Rust implementation)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# preserve_order 是逐字节比对黄金样本的硬要求：serde_json 默认用 BTreeMap，
+# command.tasks[] 的字段顺序会被重排，样本比对必红。
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
