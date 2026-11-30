@@ -36,6 +36,55 @@ internal static class RdpHostMain
     /// <summary>可选：<c>--geom x,y,w,h</c>，不传则按通道分辨率居中显示。</summary>
     private const string GeometrySwitch = "--geom";
 
+    /// <summary>
+    /// 连上并静置一段时间后回收一次本进程工作集。
+    ///
+    /// <para><b>为什么要做：</b>连接期会一次性提交一大批冷页（解码缓冲池、D3D 资源、
+    /// 控件初始化），之后这些页基本不再被访问。留着只让任务管理器的数字难看，
+    /// 而系统自己的工作集回收是慢慢来的 —— 主动刷一次能立刻把常驻压下去。</para>
+    ///
+    /// <para><b>为什么只做一次：</b>反复刷会把刚用热的页也赶走，反而制造缺页。
+    /// 每个连接周期做一次即可，重连后重新计时。</para>
+    ///
+    /// <para>⚠️ 只降常驻（工作集），不改变提交量 —— 提交量要降只能减少分配。</para>
+    /// </summary>
+    private static void TrimWorkingSetOnceConnected(MstscaxSurface surface)
+    {
+        if (surface.State != MstscaxSurfaceState.Connected)
+        {
+            // 断开/重连：允许下一个连接周期再刷一次
+            s_connectedSinceTicks = 0;
+            s_trimmedThisConnection = false;
+            return;
+        }
+
+        if (s_connectedSinceTicks == 0)
+        {
+            s_connectedSinceTicks = Environment.TickCount64;
+        }
+
+        if (s_trimmedThisConnection)
+        {
+            return;
+        }
+
+        // 静置 15 秒：覆盖首帧刷新与合作 D3D 初始化，避免把刚开始用的页刷走
+        if (Environment.TickCount64 - s_connectedSinceTicks < TrimDelayMs)
+        {
+            return;
+        }
+
+        s_trimmedThisConnection = true;
+        if (WorkingSetTrimmer.TryTrim() is { } trimmed)
+        {
+            Log($"[memory] 工作集回收 {trimmed.Before} → {trimmed.After} MiB（连接后静置 {TrimDelayMs / 1000} 秒）");
+        }
+        else
+        {
+            Log("[memory] 工作集回收失败（EmptyWorkingSet 返回失败），不影响运行。");
+        }
+    }
+
     /// <summary>主控窗口句柄：作为本窗口的 owner。owned 窗口恒在 owner 之上，且随 owner 最小化。</summary>
     public const string OwnerSwitch = "--owner";
 
@@ -87,6 +136,12 @@ internal static class RdpHostMain
 
     /// <summary>收到了 connect 指令但窗口还没定位，等 bounds 到达后再连。</summary>
     private static bool s_pendingConnect;
+
+    /// <summary>连接后静置多久再回收工作集（毫秒）。</summary>
+    private const int TrimDelayMs = 15000;
+
+    private static long s_connectedSinceTicks;
+    private static bool s_trimmedThisConnection;
 
     public static bool IsInvocation(string[] args)
     {
@@ -417,6 +472,8 @@ internal static class RdpHostMain
                             s_parentRefreshCount++;
                         }
                     }
+
+                    TrimWorkingSetOnceConnected(surface);
 
                     if (surface.HostHwnd == IntPtr.Zero || !NativeMethods.IsWindow(surface.HostHwnd))
                     {
