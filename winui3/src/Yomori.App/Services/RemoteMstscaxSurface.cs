@@ -223,6 +223,17 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public void SuspendForDialog()
     {
+        // 连接中不藏窗口。
+        //
+        // mstscax 的 Connect 要求窗口保持可见（见 MstscaxSurface 的建窗注释），
+        // 这时候藏起来会直接把连接打断，Poll 随后判 Failed，界面看起来就是
+        // 「第一次点连接没画面，第二次点才行」—— 第二次走的是失效重建。
+        // 而且连接中窗口本身是黑底，不藏也挡不住对话框上的内容。
+        if (State is MstscaxSurfaceState.Connecting)
+        {
+            return;
+        }
+
         _dialogSuspendedBounds = _lastBounds;
         _lastBounds = null;
 

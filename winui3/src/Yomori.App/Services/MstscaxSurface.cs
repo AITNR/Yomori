@@ -926,6 +926,12 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     /// <summary>弹窗要盖住画面：藏起宿主窗口并记住矩形。</summary>
     public void SuspendForDialog()
     {
+        // 连接中不藏窗口：Connect 要求窗口保持可见，藏起来会直接打断连接。
+        if (_state is MstscaxSurfaceState.Connecting)
+        {
+            return;
+        }
+
         _dialogSuspendedBounds = _lastHostBounds;
 
         if (_hostHwnd != IntPtr.Zero && !_hostHidden)
