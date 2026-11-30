@@ -181,6 +181,21 @@ pub fn bare_image_name(name: &str) -> String {
     }
 }
 
+/// 某个镜像名（可带 `.exe`）当前是否在跑。
+///
+/// 与 `ProcessHelper.IsProcessNameRunning` 同口径：**精确名比较**，不是包含匹配；
+/// 枚举本身失败才回落外部命令 —— 这里用快照，快照空就说明确实拿不到。
+pub fn is_process_name_running(image_name: &str) -> bool {
+    let bare = bare_image_name(image_name);
+    if bare.is_empty() {
+        return false;
+    }
+
+    snapshot_processes()
+        .iter()
+        .any(|item| bare_image_name(&item.name).eq_ignore_ascii_case(&bare))
+}
+
 /// PID + 镜像名一致才算"还是原来那个进程"，防 PID 复用误判。
 pub fn is_same_process_alive(pid: u32, image_name: Option<&str>) -> bool {
     if pid == 0 { return false; }
