@@ -41,8 +41,6 @@ public sealed class RdpAgentRunner
     /// 真机日志里"点停止后代理卡住不动"就是这么来的。
     /// 独立循环与任务执行并行，任何阶段都能在半秒内响应。
     /// </summary>
-    private const int StopPollIntervalMs = 500;
-
     /// <summary>指定指令桥目录的命令行前缀。</summary>
     public const string BridgeArgumentPrefix = RdpTargets.BridgeArgumentPrefix;
 
@@ -50,8 +48,8 @@ public sealed class RdpAgentRunner
     private readonly FileLogger _logger;
     private readonly RuntimeStatsManager _stats;
 
-    /// <summary>本代理读写哪座桥 —— Agent 启动时由 --bridge:（或按账户名派生）确定，见 App.OnLaunched。</summary>
-    private readonly RdpBridge _bridge;
+    /// <summary>会话传输层：状态、日志、统计都经它发给主控，不再读写桥文件。</summary>
+    private readonly AgentSessionTransport _transport;
 
     /// <summary>
     /// 本轮任务执行器（<see cref="RunAsync"/> 里创建）。只用于把「新出现的进程」候选
@@ -78,12 +76,12 @@ public sealed class RdpAgentRunner
 
     private const int OmittedLogReportBatch = 500;
 
-    public RdpAgentRunner(RdpCommand command)
+    public RdpAgentRunner(RdpCommand command, AgentSessionTransport transport)
     {
         _command = command;
         _logger = new FileLogger(AppPaths.LogDir);
         _stats = new RuntimeStatsManager(AppPaths.StatsDir);
-        _bridge = RdpBridge.Agent;
+        _transport = transport;
     }
 
     /// <summary>命令行里是否带了 --rdp-agent。</summary>
@@ -104,7 +102,6 @@ public sealed class RdpAgentRunner
         // 先补发一次历史快照：本轮跑之前主控端就该看到"这个账户以前跑过什么"，
         // 否则刚重启 / 刚部署完代理时统计页仍是空的，容易被当成故障。
         PublishStatsSnapshot();
-        _bridge.PruneLiveLogs(_command.Id);
 
         var tasks = new List<TaskConfig>();
         for (var i = 0; i < _command.Tasks.Count; i++)
@@ -149,9 +146,7 @@ public sealed class RdpAgentRunner
         // 否则「从上次运行填入」在远程通道上永远是空的（采集发生在代理进程里，主控端读不到）。
         _currentRunner = runner;
 
-        // 停止监听与任务执行并行：不再依赖计时回调，任何阶段都能响应"停"。
-        using var stopWatch = new CancellationTokenSource();
-        StartStopWatcher(runner, stopWatch.Token);
+        // 停止由会话的 stop 消息直接驱动（见 RequestStop），不再轮询桥文件。
 
         // 上次回传脉搏时的秒数（任务切换时会归零）
         var lastPulseSecond = 0;
@@ -305,14 +300,9 @@ public sealed class RdpAgentRunner
         }
         finally
         {
-            // 停掉监听循环；并把桥里可能残留的停止请求清掉 ——
-            // 本轮已经结束，留着它只会污染下一轮（主控端靠 CommandId 兜底能挡住误停，
-            // 但排障时看到一份没人消费的 stop.json 非常误导）。
-            stopWatch.Cancel();
             _liveLogTimer?.Dispose();
             _liveLogTimer = null;
             FlushLiveLogs();
-            _bridge.ClearStop();
         }
     }
 
@@ -333,14 +323,8 @@ public sealed class RdpAgentRunner
                 return;
             }
 
-            if (_bridge.WriteStatsSnapshot(history))
-            {
-                Log($"耗时统计快照已发布到桥目录（{history.Count} 个脚本）：{_bridge.StatsPath}");
-            }
-            else
-            {
-                Log($"耗时统计快照发布失败（不影响任务结果）：{_bridge.LastError}");
-            }
+            _transport.SendStats(history.Values);
+            Log($"耗时统计快照已经会话发出（{history.Count} 个脚本）。");
         }
         catch (Exception ex)
         {
@@ -366,7 +350,7 @@ public sealed class RdpAgentRunner
 
         try
         {
-            var archivePath = ExternalLogStore.TodayFilePath(_bridge.ChannelTag, DateTime.Now);
+            var archivePath = Path.Combine(AppPaths.LogDir, $"external-{DateTime.Now:yyyyMMdd}.log");
 
             if (!ExternalLogFilter.ShouldArchive(line.Level))
             {
@@ -441,24 +425,8 @@ public sealed class RdpAgentRunner
                     batch = _pendingLiveLogs.Take(256).ToList();
                     _pendingLiveLogs.RemoveRange(0, batch.Count);
                 }
-                if (_bridge.AppendLiveLogBatch(_command.Id, batch))
-                {
-                    _liveLogWriteFailureReported = false;
-                    continue;
-                }
-                lock (_liveLogGate)
-                {
-                    _pendingLiveLogs.InsertRange(0, batch);
-                    if (_pendingLiveLogs.Count > 4000)
-                        _pendingLiveLogs.RemoveRange(0, _pendingLiveLogs.Count - 4000);
-                }
-                if (!_liveLogWriteFailureReported)
-                {
-                    _liveLogWriteFailureReported = true;
-                    Log($"实时日志流写入失败（不影响任务执行）：{_bridge.LastError}");
-                Update(status => status);
-                }
-                return;
+                _transport.SendLiveLogs(batch);
+                _liveLogWriteFailureReported = false;
             }
         }
     }
@@ -480,6 +448,7 @@ public sealed class RdpAgentRunner
             status.CurrentTask = string.Empty;
             return status;
         });
+        _transport.RecordTerminal(phase);
 
         // 收尾动作由任务级收尾任务登记（ScriptRunner.SessionFinishOverride）。
         // 指令里不再有 session_finish —— 那是通道级的老设计，已迁到任务（见计划书 §3 D5）。
@@ -529,7 +498,7 @@ public sealed class RdpAgentRunner
 
     private void Update(Func<RdpStatus, RdpStatus> mutator)
     {
-        _bridge.UpdateStatus(status =>
+        _transport.UpdateStatus(status =>
         {
             status.CommandId = _command.Id;
             status.AgentUser = Environment.UserName;
@@ -565,7 +534,7 @@ public sealed class RdpAgentRunner
     }
 
     private void Append(string kind, string message, bool abnormal = false) =>
-        _bridge.UpdateStatus(status =>
+        _transport.UpdateStatus(status =>
         {
             status.CommandId = _command.Id;
             status.AgentUser = Environment.UserName;
@@ -588,49 +557,11 @@ public sealed class RdpAgentRunner
     }
 
     /// <summary>
-    /// 起一条与任务执行并行的停止监听。
-    ///
-    /// 为什么必须由 Agent 主动查：任务跑在目标会话里，主控端点了「停止执行」之后
-    /// 没有任何办法直接去停那个进程 —— 两条会话之间只有桥文件能通信。
-    /// 为什么不放进"每秒计时回调"：那个回调只在任务主循环里触发，
-    /// 一旦执行流程停在启动确认 / 接力确认 / 并发组等待 / 进程清理等分支，
-    /// 停止请求就没人读，主控端只能干等（真机日志里已经复现过）。
+    /// 收到主控端 stop 消息时调用。读 socket 的线程只负责把消息投递出来，
+    /// 真正的停止动作在这里做，避免在读线程上卡住后续消息。
     /// </summary>
-    private void StartStopWatcher(ScriptRunner runner, CancellationToken token)
+    public void RequestStop(bool emergency)
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                while (!token.IsCancellationRequested)
-                {
-                    CheckStopRequest(runner);
-                    await Task.Delay(StopPollIntervalMs, token).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // 本轮执行结束，正常退出
-            }
-            catch (Exception ex)
-            {
-                Log($"停止监听循环异常退出：{ex.Message}");
-            }
-        });
-    }
-
-    private void CheckStopRequest(ScriptRunner runner)
-    {
-        if (!_bridge.IsStopRequested(_command.Id, out var emergency))
-        {
-            return;
-        }
-
-        // 先把请求文件清掉：ScriptRunner 停止是异步收尾，还会再跑一会儿，
-        // 不清掉的话后面每一拍都会重复触发；已经处理过的也要清 ——
-        // 否则（例如先点停止、再点紧急停止）后一份请求会永远躺在桥目录里没人收。
-        _bridge.ClearStop();
-
         if (_stopHandled)
         {
             return;
@@ -650,6 +581,9 @@ public sealed class RdpAgentRunner
             status.StatusText = text;
             return status;
         });
+
+        var runner = _currentRunner;
+        if (runner is null) return;
 
         if (emergency)
         {

@@ -65,11 +65,12 @@
 ```
 主控 → challenge  { "nonce": "<32 字节 base64>" }
 代理 → auth       { "mac": "<base64>", "agentNonce": "<16 字节 base64>" }
+代理 → hello      { 版本、实现、账户、会话、完整性级别、上次指令终态 }
 主控 校验通过 → hello_ok
      校验失败 → hello_reject{ "reason": "认证失败" } 后断开
 ```
 
-代理在 `hello_ok` 之后发送 `hello`，报告版本、实现、账户、会话、完整性级别与上次指令终态。
+顺序为 `challenge → auth → hello → hello_ok`，与 P0 黄金样本一致。代理在 `auth` 之后立即发送 `hello`，不等待认证结果，少一次往返。主控在收到 `hello` 后统一校验 `mac` 与合理性检查，决定回 `hello_ok` 还是 `hello_reject`。
 
 ### 4.2 密钥派生
 

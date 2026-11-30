@@ -329,6 +329,40 @@ public static class RdpTargets
         return text.Length == 0 ? AgentArgument : $"{AgentArgument} {BridgeArgumentPrefix}{text}";
     }
 
+    /// <summary>TCP 会话参数前缀，取代 --bridge:。计划任务参数是 --agent --connect:host:port。</summary>
+    public const string ConnectArgumentPrefix = "--connect:";
+
+    /// <summary>新版代理开关。与 --rdp-agent 同时识别，便于迁移期旧快捷方式仍能工作。</summary>
+    public const string AgentArgumentNew = "--agent";
+
+    /// <summary>命令行里是否以任何一种形式声明了代理模式。</summary>
+    public static bool IsAgentInvocationNew(IReadOnlyList<string> args) =>
+        args.Any(a => string.Equals(a, AgentArgument, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(a, AgentArgumentNew, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>解析 --connect:host:port，未带则返回 null。</summary>
+    public static (string Host, int Port)? ExtractConnectEndpoint(IReadOnlyList<string> args)
+    {
+        foreach (var argument in args)
+        {
+            if (!argument.StartsWith(ConnectArgumentPrefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var value = argument[ConnectArgumentPrefix.Length..].Trim().Trim('"');
+            var split = value.LastIndexOf(':');
+            if (split <= 0 || split == value.Length - 1) continue;
+            if (!int.TryParse(value[(split + 1)..], out var port) || port <= 0 || port > 65535) continue;
+
+            return (value[..split], port);
+        }
+
+        return null;
+    }
+
+    /// <summary>生成计划任务用的代理参数。</summary>
+    public static string BuildAgentConnectArguments(string host, int port) =>
+        $"{AgentArgumentNew} {ConnectArgumentPrefix}{host}:{port}";
+
     /// <summary>
     /// 归一化用户填写的目标主机：去空白、去 rdp:// 前缀、去结尾斜杠；
     /// 空值回落到本机环回；一切环回写法统一换成 127.0.0.2。

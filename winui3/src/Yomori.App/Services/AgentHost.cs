@@ -10,7 +10,7 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 /// <summary>
-/// RDP 会话代理的宿主：<c>--rdp-agent</c> 模式下的进程入口。
+/// RDP 会话代理的宿主：<c>--agent</c> / <c>--rdp-agent</c> 模式下的进程入口。
 ///
 /// <para>【代理没有 GUI，也就不需要消息泵】</para>
 ///
@@ -19,7 +19,7 @@ namespace Yomori.Services;
 /// <para>第一步（原实现）：agent 也走 <c>Application.Start</c>，加载 App.xaml 的主题资源与 XBF、
 /// 造一个 XAML Window 再 <c>AppWindow.Hide()</c>，全部目的只为换一个"消息循环 + 进程别退出"。
 /// 而代理的执行链（<see cref="RdpAgentRunner"/> / <see cref="ScriptRunner"/> /
-/// <see cref="RdpBridge"/> / 截图 / 关机）<b>不引用任何 XAML 类型</b> ——
+/// 截图 / 关机）<b>不引用任何 XAML 类型</b> ——
 /// 全项目引用 XAML 的只有 <c>RdpD3DRenderer</c>、<c>MainViewModel</c>、
 /// <c>DialogHelper</c>、<c>WindowHelper</c>，一个都不在这条链上。
 /// WinUI 3 空载常驻内存几十 MB（实测每个空闲代理 Private ≈ 105MB / WS ≈ 155MB，2026-10-05），
@@ -41,8 +41,11 @@ namespace Yomori.Services;
 ///
 /// <para>代理是纯后台进程：不开窗、不收窗口消息、不碰 XAML/WinRT。
 /// 维持进程存活只需要主线程阻塞在一个等待上，所以这里<b>直接同步等循环</b>，
-/// 一个 WinRT 类型都不碰。退出只有两条路：循环自己结束（桥目录彻底不可用），
-/// 或 <see cref="ExitAgent"/> 里的 <c>Environment.Exit</c>。</para>
+/// 一个 WinRT 类型都不碰。退出只有两条路：循环自己结束，或 <see cref="ExitAgent"/>
+/// 里的 <c>Environment.Exit</c>。</para>
+///
+/// <para>2026-11-30 起通讯改为 TCP：主控监听、代理回连，指令与停止都是即时消息。
+/// 原来的 1 秒查指令 / 5 秒心跳 / 500 毫秒独立停止线程全部退休。</para>
 /// </summary>
 public static class AgentHost
 {
@@ -50,40 +53,20 @@ public static class AgentHost
     private const int AgentStartupDelaySeconds = 5;
 
     /// <summary>
-    /// 常驻等待指令时的轮询间隔（秒）。
-    ///
-    /// 既是"查一次有没有新指令"的节奏，也是"写一次心跳"的节奏 ——
-    /// 主控端 RdpHeartbeat.TimeoutSeconds = 20 秒，1 秒一次留足余量，不会误报失联。
+    /// 取指令前的等待上限（秒）。
+    /// TCP 下指令是即时消息，不再按 1 秒轮询；保留这个上限只为让"长期无指令"
+    /// 的等待可被取消，避免连接断了以后线程永远卡在读取上。
     /// </summary>
     private const int AgentPollIntervalSeconds = 1;
 
-    /// <summary>
-    /// 空闲时<b>写心跳</b>的间隔（秒）。与"查指令"的节奏分开，是有原因的：
-    ///
-    /// 心跳不是只有 372 字节 —— 生产桥里的 status.json 有 20–23 KB（带着上一轮任务最多
-    /// 500 条 Events），而 <c>UpdateStatus</c> 是"读回来 → 反序列化 → 改字段 → 缩进序列化 →
-    /// 原子写盘"，写盘前后还要各做一次 `GrantUsersFullControl`。按 1 秒一拍算，空闲代理每天
-    /// 白写约 2 GB、白分配上百 GB 的临时对象；实测空闲进程的托管堆就是这样以 ~23 KB/s 线性
-    /// 涨到 ~28 MB 才稳（见 docs/memory-audit-2026-10-17.md「代理进程」一节）。
-    ///
-    /// 放松到 5 秒：主控端 `RdpHeartbeat.TimeoutSeconds = 20`，仍留 4 倍余量，
-    /// 判失联的依据是 UpdatedAt 的新鲜度，不是写入频率。
-    /// 查指令仍是 <see cref="AgentPollIntervalSeconds"/> = 1 秒一拍 —— 指令延迟不变。
-    /// </summary>
-    private const int AgentHeartbeatIntervalSeconds = 5;
-
-    /// <summary>
-    /// 连续写心跳失败多少次就判定桥目录彻底不可用（次）。
-    /// 只有到这一步才退出 —— "没有指令"绝不该是退出的理由。
-    /// </summary>
+    /// <summary>连续重连失败多少次就写一次明确日志，避免刷屏。</summary>
     private const int AgentBridgeFailureLimit = 30;
+
+    /// <summary>当前正在执行的任务，供 stop 消息直接调用。</summary>
+    private static RdpAgentRunner? _currentRunner;
 
     /// <summary>
     /// 启动代理进程。<b>阻塞</b>到进程退出为止，调用方（<c>Program.Main</c>）拿到控制权时进程已结束。
-    ///
-    /// 绝不返回：正常情况下靠 <see cref="ExitAgent"/> 直接结束进程；
-    /// 桥目录彻底不可用时同样 <c>Environment.Exit</c>。保留 <c>int</c> 返回值只为让
-    /// 未来想改成"跑完返回码再退出"时不必改签名。
     /// </summary>
     public static int Run(IReadOnlyList<string> args)
     {
@@ -91,43 +74,91 @@ public static class AgentHost
         // 必须在任何 FileLogger / RuntimeStatsManager 构造之前置位。
         AppPaths.AgentMode = true;
 
-        // 确定代理该读写哪座桥：远程场景由 --bridge: 指定，
-        // 本机多账户场景则按"自己登录的是哪个账户"自动派生（与主控端算出的目录一致）。
-        RdpBridge.ConfigureAgent(RdpAgentRunner.ExtractBridgePath(args));
+        var endpoint = RdpTargets.ExtractConnectEndpoint(args);
+        if (endpoint is null)
+        {
+            // 不允许退化成"无连接也能跑"：那会让部署错误表现为"代理在跑但什么都没发生"。
+            AppPaths.WriteStartupError(new InvalidOperationException(
+                "会话代理缺少 --connect:host:port 参数（应由主控端注册计划任务时写入）。"));
+            ExitAgent();
+            return 0;
+        }
 
-        // 代理循环跑在工作线程：它全程 await（Task.Delay / 文件 IO / 进程管理），
-        // 从不碰 UI 线程，也不需要任何窗口或消息泵。
-        //
-        // 这里**不初始化 NotificationService**：完成通知已改成"只由主控端发"，
-        // 代理侧一颗通知都不发；而代理跑在目标账户里，真去注册也只会在别人的
-        // 用户配置里塞一条本程序的通知身份，纯属污染。它内部还要 DispatcherQueue，
-        // 碰它就等于把 WinRT 那套重新拉进代理进程。
-        var loop = Task.Run(RunAgentLoopAsync);
+        var log = LogLine;
+        var slug = RdpChannelPaths.Slug(Environment.UserName);
+        var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(Environment.UserName), "agent.key");
+        var integrity = Environment.IsPrivilegedProcess ? "high" : "medium";
+
+        var client = new AgentSessionClient(
+            endpoint.Value.Host,
+            endpoint.Value.Port,
+            keyPath,
+            slug,
+            Environment.UserName,
+            AgentVersionInfo.Current,
+            "dotnet",
+            integrity,
+            log);
+
+        var transport = new AgentSessionTransport(client);
+
+        log($"代理启动：账户 {Environment.UserName}，完整性 {integrity}，主控 {endpoint.Value.Host}:{endpoint.Value.Port}。");
+
+        client.Start();
+
+        // 代理循环跑在工作线程：它全程 await，从不碰 UI 线程，也不需要任何窗口或消息泵。
+        var loop = Task.Run(() => RunAgentLoopAsync(client, transport));
 
         // 主线程就是"让进程活着"的那根钉子：同步等循环结束。
-        // 循环是 while(true)，正常不返回；返回了说明桥目录废了。
         WaitLoop(loop);
         return 0;
     }
 
     /// <summary>
-    /// 常驻主循环：等指令 → 执行 → 回到等待，只有在桥目录彻底不可用时才退出。
+    /// 常驻主循环：收指令 → 执行 → 回到等待。
     ///
     /// 关键约束：
     ///   1. "没有指令"进入等待，不再退出（旧实现读不到就 ExitAgent，正是事故根因）。
-    ///   2. 等待期间持续写心跳（Phase=idle），主控端据此判定"代理在线"；
-    ///      写盘节奏见 <see cref="AgentHeartbeatIntervalSeconds"/>。
-    ///   3. 写心跳只在【等待】分支执行；任务执行期间本方法正 await 在 RunAsync 上，
-    ///      不会插手，从而不会覆盖 RdpAgentRunner 正在写的任务状态。
+    ///   2. 停止消息由独立循环消费，任务卡住时仍能在半秒内响应。
+    ///   3. 读 socket 的线程不参与任务执行 —— 见 <see cref="AgentSessionClient"/>。
     /// </summary>
-    private static async Task RunAgentLoopAsync()
+    private static async Task RunAgentLoopAsync(AgentSessionClient client, AgentSessionTransport transport)
     {
         try
         {
             // 刚登录时桌面环境可能还没就绪，等一下再开工，避免脚本启动失败
             await Task.Delay(TimeSpan.FromSeconds(AgentStartupDelaySeconds)).ConfigureAwait(false);
 
-            await WaitForCommandsAsync().ConfigureAwait(false);
+            var stopLoop = Task.Run(async () =>
+            {
+                await foreach (var stop in client.Stops.ReadAllAsync().ConfigureAwait(false))
+                {
+                    var runner = _currentRunner;
+                    if (runner is not null) runner.RequestStop(stop.Emergency);
+                }
+            });
+
+            while (true)
+            {
+                var command = await client.Commands.ReadAsync().ConfigureAwait(false);
+                transport.ResetForCommand(command.Id, Environment.UserName);
+
+                var runner = new RdpAgentRunner(ToCommand(command), transport);
+                _currentRunner = runner;
+                client.SendAck(command.Id, true);
+
+                try
+                {
+                    await runner.RunAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _currentRunner = null;
+                }
+
+                // 常驻代理执行完必须回到等待状态继续待命，而不是退出。
+                // 空闲状态由主控端在会话建立后收到 status 时自行显示（文案：代理在线，等待指令）。
+            }
         }
         catch (Exception ex)
         {
@@ -136,89 +167,36 @@ public static class AgentHost
         }
     }
 
-    private static async Task WaitForCommandsAsync()
+    private static RdpCommand ToCommand(CommandFrame frame) => new()
     {
-        var bridgeFailures = 0;
-        var bridge = RdpBridge.Agent;
+        Id = frame.Id,
+        CreatedAt = frame.CreatedAt,
+        ControllerUser = frame.ControllerUser,
+        Tasks = frame.Tasks,
+        ShutdownAfterDone = frame.ShutdownAfterDone,
+        ShutdownDelaySeconds = frame.ShutdownDelaySeconds,
+        EnableTimeoutScreenshot = frame.EnableTimeoutScreenshot,
+        PreWaitDoneForOrder = frame.PreWaitDoneForOrder,
+        NotifyOnTaskDone = frame.NotifyOnTaskDone,
+        NotifyOnAllDone = frame.NotifyOnAllDone,
+    };
 
-        // 上一次成功写心跳的时刻。初值取 MinValue：刚进入等待（含一轮任务跑完回来）
-        // 立刻写一拍，主控端不用等满一个心跳周期才看到 idle。
-        var lastHeartbeatAt = DateTime.MinValue;
-
-        while (true)
+    private static void LogLine(string line)
+    {
+        try
         {
-            if (bridge.TryReadCommand(out var command) && command is not null)
-            {
-                bridgeFailures = 0;
-
-                // 立刻删掉指令，防止代理被再次拉起时重复执行同一批任务
-                bridge.ConsumeCommand();
-
-                // 注意：这里【不挂】Completed → ExitAgent。
-                // 常驻代理执行完必须回到等待状态继续待命，而不是退出。
-                var runner = new RdpAgentRunner(command);
-                await runner.RunAsync(CancellationToken.None).ConfigureAwait(false);
-                continue;
-            }
-
-            // 没有指令：清掉桥里可能残留的停止请求。
-            //
-            // 为什么会残留：停止请求只有在执行期间才会被检查，而"点停止 → 清理跑十几秒 →
-            // 收尾"这段时间里如果主控端又补了一份（或代理当时正卡在清理里没读），
-            // 那份 stop.json 就会一直躺到下一轮。靠 CommandId 校验虽然不会误停新指令，
-            // 但排障时看到一份没人消费的 stop.json 极其误导。
-            // 这里能安全删除的前提：本分支只在"没有待执行指令"时才走到 ——
-            // 有指令在跑时不会进来，不存在把正在用的停止请求删掉的风险。
-            bridge.ClearStop();
-
-            // 没有指令：写一条 idle 心跳，证明"代理在线，等待指令"。
-            // 任务在跑时不会走到这里，因此不会覆盖 Runner 的任务状态。
-            //
-            // 节奏按 AgentHeartbeatIntervalSeconds 放慢（写盘比查指令贵得多，理由见常量注释）；
-            // 不写盘的那几拍只做上面的读指令 + 清 stop，指令延迟仍是 1 秒。
-            var now = DateTime.UtcNow;
-            if (lastHeartbeatAt == DateTime.MinValue ||
-                now - lastHeartbeatAt >= TimeSpan.FromSeconds(AgentHeartbeatIntervalSeconds))
-            {
-                var alive = bridge.UpdateStatus(status =>
-                {
-                    status.Phase = "idle";
-                    status.LiveLogProtocol = RdpLiveLogProtocol.Current;
-                    status.LiveLogError = string.Empty;
-                    status.StatusText = "代理在线，等待指令。";
-                    status.AgentUser = Environment.UserName;
-                    status.CurrentTask = string.Empty;
-                    return status;
-                });
-
-                lastHeartbeatAt = now;
-
-                if (alive)
-                {
-                    bridgeFailures = 0;
-                }
-                else
-                {
-                    // 连状态都写不出去 —— 共享目录已不可用，累加到阈值再退出，避免死撑。
-                    // 计数按"真的尝试过"的次数来，所以只在写盘分支里累加。
-                    bridgeFailures++;
-                    if (bridgeFailures >= AgentBridgeFailureLimit)
-                    {
-                        AppPaths.WriteStartupError(new IOException(
-                            $"会话代理无法写入指令桥目录 {bridge.BridgeDir}：{bridge.LastError}"));
-                        ExitAgent();
-                        return;
-                    }
-                }
-            }
-
-            await Task.Delay(TimeSpan.FromSeconds(AgentPollIntervalSeconds)).ConfigureAwait(false);
+            var logger = new FileLogger(AppPaths.LogDir);
+            logger.Log(line);
+        }
+        catch
+        {
+            // 目标账户可能没有日志目录写权限，忽略
         }
     }
 
     /// <summary>
     /// 主线程阻塞等待常驻循环。代理既没有窗口也没有消息泵，
-    /// "进程别退出"靠的就是这里 —— 直到循环返回（桥目录彻底不可用）才离开。
+    /// "进程别退出"靠的就是这里 —— 直到循环返回才离开。
     /// </summary>
     private static void WaitLoop(Task loop)
     {
