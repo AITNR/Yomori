@@ -1,0 +1,5 @@
+# 代理协议黄金样本要逐字节比对，行尾必须固定为 LF。
+# 本机 core.autocrlf=true，若不显式声明，checkout 后 \n 会变成 \r\n，
+# 逐字节断言必失败，且 NDJSON 分帧会多出一个 \r。
+winui3/tests/fixtures/agent/** text eol=lf
+winui3/tools/agent-fixtures/*.py text eol=lf

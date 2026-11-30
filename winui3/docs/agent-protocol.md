@@ -1,0 +1,243 @@
+# Yomori 主控端与会话代理通讯协议 v1
+
+- 适用对象：`Yomori.exe`（主控端）与 `Yomori.Agent.exe`（目标会话代理，.NET 2.x 或 Rust 3.x）
+- 状态：**v1 冻结**，批次 P0 产物
+- 上位规范：《Yomori-代理Rust重写计划书-2026-11-30.md》第三章
+- 样本目录：`tests/fixtures/agent/`
+
+---
+
+## 1 范围与前提
+
+1.1 本协议只覆盖主控端与目标会话代理之间的控制通道。代理启动方式、文件落盘归属、任务语义不属于本协议范围。
+
+1.2 传输基于本机回环 TCP。两端均为单机进程，不跨机器；绑定地址固定为 `127.0.0.1`。
+
+1.3 主控端监听，代理端主动连接。代理端不监听任何端口，因此本机进程无法向代理下发命令。
+
+1.4 认证采用挑战应答。协议中传输的是 HMAC 结果，不传输密码原文。
+
+1.5 无请求-应答语义。除握手阶段外，消息按类型分派，不等待对端回复。
+
+---
+
+## 2 拓扑与端口
+
+```
+主控端（管理员）                                  代理（目标会话）
+  监听 127.0.0.1:<port>  ◄─── 主动连接、失败重试 ───  Yomori.Agent.exe
+  accept → 认证 → 建会话
+```
+
+| 项 | 规定 |
+|---|---|
+| 绑定地址 | 仅 `127.0.0.1`。禁止 `0.0.0.0` 与 `::` |
+| 端口分配 | 每账户一个，写入 `config.json` 通道字段 `agent_port`，通道创建时分配一次，此后不重算 |
+| 端口取值 | 从 `23200` 起找空位；`23100` 已被主控端 MCP 服务占用 |
+| 端口传入代理 | 写进计划任务命令行：`--agent --connect:127.0.0.1:<port>` |
+| 端口冲突 | 监听失败必须报错并指出被占用的端口，不得静默降级 |
+| 单账户并发 | 一条连接对应一个账户。同一账户同时只允许一个通道处于执行中 |
+
+端口不得由通道列表序号推导。删除一个通道会使序号漂移，已部署代理的参数仍指向旧端口，表现为代理进程存在但无法连接。
+
+---
+
+## 3 帧格式
+
+3.1 帧为 NDJSON：一行一条完整 JSON 消息，UTF-8 编码，以 `\n` 分隔。行尾必须有换行。
+
+3.2 JSON 采用紧凑格式（无缩进）。中文不转义，与现有 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` 行为一致。
+
+3.3 单行长度上限为 1 MB。`shot` 消息单独放宽到 12 MB。超限即断开连接，不做"尽量解析"。
+
+3.4 接收方按换行分帧。允许粘包（一次读取含多行）与拆包（一条消息分多次到达）；只处理以换行结尾的完整行，残余字节缓存到下一次读取。
+
+3.5 所有消息必须携带 `type` 字段。`id` 字段在握手阶段（`challenge` / `auth` / `hello` / `hello_ok` / `hello_reject`）为空串，其余阶段为指令 ID。
+
+---
+
+## 4 认证
+
+### 4.1 流程
+
+```
+主控 → challenge  { "nonce": "<32 字节 base64>" }
+代理 → auth       { "mac": "<base64>", "agentNonce": "<16 字节 base64>" }
+主控 校验通过 → hello_ok
+     校验失败 → hello_reject{ "reason": "认证失败" } 后断开
+```
+
+代理在 `hello_ok` 之后发送 `hello`，报告版本、实现、账户、会话、完整性级别与上次指令终态。
+
+### 4.2 密钥派生
+
+```
+salt = "yomori-agent-v1" + slug
+key  = HMAC-SHA256(UTF8(password), UTF8(salt))
+mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
+```
+
+`slug` 为账户名派生值：取 `域\账户` 的账户段，仅保留字母、数字、`-`、`_`，转小写，超过 32 字符截断，空值兜底 `default`。
+
+参与 HMAC 的必须是 base64 解码后的**原始字节**，不是 base64 文本。拼接顺序固定为 `nonce` 在前。比较必须使用定时安全实现（C# `CryptographicOperations.FixedTimeEquals`，Rust `subtle::ConstantTimeEq`）。
+
+### 4.3 密钥来源与下发
+
+1. 密码固定复用目标通道已保存的 RDP 密码，不设独立代理密码入口。
+2. 主控端调用 `RdpSessionService.ResolvePassword(host, targetUser)` 读取密码。该方法处理了未落盘密码、环回别名与历史凭据键回退。
+3. 主控端派生 key，写入 `%ProgramData%\Yomori\rdp\<slug>\agent.key`，内容为 base64 的 32 字节，不写密码原文。
+4. `agent.key` 的 ACL 必须为 `Administrators` 完全控制、目标账户读取、`BUILTIN\Users` 显式拒绝。写完后回读 ACL 断言，不通过即中止部署。
+5. 代理启动时读取 `agent.key`。读不到或为空时写日志"未配置代理连接密码"，且不尝试连接。不得退化为无密码直连。
+6. 保存通道密码成功后自动重算并覆盖 `agent.key`。覆盖使用临时文件加 `MoveFileEx(REPLACE_EXISTING)`，不得先删后写。已建立的会话不受影响，下次重连使用新 key。
+
+### 4.4 失败处置
+
+| 场景 | 处置 |
+|---|---|
+| 认证失败 | 发送 `hello_reject` 并断开，代理侧写明确日志 |
+| 连续失败 3 次 | 该端口冷却 30 秒 |
+| 握手总时限 | 建立连接后 5 秒内完成 `challenge` → `auth` → `hello` |
+| 校验失败 | 不重试、不降级 |
+
+保留一项零成本合理性检查：`hello.pid` 应与 `GetExtendedTcpTable` 查到的对端 PID 一致，映像名应为 `Yomori.Agent.exe`。该检查不用于认证，仅用于排除连错端口等事故。
+
+---
+
+## 5 消息表
+
+### 5.1 握手
+
+| 消息 | 方向 | 字段 |
+|---|---|---|
+| `challenge` | 主控 → 代理 | `type`、`id`、`nonce` |
+| `auth` | 代理 → 主控 | `type`、`id`、`mac`、`agentNonce` |
+| `hello` | 代理 → 主控 | `type`、`id`、`agentVersion`、`impl`（`rust` / `dotnet`）、`user`、`sessionId`、`integrity`（`high` / `medium`）、`pid`、`lastCommandId`、`lastPhase` |
+| `hello_ok` | 主控 → 代理 | `type`、`id`、`serverVersion`、`heartbeatSeconds` |
+| `hello_reject` | 主控 → 代理 | `type`、`id`、`reason` |
+
+`lastCommandId` / `lastPhase` 为空串表示没有历史指令。非空时用于检测用户重复下发同一批次。
+
+### 5.2 指令与执行
+
+| 消息 | 方向 | 字段 |
+|---|---|---|
+| `command` | 主控 → 代理 | `type`、`id`、`createdAt`、`controllerUser`、`tasks[]`、`shutdownAfterDone`、`shutdownDelaySeconds`、`enableTimeoutScreenshot`、`preWaitDoneForOrder`、`notifyOnTaskDone`、`notifyOnAllDone` |
+| `ack` | 代理 → 主控 | `type`、`id`、`ok` |
+| `stop` | 主控 → 代理 | `type`、`id`、`emergency` |
+| `status` | 代理 → 主控 | `type`、`id`、`agentUser`、`agentVersion`、`phase`、`statusText`、`currentTask`、`progress`、`total`、`elapsedSeconds`、`updatedAt`、`machine`、`events[]`、`liveLogProtocol`、`liveLogError`、`candidateProcesses[]` |
+| `log` | 代理 → 主控 | `type`、`id`、`seq`、`time`、`taskName`、`message`、`level`、`isAbnormal`、`compact`、`kind` |
+| `stats` | 代理 → 主控 | `type`、`id`、`records[]` |
+| `shot` | 代理 → 主控 | `type`、`id`、`taskName`、`mime`（`image/png`）、`width`、`height`、`data`（base64） |
+| `ping` / `pong` | 双向 | `type`、`id`、`t` |
+| `bye` | 双向 | `type`、`id`、`reason` |
+
+### 5.3 嵌套结构
+
+`command.tasks[]` 元素为现有 `TaskConfig` 模型，共 40 个键，全部为 snake_case。完整键名见 `tests/fixtures/agent/command-minimal.ndjson`。任务类型由 `task_kind` 决定（`script` / `wait` / `finish`）。
+
+`status.events[]` 元素字段：`seq`、`kind`、`time`、`taskName`、`message`、`index`、`total`、`elapsedSeconds`、`isAbnormal`。`kind` 取值包含 `task_started`、`task_done`、`finished`、`ext_log`。
+
+`stats.records[]` 元素字段：`count`、`totalSeconds`、`averageSeconds`、`averageText`、`lastSeconds`、`lastText`、`lastTime`。
+
+### 5.4 键名风格
+
+| 范围 | 风格 |
+|---|---|
+| 协议信封（顶层字段） | camelCase |
+| `command.tasks[]` 内层 | snake_case，沿用现有 `TaskConfig` 的 `[JsonPropertyName]` |
+| `status.events[]` / `stats.records[]` 内层 | 按现有模型成员名原样序列化 |
+
+主控制器读取时开启 `PropertyNameCaseInsensitive`，因此键名大小写写错**不会立即报错**。协议一致性必须逐字节比对，不得以"能反序列化"作为通过判据。
+
+### 5.5 语义约束
+
+1. `phase` 取值集合为 `idle` / `running` / `done` / `stopped` / `error`。"正在执行"只认 `running`，不把 `idle` 算作在跑。
+2. `agentVersion` 为空串表示版本未知，不得当作正常版本。
+3. `events[]` 上限 500 条，超出由发送方丢弃最旧。
+4. 迟到的消息按 `id` 丢弃，不按到达顺序推断。
+5. 连接中断不中断代理侧任务。重连后代理立即补发当前 `status`，不补发历史 `log`。
+
+---
+
+## 6 时间常数
+
+| 项 | 值 |
+|---|---|
+| 建连后握手时限 | 5 秒总时长 |
+| 认证失败冷却 | 3 次 / 30 秒 |
+| `ping` 间隔 | 10 秒（主控发，代理回 `pong`） |
+| 判失联 | 20 秒无任何消息 |
+| 代理重连退避 | 3 秒起，退避到 10 秒；仅前 5 次写日志 |
+| 任务脉搏事件 | 60 秒 |
+| 启动后等桌面 | 5 秒 |
+| 收尾释放画面延迟 | 1.5 秒 |
+
+---
+
+## 7 状态机与幂等
+
+7.1 代理状态：`启动 → 读 agent.key → 连接（重试） → auth → hello → 待命 ⇄ 执行中 → bye / 断开 → 回到连接重试`。
+
+7.2 主控状态：`监听 → accept → challenge → 验 auth → 等 hello → 会话建立 ⇄ 收发 → 断开 → 标离线`。
+
+7.3 主控端同一账户只保留一条会话。新连接替换旧连接，旧连接收到 `bye`，理由为"被新连接替换"。
+
+7.4 代理只记录最近一次接受的指令 ID 及其终态，不建立历史表。主控端不自动重发 `command`；用户再次下发相同 ID 且终态已存在时，应提示确认。
+
+7.5 离线投递不在协议内。代理未连接时主控阻止开跑并提示原因。
+
+---
+
+## 8 落盘归属
+
+| 数据 | 写入方 |
+|---|---|
+| `stats.json`、日志归档、会话报告 | 主控端 |
+| 代理自身运行日志 | 代理端，仅用于崩溃与断线排查 |
+
+代理不写任何桥文件。唯一例外是 `agent.key`，它是主控端下发的只读密钥文件。
+
+---
+
+## 9 未实现项清单（Rust 3.0.0）
+
+本清单在 P4 验收时与差分测试结果一并确认。当前为空表；每一条延迟实现的行为必须在此登记，并说明用户可见差异。缺少登记的差异化行为视为协议破裂。
+
+| # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
+|---|---|---|---|---|---|
+| — | 暂无 | — | — | — | — |
+
+---
+
+## 10 黄金样本与验证
+
+### 10.1 样本清单
+
+| 文件 | 内容 |
+|---|---|
+| `auth-vectors.json` | 固定密码、盐、nonce 与期望 key / mac，用于跨语言交叉验证 |
+| `hello-high-dotnet.ndjson` 等四份 | 提权 / 未提权 × dotnet / rust 的完整握手序列 |
+| `command-minimal.ndjson` | 单脚本任务 |
+| `command-wait.ndjson` | 等待任务加脚本任务 |
+| `command-concurrent.ndjson` | 并发组与收尾任务 |
+| `command-finish.ndjson` | 断开收尾 |
+| `command-legacy.ndjson` | 老配置形状（唯一手写 payload，因其不由当前模型产出） |
+| `status-idle.ndjson` / `-running.ndjson` / `-done.ndjson` | 一轮完整状态序列 |
+| `log-sample.ndjson` | 三条外部日志，含 Unknown 级别 |
+| `stats-sample.ndjson` | 统计快照 |
+| `shot-sample.ndjson` | 超时截图 |
+
+### 10.2 生成与验证
+
+```
+dotnet run --project tools/agent-fixtures/AgentFixtures.csproj -- tests/fixtures/agent
+python tools/agent-fixtures/verify_fixtures.py tests/fixtures/agent
+```
+
+`payload` 由现有 C# 模型直接序列化产出。信封在 P0 阶段按本文件手写；P0.5 完成后应抓取真实连接消息流替换手写信封，作为 Rust 实现的唯一基准。
+
+接近 12 MB 上限的截图样本由 `tools/agent-fixtures/gen_large_shot.py` 生成到临时目录，不入库。
+
+### 10.3 已知历史问题
+
+2026-11-30 冻结协议时发现 `TaskConfig.ExternalLogKeywordsText` 的 `[JsonIgnore]` 特性被写在 XML 文档注释的同一行，因而未生效。该派生属性（UI 两向绑定用）被序列化进了 `config.json` 与 `command.json`。已在 P0 修复为独立行的 `[JsonIgnore]`。修复后样本中不再出现该键；主控端忽略未知字段，历史配置文件不受影响。

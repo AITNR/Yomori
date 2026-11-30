@@ -1,0 +1,4 @@
+{"type":"challenge","id":"","nonce":"oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8="}
+{"type":"auth","id":"","mac":"EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8=","agentNonce":"ICEiIyQlJicoKSorLC0uLw=="}
+{"type":"hello","id":"","agentVersion":"2.4.1","impl":"dotnet","user":"zdh","sessionId":2,"integrity":"high","pid":4321,"lastCommandId":"","lastPhase":""}
+{"type":"hello_ok","id":"","serverVersion":"3.0.0","heartbeatSeconds":10}

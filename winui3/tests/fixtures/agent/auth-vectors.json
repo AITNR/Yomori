@@ -1,0 +1,16 @@
+{
+  "purpose": "C# 与 Rust 的认证计算交叉验证；两边必须算出完全相同的 key 与 mac",
+  "slug": "zdh",
+  "password": "Yomori-Agent-Vector-Password",
+  "salt": "yomori-agent-v1zdh",
+  "key": "6rdoS/xNxUohe/zTuUImCcfL8HXK86uO7OcoulWnZD8=",
+  "nonce": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+  "agentNonce": "QEFCQ0RFRkdISUpLTE1OTw==",
+  "mac": "CzWqI+tc1Sxkqm4/zf/BWxKsfyYthTZj3rxK8cclO7k=",
+  "formula": {
+    "key": "HMAC-SHA256(UTF8(password), UTF8(salt))",
+    "salt": "\"yomori-agent-v1\" + slug",
+    "mac": "HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))",
+    "note": "参与运算的是 base64 解码后的原始字节，不是 base64 文本；顺序固定为 nonce 在前"
+  }
+}

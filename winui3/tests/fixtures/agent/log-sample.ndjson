@@ -1,0 +1,3 @@
+{"type":"log","id":"a1b2c3d4e5f6","seq":1,"time":"22:00:00","taskName":"TRRAS 日常","message":"已连接到按键精灵服务器","level":"info","isAbnormal":false,"compact":false,"kind":""}
+{"type":"log","id":"a1b2c3d4e5f6","seq":2,"time":"22:00:00","taskName":"TRRAS 日常","message":"正在执行：日常委托","level":"info","isAbnormal":false,"compact":true,"kind":"step"}
+{"type":"log","id":"a1b2c3d4e5f6","seq":3,"time":"22:00:00","taskName":"TRRAS 日常","message":"Unknown 级别必须保留，不能被降噪闸门滤掉","level":"unknown","isAbnormal":true,"compact":false,"kind":""}

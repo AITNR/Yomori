@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    代理协议黄金样本生成器。
+
+    只链 Models/Services 里的纯数据模型，用它们**真实序列化**出 payload，
+    避免手工维护样本时把键名风格（snake_case / camelCase）写错。
+
+    协议信封（type / id / phase 等外层字段）按 docs/agent-protocol.md 手写，
+    因为 C# 侧的 TCP 实现要到 P0.5 才存在。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>AgentFixtures</AssemblyName>
+    <RootNamespace>Yomori.AgentFixtures</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/ObservableObject.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/FormatHelper.cs" />
+    <Compile Include="../../src/Yomori.App/Models/ExternalLogModels.cs" />
+    <Compile Include="../../src/Yomori.App/Models/ExternalLogGrammar.cs" />
+    <Compile Include="../../src/Yomori.App/Models/Enums.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" />
+    <Compile Include="../../src/Yomori.App/Models/RdpModels.cs" />
+    <Compile Include="../../src/Yomori.App/Models/RdpChannel.cs" />
+    <Compile Include="../../src/Yomori.App/Services/RuntimeStatsManager.cs" />
+  </ItemGroup>
+
+</Project>

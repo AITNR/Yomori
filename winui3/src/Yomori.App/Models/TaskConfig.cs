@@ -538,7 +538,8 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set => SetProperty(ref _cleanupTouched, value);
     }
 
-    /// <summary>关键字的文本形态（分号分隔），专供 UI 两向绑定。</summary>    [JsonIgnore]
+    /// <summary>关键字的文本形态（分号分隔），专供 UI 两向绑定。</summary>
+    [JsonIgnore]
     public string ExternalLogKeywordsText
     {
         get => KeywordHelper.ToText(_externalLogKeywords);
