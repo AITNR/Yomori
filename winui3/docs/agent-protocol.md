@@ -54,6 +54,8 @@
 
 3.5 所有消息必须携带 `type` 字段。`id` 字段在握手阶段（`challenge` / `auth` / `hello` / `hello_ok` / `hello_reject`）为空串，其余阶段为指令 ID。
 
+3.6 字段顺序固定：`type`、`id` 必须位于行首且按此顺序，其余字段按第 5 章表格顺序排列。顺序是逐字节比对的组成部分，实现方不得依赖序列化框架的默认属性顺序。C# 侧使用显式有序字典输出，因为 `System.Text.Json` 序列化继承类型时会把派生类字段排在基类字段之前。
+
 ---
 
 ## 4 认证
@@ -86,7 +88,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 1. 密码固定复用目标通道已保存的 RDP 密码，不设独立代理密码入口。
 2. 主控端调用 `RdpSessionService.ResolvePassword(host, targetUser)` 读取密码。该方法处理了未落盘密码、环回别名与历史凭据键回退。
 3. 主控端派生 key，写入 `%ProgramData%\Yomori\rdp\<slug>\agent.key`，内容为 base64 的 32 字节，不写密码原文。
-4. `agent.key` 的 ACL 必须为 `Administrators` 完全控制、目标账户读取、`BUILTIN\Users` 显式拒绝。写完后回读 ACL 断言，不通过即中止部署。
+4. `agent.key` 的 ACL 必须切断继承且不复制父目录 ACE，仅保留 `Administrators` 完全控制与目标账户读取。**不得**使用 `BUILTIN\Users` 显式拒绝：通道账户本身属于 Users 组，Deny 优先于 Allow，会连目标账户一起挡住。写完回读 ACL 断言：`Administrators` 与目标账户必须有 Allow，`BUILTIN\Users` 不得有 Allow；不通过即中止部署。
 5. 代理启动时读取 `agent.key`。读不到或为空时写日志"未配置代理连接密码"，且不尝试连接。不得退化为无密码直连。
 6. 保存通道密码成功后自动重算并覆盖 `agent.key`。覆盖使用临时文件加 `MoveFileEx(REPLACE_EXISTING)`，不得先删后写。已建立的会话不受影响，下次重连使用新 key。
 

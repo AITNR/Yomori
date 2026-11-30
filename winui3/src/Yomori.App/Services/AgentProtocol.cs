@@ -1,0 +1,473 @@
+// -*- coding: utf-8 -*-
+// 主控端与会话代理的 TCP/NDJSON 协议帧（v1，见 docs/agent-protocol.md）。
+//
+// 这是**纯 BCL** 传输层：不引用 WinUI、不引用 RdpBridge、不做任何文件 IO。
+// 键名由 [JsonPropertyName] 固定为 camelCase；内层 tasks 沿用 TaskConfig 的 snake_case。
+
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+public static class AgentMessageTypes
+{
+    public const string Challenge = "challenge";
+    public const string Auth = "auth";
+    public const string Hello = "hello";
+    public const string HelloOk = "hello_ok";
+    public const string HelloReject = "hello_reject";
+    public const string Command = "command";
+    public const string Ack = "ack";
+    public const string Status = "status";
+    public const string Log = "log";
+    public const string Stop = "stop";
+    public const string Stats = "stats";
+    public const string Shot = "shot";
+    public const string Ping = "ping";
+    public const string Pong = "pong";
+    public const string Bye = "bye";
+}
+
+public abstract class AgentFrame
+{
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "";
+
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = "";
+}
+
+public sealed class ChallengeFrame : AgentFrame
+{
+    [JsonPropertyName("nonce")]
+    public string Nonce { get; set; } = "";
+}
+
+public sealed class AuthFrame : AgentFrame
+{
+    [JsonPropertyName("mac")]
+    public string Mac { get; set; } = "";
+
+    [JsonPropertyName("agentNonce")]
+    public string AgentNonce { get; set; } = "";
+}
+
+public sealed class HelloFrame : AgentFrame
+{
+    [JsonPropertyName("agentVersion")]
+    public string AgentVersion { get; set; } = "";
+
+    [JsonPropertyName("impl")]
+    public string Impl { get; set; } = "";
+
+    [JsonPropertyName("user")]
+    public string User { get; set; } = "";
+
+    [JsonPropertyName("sessionId")]
+    public int SessionId { get; set; }
+
+    [JsonPropertyName("integrity")]
+    public string Integrity { get; set; } = "";
+
+    [JsonPropertyName("pid")]
+    public int Pid { get; set; }
+
+    [JsonPropertyName("lastCommandId")]
+    public string LastCommandId { get; set; } = "";
+
+    [JsonPropertyName("lastPhase")]
+    public string LastPhase { get; set; } = "";
+}
+
+public sealed class HelloOkFrame : AgentFrame
+{
+    [JsonPropertyName("serverVersion")]
+    public string ServerVersion { get; set; } = "";
+
+    [JsonPropertyName("heartbeatSeconds")]
+    public int HeartbeatSeconds { get; set; }
+}
+
+public sealed class HelloRejectFrame : AgentFrame
+{
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public sealed class CommandFrame : AgentFrame
+{
+    [JsonPropertyName("createdAt")]
+    public string CreatedAt { get; set; } = "";
+
+    [JsonPropertyName("controllerUser")]
+    public string ControllerUser { get; set; } = "";
+
+    [JsonPropertyName("tasks")]
+    public List<TaskConfig> Tasks { get; set; } = new();
+
+    [JsonPropertyName("shutdownAfterDone")]
+    public bool ShutdownAfterDone { get; set; }
+
+    [JsonPropertyName("shutdownDelaySeconds")]
+    public int ShutdownDelaySeconds { get; set; } = 60;
+
+    [JsonPropertyName("enableTimeoutScreenshot")]
+    public bool EnableTimeoutScreenshot { get; set; } = true;
+
+    [JsonPropertyName("preWaitDoneForOrder")]
+    public int PreWaitDoneForOrder { get; set; }
+
+    [JsonPropertyName("notifyOnTaskDone")]
+    public bool NotifyOnTaskDone { get; set; }
+
+    [JsonPropertyName("notifyOnAllDone")]
+    public bool NotifyOnAllDone { get; set; }
+}
+
+public sealed class AckFrame : AgentFrame
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+}
+
+public sealed class StopFrame : AgentFrame
+{
+    [JsonPropertyName("emergency")]
+    public bool Emergency { get; set; }
+}
+
+public sealed class StatusFrame : AgentFrame
+{
+    [JsonPropertyName("agentUser")]
+    public string AgentUser { get; set; } = "";
+
+    [JsonPropertyName("agentVersion")]
+    public string AgentVersion { get; set; } = "";
+
+    [JsonPropertyName("phase")]
+    public string Phase { get; set; } = "idle";
+
+    [JsonPropertyName("statusText")]
+    public string StatusText { get; set; } = "";
+
+    [JsonPropertyName("currentTask")]
+    public string CurrentTask { get; set; } = "";
+
+    [JsonPropertyName("progress")]
+    public int Progress { get; set; }
+
+    [JsonPropertyName("total")]
+    public int Total { get; set; }
+
+    [JsonPropertyName("elapsedSeconds")]
+    public int ElapsedSeconds { get; set; }
+
+    [JsonPropertyName("updatedAt")]
+    public string UpdatedAt { get; set; } = "";
+
+    [JsonPropertyName("machine")]
+    public string Machine { get; set; } = "";
+
+    [JsonPropertyName("events")]
+    public List<RdpTaskEvent> Events { get; set; } = new();
+
+    [JsonPropertyName("liveLogProtocol")]
+    public int LiveLogProtocol { get; set; } = 1;
+
+    [JsonPropertyName("liveLogError")]
+    public string LiveLogError { get; set; } = "";
+
+    [JsonPropertyName("candidateProcesses")]
+    public List<RdpCandidateProcess> CandidateProcesses { get; set; } = new();
+}
+
+public sealed class LogFrame : AgentFrame
+{
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+
+    [JsonPropertyName("time")]
+    public string Time { get; set; } = "";
+
+    [JsonPropertyName("taskName")]
+    public string TaskName { get; set; } = "";
+
+    [JsonPropertyName("message")]
+    public string Message { get; set; } = "";
+
+    [JsonPropertyName("level")]
+    public string Level { get; set; } = "info";
+
+    [JsonPropertyName("isAbnormal")]
+    public bool IsAbnormal { get; set; }
+
+    [JsonPropertyName("compact")]
+    public bool Compact { get; set; }
+
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = "";
+}
+
+public sealed class StatsFrame : AgentFrame
+{
+    [JsonPropertyName("records")]
+    public List<RuntimeHistoryItem> Records { get; set; } = new();
+}
+
+public sealed class ShotFrame : AgentFrame
+{
+    [JsonPropertyName("taskName")]
+    public string TaskName { get; set; } = "";
+
+    [JsonPropertyName("mime")]
+    public string Mime { get; set; } = "image/png";
+
+    [JsonPropertyName("width")]
+    public int Width { get; set; }
+
+    [JsonPropertyName("height")]
+    public int Height { get; set; }
+
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = "";
+}
+
+public sealed class PingFrame : AgentFrame
+{
+    [JsonPropertyName("t")]
+    public long T { get; set; }
+}
+
+public sealed class ByeFrame : AgentFrame
+{
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public static class AgentProtocol
+{
+    /// <summary>普通帧单行上限 1 MB。</summary>
+    public const int MaxLineBytes = 1024 * 1024;
+
+    /// <summary>截图帧单行上限 12 MB。</summary>
+    public const int MaxShotLineBytes = 12 * 1024 * 1024;
+
+    private static readonly JsonSerializerOptions WriteOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        WriteIndented = false,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    };
+
+    // 严格模式：键名大小写写错必须当场暴露。
+    // 主控端读旧 config.json 时的 PropertyNameCaseInsensitive 不能带到这里，
+    // 否则 Rust 侧把 phase 写成 Phase 会一路绿灯，直到某天收紧才炸。
+    private static readonly JsonSerializerOptions ReadOptions = new()
+    {
+        PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+    };
+
+    /// <summary>
+    /// 按协议规定的字段顺序输出：type、id 必须在最前。
+    /// System.Text.Json 序列化继承类型时会把派生类字段排在基类字段之前，
+    /// 直接用 JsonSerializer.Serialize(frame, frame.GetType()) 会让 type/id 落到行尾，
+    /// 与 P0 黄金样本不逐字节一致。这里显式构造有序字典来固定顺序。
+    /// </summary>
+    public static string Serialize(AgentFrame frame)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["type"] = frame.Type,
+            ["id"] = frame.Id,
+        };
+
+        switch (frame)
+        {
+            case ChallengeFrame f:
+                fields["nonce"] = f.Nonce;
+                break;
+            case AuthFrame f:
+                fields["mac"] = f.Mac;
+                fields["agentNonce"] = f.AgentNonce;
+                break;
+            case HelloFrame f:
+                fields["agentVersion"] = f.AgentVersion;
+                fields["impl"] = f.Impl;
+                fields["user"] = f.User;
+                fields["sessionId"] = f.SessionId;
+                fields["integrity"] = f.Integrity;
+                fields["pid"] = f.Pid;
+                fields["lastCommandId"] = f.LastCommandId;
+                fields["lastPhase"] = f.LastPhase;
+                break;
+            case HelloOkFrame f:
+                fields["serverVersion"] = f.ServerVersion;
+                fields["heartbeatSeconds"] = f.HeartbeatSeconds;
+                break;
+            case HelloRejectFrame f:
+                fields["reason"] = f.Reason;
+                break;
+            case CommandFrame f:
+                fields["createdAt"] = f.CreatedAt;
+                fields["controllerUser"] = f.ControllerUser;
+                fields["tasks"] = f.Tasks;
+                fields["shutdownAfterDone"] = f.ShutdownAfterDone;
+                fields["shutdownDelaySeconds"] = f.ShutdownDelaySeconds;
+                fields["enableTimeoutScreenshot"] = f.EnableTimeoutScreenshot;
+                fields["preWaitDoneForOrder"] = f.PreWaitDoneForOrder;
+                fields["notifyOnTaskDone"] = f.NotifyOnTaskDone;
+                fields["notifyOnAllDone"] = f.NotifyOnAllDone;
+                break;
+            case AckFrame f:
+                fields["ok"] = f.Ok;
+                break;
+            case StopFrame f:
+                fields["emergency"] = f.Emergency;
+                break;
+            case StatusFrame f:
+                fields["agentUser"] = f.AgentUser;
+                fields["agentVersion"] = f.AgentVersion;
+                fields["phase"] = f.Phase;
+                fields["statusText"] = f.StatusText;
+                fields["currentTask"] = f.CurrentTask;
+                fields["progress"] = f.Progress;
+                fields["total"] = f.Total;
+                fields["elapsedSeconds"] = f.ElapsedSeconds;
+                fields["updatedAt"] = f.UpdatedAt;
+                fields["machine"] = f.Machine;
+                fields["events"] = f.Events;
+                fields["liveLogProtocol"] = f.LiveLogProtocol;
+                fields["liveLogError"] = f.LiveLogError;
+                fields["candidateProcesses"] = f.CandidateProcesses;
+                break;
+            case LogFrame f:
+                fields["seq"] = f.Seq;
+                fields["time"] = f.Time;
+                fields["taskName"] = f.TaskName;
+                fields["message"] = f.Message;
+                fields["level"] = f.Level;
+                fields["isAbnormal"] = f.IsAbnormal;
+                fields["compact"] = f.Compact;
+                fields["kind"] = f.Kind;
+                break;
+            case StatsFrame f:
+                fields["records"] = f.Records;
+                break;
+            case ShotFrame f:
+                fields["taskName"] = f.TaskName;
+                fields["mime"] = f.Mime;
+                fields["width"] = f.Width;
+                fields["height"] = f.Height;
+                fields["data"] = f.Data;
+                break;
+            case PingFrame f:
+                fields["t"] = f.T;
+                break;
+            case ByeFrame f:
+                fields["reason"] = f.Reason;
+                break;
+            default:
+                throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}");
+        }
+
+        return JsonSerializer.Serialize(fields, WriteOptions);
+    }
+
+    public static AgentFrame Deserialize(string line)
+    {
+        using var doc = JsonDocument.Parse(line);
+        var type = doc.RootElement.GetProperty("type").GetString() ?? "";
+
+        return type switch
+        {
+            AgentMessageTypes.Challenge => JsonSerializer.Deserialize<ChallengeFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Auth => JsonSerializer.Deserialize<AuthFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Hello => JsonSerializer.Deserialize<HelloFrame>(line, ReadOptions)!,
+            AgentMessageTypes.HelloOk => JsonSerializer.Deserialize<HelloOkFrame>(line, ReadOptions)!,
+            AgentMessageTypes.HelloReject => JsonSerializer.Deserialize<HelloRejectFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Command => JsonSerializer.Deserialize<CommandFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Ack => JsonSerializer.Deserialize<AckFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Status => JsonSerializer.Deserialize<StatusFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Log => JsonSerializer.Deserialize<LogFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Stop => JsonSerializer.Deserialize<StopFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Stats => JsonSerializer.Deserialize<StatsFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Shot => JsonSerializer.Deserialize<ShotFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Ping or AgentMessageTypes.Pong => JsonSerializer.Deserialize<PingFrame>(line, ReadOptions)!,
+            AgentMessageTypes.Bye => JsonSerializer.Deserialize<ByeFrame>(line, ReadOptions)!,
+            _ => throw new InvalidDataException($"未知协议消息类型：{type}"),
+        };
+    }
+
+    public static int LimitFor(string type) =>
+        type == AgentMessageTypes.Shot ? MaxShotLineBytes : MaxLineBytes;
+}
+
+/// <summary>
+/// NDJSON 分帧读取。粘包与拆包都统一处理；只返回以换行结尾的完整帧。
+/// </summary>
+public sealed class AgentFrameReader
+{
+    private readonly Stream _stream;
+    private readonly List<byte> _pending = new();
+
+    public AgentFrameReader(Stream stream) => _stream = stream;
+
+    /// <summary>返回 null 表示对端正常关闭；残余字节没有换行则抛异常。</summary>
+    public string? ReadLine()
+    {
+        var chunk = new byte[8192];
+        while (true)
+        {
+            var idx = _pending.IndexOf((byte)'\n');
+            if (idx >= 0)
+            {
+                if (idx > AgentProtocol.MaxShotLineBytes)
+                    throw new InvalidDataException($"协议帧超过 {AgentProtocol.MaxShotLineBytes} 字节，已断开");
+
+                var bytes = _pending.GetRange(0, idx).ToArray();
+                _pending.RemoveRange(0, idx + 1);
+                return Encoding.UTF8.GetString(bytes);
+            }
+
+            var read = _stream.Read(chunk, 0, chunk.Length);
+            if (read == 0)
+            {
+                if (_pending.Count == 0) return null;
+                throw new InvalidDataException("连接关闭时残留未以换行结束的字节");
+            }
+
+            for (var i = 0; i < read; i++) _pending.Add(chunk[i]);
+            if (_pending.Count > AgentProtocol.MaxShotLineBytes + 8192)
+                throw new InvalidDataException("协议缓冲区超过上限，已断开");
+        }
+    }
+
+    public AgentFrame? ReadFrame()
+    {
+        var line = ReadLine();
+        return line is null ? null : AgentProtocol.Deserialize(line);
+    }
+}
+
+/// <summary>写端独占。多线程交叉写会把两行 JSON 拼成一行废帧。</summary>
+public sealed class AgentFrameWriter
+{
+    private readonly Stream _stream;
+    private readonly object _gate = new();
+
+    public AgentFrameWriter(Stream stream) => _stream = stream;
+
+    public void Write(AgentFrame frame)
+    {
+        var bytes = Encoding.UTF8.GetBytes(AgentProtocol.Serialize(frame) + "\n");
+        lock (_gate)
+        {
+            _stream.Write(bytes, 0, bytes.Length);
+            _stream.Flush();
+        }
+    }
+}
