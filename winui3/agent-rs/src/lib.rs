@@ -1,5 +1,6 @@
 // 供集成测试（黄金样本逐字节比对）与二进制共用的模块入口。
 pub mod log;
+pub mod proc;
 pub mod proto;
 pub mod secret;
 pub mod session;
