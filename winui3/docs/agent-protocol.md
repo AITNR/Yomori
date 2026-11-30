@@ -208,7 +208,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
-| — | 暂无 | — | — | — | — |
+| 1 | `stats.records` 带脚本名 | 未实现：`records` 只有 `RuntimeHistoryItem`，没有脚本名字段 | 未实现（按 P0 冻结样本） | 主控若直接按现格式落盘，所有脚本的耗时会并成一条，统计页只剩一行 | P5 扩字段并同步黄金样本后再落盘；在此之前网关只缓冲不落盘 |
 
 ---
 
