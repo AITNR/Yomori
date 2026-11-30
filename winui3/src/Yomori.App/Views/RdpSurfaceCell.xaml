@@ -43,6 +43,14 @@
                    Opacity="0"
                    Visibility="Collapsed" />
 
+            <!-- 弹窗过渡用的模糊底图：原生画面窗口藏起来之后才看得见 -->
+            <Image x:Name="DialogBlur"
+                   Margin="1,42,1,1"
+                   Stretch="Uniform"
+                   IsHitTestVisible="False"
+                   Opacity="0"
+                   Visibility="Collapsed" />
+
             <!-- 顶部信息条：通道名 + 状态 + 操作 -->
             <Grid x:Name="TopBar"
                   VerticalAlignment="Top"

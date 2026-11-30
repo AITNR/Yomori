@@ -287,9 +287,69 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         {
             if (_pageAlive)
             {
+                UpdateDialogBlur();
                 RefreshSurface();
             }
         });
+
+    /// <summary>当前铺在画面区的模糊帧；null 表示没有弹窗。</summary>
+    private ImageSource? _dialogBlurSource;
+
+    /// <summary>淡入动画必须挂字段：Storyboard 被 GC 后动画会停在半路。</summary>
+    private Storyboard? _dialogBlurFade;
+
+    /// <summary>
+    /// 弹窗打开期间，把 750ms 缓存里的模糊帧铺到画面区；关闭后撤掉。
+    ///
+    /// <para>不临时抓图：页面本来就有 <c>VM.SurfaceFreezeCache</c>（拖动冻结用的那份，
+    /// 清晰 + 模糊两帧，750ms 一拍），弹窗直接拿模糊那张即可。</para>
+    ///
+    /// <para>此时原生画面窗口已被闸门藏起来，XAML 才露得出来；顺序反了这张图会被整块盖住。</para>
+    /// </summary>
+    private void UpdateDialogBlur()
+    {
+        if (!MstscaxVisibilityGate.IsSuspended)
+        {
+            if (MstscaxDialogBlur.Visibility == Visibility.Visible)
+            {
+                MstscaxDialogBlur.Visibility = Visibility.Collapsed;
+                MstscaxDialogBlur.Opacity = 0;
+                MstscaxDialogBlur.Source = null;
+                _dialogBlurSource = null;
+            }
+
+            return;
+        }
+
+        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var frames) || frames.Blurred is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_dialogBlurSource, frames.Blurred))
+        {
+            return;
+        }
+
+        _dialogBlurSource = frames.Blurred;
+        MstscaxDialogBlur.Source = frames.Blurred;
+        MstscaxDialogBlur.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = TimeSpan.FromMilliseconds(180),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(fade, MstscaxDialogBlur);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(fade);
+        _dialogBlurFade = storyboard;
+        storyboard.Begin();
+    }
 
     private void RaiseAllChanged() =>
         PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(null));
@@ -775,8 +835,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// </summary>
     private void RefreshFreezeCache()
     {
-        // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图
-        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图。
+        // 弹窗期间同理：画面窗口已经被闸门藏起来，这时候抓只会把模糊底图刷成黑的。
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen || MstscaxVisibilityGate.IsSuspended)
         {
             return;
         }
@@ -813,7 +874,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
 
             // ① UI 线程抓图（独立位图：复用缓冲会和后台读者打架）
-            var screen = CaptureScreenSnapshot(rect);
+            var screen = CaptureScreenSnapshot(rect, surface.ControlHwnd);
             if (screen is null)
             {
                 Interlocked.Exchange(ref _cacheBusy, 0);
@@ -896,8 +957,24 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     private int _cacheBusy;
 
     /// <summary>抓一块区域成独立位图（调用方 Dispose），给后台线程用。</summary>
-    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds)
+    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds, IntPtr hwnd)
     {
+        // 优先取**窗口内容**：PrintWindow 画的是窗口自己的东西，不会把盖在上面的
+        // 其他应用一起拍进来。mstscax 是 D3D 渲染，这条路常返回空白 —— 那时才退回屏幕像素。
+        // 尺寸要与 bounds 对得上才用（PrintWindow 取客户区，和窗口矩形可能差几个像素）。
+        if (hwnd != IntPtr.Zero)
+        {
+            var direct = MstscaxFrameProbe.CaptureWindowContent(hwnd);
+            if (direct is not null
+                && Math.Abs(direct.Width - bounds.Width) <= 4
+                && Math.Abs(direct.Height - bounds.Height) <= 4)
+            {
+                return direct;
+            }
+
+            direct?.Dispose();
+        }
+
         try
         {
             if (bounds.Width <= 0 || bounds.Height <= 0)

@@ -728,6 +728,21 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             LastError = $"连接失败（ExtendedDisconnectReason={reason}）";
             Log(log, $"[mstscax] {LastError}");
             Disconnected?.Invoke(LastError);
+            return;
+        }
+
+        // 已连接状态下同样要看断开原因。
+        //
+        // 控件的 Connected 属性在这里帮不上忙 —— 它对不可达地址也返回 2（true），
+        // 远端用户注销、会话被踢、网络中断都不会让它变 false。
+        // 结果是界面一直显示「已连接」，画面停在控件失去会话后的白底。
+        // ExtendedDisconnectReason 是唯一能反映真实状态的信号：0 = 未断开。
+        if (_state == MstscaxSurfaceState.Connected && reason != 0)
+        {
+            _state = MstscaxSurfaceState.Disconnected;
+            LastError = $"会话已断开（ExtendedDisconnectReason={reason}）";
+            Log(log, $"[mstscax] {LastError}");
+            Disconnected?.Invoke(LastError);
         }
     }
 
@@ -921,8 +936,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     }
 
     /// <summary>弹窗关闭：按记下的矩形重新显示。</summary>
-    public void ResumeFromDialog()
-    {
+    public void ResumeFromDialog()    {
         if (_dialogSuspendedBounds is not { } bounds) return;
         _dialogSuspendedBounds = null;
 

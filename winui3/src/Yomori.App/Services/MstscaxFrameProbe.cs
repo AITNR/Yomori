@@ -51,6 +51,9 @@ public static class MstscaxFrameProbe
     /// <summary>采样步长：每隔 step 个像素取一个，1Hz 调用时开销可忽略。</summary>
     private const int SampleStep = 3;
 
+    /// <summary>PrintWindow 抓到空白这件事只记一次日志（每 0.75 秒会走一遍）。</summary>
+    private static bool s_printWindowBlankLogged;
+
     public static MstscaxFrameSample Capture(IntPtr controlHwnd, Action<string>? log = null)
     {
         if (controlHwnd == IntPtr.Zero)
@@ -125,6 +128,30 @@ public static class MstscaxFrameProbe
     }
 
     /// <summary>
+    /// 用 <c>PrintWindow</c> 抓窗口内容；抓到的是空白（D3D 渲染常见）返回 <c>null</c>。
+    ///
+    /// <para>这是**不受遮挡影响**的抓法：取的是窗口自己的内容，不是屏幕像素。
+    /// 调用方拿到 <c>null</c> 时才退回屏幕抓取。</para>
+    ///
+    /// <para>代价：会给目标窗口的 UI 线程发 <c>WM_PRINT</c>。低频调用（0.75 秒一拍）可以接受，
+    /// 但不要用在 15 fps 以上的场景 —— 那会把 mstscax 所在的 UI 线程压到无响应。</para>
+    /// </summary>
+    public static Bitmap? CaptureWindowContent(IntPtr hwnd, Action<string>? log = null)
+    {
+        var bmp = CaptureBitmap(hwnd, log);
+        if (bmp is null) { return null; }
+
+        var probe = Analyze(bmp, bmp.Width, bmp.Height);
+        if (probe.HasContent)
+        {
+            return bmp;
+        }
+
+        bmp.Dispose();
+        return null;
+    }
+
+    /// <summary>
     /// 从**屏幕像素**抓一帧控件画面（按窗口的屏幕矩形）。
     ///
     /// <para><b>为什么不用 PrintWindow：</b>它会给目标窗口发 <c>WM_PRINT</c>，
@@ -137,6 +164,25 @@ public static class MstscaxFrameProbe
     public static Bitmap? CaptureBitmapFromScreen(IntPtr controlHwnd, Action<string>? log = null)
     {
         if (controlHwnd == IntPtr.Zero) { return null; }
+
+        // 优先用 PrintWindow：取的是**窗口内容**，不受遮挡影响 ——
+        // 屏幕抓取会把盖在上面的别的应用一起拍进来。
+        //
+        // 代价是给目标窗口的 UI 线程发 WM_PRINT。注释里警告的「压死线程」说的是
+        // 放大层 15–20 fps 的场景；这里只有 0.75 秒一拍（1.3 fps），量级差 15 倍。
+        var direct = CaptureWindowContent(controlHwnd, log);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        // 只记一次：这条路每 0.75 秒走一遍，每次都记会把日志刷爆
+        if (!s_printWindowBlankLogged)
+        {
+            s_printWindowBlankLogged = true;
+            log?.Invoke("[frame] PrintWindow 抓到空白（疑似 D3D 内容），改用屏幕抓取");
+        }
+
         if (!NativeMethods.GetWindowRect(controlHwnd, out var rc)) { return null; }
 
         var w = rc.Right - rc.Left;

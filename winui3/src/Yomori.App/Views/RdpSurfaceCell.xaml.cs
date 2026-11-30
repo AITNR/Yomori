@@ -1,9 +1,11 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.IO;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -241,6 +243,65 @@ public sealed partial class RdpSurfaceCell : UserControl
         PopOutButton.IsEnabled = false;
 
         ApplyLockChrome(locked);
+
+        // 弹窗过渡的模糊底图跟着一起刷（每次界面刷新都会调到这里）
+        UpdateDialogBlur();
+    }
+
+    /// <summary>当前铺在画面区的模糊帧；null 表示没有弹窗。</summary>
+    private ImageSource? _dialogBlurSource;
+
+    /// <summary>淡入动画必须挂字段：Storyboard 被 GC 后动画会停在半路。</summary>
+    private Storyboard? _dialogBlurFade;
+
+    /// <summary>
+    /// 弹窗打开期间把缓存里的模糊帧铺到格子画面区，关闭后撤掉。
+    ///
+    /// <para>用 <c>VM.SurfaceFreezeCache</c> 里 750ms 一拍的模糊帧，不临时抓图。</para>
+    /// </summary>
+    private void UpdateDialogBlur()
+    {
+        if (!MstscaxVisibilityGate.IsSuspended)
+        {
+            if (DialogBlur.Visibility == Visibility.Visible)
+            {
+                DialogBlur.Visibility = Visibility.Collapsed;
+                DialogBlur.Opacity = 0;
+                DialogBlur.Source = null;
+                _dialogBlurSource = null;
+            }
+
+            return;
+        }
+
+        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var frames) || frames.Blurred is null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_dialogBlurSource, frames.Blurred))
+        {
+            return;
+        }
+
+        _dialogBlurSource = frames.Blurred;
+        DialogBlur.Source = frames.Blurred;
+        DialogBlur.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = TimeSpan.FromMilliseconds(180),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(fade, DialogBlur);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(fade);
+        _dialogBlurFade = storyboard;
+        storyboard.Begin();
     }
     /// <summary>全屏被请求（浮层按钮 / F11）。</summary>
     public event EventHandler<string>? FullScreenRequested;

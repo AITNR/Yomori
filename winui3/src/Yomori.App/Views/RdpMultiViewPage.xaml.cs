@@ -746,8 +746,9 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private void RefreshFreezeCache()
     {
-        // 冻结期间宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图
-        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        // 冻结期间宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图。
+        // 弹窗期间同理：画面窗口已被闸门藏起来，这时候抓会把模糊底图刷成黑的。
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen || MstscaxVisibilityGate.IsSuspended)
         {
             return;
         }
@@ -791,7 +792,15 @@ public sealed partial class RdpMultiViewPage : Page
                 .ToList();
 
             // ① UI 线程：抓图（必须在这里，后台 CopyFromScreen 拿不到内容）
-            var screen = CaptureScreenSnapshot(bounds);
+            //    逐格带上窗口句柄 —— 抓图函数会优先用 PrintWindow 取窗口内容，
+            //    这样盖在画面上的其他应用不会被拍进来。
+            var targets = cells
+                .Select((c, i) => (
+                    Hwnd: VM.GetMstscaxSurface(c.ChannelId)?.ControlHwnd ?? IntPtr.Zero,
+                    Local: locals[i]))
+                .ToList();
+
+            var screen = CaptureScreenSnapshot(bounds, targets);
             if (screen is null)
             {
                 Interlocked.Exchange(ref _cacheBusy, 0);
@@ -1069,7 +1078,8 @@ public sealed partial class RdpMultiViewPage : Page
     /// 抓屏幕上的一块区域成一张**独立**位图（调用方负责 Dispose）。
     /// 给后台线程用时必须走这个，不能复用缓冲。
     /// </summary>
-    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds)
+    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds,
+        IReadOnlyList<(IntPtr Hwnd, Rectangle Local)>? cells = null)
     {
         try
         {
@@ -1079,9 +1089,36 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-            using var graphics = Graphics.FromImage(bitmap);
-            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
-                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+
+            // ① 屏摹像素铺底（永远能拿到东西）
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                    new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+            }
+
+            // ② 逐格用 PrintWindow 覆盖：取的是窗口自己的内容，不会把盖在上面的
+            //    其他应用拍进来。mstscax 是 D3D 渲染，拿不到就保留屏幕像素那份。
+            if (cells is { Count: > 0 })
+            {
+                using var graphics = Graphics.FromImage(bitmap);
+                foreach (var (hwnd, local) in cells)
+                {
+                    if (hwnd == IntPtr.Zero) { continue; }
+
+                    var direct = MstscaxFrameProbe.CaptureWindowContent(hwnd);
+                    if (direct is null) { continue; }
+
+                    if (Math.Abs(direct.Width - local.Width) <= 4
+                        && Math.Abs(direct.Height - local.Height) <= 4)
+                    {
+                        graphics.DrawImage(direct, local);
+                    }
+
+                    direct.Dispose();
+                }
+            }
+
             return bitmap;
         }
         catch

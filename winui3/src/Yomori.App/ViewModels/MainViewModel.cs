@@ -4728,6 +4728,15 @@ public sealed class MainViewModel : ObservableObject
         surface.Connected += () =>
             _dispatcher.TryEnqueue(() => ApplyPendingMute(channelId));
 
+        // 断开/失败要立刻通知界面：否则状态文本变了、宿主窗口还留在原地显示白底，
+        // 要等下一次布局同步（1 秒）才会收起来。
+        surface.Disconnected += reason =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                AppendLog($"[mstscax] 通道「{channelId}」{reason}");
+                SurfaceRefreshRequested?.Invoke();
+            });
+
         _channelMstscax[channelId] = surface;
         return surface;
     }
@@ -4773,6 +4782,26 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
         }
+        // 弹窗期间一律不显示。
+        //
+        // 闸门已经把窗口藏起来了，但页面的布局同步（1 Hz 定时器 / 状态刷新）还在跑，
+        // 它会照着「锚点有尺寸就显示」的规则把窗口又摆回来，正好压在对话框上 ——
+        // 这就是「对话框还是被画面压住」的真正原因。
+        if (visible && MstscaxVisibilityGate.IsSuspended)
+        {
+            visible = false;
+        }
+
+        // 只有连接中/已连接的会话才显示宿主窗口。
+        //
+        // 原生子窗口不随会话状态变化：远端用户注销、连接失败之后，控件会留一片白底，
+        // 而它压在 XAML 之上（airspace），页面上的「连接到这条通道」占位根本盖不住它。
+        // 所以状态一旦落回 Idle / Disconnected / Failed，就把窗口收起来。
+        if (visible && surface.State is not (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected))
+        {
+            visible = false;
+        }
+
         // 按远端桌面比例等比内缩：直接把宿主铺满锚点会让 SmartSizing **拉伸**画面
         // （格子 / 画面区的宽高比一般不是远端比例），表现为「画面变形铺满」。
         // 先算等比矩形再居中，多出来的部分由 XAML 的黑底充当 letterbox。
@@ -4900,14 +4929,19 @@ public sealed class MainViewModel : ObservableObject
         foreach (var channelId in _channelMstscax.Keys.ToArray()) DisposeMstscaxSurface(channelId);
     }
 
-    /// <summary>弹窗即将弹出：把所有通道画面藏起来（原生子窗口会压住对话框）。</summary>
+    /// <summary>弹窗即将弹出：把所有通道画面藏起来。</summary>
     private void SuspendAllMstscaxHosts()
     {
+        // 模糊底图不在这里抓：页面本来就有 750ms 一拍的缓存帧（SurfaceFreezeCache），
+        // 弹窗时直接拿那张铺上去即可，没必要再截一次屏。
         foreach (var surface in _channelMstscax.Values)
         {
             try { surface.SuspendForDialog(); }
             catch (Exception ex) { AppendLog($"[mstscax] 隐藏画面失败：{ex.GetType().Name}"); }
         }
+
+        // 让页面把缓存帧铺上去：原生窗口已藏，XAML 这时才露得出来
+        SurfaceRefreshRequested?.Invoke();
     }
 
     /// <summary>弹窗关闭：把画面放回原处。</summary>
@@ -4918,6 +4952,8 @@ public sealed class MainViewModel : ObservableObject
             try { surface.ResumeFromDialog(); }
             catch (Exception ex) { AppendLog($"[mstscax] 恢复画面失败：{ex.GetType().Name}"); }
         }
+
+        SurfaceRefreshRequested?.Invoke();
     }
 
     public void DisconnectMstscaxSurface(string channelId)

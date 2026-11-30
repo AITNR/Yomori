@@ -226,6 +226,17 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         _dialogSuspendedBounds = _lastBounds;
         _lastBounds = null;
 
+        // 跨进程直接隐藏窗口，**同步生效**。
+        //
+        // 只走 IPC 是不够的：管道是异步的，对话框已经弹出来了，宿主还在处理消息，
+        // 这几十毫秒里画面照样压在对话框上 —— 用户看到的就是「弹窗被画面盖了一下」。
+        // ShowWindow 对另一个进程的窗口同样有效，调用返回时窗口已经不可见。
+        if (_hostHwnd != IntPtr.Zero)
+        {
+            NativeMethods.ShowWindow(_hostHwnd, 0 /* SW_HIDE */);
+        }
+
+        // 同步通知宿主，让它内部状态与窗口实际可见性一致
         Send(new MstscaxHostIpc.Command
         {
             Kind = "bounds",
@@ -241,10 +252,21 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         _dialogSuspendedBounds = null;
         _lastBounds = null;
 
-        if (suspended is { Visible: true } bounds)
+        if (suspended is not { Visible: true } bounds)
         {
-            SetWindowBounds(bounds.X, bounds.Y, bounds.Cx, bounds.Cy, true);
+            return;
         }
+
+        // 先摆好位置再显示，同样是一次同步调用，不等 IPC
+        if (_hostHwnd != IntPtr.Zero)
+        {
+            NativeMethods.SetWindowPos(_hostHwnd, IntPtr.Zero,
+                bounds.X, bounds.Y, bounds.Cx, bounds.Cy,
+                NativeMethods2.SwpNoZOrder | NativeMethods2.SwpNoActivate);
+            NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
+        }
+
+        SetWindowBounds(bounds.X, bounds.Y, bounds.Cx, bounds.Cy, true);
     }
 
     public void SampleFrame(Action<string>? log)
