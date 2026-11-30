@@ -212,6 +212,9 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 2 | 任务执行 | 已实现（`RdpAgentRunner`） | 未实现：P1 骨架收到 `command` 只回 `phase=error` 的状态 | Rust 代理执行任何任务都会失败 | P4 实现 script/wait/finish；在此之前不得用 `agent_impl=rust` 部署 |
 | 3 | 完整性级别探测 | 已实现（令牌查询） | 未实现：P1 从 `YOMORI_AGENT_INTEGRITY` 读取，默认 `unknown` | 状态灯显示「未知」，分不清已提权/未提权 | P6 接 Win32 令牌查询 |
 | 4 | 运行日志本地时间 | 已实现（本地时间） | 未实现：P1 用 UTC 时间戳 | 排查日志时时间与系统本地时间差一个时区 | P5 引入 `chrono` 后对齐 |
+| 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | 未实现：P3 `logtail` 只抽原始行 + 级别，`log` 消息的 `compact` 恒为 false、`kind` 恒为 `Plain` | 面板上看到的是脚本原始行，没有 MaaEnd / BetterGI / March7th 的单行精简与中文任务名 | P4/P5 决定放主控侧做还是移植；在此之前 Rust 代理的日志形态等于 C# 的 `view=raw` |
+| 6 | 日志心跳与中断提示 | 已实现（`ExternalLogTail.Tick`） | 未实现：P3 没有 `tick` 入口 | 脚本长时间无输出时，面板不会补「仍在运行 / 日志中断」提示 | P5 随 `log` 消息节拍一起补 |
+| 7 | 超长行截断点落在代理对中间 | C# 会留下孤立高位代理（再编码为替换字符） | Rust 退一个码元保住完整字符 | 只在含 emoji 且恰好超 300 码元的行上差一个字符 | 不修（C# 侧行为本身是缺陷，Rust 侧保持正确） |
 
 ---
 
