@@ -4774,14 +4774,11 @@ public sealed class MainViewModel : ObservableObject
     {
         if (!_channelMstscax.TryGetValue(channelId, out var surface))
         {
-            if (!visible) return;
-            surface = GetOrCreateMstscaxSurface(channelId, parentHwnd, width, height, out var error);
-            if (surface is null)
-            {
-                if (!string.IsNullOrWhiteSpace(error)) AppendLog($"[mstscax] {error}");
-                return;
-            }
+            // 布局只负责摆位置，**不创建会话**：surface 由 StartMstscaxChannel 建立。
+            // 否则页面一加载就建出一个空控件，黑底盖住「连接到这条通道」的占位。
+            return;
         }
+
         // 弹窗期间一律不显示。
         //
         // 闸门已经把窗口藏起来了，但页面的布局同步（1 Hz 定时器 / 状态刷新）还在跑，
@@ -4792,12 +4789,14 @@ public sealed class MainViewModel : ObservableObject
             visible = false;
         }
 
-        // 只有连接中/已连接的会话才显示宿主窗口。
+        // 只有**明确断开 / 失败**的会话才隐藏。
         //
         // 原生子窗口不随会话状态变化：远端用户注销、连接失败之后，控件会留一片白底，
         // 而它压在 XAML 之上（airspace），页面上的「连接到这条通道」占位根本盖不住它。
-        // 所以状态一旦落回 Idle / Disconnected / Failed，就把窗口收起来。
-        if (visible && surface.State is not (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected))
+        //
+        // ⚠️ 不能把 Hosting 也拦掉：宿主在拿到 bounds(visible=true) 之前不会发起连接，
+        // 而那时状态正是 Hosting —— 拦掉就成了互相等待，表现为「点了连接没画面」。
+        if (visible && surface.State is MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
         {
             visible = false;
         }
@@ -4913,6 +4912,10 @@ public sealed class MainViewModel : ObservableObject
         }
 
         AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
+
+        // 立刻让页面重新布局一次：宿主要拿到窗口位置（bounds visible=true）才会真正
+        // 发起连接，否则会一直挂在「等待主控下发窗口位置」上 —— 表现就是点了连接没画面。
+        SurfaceRefreshRequested?.Invoke();
         return true;
     }
 
