@@ -382,8 +382,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
             var host = string.IsNullOrWhiteSpace(channel.Host) ? "本机" : channel.Host;
             var user = string.IsNullOrWhiteSpace(channel.User) ? "（未配账户）" : channel.User;
-            var bridgeDir = _session?.Bridge.BridgeDir
-                ?? RdpChannelPaths.Resolve(channel.BridgePath, channel.User);
+            var bridgeDir = RdpChannelPaths.Resolve(channel.BridgePath, channel.User);
             return $"{host}  /  {user}      桥目录：{bridgeDir}";
         }
     }
@@ -1410,8 +1409,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void OnOpenBridgeClicked(object sender, RoutedEventArgs e)
     {
-        var dir = _session?.Bridge.BridgeDir
-            ?? RdpChannelPaths.Resolve(Channel?.BridgePath, Channel?.User);
+        var dir = RdpChannelPaths.Resolve(Channel?.BridgePath, Channel?.User);
 
         var bridge = RdpBridge.For(dir);
         bridge.EnsureDirectory();

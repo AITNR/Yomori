@@ -92,6 +92,32 @@ public sealed class AgentSessionManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// 保存 RDP 密码成功后立即刷新 agent.key（协议 3.3.2）。服务端每次握手都重读 key，
+    /// 所以写盘成功后代理下次重连自动用新密码，无需重启主控或重新部署。
+    /// </summary>
+    public bool RefreshKey(RdpChannel channel, string password)
+    {
+        if (channel is null || string.IsNullOrEmpty(password)) return false;
+
+        var slug = RdpChannelPaths.Slug(channel.User);
+        var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(slug), "agent.key");
+        var derived = AgentKeyStore.DeriveKey(password, slug);
+        if (string.Equals(AgentKeyStore.ReadKey(keyPath), derived, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!AgentKeyStore.WriteKey(keyPath, password, slug, channel.User, out var error))
+        {
+            _log($"通道「{channel.DisplayName}」更新代理密钥失败：{error}");
+            return false;
+        }
+
+        _log($"通道「{channel.DisplayName}」的代理密钥已随密码更新，代理下次重连生效。");
+        return true;
+    }
+
     /// <summary>该通道当前是否在线（没建过监听就是离线）。</summary>
     public bool IsOnline(RdpChannel channel)
     {

@@ -184,6 +184,7 @@ public sealed partial class MainWindow : Window
 
             VM.DisposeEmbedClient();
             VM.DisposeAllMstscaxSurfaces();
+            VM.DisposeAgentSessions();
         };
 
         if (Content is FrameworkElement root)

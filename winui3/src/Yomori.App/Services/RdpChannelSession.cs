@@ -82,7 +82,7 @@ public sealed class RdpChannelSession
     /// <summary>停止请求最多下发几次（含首次）。超了就认定目标代理不认识 stop.json。</summary>
     public const int StopResendMaxSends = 5;
 
-    private readonly RdpBridge _bridge;
+    private readonly IRdpChannelGateway _gateway;
     private long _lastEventSeq;
     private long _liveLogByteOffset;
     private long _lastLiveLogSeq;
@@ -97,11 +97,11 @@ public sealed class RdpChannelSession
     /// 通道配置快照；本地执行（未分配通道）传 null —— 那种情况下本对象只用于承载
     /// 界面状态，不与任何桥交互。
     /// </param>
-    /// <param name="bridge">该通道的指令桥。</param>
-    public RdpChannelSession(RdpChannel? channel, RdpBridge bridge)
+    /// <param name="gateway">该通道的传输网关（文件桥或 TCP 会话）。</param>
+    public RdpChannelSession(RdpChannel? channel, IRdpChannelGateway gateway)
     {
         Channel = channel;
-        _bridge = bridge;
+        _gateway = gateway;
     }
 
     // ---------------- 身份 ----------------
@@ -117,7 +117,7 @@ public sealed class RdpChannelSession
 
     public string TargetUser => Channel?.User ?? string.Empty;
 
-    public RdpBridge Bridge => _bridge;
+    public IRdpChannelGateway Gateway => _gateway;
 
     /// <summary>是否是与远程会话打交道（本地执行组为 false）。</summary>
     public bool IsRemote => Channel is not null;
@@ -425,7 +425,7 @@ public sealed class RdpChannelSession
             ResetLiveLogCursor(commandId);
         }
 
-        if (!_bridge.TryReadLiveLogs(commandId, ref _liveLogByteOffset, out var logs))
+        if (!_gateway.TryReadLiveLogs(commandId, ref _liveLogByteOffset, out var logs))
         {
             return result;
         }
@@ -622,9 +622,9 @@ public sealed class RdpChannelSession
             return false;
         }
 
-        if (!_bridge.WriteStop(commandId, emergency))
+        if (!_gateway.WriteStop(commandId, emergency))
         {
-            error = _bridge.LastError;
+            error = _gateway.LastError;
             return false;
         }
 

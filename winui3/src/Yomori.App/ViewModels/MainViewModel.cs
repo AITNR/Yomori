@@ -63,6 +63,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly ConfigManager _configManager;
     private readonly FileLogger _logger;
     private readonly RuntimeStatsManager _statsManager;
+    private readonly AgentSessionManager _agentSessions;
     private readonly DispatcherQueue _dispatcher;
 
     /// <summary>
@@ -136,6 +137,7 @@ public sealed class MainViewModel : ObservableObject
         _configManager = new ConfigManager(AppPaths.ConfigPath);
         _logger = new FileLogger(AppPaths.LogDir);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
+        _agentSessions = new AgentSessionManager(AppendLog);
 
         // 弹窗遮挡闸门：原生子窗口恒在 XAML 之上，对话框弹出前必须先把画面藏起来，
         // 否则设置页、确认框都会被画面压住（airspace 限制，内嵌形态一直如此）。
@@ -143,6 +145,14 @@ public sealed class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.Load();
+
+        // TCP 监听必须在用户点「开始执行」之前开好：代理由目标账户登录拉起，
+        // 主控后启动是常态，靠客户端重连补上；开跑闸门再按在线判据拦人。
+        _agentSessions.StartListeners(Config.Rdp.Channels);
+        if (Config.Rdp.Channels.Count == 0 && !string.IsNullOrWhiteSpace(Config.Rdp.TargetUser))
+        {
+            _agentSessions.StartListeners(new[] { ChannelFromSettings() });
+        }
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
         Config.PropertyChanged += OnConfigPropertyChanged;
@@ -2343,7 +2353,7 @@ public sealed class MainViewModel : ObservableObject
 
         if (plan.LocalTasks.Count > 0)
         {
-            var local = new RdpChannelSession(null, RdpBridge.ForChannel(null));
+            var local = new RdpChannelSession(null, GatewayFor(null));
             local.SetEventLineLimit(Config.EventLineLimit);
             local.BeginLocal(plan.LocalTasks.Count);
             _sessions.Add(local);
@@ -2351,7 +2361,7 @@ public sealed class MainViewModel : ObservableObject
 
         foreach (var entry in plan.ToLaunch)
         {
-            var session = new RdpChannelSession(entry.Channel, RdpBridge.ForChannel(entry.Channel));
+            var session = new RdpChannelSession(entry.Channel, GatewayFor(entry.Channel));
             session.SetEventLineLimit(Config.EventLineLimit);
             session.BeginLocal(entry.Tasks.Count);   // 归属性（CommandId）等真正下发时再记
             _sessions.Add(session);
@@ -3941,6 +3951,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         channel.CredentialSaved = true;
+        _agentSessions.RefreshKey(channel, password);
 
         // 正在编辑的就是"当前设置"那条时，同步回全局字段：单通道快入口仍然读 RdpSettings
         if (string.Equals(channel.Id, SettingsChannelId, StringComparison.Ordinal))
@@ -4926,6 +4937,9 @@ public sealed class MainViewModel : ObservableObject
     {
         if (_channelMstscax.Remove(channelId, out var surface)) surface.Dispose();
     }
+
+    /// <summary>关闭窗口时释放主控侧 TCP 监听，避免端口被本进程占着。</summary>
+    public void DisposeAgentSessions() => _agentSessions.Dispose();
 
     public void DisposeAllMstscaxSurfaces()
     {
@@ -6638,6 +6652,7 @@ public sealed class MainViewModel : ObservableObject
 
         RdpSettings.CredentialSaved = true;
         RdpSessionService.PendingPassword = password;
+        _agentSessions.RefreshKey(ChannelFromSettings(), password);
         SaveConfig();
         AppendLog($"已保存目标账户「{RdpSettings.TargetUser}」的凭据（目标主机 {RdpTargets.Normalize(RdpSettings.TargetHost)}，存于 Windows 凭据管理器，配置文件不保存密码）。");
         RefreshRdpReadiness();
@@ -6923,6 +6938,16 @@ public sealed class MainViewModel : ObservableObject
         DesktopHeight = RdpSettings.DesktopHeight,
     };
 
+    /// <summary>
+    /// 取该通道的执行网关。远程通道优先 TCP 会话；配置有问题（端口/密钥/凭据）时
+    /// 退回文件桥对象只用于承载界面状态 —— 开跑闸门会先按在线判据拦下，不会写桥文件。
+    /// </summary>
+    private IRdpChannelGateway GatewayFor(RdpChannel? channel)
+    {
+        if (channel is null) return RdpBridge.ForChannel(null);
+        return (IRdpChannelGateway?)_agentSessions.GetOrCreate(channel) ?? RdpBridge.ForChannel(channel);
+    }
+
     /// <summary>按通道 id 取已有的会话（没有就新建一个并登记进本轮）。</summary>
     private RdpChannelSession EnsureSession(RdpChannel channel)
     {
@@ -6934,7 +6959,7 @@ public sealed class MainViewModel : ObservableObject
             return existing;
         }
 
-        var session = new RdpChannelSession(channel, RdpBridge.ForChannel(channel));
+        var session = new RdpChannelSession(channel, GatewayFor(channel));
         _sessions.Add(session);
         RaiseSessionsChanged();
         return session;
@@ -7027,13 +7052,17 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
-        if (!isLocal && channel.BridgePath.Trim().Length == 0)
+        // 去掉离线投递：任务本来就要求目标会话的代理在线。
+        // "代理进程在跑但没连上"与"没启动"在这里是同一种拦法，日志里用端口区分。
+        if (!_agentSessions.IsOnline(channel))
         {
-            _ = DialogHelper.ShowMessageAsync("还需要配置共享目录",
-                $"通道「{tag}」的目标 {host} 是远程主机，对方读不到本机的指令文件。\n\n" +
-                "请先在该通道的「指令桥目录」里填一个两台机器都能读写的共享位置（例如 \\\\192.168.1.20\\YomoriBridge），" +
-                "并在对方机器上也部署会话代理、指向同一个目录。\n\n" +
-                "如果只想切本机另一个账户，点「目标主机」右边的「用本机」填成 127.0.0.2 就行。");
+            var port = channel.AgentPort;
+            AppendLog($"[通道：{tag}] 开跑前闸门拦下：代理未连接（{host} / {user}，端口 {port}）。");
+            _ = DialogHelper.ShowMessageAsync("代理未连接",
+                $"通道「{tag}」的目标会话代理未连接，本轮不下发任何指令。\n\n" +
+                "请确认目标账户已登录、代理已启动并完成身份认证；" +
+                "若改过 RDP 密码，请重新保存凭据以刷新代理密钥。\n\n" +
+                $"主控监听端口：{port}。");
             return false;
         }
 
@@ -7086,7 +7115,7 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>
     /// 目标会话里的代理能不能认"等待 / 收尾"任务（需要 ≥ 2.1.0）。
     ///
-    /// <para>读的是桥里 `status.json` 的 `AgentVersion` —— 那是**正在跑的**代理自己报的，
+    /// <para>读的是会话刚上报的 `status.AgentVersion` —— 那是**正在跑的**代理自己报的，
     /// 比读安装目录里的 exe 属性更可靠（远程主机的安装目录主控端根本看不到）。</para>
     ///
     /// <para>读不到（还没跑过代理 / 文件缺失）按"未知"放行：无法判断时不该阻止用户执行，
@@ -7094,10 +7123,10 @@ public sealed class MainViewModel : ObservableObject
     ///
     /// <returns>true = 可以下发；false = 已拦截（提示与计数都处理过了）。</returns>
     /// </summary>
-    private bool EnsureAgentSupportsTypedTasks(RdpBridge bridge, RdpChannelSession session, string tag)
+    private bool EnsureAgentSupportsTypedTasks(IRdpChannelGateway gateway, RdpChannelSession session, string tag)
     {
         const string minimum = "2.1.0";
-        var reported = bridge.TryReadStatus()?.AgentVersion;
+        var reported = gateway.TryReadStatus()?.AgentVersion;
 
         if (string.IsNullOrWhiteSpace(reported))
         {
@@ -7126,7 +7155,7 @@ public sealed class MainViewModel : ObservableObject
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks)
     {
         var channel = session.Channel!;
-        var bridge = session.Bridge;
+        var gateway = session.Gateway;
         var tag = session.DisplayName;
 
         var host = RdpTargets.Normalize(channel.Host);
@@ -7143,7 +7172,7 @@ public sealed class MainViewModel : ObservableObject
         // 旧代理不认 task_kind —— 等待/收尾任务在它眼里就是"脚本路径为空"，会被逐个标异常跳过。
         // 只要这批含这两类任务，就要求目标会话里的代理 ≥ 2.1.0，否则整批不下发。
         if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
-            && !EnsureAgentSupportsTypedTasks(bridge, session, tag))
+            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
         {
             return;
         }
@@ -7188,13 +7217,13 @@ public sealed class MainViewModel : ObservableObject
             NotifyOnAllDone = false,
         };
 
-        bridge.EnsureDirectory();
-        if (!bridge.WriteCommand(command))
+        gateway.EnsureDirectory();
+        if (!gateway.WriteCommand(command))
         {
-            AppendLog($"[通道：{tag}] ✗ 指令下发失败：{bridge.LastError}");
+            AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
             _ = DialogHelper.ShowMessageAsync("下发失败",
-                $"通道「{tag}」无法写入共享指令文件：{bridge.CommandPath}\n\n" +
-                "请以管理员身份运行Yomori，或把程序放在所有用户都有写权限的目录。");
+                $"通道「{tag}」无法把指令送到代理（{gateway.CommandPath}）。\n\n" +
+                "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");
 
             // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
             session.MarkCompletionReported();
@@ -7202,9 +7231,9 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // 复位桥里的状态并记下本指令的归属与下发时刻 ——
-        // 之后的每次轮询都用它校验 status.json 是不是本指令写的，并从此刻起算启动宽限期。
-        bridge.ResetStatus(command.Id);
+        // 复位状态累加器并记下本指令的归属与下发时刻 ——
+        // 之后每次轮询都用它校验 status 是不是本指令发的，并从此刻起算启动宽限期。
+        gateway.ResetStatus(command.Id);
         session.Begin(command.Id, tasks.Count, DateTimeOffset.Now);
         session.SetStatusText("正在连接目标会话…");
         MirrorSessionIfActive(session);
@@ -7462,10 +7491,13 @@ public sealed class MainViewModel : ObservableObject
                 var commandId = session.CommandId!;
                 ServiceStopRequest(session, DateTimeOffset.Now);
                 var offset = session.LiveLogByteOffset;
+                // TCP 下代理不再写归档文件：收到 log 帧后由主控按通道落盘（协议 3.11）。
+                var archivePath = ExternalLogStore.TodayFilePath(
+                    RdpChannelPaths.Slug(session.Channel?.User), DateTime.Now);
                 var snapshot = await Task.Run(() =>
                 {
-                    var ok = session.Bridge.TryReadLiveLogs(commandId, ref offset, out var logs);
-                    var status = session.Bridge.TryReadStatus();
+                    var ok = session.Gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
+                    var status = session.Gateway.TryReadStatus();
                     if (status?.CommandId == commandId && (status.Phase is "done" or "stopped" or "error" ||
                         status.Events.Any(e => e.Kind == RdpEventKinds.Finished)))
                     {
@@ -7473,7 +7505,7 @@ public sealed class MainViewModel : ObservableObject
                         for (var i = 0; i < 64; i++)
                         {
                             var before = offset;
-                            if (!session.Bridge.TryReadLiveLogs(commandId, ref offset, out var batch)) break;
+                            if (!session.Gateway.TryReadLiveLogs(commandId, ref offset, out var batch)) break;
                             ok = true;
                             logs.AddRange(batch);
                             if (logs.Count > RdpChannelSession.MaxExternalLogLines)
@@ -7481,6 +7513,22 @@ public sealed class MainViewModel : ObservableObject
                             if (offset == before) break;
                         }
                     }
+                    foreach (var log in logs)
+                    {
+                        var level = (log.Level ?? string.Empty).Trim().ToLowerInvariant() switch
+                        {
+                            "trc" or "trace" => ExternalLogLevel.Trace,
+                            "dbg" or "debug" => ExternalLogLevel.Debug,
+                            "wrn" or "warn" => ExternalLogLevel.Warn,
+                            "err" or "error" => ExternalLogLevel.Error,
+                            _ => ExternalLogLevel.Unknown,
+                        };
+                        if (!ExternalLogFilter.ShouldArchive(level)) continue;
+                        var text = string.IsNullOrEmpty(log.Message) ? string.Empty : log.Message;
+                        ExternalLogStore.Append(archivePath,
+                            $"[{log.Time}] [{log.TaskName}] {text}");
+                    }
+
                     return (Status: status, Logs: logs, Ok: ok);
                 });
                 await RunOnUiThreadAsync(() =>
