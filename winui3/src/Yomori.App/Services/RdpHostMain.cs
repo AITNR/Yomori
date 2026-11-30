@@ -473,6 +473,14 @@ internal static class RdpHostMain
                         }
                     }
 
+                    // 首次点击画面闪白：控件第一次得到焦点时做的一次性整块重绘会露出白底。
+                    // 画面刷新稳定两次之后再主动给一次焦点，把这次重绘挪到用户点击之前。
+                    // 只在输入已解锁时做 —— 控件 Enabled=false 时 SetFocus 不生效。
+                    if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount >= 2)
+                    {
+                        surface.PrewarmFirstActivation(Log);
+                    }
+
                     TrimWorkingSetOnceConnected(surface);
 
                     if (surface.HostHwnd == IntPtr.Zero || !NativeMethods.IsWindow(surface.HostHwnd))
@@ -673,6 +681,14 @@ internal static class RdpHostMain
 
                 case "input":
                     surface.SetInputEnabled(cmd.Value, Log);
+
+                    // 解锁后立刻补一次预热：轮询里那条要等两次父窗口刷新（约 2 秒），
+                    // 用户在这两秒内点画面仍会闪白。两路都会调用，surface 内部幂等。
+                    if (cmd.Value && surface.State == MstscaxSurfaceState.Connected)
+                    {
+                        surface.PrewarmFirstActivation(Log);
+                    }
+
                     break;
 
                 case "connect":

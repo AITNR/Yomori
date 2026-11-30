@@ -79,6 +79,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private MstscaxSurfaceState _state = MstscaxSurfaceState.Idle;
     private bool _disposed;
     private bool _hasForcedFirstFrameRefresh;
+    private bool _activationPrewarmed;
     private bool _connectedEventRaised;
     private bool _connectedRefreshPending;
     private DateTime _lastParentRefreshAttemptUtc;
@@ -185,11 +186,10 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
                 Log(log, "[mstscax-frame] 首帧确认完成，停止采样（不再与控件渲染线程抢表面）");
             }
 
-            // ⚠️ 这里曾试过「InvalidateRect + UpdateWindow + SetFocus 控件 + DwmFlush」预热合成表面，
-            // 想消掉「画面出现后第一次点击闪一帧白」。实测**反而更糟**：白帧从一帧变成三秒
-            // （强制重绘把还没画好内容的白色表面留住了）。已撤回，保持原样。
-            // 白闪的根因是分层窗口（WS_EX_LAYERED 必需）在控件首次获得焦点做整块重绘时
-            // 露出未就绪的表面，属于这个内嵌形态的固有限制。
+            // ⚠️ 首帧刚确认时**不能**强制重绘预热（InvalidateRect + UpdateWindow + SetFocus + DwmFlush）：
+            // 实测白帧从一帧变成三秒（强制重绘把还没画好内容的白色表面留住了），已撤回。
+            // 「第一次点击闪一帧白」改由宿主在连接稳定后单独预热一次焦点，
+            // 见 PrewarmFirstActivation —— 那里只给焦点、不碰重绘与合成。
         }
     }
 
@@ -273,7 +273,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         //    先试这条路；失败再退回「空宿主 + AtlAxCreateControlEx」。
         // ⚠️ WS_EX_LAYERED 是必需的：去掉之后画面整个不显示（实测 2026-11-29）。
         // 原因应是 WinUI 的 DComp 合成路径只认分层子窗口，普通子窗口会被 XAML 层盖住。
-        // 白闪问题不能靠去 layered 解决，改用「首次出画面后预热一次 DWM 合成」（见 SampleFrame）。
+        // 白闪问题不能靠去 layered 解决，改用「连接稳定后预热一次控件焦点」（见 PrewarmFirstActivation）。
         var extendedStyle = belowHwnd != IntPtr.Zero ? NativeMethods.WsExLayered : 0u;
         var created = false;
         foreach (var (windowText, _) in MstscaxInterop.Candidates)
@@ -692,6 +692,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         _connectedEventRaised = false;
         _connectedRefreshPending = false;
         _hasForcedFirstFrameRefresh = false;
+        _activationPrewarmed = false;
         if (!MstscaxInterop.TryCall(_ocx, _ocxType, "Connect", null, log))
         {
             Fail("Connect 调用失败", log);
@@ -816,6 +817,44 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             ? $"[mstscax] 画面输入已{(enabled ? "解锁" : "锁定")}（EnableWindow）"
             : $"[mstscax] 锁定画面输入失败：宿主启用状态没有变成 {enabled}");
         return applied;
+    }
+
+    /// <summary>
+    /// 提前消费「首次点击画面闪白」的那一次焦点切换。
+    ///
+    /// <para><b>白闪怎么来的：</b>点画面内部 → 控件第一次得到焦点 → 分层子窗口整块重绘，
+    /// 这一帧露出还没画好的表面（白）。只在**第一次**点击时出现，说明这是控件的
+    /// 一次性激活动作，不是持续性的绘制错误。</para>
+    ///
+    /// <para><b>做法：</b>连接稳定后由宿主在消息泵线程上先给控件一次焦点，
+    /// 把这次一次性重绘挪到用户点击之前。<b>只给焦点，不做任何强制重绘</b> ——
+    /// 2026-11-29 试过 <c>InvalidateRect + UpdateWindow + SetFocus + DwmFlush</c> 组合，
+    /// 白帧反而从一帧变成三秒（强制重绘把还没画好的白表面留住了）。</para>
+    ///
+    /// <para>每个连接周期只做一次；<see cref="Connect"/> 会重置标志。
+    /// 设环境变量 <c>YOMORI_MSTSCAX_NO_FOCUS_PREWARM=1</c> 可关掉做 A/B 对照。</para>
+    /// </summary>
+    public bool PrewarmFirstActivation(Action<string>? log)
+    {
+        if (_disposed || _activationPrewarmed || _controlHwnd == IntPtr.Zero ||
+            _state != MstscaxSurfaceState.Connected || !InputEnabled)
+        {
+            return false;
+        }
+
+        if (string.Equals(
+                Environment.GetEnvironmentVariable("YOMORI_MSTSCAX_NO_FOCUS_PREWARM"),
+                "1", StringComparison.Ordinal))
+        {
+            _activationPrewarmed = true;
+            Log(log, "[mstscax] 首次焦点预热已按环境变量关闭（A/B 对照）");
+            return false;
+        }
+
+        _activationPrewarmed = true;
+        var previous = NativeMethods.SetFocus(_controlHwnd);
+        Log(log, $"[mstscax] 首次焦点预热：SetFocus 控件=0x{_controlHwnd:X} previous=0x{previous.ToInt64():X}");
+        return true;
     }
 
     /// <summary>当前下发给远端的桌面尺寸（<see cref="Configure"/> 时记录，动态改尺寸后同步更新）。</summary>
