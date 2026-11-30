@@ -218,7 +218,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 8 | 超时截图 | 已实现（`CaptureTimeoutScreenshot` → PNG） | 未实现：`shot` 帧与 GDI 抓屏都没有（命令里的 `enableTimeoutScreenshot` 被接受但不生效） | 超时后主控收不到现场截图，只能看日志 | P5 实现 `shot.rs` |
 | 9 | 收尾动作真执行（断开 / 注销） | 已实现（`WTSDisconnectSession` / `WTSLogoffSession`） | 未实现：只登记动作并写日志，连接保持 | 配了「注销通道」也不会注销，会话一直留着 | P5 接 `wtsapi32` |
 | 10 | 自动关机 | 已实现（`ShutdownService`，带可取消倒计时） | 已实现（`shutdown /s /t <n>`） | 无「主界面倒计时确认」这一层，取消要用 `shutdown /a` | 不修（代理没有交互界面，C# 代理侧也是直接排定） |
-| 11 | 按关键词清理（launcher / main / game / process_keywords / window_keywords） | 已实现（`CleanupProcessesForTasks` 多层清理 + 复查） | **部分实现**：只清理脚本进程整树、已登记后代、监控命中的真实镜像名 | 停止后，配置里登记的游戏/平台进程若不在脚本的进程树里，不会被关掉 | P4-补：按 `process_names_for` + 窗口 PID 兜底；在此之前停止可能留下游戏进程 |
+| 11 | 按关键词清理（launcher / main / game / process_keywords / window_keywords） | 已实现（`CleanupProcessesForTasks` 三层清理 + 逐任务复查） | **已实现**（同序：直接进程 → 后代 → 监控命中镜像名 → 启动脚本/目标/游戏三段名单 → 窗口标题兜底 → 复查） | 复查日志比 C# 简略（不按任务分组、不给"下一步怎么办"的提示），只给残留名单 | 差异仅在日志措辞，行为一致；要更细的报告留到 P5 |
 | 12 | 同一时刻收到第二条 `command` | 串行排队（读到就跑，前一条跑完才处理下一条） | 立即回 `ack{ok:false}` 并写日志拒绝 | 主控若在一轮未结束时再下发，Rust 侧会拒收而不是排队 | 不修（主控有开跑闸门，正常不会撞上）；真需要时改成排队 |
 | 13 | 超时分支的端到端验证 | — | 只有代码路径对齐，无自动化用例（`timeout_minutes` 最小 1 分钟，单条用例要等满 60 秒） | 无（行为按 C# 逐分支复刻） | 真机矩阵（P8）时人工验一次 |
 

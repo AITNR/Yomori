@@ -172,12 +172,17 @@ pub fn descendants_of(pid: u32, snapshot: &[SnapshotEntry]) -> Vec<SnapshotEntry
     result
 }
 
+/// 去掉 `.exe` 的镜像名。
+///
+/// ⚠️ 必须按**字符边界**切：镜像名里可以有中文（任务名会当镜像名用），
+/// 按字节切 `[len-4..]` 会 panic（`is not a char boundary`）。
 pub fn bare_image_name(name: &str) -> String {
     let text = name.trim();
-    if text.len() > 4 && text[text.len() - 4..].eq_ignore_ascii_case(".exe") {
-        text[..text.len() - 4].to_string()
-    } else {
-        text.to_string()
+    match text.len().checked_sub(4) {
+        Some(cut) if text.is_char_boundary(cut) && text[cut..].eq_ignore_ascii_case(".exe") => {
+            text[..cut].to_string()
+        }
+        _ => text.to_string(),
     }
 }
 
@@ -504,6 +509,21 @@ mod tests {
             "从父 PID 出发必须能枚举到自己");
         assert!(descendants_of(0, &snapshot).is_empty());
         assert!(descendants_of(999_999_999, &snapshot).is_empty());
+    }
+
+    #[test]
+    fn bare_image_name_handles_multibyte_names() {
+        assert_eq!(bare_image_name("notepad.exe"), "notepad");
+        assert_eq!(bare_image_name("NOTEPAD.EXE"), "NOTEPAD");
+        assert_eq!(bare_image_name("  a.exe  "), "a");
+        assert_eq!(bare_image_name("a.exx"), "a.exx");
+        assert_eq!(bare_image_name("exe"), "exe");
+
+        // 任务名会当镜像名用（BuildCleanupPlan 的「启动脚本进程」一栏），中文不能 panic。
+        assert_eq!(bare_image_name("脚本.exe"), "脚本");
+        assert_eq!(bare_image_name("带清理名单的脚本"), "带清理名单的脚本");
+        assert_eq!(bare_image_name("原神"), "原神");
+        assert_eq!(bare_image_name(""), "");
     }
 
     #[test]

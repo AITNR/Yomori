@@ -160,6 +160,8 @@ struct ExecState {
     live_log_seq: i64,
     /// 上次回传脉搏时的秒数；任务切换时归零。
     pulse_second: i32,
+    /// 本轮全量队列：停止时按"全部任务"清，界面上只有一个停止按钮，它必须能停干净。
+    tasks: Vec<TaskSpec>,
 }
 
 // ---------------- Runner ----------------
@@ -335,6 +337,9 @@ impl Runner {
     pub fn run(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
         let queue = task::plan(tasks);
         let total = queue.len() as i32;
+
+        // 停止时按全量队列清理（不是只清当前任务）：用户点的是整轮的停止。
+        self.state.lock().unwrap().tasks = queue.clone();
 
         self.push_status(|state| {
             state.status.phase = "running".to_string();
@@ -1060,11 +1065,25 @@ impl Runner {
         self.state.lock().unwrap().descendants.clear();
     }
 
-    /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名。
+    /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名 → 配置登记的清理名单。
     fn cleanup_for_stop(&self) {
+        self.cleanup_for_tasks("停止执行");
+    }
+
+    /// 按"全部任务"的清理名单收尾（对应 C# `CleanupProcessesForTasks`）。
+    ///
+    /// 顺序不能换：
+    ///   ① 先学后代（父子关系一动手就变了，根一死只剩孤儿记录）；
+    ///   ② 结束直接脚本进程；
+    ///   ③ 收它派生的后代（真正干活的引擎，晚一步它就把游戏重新拉起来）；
+    ///   ④ 收本轮监控命中的真实镜像名（配置里常是中文窗口标题，按名字打不中）；
+    ///   ⑤ 再按启动脚本进程 / 目标进程 / 游戏进程三段清名单。
+    fn cleanup_for_tasks(&self, scope: &str) {
+        let tasks: Vec<TaskSpec> = self.state.lock().unwrap().tasks.clone();
+
         let pids: Vec<u32> = self.state.lock().unwrap().tracked.iter().map(|item| item.pid).collect();
         for pid in pids {
-            self.terminate_tracked_tree(pid, "停止执行");
+            self.terminate_tracked_tree(pid, scope);
             self.untrack(pid);
         }
 
@@ -1079,31 +1098,167 @@ impl Runner {
             if result.ok {
                 killed += 1;
             } else {
-                self.log(&format!("停止执行：后代 {} 未能清干净：{}", item.display(), result.detail));
+                self.log(&format!("{scope}：后代 {} 未能清干净：{}", item.display(), result.detail));
             }
         }
         if !leftovers.is_empty() {
             self.state.lock().unwrap().descendants.clear();
         }
         if killed > 0 {
-            self.log(&format!("停止执行：已清理脚本后代 {killed} 个。"));
+            self.log(&format!("{scope}：已清理脚本后代 {killed} 个。"));
         }
 
         // 配置里常写中文窗口标题，而真实镜像名是英文 —— 监控命中时学到的名字最可靠。
         let learned: Vec<String> = self.state.lock().unwrap().learned_images.iter().cloned().collect();
-        for name in learned {
-            if !proc::is_process_name_running(&name) {
+        if !learned.is_empty() {
+            self.log(&format!("{scope}：正在清理本轮监控到的实际进程：{}", learned.join(", ")));
+            for name in &learned {
+                self.terminate_process_keyword(name, scope);
+            }
+            // 这里是**清理节拍**，不是可取消等待：停止标志此刻一定为 true，
+            // 拿它当取消信号会直接把后面的清理全跳过去（"点了停止游戏还在跑"就是这么来的）。
+            std::thread::sleep(Duration::from_millis(350));
+        }
+
+        // 同一批名字只清一次：多个任务指向同一个游戏时，重复清等于白等好几个 2 秒。
+        let mut killed_keys: HashSet<String> = HashSet::new();
+
+        for task in &tasks {
+            let task_name = task.display_name();
+            let script_path = if task.script_path.trim().is_empty() {
+                None
+            } else {
+                expand_path(&task.script_path)
+            };
+
+            for (stage, raw_names) in build_cleanup_plan(task, script_path.as_deref()) {
+                if raw_names.is_empty() {
+                    continue;
+                }
+
+                let mut stage_names: Vec<String> = Vec::new();
+                for raw in &raw_names {
+                    for candidate in process_name_candidates(raw) {
+                        if !stage_names.iter().any(|known| known.eq_ignore_ascii_case(&candidate)) {
+                            stage_names.push(candidate);
+                        }
+                    }
+                }
+                if stage_names.is_empty() {
+                    continue;
+                }
+
+                self.log(&format!("{scope}：任务「{task_name}」正在清理{stage}：{}",
+                    stage_names.join(", ")));
+
+                for raw in &raw_names {
+                    let key = raw.trim().to_string();
+                    if key.is_empty() || !killed_keys.insert(key.to_lowercase()) {
+                        continue;
+                    }
+                    self.terminate_process_keyword(&key, scope);
+                }
+
+                std::thread::sleep(Duration::from_millis(350));
+            }
+
+            for keyword in &task.window_keywords {
+                self.terminate_by_window_keyword(keyword, scope);
+            }
+        }
+
+        self.report_cleanup(&tasks, scope);
+    }
+
+    /// 按镜像名结束整棵树（可带 `.exe`，也可写路径），并复查。
+    fn terminate_process_keyword(&self, keyword: &str, scope: &str) {
+        let mut targets: Vec<u32> = Vec::new();
+        for candidate in process_name_candidates(keyword) {
+            let bare = proc::bare_image_name(&candidate);
+            if bare.is_empty() {
                 continue;
             }
             for item in proc::snapshot_processes() {
-                if !proc::bare_image_name(&item.name).eq_ignore_ascii_case(&proc::bare_image_name(&name)) {
-                    continue;
-                }
-                let result = proc::terminate_process_tree(item.pid);
-                if !result.ok {
-                    self.log(&format!("停止执行：{name}（PID {}）未能清干净：{}", item.pid, result.detail));
+                if proc::bare_image_name(&item.name).eq_ignore_ascii_case(&bare)
+                    && !targets.contains(&item.pid)
+                {
+                    targets.push(item.pid);
                 }
             }
+        }
+
+        if targets.is_empty() {
+            return;
+        }
+
+        for pid in targets {
+            let result = proc::terminate_process_tree(pid);
+            if result.ok {
+                self.log(&format!("{scope}：已结束「{keyword}」（PID {pid}）：{}", result.detail));
+            } else {
+                self.log(&format!("{scope}：结束「{keyword}」（PID {pid}）未成功：{}", result.detail));
+            }
+        }
+    }
+
+    /// 按窗口标题找 PID 再结束整棵树：配置里的「原神」这种中文标题只能走这条路。
+    fn terminate_by_window_keyword(&self, keyword: &str, scope: &str) {
+        let pids = monitor::window_pids_by_keyword(keyword);
+        if pids.is_empty() {
+            return;
+        }
+
+        for pid in pids {
+            let result = proc::terminate_process_tree(pid);
+            if result.ok {
+                self.log(&format!("{scope}：已结束窗口「{keyword}」所属进程（PID {pid}）。"));
+            } else {
+                self.log(&format!("{scope}：结束窗口「{keyword}」（PID {pid}）未成功：{}", result.detail));
+            }
+        }
+    }
+
+    /// 清理后复查：把"到底关掉没有"明确写进日志。
+    ///
+    /// 为什么必要：`taskkill` 对被内核级反作弊保护的游戏会失败，而失败与成功在旧日志里
+    /// 长得一模一样（都只有"正在结束"）。用户只能对着还在跑的游戏猜是没杀掉还是画面没刷新。
+    fn report_cleanup(&self, tasks: &[TaskSpec], scope: &str) {
+        let mut names: Vec<String> = Vec::new();
+        for task in tasks {
+            let script_path = if task.script_path.trim().is_empty() {
+                None
+            } else {
+                expand_path(&task.script_path)
+            };
+            for (_, raw_names) in build_cleanup_plan(task, script_path.as_deref()) {
+                for raw in raw_names {
+                    for candidate in process_name_candidates(&raw) {
+                        let bare = proc::bare_image_name(&candidate);
+                        if !bare.is_empty() && !names.iter().any(|known| known.eq_ignore_ascii_case(&bare)) {
+                            names.push(bare);
+                        }
+                    }
+                }
+            }
+        }
+
+        if names.is_empty() {
+            // 名单为空时不能报"已确认"：复查用的是同一份名单，名单空 → 什么都查不到。
+            self.log(&format!("{scope}：本轮没有登记任何要清理的进程名，跳过复查（不代表游戏已关闭）。"));
+            return;
+        }
+
+        let leftovers: Vec<String> = names
+            .into_iter()
+            .filter(|name| proc::is_process_name_running(name))
+            .collect();
+
+        if leftovers.is_empty() {
+            self.log(&format!("{scope}：复查完成，登记名单里的进程都已结束。"));
+        } else {
+            self.log(&format!(
+                "{scope}：复查发现仍有进程在运行：{}。可能被反作弊保护，或需要管理员权限才能结束。",
+                leftovers.join(", ")));
         }
     }
 
@@ -1435,35 +1590,128 @@ fn split_arguments(text: &str) -> Vec<String> {
 /// 任务要按名字清理时用哪些镜像名。
 fn process_names_for(task: &TaskSpec, script_path: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    for (_, items) in build_cleanup_plan(task, if script_path.trim().is_empty() { None } else { Some(script_path) }) {
+        for item in items {
+            for candidate in process_name_candidates(&item) {
+                let bare = proc::bare_image_name(&candidate);
+                if !bare.is_empty() && !names.iter().any(|known| known.eq_ignore_ascii_case(&bare)) {
+                    names.push(bare);
+                }
+            }
+        }
+    }
+    names
+}
 
-    let push = |names: &mut Vec<String>, value: &str| {
+/// 清理名单，分三段（对应 C# `BuildCleanupPlan`）。顺序即清理顺序。
+fn build_cleanup_plan(task: &TaskSpec, script_path: Option<&str>) -> Vec<(&'static str, Vec<String>)> {
+    let mut launcher: Vec<String> = Vec::new();
+    let mut main: Vec<String> = Vec::new();
+    let mut game: Vec<String> = Vec::new();
+
+    let push = |list: &mut Vec<String>, value: &str| {
         let text = value.trim();
         if text.is_empty() {
             return;
         }
-        let bare = proc::bare_image_name(text);
-        if bare.is_empty() {
-            return;
-        }
-        if !names.iter().any(|known: &String| known.eq_ignore_ascii_case(&bare)) {
-            names.push(bare);
+        if !list.iter().any(|known| known.eq_ignore_ascii_case(text)) {
+            list.push(text.to_string());
         }
     };
 
-    if !script_path.trim().is_empty() {
-        if let Some(stem) = std::path::Path::new(script_path.trim()).file_stem() {
-            push(&mut names, &stem.to_string_lossy());
+    if let Some(path) = script_path {
+        if path.to_lowercase().ends_with(".exe") {
+            if let Some(name) = std::path::Path::new(path).file_name() {
+                push(&mut launcher, &name.to_string_lossy());
+            }
         }
     }
 
-    push(&mut names, &task.launcher_process);
-    push(&mut names, &task.main_process);
-    push(&mut names, &task.game_process);
-    for keyword in &task.process_keywords {
-        push(&mut names, keyword);
+    // 任务名本身也纳入「启动脚本进程」：漏网事故里活下来、并把游戏重新拉起来的那个进程
+    // （`March7th Assistant.exe`），名字与**任务名**一致，却既不是 script_path 的文件名、
+    // 也不在 wait_process_name 里 —— 不加这条，清理和复查两边都看不见它。
+    if looks_like_image_name(&task.name) {
+        push(&mut launcher, &task.name);
     }
 
-    names
+    // 三栏都按分号展开：一个游戏往往要连同平台进程 / 崩溃处理器一起收尾。
+    for item in crate::task::split_text(&task.launcher_process) {
+        if !item.trim().is_empty() {
+            push(&mut launcher, &item);
+        }
+    }
+
+    push(&mut main, &task.wait_process_name);
+    for item in crate::task::split_text(&task.main_process) {
+        if !item.trim().is_empty() {
+            push(&mut main, &item);
+        }
+    }
+    for item in &task.process_keywords {
+        push(&mut main, item);
+    }
+
+    for item in crate::task::split_text(&task.game_process) {
+        if !item.trim().is_empty() {
+            push(&mut game, &item);
+        }
+    }
+    for item in &task.window_keywords {
+        if item.trim().to_lowercase().ends_with(".exe") {
+            push(&mut game, item);
+        }
+    }
+
+    let mut plan: Vec<(&'static str, Vec<String>)> = Vec::new();
+    if !launcher.is_empty() {
+        plan.push(("启动脚本进程", launcher));
+    }
+    if !main.is_empty() {
+        plan.push(("目标进程", main));
+    }
+    if !game.is_empty() {
+        plan.push(("游戏/扩展进程", game));
+    }
+    plan
+}
+
+/// 一个名字能展开成哪些镜像名：`a.exe` → `a.exe`；`a` → `a`、`a.exe`。
+fn process_name_candidates(raw: &str) -> Vec<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let name = text
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(text)
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Vec::new();
+    }
+
+    let mut result = vec![name.clone()];
+    if !name.to_lowercase().ends_with(".exe") {
+        result.push(format!("{name}.exe"));
+    }
+    result
+}
+
+/// 任务名要拿去**按名字**清理时，先确认它"像个镜像名"。
+///
+/// 判定从宽（`.exe` 结尾、或单个不含路径的词）：任务名在本工程里绝大多数就是 exe 名，
+/// 而漏掉它的代价是"子进程漏网"。
+fn looks_like_image_name(value: &str) -> bool {
+    let text = value.trim();
+    if text.is_empty() || text.len() > 128 {
+        return false;
+    }
+    if text.to_lowercase().ends_with(".exe") {
+        return true;
+    }
+    !text.contains('/') && !text.contains('\\') && !text.contains(' ')
 }
 
 /// 出现在候选里只会误导用户的进程名：系统/公共宿主、以及本程序自己。
