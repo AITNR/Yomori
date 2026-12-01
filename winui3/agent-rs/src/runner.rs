@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 /// 任务运行期间回传脉搏事件的间隔（秒）。没有它，主控只能看到一个静止的"运行中"。
 const PULSE_INTERVAL_SECONDS: i32 = 60;
 
+/// 实时日志启动后多久还没匹配到任何文件就提示一次（见 `pump_logs`）。
+/// 取 5 秒：正常的日志目录是脚本一启动就有的，5 秒还没文件八成是路径写错了。
+const NO_FILE_WARN_DELAY: Duration = Duration::from_secs(5);
+
 /// 监控目标连续消失多久算"跑完了"。给更新 / 闪退留缓冲，避免误判。
 const MONITOR_ABSENT_GRACE_SECONDS: f64 = 15.0;
 
@@ -175,7 +179,14 @@ struct ExecState {
 struct TailEntry {
     token: u64,
     task: String,
+    /// 任务里配的「实时日志路径」。空目录 / 路径写错时要原样报回去 ——
+    /// 只说"没收到日志"，用户没法判断是路径错还是代理没干活（2026-12-01 现场）。
+    root: String,
     tail: LogTail,
+    /// 建这个抽水器的时刻，用来判"是不是一直没匹配到文件"。
+    started: Instant,
+    /// 已经提示过"没有匹配的日志文件"了吗（只提示一次，不刷屏）。
+    warned: bool,
 }
 
 pub struct Runner {
@@ -257,7 +268,14 @@ impl Runner {
         let task_name = task.display_name();
         self.log(&format!("实时日志：开始跟踪 {root}（任务「{task_name}」）。"));
         if let Ok(mut tails) = self.tails.lock() {
-            tails.push(TailEntry { token, task: task_name, tail: LogTail::new(config) });
+            tails.push(TailEntry {
+                token,
+                task: task_name,
+                root: root.to_string(),
+                tail: LogTail::new(config),
+                started: Instant::now(),
+                warned: false,
+            });
         }
 
         Some(token)
@@ -280,6 +298,7 @@ impl Runner {
     /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
     fn pump_logs(&self) {
         let mut batch: Vec<(String, crate::logtail::Line)> = Vec::new();
+        let mut warnings: Vec<(String, String)> = Vec::new();
         {
             let mut tails = match self.tails.lock() {
                 Ok(guard) => guard,
@@ -297,38 +316,66 @@ impl Runner {
                     }
                     batch.push((entry.task.clone(), line));
                 }
+
+                // 一直匹配不到文件时必须说一句。否则面板只会显示"正在接收日志"，
+                // 用户没法判断是「日志路径写错了」还是「代理压根没干活」——
+                // 2026-12-01 现场正是前者：任务里配的是 <安装目录>\logs，
+                // 而 March7th 2.7 起把日志挪到了 <安装目录>\userdata\logs。
+                if !entry.warned
+                    && entry.tail.current_file().is_none()
+                    && entry.started.elapsed() >= NO_FILE_WARN_DELAY
+                {
+                    entry.warned = true;
+                    warnings.push((
+                        entry.task.clone(),
+                        format!(
+                            "实时日志：{} 下还没有匹配的日志文件（任务「{}」）。\
+                             请检查任务里的「实时日志路径」与通配符；脚本稍后才建目录时会自动开始采集。",
+                            entry.root, entry.task),
+                    ));
+                }
             }
         }
 
-        if batch.is_empty() {
+        if batch.is_empty() && warnings.is_empty() {
             return;
         }
 
-        for (task_name, line) in batch {
-            let seq = {
-                let mut state = match self.state.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-                state.live_log_seq += 1;
-                state.live_log_seq
-            };
+        for (task_name, message) in warnings {
+            self.log(&format!("{message}（任务「{task_name}」）"));
+            self.send_log_frame(&task_name, &message, "warn", false);
+        }
 
+        for (task_name, line) in batch {
             // message 必须是**原始行**：主控侧的 AgentLogProjector 会拿它再解析一次
             // （级别前缀、关键字、逐脚本适配器都在那一步做）。这里预先加工会让两边口径分叉。
-            let frame = Frame::Log {
-                id: self.config.command_id.clone(),
-                seq,
-                time: time::now_hhmmss(),
-                task_name,
-                message: line.text,
-                level: line.level.as_str().to_string(),
-                is_abnormal: line.level == Level::Error,
-                compact: false,
-                kind: String::new(),
-            };
-            let _ = self.tx.send(frame);
+            let abnormal = line.level == Level::Error;
+            self.send_log_frame(&task_name, &line.text, line.level.as_str(), abnormal);
         }
+    }
+
+    /// 发一帧 `log`。序号在 `state` 上递增，跨轮不清（主控按 seq 去重 / 排序）。
+    fn send_log_frame(&self, task_name: &str, message: &str, level: &str, abnormal: bool) {
+        let seq = {
+            let mut state = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            state.live_log_seq += 1;
+            state.live_log_seq
+        };
+
+        let _ = self.tx.send(Frame::Log {
+            id: self.config.command_id.clone(),
+            seq,
+            time: time::now_hhmmss(),
+            task_name: task_name.to_string(),
+            message: message.to_string(),
+            level: level.to_string(),
+            is_abnormal: abnormal,
+            compact: false,
+            kind: String::new(),
+        });
     }
 
     /// 起一条抽水线程，跑到本轮结束为止。
