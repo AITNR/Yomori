@@ -4,6 +4,12 @@ version = "3.0.0"
 edition = "2021"
 description = "Yomori session agent (Rust implementation)"
 
+# 产物叫 yomori-agent.exe（Cargo 不允许 crate 名带点号），但**装到安装目录 / ProgramData
+# 时必须叫 Yomori.Agent.exe** —— 与 .NET 那份完全同名，两者靠目录（agent\ 与 agent-rust\）
+# 而不是文件名区分。改名发生在打包（package_release.py）与部署（RdpSessionService）两步，
+# 不在这里改 bin name：`name = "Yomori.Agent"` 会被 cargo 直接拒绝（点号非法）。
+# 这条不一致已经在 P8 上咬过一次：进程判据只认 .NET 的名字，切到 Rust 后恒报"未启动"。
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 # preserve_order 是逐字节比对黄金样本的硬要求：serde_json 默认用 BTreeMap，

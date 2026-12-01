@@ -143,9 +143,23 @@ impl StatsRecorder {
         let Ok(text) = serde_json::to_string_pretty(history) else { return };
         // 先写临时文件再改名：写到一半掉电不会留下半个 JSON，读回来至少还是上一版。
         let temp = self.dir.join("runtime_history.json.tmp");
-        if fs::write(&temp, text.as_bytes()).is_ok() {
-            let _ = fs::rename(&temp, self.history_path());
+        if fs::write(&temp, text.as_bytes()).is_err() {
+            return;
         }
+
+        // Windows 上 rename 会被"目标文件正被占用"咬住（杀毒扫描、搜索索引、
+        // 主控读盘撞在同一毫秒），失败一次就丢掉**整轮**累计 —— 现场表现是
+        // "平均时长莫名其妙少了一次"，而任务本身一切正常。退一步重试：
+        // 这个占用窗口通常只有几毫秒。
+        for attempt in 0..3 {
+            if fs::rename(&temp, self.history_path()).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+        }
+
+        // 三次都没成：把临时文件清掉，别在目录里留半份数据误导下次排障。
+        let _ = fs::remove_file(&temp);
     }
 }
 

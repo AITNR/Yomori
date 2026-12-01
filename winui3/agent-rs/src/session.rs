@@ -53,6 +53,13 @@ struct Shared {
     stats: Arc<StatsRecorder>,
     /// 超时截图目录（`<日志根>\screenshots`）。
     shot_dir: std::path::PathBuf,
+    /// 最近一帧 status（Runner 每次推送时更新）。重连后立刻补发，
+    /// 否则主控重启后要等到下一次状态变化（可能是一分钟后的脉搏）才知道任务还在跑。
+    ///
+    /// 用 `Arc<Mutex<..>>` 而不是裸 `Mutex`：Runner 与 `Shared` 必须拿**同一个**实例。
+    /// 各建一个的话 Runner 写自己那个、补发读 `Shared` 那个，读到的永远是 None，
+    /// 现象是"补发逻辑写了但从来不生效"，而两边都不报错。
+    last_status: Arc<Mutex<Option<Frame>>>,
 }
 
 pub fn run(config: SessionConfig, log: AgentLog) -> ! {
@@ -64,6 +71,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         last_command: Mutex::new((String::new(), String::new())),
         stop: Mutex::new(None),
         busy: AtomicBool::new(false),
+        last_status: Arc::new(Mutex::new(None)),
     });
 
     let mut delay_ms = RECONNECT_MIN_MS;
@@ -164,6 +172,18 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     } else {
         HEARTBEAT_FALLBACK_SECONDS
     };
+
+    // 握手完成后立刻补发最近一帧 status（协议 3.12.2）。
+    //
+    // 不做这件事的现象：任务长跑中途主控重启 → 代理 3 秒内重连成功，但界面一直是
+    // "空闲"，要等下一个状态变化（最坏 60 秒后的脉搏）才知道脚本还在跑。用户看见
+    // 空闲就会再点一次"开始"，那一次会被代理按 busy 拒掉，看起来像"点了没反应"。
+    //
+    // 只补发缓存里已有的：进程刚起来还没跑过任务时不编一帧假的"空闲"出去，
+    // 那会让主控分不清"没跑过"和"跑过且已结束"。
+    if let Some(frame) = shared.last_status.lock().ok().and_then(|slot| slot.clone()) {
+        let _ = tx.send(frame);
+    }
 
     let result = read_loop(&mut reader, &tx, shared, config, Duration::from_secs(seconds));
     drop(tx);
@@ -368,6 +388,7 @@ fn start_command(
         Arc::clone(&stop),
         Arc::clone(&shared.stats),
         shared.shot_dir.clone(),
+        Arc::clone(&shared.last_status),
     );
 
     shared.log.line(&format!("收到指令 {id}，共 {} 个任务。", specs.len()));

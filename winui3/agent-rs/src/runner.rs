@@ -178,6 +178,12 @@ pub struct Runner {
     /// 超时截图落盘目录（`<日志根>\screenshots`）。
     shot_dir: PathBuf,
     state: Mutex<ExecState>,
+    /// 最近一帧 status 的副本，跨会话保留（挂在 `Shared` 上）。
+    ///
+    /// 为什么要单独存一份而不是重连时现算：Runner 是**每轮指令新建**的，
+    /// 会话断开重连时它通常还活着（任务在跑），但主控重启后要补发的正是
+    /// "上一轮跑到哪了" —— 这份状态必须在 Runner 之外也留得住（协议 3.12.2）。
+    status_cache: Arc<Mutex<Option<Frame>>>,
 }
 
 impl Runner {
@@ -188,17 +194,21 @@ impl Runner {
         stop: Arc<StopFlag>,
         stats: Arc<StatsRecorder>,
         shot_dir: PathBuf,
+        status_cache: Arc<Mutex<Option<Frame>>>,
     ) -> Arc<Self> {
-        Arc::new(Self { config, tx, log, stop, stats, shot_dir, state: Mutex::new(ExecState::default()) })
+        Arc::new(Self {
+            config,
+            tx,
+            log,
+            stop,
+            stats,
+            shot_dir,
+            state: Mutex::new(ExecState::default()),
+            status_cache,
+        })
     }
 
     pub fn stop_flag(&self) -> Arc<StopFlag> { Arc::clone(&self.stop) }
-
-    /// 当前状态快照（重连后补发用，见协议 3.12.2）。
-    pub fn status_frame(&self) -> Frame {
-        let state = self.state.lock().unwrap();
-        self.build_status(&state)
-    }
 
     // ---------------- 状态与日志 ----------------
 
@@ -247,6 +257,10 @@ impl Runner {
     /// 主控读到的语义完全一致。真正高频的是 `log`，它走独立通道。
     fn push_status(&self, apply: impl FnOnce(&mut ExecState)) {
         let frame = self.update(apply);
+        // 先落缓存再发：主控恰好此刻重启时，重连后才拿得到"最后一帧"。
+        if let Ok(mut slot) = self.status_cache.lock() {
+            *slot = Some(frame.clone());
+        }
         let _ = self.tx.send(frame);
     }
 
