@@ -31,12 +31,23 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private readonly Queue<ShotFrame> _shots = new();
     private long _lastLogSeq;
     private Task? _pumpTask;
+    private readonly Action<StatsFrame>? _statsSink;
+    private readonly Action<ShotFrame>? _shotSink;
 
-    public AgentSessionGateway(AgentSessionServer server, string endpoint, int port)
+    /// <param name="statsSink">收到统计帧时的落盘回调（主控负责，见决策 10）。</param>
+    /// <param name="shotSink">收到超时截图的落盘回调。</param>
+    public AgentSessionGateway(
+        AgentSessionServer server,
+        string endpoint,
+        int port,
+        Action<StatsFrame>? statsSink = null,
+        Action<ShotFrame>? shotSink = null)
     {
         _server = server;
         _endpoint = endpoint;
         _port = port;
+        _statsSink = statsSink;
+        _shotSink = shotSink;
         _pumpTask = Task.Run(() => PumpAsync(_cts.Token));
     }
 
@@ -219,6 +230,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     {
         await foreach (var frame in reader.ReadAllAsync(token).ConfigureAwait(false))
         {
+            // 落盘在锁外做：文件 IO 不能占着 _gate，否则 1 Hz 的状态读取会被磁盘拖住。
+            StatsFrame? statsToSave = null;
+            ShotFrame? shotToSave = null;
+
             lock (_gate)
             {
                 switch (frame)
@@ -233,12 +248,24 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     case StatsFrame stats:
                         _stats.Enqueue(stats);
                         while (_stats.Count > 16) _stats.Dequeue();
+                        statsToSave = stats;
                         break;
                     case ShotFrame shot:
                         _shots.Enqueue(shot);
                         while (_shots.Count > 16) _shots.Dequeue();
+                        shotToSave = shot;
                         break;
                 }
+            }
+
+            try
+            {
+                if (statsToSave is not null) _statsSink?.Invoke(statsToSave);
+                if (shotToSave is not null) _shotSink?.Invoke(shotToSave);
+            }
+            catch
+            {
+                // 回调失败绝不能把泵线程带走：它一死，整条通道就再也不更新状态了。
             }
         }
     }

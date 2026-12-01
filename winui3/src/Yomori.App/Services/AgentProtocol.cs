@@ -211,16 +211,79 @@ public sealed class LogFrame : AgentFrame
     public string Kind { get; set; } = "";
 }
 
+/// <summary>
+/// <c>stats.records[]</c> 的一项：历史统计 + 脚本名。
+///
+/// <para>为什么单独一个类型，不直接用 <see cref="RuntimeHistoryItem"/>：那个类是
+/// <c>runtime_history.json</c> 的字典<strong>值</strong>，名字是键；整批压进数组后
+/// 名字就丢了，主控按现格式落盘会把所有脚本并成一条（P0 冻结时登记的缺口 #1）。
+/// 这里显式带 <c>Name</c>，字段顺序即协议顺序，Rust 侧照抄。</para>
+/// </summary>
+public sealed class StatsRecord
+{
+    [JsonPropertyName("Name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("Count")]
+    public int Count { get; set; }
+
+    [JsonPropertyName("TotalSeconds")]
+    public long TotalSeconds { get; set; }
+
+    [JsonPropertyName("AverageSeconds")]
+    public double AverageSeconds { get; set; }
+
+    [JsonPropertyName("AverageText")]
+    public string AverageText { get; set; } = "";
+
+    [JsonPropertyName("LastSeconds")]
+    public long LastSeconds { get; set; }
+
+    [JsonPropertyName("LastText")]
+    public string LastText { get; set; } = "";
+
+    [JsonPropertyName("LastTime")]
+    public string LastTime { get; set; } = "";
+
+    /// <summary>从历史字典的一项造一条记录（名字取字典键）。</summary>
+    public static StatsRecord From(string name, RuntimeHistoryItem item) => new()
+    {
+        Name = name ?? "",
+        Count = item.Count,
+        TotalSeconds = item.TotalSeconds,
+        AverageSeconds = item.AverageSeconds,
+        AverageText = item.AverageText,
+        LastSeconds = item.LastSeconds,
+        LastText = item.LastText,
+        LastTime = item.LastTime,
+    };
+
+    /// <summary>还原成历史项（主控落盘时用；名字由调用方当键）。</summary>
+    public RuntimeHistoryItem ToHistory() => new()
+    {
+        Count = Count,
+        TotalSeconds = TotalSeconds,
+        AverageSeconds = AverageSeconds,
+        AverageText = AverageText,
+        LastSeconds = LastSeconds,
+        LastText = LastText,
+        LastTime = LastTime,
+    };
+}
+
 public sealed class StatsFrame : AgentFrame
 {
     [JsonPropertyName("records")]
-    public List<RuntimeHistoryItem> Records { get; set; } = new();
+    public List<StatsRecord> Records { get; set; } = new();
 }
 
 public sealed class ShotFrame : AgentFrame
 {
     [JsonPropertyName("taskName")]
     public string TaskName { get; set; } = "";
+
+    [JsonPropertyName("stage")]
+    public string Stage { get; set; } = "";
 
     [JsonPropertyName("mime")]
     public string Mime { get; set; } = "image/png";
@@ -361,6 +424,7 @@ public static class AgentProtocol
                 break;
             case ShotFrame f:
                 fields["taskName"] = f.TaskName;
+                fields["stage"] = f.Stage;
                 fields["mime"] = f.Mime;
                 fields["width"] = f.Width;
                 fields["height"] = f.Height;

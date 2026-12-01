@@ -80,12 +80,18 @@ public sealed class AgentSessionTransport
     }
 
     /// <summary>统计快照整批发给主控，由主控落盘。</summary>
-    public bool SendStats(IEnumerable<RuntimeHistoryItem> history)
+    public bool SendStats(IReadOnlyDictionary<string, RuntimeHistoryItem> history)
     {
+        var records = new List<StatsRecord>();
+        foreach (var pair in history)
+        {
+            records.Add(StatsRecord.From(pair.Key, pair.Value));
+        }
+
         _client.Send(new StatsFrame
         {
             Id = LastCommandId,
-            Records = history.ToList(),
+            Records = records,
         });
         return true;
     }

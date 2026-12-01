@@ -370,17 +370,20 @@ internal static class Program
 
     private static void WriteStats(string dir)
     {
+        // 值取自 FormatHelper.FormatSeconds 的真实输出（"03:00" / "02:55"），
+        // LastTime 取统计落盘口径 "yyyy-MM-dd HH:mm:ss"（不是 ISO）。
         var records = new[]
         {
-            new RuntimeHistoryItem
+            new StatsRecord
             {
+                Name = "TRRAS 日常",
                 Count = 7,
                 TotalSeconds = 1260,
                 AverageSeconds = 180,
-                AverageText = "3 分钟",
+                AverageText = "03:00",
                 LastSeconds = 175,
-                LastText = "2 分 55 秒",
-                LastTime = FixedTime,
+                LastText = "02:55",
+                LastTime = "2026-11-30 22:00:00",
             },
         };
 
@@ -397,6 +400,7 @@ internal static class Program
         const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
         var msg = Envelope("shot", CommandId);
         msg["taskName"] = "TRRAS 日常";
+        msg["stage"] = "before_kill";
         msg["mime"] = "image/png";
         msg["width"] = 1;
         msg["height"] = 1;

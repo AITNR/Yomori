@@ -86,7 +86,14 @@ public sealed class AgentSessionManager : IDisposable
                 return null;
             }
 
-            var gateway = new AgentSessionGateway(server, $"127.0.0.1:{port}", port);
+            var bridgeDir = RdpChannelPaths.AgentBridgeDir(slug);
+            var gateway = new AgentSessionGateway(
+                server,
+                $"127.0.0.1:{port}",
+                port,
+                // 统计与截图由主控落盘（决策 10）：代理只管发，落哪儿是主控的事。
+                stats => AgentArtifactSink.SaveStats(bridgeDir, stats, _log),
+                shot => AgentArtifactSink.SaveShot(bridgeDir, shot, _log));
             _gateways[slug] = gateway;
             return gateway;
         }

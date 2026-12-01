@@ -32,6 +32,10 @@
     <Compile Include="../../src/Yomori.App/Models/RdpModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/RdpChannel.cs" />
     <Compile Include="../../src/Yomori.App/Services/RuntimeStatsManager.cs" />
+    <!-- stats.records[] 的模型在 AgentProtocol.cs 里（P5 加了 StatsRecord）。
+         链进来而不是在生成器里手写一份同名字段，是为了让样本仍然"由真实模型产出"：
+         手抄一份就等于允许两边各写各的字段顺序。 -->
+    <Compile Include="../../src/Yomori.App/Services/AgentProtocol.cs" />
   </ItemGroup>
 
 </Project>

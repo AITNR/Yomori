@@ -323,7 +323,8 @@ public sealed class RdpAgentRunner
                 return;
             }
 
-            _transport.SendStats(history.Values);
+            // 传字典而不是 Values：脚本名是字典的键，压成数组就丢了（协议缺口 #1）。
+            _transport.SendStats(history);
             Log($"耗时统计快照已经会话发出（{history.Count} 个脚本）。");
         }
         catch (Exception ex)
