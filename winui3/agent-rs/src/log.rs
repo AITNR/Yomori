@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct AgentLog {
+    dir: PathBuf,
     path: PathBuf,
 }
 
@@ -19,8 +20,14 @@ impl AgentLog {
         let root = env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
         let dir = PathBuf::from(root).join("Yomori").join("logs");
         let _ = fs::create_dir_all(&dir);
-        Self { path: dir.join(format!("agent-{}-{}.log", user, time::today())) }
+        Self {
+            path: dir.join(format!("agent-{}-{}.log", user, time::today())),
+            dir,
+        }
     }
+
+    /// 日志根目录。截图等"跟着日志走"的副产品放它下面，排查时一处就能找齐。
+    pub fn dir(&self) -> PathBuf { self.dir.clone() }
 
     pub fn line(&self, text: &str) {
         self.write(&format!("[{}] {}\n", time::now_hhmmss(), text));

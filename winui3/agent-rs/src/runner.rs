@@ -10,9 +10,12 @@ use crate::log::AgentLog;
 use crate::monitor::{self, MonitorSpec};
 use crate::proc::{self, ProcessOwner, SnapshotEntry};
 use crate::proto::{CandidateProcess, Frame, TaskEvent};
+use crate::shot;
+use crate::stats::StatsRecorder;
 use crate::task::{self, concurrent_policy, finish_mode, timeout_action, wait_mode, TaskSpec};
 use crate::time;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -171,6 +174,9 @@ pub struct Runner {
     tx: Sender<Frame>,
     log: Arc<AgentLog>,
     stop: Arc<StopFlag>,
+    stats: Arc<StatsRecorder>,
+    /// 超时截图落盘目录（`<日志根>\screenshots`）。
+    shot_dir: PathBuf,
     state: Mutex<ExecState>,
 }
 
@@ -180,8 +186,10 @@ impl Runner {
         tx: Sender<Frame>,
         log: Arc<AgentLog>,
         stop: Arc<StopFlag>,
+        stats: Arc<StatsRecorder>,
+        shot_dir: PathBuf,
     ) -> Arc<Self> {
-        Arc::new(Self { config, tx, log, stop, state: Mutex::new(ExecState::default()) })
+        Arc::new(Self { config, tx, log, stop, stats, shot_dir, state: Mutex::new(ExecState::default()) })
     }
 
     pub fn stop_flag(&self) -> Arc<StopFlag> { Arc::clone(&self.stop) }
@@ -334,7 +342,29 @@ impl Runner {
 
     // ---------------- 主循环 ----------------
 
+    /// 跑完一轮的对外入口：先执行队列，收束后**不论成败**都把统计发出去。
+    ///
+    /// 为什么统计放在最外层而不是各分支里：统计是"这轮跑了多久"的副产品，
+    /// 停止、异常、一条任务都没跑，这三种情况主控同样需要看到已有数据。
     pub fn run(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
+        let summary = self.run_inner(tasks);
+        self.publish_stats();
+        summary
+    }
+
+    fn publish_stats(&self) {
+        let records = self.stats.publish();
+        if records.is_empty() {
+            return;
+        }
+        // 协议 §5.2：stats 是整批而非增量，一轮只发一次。
+        let _ = self.tx.send(Frame::Stats {
+            id: self.config.command_id.clone(),
+            records,
+        });
+    }
+
+    fn run_inner(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
         let queue = task::plan(tasks);
         let total = queue.len() as i32;
 
@@ -678,6 +708,7 @@ impl Runner {
 
             self.untrack(pid);
             let elapsed = started.elapsed().as_secs() as i32;
+            self.stats.add(&name, elapsed as i64, "启动失败或提前退出", &task.wait_mode);
             self.raise_task_completed(&name, index, total, elapsed, "启动失败或提前退出", true);
             return RunOutcome::Continue;
         }
@@ -685,6 +716,7 @@ impl Runner {
         if fire_and_continue {
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
             self.untrack(pid);
+            self.stats.add(&name, 0, "启动后不等待", &task.wait_mode);
             self.raise_task_completed(&name, index, total, 0, "已启动（启动后不等待）", false);
             return RunOutcome::Continue;
         }
@@ -782,12 +814,33 @@ impl Runner {
 
             if timeout_seconds > 0 && elapsed >= timeout_seconds {
                 self.raise_status("超时处理中");
-                let timeout_message = format!(
+                let mut timeout_message = format!(
                     "任务「{name}」已超时，最大运行时间：{} 分钟，超时处理方式：{}。",
                     task.timeout_minutes, timeout_action::label(&task.timeout_action));
                 self.log(&timeout_message);
 
+                // 现场截图：杀之前一张（现场原样），杀之后一张（确认清干净）。
+                // 关掉开关时一张都不抓 —— 一次抓屏 50~100 ms，开关存在就是给人关它的理由。
+                let mut shot_names = Vec::new();
+                if self.config.enable_timeout_screenshot {
+                    if let Some(file) = self.capture_timeout_shot(&name, "before_kill") {
+                        shot_names.push(file);
+                    }
+                }
+
                 let outcome = self.handle_timeout(task, pid, &name);
+
+                if self.config.enable_timeout_screenshot {
+                    if let Some(file) = self.capture_timeout_shot(&name, "after_kill") {
+                        shot_names.push(file);
+                    }
+                }
+
+                if !shot_names.is_empty() {
+                    timeout_message = format!("{timeout_message} 已保存现场截图：{}", shot_names.join(", "));
+                }
+
+                self.stats.add(&name, elapsed as i64, "超时处理", &task.wait_mode);
                 self.mark_task_error(&timeout_message);
                 self.raise_task_completed(&name, index, total, elapsed,
                     &format!("超时处理：{}", timeout_action::label(&task.timeout_action)), true);
@@ -801,7 +854,7 @@ impl Runner {
     #[allow(clippy::too_many_arguments)]
     fn finish_task_with_log(
         &self,
-        _task: &TaskSpec,
+        task: &TaskSpec,
         pid: u32,
         name: &str,
         index: i32,
@@ -815,6 +868,7 @@ impl Runner {
         self.log(&session_marker(name, "END"));
         self.log(&format!("任务「{name}」{status}，耗时：{}。", time::format_seconds(elapsed as i64)));
         self.untrack(pid);
+        self.stats.add(name, elapsed as i64, status, &task.wait_mode);
         self.raise_task_completed(name, index, total, elapsed, status, abnormal);
         RunOutcome::Continue
     }
@@ -953,6 +1007,7 @@ impl Runner {
 
         let elapsed = started.elapsed().as_secs() as i32;
         self.log(&format!("[等待] 等待结束，用时 {elapsed} 秒。"));
+        self.stats.add(&name, elapsed as i64, "等待完成", "");
         self.raise_task_completed(&name, index, total, elapsed, "等待完成", false);
         RunOutcome::Continue
     }
@@ -972,6 +1027,41 @@ impl Runner {
     }
 
     // ---------------- 超时 ----------------
+
+    /// 抓一张现场图：本地留一份（事后直接看），同时按 `shot` 帧回传主控
+    /// （主控那边才是用户真正会去看的地方 —— 代理副本目录在 Program Files 下，没人会去翻）。
+    ///
+    /// 任何一步失败都只写日志：截图是锦上添花，绝不能因为它把任务结果带成异常。
+    fn capture_timeout_shot(&self, task_name: &str, stage: &str) -> Option<String> {
+        let shot = match shot::capture_png(&self.shot_dir, &self.config.agent_user, task_name, stage) {
+            Ok(shot) => shot,
+            Err(error) => {
+                self.log(&format!("超时截图失败：{error}"));
+                return None;
+            }
+        };
+
+        self.log(&format!("超时现场截图已保存：{}", shot.path.display()));
+        let file_name = shot
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        if let Err(error) = self.tx.send(Frame::Shot {
+            id: self.config.command_id.clone(),
+            task_name: task_name.to_string(),
+            stage: stage.to_string(),
+            mime: "image/png".to_string(),
+            width: shot.width,
+            height: shot.height,
+            data: shot.base64(),
+        }) {
+            self.log(&format!("超时截图回传失败（不影响任务结果）：{error}"));
+        }
+
+        Some(file_name)
+    }
 
     fn handle_timeout(&self, task: &TaskSpec, pid: u32, name: &str) -> RunOutcome {
         match timeout_action::normalize(&task.timeout_action) {

@@ -10,14 +10,16 @@ use crate::log::AgentLog;
 use crate::proto::{self, Frame};
 use crate::runner::{Runner, RunnerConfig, StopFlag};
 use crate::secret;
+use crate::stats::StatsRecorder;
 use crate::task;
-use std::io::{BufReader, Write};
+use crate::wts;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct SessionConfig {
     pub host: String,
@@ -30,8 +32,15 @@ pub struct SessionConfig {
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 会话期读 socket 的醒来周期。取 1 秒是为了心跳与"对端已死"都能在一个节拍内发现。
+const IDLE_TICK: Duration = Duration::from_secs(1);
+/// 写超时：对端不读（比如界面卡住）时，写线程不会永远挂着。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONNECT_MIN_MS: u64 = 3000;
 const RECONNECT_MAX_MS: u64 = 10000;
+/// 心跳周期下限/缺省值：`hello_ok` 没给就 10 秒一拍，给了也不许比 3 秒更密。
+const HEARTBEAT_MIN_SECONDS: u64 = 3;
+const HEARTBEAT_FALLBACK_SECONDS: u64 = 10;
 
 /// 跨重连保留的运行态：最近一次指令的归属与终态（协议 3.12.1），
 /// 以及当前是否有一轮任务在跑、停止信号在哪。
@@ -40,11 +49,18 @@ struct Shared {
     last_command: Mutex<(String, String)>,
     stop: Mutex<Option<Arc<StopFlag>>>,
     busy: AtomicBool,
+    /// 统计跨轮累计，所以要活到进程退出，不能每轮新建。
+    stats: Arc<StatsRecorder>,
+    /// 超时截图目录（`<日志根>\screenshots`）。
+    shot_dir: std::path::PathBuf,
 }
 
 pub fn run(config: SessionConfig, log: AgentLog) -> ! {
+    let log = Arc::new(log);
     let shared = Arc::new(Shared {
-        log: Arc::new(log),
+        stats: StatsRecorder::new(&config.user),
+        shot_dir: log.dir().join("screenshots"),
+        log: Arc::clone(&log),
         last_command: Mutex::new((String::new(), String::new())),
         stop: Mutex::new(None),
         busy: AtomicBool::new(false),
@@ -86,15 +102,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let stream = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)
         .map_err(|e| format!("连接 {addr} 失败：{e}"))?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
 
     let writer_socket = stream.try_clone().map_err(|e| e.to_string())?;
     let reader_socket = stream.try_clone().map_err(|e| e.to_string())?;
     let (tx, rx): (Sender<Frame>, Receiver<Frame>) = mpsc::channel();
     let writer = thread::spawn(move || writer_loop(writer_socket, rx));
 
-    let mut reader = BufReader::new(reader_socket);
-    let challenge = proto::read_frame(&mut reader)?.ok_or("握手首帧未收到 challenge")?;
+    let mut reader = LineReader::new(reader_socket);
+    let challenge = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?
+        .ok_or("握手首帧未收到 challenge")?;
     let nonce_raw = match challenge {
         Frame::Challenge { nonce, .. } => secret::base64_decode(&nonce)
             .ok_or("challenge.nonce 不是合法 base64")?,
@@ -128,22 +145,106 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         last_phase,
     }).map_err(|_| "写线程已退出".to_string())?;
 
-    let reply = proto::read_frame(&mut reader)?.ok_or("握手没有回应")?;
-    match reply {
-        Frame::HelloOk { .. } => {}
+    let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
+    let heartbeat_seconds = match reply {
+        Frame::HelloOk { heartbeat_seconds, .. } => heartbeat_seconds,
         Frame::HelloReject { reason, .. } => return Err(format!("主控拒绝代理连接：{reason}")),
         other => return Err(format!("握手回应不是 hello_ok：{other:?}")),
-    }
+    };
 
-    stream.set_read_timeout(None).ok();
-    stream.set_write_timeout(None).ok();
+    // 会话期改成 1 秒醒一次：读超时只代表"暂时没数据"，不再等于断线。
+    // 注意别把它清成 None —— 实测清掉之后读仍会在 5 秒时报 10060，
+    // 于是空闲 5 秒就被当成掉线重连（日志里是"已连接 → 5 秒后失败"的死循环）。
+    stream.set_read_timeout(Some(IDLE_TICK)).ok();
     shared.log.line(&format!(
         "已连接主控 {}:{}（rust {}，{}）。", config.host, config.port, config.version, config.integrity));
 
-    let result = read_loop(&mut reader, &tx, shared, config);
+    let seconds = if heartbeat_seconds > 0 {
+        (heartbeat_seconds as u64).clamp(HEARTBEAT_MIN_SECONDS, 60)
+    } else {
+        HEARTBEAT_FALLBACK_SECONDS
+    };
+
+    let result = read_loop(&mut reader, &tx, shared, config, Duration::from_secs(seconds));
     drop(tx);
     let _ = writer.join();
     result
+}
+
+/// 会话期的一行：要么读到一条完整行，要么这一拍没数据，要么对端关了。
+enum LineRead {
+    Line(String),
+    Idle,
+    Closed,
+}
+
+/// 自己管缓冲的按行读取器。
+///
+/// 为什么不用 `BufReader::read_line` + 清空 socket 读超时：
+///   1. 读超时一旦触发，`read_line` 会把已读到的半截数据丢掉，`\n` 分帧随即错位；
+///   2. 更致命的是「超时」与「断线」被混成一个错误 —— 代理空闲几秒就自己重连，
+///      用户看到的是代理反复掉线上线（实测 socket 超时清也清不掉）。
+/// 这里把超时翻译成 `Idle`：缓冲区原样保留，调用方顺手发心跳，然后接着读。
+struct LineReader<R: Read> {
+    inner: R,
+    buffer: Vec<u8>,
+}
+
+impl<R: Read> LineReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, buffer: Vec::with_capacity(8192) }
+    }
+
+    fn next(&mut self) -> Result<LineRead, String> {
+        loop {
+            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return String::from_utf8(line)
+                    .map(LineRead::Line)
+                    .map_err(|_| "收到非 UTF-8 的会话帧".to_string());
+            }
+
+            let mut chunk = [0u8; 8192];
+            match self.inner.read(&mut chunk) {
+                Ok(0) => return Ok(LineRead::Closed),
+                Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
+                Err(error) => match error.kind() {
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                        return Ok(LineRead::Idle)
+                    }
+                    std::io::ErrorKind::Interrupted => continue,
+                    _ => return Err(error.to_string()),
+                },
+            }
+        }
+    }
+}
+
+/// 握手用：等一条帧，最多等 `within`（握手期不允许空闲）。
+fn read_frame_within<R: Read>(reader: &mut LineReader<R>, within: Duration) -> Result<Option<Frame>, String> {
+    let deadline = Instant::now() + within;
+    loop {
+        match reader.next()? {
+            LineRead::Closed => return Ok(None),
+            LineRead::Line(text) => return proto::parse_line(&text).map(Some),
+            LineRead::Idle => {
+                if Instant::now() >= deadline {
+                    return Err("握手等待回应超时".to_string());
+                }
+            }
+        }
+    }
+}
+
+fn epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>) {
@@ -161,26 +262,46 @@ fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>) {
 }
 
 fn read_loop<R: std::io::Read>(
-    reader: &mut BufReader<R>,
+    reader: &mut LineReader<R>,
     tx: &Sender<Frame>,
     shared: &Arc<Shared>,
     config: &SessionConfig,
+    heartbeat: Duration,
 ) -> Result<String, String> {
+    let mut last_beat = Instant::now();
     loop {
         // 读 socket 只做这一件事：解析 → 投递。任务在别的线程跑。
-        let frame = proto::read_frame(reader)?;
+        let frame = match reader.next()? {
+            LineRead::Closed => return Ok("主控断开连接".to_string()),
+            LineRead::Idle => {
+                // 空闲拍：只要会话还在，就按周期发 ping 让主控的「20 秒内有消息」判定保持新鲜。
+                // 代理静默的话，主控会把在线通道判成掉线，用户点开跑直接被拒。
+                if last_beat.elapsed() >= heartbeat {
+                    last_beat = Instant::now();
+                    let _ = tx.send(Frame::Ping { id: String::new(), t: epoch_seconds() });
+                }
+                continue;
+            }
+            LineRead::Line(text) => match proto::parse_line(&text) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    shared.log.line(&format!("丢弃无法解析的会话帧：{error}"));
+                    continue;
+                }
+            },
+        };
+
         match frame {
-            None => return Ok("主控断开连接".to_string()),
-            Some(Frame::Ping { t, .. }) => {
+            Frame::Ping { t, .. } => {
                 let _ = tx.send(Frame::Pong { id: String::new(), t });
             }
-            Some(Frame::Command { id, tasks, shutdown_after_done, shutdown_delay_seconds,
-                enable_timeout_screenshot, pre_wait_done_for_order, .. }) => {
+            Frame::Command { id, tasks, shutdown_after_done, shutdown_delay_seconds,
+                enable_timeout_screenshot, pre_wait_done_for_order, .. } => {
                 start_command(shared, tx, config, id, tasks,
                     shutdown_after_done, shutdown_delay_seconds,
                     enable_timeout_screenshot, pre_wait_done_for_order);
             }
-            Some(Frame::Stop { emergency, .. }) => {
+            Frame::Stop { emergency, .. } => {
                 let flag = shared.stop.lock().ok().and_then(|slot| slot.clone());
                 match flag {
                     Some(flag) => {
@@ -190,8 +311,9 @@ fn read_loop<R: std::io::Read>(
                     None => shared.log.line("收到停止请求，但当前没有在执行的任务。"),
                 }
             }
-            Some(Frame::Bye { reason, .. }) => return Ok(format!("主控结束会话：{reason}")),
-            Some(other) => shared.log.line(&format!("忽略未预期的协议消息：{:?}", other)),
+            Frame::Pong { .. } => {}
+            Frame::Bye { reason, .. } => return Ok(format!("主控结束会话：{reason}")),
+            other => shared.log.line(&format!("忽略未预期的协议消息：{other:?}")),
         }
     }
 }
@@ -244,12 +366,15 @@ fn start_command(
         tx.clone(),
         Arc::clone(&shared.log),
         Arc::clone(&stop),
+        Arc::clone(&shared.stats),
+        shared.shot_dir.clone(),
     );
 
     shared.log.line(&format!("收到指令 {id}，共 {} 个任务。", specs.len()));
     let _ = tx.send(Frame::Ack { id: id.clone(), ok: true });
 
     let shared_for_task = Arc::clone(shared);
+    let notify = tx.clone();
 
     // 任务线程：与读线程彻底分开，任务卡住也不会挡住 stop。
     std::thread::spawn(move || {
@@ -264,7 +389,7 @@ fn start_command(
             *pair = (id.clone(), phase.to_string());
         }
 
-        finish_session(&shared_for_task, &summary);
+        finish_session(&shared_for_task, &notify, &summary);
         shared_for_task.busy.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = shared_for_task.stop.lock() {
             *slot = None;
@@ -273,19 +398,35 @@ fn start_command(
 }
 
 /// 队列收束后才做会话处置：收尾任务只是登记动作，注销/断开在这里落地。
-fn finish_session(shared: &Arc<Shared>, summary: &crate::runner::RunSummary) {
+///
+/// 顺序不能换：先把终态与 `bye` 排进写队列，再动会话 ——
+/// 注销会立刻结束本进程，晚一步主控看到的就是"代理凭空消失"。
+fn finish_session(shared: &Arc<Shared>, tx: &Sender<Frame>, summary: &crate::runner::RunSummary) {
     match summary.session_finish {
         task::finish_mode::DISCONNECT => {
-            shared.log.line("[收尾] 断开会话：Rust 代理尚未实现（P5）。");
+            match wts::disconnect() {
+                Ok(message) => shared.log.line(&format!("会话收尾：{message}。")),
+                Err(message) => shared.log.line(&format!("会话收尾：{message}。")),
+            }
         }
         task::finish_mode::LOGOFF => {
-            shared.log.line("[收尾] 注销会话：Rust 代理尚未实现（P5）。");
+            let _ = tx.send(Frame::Bye {
+                id: String::new(),
+                reason: "收尾任务要求注销本会话".to_string(),
+            });
+            // 让写线程把 bye 真正送出去再注销（否则 RST 会把最后一帧吃掉）。
+            wts::drain_before_logoff();
+            shared.log.line("[收尾] 正在注销本会话，代理进程随会话结束。");
+            match wts::logoff() {
+                Ok(message) => shared.log.line(&format!("会话收尾：{message}。")),
+                Err(message) => shared.log.line(&format!("会话收尾：{message}。")),
+            }
         }
         _ => shared.log.line("会话收尾：保持连接，方便随时切回来查看结果。"),
     }
 }
 
 fn current_session_id() -> i32 {
-    // P6 接 Win32 ProcessIdToSessionId；此处 -1 表示未知。
-    -1
+    // -1 = 未知（协议里 `sessionId` 用它表示"读不到"）。
+    wts::current_session_id().map(|id| id as i32).unwrap_or(-1)
 }

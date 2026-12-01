@@ -110,11 +110,17 @@ impl LocalNow {
     pub fn date_text(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
+
+    /// `2026-12-01 00:38:58`（统计里 `LastTime` 的口径，对齐 `DateTime.ToString("yyyy-MM-dd HH:mm:ss")`）
+    pub fn date_time_text(&self) -> String {
+        format!("{} {}", self.date_text(), self.hhmmss())
+    }
 }
 
 pub fn now_iso8601() -> String { local_now().iso8601() }
 pub fn now_hhmmss() -> String { local_now().hhmmss() }
 pub fn today() -> String { local_now().date_text() }
+pub fn now_date_time() -> String { local_now().date_time_text() }
 
 /// `MM:SS`，超过一小时才升到 `HH:MM:SS`（对齐 `FormatHelper.FormatSeconds`）。
 pub fn format_seconds(seconds: i64) -> String {

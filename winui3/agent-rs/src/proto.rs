@@ -195,6 +195,10 @@ pub enum Frame {
         id: String,
         #[serde(rename = "taskName", default)]
         task_name: String,
+        /// `before_kill` / `after_kill`。C# 只把这两段写进本地文件名，
+        /// 走帧回传时必须单独给一个字段，否则主控收到两张同名图只能靠顺序猜。
+        #[serde(default)]
+        stage: String,
         #[serde(default = "default_mime")]
         mime: String,
         #[serde(default)]
