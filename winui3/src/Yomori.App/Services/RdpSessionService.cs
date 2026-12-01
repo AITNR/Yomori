@@ -1667,20 +1667,35 @@ public static class RdpSessionService
         // 主路径：计划任务（最高权限）。端口没分配 / 账户不在管理员组 / 注册失败，
         // 三种情况都退回 .lnk 并**在结果里说清楚是降级** —— 静默降级会变成
         // 「部署看起来成功、目标程序照样弹 UAC」这种最难查的形态（计划书 §6.3）。
+        //
+        // 参数形状只有一个正确答案：--agent --connect:127.0.0.1:<port>。
+        // .lnk 这条路以前写的是 --rdp-agent（文件桥时代），Rust 代理只认 --connect，
+        // 拉起后立刻写一行「缺少 --connect」退出 —— 现象就是"装完、也启动了，代理永远离线"。
+        var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
         var degraded = TryRegisterAutoStartTask(targetUser, exe, agentPort, out var autoStartNote);
 
         if (degraded)
         {
-            if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var shortcutError))
+            if (autoStartArguments is null)
+            {
+                notes.Append("登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect），"
+                    + "先在通道页里连接一次通道，再点一次「部署会话代理」");
+            }
+            else if (!CreateStartupShortcut(exe, autoStartArguments, out var shortcutError))
             {
                 message = shortcutError;
                 return false;
             }
-
-            notes.Append($"已写入登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）");
+            else
+            {
+                notes.Append($"已写入登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）");
+            }
         }
         else
         {
+            // 任务才是唯一入口：同目录的 .lnk 留着会在每次登录时再拉一个代理抢同一路端口
+            // （IgnoreNew 只挡同一个任务，挡不住快捷方式拉起的那一份）。
+            CleanupAllStartupShortcuts();
             notes.Append($"已注册登录自启任务：{AgentTaskNameFor(targetUser)}"
                 + $"（程序副本：{Path.GetDirectoryName(exe)}）");
         }
@@ -1740,14 +1755,30 @@ public static class RdpSessionService
 
         // 已存在的自启一律不动：参数里带着用户配的 --connect: / --bridge:，
         // 重写等于把端口或桥目录改回默认值，那一路上升到"连上了但不通"的故障。
+        //
+        // 唯一的例外是 Rust 实现下的 .lnk：P0.5 之前写进去的是 --rdp-agent，
+        // 而 Rust 代理只认 --connect —— 那一份拉起来就退出，必须按当前端口重写一次。
+        // （端口来自通道配置，不是用户在这个文件里手填的，重写不会丢任何设置。）
+        var deployedImpl = ReadDeployedImpl(Path.GetDirectoryName(exe) ?? AgentProgramDir);
+
         if (AgentAutoStartTask.TryQuery(targetUser))
         {
+            // 任务在就把 .lnk 收掉，否则每次登录会起两个代理抢同一路端口
+            CleanupAllStartupShortcuts();
             message = $"登录自启任务已存在，未改动：{AgentTaskNameFor(targetUser)}";
             return true;
         }
 
         if (File.Exists(AgentShortcutPath))
         {
+            var rewriteArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, deployedImpl);
+            if (AgentImpls.IsRust(deployedImpl) && rewriteArguments is not null
+                && CreateStartupShortcut(exe, rewriteArguments, out _))
+            {
+                message = $"登录自启项的参数已过期（缺 --connect，Rust 代理起不来），已按当前端口重写：{AgentShortcutPath}";
+                return true;
+            }
+
             message = $"登录自启项已存在，未改动：{AgentShortcutPath}";
             return true;
         }
@@ -1760,7 +1791,17 @@ public static class RdpSessionService
         }
 
         // 任务没建成（没端口 / 非管理员 / 被策略拦）：退回 .lnk，并把原因说清楚。
-        if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var error))
+        var fallbackArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, deployedImpl);
+        if (fallbackArguments is null)
+        {
+            message = "登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect，"
+                + "写一个注定起不来的自启项只会让「没自启」看起来像「自启了但连不上」）。\n"
+                + "先在通道页里连接一次通道，再点「部署会话代理」。"
+                + (note.Length > 0 ? $"\n（{note}）" : string.Empty);
+            return false;
+        }
+
+        if (!CreateStartupShortcut(exe, fallbackArguments, out var error))
         {
             message = error + (note.Length > 0 ? $"\n（{note}）" : string.Empty);
             return false;
@@ -1810,7 +1851,7 @@ public static class RdpSessionService
     public static string AgentTaskNameFor(string? user) => AgentAutoStartTask.TaskName(user);
 
     /// <summary>代理回连的地址：恒为本机环回（主控监听在 127.0.0.1）。</summary>
-    internal const string AgentConnectHost = "127.0.0.1";
+    internal const string AgentConnectHost = RdpTargets.AgentLoopbackHost;
 
     /// <summary>
     /// 注册登录自启计划任务（最高权限）。返回 <c>true</c> 表示**没能用任务**，
@@ -2180,21 +2221,39 @@ public static class RdpSessionService
         // 现场表现几乎一致，只有版本号前缀（3.x = Rust / 2.x = .NET）能分辨。
         var implNote = $"代理实现：{AgentImpls.Display(impl)}（agent_impl={impl}）";
 
+        // 安装期不知道目标账户，端口与桥目录都只能从 config.json 推。
+        var agentPort = ResolveConfiguredAgentPort();
+        var installUser = Environment.UserName;
+        var bridgePath = ResolveConfiguredBridgePath();
+        var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
+
         if (AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath))
         {
-            var keep = AgentAutoStartTask.AnyTaskExists()
-                ? $"自启任务已存在，保留原有参数未改动（{AgentTaskNameFor(Environment.UserName)}）"
-                : "自启项已存在，保留原有参数未改动";
+            string keep;
+            if (AgentAutoStartTask.AnyTaskExists())
+            {
+                // 任务在（P6 主路径，参数已是 --connect 形状）。同目录的 .lnk 必须收掉：
+                // 留着会在每次登录再拉一个代理，和任务抢同一路端口。
+                CleanupAllStartupShortcuts();
+                keep = $"自启任务已存在，保留原有参数未改动（{AgentTaskNameFor(installUser)}）";
+            }
+            else if (AgentImpls.IsRust(impl) && autoStartArguments is not null
+                     && CreateStartupShortcut(exe, autoStartArguments, out _))
+            {
+                // 只剩 .lnk：Rust 实现下它极可能还是 --rdp-agent 时代的形状。那一份
+                // 拉起来就退出（startup_error.log：缺少 --connect），必须按当前端口重写。
+                keep = "旧登录自启项的参数已过期（缺 --connect），已按当前通道重写";
+            }
+            else
+            {
+                keep = "自启项已存在，保留原有参数未改动";
+            }
+
             message = payloadNote.Length > 0
                 ? $"代理程序副本已更新（{payloadNote}）；{keep}；{implNote}{runningNote}"
                 : $"代理程序副本已是最新；{keep}；{implNote}{runningNote}";
             return true;
         }
-
-        // 安装期不知道目标账户，也不知道通道配了哪一路 —— 端口能从 config.json
-        // 唯一确定就建任务（提权版），确定不了就退回快捷方式并如实写明。
-        var agentPort = ResolveConfiguredAgentPort();
-        var installUser = Environment.UserName;
 
         if (!TryRegisterAutoStartTask(installUser, exe, agentPort, out var taskNote))
         {
@@ -2204,16 +2263,22 @@ public static class RdpSessionService
             return true;
         }
 
-        var bridgePath = ResolveConfiguredBridgePath();
-        if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var createError))
+        if (autoStartArguments is null)
+        {
+            // 端口拿不到（多通道且配置里没有默认端口）→ 宁可不写自启项，也不写一个起不来的。
+            message = "代理程序副本已更新，但登录自启未写入：拿不到可用的代理端口"
+                + "（Rust 代理必须带 --connect）。安装完成后在通道页里连接一次通道，"
+                + $"再点「部署会话代理」即可。{implNote}" + runningNote;
+            return true;
+        }
+
+        if (!CreateStartupShortcut(exe, autoStartArguments, out var createError))
         {
             message = createError + (taskNote.Length > 0 ? $"\n（{taskNote}）" : string.Empty);
             return false;
         }
 
-        var note = bridgePath is null
-            ? "已写入登录自启项（目标账户登录后自动启动代理）。"
-            : $"已写入登录自启项，桥目录取自已保存的通道配置：{bridgePath}";
+        var note = $"已写入登录自启项（端口 {agentPort}，即默认通道；目标账户登录后自动启动代理）。";
 
         if (taskNote.Length > 0)
         {
@@ -2277,10 +2342,18 @@ public static class RdpSessionService
     }
 
     /// <summary>
-    /// 从已保存的 config.json 里找出"能唯一确定"的代理端口，供安装时注册任务用。
-    /// 规则与 <see cref="ResolveConfiguredBridgePath"/> 一致：只做不会猜错的事。
-    /// 多通道各用各的端口时返回 0（安装期无法替用户选一路去注册任务），
-    /// 调用方据此退回 `.lnk` 并如实说明。
+    /// 安装期能确定的代理端口：**默认通道那一路**（<c>rdp.target_agent_port</c>，
+    /// Sanitize 后必在 23200–23999 内）。
+    ///
+    /// <para>【为什么不再要求「全表唯一」】原来的规则是"所有通道的 agent_port 取值唯一才用"，
+    /// 多通道配置下必然不唯一 → 恒返回 0 → 自启只能降级成 <c>.lnk</c>，
+    /// 而那条降级路径写的是 `--rdp-agent`（P0.5 之前），Rust 代理拉起来就退出。
+    /// 现场因此变成「装完、也启动了，代理永远离线」，且安装日志写着「已完成」。</para>
+    ///
+    /// <para>登录自启本质上只承载**一个**代理进程，也就只能连一路；选默认通道是唯一
+    /// 说得通的口径。其余通道请在通道页里各自连接（那条路会把端口传给部署逻辑，
+    /// 见 <see cref="DeployAgent"/> 的 <c>agentPort</c> 参数）。这条限制要写进结果文案，
+    /// 不能让人以为"自启了 = 所有通道都会自己连上"。</para>
     /// </summary>
     private static int ResolveConfiguredAgentPort()
     {
@@ -2292,22 +2365,8 @@ public static class RdpSessionService
                 return 0;
             }
 
-            var ports = new List<int>();
-            void Consider(int value)
-            {
-                if (value is >= RdpConfig.AgentPortStart and <= RdpConfig.AgentPortEnd && !ports.Contains(value))
-                {
-                    ports.Add(value);
-                }
-            }
-
-            Consider(config.Rdp.TargetAgentPort);
-            foreach (var channel in config.Rdp.Channels)
-            {
-                Consider(channel.AgentPort);
-            }
-
-            return ports.Count == 1 ? ports[0] : 0;
+            var port = config.Rdp.TargetAgentPort;
+            return port is >= RdpConfig.AgentPortStart and <= RdpConfig.AgentPortEnd ? port : 0;
         }
         catch
         {

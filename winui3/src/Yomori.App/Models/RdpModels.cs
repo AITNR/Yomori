@@ -363,6 +363,34 @@ public static class RdpTargets
     public static string BuildAgentConnectArguments(string host, int port) =>
         $"{AgentArgumentNew} {ConnectArgumentPrefix}{host}:{port}";
 
+    /// <summary>代理回连的地址：恒为本机环回（主控监听在 127.0.0.1）。</summary>
+    internal const string AgentLoopbackHost = "127.0.0.1";
+
+    /// <summary>
+    /// 登录自启项（计划任务的降级形态）里写的启动参数。
+    ///
+    /// <para>【为什么不能再用 <see cref="BuildAgentArguments"/>】TCP 之后代理只认
+    /// `--agent --connect:127.0.0.1:&lt;port&gt;`。文件桥时代的 `--rdp-agent`（以及
+    /// `--bridge:`）在 Rust 代理上只会写一行「缺少 --connect:host:port 参数，代理未启动」
+    /// 然后退出 —— 现场是"装完、登录时也看到进程闪了一下，但界面永远离线"，
+    /// 而安装日志里部署那一段还写着「已完成」。0.15 之前三条降级路径都还在用它。</para>
+    ///
+    /// <para>【端口拿不到时】Rust 返回 <c>null</c>，调用方**不要**写自启项：
+    /// 写一个注定起不来的东西比不写更坏 —— 它把"没自启"伪装成"自启了但连不上"。
+    /// .NET 实现仍可退回旧参数（它两种形状都认，P0.5 的迁移期就是靠这个）。</para>
+    /// </summary>
+    internal static string? BuildAgentAutoStartArguments(int port, string? bridgePath, string? impl)
+    {
+        // 端口范围与 RdpConfig.AgentPortStart/End 一致；越界按"没拿到"处理，
+        // 免得把 0 / -1 这种值写进 --connect 让代理连一个不存在的端口。
+        if (port is >= 23200 and <= 23999)
+        {
+            return BuildAgentConnectArguments(AgentLoopbackHost, port);
+        }
+
+        return AgentImpls.IsRust(impl) ? null : BuildAgentArguments(bridgePath);
+    }
+
     /// <summary>
     /// 归一化用户填写的目标主机：去空白、去 rdp:// 前缀、去结尾斜杠；
     /// 空值回落到本机环回；一切环回写法统一换成 127.0.0.2。
