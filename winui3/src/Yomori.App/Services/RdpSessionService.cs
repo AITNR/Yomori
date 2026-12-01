@@ -2394,37 +2394,12 @@ public static class RdpSessionService
         var bridgePath = ResolveConfiguredBridgePath();
         var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
 
-        if (AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath))
-        {
-            string keep;
-            if (AgentAutoStartTask.AnyTaskExists())
-            {
-                // 任务在（P6 主路径，参数已是 --connect 形状）。同目录的 .lnk 必须收掉：
-                // 留着会在每次登录再拉一个代理，和任务抢同一路端口。
-                CleanupAllStartupShortcuts();
-                keep = $"自启任务已存在，保留原有参数未改动（{AgentTaskNameFor(installUser)}）";
-            }
-            else if (AgentImpls.IsRust(impl) && autoStartArguments is not null
-                     && CreateStartupShortcut(exe, autoStartArguments, out _))
-            {
-                // 只剩 .lnk：Rust 实现下它极可能还是 --rdp-agent 时代的形状。那一份
-                // 拉起来就退出（startup_error.log：缺少 --connect），必须按当前端口重写。
-                keep = "旧登录自启项的参数已过期（缺 --connect），已按当前通道重写";
-            }
-            else
-            {
-                keep = "自启项已存在，保留原有参数未改动";
-            }
-
-            message = payloadNote.Length > 0
-                ? $"代理程序副本已更新（{payloadNote}）；{keep}；{implNote}{runningNote}"
-                : $"代理程序副本已是最新；{keep}；{implNote}{runningNote}";
-            return true;
-        }
-
+        // 这里**不再**"已有任务就跳过"。判据改成按通道逐条之后，"有任务"不再等于"该有的都在"：
+        // 升级用户的机器上只有迁移前那一条无后缀任务，跳过就等于永远补不上第二条通道，
+        // 而界面会一直报「登录自启任务缺失」。register 本身用 /f 覆盖，重复执行无副作用。
+        //
         // P8.7：安装期一次把配置里**所有通道**的任务都建好。安装器是管理员身份，
-        // 这是唯一一次"不需要用户再点一下"的机会；以前这里只登记当前账户一条，
-        // 用户换了通道就要等下次手动部署，期间界面一直报「未开启登录自启」。
+        // 这是唯一一次"不需要用户再点一下"的机会。
         var autoStart = RegisterAutoStartForAllChannels(exe, installUser);
         var autoStartCauses = autoStart.Failures.Count > 0
             ? string.Join("；", autoStart.Failures)
