@@ -156,6 +156,21 @@ Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\agent\*,\uu_session_fix.dll
 ; 忘给 <AgentVersion> +1 的后果是「代理不更新」，不是安装失败 —— 见 csproj 里的说明。
 Source: "{#SrcDir}\agent\*"; DestDir: "{app}\agent"; Flags: recursesubdirs createallsubdirs ignoreversion; Check: ShouldInstallAgent
 
+; Rust 代理载荷（{app}\agent-rust\，单文件约 300 KB）。
+;
+; 与上面的 agent\ 并列存在，两者是一件事的两套实现（config.json 的 agent_impl 选哪套）。
+; 只有打包时给了 --agent-rust-dir 才有这个目录 —— 用 ISPP 的 #if 判一下，
+; 没有就整段不生成，不会有"源文件缺失"的编译错误。
+; （{#SrcDir} 若是相对路径，ISPP 的相对基准就是本脚本所在目录，见文件头说明。）
+;
+; 不做版本比对：Rust 产物没有 VERSIONINFO 资源（静态 CRT 单文件，没嵌 rc），
+; Inno 的 GetVersionNumbersString 读出来是空串，按它判会让每次安装都重写。
+; 300 KB 直接覆盖，代价可以忽略；真正的"要不要替换 ProgramData 副本"由
+; --deploy-agent 按整文件哈希判（见 RdpSessionService.IsAgentPayloadCurrent）。
+#if FileExists("{#SrcDir}\agent-rust\Yomori.Agent.exe")
+Source: "{#SrcDir}\agent-rust\Yomori.Agent.exe"; DestDir: "{app}\agent-rust"; Flags: ignoreversion
+#endif
+
 ; UU 远程修复载荷（uu_session_fix.dll）——**刻意不放进普通 [Files] 条目**。
 ;
 ; 这个 DLL 在「UU 远程修复」开启时会被注入 `GameViewerService`（SYSTEM 常驻服务）。
@@ -205,6 +220,8 @@ Type: files; Name: "{commonstartup}\雪乃酱 RDP 会话代理.lnk"
 Type: files; Name: "{commonstartup}\YukinoChan RDP 会话代理.lnk"
 Type: filesandordirs; Name: "{commonappdata}\Yomori\agent"
 Type: filesandordirs; Name: "{commonappdata}\Yomori\agent_b"
+; P7：Rust 载荷（{app}\agent-rust\）与它部署出的副本同属"安装时产生、不归用户"的东西。
+Type: filesandordirs; Name: "{app}\agent-rust"
 
 ; UU 修复载荷是 [Code] 手工落盘的（见 [Files] 里那条 dontcopy），不在 Inno 的卸载日志里，
 ; 不补这两条的话卸载会把它们留在 Program Files 里。
