@@ -1,6 +1,21 @@
-// Yomori 会话代理（Rust 3.0.0）。
+// Yomori 会话代理（Rust 3.0.1）。
 // 启动参数：--agent [--connect:host:port]。缺参数写 startup_error.log 后退出，
 // 绝不退化成"无连接运行"（P0.5b 已对 .NET 代理定过同一条纪律）。
+
+// Release 必须编成窗口子系统，否则目标账户的桌面上会一直挂着一个黑色终端。
+//
+// cargo 默认产出控制台子系统（console），由计划任务或启动项拉起时 Windows 会
+// **给它在交互桌面上开一个控制台窗口**，标题就是 exe 全路径：
+//     C:\ProgramData\Yomori\agent\Yomori.Agent.exe
+// 代理本身不往 stdout 写任何东西，于是那是一个全黑的空窗口，从登录一直挂到注销，
+// 目标用户看得见、关掉就等于杀掉代理。.NET 那份是 WinExe，所以从没有过这个现象 ——
+// 换 Rust 后现场第一次装上就露出来了（2026-12-01 截图）。
+//
+// 只对 Release 生效：debug 构建保留控制台，本地调试时日志还能直接看，
+// 冒烟也是用 debug 产物（CreateNoWindow 本来就不开窗）。运行期诊断一律走
+// AgentLog 文件（%ProgramData%\Yomori\logs\），**不依赖 stderr** —— 窗口子系统下
+// stderr 是无效句柄，写进去等于丢掉。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use yomori_agent::integrity;
 use yomori_agent::log::{write_crash, write_startup_error, AgentLog};
@@ -53,7 +68,7 @@ fn main() {
         .and_then(|path| path.parent().map(|parent| parent.to_string_lossy().to_string()))
         .unwrap_or_else(|| "(未知)".to_string());
     log.line(&format!(
-        "代理启动：rust 3.0.0，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
+        "代理启动：rust 3.0.1，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
         integrity::describe()));
 
     let key_path = secret::key_path(&user);
@@ -78,7 +93,7 @@ fn main() {
         key_path,
         slug,
         user,
-        version: "3.0.0",
+        version: "3.0.1",
         integrity,
     }, log);
 }

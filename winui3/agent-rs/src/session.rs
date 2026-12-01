@@ -115,7 +115,13 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let writer_socket = stream.try_clone().map_err(|e| e.to_string())?;
     let reader_socket = stream.try_clone().map_err(|e| e.to_string())?;
     let (tx, rx): (Sender<Frame>, Receiver<Frame>) = mpsc::channel();
-    let writer = thread::spawn(move || writer_loop(writer_socket, rx));
+    let writer = thread::spawn({
+        // 写线程的诊断必须落文件：Release 编成窗口子系统后 stderr 是无效句柄，
+        // 原来那两处 eprintln! 会静默丢掉 —— 现象是"代理还在跑但一个帧都不发了"，
+        // 而日志里没有任何解释。
+        let log = Arc::clone(&shared.log);
+        move || writer_loop(writer_socket, rx, log)
+    });
 
     let mut reader = LineReader::new(reader_socket);
     let challenge = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?
@@ -267,14 +273,14 @@ fn epoch_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>) {
+fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>, log: Arc<AgentLog>) {
     while let Ok(frame) = rx.recv() {
         let line = match frame.to_line() {
             Ok(line) => line,
-            Err(error) => { eprintln!("帧序列化失败：{error}"); continue; }
+            Err(error) => { log.line(&format!("帧序列化失败：{error}")); continue; }
         };
         if let Err(error) = socket.write_all(format!("{line}\n").as_bytes()) {
-            eprintln!("写会话帧失败：{error}");
+            log.line(&format!("写会话帧失败，写线程退出：{error}"));
             return;
         }
         let _ = socket.flush();
