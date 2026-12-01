@@ -308,3 +308,28 @@ stderr 是无效句柄，`eprintln!` 写进去等于丢掉。写线程里的两�
 判据在冒烟里分两处：源码含 `cfg_attr(windows_subsystem)`（改回去就红）、
 `target/release/yomori-agent.exe` 的 PE `Subsystem == 2`（只断言源码不够 —— release profile
 是独立的，编译选项写错一样退化成控制台）。
+
+### 11.2 登录自启：每条通道一条任务（2026-12-01）
+
+一条计划任务的命令行里只有一个 `--connect:host:port`，而每条通道各有自己的
+`agent_port`，所以「多通道」必然对应「多条任务」。任务名：
+
+```
+YomoriAgent_<账户名>_<通道 id>
+```
+
+账户名仍按 §11 的规则归一（去域前缀 / 只留 ASCII / 非 ASCII 追加稳定短哈希），
+通道 id 是配置里的 `RdpChannel.Id`（8 位十六进制），**不用通道显示名** ——
+名字里带空格或中文会让 `schtasks /tn` 的引号与 `schtasks /query /fo csv` 的解析都变脆。
+
+三条配套纪律：
+
+1. **部署一次 = 配置里每条启用通道各注册一条**（`DeployAgent` / `EnableAgentAutoStart` /
+   安装期 `AutoDeployForInstall` 三个入口共用 `RegisterAutoStartForAllChannels`）。
+   以前只给"当前选中的通道"注册，切到另一条通道后它永远没有自启。
+2. **迁移**：注册完成后删掉不带通道后缀的旧任务（`YomoriAgent_<账户名>`）。它带着旧端口，
+   留着会在每次登录时再拉起一个代理抢同一路通道 —— `IgnoreNew` 只挡同名任务，挡不住另一条。
+   配置里已经删掉的通道，其任务按前缀枚举后逐个删除。
+3. **判据**：`IsAgentAutoStartReady()` 逐条 `schtasks /query /tn` 核对（5 秒缓存）。
+   不能用「本机有没有任何 `YomoriAgent_` 任务」—— 那在"只注册了一条通道"的旧部署上
+   会给出假阳性，切到另一条通道就报「未开启登录自启」。

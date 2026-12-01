@@ -389,9 +389,11 @@
                                 <Button Content="重新检查" Click="OnRefreshChannelReadiness" />
                             </StackPanel>
 
-                            <!-- 这几个按钮的即时结果原先只落在 RdpStatusText 上，而通道管理页从不显示它 ——
-                                 点了「部署会话代理」页面纹丝不动。现在结果显示在本卡里。 -->
-                            <TextBlock Text="{x:Bind VM.RdpStatusText, Mode=OneWay}"
+                            <!-- 这里只能显示「上一次动作的回执」，不能显示 RdpStatusText：
+                                 后者是瞬时状态，刷新预检时不会清，于是卡片上会同时出现
+                                 「尚未部署会话代理」（实时判据）和「会话代理已部署」（半小时前的回执）
+                                 两句互相打架的话。回执由 RefreshChannelReadiness 负责清空。 -->
+                            <TextBlock Text="{x:Bind VM.ChannelAgentActionText, Mode=OneWay}"
                                        TextWrapping="Wrap"
                                        Opacity="0.75" />
                         </StackPanel>

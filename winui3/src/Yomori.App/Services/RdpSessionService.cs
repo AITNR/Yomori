@@ -69,6 +69,24 @@ public sealed class RdpReadiness
     public bool AgentDeployed { get; set; }
 
     /// <summary>
+    /// 程序副本在不在（<c>%ProgramData%\Yomori\agent\</c> 下有没有代理主程序）。
+    ///
+    /// <para>与 <see cref="AgentAutoStartReady"/> 拆开：2026-12-01 现场两种状态被压成一句话，
+    /// 面板上同时出现「尚未部署会话代理」和「会话代理已部署」，用户没法判断该做哪一步。
+    /// 副本 = 程序文件，自启 = 计划任务，两者补的动作不同（前者重铺，后者只补任务）。</para>
+    /// </summary>
+    public bool AgentPayloadPresent { get; set; }
+
+    /// <summary>
+    /// 配置里**每条**通道的登录自启计划任务是否都在（P8.7：按通道逐条核对）。
+    /// 只有一条通道有任务、另一条没有时，这里是 false。
+    /// </summary>
+    public bool AgentAutoStartReady { get; set; }
+
+    /// <summary>缺哪几条自启任务，形如「zdh（23200）、bh3（23201）」。全都在时为空串。</summary>
+    public string AgentAutoStartMissing { get; set; } = string.Empty;
+
+    /// <summary>
     /// 会话代理是否【在线】：运行期实况（目标会话里有没有正在等待/执行的代理）。
     /// 与 <see cref="AgentDeployed"/> 分开，是为了把「还没部署代理」和「已部署但当前不在线」
     /// 两种截然不同的情况区分开 —— 前者要部署，后者要注销目标账户后重新连接。
@@ -1018,9 +1036,11 @@ public static class RdpSessionService
     public static bool IsAgentDeployed(string? user)
     {
         _ = user;
-        // 只走带缓存的枚举：这个方法会被界面刷新反复调用，每次都 spawn 一条 schtasks
-        // 会把 UI 拖住。按账户精确核对的场合（部署后复核）另有 AgentAutoStartTask.TryQuery。
-        return AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath);
+        // P8.7：判据从「本机有任何一条 YomoriAgent_ 任务」改成「配置里每条通道各自那条都在」。
+        // 旧判据在"只注册了当前通道"的部署上给出假阳性：切换到另一条通道就报「未开启登录自启」，
+        // 而那条通道确实没有任务。逐条查询走 5 秒缓存（见 IsAgentAutoStartReady），
+        // 界面刷新不会每次 spawn 一串 schtasks。
+        return IsAgentAutoStartReady() || File.Exists(AgentShortcutPath);
     }
 
     /// <summary>
@@ -1664,18 +1684,19 @@ public static class RdpSessionService
         // 而部署结果是用户唯一一定会看到的地方。
         notes.Append($"代理实现：{AgentImpls.Display(impl)}");
 
-        // 主路径：计划任务（最高权限）。端口没分配 / 账户不在管理员组 / 注册失败，
-        // 三种情况都退回 .lnk 并**在结果里说清楚是降级** —— 静默降级会变成
-        // 「部署看起来成功、目标程序照样弹 UAC」这种最难查的形态（计划书 §6.3）。
-        //
-        // 参数形状只有一个正确答案：--agent --connect:127.0.0.1:<port>。
-        // .lnk 这条路以前写的是 --rdp-agent（文件桥时代），Rust 代理只认 --connect，
-        // 拉起后立刻写一行「缺少 --connect」退出 —— 现象就是"装完、也启动了，代理永远离线"。
-        var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
-        var degraded = TryRegisterAutoStartTask(targetUser, exe, agentPort, out var autoStartNote);
+        // 登录自启：**一次部署把所有通道的任务都建好**（2026-12-01 用户要求）。
+        // 一条任务只承载一个代理进程，而每条通道各有自己的 agent_port，所以"多通道"
+        // 必然是"多条任务"。以前这里只给当前选中的那一条通道注册，切到另一条通道后
+        // 它永远没有自启，界面还会一直报"未开启登录自启"。
+        var autoStart = RegisterAutoStartForAllChannels(exe, targetUser);
 
-        if (degraded)
+        if (autoStart.Registered.Count == 0)
         {
+            // 一条都没建成（非管理员 / 端口未分配 / 被策略拦）：退回 .lnk 的单通道老办法。
+            // 参数形状只有一个正确答案：--agent --connect:127.0.0.1:<port>。
+            // .lnk 这条路以前写的是 --rdp-agent（文件桥时代），Rust 代理只认 --connect，
+            // 拉起后立刻写一行「缺少 --connect」退出 —— 现象就是"装完、也启动了，代理永远离线"。
+            var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
             if (autoStartArguments is null)
             {
                 notes.Append("登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect），"
@@ -1688,7 +1709,13 @@ public static class RdpSessionService
             }
             else
             {
-                notes.Append($"已写入登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）");
+                notes.Append($"已写入登录自启项：{AgentShortcutPath}"
+                    + "（只能承载一路通道；以管理员身份重新部署可改成按通道的计划任务）");
+            }
+
+            if (autoStart.Failures.Count > 0)
+            {
+                notes.Append("；").Append(string.Join("；", autoStart.Failures));
             }
         }
         else
@@ -1696,13 +1723,12 @@ public static class RdpSessionService
             // 任务才是唯一入口：同目录的 .lnk 留着会在每次登录时再拉一个代理抢同一路端口
             // （IgnoreNew 只挡同一个任务，挡不住快捷方式拉起的那一份）。
             CleanupAllStartupShortcuts();
-            notes.Append($"已注册登录自启任务：{AgentTaskNameFor(targetUser)}"
-                + $"（程序副本：{Path.GetDirectoryName(exe)}）");
-        }
-
-        if (autoStartNote.Length > 0)
-        {
-            notes.Append("；").Append(autoStartNote);
+            notes.Append($"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
+                + string.Join("、", autoStart.Registered));
+            if (autoStart.Failures.Count > 0)
+            {
+                notes.Append("；部分通道未注册：").Append(string.Join("；", autoStart.Failures));
+            }
         }
 
         if (manifestNote.Length > 0)
@@ -1753,62 +1779,49 @@ public static class RdpSessionService
             return false;
         }
 
-        // 已存在的自启一律不动：参数里带着用户配的 --connect: / --bridge:，
-        // 重写等于把端口或桥目录改回默认值，那一路上升到"连上了但不通"的故障。
-        //
-        // 唯一的例外是 Rust 实现下的 .lnk：P0.5 之前写进去的是 --rdp-agent，
-        // 而 Rust 代理只认 --connect —— 那一份拉起来就退出，必须按当前端口重写一次。
-        // （端口来自通道配置，不是用户在这个文件里手填的，重写不会丢任何设置。）
+        // P8.7：先按「配置里的所有通道」把任务补齐/覆盖一遍。
+        // 覆盖是有意的 —— 端口改了、任务名加了通道后缀之后，旧任务要么连错端口，
+        // 要么不会被任何判据认到，留着就是"看起来有自启、实际连不上"。
         var deployedImpl = ReadDeployedImpl(Path.GetDirectoryName(exe) ?? AgentProgramDir);
+        var autoStart = RegisterAutoStartForAllChannels(exe, targetUser);
 
-        if (AgentAutoStartTask.TryQuery(targetUser))
+        if (autoStart.Registered.Count > 0)
         {
             // 任务在就把 .lnk 收掉，否则每次登录会起两个代理抢同一路端口
             CleanupAllStartupShortcuts();
-            message = $"登录自启任务已存在，未改动：{AgentTaskNameFor(targetUser)}";
-            return true;
-        }
-
-        if (File.Exists(AgentShortcutPath))
-        {
-            var rewriteArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, deployedImpl);
-            if (AgentImpls.IsRust(deployedImpl) && rewriteArguments is not null
-                && CreateStartupShortcut(exe, rewriteArguments, out _))
+            message = $"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
+                + string.Join("、", autoStart.Registered);
+            if (autoStart.Failures.Count > 0)
             {
-                message = $"登录自启项的参数已过期（缺 --connect，Rust 代理起不来），已按当前端口重写：{AgentShortcutPath}";
-                return true;
+                message += "；部分通道未注册：" + string.Join("；", autoStart.Failures);
             }
 
-            message = $"登录自启项已存在，未改动：{AgentShortcutPath}";
             return true;
         }
 
-        if (!TryRegisterAutoStartTask(targetUser, exe, agentPort, out var note))
-        {
-            message = $"已开启登录自启任务：{AgentTaskNameFor(targetUser)}"
-                + $"（程序副本：{Path.GetDirectoryName(exe)}）；{note}";
-            return true;
-        }
-
-        // 任务没建成（没端口 / 非管理员 / 被策略拦）：退回 .lnk，并把原因说清楚。
+        // 一条任务都没建成（非管理员 / 端口没分配 / 被策略拦）：退回 .lnk。
+        // Rust 代理只认 --connect，拿不到端口时**不写**这个自启项 ——
+        // 写一个注定起不来的，只会把「没自启」伪装成「自启了但连不上」。
         var fallbackArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, deployedImpl);
+        var causes = autoStart.Failures.Count > 0
+            ? $"\n（{string.Join("；", autoStart.Failures)}）"
+            : string.Empty;
+
         if (fallbackArguments is null)
         {
-            message = "登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect，"
-                + "写一个注定起不来的自启项只会让「没自启」看起来像「自启了但连不上」）。\n"
-                + "先在通道页里连接一次通道，再点「部署会话代理」。"
-                + (note.Length > 0 ? $"\n（{note}）" : string.Empty);
+            message = "登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect）。"
+                + "\n先在通道页里连接一次通道，再点「部署会话代理」。" + causes;
             return false;
         }
 
         if (!CreateStartupShortcut(exe, fallbackArguments, out var error))
         {
-            message = error + (note.Length > 0 ? $"\n（{note}）" : string.Empty);
+            message = error + causes;
             return false;
         }
 
-        message = $"已开启登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）"
-            + (note.Length > 0 ? $"；{note}" : string.Empty);
+        message = $"已写入登录自启项：{AgentShortcutPath}（只能承载一路通道；"
+            + "以管理员身份重新部署可改成按通道的计划任务）" + causes;
         return true;
     }
 
@@ -1847,71 +1860,225 @@ public static class RdpSessionService
         return null;
     }
 
-    /// <summary>该账户对应的登录自启计划任务名（P6 起的主路径）。</summary>
+    /// <summary>该账户对应的登录自启计划任务名（P6 起的主路径；不带通道后缀 = 迁移前形状）。</summary>
     public static string AgentTaskNameFor(string? user) => AgentAutoStartTask.TaskName(user);
+
+    /// <summary>某条通道对应的登录自启任务名（带通道 id 后缀，P8.7 起每条通道一条）。</summary>
+    public static string AgentTaskNameFor(string? user, string? channelId) =>
+        AgentAutoStartTask.TaskName(user, channelId);
 
     /// <summary>代理回连的地址：恒为本机环回（主控监听在 127.0.0.1）。</summary>
     internal const string AgentConnectHost = RdpTargets.AgentLoopbackHost;
 
     /// <summary>
-    /// 注册登录自启计划任务（最高权限）。返回 <c>true</c> 表示**没能用任务**，
-    /// 调用方必须退回 `.lnk` 并把 <paramref name="note"/> 里的话如实告诉用户。
+    /// 按「配置里的全部通道」注册登录自启计划任务 —— 一次部署覆盖所有通道（2026-12-01）。
     ///
-    /// <para>三条降级理由，每条都要说出口：</para>
-    /// <list type="number">
-    /// <item>通道还没分配端口 —— 任务参数里没有 `--connect:` 就等于拉起来乱连；</item>
-    /// <item>账户不在本机管理员组 —— `HighestAvailable` 对它无效，注册了也只是普通权限
-    /// （计划书 §6.1 最后一行那种最难查的形态）；</item>
-    /// <item>注册失败或被策略拦 —— 把 `schtasks` 原文带上，不吞。</item>
-    /// </list>
+    /// <para>为什么必须按通道分开：一条任务的命令行里只有一个 `--connect:host:port`，
+    /// 而每条通道各有自己的 <c>agent_port</c>。以前这里只给"当前选中的那条通道"注册一条，
+    /// 于是切到另一条通道后它永远没有自启，界面还会一直报「未开启登录自启」。</para>
     ///
-    /// <para>`schtasks /create` 返回成功不等于任务真的建成了，所以注册后**必须**再
-    /// <see cref="AgentAutoStartTask.TryQuery"/> 复核一次（与"五步终止不信返回值"同一条纪律）。</para>
+    /// <para>降级理由逐条说出口（端口没分配 / 账户不在管理员组 / 被策略拦），
+    /// 一条都没建成时调用方退回 `.lnk`。<c>schtasks /create</c> 返回成功不等于任务真的建成了，
+    /// 所以每条都要 <see cref="AgentAutoStartTask.TryQuery"/> 复核一次
+    /// （与「五步终止不信返回值」同一条纪律）。</para>
     /// </summary>
-    private static bool TryRegisterAutoStartTask(
-        string? targetUser, string exe, int agentPort, out string note)
+    /// <returns>registered 是给人看的「任务名 → 端口」，failures 是每条失败的原因。</returns>
+    internal static (List<string> Registered, List<string> Failures) RegisterAutoStartForAllChannels(
+        string exe, string? fallbackUser)
     {
-        note = string.Empty;
+        var registered = new List<string>();
+        var failures = new List<string>();
 
-        if (agentPort <= 0)
+        var targets = ConfiguredAutoStartTargets();
+        if (targets.Count == 0)
         {
-            note = "该通道还没有分配代理端口，本次降级为普通权限的登录自启"
-                + "（管理员权限的目标程序无法自动操作）。";
-            return true;
+            // 配置里没有通道列表（老配置）：退回「当前通道一条」的老形状，
+            // 但**不带**通道后缀 —— 那是迁移前已经存在的任务名，覆盖它才不会出现两个代理。
+            var port = ResolveConfiguredAgentPort();
+            if (port > 0)
+            {
+                targets.Add(new AgentAutoStartTask.AutoStartTarget(
+                    fallbackUser ?? string.Empty, port, string.Empty));
+            }
         }
 
-        if (!CanElevateFor(targetUser, out var gateNote))
+        if (targets.Count == 0)
         {
-            note = gateNote + "本次降级为普通权限的登录自启。";
-            return true;
+            failures.Add("配置里没有可用的通道端口，未注册登录自启任务");
+            return (registered, failures);
         }
 
-        if (gateNote.Length > 0)
-        {
-            note = gateNote;
-        }
-
-        var arguments = RdpTargets.BuildAgentConnectArguments(AgentConnectHost, agentPort);
         var workDir = Path.GetDirectoryName(exe) ?? AgentProgramDir;
+        var elevateChecked = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
-        if (!AgentAutoStartTask.TryRegister(targetUser, exe, arguments, workDir, out var error))
+        foreach (var target in targets)
         {
-            note = $"计划任务注册失败，本次降级为普通权限的登录自启：{error}";
-            return true;
+            var label = $"{target.User}（{target.AgentPort}）";
+
+            if (target.AgentPort <= 0)
+            {
+                failures.Add($"{label}：该通道还没有分配代理端口");
+                continue;
+            }
+
+            if (!elevateChecked.TryGetValue(target.User, out var canElevate))
+            {
+                canElevate = CanElevateFor(target.User, out _);
+                elevateChecked[target.User] = canElevate;
+            }
+
+            if (!canElevate)
+            {
+                failures.Add($"{label}：账户不在本机管理员组，`HighestAvailable` 对它无效");
+                continue;
+            }
+
+            var arguments = RdpTargets.BuildAgentConnectArguments(AgentConnectHost, target.AgentPort);
+            var ok = AgentAutoStartTask.TryRegister(
+                         target.User, exe, arguments, workDir, target.ChannelId, out var error)
+                     && AgentAutoStartTask.TryQuery(target.User, target.ChannelId);
+            if (!ok)
+            {
+                failures.Add($"{label}：{(error.Length > 0 ? error : "注册返回成功但查不到任务")}");
+                continue;
+            }
+
+            registered.Add($"{AgentAutoStartTask.TaskName(target.User, target.ChannelId)} → {target.AgentPort}");
         }
 
-        if (!AgentAutoStartTask.TryQuery(targetUser))
+        // 迁移：删掉没有通道后缀的旧任务。它带着旧端口，留着会在每次登录时再拉起一个代理，
+        // 和新任务抢同一路通道（`IgnoreNew` 只挡同名任务，挡不住另一条）。
+        foreach (var user in targets.Select(t => t.User).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            note = "计划任务注册返回成功但查不到该任务，本次降级为普通权限的登录自启"
-                + "（多半是被组策略拦了，可在任务计划程序里核对）。";
-            return true;
+            AgentAutoStartTask.TryDelete(user, out _);
         }
 
-        note = note.Length > 0
-            ? note + "代理以任务计划拉起，具备当前账户的最高权限。"
-            : "代理以任务计划拉起（HighestAvailable），登录时自动启动、不弹 UAC。";
-        return false;
+        // 配置里已经删掉的通道：它的任务不会再被任何地方引用，留着就是"看不见的第二个代理"。
+        var keep = new HashSet<string>(
+            targets.Select(t => AgentAutoStartTask.TaskName(t.User, t.ChannelId)),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var name in AgentAutoStartTask.EnumerateTaskNames())
+        {
+            if (!keep.Contains(name))
+            {
+                AgentAutoStartTask.DeleteByName(name);
+            }
+        }
+
+        InvalidateAgentAutoStartCache();
+        return (registered, failures);
     }
+
+    /// <summary>
+    /// 配置里的全部登录自启目标：每条**启用中**的通道一条。
+    /// 读的是已保存的 config.json —— 与 <see cref="ResolveConfiguredAgentPort"/> 同一份来源，
+    /// 保证"部署时写几条"和"预检时查几条"永远是同一组名字。
+    /// </summary>
+    internal static List<AgentAutoStartTask.AutoStartTarget> ConfiguredAutoStartTargets()
+    {
+        var targets = new List<AgentAutoStartTask.AutoStartTarget>();
+        try
+        {
+            var config = ReadConfigFile();
+            var rdp = config?.Rdp;
+            if (rdp is null)
+            {
+                return targets;
+            }
+
+            foreach (var channel in rdp.Channels)
+            {
+                if (channel is null || !channel.Enabled || string.IsNullOrWhiteSpace(channel.User))
+                {
+                    continue;
+                }
+
+                targets.Add(new AgentAutoStartTask.AutoStartTarget(channel.User, channel.AgentPort, channel.Id));
+            }
+
+            if (targets.Count == 0 && !string.IsNullOrWhiteSpace(rdp.TargetUser))
+            {
+                targets.Add(new AgentAutoStartTask.AutoStartTarget(
+                    rdp.TargetUser, rdp.TargetAgentPort, RdpChannel.LegacyDefaultId));
+            }
+        }
+        catch
+        {
+            // 配置读不出来就当"没有目标"：调用方会退回单通道老形状或 .lnk
+        }
+
+        return targets;
+    }
+
+    /// <summary>
+    /// 每条配置通道的登录自启任务是不是都**还在**。
+    ///
+    /// <para>判据从「有任何一条 YomoriAgent_ 任务」改成「每条通道各自那条任务都在」：
+    /// 前者在"只注册了一条通道"的旧部署上会给出假阳性 —— 打开另一条通道就报未开启自启。</para>
+    ///
+    /// <para>5 秒缓存：这个方法会被界面刷新反复调用，每次 spawn 一条 `schtasks` 会把 UI 拖住。
+    /// 部署/删除之后必须 <see cref="InvalidateAgentAutoStartCache"/>，否则界面上继续显示旧状态。</para>
+    /// </summary>
+    public static bool IsAgentAutoStartReady() => IsAgentAutoStartReady(out _);
+
+    /// <inheritdoc cref="IsAgentAutoStartReady()"/>
+    public static bool IsAgentAutoStartReady(out string missing)
+    {
+        lock (s_autoStartCacheGate)
+        {
+            if (s_autoStartCache is { } cached
+                && (DateTime.UtcNow - cached.At).TotalSeconds < AutoStartCacheSeconds)
+            {
+                missing = cached.Missing;
+                return cached.Ready;
+            }
+        }
+
+        var ready = ComputeAutoStartReady(out missing);
+
+        lock (s_autoStartCacheGate)
+        {
+            s_autoStartCache = (DateTime.UtcNow, ready, missing);
+        }
+
+        return ready;
+    }
+
+    private static bool ComputeAutoStartReady(out string missing)
+    {
+        missing = string.Empty;
+
+        var targets = ConfiguredAutoStartTargets();
+        if (targets.Count == 0)
+        {
+            // 没有通道列表就只能按老判据：任一任务或 .lnk 都算（升级用户还没重新部署）
+            return AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath);
+        }
+
+        var gaps = new List<string>();
+        foreach (var target in targets)
+        {
+            if (!AgentAutoStartTask.TryQuery(target.User, target.ChannelId))
+            {
+                gaps.Add($"{target.User}（{target.AgentPort}）");
+            }
+        }
+
+        missing = string.Join("、", gaps);
+        return gaps.Count == 0;
+    }
+
+    public static void InvalidateAgentAutoStartCache()
+    {
+        lock (s_autoStartCacheGate)
+        {
+            s_autoStartCache = null;
+        }
+    }
+
+    private static readonly object s_autoStartCacheGate = new();
+    private static (DateTime At, bool Ready, string Missing)? s_autoStartCache;
+    private const double AutoStartCacheSeconds = 5;
 
     /// <summary>
     /// 该账户能不能真的拿到管理员令牌。查不出来时**不拦部署**（只留一句说明）——
@@ -2255,9 +2422,21 @@ public static class RdpSessionService
             return true;
         }
 
-        if (!TryRegisterAutoStartTask(installUser, exe, agentPort, out var taskNote))
+        // P8.7：安装期一次把配置里**所有通道**的任务都建好。安装器是管理员身份，
+        // 这是唯一一次"不需要用户再点一下"的机会；以前这里只登记当前账户一条，
+        // 用户换了通道就要等下次手动部署，期间界面一直报「未开启登录自启」。
+        var autoStart = RegisterAutoStartForAllChannels(exe, installUser);
+        var autoStartCauses = autoStart.Failures.Count > 0
+            ? string.Join("；", autoStart.Failures)
+            : string.Empty;
+
+        if (autoStart.Registered.Count > 0)
         {
-            message = $"已注册登录自启任务：{AgentTaskNameFor(installUser)}；{taskNote}；{implNote}"
+            CleanupAllStartupShortcuts();
+            message = $"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
+                + string.Join("、", autoStart.Registered)
+                + (autoStartCauses.Length > 0 ? $"；部分通道未注册：{autoStartCauses}" : string.Empty)
+                + $"；{implNote}"
                 + (payloadNote.Length > 0 ? $"（{payloadNote}）" : string.Empty)
                 + runningNote;
             return true;
@@ -2274,15 +2453,15 @@ public static class RdpSessionService
 
         if (!CreateStartupShortcut(exe, autoStartArguments, out var createError))
         {
-            message = createError + (taskNote.Length > 0 ? $"\n（{taskNote}）" : string.Empty);
+            message = createError + (autoStartCauses.Length > 0 ? $"\n（{autoStartCauses}）" : string.Empty);
             return false;
         }
 
         var note = $"已写入登录自启项（端口 {agentPort}，即默认通道；目标账户登录后自动启动代理）。";
 
-        if (taskNote.Length > 0)
+        if (autoStartCauses.Length > 0)
         {
-            note += $"；{taskNote}";
+            note += $"；{autoStartCauses}";
         }
 
         message = payloadNote.Length > 0
@@ -2880,7 +3059,13 @@ public static class RdpSessionService
             DescribeEdition(readiness);
             readiness.UserExists = UserExists(targetUser);
             readiness.RemoteDesktopEnabled = IsRemoteDesktopEnabled();
-            readiness.AgentDeployed = IsAgentDeployed();
+
+            // 三层事实分开记，界面才有办法说清"下一步该干什么"：
+            //   副本在不在（要重铺） / 每条通道的自启任务在不在（只补任务） / 此刻连没连上（要重登）
+            readiness.AgentPayloadPresent = FindDeployedAgentExeIn(AgentPayloadRoot) is not null;
+            readiness.AgentAutoStartReady = IsAgentAutoStartReady(out var autoStartMissing);
+            readiness.AgentAutoStartMissing = autoStartMissing;
+            readiness.AgentDeployed = readiness.AgentPayloadPresent && readiness.AgentAutoStartReady;
 
             // "已部署"（自启项在不在）与"在线"（会话是否建立且 20 s 内有消息）是两回事；
             // 第三层是"进程在不在"（协议 §7.4）：三者组合成四种状态，处置方式各不相同。
@@ -2911,6 +3096,10 @@ public static class RdpSessionService
             readiness.UserExists = true;
             readiness.RemoteDesktopEnabled = true;
             readiness.AgentDeployed = true;
+            // 远程主机的副本 / 自启都在对方机器上，本机判不了 —— 按"已就位"处理，
+            // 否则预检面板会对远程通道报「尚未部署」，而那是查不到而不是没有。
+            readiness.AgentPayloadPresent = true;
+            readiness.AgentAutoStartReady = true;
             readiness.AgentOnline = false;
             readiness.Notes.Add($"目标 {host} 是远程主机：账户、远程桌面开关、会话代理都要在那台机器上确认好。");
             readiness.Notes.Add("对方机器也要装Yomori并部署会话代理，任务才能在那边自动跑起来。");
@@ -2943,9 +3132,19 @@ public static class RdpSessionService
             readiness.Problems.Add($"还没有保存目标账户凭据（目标：{host}）");
         }
 
-        if (isLocal && !readiness.AgentDeployed)
+        if (isLocal && !readiness.AgentPayloadPresent)
         {
             readiness.Problems.Add("尚未部署会话代理（目标账户登录后无法自动接管任务）");
+        }
+        else if (isLocal && !readiness.AgentAutoStartReady)
+        {
+            // 副本在、任务缺：动作是"再点一次部署"，不是"重新装"。
+            // 说清缺哪几条通道 —— 只说"未开启自启"会让人以为全部都没开。
+            var missing = readiness.AgentAutoStartMissing.Length > 0
+                ? readiness.AgentAutoStartMissing
+                : "（有通道没有对应任务）";
+            readiness.Problems.Add(
+                $"会话代理副本已就位，但登录自启任务缺失：{missing}（点「部署会话代理」一次补齐所有通道）");
         }
         else if (isLocal && !readiness.AgentOnline)
         {

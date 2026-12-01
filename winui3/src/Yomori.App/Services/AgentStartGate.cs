@@ -21,7 +21,10 @@ public static class AgentStartGate
         /// <summary>公共副本目录里有没有代理主程序（agent / agent_b 任一槽）。</summary>
         public bool PayloadPresent { get; init; }
 
-        /// <summary>公共启动目录里有没有登录自启快捷方式。</summary>
+        /// <summary>
+        /// 配置里**每条**通道的登录自启任务是否都在（P8.7 起按通道逐条核对；
+        /// 没有通道列表的老配置退回「任一任务或 .lnk」）。
+        /// </summary>
         public bool AutoStartEnabled { get; init; }
 
         public bool Ready => PayloadPresent && AutoStartEnabled;
@@ -141,10 +144,12 @@ public static class AgentStartGate
         var head = ChooseAction(gate) switch
         {
             Action.Deploy =>
-                "还没有部署会话代理。点「部署会话代理」会把程序副本铺到所有用户都能访问的公共目录，并同时写入登录自启项。",
+                "还没有部署会话代理。点「部署会话代理」会把程序副本铺到所有用户都能访问的公共目录，"
+                + "并一次给配置里的每条通道注册登录自启任务。",
             Action.EnableAutoStart =>
-                "代理程序副本已就位，但公共启动目录里没有登录自启项。点「开启登录自启」只补这一项，不会重铺程序副本。",
-            _ => "代理已部署且已开启登录自启。",
+                "代理程序副本已就位，但至少一条通道还没有登录自启任务。点「开启登录自启」会按当前配置的"
+                + "所有通道各注册一条任务，不重铺程序副本。",
+            _ => "代理已部署，且所有通道都已开启登录自启。",
         };
 
         return head

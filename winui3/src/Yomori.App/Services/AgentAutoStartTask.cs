@@ -28,7 +28,16 @@ public static class AgentAutoStartTask
     internal const string TaskPrefix = "YomoriAgent_";
 
     /// <summary>
-    /// 任务名：`YomoriAgent_&lt;账户名&gt;`。
+    /// 一条登录自启的目标：哪个账户、连哪一路端口、对应配置里的哪条通道。
+    ///
+    /// <para>为什么要按通道分开：代理的一个进程只连一路端口（`--connect:host:port`），
+    /// 而每条通道各有自己的 <c>agent_port</c>（<see cref="RdpConfig"/> 一次性分配、互不重复）。
+    /// 一条任务只承载一个进程，于是"多通道"必然是"多条任务"。</para>
+    /// </summary>
+    public readonly record struct AutoStartTarget(string User, int AgentPort, string ChannelId);
+
+    /// <summary>
+    /// 任务名：`YomoriAgent_&lt;账户名&gt;`（单参重载 = 迁移前的单通道形状）。
     ///
     /// <para>三条纪律：① 去掉 `机器名\` / `域\` 前缀与 UPN 的 `@域` 后缀，否则任务名里会出现反斜杠，
     /// 既不能按前缀枚举，`schtasks` 也会把它当成路径；② 只留 `[A-Za-z0-9_-]`，
@@ -36,7 +45,17 @@ public static class AgentAutoStartTask
     /// 会变成问号；③ 一旦改写过（含非 ASCII），追加一个稳定短哈希 ——
     /// 否则「张三」「李四」会被归一成同一个 `_______`，两个账户抢同一个任务。</para>
     /// </summary>
-    public static string TaskName(string? user)
+    public static string TaskName(string? user) => TaskName(user, null);
+
+    /// <summary>
+    /// 带通道后缀的任务名：`YomoriAgent_&lt;账户名&gt;_&lt;通道 id&gt;`。
+    ///
+    /// <para>后缀取通道的 <see cref="RdpChannel.Id"/>（8 位十六进制），不用通道显示名：
+    /// 名字里带空格/中文会让 `schtasks /tn` 的引号与 CSV 解析都变得脆弱，
+    /// 而 id 在配置里唯一且 ASCII。<paramref name="channelId"/> 为空时退回单通道形状，
+    /// 那是给"配置里根本没有通道列表"的老用户用的。</para>
+    /// </summary>
+    public static string TaskName(string? user, string? channelId)
     {
         var account = SplitAccount(user);
 
@@ -66,7 +85,33 @@ public static class AgentAutoStartTask
             name = $"{name}_{StableHash(account)}";
         }
 
-        return TaskPrefix + name;
+        var suffix = SanitizeChannelId(channelId);
+        return suffix.Length == 0 ? TaskPrefix + name : $"{TaskPrefix}{name}_{suffix}";
+    }
+
+    /// <summary>通道 id 只留 `[A-Za-z0-9_-]`，最长 16；非法/空时返回空串（= 不带后缀）。</summary>
+    private static string SanitizeChannelId(string? channelId)
+    {
+        var text = (channelId ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(text.Length);
+        foreach (var ch in text)
+        {
+            if (ch is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_' or '-')
+            {
+                builder.Append(ch);
+                if (builder.Length >= 16)
+                {
+                    break;
+                }
+            }
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>计划任务里要写的账户全名（`机器名\账户`）。已经带前缀的原样返回。</summary>
@@ -89,10 +134,11 @@ public static class AgentAutoStartTask
     /// <param name="exe">代理主程序绝对路径。</param>
     /// <param name="arguments">启动参数，通常是 `--agent --connect:127.0.0.1:&lt;port&gt;`。</param>
     /// <param name="workDir">工作目录。不设时进程的工作目录是 System32，代理里的相对路径全错。</param>
-    public static string BuildXml(string? user, string exe, string arguments, string workDir)
+    /// <param name="channelId">通道 id；给了就写成「每通道一条任务」的形状。</param>
+    public static string BuildXml(string? user, string exe, string arguments, string workDir, string? channelId = null)
     {
         var account = Escape(QualifiedUser(user));
-        var name = Escape(TaskName(user));
+        var name = Escape(TaskName(user, channelId));
         var command = Escape(exe);
         var args = Escape(arguments);
         var directory = Escape(workDir);
@@ -156,6 +202,11 @@ public static class AgentAutoStartTask
     /// <summary>注册（覆盖）。写临时 XML → `schtasks /create /f` → 删临时文件。</summary>
     public static bool TryRegister(
         string? user, string exe, string arguments, string workDir, out string error)
+        => TryRegister(user, exe, arguments, workDir, null, out error);
+
+    /// <summary>同上，按通道注册（任务名带通道后缀）。</summary>
+    public static bool TryRegister(
+        string? user, string exe, string arguments, string workDir, string? channelId, out string error)
     {
         error = string.Empty;
 
@@ -165,7 +216,7 @@ public static class AgentAutoStartTask
             return false;
         }
 
-        var name = TaskName(user);
+        var name = TaskName(user, channelId);
         var tempDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori", "tmp");
         string? xmlPath = null;
@@ -175,7 +226,7 @@ public static class AgentAutoStartTask
             Directory.CreateDirectory(tempDir);
             xmlPath = Path.Combine(tempDir, name + ".xml");
             // Encoding.Unicode = 带 BOM 的 UTF-16 LE，这是 schtasks 唯一稳定接受的形态
-            File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir), Encoding.Unicode);
+            File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir, channelId), Encoding.Unicode);
 
             var result = ProcessHelper.RunCommand(
                 "schtasks", $"/create /tn \"{name}\" /xml \"{xmlPath}\" /f", 20000);
@@ -208,17 +259,23 @@ public static class AgentAutoStartTask
     /// 任务是否**真的**存在。`schtasks /create` 的返回码与"任务建成了"不等价
     /// （与 `TerminateProcess` 五步不信返回值同一条纪律），所以部署后必须再查一次。
     /// </summary>
-    public static bool TryQuery(string? user)
+    public static bool TryQuery(string? user) => TryQuery(user, null);
+
+    /// <summary>同上，按通道查（任务名带通道后缀）。</summary>
+    public static bool TryQuery(string? user, string? channelId)
     {
-        var name = TaskName(user);
+        var name = TaskName(user, channelId);
         var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000);
         return result.Ok;
     }
 
-    public static bool TryDelete(string? user, out string error)
+    public static bool TryDelete(string? user, out string error) => TryDelete(user, null, out error);
+
+    /// <summary>同上，按通道删。</summary>
+    public static bool TryDelete(string? user, string? channelId, out string error)
     {
         error = string.Empty;
-        var name = TaskName(user);
+        var name = TaskName(user, channelId);
         var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000);
         if (result.Ok)
         {
@@ -227,6 +284,30 @@ public static class AgentAutoStartTask
         }
 
         error = $"schtasks /delete 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        return false;
+    }
+
+    /// <summary>
+    /// 按**完整任务名**删除（枚举出来的名字直接用，不再拼一遍）。
+    ///
+    /// <para>配置里删掉的通道，它的任务名已经不可能由 <see cref="TaskName(string?, string?)"/>
+    /// 反推出来（账户名与通道 id 都可能变了），只能靠枚举 + 原名删。
+    /// 这个名字一定来自 <see cref="EnumerateTaskNames"/>（已按前缀过滤 + ASCII），可直接进命令行。</para>
+    /// </summary>
+    public static bool DeleteByName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000);
+        if (result.Ok)
+        {
+            InvalidateCache();
+            return true;
+        }
+
         return false;
     }
 

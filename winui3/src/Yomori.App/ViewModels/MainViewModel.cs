@@ -3542,6 +3542,7 @@ public sealed class MainViewModel : ObservableObject
     private string _channelReadinessText = string.Empty;
     private string _channelSessionSummary = string.Empty;
     private string _channelAgentStatusText = string.Empty;
+    private string _channelAgentActionText = string.Empty;
     private string _channelCredentialText = string.Empty;
     private string _channelGrantText = string.Empty;
 
@@ -3604,6 +3605,22 @@ public sealed class MainViewModel : ObservableObject
     {
         get => _channelAgentStatusText;
         private set => SetProperty(ref _channelAgentStatusText, value);
+    }
+
+    /// <summary>
+    /// 上一次「部署会话代理 / 开启登录自启」的回执。
+    ///
+    /// <para>为什么要单开一个属性，而不是继续用 <c>RdpStatusText</c>：那是"动作发生时"的
+    /// 瞬时反馈，刷新预检时不会清。2026-12-01 现场就出现了这种自相矛盾的卡片 ——
+    /// 上面一行是实时判据「尚未部署会话代理」，下面一行还挂着半小时前的
+    /// 「会话代理已部署（目标账户需注销重连才生效）」。这里分成两条通道：
+    /// 实时判据归 <see cref="ChannelAgentStatusText"/>，动作回执归本属性，
+    /// 并由 <see cref="RefreshChannelReadiness"/> 在每次重新检查时清空。</para>
+    /// </summary>
+    public string ChannelAgentActionText
+    {
+        get => _channelAgentActionText;
+        private set => SetProperty(ref _channelAgentActionText, value);
     }
 
     /// <summary>该通道的凭据是否已存（文案版，供列表与编辑卡显示）。</summary>
@@ -3703,6 +3720,10 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public void RefreshChannelReadiness()
     {
+        // 实时判据要盖掉上一次的动作回执：不清的话卡片会同时出现
+        // 「尚未部署会话代理」和「会话代理已部署（需注销重连）」两句互相打架的话。
+        ChannelAgentActionText = string.Empty;
+
         var channel = _selectedChannel;
         if (channel is null)
         {
@@ -4306,7 +4327,8 @@ public sealed class MainViewModel : ObservableObject
 
         IsRdpBusy = true;
         RdpStatusText = "正在部署会话代理（首次会复制程序文件，稍等）…";
-        AppendLog("[会话通道] 正在部署会话代理：把程序复制到所有用户都能访问的公共目录…");
+        AppendLog("[会话通道] 正在部署会话代理：把程序复制到所有用户都能访问的公共目录，"
+            + "并按配置里的每条通道注册登录自启任务…");
 
         var bridge = channel?.BridgePath ?? RdpSettings.BridgePath;
         var targetUser = channel?.User ?? RdpSettings.TargetUser;
@@ -4341,6 +4363,12 @@ public sealed class MainViewModel : ObservableObject
 
                 IsRdpBusy = false;
                 RefreshChannelReadiness();
+                // 回执必须写在刷新之后：RefreshChannelReadiness 会把它清空（见那里的注释）
+                ChannelAgentActionText = ok
+                    ? (ReportAgentDeployed(message)
+                        ? "上次操作：会话代理已部署（目标账户需注销重连才生效）"
+                        : "上次操作：会话代理已部署")
+                    : "上次操作：部署失败 —— " + Flatten(message);
                 RefreshRdpReadiness();
             });
         });
@@ -6664,14 +6692,22 @@ public sealed class MainViewModel : ObservableObject
             return "远程主机：代理是否在线需在对方机器上确认";
         }
 
-        if (!readiness.AgentDeployed)
+        if (!readiness.AgentPayloadPresent)
         {
             return "尚未部署会话代理（点「部署会话代理」）";
         }
 
-        return readiness.AgentOnline
-            ? "会话代理已部署，且当前在线"
-            : "会话代理已部署，但当前不在线（目标账户未登录，或代理未随会话启动）";
+        // 三件事必须分开说，因为下一步动作不同：
+        //   副本在不在 → 不在要重新铺；自启缺哪条 → 只补任务；在线与否 → 要重新登录目标账户。
+        var parts = new List<string> { "程序副本已就位" };
+        parts.Add(readiness.AgentAutoStartReady
+            ? "登录自启已覆盖全部通道"
+            : $"登录自启缺失：{readiness.AgentAutoStartMissing}");
+        parts.Add(readiness.AgentOnline
+            ? "当前在线"
+            : "当前不在线（目标账户未登录，或代理未随会话启动）");
+
+        return string.Join(" · ", parts);
     }
 
     /// <summary>保存目标账户凭据到 Windows 凭据管理器。密码只进内存，不写配置文件。</summary>
@@ -6770,7 +6806,8 @@ public sealed class MainViewModel : ObservableObject
             // 首次部署要把整个程序（约 140MB）复制到公共目录，同步做会卡住界面
             IsRdpBusy = true;
             RdpStatusText = "正在部署会话代理（首次会复制程序文件，稍等）…";
-            AppendLog("正在部署会话代理：把程序复制到所有用户都能访问的公共目录…");
+            AppendLog("正在部署会话代理：把程序复制到所有用户都能访问的公共目录，"
+                + "并按配置里的每条通道注册登录自启任务…");
         });
 
         var bridge = RdpSettings.BridgePath;
@@ -6850,13 +6887,15 @@ public sealed class MainViewModel : ObservableObject
         var detail = Flatten(message);
         var needRelogin = NeedReloginAfterDeploy(message);
 
-        var body = "程序副本与公共启动项都已就位。\n\n"
+        // 2026-12-01：措辞跟着实现改 —— 自启的主路径是计划任务（按通道一条），
+        // 不再是"公共启动目录里的快捷方式"。写错了会让人去启动目录里找一个不存在的东西。
+        var body = "程序副本已就位，登录自启任务已按通道注册好。\n\n"
             + (detail.Length > 0 ? detail : "（无附加说明）");
 
         if (needRelogin)
         {
             body += "\n\n注意：旧代理进程已经不在运行了。目标账户需要走一次「注销目标账户」再重新连接 —— "
-                + "代理只在登录那一刻由启动项拉起，直接重连旧会话不会换上新程序。";
+                + "代理只在登录那一刻由登录自启任务拉起，直接重连旧会话不会换上新程序。";
         }
 
         _ = DialogHelper.ShowMessageAsync("会话代理部署完成", body);
@@ -6870,6 +6909,10 @@ public sealed class MainViewModel : ObservableObject
         RdpStatusText = ok ? "会话代理已移除" : "移除代理未完成";
         _ = DialogHelper.ShowMessageAsync(ok ? "会话代理已移除" : "移除代理未完成", Flatten(message));
         RefreshRdpReadiness();
+        // 预检卡里要看到这次动作的结果（属性与实时判据分开，见 ChannelAgentActionText）
+        ChannelAgentActionText = ok
+            ? "上次操作：会话代理已移除（副本与登录自启任务都已清掉）"
+            : "上次操作：移除代理未完成 —— " + Flatten(message);
     }
 
     private void DisconnectTargetSession()
