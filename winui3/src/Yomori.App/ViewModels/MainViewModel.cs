@@ -139,6 +139,38 @@ public sealed class MainViewModel : ObservableObject
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
 
+        // 把「代理此刻在线吗」接到会话层（P7）。TCP 迁移后代理不再写 status.json，
+        // 静态的 RdpSessionService 只能读桥文件，必然把在线代理判成离线。
+        // 这里注入实例判据，返回 null 表示"这个账户我没有对应通道，别替我下结论"。
+        RdpSessionService.AgentOnlineProbe = user =>
+        {
+            var channel = FindChannelForUser(user);
+            return channel is null ? null : _agentSessions.IsOnline(channel);
+        };
+
+        RdpSessionService.AgentLinkSummaryProbe = user =>
+        {
+            var channel = FindChannelForUser(user);
+            if (channel is null) return string.Empty;
+
+            var server = _agentSessions.TryGetServer(channel);
+            if (server is null) return string.Empty;
+
+            var impl = string.IsNullOrWhiteSpace(server.Implementation)
+                ? string.Empty
+                : AgentImpls.Display(server.Implementation);
+            var integrity = server.Integrity switch
+            {
+                "high" => "已提权",
+                "medium" => "未提权",
+                _ => string.Empty,
+            };
+
+            var parts = new[] { server.AgentVersion, impl, integrity }
+                .Where(p => !string.IsNullOrWhiteSpace(p));
+            return string.Join(" · ", parts);
+        };
+
         // 弹窗遮挡闸门：原生子窗口恒在 XAML 之上，对话框弹出前必须先把画面藏起来，
         // 否则设置页、确认框都会被画面压住（airspace 限制，内嵌形态一直如此）。
         MstscaxVisibilityGate.Suspended += SuspendAllMstscaxHosts;
@@ -4267,7 +4299,8 @@ public sealed class MainViewModel : ObservableObject
 
         Task.Run(() =>
         {
-            var ok = RdpSessionService.DeployAgent(out var message, bridge, targetUser, agentPort);
+            var ok = RdpSessionService.DeployAgent(
+                out var message, bridge, targetUser, agentPort, RdpSettings.AgentImpl);
             return (Ok: ok, Message: message);
         }).ContinueWith(task =>
         {
@@ -6722,7 +6755,8 @@ public sealed class MainViewModel : ObservableObject
 
         var (ok, message) = await Task.Run(() =>
         {
-            var deployed = RdpSessionService.DeployAgent(out var text, bridge, targetUser, agentPort);
+            var deployed = RdpSessionService.DeployAgent(
+                out var text, bridge, targetUser, agentPort, RdpSettings.AgentImpl);
             return (Ok: deployed, Message: text);
         });
 
@@ -6932,6 +6966,40 @@ public sealed class MainViewModel : ObservableObject
     /// 把设置页那一组单通道配置（target_* / bridge_path / session_finish / 分辨率）合成一个通道。
     /// 用固定 id，便于日志与去重识别；参数已被 <see cref="RdpChannel"/> 的 setter 规整过。
     /// </summary>
+    /// <summary>
+    /// 按账户名找通道：先找通道列表，找不到再看设置页那一份（单通道旧布局）。
+    /// 账户比对用裸名（去 <c>机器名\</c>），因为代理上报的是它自己的用户名。
+    /// </summary>
+    private RdpChannel? FindChannelForUser(string? user)
+    {
+        var bare = BareUserName(user);
+        if (bare.Length == 0) return null;
+
+        foreach (var channel in Config.Rdp.Channels)
+        {
+            if (channel is null) continue;
+            if (string.Equals(BareUserName(channel.User), bare, StringComparison.OrdinalIgnoreCase))
+            {
+                return channel;
+            }
+        }
+
+        var settings = ChannelFromSettings();
+        return string.Equals(BareUserName(settings.User), bare, StringComparison.OrdinalIgnoreCase)
+            ? settings
+            : null;
+    }
+
+    private static string BareUserName(string? user)
+    {
+        var text = (user ?? string.Empty).Trim();
+        var slash = text.LastIndexOf('\\');
+        if (slash >= 0) text = text[(slash + 1)..];
+        var at = text.IndexOf('@');
+        if (at > 0) text = text[..at];
+        return text;
+    }
+
     private RdpChannel ChannelFromSettings() => new()
     {
         Id = SettingsChannelId,

@@ -75,6 +75,18 @@ public sealed class RdpReadiness
     /// </summary>
     public bool AgentOnline { get; set; }
 
+    /// <summary>
+    /// 代理进程在不在（任何会话）。只在<b>已部署但没连上</b>时有意义：
+    /// 用来区分「根本没起来」与「起来了但连不上」（协议 §7.4）。
+    /// </summary>
+    public bool AgentProcessRunning { get; set; }
+
+    /// <summary>
+    /// 已连接时的一句话摘要：「3.0.0 · Rust · 已提权」。
+    /// 取不到（没连上 / 老部署的代理没上报）就是空串，界面据此不显示。
+    /// </summary>
+    public string AgentLinkSummary { get; set; } = string.Empty;
+
     public bool CredentialSaved { get; set; }
 
     /// <summary>系统版本名，仅用于展示（不参与任何判断）。</summary>
@@ -951,7 +963,40 @@ public static class RdpSessionService
     /// 「主控端好用、目标账户 FileNotFound」这种最难查的故障。发布时由 CI 用独立的
     /// 工程（不含 WinUI）产出一份完整可运行的程序，部署只负责搬运。
     /// </summary>
-    public static string ShippedAgentDir => Path.Combine(AppPaths.BaseDir, "agent");
+    public static string ShippedAgentDir => ShippedAgentDirFor(AgentImpls.Default);
+
+    /// <summary>某一套实现的随包载荷目录：<c>agent\</c>（.NET）或 <c>agent-rust\</c>（Rust）。</summary>
+    public static string ShippedAgentDirFor(string? impl) =>
+        Path.Combine(AppPaths.BaseDir, AgentImpls.ShippedDirName(impl));
+
+    /// <summary>
+    /// 副本目录里标记「这一份是哪套实现」的文件。
+    ///
+    /// <para>为什么需要它：两套载荷的 exe **同名**（<c>Yomori.Agent.exe</c>），
+    /// 只看文件名分不出目录里躺的是哪一套。切换实现时若不整目录重建，
+    /// .NET 那份的 300 多个依赖文件会一直留着（Rust 单文件不需要它们，纯属 140MB 垃圾），
+    /// 反向切换时 Rust 的 exe 会被 .NET 的文件覆盖得面目不全。</para>
+    ///
+    /// <para>缺失时按 .NET 处理：P7 之前部署的副本一定是 .NET 那份，
+    /// 不能因为升级后多了个标记文件就把所有人的代理判成"要重建"。</para>
+    /// </summary>
+    internal const string AgentImplMarkerName = "agent_impl.txt";
+
+    /// <summary>读副本目录标记的实现；文件缺失或内容不可识别时返回 <c>dotnet</c>。</summary>
+    internal static string ReadDeployedImpl(string dir)
+    {
+        try
+        {
+            var path = Path.Combine(dir, AgentImplMarkerName);
+            return File.Exists(path)
+                ? AgentImpls.Normalize(File.ReadAllText(path))
+                : AgentImpls.DotNet;
+        }
+        catch
+        {
+            return AgentImpls.DotNet;
+        }
+    }
 
     public static string AgentProgramPath => Path.Combine(AgentProgramDir, AgentExeName);
 
@@ -996,11 +1041,13 @@ public static class RdpSessionService
     /// </summary>
     /// <param name="sourceExe">主控端正在运行的主程序。</param>
     /// <param name="targetUser">目标账户，用于判断代理是不是正在执行任务。</param>
+    /// <param name="impl">要铺哪一套实现（决定标记文件与形态重建判据）。</param>
     /// <param name="targetExe">最终生效的代理主程序完整路径。</param>
     /// <param name="error">失败原因。</param>
     /// <param name="note">过程说明（送走了旧代理 / 改用了备用目录）。</param>
     private static bool EnsureAgentPayload(
-        string sourceExe, string? targetUser, out string targetExe, out string error, out string note)
+        string sourceExe, string? targetUser, string? impl,
+        out string targetExe, out string error, out string note)
     {
         error = string.Empty;
         note = string.Empty;
@@ -1042,7 +1089,7 @@ public static class RdpSessionService
             // ② 空槽 → 直接铺一份
             if (!Directory.Exists(slot))
             {
-                if (CopyPayload(sourceDir, slot, out var createError))
+                if (CopyPayload(sourceDir, slot, impl, out var createError))
                 {
                     chosen = slot;
                     notes.Add(DescribeSlot(slot));
@@ -1083,7 +1130,7 @@ public static class RdpSessionService
             // ③.5 形态变了（旧部署是整目录复制的 Yomori.exe，新部署是精简的 Yomori.Agent.exe）
             //      → 必须整目录重建。只覆盖不但降不下占用，反而更糟：
             //      旧副本里那 150MB 界面栈不在新载荷清单里，永远不会被覆盖，会一直躺着。
-            if (NeedsShapeRebuild(slot, sourceExeName))
+            if (NeedsShapeRebuild(slot, sourceExeName, impl))
             {
                 if (!TryDeleteDirectory(slot, out var deleteError))
                 {
@@ -1092,7 +1139,7 @@ public static class RdpSessionService
                     continue;
                 }
 
-                if (CopyPayload(sourceDir, slot, out var rebuildError))
+                if (CopyPayload(sourceDir, slot, impl, out var rebuildError))
                 {
                     chosen = slot;
                     var rebuilt = DescribeSlot(slot);
@@ -1108,7 +1155,7 @@ public static class RdpSessionService
             }
 
             // ④ 没被锁 → 原地覆盖
-            if (CopyPayload(sourceDir, slot, out var copyError))
+            if (CopyPayload(sourceDir, slot, impl, out var copyError))
             {
                 chosen = slot;
                 notes.Add(DescribeSlot(slot));
@@ -1198,6 +1245,16 @@ public static class RdpSessionService
 
     /// <summary>把主程序连同依赖铺到一个副本目录里。</summary>
     private static bool CopyPayload(string sourceDir, string targetDir, out string error)
+        => CopyPayload(sourceDir, targetDir, null, out error);
+
+    /// <summary>
+    /// 同上，并写下「这一份是哪套实现」的标记。
+    ///
+    /// <para>标记必须在复制**之后**写：复制中途失败时目录里留着半套文件，
+    /// 若标记已经落盘，下次部署会认为"实现对了"从而只做增量覆盖，
+    /// 半套文件的缺漏就再也补不上。</para>
+    /// </summary>
+    private static bool CopyPayload(string sourceDir, string targetDir, string? impl, out string error)
     {
         error = string.Empty;
 
@@ -1205,6 +1262,14 @@ public static class RdpSessionService
         {
             Directory.CreateDirectory(targetDir);
             CopyDirectory(sourceDir, targetDir);
+
+            if (impl is not null)
+            {
+                File.WriteAllText(
+                    Path.Combine(targetDir, AgentImplMarkerName),
+                    AgentImpls.Normalize(impl));
+            }
+
             return true;
         }
         catch (Exception ex)
@@ -1256,16 +1321,27 @@ public static class RdpSessionService
     /// 而这次改工程的全部目的就是把它们清掉。
     /// </summary>
     internal static bool NeedsShapeRebuild(string dir, string sourceExeName)
+        => NeedsShapeRebuild(dir, sourceExeName, AgentImpls.DotNet);
+
+    /// <summary>
+    /// 副本目录要不要整目录重建。两个判据，任一成立就必须重建：
+    ///
+    /// <para>① 目录里没有本次要铺的主程序名 —— 空壳目录，或旧形态（<c>Yomori.exe</c>）。</para>
+    ///
+    /// <para>② 标记的实现与本次不符（P7）。两套载荷的 exe 同名，光看文件名分不出
+    /// 目录里躺的是 .NET 那份还是 Rust 那份；不重建就会在 Rust 单文件目录里留下
+    /// 一整套托管依赖，或者反过来让 Rust exe 与 .NET 的依赖混在一起，
+    /// 体积与可观测性都说不清。缺失标记 = P7 之前的 .NET 部署，不与 Rust 冲突。</para>
+    /// </summary>
+    internal static bool NeedsShapeRebuild(string dir, string sourceExeName, string? impl)
     {
         var expected = Path.Combine(dir, sourceExeName);
-        if (File.Exists(expected))
+        if (!File.Exists(expected))
         {
-            return false;
+            return true;
         }
 
-        // 目标目录里一个能跑的主程序都没有 → 当空壳处理，重建。
-        // 有别的形态的主程序 → 也是重建。
-        return true;
+        return !string.Equals(ReadDeployedImpl(dir), AgentImpls.Normalize(impl), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -1492,10 +1568,20 @@ public static class RdpSessionService
     /// `--agent --connect:127.0.0.1:&lt;port&gt;` 拉起（最高权限）；没给就退回 `.lnk`
     /// 并明说"未提权"。端口写了就不能随便改 —— 换端口等于重新注册任务。
     /// </param>
+    /// <param name="impl">
+    /// 部署哪一套实现（<c>dotnet</c> / <c>rust</c>，见 <see cref="AgentImpls"/>）。<c>null</c> = .NET。
+    ///
+    /// <para>⚠️ Rust 载荷缺失时**直接失败**，绝不回退成"复制主控端整个目录"：
+    /// 用户已经把开关拨到 Rust，回退等于静默把 .NET 那份又铺一遍，他看到的
+    /// "部署成功"与"实际跑的是老实现"完全对不上，而两种实现的日志与状态长得几乎一样，
+    /// 这种错很难在现场认出来。</para>
+    /// </param>
     public static bool DeployAgent(
-        out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0)
+        out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0,
+        string? impl = null)
     {
         message = string.Empty;
+        impl = AgentImpls.Normalize(impl);
 
         // 顺手收掉改名前留下的旧自启项。放在最前面是因为它和"这次要不要重写自启项"无关：
         // 「新 lnk 已存在 → 保留不动」正是最常见的升级路径，而旧 lnk 恰好永远不会被那条路径碰到。
@@ -1508,11 +1594,22 @@ public static class RdpSessionService
         //   ① <BaseDir>\agent\Yomori.Agent.exe —— 正式安装版 / CI 产物走这条。
         //      独立工程产出的纯后台程序，没有 WinUI / WindowsAppSDK / ONNX，
         //      约 73MB 而不是整套程序的 228MB（见 src/Yomori.Agent/Yomori.Agent.csproj）。
+        //      P7 起 <c>agent_impl=rust</c> 改为取 <BaseDir>\agent-rust\（单文件、静态 CRT）。
         //   ② 没有 agent\ 子目录时回退旧行为：复制主控端整个目录、按 --rdp-agent 拉起
         //      Yomori.exe。开发期直接 dotnet build 就是这个情形（没有发布步骤就没有 agent\）。
         //      这只是兜底 —— 它正是这次要摆脱的 228MB，别把它当常态。
-        var shippedAgentExe = Path.Combine(ShippedAgentDir, AgentExeName);
+        var shippedAgentDir = ShippedAgentDirFor(impl);
+        var shippedAgentExe = Path.Combine(shippedAgentDir, AgentExeName);
         var usingShippedAgent = File.Exists(shippedAgentExe);
+
+        // Rust 载荷缺失 = 明确的配置错误，不许静默回退（见 impl 参数的说明）。
+        if (!usingShippedAgent && AgentImpls.IsRust(impl))
+        {
+            message = $"配置要求部署 Rust 代理（agent_impl=rust），但安装目录下没有载荷：{shippedAgentExe}\n"
+                + "要么这个版本还没随包带上 agent-rust\\，要么安装包不完整。"
+                + "可以先把 agent_impl 改回 dotnet 并重新部署，或重新安装完整包。";
+            return false;
+        }
 
         var sourceExe = usingShippedAgent ? shippedAgentExe : Environment.ProcessPath;
         if (string.IsNullOrEmpty(sourceExe))
@@ -1523,14 +1620,14 @@ public static class RdpSessionService
         if (!File.Exists(sourceExe))
         {
             message = $"找不到会话代理载荷：{sourceExe}\n"
-                + $"安装目录下应有 agent\\{AgentExeName}；缺失说明安装包不完整，请重新安装。";
+                + $"安装目录下应有 {AgentImpls.ShippedDirName(impl)}\\{AgentExeName}；缺失说明安装包不完整，请重新安装。";
             return false;
         }
 
         // 关键一步：先把程序复制到所有用户都能读的公共目录。
         // 之前直接指向主控端 exe，目标账户没权限读那个目录，快捷方式静默失败，
         // 表现为"连上了但任务不执行"。
-        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote))
+        if (!EnsureAgentPayload(sourceExe, targetUser, impl, out var exe, out var copyError, out var payloadNote))
         {
             message = copyError;
             return false;
@@ -1561,6 +1658,11 @@ public static class RdpSessionService
         }
 
         var notes = new StringBuilder();
+
+        // 第一句就说清"这次铺的是哪一套实现"。切换 agent_impl 之后，两套实现的界面
+        // 表现几乎一样，只有这句与版本号前缀（3.x = Rust / 2.x = .NET）能分辨，
+        // 而部署结果是用户唯一一定会看到的地方。
+        notes.Append($"代理实现：{AgentImpls.Display(impl)}");
 
         // 主路径：计划任务（最高权限）。端口没分配 / 账户不在管理员组 / 注册失败，
         // 三种情况都退回 .lnk 并**在结果里说清楚是降级** —— 静默降级会变成
@@ -1937,9 +2039,49 @@ public static class RdpSessionService
     /// 老载荷（本改动之前编出来的 exe）没有这个版本号，只能替换一次；
     /// 复制过程中被截断/权限异常同理 —— 宁可多做一次，不可留下来路不明的旧代理。
     /// </summary>
-    public static bool IsAgentPayloadCurrent()
+    public static bool IsAgentPayloadCurrent() => IsAgentPayloadCurrent(null);
+
+    /// <summary>
+    /// 同上，按实现判。两套载荷的判据**不同**，不能共用一套：
+    ///
+    /// <para>· <c>dotnet</c>：比文件版本资源里的 <c>&lt;AgentVersion&gt;</c>（上面那段说明）。</para>
+    ///
+    /// <para>· <c>rust</c>：Rust 产物**没有 VERSIONINFO 资源**（没接 <c>build.rs</c> 嵌 rc，
+    /// 静态 CRT 也不需要），<c>FileVersionInfo</c> 读出来是空串 —— 拿它判会恒 false，
+    /// 每次安装都重铺一遍（288KB 虽然不贵，但"装一次就替换一次"会让安装日志每天都报更新）。
+    /// 所以改比**整文件 SHA-256**：Rust 构建产物字节稳定（<c>opt-level=z</c> + <c>lto=fat</c>
+    /// 下同一份源码同一份工具链产出同一份二进制），比内容正是"是不是同一份构建"的原义。</para>
+    /// </summary>
+    public static bool IsAgentPayloadCurrent(string? impl)
     {
-        var shippedVersion = ReadAgentExeVersion(Path.Combine(ShippedAgentDir, AgentExeName));
+        impl = AgentImpls.Normalize(impl);
+
+        var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
+        if (!File.Exists(shippedExe))
+        {
+            return false;
+        }
+
+        if (AgentImpls.IsRust(impl))
+        {
+            foreach (var slot in PayloadSlotDirs())
+            {
+                // 标记不符（目录里那套不是 Rust）直接跳过：形态重建交给 EnsureAgentPayload。
+                if (!string.Equals(ReadDeployedImpl(slot), AgentImpls.Rust, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (AgentPayloadIdentity.Matches(shippedExe, Path.Combine(slot, AgentExeName)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var shippedVersion = ReadAgentExeVersion(shippedExe);
         if (shippedVersion.Length == 0)
         {
             return false;
@@ -2000,26 +2142,27 @@ public static class RdpSessionService
     /// 本来就有退到备用目录的降级，不会硬来）。</para>
     /// </summary>
     /// <param name="message">结果说明（成功也可能带过程说明）。</param>
-    public static bool AutoDeployForInstall(out string message)
+    public static bool AutoDeployForInstall(out string message, string? impl = null)
     {
         message = string.Empty;
+        impl = AgentImpls.Normalize(impl);
 
         // 与手动部署同一个理由：旧自启项要在**任何分支之前**收掉，
         // 否则「已有自启项 → 原样保留」这个分支会连带把旧 lnk 也一起保留下来。
         CleanupLegacyStartupShortcuts();
 
-        var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
+        var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
         if (!File.Exists(shippedExe))
         {
             message = $"安装目录下缺少代理载荷：{shippedExe}\n"
-                + "安装包不完整（应当随包带上 agent\\ 子目录），请重新安装。";
+                + $"安装包不完整（应当随包带上 {AgentImpls.ShippedDirName(impl)}\\ 子目录），请重新安装。";
             return false;
         }
 
         // targetUser 传 null：安装时不知道（也不该猜）目标账户。
         // 它的作用只是"部署前看看那一路桥上的代理是不是正忙着" —— 那件事由调用方
         // 扫全部桥统一做，比按一个猜出来的账户名查更准。
-        if (!EnsureAgentPayload(shippedExe, null, out var exe, out var copyError, out var payloadNote))
+        if (!EnsureAgentPayload(shippedExe, null, impl, out var exe, out var copyError, out var payloadNote))
         {
             message = copyError;
             return false;
@@ -2033,14 +2176,18 @@ public static class RdpSessionService
               + "要让它换成新程序，需注销目标账户后重新连接"
             : string.Empty;
 
+        // 安装日志里必须能看出"这次铺的是哪一套"：切换 agent_impl 之后两套实现的
+        // 现场表现几乎一致，只有版本号前缀（3.x = Rust / 2.x = .NET）能分辨。
+        var implNote = $"代理实现：{AgentImpls.Display(impl)}（agent_impl={impl}）";
+
         if (AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath))
         {
             var keep = AgentAutoStartTask.AnyTaskExists()
                 ? $"自启任务已存在，保留原有参数未改动（{AgentTaskNameFor(Environment.UserName)}）"
                 : "自启项已存在，保留原有参数未改动";
             message = payloadNote.Length > 0
-                ? $"代理程序副本已更新（{payloadNote}）；{keep}{runningNote}"
-                : $"代理程序副本已是最新；{keep}{runningNote}";
+                ? $"代理程序副本已更新（{payloadNote}）；{keep}；{implNote}{runningNote}"
+                : $"代理程序副本已是最新；{keep}；{implNote}{runningNote}";
             return true;
         }
 
@@ -2051,7 +2198,7 @@ public static class RdpSessionService
 
         if (!TryRegisterAutoStartTask(installUser, exe, agentPort, out var taskNote))
         {
-            message = $"已注册登录自启任务：{AgentTaskNameFor(installUser)}；{taskNote}"
+            message = $"已注册登录自启任务：{AgentTaskNameFor(installUser)}；{taskNote}；{implNote}"
                 + (payloadNote.Length > 0 ? $"（{payloadNote}）" : string.Empty)
                 + runningNote;
             return true;
@@ -2074,8 +2221,8 @@ public static class RdpSessionService
         }
 
         message = payloadNote.Length > 0
-            ? $"{note}（{payloadNote}）{runningNote}"
-            : $"{note}{runningNote}";
+            ? $"{note}（{payloadNote}）；{implNote}{runningNote}"
+            : $"{note}；{implNote}{runningNote}";
         return true;
     }
 
@@ -2215,14 +2362,21 @@ public static class RdpSessionService
 
         try
         {
-            // 先看现状：已经是 asInvoker 就不用动（部署第二次、或旧副本已改过）。
+            // 先看现状：已经是 asInvoker、或压根没声明要管理员，都不用动。
             var bytes = File.ReadAllBytes(exe);
             var asIsInvoker = System.Text.Encoding.UTF8.GetString(bytes).Contains("asInvoker", StringComparison.Ordinal);
             var wantsAdmin = System.Text.Encoding.UTF8.GetString(bytes).Contains("requireAdministrator", StringComparison.Ordinal);
 
-            if (asIsInvoker && !wantsAdmin)
+            if (!wantsAdmin)
             {
-                note = "代理副本本就不要求管理员";
+                // P7：Rust 载荷没有嵌入 manifest（没有 build.rs 嵌 rc），两个标记都不含。
+                // 没有 requestedExecutionLevel 的 exe 按 Windows 默认就是 asInvoker ——
+                // 这种情况**绝不能**再让 mt.exe 去写一份：它会整段重写 .rsrc，
+                // 而这份 exe 本就没有资源目录，改写的唯一结果是多出一个我们不需要的 manifest，
+                // 顺带把"文件字节变了"这件事混进部署日志里。
+                note = asIsInvoker
+                    ? "代理副本本就不要求管理员"
+                    : "代理副本没有声明 requireAdministrator（默认 asInvoker），无需改写";
                 return true;
             }
 
@@ -2669,9 +2823,17 @@ public static class RdpSessionService
             readiness.RemoteDesktopEnabled = IsRemoteDesktopEnabled();
             readiness.AgentDeployed = IsAgentDeployed();
 
-            // "已部署"（快捷方式在不在）与"在线"（代理此刻在不在跑）是两回事，分别给出：
-            // 前者决定要不要去部署，后者决定要不要注销目标账户后重新连接。
+            // "已部署"（自启项在不在）与"在线"（会话是否建立且 20 s 内有消息）是两回事；
+            // 第三层是"进程在不在"（协议 §7.4）：三者组合成四种状态，处置方式各不相同。
             readiness.AgentOnline = IsAgentOnline(bridge.TryReadStatus(), targetUser, DateTimeOffset.Now);
+            if (!readiness.AgentOnline)
+            {
+                readiness.AgentProcessRunning = IsAgentProcessRunning();
+            }
+            else
+            {
+                readiness.AgentLinkSummary = AgentLinkSummaryProbe?.Invoke(targetUser) ?? string.Empty;
+            }
         }
         else
         {
@@ -2717,9 +2879,16 @@ public static class RdpSessionService
         }
         else if (isLocal && !readiness.AgentOnline)
         {
-            // 已部署但当前不在线：不是错误（目标账户可能还没登录），但要如实告知，
-            // 与「还没部署」区分开 —— 两者的处理方式完全不同。
-            readiness.Notes.Add("会话代理已部署，但当前不在线（目标账户未登录，或代理没有随会话启动）。");
+            // 已部署但没连上：再按"进程在不在"分两种（协议 §7.4 第二 / 第三行）。
+            // 这两句必须不同 —— 一句是"没起来"，一句是"起来了但连不上"，
+            // 用户要做的动作完全不一样，合并显示会让排障走死路。
+            readiness.Notes.Add(readiness.AgentProcessRunning
+                ? "会话代理已启动但未连上（端口不通 / 密钥被拒 / 版本不匹配），详见运行日志。"
+                : "会话代理未启动（目标账户未登录，或登录自启项没有生效）。");
+        }
+        else if (isLocal && readiness.AgentOnline && readiness.AgentLinkSummary.Length > 0)
+        {
+            readiness.Notes.Add($"会话代理在线：{readiness.AgentLinkSummary}");
         }
 
         return readiness;
@@ -2728,17 +2897,41 @@ public static class RdpSessionService
     // ---------------- 代理在线判定 ----------------
 
     /// <summary>
-    /// 判断桥里的状态是不是"目标会话的代理正在线"。
+    /// 「某账户的代理此刻是否在线」的运行期探测口（P7）。
     ///
-    /// 与 <see cref="IsAgentDeployed"/>（只查快捷方式文件在不在）不同，这里看的是运行期实况：
-    ///   AgentUser 与目标账户一致 + Phase 属活跃态 + UpdatedAt 新鲜。
-    /// 时间新鲜度复用 <see cref="RdpHeartbeat.Evaluate"/>（归属参数留空 = 只判活、不绑定某条指令）。
+    /// <para>TCP 迁移后代理<b>不再写 status.json</b>（协议 §3.11 决策 10），
+    /// 桥里那份状态停在迁移前的最后一帧 —— 只读它会把在线的代理判成离线。
+    /// 真判据在会话层（<see cref="AgentSessionGateway.IsOnline"/>：会话已建立且 20 s 内有消息），
+    /// 而那是实例引用，静态方法够不到，所以由主控在启动时把这个口子接上。</para>
+    ///
+    /// <para>返回 <c>null</c> = "这道口子还没接上或给不出结论"，调用方回退桥判定
+    /// （开发期单测 / 冒烟就是这种情形，保留旧语义不破坏既有断言）。</para>
+    /// </summary>
+    public static Func<string?, bool?>? AgentOnlineProbe { get; set; }
+
+    /// <summary>
+    /// 会话层给出的代理连接信息（版本 / 实现 / 完整性），用于「已连接」那一行。
+    /// 与 <see cref="AgentOnlineProbe"/> 同一处注入；取不到就显示空。
+    /// </summary>
+    public static Func<string?, string>? AgentLinkSummaryProbe { get; set; }
+
+    /// <summary>
+    /// 判断目标会话的代理是不是在线。
+    ///
+    /// <para>两种来源按优先级：会话层探测口（TCP 的真判据）→ 桥里的 status.json
+    /// （迁移前的老部署，或探测口没接上时的兜底）。</para>
     /// </summary>
     /// <param name="status">桥里的状态快照（通常来自 RdpBridge.TryReadStatus）。</param>
     /// <param name="targetUser">目标账户名，支持 "Player2" / "Machine\Player2"。</param>
     /// <param name="now">当前时刻，便于测试注入。</param>
     public static bool IsAgentOnline(RdpStatus? status, string? targetUser, DateTimeOffset now)
     {
+        var probed = AgentOnlineProbe?.Invoke(targetUser);
+        if (probed is not null)
+        {
+            return probed.Value;
+        }
+
         if (status is null)
         {
             return false;
@@ -2758,6 +2951,40 @@ public static class RdpSessionService
         // 只判活、不绑定某条指令 → 归属参数留空；宽限期对"在线判定"没有意义，也不传。
         var heartbeat = RdpHeartbeat.Evaluate(status.UpdatedAt, status.Phase, now);
         return heartbeat.Parsed && !heartbeat.IsStale;
+    }
+
+    /// <summary>
+    /// 代理进程在不在（跨会话枚举，任何账户的任何一份都算）。
+    ///
+    /// <para>只用来把「代理根本没起来」和「起来了但没连上」分开（协议 §7.4 第二种状态）：
+    /// 前者要去看自启项/登录状态，后者要去看端口、密钥与版本 —— 处置方式完全不同，
+    /// 合并成一句"代理未在线"会让排障直接走进死路。</para>
+    ///
+    /// <para>主控是管理员，能看见别的会话里的进程；查不到不代表没跑，
+    /// 所以这里只在**明确枚举到**时返回 true，异常一律当作"不知道"（false），
+    /// 由调用方在文案里留出"可能没起来"的余地。</para>
+    /// </summary>
+    public static bool IsAgentProcessRunning()
+    {
+        try
+        {
+            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(AgentExeName));
+            try
+            {
+                return processes.Length > 0;
+            }
+            finally
+            {
+                foreach (var process in processes)
+                {
+                    process.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>

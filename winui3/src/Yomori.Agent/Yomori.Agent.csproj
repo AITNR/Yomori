@@ -50,7 +50,7 @@
     <!-- 2.2.0（P6）：RdpSessionService 被链接进本工程，部署链路改成计划任务后
          这段代码变了，载荷的字节也随之变了。版本号必须 +1 —— 它是安装器判断
          "要不要替换 ProgramData 里那份副本"的**唯一**判据。 -->
-    <AgentVersion>2.2.0</AgentVersion>
+    <AgentVersion>2.3.0</AgentVersion>
     <FileVersion>$(AgentVersion)</FileVersion>
     <AssemblyVersion>$(AgentVersion).0</AssemblyVersion>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>

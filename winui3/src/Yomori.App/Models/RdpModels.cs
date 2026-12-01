@@ -661,6 +661,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private string _bridgePath = string.Empty;
     private string _targetUser = string.Empty;
     private int _targetAgentPort = AgentPortStart;
+    private string _agentImpl = AgentImpls.Default;
     private string _sessionFinish = SessionFinishModes.Keep;
     private bool _notifyOnTaskDone = true;
     private bool _notifyOnChannelDone = true;
@@ -740,6 +741,23 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         get => _targetAgentPort;
         set => SetProperty(ref _targetAgentPort,
             value is >= AgentPortStart and <= AgentPortEnd ? value : AgentPortStart);
+    }
+
+    /// <summary>
+    /// 用哪一份代理实现部署：<c>dotnet</c>（默认）或 <c>rust</c>。
+    ///
+    /// <para>这决定了两件事，且只在这两处被读：**随包载荷取哪个目录**
+    /// （<c>agent\</c> / <c>agent-rust\</c>）与**部署时铺哪一套文件**。
+    /// 切换实现等于换一整套程序，必须重新部署，不能只改这个值就以为生效了。</para>
+    ///
+    /// <para>P8 真机矩阵跑通之前不要改成 <c>rust</c>：Rust 版还没验证过提权链路
+    /// （计划任务真机往返）与断开/注销这类无人值守路径。</para>
+    /// </summary>
+    [JsonPropertyName("agent_impl")]
+    public string AgentImpl
+    {
+        get => _agentImpl;
+        set => SetProperty(ref _agentImpl, AgentImpls.Normalize(value));
     }
 
     /// <summary>凭据是否已存入 Windows 凭据管理器。</summary>
@@ -988,6 +1006,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         BridgePath = (BridgePath ?? string.Empty).Trim();
         TargetUser = (TargetUser ?? string.Empty).Trim();
         SessionFinish = SessionFinishModes.Normalize(SessionFinish);
+        AgentImpl = AgentImpls.Normalize(AgentImpl);
         ClientMode = ClientModes.Normalize(ClientMode);
         DecodeBackend = DecodeBackends.Normalize(DecodeBackend);
         RenderBackend = RenderBackends.Normalize(RenderBackend);

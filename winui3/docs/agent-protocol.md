@@ -210,7 +210,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 ## 9 未实现项清单（Rust 3.0.0）
 
-本清单在每批验收时与差分测试结果一并确认，P6 结项时共 16 条。每一条**未实现**或**有意差异化**的行为都必须在此登记，并说明用户可见差异；缺少登记的差异化行为视为协议破裂。「Rust 现状」列写「**已实现**」的行表示该条已关闭，保留在表里是为了留下"当初为什么这么定"的记录。
+本清单在每批验收时与差分测试结果一并确认，P7 结项时共 16 条（其中 12 条已关闭）。每一条**未实现**或**有意差异化**的行为都必须在此登记，并说明用户可见差异；缺少登记的差异化行为视为协议破裂。「Rust 现状」列写「**已实现**」的行表示该条已关闭，保留在表里是为了留下"当初为什么这么定"的记录。
 
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
@@ -218,8 +218,8 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 2 | 任务执行 | 已实现（`RdpAgentRunner`） | **已实现**（P4：`runner.rs`，script / wait / finish + 并发组 + 超时 + 停止清树） | — | 已随 `2af63d5` 起的 P4 批次落地 |
 | 3 | 完整性级别探测 | 已实现（令牌查询） | **已实现**（P6：`integrity.rs`，`OpenProcessToken` + `GetTokenInformation(TokenElevation)`，与 C# 的 `Environment.IsPrivilegedProcess` 同语义） | — | 已随 P6 落地；探测失败按 `medium` 上报 —— 宁可显示"未提权"，也不谎报后让用户去撞 UAC |
 | 4 | 运行日志本地时间 | 已实现（本地时间） | **已实现**（`time.rs`：本地时区 + ISO 8601 七位小数） | — | P4 顺带对齐，`log.rs` 与 `updatedAt` 共用同一实现 |
-| 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | 未实现：P3 `logtail` 只抽原始行 + 级别，`log` 消息的 `compact` 恒为 false、`kind` 恒为 `Plain` | 面板上看到的是脚本原始行，没有 MaaEnd / BetterGI / March7th 的单行精简与中文任务名 | **决定放主控侧**（P5 定案）：投影是纯行变换，主控本来就有现成实现与 adapter，代理只发原始行 + 级别；P7 接线时在主控对收到的 `log` 帧再投一次。在此之前 Rust 代理的日志形态等于 C# 的 `view=raw` |
-| 6 | 日志心跳与中断提示 | 已实现（`ExternalLogTail.Tick`） | 未实现：P3 没有 `tick` 入口 | 脚本长时间无输出时，面板不会补「仍在运行 / 日志中断」提示 | 与 #5 同源：心跳是对"已投影的行"补提示，随 #5 一起移交主控侧，P7 补 |
+| 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | **已实现**（P7：投影仍在主控侧，`AgentLogProjector` 在收到 `log` 帧时投一次；代理继续只发原始行 + 级别） | — | P7 落地：投影流水线从 `ExternalLogTail` 抽成 `ExternalLogPipeline`，文件采集与 TCP 通道共用同一份，不会分叉 |
+| 6 | 日志心跳与中断提示 | 已实现（`ExternalLogTail.Tick`） | **已实现**（P7：`AgentSessionGateway.TryReadLiveLogs` 这条 1 Hz 读路径上调 `AgentLogProjector.Tick`，心跳帧接着最大 `seq` 往后编） | — | 与 #5 同处落地；代理侧仍然不做心跳（它不知道面板多久没刷新） |
 | 7 | 超长行截断点落在代理对中间 | C# 会留下孤立高位代理（再编码为替换字符） | Rust 退一个码元保住完整字符 | 只在含 emoji 且恰好超 300 码元的行上差一个字符 | 不修（C# 侧行为本身是缺陷，Rust 侧保持正确） |
 | 8 | 超时截图 | 已实现（`CaptureTimeoutScreenshot` → PNG） | **已实现**（P5：`shot.rs`，GDI 抓全屏 + GDI+ 编码 PNG，超时前后各一张） | — | 已随 P5 落地；冒烟 `CheckTimeoutScreenshot` 端到端验过 |
 | 9 | 收尾动作真执行（断开 / 注销） | 已实现（`WTSDisconnectSession` / `WTSLogoffSession`） | **已实现**（P5：`wts.rs`，会话号取本进程所在会话，`bWait=FALSE`） | — | 已随 P5 落地；见 #14 的验证方式 |
@@ -270,3 +270,20 @@ python tools/agent-fixtures/verify_fixtures.py tests/fixtures/agent
 ### 10.3 已知历史问题
 
 2026-11-30 冻结协议时发现 `TaskConfig.ExternalLogKeywordsText` 的 `[JsonIgnore]` 特性被写在 XML 文档注释的同一行，因而未生效。该派生属性（UI 两向绑定用）被序列化进了 `config.json` 与 `command.json`。已在 P0 修复为独立行的 `[JsonIgnore]`。修复后样本中不再出现该键；主控端忽略未知字段，历史配置文件不受影响。
+
+---
+
+## 11 双实现并存（`agent_impl`）
+
+P7 起主控端可以部署两套代理实现。协议层面**只有一处差别**：`hello.impl` 上报的实际实现（`rust` / `dotnet`），主控据此在状态行显示版本与实现，并据此选择整套载荷。
+
+| 项 | .NET（2.x） | Rust（3.0.0 起） |
+|---|---|---|
+| 随包载荷目录 | `<BaseDir>\agent\` | `<BaseDir>\agent-rust\` |
+| 部署目标目录 | `%ProgramData%\Yomori\agent\`（两者相同） | 同左 |
+| 载荷形态 | exe + dll + deps.json + runtimeconfig.json | **单文件 exe**（静态 CRT） |
+| 「是否同一份构建」判据 | 三件套逐字节一致 | 整文件 SHA-256 |
+| 版本号来源 | VERSIONINFO（`<AgentVersion>`） | 二进制里没有版本资源，主控不读版本号 |
+| 副本目录标记 | `agent_impl.txt` 内容 `dotnet`（缺失时按此处理） | 同文件内容 `rust` |
+
+切换实现的完整动作是「改 `config.json` 的 `agent_impl` → 重新部署」：`DeployAgent` 发现副本目录的标记与目标实现不符时**整目录重建**，否则两套文件会混在同一个目录里。`agent_impl=rust` 而安装目录没有 `agent-rust\` 时部署**直接失败**，不回退成 .NET —— 静默回退会让用户看到"部署成功"却仍在跑老实现。

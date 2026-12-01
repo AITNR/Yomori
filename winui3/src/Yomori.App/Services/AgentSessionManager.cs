@@ -87,13 +87,22 @@ public sealed class AgentSessionManager : IDisposable
             }
 
             var bridgeDir = RdpChannelPaths.AgentBridgeDir(slug);
+
+            // 主控侧日志投影（P7，缺口 #5 / #6）：代理只发原始行 + 级别，
+            // 逐脚本适配器与中文任务名表都在主控这边。整条通道一份，
+            // 因为投影器带状态（适配器探测、心跳计时），每帧新建等于永不生效。
+            var logProjector = new AgentLogProjector(
+                view: null,
+                baseDirectory: AppPaths.BaseDir);
+
             var gateway = new AgentSessionGateway(
                 server,
                 $"127.0.0.1:{port}",
                 port,
                 // 统计与截图由主控落盘（决策 10）：代理只管发，落哪儿是主控的事。
                 stats => AgentArtifactSink.SaveStats(bridgeDir, stats, _log),
-                shot => AgentArtifactSink.SaveShot(bridgeDir, shot, _log));
+                shot => AgentArtifactSink.SaveShot(bridgeDir, shot, _log),
+                logProjector);
             _gateways[slug] = gateway;
             return gateway;
         }
@@ -130,6 +139,20 @@ public sealed class AgentSessionManager : IDisposable
     {
         var slug = RdpChannelPaths.Slug(channel?.User);
         return _gateways.TryGetValue(slug, out var gateway) && gateway.IsOnline;
+    }
+
+    /// <summary>
+    /// 取该通道**已有**的服务端（不新建监听）。
+    ///
+    /// <para>给"显示代理版本/实现/完整性"这类只读查询用：真正的 <see cref="GetOrCreate"/>
+    /// 会在没有网关时开监听、写 agent.key，放在界面刷新路径上是不可接受的副作用。</para>
+    /// </summary>
+    public AgentSessionServer? TryGetServer(RdpChannel? channel)
+    {
+        if (channel is null) return null;
+
+        var slug = RdpChannelPaths.Slug(channel.User);
+        return _gateways.TryGetValue(slug, out var gateway) ? gateway.Server : null;
     }
 
     private static void Close(AgentSessionGateway gateway)

@@ -7,6 +7,11 @@
 //      参数被复用为「已消费的最大 Seq」，调用方不需要知道。
 //   2. status 只保留最近一帧（代理侧 StatusFrame 自带完整事件表，会话层按 Seq 去重）。
 //   3. stats / shot 由主控在收到消息时落盘，不再从共享目录扫文件。
+//
+// P7：`log` 帧到达时在主控侧**再投一次影**（协议缺口 #5 / #6）。Rust 代理只发原始行
+// + 级别（它没有逐脚本适配器与中文任务名表），投影与心跳提示必须由主控补，
+// 否则通道里看到的日志与本机执行完全是两种形态。投影逻辑与文件采集共用
+// ExternalLogPipeline，不另写一份。
 
 using System.Collections.Generic;
 using System.Threading;
@@ -30,24 +35,41 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private readonly Queue<StatsFrame> _stats = new();
     private readonly Queue<ShotFrame> _shots = new();
     private long _lastLogSeq;
+
+    /// <summary>本会话收到过的最大 seq。心跳帧要接着它往后编，否则按 seq 去重会把它丢掉。</summary>
+    private long _maxLogSeq;
+
+    /// <summary>
+    /// 主控侧日志投影器（P7）。<c>null</c> = 不投影（保持代理原样，用于排障对照）。
+    ///
+    /// <para>它是有状态的（适配器探测、断点续接、心跳计时），**必须整条通道一份**，
+    /// 不能每帧新建 —— 新建的话适配器永远停在"前 32 行探针期"，也永远不会补心跳。</para>
+    /// </summary>
+    private readonly AgentLogProjector? _logProjector;
+
     private Task? _pumpTask;
     private readonly Action<StatsFrame>? _statsSink;
     private readonly Action<ShotFrame>? _shotSink;
 
     /// <param name="statsSink">收到统计帧时的落盘回调（主控负责，见决策 10）。</param>
     /// <param name="shotSink">收到超时截图的落盘回调。</param>
+    /// <param name="logProjector">
+    /// 主控侧日志投影器（P7）。为 <c>null</c> 时日志帧原样透传。
+    /// </param>
     public AgentSessionGateway(
         AgentSessionServer server,
         string endpoint,
         int port,
         Action<StatsFrame>? statsSink = null,
-        Action<ShotFrame>? shotSink = null)
+        Action<ShotFrame>? shotSink = null,
+        AgentLogProjector? logProjector = null)
     {
         _server = server;
         _endpoint = endpoint;
         _port = port;
         _statsSink = statsSink;
         _shotSink = shotSink;
+        _logProjector = logProjector;
         _pumpTask = Task.Run(() => PumpAsync(_cts.Token));
     }
 
@@ -94,6 +116,21 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             frame.Tasks.Add(task.Clone());
         }
 
+        // 关键字是任务级的，每轮重设（上一轮的不该留在投影器里）。
+        if (_logProjector is not null)
+        {
+            var keywords = new List<string>();
+            foreach (var task in command.Tasks)
+            {
+                foreach (var keyword in task.ExternalLogKeywords ?? new List<string>())
+                {
+                    if (!string.IsNullOrWhiteSpace(keyword)) keywords.Add(keyword);
+                }
+            }
+
+            _logProjector.SetKeywords(keywords);
+        }
+
         if (!_server.SendCommand(frame))
         {
             LastError = $"向代理 {_endpoint} 下发指令失败：会话已断开。";
@@ -111,6 +148,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             _latestStatus = null;
             _logs.Clear();
             _lastLogSeq = 0;
+            _maxLogSeq = 0;
         }
         LastError = string.Empty;
     }
@@ -153,6 +191,27 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
         lock (_gate)
         {
+            // 心跳 / 日志中断（缺口 #6）：这条 1 Hz 的读路径是唯一稳定的节拍源 ——
+            // 代理侧不会知道主控面板上已经多久没刷新了，只有这里能补。
+            // 必须在取快照**之前**入队，否则这一拍补出来的行要等下一拍才显示。
+            if (_logProjector is not null)
+            {
+                LogFrame? template = null;
+                foreach (var queued in _logs)
+                {
+                    if (string.Equals(queued.Id, _currentId, System.StringComparison.Ordinal))
+                    {
+                        template = queued;
+                    }
+                }
+
+                foreach (var tick in _logProjector.Tick(template, _maxLogSeq + 1))
+                {
+                    _logs.Enqueue(tick);
+                    if (tick.Seq > _maxLogSeq) _maxLogSeq = tick.Seq;
+                }
+            }
+
             var seq = byteOffset;
             foreach (var frame in _logs)
             {
@@ -242,7 +301,16 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                         _latestStatus = status;
                         break;
                     case LogFrame log:
-                        _logs.Enqueue(log);
+                        // 投影在锁外做会破坏顺序（多帧并发投影时 seq 会交叉），
+                        // 而且投影本身很轻（纯字符串处理，无 IO、无等待）——
+                        // 唯一的重活是适配器首次加载标签表，那件事在投影器构造时
+                        // 已经丢到后台线程去了。
+                        foreach (var projected in _logProjector?.Project(log) ?? new[] { log })
+                        {
+                            _logs.Enqueue(projected);
+                            if (projected.Seq > _maxLogSeq) _maxLogSeq = projected.Seq;
+                        }
+
                         while (_logs.Count > 4000) _logs.Dequeue();
                         break;
                     case StatsFrame stats:

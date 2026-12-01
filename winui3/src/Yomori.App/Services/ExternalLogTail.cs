@@ -56,24 +56,17 @@ public sealed class ExternalLogTail : IDisposable
     private const int MaxRecursiveFiles = 500;
 
     /// <summary>内容探针最多看多少行；到量仍未命中就放弃（显式线索缺失时才会走到这里）。</summary>
-    private const int AdapterProbeLimit = 32;
-
-    private readonly ExternalLogProjector _projector;
-    private readonly string _view;
+    private const int AdapterProbeLimit = ExternalLogPipeline.AdapterProbeLimit;
 
     /// <summary>
-    /// 逐脚本深度适配器；为 <c>null</c> 时整条链路与改造前逐行等价。
+    /// 行投影链路（P7 抽成 <see cref="ExternalLogPipeline"/>）。
     ///
-    /// <para>识别只在构造时做一次（显式线索），或在头 32 行内容探针命中时绑定一次；
-    /// 绑定后整份文件生命周期内不再切换 —— 通道里前后两种日志形态混着出现比不精简更难读。</para>
+    /// <para>抽出去的理由：主控侧要对 Rust 代理发来的原始行再投一次，
+    /// 两份实现迟早分叉（协议缺口 #5）。这里只保留"读文件 → 解出整行"的部分。</para>
     /// </summary>
-    private IExternalLogAdapter? _adapter;
+    private readonly ExternalLogPipeline _pipeline;
 
-    /// <summary>内容探针累积的原始行（最多 <see cref="AdapterProbeLimit"/> 条）。</summary>
-    private readonly List<string> _adapterProbeLines = new();
-
-    /// <summary>探针已结束（命中或到量）：不再累积行，也不再反复尝试识别。</summary>
-    private bool _adapterProbeDone;
+    private readonly string _view;
 
     private int _labelsLoading;
     private string? _currentFile;
@@ -107,11 +100,10 @@ public sealed class ExternalLogTail : IDisposable
         _view = ExternalLogViews.Normalize(view);
         _encodingMode = ExternalLogEncodings.Normalize(encodingName);
         // 显式线索命中就直接绑定，不再做内容探针（探针只是线索缺失时的兜底）。
-        _adapter = ExternalLogAdapterRegistry.Select(adapterHint);
-        _adapterProbeDone = _adapter is not null;
         // 族判定在"打开文件之前"做一次：MaaFW 归档的头几十行往往是外壳启动日志
         // （`[INFO][mxu_lib::commands::…]`），只在逐行流里判会把这些行当"不认识"原样放出来。
-        _projector = new ExternalLogProjector(LogLabelMap.Empty, ProbeMaafw()) { View = _view };
+        _pipeline = new ExternalLogPipeline(
+            _view, ProbeMaafw(), ExternalLogAdapterRegistry.Select(adapterHint));
         BeginLoadLabels(baseDirectory);
         try
         {
@@ -211,26 +203,10 @@ public sealed class ExternalLogTail : IDisposable
     public IReadOnlyList<ExternalLogLine> Drain(IReadOnlyList<string>? keywords) => Read(keywords, true);
 
     /// <summary>
-    /// 已适配脚本的关键字预处理：剔除**恰好是级别词**的关键字。
-    ///
-    /// <para>第三期实测：MaaFW 原始内核行里 `save_on_error` / `CloseErrorDialog` 会命中
-    /// 裸 `ERROR`，而「关键字命中绝不吞」会把整条英文长行以两行旧形态推上屏。
-    /// 已适配脚本的 ERR / WRN 由适配器自己必出，不依赖关键字；用户自定义的业务关键字
-    /// （`TaskChainError` / `SubTaskError` 等）一律保留。未适配族不受影响。</para>
+    /// 已适配脚本的关键字预处理（实现见 <see cref="ExternalLogPipeline.EffectiveKeywords"/>）。
     /// </summary>
-    private IReadOnlyList<string>? EffectiveKeywords(IReadOnlyList<string>? keywords)
-    {
-        if (_adapter is null || keywords is null || keywords.Count == 0) { return keywords; }
-        var kept = new List<string>(keywords.Count);
-        foreach (var keyword in keywords)
-        {
-            var word = (keyword ?? string.Empty).Trim();
-            if (word.Length == 0 || ExternalLogFilter.IsBareLevelWord(word)) { continue; }
-            kept.Add(keyword ?? string.Empty);
-        }
-
-        return kept;
-    }
+    private IReadOnlyList<string>? EffectiveKeywords(IReadOnlyList<string>? keywords) =>
+        _pipeline.EffectiveKeywords(keywords);
 
     private IReadOnlyList<ExternalLogLine> Read(IReadOnlyList<string>? keywords, bool final)
     {
@@ -624,124 +600,8 @@ public sealed class ExternalLogTail : IDisposable
         var line = ExternalLogFilter.Parse(raw, keywords, wasTruncated);
         if (line.Text.Length == 0) { return; }
 
-        // 原文视图不投影：用户要看原文时再套一层"重写"就自相矛盾了。
-        if (_view == ExternalLogViews.Raw)
-        {
-            result.Add(line);
-            return;
-        }
-
-        // 显式线索缺失时，用前 32 行做一次内容探针（字节时代就知道是哪家的日志最好，
-        // 但预设缺省也得能用）。探针期间的行已按粗略链路上屏，不做回溯改写 ——
-        // 前面那几行留在面板上不影响阅读，反倒是"重排历史"会让人找不到自己刚才看到的那条。
-        if (_adapter is null && !_adapterProbeDone)
-        {
-            _adapterProbeLines.Add(raw);
-            _adapter = ExternalLogAdapterRegistry.DetectByContent(_adapterProbeLines);
-            if (_adapter is not null || _adapterProbeLines.Count >= AdapterProbeLimit)
-            {
-                _adapterProbeDone = true;
-            }
-        }
-
-        // 未识别脚本：**这条链路一个字符都不改**，保证改造前后逐行一致。
-        if (_adapter is null)
-        {
-            // 投影必须发生在外部日志过滤器之后、截断之前 —— Parse 只做级别识别与规整，
-            // 真正的截断在 NormalizeLine 里，而它作用在投影文本上（投影文本本来就很短）。
-            var projection = _projector.Project(raw);
-            if (!projection.Emit) { return; }
-            if (projection.UseRaw)
-            {
-                result.Add(line);
-                return;
-            }
-
-            if (projection.PanelText.Length == 0 && projection.NodeText.Length == 0) { return; }
-
-            // Text 是"这个视图该显示的那一行"：节点视图下节点名才是内容，面板视图下 focus 才是内容。
-            var display = _view == ExternalLogViews.Node
-                ? (projection.NodeText.Length > 0 ? projection.NodeText : projection.PanelText)
-                : projection.PanelText;
-            result.Add(new ExternalLogLine
-            {
-                Text = display,
-                NodeText = projection.NodeText,
-                Kind = projection.Kind,
-                Level = line.Level,
-                KeywordHit = line.KeywordHit,
-            });
-            return;
-        }
-
-        // 已识别脚本：交给适配器决定这一行的形态。
-        var adapted = _adapter.Project(raw, Environment.TickCount64);
-
-        // fail-open：适配器不认识这一行，原样交给粗略链路（Compact 保持 false）。
-        if (adapted.UseRaw)
-        {
-            result.Add(line);
-            return;
-        }
-
-        if (!adapted.Emit)
-        {
-            // 关键字命中**绝不吞**，但已适配脚本不回到两行旧模板：MaaFW 内核原始行里
-            // `save_on_error` / `CloseErrorDialog` 这类技术词会命中宽泛的 `ERROR` 关键字，
-            // 第三期实测 124/124 条 Compact:false 行都含 error，整条英文长行以两行形态刷屏。
-            // 改用一条单行短句承载命中事实，原始行仍逐字进归档。
-            if (line.KeywordHit)
-            {
-                result.Add(new ExternalLogLine
-                {
-                    Text = "⚠ 关键字命中：" + ExternalLogFilter.FirstKeyword(raw, keywords),
-                    NodeText = raw,
-                    Raw = raw,
-                    Kind = ExternalLogKind.Warn,
-                    Level = line.Level is ExternalLogLevel.Warn or ExternalLogLevel.Error
-                        ? line.Level : ExternalLogLevel.Warn,
-                    KeywordHit = true,
-                    Compact = true,
-                    SourceTime = adapted.SourceTime,
-                });
-                return;
-            }
-
-            // 警告/错误行绝不吞：适配器的降噪规则针对的是过程噪声。
-            // 例外：适配器明确标记 MetaOnly 的结构 / 元数据行（BetterGI 头行只有类名、
-            // 没有消息体），它的语义已并入紧随的业务行，按级别强制放行只会推上一条空壳行。
-            if ((line.Level is ExternalLogLevel.Warn or ExternalLogLevel.Error) && !adapted.MetaOnly)
-            {
-                result.Add(line);
-            }
-
-            return;
-        }
-
-        if (adapted.PanelText.Length == 0 && adapted.NodeText.Length == 0) { return; }
-
-        // 面板档可能为空（节点档独有的行）：与现有投影链路保持一致，照样交出 ——
-        // 上屏侧按"Text 为空"决定不显示，但归档仍要拿到 NodeText，不能在这里就把行丢掉。
-        var adaptedDisplay = _view == ExternalLogViews.Node
-            ? (adapted.NodeText.Length > 0 ? adapted.NodeText : adapted.PanelText)
-            : adapted.PanelText;
-
-        // 级别前缀（[错误] / [警告]）不在这里加：深度适配的正文已经自带 ✗ / ⚠ 符号，
-        // 再加一层级别文字就重复了。NodeText 填原始行，归档因此仍与脚本自己的日志一致。
-        result.Add(new ExternalLogLine
-        {
-            Text = adaptedDisplay,
-            NodeText = adapted.NodeText,
-            Raw = raw,
-            Kind = adapted.Kind,
-            // BetterGI 这类脚本把级别写在头行、正文在下一行：适配器跨行合成后，
-            // 当前正文行的 Classify 恒为 Unknown。优先用适配器给出的真实级别，
-            // 否则界面的「只看错误」筛选器与 TRACE/DEBUG 归档闸都会错配。
-            Level = adapted.Level ?? line.Level,
-            KeywordHit = line.KeywordHit,
-            Compact = adapted.Compact,
-            SourceTime = adapted.SourceTime,
-        });
+        // 投影与适配在 ExternalLogPipeline 里（P7 抽出，主控侧共用同一份）。
+        _pipeline.Append(line, raw, keywords, result);
     }
 
     /// <summary>
@@ -755,47 +615,12 @@ public sealed class ExternalLogTail : IDisposable
     /// </summary>
     public IReadOnlyList<ExternalLogLine> Tick()
     {
-        var result = new List<ExternalLogLine>();
-        if (_disposed) { return result; }
-
-        var now = Environment.TickCount64;
-
-        if (_adapter is not null)
-        {
-            while (result.Count < MaxOutputLinesPerPoll)
-            {
-                var projection = _adapter.Tick(now);
-                if (projection is null) { break; }
-                if (projection.PanelText.Length == 0 && projection.NodeText.Length == 0) { continue; }
-
-                result.Add(new ExternalLogLine
-                {
-                    Text = projection.PanelText,
-                    NodeText = projection.NodeText,
-                    Kind = projection.Kind,
-                    Level = projection.Level ?? ExternalLogLevel.Info,
-                    Compact = true,
-                    SourceTime = projection.SourceTime,
-                });
-            }
-
-            return result;
-        }
-
-        var tick = _projector.Tick(now);
-        if (tick is null) { return result; }
-        result.Add(new ExternalLogLine
-        {
-            Text = tick.PanelText,
-            NodeText = tick.NodeText,
-            Kind = tick.Kind,
-            Level = ExternalLogLevel.Info,
-        });
-        return result;
+        if (_disposed) { return Array.Empty<ExternalLogLine>(); }
+        return _pipeline.Tick();
     }
 
     /// <summary>投影器的会话状态（顶部状态条：当前任务 / 已进节点数 / 失败数）。</summary>
-    public ExternalLogProjector Projector => _projector;
+    public ExternalLogProjector Projector => _pipeline.Projector;
 
     /// <summary>
     /// 后台装项目资源（entry → 中文任务名）：5 MB 级 JSON，绝不能挡在采集线程的启动路径上。
@@ -805,18 +630,13 @@ public sealed class ExternalLogTail : IDisposable
     {
         if (Interlocked.Exchange(ref _labelsLoading, 1) == 1) { return; }
         var directory = baseDirectory;
-        // 构造时捕获一次：适配器在整份文件生命周期内只绑定一次，
-        // 这里拿局部引用即可，不必与内容探针期的 _adapter 写入抢锁。
-        var labelAware = _adapter as IExternalLogLabelAware;
         _ = Task.Run(() =>
         {
             try
             {
-                var map = LogLabelStore.Get(directory);
-                _projector.SetLabels(map);
-                // 已适配族（目前只有 MaaEnd）也要拿中文任务名 / 节点名：
-                // 它不再走投影器，缺了这张表界面上就只剩英文 entry。
-                labelAware?.SetLabels(map);
+                // 投影器与已识别适配器各要一份（MaaEnd 这类不走投影器，只给投影器
+                // 会让界面上只剩英文 entry）—— 这件事由 pipeline 统一做。
+                _pipeline.SetLabels(LogLabelStore.Get(directory));
             }
             catch (Exception)
             {

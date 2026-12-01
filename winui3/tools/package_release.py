@@ -251,7 +251,13 @@ def _prune_unused(app_dir: Path) -> tuple[int, int]:
 
 # ---------------------------------------------------------------- 自检
 
-def _verify(app_dir: Path, *, require_dotnet_runtime: bool, agent_included: bool = False) -> None:
+def _verify(
+    app_dir: Path,
+    *,
+    require_dotnet_runtime: bool,
+    agent_included: bool = False,
+    rust_agent_included: bool = False,
+) -> None:
     """关键文件自检：缺任何一个都算打包失败。"""
     problems: list[str] = []
 
@@ -312,10 +318,26 @@ def _verify(app_dir: Path, *, require_dotnet_runtime: bool, agent_included: bool
                 + "（代理是纯后台进程，这些它一次都用不到，只会让每台目标机多占上百 MB）"
             )
 
+    # Rust 代理载荷（agent-rust\ 子目录，P7）。两套实现并存，随包可以只带 .NET 那份，
+    # 但**给了 --agent-rust-dir 就必须是单文件形态**：
+    #   · 缺 exe → 部署 rust 时直接失败（DeployAgent 刻意不回退，避免"以为切了其实没切"）；
+    #   · 多出 dll → 说明它不是静态 CRT 的单文件产物（那是 Release 的构建约束，
+    #     见 agent-rs/Cargo.toml 的 profile 段），随包发出去会让目标机多出一堆无用文件，
+    #     更糟的是会让人以为"Rust 版也是托管程序"。
+    if rust_agent_included:
+        need("agent-rust/Yomori.Agent.exe", "Rust 会话代理主程序")
+        stray = sorted(
+            p.name for p in (app_dir / "agent-rust").glob("*.dll")
+        )
+        if stray:
+            problems.append(
+                "agent-rust/ 里出现了 dll：" + "、".join(stray)
+                + "（Rust 载荷应为静态 CRT 单文件，出现 dll 说明构建方式变了）"
+            )
+
     # 第三方组件与许可声明。FreeRDP / WinPR / OpenSSL 都是 Apache-2.0，§4 要求分发时
     # 随附许可证副本 —— 这个文件缺了就是不合规的包，按硬性缺失处理（与"跑不起来"同级）。
     need("THIRD-PARTY-NOTICES.txt", "第三方组件与许可声明（Apache-2.0 要求随包分发）")
-
     # 本程序自己的许可证：GPL-3.0 §1 要求「随目标代码分发本许可证副本」。
     # 与上面那份同为硬性缺失 —— 少了它，这个包在合规上与"跑不起来"同级。
     need("LICENSE.txt", "本程序许可证全文（GPL-3.0 要求随包分发）")
@@ -414,6 +436,7 @@ Yomori · WinUI 3 版
 目录约定：
   Yomori.exe       主控端（界面）
   agent/           会话代理载荷（目标账户登录后跑的就是它；纯后台，无界面）
+  agent-rust/      同一件事的 Rust 实现（单文件，只在 config.json 的 agent_impl=rust 时用）
   assets/          应用图标等资源（删掉会导致程序找不到自己的根目录）
   logs/            运行日志（首次运行后生成）
   runtime_stats/   耗时统计（首次运行后生成）
@@ -562,6 +585,12 @@ def main(argv: list[str] | None = None) -> int:
         help="会话代理的 dotnet publish 输出（src/Yomori.Agent），会铺到 <app>/agent；"
         "不给则包里没有代理载荷，安装版部署远程通道会失败",
     )
+    parser.add_argument(
+        "--agent-rust-dir",
+        default=None,
+        help="Rust 代理的 cargo build --release 产物目录（agent-rs/target/release），"
+        "会铺到 <app>/agent-rust；只有 config.json 的 agent_impl=rust 才用它",
+    )
     parser.add_argument("--out", required=True, help="输出目录（会生成 <out>/app 与 <out>/<name>.zip）")
     parser.add_argument("--name", required=True, help="ZIP 文件名（不含扩展名）")
     parser.add_argument("--version", default="0.0.0", help="写进说明文件的版本号")
@@ -593,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     build_dir = Path(args.build_dir).resolve()
     publish_dir = Path(args.publish_dir).resolve() if args.publish_dir else None
     agent_dir = Path(args.agent_dir).resolve() if args.agent_dir else None
+    agent_rust_dir = Path(args.agent_rust_dir).resolve() if args.agent_rust_dir else None
     assets_dir = Path(args.assets).resolve()
     out_dir = Path(args.out).resolve()
     app_dir = out_dir / "app"
@@ -628,6 +658,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"publish 输出目录不存在：{publish_dir}")
     if agent_dir is not None and not agent_dir.is_dir():
         raise SystemExit(f"代理发布目录不存在：{agent_dir}")
+
+    if agent_rust_dir is not None and not agent_rust_dir.is_dir():
+        raise SystemExit(f"Rust 代理产物目录不存在：{agent_rust_dir}")
 
     if app_dir.exists():
         shutil.rmtree(app_dir)
@@ -667,6 +700,16 @@ def main(argv: list[str] | None = None) -> int:
     if agent_dir is not None:
         copied += _copy_tree(agent_dir, app_dir / "agent", skip_junk=False)
 
+    # Rust 代理载荷：cargo build --release 的产物目录里只有一个 exe（静态 CRT）。
+    # 只搬 exe，别把 target/release 下的 .pdb / .d / incremental 目录一起带走。
+    if agent_rust_dir is not None:
+        rust_exe = agent_rust_dir / "Yomori.Agent.exe"
+        if not rust_exe.exists():
+            raise SystemExit(f"Rust 代理产物里没有 Yomori.Agent.exe：{agent_rust_dir}")
+        (app_dir / "agent-rust").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(rust_exe, app_dir / "agent-rust" / rust_exe.name)
+        copied += 1
+
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
 
@@ -689,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
         app_dir,
         require_dotnet_runtime=publish_dir is not None,
         agent_included=agent_dir is not None,
+        rust_agent_included=agent_rust_dir is not None,
     )
     _verify_native_runtime(
         app_dir,

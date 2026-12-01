@@ -79,17 +79,32 @@ public static class AgentAutoDeploy
     {
         lines.Add("账户：" + Environment.UserName);
         lines.Add("程序目录：" + AppPaths.BaseDir);
-        var shippedExe = Path.Combine(RdpSessionService.ShippedAgentDir, RdpSessionService.AgentExeName);
+
+        // 装的是哪一套由 config.json 决定（P7）。读不到配置时按默认（.NET）走 ——
+        // 安装期刚覆盖完文件，配置可能还没被写过，那不是错误。
+        var impl = ReadConfiguredImpl();
+        lines.Add("代理实现：" + AgentImpls.Display(impl) + $"（agent_impl={impl}）");
+
+        var shippedExe = Path.Combine(
+            RdpSessionService.ShippedAgentDirFor(impl), RdpSessionService.AgentExeName);
         lines.Add("代理载荷：" + shippedExe);
 
-        // 版本号是「要不要替换代理」的唯一判据（2026-10-30）：代理端自己有版本，
-        // 没动过就不该因为主程序发版而重铺一遍。判据读不出来时按「需要替换」处理。
+        // 版本号是「要不要替换代理」的判据（2026-10-30）：代理端自己有版本，
+        // 没动过就不该因为主程序发版而重铺一遍。Rust 载荷没有 VERSIONINFO，
+        // 判据换成整文件哈希，所以这里也不该硬读版本号。
         var shippedVersion = RdpSessionService.ReadAgentExeVersion(shippedExe);
         var deployedVersion = ReadDeployedVersion();
-        lines.Add("代理版本（随包）：" + (shippedVersion.Length > 0 ? shippedVersion : "未知（载荷缺失或无版本号）"));
-        if (deployedVersion.Length > 0)
+        if (AgentImpls.IsRust(impl))
         {
-            lines.Add("代理版本（已部署）：" + deployedVersion);
+            lines.Add("替换判据：整文件 SHA-256（Rust 载荷无文件版本资源）");
+        }
+        else
+        {
+            lines.Add("代理版本（随包）：" + (shippedVersion.Length > 0 ? shippedVersion : "未知（载荷缺失或无版本号）"));
+            if (deployedVersion.Length > 0)
+            {
+                lines.Add("代理版本（已部署）：" + deployedVersion);
+            }
         }
 
         // 写 ProgramData 与公共启动目录都要管理员。安装器本身是提权的，
@@ -100,13 +115,15 @@ public static class AgentAutoDeploy
             return ExitNotElevated;
         }
 
-        if (RdpSessionService.IsAgentDeployed() && RdpSessionService.IsAgentPayloadCurrent())
+        if (RdpSessionService.IsAgentDeployed() && RdpSessionService.IsAgentPayloadCurrent(impl))
         {
-            lines.Add($"已部署且代理版本一致（{shippedVersion}），不替换。");
+            lines.Add(AgentImpls.IsRust(impl)
+                ? "已部署且载荷字节一致，不替换。"
+                : $"已部署且代理版本一致（{shippedVersion}），不替换。");
             return ExitOk;
         }
 
-        if (shippedVersion.Length > 0)
+        if (!AgentImpls.IsRust(impl) && shippedVersion.Length > 0)
         {
             lines.Add(deployedVersion.Length > 0
                 ? $"代理版本 {deployedVersion} → {shippedVersion}，需要替换。"
@@ -120,7 +137,7 @@ public static class AgentAutoDeploy
             return ExitAgentBusy;
         }
 
-        if (!RdpSessionService.AutoDeployForInstall(out var message))
+        if (!RdpSessionService.AutoDeployForInstall(out var message, impl))
         {
             foreach (var line in Split(message))
             {
@@ -136,6 +153,27 @@ public static class AgentAutoDeploy
         }
 
         return ExitOk;
+    }
+
+    /// <summary>
+    /// 从 config.json 读「部署哪一套实现」。读不出来（文件不存在 / 解析失败 / 键缺失）
+    /// 一律按默认 .NET 处理 —— 安装期这个文件可能还没被写过，那不是错误。
+    ///
+    /// <para>只读 <c>rdp.agent_impl</c> 一个字段，但走完整的 <see cref="ConfigManager.Load"/>：
+    /// 单独手写 JSON 解析等于把"旧键迁移 + Sanitize 归一"抄一遍，抄漏的那天
+    /// 就会出现"程序里看到是 rust、安装器却铺了 dotnet"。</para>
+    /// </summary>
+    private static string ReadConfiguredImpl()
+    {
+        try
+        {
+            var config = new ConfigManager(AppPaths.ConfigPath).Load();
+            return AgentImpls.Normalize(config.Rdp.AgentImpl);
+        }
+        catch
+        {
+            return AgentImpls.Default;
+        }
     }
 
     /// <summary>

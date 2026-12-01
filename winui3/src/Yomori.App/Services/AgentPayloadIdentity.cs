@@ -16,6 +16,11 @@ namespace Yomori.Services;
 /// 因为现在有两种载荷 —— 精简代理 <c>Yomori.Agent.exe</c>（Yomori.Agent.dll）
 /// 与全量副本 <c>Yomori.exe</c>（Yomori.dll）—— 写死名字会让其中一种永远判不等，
 /// 结果每次部署都全量重铺一遍。</para>
+///
+/// <para>【Rust 载荷（P7）】<c>agent-rust\</c> 里只有一个 exe：静态 CRT、没有托管程序集，
+/// 上述三件套根本不存在。所以「源目录有没有 <c>&lt;主名&gt;.dll</c>」就是两种载荷的天然分界，
+/// 判据自动切换成**整文件 SHA-256**，不需要调用方再传一个"是不是单文件"的开关
+/// （传开关就有漏传的可能，漏传的表现是"每次都全量重铺"或"改了却不更新"）。</para>
 /// </summary>
 public static class AgentPayloadIdentity
 {
@@ -31,6 +36,12 @@ public static class AgentPayloadIdentity
             var sourceDir = Path.GetDirectoryName(sourceExe)!;
             var targetDir = Path.GetDirectoryName(targetExe)!;
             var stem = Path.GetFileNameWithoutExtension(sourceExe);
+
+            // 单文件载荷（Rust）：没有托管程序集，只能整文件比。
+            if (!File.Exists(Path.Combine(sourceDir, stem + ".dll")))
+            {
+                return SameFile(sourceExe, targetExe);
+            }
 
             var required = new List<string>
             {
@@ -48,23 +59,7 @@ public static class AgentPayloadIdentity
 
             foreach (var name in required)
             {
-                var source = Path.Combine(sourceDir, name);
-                var target = Path.Combine(targetDir, name);
-
-                if (!File.Exists(source) || !File.Exists(target))
-                {
-                    return false;
-                }
-
-                if (new FileInfo(source).Length != new FileInfo(target).Length)
-                {
-                    return false;
-                }
-
-                using var a = File.OpenRead(source);
-                using var b = File.OpenRead(target);
-
-                if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(a), SHA256.HashData(b)))
+                if (!SameFile(Path.Combine(sourceDir, name), Path.Combine(targetDir, name)))
                 {
                     return false;
                 }
@@ -77,5 +72,23 @@ public static class AgentPayloadIdentity
             // Unverifiable copies must not be reported as current.
             return false;
         }
+    }
+
+    /// <summary>两个文件长度相同且 SHA-256 一致。任一不存在、读不出都算不一致。</summary>
+    private static bool SameFile(string source, string target)
+    {
+        if (!File.Exists(source) || !File.Exists(target))
+        {
+            return false;
+        }
+
+        if (new FileInfo(source).Length != new FileInfo(target).Length)
+        {
+            return false;
+        }
+
+        using var a = File.OpenRead(source);
+        using var b = File.OpenRead(target);
+        return CryptographicOperations.FixedTimeEquals(SHA256.HashData(a), SHA256.HashData(b));
     }
 }
