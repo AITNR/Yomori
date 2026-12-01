@@ -170,6 +170,13 @@ Source: "{#SrcDir}\agent\*"; DestDir: "{app}\agent"; Flags: recursesubdirs creat
 ; --deploy-agent 按整文件哈希判（见 RdpSessionService.IsAgentPayloadCurrent）。
 Source: "{#SrcDir}\agent-rust\Yomori.Agent.exe"; DestDir: "{app}\agent-rust"; Flags: ignoreversion
 
+; GUI 操作录制 / 回放脚本（2026-12-01）：装到公共目录，代理在目标会话里以脚本任务
+; 调用它们。录的是控件身份（ControlType + Name + AutomationId + 同名序号）而不是
+; 屏幕坐标，换分辨率 / DPI / 窗口位置后回放仍能命中原控件。
+; 来源用本脚本所在目录（tools\）的相对路径 —— 它们不随主控 publish 产物走。
+Source: "GuiRecord.ps1"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+Source: "GuiReplay.ps1"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+
 ; UU 远程修复载荷（uu_session_fix.dll）——**刻意不放进普通 [Files] 条目**。
 ;
 ; 这个 DLL 在「UU 远程修复」开启时会被注入 `GameViewerService`（SYSTEM 常驻服务）。
@@ -219,6 +226,9 @@ Type: files; Name: "{commonstartup}\雪乃酱 RDP 会话代理.lnk"
 Type: files; Name: "{commonstartup}\YukinoChan RDP 会话代理.lnk"
 Type: filesandordirs; Name: "{commonappdata}\Yomori\agent"
 Type: filesandordirs; Name: "{commonappdata}\Yomori\agent_b"
+; GUI 录制 / 回放脚本是安装时落盘的程序文件，不是用户的录制数据 ——
+; 用户录的 JSON 也在这个目录下，卸载时一并清掉（避免留下一堆指向旧控件的配置）。
+Type: filesandordirs; Name: "{commonappdata}\Yomori\gui"
 ; P7：Rust 载荷（{app}\agent-rust\）与它部署出的副本同属"安装时产生、不归用户"的东西。
 Type: filesandordirs; Name: "{app}\agent-rust"
 

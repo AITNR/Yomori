@@ -357,3 +357,22 @@ YomoriAgent_<账户名>_<通道 id>
 - **陷阱**：新加一条跑脚本的冒烟用例时，别把它插在按秒计时的用例中间 ——
   任务的监控静默期是 15 秒，会把后面的"进入 running / 终态"断言全推歪。
   放在整组最后，并等它回到 `done` 再结束。
+
+### 11.4 GUI 操作录制 / 回放（`tools/GuiRecord.ps1` / `tools/GuiReplay.ps1`）
+
+有些第三方 GUI 程序（典型：按键精灵编译出来的脚本，如 TRRAS.exe）启动后不会自动执行，
+必须在界面里选脚本、点“运行”。这种“手动操控”没法用命令行参数代替，也不能由主控端代劳 ——
+主控和目标会话是两个会话，注入键鼠到不了那边。**做这件事的必须是目标会话里的代理**。
+
+所以提供一对在代理侧以脚本任务运行的 PowerShell：
+
+- `GuiRecord.ps1`：轮询鼠标/按键，按下时用 UI Automation 解析光标下的控件，
+  记录**从顶层窗口到该控件的路径**（`ControlType + Name + AutomationId + 同名序号`）、
+  相对窗口的百分比坐标兜底、以及相对上一步的毫秒间隔。`Ctrl+Shift+F12` 结束录制并写 JSON。
+- `GuiReplay.ps1`：读 JSON，按路径逐层重新找控件，优先 `Invoke / Select / Toggle / ExpandCollapse`；
+  找不到才退回百分比坐标点击（日志里打 `[fallback]`）。按键用 `keybd_event` 原样重放。
+
+为什么不用绝对坐标：分辨率、DPI 缩放、窗口位置一变就全点错；控件身份与这些无关。
+为什么还要留百分比兜底：自绘控件 UIA 看不到，只能按窗口内相对位置点。
+
+这两个脚本随安装器放到 `%ProgramData%\Yomori\gui\`（见 `installer.iss` 的 [Files] 段）。
