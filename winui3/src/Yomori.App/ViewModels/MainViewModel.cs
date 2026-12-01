@@ -43,6 +43,15 @@ public sealed class MainViewModel : ObservableObject
 {
     private const int MaxLogLines = 4000;
 
+    /// <summary>
+    /// 点「开始执行」后等代理上线的最长时间（秒）。超时即判本轮失败。
+    ///
+    /// <para>为什么是 45 秒而不是配置里的 <c>connect_timeout_seconds</c>：那个值是等
+    /// **远程桌面会话**建立的（要留给凭据、登录、桌面初始化），而这里等的是"会话里那个常驻代理
+    /// 回连主控端口"。登录自启任务把它拉起来通常在几秒内，45 秒足够且不会让人干等。</para>
+    /// </summary>
+    private const int AgentOnlineTimeoutSeconds = 45;
+
     /// <summary>内嵌画面诊断行的标签。带它的行默认不进「运行日志」页（见 <see cref="ShouldShowLogLine"/>）。</summary>
     private const string EmbedLogTag = "[embed]";
 
@@ -7196,20 +7205,11 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
-        // 去掉离线投递：任务本来就要求目标会话的代理在线。
-        // "代理进程在跑但没连上"与"没启动"在这里是同一种拦法，日志里用端口区分。
-        if (!_agentSessions.IsOnline(channel))
-        {
-            var port = channel.AgentPort;
-            AppendLog($"[通道：{tag}] 开跑前闸门拦下：代理未连接（{host} / {user}，端口 {port}）。");
-            _ = DialogHelper.ShowMessageAsync("代理未连接",
-                $"通道「{tag}」的目标会话代理未连接，本轮不下发任何指令。\n\n" +
-                "请确认目标账户已登录、代理已启动并完成身份认证；" +
-                "若改过 RDP 密码，请重新保存凭据以刷新代理密钥。\n\n" +
-                $"主控监听端口：{port}。");
-            return false;
-        }
-
+        // 【2026-12-01 用户要求】开跑前**不再**因为"代理没连上"弹窗拦下。
+        // 那个弹窗把"还没连"当成"没部署"，用户还得自己再点一次「连接本通道」；
+        // 而连接通道本身就会把代理拉起来（登录自启任务）。
+        // 现在的行为：直接连通道 → 等代理上线（最多 AgentOnlineTimeoutSeconds 秒）→ 才下发。
+        // 超时才算失败，失败结论在 RunChannelAsync 里给（那里能写状态与完整排查提示）。
         return true;
     }
 
@@ -7394,6 +7394,46 @@ public sealed class MainViewModel : ObservableObject
             AppendLog($"[通道：{tag}] [等待] 连接前等待结束，开始下发指令。");
         }
 
+        // 【点开始执行 = 直接连通道 → 等代理上线】2026-12-01 用户要求。
+        // 代理没连上时不再弹窗拦下（见 ValidateChannel 末尾的说明），而是先把通道连起来，
+        // 再等它上线；超过 AgentOnlineTimeoutSeconds 秒才判失败。
+        // 顺序必须是"先连后发"：代理只认已经建立的会话，指令写早了根本送不到（WriteCommand 会直接失败）。
+        var preConnected = false;
+        if (!_agentSessions.IsOnline(channel))
+        {
+            session.SetStatusText("正在连接通道…");
+            MirrorSessionIfActive(session);
+            AppendLog($"[通道：{tag}] 代理还没连上：先连接通道，最多等 {AgentOnlineTimeoutSeconds} 秒。");
+
+            // 走「连接本通道」按钮同一条路径（mstscax / 内嵌 / mstsc 三种模式都由它分派），
+            // 已经连上的会自己复用，不会重复建会话。
+            ConnectChannelSurfaceNow(channel.Id);
+
+            if (!await WaitForAgentOnlineAsync(channel, tag, AgentOnlineTimeoutSeconds))
+            {
+                session.SetStatusText($"失败：{AgentOnlineTimeoutSeconds} 秒内代理未连接");
+                MirrorSessionIfActive(session);
+                AppendLog($"[通道：{tag}] ✗ 失败：连接通道后 {AgentOnlineTimeoutSeconds} 秒内仍未等到代理上线，本轮不下发任务。");
+                AppendLog($"[通道：{tag}] 排查：① 目标账户是否真的登录了（会话列表里能看到它吗）；"
+                    + "② 登录自启任务是否在（任务计划程序里的 YomoriAgent_…）；"
+                    + "③ 改过 RDP 密码的话，重新保存凭据以刷新代理密钥。");
+
+                // 账户本来就登录着时，登录自启任务不会重跑，代理也就不会出现 ——
+                // 唯一正解是"注销目标账户 → 重新连接"，把这条可操作的路直接摆出来。
+                if (isLocal)
+                {
+                    _ = PromptLogoffAndReconnectAsync(user);
+                }
+
+                session.MarkCompletionReported();
+                FinishRunPart();
+                return;
+            }
+
+            AppendLog($"[通道：{tag}] 代理已连接，继续下发指令。");
+            preConnected = true;
+        }
+
         var command = new RdpCommand
         {
             Tasks = tasks.Select(t => (TaskConfig)t.Clone()).ToList(),
@@ -7453,7 +7493,9 @@ public sealed class MainViewModel : ObservableObject
         // 已连上的通道直接复用，未连的才新建（原生侧上限 YCN_MAX_SESSIONS = 8，与并发上限一致）。
         var usesEmbedded = IsEmbeddedMode && !HasSurface(channel.Id);
         var reuseEmbedded = IsEmbeddedMode && HasSurface(channel.Id);
-        var usesMstscax = IsMstscaxMode;
+        // 开跑前已经连过（代理都上线了）就别再连一次：mstscax 模式下重复 StartMstscaxChannel
+        // 会重建连接，画面会闪一下；mstsc 模式还会多开一个窗口。
+        var usesMstscax = IsMstscaxMode && !preConnected;
 
         if (reuseEmbedded)
         {
@@ -7494,7 +7536,7 @@ public sealed class MainViewModel : ObservableObject
             }
             AppendChannelLog(session, "mstscax ActiveX 远程桌面已嵌入本通道页，可直接操作。");
         }
-        else
+        else if (!preConnected)
         {
             // 用系统自带的远程桌面（mstsc）打开独立窗口。
             // .rdp 文件名带通道 id —— 否则两条通道会互相覆盖同一份会话文件。
@@ -7521,6 +7563,11 @@ public sealed class MainViewModel : ObservableObject
                 AppendLog($"[通道：{tag}] 提示：远程目标需要一个双方都能读写的共享目录来传递指令与进度，Agent 会在对方机器上自动接管任务。");
             }
         }
+        else
+        {
+            // 开跑前已经连过、代理也确认在线了：本轮直接复用，不再重复建连。
+            AppendChannelLog(session, "通道已连接、代理已上线（开跑前已确认），本轮直接复用。");
+        }
 
         IsRdpBusy = true;
         MirrorSessionIfActive(session);
@@ -7528,6 +7575,45 @@ public sealed class MainViewModel : ObservableObject
         await WaitForChannelReadyAsync(session, isLocal, hasReusableSession, reusableSession);
 
         RefreshRdpReadiness();
+    }
+
+    /// <summary>
+    /// 等某条通道的代理连上（点「开始执行」后的默认路径）。
+    ///
+    /// <para>判据只用会话层探针 <see cref="_agentSessions"/>.IsOnline —— 与开跑前那道
+    /// 旧闸门同一个信号源，只是从"立即判死"改成"给 45 秒"。桥里的 status.json 在
+    /// TCP 迁移后不再更新，绝不能拿它当判据（会把在线的代理判成离线）。</para>
+    /// </summary>
+    /// <returns>true = 已连上；false = 超时或用户点了停止。</returns>
+    private async Task<bool> WaitForAgentOnlineAsync(RdpChannel channel, string tag, int seconds)
+    {
+        var deadline = DateTimeOffset.Now.AddSeconds(seconds);
+        var nextNote = DateTimeOffset.Now.AddSeconds(15);
+
+        while (DateTimeOffset.Now < deadline)
+        {
+            if (_agentSessions.IsOnline(channel))
+            {
+                return true;
+            }
+
+            if (_runStoppedOrError)
+            {
+                AppendLog($"[通道：{tag}] 已请求停止，不再等待代理上线。");
+                return false;
+            }
+
+            if (DateTimeOffset.Now >= nextNote)
+            {
+                nextNote = DateTimeOffset.Now.AddSeconds(15);
+                var left = Math.Max(0, (int)(deadline - DateTimeOffset.Now).TotalSeconds);
+                AppendLog($"[通道：{tag}] 还在等代理上线（剩余约 {left} 秒）…");
+            }
+
+            await Task.Delay(500);
+        }
+
+        return _agentSessions.IsOnline(channel);
     }
 
     /// <summary>
