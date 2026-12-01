@@ -1,4 +1,4 @@
-// Yomori 会话代理（Rust 3.0.1）。
+// Yomori 会话代理（Rust 3.0.2）。
 // 启动参数：--agent [--connect:host:port]。缺参数写 startup_error.log 后退出，
 // 绝不退化成"无连接运行"（P0.5b 已对 .NET 代理定过同一条纪律）。
 
@@ -68,7 +68,7 @@ fn main() {
         .and_then(|path| path.parent().map(|parent| parent.to_string_lossy().to_string()))
         .unwrap_or_else(|| "(未知)".to_string());
     log.line(&format!(
-        "代理启动：rust 3.0.1，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
+        "代理启动：rust 3.0.2，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
         integrity::describe()));
 
     let key_path = secret::key_path(&user);
@@ -93,7 +93,7 @@ fn main() {
         key_path,
         slug,
         user,
-        version: "3.0.1",
+        version: "3.0.2",
         integrity,
     }, log);
 }

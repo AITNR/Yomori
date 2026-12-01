@@ -7,16 +7,18 @@
 //   4. 异常 ≠ 停止：停止路径不能把整轮写成"异常"。
 
 use crate::log::AgentLog;
+use crate::logtail::{EncodingMode, LogTail, TailConfig};
 use crate::monitor::{self, MonitorSpec};
 use crate::proc::{self, ProcessOwner, SnapshotEntry};
 use crate::proto::{CandidateProcess, Frame, TaskEvent};
 use crate::shot;
 use crate::stats::StatsRecorder;
 use crate::task::{self, concurrent_policy, finish_mode, timeout_action, wait_mode, TaskSpec};
+use crate::text::{archive_verbose, should_archive, Level};
 use crate::time;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -159,7 +161,6 @@ struct ExecState {
     had_error: bool,
     session_finish: &'static str,
     /// `log` 帧的自增序号。P5 接实时日志时用（外部日志抽水 → log 帧）。
-    #[allow(dead_code)]
     live_log_seq: i64,
     /// 上次回传脉搏时的秒数；任务切换时归零。
     pulse_second: i32,
@@ -168,6 +169,14 @@ struct ExecState {
 }
 
 // ---------------- Runner ----------------
+
+/// 一个任务的外部日志抽水器。`token` 用来在任务结束时精确摘掉自己那一个
+/// （并发组里同时有好几个，按任务名摘会误伤同名的另一条）。
+struct TailEntry {
+    token: u64,
+    task: String,
+    tail: LogTail,
+}
 
 pub struct Runner {
     config: RunnerConfig,
@@ -178,6 +187,10 @@ pub struct Runner {
     /// 超时截图落盘目录（`<日志根>\screenshots`）。
     shot_dir: PathBuf,
     state: Mutex<ExecState>,
+    /// 本轮正在跟的外部日志（每条带实时日志的任务一个）。
+    tails: Mutex<Vec<TailEntry>>,
+    /// 抽水器令牌自增源。
+    tail_token: AtomicU64,
     /// 最近一帧 status 的副本，跨会话保留（挂在 `Shared` 上）。
     ///
     /// 为什么要单独存一份而不是重连时现算：Runner 是**每轮指令新建**的，
@@ -204,11 +217,139 @@ impl Runner {
             stats,
             shot_dir,
             state: Mutex::new(ExecState::default()),
+            tails: Mutex::new(Vec::new()),
+            tail_token: AtomicU64::new(0),
             status_cache,
         })
     }
 
     pub fn stop_flag(&self) -> Arc<StopFlag> { Arc::clone(&self.stop) }
+
+    // ---------------- 外部日志抽水（实时日志） ----------------
+
+    /// 给一个启用了实时日志的任务建抽水器。返回令牌（没建就是 `None`）。
+    ///
+    /// 为什么不是"每轮指令一个抽水器"：每条任务的日志路径 / 通配符 / 编码都可能不同，
+    /// 关键字也是任务级的（命中判定要用各自那一份）。所以一条任务一个 `LogTail`。
+    fn start_log_tail(&self, task: &TaskSpec) -> Option<u64> {
+        if !task.external_log_enabled {
+            return None;
+        }
+
+        let root = task.external_log_path.trim();
+        if root.is_empty() {
+            self.log(&format!(
+                "任务「{}」启用了实时日志，但没有配日志路径 —— 本次不采集（面板上不会出现这个任务的日志）。",
+                task.display_name()));
+            return None;
+        }
+
+        let config = TailConfig {
+            root: root.to_string(),
+            pattern: task.external_log_pattern.trim().to_string(),
+            encoding: EncodingMode::parse(&task.external_log_encoding),
+            follow_tail: task.external_log_follow_tail,
+            recursive: task.external_log_recursive,
+            keywords: task.external_log_keywords.clone(),
+        };
+
+        let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
+        let task_name = task.display_name();
+        self.log(&format!("实时日志：开始跟踪 {root}（任务「{task_name}」）。"));
+        if let Ok(mut tails) = self.tails.lock() {
+            tails.push(TailEntry { token, task: task_name, tail: LogTail::new(config) });
+        }
+
+        Some(token)
+    }
+
+    /// 摘掉某个任务的抽水器（任务结束 / 停止 / 出错都要摘，否则下一条任务
+    /// 会把上一条的文件继续读下去，面板上就会出现"两个任务的日志交织"）。
+    fn stop_log_tail(&self, token: Option<u64>) {
+        let Some(token) = token else {
+            return;
+        };
+        if let Ok(mut tails) = self.tails.lock() {
+            if let Some(position) = tails.iter().position(|entry| entry.token == token) {
+                let entry = tails.remove(position);
+                self.log(&format!("实时日志：停止跟踪 {}（任务「{}」）。", entry.tail.current_file().unwrap_or("(未知文件)"), entry.task));
+            }
+        }
+    }
+
+    /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
+    fn pump_logs(&self) {
+        let mut batch: Vec<(String, crate::logtail::Line)> = Vec::new();
+        {
+            let mut tails = match self.tails.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            for entry in tails.iter_mut() {
+                for line in entry.tail.poll() {
+                    // 与 C# 的 ExternalLogFilter.ShouldArchive 同一条闸门：TRACE/DEBUG 默认不上屏
+                    // （它们既占带宽又淹没人看的部分），排障时用 YOMORI_EXTERNAL_LOG_VERBOSE=1 打开。
+                    if !should_archive(line.level, archive_verbose()) {
+                        continue;
+                    }
+                    if line.text.is_empty() {
+                        continue;
+                    }
+                    batch.push((entry.task.clone(), line));
+                }
+            }
+        }
+
+        if batch.is_empty() {
+            return;
+        }
+
+        for (task_name, line) in batch {
+            let seq = {
+                let mut state = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                state.live_log_seq += 1;
+                state.live_log_seq
+            };
+
+            // message 必须是**原始行**：主控侧的 AgentLogProjector 会拿它再解析一次
+            // （级别前缀、关键字、逐脚本适配器都在那一步做）。这里预先加工会让两边口径分叉。
+            let frame = Frame::Log {
+                id: self.config.command_id.clone(),
+                seq,
+                time: time::now_hhmmss(),
+                task_name,
+                message: line.text,
+                level: line.level.as_str().to_string(),
+                is_abnormal: line.level == Level::Error,
+                compact: false,
+                kind: String::new(),
+            };
+            let _ = self.tx.send(frame);
+        }
+    }
+
+    /// 起一条抽水线程，跑到本轮结束为止。
+    ///
+    /// 节拍 250 ms 与 C# 代理的 `_liveLogTimer` 一致：更慢会让人以为"日志不动了"，
+    /// 更快只是空转（脚本写盘的突发间隔通常就是几百毫秒）。
+    fn spawn_log_pump(self: &Arc<Self>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let alive = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&alive);
+        let runner = Arc::clone(self);
+        let handle = std::thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                runner.pump_logs();
+            }
+            // 收尾再抽一次：最后几行往往就是"任务为什么结束"的答案。
+            runner.pump_logs();
+        });
+
+        (alive, handle)
+    }
 
     // ---------------- 状态与日志 ----------------
 
@@ -361,7 +502,11 @@ impl Runner {
     /// 为什么统计放在最外层而不是各分支里：统计是"这轮跑了多久"的副产品，
     /// 停止、异常、一条任务都没跑，这三种情况主控同样需要看到已有数据。
     pub fn run(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
+        // 抽水线程与本轮同生命周期：任务跑完就停，绝不把 Arc<Runner> 带进下一条指令。
+        let (alive, pump) = self.spawn_log_pump();
         let summary = self.run_inner(tasks);
+        alive.store(false, Ordering::Relaxed);
+        let _ = pump.join();
         self.publish_stats();
         summary
     }
@@ -441,7 +586,9 @@ impl Runner {
                 self.raise_status("运行中");
                 self.raise_elapsed(0);
 
+                let token = self.start_log_tail(task);
                 let outcome = self.run_one_task(task, index as i32 + 1, total);
+                self.stop_log_tail(token);
                 index += 1;
 
                 if outcome != RunOutcome::Continue {
@@ -543,7 +690,9 @@ impl Runner {
             let index = start_index + offset as i32;
 
             handles.push(std::thread::spawn(move || {
+                let token = runner.start_log_tail(&task);
                 let outcome = runner.run_one_task(&task, index, total);
+                runner.stop_log_tail(token);
                 if let Ok(mut list) = outcomes.lock() {
                     list.push((offset, outcome));
                 }
