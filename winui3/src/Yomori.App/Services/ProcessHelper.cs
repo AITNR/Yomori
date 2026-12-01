@@ -931,6 +931,17 @@ public static class ProcessHelper
     /// 于是"结束失败"和"结束成功"在日志里长得一模一样。
     /// 输出用异步读，避免子进程写满管道缓冲导致 WaitForExit 卡住（经典的死锁写法）。
     /// </summary>
+    /// <summary>
+    /// 跑一条不打算给人看的很短的控制台命令，返回 (成功, 退出码, 原文)。
+    ///
+    /// <para>给 `schtasks` 这类"只回一句话、但这句话就是失败原因"的工具用。输出按 OEM 编码
+    /// （中文系统 CP936）解码，按 UTF-8 读会把原因读成问号。读管道是异步的 ——
+    /// 子进程写满缓冲时同步读 `WaitForExit` 会死锁，这是本项目点名过的写法。</para>
+    /// </summary>
+    public static (bool Ok, int ExitCode, string Detail) RunCommand(
+        string fileName, string arguments, int timeoutMs = 20000)
+        => RunHidden(fileName, arguments, timeoutMs);
+
     private static (bool Ok, int ExitCode, string Detail) RunHidden(string fileName, string arguments, int timeoutMs)
     {
         try

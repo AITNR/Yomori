@@ -492,6 +492,63 @@ begin
   end;
 end;
 
+// ── 卸载：收掉登录自启计划任务 ───────────────────────────────────────────
+// P6 起代理由计划任务（HighestAvailable）拉起。必须删掉，否则：
+//   ① 任务指向的 exe 已经被删了，每次登录任务计划都会白跑一次并失败；
+//   ② 用户重装后新旧任务并存，可能拉起两个代理抢同一路通道。
+//
+// 为什么用 PowerShell 而不是逐条 schtasks：安装器不知道本机有哪些通道账户，
+// 只能按 `YomoriAgent_*` 前缀枚举；PowerShell 一行就能做完，而且在 Pascal 里
+// 解析 `schtasks /query` 的 CSV 输出（OEM 编码、引号）是纯粹的坑。
+// 顺序固定：先 taskkill（见调用处），再删任务，最后 DelTree 副本 ——
+// 任务还在时删目录，任务计划可能把进程又拉起来。
+procedure DeleteAgentTasks();
+var
+  ResultCode: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+              + 'Get-ScheduledTask -TaskName ''YomoriAgent_*'' -ErrorAction SilentlyContinue'
+              + ' | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue"',
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('删除登录自启任务时没能启动 PowerShell：' + SysErrorMessage(ResultCode));
+    Exit;
+  end;
+
+  Log('已尝试删除登录自启任务（YomoriAgent_*），退出码 ' + IntToStr(ResultCode));
+end;
+
+// ── 卸载：删掉代理密钥与桥上属于本产品的固定文件 ─────────────────────────
+// agent.key 是通道密码派生出来的密钥。ACL 只挡普通用户 —— 管理员和后续任何提权
+// 程序都读得到；卸载之后用户可能已经改了密码，甚至这个账户已经删了，
+// 留在盘上就是一份长期有效的凭据。
+//
+// ⚠️ 只删这几个**固定文件名**，绝不 DelTree 整个 rdp\<账户>：
+//    那里还有 screenshots\ 与日志，可能被用户当资料。
+procedure RemoveAgentSecrets();
+var
+  ResultCode: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+              + '$root = Join-Path $env:ProgramData ''Yomori\rdp''; '
+              + 'if (Test-Path $root) { '
+              + 'Get-ChildItem $root -Directory | ForEach-Object { '
+              + '$d = $_.FullName; '
+              + '@(''agent.key'',''status.json'',''command.json'',''stop.json'',''stats.json'') '
+              + '| ForEach-Object { Remove-Item (Join-Path $d $_) -Force -ErrorAction SilentlyContinue }; '
+              + 'Get-ChildItem $d -Filter ''live-log-*.ndjson'' -ErrorAction SilentlyContinue '
+              + '| Remove-Item -Force -ErrorAction SilentlyContinue } }"',
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('清理代理密钥时没能启动 PowerShell：' + SysErrorMessage(ResultCode));
+    Exit;
+  end;
+
+  Log('已清理代理密钥与桥上的固定文件，退出码 ' + IntToStr(ResultCode));
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AgentDir: String;
@@ -505,9 +562,13 @@ begin
   KillAgentImage('YukinoChan.Agent.exe');    // 曾经用过的独立代理名
   KillLegacyAgentCopy();
 
+  // 顺序：进程 → 任务 → 副本 → 密钥。任务排在副本之前，否则删目录时它可能又把进程拉起来。
+  DeleteAgentTasks();
+
   // taskkill /F 返回之后句柄释放还有几十毫秒的延迟，删太快会撞上"正在被占用"
   Sleep(500);
   RemoveAgentCopies();
+  RemoveAgentSecrets();
 
   // 空目录才收（RemoveDir 语义）：rdp\ 里有任务状态与耗时统计，属于用户数据，
   // 卸载程序不该替用户清 —— 它在就留着整个 Yomori 目录。

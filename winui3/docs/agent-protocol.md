@@ -210,13 +210,13 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 ## 9 未实现项清单（Rust 3.0.0）
 
-本清单在每批验收时与差分测试结果一并确认，P5 结项时共 15 条。每一条**未实现**或**有意差异化**的行为都必须在此登记，并说明用户可见差异；缺少登记的差异化行为视为协议破裂。「Rust 现状」列写「**已实现**」的行表示该条已关闭，保留在表里是为了留下"当初为什么这么定"的记录。
+本清单在每批验收时与差分测试结果一并确认，P6 结项时共 16 条。每一条**未实现**或**有意差异化**的行为都必须在此登记，并说明用户可见差异；缺少登记的差异化行为视为协议破裂。「Rust 现状」列写「**已实现**」的行表示该条已关闭，保留在表里是为了留下"当初为什么这么定"的记录。
 
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
 | 1 | `stats.records` 带脚本名 | 已实现（`StatsRecord`，`SendStats` 传字典而非 `Values`） | **已实现**（P5：`stats.rs` 的 `to_value`，字段顺序与 C# 逐字段一致） | — | 已随 P5 落地；黄金样本 `stats-sample.ndjson` 同步重生成 |
 | 2 | 任务执行 | 已实现（`RdpAgentRunner`） | **已实现**（P4：`runner.rs`，script / wait / finish + 并发组 + 超时 + 停止清树） | — | 已随 `2af63d5` 起的 P4 批次落地 |
-| 3 | 完整性级别探测 | 已实现（令牌查询） | 未实现：从 `YOMORI_AGENT_INTEGRITY` 读取，默认 `unknown` | 状态灯显示「未知」，分不清已提权/未提权 | P6 接 Win32 令牌查询 |
+| 3 | 完整性级别探测 | 已实现（令牌查询） | **已实现**（P6：`integrity.rs`，`OpenProcessToken` + `GetTokenInformation(TokenElevation)`，与 C# 的 `Environment.IsPrivilegedProcess` 同语义） | — | 已随 P6 落地；探测失败按 `medium` 上报 —— 宁可显示"未提权"，也不谎报后让用户去撞 UAC |
 | 4 | 运行日志本地时间 | 已实现（本地时间） | **已实现**（`time.rs`：本地时区 + ISO 8601 七位小数） | — | P4 顺带对齐，`log.rs` 与 `updatedAt` 共用同一实现 |
 | 5 | 外部日志投影与逐脚本精简 | 已实现（`ExternalLogProjector` + 4 个 adapter，约 2000 行） | 未实现：P3 `logtail` 只抽原始行 + 级别，`log` 消息的 `compact` 恒为 false、`kind` 恒为 `Plain` | 面板上看到的是脚本原始行，没有 MaaEnd / BetterGI / March7th 的单行精简与中文任务名 | **决定放主控侧**（P5 定案）：投影是纯行变换，主控本来就有现成实现与 adapter，代理只发原始行 + 级别；P7 接线时在主控对收到的 `log` 帧再投一次。在此之前 Rust 代理的日志形态等于 C# 的 `view=raw` |
 | 6 | 日志心跳与中断提示 | 已实现（`ExternalLogTail.Tick`） | 未实现：P3 没有 `tick` 入口 | 脚本长时间无输出时，面板不会补「仍在运行 / 日志中断」提示 | 与 #5 同源：心跳是对"已投影的行"补提示，随 #5 一起移交主控侧，P7 补 |
@@ -229,6 +229,12 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 13 | 超时分支的端到端验证 | — | **已覆盖**（P5：冒烟 `CheckTimeoutScreenshot`，1 分钟超时 + 前后截图 + 强制结束 + 复查进程） | — | 已随 P5 落地；单条用例约耗 65 秒，挂在冒烟末尾 |
 | 14 | 断开 / 注销的真调用无自动化用例 | — | 代码与 C# 逐参数一致，但用例不敢真跑：`WTSDisconnectSession` 成功即锁屏、`WTSLogoffSession` 直接结束会话，跑一次就把冒烟自己杀掉 | 无（行为按 C# 复刻） | 真机矩阵（P8）人工验一次：先 `keep` 跑通，再改 `disconnect` 看是否回锁屏、`logoff` 看是否回登录页 |
 | 15 | 统计存两份 | C# 只写 `<exe 目录>\runtime_stats\<账户>` | Rust 额外写 `%ProgramData%\Yomori\runtime_stats\<账户>`（主控读的仍是它自己那份 `stats.json`） | 无界面差异；两份口径若哪天分叉，代理这份只影响"本机自算平均" | 不修（Program Files 下未提权时 C# 那处静默写不进去，本来就该换位置） |
+| 16 | 登录自启的落地方式 | 公共启动目录 `.lnk`（**不提权**） | 计划任务 `YomoriAgent_<账户>`，`HighestAvailable` + `InteractiveToken`（**提权**） | 通道内脚本、子进程、游戏客户端一律继承管理员令牌；部分游戏对管理员运行有异常行为（存档目录、反作弊、拖放） | 已随 P6 落地（用户已确认"全部用管理员权限"）；部署时会核对账户是否在 Administrators 组，不满足则退回 `.lnk` 并在结果里**明说降级**，不静默 |
+
+> 第 16 条是**有意差异**，不是缺口：它的目的就是让代理拿到高完整性，从而既起得来
+> requireAdministrator 的目标程序、也不会被 UIPI 静默丢弃输入。影响面已在提权计划书 §1.3 列明。
+> 三条降级路径（没分配端口 / 账户非管理员 / `schtasks` 注册失败或被策略拦）**都必须**在
+> 部署结果里说出口 —— 静默降级会变成"部署看起来成功、目标程序照样弹 UAC"这种最难查的形态。
 
 ---
 

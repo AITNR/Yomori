@@ -958,7 +958,25 @@ public static class RdpSessionService
     /// <summary>副本候选目录，按优先级排列（internal 供冒烟断言"两槽不同"）。</summary>
     internal static string[] PayloadSlotDirs() => new[] { AgentProgramDir, AgentProgramDirSpare };
 
-    public static bool IsAgentDeployed() => File.Exists(AgentShortcutPath);
+    /// <summary>
+    /// 代理"已部署"的两条判据之一：**登录自启已经在**。
+    ///
+    /// <para>P6 起主路径是计划任务（<see cref="AgentAutoStartTask"/>），`.lnk` 只剩迁移期的兜底。
+    /// 两者都算 —— 升级用户还没重新部署时，`.lnk` 还在，不能把他说成"没部署"。</para>
+    ///
+    /// <para>⚠️ 这与"通道在线"是两件事（协议 §3.13）：这个只回答"登录后会不会自己起来"，
+    /// 能不能开跑要看会话是否在线。</para>
+    /// </summary>
+    public static bool IsAgentDeployed() => IsAgentDeployed(null);
+
+    /// <summary>同上，按账户判（该账户是否已有自启任务）。</summary>
+    public static bool IsAgentDeployed(string? user)
+    {
+        _ = user;
+        // 只走带缓存的枚举：这个方法会被界面刷新反复调用，每次都 spawn 一条 schtasks
+        // 会把 UI 拖住。按账户精确核对的场合（部署后复核）另有 AgentAutoStartTask.TryQuery。
+        return AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath);
+    }
 
     /// <summary>
     /// 铺好代理程序副本，返回真正生效的那份主程序路径。
@@ -1469,13 +1487,22 @@ public static class RdpSessionService
     /// <param name="message">结果说明。</param>
     /// <param name="bridgePath">桥目录；填了会写进任务参数，让 Agent 与主控端读写同一位置。</param>
     /// <param name="targetUser">目标账户，用于判断它的代理是不是正在执行任务。</param>
-    public static bool DeployAgent(out string message, string? bridgePath = null, string? targetUser = null)
+    /// <param name="agentPort">
+    /// 该账户的代理端口（通道里的 <c>agent_port</c>）。给了就注册**计划任务**并以
+    /// `--agent --connect:127.0.0.1:&lt;port&gt;` 拉起（最高权限）；没给就退回 `.lnk`
+    /// 并明说"未提权"。端口写了就不能随便改 —— 换端口等于重新注册任务。
+    /// </param>
+    public static bool DeployAgent(
+        out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0)
     {
         message = string.Empty;
 
         // 顺手收掉改名前留下的旧自启项。放在最前面是因为它和"这次要不要重写自启项"无关：
         // 「新 lnk 已存在 → 保留不动」正是最常见的升级路径，而旧 lnk 恰好永远不会被那条路径碰到。
-        CleanupLegacyStartupShortcuts();
+        //
+        // P6：现在连**当前名**的 lnk 也要收掉。升级用户同时有 lnk 和计划任务 = 登录时起两个代理，
+        // 抢同一路通道（IgnoreNew 只挡同一个任务，挡不住 lnk 拉起的那一份）。
+        CleanupAllStartupShortcuts();
 
         // 代理载荷的来源有两种，优先用随包分发的精简版：
         //   ① <BaseDir>\agent\Yomori.Agent.exe —— 正式安装版 / CI 产物走这条。
@@ -1509,15 +1536,13 @@ public static class RdpSessionService
             return false;
         }
 
-        var arguments = RdpTargets.BuildAgentArguments(bridgePath);
-
-        // ❗❗ 提权这件事按载荷分两种，别混：
+        // 提权这件事按载荷分两种，别混：
         //    ① 精简代理（Yomori.Agent.exe）：它自己的 manifest 就是 asInvoker，这里会直接
         //       判成「本就不要求管理员」，mt.exe 一次都不跑 —— 独立工程顺带削掉了
         //       这段「改不成就中止部署」的脆弱逻辑。
         //    ② 回退成全量副本时：代理就是主控端那个 exe，而主控端 manifest 是
-        //       requireAdministrator（编译期静态，没法按参数豁免）。它由公共启动目录快捷方式
-        //       在目标账户登录时**无人值守**拉起，没人能点 UAC —— 不改写就永远起不来。
+        //       requireAdministrator（编译期静态，没法按参数豁免）。它由登录自启在目标账户
+        //       登录时**无人值守**拉起，没人能点 UAC —— 不改写就永远起不来。
         //    两种情况都走同一个入口，让它自己判断现状，省得调用方维护分支。
         if (!TryDowngradeAgentManifest(exe, out var manifestNote))
         {
@@ -1535,14 +1560,33 @@ public static class RdpSessionService
             });
         }
 
-        if (!CreateStartupShortcut(exe, arguments, out var shortcutError))
+        var notes = new StringBuilder();
+
+        // 主路径：计划任务（最高权限）。端口没分配 / 账户不在管理员组 / 注册失败，
+        // 三种情况都退回 .lnk 并**在结果里说清楚是降级** —— 静默降级会变成
+        // 「部署看起来成功、目标程序照样弹 UAC」这种最难查的形态（计划书 §6.3）。
+        var degraded = TryRegisterAutoStartTask(targetUser, exe, agentPort, out var autoStartNote);
+
+        if (degraded)
         {
-            message = shortcutError;
-            return false;
+            if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var shortcutError))
+            {
+                message = shortcutError;
+                return false;
+            }
+
+            notes.Append($"已写入登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）");
+        }
+        else
+        {
+            notes.Append($"已注册登录自启任务：{AgentTaskNameFor(targetUser)}"
+                + $"（程序副本：{Path.GetDirectoryName(exe)}）");
         }
 
-        var notes = new StringBuilder();
-        notes.Append($"已部署到所有用户共享启动目录：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）");
+        if (autoStartNote.Length > 0)
+        {
+            notes.Append("；").Append(autoStartNote);
+        }
 
         if (manifestNote.Length > 0)
         {
@@ -1577,7 +1621,10 @@ public static class RdpSessionService
     /// </summary>
     /// <param name="bridgePath">指令桥目录；写进自启项参数，通常为设置页里保存的值。</param>
     /// <param name="message">结果说明（成功也可能带过程说明）。</param>
-    public static bool EnableAgentAutoStart(string? bridgePath, out string message)
+    /// <param name="agentPort">该账户的代理端口；给了就注册计划任务（提权版）。</param>
+    /// <param name="targetUser">目标账户；决定任务挂在谁名下。</param>
+    public static bool EnableAgentAutoStart(
+        string? bridgePath, out string message, int agentPort = 0, string? targetUser = null)
     {
         message = string.Empty;
 
@@ -1589,19 +1636,36 @@ public static class RdpSessionService
             return false;
         }
 
+        // 已存在的自启一律不动：参数里带着用户配的 --connect: / --bridge:，
+        // 重写等于把端口或桥目录改回默认值，那一路上升到"连上了但不通"的故障。
+        if (AgentAutoStartTask.TryQuery(targetUser))
+        {
+            message = $"登录自启任务已存在，未改动：{AgentTaskNameFor(targetUser)}";
+            return true;
+        }
+
         if (File.Exists(AgentShortcutPath))
         {
             message = $"登录自启项已存在，未改动：{AgentShortcutPath}";
             return true;
         }
 
+        if (!TryRegisterAutoStartTask(targetUser, exe, agentPort, out var note))
+        {
+            message = $"已开启登录自启任务：{AgentTaskNameFor(targetUser)}"
+                + $"（程序副本：{Path.GetDirectoryName(exe)}）；{note}";
+            return true;
+        }
+
+        // 任务没建成（没端口 / 非管理员 / 被策略拦）：退回 .lnk，并把原因说清楚。
         if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var error))
         {
-            message = error;
+            message = error + (note.Length > 0 ? $"\n（{note}）" : string.Empty);
             return false;
         }
 
-        message = $"已开启登录自启：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）";
+        message = $"已开启登录自启项：{AgentShortcutPath}（程序副本：{Path.GetDirectoryName(exe)}）"
+            + (note.Length > 0 ? $"；{note}" : string.Empty);
         return true;
     }
 
@@ -1638,6 +1702,127 @@ public static class RdpSessionService
         }
 
         return null;
+    }
+
+    /// <summary>该账户对应的登录自启计划任务名（P6 起的主路径）。</summary>
+    public static string AgentTaskNameFor(string? user) => AgentAutoStartTask.TaskName(user);
+
+    /// <summary>代理回连的地址：恒为本机环回（主控监听在 127.0.0.1）。</summary>
+    internal const string AgentConnectHost = "127.0.0.1";
+
+    /// <summary>
+    /// 注册登录自启计划任务（最高权限）。返回 <c>true</c> 表示**没能用任务**，
+    /// 调用方必须退回 `.lnk` 并把 <paramref name="note"/> 里的话如实告诉用户。
+    ///
+    /// <para>三条降级理由，每条都要说出口：</para>
+    /// <list type="number">
+    /// <item>通道还没分配端口 —— 任务参数里没有 `--connect:` 就等于拉起来乱连；</item>
+    /// <item>账户不在本机管理员组 —— `HighestAvailable` 对它无效，注册了也只是普通权限
+    /// （计划书 §6.1 最后一行那种最难查的形态）；</item>
+    /// <item>注册失败或被策略拦 —— 把 `schtasks` 原文带上，不吞。</item>
+    /// </list>
+    ///
+    /// <para>`schtasks /create` 返回成功不等于任务真的建成了，所以注册后**必须**再
+    /// <see cref="AgentAutoStartTask.TryQuery"/> 复核一次（与"五步终止不信返回值"同一条纪律）。</para>
+    /// </summary>
+    private static bool TryRegisterAutoStartTask(
+        string? targetUser, string exe, int agentPort, out string note)
+    {
+        note = string.Empty;
+
+        if (agentPort <= 0)
+        {
+            note = "该通道还没有分配代理端口，本次降级为普通权限的登录自启"
+                + "（管理员权限的目标程序无法自动操作）。";
+            return true;
+        }
+
+        if (!CanElevateFor(targetUser, out var gateNote))
+        {
+            note = gateNote + "本次降级为普通权限的登录自启。";
+            return true;
+        }
+
+        if (gateNote.Length > 0)
+        {
+            note = gateNote;
+        }
+
+        var arguments = RdpTargets.BuildAgentConnectArguments(AgentConnectHost, agentPort);
+        var workDir = Path.GetDirectoryName(exe) ?? AgentProgramDir;
+
+        if (!AgentAutoStartTask.TryRegister(targetUser, exe, arguments, workDir, out var error))
+        {
+            note = $"计划任务注册失败，本次降级为普通权限的登录自启：{error}";
+            return true;
+        }
+
+        if (!AgentAutoStartTask.TryQuery(targetUser))
+        {
+            note = "计划任务注册返回成功但查不到该任务，本次降级为普通权限的登录自启"
+                + "（多半是被组策略拦了，可在任务计划程序里核对）。";
+            return true;
+        }
+
+        note = note.Length > 0
+            ? note + "代理以任务计划拉起，具备当前账户的最高权限。"
+            : "代理以任务计划拉起（HighestAvailable），登录时自动启动、不弹 UAC。";
+        return false;
+    }
+
+    /// <summary>
+    /// 该账户能不能真的拿到管理员令牌。查不出来时**不拦部署**（只留一句说明）——
+    /// 拦下来会让"账户名带域名/是 Microsoft 账户"这类正常情况部署不了；
+    /// 而 `HighestAvailable` 在非管理员账户上本来也只是给普通令牌，不会更糟。
+    /// </summary>
+    private static bool CanElevateFor(string? user, out string note)
+    {
+        note = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(user))
+        {
+            note = "未指定目标账户，无法核对管理员身份；";
+            return true;
+        }
+
+        var precheck = LocalGroupMembershipService.Inspect(user);
+        if (!precheck.Plan.Allowed)
+        {
+            note = $"未能核对管理员身份（{precheck.Failure}）；";
+            return true;
+        }
+
+        if (precheck.IsAlreadyMember == true)
+        {
+            return true;
+        }
+
+        note = $"账户「{user}」不在本机「{precheck.GroupName}」组，代理只能拿到普通权限；";
+        return false;
+    }
+
+    /// <summary>
+    /// 收掉**所有**登录自启快捷方式（含当前名）。
+    ///
+    /// <para>P6 的迁移纪律：升级用户可能同时留着 `.lnk` 和新注册的计划任务 ——
+    /// 登录时两个一起拉起，两个代理抢同一路通道（`IgnoreNew` 只挡同一个任务，
+    /// 挡不住快捷方式拉起的另一份）。所以铺任务之前必须把 `.lnk` 一并清掉。</para>
+    /// </summary>
+    private static void CleanupAllStartupShortcuts()
+    {
+        CleanupLegacyStartupShortcuts();
+
+        try
+        {
+            if (File.Exists(AgentShortcutPath))
+            {
+                File.Delete(AgentShortcutPath);
+            }
+        }
+        catch
+        {
+            // 删不掉（被占用 / 权限不够）：下一条登录最多多空试一次，不该让部署失败
+        }
     }
 
     /// <summary>
@@ -1848,24 +2033,45 @@ public static class RdpSessionService
               + "要让它换成新程序，需注销目标账户后重新连接"
             : string.Empty;
 
-        if (File.Exists(AgentShortcutPath))
+        if (AgentAutoStartTask.AnyTaskExists() || File.Exists(AgentShortcutPath))
         {
+            var keep = AgentAutoStartTask.AnyTaskExists()
+                ? $"自启任务已存在，保留原有参数未改动（{AgentTaskNameFor(Environment.UserName)}）"
+                : "自启项已存在，保留原有参数未改动";
             message = payloadNote.Length > 0
-                ? $"代理程序副本已更新（{payloadNote}）；自启项已存在，保留原有参数未改动{runningNote}"
-                : $"代理程序副本已是最新；自启项已存在，保留原有参数未改动{runningNote}";
+                ? $"代理程序副本已更新（{payloadNote}）；{keep}{runningNote}"
+                : $"代理程序副本已是最新；{keep}{runningNote}";
+            return true;
+        }
+
+        // 安装期不知道目标账户，也不知道通道配了哪一路 —— 端口能从 config.json
+        // 唯一确定就建任务（提权版），确定不了就退回快捷方式并如实写明。
+        var agentPort = ResolveConfiguredAgentPort();
+        var installUser = Environment.UserName;
+
+        if (!TryRegisterAutoStartTask(installUser, exe, agentPort, out var taskNote))
+        {
+            message = $"已注册登录自启任务：{AgentTaskNameFor(installUser)}；{taskNote}"
+                + (payloadNote.Length > 0 ? $"（{payloadNote}）" : string.Empty)
+                + runningNote;
             return true;
         }
 
         var bridgePath = ResolveConfiguredBridgePath();
         if (!CreateStartupShortcut(exe, RdpTargets.BuildAgentArguments(bridgePath), out var createError))
         {
-            message = createError;
+            message = createError + (taskNote.Length > 0 ? $"\n（{taskNote}）" : string.Empty);
             return false;
         }
 
         var note = bridgePath is null
             ? "已写入登录自启项（目标账户登录后自动启动代理）。"
             : $"已写入登录自启项，桥目录取自已保存的通道配置：{bridgePath}";
+
+        if (taskNote.Length > 0)
+        {
+            note += $"；{taskNote}";
+        }
 
         message = payloadNote.Length > 0
             ? $"{note}（{payloadNote}）{runningNote}"
@@ -1892,22 +2098,7 @@ public static class RdpSessionService
     {
         try
         {
-            var path = AppPaths.ConfigPath;
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            var json = File.ReadAllText(path, Encoding.UTF8);
-            var config = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(
-                json,
-                new System.Text.Json.JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true,
-                    ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip,
-                    AllowTrailingCommas = true,
-                });
-
+            var config = ReadConfigFile();
             if (config?.Rdp is null)
             {
                 return null;
@@ -1936,6 +2127,64 @@ public static class RdpSessionService
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// 从已保存的 config.json 里找出"能唯一确定"的代理端口，供安装时注册任务用。
+    /// 规则与 <see cref="ResolveConfiguredBridgePath"/> 一致：只做不会猜错的事。
+    /// 多通道各用各的端口时返回 0（安装期无法替用户选一路去注册任务），
+    /// 调用方据此退回 `.lnk` 并如实说明。
+    /// </summary>
+    private static int ResolveConfiguredAgentPort()
+    {
+        try
+        {
+            var config = ReadConfigFile();
+            if (config?.Rdp is null)
+            {
+                return 0;
+            }
+
+            var ports = new List<int>();
+            void Consider(int value)
+            {
+                if (value is >= RdpConfig.AgentPortStart and <= RdpConfig.AgentPortEnd && !ports.Contains(value))
+                {
+                    ports.Add(value);
+                }
+            }
+
+            Consider(config.Rdp.TargetAgentPort);
+            foreach (var channel in config.Rdp.Channels)
+            {
+                Consider(channel.AgentPort);
+            }
+
+            return ports.Count == 1 ? ports[0] : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static AppConfig? ReadConfigFile()
+    {
+        var path = AppPaths.ConfigPath;
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        var json = File.ReadAllText(path, Encoding.UTF8);
+        return System.Text.Json.JsonSerializer.Deserialize<AppConfig>(
+            json,
+            new System.Text.Json.JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+                ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip,
+                AllowTrailingCommas = true,
+            });
     }
 
     /// <summary>
@@ -2252,6 +2501,15 @@ public static class RdpSessionService
     {
         var problems = new List<string>();
 
+        // ① 先删计划任务。顺序不能换：任务还在时删副本目录会被"正在运行"顶住，
+        //    而且任务计划可能在删的过程中把代理又拉起来一次。
+        var taskProblem = AgentAutoStartTask.DeleteAll();
+        if (taskProblem.Length > 0)
+        {
+            problems.Add($"删除登录自启任务失败：{taskProblem}");
+        }
+
+        // ② 旧的快捷方式（迁移期可能还留着，P6 之前部署的机器都是它）
         try
         {
             if (File.Exists(AgentShortcutPath))
@@ -2264,8 +2522,10 @@ public static class RdpSessionService
             problems.Add($"删除启动项快捷方式失败：{ex.Message}");
         }
 
-        // 顺手清掉程序副本（可能有首选 + 备用两份），
-        // 免得公共目录里留着 140MB 的旧文件
+        // ③ 桥目录里**属于我们自己的固定文件**，含 agent.key
+        problems.AddRange(CleanupBridgeArtifacts());
+
+        // ④ 程序副本（可能有首选 + 备用两份），免得公共目录里留着旧文件
         foreach (var slot in PayloadSlotDirs())
         {
             if (!Directory.Exists(slot))
@@ -2287,13 +2547,104 @@ public static class RdpSessionService
 
         if (problems.Count == 0)
         {
-            message = "已移除 RDP 会话代理启动项与程序副本。";
+            message = "已移除 RDP 会话代理的登录自启任务、程序副本与代理密钥。";
             return true;
         }
 
-        message = "启动项已处理；" + string.Join("；", problems)
+        message = "已处理；" + string.Join("；", problems)
             + "。注销目标账户后重试一次即可清干净。";
         return false;
+    }
+
+    /// <summary>
+    /// 删掉桥目录里属于本产品的固定文件。
+    ///
+    /// <para>为什么必须删 <c>agent.key</c>：它是通道密码派生出来的密钥，留在盘上等于把一份
+    /// 长期有效的凭据放在公共目录。ACL 只挡普通用户 —— 管理员和后续任何提权程序都读得到；
+    /// 而卸载之后用户可能已经改了密码，甚至这个账户已经删了。</para>
+    ///
+    /// <para>⚠️ 只删下列**固定文件名**，绝不 `DelTree` 整个 `rdp\&lt;slug&gt;\`：
+    /// 那底下还有 `screenshots\`、运行日志等可能被用户当资料的东西。</para>
+    /// </summary>
+    private static List<string> CleanupBridgeArtifacts()
+    {
+        var problems = new List<string>();
+
+        string root;
+        try
+        {
+            root = RdpChannelPaths.BridgeRoot();
+        }
+        catch (Exception ex)
+        {
+            problems.Add($"定位桥目录失败：{ex.Message}");
+            return problems;
+        }
+
+        if (!Directory.Exists(root))
+        {
+            return problems;
+        }
+
+        var fixedNames = new[]
+        {
+            "agent.key", "status.json", "command.json", "stop.json", "stats.json",
+        };
+
+        foreach (var directory in SafeEnumerateDirectories(root))
+        {
+            foreach (var name in fixedNames)
+            {
+                TryDeleteBridgeFile(Path.Combine(directory, name), problems);
+            }
+
+            // 实时日志是滚动出来的，名字带序号 —— 按模式清，但**只在桥目录的第一层**
+            foreach (var file in SafeEnumerateFiles(directory, "live-log-*.ndjson"))
+            {
+                TryDeleteBridgeFile(file, problems);
+            }
+        }
+
+        return problems;
+    }
+
+    private static IEnumerable<string> SafeEnumerateDirectories(string root)
+    {
+        try
+        {
+            return Directory.EnumerateDirectories(root);
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private static IEnumerable<string> SafeEnumerateFiles(string directory, string pattern)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly);
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private static void TryDeleteBridgeFile(string path, List<string> problems)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            problems.Add($"{path} 未能删除：{ex.Message}");
+        }
     }
 
     // ---------------- 预检汇总 ----------------

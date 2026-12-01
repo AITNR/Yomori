@@ -2256,13 +2256,16 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    /// <summary>只补登录自启项：PowerShell 建 .lnk 丢到线程池，回来只回填状态。</summary>
+    /// <summary>只补登录自启：注册计划任务（提权版）或回退 .lnk，丢到线程池，回来只回填状态。</summary>
     private async Task<(bool Ok, string Message)> EnableAutoStartAsync()
     {
         var bridge = RdpSettings.BridgePath;
+        // 端口决定计划任务的 --connect: 参数；没分配就只能退回普通权限的 .lnk
+        var port = RdpSettings.TargetAgentPort;
+        var user = RdpSettings.TargetUser;
         return await Task.Run(() =>
         {
-            var ok = RdpSessionService.EnableAgentAutoStart(bridge, out var message);
+            var ok = RdpSessionService.EnableAgentAutoStart(bridge, out var message, port, user);
             return (Ok: ok, Message: message);
         });
     }
@@ -4259,10 +4262,12 @@ public sealed class MainViewModel : ObservableObject
 
         var bridge = channel?.BridgePath ?? RdpSettings.BridgePath;
         var targetUser = channel?.User ?? RdpSettings.TargetUser;
+        // 端口来自通道配置（agent_port）：写进计划任务的 --connect:，换端口等于重新注册任务
+        var agentPort = channel?.AgentPort ?? RdpSettings.TargetAgentPort;
 
         Task.Run(() =>
         {
-            var ok = RdpSessionService.DeployAgent(out var message, bridge, targetUser);
+            var ok = RdpSessionService.DeployAgent(out var message, bridge, targetUser, agentPort);
             return (Ok: ok, Message: message);
         }).ContinueWith(task =>
         {
@@ -6712,10 +6717,12 @@ public sealed class MainViewModel : ObservableObject
         var bridge = RdpSettings.BridgePath;
         // 目标账户要带上：部署前要判断它那个常驻代理是不是正在跑任务（跑着就不能动）
         var targetUser = RdpSettings.TargetUser;
+        // 计划任务的 --connect: 端口；没分配时部署会退回普通权限的 .lnk 并说明原因
+        var agentPort = RdpSettings.TargetAgentPort;
 
         var (ok, message) = await Task.Run(() =>
         {
-            var deployed = RdpSessionService.DeployAgent(out var text, bridge, targetUser);
+            var deployed = RdpSessionService.DeployAgent(out var text, bridge, targetUser, agentPort);
             return (Ok: deployed, Message: text);
         });
 

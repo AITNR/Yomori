@@ -40,6 +40,21 @@ public static class AgentStartGate
     /// 只读文件系统，不写盘、不查注册表 —— 任何时候都不该因为闸门把「开始执行」掀掉。
     /// </summary>
     public static Result Evaluate(string payloadRoot, string shortcutPath, string agentExeName, string? legacyExeName = null)
+        => Evaluate(
+            payloadRoot,
+            () => !string.IsNullOrWhiteSpace(shortcutPath) && File.Exists(shortcutPath),
+            agentExeName,
+            legacyExeName);
+
+    /// <summary>
+    /// 同上，但「自启在不在」由调用方注入。
+    ///
+    /// <para>为什么加这个重载而不是改原签名：P6 起自启的主路径变成了计划任务，
+    /// 判据不是文件存在而是 `schtasks /query`；但既有冒烟有 6 处按路径调用，
+    /// 改参数类型会把它们全打红。加一个重载，生产注入真判据、冒烟传常量，两边互不影响。</para>
+    /// </summary>
+    public static Result Evaluate(
+        string payloadRoot, Func<bool> autoStartProbe, string agentExeName, string? legacyExeName = null)
     {
         var payloadPresent = false;
         if (!string.IsNullOrWhiteSpace(payloadRoot) && !string.IsNullOrWhiteSpace(agentExeName))
@@ -73,11 +88,12 @@ public static class AgentStartGate
         var autoStart = false;
         try
         {
-            autoStart = !string.IsNullOrWhiteSpace(shortcutPath) && File.Exists(shortcutPath);
+            autoStart = autoStartProbe is not null && autoStartProbe();
         }
         catch
         {
-            // 同上
+            // 探测本身出错（schtasks 被杀、权限变化）时按「没有自启」处理：
+            // 多问一次用户要不要部署，总比放行后发现代理根本没起来好。
         }
 
         return new Result { PayloadPresent = payloadPresent, AutoStartEnabled = autoStart };
@@ -85,7 +101,7 @@ public static class AgentStartGate
 
     public static Result EvaluateDefault() => Evaluate(
         RdpSessionService.AgentPayloadRoot,
-        RdpSessionService.AgentShortcutPath,
+        RdpSessionService.IsAgentDeployed,
         RdpSessionService.AgentExeName,
         RdpSessionService.LegacyAgentExeName);
 

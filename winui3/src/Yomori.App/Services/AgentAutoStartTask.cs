@@ -1,0 +1,373 @@
+// -*- coding: utf-8 -*-
+// 代理的登录自启计划任务（P6）：注册 / 查询 / 删除三个原语，加上纯函数的 XML 生成。
+//
+// 为什么不是快捷方式：`.lnk` 由 Explorer 在登录时拉起，拿到的就是目标账户自己的令牌 ——
+// 账户是管理员也**不会**提权（UAC 不参与），而 requireAdministrator 的目标程序
+// 从那里既起不来（WinError 740）、起来了也注入不进去（UIPI 静默丢弃）。
+// 计划任务用 `<RunLevel>HighestAvailable</RunLevel>` 让任务计划服务直接用已提升的
+// 令牌 CreateProcessAsUser，**不经过 AppInfo 的同意流程**，所以不弹 UAC。
+//
+// 分工：XML 生成是纯函数（冒烟逐条断言文本 + XDocument.Parse 复核），
+// 系统调用只有 schtasks 三条命令，全部走 ProcessHelper.RunHidden（异步读管道，
+// 不自己拼 Process.Start 再 WaitForExit —— 那是本项目点名过的死锁写法）。
+//
+// ⚠️ 本文件会被 Yomori.Agent 工程「链接 + 排除」带进去编译（因为 RdpSessionService
+// 引用了它），但代理运行期**一次都不会调用**：注册任务只发生在主控端部署时。
+// 没能排除掉是因为引用点在 RdpSessionService 里，而那个文件本来就在代理的编译范围中。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Yomori.Services;
+
+public static class AgentAutoStartTask
+{
+    /// <summary>任务名前缀。卸载时按它枚举，所以**不能**放进子目录（名称里有反斜杠就没法按前缀匹配）。</summary>
+    internal const string TaskPrefix = "YomoriAgent_";
+
+    /// <summary>
+    /// 任务名：`YomoriAgent_&lt;账户名&gt;`。
+    ///
+    /// <para>三条纪律：① 去掉 `机器名\` / `域\` 前缀与 UPN 的 `@域` 后缀，否则任务名里会出现反斜杠，
+    /// 既不能按前缀枚举，`schtasks` 也会把它当成路径；② 只留 `[A-Za-z0-9_-]`，
+    /// 因为卸载时要解析 `schtasks /query /fo csv` 的输出，非 ASCII 账户名在 OEM 编码里
+    /// 会变成问号；③ 一旦改写过（含非 ASCII），追加一个稳定短哈希 ——
+    /// 否则「张三」「李四」会被归一成同一个 `_______`，两个账户抢同一个任务。</para>
+    /// </summary>
+    public static string TaskName(string? user)
+    {
+        var account = SplitAccount(user);
+
+        var builder = new StringBuilder(account.Length);
+        var rewritten = false;
+        foreach (var ch in account)
+        {
+            if (ch is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_' or '-')
+            {
+                builder.Append(ch);
+            }
+            else
+            {
+                builder.Append('_');
+                rewritten = true;
+            }
+        }
+
+        var name = builder.ToString();
+        if (name.Length == 0)
+        {
+            name = "default";
+        }
+
+        if (rewritten)
+        {
+            name = $"{name}_{StableHash(account)}";
+        }
+
+        return TaskPrefix + name;
+    }
+
+    /// <summary>计划任务里要写的账户全名（`机器名\账户`）。已经带前缀的原样返回。</summary>
+    public static string QualifiedUser(string? user)
+    {
+        var text = (user ?? string.Empty).Trim();
+        if (text.Length == 0)
+        {
+            text = Environment.UserName;
+        }
+
+        return text.Contains('\\') ? text : $"{Environment.MachineName}\\{text}";
+    }
+
+    /// <summary>
+    /// 生成任务 XML（计划书 §3.1 的原文）。UTF-16 头是给 `schtasks /xml` 看的：
+    /// 它按 Unicode 读文件，给 UTF-8 会解析失败或把中文路径读成乱码。
+    /// </summary>
+    /// <param name="user">目标账户；可以为空（取当前账户）。</param>
+    /// <param name="exe">代理主程序绝对路径。</param>
+    /// <param name="arguments">启动参数，通常是 `--agent --connect:127.0.0.1:&lt;port&gt;`。</param>
+    /// <param name="workDir">工作目录。不设时进程的工作目录是 System32，代理里的相对路径全错。</param>
+    public static string BuildXml(string? user, string exe, string arguments, string workDir)
+    {
+        var account = Escape(QualifiedUser(user));
+        var name = Escape(TaskName(user));
+        var command = Escape(exe);
+        var args = Escape(arguments);
+        var directory = Escape(workDir);
+
+        // 每个非默认值都对应一个坑，改动前先看计划书 §3.2：
+        //   ExecutionTimeLimit=PT0S —— 默认 72 小时，到点任务计划会直接杀掉常驻代理；
+        //   DisallowStartIfOnBatteries / StopIfGoingOnBatteries=false —— 默认 true，
+        //     笔记本在电池上根本不启动（最典型的"别人机器上就是不行"）；
+        //   StopOnIdleEnd=false —— 默认 true，机器一忙就把代理停掉；
+        //   MultipleInstancesPolicy=IgnoreNew —— 防双代理抢同一路通道。
+        return $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo>
+                <Description>Yomori 会话执行代理（登录自启，最高权限）</Description>
+                <URI>\{name}</URI>
+              </RegistrationInfo>
+              <Triggers>
+                <LogonTrigger>
+                  <Enabled>true</Enabled>
+                  <UserId>{account}</UserId>
+                </LogonTrigger>
+              </Triggers>
+              <Principals>
+                <Principal id="Author">
+                  <UserId>{account}</UserId>
+                  <LogonType>InteractiveToken</LogonType>
+                  <RunLevel>HighestAvailable</RunLevel>
+                </Principal>
+              </Principals>
+              <Settings>
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <AllowHardTerminate>true</AllowHardTerminate>
+                <StartWhenAvailable>true</StartWhenAvailable>
+                <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+                <IdleSettings>
+                  <StopOnIdleEnd>false</StopOnIdleEnd>
+                  <RestartOnIdle>false</RestartOnIdle>
+                </IdleSettings>
+                <AllowStartOnDemand>true</AllowStartOnDemand>
+                <Enabled>true</Enabled>
+                <Hidden>false</Hidden>
+                <RunOnlyIfIdle>false</RunOnlyIfIdle>
+                <WakeToRun>false</WakeToRun>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                <Priority>7</Priority>
+              </Settings>
+              <Actions Context="Author">
+                <Exec>
+                  <Command>{command}</Command>
+                  <Arguments>{args}</Arguments>
+                  <WorkingDirectory>{directory}</WorkingDirectory>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+    }
+
+    /// <summary>注册（覆盖）。写临时 XML → `schtasks /create /f` → 删临时文件。</summary>
+    public static bool TryRegister(
+        string? user, string exe, string arguments, string workDir, out string error)
+    {
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        {
+            error = $"找不到代理主程序，未注册登录自启任务：{exe}";
+            return false;
+        }
+
+        var name = TaskName(user);
+        var tempDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori", "tmp");
+        string? xmlPath = null;
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            xmlPath = Path.Combine(tempDir, name + ".xml");
+            // Encoding.Unicode = 带 BOM 的 UTF-16 LE，这是 schtasks 唯一稳定接受的形态
+            File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir), Encoding.Unicode);
+
+            var result = ProcessHelper.RunCommand(
+                "schtasks", $"/create /tn \"{name}\" /xml \"{xmlPath}\" /f", 20000);
+            if (result.Ok)
+            {
+                InvalidateCache();
+                return true;
+            }
+
+            // 原文照抄：GPO 禁用 HighestAvailable、账户无权限、XML 被拒，原因全在这一行里，
+            // 吞掉它就又变成"部署失败但不知道为什么"。
+            error = $"schtasks /create 失败（退出码 {result.ExitCode}）：{result.Detail}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"写入任务定义失败：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            if (xmlPath is not null)
+            {
+                try { File.Delete(xmlPath); } catch { /* 临时文件删不掉不影响结果 */ }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 任务是否**真的**存在。`schtasks /create` 的返回码与"任务建成了"不等价
+    /// （与 `TerminateProcess` 五步不信返回值同一条纪律），所以部署后必须再查一次。
+    /// </summary>
+    public static bool TryQuery(string? user)
+    {
+        var name = TaskName(user);
+        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000);
+        return result.Ok;
+    }
+
+    public static bool TryDelete(string? user, out string error)
+    {
+        error = string.Empty;
+        var name = TaskName(user);
+        var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000);
+        if (result.Ok)
+        {
+            InvalidateCache();
+            return true;
+        }
+
+        error = $"schtasks /delete 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        return false;
+    }
+
+    /// <summary>
+    /// 本机所有 `YomoriAgent_` 开头的任务名。卸载用 —— 安装器不知道有哪些通道账户，
+    /// 只能按前缀枚举逐个删。解析 `schtasks /query /fo csv /nh` 的第一列；
+    /// 任务名本身是 ASCII（见 <see cref="TaskName"/>），不会碰到编码问题。
+    /// </summary>
+    public static string[] EnumerateTaskNames()
+    {
+        // 缓存 5 秒：`IsAgentDeployed` 会被界面刷新反复调用，每次 spawn 一条 schtasks
+        // 足够把界面拖出可感知的停顿。卸载/部署后的复核走 TryQuery（不吃缓存）。
+        lock (s_cacheGate)
+        {
+            if (s_cache is { } cached
+                && (DateTime.UtcNow - cached.At).TotalSeconds < CacheSeconds)
+            {
+                return cached.Names;
+            }
+        }
+
+        var names = QueryTaskNames();
+
+        lock (s_cacheGate)
+        {
+            s_cache = (DateTime.UtcNow, names);
+        }
+
+        return names;
+    }
+
+    private static readonly object s_cacheGate = new();
+    private static (DateTime At, string[] Names)? s_cache;
+    private const double CacheSeconds = 5;
+
+    /// <summary>注册/删除之后必须调用，否则界面上会继续显示几秒前的旧状态。</summary>
+    public static void InvalidateCache()
+    {
+        lock (s_cacheGate)
+        {
+            s_cache = null;
+        }
+    }
+
+    private static string[] QueryTaskNames()
+    {
+        var result = ProcessHelper.RunCommand("schtasks", "/query /fo csv /nh", 20000);
+        if (!result.Ok || string.IsNullOrWhiteSpace(result.Detail))
+        {
+            return Array.Empty<string>();
+        }
+
+        var names = new List<string>();
+        foreach (var line in result.Detail.Split('\n'))
+        {
+            var text = line.Trim().TrimStart('\uFEFF');
+            if (text.Length < 2 || text[0] != '"')
+            {
+                continue;
+            }
+
+            var end = text.IndexOf('"', 1);
+            if (end <= 1)
+            {
+                continue;
+            }
+
+            var name = text[1..end];
+            // 子目录里的任务（"\Microsoft\Windows\..."）不带我们的前缀，自然被滤掉
+            if (name.StartsWith(TaskPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                names.Add(name);
+            }
+        }
+
+        return names.ToArray();
+    }
+
+    /// <summary>本机有没有任何一条代理自启任务。</summary>
+    public static bool AnyTaskExists() => EnumerateTaskNames().Length > 0;
+
+    /// <summary>删掉所有 `YomoriAgent_` 任务，返回删失败的说明（成功则为空）。</summary>
+    public static string DeleteAll()
+    {
+        var problems = new List<string>();
+        foreach (var name in EnumerateTaskNames())
+        {
+            var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000);
+            if (!result.Ok)
+            {
+                problems.Add($"{name}：{result.Detail}");
+            }
+        }
+
+        InvalidateCache();
+        return string.Join("；", problems);
+    }
+
+    private static string SplitAccount(string? user)
+    {
+        var account = (user ?? string.Empty).Trim();
+        if (account.Length == 0)
+        {
+            account = Environment.UserName;
+        }
+
+        var cut = account.LastIndexOf('\\');
+        if (cut >= 0)
+        {
+            account = account[(cut + 1)..];
+        }
+
+        var at = account.IndexOf('@');
+        if (at > 0)
+        {
+            account = account[..at];
+        }
+
+        return account.Trim();
+    }
+
+    /// <summary>FNV-1a 32 位。只要跨进程/跨版本稳定即可，不需要密码学强度。</summary>
+    private static string StableHash(string text)
+    {
+        const uint offset = 2166136261;
+        const uint prime = 16777619;
+        var hash = offset;
+        foreach (var ch in text)
+        {
+            hash ^= ch;
+            hash *= prime;
+        }
+
+        return hash.ToString("x8");
+    }
+
+    private static string Escape(string? value) =>
+        (value ?? string.Empty)
+            .Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;")
+            .Replace("\"", "&quot;")
+            .Replace("'", "&apos;");
+}

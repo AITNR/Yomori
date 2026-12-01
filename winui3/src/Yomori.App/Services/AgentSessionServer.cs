@@ -66,6 +66,7 @@ public sealed class AgentSessionServer : IDisposable
     public string? Integrity => _session?.Integrity;
     public string? Implementation => _session?.Implementation;
     public StatusFrame? LastStatus => _session?.LastStatus;
+    public AckFrame? LastAck => _session?.LastAck;
 
     public void Start()
     {
@@ -233,7 +234,18 @@ public sealed class AgentSessionServer : IDisposable
                 case PingFrame ping:
                     session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
                     break;
-                case AckFrame:
+                case AckFrame ack:
+                    if (_session is not null)
+                    {
+                        _session.LastAck = ack;
+                    }
+
+                    if (!ack.Ok)
+                    {
+                        // 拒收必须留痕：否则"点了开始但没反应"在两端日志里都查不到原因。
+                        _log($"代理拒收了指令 {ack.Id}（上一轮还没跑完）。");
+                    }
+
                     break;
                 default:
                     _log($"忽略来自代理的消息：{frame.Type}");
@@ -326,6 +338,13 @@ public sealed class AgentSessionServer : IDisposable
         public string LastCommandId { get; }
         public string LastPhase { get; }
         public StatusFrame? LastStatus { get; set; }
+
+        /// <summary>
+        /// 最近一条 `ack`。代理拒收（"上一轮还没跑完"）只体现在这里 ——
+        /// 不记下来的话，用户看到的是"点了开始但界面一动不动"，而日志里什么都没有。
+        /// </summary>
+        public AckFrame? LastAck { get; set; }
+
         public bool IsFresh => DateTime.Now - _lastMessageAt <= TimeSpan.FromSeconds(20);
 
         public void Touch() => _lastMessageAt = DateTime.Now;
