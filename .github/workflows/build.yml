@@ -304,7 +304,8 @@ jobs:
           if ($kb -gt 5120) { throw ("Rust 代理产物 {0:N0} KB，超出静态 CRT 单文件的合理范围" -f $kb) }
           Write-Host ("Rust 代理产物 {0:N0} KB" -f $kb)
 
-      - name: 校验 UU 修复载荷已进产物        shell: pwsh
+      - name: 校验 UU 修复载荷已进产物
+        shell: pwsh
         run: |
           # csproj 对载荷用了 Exists 条件（本地没编也能编主控），
           # 所以必须在 CI 里单独确认它确实进了输出 —— 否则安装版点开关才报「找不到载荷」。
