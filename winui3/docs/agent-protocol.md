@@ -225,9 +225,9 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 9 | 收尾动作真执行（断开 / 注销） | 已实现（`WTSDisconnectSession` / `WTSLogoffSession`） | **已实现**（P5：`wts.rs`，会话号取本进程所在会话，`bWait=FALSE`） | — | 已随 P5 落地；见 #14 的验证方式 |
 | 10 | 自动关机 | 已实现（`ShutdownService`，带可取消倒计时） | 已实现（`shutdown /s /t <n>`） | 无「主界面倒计时确认」这一层，取消要用 `shutdown /a` | 不修（代理没有交互界面，C# 代理侧也是直接排定） |
 | 11 | 按关键词清理（launcher / main / game / process_keywords / window_keywords） | 已实现（`CleanupProcessesForTasks` 三层清理 + 逐任务复查） | **已实现**（同序：直接进程 → 后代 → 监控命中镜像名 → 启动脚本/目标/游戏三段名单 → 窗口标题兜底 → 复查） | 复查日志比 C# 简略（不按任务分组、不给"下一步怎么办"的提示），只给残留名单 | 差异仅在日志措辞，行为一致；不修 |
-| 12 | 同一时刻收到第二条 `command` | 串行排队（读到就跑，前一条跑完才处理下一条） | 立即回 `ack{ok:false}` 并写日志拒绝 | 主控若在一轮未结束时再下发，Rust 侧会拒收而不是排队 | 不修（主控有开跑闸门，正常不会撞上）；真需要时改成排队 |
+| 12 | 同一时刻收到第二条 `command` | 串行排队（读到就跑，前一条跑完才处理下一条） | 立即回 `ack{ok:false}` 并写日志拒绝 | 主控若在一轮未结束时再下发，Rust 侧会拒收而不是排队 | 不修（主控有开跑闸门）。P8 起主控**等 ack**：收到 `ok=false` 会明确提示"上一批还在执行"，不再把界面切到运行中 —— 矩阵 8.4 的「ack 丢失后重复开跑」就是靠这条兜住的 |
 | 13 | 超时分支的端到端验证 | — | **已覆盖**（P5：冒烟 `CheckTimeoutScreenshot`，1 分钟超时 + 前后截图 + 强制结束 + 复查进程） | — | 已随 P5 落地；单条用例约耗 65 秒，挂在冒烟末尾 |
-| 14 | 断开 / 注销的真调用无自动化用例 | — | 代码与 C# 逐参数一致，但用例不敢真跑：`WTSDisconnectSession` 成功即锁屏、`WTSLogoffSession` 直接结束会话，跑一次就把冒烟自己杀掉 | 无（行为按 C# 复刻） | 真机矩阵（P8）人工验一次：先 `keep` 跑通，再改 `disconnect` 看是否回锁屏、`logoff` 看是否回登录页 |
+| 14 | 断开 / 注销的真调用无自动化用例 | — | 代码与 C# 逐参数一致，但用例不敢真跑：`WTSDisconnectSession` 成功即锁屏、`WTSLogoffSession` 直接结束会话，跑一次就把冒烟自己杀掉 | 无（行为按 C# 复刻） | **仍待人工验**：P8 矩阵已把这条列为人工项（开发机跑不了），验法写在计划书 0.13 —— 先 `keep` 跑通，再改 `disconnect` 看是否回锁屏、`logoff` 看是否回登录页 |
 | 15 | 统计存两份 | C# 只写 `<exe 目录>\runtime_stats\<账户>` | Rust 额外写 `%ProgramData%\Yomori\runtime_stats\<账户>`（主控读的仍是它自己那份 `stats.json`） | 无界面差异；两份口径若哪天分叉，代理这份只影响"本机自算平均" | 不修（Program Files 下未提权时 C# 那处静默写不进去，本来就该换位置） |
 | 16 | 登录自启的落地方式 | 公共启动目录 `.lnk`（**不提权**） | 计划任务 `YomoriAgent_<账户>`，`HighestAvailable` + `InteractiveToken`（**提权**） | 通道内脚本、子进程、游戏客户端一律继承管理员令牌；部分游戏对管理员运行有异常行为（存档目录、反作弊、拖放） | 已随 P6 落地（用户已确认"全部用管理员权限"）；部署时会核对账户是否在 Administrators 组，不满足则退回 `.lnk` 并在结果里**明说降级**，不静默 |
 
@@ -275,7 +275,7 @@ python tools/agent-fixtures/verify_fixtures.py tests/fixtures/agent
 
 ## 11 双实现并存（`agent_impl`）
 
-P7 起主控端可以部署两套代理实现。协议层面**只有一处差别**：`hello.impl` 上报的实际实现（`rust` / `dotnet`），主控据此在状态行显示版本与实现，并据此选择整套载荷。
+P7 起主控端可以部署两套代理实现。**P8 起 `rust` 是默认值**，`dotnet` 作为回滚路径保留一个版本周期。协议层面**只有一处差别**：`hello.impl` 上报的实际实现（`rust` / `dotnet`），主控据此在状态行显示版本与实现，并据此选择整套载荷。
 
 | 项 | .NET（2.x） | Rust（3.0.0 起） |
 |---|---|---|
@@ -287,3 +287,5 @@ P7 起主控端可以部署两套代理实现。协议层面**只有一处差别
 | 副本目录标记 | `agent_impl.txt` 内容 `dotnet`（缺失时按此处理） | 同文件内容 `rust` |
 
 切换实现的完整动作是「改 `config.json` 的 `agent_impl` → 重新部署」：`DeployAgent` 发现副本目录的标记与目标实现不符时**整目录重建**，否则两套文件会混在同一个目录里。`agent_impl=rust` 而安装目录没有 `agent-rust\` 时部署**直接失败**，不回退成 .NET —— 静默回退会让用户看到"部署成功"却仍在跑老实现。
+
+**P8 起打包侧把 `--agent-rust-dir` 定为必需**：默认实现是 Rust，包里没有这一份就等于装完谁都部署不了。CI 在打包前跑 `cargo build --release`，并把产物（`yomori-agent.exe`）**重命名为 `Yomori.Agent.exe`** 放进 `agent-rust\` —— Cargo 不允许 crate 名带点号，改不了产物名；而部署侧是按 `Yomori.Agent.exe` 这个常量找主程序的。两个名字分叉过一次，代价是「代理进程在不在」恒为 false（`IsAgentProcessRunning` 只认 .NET 的映像名），界面会把正在跑的代理报成"未启动"。

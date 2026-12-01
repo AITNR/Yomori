@@ -142,6 +142,18 @@ public sealed class AgentSessionManager : IDisposable
     }
 
     /// <summary>
+    /// 该账户通道「最后看到的 phase」（会话断开也保留，没有网关就是空串）。
+    ///
+    /// <para>只给 R14 的残留提示用：代理进程消失后，"它当时在不在跑任务"决定了
+    /// 要不要提醒用户手动收尾。日志、界面都不该拿它当实时状态。</para>
+    /// </summary>
+    public string LastPhaseOf(string? user)
+    {
+        var slug = RdpChannelPaths.Slug(user);
+        return _gateways.TryGetValue(slug, out var gateway) ? gateway.LastStatusPhase : string.Empty;
+    }
+
+    /// <summary>
     /// 取该通道**已有**的服务端（不新建监听）。
     ///
     /// <para>给"显示代理版本/实现/完整性"这类只读查询用：真正的 <see cref="GetOrCreate"/>

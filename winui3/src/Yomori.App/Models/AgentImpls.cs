@@ -21,10 +21,14 @@ public static class AgentImpls
     public const string Rust = "rust";
 
     /// <summary>
-    /// 默认实现。<b>P8 之前固定为 <see cref="DotNet"/></b>：Rust 版还没跑真机矩阵，
-    /// 翻默认必须在真机验证通过之后再做（计划书 §7.2 第 5 步）。
+    /// 默认实现。<b>P8 起翻为 <see cref="Rust"/></b>：真机矩阵（8.4）在开发机跑完
+    /// 可自动化的 11 条，剩余的人工项（注销/断开收尾、计划任务往返、安装器编译）
+    /// 已在计划书 0.13 里逐条登记。
+    ///
+    /// <para>翻默认不等于删旧实现：老部署把 <c>agent_impl</c> 写回 <c>dotnet</c>
+    /// 重新部署即可回到 .NET 那份（决策 1 的一条版本周期）。</para>
     /// </summary>
-    public const string Default = DotNet;
+    public const string Default = Rust;
 
     /// <summary>
     /// 归一化：只认 <c>rust</c>（大小写不敏感），其余一切（空、拼错、旧值）都算 .NET。
@@ -47,4 +51,17 @@ public static class AgentImpls
     /// <b>不能共用一个目录</b> —— 两个 exe 同名同路径，打包时后一个会把前一个覆盖掉。
     /// </summary>
     public static string ShippedDirName(string? value) => IsRust(value) ? "agent-rust" : "agent";
+
+    /// <summary>
+    /// 进程映像名（不含扩展名），给「代理进程在不在」这类跨会话枚举用。
+    ///
+    /// <para>两套实现的**进程名不一样**：.NET 是 <c>Yomori.Agent.exe</c>，Rust 的产物是
+    /// <c>yomori-agent.exe</c>（Cargo 包名）。只查前者的话，Rust 部署之后
+    /// 「进程在不在」永远是"不在"—— 界面会把一个正在跑的代理报成"未启动"，
+    /// 而这两件事用户要做的事完全不同。</para>
+    /// </summary>
+    public static string ProcessName(string? value) => IsRust(value) ? "yomori-agent" : "Yomori.Agent";
+
+    /// <summary>按进程名枚举时必须同时认的所有名字（不区分当前默认实现）。</summary>
+    public static IReadOnlyList<string> AllProcessNames { get; } = new[] { "Yomori.Agent", "yomori-agent" };
 }

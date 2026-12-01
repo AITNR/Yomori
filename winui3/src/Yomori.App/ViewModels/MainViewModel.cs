@@ -171,6 +171,10 @@ public sealed class MainViewModel : ObservableObject
             return string.Join(" · ", parts);
         };
 
+        // 代理被杀时判断"它当时在不在跑任务"（R14）。会话层记着最后收到的 phase，
+        // 断开不清 —— 清掉的话就再也说不清残留脚本是怎么来的。
+        RdpSessionService.AgentLastPhaseProbe = user => _agentSessions.LastPhaseOf(user);
+
         // 弹窗遮挡闸门：原生子窗口恒在 XAML 之上，对话框弹出前必须先把画面藏起来，
         // 否则设置页、确认框都会被画面压住（airspace 限制，内嵌形态一直如此）。
         MstscaxVisibilityGate.Suspended += SuspendAllMstscaxHosts;
@@ -3986,7 +3990,19 @@ public sealed class MainViewModel : ObservableObject
         }
 
         channel.CredentialSaved = true;
-        _agentSessions.RefreshKey(channel, password);
+        if (!_agentSessions.RefreshKey(channel, password))
+        {
+            // 密钥没写进去，代理下次重连仍拿旧 key 认证 —— 现场表现是"代理明明起来了却连不上"。
+            // 只写一行日志等于把这条线索埋起来，所以必须弹窗明说。
+            AppendLog($"[会话通道] 警告：「{channel.DisplayName}」的代理密钥更新失败，需要重新部署会话代理。");
+            _ = DialogHelper.ShowMessageAsync(
+                "代理密钥未更新",
+                $"「{channel.DisplayName}」的登录密码已保存，但会话代理的连接密钥没能更新"
+                + "（多半是 ProgramData 下的目录权限被改过）。\n\n"
+                + "在这个问题解决之前，目标账户登录后代理会因认证失败而连不上主控，"
+                + "界面看起来就像「代理没启动」。\n\n"
+                + "处理办法：检查 %ProgramData%\\Yomori\\rdp 的权限后，重新部署会话代理。");
+        }
 
         // 正在编辑的就是"当前设置"那条时，同步回全局字段：单通道快入口仍然读 RdpSettings
         if (string.Equals(channel.Id, SettingsChannelId, StringComparison.Ordinal))
@@ -6690,7 +6706,17 @@ public sealed class MainViewModel : ObservableObject
 
         RdpSettings.CredentialSaved = true;
         RdpSessionService.PendingPassword = password;
-        _agentSessions.RefreshKey(ChannelFromSettings(), password);
+        if (!_agentSessions.RefreshKey(ChannelFromSettings(), password))
+        {
+            AppendLog($"警告：目标账户「{RdpSettings.TargetUser}」的代理密钥更新失败，需要重新部署会话代理。");
+            _ = DialogHelper.ShowMessageAsync(
+                "代理密钥未更新",
+                $"「{RdpSettings.TargetUser}」的登录密码已保存，但会话代理的连接密钥没能更新"
+                + "（多半是 ProgramData 下的目录权限被改过）。\n\n"
+                + "在这个问题解决之前，目标账户登录后代理会因认证失败而连不上主控，"
+                + "界面看起来就像「代理没启动」。\n\n"
+                + "处理办法：检查 %ProgramData%\\Yomori\\rdp 的权限后，重新部署会话代理。");
+        }
         SaveConfig();
         AppendLog($"已保存目标账户「{RdpSettings.TargetUser}」的凭据（目标主机 {RdpTargets.Normalize(RdpSettings.TargetHost)}，存于 Windows 凭据管理器，配置文件不保存密码）。");
         RefreshRdpReadiness();
@@ -7188,6 +7214,53 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>
+    /// 下发后等代理回 ack（最多 1.5 秒）。
+    ///
+    /// <para>三条边界：</para>
+    /// <para>① 等不到 **不算失败**。代理可能只是慢，或 ack 帧在断线上丢了；此时照常等状态推送，
+    /// 与改动前一致 —— 不能因为没回执就把一条正常通道掐掉。</para>
+    /// <para>② 收到 <c>ok=false</c> 必须当场终止这条通道。代理明确说了"这条指令我没接"，
+    /// 界面还显示"运行中"的话，用户看到的是"点了没反应"，之后的事件也全对不上。</para>
+    /// <para>③ 文案要说清是"上一批还在跑"，不是笼统的"下发失败" —— 用户该做的是等它跑完
+    /// 或点停止，而不是去查网络。</para>
+    ///
+    /// <para>矩阵 8.4 的「ack 丢失后重复开跑」正是这个场景：第一次的 ack 丢了，界面像没跑，
+    /// 用户又点一次，代理按 busy 整条拒收。</para>
+    /// </summary>
+    private async Task<bool> ConfirmCommandAcceptedAsync(IRdpChannelGateway gateway, string tag, string commandId)
+    {
+        if (!gateway.SupportsAck)
+        {
+            return true;
+        }
+
+        AckFrame? ack = null;
+        var deadline = DateTime.UtcNow.AddMilliseconds(1500);
+        while (DateTime.UtcNow < deadline)
+        {
+            ack = gateway.TryReadAck(commandId);
+            if (ack is not null)
+            {
+                break;
+            }
+
+            await Task.Delay(100).ConfigureAwait(true);
+        }
+
+        if (ack is null || ack.Ok)
+        {
+            return true;
+        }
+
+        AppendLog($"[通道：{tag}] ✗ 代理拒收了本批指令：上一轮任务还没结束（{commandId}）。");
+        _ = DialogHelper.ShowMessageAsync("指令被拒收",
+            $"通道「{tag}」的代理正在执行上一批任务，本批指令没有被接受。\n\n"
+            + "常见成因是上一次点「开始」时回执丢失、界面看起来像没跑起来，于是又点了一次。\n\n"
+            + "请等上一批结束，或先点「停止」再重新开始。");
+        return false;
+    }
+
+    /// <summary>
     /// 目标会话里的代理能不能认"等待 / 收尾"任务（需要 ≥ 2.1.0）。
     ///
     /// <para>读的是会话刚上报的 `status.AgentVersion` —— 那是**正在跑的**代理自己报的，
@@ -7301,6 +7374,14 @@ public sealed class MainViewModel : ObservableObject
                 "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");
 
             // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
+            session.MarkCompletionReported();
+            FinishRunPart();
+            return;
+        }
+
+        // 等代理回 ack：被明确拒收（上一轮还没跑完）就不能把界面切到"运行中"。
+        if (!await ConfirmCommandAcceptedAsync(gateway, tag, command.Id))
+        {
             session.MarkCompletionReported();
             FinishRunPart();
             return;

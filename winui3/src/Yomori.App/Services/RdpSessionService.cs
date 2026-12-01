@@ -2829,6 +2829,17 @@ public static class RdpSessionService
             if (!readiness.AgentOnline)
             {
                 readiness.AgentProcessRunning = IsAgentProcessRunning();
+
+                // R14：代理进程没了，但它当时可能正在跑任务 —— 它托管的那棵树（脚本、游戏）
+                // 没有任何组件会去收。这条提醒是用户唯一的通知来源，必须说清"要手动收尾"，
+                // 而不是只说"代理离线"（离线也可能是目标账户根本没登录，那种情况没残留）。
+                var lastPhase = AgentLastPhaseProbe?.Invoke(targetUser) ?? string.Empty;
+                if (!readiness.AgentProcessRunning && lastPhase is "running" or "stopping")
+                {
+                    readiness.Notes.Add(
+                        "会话代理已退出，而它退出时任务还在执行：那一轮启动的脚本/游戏不会被自动结束，"
+                        + "请到目标会话里手动收尾（否则下次执行可能撞上残留进程）。");
+                }
             }
             else
             {
@@ -2916,6 +2927,15 @@ public static class RdpSessionService
     public static Func<string?, string>? AgentLinkSummaryProbe { get; set; }
 
     /// <summary>
+    /// 会话层记下的「最后看到的 phase」（会话断开也不清）。
+    ///
+    /// <para>用途只有一个：代理被杀时判断“它当时是不是正在跑任务”（R14）。代理进程一走，
+    /// 它托管的脚本/游戏就没人收拾了 —— 这条线索是主控唯一还能说出这句话的依据。
+    /// 取不到返回空串。</para>
+    /// </summary>
+    public static Func<string?, string>? AgentLastPhaseProbe { get; set; }
+
+    /// <summary>
     /// 判断目标会话的代理是不是在线。
     ///
     /// <para>两种来源按优先级：会话层探测口（TCP 的真判据）→ 桥里的 status.json
@@ -2968,18 +2988,29 @@ public static class RdpSessionService
     {
         try
         {
-            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(AgentExeName));
-            try
+            // 两套实现的映像名不同（Yomori.Agent.exe / yomori-agent.exe），必须都认。
+            // 只查 .NET 那个名字的话，切到 Rust 之后这个判据恒为 false，
+            // 界面会把"正在跑但没连上"显示成"未启动"—— R14 的残留提示也跟着失效。
+            foreach (var name in AgentImpls.AllProcessNames)
             {
-                return processes.Length > 0;
-            }
-            finally
-            {
-                foreach (var process in processes)
+                var processes = Process.GetProcessesByName(name);
+                try
                 {
-                    process.Dispose();
+                    if (processes.Length > 0)
+                    {
+                        return true;
+                    }
+                }
+                finally
+                {
+                    foreach (var process in processes)
+                    {
+                        process.Dispose();
+                    }
                 }
             }
+
+            return false;
         }
         catch
         {

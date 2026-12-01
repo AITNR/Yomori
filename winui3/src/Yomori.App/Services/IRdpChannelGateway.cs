@@ -37,4 +37,20 @@ public interface IRdpChannelGateway
     bool TryReadLiveLogs(string commandId, ref long byteOffset, out List<RdpLiveLog> logs);
 
     bool WriteStop(string commandId, bool emergency);
+
+    /// <summary>
+    /// 这套通道会不会在收到指令后回一帧 ack。
+    ///
+    /// <para>文件桥不回（它连"代理收到没有"都无从得知），所以默认 <c>false</c>。
+    /// 调用方据此决定要不要等回执 —— 对一条本来就没有回执的通道等 1.5 秒是白等。</para>
+    /// </summary>
+    bool SupportsAck => false;
+
+    /// <summary>
+    /// 取指定指令的 ack；还没到、或这套通道没有 ack 语义时返回 <c>null</c>。
+    ///
+    /// <para>给默认实现是为了不动文件桥：它正是要退役的那条路径，为了一个用不上的
+    /// 成员去改它，等于在拆房子前先给它装个门铃。</para>
+    /// </summary>
+    AckFrame? TryReadAck(string commandId) => null;
 }

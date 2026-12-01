@@ -436,7 +436,7 @@ Yomori · WinUI 3 版
 目录约定：
   Yomori.exe       主控端（界面）
   agent/           会话代理载荷（目标账户登录后跑的就是它；纯后台，无界面）
-  agent-rust/      同一件事的 Rust 实现（单文件，只在 config.json 的 agent_impl=rust 时用）
+  agent-rust/      同一件事的 Rust 实现（单文件）——**P8 起的默认实现**，agent_impl=rust
   assets/          应用图标等资源（删掉会导致程序找不到自己的根目录）
   logs/            运行日志（首次运行后生成）
   runtime_stats/   耗时统计（首次运行后生成）
@@ -583,13 +583,14 @@ def main(argv: list[str] | None = None) -> int:
         "--agent-dir",
         default=None,
         help="会话代理的 dotnet publish 输出（src/Yomori.Agent），会铺到 <app>/agent；"
-        "不给则包里没有代理载荷，安装版部署远程通道会失败",
+        "P8 起默认实现是 Rust，这一份只用于 agent_impl=dotnet 的回滚路径",
     )
     parser.add_argument(
         "--agent-rust-dir",
-        default=None,
+        required=True,
         help="Rust 代理的 cargo build --release 产物目录（agent-rs/target/release），"
-        "会铺到 <app>/agent-rust；只有 config.json 的 agent_impl=rust 才用它",
+        "会铺到 <app>/agent-rust。**必需**：P8 起 Rust 是默认实现，包里没有它，"
+        "装完点了部署会直接失败（DeployAgent 刻意不回退 .NET）",
     )
     parser.add_argument("--out", required=True, help="输出目录（会生成 <out>/app 与 <out>/<name>.zip）")
     parser.add_argument("--name", required=True, help="ZIP 文件名（不含扩展名）")
@@ -702,12 +703,26 @@ def main(argv: list[str] | None = None) -> int:
 
     # Rust 代理载荷：cargo build --release 的产物目录里只有一个 exe（静态 CRT）。
     # 只搬 exe，别把 target/release 下的 .pdb / .d / incremental 目录一起带走。
+    #
+    # 改名是必须的：Cargo 不允许 crate 名带点号，产物天生叫 yomori-agent.exe，
+    # 而部署侧（RdpSessionService）按 `Yomori.Agent.exe` 这个常量找主程序，
+    # 装到 ProgramData 之后也按这个名字启动。两套实现靠目录区分（agent\ / agent-rust\），
+    # 文件名必须完全一致 —— 名字一旦分叉，"部署哪一份 / 进程在不在 / 副本是不是最新"
+    # 三处判据就都得各自分叉。
     if agent_rust_dir is not None:
-        rust_exe = agent_rust_dir / "Yomori.Agent.exe"
-        if not rust_exe.exists():
-            raise SystemExit(f"Rust 代理产物里没有 Yomori.Agent.exe：{agent_rust_dir}")
+        rust_exe = next(
+            (p for p in (
+                agent_rust_dir / "Yomori.Agent.exe",
+                agent_rust_dir / "yomori-agent.exe",
+            ) if p.exists()),
+            None,
+        )
+        if rust_exe is None:
+            raise SystemExit(
+                f"Rust 代理产物里没有可执行文件（找过 Yomori.Agent.exe / yomori-agent.exe）：{agent_rust_dir}"
+            )
         (app_dir / "agent-rust").mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(rust_exe, app_dir / "agent-rust" / rust_exe.name)
+        shutil.copyfile(rust_exe, app_dir / "agent-rust" / "Yomori.Agent.exe")
         copied += 1
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）

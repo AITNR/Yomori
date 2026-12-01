@@ -82,6 +82,23 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
     public string LastError { get; private set; } = string.Empty;
 
+    /// <summary>
+    /// 本通道最后看到的 phase（会话断开也保留）。
+    ///
+    /// <para>给 R14 的残留提示用：代理进程一走，主控只剩这条线索能判断
+    /// “它死的时候是不是正在跑任务”。没有收到过任何状态时返回空串。</para>
+    /// </summary>
+    public string LastStatusPhase
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _latestStatus?.Phase ?? string.Empty;
+            }
+        }
+    }
+
     public string CommandPath => $"TCP 会话 {_endpoint}";
 
     public void EnsureDirectory()
@@ -138,6 +155,24 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
 
         return true;
+    }
+
+    /// <summary>TCP 会话有 ack：代理收到指令立刻回一帧。</summary>
+    public bool SupportsAck => true;
+
+    /// <summary>
+    /// 取指定指令的 ack 帧；还没到就返回 <c>null</c>。
+    ///
+    /// <para>为什么要等这一帧：代理收到指令立刻回 ack，<c>ok=false</c> 表示它正忙着上一轮、
+    /// 这条指令被整条丢掉。不等的话主控照样把界面切到"运行中"，而真正在跑的是上一批 ——
+    /// 之后所有事件都对不上，用户看到的是"点了没反应"或"卡在运行中"。</para>
+    /// </summary>
+    public AckFrame? TryReadAck(string commandId)
+    {
+        var ack = _server.LastAck;
+        return ack is not null && string.Equals(ack.Id, commandId, System.StringComparison.Ordinal)
+            ? ack
+            : null;
     }
 
     public void ResetStatus(string commandId)

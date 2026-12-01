@@ -80,8 +80,9 @@ public static class AgentAutoDeploy
         lines.Add("账户：" + Environment.UserName);
         lines.Add("程序目录：" + AppPaths.BaseDir);
 
-        // 装的是哪一套由 config.json 决定（P7）。读不到配置时按默认（.NET）走 ——
+        // 装的是哪一套由 config.json 决定（P7）；读不到配置时按默认实现走 ——
         // 安装期刚覆盖完文件，配置可能还没被写过，那不是错误。
+        // （P8 起默认是 Rust；老配置没有这个键的也走默认，即"升级即切 Rust"。）
         var impl = ReadConfiguredImpl();
         lines.Add("代理实现：" + AgentImpls.Display(impl) + $"（agent_impl={impl}）");
 

@@ -159,17 +159,16 @@ Source: "{#SrcDir}\agent\*"; DestDir: "{app}\agent"; Flags: recursesubdirs creat
 ; Rust 代理载荷（{app}\agent-rust\，单文件约 300 KB）。
 ;
 ; 与上面的 agent\ 并列存在，两者是一件事的两套实现（config.json 的 agent_impl 选哪套）。
-; 只有打包时给了 --agent-rust-dir 才有这个目录 —— 用 ISPP 的 #if 判一下，
-; 没有就整段不生成，不会有"源文件缺失"的编译错误。
-; （{#SrcDir} 若是相对路径，ISPP 的相对基准就是本脚本所在目录，见文件头说明。）
+;
+; **P8 起 Rust 是默认实现，这一份是必需项**：缺了它，装完点部署会直接失败
+; （DeployAgent 刻意不回退 .NET）。所以这里不再用 #if 兜住 —— 打包漏铺就在编译期
+; 报"源文件缺失"，比装完才发现在目标机上出事好得多。
 ;
 ; 不做版本比对：Rust 产物没有 VERSIONINFO 资源（静态 CRT 单文件，没嵌 rc），
 ; Inno 的 GetVersionNumbersString 读出来是空串，按它判会让每次安装都重写。
 ; 300 KB 直接覆盖，代价可以忽略；真正的"要不要替换 ProgramData 副本"由
 ; --deploy-agent 按整文件哈希判（见 RdpSessionService.IsAgentPayloadCurrent）。
-#if FileExists("{#SrcDir}\agent-rust\Yomori.Agent.exe")
 Source: "{#SrcDir}\agent-rust\Yomori.Agent.exe"; DestDir: "{app}\agent-rust"; Flags: ignoreversion
-#endif
 
 ; UU 远程修复载荷（uu_session_fix.dll）——**刻意不放进普通 [Files] 条目**。
 ;

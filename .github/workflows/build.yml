@@ -282,8 +282,29 @@ jobs:
           $mb = ((Get-ChildItem $pub -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
           Write-Host ("代理载荷 {0:N1} MB（主控端整套约 228MB）" -f $mb)
 
-      - name: 校验 UU 修复载荷已进产物
+      # Rust 代理（P8 起是**默认实现**）：单文件、静态 CRT，约 300 KB。
+      # 与 .NET 那份并列进安装包（agent\ 与 agent-rust\），由 config.json 的
+      # agent_impl 决定部署哪一份。默认值是 rust，所以这一份缺席 = 装完点部署直接失败
+      # （DeployAgent 刻意不回退 .NET，避免"以为切了其实没切"）。
+      - name: 构建 Rust 代理（默认实现）
         shell: pwsh
+        run: |
+          cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }
+
+          # 产物名是 yomori-agent.exe（Cargo 不允许 crate 名带点号），
+          # 打包时会被重命名为 Yomori.Agent.exe —— 与部署侧常量同名。
+          $exe = 'winui3/agent-rs/target/release/yomori-agent.exe'
+          if (-not (Test-Path $exe)) { throw "Rust 代理产物缺失：$exe" }
+
+          # 静态 CRT + strip 的 Release 产物约 300 KB。大过 5 MB 说明构建配置被改过
+          # （动态 CRT / 没 strip / 带了调试符号），那种产物在目标机上很可能起不来，
+          # 而现象是"代理秒退"，没人会想到是打包阶段的问题。
+          $kb = (Get-Item $exe).Length / 1KB
+          if ($kb -gt 5120) { throw ("Rust 代理产物 {0:N0} KB，超出静态 CRT 单文件的合理范围" -f $kb) }
+          Write-Host ("Rust 代理产物 {0:N0} KB" -f $kb)
+
+      - name: 校验 UU 修复载荷已进产物        shell: pwsh
         run: |
           # csproj 对载荷用了 Exists 条件（本地没编也能编主控），
           # 所以必须在 CI 里单独确认它确实进了输出 —— 否则安装版点开关才报「找不到载荷」。
@@ -310,6 +331,8 @@ jobs:
             '--build-dir', 'ci-build',
             '--assets', 'assets',
             '--agent-dir', 'ci-agent',
+            # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
+            '--agent-rust-dir', 'winui3/agent-rs/target/release',
             '--out', 'dist',
             '--name', $name,
             # 第三方组件（FreeRDP / WinPR / OpenSSL 等）的许可证原文从 CI 自己的
