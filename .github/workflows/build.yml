@@ -304,6 +304,19 @@ jobs:
           if ($kb -gt 5120) { throw ("Rust 代理产物 {0:N0} KB，超出静态 CRT 单文件的合理范围" -f $kb) }
           Write-Host ("Rust 代理产物 {0:N0} KB" -f $kb)
 
+          # 必须是窗口子系统（PE Subsystem=2）。cargo 默认给 3（控制台），那种产物被
+          # 计划任务/启动项拉起时，会在目标账户桌面上开一个全黑的终端窗口 —— 关掉它
+          # 等于杀掉代理（2026-12-01 现场踩过）。冒烟里也有这条断言，但冒烟只在开发机
+          # 上跑，真正决定用户装到的是什么的是这一步。
+          # 读 PE 头就三个数字，不用 dumpbin（runner 上不一定有）。
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          if ($subsystem -ne 2) {
+            throw ("Rust 代理子系统 = $subsystem（期望 2 窗口子系统）—— 目标账户桌面会挂一个黑色终端")
+          }
+          Write-Host 'Rust 代理子系统 = 2（窗口，不会弹控制台）'
+
       - name: 校验 UU 修复载荷已进产物
         shell: pwsh
         run: |
