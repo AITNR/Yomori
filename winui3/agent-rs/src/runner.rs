@@ -675,9 +675,12 @@ impl Runner {
             Err(error) => {
                 let message = match &error {
                     // 740：目标要求管理员而自己不是。必须写明原因，否则日志看起来像"莫名其妙启动失败"。
+                    // 顺带把自己的完整性级别写出来 —— 用户看到"未提权"才知道该去查计划任务，
+                    // 而不是去怀疑目标程序坏了。
                     proc::StartError::NeedElevation(_) => format!(
-                        "任务「{name}」启动失败，已跳过：目标要求管理员权限（WinError 740），\
-                         而当前代理未以管理员身份运行。请给代理开启提权，或用 runas 手动启动一次。"),
+                        "任务「{name}」启动失败，已跳过：目标需要管理员权限（WinError 740），\
+                         而当前代理为{}。请确认代理由计划任务以最高权限拉起（或手动以管理员启动一次）。",
+                        crate::integrity::describe()),
                     other => format!("任务「{name}」启动失败，已跳过：{other}"),
                 };
                 self.log(&message);
