@@ -25,6 +25,8 @@ _✨ 二游脚本统合管理器 ✨_
 
 </div>
 
+> **仓库迁移提示：** 本项目原位于 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old)，现已迁移至本仓库（`AITNR/Yomori`）。本仓库是项目唯一活跃仓库；旧仓库仅作历史存档，不再维护、不再接受 Issue 与 Pull Request。
+
 Windows 桌面应用，使用 C# 与 WinUI 3（Windows App SDK）开发。当前版本 **v2.5.0**。
 
 用途：统一管理多个 Windows 账户下的每日自动化任务 —— 配置执行环境、按通道编排任务、监控执行状态，
@@ -233,10 +235,13 @@ docs/         文档截图
 
 ---
 
-## 11. 旧版本
+## 11. 旧版本与仓库迁移
 
 仓库早期包含一套 Python + PySide6 实现（v1.0 RC1），已于 2026-09-28 移除；当前 `winui3/` 为唯一主线。
 如需旧代码，可从移除前的 Git 历史中获取。
+
+项目原仓库为 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old)，现已迁移至本仓库（`AITNR/Yomori`）。
+旧仓库仅作历史存档，不再维护，也不再接收 Issue 与 Pull Request；源码、文档、发布与问题跟踪均以本仓库为准。
 
 ---
 
@@ -273,4 +278,3 @@ GPL-3.0 要求在分发目标代码时一并提供对应源码，并随附许可
 <p align="right">
   <img alt="访问量" src="https://count.getloli.com/@Yomori?theme=booru-lewd&amp;padding=7&amp;offset=0&amp;align=top&amp;scale=1&amp;pixelated=1&amp;darkmode=auto">
 </p>
-
