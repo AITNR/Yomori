@@ -83,6 +83,7 @@ if ($Mode -eq 'template' -and -not ('Yomori.Tools.GuiTemplateMatch' -as [type]))
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
 public static class GuiRplNative {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -94,10 +95,66 @@ public static class GuiRplNative {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+
     public static bool OwnsPoint(IntPtr hwnd, int x, int y) {
         return hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd &&
             GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2) == hwnd;
     }
+
+    /// <summary>落点处最顶层的窗口（不是"前台窗口"）—— 点击真正会落到它身上。</summary>
+    public static IntPtr RootAt(int x, int y) {
+        IntPtr hwnd = WindowFromPoint(new POINT { X = x, Y = y });
+        return hwnd == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hwnd, 2);
+    }
+
+    public static int PidOf(IntPtr hwnd) {
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        return (int)pid;
+    }
+
+    /// <summary>把窗口顶到前台。进程在后台时 SetForegroundWindow 常被前台锁拒掉，
+    /// 所以按"还原 → SwitchToThisWindow → AttachThreadInput 重试"三步走。</summary>
+    public static bool Focus(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return false;
+        if (GetForegroundWindow() == hwnd) return true;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, 9);   // SW_RESTORE
+        ShowWindow(hwnd, 5);                        // SW_SHOW
+        // SwitchToThisWindow 是"未文档化但一直存在"的导出口，早于 Win10 的机器上可能没有 ——
+        // 少了它只是少一条顶前台的路径，不能让整个点击崩掉。
+        try { SwitchToThisWindow(hwnd, true); } catch { }
+        if (GetForegroundWindow() == hwnd) return true;
+
+        IntPtr fg = GetForegroundWindow();
+        uint fgThread = 0;
+        if (fg != IntPtr.Zero) { uint ignored; fgThread = GetWindowThreadProcessId(fg, out ignored); }
+        uint myThread = GetCurrentThreadId();
+        bool attached = fgThread != 0 && fgThread != myThread && AttachThreadInput(fgThread, myThread, true);
+        SetForegroundWindow(hwnd);
+        if (attached) AttachThreadInput(fgThread, myThread, false);
+        if (GetForegroundWindow() == hwnd) return true;
+        System.Threading.Thread.Sleep(120);
+        return GetForegroundWindow() == hwnd;
+    }
+
+    /// <summary>日志用：类名 + 标题。前台/落点窗口到底是谁，一眼能看出来。</summary>
+    public static string Describe(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return "（没有窗口）";
+        StringBuilder cls = new StringBuilder(256);
+        GetClassName(hwnd, cls, cls.Capacity);
+        StringBuilder title = new StringBuilder(512);
+        GetWindowText(hwnd, title, title.Capacity);
+        return "类名 " + cls.ToString() + " 标题「" + title.ToString() + "」";
+    }
+
     public const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004, RIGHTDOWN = 0x0008, RIGHTUP = 0x0010;
     public const uint KEYUP = 0x0002;
 }
@@ -259,15 +316,52 @@ if ($null -eq $window) {
     exit 2
 }
 Write-RplLog ('已找到窗口：「' + $window.Current.Name + '」，把控件查找锚在它上面。')
-try { [void][GuiRplNative]::SetForegroundWindow([IntPtr]$window.Current.NativeWindowHandle) } catch {}
 
-function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
-    if (-not [GuiRplNative]::OwnsPoint($hwnd, $x, $y) -or
-        -not [GuiRplNative]::SetCursorPos($x, $y) -or
-        -not [GuiRplNative]::OwnsPoint($hwnd, $x, $y)) {
-        Write-RplLog '命中点不属于当前前台目标窗口，已停止回放。'
+# 日志用的窗口描述：句柄 → 进程 / 类名 / 标题。出问题时能立刻看出是「前台被谁占着」。
+function Describe-Window([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero) { return '（没有窗口）' }
+    $ownerPid = 0
+    $procName = ''
+    try {
+        $ownerPid = [GuiRplNative]::PidOf($hwnd)
+        $procName = (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue).ProcessName
+    } catch { }
+    return ('句柄 ' + $hwnd + ' 进程「' + $procName + '」' + [GuiRplNative]::Describe($hwnd))
+}
+
+$targetHwnd = [IntPtr]$window.Current.NativeWindowHandle
+$focused = [GuiRplNative]::Focus($targetHwnd)
+if (-not $focused) {
+    # 不当场放弃：mouse_event 注入的点击落在**光标下面那个窗口**上，跟"谁是前台"无关。
+    # 真正要守的是「落点属于目标进程」，前台成功与否只影响首次点击会不会先被吃掉去激活窗口。
+    Write-RplLog ('⚠ 没能把目标窗口顶到前台；当前前台是 ' + (Describe-Window ([GuiRplNative]::GetForegroundWindow())))
+}
+else { Write-RplLog '目标窗口已在前台。' }
+
+function Assert-ClickPoint([IntPtr]$hwnd, [int]$x, [int]$y, [string]$stage) {
+    $targetPid = [GuiRplNative]::PidOf($hwnd)
+    $root = [GuiRplNative]::RootAt($x, $y)
+    if ($root -eq $hwnd) { return $true }
+    $rootPid = if ($root -eq [IntPtr]::Zero) { 0 } else { [GuiRplNative]::PidOf($root) }
+    if ($rootPid -ne $targetPid) {
+        Write-RplLog ('✗ ' + $stage + '：落点 (' + $x + ',' + $y + ') 属于别的窗口 —— ' + (Describe-Window $root) +
+                      '；目标 —— ' + (Describe-Window $hwnd) + '。已停止回放，避免点到别处。')
         exit 3
     }
+    # 同一进程的另一个顶层窗口（壳 / 启动器 / 浮层）：点下去仍然是这个程序在处理，放行但记一笔。
+    Write-RplLog ('⚠ ' + $stage + '：落点在同进程的另一个窗口上 —— ' + (Describe-Window $root))
+    return $true
+}
+
+function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
+    [void](Assert-ClickPoint $hwnd $x $y '点击前检查')
+    if (-not [GuiRplNative]::SetCursorPos($x, $y)) {
+        Write-RplLog ('✗ 无法把光标移到 (' + $x + ',' + $y + ')，放弃点击。')
+        exit 3
+    }
+    Start-Sleep -Milliseconds 40
+    # 光标移过去之后再确认一次：中途被别的窗口盖住就不要点。
+    [void](Assert-ClickPoint $hwnd $x $y '移动光标后复查')
     [GuiRplNative]::mouse_event([GuiRplNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
     [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
 }
