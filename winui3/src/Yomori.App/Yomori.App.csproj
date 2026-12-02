@@ -82,6 +82,7 @@
        下一期图片标注工具会直接调它，不许在主控里另写一套换算。 -->
   <ItemGroup>
     <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Models\GuiLocatorMath.cs" />
+    <Compile Include="..\..\tools\GuiTemplateMatch.cs" Link="Models\GuiTemplateMatch.cs" />
   </ItemGroup>
 
   <!-- RdpNative：ycn_rdp.dll + FreeRDP 运行时（仅 x64；构建前置 = 先 build Yomori.RdpNative） -->

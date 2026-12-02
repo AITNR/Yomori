@@ -386,3 +386,13 @@ YomoriAgent_<账户名>_<通道 id>
 - 那份 `.cs` 同时被主控工程链接（`<Compile Include>`）和冒烟工程链接，
   PowerShell 侧 `Add-Type -Path` 加载——**三处共用一份实现**，换算改错会在冒烟里当场红。
 - 比例坐标不需要再乘 `imageSize`；它本身就是相对值。越界比例被夹到窗口内，NaN/Infinity/零尺寸直接放弃点击。
+
+**G2 扩展：模板小图匹配**（2026-12-02）
+
+- `tools/GuiTemplateMatch.cs`：纯托管归一化互相关 + 多尺度（默认 0.8~1.2，步进 0.1）+ 可限定搜索矩形。
+  `ToGray` 把 32bpp BGRA 转灰度（权重 0.114B+0.587G+0.299R）。
+- `GuiReplay.ps1 -Mode template -Profile <json>`：每一步重新截图，仅在目标窗口可见范围内搜索。
+  命中（NCC ≥ 0.85）后按实际缩放后的命中框中心定位，点击前再核对前台窗口与点归属。
+- 匹配失败、存在多个相近候选、超出计算预算或点不属于目标窗口时，不点击。
+  模板须有可辨识纹理；纯色模板直接拒绝。
+- 夹具 `GuiProfile-Template-Sample.json` 演示 `imageFile` / `scaleMin` / `scaleMax` 写法。

@@ -179,6 +179,9 @@ Source: "GuiReplay.ps1"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignorever
 ; G1：标注点换算与回放脚本共用同一份实现（Add-Type 加载）；夹具 JSON 便于用户照格式改。
 Source: "GuiLocatorMath.cs"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
 Source: "GuiProfile-Sample.json"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+; G2 模板匹配：回放脚本 Add-Type 加载它；夹具 JSON 演示 scaleMin/scaleMax 写法
+Source: "GuiTemplateMatch.cs"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+Source: "GuiProfile-Template-Sample.json"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
 
 ; UU 远程修复载荷（uu_session_fix.dll）——**刻意不放进普通 [Files] 条目**。
 ;

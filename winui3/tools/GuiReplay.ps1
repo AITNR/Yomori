@@ -22,7 +22,7 @@ param(
     [string]$InputFile = '',
     # -Profile 是 -InputFile 的别名，子任务配置里统一写 Profile
     [string]$Profile = '',
-    [string]$Mode = 'uia',
+    [ValidateSet('uia', 'annotated', 'template')][string]$Mode = 'uia',
     [string]$Log = ''
 )
 
@@ -44,6 +44,11 @@ if (-not ('Yomori.Tools.GuiLocatorMath' -as [type])) {
     throw ('找不到坐标换算实现：' + $mathSource)
 }
 
+# G2：模板小图匹配（同一份实现给冒烟与标注工具用）
+if ($Mode -eq 'template' -and -not ('Yomori.Tools.GuiTemplateMatch' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'GuiTemplateMatch.cs')
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -52,6 +57,15 @@ public static class GuiRplNative {
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    public static bool OwnsPoint(IntPtr hwnd, int x, int y) {
+        return hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd &&
+            GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2) == hwnd;
+    }
     public const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004, RIGHTDOWN = 0x0008, RIGHTUP = 0x0010;
     public const uint KEYUP = 0x0002;
 }
@@ -66,6 +80,7 @@ function Write-RplLog([string]$text) {
 }
 
 function Find-Window($titleContains, $processName) {
+    $matched = $null
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $windows = $root.FindAll(
         [System.Windows.Automation.TreeScope]::Children,
@@ -73,17 +88,19 @@ function Find-Window($titleContains, $processName) {
     foreach ($w in $windows) {
         $proc = ''
         try { $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName } catch {}
-        $titleOk = -not $titleContains -or $w.Current.Name -like "*$titleContains*"
-        $procOk = -not $processName -or $proc -like "*$processName*"
-        if ($titleOk -and $procOk) {
-            # 两个条件都给了就都要满足；只有一个给了就按那一个找（放宽召回）
-            if ($titleContains -and $processName) {
-                if ($titleOk -and $procOk) { return $w }
-            }
-            else { return $w }
+        if ($Mode -eq 'uia') {
+            if ((-not $titleContains -or $w.Current.Name -like "*$titleContains*") -and
+                (-not $processName -or $proc -like "*$processName*")) { return $w }
+            continue
+        }
+        $titleOk = -not $titleContains -or $w.Current.Name.IndexOf($titleContains, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        if ($titleOk -and $proc -eq [System.IO.Path]::GetFileNameWithoutExtension($processName) -and
+            $w.Current.NativeWindowHandle -ne 0 -and -not $w.Current.IsOffscreen) {
+            if ($null -ne $matched) { throw '找到多个目标窗口，请在配置里填写更具体的窗口标题。' }
+            $matched = $w
         }
     }
-    return $null
+    return $matched
 }
 
 function Same-Step($el, $step) {
@@ -159,6 +176,20 @@ function Replay-Key($act) {
     }
 }
 
+function Get-BgraFromBitmap($bmp) {
+    $rect = New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)
+    $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+                          [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+        # ToGray 只接收从上到下、每行紧贴的位图；先验证跨距再读内存。
+        if ($data.Stride -ne ($bmp.Width * 4)) { throw ('位图行跨距 ' + $data.Stride + ' 与宽度不符') }
+        $bytes = New-Object byte[] ($data.Stride * $data.Height)
+        [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+        return ,$bytes
+    }
+    finally { $bmp.UnlockBits($data) }
+}
+
 $doc = Get-Content -LiteralPath $InputFile -Raw -Encoding UTF8 | ConvertFrom-Json
 $title = ''
 $proc = ''
@@ -167,6 +198,13 @@ if ($doc.window) {
     $proc = [string]$doc.window.process
 }
 
+if ($Mode -ne 'uia') {
+    if ($doc.version -ne 2 -or [string]::IsNullOrWhiteSpace($proc) -or
+        -not $doc.steps -or @($doc.steps | Where-Object { $_.kind -ne $Mode }).Count) {
+        throw '图像回放要求 v2 配置、目标进程名及与模式一致的步骤。'
+    }
+    [void][GuiRplNative]::SetProcessDPIAware()
+}
 $stepCount = if ($Mode -eq 'uia') { @($doc.actions).Count } else { @($doc.steps).Count }
 Write-RplLog ('开始回放（' + $Mode + '）：' + $InputFile + '（' + $stepCount + ' 步）')
 $window = Find-Window $title $proc
@@ -177,8 +215,20 @@ if ($null -eq $window) {
 Write-RplLog ('已找到窗口：「' + $window.Current.Name + '」，把控件查找锚在它上面。')
 try { [void][GuiRplNative]::SetForegroundWindow([IntPtr]$window.Current.NativeWindowHandle) } catch {}
 
+function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
+    if (-not [GuiRplNative]::OwnsPoint($hwnd, $x, $y) -or
+        -not [GuiRplNative]::SetCursorPos($x, $y) -or
+        -not [GuiRplNative]::OwnsPoint($hwnd, $x, $y)) {
+        Write-RplLog '命中点不属于当前前台目标窗口，已停止回放。'
+        exit 3
+    }
+    [GuiRplNative]::mouse_event([GuiRplNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+    [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+}
+
 if ($Mode -eq 'annotated') {
-    # 阶段 1：标注截图定位 —— 用窗口内比例坐标，不依赖 UIA、不依赖绝对屏幕坐标。
+    # 阶段 1：使用按截图标注的窗口内比例坐标。
+    $hwnd = [IntPtr]$window.Current.NativeWindowHandle
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lastMs = 0
     foreach ($step in @($doc.steps)) {
@@ -200,7 +250,7 @@ if ($Mode -eq 'annotated') {
             Write-RplLog ('✗ 坐标非法，放弃点击：' + [string]$step.label)
             exit 3
         }
-        Click-Point $x $y 'left'
+        Invoke-ImageClick $hwnd ([int][Math]::Floor($x)) ([int][Math]::Floor($y))
         Write-RplLog ('[annotated] ' + [string]$step.label + ' → (' + [int]$x + ',' + [int]$y + ')（+' + $sw.ElapsedMilliseconds + 'ms）')
     }
     Write-RplLog ('annotated 回放完成：' + @($doc.steps).Count + ' 步。')
@@ -208,8 +258,84 @@ if ($Mode -eq 'annotated') {
 }
 
 if ($Mode -eq 'template') {
-    Write-RplLog '✗ template 模式在 G2 阶段实现（本期只做标注截图）。'
-    exit 3
+    # 阶段 2：每一步截取目标窗口的可见范围，多尺度找模板，命中才点中心。
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+    $profilePath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastMs = 0
+    $profileDir = Split-Path -Parent $profilePath
+    foreach ($step in @($doc.steps)) {
+        if ($step.kind -ne 'template') {
+            Write-RplLog ('跳过非模板步骤：' + $step.kind)
+            continue
+        }
+        $waitMs = [int]$step.ms - $lastMs
+        $lastMs = [int]$step.ms
+        if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
+
+        $imageFile = [string]$step.imageFile
+        if (-not [System.IO.Path]::IsPathRooted($imageFile)) {
+            $imageFile = Join-Path $profileDir $imageFile
+        }
+        if (-not (Test-Path -LiteralPath $imageFile)) {
+            Write-RplLog ('✗ 模板图不存在：' + $imageFile)
+            exit 3
+        }
+
+        $templateBmp = [System.Drawing.Bitmap]::FromFile($imageFile)
+        try {
+            $templateGray = [Yomori.Tools.GuiTemplateMatch]::ToGray((Get-BgraFromBitmap $templateBmp), $templateBmp.Width, $templateBmp.Height)
+            $tw = $templateBmp.Width
+            $th = $templateBmp.Height
+        }
+        finally { $templateBmp.Dispose() }
+
+        # 每一步重新抓取目标窗口与虚拟桌面的交集（含负坐标副屏）。
+        if ($hwnd -eq [IntPtr]::Zero -or [GuiRplNative]::GetForegroundWindow() -ne $hwnd) {
+            throw '目标窗口未处于前台，已停止回放。'
+        }
+        $rect = $window.Current.BoundingRectangle
+        $desktop = [System.Windows.Forms.SystemInformation]::VirtualScreen
+        $sx = [int][Math]::Ceiling([Math]::Max($rect.Left, $desktop.Left))
+        $sy = [int][Math]::Ceiling([Math]::Max($rect.Top, $desktop.Top))
+        $swid = [int][Math]::Floor([Math]::Min($rect.Right, $desktop.Right)) - $sx
+        $shei = [int][Math]::Floor([Math]::Min($rect.Bottom, $desktop.Bottom)) - $sy
+        if ($swid -le 0 -or $shei -le 0) { throw '目标窗口不在可见桌面内。' }
+        $screenBmp = New-Object System.Drawing.Bitmap($swid, $shei)
+        try {
+            $graphics = [System.Drawing.Graphics]::FromImage($screenBmp)
+            try { $graphics.CopyFromScreen($sx, $sy, 0, 0, $screenBmp.Size) }
+            finally { $graphics.Dispose() }
+            $screenGray = [Yomori.Tools.GuiTemplateMatch]::ToGray((Get-BgraFromBitmap $screenBmp), $swid, $shei)
+        }
+        finally { $screenBmp.Dispose() }
+
+        $scaleMin = 0.8; $scaleMax = 1.2
+        if ($step.scaleMin) { $scaleMin = [double]$step.scaleMin }
+        if ($step.scaleMax) { $scaleMax = [double]$step.scaleMax }
+
+        $mx = -1; $my = -1; $mw = 0; $mh = 0; $mscore = 0.0
+        $found = [Yomori.Tools.GuiTemplateMatch]::TryMatchBounds(
+            $screenGray, $swid, $shei, $templateGray, $tw, $th,
+            0, 0, $swid, $shei, $scaleMin, $scaleMax, 0.1, 2, 0.85,
+            [ref]$mx, [ref]$my, [ref]$mw, [ref]$mh, [ref]$mscore)
+
+        if (-not $found) {
+            Write-RplLog ('✗ 模板没命中（score=' + [math]::Round($mscore, 3) + '）：' + $imageFile + '；不点击，避免乱点。')
+            exit 3
+        }
+
+        $clickX = $sx + $mx + [int][Math]::Floor($mw / 2)
+        $clickY = $sy + $my + [int][Math]::Floor($mh / 2)
+        Invoke-ImageClick $hwnd $clickX $clickY
+        Write-RplLog ('[template] {0} score={1:F3} → ({2},{3})（+{4}ms）' -f $step.label, $mscore, $clickX, $clickY, $sw.ElapsedMilliseconds)
+    }
+    Write-RplLog ('template 回放完成：' + @($doc.steps).Count + ' 步。')
+    exit 0
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()

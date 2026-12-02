@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "note": "模板小图定位夹具：imageFile 是裁出来的按钮小图（相对本 JSON 所在目录）；scaleMin/scaleMax 是匹配尺度范围。",
+  "window": {
+    "titleContains": "TRRAS",
+    "process": "TRRAS"
+  },
+  "imageSize": {
+    "w": 1920,
+    "h": 1080
+  },
+  "steps": [
+    {
+      "ms": 0,
+      "kind": "template",
+      "imageFile": "run-button.png",
+      "scaleMin": 0.8,
+      "scaleMax": 1.2,
+      "label": "点运行按钮"
+    }
+  ]
+}
