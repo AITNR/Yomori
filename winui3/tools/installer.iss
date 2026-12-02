@@ -12,10 +12,9 @@
 ;   · 升级安装 = 覆盖程序文件、保留配置；
 ;   · 卸载后配置和日志也会留在安装目录，需要清掉自己删。
 ;
-; 装完文件后还会调 `Yomori.exe --deploy-agent` 自动部署会话代理（见 [Code] 的
-; DeploySessionAgent）：把随包的 agent\ 载荷铺到 %ProgramData%\Yomori\agent，
-; 并登记「所有用户」的登录自启项 —— 装完即可连目标账户，不必先手动点一次部署。
-; 该步骤失败不阻断安装（用户仍可在「通道管理」里手动部署）。
+; 安装向导结束前调用 `Yomori.exe --deploy-agent` 准备被控端代理副本，
+; 并为已配置的本机通道登记登录自启。没有目标账户时只准备副本，不猜账户。
+; 完成页显示结果，失败不阻断主程序安装。
 ;
 ; ── 为什么还要「改编译器模板」这一步（见 build.yml 的「让安装包强制要求管理员」）──
 ;   Inno 的引导器（SetupLdr.e32/e64）清单里写死 asInvoker，PrivilegesRequired=admin
@@ -404,35 +403,57 @@ begin
 end;
 
 // ── 安装时自动部署会话代理 ───────────────────────────────────────────────
-// 文件铺完后调主程序自己的部署入口（--deploy-agent）：把随包的 agent\ 载荷铺到
-// {commonappdata}\Yomori\agent，并在「所有用户」的启动目录写下代理自启项。
-// 目标是「装完就能直接连目标账户」，不必先想起来去点界面上的「部署会话代理」按钮。
-//
-// 为什么不在这里用 [Files] / [Icons] 直接铺：
-//   · 代理运行期要往副本目录写 logs / runtime_stats，得给 BUILTIN\Users 放开权限；
-//     主程序那份部署逻辑已经连同「旧代理正占着文件 → 改铺备用目录 agent_b」一起做完了，
-//     在这里重写一遍 = 两套规则迟早漂移。
-//   · 幂等：载荷内容一致就跳过整套搬运，升级安装不会白搬 73MB。
-//   · 已有自启项时**不重写** —— 它的参数里带着用户配的 --bridge:，安装器不该替用户决定。
-//
-// 失败绝不中断安装（用户还能在程序里手动部署一次），只写安装日志。
-// 退出码：0 已部署 / 已是最新；1 失败；2 代理正在执行任务（跳过）；3 缺管理员权限。
+// 同步等待部署结果；即使不勾选启动主程序，或使用静默安装，也会执行。
+var
+  AgentDeploySummary: String;
+  AgentDeploySummaryShown: Boolean;
+
 procedure DeploySessionAgent();
 var
   ResultCode: Integer;
 begin
+  WizardForm.StatusLabel.Caption := '正在停止旧代理并部署被控端会话代理…';
+  WizardForm.StatusLabel.Update;
   if not Exec(ExpandConstant('{app}\{#MyAppExe}'), '--deploy-agent',
               ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
-    // Exec 自己失败时 ResultCode 是 GetLastError
+    AgentDeploySummary := '被控端代理部署未能启动。可在「通道管理」重试。';
     Log('会话代理自动部署没能启动（Exec 失败）：' + SysErrorMessage(ResultCode));
     Exit;
   end;
 
   Log('会话代理自动部署结束，退出码 ' + IntToStr(ResultCode));
-  if ResultCode <> 0 then
-    Log('  未部署成功。详情见 ' + ExpandConstant('{app}') + '\logs\agent_deploy.log；'
-        + '安装完成后可在「通道管理」里点「部署会话代理」重试。');
+  case ResultCode of
+    0: AgentDeploySummary := '被控端代理已部署。目标账户下次登录时启动。';
+    2: AgentDeploySummary := '无法确认旧代理已退出或副本仍被占用，本次未更新代理。';
+    4: AgentDeploySummary := '代理副本已就绪。请在「通道管理」配置目标账户。';
+    5: AgentDeploySummary := '代理副本已就绪，但登录自启未全部注册。可在「通道管理」重试。';
+  else
+    AgentDeploySummary := '被控端代理未部署成功。可在「通道管理」重试。';
+  end;
+  Log(AgentDeploySummary + ' 详情：' + ExpandConstant('{app}\logs\agent_deploy.log'));
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  OldHeight, ExtraHeight: Integer;
+begin
+  if (CurPageID = wpFinished) and (AgentDeploySummary <> '') and not AgentDeploySummaryShown then
+  begin
+    AgentDeploySummaryShown := True;
+    OldHeight := WizardForm.FinishedLabel.Height;
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + AgentDeploySummary;
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    ExtraHeight := WizardForm.FinishedLabel.Height - OldHeight;
+    if ExtraHeight > 0 then
+    begin
+      WizardForm.RunList.Top := WizardForm.RunList.Top + ExtraHeight;
+      if WizardForm.RunList.Height > ExtraHeight then
+        WizardForm.RunList.Height := WizardForm.RunList.Height - ExtraHeight;
+      WizardForm.YesRadio.Top := WizardForm.YesRadio.Top + ExtraHeight;
+      WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + ExtraHeight;
+    end;
+  end;
 end;
 
 // 从旧版（装在 {pf}\YukinoChan）升级上来时，同 AppId 会让 Inno 先静默跑一遍旧卸载器，
@@ -453,10 +474,9 @@ begin
         Log('旧安装目录非空，予以保留：' + LegacyDir);
     end;
 
-    // 放在 ssPostInstall：此时文件已全部落地，而 [Run] 里那条「安装完成后启动」还没跑 ——
-    // 主程序起来时代理已经就位，首次连接的预检就能直接看到"已部署"。
-    InstallUuFixPayload();
+    // 主程序与载荷落盘后立即部署，先于可选的「安装完成后启动」。
     DeploySessionAgent();
+    InstallUuFixPayload();
   end;
 end;
 

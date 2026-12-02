@@ -1067,7 +1067,7 @@ public static class RdpSessionService
     /// <param name="note">过程说明（送走了旧代理 / 改用了备用目录）。</param>
     private static bool EnsureAgentPayload(
         string sourceExe, string? targetUser, string? impl,
-        out string targetExe, out string error, out string note)
+        out string targetExe, out string error, out string note, bool stopRunningAgent = true)
     {
         error = string.Empty;
         note = string.Empty;
@@ -1124,7 +1124,7 @@ public static class RdpSessionService
             // ③ 有旧副本、要更新。先看是不是被运行中的代理锁着。
             if (IsPayloadLocked(slot))
             {
-                if (!agentStopped)
+                if (stopRunningAgent && !agentStopped)
                 {
                     agentStopped = true;
                     if (!StopAgentProcess(targetUser, out var stopNote, out refusal))
@@ -1469,6 +1469,77 @@ public static class RdpSessionService
         }
 
         return true;
+    }
+
+    /// <summary>安装专用：不检查任务状态，只强停可确认属于本机部署副本的代理。</summary>
+    internal static bool TryStopAgentForInstall(out string message)
+    {
+        var slots = PayloadSlotDirs();
+        var failures = new List<string>();
+        var stopped = 0;
+        foreach (var process in EnumerateAgentProcesses())
+        {
+            using (process)
+            {
+                var pid = process.Id;
+                if (pid == Environment.ProcessId) continue;
+
+                string? imagePath;
+                try
+                {
+                    // 先固定进程句柄：后续 Kill/Wait 不会操作复用同一 PID 的另一个进程。
+                    _ = process.SafeHandle;
+                    imagePath = process.MainModule?.FileName;
+                }
+                catch
+                {
+                    // 无法确认身份就不杀；副本仍被占用时，下面会明确拒绝更新。
+                    continue;
+                }
+                if (!IsDeployedAgentImage(imagePath, slots)) continue;
+
+                try
+                {
+                    if (process.HasExited) continue;
+                    process.Kill();
+                    if (process.WaitForExit(5000)) stopped++;
+                    else failures.Add($"PID {pid} 未在 5 秒内退出");
+                }
+                catch (Exception ex)
+                {
+                    // 进程可能恰好自行退出；只有不能确认退出才视为失败。
+                    var exited = false;
+                    try { exited = process.HasExited; } catch { }
+                    if (!exited) failures.Add($"PID {pid}：{ex.Message}");
+                }
+            }
+        }
+
+        foreach (var slot in slots)
+        {
+            if (IsPayloadLocked(slot)) failures.Add($"代理副本仍被占用或不可写：{slot}");
+        }
+
+        message = stopped == 0 ? string.Empty : $"已强制结束 {stopped} 个旧会话代理。";
+        if (failures.Count > 0)
+        {
+            message += "\n未能确认旧代理已退出，未更新副本：" + string.Join("；", failures);
+        }
+        return failures.Count == 0;
+    }
+
+    internal static bool IsDeployedAgentImage(string? path, IEnumerable<string> slots)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        foreach (var slot in slots)
+        {
+            if (string.Equals(path, Path.Combine(slot, AgentExeName), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(path, Path.Combine(slot, LegacyAgentExeName), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -1884,13 +1955,13 @@ public static class RdpSessionService
     /// </summary>
     /// <returns>registered 是给人看的「任务名 → 端口」，failures 是每条失败的原因。</returns>
     internal static (List<string> Registered, List<string> Failures) RegisterAutoStartForAllChannels(
-        string exe, string? fallbackUser)
+        string exe, string? fallbackUser, List<AgentAutoStartTask.AutoStartTarget>? installTargets = null)
     {
         var registered = new List<string>();
         var failures = new List<string>();
 
-        var targets = ConfiguredAutoStartTargets();
-        if (targets.Count == 0)
+        var targets = installTargets ?? ConfiguredAutoStartTargets();
+        if (installTargets is null && targets.Count == 0)
         {
             // 配置里没有通道列表（老配置）：退回「当前通道一条」的老形状，
             // 但**不带**通道后缀 —— 那是迁移前已经存在的任务名，覆盖它才不会出现两个代理。
@@ -1910,14 +1981,15 @@ public static class RdpSessionService
 
         var workDir = Path.GetDirectoryName(exe) ?? AgentProgramDir;
         var elevateChecked = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var migratedUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var target in targets)
         {
             var label = $"{target.User}（{target.AgentPort}）";
 
-            if (target.AgentPort <= 0)
+            if (target.AgentPort is < RdpConfig.AgentPortStart or > RdpConfig.AgentPortEnd)
             {
-                failures.Add($"{label}：该通道还没有分配代理端口");
+                failures.Add($"{label}：该通道还没有分配有效的代理端口");
                 continue;
             }
 
@@ -1944,13 +2016,23 @@ public static class RdpSessionService
             }
 
             registered.Add($"{AgentAutoStartTask.TaskName(target.User, target.ChannelId)} → {target.AgentPort}");
+            if (!string.IsNullOrWhiteSpace(target.ChannelId)) migratedUsers.Add(target.User);
         }
 
-        // 迁移：删掉没有通道后缀的旧任务。它带着旧端口，留着会在每次登录时再拉起一个代理，
-        // 和新任务抢同一路通道（`IgnoreNew` 只挡同名任务，挡不住另一条）。
-        foreach (var user in targets.Select(t => t.User).Distinct(StringComparer.OrdinalIgnoreCase))
+        // 只有替代项全部就绪才迁移无后缀任务；没有后缀的新任务不可刚注册就删掉。
+        if (failures.Count == 0)
         {
-            AgentAutoStartTask.TryDelete(user, out _);
+            foreach (var user in migratedUsers)
+            {
+                AgentAutoStartTask.TryDelete(user, out _);
+            }
+        }
+
+        // 安装期只维护明确匹配本机的通道，不借升级清除其他配置留下的自启任务。
+        if (installTargets is not null || failures.Count > 0)
+        {
+            InvalidateAgentAutoStartCache();
+            return (registered, failures);
         }
 
         // 配置里已经删掉的通道：它的任务不会再被任何地方引用，留着就是"看不见的第二个代理"。
@@ -2260,51 +2342,30 @@ public static class RdpSessionService
     /// 所以改比**整文件 SHA-256**：Rust 构建产物字节稳定（<c>opt-level=z</c> + <c>lto=fat</c>
     /// 下同一份源码同一份工具链产出同一份二进制），比内容正是"是不是同一份构建"的原义。</para>
     /// </summary>
-    public static bool IsAgentPayloadCurrent(string? impl)
+    public static bool IsAgentPayloadCurrent(string? impl) => FindCurrentAgentPayload(impl) is not null;
+
+    private static string? FindCurrentAgentPayload(string? impl)
     {
         impl = AgentImpls.Normalize(impl);
 
         var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
-        if (!File.Exists(shippedExe))
-        {
-            return false;
-        }
+        if (!File.Exists(shippedExe)) return null;
 
-        if (AgentImpls.IsRust(impl))
-        {
-            foreach (var slot in PayloadSlotDirs())
-            {
-                // 标记不符（目录里那套不是 Rust）直接跳过：形态重建交给 EnsureAgentPayload。
-                if (!string.Equals(ReadDeployedImpl(slot), AgentImpls.Rust, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (AgentPayloadIdentity.Matches(shippedExe, Path.Combine(slot, AgentExeName)))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        var shippedVersion = ReadAgentExeVersion(shippedExe);
-        if (shippedVersion.Length == 0)
-        {
-            return false;
-        }
-
+        var rust = AgentImpls.IsRust(impl);
+        var shippedVersion = rust ? string.Empty : ReadAgentExeVersion(shippedExe);
         foreach (var slot in PayloadSlotDirs())
         {
-            var deployedVersion = ReadAgentExeVersion(Path.Combine(slot, AgentExeName));
-            if (deployedVersion.Length > 0 && AgentVersionInfo.Same(shippedVersion, deployedVersion))
+            if (!string.Equals(ReadDeployedImpl(slot), impl, StringComparison.Ordinal)) continue;
+
+            var exe = Path.Combine(slot, AgentExeName);
+            if (rust ? AgentPayloadIdentity.Matches(shippedExe, exe)
+                     : AgentVersionInfo.Same(shippedVersion, ReadAgentExeVersion(exe)))
             {
-                return true;
+                return exe;
             }
         }
 
-        return false;
+        return null;
     }
 
     /// <summary>
@@ -2332,167 +2393,79 @@ public static class RdpSessionService
         }
     }
 
-    /// <summary>
-    /// 安装程序在文件铺完后调用（<c>Yomori.exe --deploy-agent</c>）：把随包的代理载荷
-    /// 部署到公共目录，让目标账户登录后立刻就能跑代理，不必等用户进程序点一次「部署会话代理」。
-    ///
-    /// 与 <see cref="DeployAgent"/> 刻意的两点不同：
-    ///
-    /// <para>① <b>已有自启项一律不动。</b>自启项的参数里带着 <c>--bridge:</c>，那是用户在
-    /// 「通道管理」里配的（远程主机共享目录）。安装器不知道通道配置，重写它等于把桥目录
-    /// 改回默认值 —— 远程通道当场失效，而且现象是"装了个新版本就再也不执行任务了"。
-    /// 只有压根没有自启项时（全新安装，或"卸载后重装"）才新建，参数从 config.json 里
-    /// 能唯一确定的 bridge_path 取，取不到就用默认（与手动部署在干净配置下完全一致）。</para>
-    ///
-    /// <para>② <b>不杀正在执行任务的代理。</b>安装是无人值守的，用户可能只是在装新版本；
-    /// 这时把别人跑了一半的活打断不可接受。是否安全由调用方（<c>AgentAutoDeploy</c>）
-    /// 先用桥状态确认，这里只负责搬运（<see cref="EnsureAgentPayload"/> 对"文件被占用"
-    /// 本来就有退到备用目录的降级，不会硬来）。</para>
-    /// </summary>
-    /// <param name="message">结果说明（成功也可能带过程说明）。</param>
-    public static bool AutoDeployForInstall(out string message, string? impl = null)
+    /// <summary>安装期强停旧代理后准备副本，并为已配置的本机账户登记登录自启。</summary>
+    internal static int AutoDeployForInstall(RdpConfig? config, out string message)
     {
-        message = string.Empty;
-        impl = AgentImpls.Normalize(impl);
-
-        // 与手动部署同一个理由：旧自启项要在**任何分支之前**收掉，
-        // 否则「已有自启项 → 原样保留」这个分支会连带把旧 lnk 也一起保留下来。
-        CleanupLegacyStartupShortcuts();
-
+        var impl = AgentImpls.Normalize(config?.AgentImpl ?? AgentImpls.Default);
         var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
         if (!File.Exists(shippedExe))
         {
-            message = $"安装目录下缺少代理载荷：{shippedExe}\n"
-                + $"安装包不完整（应当随包带上 {AgentImpls.ShippedDirName(impl)}\\ 子目录），请重新安装。";
-            return false;
+            message = $"安装目录下缺少代理载荷：{shippedExe}。请重新安装完整安装包。";
+            return AgentAutoDeploy.ExitFailed;
         }
 
-        // targetUser 传 null：安装时不知道（也不该猜）目标账户。
-        // 它的作用只是"部署前看看那一路桥上的代理是不是正忙着" —— 那件事由调用方
-        // 扫全部桥统一做，比按一个猜出来的账户名查更准。
-        if (!EnsureAgentPayload(shippedExe, null, impl, out var exe, out var copyError, out var payloadNote))
+        // 连同载荷相同的覆盖安装也先停进程，防止继续使用旧启动参数。
+        if (!TryStopAgentForInstall(out var stopNote))
         {
-            message = copyError;
-            return false;
+            message = stopNote;
+            return AgentAutoDeploy.ExitAgentStopFailed;
         }
 
-        // 部署完如果还有代理进程活着，说明旧程序仍在内存里跑（部署换了磁盘上的文件，
-        // 但进程不会自己换成新版）。这句话在安装日志里很关键：用户升级完发现"版本号变了、
-        // 代理行为没变"时，能从这里知道要先注销目标账户。
-        var runningNote = IsOtherInstanceRunning()
-            ? "；检测到还有Yomori进程在跑（多半是目标账户里那个常驻代理），"
-              + "要让它换成新程序，需注销目标账户后重新连接"
-            : string.Empty;
-
-        // 安装日志里必须能看出"这次铺的是哪一套"：切换 agent_impl 之后两套实现的
-        // 现场表现几乎一致，只有版本号前缀（3.x = Rust / 2.x = .NET）能分辨。
-        var implNote = $"代理实现：{AgentImpls.Display(impl)}（agent_impl={impl}）";
-
-        // 安装期不知道目标账户，端口与桥目录都只能从 config.json 推。
-        var agentPort = ResolveConfiguredAgentPort();
-        var installUser = Environment.UserName;
-        var bridgePath = ResolveConfiguredBridgePath();
-        var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
-
-        // 这里**不再**"已有任务就跳过"。判据改成按通道逐条之后，"有任务"不再等于"该有的都在"：
-        // 升级用户的机器上只有迁移前那一条无后缀任务，跳过就等于永远补不上第二条通道，
-        // 而界面会一直报「登录自启任务缺失」。register 本身用 /f 覆盖，重复执行无副作用。
-        //
-        // P8.7：安装期一次把配置里**所有通道**的任务都建好。安装器是管理员身份，
-        // 这是唯一一次"不需要用户再点一下"的机会。
-        var autoStart = RegisterAutoStartForAllChannels(exe, installUser);
-        var autoStartCauses = autoStart.Failures.Count > 0
-            ? string.Join("；", autoStart.Failures)
-            : string.Empty;
-
-        if (autoStart.Registered.Count > 0)
+        var exe = FindCurrentAgentPayload(impl);
+        var payloadNote = "已有副本可复用";
+        if (exe is null && !EnsureAgentPayload(shippedExe, null, impl, out exe, out var copyError, out payloadNote,
+                stopRunningAgent: false))
         {
-            CleanupAllStartupShortcuts();
-            message = $"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
-                + string.Join("、", autoStart.Registered)
-                + (autoStartCauses.Length > 0 ? $"；部分通道未注册：{autoStartCauses}" : string.Empty)
-                + $"；{implNote}"
-                + (payloadNote.Length > 0 ? $"（{payloadNote}）" : string.Empty)
-                + runningNote;
-            return true;
+            message = stopNote.Length == 0 ? copyError : stopNote + "\n" + copyError;
+            return AgentAutoDeploy.ExitFailed;
         }
 
-        if (autoStartArguments is null)
+        message = (stopNote.Length == 0 ? string.Empty : stopNote + "\n")
+            + $"代理副本已就绪：{exe}" + (payloadNote.Length > 0 ? $"（{payloadNote}）" : string.Empty);
+        var targets = SelectInstallAutoStartTargets(config, RdpTargets.IsLocal);
+        if (targets.Count == 0)
         {
-            // 端口拿不到（多通道且配置里没有默认端口）→ 宁可不写自启项，也不写一个起不来的。
-            message = "代理程序副本已更新，但登录自启未写入：拿不到可用的代理端口"
-                + "（Rust 代理必须带 --connect）。安装完成后在通道页里连接一次通道，"
-                + $"再点「部署会话代理」即可。{implNote}" + runningNote;
-            return true;
+            message += "\n没有已配置的本机通道账户；未创建登录自启项。";
+            return AgentAutoDeploy.ExitChannelRequired;
         }
 
-        if (!CreateStartupShortcut(exe, autoStartArguments, out var createError))
+        var (registered, failures) = RegisterAutoStartForAllChannels(exe, null, targets);
+        if (registered.Count > 0)
         {
-            message = createError + (autoStartCauses.Length > 0 ? $"\n（{autoStartCauses}）" : string.Empty);
-            return false;
+            message += $"\n已注册登录自启任务 {registered.Count} 条：{string.Join("、", registered)}。目标账户登录时启动。";
         }
-
-        var note = $"已写入登录自启项（端口 {agentPort}，即默认通道；目标账户登录后自动启动代理）。";
-
-        if (autoStartCauses.Length > 0)
+        if (failures.Count > 0)
         {
-            note += $"；{autoStartCauses}";
+            message += "\n未注册的通道：" + string.Join("；", failures);
+            return AgentAutoDeploy.ExitAutoStartIncomplete;
         }
 
-        message = payloadNote.Length > 0
-            ? $"{note}（{payloadNote}）；{implNote}{runningNote}"
-            : $"{note}；{implNote}{runningNote}";
-        return true;
+        // 仅在本机目标全部注册成功后清理旧版的公共启动项，避免破坏现有连接。
+        CleanupAllStartupShortcuts();
+        return AgentAutoDeploy.ExitOk;
     }
 
-    /// <summary>
-    /// 从已保存的 config.json 里找出"能唯一确定"的指令桥目录，供安装时重建自启项用。
-    ///
-    /// 为什么要读配置：自启项的参数带着 <c>--bridge:</c>，而安装器重装/升级时会把旧的
-    /// 自启项清掉（卸载器只认安装时登记过的文件，自启项不在其中，但本产品自己的
-    /// 卸载清理会删）。这时若一律按"无 --bridge"重建，配了共享目录的通道就静默失效。
-    ///
-    /// 规则保守到只做"不会猜错"的事：把所有通道的 bridge_path 收集起来，
-    ///   · 一个非空都没有 → 返回 null（本机环回场景，默认就够）；
-    ///   · 只有一个不同取值 → 用它；
-    ///   · 有多个不同取值 → 返回 null 并在日志里说明（公共自启项本来就只有一个快捷方式，
-    ///     多通道不同桥这种配置，任何自动选择都是在替用户瞎决定）。
-    /// 任何异常（文件损坏、字段缺失）都退回 null —— 安装过程绝不能因读配置而中断。
-    /// </summary>
-    /// <returns>bridge_path；无法唯一确定时为 null。</returns>
-    private static string? ResolveConfiguredBridgePath()
+    internal static List<AgentAutoStartTask.AutoStartTarget> SelectInstallAutoStartTargets(
+        RdpConfig? config, Func<string, bool> isLocal)
     {
-        try
+        var targets = new List<AgentAutoStartTask.AutoStartTarget>();
+        if (config is null) return targets;
+
+        foreach (var channel in config.Channels)
         {
-            var config = ReadConfigFile();
-            if (config?.Rdp is null)
+            if (channel is not null && channel.Enabled && !string.IsNullOrWhiteSpace(channel.User)
+                && isLocal(channel.Host))
             {
-                return null;
+                targets.Add(new(channel.User, channel.AgentPort, channel.Id));
             }
-
-            var candidates = new List<string>();
-            void Consider(string? value)
-            {
-                var text = (value ?? string.Empty).Trim();
-                if (text.Length > 0
-                    && !candidates.Exists(c => string.Equals(c, text, StringComparison.OrdinalIgnoreCase)))
-                {
-                    candidates.Add(text);
-                }
-            }
-
-            Consider(config.Rdp.BridgePath);
-            foreach (var channel in config.Rdp.Channels)
-            {
-                Consider(channel.BridgePath);
-            }
-
-            return candidates.Count == 1 ? candidates[0] : null;
         }
-        catch
+
+        // 只兼容没有通道列表的旧配置；不把已停用通道或安装者本人当成目标账户。
+        if (config.Channels.Count == 0 && !string.IsNullOrWhiteSpace(config.TargetUser) && isLocal(config.TargetHost))
         {
-            return null;
+            targets.Add(new(config.TargetUser, config.TargetAgentPort, RdpChannel.LegacyDefaultId));
         }
+        return targets;
     }
 
     /// <summary>
@@ -2528,7 +2501,7 @@ public static class RdpSessionService
         }
     }
 
-    private static AppConfig? ReadConfigFile()
+    internal static AppConfig? ReadConfigFile()
     {
         var path = AppPaths.ConfigPath;
         if (!File.Exists(path))

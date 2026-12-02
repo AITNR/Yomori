@@ -22,11 +22,8 @@ namespace Yomori.Services;
 /// 不弹窗、不等用户确认、不参与单实例、退出码就是结论（安装器的日志里能看见）。
 /// 界面上的手动部署仍然保留且必要 —— 换目标账户、改桥目录、装完才配通道，都要靠它。
 ///
-/// <para>【出厂设置：不打断正在跑的任务】</para>
-/// 安装常常是"覆盖升级"，而这时目标账户里的代理可能正在执行任务。部署要覆盖它的程序文件，
-/// 硬来会把人家的活打断（甚至留下半套文件）。所以这里先扫一遍所有桥的状态文件，
-/// 只要有活跃任务就整轮跳过 —— 宁可这一次不部署（用户之后可以在程序里点一次），
-/// 也不做"装个新版把任务搞砸"这种事。
+/// <para>覆盖升级强制结束本机旧代理（包括正在执行任务的代理），确认退出后才更新副本。
+/// 不根据同名进程判断，也不强制注销目标账户。</para>
 /// </summary>
 public static class AgentAutoDeploy
 {
@@ -39,8 +36,10 @@ public static class AgentAutoDeploy
     // 退出码约定。安装器的 [Code] 里按这几个值写日志，改动时两处要一起改。
     public const int ExitOk = 0;
     public const int ExitFailed = 1;
-    public const int ExitAgentBusy = 2;
+    public const int ExitAgentStopFailed = 2;
     public const int ExitNotElevated = 3;
+    public const int ExitChannelRequired = 4;
+    public const int ExitAutoStartIncomplete = 5;
 
     /// <summary>命令行里有没有 <see cref="Switch"/>。</summary>
     public static bool IsInvocation(IReadOnlyList<string>? args)
@@ -69,7 +68,16 @@ public static class AgentAutoDeploy
     public static int Run()
     {
         var lines = new List<string>();
-        var code = RunCore(lines);
+        int code;
+        try
+        {
+            code = RunCore(lines);
+        }
+        catch (Exception ex)
+        {
+            lines.Add("安装期部署出错：" + ex.Message);
+            code = ExitFailed;
+        }
         lines.Add($"结论：{DescribeCode(code)}（退出码 {code}）");
         WriteLog(lines);
         return code;
@@ -80,10 +88,19 @@ public static class AgentAutoDeploy
         lines.Add("账户：" + Environment.UserName);
         lines.Add("程序目录：" + AppPaths.BaseDir);
 
-        // 装的是哪一套由 config.json 决定（P7）；读不到配置时按默认实现走 ——
-        // 安装期刚覆盖完文件，配置可能还没被写过，那不是错误。
-        // （P8 起默认是 Rust；老配置没有这个键的也走默认，即"升级即切 Rust"。）
-        var impl = ReadConfiguredImpl();
+        // 安装期只读配置：不能提前生成默认 config.json（会吞掉首次启动引导），
+        // 也不能为了选代理实现而覆盖一份暂时读不出来的配置。
+        RdpConfig? config;
+        try
+        {
+            config = RdpSessionService.ReadConfigFile()?.Rdp;
+        }
+        catch (Exception ex)
+        {
+            lines.Add("无法读取通道配置，本次保留原有代理副本和自启项：" + ex.Message);
+            return ExitFailed;
+        }
+        var impl = AgentImpls.Normalize(config?.AgentImpl ?? AgentImpls.Default);
         lines.Add("代理实现：" + AgentImpls.Display(impl) + $"（agent_impl={impl}）");
 
         var shippedExe = Path.Combine(
@@ -116,65 +133,10 @@ public static class AgentAutoDeploy
             return ExitNotElevated;
         }
 
-        if (RdpSessionService.IsAgentDeployed() && RdpSessionService.IsAgentPayloadCurrent(impl))
-        {
-            lines.Add(AgentImpls.IsRust(impl)
-                ? "已部署且载荷字节一致，不替换。"
-                : $"已部署且代理版本一致（{shippedVersion}），不替换。");
-            return ExitOk;
-        }
-
-        if (!AgentImpls.IsRust(impl) && shippedVersion.Length > 0)
-        {
-            lines.Add(deployedVersion.Length > 0
-                ? $"代理版本 {deployedVersion} → {shippedVersion}，需要替换。"
-                : "已部署副本读不到版本号（改动前的老载荷，或文件正被占用），按需要替换处理。");
-        }
-
-        if (TryFindBusyAgent(out var busy))
-        {
-            lines.Add($"检测到会话代理正在执行任务：{busy}");
-            lines.Add("为避免打断任务，本次不做部署（安装完成后可在程序里点「部署会话代理」）。");
-            return ExitAgentBusy;
-        }
-
-        if (!RdpSessionService.AutoDeployForInstall(out var message, impl))
-        {
-            foreach (var line in Split(message))
-            {
-                lines.Add(line);
-            }
-
-            return ExitFailed;
-        }
-
-        foreach (var line in Split(message))
-        {
-            lines.Add(line);
-        }
-
-        return ExitOk;
-    }
-
-    /// <summary>
-    /// 从 config.json 读「部署哪一套实现」。读不出来（文件不存在 / 解析失败 / 键缺失）
-    /// 一律按默认 .NET 处理 —— 安装期这个文件可能还没被写过，那不是错误。
-    ///
-    /// <para>只读 <c>rdp.agent_impl</c> 一个字段，但走完整的 <see cref="ConfigManager.Load"/>：
-    /// 单独手写 JSON 解析等于把"旧键迁移 + Sanitize 归一"抄一遍，抄漏的那天
-    /// 就会出现"程序里看到是 rust、安装器却铺了 dotnet"。</para>
-    /// </summary>
-    private static string ReadConfiguredImpl()
-    {
-        try
-        {
-            var config = new ConfigManager(AppPaths.ConfigPath).Load();
-            return AgentImpls.Normalize(config.Rdp.AgentImpl);
-        }
-        catch
-        {
-            return AgentImpls.Default;
-        }
+        // 不用文件桥心跳做升级闸门：即使正在执行任务，也先强停已部署的旧代理。
+        var result = RdpSessionService.AutoDeployForInstall(config, out var message);
+        lines.AddRange(Split(message));
+        return result;
     }
 
     /// <summary>
@@ -199,68 +161,13 @@ public static class AgentAutoDeploy
         return string.Empty;
     }
 
-    /// <summary>
-    /// 有没有哪一路桥上正跑着任务。扫的是 <see cref="RdpChannelPaths.BridgeRoot"/> 下
-    /// 每个账户目录的 status.json —— 安装时不知道目标是哪个账户，所以不能只查一路。
-    ///
-    /// 判"在跑"的条件与 <c>RdpSessionService.StopAgentProcess</c> 一致：阶段是 running/stopping
-    /// **且**心跳新鲜。只看阶段不行 —— 注销账户会把代理一起杀掉，status.json 会永远停在
-    /// 最后一帧的 running，那之后所有安装都会因此跳过部署。
-    /// </summary>
-    private static bool TryFindBusyAgent(out string description)
-    {
-        description = string.Empty;
-
-        try
-        {
-            var root = RdpChannelPaths.BridgeRoot();
-            if (!Directory.Exists(root))
-            {
-                return false;
-            }
-
-            foreach (var dir in Directory.EnumerateDirectories(root))
-            {
-                RdpStatus? status;
-                try
-                {
-                    status = RdpBridge.For(dir).TryReadStatus();
-                }
-                catch
-                {
-                    // 单个桥读不出来（ACL / 临时文件）不代表别的桥空闲，继续看下一个
-                    continue;
-                }
-
-                if (status?.Phase is not ("running" or "stopping"))
-                {
-                    continue;
-                }
-
-                var heartbeat = RdpHeartbeat.Evaluate(status.UpdatedAt, status.Phase, DateTimeOffset.Now);
-                if (!heartbeat.Parsed || heartbeat.IsStale)
-                {
-                    continue;
-                }
-
-                var phase = status.Phase == "stopping" ? "正在按停止请求收尾" : "正在执行任务";
-                description = $"{Path.GetFileName(dir)}（{phase}）";
-                return true;
-            }
-        }
-        catch
-        {
-            // 桥目录整个访问不了：当作没有活跃任务，让部署自己报具体的错
-        }
-
-        return false;
-    }
-
     private static string DescribeCode(int code) => code switch
     {
-        ExitOk => "已完成",
-        ExitAgentBusy => "已跳过：代理正在执行任务",
+        ExitOk => "代理副本与登录自启已就绪",
+        ExitAgentStopFailed => "未更新：无法确认旧代理已退出或副本仍被占用",
         ExitNotElevated => "未部署：进程没有管理员权限",
+        ExitChannelRequired => "代理副本已备好，等待配置本机通道",
+        ExitAutoStartIncomplete => "代理副本已备好，部分或全部登录自启未注册",
         _ => "失败",
     };
 
