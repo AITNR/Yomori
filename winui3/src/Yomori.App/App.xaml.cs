@@ -57,6 +57,10 @@ public partial class App : Application
         // 与目标的消息泵无关，目标卡死时它一定超时。详见 UiHangWatchdog 的类注释。
         Services.UiHangWatchdog.Install(Helpers.WindowHelper.GetHwnd(MainWindow));
 
+        // 测试版构建（CI 预发布 / 本机自编译）默认开启本次运行的故障转储；正式版仍为手动 opt-in。
+        // 看门狗只监视本窗口，自动开启失败只写 crash.log，不影响启动流程。
+        Services.DiagnosticWatchdog.StartForCurrentRun(Helpers.WindowHelper.GetHwnd(MainWindow));
+
         // 通知注册一直是静默降级的，出问题时"没收到通知"和"发不出去"分不清。
         // 这里把状态直接写进运行日志（失败时附带原因与 HResult）。
         ViewModel.AppendLog(NotificationService.DescribeStatus());

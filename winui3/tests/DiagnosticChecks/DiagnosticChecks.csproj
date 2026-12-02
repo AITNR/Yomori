@@ -9,5 +9,6 @@
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBundle.cs" Link="Production\DiagnosticBundle.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticRun.cs" Link="Production\DiagnosticRun.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CrashDumpSignal.cs" Link="Production\CrashDumpSignal.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBuild.cs" Link="Production\DiagnosticBuild.cs" />
   </ItemGroup>
 </Project>

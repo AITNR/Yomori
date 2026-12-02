@@ -21,6 +21,7 @@ var checks = new (string Name, Action Run)[]
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
     ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
     ("Fatal signal is opt-in, one-shot and acknowledged", DiagnosticChecks.FatalSignal),
+    ("Test-build dump default follows prerelease version", DiagnosticChecks.BuildDefault),
     ("Managed/native crash, hang, disconnect and unknown exit", DiagnosticChecks.Classification),
     ("Run marker lifecycle, user/session isolation and corrupt markers", DiagnosticChecks.Marker),
     ("Forced termination preserves an unknown exit across restart", DiagnosticChecks.Termination),
@@ -153,6 +154,20 @@ internal static class DiagnosticChecks
             if (request.WaitOne(0)) throw new Exception("one-shot signal fired twice");
         }
         finally { CrashDumpSignal.Arm(null); }
+    }
+
+    internal static void BuildDefault()
+    {
+        // 测试版：CI 滚动预发布、本机自编译、手动预发布
+        Equal(true, DiagnosticBuild.IsTestBuild("2.4.1-dev.42"));
+        Equal(true, DiagnosticBuild.IsTestBuild("2.4.1-dev.local"));
+        Equal(true, DiagnosticBuild.IsTestBuild("2.4.1-dev.local+7f3a1c2"));
+        Equal(true, DiagnosticBuild.IsTestBuild("2.4.1-rc1"));
+        // 正式版与未知版本：默认关闭
+        Equal(false, DiagnosticBuild.IsTestBuild("2.4.1"));
+        Equal(false, DiagnosticBuild.IsTestBuild("2.0.0.0"));
+        Equal(false, DiagnosticBuild.IsTestBuild("(未知版本)"));
+        Equal(false, DiagnosticBuild.IsTestBuild(string.Empty));
     }
 
     internal static void Classification()

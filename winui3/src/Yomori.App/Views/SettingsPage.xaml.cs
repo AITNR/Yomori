@@ -344,12 +344,27 @@ public sealed partial class SettingsPage : Page
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
         };
-        Loaded += (_, _) =>
+        Loaded += async (_, _) =>
         {
             _unloaded = false;
-            _syncingHangDump = true;
-            try { HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled; }
-            finally { _syncingHangDump = false; }
+            // 测试版构建在 OnLaunched 里自动拉起采集；等它结束再同步开关，显示才不会骗人。
+            if (DiagnosticWatchdog.StartupTask is { } startup)
+            {
+                try { await startup; } catch { /* 失败已写进 crash.log */ }
+            }
+            DispatcherQueue?.TryEnqueue(() => SafeUiInvoke(() =>
+            {
+                if (_unloaded) return;
+                _syncingHangDump = true;
+                try
+                {
+                    HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled;
+                    if (DiagnosticWatchdog.IsEnabled)
+                        HangDumpStatus.Text = (DiagnosticWatchdog.DefaultEnabled ? "测试版默认启用。" : "已启用。")
+                            + "保存位置：%LOCALAPPDATA%\\Yomori\\Diagnostics\\HangDumps";
+                }
+                finally { _syncingHangDump = false; }
+            }));
         };
 
         Loaded += OnPageLoaded;
