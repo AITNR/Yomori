@@ -894,6 +894,37 @@ public sealed partial class SettingsPage : Page
 
     private void OnOpenStatsFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 
+    private async void OnExportDiagnostic(object sender, RoutedEventArgs e)
+    {
+        var queue = DispatcherQueue;
+        ExportDiagnosticButton.IsEnabled = false;
+        DiagnosticExportStatus.Text = string.Empty;
+        var status = string.Empty;
+        try
+        {
+            var destination = await DialogHelper.PickSaveFileAsync($"Yomori-diagnostic-{DateTime.Now:yyyyMMdd-HHmmss}.zip", ("诊断 ZIP", ".zip"));
+            if (destination is null) return;
+            queue.TryEnqueue(() => SafeUiInvoke(() => DiagnosticExportStatus.Text = "正在收集诊断记录…"));
+            var run = DiagnosticRun.Current;
+            var logDir = AppPaths.LogDir;
+            var dataDir = RdpSessionService.AgentPayloadRoot;
+            await Task.Run(() => DiagnosticBundle.ExportAsync(destination, logDir, dataDir, run?.Snapshot, run?.MarkerStatus ?? "未初始化"));
+            status = "诊断包已保存：" + destination;
+        }
+        catch (Exception ex)
+        {
+            status = $"导出失败（0x{ex.HResult:X8}）。请确认保存位置可写，且目标文件未被占用。";
+        }
+        finally
+        {
+            queue.TryEnqueue(() => SafeUiInvoke(() =>
+            {
+                DiagnosticExportStatus.Text = status;
+                ExportDiagnosticButton.IsEnabled = true;
+            }));
+        }
+    }
+
     // ---------------- 外部脚本日志：占用 / 清理 ----------------
 
     /// <summary>

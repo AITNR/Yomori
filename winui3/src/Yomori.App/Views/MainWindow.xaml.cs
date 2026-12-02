@@ -982,6 +982,7 @@ public sealed partial class MainWindow : Window
         }
         catch
         {
+            DiagnosticRun.Finish();
             Environment.Exit(0);
         }
     }

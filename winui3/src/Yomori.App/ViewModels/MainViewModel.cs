@@ -145,6 +145,7 @@ public sealed class MainViewModel : ObservableObject
             () => IsRunning);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
         _logger = new FileLogger(AppPaths.LogDir);
+        DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
 

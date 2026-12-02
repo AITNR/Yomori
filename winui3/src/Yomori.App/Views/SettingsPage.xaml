@@ -653,6 +653,15 @@
                             </StackPanel>
                         </StackPanel>
                     </Border>
+                    <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="故障诊断" FontWeight="SemiBold" />
+                            <TextBlock Text="导出最近 48 小时的进程、故障和连接事件摘要。仅保存到本地，不上传，不含日志原文、完整配置、截图或转储。"
+                                       TextWrapping="Wrap" Opacity="0.7" />
+                            <Button x:Name="ExportDiagnosticButton" Content="导出诊断包" Click="OnExportDiagnostic" />
+                            <TextBlock x:Name="DiagnosticExportStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- ==================== 分类 7：开发者 ==================== -->

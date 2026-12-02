@@ -263,14 +263,18 @@ public static class Program
             }
         }
 
+        // 所有 CLI、宿主及单实例交接都已分流；它们不能覆盖主控的运行记录。
+        if (SingleInstance.IsOwner) DiagnosticRun.StartForPrimary(AppPaths.LogDir);
         try
         {
             // 走 WinUI 的标准启动流程。unpackaged 模式下用 Application.Start，
             // 由它创建 App 实例并驱动消息循环。
             Application.Start(_ => new App());
+            DiagnosticRun.Finish();
         }
         catch (Exception ex)
         {
+            DiagnosticRun.Finish(startupFailure: true);
             AppPaths.WriteStartupError(ex);
             Environment.Exit(1);
         }
