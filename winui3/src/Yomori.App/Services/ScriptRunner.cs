@@ -808,7 +808,12 @@ public sealed class ScriptRunner
         {
             WorkingDirectory = tools, UseShellExecute = false, CreateNoWindow = true,
         };
-        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-File", script, "-Mode", step.Locator, "-InputFile", profile })
+        // ⚠️ 必须带 -ExecutionPolicy Bypass：本机 LocalMachine 策略是 Restricted
+        // （Windows 客户端默认值），只有当前账户在 HKCU 里被改成 RemoteSigned 才跑得动。
+        // 通道里的目标账户多半没有这条 HKCU 覆盖 → 脚本被策略拒掉、子任务直接「退出码 1」，
+        // 而且**一行日志都不会有**（脚本根本没执行）。2026-12-02 现场：
+        // 本地 AITNR 能点、通道 zdh 点了两次都是退出码 1，1 秒内结束。
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Mode", step.Locator, "-InputFile", profile })
             info.ArgumentList.Add(argument);
         return new ManagedProcessAdapter(Process.Start(info) ?? throw new InvalidOperationException("回放进程启动失败。"));
     }

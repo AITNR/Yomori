@@ -1815,10 +1815,24 @@ fn start_subtask(step: &task::SubtaskSpec) -> Result<ProcessOwner, String> {
     use std::os::windows::process::CommandExt;
     let system = std::env::var_os("SystemRoot").ok_or_else(|| "无法定位系统目录".to_string())?;
     let powershell = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+    // ⚠️ `-ExecutionPolicy Bypass` 不能省：Windows 客户端默认 LocalMachine=Restricted，
+    // 只有账户在 HKCU 里被改成 RemoteSigned 才跑得动脚本。通道里的目标账户通常没有这条
+    // 覆盖 → powershell 直接拒绝执行 `-File GuiReplay.ps1`，子任务只剩「退出码 1」，
+    // 而脚本**一行都没运行**（连日志都写不出来）。2026-12-02 现场就是这么翻车的。
+    //
+    // stderr 一并落到 profile 同目录：策略拒绝 / 语法错误这类「脚本还没跑就死」的情形，
+    // 异常文本只会出现在 powershell 自己的 stderr 上，代理不接就等于扔掉。
+    let mut stderr_file = std::process::Stdio::null();
+    if let Some(parent) = std::path::Path::new(&profile).parent() {
+        if let Ok(file) = std::fs::File::create(parent.join("GuiReplay.stderr.log")) {
+            stderr_file = std::process::Stdio::from(file);
+        }
+    }
     std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
-        .current_dir(dir).creation_flags(0x08000000).spawn()
+        .current_dir(dir).creation_flags(0x08000000).stderr(stderr_file).spawn()
         .map(ProcessOwner::Child).map_err(|e| e.to_string())
 }
 
