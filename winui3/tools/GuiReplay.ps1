@@ -18,14 +18,31 @@ GUI 操作回放器：读 GuiRecord.ps1 录的 JSON，按**控件身份**重新�
       -Log 'C:\ProgramData\Yomori\gui\replay.log'
 #>
 param(
-    [Parameter(Mandatory = $true)][string]$InputFile,
+    # uia（v1 录制 JSON，默认）/ annotated（v2 标注截图）/ template（v2 模板图）
+    [string]$InputFile = '',
+    # -Profile 是 -InputFile 的别名，子任务配置里统一写 Profile
+    [string]$Profile = '',
+    [string]$Mode = 'uia',
     [string]$Log = ''
 )
+
+if ($Mode -in @('annotated', 'template') -and -not $InputFile) { $InputFile = $Profile }
+if (-not $InputFile) { throw '请给 -InputFile（或 -Profile）指定 JSON 路径。' }
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
+
+# 标注点 → 屏幕坐标的换算与主控标注工具、冒烟共用同一份实现。
+# 已加载过就别重复 Add-Type（同一进程里跑两次会报类型已存在）。
+$mathSource = Join-Path $PSScriptRoot 'GuiLocatorMath.cs'
+if ((Test-Path $mathSource) -and -not ('Yomori.Tools.GuiLocatorMath' -as [type])) {
+    Add-Type -Path $mathSource
+}
+if (-not ('Yomori.Tools.GuiLocatorMath' -as [type])) {
+    throw ('找不到坐标换算实现：' + $mathSource)
+}
 
 Add-Type -TypeDefinition @'
 using System;
@@ -150,7 +167,8 @@ if ($doc.window) {
     $proc = [string]$doc.window.process
 }
 
-Write-RplLog ('开始回放：' + $InputFile + '（' + @($doc.actions).Count + ' 步）')
+$stepCount = if ($Mode -eq 'uia') { @($doc.actions).Count } else { @($doc.steps).Count }
+Write-RplLog ('开始回放（' + $Mode + '）：' + $InputFile + '（' + $stepCount + ' 步）')
 $window = Find-Window $title $proc
 if ($null -eq $window) {
     Write-RplLog ('✗ 找不到目标窗口：标题含「' + $title + '」/ 进程含「' + $proc + '」。请先运行录制时那个程序。')
@@ -158,6 +176,41 @@ if ($null -eq $window) {
 }
 Write-RplLog ('已找到窗口：「' + $window.Current.Name + '」，把控件查找锚在它上面。')
 try { [void][GuiRplNative]::SetForegroundWindow([IntPtr]$window.Current.NativeWindowHandle) } catch {}
+
+if ($Mode -eq 'annotated') {
+    # 阶段 1：标注截图定位 —— 用窗口内比例坐标，不依赖 UIA、不依赖绝对屏幕坐标。
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastMs = 0
+    foreach ($step in @($doc.steps)) {
+        if ($step.kind -ne 'annotated') {
+            Write-RplLog ('跳过非标注步骤：' + $step.kind)
+            continue
+        }
+        $waitMs = [int]$step.ms - $lastMs
+        $lastMs = [int]$step.ms
+        if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
+
+        $rect = $window.Current.BoundingRectangle
+        $x = 0.0
+        $y = 0.0
+        $ok = [Yomori.Tools.GuiLocatorMath]::TryResolveAnnotated(
+            [double]$rect.X, [double]$rect.Y, [double]$rect.Width, [double]$rect.Height,
+            [double]$step.xRel, [double]$step.yRel, [ref]$x, [ref]$y)
+        if (-not $ok) {
+            Write-RplLog ('✗ 坐标非法，放弃点击：' + [string]$step.label)
+            exit 3
+        }
+        Click-Point $x $y 'left'
+        Write-RplLog ('[annotated] ' + [string]$step.label + ' → (' + [int]$x + ',' + [int]$y + ')（+' + $sw.ElapsedMilliseconds + 'ms）')
+    }
+    Write-RplLog ('annotated 回放完成：' + @($doc.steps).Count + ' 步。')
+    exit 0
+}
+
+if ($Mode -eq 'template') {
+    Write-RplLog '✗ template 模式在 G2 阶段实现（本期只做标注截图）。'
+    exit 3
+}
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lastMs = 0

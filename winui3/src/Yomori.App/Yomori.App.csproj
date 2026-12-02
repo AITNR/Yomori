@@ -78,6 +78,12 @@
                       LogicalName="Yomori.Presets.launch_presets.json" />
   </ItemGroup>
 
+  <!-- GUI 标注点 → 屏幕坐标的纯函数：与 tools\GuiReplay.ps1 的 Add-Type、冒烟共用同一份实现。
+       下一期图片标注工具会直接调它，不许在主控里另写一套换算。 -->
+  <ItemGroup>
+    <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Models\GuiLocatorMath.cs" />
+  </ItemGroup>
+
   <!-- RdpNative：ycn_rdp.dll + FreeRDP 运行时（仅 x64；构建前置 = 先 build Yomori.RdpNative） -->
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <None Include="..\Yomori.RdpNative\build\Release\ycn_rdp.dll" Link="ycn_rdp.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />

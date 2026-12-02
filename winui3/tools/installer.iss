@@ -176,6 +176,9 @@ Source: "{#SrcDir}\agent-rust\Yomori.Agent.exe"; DestDir: "{app}\agent-rust"; Fl
 ; 来源用本脚本所在目录（tools\）的相对路径 —— 它们不随主控 publish 产物走。
 Source: "GuiRecord.ps1"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
 Source: "GuiReplay.ps1"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+; G1：标注点换算与回放脚本共用同一份实现（Add-Type 加载）；夹具 JSON 便于用户照格式改。
+Source: "GuiLocatorMath.cs"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
+Source: "GuiProfile-Sample.json"; DestDir: "{commonappdata}\Yomori\gui"; Flags: ignoreversion
 
 ; UU 远程修复载荷（uu_session_fix.dll）——**刻意不放进普通 [Files] 条目**。
 ;

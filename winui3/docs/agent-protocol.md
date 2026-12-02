@@ -376,3 +376,13 @@ YomoriAgent_<账户名>_<通道 id>
 为什么还要留百分比兜底：自绘控件 UIA 看不到，只能按窗口内相对位置点。
 
 这两个脚本随安装器放到 `%ProgramData%\Yomori\gui\`（见 `installer.iss` 的 [Files] 段）。
+
+**G1 扩展：JSON v2 标注截图定位**（2026-12-02）
+
+- `GuiProfile-Sample.json` 是 v2 夹具：`version: 2` + `window{titleContains,process}` +
+  `imageSize{w,h}` + `steps[]`；step 的 `kind: "annotated"` 带 `xRel/yRel`（窗口内比例，0~1）。
+- `GuiReplay.ps1 -Mode annotated -Profile <json>`：找窗口 → 取 `BoundingRectangle` →
+  用 `tools\GuiLocatorMath.cs` 的 `TryResolveAnnotated` 换算 → 点击。
+- 那份 `.cs` 同时被主控工程链接（`<Compile Include>`）和冒烟工程链接，
+  PowerShell 侧 `Add-Type -Path` 加载——**三处共用一份实现**，换算改错会在冒烟里当场红。
+- 比例坐标不需要再乘 `imageSize`；它本身就是相对值。越界比例被夹到窗口内，NaN/Infinity/零尺寸直接放弃点击。

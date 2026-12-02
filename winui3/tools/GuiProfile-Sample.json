@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "note": "标注截图定位夹具：xRel/yRel 是相对于窗口包围盒的比例，窗口移动/缩放后仍指向同一位置。",
+  "window": {
+    "titleContains": "TRRAS",
+    "process": "TRRAS"
+  },
+  "imageSize": {
+    "w": 1920,
+    "h": 1080
+  },
+  "steps": [
+    {
+      "ms": 0,
+      "kind": "annotated",
+      "xRel": 0.5,
+      "yRel": 0.5,
+      "label": "示例：窗口中心"
+    }
+  ]
+}
