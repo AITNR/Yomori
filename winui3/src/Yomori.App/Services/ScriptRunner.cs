@@ -724,6 +724,12 @@ public sealed class ScriptRunner
     private RunOutcome RunConcurrentGroup(string groupName, List<TaskConfig> groupTasks, int startIndex, int total)
     {
         var policy = ConcurrentPolicies.Normalize(groupTasks[0].ConcurrentPolicy);
+        if (policy == ConcurrentPolicies.WaitFirst && groupTasks.Exists(task => task.HasEnabledSubtasks))
+        {
+            // 不让收尾动作或后一组提前改变同一桌面的窗口状态。
+            policy = ConcurrentPolicies.WaitAll;
+            Log($"并发组「{groupName}」包含子任务，本轮等待全部成员及其子任务完成。");
+        }
         Log($"开始并发组「{groupName}」，共 {groupTasks.Count} 个任务，策略：{ConcurrentPolicies.Label(policy)}。");
         RaiseTaskStarted($"并发组：{groupName}", startIndex, total);
 
@@ -869,12 +875,29 @@ public sealed class ScriptRunner
         // 放在 wrapper 里而不是 Core 里，是因为 Core 有多条 return 路径（正常完成 /
         // 停止 / 超时 / 失败），只有 finally 能一次盖全。
         var beforePids = CapturePidSnapshot();
+        Task? subtasks = null;
+        using var subtaskStop = CancellationTokenSource.CreateLinkedTokenSource(_stopCancellation.Token);
+        RunOutcome outcome = RunOutcome.StopAll;
         try
         {
-            return RunOneTaskCore(task, index, total);
+            outcome = RunOneTaskCore(task, index, total, () =>
+            {
+                if (!task.HasEnabledSubtasks) return;
+                var clock = Stopwatch.StartNew();
+                subtasks = Task.Run(() => RunSubtasksAsync(task, clock, subtaskStop.Token));
+            });
         }
         finally
         {
+            if (subtasks is not null)
+            {
+                if (outcome != RunOutcome.Continue) subtaskStop.Cancel();
+                subtasks.GetAwaiter().GetResult();
+            }
+            else if (task.HasEnabledSubtasks && !_stopRequested)
+            {
+                Log($"[子任务] {task.DisplayName} 未启动，已跳过子任务。");
+            }
             RecordCandidateProcesses(task, beforePids);
             Interlocked.Decrement(ref s_liveTaskWorkers);
             var remaining = Interlocked.Decrement(ref _liveTaskWorkers);
@@ -883,6 +906,80 @@ public sealed class ScriptRunner
                 QueueAllTrackedProcessesForDisposeIfFinished();
             }
         }
+        return _stopRequested ? RunOutcome.StopRequested : outcome;
+    }
+
+    private async Task RunSubtasksAsync(TaskConfig task, Stopwatch clock, CancellationToken cancellation)
+    {
+        // OrderBy is stable: equal offsets retain their configuration order.
+        foreach (var step in System.Linq.Enumerable.OrderBy(task.Subtasks.FindAll(s => s?.Enabled == true), s => s.DelaySeconds))
+        {
+            var name = $"{task.DisplayName} / {(string.IsNullOrWhiteSpace(step.Name) ? "子任务" : step.Name)}";
+            try
+            {
+                var remaining = TimeSpan.FromSeconds(step.DelaySeconds) - clock.Elapsed;
+                if (remaining > TimeSpan.Zero) await Task.Delay(remaining, cancellation).ConfigureAwait(false);
+                while (_pauseRequested) await Task.Delay(100, cancellation).ConfigureAwait(false);
+                cancellation.ThrowIfCancellationRequested();
+                Log($"[子任务] {name} 开始（父任务已运行 {clock.Elapsed.TotalSeconds:F1} 秒）。");
+                using var process = StartSubtask(step);
+                try
+                {
+                    var timer = Stopwatch.StartNew();
+                    while (true)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (process.Poll() is int code)
+                        {
+                            Log(code == 0 ? $"[子任务] {name} 已完成。" : $"[子任务] {name} 失败，退出码 {code}。");
+                            break;
+                        }
+                        if (timer.Elapsed >= TimeSpan.FromMinutes(2)) throw new TimeoutException("超过 2 分钟。");
+                        await Task.Delay(100, cancellation).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    process.Terminate();
+                    throw;
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                Log($"[子任务] {name} 已取消。");
+                return;
+            }
+            catch (Exception ex)
+            {
+                Log($"[子任务] {name} 失败：{ex.Message}");
+            }
+        }
+    }
+
+    private static IMonitoredProcess StartSubtask(SubtaskConfig step)
+    {
+        if (step.Kind == SubtaskConfig.ScriptKind)
+        {
+            var path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(step.ScriptPath));
+            if (!File.Exists(path)) throw new FileNotFoundException("找不到子任务脚本。", path);
+            var (file, args) = CommandLine.BuildTaskCommand(path, !string.IsNullOrWhiteSpace(step.Args), step.Args);
+            return ProcessLauncher.Start(file, args, Path.GetDirectoryName(path)!);
+        }
+        if (step.Kind != SubtaskConfig.GuiClickKind || step.Locator is not ("annotated" or "template" or "uia"))
+            throw new InvalidOperationException("不支持的子任务类型或定位方式。");
+
+        var tools = Path.Combine(AppPaths.BaseDir, "gui");
+        var script = Path.Combine(tools, "GuiReplay.ps1");
+        if (!File.Exists(script)) throw new FileNotFoundException("未安装 GUI 回放组件。", script);
+        var profile = Path.GetFullPath(Environment.ExpandEnvironmentVariables(step.ProfilePath));
+        if (!File.Exists(profile)) throw new FileNotFoundException("找不到 GUI 定位配置。", profile);
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            WorkingDirectory = tools, UseShellExecute = false, CreateNoWindow = true,
+        };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-File", script, "-Mode", step.Locator, "-InputFile", profile })
+            info.ArgumentList.Add(argument);
+        return new ManagedProcessAdapter(Process.Start(info) ?? throw new InvalidOperationException("回放进程启动失败。"));
     }
 
     // ---------------- 「本次运行新出现的进程」采集 ----------------
@@ -1142,11 +1239,12 @@ public sealed class ScriptRunner
         return RunOutcome.Continue;
     }
 
-    private RunOutcome RunOneTaskCore(TaskConfig task, int index, int total)
+    private RunOutcome RunOneTaskCore(TaskConfig task, int index, int total, Action started)
     {        // 先按任务类型分流：等待与收尾都不起进程，只有脚本任务走下面那条完整链路。
         // 判据放在最前面，是为了不让"脚本路径为空"的分支误伤这两类任务。
         if (TaskKinds.IsWait(task.TaskKind))
         {
+            started();
             return RunWaitTask(task, index, total);
         }
 
@@ -1235,6 +1333,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
+        started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
 

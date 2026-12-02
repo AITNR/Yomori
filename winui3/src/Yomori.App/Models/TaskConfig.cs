@@ -682,6 +682,9 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonPropertyName("subtasks")]
     public List<SubtaskConfig> Subtasks { get; set; } = new();
 
+    [JsonIgnore]
+    public bool HasEnabledSubtasks => !IsFinishTask && Subtasks?.Exists(step => step?.Enabled == true) == true;
+
     public TaskConfig Clone()
     {
         var copy = (TaskConfig)MemberwiseClone();

@@ -712,7 +712,11 @@ impl Runner {
         start_index: i32,
         total: i32,
     ) -> RunOutcome {
-        let policy = concurrent_policy::normalize(&group[0].concurrent_policy);
+        let mut policy = concurrent_policy::normalize(&group[0].concurrent_policy);
+        if policy == concurrent_policy::WAIT_FIRST && group.iter().any(|task| task.subtasks.iter().any(|step| step.enabled)) {
+            policy = concurrent_policy::WAIT_ALL;
+            self.log(&format!("并发组「{group_name}」包含子任务，本轮等待全部成员及其子任务完成。"));
+        }
         self.log(&format!("开始并发组「{group_name}」，共 {} 个任务，策略：{}。",
             group.len(), concurrent_policy::label(policy)));
         self.raise_task_started(&format!("并发组：{group_name}"), start_index, total);
@@ -796,13 +800,88 @@ impl Runner {
     fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
         let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
-        let outcome = self.run_one_task_core(task, index, total);
+        let cancel = AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            let mut worker = None;
+            let outcome = self.run_one_task_core(task, index, total, &mut || {
+                if task.subtasks.iter().any(|step| step.enabled) {
+                    let start = Instant::now();
+                    let cancel = &cancel;
+                    worker = Some(scope.spawn(move || self.run_subtasks(task, start, cancel)));
+                }
+            });
+            if outcome != RunOutcome::Continue { cancel.store(true, Ordering::Release); }
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            } else if !task.is_finish() && task.subtasks.iter().any(|step| step.enabled) && !self.stop.is_stopped() {
+                self.log(&format!("[子任务] {} 未启动，已跳过子任务。", task.display_name()));
+            }
+            outcome
+        });
         self.record_candidates(task, &before);
-        outcome
+        if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
-    fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+    fn run_subtasks(&self, task: &TaskSpec, start: Instant, cancel: &AtomicBool) {
+        let mut steps: Vec<_> = task.subtasks.iter().filter(|step| step.enabled).collect();
+        steps.sort_by_key(|step| step.delay_seconds);
+        let cancelled = || self.stop.is_stopped() || cancel.load(Ordering::Acquire);
+        let mut last_heartbeat = Instant::now();
+        let mut heartbeat = || {
+            if last_heartbeat.elapsed() >= Duration::from_secs(3) {
+                self.push_status(|_| {});
+                last_heartbeat = Instant::now();
+            }
+        };
+        for step in steps {
+            let offset = Duration::from_secs(step.delay_seconds.clamp(0, 3600) as u64);
+            while let Some(left) = offset.checked_sub(start.elapsed()) {
+                if cancelled() { return; }
+                heartbeat();
+                self.stop.wait(left.min(Duration::from_millis(100)));
+            }
+            if cancelled() { return; }
+            let label = format!("{} / {}", task.display_name(), if step.name.is_empty() { "子任务" } else { &step.name });
+            self.report_subtask(&label, "开始", start, false);
+            let result = (|| -> Result<(), String> {
+                let mut child = start_subtask(step)?;
+                let launched = Instant::now();
+                loop {
+                    if cancelled() || launched.elapsed() >= Duration::from_secs(120) {
+                        if child.poll().is_none() { child.terminate_tree(); }
+                        return Err(if cancelled() { "已取消" } else { "超过 2 分钟" }.to_string());
+                    }
+                    if let Some(code) = child.poll() {
+                        return if code == 0 { Ok(()) } else { Err(format!("退出码 {code}")) };
+                    }
+                    heartbeat();
+                    self.stop.wait(Duration::from_millis(100));
+                }
+            })();
+            if cancelled() {
+                self.report_subtask(&label, "已取消", start, false);
+                return;
+            }
+            match result {
+                Ok(()) => self.report_subtask(&label, "已完成", start, false),
+                Err(error) => self.report_subtask(&label, &format!("失败：{error}"), start, true),
+            }
+        }
+    }
+
+    fn report_subtask(&self, name: &str, result: &str, start: Instant, abnormal: bool) {
+        let message = format!("{result}（父任务开始后 {:.1} 秒）", start.elapsed().as_secs_f64());
+        self.log.line(&format!("[子任务] {name} {message}"));
+        self.push_status(|state| {
+            let index = state.status.progress;
+            let total = state.status.total;
+            push_event(state, "subtask", &message, name, index, total, start.elapsed().as_secs() as i32, abnormal);
+        });
+    }
+
+    fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, started: &mut dyn FnMut()) -> RunOutcome {
         if task.is_wait() {
+            started();
             return self.run_wait_task(task, index, total);
         }
 
@@ -900,6 +979,7 @@ impl Runner {
             }
         };
 
+        started();
         let pid = owner.pid();
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
@@ -1827,6 +1907,33 @@ fn expand_path(text: &str) -> Option<String> {
 ///
 /// `.bat` / `.cmd` 必须经 `cmd /d /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
+fn start_subtask(step: &task::SubtaskSpec) -> Result<ProcessOwner, String> {
+    if step.kind == "script" {
+        let path = expand_path(&step.script_path).filter(|p| std::path::Path::new(p).is_file())
+            .ok_or_else(|| "找不到子任务脚本".to_string())?;
+        let (file, args) = build_command(&path, !step.args.is_empty(), &step.args)?;
+        let dir = std::path::Path::new(&path).parent().and_then(|p| p.to_str()).unwrap_or("");
+        return proc::start_process(&file, &args, dir).map_err(|e| e.to_string());
+    }
+    if step.kind != "gui_click" || !matches!(step.locator.as_str(), "annotated" | "template" | "uia") {
+        return Err("不支持的子任务类型或定位方式".to_string());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or_else(|| "无法解析代理目录".to_string())?.join("gui");
+    let script = dir.join("GuiReplay.ps1");
+    if !script.is_file() { return Err("未安装 GUI 回放组件".to_string()); }
+    let profile = expand_path(&step.profile_path).filter(|p| std::path::Path::new(p).is_file())
+        .ok_or_else(|| "找不到 GUI 定位配置".to_string())?;
+    use std::os::windows::process::CommandExt;
+    let system = std::env::var_os("SystemRoot").ok_or_else(|| "无法定位系统目录".to_string())?;
+    let powershell = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
+        .current_dir(dir).creation_flags(0x08000000).spawn()
+        .map(ProcessOwner::Child).map_err(|e| e.to_string())
+}
+
 fn build_command(script_path: &str, use_args: bool, args: &str) -> Result<(String, String), String> {
     let arg_text = if use_args { args.trim() } else { "" };
     let extension = std::path::Path::new(script_path)

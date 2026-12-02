@@ -67,8 +67,9 @@ fn main() {
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.to_string_lossy().to_string()))
         .unwrap_or_else(|| "(未知)".to_string());
+    let version = env!("CARGO_PKG_VERSION");
     log.line(&format!(
-        "代理启动：rust 3.0.3，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
+        "代理启动：rust {version}，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}。",
         integrity::describe()));
 
     let key_path = secret::key_path(&user);
@@ -93,7 +94,7 @@ fn main() {
         key_path,
         slug,
         user,
-        version: "3.0.3",
+        version,
         integrity,
     }, log);
 }

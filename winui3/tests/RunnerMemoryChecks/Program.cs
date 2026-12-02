@@ -10,6 +10,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
     ("Task slot cap and stop-time slot return", TestTaskSlotCapAndStopReturn),
+    ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
+    ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
+    ("Stop cancels a pending subtask", TestSubtaskCancellation),
 };
 
 var failures = new List<string>();
@@ -136,6 +139,50 @@ static TaskConfig[] MakeInvalidConcurrentTasks(string root, int count, string gr
         ConcurrentGroup = group,
         ConcurrentPolicy = ConcurrentPolicies.WaitAll,
     }).ToArray();
+}
+
+static async Task TestSubtaskTiming(int parentSeconds, bool whileParentRuns)
+{
+    using var fixture = new RunnerFixture();
+    var child = Path.Combine(fixture.Path, "child.cmd");
+    var marker = Path.Combine(fixture.Path, "ran.txt");
+    File.WriteAllText(child, "@echo off\r\necho ran>ran.txt\r\n");
+    var parent = new TaskConfig { Name = "parent", TaskKind = TaskKinds.Wait, WaitSeconds = parentSeconds };
+    parent.Subtasks.Add(new SubtaskConfig { Name = "child", Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 1 });
+    var runner = fixture.CreateRunner(new[] { parent });
+    var started = Stopwatch.StartNew();
+    TimeSpan? childAt = null;
+    bool? parentDoneAtChild = null;
+    var parentDone = false;
+    runner.TaskCompleted += (_, _) => Volatile.Write(ref parentDone, true);
+    runner.Logged += (_, line) =>
+    {
+        if (!line.Contains("[子任务] parent / child 开始", StringComparison.Ordinal)) return;
+        childAt = started.Elapsed;
+        parentDoneAtChild = Volatile.Read(ref parentDone);
+    };
+    await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    Assert(File.Exists(marker), "child script created its marker before the run returned");
+    Assert(childAt >= TimeSpan.FromSeconds(0.95), "child respected its delay");
+    Equal(!whileParentRuns, parentDoneAtChild ?? throw new InvalidOperationException("child event missing"), "child deadline is relative to parent start");
+}
+
+static async Task TestSubtaskCancellation()
+{
+    using var fixture = new RunnerFixture();
+    var child = Path.Combine(fixture.Path, "cancel-child.cmd");
+    File.WriteAllText(child, "@echo off\r\necho ran>cancel-ran.txt\r\n");
+    var parent = new TaskConfig { TaskKind = TaskKinds.Wait, WaitSeconds = 0 };
+    parent.Subtasks.Add(new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 30 });
+    var runner = fixture.CreateRunner(new[] { parent });
+    var parentDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    runner.TaskCompleted += (_, _) => parentDone.TrySetResult();
+    var run = runner.RunAsync();
+    await parentDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!run.IsCompleted, "run remains active during a pending subtask");
+    runner.RequestStop();
+    await run.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
 }
 
 static void Assert(bool condition, string message)

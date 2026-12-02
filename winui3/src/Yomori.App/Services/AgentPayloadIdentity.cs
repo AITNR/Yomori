@@ -37,7 +37,13 @@ public static class AgentPayloadIdentity
             var targetDir = Path.GetDirectoryName(targetExe)!;
             var stem = Path.GetFileNameWithoutExtension(sourceExe);
 
-            // 单文件载荷（Rust）：没有托管程序集，只能整文件比。
+            // 回放脚本也属于程序载荷，不能仅凭 EXE 一致就跳过更新。
+            foreach (var name in new[] { "GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs" })
+            {
+                var source = Path.Combine(sourceDir, "gui", name);
+                if (File.Exists(source) && !SameFile(source, Path.Combine(targetDir, "gui", name))) return false;
+            }
+
             if (!File.Exists(Path.Combine(sourceDir, stem + ".dll")))
             {
                 return SameFile(sourceExe, targetExe);

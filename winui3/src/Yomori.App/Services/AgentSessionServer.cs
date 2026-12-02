@@ -282,12 +282,23 @@ public sealed class AgentSessionServer : IDisposable
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
-    public bool SendCommand(CommandFrame command)
+    public bool SendCommand(CommandFrame command) => SendCommand(command, out _);
+
+    public bool SendCommand(CommandFrame command, out string error)
     {
+        error = string.Empty;
         var session = _session;
         if (session is null || !session.IsFresh)
         {
-            _log($"无法下发指令：{_slug} 的代理未连接。");
+            error = $"{_slug} 的代理未连接。";
+            _log($"无法下发指令：{error}");
+            return false;
+        }
+        if (command.Tasks.Exists(task => task.HasEnabledSubtasks)
+            && (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase)
+                || !Version.TryParse(session.Version, out var version) || version < new Version(3, 0, 4)))
+        {
+            error = "目标通道的代理不支持子任务。请部署 Rust 代理 3.0.4 或更高版本后重连。";
             return false;
         }
         session.Send(command);

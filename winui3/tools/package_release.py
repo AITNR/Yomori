@@ -725,6 +725,17 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(rust_exe, app_dir / "agent-rust" / "Yomori.Agent.exe")
         copied += 1
 
+    # 回放代码和用户配置分开。代理只从自身载荷目录加载随包代码。
+    gui_sources = Path(__file__).resolve().parent
+    gui_targets = [app_dir / "gui"]
+    if agent_rust_dir is not None:
+        gui_targets.append(app_dir / "agent-rust" / "gui")
+    for target in gui_targets:
+        target.mkdir(parents=True, exist_ok=True)
+        for name in ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"):
+            shutil.copyfile(gui_sources / name, target / name)
+            copied += 1
+
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
 

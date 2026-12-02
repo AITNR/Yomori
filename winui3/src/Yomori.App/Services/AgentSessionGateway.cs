@@ -115,13 +115,6 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             return false;
         }
 
-        // 模型先落地，调度与能力握手未上线前禁止静默忽略启用的子任务。
-        if (command.Tasks.Exists(task => !task.IsFinishTask && task.Subtasks?.Exists(step => step?.Enabled == true) == true))
-        {
-            LastError = "当前版本尚不能执行通道子任务。";
-            return false;
-        }
-
         var frame = new CommandFrame
         {
             Id = command.Id,
@@ -155,9 +148,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             _logProjector.SetKeywords(keywords);
         }
 
-        if (!_server.SendCommand(frame))
+        if (!_server.SendCommand(frame, out var error))
         {
-            LastError = $"向代理 {_endpoint} 下发指令失败：会话已断开。";
+            LastError = $"向代理 {_endpoint} 下发指令失败：{error}";
             return false;
         }
 
