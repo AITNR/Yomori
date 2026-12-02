@@ -13,6 +13,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
     ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
+    ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
 };
 
 var failures = new List<string>();
@@ -183,6 +184,31 @@ static async Task TestSubtaskCancellation()
     runner.RequestStop();
     await run.WaitAsync(TimeSpan.FromSeconds(3));
     Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
+}
+
+static Task TestRedMarks()
+{
+    const int width = 100, height = 70;
+    var pixels = new byte[width * height * 4];
+    for (var y = 0; y < height; y++)
+    for (var x = 0; x < width; x++)
+    {
+        var ring = (x - 28) * (x - 28) + (y - 32) * (y - 32);
+        var second = (x - 55) * (x - 55) + (y - 51) * (y - 51);
+        if ((ring >= 64 && ring <= 121) || (second >= 36 && second <= 81) || (x >= 75 && x < 92 && y >= 3 && y < 18))
+        {
+            var index = (y * width + x) * 4;
+            pixels[index + 2] = 235;
+            pixels[index + 3] = 255;
+        }
+    }
+    var marks = Yomori.Tools.GuiLocatorMath.FindRedMarks(pixels, width, height);
+    Equal(2, marks.Count, "solid red rectangle does not become a candidate");
+    Assert(Math.Abs(marks[0][0] * width - 28.5) < 0.1 && Math.Abs(marks[0][1] * height - 32.5) < 0.1,
+        "first preview marker is centered on the red ring");
+    Assert(Math.Abs(marks[1][0] * width - 55.5) < 0.1 && Math.Abs(marks[1][1] * height - 51.5) < 0.1,
+        "second preview marker is centered on the second red ring");
+    return Task.CompletedTask;
 }
 
 static void Assert(bool condition, string message)

@@ -291,11 +291,13 @@ public sealed partial class TasksPage : Page
         var args = new TextBox { Header = "启动参数", Text = step.Args };
         var browse = new Button { Content = "浏览…" };
         var feedback = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var imageEditor = BuildGuiImageEditor(kind, profile, feedback);
         var previousKind = kind.SelectedIndex;
         void UpdateKind()
         {
             profile.Header = kind.SelectedIndex == 3 ? "脚本路径（执行端可读）" : "定位配置 JSON（执行端可读）";
             args.Visibility = kind.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+            imageEditor.Visibility = kind.SelectedIndex is 0 or 1 ? Visibility.Visible : Visibility.Collapsed;
         }
         UpdateKind();
         kind.SelectionChanged += (_, _) =>
@@ -310,8 +312,12 @@ public sealed partial class TasksPage : Page
             var path = selected == 3 ? await DialogHelper.PickOpenFileAsync() : await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
             if (path is not null && selected == kind.SelectedIndex) profile.Text = path;
         };
-        foreach (var child in new UIElement[] { name, delay, kind, profile, browse, args, feedback }) content.Children.Add(child);
-        var dialog = new ContentDialog { Title = index is null ? "添加子任务" : "编辑子任务", PrimaryButtonText = "保存", CloseButtonText = "取消", Content = content };
+        foreach (var child in new UIElement[] { name, delay, kind, profile, browse, imageEditor, args, feedback }) content.Children.Add(child);
+        var dialog = new ContentDialog
+        {
+            Title = index is null ? "添加子任务" : "编辑子任务", PrimaryButtonText = "保存", CloseButtonText = "取消",
+            Content = new ScrollViewer { Content = content, MaxHeight = 560, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
+        };
         dialog.PrimaryButtonClick += (_, e) =>
         {
             if (string.IsNullOrWhiteSpace(profile.Text) || double.IsNaN(delay.Value) || delay.Value != Math.Truncate(delay.Value))
@@ -329,6 +335,193 @@ public sealed partial class TasksPage : Page
         if (index is int existing) updated[existing] = step;
         else updated.Add(step);
         SaveSubtaskList(parent, updated);
+    }
+
+    private static Expander BuildGuiImageEditor(ComboBox kind, TextBox profile, TextBlock feedback)
+    {
+        var editor = new StackPanel { Spacing = 8 };
+        var process = new TextBox { Header = "目标进程名", PlaceholderText = "例如 TRRAS.exe" };
+        var title = new TextBox { Header = "窗口标题包含（可选）" };
+        var help = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var pick = new Button { Content = "选择图片…" };
+        var scan = new Button { Content = "识别红圈", IsEnabled = false };
+        var undo = new Button { Content = "撤销上一个点", IsEnabled = false };
+        var clear = new Button { Content = "清空标记", IsEnabled = false };
+        var removeMark = new ComboBox { PlaceholderText = "选择要移除的标记", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var remove = new Button { Content = "移除所选标记", IsEnabled = false };
+        var save = new Button { Content = "导出定位配置…", IsEnabled = false };
+        var buttons = new StackPanel { Spacing = 6 };
+        foreach (var button in new Control[] { pick, scan, undo, removeMark, remove, clear, save }) buttons.Children.Add(button);
+        var preview = new Canvas { HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
+        var image = new Image { Stretch = Stretch.Fill, IsHitTestVisible = false };
+        var overlay = new Canvas { IsHitTestVisible = false };
+        preview.Children.Add(image);
+        preview.Children.Add(overlay);
+        preview.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        var marks = new List<double[]>();
+        string? path = null;
+        byte[]? pixels = null;
+        int width = 0, height = 0;
+        bool busy = false;
+
+        void Refresh()
+        {
+            var annotated = kind.SelectedIndex == 0;
+            help.Text = annotated
+                ? "选择只包含目标窗口的截图。点击预览添加点，或识别事先画好的红圈。请核对标记后再导出。"
+                : "选择裁剪好的按钮小图（应有明显纹理）。回放时在目标窗口内找图，未找到或结果有歧义时不点。";
+            scan.Visibility = undo.Visibility = clear.Visibility = removeMark.Visibility = remove.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
+            removeMark.ItemsSource = Enumerable.Range(1, marks.Count).Select(i => $"标记 {i}").ToArray();
+            removeMark.IsEnabled = !busy && annotated && marks.Count > 0;
+            remove.IsEnabled = false;
+            pick.IsEnabled = !busy;
+            scan.IsEnabled = !busy && annotated && pixels is not null;
+            undo.IsEnabled = clear.IsEnabled = !busy && annotated && marks.Count > 0;
+            save.IsEnabled = !busy && path is not null && (!annotated || marks.Count > 0);
+            overlay.Children.Clear();
+            if (!annotated) return;
+            for (var i = 0; i < marks.Count; i++)
+            {
+                var badge = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Width = 20, Height = 20,
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.Firebrick),
+                    Child = new TextBlock
+                    {
+                        Text = (i + 1).ToString(), FontSize = 11,
+                        Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                    },
+                };
+                Canvas.SetLeft(badge, marks[i][0] * preview.Width - 10);
+                Canvas.SetTop(badge, marks[i][1] * preview.Height - 10);
+                overlay.Children.Add(badge);
+            }
+        }
+
+        kind.SelectionChanged += (_, _) => Refresh();
+        pick.Click += async (_, _) =>
+        {
+            busy = true;
+            Refresh();
+            try
+            {
+                var selected = await DialogHelper.PickOpenFileAsync(("PNG", ".png"), ("JPEG", ".jpg"), ("JPEG", ".jpeg"));
+                if (selected is null) return;
+                var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(selected);
+                using var stream = await file.OpenReadAsync();
+                var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
+                var w = checked((int)decoder.OrientedPixelWidth);
+                var h = checked((int)decoder.OrientedPixelHeight);
+                if (w <= 0 || h <= 0 || (long)w * h > 16_000_000) throw new InvalidDataException("图片过大或尺寸无效。");
+                var data = await decoder.GetPixelDataAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
+                    Windows.Graphics.Imaging.BitmapAlphaMode.Straight, new Windows.Graphics.Imaging.BitmapTransform(),
+                    Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
+                    Windows.Graphics.Imaging.ColorManagementMode.ColorManageToSRgb);
+                var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+                stream.Seek(0);
+                await bitmap.SetSourceAsync(stream);
+                var raster = data.DetachPixelData();
+                var scale = Math.Min(1, Math.Min(275.0 / w, 215.0 / h));
+                preview.Width = image.Width = w * scale;
+                preview.Height = image.Height = h * scale;
+                image.Source = bitmap;
+                preview.Visibility = Visibility.Visible;
+                path = selected;
+                width = w;
+                height = h;
+                pixels = raster;
+                marks.Clear();
+                feedback.Text = "";
+            }
+            catch (Exception ex) { feedback.Text = $"无法读取图片：{ex.Message}"; }
+            finally { busy = false; Refresh(); }
+        };
+        preview.PointerPressed += (_, e) =>
+        {
+            if (busy || kind.SelectedIndex != 0 || path is null) return;
+            var point = e.GetCurrentPoint(preview);
+            if (!point.Properties.IsLeftButtonPressed) return;
+            var x = point.Position.X / preview.Width;
+            var y = point.Position.Y / preview.Height;
+            if (marks.Count >= 32 || x < 0 || x >= 1 || y < 0 || y >= 1) return;
+            marks.Add(new[] { x, y });
+            Refresh();
+        };
+        scan.Click += async (_, _) =>
+        {
+            if (pixels is not { } raster) return;
+            var w = width;
+            var h = height;
+            busy = true;
+            Refresh();
+            try
+            {
+                var found = await Task.Run(() => Yomori.Tools.GuiLocatorMath.FindRedMarks(raster, w, h));
+                marks.Clear();
+                marks.AddRange(found);
+                feedback.Text = found.Count == 0 ? "未找到可用红圈，请直接在预览上标点。" : $"找到 {found.Count} 个候选，请核对。";
+            }
+            catch (Exception ex) { feedback.Text = $"无法识别红圈：{ex.Message}"; }
+            finally { busy = false; Refresh(); }
+        };
+        undo.Click += (_, _) => { if (marks.Count > 0) marks.RemoveAt(marks.Count - 1); Refresh(); };
+        clear.Click += (_, _) => { marks.Clear(); Refresh(); };
+        removeMark.SelectionChanged += (_, _) => remove.IsEnabled = !busy && removeMark.SelectedIndex >= 0;
+        remove.Click += (_, _) =>
+        {
+            var index = removeMark.SelectedIndex;
+            if (!busy && index >= 0 && index < marks.Count) marks.RemoveAt(index);
+            Refresh();
+        };
+        save.Click += async (_, _) =>
+        {
+            if (path is not { } selected) return;
+            var target = process.Text.Trim();
+            if (target.Length == 0 || target.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                feedback.Text = "请填写目标进程名，不要填写路径。";
+                return;
+            }
+            var annotated = kind.SelectedIndex == 0;
+            if (annotated && marks.Count == 0) return;
+            var mode = kind.SelectedIndex;
+            var windowTitle = title.Text.Trim();
+            busy = true;
+            Refresh();
+            try
+            {
+                var output = await DialogHelper.PickSaveFileAsync("gui-profile", ("定位配置", ".json"));
+                if (output is null || mode != kind.SelectedIndex) return;
+                if (string.Equals(Path.GetFullPath(output), Path.GetFullPath(selected), StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(Path.GetExtension(output), ".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    feedback.Text = "请选择不同于原图的 .json 文件。";
+                    return;
+                }
+                object steps = annotated
+                    ? marks.Select((p, i) => new { kind = "annotated", xRel = p[0], yRel = p[1], ms = i * 400, label = $"标记 {i + 1}" }).ToArray()
+                    : new[] { new { kind = "template", imageFile = Path.GetRelativePath(Path.GetDirectoryName(output)!, selected), ms = 0 } };
+                var payload = new { version = 2, window = new { process = target, titleContains = windowTitle }, imageSize = new { w = width, h = height }, steps };
+                await File.WriteAllTextAsync(output, System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                if (mode == kind.SelectedIndex)
+                {
+                    profile.Text = output;
+                    feedback.Text = "定位配置已导出。请保存子任务；远程执行时，目标账户需要能读取配置和模板图。";
+                }
+            }
+            catch (Exception ex) { feedback.Text = $"导出失败：{ex.Message}"; }
+            finally { busy = false; Refresh(); }
+        };
+        foreach (var child in new UIElement[] { help, process, title, buttons, preview }) editor.Children.Add(child);
+        Refresh();
+        return new Expander
+        {
+            Header = "从图片创建定位配置", Content = editor,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        };
     }
 
     private void OnDeleteTask(object sender, RoutedEventArgs e) => VM.DeleteSelectedTask();

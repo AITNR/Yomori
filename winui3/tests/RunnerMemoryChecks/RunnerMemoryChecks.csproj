@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Production\Tools\GuiLocatorMath.cs" />
     <Compile Include="TestStubs.cs" />
 
     <Compile Include="..\..\src\Yomori.App\Helpers\ObservableObject.cs" Link="Production\Helpers\ObservableObject.cs" />
