@@ -18,7 +18,7 @@ public sealed class ExportOptions
     [JsonPropertyName("include_app_settings")]
     public bool IncludeAppSettings { get; set; }
 
-    /// <summary>任务设置：任务清单（脚本、参数、通道归属、并发组等）。</summary>
+    /// <summary>任务设置：任务清单（脚本、参数、通道归属等）。</summary>
     [JsonPropertyName("include_tasks")]
     public bool IncludeTasks { get; set; } = true;
 

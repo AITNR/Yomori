@@ -1,4 +1,4 @@
-// 任务执行器：队列、并发组、超时、停止、收尾登记（对应 C# `ScriptRunner`）。
+// 任务执行器：队列、超时、停止、收尾登记（对应 C# `ScriptRunner`）。
 //
 // 四条纪律：
 //   1. 读 socket 的线程绝不参与执行 —— 本模块只被任务线程调用（计划书 4.3）；
@@ -13,7 +13,7 @@ use crate::proc::{self, ProcessOwner, SnapshotEntry};
 use crate::proto::{CandidateProcess, Frame, TaskEvent};
 use crate::shot;
 use crate::stats::StatsRecorder;
-use crate::task::{self, concurrent_policy, finish_mode, timeout_action, wait_mode, TaskSpec};
+use crate::task::{self, finish_mode, timeout_action, wait_mode, TaskSpec};
 use crate::text::{archive_verbose, should_archive, Level};
 use crate::time;
 use std::collections::HashSet;
@@ -175,7 +175,7 @@ struct ExecState {
 // ---------------- Runner ----------------
 
 /// 一个任务的外部日志抽水器。`token` 用来在任务结束时精确摘掉自己那一个
-/// （并发组里同时有好几个，按任务名摘会误伤同名的另一条）。
+/// （同一批里可能同时有好几个，按任务名摘会误伤同名的另一条）。
 struct TailEntry {
     token: u64,
     task: String,
@@ -606,42 +606,22 @@ impl Runner {
             }
 
             let task = &queue[index];
-            let group_name = task.concurrent_group.trim().to_string();
 
-            if !group_name.is_empty() {
-                let mut group: Vec<&TaskSpec> = vec![task];
-                let mut next = index + 1;
-                while next < queue.len() && queue[next].concurrent_group.trim() == group_name {
-                    group.push(&queue[next]);
-                    next += 1;
-                }
+            // 并发组已停用：concurrent_group / concurrent_policy 字段只为兼容旧配置保留，
+            // 执行器一律顺序执行，旧配置里填了组名也不会再并行。
+            self.raise_progress(index as i32 + 1, total);
+            self.raise_task_started(&task.display_name(), index as i32 + 1, total);
+            self.raise_status("运行中");
+            self.raise_elapsed(0);
 
-                self.raise_progress(index as i32 + 1, total);
-                self.raise_status("并发运行中");
-                self.raise_elapsed(0);
+            let token = self.start_log_tail(task);
+            let outcome = self.run_one_task(task, index as i32 + 1, total);
+            self.stop_log_tail(token);
+            index += 1;
 
-                let outcome = self.run_concurrent_group(&group_name, &group, index as i32 + 1, total);
-                index = next;
-
-                if outcome != RunOutcome::Continue {
-                    stopped = true;
-                    break;
-                }
-            } else {
-                self.raise_progress(index as i32 + 1, total);
-                self.raise_task_started(&task.display_name(), index as i32 + 1, total);
-                self.raise_status("运行中");
-                self.raise_elapsed(0);
-
-                let token = self.start_log_tail(task);
-                let outcome = self.run_one_task(task, index as i32 + 1, total);
-                self.stop_log_tail(token);
-                index += 1;
-
-                if outcome != RunOutcome::Continue {
-                    stopped = true;
-                    break;
-                }
+            if outcome != RunOutcome::Continue {
+                stopped = true;
+                break;
             }
         }
 
@@ -701,98 +681,6 @@ impl Runner {
         }
 
         RunSummary { stopped, had_error, summary: summary.to_string(), session_finish }
-    }
-
-    // ---------------- 并发组 ----------------
-
-    fn run_concurrent_group(
-        self: &Arc<Self>,
-        group_name: &str,
-        group: &[&TaskSpec],
-        start_index: i32,
-        total: i32,
-    ) -> RunOutcome {
-        let mut policy = concurrent_policy::normalize(&group[0].concurrent_policy);
-        if policy == concurrent_policy::WAIT_FIRST && group.iter().any(|task| task.subtasks.iter().any(|step| step.enabled)) {
-            policy = concurrent_policy::WAIT_ALL;
-            self.log(&format!("并发组「{group_name}」包含子任务，本轮等待全部成员及其子任务完成。"));
-        }
-        self.log(&format!("开始并发组「{group_name}」，共 {} 个任务，策略：{}。",
-            group.len(), concurrent_policy::label(policy)));
-        self.raise_task_started(&format!("并发组：{group_name}"), start_index, total);
-
-        let wait_first = policy == concurrent_policy::WAIT_FIRST;
-        if wait_first {
-            self.log(&format!(
-                "并发组「{group_name}」采用只等待组首任务策略；组首任务完成后会继续后续队列，其它同组任务可能仍在运行。"));
-        }
-
-        let outcomes: Arc<Mutex<Vec<(usize, RunOutcome)>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut handles = Vec::new();
-
-        for (offset, task) in group.iter().enumerate() {
-            if self.stop.is_stopped() {
-                return RunOutcome::StopRequested;
-            }
-
-            let runner = Arc::clone(self);
-            let outcomes = Arc::clone(&outcomes);
-            let task = (*task).clone();
-            let index = start_index + offset as i32;
-
-            handles.push(std::thread::spawn(move || {
-                let token = runner.start_log_tail(&task);
-                let outcome = runner.run_one_task(&task, index, total);
-                runner.stop_log_tail(token);
-                if let Ok(mut list) = outcomes.lock() {
-                    list.push((offset, outcome));
-                }
-            }));
-
-            // 组内逐个起，留 200ms 让前一个先把进程拉起来：同时启动多个启动器
-            // 会撞窗口类 / 单实例锁，C# 侧也是同样的节拍。
-            if self.stop.wait(Duration::from_millis(200)) {
-                return RunOutcome::StopRequested;
-            }
-        }
-
-        if wait_first {
-            // 只等组首：其余任务继续在后台跑，不阻塞后续队列。
-            // 这里**不能**用 thread::scope —— 它会等所有线程结束，"只等组首"就没了。
-            if let Some(first) = handles.into_iter().next() {
-                let _ = first.join();
-            }
-
-            self.log(&format!("并发组「{group_name}」组首任务已完成，继续后续队列。"));
-            let first_outcome = outcomes
-                .lock()
-                .ok()
-                .and_then(|list| list.iter().find(|(offset, _)| *offset == 0).map(|(_, outcome)| *outcome));
-            return first_outcome.unwrap_or(RunOutcome::Continue);
-        }
-
-        loop {
-            if self.stop.is_stopped() {
-                return RunOutcome::StopRequested;
-            }
-            let done = outcomes.lock().map(|list| list.len()).unwrap_or(0);
-            if done >= group.len() {
-                break;
-            }
-            self.stop.wait(Duration::from_millis(250));
-        }
-
-        let stop_all = outcomes
-            .lock()
-            .map(|list| list.iter().any(|(_, outcome)| *outcome != RunOutcome::Continue))
-            .unwrap_or(false);
-
-        if stop_all {
-            return RunOutcome::StopAll;
-        }
-
-        self.log(&format!("并发组「{group_name}」全部任务已完成。"));
-        RunOutcome::Continue
     }
 
     // ---------------- 单任务 ----------------
@@ -909,11 +797,6 @@ impl Runner {
             self.log(&format!(
                 "监控模式：{}。监控目标出现后开始等待，连续消失 {} 秒后继续下一个任务；超时仅作为兜底。",
                 monitor_spec.describe(), MONITOR_ABSENT_GRACE_SECONDS as i32));
-        }
-
-        if !task.concurrent_group.trim().is_empty() {
-            self.log(&format!("并发组：{}，组策略：{}",
-                task.concurrent_group.trim(), concurrent_policy::label(&task.concurrent_policy)));
         }
 
         if script_text.is_empty() {

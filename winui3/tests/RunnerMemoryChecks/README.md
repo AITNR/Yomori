@@ -11,8 +11,8 @@ dotnet run --project .\winui3\tests\RunnerMemoryChecks\RunnerMemoryChecks.csproj
 覆盖真实行为：
 
 - 并发调用 `RunAsync` 返回同一个执行任务；
-- `WaitFirst` 并发组中无效脚本能完成，不因首任务等待卡住；
-- `TaskCompleted` 事件抛异常后 worker 不挂死，后续完整并发组仍可运行；
+- 旧配置里带 `concurrent_group` / `WaitFirst` 的任务现在顺序完成，组字段被忽略；
+- `TaskCompleted` 事件抛异常后 worker 不挂死，后续整批任务仍可运行；
 - 延迟 Enter 使用可取消的 awaitable，停止后及时结束；
 - 真实 cap16 槽位等待路径在停止竞态下归还刚取得的 slot。
 

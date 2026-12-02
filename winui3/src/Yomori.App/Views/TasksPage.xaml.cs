@@ -47,7 +47,6 @@ public sealed partial class TasksPage : Page
 
         TimeoutActionBox.ItemsSource = VM.TimeoutActionItems;
         WaitModeBox.ItemsSource = VM.WaitModeItems;
-        ConcurrentPolicyBox.ItemsSource = VM.ConcurrentPolicyItems;
 
         // 任务类型只有两项（脚本 / 等待）。用字符串而不是 KeyValuePair：
         // RadioButtons 会把 pair 显示成 "Key: Value"。
@@ -1033,7 +1032,6 @@ public sealed partial class TasksPage : Page
             ConfirmEnterBox.Value = task.ConfirmEnterDelaySeconds;
             SelectByKey(TimeoutActionBox, task.TimeoutAction);
             SelectByKey(WaitModeBox, task.WaitMode);
-            SelectByKey(ConcurrentPolicyBox, task.ConcurrentPolicy);
 
             SyncTaskKindChrome(task);
 
@@ -1231,20 +1229,6 @@ public sealed partial class TasksPage : Page
         if (key is not null)
         {
             VM.SelectedTask.WaitMode = key;
-        }
-    }
-
-    private void OnConcurrentPolicyChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_syncing || VM.SelectedTask is null)
-        {
-            return;
-        }
-
-        var key = SelectedKey((ComboBox)sender, e);
-        if (key is not null)
-        {
-            VM.SelectedTask.ConcurrentPolicy = key;
         }
     }
 

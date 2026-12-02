@@ -706,8 +706,6 @@ public sealed class MainViewModel : ObservableObject
 
     public IReadOnlyList<KeyValuePair<string, string>> TimeoutActionItems => TimeoutActions.Items;
 
-    public IReadOnlyList<KeyValuePair<string, string>> ConcurrentPolicyItems => ConcurrentPolicies.Items;
-
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
     /// <summary>窗口背景下拉的取值（亚克力 / 云母 / 云母 Alt / 纯色，顺序即下拉顺序）。</summary>
@@ -2338,13 +2336,6 @@ public sealed class MainViewModel : ObservableObject
         foreach (var skipped in plan.Skipped)
         {
             AppendLog("⚠ " + skipped.Describe());
-        }
-
-        // 并发组只在通道内生效（ScriptRunner 只扫本通道那一批任务）—— 跨通道同名组不会并在一起。
-        // 说一句，免得用户以为"起了同一个组名就会一起跑"。
-        foreach (var group in TaskScopePlanner.CrossChannelGroups(Tasks))
-        {
-            AppendLog($"⚠ 并发组「{group}」跨了多个执行通道：并发组只在同一个通道内生效，各通道仍会各跑各的。");
         }
 
         // 并发上限单独再点一次名：这是唯一一种"看起来该跑、其实没跑"的截断，

@@ -30,7 +30,7 @@ public sealed class TaskCompletedInfo
 {
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>1-based 序号；并发组内为组内推算序号。未知时为 0。</summary>
+    /// <summary>1-based 序号。未知时为 0。</summary>
     public int Index { get; set; }
 
     public int Total { get; set; }
@@ -90,7 +90,7 @@ internal sealed class ExternalLogTailState
 
 /// <summary>
 /// 任务队列执行器。完整移植 Python 版 ScriptRunnerWorker 的调度语义：
-/// 顺序执行 / 并发组 / 暂停 / 停止 / 紧急停止 / 三层清理 / 超时兜底。
+/// 顺序执行 / 暂停 / 停止 / 紧急停止 / 三层清理 / 超时兜底。
 /// </summary>
 public sealed class ScriptRunner
 {
@@ -587,67 +587,43 @@ public sealed class ScriptRunner
                 }
 
                 var task = enabledTasks[index];
-                var groupName = task.ConcurrentGroup.Trim();
 
-                if (groupName.Length > 0)
+                // 并发组已停用：concurrent_group / concurrent_policy 字段只为兼容旧配置保留，
+                // 执行器一律顺序执行，旧配置里填了组名也不会再并行。
+                RaiseProgress(index + 1, total);
+                RaiseTaskStarted(task.DisplayName, index + 1, total);
+                RaiseStatus("运行中");
+                RaiseElapsed(0);
+                if (!WaitForTaskThreadSlot())
                 {
-                    var groupTasks = new List<TaskConfig> { task };
-                    var j = index + 1;
-                    while (j < total && enabledTasks[j].ConcurrentGroup.Trim() == groupName)
-                    {
-                        groupTasks.Add(enabledTasks[j]);
-                        j++;
-                    }
-
-                    RaiseProgress(index + 1, total);
-                    RaiseStatus("并发运行中");
-                    RaiseElapsed(0);
-                    var groupOutcome = RunConcurrentGroup(groupName, groupTasks, index + 1, total);
-                    index = j;
-
-                    if (groupOutcome != RunOutcome.Continue)
-                    {
-                        stopped = true;
-                        break;
-                    }
+                    stopped = true;
+                    break;
                 }
-                else
+
+                RunOutcome outcome;
+                try
                 {
-                    RaiseProgress(index + 1, total);
-                    RaiseTaskStarted(task.DisplayName, index + 1, total);
-                    RaiseStatus("运行中");
-                    RaiseElapsed(0);
-                    if (!WaitForTaskThreadSlot())
-                    {
-                        stopped = true;
-                        break;
-                    }
+                    outcome = RunOneTask(task, index + 1, total);
+                }
+                catch (Exception ex)
+                {
+                    var message = $"任务「{task.DisplayName}」执行异常：{ex.Message}";
+                    Log(message);
+                    MarkTaskError(message, task.DisplayName);
+                    RaiseTaskCompleted(task.DisplayName, index + 1, total, 0, "执行异常", abnormal: true);
+                    outcome = RunOutcome.Continue;
+                }
+                finally
+                {
+                    s_taskThreadSlots.Release();
+                }
 
-                    RunOutcome outcome;
-                    try
-                    {
-                        outcome = RunOneTask(task, index + 1, total);
-                    }
-                    catch (Exception ex)
-                    {
-                        var message = $"任务「{task.DisplayName}」执行异常：{ex.Message}";
-                        Log(message);
-                        MarkTaskError(message, task.DisplayName);
-                        RaiseTaskCompleted(task.DisplayName, index + 1, total, 0, "执行异常", abnormal: true);
-                        outcome = RunOutcome.Continue;
-                    }
-                    finally
-                    {
-                        s_taskThreadSlots.Release();
-                    }
+                index++;
 
-                    index++;
-
-                    if (outcome != RunOutcome.Continue)
-                    {
-                        stopped = true;
-                        break;
-                    }
+                if (outcome != RunOutcome.Continue)
+                {
+                    stopped = true;
+                    break;
                 }
             }
 
@@ -719,151 +695,6 @@ public sealed class ScriptRunner
             StopAllExternalLogTails();
             QueueAllTrackedProcessesForDisposeIfFinished(markRunFinished: true);
         }
-    }
-
-    private RunOutcome RunConcurrentGroup(string groupName, List<TaskConfig> groupTasks, int startIndex, int total)
-    {
-        var policy = ConcurrentPolicies.Normalize(groupTasks[0].ConcurrentPolicy);
-        if (policy == ConcurrentPolicies.WaitFirst && groupTasks.Exists(task => task.HasEnabledSubtasks))
-        {
-            // 不让收尾动作或后一组提前改变同一桌面的窗口状态。
-            policy = ConcurrentPolicies.WaitAll;
-            Log($"并发组「{groupName}」包含子任务，本轮等待全部成员及其子任务完成。");
-        }
-        Log($"开始并发组「{groupName}」，共 {groupTasks.Count} 个任务，策略：{ConcurrentPolicies.Label(policy)}。");
-        RaiseTaskStarted($"并发组：{groupName}", startIndex, total);
-
-        // WaitFirst 仍在本组成员全部启动后才等待组首任务。若前面的 WaitFirst
-        // 任务仍占用 16 个活动槽位，后续组成员会等待槽位，即使本组组首已完成；
-        // 这是上限带来的背压，不改变任务策略。
-
-        var results = new Dictionary<int, RunOutcome>();
-        var resultsLock = new object();
-        var doneEvents = new List<ManualResetEventSlim>();
-        var threads = new List<Thread>();
-
-        for (var i = 0; i < groupTasks.Count; i++)
-        {
-            doneEvents.Add(new ManualResetEventSlim(false));
-        }
-
-        for (var i = 0; i < groupTasks.Count; i++)
-        {
-            if (!WaitForTaskThreadSlot())
-            {
-                return RunOutcome.StopRequested;
-            }
-
-            var capturedIndex = i;
-            var capturedTask = groupTasks[i];
-            var thread = new Thread(() =>
-            {
-                try
-                {
-                    RunOutcome outcome;
-                    try
-                    {
-                        outcome = RunOneTask(capturedTask, startIndex + capturedIndex, total);
-                    }
-                    catch (Exception ex)
-                    {
-                        var message = $"任务「{capturedTask.DisplayName}」执行异常：{ex.Message}";
-                        Log(message);
-                        MarkTaskError(message, capturedTask.DisplayName);
-                        RaiseTaskCompleted(capturedTask.DisplayName, startIndex + capturedIndex, total, 0, "执行异常", abnormal: true);
-                        outcome = RunOutcome.Continue;
-                    }
-
-                    lock (resultsLock)
-                    {
-                        results[capturedIndex] = outcome;
-                    }
-                }
-                finally
-                {
-                    doneEvents[capturedIndex].Set();
-                    s_taskThreadSlots.Release();
-                }
-            })
-            {
-                IsBackground = true,
-                Name = $"concurrent-{groupName}-{i}",
-            };
-
-            threads.Add(thread);
-            try
-            {
-                thread.Start();
-            }
-            catch
-            {
-                s_taskThreadSlots.Release();
-                doneEvents[capturedIndex].Set();
-                throw;
-            }
-            Thread.Sleep(200);
-        }
-
-        if (policy == ConcurrentPolicies.WaitFirst)
-        {
-            Log($"并发组「{groupName}」采用只等待组首任务策略；组首任务完成后会继续后续队列，其它同组任务可能仍在运行。");
-            while (!doneEvents[0].IsSet)
-            {
-                WaitIfPaused();
-                if (_stopRequested)
-                {
-                    return RunOutcome.StopRequested;
-                }
-
-                WaitPoll(250);
-            }
-
-            Log($"并发组「{groupName}」组首任务已完成，继续后续队列。");
-            lock (resultsLock)
-            {
-                return results.TryGetValue(0, out var first) ? first : RunOutcome.Continue;
-            }
-        }
-
-        while (true)
-        {
-            WaitIfPaused();
-            if (_stopRequested)
-            {
-                return RunOutcome.StopRequested;
-            }
-
-            var allDone = true;
-            foreach (var done in doneEvents)
-            {
-                if (!done.IsSet)
-                {
-                    allDone = false;
-                    break;
-                }
-            }
-
-            if (allDone)
-            {
-                break;
-            }
-
-            WaitPoll(250);
-        }
-
-        lock (resultsLock)
-        {
-            foreach (var outcome in results.Values)
-            {
-                if (outcome != RunOutcome.Continue)
-                {
-                    return RunOutcome.StopAll;
-                }
-            }
-        }
-
-        Log($"并发组「{groupName}」全部任务已完成。");
-        return RunOutcome.Continue;
     }
 
     private RunOutcome RunOneTask(TaskConfig task, int index, int total)
@@ -1273,11 +1104,6 @@ public sealed class ScriptRunner
         else
         {
             Log($"监控模式：{monitorSpec.Describe()}。监控目标出现后开始等待，连续消失 {MonitorAbsentGraceSeconds:0} 秒后继续下一个任务；超时仅作为兜底。");
-        }
-
-        if (task.ConcurrentGroup.Trim().Length > 0)
-        {
-            Log($"并发组：{task.ConcurrentGroup.Trim()}，组策略：{ConcurrentPolicies.Label(task.ConcurrentPolicy)}");
         }
 
         if (scriptText.Length == 0)
@@ -2990,7 +2816,7 @@ public sealed class ScriptRunner
 
     private void RaiseTaskStarted(string name, int index, int total) => InvokeSafely(TaskStarted, (name, index, total), nameof(TaskStarted));
 
-    // 注意：并发组下本回调会在工作线程上触发，订阅方需自行切回 UI 线程。
+    // 注意：本回调会在工作线程上触发，订阅方需自行切回 UI 线程。
     private void RaiseTaskCompleted(string name, int index, int total, int elapsedSeconds, string status, bool abnormal)
     {
         InvokeSafely(TaskCompleted, new TaskCompletedInfo

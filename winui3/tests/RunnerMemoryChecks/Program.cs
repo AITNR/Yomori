@@ -6,7 +6,7 @@ using Yomori.Services;
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
-    ("WaitFirst invalid scripts finish without hanging", TestWaitFirstInvalidScripts),
+    ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
     ("Task slot cap and stop-time slot return", TestTaskSlotCapAndStopReturn),
@@ -50,15 +50,15 @@ static async Task TestRunAsyncIsIdempotent()
     await first.WaitAsync(TimeSpan.FromSeconds(5));
 }
 
-static async Task TestWaitFirstInvalidScripts()
+static async Task TestLegacyConcurrentGroupSequential()
 {
     using var fixture = new RunnerFixture();
     var tasks = Enumerable.Range(0, 2).Select(index => new TaskConfig
     {
-        Name = $"wait-first-{index}",
+        Name = $"legacy-group-{index}",
         Order = index + 1,
         ScriptPath = Path.Combine(fixture.Path, $"missing-{index}.cmd"),
-        ConcurrentGroup = "wait-first",
+        ConcurrentGroup = "legacy-group",
         ConcurrentPolicy = ConcurrentPolicies.WaitFirst,
     }).ToArray();
     var completed = 0;
@@ -66,7 +66,7 @@ static async Task TestWaitFirstInvalidScripts()
     runner.TaskCompleted += (_, _) => Interlocked.Increment(ref completed);
 
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(10));
-    Equal(2, completed, "WaitFirst group reports every invalid script without waiting forever");
+    Equal(2, completed, "legacy concurrent_group is ignored: every task still finishes sequentially");
 }
 
 static async Task TestTaskCompletedExceptionReleasesSlots()
@@ -78,7 +78,7 @@ static async Task TestTaskCompletedExceptionReleasesSlots()
 
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
 
-    // A second full group proves worker finally blocks returned every acquired slot.
+    // A second full batch proves worker finally blocks returned every acquired slot.
     var followUp = fixture.CreateRunner(MakeInvalidConcurrentTasks(fixture.Path, 17, "after-throw"));
     await followUp.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
 }

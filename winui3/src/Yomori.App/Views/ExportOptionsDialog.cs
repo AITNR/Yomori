@@ -19,7 +19,7 @@ namespace Yomori.Views;
 internal sealed class ExportOptionsDialog
 {
     private readonly CheckBox _appSettings = new() { Content = "本体设置（主题、关机与退出策略、截图开关、窗口大小）" };
-    private readonly CheckBox _tasks = new() { Content = "任务设置（脚本、参数、所属通道、并发组）", IsChecked = true };
+    private readonly CheckBox _tasks = new() { Content = "任务设置（脚本、参数、所属通道）", IsChecked = true };
     private readonly CheckBox _remote = new() { Content = "远程用户设置（RDP 主机、账户名、通道配置）", IsChecked = true };
     private readonly CheckBox _passwords = new() { Content = "一并导出密码（明文写在文件里）", IsChecked = true };
     private readonly TextBlock _warning = new();
