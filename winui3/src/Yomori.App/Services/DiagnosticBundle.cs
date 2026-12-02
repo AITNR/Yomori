@@ -13,7 +13,11 @@ internal static class DiagnosticBundle
 {
     private const int MaxTailBytes = 256 * 1024;
     private static readonly TimeSpan Window = TimeSpan.FromDays(2);
-    private const string CrashDumpSaved = "小型崩溃转储已保存（不随包导出）";
+    private const string CrashDumpSaved = "小型崩溃转储已保存（见诊断包 dumps/）";
+
+    /// <summary>外置看门狗保存小型转储的目录（与 Yomori.Watchdog 的 PrivateDumpDir 一致）。</summary>
+    internal static string DefaultDumpDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "Diagnostics", "HangDumps");
     private static readonly Regex AgentFile = new(@"^agent-.+-(?<day>\d{4}-\d{2}-\d{2})\.log$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex PidLine = new(@"^\s*(?:PID\s*:|PID\s+|process id\s*:)\s*(\d+)(?:\s|$)", RegexOptions.CultureInvariant);
     private static readonly Regex WatchdogPid = new(@"\bpid=(\d+)\b", RegexOptions.CultureInvariant);
@@ -88,15 +92,15 @@ internal static class DiagnosticBundle
         return true;
     }
 
-    internal static async Task ExportAsync(string destination, string logDir, string dataDir, RunStamp? current, string markerStatus)
+    internal static async Task ExportAsync(string destination, string logDir, string dataDir, RunStamp? current, string markerStatus, string? dumpDir = null)
     {
         var now = DateTimeOffset.UtcNow;
         var system = await ReadWindowsEventsAsync().ConfigureAwait(false);
-        Export(destination, logDir, dataDir, current, markerStatus, now, system, DiagnosticRun.ScopedDirectory(logDir));
+        Export(destination, logDir, dataDir, current, markerStatus, now, system, DiagnosticRun.ScopedDirectory(logDir), dumpDir);
     }
 
     internal static void Export(string destination, string logDir, string dataDir, RunStamp? current,
-        string markerStatus, DateTimeOffset now, SystemEvidence system, string? markerDir = null)
+        string markerStatus, DateTimeOffset now, SystemEvidence system, string? markerDir = null, string? dumpDir = null)
     {
         var fullPath = Path.GetFullPath(destination);
         if (!string.Equals(Path.GetExtension(fullPath), ".zip", StringComparison.OrdinalIgnoreCase))
@@ -138,7 +142,7 @@ internal static class DiagnosticBundle
                 if (!SplitStamp(line, null, out var at, out var body) || at < earliest || at > now) continue;
                 var state = body.StartsWith("UI 线程无响应（假死）", StringComparison.Ordinal) ? "UI 假死探测" :
                     body.StartsWith("UI 线程无响应已恢复", StringComparison.Ordinal) ? "UI 已恢复" :
-                    body.StartsWith("已保存小型假死转储", StringComparison.Ordinal) ? "小型假死转储已保存（不随包导出）" :
+                    body.StartsWith("已保存小型假死转储", StringComparison.Ordinal) ? "小型假死转储已保存（见诊断包 dumps/）" :
                     body.StartsWith("已保存小型崩溃转储", StringComparison.Ordinal) ? CrashDumpSaved :
                     body.StartsWith("小型转储失败", StringComparison.Ordinal) ? "小型转储失败" :
                     body.StartsWith("转储跳过：本地配额已满", StringComparison.Ordinal) ? "小型转储未采集：配额已满" : null;
@@ -222,12 +226,28 @@ internal static class DiagnosticBundle
             points.Add(new(ev.At, "Windows " + ev.Id + " / " + scope, label, ev.Pid, detail));
         }
 
+        // 故障转储：只收时间窗内的 .dmp。目录不存在、文件正在写或读取失败都不阻断整包导出。
+        var dumps = new List<string>();
+        try
+        {
+            foreach (var file in new DirectoryInfo(dumpDir ?? DefaultDumpDir).EnumerateFiles("*.dmp"))
+            {
+                if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var written = file.LastWriteTimeUtc;
+                if (written < earliest || written > now.AddSeconds(1)) continue;
+                dumps.Add(file.FullName);
+            }
+        }
+        catch { /* 转储目录缺失或不可读：按「无转储」处理 */ }
+        dumps.Sort((a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
+
         var report = new StringBuilder("Yomori 本地诊断包 / 2\n");
         report.AppendLine($"导出时间：{now:O}；时间线最近 48 小时（UTC）");
-        report.AppendLine("仅导出白名单字段及事件摘要，不含原文、完整配置、命令参数、截图、转储或外部脚本日志；不会自动上传。");
+        report.AppendLine("仅导出白名单字段及事件摘要，不含原文、完整配置、命令参数、截图或外部脚本日志；不会自动上传。");
         report.AppendLine("远程主机上的代理文件不可直接采集。旧代理日志只有账户分组，新结构化事件带代理 PID 和命令 ID；连接断开不等于进程崩溃。");
         report.AppendLine("旧业务和代理日志仅带时分秒，日期按文件最后写入及跨午夜顺序估算。");
-        report.AppendLine("未找到事件不代表没有故障。最后一条业务记录也不等于根因。转储不随本包导出，原生线程栈可能仍需另外提供。");
+        report.AppendLine("未找到事件不代表没有故障。最后一条业务记录也不等于根因。");
+        report.AppendLine($"小型转储：时间窗内 {dumps.Count} 份，见 dumps/；可能含敏感内存片段，转发前请确认。解析线程栈需同次构建的符号（CI 的 diagnostics-symbols-<版本>）。");
         report.AppendLine($"进程记录：当前 {markerStatus}；上一轮 {previousStatus}。\n");
         foreach (var (run, label) in new[] { (previous, "上一次主控"), (current, "当前主控") })
         {
@@ -260,6 +280,17 @@ internal static class DiagnosticBundle
             {
                 WriteEntry(archive, "summary.txt", report.ToString());
                 WriteEntry(archive, "timeline.tsv", timeLine.ToString());
+                foreach (var dump in dumps)
+                {
+                    try
+                    {
+                        // ReadWrite 共享：看门狗可能还在写这份转储，不许因为占用就整包失败。
+                        using var input = new FileStream(dump, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        using var output = archive.CreateEntry("dumps/" + Path.GetFileName(dump), CompressionLevel.Optimal).Open();
+                        input.CopyTo(output);
+                    }
+                    catch { /* 单个转储读取失败不影响其余证据 */ }
+                }
             }
             File.Move(temp, fullPath, overwrite: true);
         }

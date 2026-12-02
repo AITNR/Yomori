@@ -62,6 +62,9 @@ internal static class DiagnosticChecks
             File.WriteAllText(Path.Combine(logs, "external-20261202.log"), Sensitive);
             File.WriteAllText(Path.Combine(logs, "screen.png"), Sensitive);
             File.WriteAllText(Path.Combine(logs, "dump.dmp"), Sensitive);
+            var dumpFolder = Directory.CreateDirectory(Path.Combine(data, "hangdumps")).FullName;
+            File.WriteAllText(Path.Combine(dumpFolder, "crash-test.dmp"), Sensitive);
+            WriteAt(Path.Combine(dumpFolder, "crash-old.dmp"), "过期转储", Now.AddDays(-3));
             var slot = Directory.CreateDirectory(Path.Combine(data, "agent_b")).FullName;
             File.WriteAllText(Path.Combine(slot, "startup_error.log"), $"[01:02:03] {Sensitive}\r\n");
             var agent = Directory.CreateDirectory(Path.Combine(data, "logs")).FullName;
@@ -81,6 +84,14 @@ internal static class DiagnosticChecks
             Equal(null, events[1].Pid);
             Equal(null, events[2].Pid);
             var (summary, timeline) = Export(logs, data, current, new("测试查询成功", events));
+            using (var zip = ZipFile.OpenRead(Path.Combine(logs, "test-diagnostic.zip")))
+            {
+                var entry = zip.GetEntry("dumps/crash-test.dmp") ?? throw new Exception("window dump was not exported");
+                using var reader = new StreamReader(entry.Open());
+                Has(reader.ReadToEnd(), Sensitive);
+                if (zip.GetEntry("dumps/crash-old.dmp") is not null) throw new Exception("stale dump was exported");
+            }
+            Has(summary, "小型转储：时间窗内 1 份，见 dumps/");
             Has(summary, "有关联的故障证据");
             Has(summary, "时间、账户及进程无法关联");
             Has(timeline, "RDP 画面挂载");
@@ -215,7 +226,7 @@ internal static class DiagnosticChecks
             File.AppendAllText(Path.Combine(watchdog, "watchdog.log"), $"[{LocalStamp(at)}] 已保存小型崩溃转储，pid=25。\r\n");
             (summary, timeline) = Export(logs, data, current, NoEvents);
             Has(summary, "有关联的故障证据");
-            Has(timeline, "小型崩溃转储已保存（不随包导出）");
+            Has(timeline, "小型崩溃转储已保存（见诊断包 dumps/）");
 
             WriteMarker(logs, prior with { Exit = "normal", EndedUtc = Now.AddMinutes(-40) });
             (summary, _) = Export(logs, data, current, NoEvents);
@@ -299,7 +310,7 @@ internal static class DiagnosticChecks
                 Equal(child.Id, previous.Pid);
                 Equal(null, previous.Exit);
                 var zipPath = Path.Combine(logs, "termination.zip");
-                DiagnosticBundle.Export(zipPath, logs, data, DiagnosticRun.Current!.Snapshot, "可用", DateTimeOffset.UtcNow, NoEvents);
+                DiagnosticBundle.Export(zipPath, logs, data, DiagnosticRun.Current!.Snapshot, "可用", DateTimeOffset.UtcNow, NoEvents, dumpDir: Path.Combine(data, "hangdumps"));
                 using var archive = ZipFile.OpenRead(zipPath);
                 using var answer = new StreamReader(archive.GetEntry("summary.txt")!.Open());
                 Has(answer.ReadToEnd(), "未正常退出，原因未知");
@@ -326,7 +337,7 @@ internal static class DiagnosticChecks
             var oldDay = (boundary.LocalDateTime - TimeSpan.FromDays(5)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             WriteAt(Path.Combine(agent, $"agent-test-{oldDay}.log"), $"[{Clock(before)}] 已连接主控 localhost\n[{Clock(after)}] 会话结束：主控断开连接\n", after);
             var path = Path.Combine(logs, "midnight.zip");
-            DiagnosticBundle.Export(path, logs, data, current, "可用", boundary.AddMinutes(2), NoEvents);
+            DiagnosticBundle.Export(path, logs, data, current, "可用", boundary.AddMinutes(2), NoEvents, dumpDir: Path.Combine(data, "hangdumps"));
             using var archive = ZipFile.OpenRead(path);
             using var reader = new StreamReader(archive.GetEntry("timeline.tsv")!.Open());
             var text = reader.ReadToEnd();
@@ -357,9 +368,10 @@ internal static class DiagnosticChecks
     private static (string Summary, string Timeline) Export(string logs, string data, RunStamp current, DiagnosticBundle.SystemEvidence system)
     {
         var path = Path.Combine(logs, "test-diagnostic.zip");
-        DiagnosticBundle.Export(path, logs, data, current, "可用", Now, system);
+        DiagnosticBundle.Export(path, logs, data, current, "可用", Now, system, dumpDir: Path.Combine(data, "hangdumps"));
         using var zip = ZipFile.OpenRead(path);
-        Equal(2, zip.Entries.Count);
+        if (zip.GetEntry("summary.txt") is null || zip.GetEntry("timeline.tsv") is null)
+            throw new Exception("diagnostic text entries missing");
         string Read(string entry) { using var sr = new StreamReader(zip.GetEntry(entry)!.Open()); return sr.ReadToEnd(); }
         return (Read("summary.txt"), Read("timeline.tsv"));
     }
