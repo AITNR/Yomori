@@ -6,6 +6,62 @@ using Yomori.Helpers;
 
 namespace Yomori.Models;
 
+/// <summary>父任务启动后按独立延迟安排的操作。列表顺序用于同一时刻到期的子任务。</summary>
+public sealed class SubtaskConfig : ObservableObject
+{
+    public const string GuiClickKind = "gui_click";
+    public const string ScriptKind = "script";
+
+    private string _id = Guid.NewGuid().ToString("N");
+    private string _name = string.Empty;
+    private bool _enabled = true;
+    private string _kind = GuiClickKind;
+    private int _delaySeconds;
+    private string _locator = "annotated";
+    private string _profilePath = string.Empty;
+    private string _scriptPath = string.Empty;
+    private string _args = string.Empty;
+
+    [JsonPropertyName("id")]
+    public string Id { get => _id; set => SetProperty(ref _id, value); }
+    [JsonPropertyName("name")]
+    public string Name { get => _name; set => SetProperty(ref _name, value); }
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get => _enabled; set => SetProperty(ref _enabled, value); }
+    [JsonPropertyName("kind")]
+    public string Kind { get => _kind; set => SetProperty(ref _kind, value); }
+    [JsonPropertyName("delay_seconds")]
+    public int DelaySeconds { get => _delaySeconds; set => SetProperty(ref _delaySeconds, Math.Clamp(value, 0, 3600)); }
+    [JsonPropertyName("locator")]
+    public string Locator { get => _locator; set => SetProperty(ref _locator, value); }
+    [JsonPropertyName("profile_path")]
+    public string ProfilePath { get => _profilePath; set => SetProperty(ref _profilePath, value); }
+    [JsonPropertyName("script_path")]
+    public string ScriptPath { get => _scriptPath; set => SetProperty(ref _scriptPath, value); }
+    [JsonPropertyName("args")]
+    public string Args { get => _args; set => SetProperty(ref _args, value); }
+
+    internal void Sanitize()
+    {
+        Id = (Id ?? string.Empty).Trim();
+        if (Id.Length == 0) Id = Guid.NewGuid().ToString("N");
+        Name = (Name ?? string.Empty).Trim();
+        Kind = Kind is null ? GuiClickKind : Kind.Trim().ToLowerInvariant();
+        Locator = Locator is null ? "annotated" : Locator.Trim().ToLowerInvariant();
+        if (Kind.Length == 0) Kind = GuiClickKind;
+        if (Locator.Length == 0) Locator = "annotated";
+        ProfilePath = (ProfilePath ?? string.Empty).Trim();
+        ScriptPath = (ScriptPath ?? string.Empty).Trim();
+        Args ??= string.Empty;
+    }
+
+    public SubtaskConfig Clone() => new()
+    {
+        Id = Id, Name = Name, Enabled = Enabled, Kind = Kind, DelaySeconds = DelaySeconds,
+        Locator = Locator, ProfilePath = ProfilePath, ScriptPath = ScriptPath, Args = Args,
+    };
+}
+
 /// <summary>
 /// 单个任务配置。
 /// 直接实现 INotifyPropertyChanged，可同时用于 JSON 序列化与 XAML 双向绑定。
@@ -623,9 +679,20 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public int TimeoutSeconds => Math.Max(0, TimeoutMinutes) * 60;
 
+    [JsonPropertyName("subtasks")]
+    public List<SubtaskConfig> Subtasks { get; set; } = new();
+
     public TaskConfig Clone()
     {
         var copy = (TaskConfig)MemberwiseClone();
+        copy.Subtasks = new List<SubtaskConfig>();
+        if (!IsFinishTask && Subtasks is not null)
+        {
+            foreach (var step in Subtasks)
+            {
+                if (step is not null) copy.Subtasks.Add(step.Clone());
+            }
+        }
         copy._processKeywords = new List<string>(_processKeywords);
         copy._windowKeywords = new List<string>(_windowKeywords);
         copy._externalLogKeywords = new List<string>(_externalLogKeywords);
@@ -646,6 +713,18 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         if (IsFinishTask)
         {
             Enabled = true;
+            Subtasks = new();
+        }
+        else
+        {
+            Subtasks ??= new();
+            Subtasks.RemoveAll(step => step is null);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var step in Subtasks)
+            {
+                step.Sanitize();
+                while (!ids.Add(step.Id)) step.Id = Guid.NewGuid().ToString("N");
+            }
         }
 
         WaitSeconds = Math.Clamp(WaitSeconds, 0, 3600);

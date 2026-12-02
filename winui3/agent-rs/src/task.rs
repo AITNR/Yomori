@@ -172,6 +172,42 @@ where
 // ---------------- 任务 ----------------
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SubtaskSpec {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub delay_seconds: i32,
+    #[serde(default)]
+    pub locator: String,
+    #[serde(default)]
+    pub profile_path: String,
+    #[serde(default)]
+    pub script_path: String,
+    #[serde(default)]
+    pub args: String,
+}
+
+impl SubtaskSpec {
+    fn sanitize(&mut self) {
+        self.delay_seconds = self.delay_seconds.clamp(0, 3600);
+        self.id = self.id.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.kind = self.kind.trim().to_ascii_lowercase();
+        if self.kind.is_empty() { self.kind = "gui_click".to_string(); }
+        self.locator = self.locator.trim().to_ascii_lowercase();
+        if self.locator.is_empty() { self.locator = "annotated".to_string(); }
+        self.profile_path = self.profile_path.trim().to_string();
+        self.script_path = self.script_path.trim().to_string();
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TaskSpec {
     #[serde(default)]
     pub enabled: bool,
@@ -237,6 +273,8 @@ pub struct TaskSpec {
     pub external_log_view: String,
     #[serde(default)]
     pub external_log_recursive: bool,
+    #[serde(default)]
+    pub subtasks: Vec<SubtaskSpec>,
 }
 
 fn default_true() -> bool { true }
@@ -262,6 +300,11 @@ impl TaskSpec {
         // 「配置里写着跑完注销、实际没注销」这类静默回归。
         if self.is_finish() {
             self.enabled = true;
+            self.subtasks.clear();
+        } else {
+            for step in &mut self.subtasks {
+                step.sanitize();
+            }
         }
 
         self.wait_seconds = self.wait_seconds.clamp(0, 3600);
@@ -349,6 +392,26 @@ mod tests {
         assert_eq!(task.concurrent_policy, concurrent_policy::WAIT_ALL);
         assert_eq!(task.order, 3, "order 为 0 时取序号回落值");
         assert_eq!(task.display_name(), "任务3");
+        assert!(task.subtasks.is_empty());
+    }
+
+    #[test]
+    fn reads_and_normalizes_subtasks_in_list_order() {
+        let mut task = spec(r#"{"subtasks":[
+            {"id":" s1 ","name":" 点运行 ","delay_seconds":4000,"locator":" TEMPLATE ","profile_path":" run.json "},
+            {"kind":" SCRIPT ","enabled":false,"delay_seconds":-1,"script_path":" a.cmd ","args":"--test"}
+        ]}"#);
+        task.sanitize(1);
+        let first = &task.subtasks[0];
+        assert_eq!((&*first.id, &*first.name, first.enabled), ("s1", "点运行", true));
+        assert_eq!((&*first.kind, first.delay_seconds, &*first.locator, &*first.profile_path),
+                   ("gui_click", 3600, "template", "run.json"));
+        let second = &task.subtasks[1];
+        assert_eq!((&*second.kind, second.delay_seconds, second.enabled, &*second.script_path, &*second.args),
+                   ("script", 0, false, "a.cmd", "--test"));
+        task.task_kind = "finish".to_string();
+        task.sanitize(1);
+        assert!(task.subtasks.is_empty());
     }
 
     #[test]
