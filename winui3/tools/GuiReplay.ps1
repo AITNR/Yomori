@@ -30,6 +30,38 @@ if ($Mode -in @('annotated', 'template') -and -not $InputFile) { $InputFile = $P
 if (-not $InputFile) { throw '请给 -InputFile（或 -Profile）指定 JSON 路径。' }
 
 $ErrorActionPreference = 'Stop'
+
+# 异常必须落盘：代理用 CreateProcess 起 powershell，既没接 stdout 也没接 stderr，
+# 「退出码 1」就是「脚本抛了异常」却看不到原因（2026-12-02 通道里点不成的现场）。
+# 落点按「谁来跑」挑，因为 %ProgramData%\Yomori\gui 只给了管理员/AITNR 写权限，
+# 普通账户（通道里的目标用户）写不进去：安装目录 → 配置 JSON 旁边 → TEMP。
+if (-not $Log) {
+    $logPlaces = New-Object System.Collections.Generic.List[string]
+    $logPlaces.Add((Join-Path $env:ProgramData 'Yomori\gui\replay.log'))
+    if ($InputFile -and (Test-Path -LiteralPath $InputFile)) {
+        try { $logPlaces.Add((Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $InputFile).ProviderPath) 'GuiReplay.log')) } catch { }
+    }
+    $logPlaces.Add((Join-Path ([System.IO.Path]::GetTempPath()) 'Yomori-GuiReplay.log'))
+    foreach ($place in $logPlaces) {
+        try { [System.IO.File]::AppendAllText($place, ''); $Log = $place; break } catch { }
+    }
+    if (-not $Log) { $Log = $logPlaces[0] }
+}
+$script:RplLog = $Log
+trap {
+    # 这里只能用最原始的方式写文件：Write-RplLog 可能还没定义（函数按执行顺序生效）。
+    $why = $_.Exception.GetType().FullName + '：' + $_.Exception.Message
+    if ($_.InvocationInfo) {
+        $why += ' @ ' + $_.InvocationInfo.ScriptName + ':' + $_.InvocationInfo.ScriptLineNumber
+        $why += ' 行内容：' + ([string]$_.InvocationInfo.Line).Trim()
+    }
+    if ($_.ScriptStackTrace) { $why += ' ← ' + (($_.ScriptStackTrace -split "`r?`n") -join ' ← ') }
+    $text = '[{0:HH:mm:ss}] ✗ 脚本异常：{1}{2}' -f (Get-Date), $why, [Environment]::NewLine
+    try { [System.IO.File]::AppendAllText($script:RplLog, $text) } catch { }
+    try { [Console]::Error.Write($text) } catch { }
+    exit 1
+}
+
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
@@ -75,7 +107,8 @@ function Write-RplLog([string]$text) {
     $line = '[{0:HH:mm:ss}] {1}' -f (Get-Date), $text
     Write-Host $line
     if ($Log) {
-        [System.IO.File]::AppendAllText($Log, $line + [Environment]::NewLine)
+        # 日志写不进去（另一个账户占着 / 目录只读）绝不能把回放本身带崩。
+        try { [System.IO.File]::AppendAllText($Log, $line + [Environment]::NewLine) } catch { }
     }
 }
 
@@ -206,10 +239,23 @@ if ($Mode -ne 'uia') {
     [void][GuiRplNative]::SetProcessDPIAware()
 }
 $stepCount = if ($Mode -eq 'uia') { @($doc.actions).Count } else { @($doc.steps).Count }
-Write-RplLog ('开始回放（' + $Mode + '）：' + $InputFile + '（' + $stepCount + ' 步）')
+Write-RplLog ('开始回放（' + $Mode + '）：' + $InputFile + '（' + $stepCount + ' 步）；日志：' + $Log)
 $window = Find-Window $title $proc
 if ($null -eq $window) {
     Write-RplLog ('✗ 找不到目标窗口：标题含「' + $title + '」/ 进程含「' + $proc + '」。请先运行录制时那个程序。')
+    # 顺手把当前会话的顶层窗口列出来：跨账户/跨会话时最常见的原因就是
+    # 「窗口在，但归另一个进程（launcher/壳）所有」，没有这份清单只能靠猜。
+    try {
+        $all = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($w in $all) {
+            $procName = ''
+            try { $procName = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName } catch { }
+            Write-RplLog ('  · 顶层窗口：进程「' + $procName + '」标题「' + [string]$w.Current.Name + '」句柄 ' + $w.Current.NativeWindowHandle)
+        }
+    }
+    catch { Write-RplLog ('  · 枚举顶层窗口时又出错：' + $_.Exception.Message) }
     exit 2
 }
 Write-RplLog ('已找到窗口：「' + $window.Current.Name + '」，把控件查找锚在它上面。')
@@ -229,6 +275,21 @@ function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
 if ($Mode -eq 'annotated') {
     # 阶段 1：使用按截图标注的窗口内比例坐标。
     $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+    $probe = $window.Current.BoundingRectangle
+    $markedW = 0.0; $markedH = 0.0
+    if ($doc.imageSize) { $markedW = [double]$doc.imageSize.w; $markedH = [double]$doc.imageSize.h }
+    Write-RplLog ('[annotated] 当前窗口 (' + [int]$probe.X + ',' + [int]$probe.Y + ') ' + [int]$probe.Width + '×' + [int]$probe.Height +
+                  '；标注图 ' + [int]$markedW + '×' + [int]$markedH)
+    # 比例坐标只能扛「等比缩放」。宽高比一变就说明界面重排过，标注点必然不再落在同一个控件上 ——
+    # 把这件事写进日志，省得回头把「点歪了」误判成「脚本坏了」。
+    if ($markedW -gt 0 -and $markedH -gt 0 -and $probe.Height -gt 0) {
+        $markedAspect = $markedW / $markedH
+        $nowAspect = [double]$probe.Width / [double]$probe.Height
+        $drift = [Math]::Abs($nowAspect - $markedAspect) / $markedAspect
+        if ($drift -gt 0.02) {
+            Write-RplLog ('⚠ 宽高比不一致（差 {0:P1}）：截图 {1:F3} / 当前窗口 {2:F3}。界面很可能已重排，比例坐标不一定落在原控件上。' -f $drift, $markedAspect, $nowAspect)
+        }
+    }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lastMs = 0
     foreach ($step in @($doc.steps)) {
