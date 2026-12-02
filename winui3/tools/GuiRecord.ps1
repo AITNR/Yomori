@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 <#
 .SYNOPSIS
 GUI 操作录制器：录「控件身份」而不是屏幕坐标，供 GuiReplay.ps1 在不同分辨率 / DPI / 窗口位置下回放。

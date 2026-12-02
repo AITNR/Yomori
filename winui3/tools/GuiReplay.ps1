@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 <#
 .SYNOPSIS
 GUI 操作回放器：读 GuiRecord.ps1 录的 JSON，按**控件身份**重新找到并点击/选中，
