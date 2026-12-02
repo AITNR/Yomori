@@ -14,6 +14,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
+    ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
+    ("Existing configs are not replaced by the installed preset", TestExistingConfig),
 };
 
 var failures = new List<string>();
@@ -208,6 +210,57 @@ static Task TestRedMarks()
         "first preview marker is centered on the red ring");
     Assert(Math.Abs(marks[1][0] * width - 55.5) < 0.1 && Math.Abs(marks[1][1] * height - 51.5) < 0.1,
         "second preview marker is centered on the second red ring");
+    return Task.CompletedTask;
+}
+
+static Task TestDefaultConfig()
+{
+    using var fixture = new RunnerFixture();
+    var path = Path.Combine(fixture.Path, "config.json");
+    var manager = new ConfigManager(path);
+    var config = manager.Load();
+    Assert(manager.WasCreated && File.Exists(path), "first launch persists the preset and triggers onboarding");
+    Equal(WindowBackdrops.Acrylic, config.Backdrop, "installed backdrop");
+    Equal(0, config.BackdropOpacity, "installed backdrop opacity");
+    Equal(UpdateChannels.Beta, config.UpdateChannel, "installed update channel");
+    Equal(UpdateProxyModes.Custom, config.UpdateProxyMode, "installed proxy mode");
+    Equal("http://127.0.0.1:7897", config.UpdateProxyUrl, "installed proxy endpoint");
+    Equal((66, 635, 2567, 1205, 311), (config.Window.X ?? 0, config.Window.Y ?? 0,
+        config.Window.Width, config.Window.Height, config.Window.ChannelEventsWidth), "installed window layout");
+    Assert(config.Rdp.AutoReturnToControllerSession && config.Rdp.UuSessionFixEnabled, "installed RDP preferences");
+    Assert(config.Rdp.Channels.Count == 0 && string.IsNullOrEmpty(config.Rdp.TargetUser)
+        && string.IsNullOrEmpty(config.Rdp.BridgePath) && !config.Rdp.CredentialSaved
+        && string.IsNullOrEmpty(config.Rdp.ExportPassword), "no channel accounts or credentials in the preset");
+    Assert(!config.LocalExecutionEnabled && !config.AutoStartTasks, "local execution remains disabled like the source");
+    Assert(config.Tasks.Count == 0, "no local tasks are seeded into a fresh config");
+    var reloaded = manager.Load();
+    Assert(!manager.WasCreated && reloaded.Tasks.Count == 0 && reloaded.Rdp.Channels.Count == 0,
+        "round-trip keeps the task list empty without creating a legacy channel");
+    return Task.CompletedTask;
+}
+
+static Task TestExistingConfig()
+{
+    using var fixture = new RunnerFixture();
+    var path = Path.Combine(fixture.Path, "config.json");
+    const string saved = """
+        {
+          "backdrop": "mica",
+          "update_channel": "stable",
+          "local_execution_enabled": true,
+          "rdp": { "channels": [{ "id": "fixture", "user": "fixture-user", "agent_port": 23201 }] },
+          "tasks": [{ "name": "existing test task", "channel_id": "fixture" }]
+        }
+        """;
+    File.WriteAllText(path, saved);
+    var manager = new ConfigManager(path);
+    var config = manager.Load();
+    Assert(!manager.WasCreated && File.ReadAllText(path) == saved, "existing config is not rewritten");
+    Assert(config.Backdrop == WindowBackdrops.Mica && config.UpdateChannel == UpdateChannels.Stable
+        && config.LocalExecutionEnabled && config.UpdateProxyMode == UpdateProxyModes.System, "existing and legacy field defaults are preserved");
+    Assert(config.Rdp.Channels.Single().User == "fixture-user"
+        && config.Tasks.Any(task => task.Name == "existing test task" && task.ChannelId == "fixture")
+        && config.Tasks.All(task => task.Name != "新任务12"), "existing account and task assignments are kept without seed tasks");
     return Task.CompletedTask;
 }
 

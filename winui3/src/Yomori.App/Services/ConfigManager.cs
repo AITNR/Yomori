@@ -49,7 +49,7 @@ public sealed class ConfigManager
         if (!File.Exists(ConfigPath))
         {
             WasCreated = true;
-            var created = new AppConfig();
+            var created = CreateDefaultConfig();
             Save(created);
             return created;
         }
@@ -79,11 +79,36 @@ public sealed class ConfigManager
                 // 忽略备份失败
             }
 
-            var fallback = new AppConfig();
+            var fallback = CreateDefaultConfig();
             Save(fallback);
             return fallback;
         }
     }
+
+    // 从安装版配置提取出厂预设，仅在生成新配置时使用；
+    // 不把目标账户、凭据、通道任务和本地任务带入 —— 新装就是干净的空任务表。
+    private static AppConfig CreateDefaultConfig() => new()
+    {
+        Backdrop = WindowBackdrops.Acrylic,
+        BackdropOpacity = 0,
+        UpdateChannel = UpdateChannels.Beta,
+        UpdateProxyMode = UpdateProxyModes.Custom,
+        UpdateProxyUrl = "http://127.0.0.1:7897",
+        LocalExecutionEnabled = false,
+        Rdp = new RdpConfig
+        {
+            AutoReturnToControllerSession = true,
+            UuSessionFixEnabled = true,
+        },
+        Window = new WindowConfig
+        {
+            X = 66,
+            Y = 635,
+            Width = 2567,
+            Height = 1205,
+            ChannelEventsWidth = 311,
+        },
+    };
 
     public void Save(AppConfig config)
     {
