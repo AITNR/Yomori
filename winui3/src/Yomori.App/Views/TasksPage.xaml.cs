@@ -404,30 +404,83 @@ public sealed partial class TasksPage : Page
         var scan = new Button { Content = "识别红圈", IsEnabled = false };
         var undo = new Button { Content = "撤销上一个点", IsEnabled = false };
         var clear = new Button { Content = "清空标记", IsEnabled = false };
-        var removeMark = new ComboBox { PlaceholderText = "选择要移除的标记", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var removeMark = new ComboBox { PlaceholderText = "选择要移除的标记", Width = 200, HorizontalAlignment = HorizontalAlignment.Left };
         var remove = new Button { Content = "移除所选标记", IsEnabled = false };
         var save = new Button { Content = "导出定位配置…", IsEnabled = false };
-        var buttons = new StackPanel { Spacing = 6 };
-        foreach (var button in new Control[] { pick, scan, undo, removeMark, remove, clear, save }) buttons.Children.Add(button);
+
+        // 按钮改成横向两行：原来竖着一列吃掉约 150px 宽，预览只能缩到 275×215，
+        // 红圈在图上就几个像素，根本点不准。横向铺开后预览能占到 460 宽。
+        var rowActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        foreach (var button in new UIElement[] { pick, scan, undo, clear }) rowActions.Children.Add(button);
+        var rowMarks = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        rowMarks.Children.Add(removeMark);
+        rowMarks.Children.Add(remove);
+        // 导出按钮单独一行且**任何模式都可见**（模板模式也要导出配置）——
+        // 放进 rowMarks 会跟着标注专用按钮一起被藏掉。
+        var rowSave = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        rowSave.Children.Add(save);
+
+        // 放大 / 滚动：先整图适应 460×320 的框，再让用户自己放大到 8× 看细节（Ctrl+滚轮也行）。
+        var zoom = new Slider
+        {
+            Minimum = 1, Maximum = 8, StepFrequency = 0.5, Value = 1, Width = 150,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var zoomText = new TextBlock { Text = "1×", FontSize = 12, Width = 40, VerticalAlignment = VerticalAlignment.Center };
+        var zoomOut = new Button { Content = "－", FontSize = 12, Padding = new Thickness(10, 2, 10, 2) };
+        var zoomIn = new Button { Content = "＋", FontSize = 12, Padding = new Thickness(10, 2, 10, 2) };
+        var zoomFit = new Button { Content = "适应窗口", FontSize = 12 };
+        var zoomOne = new Button { Content = "1:1", FontSize = 12 };
+        var rowZoom = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        foreach (var element in new FrameworkElement[] { zoomOut, zoom, zoomIn, zoomText, zoomFit, zoomOne }) rowZoom.Children.Add(element);
+
         var preview = new Canvas { HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed };
         var image = new Image { Stretch = Stretch.Fill, IsHitTestVisible = false };
         var overlay = new Canvas { IsHitTestVisible = false };
         preview.Children.Add(image);
         preview.Children.Add(overlay);
         preview.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        // 放大后图片会超出对话框 → 套一层 ScrollViewer 让用户拖着看，而不是被裁掉。
+        var previewHost = new ScrollViewer
+        {
+            Content = preview,
+            MaxWidth = 470,
+            MaxHeight = 330,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Auto,
+            VerticalScrollMode = ScrollMode.Auto,
+            ZoomMode = ZoomMode.Disabled,
+            Visibility = Visibility.Collapsed,
+        };
         var marks = new List<double[]>();
         string? path = null;
         byte[]? pixels = null;
         int width = 0, height = 0;
+        double fitScale = 1, zoomFactor = 1;
         bool busy = false;
+
+        // 预览尺寸 = 原图尺寸 × 适应比例 × 放大倍数。标记存的是 0~1 比例，
+        // 所以放大后位置自动跟着走，导出的数据不用改。
+        void ApplySize()
+        {
+            if (width <= 0 || height <= 0) return;
+            var scale = fitScale * zoomFactor;
+            preview.Width = image.Width = width * scale;
+            preview.Height = image.Height = height * scale;
+            zoomText.Text = zoomFactor.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "×";
+        }
 
         void Refresh()
         {
             var annotated = kind.SelectedIndex == 0;
             help.Text = annotated
-                ? "选择只包含目标窗口的截图。点击预览添加点，或识别事先画好的红圈。请核对标记后再导出。"
+                ? "选择只包含目标窗口的截图，直接在预览上点选目标位置；点不准就放大（滑块 / Ctrl+滚轮 / 1:1）再点。图上已经画好红圈时，点「识别红圈」会把已有标记吸附到圈心。"
                 : "选择裁剪好的按钮小图（应有明显纹理）。回放时在目标窗口内找图，未找到或结果有歧义时不点。";
+            rowActions.Visibility = rowMarks.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
             scan.Visibility = undo.Visibility = clear.Visibility = removeMark.Visibility = remove.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
+            rowZoom.Visibility = previewHost.Visibility = preview.Visibility = path is null ? Visibility.Collapsed : Visibility.Visible;
             removeMark.ItemsSource = Enumerable.Range(1, marks.Count).Select(i => $"标记 {i}").ToArray();
             removeMark.IsEnabled = !busy && annotated && marks.Count > 0;
             remove.IsEnabled = false;
@@ -458,6 +511,35 @@ public sealed partial class TasksPage : Page
         }
 
         kind.SelectionChanged += (_, _) => Refresh();
+        zoom.ValueChanged += (_, _) =>
+        {
+            zoomFactor = zoom.Value;
+            ApplySize();
+            Refresh();
+        };
+        zoomIn.Click += (_, _) => zoom.Value = Math.Min(zoom.Maximum, zoom.Value + 1);
+        zoomOut.Click += (_, _) => zoom.Value = Math.Max(zoom.Minimum, zoom.Value - 1);
+        zoomFit.Click += (_, _) => zoom.Value = zoom.Minimum;
+        // 1:1 = 图片像素和屏幕像素 1:1。fitScale 可能极小（1080p 截图缩到 460 宽 ≈ 0.43），
+        // 1/fitScale 有时超过滑块上限 —— Math.Clamp 兜住，宁可停在最大倍数。
+        zoomOne.Click += (_, _) =>
+        {
+            if (width <= 0) return;
+            zoom.Value = Math.Clamp(1 / fitScale, zoom.Minimum, zoom.Maximum);
+        };
+        // Ctrl+滚轮缩放：不按 Ctrl 就让外层 ScrollViewer 正常滚。
+        // 必须在 Canvas 上吃掉（它是最内层），否则事件冒泡到 ScrollViewer 会变成滚动。
+        preview.PointerWheelChanged += (_, e) =>
+        {
+            if (width <= 0) return;
+            var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.LeftControl)
+                | Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.RightControl);
+            if ((ctrl & Windows.UI.Core.CoreVirtualKeyStates.Down) != Windows.UI.Core.CoreVirtualKeyStates.Down) return;
+            var delta = e.GetCurrentPoint(preview).Properties.MouseWheelDelta;
+            if (delta == 0) return;
+            e.Handled = true;
+            zoom.Value = Math.Clamp(zoom.Value * (delta > 0 ? 1.25 : 0.8), zoom.Minimum, zoom.Maximum);
+        };
         pick.Click += async (_, _) =>
         {
             busy = true;
@@ -477,7 +559,7 @@ public sealed partial class TasksPage : Page
                     Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
                     Windows.Graphics.Imaging.ColorManagementMode.ColorManageToSRgb);
                 var raster = data.DetachPixelData();
-                var scale = Math.Min(1, Math.Min(275.0 / w, 215.0 / h));
+                var scale = Math.Min(1, Math.Min(460.0 / w, 320.0 / h));
 
                 // BitmapImage 是 DependencyObject + SetSourceAsync 操作 UI 对象，必须在 UI 线程创建/发起。
                 var bitmap = await RunOnUiThreadAsync(() => new Microsoft.UI.Xaml.Media.Imaging.BitmapImage());
@@ -488,15 +570,20 @@ public sealed partial class TasksPage : Page
                 // 后面的属性赋值同样回 UI 线程。
                 await RunOnUiThreadAsync(() =>
                 {
-                    preview.Width = image.Width = w * scale;
-                    preview.Height = image.Height = h * scale;
                     image.Source = bitmap;
-                    preview.Visibility = Visibility.Visible;
                     path = selected;
                     width = w;
                     height = h;
                     pixels = raster;
                     marks.Clear();
+                    // 先落 width/height 再改缩放：ValueChanged 里 ApplySize 用的是这两个值，
+                    // 顺序反了会按上一张图的尺寸算预览。
+                    fitScale = scale;
+                    zoomFactor = zoom.Value = zoom.Minimum;
+                    ApplySize();
+                    preview.Visibility = Visibility.Visible;
+                    previewHost.Visibility = Visibility.Visible;
+                    previewHost.ChangeView(0, 0, null, true);
                     feedback.Text = "";
                 });
             }
@@ -505,13 +592,15 @@ public sealed partial class TasksPage : Page
         };
         preview.PointerPressed += (_, e) =>
         {
-            if (busy || kind.SelectedIndex != 0 || path is null) return;
+            if (busy || kind.SelectedIndex != 0 || path is null || preview.Width <= 0 || preview.Height <= 0) return;
             var point = e.GetCurrentPoint(preview);
             if (!point.Properties.IsLeftButtonPressed) return;
             var x = point.Position.X / preview.Width;
             var y = point.Position.Y / preview.Height;
             if (marks.Count >= 32 || x < 0 || x >= 1 || y < 0 || y >= 1) return;
             marks.Add(new[] { x, y });
+            // 立刻回一句「第几个点」：之前点了没任何文字反馈，用户会以为点击没生效。
+            feedback.Text = $"已添加标记 {marks.Count}。点其它位置继续添加；点歪了用「撤销上一个点」。";
             Refresh();
         };
         scan.Click += async (_, _) =>
@@ -519,6 +608,7 @@ public sealed partial class TasksPage : Page
             if (pixels is not { } raster) return;
             var w = width;
             var h = height;
+            var manual = marks.Select(p => new[] { p[0], p[1] }).ToList();
             busy = true;
             Refresh();
             try
@@ -526,9 +616,33 @@ public sealed partial class TasksPage : Page
                 var found = await Task.Run(() => Yomori.Tools.GuiLocatorMath.FindRedMarks(raster, w, h));
                 DispatchToUi(() =>
                 {
+                    // 以前这里无条件 marks.Clear() + AddRange(found)：只要图里没有红圈，
+                    // 用户刚点的点就被抹掉，还弹一句「未找到可用红圈」—— 看着像点击无效。
+                    // 现在分两种：没有手动点 → 追加所有候选；已有手动点 → 就近吸附，绝不清空。
+                    if (found.Count == 0)
+                    {
+                        feedback.Text = manual.Count > 0
+                            ? "图里没有识别到红圈（需要接近环形的纯红描边）。已点的标记保留，直接在预览上点准即可。"
+                            : "图里没有识别到可用的红圈，请直接在预览上点选目标位置。";
+                        return;
+                    }
+                    if (manual.Count == 0)
+                    {
+                        foreach (var candidate in found.Take(32)) marks.Add(candidate);
+                        feedback.Text = $"找到 {found.Count} 个红圈候选，请核对；点错可撤销或单独移除。";
+                        return;
+                    }
+                    // 吸附半径按图的大小走：小截图 24px 起，1080p 约 90px，避免抓到远处的圈。
+                    // 吸附本身是纯数学（GuiLocatorMath.SnapMarks），冒烟里能直接断言「没吸上就保留原点」。
+                    var limit = Yomori.Tools.GuiLocatorMath.SnapLimitPx(w, h);
+                    var absorbed = Yomori.Tools.GuiLocatorMath.SnapMarks(manual, found, w, h, limit, out var snapped);
                     marks.Clear();
-                    marks.AddRange(found);
-                    feedback.Text = found.Count == 0 ? "未找到可用红圈，请直接在预览上标点。" : $"找到 {found.Count} 个候选，请核对。";
+                    marks.AddRange(absorbed);
+                    feedback.Text = snapped == 0
+                        ? $"已点的 {marks.Count} 处附近没有红圈，标记保持原样。放大后直接在预览上点准即可。"
+                        : snapped == marks.Count
+                            ? $"已把 {snapped} 个标记吸附到红圈中心。"
+                            : $"已把 {snapped} 个标记吸附到红圈中心，其余 {marks.Count - snapped} 个保持原样。";
                 });
             }
             catch (Exception ex) { DispatchToUi(() => feedback.Text = $"无法识别红圈：{ex.Message}"); }
@@ -588,7 +702,7 @@ public sealed partial class TasksPage : Page
             catch (Exception ex) { DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}"); }
             finally { busy = false; DispatchToUi(Refresh); }
         };
-        foreach (var child in new UIElement[] { help, process, title, buttons, preview }) editor.Children.Add(child);
+        foreach (var child in new UIElement[] { help, process, title, rowActions, rowMarks, rowSave, rowZoom, previewHost }) editor.Children.Add(child);
         Refresh();
         return new Expander
         {

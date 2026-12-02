@@ -14,6 +14,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
+    ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
 };
@@ -210,6 +211,38 @@ static Task TestRedMarks()
         "first preview marker is centered on the red ring");
     Assert(Math.Abs(marks[1][0] * width - 55.5) < 0.1 && Math.Abs(marks[1][1] * height - 51.5) < 0.1,
         "second preview marker is centered on the second red ring");
+    return Task.CompletedTask;
+}
+
+static Task TestSnapMarks()
+{
+    const int width = 100, height = 70;
+    var pixels = new byte[width * height * 4];
+    for (var y = 0; y < height; y++)
+    for (var x = 0; x < width; x++)
+    {
+        var ring = (x - 28) * (x - 28) + (y - 32) * (y - 32);
+        if (ring < 64 || ring > 121) continue;
+        var index = (y * width + x) * 4;
+        pixels[index + 2] = 235;
+        pixels[index + 3] = 255;
+    }
+    var found = Yomori.Tools.GuiLocatorMath.FindRedMarks(pixels, width, height);
+    Equal(1, found.Count, "synthetic ring is the only candidate");
+
+    // 第一个点离红圈几像素（应吸附到圈心），第二个点在图另一头（应原样保留，绝不能被丢掉）。
+    var points = new List<double[]> { new[] { 0.30, 0.43 }, new[] { 0.05, 0.90 } };
+    var result = Yomori.Tools.GuiLocatorMath.SnapMarks(points, found, width, height,
+        Yomori.Tools.GuiLocatorMath.SnapLimitPx(width, height), out var snapped);
+
+    Equal(2, result.Count, "every clicked point survives snapping");
+    Equal(1, snapped, "only the point near the ring snaps");
+    Assert(Math.Abs(result[0][0] * width - 28.5) < 0.1 && Math.Abs(result[0][1] * height - 32.5) < 0.1,
+        "snapped point moves to the ring center");
+    Assert(Math.Abs(result[1][0] - 0.05) < 1e-9 && Math.Abs(result[1][1] - 0.90) < 1e-9,
+        "far clicked point keeps its own position when no circle is nearby");
+    Equal(24.0, Yomori.Tools.GuiLocatorMath.SnapLimitPx(100, 70), "snap radius has a 24px floor");
+    Equal(90.0, Yomori.Tools.GuiLocatorMath.SnapLimitPx(1920, 1080), "snap radius scales with the image");
     return Task.CompletedTask;
 }
 

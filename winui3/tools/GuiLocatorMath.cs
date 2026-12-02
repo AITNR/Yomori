@@ -89,5 +89,56 @@ namespace Yomori.Tools
             y = windowY + windowHeight * Clamp01(yRel);
             return true;
         }
+
+        /// <summary>红圈吸附半径（像素）：图越大放宽，但至少 24px，避免吸到远处的圈。</summary>
+        public static double SnapLimitPx(double width, double height)
+        {
+            var limit = System.Math.Min(width, height) / 12.0;
+            return limit < 24.0 ? 24.0 : limit;
+        }
+
+        /// <summary>
+        /// 把已标注的点各自吸附到最近的候选中心。
+        /// <para>半径内没有候选时**保留原点** —— 手点的位置就是最终结果。
+        /// 绝不因为「没识别到红圈」就把用户已点的标记清掉（2026-12-02 反馈的那个 bug：
+        /// 点完点再点「识别红圈」，点被清空 + 提示未找到，看着像点击无效）。</para>
+        /// </summary>
+        /// <param name="points">用户已标注的点（0~1 比例）。</param>
+        /// <param name="candidates">识别出的候选中心（0~1 比例），可为 null。</param>
+        /// <param name="snapped">成功吸附的个数，其余为原样保留。</param>
+        public static System.Collections.Generic.List<double[]> SnapMarks(
+            System.Collections.Generic.IList<double[]> points,
+            System.Collections.Generic.IList<double[]> candidates,
+            double width, double height, double limitPx, out int snapped)
+        {
+            snapped = 0;
+            var result = new System.Collections.Generic.List<double[]>();
+            if (points == null) return result;
+            // 归一化到非 null，免得下面的索引还得再判一次（C# 的流分析跨不过 if 块）。
+            var pool = candidates;
+            if (pool == null) pool = new System.Collections.Generic.List<double[]>();
+            for (var i = 0; i < points.Count; i++)
+            {
+                var best = -1;
+                var bestDistance = limitPx;
+                for (var j = 0; j < pool.Count; j++)
+                {
+                    var dx = (pool[j][0] - points[i][0]) * width;
+                    var dy = (pool[j][1] - points[i][1]) * height;
+                    var distance = System.Math.Sqrt(dx * dx + dy * dy);
+                    if (distance >= bestDistance) continue;
+                    best = j;
+                    bestDistance = distance;
+                }
+                if (best < 0)
+                {
+                    result.Add(new[] { points[i][0], points[i][1] });
+                    continue;
+                }
+                result.Add(new[] { pool[best][0], pool[best][1] });
+                snapped++;
+            }
+            return result;
+        }
     }
 }
