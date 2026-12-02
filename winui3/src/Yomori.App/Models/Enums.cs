@@ -14,11 +14,11 @@ public static class WaitModes
 
     public static readonly IReadOnlyList<KeyValuePair<string, string>> Items = new List<KeyValuePair<string, string>>
     {
-        new(DirectProcess, "等待直接启动进程"),
-        new(ProcessName, "等待指定进程名"),
-        new(FireAndContinue, "启动后不等待"),
-        new(WindowTitle, "等待窗口标题出现后消失"),
-        new(CmdlineKeyword, "等待命令行出现后消失"),
+        new(DirectProcess, "等启动的进程退出即完成"),
+        new(ProcessName, "等目标进程出现，再消失 15 秒后完成"),
+        new(FireAndContinue, "启动即完成，不等待结束"),
+        new(WindowTitle, "等目标窗口出现，再关闭 15 秒后完成"),
+        new(CmdlineKeyword, "等命令行匹配进程出现，再消失 15 秒后完成"),
     };
 
     public static string Normalize(string? value) =>

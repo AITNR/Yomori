@@ -463,7 +463,7 @@
                                           SelectionChanged="OnWaitModeChanged" />
                                 <TextBox Header="等待关键词 / 进程名" Text="{Binding WaitProcessName, Mode=TwoWay}">
                                     <ToolTipService.ToolTip>
-                                        <ToolTip Content="旧版兼容字段：按进程名 / 窗口标题 / 命令行关键词判断。" />
+                                        <ToolTip Content="旧版兼容字段：按进程名 / 窗口标题 / 命令行关键词判断；仅在上选“等目标进程 / 目标窗口 / 命令行匹配进程”时生效。" />
                                     </ToolTipService.ToolTip>
                                 </TextBox>
                             </StackPanel>
