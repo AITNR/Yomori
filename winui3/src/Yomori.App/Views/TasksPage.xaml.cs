@@ -336,6 +336,64 @@ public sealed partial class TasksPage : Page
         SaveSubtaskList(parent, updated);
     }
 
+    /// <summary>
+    /// 把 UI 动作投递回主窗口的 UI 线程（fire-and-forget）。
+    /// <para>WinUI 3 没有 SynchronizationContext：<c>await File.WriteAllTextAsync</c> 之类
+    /// 不捕获上下文的 await 之后续体会落到 ThreadPool，直接读 ComboBox.SelectedIndex
+    /// 会抛 COMException 0x8001010E，而 async void 事件处理器接不住 → 掀进程
+    /// （2026-12-02 现场栈：Selector.get_SelectedIndex ← BuildGuiImageEditor）。</para>
+    /// <para>队列已关（窗口退出中）时静默丢弃；UI 回调里万一抛异常也落盘吞掉，
+    /// 绝不让 fire-and-forget 变成未观察异常。</para>
+    /// </summary>
+    private static void DispatchToUi(Action action)
+    {
+        var queue = App.MainWindow?.DispatcherQueue;
+        if (queue is null) return;
+        if (queue.HasThreadAccess)
+        {
+            action();
+            return;
+        }
+
+        queue.TryEnqueue(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { AppPaths.WriteStartupError(ex); }
+        });
+    }
+
+    /// <summary>
+    /// 把带返回值的 UI 动作投递回 UI 线程并等待结果。
+    /// <para>BitmapImage 是 DependencyObject，必须在 UI 线程创建；SetSourceAsync 也必须在 UI 线程
+    /// 发起，先取回 IAsyncAction 再 await，避免续体回线程不确定性。</para>
+    /// </summary>
+    private static Task<T> RunOnUiThreadAsync<T>(Func<T> action)
+    {
+        var queue = App.MainWindow?.DispatcherQueue;
+        if (queue is null)
+            return Task.FromException<T>(new InvalidOperationException("UI 线程队列不可用。"));
+
+        if (queue.HasThreadAccess)
+        {
+            try { return Task.FromResult(action()); }
+            catch (Exception ex) { return Task.FromException<T>(ex); }
+        }
+
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!queue.TryEnqueue(() =>
+            {
+                try { completion.TrySetResult(action()); }
+                catch (Exception ex) { completion.TrySetException(ex); }
+            }))
+        {
+            completion.TrySetException(new InvalidOperationException("UI 线程队列已关闭。"));
+        }
+        return completion.Task;
+    }
+
+    private static Task RunOnUiThreadAsync(Action action) =>
+        RunOnUiThreadAsync(() => { action(); return true; });
+
     private static Expander BuildGuiImageEditor(ComboBox kind, TextBox profile, TextBlock feedback)
     {
         var editor = new StackPanel { Spacing = 8 };
@@ -418,24 +476,32 @@ public sealed partial class TasksPage : Page
                     Windows.Graphics.Imaging.BitmapAlphaMode.Straight, new Windows.Graphics.Imaging.BitmapTransform(),
                     Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
                     Windows.Graphics.Imaging.ColorManagementMode.ColorManageToSRgb);
-                var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
-                stream.Seek(0);
-                await bitmap.SetSourceAsync(stream);
                 var raster = data.DetachPixelData();
                 var scale = Math.Min(1, Math.Min(275.0 / w, 215.0 / h));
-                preview.Width = image.Width = w * scale;
-                preview.Height = image.Height = h * scale;
-                image.Source = bitmap;
-                preview.Visibility = Visibility.Visible;
-                path = selected;
-                width = w;
-                height = h;
-                pixels = raster;
-                marks.Clear();
-                feedback.Text = "";
+
+                // BitmapImage 是 DependencyObject + SetSourceAsync 操作 UI 对象，必须在 UI 线程创建/发起。
+                var bitmap = await RunOnUiThreadAsync(() => new Microsoft.UI.Xaml.Media.Imaging.BitmapImage());
+                stream.Seek(0);
+                var decode = await RunOnUiThreadAsync(() => bitmap.SetSourceAsync(stream));
+                await decode;
+
+                // 后面的属性赋值同样回 UI 线程。
+                await RunOnUiThreadAsync(() =>
+                {
+                    preview.Width = image.Width = w * scale;
+                    preview.Height = image.Height = h * scale;
+                    image.Source = bitmap;
+                    preview.Visibility = Visibility.Visible;
+                    path = selected;
+                    width = w;
+                    height = h;
+                    pixels = raster;
+                    marks.Clear();
+                    feedback.Text = "";
+                });
             }
-            catch (Exception ex) { feedback.Text = $"无法读取图片：{ex.Message}"; }
-            finally { busy = false; Refresh(); }
+            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"无法读取图片：{ex.Message}"); }
+            finally { busy = false; DispatchToUi(Refresh); }
         };
         preview.PointerPressed += (_, e) =>
         {
@@ -458,12 +524,15 @@ public sealed partial class TasksPage : Page
             try
             {
                 var found = await Task.Run(() => Yomori.Tools.GuiLocatorMath.FindRedMarks(raster, w, h));
-                marks.Clear();
-                marks.AddRange(found);
-                feedback.Text = found.Count == 0 ? "未找到可用红圈，请直接在预览上标点。" : $"找到 {found.Count} 个候选，请核对。";
+                DispatchToUi(() =>
+                {
+                    marks.Clear();
+                    marks.AddRange(found);
+                    feedback.Text = found.Count == 0 ? "未找到可用红圈，请直接在预览上标点。" : $"找到 {found.Count} 个候选，请核对。";
+                });
             }
-            catch (Exception ex) { feedback.Text = $"无法识别红圈：{ex.Message}"; }
-            finally { busy = false; Refresh(); }
+            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"无法识别红圈：{ex.Message}"); }
+            finally { busy = false; DispatchToUi(Refresh); }
         };
         undo.Click += (_, _) => { if (marks.Count > 0) marks.RemoveAt(marks.Count - 1); Refresh(); };
         clear.Click += (_, _) => { marks.Clear(); Refresh(); };
@@ -504,14 +573,20 @@ public sealed partial class TasksPage : Page
                     : new[] { new { kind = "template", imageFile = Path.GetRelativePath(Path.GetDirectoryName(output)!, selected), ms = 0 } };
                 var payload = new { version = 2, window = new { process = target, titleContains = windowTitle }, imageSize = new { w = width, h = height }, steps };
                 await File.WriteAllTextAsync(output, System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-                if (mode == kind.SelectedIndex)
+
+                // WriteAllTextAsync 不捕获 UI 上下文 → 续体在 ThreadPool，
+                // 下面的 SelectedIndex / Text 必须投递回 UI 线程，否则 0x8001010E 掀进程。
+                DispatchToUi(() =>
                 {
-                    profile.Text = output;
-                    feedback.Text = "定位配置已导出。请保存子任务；远程执行时，目标账户需要能读取配置和模板图。";
-                }
+                    if (mode == kind.SelectedIndex)
+                    {
+                        profile.Text = output;
+                        feedback.Text = "定位配置已导出。请保存子任务；远程执行时，目标账户需要能读取配置和模板图。";
+                    }
+                });
             }
-            catch (Exception ex) { feedback.Text = $"导出失败：{ex.Message}"; }
-            finally { busy = false; Refresh(); }
+            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}"); }
+            finally { busy = false; DispatchToUi(Refresh); }
         };
         foreach (var child in new UIElement[] { help, process, title, buttons, preview }) editor.Children.Add(child);
         Refresh();
