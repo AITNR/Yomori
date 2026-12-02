@@ -507,6 +507,7 @@ impl Runner {
         status: &str,
         abnormal: bool,
     ) {
+        self.log.trace("task_finished", &self.config.command_id, index, i64::from(abnormal), elapsed.max(0) as u64 * 1000);
         self.push_status(|state| {
             let message = format!("{status}（{}）", time::format_seconds(elapsed as i64));
             push_event(state, "task_done", &message, name, index, total, elapsed, abnormal);
@@ -864,6 +865,7 @@ impl Runner {
 
         started();
         let pid = owner.pid();
+        self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
 
@@ -874,7 +876,7 @@ impl Runner {
 
         let started = Instant::now();
 
-        if !self.confirm_launch_success(task, pid, &name, started, &monitor_spec) {
+        if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec) {
             if self.stop.is_stopped() {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
@@ -975,6 +977,7 @@ impl Runner {
                 }
                 monitor::MonitorKind::Direct => {
                     if let Some(code) = exit_code {
+                        self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), started.elapsed().as_millis() as u64);
                         return self.finish_task_with_log(
                             task, pid, &name, index, total, started,
                             &format!("正常结束，退出码：{code}"), false);
@@ -1053,6 +1056,7 @@ impl Runner {
         &self,
         task: &TaskSpec,
         pid: u32,
+        index: i32,
         name: &str,
         started: Instant,
         monitor_spec: &MonitorSpec,
@@ -1063,6 +1067,7 @@ impl Runner {
             }
 
             if let Some(exit_code) = self.poll_tracked(pid) {
+                self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(exit_code), started.elapsed().as_millis() as u64);
                 if let Some(keyword) = monitor_spec.present() {
                     self.log(&format!(
                         "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定启动成功。",

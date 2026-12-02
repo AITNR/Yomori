@@ -469,6 +469,12 @@ function Build-Native {
   Get-ChildItem -LiteralPath $builtDir -Filter '*.dll' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
   }
+  $bridgePdb = Join-Path $builtDir 'ycn_rdp.pdb'
+  if (Test-Path -LiteralPath $bridgePdb) {
+    Copy-Item -LiteralPath $bridgePdb -Destination (Join-Path $OutDir 'ycn_rdp.pdb') -Force
+  } elseif ($Configuration -eq 'Release') {
+    throw '缺少与 ycn_rdp.dll 同次构建的 PDB'
+  }
   $capSrc = Join-Path $builtDir 'ycn_rdp.capabilities.json'
   if (-not (Test-Path -LiteralPath $capSrc)) { throw "CMake 没有生成 $capSrc" }
   Copy-Item -LiteralPath $capSrc -Destination (Join-Path $OutDir 'ycn_rdp.capabilities.json') -Force

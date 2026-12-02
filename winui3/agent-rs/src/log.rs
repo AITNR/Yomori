@@ -33,6 +33,13 @@ impl AgentLog {
         self.write(&format!("[{}] {}\n", time::now_hhmmss(), text));
     }
 
+    /// Diagnostic line with a fixed schema. Never feed it user names, task names, paths or arguments.
+    pub(crate) fn trace(&self, stage: &str, command: &str, task: i32, value: i64, elapsed_ms: u64) {
+        if command.len() != 12 || !command.bytes().all(|c| c.is_ascii_hexdigit()) { return; }
+        self.write(&format!("[{}] [diag-v1] {stage} {command} {task} {value} {elapsed_ms} {}\n",
+            time::now_iso8601(), std::process::id()));
+    }
+
     pub fn path(&self) -> &PathBuf { &self.path }
 
     fn write(&self, line: &str) {

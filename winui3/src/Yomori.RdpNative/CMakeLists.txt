@@ -107,7 +107,8 @@ endforeach()
 add_library(ycn_rdp SHARED ycn_rdp.c ycn_dirty_diag.c ycn_dirty_snapshot.c ycn_dirty_pending.c ycn_dirty_stats.c)
 # 注意：不要定义 UNICODE/_UNICODE —— 会引发 freerdp rail.h 的 NIIF_* 与 shellapi.h 宏冲突
 target_compile_definitions(ycn_rdp PRIVATE YCN_RDP_EXPORTS)
-target_compile_options(ycn_rdp PRIVATE /utf-8)
+target_compile_options(ycn_rdp PRIVATE /utf-8 $<$<CONFIG:Release>:/Zi>)
+target_link_options(ycn_rdp PRIVATE $<$<CONFIG:Release>:/DEBUG:FULL> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
 target_include_directories(ycn_rdp PRIVATE
   "${VCPKG_INST}/include"

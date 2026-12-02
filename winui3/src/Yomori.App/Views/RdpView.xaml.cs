@@ -336,6 +336,7 @@ namespace Yomori.Views
             // 挂上即恢复解码（若之前因「没人看」被暂停，原生层会在下一帧请求全帧刷新）。
             var wasPaused = client.DecodePaused;
             _client.AddFrameConsumer();
+            client.SurfaceLifecycle?.Invoke(true);
             if (wasPaused && !client.DecodePaused)
             {
                 DiagnosticLog?.Invoke("[embed] 已挂上画面：本通道恢复解码（首帧请求全帧刷新）");
@@ -401,6 +402,7 @@ namespace Yomori.Views
                 oldClient.Disconnected -= OnClientDisconnected;
                 // 本视图不再消费画面。若这是最后一个消费者，原生层会把该会话的帧整帧丢弃。
                 oldClient.RemoveFrameConsumer();
+                oldClient.SurfaceLifecycle?.Invoke(false);
                 if (oldClient.DecodePaused)
                 {
                     DiagnosticLog?.Invoke("[embed] 已摘除画面：本通道无消费者，暂停解码（服务端仍推帧，带宽不变）");

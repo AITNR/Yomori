@@ -1,6 +1,6 @@
 [package]
 name = "yomori-agent"
-version = "3.0.4"
+version = "3.0.5"
 edition = "2021"
 description = "Yomori session agent (Rust implementation)"
 
@@ -20,5 +20,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
-strip = true
+debug = 2
+# MSVC keeps the symbols in a sidecar PDB; the package still ships only the executable.
+strip = "none"
 panic = "abort"

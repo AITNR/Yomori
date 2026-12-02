@@ -169,7 +169,10 @@ def _copy_tree(
             continue
         if skip_names and item.name.lower() in skip_names:
             continue
-        if skip_junk and _is_junk(rel) and not (keep_pdb and rel.name.lower().endswith(".pdb")):
+        if rel.suffix.lower() == ".pdb":
+            if not keep_pdb:
+                continue
+        elif skip_junk and _is_junk(rel):
             continue
 
         target = dst / rel
@@ -697,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
         build_dir, app_dir, skip_junk=True, keep_pdb=args.keep_pdb, skip_names=authoritative
     )
     if publish_dir is not None:
-        copied += _copy_tree(publish_dir, app_dir, skip_junk=False)
+        copied += _copy_tree(publish_dir, app_dir, skip_junk=False, keep_pdb=args.keep_pdb)
 
     # 资源目录：必须在 exe 同级（AppPaths 靠它认定程序根目录）
     copied += _copy_tree(assets_dir, app_dir / "assets", skip_junk=False)

@@ -125,8 +125,11 @@ public static class CrashLog
         // ① 托管异常。后台线程 / 线程池 / 非 UI 线程抛的都会走这里；
         //    UI 线程那条由 App.UnhandledException 单独接（它能拿到 WinUI 的上下文）。
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.IsTerminating) CrashDumpSignal.NotifyManaged();
             WriteManaged("托管异常（" + (e.IsTerminating ? "即将终止进程" : "未终止") + "）",
                 e.ExceptionObject as Exception);
+        };
 
         // ② 漏掉的 async 异常。记完必须 SetObserved，否则这条记录本身会把进程带走。
         TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -307,6 +310,7 @@ public static class CrashLog
             // 这一层不允许有任何漏出来的东西
         }
 
+        CrashDumpSignal.Notify(exceptionPointers);
         try
         {
             // UEF 的返回值语义是"是否已处理"，我们不替 CoreCLR 做决定。

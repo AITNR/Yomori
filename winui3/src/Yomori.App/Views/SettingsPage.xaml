@@ -659,6 +659,10 @@
                             <TextBlock Text="导出最近 48 小时的进程、故障和连接事件摘要。仅保存到本地，不上传，不含日志原文、完整配置、截图或转储。"
                                        TextWrapping="Wrap" Opacity="0.7" />
                             <Button x:Name="ExportDiagnosticButton" Content="导出诊断包" Click="OnExportDiagnostic" />
+                            <ToggleSwitch x:Name="HangDumpToggle" Header="本次运行启用故障转储" Toggled="OnHangDumpToggled" />
+                            <TextBlock Text="捕获可观测的致命异常，或在窗口持续无响应约 90 秒后保存小型转储。仅保存在本机，可能含内存片段，不随诊断包导出；重启后自动关闭。"
+                                       TextWrapping="Wrap" Opacity="0.7" />
+                            <TextBlock x:Name="HangDumpStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             <TextBlock x:Name="DiagnosticExportStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                         </StackPanel>
                     </Border>

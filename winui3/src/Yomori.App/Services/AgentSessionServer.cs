@@ -10,6 +10,7 @@
 //   3. 同一账户只保留一条会话，新连接顶掉旧连接（旧连接收到 bye）；
 //   4. 写端单线程独占，见 AgentFrameWriter。
 
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -235,6 +236,7 @@ public sealed class AgentSessionServer : IDisposable
                     session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
                     break;
                 case AckFrame ack:
+                    Trace("master_ack", ack.Id, 0, ack.Ok ? 1 : 0, 0);
                     if (_session is not null)
                     {
                         _session.LastAck = ack;
@@ -287,11 +289,14 @@ public sealed class AgentSessionServer : IDisposable
     public bool SendCommand(CommandFrame command, out string error)
     {
         error = string.Empty;
+        var started = Stopwatch.GetTimestamp();
         var session = _session;
+        Trace("master_send", command.Id, 0, session?.Pid ?? 0, 0);
         if (session is null || !session.IsFresh)
         {
             error = $"{_slug} 的代理未连接。";
             _log($"无法下发指令：{error}");
+            Trace("master_blocked", command.Id, 0, 1, Elapsed(started));
             return false;
         }
         if (command.Tasks.Exists(task => task.HasEnabledSubtasks)
@@ -299,10 +304,26 @@ public sealed class AgentSessionServer : IDisposable
                 || !Version.TryParse(session.Version, out var version) || version < new Version(3, 0, 4)))
         {
             error = "目标通道的代理不支持子任务。请部署 Rust 代理 3.0.4 或更高版本后重连。";
+            Trace("master_blocked", command.Id, 0, 2, Elapsed(started));
             return false;
         }
-        session.Send(command);
+        try { session.Send(command); }
+        catch (Exception ex)
+        {
+            Trace("master_write_failed", command.Id, 0, ex.HResult, Elapsed(started));
+            throw;
+        }
+        Trace("master_sent", command.Id, 0, session.Pid, Elapsed(started));
         return true;
+    }
+
+    private static long Elapsed(long started) => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+    private void Trace(string stage, string id, int task, long value, long elapsed)
+    {
+        if (id.Length != 12 || !id.All(Uri.IsHexDigit)) return;
+        try { _log(FormattableString.Invariant($"[{DateTimeOffset.UtcNow:O}] [diag-v1] {stage} {id} {task} {value} {elapsed} {Environment.ProcessId}")); }
+        catch { /* Diagnostics must not alter the command lifecycle. */ }
     }
 
     public bool SendStop(string id, bool emergency)
@@ -310,6 +331,7 @@ public sealed class AgentSessionServer : IDisposable
         var session = _session;
         if (session is null || !session.IsFresh) return false;
         session.Send(new StopFrame { Id = id, Emergency = emergency });
+        Trace("master_stop", id, 0, emergency ? 1 : 0, 0);
         return true;
     }
 

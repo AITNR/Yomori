@@ -50,7 +50,7 @@
     <!-- 2.2.0（P6）：RdpSessionService 被链接进本工程，部署链路改成计划任务后
          这段代码变了，载荷的字节也随之变了。版本号必须 +1 —— 它是安装器判断
          "要不要替换 ProgramData 里那份副本"的**唯一**判据。 -->
-    <AgentVersion>2.3.0</AgentVersion>
+    <AgentVersion>2.3.1</AgentVersion>
     <FileVersion>$(AgentVersion)</FileVersion>
     <AssemblyVersion>$(AgentVersion).0</AssemblyVersion>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
@@ -89,7 +89,7 @@
     <Compile Include="..\Yomori.App\Services\**\*.cs" LinkBase="Services"
              Exclude="..\Yomori.App\Services\NotificationService.cs;..\Yomori.App\Services\RdpD3DRenderer.cs;..\Yomori.App\Services\SingleInstance.cs;..\Yomori.App\Services\RdpUnlockService.cs;..\Yomori.App\Services\RdpUninstallService.cs;..\Yomori.App\Services\RdpReleaseResolver.cs;..\Yomori.App\Services\RdpToolDownloader.cs;..\Yomori.App\Services\RdpToolRunner.cs;..\Yomori.App\Services\RdpHiddenProcess.cs;..\Yomori.App\Services\RdpRegistryService.cs;..\Yomori.App\Services\RdpServiceControl.cs;..\Yomori.App\Services\RdpTransactionStore.cs;..\Yomori.App\Services\RdpToolProcessTree.cs;..\Yomori.App\Services\RdpDiagnoseCli.cs;..\Yomori.App\Services\ControllerSessionReturnService.cs;..\Yomori.App\Services\ControllerSessionReturnCoordinator.cs;..\Yomori.App\Services\UuSessionFixService.cs;..\Yomori.App\Services\UuSessionFixScheduler.cs;..\Yomori.App\Services\WorkingSetTrimScheduler.cs;..\Yomori.App\Services\LocalUserPasswordPolicy.cs;..\Yomori.App\Services\LocalUserAccountService.cs;..\Yomori.App\Services\LocalUserDirectory.cs;..\Yomori.App\Services\LocalUserVisibility.cs" />
     <!-- 主控诊断导出不属于旧 .NET 会话代理。 -->
-    <Compile Remove="..\Yomori.App\Services\DiagnosticRun.cs;..\Yomori.App\Services\DiagnosticBundle.cs" />
+    <Compile Remove="..\Yomori.App\Services\DiagnosticRun.cs;..\Yomori.App\Services\DiagnosticBundle.cs;..\Yomori.App\Services\DiagnosticWatchdog.cs" />
     <Compile Include="..\Yomori.App\Helpers\**\*.cs" LinkBase="Helpers"
              Exclude="..\Yomori.App\Helpers\DialogHelper.cs;..\Yomori.App\Helpers\WindowHelper.cs;..\Yomori.App\Helpers\XamlHelpers.cs" />
   </ItemGroup>

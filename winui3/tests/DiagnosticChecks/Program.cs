@@ -19,6 +19,8 @@ if (args is ["--marker-child", var markerDirectory])
 var checks = new (string Name, Action Run)[]
 {
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
+    ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
+    ("Fatal signal is opt-in, one-shot and acknowledged", DiagnosticChecks.FatalSignal),
     ("Managed/native crash, hang, disconnect and unknown exit", DiagnosticChecks.Classification),
     ("Run marker lifecycle, user/session isolation and corrupt markers", DiagnosticChecks.Marker),
     ("Forced termination preserves an unknown exit across restart", DiagnosticChecks.Termination),
@@ -95,6 +97,64 @@ internal static class DiagnosticChecks
         });
     }
 
+    internal static void CommandTrace()
+    {
+        InSandbox((logs, data) =>
+        {
+            var at = Now.AddSeconds(-10);
+            var run = Run(312, Now.AddHours(-1), "2026-12-02.log");
+            const string id = "a103c5ee9f42";
+            var day = at.LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            WriteAt(Path.Combine(logs, run.LogFile!),
+                $"[{at:O}] [diag-v1] master_send {id} 0 912 0 312\n"
+                + $"[{at.AddMilliseconds(10):O}] [diag-v1] master_ack {id} 0 1 0 312\n"
+                + $"[{at:O}] [diag-v1] master_sent {id} 0 912 1 999\n"
+                + $"[{at:O}] [diag-v1] rdp_closed d1e255ff 0 1702 735 312\n", at);
+            var agent = Directory.CreateDirectory(Path.Combine(data, "logs")).FullName;
+            WriteAt(Path.Combine(agent, $"agent-{Sensitive}-{day}.log"),
+                $"[{at.AddMilliseconds(5).ToLocalTime():O}] [diag-v1] agent_receive {id} 0 1 0 912\n"
+                + $"[{at.AddMilliseconds(20):O}] [diag-v1] script_spawn {id} 1 456 0 912\n"
+                + $"[{at.AddMilliseconds(90):O}] [diag-v1] script_exit {id} 1 -3 70 912\n"
+                + $"[{at:O}] [diag-v1] agent_receive {Sensitive} 0 1 0 912\n"
+                + $"[{at:O}] [diag-v1] master_send {id} 0 1 0 912\n", at);
+            var (_, timeline) = Export(logs, data, run, NoEvents);
+            Has(timeline, "312\t主控尝试下发\t任务=0；值=912；耗时毫秒=0\t" + id);
+            Has(timeline, "912\tRust 代理收到命令\t任务=0；值=1；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t脚本进程已退出（值为退出码）\t任务=1；值=-3；耗时毫秒=70\t" + id);
+            Has(timeline, "RDP 连接断开\t任务=0；值=1702；耗时毫秒=735\td1e255ff");
+            Missing(timeline, Sensitive);
+            Missing(timeline, "999\t主控已写入 TCP");
+            Missing(timeline, "912\t主控尝试下发");
+        });
+    }
+
+    internal static void FatalSignal()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var signal = new CrashDumpSignal();
+        using var request = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{signal.Token}.request");
+        using var done = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{signal.Token}.done");
+        CrashDumpSignal.Notify(new IntPtr(42));
+        if (request.WaitOne(0)) throw new Exception("disabled signal fired");
+        CrashDumpSignal.Arm(signal);
+        try
+        {
+            var sender = Task.Run(() => CrashDumpSignal.Notify(new IntPtr(123)));
+            try
+            {
+                if (!request.WaitOne(3000)) throw new Exception("armed signal was not delivered");
+                Equal(123L, System.Runtime.InteropServices.Marshal.ReadInt64(CrashDumpSignal.Packet));
+                if (System.Runtime.InteropServices.Marshal.ReadInt32(CrashDumpSignal.Packet, 8) == 0 || sender.IsCompleted)
+                    throw new Exception("expected a fault thread waiting for acknowledgement");
+            }
+            finally { done.Set(); sender.GetAwaiter().GetResult(); }
+            request.Reset();
+            CrashDumpSignal.Notify(new IntPtr(456));
+            if (request.WaitOne(0)) throw new Exception("one-shot signal fired twice");
+        }
+        finally { CrashDumpSignal.Arm(null); }
+    }
+
     internal static void Classification()
     {
         InSandbox((logs, data) =>
@@ -135,6 +195,12 @@ internal static class DiagnosticChecks
             (summary, timeline) = Export(logs, data, current, NoEvents);
             Has(summary, "有关联的故障证据");
             Has(timeline, "原生未处理异常\t0xC0000005；ycn_rdp.dll");
+
+            File.Delete(crash);
+            File.AppendAllText(Path.Combine(watchdog, "watchdog.log"), $"[{LocalStamp(at)}] 已保存小型崩溃转储，pid=25。\r\n");
+            (summary, timeline) = Export(logs, data, current, NoEvents);
+            Has(summary, "有关联的故障证据");
+            Has(timeline, "小型崩溃转储已保存（不随包导出）");
 
             WriteMarker(logs, prior with { Exit = "normal", EndedUtc = Now.AddMinutes(-40) });
             (summary, _) = Export(logs, data, current, NoEvents);

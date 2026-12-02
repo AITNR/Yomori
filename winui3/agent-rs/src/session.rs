@@ -327,8 +327,9 @@ fn read_loop<R: std::io::Read>(
                     shutdown_after_done, shutdown_delay_seconds,
                     enable_timeout_screenshot, pre_wait_done_for_order);
             }
-            Frame::Stop { emergency, .. } => {
+            Frame::Stop { id, emergency } => {
                 let flag = shared.stop.lock().ok().and_then(|slot| slot.clone());
+                shared.log.trace("agent_stop", &id, 0, if flag.is_none() { 2 } else { i64::from(emergency) }, 0);
                 match flag {
                     Some(flag) => {
                         shared.log.line(&format!("收到停止请求（紧急={emergency}）。"));
@@ -356,7 +357,10 @@ fn start_command(
     enable_timeout_screenshot: bool,
     pre_wait_done_for_order: i32,
 ) {
+    let began = std::time::Instant::now();
+    shared.log.trace("agent_receive", &id, 0, tasks.len() as i64, 0);
     if shared.busy.swap(true, Ordering::SeqCst) {
+        shared.log.trace("agent_reject", &id, 0, 1, began.elapsed().as_millis() as u64);
         // 同一时刻只跑一轮：主控有开跑闸门，正常不会撞上。
         // 真撞上时宁可明确拒绝，也不能让两轮任务抢同一批进程。
         shared.log.line(&format!("收到指令 {id}，但已有一轮任务在执行，拒绝。"));
@@ -367,6 +371,7 @@ fn start_command(
     let specs = match task::parse_tasks(&tasks) {
         Ok(specs) => specs,
         Err(error) => {
+            shared.log.trace("agent_reject", &id, 0, 2, began.elapsed().as_millis() as u64);
             shared.log.line(&format!("收到指令 {id}，任务表解析失败：{error}"));
             shared.busy.store(false, Ordering::SeqCst);
             let _ = tx.send(Frame::Ack { id, ok: false });
@@ -398,7 +403,8 @@ fn start_command(
     );
 
     shared.log.line(&format!("收到指令 {id}，共 {} 个任务。", specs.len()));
-    let _ = tx.send(Frame::Ack { id: id.clone(), ok: true });
+    let queued = tx.send(Frame::Ack { id: id.clone(), ok: true }).is_ok();
+    shared.log.trace("agent_ack_queue", &id, 0, i64::from(queued), began.elapsed().as_millis() as u64);
 
     let shared_for_task = Arc::clone(shared);
     let notify = tx.clone();
@@ -416,6 +422,8 @@ fn start_command(
             *pair = (id.clone(), phase.to_string());
         }
 
+        let outcome = if summary.stopped { 2 } else if summary.had_error { 1 } else { 0 };
+        shared_for_task.log.trace("agent_finished", &id, 0, outcome, began.elapsed().as_millis() as u64);
         finish_session(&shared_for_task, &notify, &summary);
         shared_for_task.busy.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = shared_for_task.stop.lock() {

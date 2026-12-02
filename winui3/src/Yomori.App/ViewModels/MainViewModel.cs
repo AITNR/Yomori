@@ -2859,6 +2859,12 @@ public sealed class MainViewModel : ObservableObject
 
     public void AppendLog(string message)
     {
+        if (message.StartsWith('[') && message.Contains("] [diag-v1] ", StringComparison.Ordinal))
+        {
+            // Internal trace records are for the export, not the live UI or channel panel.
+            _logger.WriteLine(message);
+            return;
+        }
         var line = _logger.Log(message);
         AppendLogLine(line);
     }
@@ -5816,13 +5822,22 @@ public sealed class MainViewModel : ObservableObject
 
         // 事件处理器闭包捕获 conn 本身 —— 多通道并存时才知道回调属于哪条通道。
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
+        var connectAt = Stopwatch.GetTimestamp();
         var client = new RdpEmbeddedClient();
-        conn.OnConnected = (_, e) => OnEmbedConnected(conn, e);
-        conn.OnFrameArrived = (_, e) => OnEmbedFrameArrived(conn, e);
-        conn.OnDisconnected = (_, e) => Post(() =>
+        client.SurfaceLifecycle = attached => WriteRdpTrace(key, attached ? "rdp_attach" : "rdp_detach", 0, 0);
+        client.ErrorOccurred += (_, e) => WriteRdpTrace(key, "rdp_failed", e.Code, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
+        WriteRdpTrace(key, "rdp_connect", 0, 0);
+        conn.OnConnected = (_, e) =>
         {
-            if (ReferenceEquals(conn.Client, client)) { OnEmbedDisconnected(conn, e); }
-        });
+            WriteRdpTrace(key, "rdp_connected", 0, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
+            OnEmbedConnected(conn, e);
+        };
+        conn.OnFrameArrived = (_, e) => OnEmbedFrameArrived(conn, e);
+        conn.OnDisconnected = (_, e) =>
+        {
+            WriteRdpTrace(key, "rdp_closed", e.Reason, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
+            Post(() => { if (ReferenceEquals(conn.Client, client)) OnEmbedDisconnected(conn, e); });
+        };
         client.Connected += conn.OnConnected;
         client.FrameArrived += conn.OnFrameArrived;
         client.Disconnected += conn.OnDisconnected;
@@ -5879,6 +5894,13 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>内嵌画面的日志：通道内嵌带通道前缀，设置页入口则只有 [内嵌]。</summary>
+    private void WriteRdpTrace(string key, string stage, int value, long elapsed)
+    {
+        if (key.Length == 0) key = "00000000"; // settings-page preview, not a configured channel
+        if (key.Length != 8 || !key.All(Uri.IsHexDigit)) return;
+        _logger.WriteLine(FormattableString.Invariant($"[{DateTimeOffset.UtcNow:O}] [diag-v1] {stage} {key} 0 {value} {elapsed} {Environment.ProcessId}"));
+    }
+
     private void AppendSurfaceLog(string key, string message)
     {
         var session = _sessions.FirstOrDefault(s => s.IsRemote

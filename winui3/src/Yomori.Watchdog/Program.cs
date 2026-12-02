@@ -41,9 +41,29 @@ public static class Program
 
     // ---------------- P/Invoke：抓崩溃转储 ----------------
 
-    /// <summary>MiniDumpWithFullMemory：线程栈 + 模块 + 句把都在，dotnet-dump 能分析栈。</summary>
-    private const uint MiniDumpWithFullMemory = 0x00000002;
+    /// <summary>Stack and module evidence; no full process memory.</summary>
+    private const uint StackDumpFlags = 0x00001020; // ThreadInfo + unloaded modules; never full memory.
+    private static bool _allowDump;
+    private static Process? _parent;
+    private static IntPtr _parentWindow;
+    private static IntPtr _crashPacket;
+    private static EventWaitHandle? _crashDone;
+    private static WaitHandle[]? _signals;
 
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct DumpException
+    {
+        public uint ThreadId;
+        public IntPtr Pointers;
+        public int ClientPointers;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, [Out] byte[] buffer, UIntPtr size, out UIntPtr read);
+    private static readonly string PrivateDumpDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "Diagnostics", "HangDumps");
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("dbghelp.dll", SetLastError = true)]
     private static extern bool MiniDumpWriteDump(
         IntPtr hProcess,
@@ -53,15 +73,6 @@ public static class Program
         IntPtr exceptionParam,
         IntPtr userStreamParam,
         IntPtr callbackParam);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr handle);
-
-    /// <summary>PROCESS_QUERY_INFORMATION | PROCESS_VM_READ —— MiniDumpWriteDump 需要这两个。</summary>
-    private const uint ProcessAccessForDump = 0x0410;
 
     // ---------------- 参数 ----------------
 
@@ -104,9 +115,6 @@ public static class Program
     /// <summary>本看门狗自己的日志文件名。</summary>
     private const string WatchdogLogName = "watchdog.log";
 
-    /// <summary>崩溃转储输出目录名（在 DataDir 下）。</summary>
-    private const string DumpDirName = "crashdumps";
-
     /// <summary>
     /// 日志文件大小上限（5 MB）。超过就截断保留末尾部分。
     /// 看门狗是常驻进程（开机至关机），不加上限的话会一直长；
@@ -143,6 +151,33 @@ public static class Program
 
         try
         {
+            if (args is ["--own-window", var pidText, var startText, var hwndText, var token, var packetText])
+            {
+                if (!int.TryParse(pidText, out var pid) || pid <= 0 || !long.TryParse(startText, out var start)
+                    || !long.TryParse(hwndText, out var hwnd) || hwnd == 0 || !Guid.TryParseExact(token, "N", out _)
+                    || !long.TryParse(packetText, out var packet) || packet <= 0) return 2;
+                using var parent = Process.GetProcessById(pid);
+                var window = new IntPtr(hwnd);
+                GetWindowThreadProcessId(window, out var owner);
+                if (owner != pid || parent.StartTime.ToUniversalTime().ToFileTimeUtc() != start
+                    || !parent.ProcessName.Equals(TargetProcessName, StringComparison.OrdinalIgnoreCase)) return 2;
+                // Hold the original process handle for the entire watch, even if the numeric PID is reused.
+                _ = parent.Handle;
+                using var stop = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.stop");
+                using var request = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.request");
+                using var done = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.done");
+                _parent = parent;
+                _parentWindow = window;
+                _crashPacket = new IntPtr(packet);
+                _crashDone = done;
+                _signals = [stop, request];
+                _allowDump = true;
+                Console.WriteLine("ready");
+                Console.Out.Flush();
+                return RunLoop(pid);
+            }
+            if (args is ["--dump-self-test"]) return DumpSelfTest();
+            if (args is ["--dump-self-test-child"]) { Console.WriteLine("ready"); Console.ReadLine(); return 0; }
             return once ? RunOnce(forcedPid) : RunLoop(forcedPid);
         }
         catch (Exception ex)
@@ -205,14 +240,24 @@ public static class Program
 
         Log("外置 UI 看门狗启动（pid=" + Environment.ProcessId
             + "，间隔 " + ProbeInterval.TotalSeconds + "s，超时 " + ProbeTimeoutMs + "ms"
-            + "，连续 " + FailuresBeforeReport + " 次判定，假死 " + DumpAfter.TotalSeconds
-            + "s 后抓 dump）");
+            + "，连续 " + FailuresBeforeReport + " 次判定，" + (_allowDump ? $"假死 {DumpAfter.TotalSeconds}s 后抓小型转储" : "不采集内存转储") + "）");
 
         while (true)
         {
             try
             {
-                Thread.Sleep(ProbeInterval);
+                if (_signals is { } signals)
+                {
+                    var signaled = WaitHandle.WaitAny(signals, ProbeInterval);
+                    if (signaled == 0) return 0;
+                    if (signaled == 1)
+                    {
+                        try { if (_parent is { HasExited: false } crashing) TryCaptureDump(crashing.Id, fatal: true); }
+                        finally { _crashDone!.Set(); }
+                        return 0;
+                    }
+                }
+                else Thread.Sleep(ProbeInterval);
             }
             catch
             {
@@ -222,7 +267,14 @@ public static class Program
             (int Pid, IntPtr Hwnd)? target;
             try
             {
-                target = FindTarget(forcedPid);
+                if (_parent is { } ownerProcess)
+                {
+                    if (ownerProcess.HasExited) return 0;
+                    GetWindowThreadProcessId(_parentWindow, out var ownerPid);
+                    if (ownerPid != ownerProcess.Id) return 0;
+                    target = (ownerProcess.Id, _parentWindow);
+                }
+                else target = FindTarget(forcedPid);
             }
             catch (Exception ex)
             {
@@ -314,7 +366,7 @@ public static class Program
         }
 
         // 持续假死足够久 → 抓一次转储，留下可分析的栈
-        if (!_dumpTaken && now - _hangStartedAt >= DumpAfter
+        if (_allowDump && !_dumpTaken && now - _hangStartedAt >= DumpAfter
             && now - _lastDumpAt >= DumpCooldown)
         {
             _dumpTaken = true;
@@ -338,79 +390,117 @@ public static class Program
         }
     }
 
-    /// <summary>
-    /// 用 <c>MiniDumpWriteDump</c> 抓一份全量转储。
-    ///
-    /// 🔑 不用 createdump（2026-10-16 实测失败）：新版 .NET 的 createdump 只能抓自己，
-    /// 传 pid 直接报 <c>[createdump] The pid argument is no longer supported</c>。
-    /// MiniDumpWriteDump 是 Win32 API，能抓任意进程。
-    ///
-    /// 抓出来的 dump 没有托管堆，但<b>线程栈、模块、句把都在</b>，足以判断
-    /// 「UI 线程卡在哪个调用」—— 那正是本看门狗要的证据。若还需托管堆
-    /// （如看对象分配），用提权的 dotnet-dump collect 补抓（它走诊断管道，需要权限）。
-    /// </summary>
-    private static void TryCaptureDump(int pid)
+    private static void TryCaptureDump(int pid, bool fatal = false)
     {
         try
         {
-            var dumpDir = ResolveDumpDir(pid);
-            if (dumpDir is null)
+            if (_parent is not { HasExited: false } parent || parent.Id != pid) return;
+            for (DirectoryInfo? directory = new(PrivateDumpDir); directory is not null; directory = directory.Parent)
+                if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException("转储目录不能经过重解析点。");
+            Directory.CreateDirectory(PrivateDumpDir);
+
+            // Serialize the per-user limit across Windows sessions. The lock has no content and
+            // is released by the OS even if the helper exits unexpectedly.
+            var quotaLock = Path.Combine(PrivateDumpDir, ".quota.lock");
+            if (File.Exists(quotaLock) && File.GetAttributes(quotaLock).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("配额锁不能是重解析点。");
+            using var quota = new FileStream(quotaLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            // Never remove a user's existing captures. Stop collecting when the local quota is full.
+            var existing = new DirectoryInfo(PrivateDumpDir).EnumerateFiles("*.dmp")
+                .Where(item => item.Name.StartsWith("hang-", StringComparison.OrdinalIgnoreCase) || item.Name.StartsWith("crash-", StringComparison.OrdinalIgnoreCase)).Take(4).ToArray();
+            if (existing.Length >= 4 || existing.Sum(file => file.Length) > 48L * 1024 * 1024)
             {
-                Log("  抓 dump 失败：找不到被监视进程的安装目录。");
+                Log($"  转储跳过：本地配额已满，pid={pid}。");
                 return;
             }
-
-            Directory.CreateDirectory(dumpDir);
-
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-            var dumpPath = Path.Combine(dumpDir, "hang-" + stamp + "-" + pid + ".dmp");
-
-            var handle = OpenProcess(ProcessAccessForDump, inheritHandle: false, (uint)pid);
-            if (handle == IntPtr.Zero)
+            var fileName = $"{(fatal ? "crash" : "hang")}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{pid}-{Guid.NewGuid():N}.dmp";
+            var context = fatal ? ReadFaultContext(parent, _crashPacket) : null;
+            var destination = Path.Combine(PrivateDumpDir, fileName);
+            try { CaptureStackDump(parent, destination, context); }
+            catch (System.ComponentModel.Win32Exception) when (context.HasValue && !parent.HasExited)
             {
-                var openErr = Marshal.GetLastWin32Error();
-                Log("  抓 dump 失败：OpenProcess 被拒（err=" + openErr + "）。"
-                    + "主控端是管理员进程；要么把本看门狗也跑成管理员，"
-                    + "要么手动用提权的 dotnet-dump collect 补抓。");
-                return;
+                // If the runtime did not preserve usable exception pointers, the stacks still have diagnostic value.
+                context = null;
+                CaptureStackDump(parent, destination);
             }
-
-            try
-            {
-                using var file = new FileStream(
-                    dumpPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-
-                var ok = MiniDumpWriteDump(
-                    handle,
-                    (uint)pid,
-                    file.SafeFileHandle.DangerousGetHandle(),
-                    MiniDumpWithFullMemory,
-                    IntPtr.Zero,
-                    IntPtr.Zero,
-                    IntPtr.Zero);
-
-                file.Flush();
-
-                if (!ok)
-                {
-                    var dumpErr = Marshal.GetLastWin32Error();
-                    Log("  抓 dump 失败：MiniDumpWriteDump 返回 false（err=" + dumpErr + "）。");
-                    TryDelete(dumpPath);
-                    return;
-                }
-
-                var size = new FileInfo(dumpPath).Length;
-                Log("  已抓 dump（线程栈级）：" + dumpPath + "（" + (size / 1024 / 1024) + " MB）。"
-                    + "若需完整托管堆，请再用提权的 dotnet-dump collect 补抓。");
-            }
-            finally
-            {
-                CloseHandle(handle);
-            }
+            Log($"  已保存小型{(fatal ? "崩溃" : "假死")}转储，pid={pid}。" +
+                (fatal && context is null ? "未取得原生异常上下文。" : ""));
         }
         catch (Exception ex)
         {
-            Log("  抓 dump 异常：" + ex.Message);
+            Log($"  小型转储失败，pid={pid}，HRESULT=0x{ex.HResult:X8}。");
+        }
+    }
+
+    private static DumpException? ReadFaultContext(Process target, IntPtr packet)
+    {
+        var bytes = new byte[12];
+        if (!ReadProcessMemory(target.Handle, packet, bytes, (UIntPtr)12, out var count) || count.ToUInt64() != 12) return null;
+        var pointer = BitConverter.ToInt64(bytes, 0);
+        var thread = BitConverter.ToUInt32(bytes, 8);
+        if (pointer <= 0 || thread == 0) return null;
+        return new DumpException { ThreadId = thread, Pointers = new IntPtr(pointer), ClientPointers = 1 };
+    }
+
+    private static unsafe void CaptureStackDump(Process target, string path, DumpException? exception = null)
+    {
+        // The caller holds the original process open; use its exact handle rather than reopening by PID.
+        const long maxBytes = 16L * 1024 * 1024;
+        var temp = path + ".part";
+        try
+        {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var fault = exception.GetValueOrDefault();
+                var context = exception.HasValue ? new IntPtr(&fault) : IntPtr.Zero;
+                if (!MiniDumpWriteDump(target.Handle, (uint)target.Id, file.SafeFileHandle.DangerousGetHandle(),
+                    StackDumpFlags, context, IntPtr.Zero, IntPtr.Zero))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                if (file.Length > maxBytes) throw new IOException("小型转储超过 16 MiB。");
+            }
+            File.Move(temp, path);
+        }
+        finally { TryDelete(temp); }
+    }
+
+    private static int DumpSelfTest()
+    {
+        // Exercise the real out-of-process capture without touching a running Yomori or the user's dump directory.
+        var path = Path.Combine(Path.GetTempPath(), $"yomori-test-{Guid.NewGuid():N}.dmp");
+        var host = Environment.ProcessPath ?? throw new InvalidOperationException("未找到测试宿主。");
+        var info = new ProcessStartInfo(host) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true };
+        if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Yomori.Watchdog.dll"));
+        info.ArgumentList.Add("--dump-self-test-child");
+        using var child = Process.Start(info) ?? throw new InvalidOperationException("启动转储测试子进程失败。");
+        try
+        {
+            if (child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult() != "ready") return 3;
+            CaptureStackDump(child, path);
+            using var reader = new BinaryReader(File.OpenRead(path));
+            if (reader.ReadUInt32() != 0x504D444D) return 4; // MDMP
+            _ = reader.ReadUInt32();
+            var count = reader.ReadUInt32();
+            var table = reader.ReadUInt32();
+            if (count is 0 or > 4096 || table + 12L * count > reader.BaseStream.Length) return 5;
+            reader.BaseStream.Position = table;
+            var streams = new HashSet<uint>();
+            for (var i = 0; i < count; i++)
+            {
+                var type = reader.ReadUInt32();
+                var size = reader.ReadUInt32();
+                var offset = reader.ReadUInt32();
+                if (size > 0 && (long)offset + size <= reader.BaseStream.Length) streams.Add(type);
+            }
+            if (!streams.Contains(3) || !streams.Contains(4) || streams.Contains(9)) return 6; // threads, modules, no Memory64
+            Console.WriteLine($"PASS: {reader.BaseStream.Length} bytes; thread and module streams, no full memory stream.");
+            return 0;
+        }
+        finally
+        {
+            try { child.StandardInput.Close(); if (!child.WaitForExit(3000)) child.Kill(); } catch { }
+            TryDelete(path);
         }
     }
 
@@ -514,14 +604,6 @@ public static class Program
     }
 
     // ---------------- 路径解析 ----------------
-
-    private static string ResolveDumpDir(int? pid)
-    {
-        // 参数保留为了调用侧语义清晰（“这是哪个目标的转储”），
-        // 但目录不再跟随目标变化 —— ProgramData 是唯一可靠可写位。
-        _ = pid;
-        return Path.Combine(DataDir, DumpDirName);
-    }
 
     private static string ResolveLogPath(int? pid)
     {

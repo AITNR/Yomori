@@ -13,6 +13,7 @@ internal static class DiagnosticBundle
 {
     private const int MaxTailBytes = 256 * 1024;
     private static readonly TimeSpan Window = TimeSpan.FromDays(2);
+    private const string CrashDumpSaved = "小型崩溃转储已保存（不随包导出）";
     private static readonly Regex AgentFile = new(@"^agent-.+-(?<day>\d{4}-\d{2}-\d{2})\.log$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex PidLine = new(@"^\s*(?:PID\s*:|PID\s+|process id\s*:)\s*(\d+)(?:\s|$)", RegexOptions.CultureInvariant);
     private static readonly Regex WatchdogPid = new(@"\bpid=(\d+)\b", RegexOptions.CultureInvariant);
@@ -46,7 +47,46 @@ internal static class DiagnosticBundle
     internal sealed record SystemEvent(int Id, DateTimeOffset At, string App,
         int? Pid, DateTimeOffset? StartedUtc, string? Version, string? Module, string? Code, string? Offset, string? ManagedType);
     internal sealed record SystemEvidence(string Status, IReadOnlyList<SystemEvent> Events);
-    private sealed record Point(DateTimeOffset At, string Source, string Label, int? Pid = null, string? Detail = null);
+    private sealed record Point(DateTimeOffset At, string Source, string Label, int? Pid = null, string? Detail = null, string? Correlation = null);
+    private static readonly Regex TraceLine = new(@"\A(?:\[\d\d:\d\d:\d\d\] )?\[(?<utc>[^\]]{20,40})\] \[diag-v1\] (?<stage>[a-z_]{3,24}) (?<id>[a-fA-F0-9]{8}|[a-fA-F0-9]{12}) (?<task>[0-9]{1,7}) (?<value>-?[0-9]{1,12}) (?<ms>[0-9]{1,12}) (?<pid>[0-9]{1,10})\s*\z", RegexOptions.CultureInvariant);
+
+    private static bool ReadTrace(string line, string source, bool agent, int? mainPid, DateTimeOffset from, DateTimeOffset to, List<Point> points)
+    {
+        var row = TraceLine.Match(line);
+        if (!row.Success || !DateTimeOffset.TryParseExact(row.Groups["utc"].Value, "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time)
+            || time < from || time > to || !int.TryParse(row.Groups["pid"].Value, out var pid) || pid <= 0 || (!agent && pid != mainPid)) return false;
+        var stage = row.Groups["stage"].Value;
+        var label = (agent, stage) switch
+        {
+            (false, "master_send") => "主控尝试下发",
+            (false, "master_sent") => "主控已写入 TCP",
+            (false, "master_blocked") => "主控未下发（1=离线，2=版本不支持）",
+            (false, "master_write_failed") => "主控写入 TCP 失败（HRESULT）",
+            (false, "master_ack") => "主控收到回执（1=接受，0=拒绝）",
+            (false, "master_stop") => "主控已下发停止（1=紧急）",
+            (true, "agent_stop") => "Rust 代理收到停止（1=紧急，2=无在跑任务）",
+            (false, "rdp_connect") => "RDP 连接开始",
+            (false, "rdp_connected") => "RDP 连接建立",
+            (false, "rdp_closed") => "RDP 连接断开",
+            (false, "rdp_attach") => "RDP 画面挂载",
+            (false, "rdp_detach") => "RDP 画面摘除",
+            (false, "rdp_failed") => "RDP 连接失败",
+            (true, "agent_receive") => "Rust 代理收到命令",
+            (true, "agent_reject") => "Rust 代理拒绝（1=忙，2=任务解析失败）",
+            (true, "agent_ack_queue") => "Rust 代理回执入队（1=成功）",
+            (true, "agent_finished") => "Rust 代理任务结束（0=完成，1=有错误，2=已停止）",
+            (true, "script_spawn") => "脚本进程已启动（值为子进程 PID）",
+            (true, "script_exit") => "脚本进程已退出（值为退出码）",
+            (true, "script_launch_exit") => "脚本启动确认期进程退出（可能由其他实例接手；值为退出码）",
+            (true, "task_finished") => "代理报告任务结束（1=异常）",
+            _ => null,
+        };
+        if (label is null) return false;
+        var id = row.Groups["id"].Value.ToLowerInvariant();
+        if (id.Length != (stage.StartsWith("rdp_", StringComparison.Ordinal) ? 8 : 12)) return false;
+        points.Add(new(time, source, label, pid, $"任务={row.Groups["task"].Value}；值={row.Groups["value"].Value}；耗时毫秒={row.Groups["ms"].Value}", id));
+        return true;
+    }
 
     internal static async Task ExportAsync(string destination, string logDir, string dataDir, RunStamp? current, string markerStatus)
     {
@@ -97,9 +137,13 @@ internal static class DiagnosticBundle
             {
                 if (!SplitStamp(line, null, out var at, out var body) || at < earliest || at > now) continue;
                 var state = body.StartsWith("UI 线程无响应（假死）", StringComparison.Ordinal) ? "UI 假死探测" :
-                    body.StartsWith("UI 线程无响应已恢复", StringComparison.Ordinal) ? "UI 已恢复" : null;
+                    body.StartsWith("UI 线程无响应已恢复", StringComparison.Ordinal) ? "UI 已恢复" :
+                    body.StartsWith("已保存小型假死转储", StringComparison.Ordinal) ? "小型假死转储已保存（不随包导出）" :
+                    body.StartsWith("已保存小型崩溃转储", StringComparison.Ordinal) ? CrashDumpSaved :
+                    body.StartsWith("小型转储失败", StringComparison.Ordinal) ? "小型转储失败" :
+                    body.StartsWith("转储跳过：本地配额已满", StringComparison.Ordinal) ? "小型转储未采集：配额已满" : null;
                 if (state is not null && MatchPid(WatchdogPid, body) is { } pid)
-                    points.Add(new(at, "外置看门狗", state, pid));
+                    points.Add(new(at, "外置看门狗", state, pid, SafeCode(body)));
             }
         });
 
@@ -138,7 +182,7 @@ internal static class DiagnosticBundle
             Capture(source, Path.Combine(dataDir, slot, name), (lines, _) =>
             {
                 // Old slot logs carry only HH:mm:ss in Rust, possibly across days/accounts. Do not invent an event date/PID.
-                var clue = lines.Reverse().Select(line => ProjectAgentSlotLine(line, name)).FirstOrDefault(text => text is not null);
+                var clue = Enumerable.Reverse(lines).Select(line => ProjectAgentSlotLine(line, name)).FirstOrDefault(text => text is not null);
                 if (clue is not null) sources.Add(source + "：历史线索（时间、账户及进程无法关联）— " + clue);
             });
         }
@@ -178,12 +222,12 @@ internal static class DiagnosticBundle
             points.Add(new(ev.At, "Windows " + ev.Id + " / " + scope, label, ev.Pid, detail));
         }
 
-        var report = new StringBuilder("Yomori 本地诊断包 / 1\n");
+        var report = new StringBuilder("Yomori 本地诊断包 / 2\n");
         report.AppendLine($"导出时间：{now:O}；时间线最近 48 小时（UTC）");
         report.AppendLine("仅导出白名单字段及事件摘要，不含原文、完整配置、命令参数、截图、转储或外部脚本日志；不会自动上传。");
-        report.AppendLine("远程主机上的代理文件不可直接采集；本机代理日志没有可靠的 PID，不能据它推断代理崩溃。");
+        report.AppendLine("远程主机上的代理文件不可直接采集。旧代理日志只有账户分组，新结构化事件带代理 PID 和命令 ID；连接断开不等于进程崩溃。");
         report.AppendLine("旧业务和代理日志仅带时分秒，日期按文件最后写入及跨午夜顺序估算。");
-        report.AppendLine("未找到事件不代表没有故障。最后一条业务记录也不等于根因。转储未采集，原生线程栈可能仍需另外提供。");
+        report.AppendLine("未找到事件不代表没有故障。最后一条业务记录也不等于根因。转储不随本包导出，原生线程栈可能仍需另外提供。");
         report.AppendLine($"进程记录：当前 {markerStatus}；上一轮 {previousStatus}。\n");
         foreach (var (run, label) in new[] { (previous, "上一次主控"), (current, "当前主控") })
         {
@@ -193,7 +237,7 @@ internal static class DiagnosticBundle
             {
                 "normal" => "正常退出",
                 "startup-failure" => "启动失败（程序显式记录）",
-                _ when tied.Any(p => p.Label is "原生未处理异常" or "托管致命异常" || p.Source.StartsWith("Windows 1000 / ", StringComparison.Ordinal)) => "未正常退出，有关联的故障证据（不等于已找到根因）",
+                _ when tied.Any(p => p.Label is "原生未处理异常" or "托管致命异常" or CrashDumpSaved || p.Source.StartsWith("Windows 1000 / ", StringComparison.Ordinal)) => "未正常退出，有关联的故障证据（不等于已找到根因）",
                 _ => "未正常退出，原因未知（未取得足够的崩溃证据）",
             };
             report.AppendLine($"{label}：{state}；PID={run.Pid}；实例={run.Id:N}；版本={Version(run.Version) ?? "未知"}；启动={run.StartedUtc:O}；结束记录={run.EndedUtc:O}");
@@ -201,12 +245,12 @@ internal static class DiagnosticBundle
         report.AppendLine($"\nWindows 应用程序事件：{system.Status}；范围内相关记录 {windows.Length} 条。");
         foreach (var source in sources) report.AppendLine("- " + source);
 
-        var timeLine = new StringBuilder("时间 (UTC)\t来源\tPID\t事件\t详情\n");
+        var timeLine = new StringBuilder("时间 (UTC)\t来源\tPID\t事件\t详情\t关联ID（命令或通道）\n");
         var ordered = points.OrderByDescending(p => p.At).Take(500).Reverse();
         if (points.Count == 0) report.AppendLine("\n没有可供关联的事件；请复现故障后重新导出。");
         if (points.Count > 500) report.AppendLine("\n时间线最多保留最近 500 条白名单事件。");
         foreach (var p in ordered)
-            timeLine.AppendLine($"{p.At.ToUniversalTime():O}\t{p.Source}\t{p.Pid}\t{p.Label}\t{p.Detail}");
+            timeLine.AppendLine($"{p.At.ToUniversalTime():O}\t{p.Source}\t{p.Pid}\t{p.Label}\t{p.Detail}\t{p.Correlation}");
 
         var temp = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -230,6 +274,8 @@ internal static class DiagnosticBundle
 
     private static void ReadMain(string[] lines, string label, RunStamp run, DateTimeOffset written, DateTimeOffset end, DateTimeOffset earliest, List<Point> points)
     {
+        foreach (var line in lines)
+            ReadTrace(line, label + "命令 / RDP", false, run.Pid, run.StartedUtc > earliest ? run.StartedUtc : earliest, end, points);
         foreach (var (at, body) in ReadClockTail(lines, written))
         {
             if (at < earliest || at < run.StartedUtc.AddSeconds(-1) || at > end.AddSeconds(1)) continue;
@@ -247,6 +293,7 @@ internal static class DiagnosticBundle
 
     private static void ReadAgent(string[] lines, string label, DateTime day, DateTimeOffset written, DateTimeOffset earliest, DateTimeOffset end, List<Point> points)
     {
+        foreach (var line in lines) ReadTrace(line, label + " / 结构化命令", true, null, earliest, end, points);
         foreach (var (at, body) in ReadClockTail(lines, written))
         {
             if (at.LocalDateTime.Date < day || at < earliest || at > end) continue;
@@ -266,7 +313,7 @@ internal static class DiagnosticBundle
     {
         var day = written.LocalDateTime.Date;
         var newer = written.LocalDateTime.TimeOfDay;
-        foreach (var line in lines.Reverse())
+        foreach (var line in Enumerable.Reverse(lines))
         {
             if (!SplitStamp(line, day, out var at, out var body)) continue;
             var clock = at.LocalDateTime.TimeOfDay;

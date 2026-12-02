@@ -164,6 +164,8 @@ namespace Yomori.Services
         /// <summary>非致命错误通报。</summary>
         public event EventHandler<(int Session, int Code, string Message)>? ErrorOccurred;
 
+        internal Action<bool>? SurfaceLifecycle { get; set; }
+
         /// <summary>发起连接。成功返回 true 并进入 Connecting；失败返回 false 并进入 Failed。</summary>
         public bool Connect(RdpConnectInfo info)
         {

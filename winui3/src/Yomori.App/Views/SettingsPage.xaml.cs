@@ -344,7 +344,13 @@ public sealed partial class SettingsPage : Page
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
         };
-        Loaded += (_, _) => _unloaded = false;
+        Loaded += (_, _) =>
+        {
+            _unloaded = false;
+            _syncingHangDump = true;
+            try { HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled; }
+            finally { _syncingHangDump = false; }
+        };
 
         Loaded += OnPageLoaded;
 
@@ -893,6 +899,33 @@ public sealed partial class SettingsPage : Page
     private void OnOpenLogFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.LogDir);
 
     private void OnOpenStatsFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
+
+    private bool _syncingHangDump;
+
+    private async void OnHangDumpToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncingHangDump || !IsLoaded || sender is not ToggleSwitch toggle) return;
+        var queue = DispatcherQueue;
+        var requested = toggle.IsOn;
+        toggle.IsEnabled = false;
+        var status = requested ? "已启用。保存位置：%LOCALAPPDATA%\\Yomori\\Diagnostics\\HangDumps" : "已关闭；已有转储不会删除。";
+        try
+        {
+            var hwnd = App.MainWindow is { } window ? WindowHelper.GetHwnd(window) : IntPtr.Zero;
+            await DiagnosticWatchdog.SetEnabledAsync(requested, hwnd);
+        }
+        catch (Exception ex) { status = "未能更改转储开关：" + ex.Message; }
+        finally
+        {
+            queue.TryEnqueue(() => SafeUiInvoke(() =>
+            {
+                _syncingHangDump = true;
+                try { toggle.IsOn = DiagnosticWatchdog.IsEnabled; }
+                finally { _syncingHangDump = false; toggle.IsEnabled = true; }
+                HangDumpStatus.Text = status;
+            }));
+        }
+    }
 
     private async void OnExportDiagnostic(object sender, RoutedEventArgs e)
     {
