@@ -1226,11 +1226,21 @@ public sealed class MainViewModel : ObservableObject
     /// <c>Order</c>、给 <c>Config.Tasks</c> 赋值、调 <c>Sanitize()</c>，这些都会发出通知；
     /// 不挡住就会"落盘 → 通知 → 再排一次落盘"空转。</para>
     /// </summary>
-    private void SaveConfigNow(bool announce)
+    internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> subtasks)
+    {
+        if (IsRunning || parent.IsFinishTask || !Tasks.Contains(parent) || _applyingConfig) return false;
+        var previous = parent.Subtasks;
+        parent.Subtasks = subtasks;
+        if (SaveConfigNow(announce: false)) return true;
+        parent.Subtasks = previous;
+        return false;
+    }
+
+    private bool SaveConfigNow(bool announce)
     {
         if (_applyingConfig)
         {
-            return;
+            return false;
         }
 
         _applyingConfig = true;
@@ -1258,6 +1268,7 @@ public sealed class MainViewModel : ObservableObject
             {
                 RefreshScopeTasks();
             }
+            return true;
         }
         catch (Exception ex)
         {
@@ -1270,6 +1281,7 @@ public sealed class MainViewModel : ObservableObject
             {
                 ReportAutoSaveFailure(ex);
             }
+            return false;
         }
         finally
         {

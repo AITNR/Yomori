@@ -166,6 +166,7 @@
                               SelectionChanged="OnSelectionChanged">
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="models:TaskConfig">
+                              <StackPanel>
                                 <Grid Padding="8,6" ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
@@ -238,6 +239,19 @@
                                         </ToolTipService.ToolTip>
                                     </ToggleSwitch>
                                 </Grid>
+                                <Expander Header="{x:Bind SubtaskSummary, Mode=OneWay}" Margin="38,0,0,3"
+                                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                          Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
+                                    <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="models:SubtaskConfig">
+                                                <TextBlock Text="{x:Bind RowText, Mode=OneWay}" FontSize="12"
+                                                           Opacity="0.75" TextWrapping="Wrap" Margin="0,2,0,2" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </Expander>
+                              </StackPanel>
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
@@ -655,6 +669,17 @@
                         </Expander>
                     </StackPanel>
                 </Border>
+
+                <Expander x:Name="SubtaskSection" Header="子任务" Visibility="Collapsed"
+                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="8">
+                        <TextBlock FontSize="12" Opacity="0.7" TextWrapping="Wrap"
+                                   Text="延迟从父任务开始时算起。多个子任务到期后依次执行。" />
+                        <StackPanel x:Name="SubtaskRows" Spacing="6" Margin="12,0,0,0" />
+                        <Button Content="添加子任务" Click="OnAddSubtask" />
+                        <TextBlock x:Name="SubtaskMessage" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                    </StackPanel>
+                </Expander>
 
                 <Border x:Name="EmptyState" Padding="16" Style="{StaticResource YomoriCardStyle}">
                     <TextBlock Text="在中间选一个任务就能编辑它；还没有任务的话，点「添加」新建一个。"

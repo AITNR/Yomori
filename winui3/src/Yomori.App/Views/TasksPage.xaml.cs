@@ -193,6 +193,144 @@ public sealed partial class TasksPage : Page
 
     private void OnAddTask(object sender, RoutedEventArgs e) => VM.AddTaskToScope();
 
+    private TaskConfig? _subtaskParent;
+
+    private void RefreshSubtasks(TaskConfig? parent)
+    {
+        if (!ReferenceEquals(_subtaskParent, parent))
+        {
+            _subtaskParent = parent;
+            SubtaskSection.IsExpanded = false;
+            SubtaskMessage.Text = string.Empty;
+        }
+        SubtaskRows.Children.Clear();
+        SubtaskSection.Visibility = parent is null || parent.IsFinishTask ? Visibility.Collapsed : Visibility.Visible;
+        if (parent is null || parent.IsFinishTask) return;
+        SubtaskSection.Header = parent.SubtaskSummary;
+
+        for (var i = 0; i < parent.Subtasks.Count; i++)
+        {
+            var step = parent.Subtasks[i];
+            var index = i;
+            var row = new Grid { ColumnSpacing = 6 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var label = new TextBlock
+            {
+                FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap,
+                Text = $"{(string.IsNullOrWhiteSpace(step.Name) ? "子任务" : step.Name)} · 开始后等 {step.DelaySeconds} 秒 · {step.DisplayKind}",
+            };
+            var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+            Grid.SetColumn(controls, 1);
+            var toggle = new ToggleSwitch { IsOn = step.Enabled, MinWidth = 0, OnContent = "", OffContent = "" };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, $"启用子任务 {label.Text}");
+            var reverting = false;
+            toggle.Toggled += (_, _) =>
+            {
+                if (reverting || !ReferenceEquals(VM.SelectedTask, parent) || index >= parent.Subtasks.Count
+                    || parent.Subtasks[index].Id != step.Id || toggle.IsOn == parent.Subtasks[index].Enabled) return;
+                var draft = parent.Subtasks.Select(s => s.Clone()).ToList();
+                draft[index].Enabled = toggle.IsOn;
+                if (VM.TrySaveSubtasks(parent, draft)) { SubtaskMessage.Text = string.Empty; return; }
+                reverting = true;
+                toggle.IsOn = parent.Subtasks[index].Enabled;
+                reverting = false;
+                SubtaskMessage.Text = "未能保存，已恢复原开关状态。";
+            };
+            var edit = new Button { Content = "编辑", FontSize = 12 };
+            edit.Click += (_, _) =>
+            {
+                if (ReferenceEquals(VM.SelectedTask, parent) && index < parent.Subtasks.Count && parent.Subtasks[index].Id == step.Id)
+                    _ = EditSubtaskAsync(parent, index);
+            };
+            var remove = new Button { Content = "移除", FontSize = 12 };
+            remove.Click += (_, _) =>
+            {
+                if (!ReferenceEquals(VM.SelectedTask, parent) || index >= parent.Subtasks.Count || parent.Subtasks[index].Id != step.Id) return;
+                var draft = parent.Subtasks.ToList();
+                draft.RemoveAt(index);
+                SaveSubtaskList(parent, draft);
+            };
+            controls.Children.Add(toggle);
+            controls.Children.Add(edit);
+            controls.Children.Add(remove);
+            row.Children.Add(label);
+            row.Children.Add(controls);
+            SubtaskRows.Children.Add(row);
+        }
+    }
+
+    private void SaveSubtaskList(TaskConfig parent, List<SubtaskConfig> draft)
+    {
+        if (!VM.TrySaveSubtasks(parent, draft))
+        {
+            SubtaskMessage.Text = VM.IsRunning ? "运行中不能修改子任务；请停止后重试。" : "未能保存子任务，原配置未更改。";
+            return;
+        }
+        if (!ReferenceEquals(VM.SelectedTask, parent)) return;
+        RefreshSubtasks(parent);
+        SubtaskMessage.Text = string.Empty;
+    }
+
+    private void OnAddSubtask(object sender, RoutedEventArgs e)
+    {
+        if (VM.SelectedTask is { IsFinishTask: false } parent) _ = EditSubtaskAsync(parent, null);
+    }
+
+    private async Task EditSubtaskAsync(TaskConfig parent, int? index)
+    {
+        if (VM.IsRunning) { SubtaskMessage.Text = "请先停止执行，再编辑子任务。"; return; }
+        var original = parent.Subtasks;
+        var step = index is int position ? original[position].Clone() : new SubtaskConfig();
+        var content = new StackPanel { Spacing = 8 };
+        var name = new TextBox { Header = "名称", Text = step.Name };
+        var delay = new NumberBox { Header = "父任务开始后等多少秒", Minimum = 0, Maximum = 3600, Value = step.DelaySeconds, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+        var kind = new ComboBox { Header = "类型", ItemsSource = new[] { "标注截图点击", "模板小图点击", "控件录制回放", "脚本" }, HorizontalAlignment = HorizontalAlignment.Stretch };
+        kind.SelectedIndex = step.Kind == SubtaskConfig.ScriptKind ? 3 : step.Locator switch { "template" => 1, "uia" => 2, _ => 0 };
+        var profile = new TextBox { Text = kind.SelectedIndex == 3 ? step.ScriptPath : step.ProfilePath };
+        var args = new TextBox { Header = "启动参数", Text = step.Args };
+        var browse = new Button { Content = "浏览…" };
+        var feedback = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var previousKind = kind.SelectedIndex;
+        void UpdateKind()
+        {
+            profile.Header = kind.SelectedIndex == 3 ? "脚本路径（执行端可读）" : "定位配置 JSON（执行端可读）";
+            args.Visibility = kind.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UpdateKind();
+        kind.SelectionChanged += (_, _) =>
+        {
+            if ((previousKind == 3) != (kind.SelectedIndex == 3)) profile.Text = kind.SelectedIndex == 3 ? step.ScriptPath : step.ProfilePath;
+            previousKind = kind.SelectedIndex;
+            UpdateKind();
+        };
+        browse.Click += async (_, _) =>
+        {
+            var selected = kind.SelectedIndex;
+            var path = selected == 3 ? await DialogHelper.PickOpenFileAsync() : await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
+            if (path is not null && selected == kind.SelectedIndex) profile.Text = path;
+        };
+        foreach (var child in new UIElement[] { name, delay, kind, profile, browse, args, feedback }) content.Children.Add(child);
+        var dialog = new ContentDialog { Title = index is null ? "添加子任务" : "编辑子任务", PrimaryButtonText = "保存", CloseButtonText = "取消", Content = content };
+        dialog.PrimaryButtonClick += (_, e) =>
+        {
+            if (string.IsNullOrWhiteSpace(profile.Text) || double.IsNaN(delay.Value) || delay.Value != Math.Truncate(delay.Value))
+            { e.Cancel = true; feedback.Text = "请填写路径，延迟须为 0 到 3600 的整数秒。"; }
+        };
+        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary || !ReferenceEquals(parent.Subtasks, original)) return;
+        step.Name = name.Text;
+        step.DelaySeconds = (int)delay.Value;
+        step.Kind = kind.SelectedIndex == 3 ? SubtaskConfig.ScriptKind : SubtaskConfig.GuiClickKind;
+        step.Locator = kind.SelectedIndex switch { 1 => "template", 2 => "uia", _ => "annotated" };
+        if (kind.SelectedIndex == 3) { step.ScriptPath = profile.Text; step.Args = args.Text; }
+        else step.ProfilePath = profile.Text;
+        step.Sanitize();
+        var updated = original.ToList();
+        if (index is int existing) updated[existing] = step;
+        else updated.Add(step);
+        SaveSubtaskList(parent, updated);
+    }
+
     private void OnDeleteTask(object sender, RoutedEventArgs e) => VM.DeleteSelectedTask();
 
     private void OnMoveUp(object sender, RoutedEventArgs e) => VM.MoveSelectedTaskInScope(-1);
@@ -686,6 +824,7 @@ public sealed partial class TasksPage : Page
         {
             var task = VM.SelectedTask;
             FormHost.DataContext = task;
+            RefreshSubtasks(task);
 
             var hasSelection = task is not null;
             FormHost.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;

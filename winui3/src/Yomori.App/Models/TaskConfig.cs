@@ -41,6 +41,15 @@ public sealed class SubtaskConfig : ObservableObject
     [JsonPropertyName("args")]
     public string Args { get => _args; set => SetProperty(ref _args, value); }
 
+    [JsonIgnore]
+    public string RowText => $"{(string.IsNullOrWhiteSpace(Name) ? "子任务" : Name)} · 开始后等 {DelaySeconds} 秒 · {DisplayKind}{(Enabled ? "" : " · 已停用")}";
+
+    [JsonIgnore]
+    public string DisplayKind => Kind == ScriptKind ? "脚本" : Locator switch
+    {
+        "template" => "模板小图", "uia" => "控件录制", "annotated" => "标注截图", _ => "未知定位方式",
+    };
+
     internal void Sanitize()
     {
         Id = (Id ?? string.Empty).Trim();
@@ -679,8 +688,27 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public int TimeoutSeconds => Math.Max(0, TimeoutMinutes) * 60;
 
+    private List<SubtaskConfig> _subtasks = new();
+
     [JsonPropertyName("subtasks")]
-    public List<SubtaskConfig> Subtasks { get; set; } = new();
+    public List<SubtaskConfig> Subtasks
+    {
+        get => _subtasks;
+        set
+        {
+            if (SetProperty(ref _subtasks, value ?? new()))
+            {
+                OnPropertyChanged(nameof(SubtaskSummary));
+                OnPropertyChanged(nameof(HasSubtasks));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string SubtaskSummary => $"子任务（{Subtasks.Count}）";
+
+    [JsonIgnore]
+    public bool HasSubtasks => Subtasks.Count > 0 && !IsFinishTask;
 
     [JsonIgnore]
     public bool HasEnabledSubtasks => !IsFinishTask && Subtasks?.Exists(step => step?.Enabled == true) == true;
