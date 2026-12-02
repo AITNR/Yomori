@@ -40,6 +40,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+GUI_REPLAY_FILES = ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs")
+
 
 def _force_utf8_stdio() -> None:
     """把标准输出/错误强制成 UTF-8。
@@ -324,6 +326,11 @@ def _verify(
     #   · 多出 dll → 说明它不是静态 CRT 的单文件产物（那是 Release 的构建约束，
     #     见 agent-rs/Cargo.toml 的 profile 段），随包发出去会让目标机多出一堆无用文件，
     #     更糟的是会让人以为"Rust 版也是托管程序"。
+    for name in GUI_REPLAY_FILES:
+        need(f"gui/{name}", "主控 GUI 回放组件")
+        if rust_agent_included:
+            need(f"agent-rust/gui/{name}", "Rust 代理 GUI 回放组件")
+
     if rust_agent_included:
         need("agent-rust/Yomori.Agent.exe", "Rust 会话代理主程序")
         stray = sorted(
@@ -732,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         gui_targets.append(app_dir / "agent-rust" / "gui")
     for target in gui_targets:
         target.mkdir(parents=True, exist_ok=True)
-        for name in ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"):
+        for name in GUI_REPLAY_FILES:
             shutil.copyfile(gui_sources / name, target / name)
             copied += 1
 

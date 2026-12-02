@@ -242,6 +242,12 @@ jobs:
           if (-not (Test-Path $dll)) { throw "UuFix 没有产出 uu_session_fix.dll" }
           Get-ChildItem $dst | Select-Object Name, Length
 
+      - name: 验证子任务调度与标注识别
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '子任务专项回归失败' }
+
       - name: 编译（Release / x64）
         shell: pwsh
         run: |
