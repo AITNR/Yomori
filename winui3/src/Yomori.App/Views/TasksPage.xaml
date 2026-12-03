@@ -396,7 +396,7 @@
                                         <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate x:DataType="models:SubtaskConfig">
-                                                    <Grid Tag="SubtaskRow" Padding="24,3,28,3" ColumnSpacing="8">
+                                                    <Grid Tag="SubtaskRow" Padding="0,3,28,3" ColumnSpacing="8">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="Auto" />
                                                             <ColumnDefinition Width="*" />
