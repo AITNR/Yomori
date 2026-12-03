@@ -15,6 +15,7 @@ using System.Windows.Input;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Yomori.Helpers;
 using Yomori.Models;
@@ -22,6 +23,45 @@ using Yomori.Services;
 using Yomori.Views;
 
 namespace Yomori.ViewModels;
+
+/// <summary>日志页展示用的一行：原字符串只读解析成级别徽章 + 时间 + 正文，不改 LogLines 数据源。</summary>
+public sealed class LogLineView
+{
+    public LogLineView(string text)
+    {
+        Text = text ?? string.Empty;
+        var end = Text.IndexOf(']');
+        Time = end > 0 ? Text[1..end] : string.Empty;
+        Message = end > 0 && end + 2 <= Text.Length ? Text[(end + 2)..] : Text;
+        Level = DetectLevel(Text);
+        (BadgeText, Glyph, LevelBrush) = Level switch
+        {
+            "Error" => ("错误", "\uE711", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x5B, 0x5B))),
+            "Warning" => ("警告", "\uE814", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3A))),
+            "Success" => ("完成", "\uE73E", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x6C, 0xCB, 0x8C))),
+            _ => ("信息", "\uF138", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x7A, 0x7A, 0x85))),
+        };
+    }
+
+    public string Text { get; }
+    public string Time { get; }
+    public string Message { get; }
+    public string Level { get; }
+    public string BadgeText { get; }
+    public string Glyph { get; }
+    public Brush LevelBrush { get; }
+
+    private static string DetectLevel(string text) =>
+        text.Contains("错误", StringComparison.Ordinal) || text.Contains("失败", StringComparison.Ordinal)
+        || text.Contains("异常", StringComparison.Ordinal) || text.Contains("error", StringComparison.OrdinalIgnoreCase)
+            ? "Error"
+            : text.Contains("警告", StringComparison.Ordinal) || text.Contains("warn", StringComparison.OrdinalIgnoreCase)
+                ? "Warning"
+                : text.Contains("完成", StringComparison.Ordinal) || text.Contains("成功", StringComparison.Ordinal)
+                  || text.Contains("已保存", StringComparison.Ordinal)
+                    ? "Success"
+                    : "Info";
+}
 
 public sealed class StatRow
 {
@@ -209,6 +249,7 @@ public sealed class MainViewModel : ObservableObject
         Tasks = new ObservableCollection<TaskConfig>(Config.Tasks);
 
         LogLines = new ObservableCollection<string>();
+        FilteredLogLines = new ObservableCollection<LogLineView>();
         StatRows = new ObservableCollection<StatRow>();
 
         // 通知中心：每次启动都从空列表开始（历史通知只对当时那一刻有意义，
@@ -831,6 +872,62 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public ObservableCollection<string> LogLines { get; }
+
+    /// <summary>O2：按级别筛选后的只读展示集合；原始 <see cref="LogLines"/> / 磁盘日志不变。</summary>
+    public ObservableCollection<LogLineView> FilteredLogLines { get; }
+
+    private string _logLevelFilter = "all";
+
+    /// <summary>all / warnings / errors（页面 DropDownButton 写，VM 只重算展示集合）。</summary>
+    public string LogLevelFilter
+    {
+        get => _logLevelFilter;
+        set
+        {
+            if (!SetProperty(ref _logLevelFilter, value))
+            {
+                return;
+            }
+
+            ApplyLogFilter();
+        }
+    }
+
+    private bool MatchesLogFilter(string line)
+    {
+        var text = line ?? string.Empty;
+        return _logLevelFilter switch
+        {
+            "errors" => text.Contains("错误", StringComparison.Ordinal)
+                        || text.Contains("失败", StringComparison.Ordinal)
+                        || text.Contains("异常", StringComparison.Ordinal)
+                        || text.Contains("error", StringComparison.OrdinalIgnoreCase),
+            "warnings" => text.Contains("错误", StringComparison.Ordinal)
+                          || text.Contains("失败", StringComparison.Ordinal)
+                          || text.Contains("异常", StringComparison.Ordinal)
+                          || text.Contains("警告", StringComparison.Ordinal)
+                          || text.Contains("warn", StringComparison.OrdinalIgnoreCase),
+            _ => true,
+        };
+    }
+
+    private void ApplyLogFilter()
+    {
+        if (!_dispatcher.HasThreadAccess)
+        {
+            Post(ApplyLogFilter);
+            return;
+        }
+
+        FilteredLogLines.Clear();
+        foreach (var line in _logBacklog)
+        {
+            if (ShouldShowLogLine(line) && MatchesLogFilter(line))
+            {
+                FilteredLogLines.Add(new LogLineView(line));
+            }
+        }
+    }
 
     /// <summary>
     /// 本次会话产生过的全部日志行（不按开发者模式过滤，上限同样是 <see cref="MaxLogLines"/>）。
@@ -3106,6 +3203,15 @@ public sealed class MainViewModel : ObservableObject
         {
             LogLines.RemoveAt(0);
         }
+
+        if (MatchesLogFilter(line))
+        {
+            FilteredLogLines.Add(new LogLineView(line));
+            while (FilteredLogLines.Count > MaxLogLines)
+            {
+                FilteredLogLines.RemoveAt(0);
+            }
+        }
     }
 
     /// <summary>
@@ -3159,6 +3265,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         _hasHiddenDiagnosticLine = hidden;
+        ApplyLogFilter();
     }
 
     /// <summary>
@@ -3190,11 +3297,45 @@ public sealed class MainViewModel : ObservableObject
     {
         _logBacklog.Clear();
         LogLines.Clear();
+        FilteredLogLines.Clear();
 
         if (_hasHiddenDiagnosticLine)
         {
             _hasHiddenDiagnosticLine = false;
             OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
+        }
+    }
+
+    /// <summary>撤销「清空显示」：只恢复内存中的展示行，不写磁盘。</summary>
+    public void RestoreClearedLogs(IEnumerable<string> lines)
+    {
+        if (!_dispatcher.HasThreadAccess)
+        {
+            Post(() => RestoreClearedLogs(lines.ToList()));
+            return;
+        }
+
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrEmpty(line))
+            {
+                continue;
+            }
+
+            _logBacklog.Enqueue(line);
+            while (_logBacklog.Count > MaxLogLines)
+            {
+                _logBacklog.Dequeue();
+            }
+
+            if (ShouldShowLogLine(line))
+            {
+                LogLines.Add(line);
+                if (MatchesLogFilter(line))
+                {
+                    FilteredLogLines.Add(new LogLineView(line));
+                }
+            }
         }
     }
 

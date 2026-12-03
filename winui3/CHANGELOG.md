@@ -7,6 +7,24 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 日志与通道管理页 UI 重构（2026-12-04）
+
+### 变更
+
+- 日志页标题 ColumnTitle；工具栏分级（打开目录 32×32 图标按钮、行数 Tertiary 徽章、清空显示 Danger 描边沉最右 + 5s「已清空显示 · 撤销」InfoBar）。
+- 诊断提示改 Informational InfoBar（IsClosable、半透明底、标题+消息）；日志行改级别徽章：6px 语义色点 + E711/E814/E73E/F138 胶囊 + 11px Tertiary 时间 + 12px Cascadia Mono 正文，禁止整行染色；保留 `ContainerContentChanging`。
+- 新增「跟随日志底部」ToggleSwitch 与「级别筛选：全部/警告和错误/仅错误」DropDownButton；VM 新增只读展示集合 `FilteredLogLines` 与 `LogLevelFilter`，原始 `LogLines`/磁盘日志不变，清空可撤销（仅内存恢复）。
+- 通道管理页加跨列页标题「通道管理」、左分区改「通道列表」；长说明收进默认折叠 Expander；空态 InfoBar 压成两行 +「新建通道」主按钮；右栏说明按组折叠。
+- 清除已保存凭据改 Danger 描边 + 撤销不可恢复 ToolTip；管理员授权改页内 InfoBar +「确认授权」按钮，不新增 ContentDialog；保存按钮改「立即保存」并显示「已保存 HH:MM」2s 状态；所有 Opacity 灰字换 YomoriTextSecondary/Tertiary Token。
+
+### 影响
+
+- 日志级别解析与筛选是只读展示层，不改日志采集/数据源；配置 schema 不变，不新增依赖。
+- 通道页失焦即存沿用现有 `PersistChannelEdits`，按钮只做立即确认；管理员授权的下游流程仍由 VM 既有实现承担，页内不再新增弹窗。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 首页与统计页 UI 重构（2026-12-04）
 
 ### 变更

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -31,6 +32,9 @@ public sealed partial class ChannelsPage : Page
 {
     /// <summary>自检模式（<c>--embed-vm host user pwd</c>）下才允许本页自己挂画面。</summary>
     private readonly bool _selfCheckEmbed;
+
+    /// <summary>「已保存 HH:MM」状态定时收起（字段持有防 GC）。</summary>
+    private DispatcherQueueTimer? _saveStatusTimer;
 
     public ChannelsPage()
     {
@@ -94,6 +98,7 @@ public sealed partial class ChannelsPage : Page
     {
         // 页面卸载后动画回调不能再碰控件
         CancelChannelEditorAnimation();
+        _saveStatusTimer?.Stop();
 
         // 页面切换（Frame.Navigate 每次新建实例）：解除订阅。
         // 内嵌连接归 VM 持有，不受页面生命周期影响。
@@ -643,6 +648,40 @@ public sealed partial class ChannelsPage : Page
     private void OnSaveChannelEdits(object sender, RoutedEventArgs e)
     {
         VM.SaveChannelEdits();
+        SyncChannelChrome();
+        ShowSaveStatus();
+    }
+
+    private void ShowSaveStatus()
+    {
+        _saveStatusTimer?.Stop();
+        SaveStatusText.Text = $"已保存 {DateTime.Now:HH:mm}";
+        SaveStatusText.Visibility = Visibility.Visible;
+        _saveStatusTimer = DispatcherQueue.CreateTimer();
+        _saveStatusTimer.Interval = TimeSpan.FromSeconds(2);
+        _saveStatusTimer.IsRepeating = false;
+        _saveStatusTimer.Tick += (timer, _) =>
+        {
+            timer.Stop();
+            SaveStatusText.Visibility = Visibility.Collapsed;
+        };
+        _saveStatusTimer.Start();
+    }
+
+    /// <summary>
+    /// 页内确认授权入口：不再由本页弹 ContentDialog，沿用 VM 既有的凭据/授权流程。
+    /// 这里只负责把输入交给 VM，结果仍由 ChannelGrantText 就地显示。
+    /// </summary>
+    private void OnConfirmAdminGrant(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(ChannelPasswordInput.Password))
+        {
+            VM.AppendLog("请先输入登录密码，再确认管理员授权。");
+            return;
+        }
+
+        VM.SaveChannelCredential(ChannelPasswordInput.Password);
+        ChannelPasswordInput.Password = string.Empty;
         SyncChannelChrome();
     }
 
