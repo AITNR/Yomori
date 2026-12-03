@@ -1242,6 +1242,16 @@ public sealed partial class TasksPage : Page
     private int _shiftedTarget = -1;
     private DateTimeOffset _dragStartTime;
 
+    // 子任务拖拽会话（与顶层共用 TaskList 的指针捕获与 4px 阈值）
+    private TaskConfig? _dragSubtaskParent;
+    private int _dragSubtaskIndex = -1;
+    private int _subDropIndex = -1;
+    private FrameworkElement? _dragSubtaskRow;
+    private FrameworkElement? _dragTaskContainer;
+    private double _subDragStartY;
+    private DateTimeOffset _subDragStartTime;
+    private List<(SubtaskConfig Item, FrameworkElement Row, double Top, double Height)> _subRows = new();
+
     /// <summary>被「让位」视觉推开的行 → 它身上的位移变换（拖动结束要整批还原）。</summary>
     private readonly Dictionary<FrameworkElement, TranslateTransform> _rowTransforms = new();
 
@@ -1276,6 +1286,177 @@ public sealed partial class TasksPage : Page
         }
     }
 
+    private static FrameworkElement? FindAncestorByTag(DependencyObject? node, string tag)
+    {
+        while (node is FrameworkElement element)
+        {
+            if (element.Tag is string value && string.Equals(value, tag, StringComparison.Ordinal))
+            {
+                return element;
+            }
+
+            node = VisualTreeHelper.GetParent(element);
+        }
+
+        return null;
+    }
+
+    /// <summary>子任务手柄按下：与顶层共用 TaskList 捕获，但走独立的落点计算。</summary>
+    private void OnSubtaskGripPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement grip || grip.DataContext is not SubtaskConfig item)
+        {
+            return;
+        }
+
+        var parent = VM.Tasks.FirstOrDefault(task =>
+            task.Subtasks.Any(step => string.Equals(step.Id, item.Id, StringComparison.Ordinal)));
+        if (parent is null || parent.IsFinishTask || VM.IsRunning)
+        {
+            return;
+        }
+
+        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, item.Id, StringComparison.Ordinal));
+        var row = FindAncestorByTag(grip, "SubtaskRow");
+        var container = TaskList.ContainerFromItem(parent) as FrameworkElement;
+        if (index < 0 || row is null || container is null)
+        {
+            return;
+        }
+
+        _dragSubtaskParent = parent;
+        _dragSubtaskIndex = index;
+        _subDropIndex = index;
+        _dragSubtaskRow = row;
+        _dragTaskContainer = container;
+        _subDragStartY = e.GetCurrentPoint(TaskList).Position.Y;
+        _subDragStartTime = DateTimeOffset.Now;
+        _dragTask = null;
+        _dragActive = false;
+        BuildSubRows(parent, container);
+
+        TaskList.CapturePointer(e.Pointer);
+        _dragPointerId = e.Pointer.PointerId;
+        e.Handled = true;
+    }
+
+    private void BuildSubRows(TaskConfig parent, FrameworkElement container)
+    {
+        _subRows = new List<(SubtaskConfig, FrameworkElement, double, double)>();
+        foreach (var element in FindDescendants<FrameworkElement>(container))
+        {
+            if (element.Tag is not string tag || tag != "SubtaskRow" || element.DataContext is not SubtaskConfig step)
+            {
+                continue;
+            }
+
+            var top = element.TransformToVisual(TaskList).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+            _subRows.Add((step, element, top, element.ActualHeight));
+        }
+
+        // 可视树顺序 = ItemsControl 顺序；保险起见按 Y 排一次。
+        _subRows.Sort((a, b) => a.Item3.CompareTo(b.Item3));
+    }
+
+    private void HandleSubtaskDragMove(PointerRoutedEventArgs e)
+    {
+        if (_dragSubtaskParent is null || _dragSubtaskRow is null)
+        {
+            return;
+        }
+
+        var y = e.GetCurrentPoint(TaskList).Position.Y;
+        if (!_dragActive)
+        {
+            if (Math.Abs(y - _subDragStartY) < 4)
+            {
+                return;
+            }
+
+            _dragActive = true;
+            _dragSubtaskRow.Opacity = 0.4;
+        }
+
+        UpdateSubtaskDropTarget(y);
+        e.Handled = true;
+    }
+
+    private void UpdateSubtaskDropTarget(double y)
+    {
+        if (_dragTaskContainer is null || _subRows.Count == 0)
+        {
+            HideSubtaskDropLine();
+            return;
+        }
+
+        var parentTop = TopOf(_dragTaskContainer);
+        var firstTop = _subRows[0].Top;
+        var lastBottom = _subRows[^1].Top + _subRows[^1].Height;
+        var parentBottom = parentTop + _dragTaskContainer.ActualHeight;
+
+        // 指针不在父行范围内，或落在父行标题区之外的顶层行 → 非法
+        if (y < parentTop || y > parentBottom)
+        {
+            _subDropIndex = -1;
+            HideSubtaskDropLine();
+            return;
+        }
+
+        if (y < firstTop)
+        {
+            // 落在父任务行标题上 = 成为末尾子任务
+            _subDropIndex = _subRows.Count;
+            ShowSubtaskDropLine(lastBottom);
+            return;
+        }
+
+        var insertBefore = _subRows.Count;
+        for (var i = 0; i < _subRows.Count; i++)
+        {
+            if (y < _subRows[i].Top + _subRows[i].Height / 2)
+            {
+                insertBefore = i;
+                break;
+            }
+        }
+
+        _subDropIndex = insertBefore > _dragSubtaskIndex ? insertBefore - 1 : insertBefore;
+        var lineY = insertBefore >= _subRows.Count
+            ? lastBottom
+            : _subRows[insertBefore].Top;
+        ShowSubtaskDropLine(lineY);
+    }
+
+    private void ShowSubtaskDropLine(double y)
+    {
+        DropLine.Margin = new Thickness(1, Math.Max(0, y), 1, 0);
+        DropLine.Visibility = Visibility.Visible;
+    }
+
+    private void HideSubtaskDropLine() => DropLine.Visibility = Visibility.Collapsed;
+
+    private void EndSubtaskDrag(PointerRoutedEventArgs? e)
+    {
+        if (_dragSubtaskRow is not null)
+        {
+            _dragSubtaskRow.Opacity = 1;
+        }
+
+        _dragSubtaskParent = null;
+        _dragSubtaskIndex = -1;
+        _subDropIndex = -1;
+        _dragSubtaskRow = null;
+        _dragTaskContainer = null;
+        _subRows = new List<(SubtaskConfig, FrameworkElement, double, double)>();
+        _dragActive = false;
+        DropLine.Visibility = Visibility.Collapsed;
+
+        if (e is not null)
+        {
+            TaskList.ReleasePointerCapture(e.Pointer);
+        }
+    }
+
     /// <summary>
     /// 抓手按下：抢在 ListViewItem 前面捕获指针。
     ///
@@ -1297,6 +1478,9 @@ public sealed partial class TasksPage : Page
         }
 
         _dragTask = task;
+        _dragSubtaskParent = null;
+        _dragSubtaskIndex = -1;
+        _dragSubtaskRow = null;
         _dragPointerId = e.Pointer.PointerId;
         _dragStartY = e.GetCurrentPoint(TaskList).Position.Y;
         _dragStartTime = DateTimeOffset.Now;
@@ -1318,6 +1502,12 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void OnTaskGripPointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        if (_dragSubtaskParent is not null && e.Pointer.PointerId == _dragPointerId)
+        {
+            HandleSubtaskDragMove(e);
+            return;
+        }
+
         if (_dragTask is null || e.Pointer.PointerId != _dragPointerId)
         {
             return;
@@ -1345,8 +1535,66 @@ public sealed partial class TasksPage : Page
         e.Handled = true;
     }
 
+    private void HandleSubtaskDragRelease(PointerRoutedEventArgs e)
+    {
+        if (_dragSubtaskParent is not { } parent || _dragSubtaskIndex < 0 || _dragSubtaskIndex >= parent.Subtasks.Count)
+        {
+            EndSubtaskDrag(e);
+            return;
+        }
+
+        var index = _dragSubtaskIndex;
+        var target = _subDropIndex;
+        var moved = _dragActive;
+        var elapsed = DateTimeOffset.Now - _subDragStartTime;
+        var item = parent.Subtasks[index];
+
+        EndSubtaskDrag(e);
+
+        if (!moved)
+        {
+            if (elapsed < TimeSpan.FromMilliseconds(300))
+            {
+                if (!ReferenceEquals(VM.SelectedTask, parent))
+                {
+                    VM.SelectedTask = parent;
+                }
+                BeginSubtaskEdit(parent, item, index);
+            }
+            return;
+        }
+
+        // target < 0 = 非法落点（跨父 / 顶层 / 列表外）：回弹，不改集合。
+        if (target < 0 || target == index)
+        {
+            return;
+        }
+
+        var updated = parent.Subtasks.ToList();
+        updated.RemoveAt(index);
+        updated.Insert(Math.Clamp(target, 0, updated.Count), item);
+        if (!VM.TrySaveSubtasks(parent, updated))
+        {
+            ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
+            return;
+        }
+
+        var refreshed = parent.Subtasks.FirstOrDefault(step =>
+            string.Equals(step.Id, item.Id, StringComparison.Ordinal));
+        if (refreshed is not null && _editingSubtaskDraft is not null)
+        {
+            BeginSubtaskEdit(parent, refreshed, target);
+        }
+    }
+
     private void OnTaskGripPointerReleased(object sender, PointerRoutedEventArgs e)
     {
+        if (_dragSubtaskParent is not null && e.Pointer.PointerId == _dragPointerId)
+        {
+            HandleSubtaskDragRelease(e);
+            return;
+        }
+
         if (_dragTask is null || e.Pointer.PointerId != _dragPointerId)
         {
             return;
@@ -1416,7 +1664,11 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void OnDragCaptureLost(object sender, PointerRoutedEventArgs e)
     {
-        if (_dragTask is not null)
+        if (_dragSubtaskParent is not null)
+        {
+            EndSubtaskDrag(null);
+        }
+        else if (_dragTask is not null)
         {
             EndDrag(null);
         }
