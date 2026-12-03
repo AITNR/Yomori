@@ -12,7 +12,7 @@ namespace Yomori.Views;
 
 /// <summary>
 /// 首次启动初始化向导的编排器：精简检测 → 四项检测 → 自动测速 + 解锁（首次 + 3 重试）
-/// → 仅第四项未过时写 INI。状态通过事件抛给 <see cref="InitWizardWindow"/>，控制器不碰任何控件。
+/// → 仅第四项未过时写 INI。状态通过事件抛给 <see cref="InitWizardDialog"/>，控制器不碰任何控件。
 /// </summary>
 /// <remarks>
 /// <para>🔑 线程纪律：所有探测 / 下载 / 解锁都在 <c>Task.Run</c> 里起步（解锁含注册表写入与

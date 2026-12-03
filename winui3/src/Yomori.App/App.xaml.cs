@@ -72,12 +72,12 @@ public partial class App : Application
                 "系统通知注册失败：" + Environment.NewLine + NotificationService.DisabledDetail);
         }
 
-        // 首次启动初始化向导（计划书 winui3/docs/init-wizard-plan-2026-12-03.md）。
+        // 首次启动初始化向导（计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
         // 判据用独立 init-wizard.json（不用 config.json 是否存在：部署路径可能提前生成它，
         // 且强退后 config.json 已落盘会让向导不再弹，与「不可跳过」冲突）。
-        // 延后一拍：等主窗口与首页布局完成再切窗口，避免抢在 InitializeComponent 之前。
+        // 延后一拍：等主窗口与首页布局完成再显示弹窗。
         MainWindow.DispatcherQueue.TryEnqueue(
-            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
             {
                 var state = new InitWizardState(
                     System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
@@ -87,18 +87,20 @@ public partial class App : Application
                     return;
                 }
 
-                ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化窗口。");
-                MainWindow!.AppWindow.Hide();   // 向导期间不显示主窗口（HWND 已建，看门狗不受影响）
-
-                var wizard = new Views.InitWizardWindow();
-                wizard.Completed += () =>
+                ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化弹窗。");
+                // 主窗口照常显示：ContentDialog 自带遮罩压暗背景（计划书 §2.4）
+                var dialog = new Views.InitWizardDialog();
+                dialog.Completed += () =>
                 {
                     // 向导完成：回主窗口并落在首页
                     MainWindow!.Activate();
                     ViewModel.Navigate("home");
                 };
-                wizard.Activate();
-                wizard.Start(ViewModel.Config);
+                dialog.Start(ViewModel.Config);
+                // 所有 ContentDialog 必须走 DialogHelper.ShowAsync（闸门 + 补 XamlRoot + 吞异常）
+                await Helpers.DialogHelper.ShowAsync(dialog);
+                // 关弹窗 = 退出程序（dialog 内部 Closing 已 Exit），正常完成时这里只是兜底
+                MainWindow!.Activate();
             });
     }
 

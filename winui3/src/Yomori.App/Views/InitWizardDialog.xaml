@@ -1,17 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 首次启动初始化向导（2026-12-03，计划书 winui3/docs/init-wizard-plan-2026-12-03.md）。
+<!-- 首次启动初始化向导（2026-12-03，计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
 
-     独立窗口，首次启动弹出，不可跳过（无「跳过 / 取消」按钮，Esc 不响应）。
+     程序内弹窗（ContentDialog），首次启动弹出，不可跳过（无「跳过 / 取消」按钮）。
      5 个步骤页按 Visibility 切换：欢迎 → 杀软提醒 → 检测/解锁 → 补充 INI → 完成。
-     关闭窗口 = 退出程序（不写 completed），下次启动仍弹。
+     首次启动关闭弹窗 = 退出程序（不写 completed），下次启动仍弹；重看模式关弹窗回设置页。
 
-     ⚠️ 所有 UI 更新必须走控制器事件（内部经 DispatcherQueue.TryEnqueue 回本窗口线程），
+     ⚠️ 所有 UI 更新必须走控制器事件（内部经 DispatcherQueue.TryEnqueue 回 UI 线程），
         不要在 Task.Run 续体里直接写控件 —— 跨线程改绑定 = COMException 0x8001010E → 原生 AV。 -->
-<Window
-    x:Class="Yomori.Views.InitWizardWindow"
+<ContentDialog
+    x:Class="Yomori.Views.InitWizardDialog"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:vm="using:Yomori.ViewModels">
+    xmlns:vm="using:Yomori.ViewModels"
+    Title="首次启动初始化"
+    PrimaryButtonText=""
+    CloseButtonText=""
+    DefaultButton="Primary">
 
     <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
           MinWidth="520" MinHeight="460" Padding="0">
@@ -147,4 +151,4 @@
             </Grid>
         </Border>
     </Grid>
-</Window>
+</ContentDialog>

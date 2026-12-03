@@ -11,16 +11,16 @@ using Yomori.Services;
 namespace Yomori.Views;
 
 /// <summary>
-/// 首次启动初始化向导窗口。步骤切换与按钮状态都在这里；异步编排在 <see cref="InitWizardController"/>。
+/// 首次启动初始化向导弹窗（程序内 ContentDialog）。步骤切换与按钮状态都在这里；异步编排在 <see cref="InitWizardController"/>。
 /// </summary>
 /// <remarks>
-/// <para>两种模式：<b>首次启动</b>（不可跳过，关闭键 = 退出程序，完成才写 completed）；
-/// <b>重新观看</b>（设置页进入，每一步都能「跳过」进下一步，不写 completed，关闭键只关窗回设置页）。
+/// <para>两种模式：<b>首次启动</b>（不可跳过，关闭弹窗 = 退出程序，完成才写 completed）；
+/// <b>重新观看</b>（设置页进入，每一步都能「跳过」进下一步，不写 completed，关弹窗回设置页）。
 /// 重看模式第三步照常跑真实检测 / 解锁（用户确认）。</para>
-/// <para>控制器事件经 <see cref="DispatcherQueue.TryEnqueue(Action)"/> 回到本窗口线程，
+/// <para>控制器事件经 <see cref="DispatcherQueue.TryEnqueue(Action)"/> 回到 UI 线程，
 /// 所以这里的事件处理器可以直接写控件 —— 不需要再自己切线程。</para>
 /// </remarks>
-public sealed partial class InitWizardWindow : Window
+public sealed partial class InitWizardDialog : ContentDialog
 {
     private InitWizardController? _controller;
     private AppConfig? _config;
@@ -28,21 +28,25 @@ public sealed partial class InitWizardWindow : Window
     private bool _completing;
     private bool _replay;
 
-    /// <summary>只有点「完成」才触发（关闭键退出程序不触发），App 据此回主窗口。重看模式不触发。</summary>
+    /// <summary>只有点「完成」才触发（关闭弹窗走 Exit，不触发），App 据此回主窗口。重看模式不触发。</summary>
     public event Action? Completed;
 
-    public InitWizardWindow()
+    public InitWizardDialog()
     {
         InitializeComponent();
 
-        // 关闭键行为按模式：首次启动 = 退出程序（不写 completed，下次仍弹）；
-        // 重看 = 只关窗回设置页（用户已经在主程序里，不该把他踢出去）
-        AppWindow.Closing += (_, _) =>
+        // ContentDialog 的 Closing 拦 Esc / 关闭键：
+        // 首次启动 = 退出程序（不写 completed，下次仍弹）；点「完成」与重看模式放行。
+        Closing += (_, args) =>
         {
-            if (!_completing && !_replay)
+            if (_completing || _replay)
             {
-                Application.Current.Exit();
+                return;
             }
+
+            // 留住弹窗避免一闪而过，然后退出整个进程
+            args.Cancel = true;
+            Application.Current.Exit();
         };
     }
 
@@ -55,7 +59,9 @@ public sealed partial class InitWizardWindow : Window
     {
         _config = config;
         _replay = replay;
-        var queue = DispatcherQueue;
+        // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
+        var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
+                    ?? throw new InvalidOperationException("初始化向导必须在 UI 线程 Start。");
         _controller = new InitWizardController(queue, config);
         _controller.StatusChanged += text => StatusText.Text = text;
         _controller.ProgressChanged += (step, total, text) =>
@@ -270,11 +276,11 @@ public sealed partial class InitWizardWindow : Window
             App.ViewModel.AppendLog("[初始化向导] 写 init-wizard.json 失败，下次启动会重新初始化。");
         }
 
-        Close();
+        Hide();
         Completed?.Invoke();
     }
 
-    /// <summary>重看模式关窗：不写 completed、不触发 Completed（回设置页即可）。</summary>
+    /// <summary>重看模式关弹窗：不写 completed、不触发 Completed（回设置页即可）。</summary>
     private void CloseReplay()
     {
         if (_completing)
@@ -284,6 +290,6 @@ public sealed partial class InitWizardWindow : Window
 
         _completing = true;
         _controller?.Cancel();
-        Close();
+        Hide();
     }
 }
