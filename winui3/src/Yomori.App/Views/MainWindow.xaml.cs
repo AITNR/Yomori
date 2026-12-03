@@ -1392,6 +1392,35 @@ public sealed partial class MainWindow : Window
         ApplySideStatusLayout(collapsed);
     }
 
+    private bool _lastRunFocus;
+
+    /// <summary>
+    /// P0-C2：运行态状态栏临时加宽（20%→28%），左边框 2px Accent；空闲恢复。
+    /// 收起态不改变 28 DIP 竖条宽度，只换左边框。
+    /// </summary>
+    private void ApplyRunFocusLayout(bool focus)
+    {
+        if (_lastRunFocus == focus)
+        {
+            return;
+        }
+
+        _lastRunFocus = focus;
+
+        SideStatusPanel.BorderThickness = new Thickness(focus ? 2 : 1, 0, 0, 0);
+        SideStatusPanel.BorderBrush = focus
+            ? (Brush)Application.Current.Resources["YomoriUiAccentBrush"]
+            : (Brush)Application.Current.Resources["YomoriSemanticBorderBrush"];
+
+        if (_sideStatusCollapsed || SideStatusPanel.Parent is not Grid host || host.ColumnDefinitions.Count < 2)
+        {
+            return;
+        }
+
+        host.ColumnDefinitions[0].Width = new GridLength(focus ? 0.72 : 0.81, GridUnitType.Star);
+        host.ColumnDefinitions[1].Width = new GridLength(focus ? 0.28 : 0.19, GridUnitType.Star);
+    }
+
     /// <summary>把状态栏直接摆成某个终态（不带动画）。两套内容各留 Opacity=1。</summary>
     private void ApplySideStatusLayout(bool collapsed)
     {
@@ -1406,7 +1435,8 @@ public sealed partial class MainWindow : Window
         {
             host.ColumnDefinitions[1].Width = collapsed
                 ? new GridLength(SideStatusCollapsedWidth)
-                : new GridLength(0.19, GridUnitType.Star);
+                : new GridLength(_lastRunFocus ? 0.28 : 0.19, GridUnitType.Star);
+            host.ColumnDefinitions[0].Width = new GridLength(_lastRunFocus ? 0.72 : 0.81, GridUnitType.Star);
         }
 
         SideHeaderChevron.Glyph = collapsed ? "\uE76C" : "\uE76B";
@@ -1586,8 +1616,10 @@ public sealed partial class MainWindow : Window
 
         SideStatusValue.Text = statusText;
         SideCurrentTask.Text = taskText;
-        SideProgressText.Text = progressText;
+        SideCurrentTask.FontWeight = vm.IsRunFocus ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
+        SideProgressText.Text = vm.IsRunFocus ? $"{progressText} · {ratio * 100:0}%" : progressText;
         SideElapsedText.Text = elapsedText;
+        ApplyRunFocusLayout(vm.IsRunFocus);
 
         // 收起态 28px 竖条：语义色点 + 同色字形 + 竖排百分比。
         // tone 与展开态的色点取自同一批语义色，绝不互相染色。

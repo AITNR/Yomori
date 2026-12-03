@@ -77,6 +77,7 @@ public sealed partial class TasksPage : Page
         SyncScopeSelection();
         SyncTaskSelection();
         SyncForm();
+        SyncRunFocus();
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
@@ -101,6 +102,11 @@ public sealed partial class TasksPage : Page
 
             case nameof(MainViewModel.IsRunning):
                 SyncForm();
+                break;
+
+            case nameof(MainViewModel.IsRunFocus):
+            case nameof(MainViewModel.CurrentTaskDisplay):
+                SyncRunFocus();
                 break;
         }
     }
@@ -184,7 +190,18 @@ public sealed partial class TasksPage : Page
 
         foreach (var (scope, enabled) in batch)
         {
-            VM.SetScopeEnabled(scope, enabled);
+            try
+            {
+                VM.SetScopeEnabled(scope, enabled);
+            }
+            catch (Exception ex)
+            {
+                // UI 线程同步路径：把这一行的绑定值拨回原值，同时给原因与下一步。
+                scope.Enabled = !enabled;
+                var reason = ex.GetType().Name
+                             + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
+                ShowToggleNotice($"通道开关未能保存：{reason}", "查看日志", () => VM.Navigate("logs"));
+            }
         }
     }
 
@@ -474,6 +491,64 @@ public sealed partial class TasksPage : Page
     }
 
     private void OnBreadcrumbParentClick(object sender, RoutedEventArgs e) => EndSubtaskEdit();
+
+    // ---------------- 键盘排序（Ctrl+↑/↓ 队内，Alt+↑/↓ 子任务内） ----------------
+
+    private void OnTasksPageKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_editingSubtaskDraft is not null)
+        {
+            var alt = Microsoft.UI.Input.InputKeyboardSource
+                .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu)
+                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (alt && (e.Key == Windows.System.VirtualKey.Up || e.Key == Windows.System.VirtualKey.Down))
+            {
+                MoveEditingSubtask(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
+                e.Handled = true;
+            }
+            return;
+        }
+
+        var ctrl = Microsoft.UI.Input.InputKeyboardSource
+            .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (ctrl && (e.Key == Windows.System.VirtualKey.Up || e.Key == Windows.System.VirtualKey.Down))
+        {
+            VM.MoveSelectedTaskInScope(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
+            e.Handled = true;
+        }
+    }
+
+    private void MoveEditingSubtask(int delta)
+    {
+        if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
+        {
+            return;
+        }
+
+        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        var target = index + delta;
+        if (index < 0 || target < 0 || target >= parent.Subtasks.Count)
+        {
+            return;
+        }
+
+        var updated = parent.Subtasks.ToList();
+        var moved = updated[index];
+        updated.RemoveAt(index);
+        updated.Insert(target, moved);
+        if (!VM.TrySaveSubtasks(parent, updated))
+        {
+            ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
+            return;
+        }
+
+        var refreshed = parent.Subtasks.FirstOrDefault(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        if (refreshed is not null)
+        {
+            BeginSubtaskEdit(parent, refreshed, target);
+        }
+    }
 
     // ---------------- InfoBar 宿主：Toggle 错误 / 5s 撤销 ----------------
 
@@ -1048,6 +1123,7 @@ public sealed partial class TasksPage : Page
     private int _dragFrom = -1;
     private int _dropTarget = -1;
     private int _shiftedTarget = -1;
+    private DateTimeOffset _dragStartTime;
 
     /// <summary>被「让位」视觉推开的行 → 它身上的位移变换（拖动结束要整批还原）。</summary>
     private readonly Dictionary<FrameworkElement, TranslateTransform> _rowTransforms = new();
@@ -1057,6 +1133,30 @@ public sealed partial class TasksPage : Page
     /// 表现就是"偶尔动一下、偶尔瞬移"。
     /// </summary>
     private readonly List<Storyboard> _activeAnimations = new();
+
+    private static void SetGripHover(FrameworkElement grip, double opacity)
+    {
+        if (grip.Child is FrameworkElement dots)
+        {
+            dots.Opacity = opacity;
+        }
+    }
+
+    private void OnTaskGripPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement grip)
+        {
+            SetGripHover(grip, 1.0);
+        }
+    }
+
+    private void OnTaskGripPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement grip)
+        {
+            SetGripHover(grip, 0.75);
+        }
+    }
 
     /// <summary>
     /// 抓手按下：抢在 ListViewItem 前面捕获指针。
@@ -1081,6 +1181,7 @@ public sealed partial class TasksPage : Page
         _dragTask = task;
         _dragPointerId = e.Pointer.PointerId;
         _dragStartY = e.GetCurrentPoint(TaskList).Position.Y;
+        _dragStartTime = DateTimeOffset.Now;
         _lastPointerY = _dragStartY;
         _dragFrom = VM.ScopeTasks.IndexOf(task);
         _dropTarget = _dragFrom;
@@ -1136,14 +1237,59 @@ public sealed partial class TasksPage : Page
         var task = _dragTask;
         var moved = _dragActive;
         var target = _dropTarget;
+        var elapsed = DateTimeOffset.Now - _dragStartTime;
+        var channel = moved ? HitTestChannelScope(e) : null;
+        var sourceScopeId = task.ChannelId;
 
         EndDrag(e);
 
         // 松手才排序：一整段拖动只改一次集合
         if (moved)
         {
-            VM.MoveTaskInScopeTo(task, target);
+            if (channel is not null && !VM.IsRunning
+                && !string.Equals(channel.Id, sourceScopeId, StringComparison.OrdinalIgnoreCase))
+            {
+                VM.MoveTaskToScope(task, channel.Id);
+                ShowUndoNotice($"已移到 {channel.Name}", () => VM.MoveTaskToScope(task, sourceScopeId));
+            }
+            else
+            {
+                VM.MoveTaskInScopeTo(task, target);
+            }
         }
+        else if (elapsed < TimeSpan.FromMilliseconds(300))
+        {
+            // 手柄内短按 = 点击选中（<4px 且 <300ms），不重排。
+            TaskList.SelectedItem = task;
+            VM.SelectedTask = task;
+        }
+    }
+
+    /// <summary>指针是否落在某条通道行上（跨通道拖拽的落点）。</summary>
+    private ChannelScope? HitTestChannelScope(PointerRoutedEventArgs e)
+    {
+        var point = e.GetCurrentPoint(ScopeList).Position;
+        if (point.X < 0 || point.Y < 0
+            || point.X > ScopeList.ActualWidth || point.Y > ScopeList.ActualHeight)
+        {
+            return null;
+        }
+
+        for (var i = 0; i < VM.ChannelScopes.Count; i++)
+        {
+            if (ScopeList.ContainerFromIndex(i) is not FrameworkElement row)
+            {
+                continue;
+            }
+
+            var top = row.TransformToVisual(ScopeList).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+            if (point.Y >= top && point.Y <= top + row.ActualHeight)
+            {
+                return VM.ChannelScopes[i];
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1176,7 +1322,7 @@ public sealed partial class TasksPage : Page
 
         _dragTranslate = new TranslateTransform();
         _dragContainer.RenderTransform = _dragTranslate;
-        _dragContainer.Opacity = 0.95;
+        _dragContainer.Opacity = 0.4;
         Canvas.SetZIndex(_dragContainer, 100);
 
         // 位移此刻还是 0，量到的是真实槽位；抓取偏移按它算，之后一路不变量
@@ -1526,6 +1672,59 @@ public sealed partial class TasksPage : Page
         }
 
         ScopeEmptyState.Visibility = VM.ScopeTasks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private bool _followCurrentItem = true;
+
+    private void OnFollowChipChanged(object sender, RoutedEventArgs e)
+        => _followCurrentItem = FollowChip.IsChecked == true;
+
+    /// <summary>
+    /// P0-C2：运行态焦点。只改状态呈现与滚动，不改集合；
+    /// 详情正在输入（TextBox 有焦点）时绝不自动切选中项。
+    /// </summary>
+    private void SyncRunFocus()
+    {
+        var currentName = VM.CurrentTaskDisplay;
+        TaskConfig? current = null;
+        foreach (var task in VM.Tasks)
+        {
+            var isCurrent = VM.IsRunFocus
+                            && !string.IsNullOrWhiteSpace(currentName)
+                            && string.Equals(task.DisplayName, currentName, StringComparison.Ordinal);
+            task.IsCurrent = isCurrent;
+            if (isCurrent)
+            {
+                current = task;
+                task.StatusTone = "Running";
+                task.BadgeText = "运行中";
+            }
+            else if (string.Equals(task.StatusTone, "Running", StringComparison.Ordinal))
+            {
+                task.StatusTone = "Idle";
+                task.BadgeText = "空闲";
+            }
+        }
+
+        if (current is null || !_followCurrentItem)
+        {
+            return;
+        }
+
+        // 详情有未保存编辑（文本框正在输入）时不抢焦点、不切选中项，只让用户点 Chip。
+        if (FocusManager.GetFocusedElement() is TextBox)
+        {
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            TaskList.ScrollIntoView(current);
+            if (!ReferenceEquals(VM.SelectedTask, current) && _followCurrentItem)
+            {
+                VM.SelectedTask = current;
+            }
+        });
     }
 
     private void SyncForm()

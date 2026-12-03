@@ -7,6 +7,26 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页视觉改造 P0-C2（2026-12-03）
+
+### 变更
+
+- 队列行拖动手柄改为自绘六点（2×3、点径 2px、点距 4px），24px 宽热区、悬停提亮、ToolTip「拖动排序（Ctrl+↑/↓）」；沿用现有自定义指针管线，未切 `CanReorderItems` / `CanDrag`。
+- 手柄内位移 <4px 且 <300ms 释放 = 点击选中；≥4px 进入拖拽。拖动中原行 Opacity 0.4，落点线改 2px Accent。
+- 落点：行本体按指针 Y 与中线比较插前/插后；拖到通道行 = 跨通道移动（执行中禁用）+ 5s 撤销 InfoBar；同通道拖到通道行仍按队内排序处理。
+- 键盘排序：Ctrl+↑/↓ 队内（保留），新增 Alt+↑/↓ 子任务内排序（编辑态下），焦点跟随被移动项。
+- 运行态焦点：VM 新增 `IsRunFocus` / `CurrentTaskDisplay`；状态栏左边框 2px Accent、当前任务 500 字重、进度带百分比，展开态栏宽 20%→28%（收起态保持 28 DIP）；队列当前项加 2px Accent 左边条并延后一拍 `ScrollIntoView`，新增「跟随当前项目」Chip；详情有 TextBox 焦点时不自动切选中项。
+- 状态跳变：VM 在 `IsRunning`/面板变化时立即通知 `IsRunFocus`/`CurrentTaskDisplay`；队列行用同一 `StatusTone` 更新 Running/Idle 徽章，不等 1Hz 刷新。
+- 通道行 Toggle 回拨：`FlushScopeToggles` 包 try/catch，`SetScopeEnabled` 抛异常时把 scope.Enabled 拨回原值并弹 `ToggleNoticeBar`（原因 + 查看日志）。
+
+### 影响
+
+- 拖拽仍只走自定义指针逻辑，未启用原生拖放 API；子任务跨层拖拽（提升为父任务）本版不支持。
+- 运行态不自动展开已收起的状态栏；不改执行语义/配置 schema；新增字段全部 `[JsonIgnore]`。
+- 本机 build 仍受 XamlCompiler 安全策略拦截，以 XAML 良构 + CI 云端编译为验证手段。
+
+---
+
 ## 未发布 — 任务编排页视觉改造 P0-C1（2026-12-03）
 
 ### 变更

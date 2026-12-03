@@ -12,7 +12,8 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:helpers="using:Yomori.Helpers"
-    xmlns:models="using:Yomori.Models">
+    xmlns:models="using:Yomori.Models"
+    KeyDown="OnTasksPageKeyDown">
 
     <!-- ⚠️ 别把 MenuFlyout 放进 Page.Resources 并给它 x:Name ——
          XAML 生成的 Connect() 会把具名资源的连接序号与后面控件的错位，
@@ -200,6 +201,15 @@
                         AutomationProperties.Name="下移选中任务">
                     <FontIcon Glyph="&#xE74B;" FontSize="14" />
                 </Button>
+
+                <ToggleButton x:Name="FollowChip"
+                              Content="跟随当前项目"
+                              IsChecked="True"
+                              FontSize="11"
+                              Padding="8,2"
+                              Checked="OnFollowChipChanged"
+                              Unchecked="OnFollowChipChanged"
+                              ToolTipService.ToolTip="运行中自动滚动到当前执行项（不会抢走正在编辑的焦点）" />
             </StackPanel>
 
             <Grid Grid.Row="1">
@@ -235,6 +245,14 @@
                                             HorizontalAlignment="Left"
                                             IsHitTestVisible="False"
                                             Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSelected), Mode=OneWay}" />
+                                    <!-- 当前执行项：额外的 2px Accent 左边条（与选中条可叠加） -->
+                                    <Border Width="2"
+                                            Background="{ThemeResource YomoriUiAccentBrush}"
+                                            CornerRadius="1"
+                                            HorizontalAlignment="Left"
+                                            Margin="0,10,0,10"
+                                            IsHitTestVisible="False"
+                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsCurrent), Mode=OneWay}" />
 
                                     <Grid Padding="8,6" ColumnSpacing="8" MinHeight="48">
                                         <Grid.ColumnDefinitions>
@@ -248,14 +266,42 @@
                                         <!-- 拖动抓手：沿用现有自定义指针管线（P0-C2 再改命中区/锚点）。 -->
                                         <Border Grid.Column="0"
                                                 Tag="TaskGrip"
+                                                Width="24"
                                                 Background="Transparent"
-                                                Padding="2,0,4,0"
+                                                Padding="6,0,6,0"
                                                 VerticalAlignment="Stretch"
-                                                PointerPressed="OnTaskGripPointerPressed">
-                                            <FontIcon Glyph="&#xE76F;" FontSize="14" Opacity="0.45" />
-                                            <ToolTipService.ToolTip>
-                                                <ToolTip Content="按住拖动，调整这条通道内的执行顺序（只影响本通道）。" />
-                                            </ToolTipService.ToolTip>
+                                                PointerPressed="OnTaskGripPointerPressed"
+                                                PointerEntered="OnTaskGripPointerEntered"
+                                                PointerExited="OnTaskGripPointerExited"
+                                                ToolTipService.ToolTip="拖动排序（Ctrl+↑/↓）">
+                                            <!-- 六点手柄：2 列 × 3 行，点径 2px、点距 4px，自绘不依赖字体。 -->
+                                            <Grid Width="8" Height="14"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center"
+                                                  Opacity="0.75"
+                                                  RowSpacing="2" ColumnSpacing="2">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                </Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Ellipse Grid.Row="0" Grid.Column="0" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                                <Ellipse Grid.Row="0" Grid.Column="1" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                                <Ellipse Grid.Row="1" Grid.Column="0" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                                <Ellipse Grid.Row="1" Grid.Column="1" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                                <Ellipse Grid.Row="2" Grid.Column="0" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                                <Ellipse Grid.Row="2" Grid.Column="1" Width="2" Height="2"
+                                                         Fill="{ThemeResource YomoriTextTertiaryBrush}" />
+                                            </Grid>
                                         </Border>
 
                                         <TextBlock Grid.Column="1"
@@ -365,7 +411,7 @@
                         Margin="1,0,1,0"
                         IsHitTestVisible="False"
                         Visibility="Collapsed"
-                        Background="{ThemeResource AccentFillColorDefaultBrush}" />
+                        Background="{ThemeResource YomoriUiAccentBrush}" />
 
                 <Border x:Name="ScopeEmptyState"
                         Padding="16"

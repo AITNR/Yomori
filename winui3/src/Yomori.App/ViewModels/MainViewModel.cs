@@ -783,9 +783,17 @@ public sealed class MainViewModel : ObservableObject
 
                 // 「执行中（N 块并行）」/「已完成」这类聚合文案取决于它
                 RaisePanelChanged();
+                OnPropertyChanged(nameof(IsRunFocus));
+                OnPropertyChanged(nameof(CurrentTaskDisplay));
             }
         }
     }
+
+    /// <summary>P0-C2：运行中且有活动项时，状态栏/详情栏进入运行焦点布局。</summary>
+    public bool IsRunFocus => IsRunning;
+
+    /// <summary>当前执行项的可读名称（状态栏与队列高亮共用同一来源）。</summary>
+    public string CurrentTaskDisplay => PanelCurrentTask;
 
     public bool CanEdit => !IsRunning;
 
@@ -1284,13 +1292,17 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public void MoveSelectedTaskToScope(string targetScopeId)
     {
-        if (SelectedTask is null)
+        if (SelectedTask is { } task)
         {
-            return;
+            MoveTaskToScope(task, targetScopeId);
         }
+    }
 
+    /// <summary>P0-C2：把指定任务改派到目标通道（跨通道拖拽用，不依赖当前选中项）。</summary>
+    public void MoveTaskToScope(TaskConfig task, string targetScopeId)
+    {
         var id = TaskScopePlanner.NormalizeId(targetScopeId);
-        TaskScopePlanner.MoveToScope(Tasks, SelectedTask, id, Config.Rdp.Channels);
+        TaskScopePlanner.MoveToScope(Tasks, task, id, Config.Rdp.Channels);
 
         RefreshChannelScopes();
 
@@ -6811,6 +6823,8 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(PanelAbnormalReason));
         OnPropertyChanged(nameof(PanelAbnormalMoreText));
         OnPropertyChanged(nameof(PanelAbnormalDetail));
+        OnPropertyChanged(nameof(CurrentTaskDisplay));
+        OnPropertyChanged(nameof(IsRunFocus));
     }
 
     /// <summary>是否正在连接 / 等待目标会话。</summary>

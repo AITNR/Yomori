@@ -148,6 +148,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _badgeText = "空闲";
     private bool _togglePending;
     private bool _isSelected;
+    private bool _isCurrent;
 
     /// <summary>运行时状态语义（Idle/Running/...），只给徽章模板取色/取字形用。</summary>
     [JsonIgnore]
@@ -179,6 +180,14 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     {
         get => _isSelected;
         set => SetProperty(ref _isSelected, value);
+    }
+
+    /// <summary>是否正在执行（队列里的 Accent 左边条）。</summary>
+    [JsonIgnore]
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set => SetProperty(ref _isCurrent, value);
     }
 
     [JsonPropertyName("name")]
