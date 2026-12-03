@@ -862,6 +862,14 @@ public sealed class MainViewModel : ObservableObject
         StatRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
     public event EventHandler<int>? ShutdownPromptRequested;
+    public event EventHandler<string>? StopNoticeRequested;
+    public event EventHandler? StopFallbackRequested;
+
+    /// <summary>停止完成/失败时由主窗口转达给任务页（详情栏 InfoBar）。</summary>
+    public void NotifyStopNotice(string message) => StopNoticeRequested?.Invoke(this, message);
+
+    /// <summary>3s 内没有停止回执：任务页显示「重试停止」降级入口。</summary>
+    public void NotifyStopFallback() => StopFallbackRequested?.Invoke(this, EventArgs.Empty);
 
     public event EventHandler<string>? RequestNavigation;
 

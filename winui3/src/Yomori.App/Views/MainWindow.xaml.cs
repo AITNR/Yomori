@@ -1300,17 +1300,90 @@ public sealed partial class MainWindow : Window
     /// <summary>内容区 = 窗口宽 − 导航宽；&lt;920 DIP 且导航展开时自动切 Compact。</summary>
     private void ApplyContentWidthGuard()
     {
-        if (_navPaneCollapsed || _navManuallyExpandedInNarrow || RootGrid.ActualWidth <= 0)
+        if (RootGrid.ActualWidth <= 0)
         {
             return;
         }
 
-        var contentWidth = RootGrid.ActualWidth - 200d;
-        if (contentWidth < 920d)
+        var navWidth = _navPaneCollapsed ? 48d : 200d;
+        var contentWidth = RootGrid.ActualWidth - navWidth;
+
+        if (!_navPaneCollapsed && !_navManuallyExpandedInNarrow && contentWidth < 920d)
         {
             SetNavPaneCollapsed(true, persist: false);
+            navWidth = 48d;
+            contentWidth = RootGrid.ActualWidth - navWidth;
+        }
+
+        // Compact 后仍 <920：进入窄窗降级（通道 Flyout + 底部状态条）。
+        ApplyNarrowLayout(contentWidth < 920d);
+    }
+
+    private bool _isNarrowLayout;
+
+    private void ApplyNarrowLayout(bool narrow)
+    {
+        if (_isNarrowLayout == narrow && BottomStatusStrip.Visibility == (narrow ? Visibility.Visible : Visibility.Collapsed))
+        {
+            return;
+        }
+
+        _isNarrowLayout = narrow;
+        SideStatusPanel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        BottomStatusStrip.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+        CurrentChannelButton.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
+
+        if (narrow && SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1)
+        {
+            host.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+            host.ColumnDefinitions[1].Width = new GridLength(0);
+        }
+        else if (!narrow && SideStatusPanel.Parent is Grid wideHost && wideHost.ColumnDefinitions.Count > 1)
+        {
+            wideHost.ColumnDefinitions[0].Width = new GridLength(_lastRunFocus ? 0.72 : 0.81, GridUnitType.Star);
+            wideHost.ColumnDefinitions[1].Width = _sideStatusCollapsed
+                ? new GridLength(SideStatusCollapsedWidth)
+                : new GridLength(_lastRunFocus ? 0.28 : 0.19, GridUnitType.Star);
+        }
+
+        if (ContentFrame.Content is Views.TasksPage page)
+        {
+            page.SetNarrowLayout(narrow);
+        }
+
+        UpdateCurrentChannelButton();
+    }
+
+    private void UpdateCurrentChannelButton()
+    {
+        var text = $"当前通道：{VM.ScopeOwnerText}  ▾";
+        if (!string.Equals(CurrentChannelButton.Content as string, text, StringComparison.Ordinal))
+        {
+            CurrentChannelButton.Content = text;
         }
     }
+
+    private void OnCurrentChannelFlyoutOpening(object? sender, object e)
+    {
+        CurrentChannelFlyout.Items.Clear();
+        foreach (var scope in VM.ChannelScopes)
+        {
+            var item = new MenuFlyoutItem
+            {
+                Text = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount}）",
+                IsEnabled = scope.CanAddTask,
+            };
+            if (string.Equals(scope.Id, VM.SelectedScope?.Id, StringComparison.Ordinal))
+            {
+                item.Icon = new FontIcon { Glyph = "\uE73E" };
+            }
+            var id = scope.Id;
+            item.Click += (_, _) => VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == id);
+            CurrentChannelFlyout.Items.Add(item);
+        }
+    }
+
+    private void OnBottomStatusStripTapped(object sender, TappedRoutedEventArgs e) => NavigateTo("logs");
 
     private void OnRootGridSizeChanged(object sender, SizeChangedEventArgs e) => ApplyContentWidthGuard();
 
@@ -1412,7 +1485,7 @@ public sealed partial class MainWindow : Window
             ? (Brush)Application.Current.Resources["YomoriUiAccentBrush"]
             : (Brush)Application.Current.Resources["YomoriSemanticBorderBrush"];
 
-        if (_sideStatusCollapsed || SideStatusPanel.Parent is not Grid host || host.ColumnDefinitions.Count < 2)
+        if (_sideStatusCollapsed || _isNarrowLayout || SideStatusPanel.Parent is not Grid host || host.ColumnDefinitions.Count < 2)
         {
             return;
         }
@@ -1431,7 +1504,7 @@ public sealed partial class MainWindow : Window
         SideStatusCollapsed.Opacity = 1;
 
         // 外层网格同步：收起时状态列钉成 28 DIP，余量回流给内容区
-        if (SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1)
+        if (SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1 && !_isNarrowLayout)
         {
             host.ColumnDefinitions[1].Width = collapsed
                 ? new GridLength(SideStatusCollapsedWidth)
@@ -1621,6 +1694,22 @@ public sealed partial class MainWindow : Window
         SideElapsedText.Text = elapsedText;
         ApplyRunFocusLayout(vm.IsRunFocus);
 
+        // 窄窗底部 96px 粘性条与展开态共用同一批状态值。
+        BottomStatusText.Text = statusText;
+        BottomCurrentTask.Text = taskText;
+        BottomPercentText.Text = $"{ratio * 100:0}%";
+        BottomProgressBar.Value = ratio;
+        BottomStatusDot.Fill = (Brush)Application.Current.Resources[
+            vm.IsRunFocus ? "YomoriUiAccentBrush" : anyAbnormal ? "YomoriDangerSemanticBrush" : "YomoriIdleDecorBrush"];
+        BottomStatusStrip.BorderThickness = new Thickness(vm.IsRunFocus ? 3 : 0, 1, 0, 0);
+        BottomStatusStrip.BorderBrush = (Brush)Application.Current.Resources[
+            vm.IsRunFocus ? "YomoriUiAccentBrush" : "YomoriSemanticBorderBrush"];
+
+        if (_isNarrowLayout)
+        {
+            UpdateCurrentChannelButton();
+        }
+
         // 收起态 28px 竖条：语义色点 + 同色字形 + 竖排百分比。
         // tone 与展开态的色点取自同一批语义色，绝不互相染色。
         var tone = ToneFor(anyAbnormal, vm.IsRunning, statusText.Contains("暂停", StringComparison.Ordinal));
@@ -1776,6 +1865,11 @@ public sealed partial class MainWindow : Window
             }
 
             UpdateTrayState();
+
+            if (!VM.IsRunning && _stopPending)
+            {
+                EndStop($"已停止（完成 {VM.PanelProgressText}）");
+            }
 
             // 智能模式：躲进状态栏之后任务跑完了 → 到点自动退出。
             // 只有"仍然躲着"才算数；用户中途把窗口叫回来就不再自动关（见 ScheduleAutoExit）。
@@ -2143,6 +2237,10 @@ public sealed partial class MainWindow : Window
         {
             case "tasks":
                 ContentFrame.Navigate(typeof(Views.TasksPage));
+                if (ContentFrame.Content is Views.TasksPage tasksPage)
+                {
+                    tasksPage.SetNarrowLayout(_isNarrowLayout);
+                }
                 break;
             case "stats":
                 ContentFrame.Navigate(typeof(Views.StatsPage));
@@ -2324,7 +2422,7 @@ public sealed partial class MainWindow : Window
 
     private void OnResumeClicked(object sender, RoutedEventArgs e) => VM.Resume();
 
-    private void OnStopClicked(object sender, RoutedEventArgs e) => VM.Stop();
+    private void OnStopClicked(object sender, RoutedEventArgs e) => BeginStopPending();
 
     private void OnCancelShutdownClicked(object sender, RoutedEventArgs e) => VM.CancelShutdown();
 
@@ -2349,12 +2447,85 @@ public sealed partial class MainWindow : Window
 
     // ---------------- 快捷键：F8 停止 ----------------
 
+    private DispatcherQueueTimer? _stopTimeoutTimer;
+    private bool _stopPending;
+
+    private static bool IsTextEntry(DependencyObject? element) =>
+        element is TextBox or ComboBox or NumberBox or PasswordBox or AutoSuggestBox;
+
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == Windows.System.VirtualKey.F8)
+        if (e.Key != Windows.System.VirtualKey.F8)
+        {
+            return;
+        }
+
+        // 输入控件里 F8 不拦、不停止。
+        if (IsTextEntry(FocusManager.GetFocusedElement() as DependencyObject) || !VM.CanStop)
+        {
+            return;
+        }
+
+        BeginStopPending();
+        e.Handled = true;
+    }
+
+    private void BeginStopPending()
+    {
+        if (!VM.CanStop || _stopPending)
+        {
+            return;
+        }
+
+        _stopPending = true;
+        StopProgress.Visibility = Visibility.Visible;
+        StopButtonText.Text = "停止中…";
+        StopButton.IsEnabled = false;
+
+        _stopTimeoutTimer ??= CreateStopTimeoutTimer();
+        _stopTimeoutTimer.Stop();
+        _stopTimeoutTimer.Start();
+
+        try
         {
             VM.Stop();
-            e.Handled = true;
+        }
+        catch (Exception ex)
+        {
+            var reason = ex.GetType().Name
+                         + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
+            EndStop($"停止失败：{reason}");
         }
     }
+
+    private DispatcherQueueTimer CreateStopTimeoutTimer()
+    {
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(3);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            // 只给降级入口，不伪造强制停止能力。
+            VM.NotifyStopFallback();
+        };
+        return timer;
+    }
+
+    private void EndStop(string message)
+    {
+        _stopPending = false;
+        _stopTimeoutTimer?.Stop();
+        StopProgress.Visibility = Visibility.Collapsed;
+        StopButtonText.Text = "停止执行  F8";
+        StopButton.IsEnabled = VM.CanStop;
+        VM.NotifyStopNotice(message);
+    }
+
+    /// <summary>P1-A：任务页失败 InfoBar 的「展开状态栏」动作（仅用户点击路径）。</summary>
+    public bool IsSideStatusCollapsed => _sideStatusCollapsed;
+
+    public void ExpandSideStatus() => SetSideStatusCollapsed(false, persist: true);
+
+    public void RetryStop() => BeginStopPending();
 }

@@ -55,6 +55,8 @@ public sealed partial class TasksPage : Page
 
         _vmPropertyChanged = OnViewModelPropertyChanged;
         VM.PropertyChanged += _vmPropertyChanged;
+        VM.StopNoticeRequested += OnStopNoticeRequested;
+        VM.StopFallbackRequested += OnStopFallbackRequested;
 
         // 捕获挂在 TaskList 上，移动/松开/捕获丢失都在这一层接：
         // handledEventsToo 是保险（万一 ListViewItem 先抢了指针并标了 Handled，
@@ -71,8 +73,17 @@ public sealed partial class TasksPage : Page
         {
             VM.PropertyChanged -= _vmPropertyChanged;
             VM.PropertyChanged += _vmPropertyChanged;
+            VM.StopNoticeRequested -= OnStopNoticeRequested;
+            VM.StopNoticeRequested += OnStopNoticeRequested;
+            VM.StopFallbackRequested -= OnStopFallbackRequested;
+            VM.StopFallbackRequested += OnStopFallbackRequested;
         };
-        Unloaded += (_, _) => VM.PropertyChanged -= _vmPropertyChanged;
+        Unloaded += (_, _) =>
+        {
+            VM.PropertyChanged -= _vmPropertyChanged;
+            VM.StopNoticeRequested -= OnStopNoticeRequested;
+            VM.StopFallbackRequested -= OnStopFallbackRequested;
+        };
 
         SyncScopeSelection();
         SyncTaskSelection();
@@ -108,10 +119,37 @@ public sealed partial class TasksPage : Page
             case nameof(MainViewModel.CurrentTaskDisplay):
                 SyncRunFocus();
                 break;
+
+            case nameof(MainViewModel.PanelHasAbnormal):
+                if (VM.PanelHasAbnormal && !_failureNoticeShown
+                    && App.MainWindow?.IsSideStatusCollapsed == true)
+                {
+                    _failureNoticeShown = true;
+                    ShowToggleNotice(
+                        string.IsNullOrWhiteSpace(VM.PanelAbnormalReason)
+                            ? "执行失败，详情见运行日志。"
+                            : $"执行失败：{VM.PanelAbnormalReason}",
+                        "展开状态栏",
+                        () => App.MainWindow?.ExpandSideStatus());
+                }
+                else if (!VM.PanelHasAbnormal)
+                {
+                    _failureNoticeShown = false;
+                }
+                break;
         }
     }
 
     public MainViewModel VM => App.ViewModel;
+
+    /// <summary>P1-A：窄窗时通道栏收进顶栏 Flyout，主区队列 40% + 详情 60%。</summary>
+    public void SetNarrowLayout(bool narrow)
+    {
+        ChannelColumn.Width = narrow ? new GridLength(0) : new GridLength(0.24, GridUnitType.Star);
+        ChannelColumn.MinWidth = narrow ? 0 : 150;
+        QueueColumn.Width = new GridLength(narrow ? 0.4 : 0.38, GridUnitType.Star);
+        DetailColumn.Width = new GridLength(narrow ? 0.6 : 0.58, GridUnitType.Star);
+    }
 
     // ---------------- 左：执行通道 ----------------
 
@@ -572,6 +610,28 @@ public sealed partial class TasksPage : Page
     {
         ToggleNoticeBar.IsOpen = false;
         _toggleNoticeAction?.Invoke();
+    }
+
+    private void OnStopNoticeRequested(object? sender, string message)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnStopNoticeRequested(sender, message));
+            return;
+        }
+
+        ShowToggleNotice(message, "知道了", null);
+    }
+
+    private void OnStopFallbackRequested(object? sender, EventArgs e)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnStopFallbackRequested(sender, e));
+            return;
+        }
+
+        ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
     private void ShowUndoNotice(string title, Action undo)
@@ -1676,6 +1736,7 @@ public sealed partial class TasksPage : Page
     }
 
     private bool _followCurrentItem = true;
+    private bool _failureNoticeShown;
 
     private void OnFollowChipChanged(object sender, RoutedEventArgs e)
         => _followCurrentItem = FollowChip.IsChecked == true;

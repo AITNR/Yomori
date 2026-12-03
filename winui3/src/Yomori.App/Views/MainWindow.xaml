@@ -120,6 +120,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
                         <!-- 运行控制栏 -->
@@ -134,6 +135,16 @@
                                 </Grid.ColumnDefinitions>
 
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                                    <DropDownButton x:Name="CurrentChannelButton"
+                                                    Visibility="Collapsed"
+                                                    MinWidth="120"
+                                                    ToolTipService.ToolTip="切换当前通道">
+                                        <DropDownButton.Flyout>
+                                            <MenuFlyout x:Name="CurrentChannelFlyout"
+                                                        Opening="OnCurrentChannelFlyoutOpening"
+                                                        Placement="BottomEdgeAlignedLeft" />
+                                        </DropDownButton.Flyout>
+                                    </DropDownButton>
                                     <Button Content="开始执行"
                                             Style="{StaticResource AccentButtonStyle}"
                                             IsEnabled="{x:Bind VM.CanStart, Mode=OneWay}"
@@ -144,10 +155,18 @@
                                     <Button Content="继续执行"
                                             IsEnabled="{x:Bind VM.IsRunning, Mode=OneWay}"
                                             Click="OnResumeClicked" />
-                                    <Button Content="停止执行  F8"
+                                    <Button x:Name="StopButton"
                                             IsEnabled="{x:Bind VM.CanStop, Mode=OneWay}"
                                             Click="OnStopClicked"
-                                            Style="{StaticResource YomoriDangerOutlineButtonStyle}" />
+                                            Style="{StaticResource YomoriDangerOutlineButtonStyle}">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <ProgressRing x:Name="StopProgress"
+                                                          Width="16" Height="16"
+                                                          IsActive="True"
+                                                          Visibility="Collapsed" />
+                                            <TextBlock x:Name="StopButtonText" Text="停止执行  F8" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
                                     <Button Content="取消关机" Click="OnCancelShutdownClicked" />
                                 </StackPanel>
 
@@ -266,6 +285,42 @@
 
                         <!-- 页面容器 -->
                         <Frame x:Name="ContentFrame" Grid.Row="1" />
+
+                        <!-- P1-A 窄窗降级：底部 96px 粘性执行状态条，点击展开运行日志。 -->
+                        <Border x:Name="BottomStatusStrip"
+                                Grid.Row="2"
+                                Height="96"
+                                Visibility="Collapsed"
+                                Padding="12,8"
+                                Background="{ThemeResource YomoriSurface1Brush}"
+                                BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+                                BorderThickness="0,1,0,0"
+                                Tapped="OnBottomStatusStripTapped"
+                                AutomationProperties.Name="执行状态摘要，点击打开运行日志">
+                            <Grid RowSpacing="4">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Ellipse x:Name="BottomStatusDot" Width="8" Height="8"
+                                             Fill="{ThemeResource YomoriIdleDecorBrush}" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="BottomStatusText" Text="空闲"
+                                               FontSize="14" FontWeight="Medium"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock x:Name="BottomPercentText" Text="0%"
+                                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                                <TextBlock x:Name="BottomCurrentTask" Grid.Row="1"
+                                           Text="－" FontSize="12"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <ProgressBar x:Name="BottomProgressBar" Grid.Row="2"
+                                             Minimum="0" Maximum="1" Value="0" Height="4" />
+                            </Grid>
+                        </Border>
                     </Grid>
 
                     <!-- ===== 右侧执行状态栏（可收起） =====

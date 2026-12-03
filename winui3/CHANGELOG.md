@@ -7,6 +7,24 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页视觉改造 P1-A（2026-12-03）
+
+### 变更
+
+- 窄窗降级：内容区 <920 DIP（切 Compact 后仍不足）时，通道栏收进顶栏「当前通道：X ▾」DropDownButton（Flyout 列出通道、任务数、当前项打勾），主区变队列 40% + 详情 60%，执行状态栏降为底部 96px 粘性条（状态 + 当前项目 + 百分比 + 进度，点击打开运行日志）；运行态底部条加 Accent 左边条。宽窗自动还原四栏。
+- F8 停止时序：TextBox / ComboBox / NumberBox / PasswordBox / AutoSuggestBox 聚焦时不拦截、不停止；有效触发后顶栏停止按钮进入「停止中…」（16px ProgressRing + 禁用），状态栏显示停止中；3s 无回执时任务页详情 InfoBar 给「重试停止」降级入口（不伪造强制停止）；停止完成后 InfoBar 显示「已停止（完成 x/y）」并恢复按钮。
+- 状态栏收起态失败动作：`PanelHasAbnormal` 上升沿且状态栏收起时，竖条 Danger 角标闪一次，同时任务页详情 InfoBar 给「展开状态栏」动作；只有用户点击才调用 `ExpandSideStatus()`，无任何程序化自动展开。
+- 通道行 Toggle 异常回拨（P0-C2 已做）保持。
+
+### 影响
+
+- 窄窗降级只影响布局：通道选择改从顶栏 Flyout 进入，任务与详情仍是同一份数据；不新增配置项。
+- F8 的 200ms 状态与 3s 降级用 `DispatcherQueueTimer` 字段持有；所有控件写入在 UI 线程。
+- 子任务指针拖拽本阶段未实现（仅保留 Alt+↑/↓ 同父排序），边界见交付报告；未改执行语义/配置 schema。
+- 本机 build 仍受 XamlCompiler 安全策略拦截，以 XAML 良构 + CI 云端编译为验证手段。
+
+---
+
 ## 未发布 — 任务编排页视觉改造 P0-C2（2026-12-03）
 
 ### 变更

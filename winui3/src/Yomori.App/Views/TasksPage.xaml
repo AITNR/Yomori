@@ -23,9 +23,9 @@
         <Grid.ColumnDefinitions>
             <!-- P0-B：注意力权重（详情第一焦点 ≥ 通道 2:1），先满足最小可读宽，余量给详情。
                  基准宽窗口（内容区 ≥920 DIP）≈ 152 / 240 / 332，收起面板后余量自动流向详情。 -->
-            <ColumnDefinition Width="0.24*" MinWidth="150" />
-            <ColumnDefinition Width="0.38*" MinWidth="240" />
-            <ColumnDefinition Width="0.58*" MinWidth="360" />
+            <ColumnDefinition x:Name="ChannelColumn" Width="0.24*" MinWidth="150" />
+            <ColumnDefinition x:Name="QueueColumn" Width="0.38*" MinWidth="240" />
+            <ColumnDefinition x:Name="DetailColumn" Width="0.58*" MinWidth="360" />
         </Grid.ColumnDefinitions>
 
         <!-- ===== 左：执行通道 ===== -->
