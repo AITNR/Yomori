@@ -483,7 +483,8 @@
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <TextBlock Text="高级" />
                                     <InfoBadge x:Name="AdvancedErrorBadge"
-                                               Severity="Error"
+                                               Background="{ThemeResource YomoriDangerSemanticBrush}"
+                                               Value="1"
                                                Visibility="Collapsed"
                                                AutomationProperties.Name="高级设置中有错误" />
                                 </StackPanel>
