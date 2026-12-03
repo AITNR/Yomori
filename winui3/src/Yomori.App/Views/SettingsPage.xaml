@@ -40,7 +40,7 @@
 
                 <StackPanel Grid.Row="0" Padding="16,16,12,10" Spacing="2">
                     <TextBlock Text="全局设置" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="按类别查找选项" FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
+                    <TextBlock Text="按类别查找选项" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <!-- 静态 8 项：Tag 即分类键，SettingsPage.xaml.cs 的 ShowSection 按它切面板。 -->
@@ -93,7 +93,11 @@
                     <TextBlock x:Name="SectionTitle" Text="常规" Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock x:Name="SectionSubtitle"
                                Text="程序启动、收尾与界面相关的常用设置。"
-                               FontSize="12" Opacity="0.65" TextWrapping="Wrap" />
+                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                    <TextBlock x:Name="SaveStatusText" FontSize="11"
+                               Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                               Visibility="Collapsed" TextWrapping="NoWrap"
+                               AutomationProperties.LiveSetting="Polite" />
                 </StackPanel>
 
                 <!-- ==================== 分类 1：常规 ==================== -->
@@ -102,7 +106,7 @@
                     <!-- 启动与收尾 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="启动与收尾" FontWeight="SemiBold" />
+                            <TextBlock Text="启动与收尾" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <ToggleSwitch Header="程序启动后自动开始执行任务"
                                           IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}" />
@@ -128,8 +132,6 @@
                             <!-- 连接建立后空闲时回收一次工作集：把"连接期一次性提交、之后不再访问"的
                                  冷页放掉，降低任务管理器里的常驻占用。只动常驻页，提交量不变。 -->
                             <ToggleSwitch Header="空闲时自动回收内存"
-                                          OnContent="已启用"
-                                          OffContent="已禁用"
                                           IsOn="{x:Bind VM.Config.TrimWorkingSetOnIdle, Mode=TwoWay}" />
                         </StackPanel>
                     </Border>
@@ -137,7 +139,7 @@
                     <!-- 界面 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="界面" FontWeight="SemiBold" />
+                            <TextBlock Text="界面" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <ComboBox x:Name="ThemeBox"
                                       Header="主题"
                                       MinWidth="220"
@@ -164,14 +166,14 @@
                                       SelectionChanged="OnBackdropChanged" />
 
                             <StackPanel Spacing="2">
-                                <TextBlock Text="背景不透明度" FontSize="12" Opacity="0.8" />
+                                <TextBlock Text="背景不透明度" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <Slider x:Name="BackdropOpacitySlider"
                                         Minimum="0" Maximum="100"
                                         StepFrequency="1"
                                         TickFrequency="10"
                                         TickPlacement="Outside"
                                         ValueChanged="OnBackdropOpacityChanged" />
-                                <TextBlock x:Name="BackdropOpacityText" FontSize="12" Opacity="0.7" />
+                                <TextBlock x:Name="BackdropOpacityText" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             </StackPanel>
 
                             <TextBlock x:Name="BackdropHintText"
@@ -192,7 +194,7 @@
 
                             <TextBlock Text="收进状态栏后，双击托盘里的Yomori图标可以回到主界面。"
                                        TextWrapping="Wrap"
-                                       Opacity="0.7"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                                        FontSize="12" />
                         </StackPanel>
                     </Border>
@@ -204,7 +206,7 @@
                     <!-- 连接方式 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="连接方式" FontWeight="SemiBold" />
+                            <TextBlock Text="连接方式" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <ComboBox x:Name="ClientModeCombo" Header="连接方式"
                                       DisplayMemberPath="Value"
@@ -215,8 +217,10 @@
                             <ToggleSwitch Header="内嵌模式下在本机播放远端声音"
                                           IsOn="{x:Bind VM.RdpSettings.AudioEnabled, Mode=TwoWay}" />
 
-                            <TextBlock TextWrapping="Wrap" Opacity="0.65" FontSize="12"
-                                       Text="默认「内嵌远程桌面控件」（mstscax），可直接操作；选「内嵌到Yomori窗口（FreeRDP）」时画面显示在多画面页与各通道页；选「独立窗口」时打开 mstsc。改动在下次连接生效。" />
+                            <Expander Header="说明" IsExpanded="False">
+                                <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12"
+                                           Text="默认「内嵌远程桌面控件」（mstscax）；选「内嵌到 Yomori 窗口（FreeRDP）」时画面显示在多画面页与各通道页；选「独立窗口」时打开 mstsc。改动在下次连接生效。" />
+                            </Expander>
 
                             <NumberBox Header="等待目标会话建立的超时（秒）"
                                        Minimum="15"
@@ -231,7 +235,7 @@
                          SyncClientModeSelection / OnClientModeChanged 里切换。 -->
                     <Border x:Name="DecodeCard" Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="画面与解码" FontWeight="SemiBold" />
+                            <TextBlock Text="画面与解码" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <!-- 解码 / 渲染两个下拉的 ItemsSource 在构造函数里显式赋值，不用 x:Bind：
                                  x:Bind 的求值顺序会把 SelectedValue 排在 ItemsSource 之前，
@@ -264,15 +268,17 @@
                                           Header="AVC444 低色度模式（默认开启，降低颜色精度）"
                                           IsOn="{x:Bind VM.RdpSettings.LowChromaAvc444, Mode=OneWay}"
                                           Toggled="OnAvc444LowChromaToggled" />
-                            <TextBlock TextWrapping="Wrap" Opacity="0.65" FontSize="12"
-                                       Text="只影响新建的内嵌连接：协商仍是 AVC444，客户端跳过辅助色度流，彩色细边可能变软，网络流量不变。实测解码耗时约降 5%（整机不可感知）；关掉即回到完整 4:4:4。改完下次连接生效。" />
+                            <Expander Header="说明" IsExpanded="False">
+                                <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12"
+                                           Text="只影响新建的内嵌连接：协商仍是 AVC444，客户端跳过辅助色度流，彩色细边可能变软，网络流量不变。改完下次连接生效。" />
+                            </Expander>
                         </StackPanel>
                     </Border>
 
                     <!-- 会话与账户：这三项原先混在「任务完成后」里，都是远程会话相关，挪回本分类 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="会话与账户" FontWeight="SemiBold" />
+                            <TextBlock Text="会话与账户" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <!-- 自动切回主控会话：目标固定为主控进程自己的 Windows 会话。
                                  只在「本机通道连上」之后执行，一次连接批次最多切一次。 -->
@@ -283,7 +289,7 @@
 
                             <TextBlock Text="本机内嵌通道连上后，把桌面切回本程序所在会话。切换时占着桌面的会话会断开（进程保留）。不随配置导入导出。"
                                        TextWrapping="Wrap"
-                                       Opacity="0.7"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                                        FontSize="12" />
 
                             <!-- UU 远程修复：某些环境下 UU 会连到通道账户的桌面。
@@ -297,7 +303,7 @@
 
                             <TextBlock Text="让 UU 远程连到本程序所在桌面。连接或开始执行后 18 秒自动应用；应用时 UU 投屏进程会重启一次（远控短暂中断）。关闭不撤销已生效的修正。"
                                        TextWrapping="Wrap"
-                                       Opacity="0.7"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                                        FontSize="12" />
 
                             <TextBlock x:Name="UuFixStatusText"
@@ -319,9 +325,9 @@
                 <StackPanel x:Name="Section_notifications" Tag="notifications" Spacing="12" Visibility="Collapsed">
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="通知" FontWeight="SemiBold" />
+                            <TextBlock Text="通知" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <TextBlock Text="通知由本机主控端发出，目标会话里不弹任何通知。"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
 
                             <ToggleSwitch Header="每完成一个任务都发通知（仅本机主控端）"
                                           IsOn="{x:Bind VM.RdpSettings.NotifyOnTaskDone, Mode=TwoWay}"
@@ -347,7 +353,7 @@
                          避开 ComboBox 的 x:Bind 求值顺序坑（选中项排在列表之前，TwoWay 还可能回写空值）。 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="通道预检" FontWeight="SemiBold" />
+                            <TextBlock Text="通道预检" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <ComboBox x:Name="ReadinessChannelCombo"
                                       Header="检查通道"
@@ -367,7 +373,7 @@
                                     <ColumnDefinition Width="120" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="目标会话：" Opacity="0.7" />
+                                <TextBlock Grid.Column="0" Text="目标会话：" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <TextBlock Grid.Column="1" Text="{x:Bind VM.ChannelSessionSummary, Mode=OneWay}" TextWrapping="Wrap" />
                             </Grid>
 
@@ -376,7 +382,7 @@
                                     <ColumnDefinition Width="120" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="代理状态：" Opacity="0.7" />
+                                <TextBlock Grid.Column="0" Text="代理状态：" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <TextBlock Grid.Column="1" Text="{x:Bind VM.ChannelAgentStatusText, Mode=OneWay}" TextWrapping="Wrap" />
                             </Grid>
 
@@ -393,7 +399,7 @@
                                  两句互相打架的话。回执由 RefreshChannelReadiness 负责清空。 -->
                             <TextBlock Text="{x:Bind VM.ChannelAgentActionText, Mode=OneWay}"
                                        TextWrapping="Wrap"
-                                       Opacity="0.75" />
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                         </StackPanel>
                     </Border>
 
@@ -403,22 +409,54 @@
                          宁可明确摆出「还没接」，也不要留一个点了没反应的按钮。 -->
                     <Border x:Name="RdpUnlockCard" Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="远程桌面解锁（RDP）" FontWeight="SemiBold" />
-                            <TextBlock TextWrapping="Wrap" FontSize="12" Opacity="0.7"
-                                       Text="让本机支持多账户同时远程连接。当前仅只读检测：服务配置、会话、termsrv.dll 版本与 rdpwrap.ini，不改系统、不下载文件。" />
+                            <TextBlock Text="远程桌面解锁（RDP）" Style="{StaticResource YomoriGroupTitleStyle}" />
+                            <Expander Header="说明" IsExpanded="False">
+                                <StackPanel Spacing="6">
+                                    <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12"
+                                               Text="让本机支持多账户同时远程连接。当前仅只读检测：服务配置、会话、termsrv.dll 版本与 rdpwrap.ini，不改系统、不下载文件。" />
+                                    <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" FontSize="12"
+                                               Text="解锁＝装组件并改配置；还原注册表＝只回滚本功能改过的键值；卸载＝调用官方卸载器。三者不能同时运行。" />
+                                    <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" FontSize="12"
+                                               Text="组件来自 sebaxakerhtc/rdpwrap（Apache-2.0），不随包分发载荷、不改 termsrv.dll、不做注入；可能被安全软件误报。" />
+                                </StackPanel>
+                            </Expander>
 
                             <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button x:Name="RdpUnlockButton" Content="解锁 RDP" Click="OnRdpUnlock" />
-                                <Button x:Name="RdpUninstallButton" Content="卸载 RDP 解锁" Click="OnRdpUninstall" IsEnabled="False" />
-                                <Button x:Name="RdpRestoreRegistryButton" Content="还原注册表" Click="OnRdpRestoreRegistry" IsEnabled="False" />
+                                <Button x:Name="RdpUnlockButton" Content="解锁 RDP" Click="OnRdpUnlock"
+                                        BorderBrush="{StaticResource YomoriDangerBrush}"
+                                        Foreground="{StaticResource YomoriDangerBrush}"
+                                        Background="Transparent" BorderThickness="1" />
+                                <Button x:Name="RdpUninstallButton" Content="卸载 RDP 解锁" Click="OnRdpUninstall" IsEnabled="False"
+                                        BorderBrush="{StaticResource YomoriDangerBrush}"
+                                        Foreground="{StaticResource YomoriDangerBrush}"
+                                        Background="Transparent" BorderThickness="1" />
+                                <Button x:Name="RdpRestoreRegistryButton" Content="还原注册表" Click="OnRdpRestoreRegistry" IsEnabled="False"
+                                        BorderBrush="{StaticResource YomoriDangerBrush}"
+                                        Foreground="{StaticResource YomoriDangerBrush}"
+                                        Background="Transparent" BorderThickness="1" />
                             </StackPanel>
 
-                            <TextBlock TextWrapping="Wrap" FontSize="12" Opacity="0.55"
-                                       Text="解锁＝装组件并改配置；还原注册表＝只回滚本功能改过的键值；卸载＝调用官方卸载器。三者不能同时运行。" />
-
-                            <!-- 来源与许可说明（计划书 §9：外部下载资产不随包分发，但仍要交代来源与风险） -->
-                            <TextBlock TextWrapping="Wrap" FontSize="12" Opacity="0.55"
-                                       Text="组件来自 sebaxakerhtc/rdpwrap（Apache-2.0）。不随包分发载荷、不改 termsrv.dll、不做注入；安装器按需从官方 Releases 下载并校验。可能被安全软件误报，不做规避。" />
+                            <InfoBar x:Name="RdpUnlockConfirmBar" Severity="Warning" IsClosable="True" IsOpen="False"
+                                     Title="确认解锁 RDP" Message="将安装组件并修改本机服务配置，操作不可自动回退。">
+                                <InfoBar.ActionButton>
+                                    <Button Content="确认授权" Click="OnRdpUnlock"
+                                            IsEnabled="{Binding ElementName=RdpUnlockButton, Path=IsEnabled}" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
+                            <InfoBar x:Name="RdpUninstallConfirmBar" Severity="Warning" IsClosable="True" IsOpen="False"
+                                     Title="确认卸载 RDP 解锁" Message="将调用官方卸载器移除本功能安装的组件。">
+                                <InfoBar.ActionButton>
+                                    <Button Content="确认卸载" Click="OnRdpUninstall"
+                                            IsEnabled="{Binding ElementName=RdpUninstallButton, Path=IsEnabled}" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
+                            <InfoBar x:Name="RdpRestoreConfirmBar" Severity="Warning" IsClosable="True" IsOpen="False"
+                                     Title="确认还原注册表" Message="只回滚本功能改过的键值，其他系统设置保持不变。">
+                                <InfoBar.ActionButton>
+                                    <Button Content="确认还原" Click="OnRdpRestoreRegistry"
+                                            IsEnabled="{Binding ElementName=RdpRestoreRegistryButton, Path=IsEnabled}" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
 
                             <InfoBar x:Name="RdpResultBar" IsOpen="False" IsClosable="True" />
 
@@ -433,15 +471,19 @@
                             </StackPanel>
 
                             <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button x:Name="RdpRedetectButton" Content="重新检测" Click="OnRdpRedetect" />
+                                <Button x:Name="RdpRedetectButton" Content="重新检测" Click="OnRdpRedetect"
+                                        Style="{StaticResource AccentButtonStyle}" />
                                 <Button x:Name="RdpDiagnoseButton" Content="查看诊断" Click="OnRdpDiagnose" IsEnabled="False" />
-                                <Button Content="打开排查教程" Click="OnRdpTutorial"
-                                        ToolTipService.ToolTip="一键解锁反复失败时的手动兜底方案：第三方 RDP Wrapper 手动安装教程" />
-                                <Button x:Name="RdpBackupButton" Content="历史备份" Click="OnRdpBackups" />
-                                <Button x:Name="RdpPickInstallerButton" Content="指定安装包" Click="OnRdpPickInstaller"
-                                        ToolTipService.ToolTip="网络拿不到 GitHub 附件时，用浏览器手动下载 RDPW_Installer.exe 后在这里选中它" />
-                                <Button x:Name="RdpPickIniButton" Content="指定 INI" Click="OnRdpPickIni"
-                                        ToolTipService.ToolTip="粘贴 rdpwrap issues 里针对本机系统版本的补丁段；程序按段名合并写入 rdpwrap.ini，版本对得上才重启服务" />
+                                <DropDownButton Content="更多排查 ▾" Height="32">
+                                    <DropDownButton.Flyout>
+                                        <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                                            <MenuFlyoutItem Text="打开排查教程" Click="OnRdpTutorial" />
+                                            <MenuFlyoutItem x:Name="RdpBackupButton" Text="历史备份" Click="OnRdpBackups" />
+                                            <MenuFlyoutItem x:Name="RdpPickInstallerButton" Text="指定安装包" Click="OnRdpPickInstaller" />
+                                            <MenuFlyoutItem x:Name="RdpPickIniButton" Text="指定 INI" Click="OnRdpPickIni" />
+                                        </MenuFlyout>
+                                    </DropDownButton.Flyout>
+                                </DropDownButton>
                             </StackPanel>
 
                             <!-- 四行检测结果由 SettingsPage.xaml.cs 直接填入 StackPanel：
@@ -456,7 +498,7 @@
                             </StackPanel>
 
                             <TextBlock x:Name="RdpProbeDetailText"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.65"
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                                        IsTextSelectionEnabled="True" />
 
                             <!-- 操作反馈（复制诊断、检测完成等）留在这里，别只往运行日志页写 -->
@@ -473,15 +515,15 @@
 
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="版本与更新" FontWeight="SemiBold" />
+                            <TextBlock Text="版本与更新" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <!-- 版本号从程序集信息版本里取（CI 传 -p:Version=），
                                  不是写死的字面量 —— 见 SettingsPage.xaml.cs 的 RefreshVersionText -->
                             <TextBlock x:Name="VersionText"
-                                       FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                       FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap"
                                        IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="VersionDetailText"
-                                       FontSize="12" Opacity="0.55" TextWrapping="Wrap" />
+                                       FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" TextWrapping="Wrap" />
 
                             <!-- 启动时的更新行为 + 下载代理。
                                  两个下拉都不绑 SelectedValue（由代码在 RefreshUpdateOptions 里摆好）——
@@ -517,7 +559,7 @@
                                          Visibility="Collapsed"
                                          LostFocus="OnUpdateProxyUrlLostFocus" />
                                 <TextBlock x:Name="UpdateProxyUrlHint"
-                                           TextWrapping="Wrap" FontSize="12" Opacity="0.6"
+                                           TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                                            Visibility="Collapsed" />
                             </StackPanel>
 
@@ -563,7 +605,7 @@
                             </InfoBar>
 
                             <TextBlock Text="只读一次 GitHub 发布信息，不下载、不改文件。装新版请点「前往下载」。"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -574,24 +616,24 @@
                     <!-- 配置文件 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="配置文件" FontWeight="SemiBold" />
+                            <TextBlock Text="配置文件" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <Button Content="导出配置" Click="OnExport" />
                                 <Button Content="导入配置" Click="OnImport" />
                             </StackPanel>
                             <TextBlock Text="导入只会覆盖任务列表；自动关机、开机自启动、截图开关等本机设置保持不变。"
-                                       FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
+                                       FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
 
                     <!-- 外部脚本日志：每个通道每天一个文件，超过份数自动清理 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="外部脚本日志" FontWeight="SemiBold" />
+                            <TextBlock Text="外部脚本日志" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <TextBlock Text="脚本自身输出的日志，按通道分目录、每天一份。目标会话写在 %ProgramData%\Yomori\agent\external_logs，本地写在程序目录 external_logs。"
-                                       TextWrapping="Wrap" Opacity="0.7" FontSize="12" />
+                                       TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12" />
                             <TextBlock Text="只归档 INFO 及以上，TRACE/DEBUG 不入文件（体积约减四分之三）。需要完整明细时设 YOMORI_EXTERNAL_LOG_VERBOSE=1。"
-                                       TextWrapping="Wrap" Opacity="0.7" FontSize="12" />
+                                       TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12" />
 
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
@@ -613,7 +655,7 @@
                             </StackPanel>
 
                             <TextBlock x:Name="ExternalLogInfoText"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
 
                             <!-- 操作反馈必须留在本页。
                                  原来「查看占用」「清理超出的」只往「运行日志」页追加一行，
@@ -640,7 +682,7 @@
                     <!-- 目录 -->
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="目录" FontWeight="SemiBold" />
+                            <TextBlock Text="目录" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <Button Content="打开配置目录" Click="OnOpenConfigFolder" />
                                 <Button Content="打开日志目录" Click="OnOpenLogFolder" />
@@ -650,13 +692,13 @@
                     </Border>
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="8">
-                            <TextBlock Text="故障诊断" FontWeight="SemiBold" />
+                            <TextBlock Text="故障诊断" Style="{StaticResource YomoriGroupTitleStyle}" />
                             <TextBlock Text="导出最近 48 小时的进程、故障和连接事件摘要，以及同时间窗内的小型故障转储（dumps/ 目录）。仅保存到本地，不上传；转储可能含敏感内存片段，转发前请确认，不含日志原文、完整配置、截图或外部脚本日志。"
-                                       TextWrapping="Wrap" Opacity="0.7" />
+                                       TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             <Button x:Name="ExportDiagnosticButton" Content="导出诊断包" Click="OnExportDiagnostic" />
                             <ToggleSwitch x:Name="HangDumpToggle" Header="本次运行启用故障转储" Toggled="OnHangDumpToggled" />
                             <TextBlock Text="捕获可观测的致命异常，或在窗口持续无响应约 90 秒后保存小型转储。仅保存在本机，可能含内存片段；转储会随诊断包导出（dumps/ 目录），转发前请确认。测试版构建默认开启、正式版默认关闭，手动开关只作用于本次运行，重启后回到对应默认值。"
-                                       TextWrapping="Wrap" Opacity="0.7" />
+                                       TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             <TextBlock x:Name="HangDumpStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             <TextBlock x:Name="DiagnosticExportStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                         </StackPanel>
@@ -667,7 +709,7 @@
                 <StackPanel x:Name="Section_developer" Tag="developer" Spacing="12" Visibility="Collapsed">
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="开发者" FontWeight="SemiBold" />
+                            <TextBlock Text="开发者" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <!-- ⚠️ OneWay + Toggled 里落盘，**不能**写成 TwoWay：
                                  TwoWay 下 x:Bind 会自己把值写回 Config，"用户拨动"和"绑定回写"
@@ -679,7 +721,7 @@
                                           IsOn="{x:Bind VM.Config.DeveloperMode, Mode=OneWay}"
                                           Toggled="OnDeveloperModeToggled" />
 
-                            <TextBlock TextWrapping="Wrap" FontSize="12" Opacity="0.6"
+                            <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                                        Text="开启后运行日志页显示 [embed] 诊断行。关闭只影响页面显示，日志文件始终完整保留。" />
 
                             <!-- GitHub 访问令牌：从「远程桌面解锁」区挪到这里（2026-10-26）——
@@ -697,8 +739,8 @@
                                     <Button x:Name="GitHubTokenSaveButton" Content="保存并验证" Click="OnSaveGitHubToken" />
                                     <Button x:Name="GitHubTokenClearButton" Content="清除" Click="OnClearGitHubToken" />
                                 </StackPanel>
-                                <TextBlock x:Name="GitHubTokenState" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
-                                <TextBlock TextWrapping="Wrap" FontSize="12" Opacity="0.55"
+                                <TextBlock x:Name="GitHubTokenState" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                                            Text="提高 GitHub 接口配额（60 → 5000 次/小时）。检查更新（含每次启动时的自动检查）与远程桌面解锁都会带上它；只需公开仓库只读权限，令牌存凭据管理器，界面只显示首尾各 4 位。" />
                             </StackPanel>
                         </StackPanel>
@@ -709,16 +751,16 @@
                 <StackPanel x:Name="Section_about" Tag="about" Spacing="12" Visibility="Collapsed">
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="关于" FontWeight="SemiBold" />
+                            <TextBlock Text="关于" Style="{StaticResource YomoriGroupTitleStyle}" />
 
                             <!-- 重新观看首次启动初始化向导：每一步都能跳过，不写完成标记、不改配置。
                                  与旧引导的「手动重看」一样是一次性动作，按约定用按钮而非 ToggleSwitch。 -->
                             <Button Content="重新观看引导" Click="OnRestartOnboarding" />
 
                             <TextBlock Text="Yomori —— 让每日清体力变得更省心。"
-                                       TextWrapping="Wrap" Opacity="0.8" />
+                                       TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             <TextBlock Text="本程序不提供任何游戏内自动化逻辑，只负责把已有脚本按预设顺序稳定地跑完。"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <HyperlinkButton Content="联系作者" NavigateUri="https://space.bilibili.com/627260829" />
                                 <HyperlinkButton Content="GitHub" NavigateUri="https://github.com/AITNR/Yomori" />
@@ -741,7 +783,7 @@
                                  声明，这一项才是本程序的许可 —— 两者混在一起时，用户会以为 GPL 只覆盖
                                  别人那部分。 -->
                             <TextBlock Text="以 GPL-3.0 发布，全文与源码见上方链接。"
-                                       TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                                       TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -7,6 +7,22 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 设置与向导页 UI 重构（2026-12-04）
+
+### 变更
+
+- 设置页所有 Opacity 灰字换 YomoriTextSecondary/Tertiary Token；组标题统一 YomoriGroupTitleStyle（14/500）；去除 ToggleSwitch 的 OnContent/OffContent 文字。
+- 长说明（连接方式、AVC444、RDP 解锁）收进默认折叠 Expander「说明」；RDP 排查按钮收敛为「重新检测」+「更多排查 ▾」DropDownButton；RDP 解锁/卸载/还原改 Danger 描边，页内 inline InfoBar 给「确认授权/确认卸载/确认还原」按钮，不新增弹窗。
+- 关键设置落盘后顶部 inline「已保存 HH:MM」2s；RDP 结果条严重度沿用 Success/Warning/Error 映射。
+- 首次启动向导标题改 YomoriColumnTitleStyle（16/500），副标题 Secondary + Polite；新增 5 步进度条（欢迎/杀软/检测/INI/完成，Accent 当前 / Success+E73E 已完成 / Surface2+F138 未完成）；INI 错误改 Danger #FF6B6B + E711 图标 + ≤2 行；配置背景选纯色时 Root 用 #1C1C1E 实色，其余保留 Acrylic；CloseHint 改 Tertiary Token，按钮右对齐 ≥32。
+
+### 影响
+
+- 不改配置 schema、不改执行/解锁/检测业务逻辑、不新增依赖；危险操作确认从弹窗改 inline。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 日志与通道管理页 UI 重构（2026-12-04）
 
 ### 变更

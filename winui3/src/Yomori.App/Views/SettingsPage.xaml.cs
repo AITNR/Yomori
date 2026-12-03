@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -21,6 +22,7 @@ public sealed partial class SettingsPage : Page
 {
     private bool _syncing;
     private CancellationTokenSource? _themeHintCts;
+    private DispatcherQueueTimer? _saveStatusTimer;
 
     /// <summary>上一次「检查更新」的结果，用来决定「前往下载」按钮指哪儿。</summary>
     private GitHubRelease? _latestRelease;
@@ -404,6 +406,22 @@ public sealed partial class SettingsPage : Page
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
+    private void ShowSaveStatus()
+    {
+        _saveStatusTimer?.Stop();
+        SaveStatusText.Text = $"已保存 {DateTime.Now:HH:mm}";
+        SaveStatusText.Visibility = Visibility.Visible;
+        _saveStatusTimer = DispatcherQueue.CreateTimer();
+        _saveStatusTimer.Interval = TimeSpan.FromSeconds(2);
+        _saveStatusTimer.IsRepeating = false;
+        _saveStatusTimer.Tick += (timer, _) =>
+        {
+            timer.Stop();
+            SaveStatusText.Visibility = Visibility.Collapsed;
+        };
+        _saveStatusTimer.Start();
+    }
+
     private void OnShutdownDelayChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (_syncing)
@@ -412,6 +430,7 @@ public sealed partial class SettingsPage : Page
         }
 
         VM.Config.ShutdownDelaySeconds = (int)Math.Round(double.IsNaN(args.NewValue) ? 60 : args.NewValue);
+        ShowSaveStatus();
     }
 
     /// <summary>
@@ -433,6 +452,7 @@ public sealed partial class SettingsPage : Page
 
         VM.Config.Backdrop = item.Key;
         ApplyBackdropAndPersist();
+        ShowSaveStatus();
     }
 
     /// <summary>离散选择模式：改完立刻落盘（跟主题、关闭行为这些一致）。</summary>
@@ -526,6 +546,7 @@ public sealed partial class SettingsPage : Page
             VM.SaveConfig();
 
             ShowThemeHint($"已切换到「{item.Value}」。");
+            ShowSaveStatus();
         }
         finally
         {
@@ -1224,6 +1245,7 @@ public sealed partial class SettingsPage : Page
         }
 
         VM.SaveCloseAction(item.Key);
+        ShowSaveStatus();
     }
 
     /// <summary>切更新渠道：落盘 + 收起上一次的结果（那份结果是按旧渠道查的，留着会误导）。</summary>

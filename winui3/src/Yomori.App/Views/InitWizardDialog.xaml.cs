@@ -4,6 +4,8 @@ using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.System;
 using Yomori.Models;
 using Yomori.Services;
@@ -28,12 +30,22 @@ public sealed partial class InitWizardDialog : ContentDialog
     private bool _completing;
     private bool _replay;
 
+    private readonly Ellipse[] _stepDots;
+    private readonly FontIcon[] _stepChecks;
+    private readonly TextBlock[] _stepLabels;
+    private readonly Rectangle[] _stepLines;
+
     /// <summary>只有点「完成」才触发（关闭弹窗走 Exit，不触发），App 据此回主窗口。重看模式不触发。</summary>
     public event Action? Completed;
 
     public InitWizardDialog()
     {
         InitializeComponent();
+
+        _stepDots = new[] { WizardStepDot0, WizardStepDot1, WizardStepDot2, WizardStepDot3, WizardStepDot4 };
+        _stepChecks = new[] { WizardStepCheck0, WizardStepCheck1, WizardStepCheck2, WizardStepCheck3, WizardStepCheck4 };
+        _stepLabels = new[] { WizardStepLabel0, WizardStepLabel1, WizardStepLabel2, WizardStepLabel3, WizardStepLabel4 };
+        _stepLines = new[] { WizardStepLine0, WizardStepLine1, WizardStepLine2, WizardStepLine3 };
 
         // 欢迎页 logo：unpackaged 运行时 XAML 的 ms-appx 取不到 exe 同级 assets，
         // 必须像 MainWindow 标题栏那样走绝对路径。缺图不阻止启动。
@@ -75,6 +87,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         _config = config;
         _replay = replay;
+        ApplyBackdropPreference();
         // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
         var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
                     ?? throw new InvalidOperationException("初始化向导必须在 UI 线程 Start。");
@@ -95,18 +108,66 @@ public sealed partial class InitWizardDialog : ContentDialog
                     ? ""
                     : "；版本字符串：" + snapshot.TermsrvVersionText);
             IniErrorText.Text = "";
+            IniErrorRow.Visibility = Visibility.Collapsed;
             ShowStep(InitWizardPlan.IniId);
         };
         _controller.Failed += (title, reasons) => ShowFailure(title, reasons);
-        _controller.IniRejected += message => IniErrorText.Text = message;
+        _controller.IniRejected += message =>
+        {
+            IniErrorText.Text = message;
+            IniErrorRow.Visibility = string.IsNullOrWhiteSpace(message) ? Visibility.Collapsed : Visibility.Visible;
+        };
 
         ShowStep(InitWizardPlan.WelcomeId);
         // 检测链只在用户真正走到第三页时才启动（欢迎页不能提前跑）
     }
 
+    // ---- 进度条与背景 ----
+
+    private void ApplyBackdropPreference()
+    {
+        if (_config?.Backdrop == WindowBackdrops.Solid)
+        {
+            Root.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E));
+        }
+    }
+
+    private void UpdateStepBar(string step)
+    {
+        var index = step switch
+        {
+            InitWizardPlan.WelcomeId => 0,
+            InitWizardPlan.AntivirusId => 1,
+            InitWizardPlan.DetectId => 2,
+            InitWizardPlan.IniId => 3,
+            InitWizardPlan.DoneId => 4,
+            _ => -1,
+        };
+
+        var accent = (Brush)Application.Current.Resources["YomoriUiAccentBrush"];
+        var success = (Brush)Application.Current.Resources["YomoriSuccessBrush"];
+        var idle = (Brush)Application.Current.Resources["YomoriSurface2Brush"];
+        var primary = (Brush)Application.Current.Resources["YomoriTextPrimaryBrush"];
+        var tertiary = (Brush)Application.Current.Resources["YomoriTextTertiaryBrush"];
+
+        for (var i = 0; i < _stepDots.Length; i++)
+        {
+            var done = index >= 0 && i < index;
+            var active = index == i;
+            _stepDots[i].Fill = done ? success : active ? accent : idle;
+            _stepChecks[i].Visibility = done ? Visibility.Visible : Visibility.Collapsed;
+            _stepLabels[i].Foreground = done || active ? primary : tertiary;
+            if (i < _stepLines.Length)
+            {
+                _stepLines[i].Fill = index >= 0 && i < index ? success : idle;
+            }
+        }
+    }
+
     // ---- 步骤切换 ----
     private void ShowStep(string step)
     {
+        UpdateStepBar(step);
         PageWelcome.Visibility = step == InitWizardPlan.WelcomeId ? Visibility.Visible : Visibility.Collapsed;
         PageAntivirus.Visibility = step == InitWizardPlan.AntivirusId ? Visibility.Visible : Visibility.Collapsed;
         PageDetect.Visibility = step == InitWizardPlan.DetectId ? Visibility.Visible : Visibility.Collapsed;
@@ -160,6 +221,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         PageIni.Visibility = Visibility.Collapsed;
         PageDone.Visibility = Visibility.Collapsed;
         PageFailure.Visibility = Visibility.Visible;
+        UpdateStepBar("failure");
         FailureTitle.Text = string.IsNullOrEmpty(title) ? InitWizardPlan.FailureTitle : title;
         FailureReasons.Text = string.Join(Environment.NewLine, reasons);
         SubtitleText.Text = "初始化未完成";
@@ -244,6 +306,7 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         IniSubmitButton.IsEnabled = false;
         IniErrorText.Text = "";
+        IniErrorRow.Visibility = Visibility.Collapsed;
         _ = SubmitIniThenRestoreAsync();
     }
 

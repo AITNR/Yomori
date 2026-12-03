@@ -39,10 +39,78 @@
             <StackPanel Spacing="4" HorizontalAlignment="Center">
                 <TextBlock x:Name="TitleText" Text="欢迎使用 Yomori"
                            HorizontalAlignment="Center" TextAlignment="Center"
-                           Style="{StaticResource SubtitleTextBlockStyle}" />
+                           Style="{StaticResource YomoriColumnTitleStyle}" />
                 <TextBlock x:Name="SubtitleText" Text="首次启动初始化"
                            HorizontalAlignment="Center" TextAlignment="Center"
-                           FontSize="12" Opacity="0.6" />
+                           FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                           AutomationProperties.LiveSetting="Polite" />
+
+                <!-- 五步进度条：圆点 20 + 连线 2px + 步名 11。由 ShowStep 统一驱动。 -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4" Margin="0,6,0,0">
+                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
+                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
+                            <Ellipse x:Name="WizardStepDot0" Fill="{StaticResource YomoriSurface2Brush}" />
+                            <FontIcon x:Name="WizardStepCheck0" Glyph="&#xE73E;" FontSize="12"
+                                      Visibility="Collapsed" Foreground="White"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:Name="WizardStepLabel0" Text="欢迎" FontSize="11"
+                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                    <Rectangle x:Name="WizardStepLine0" Width="28" Height="2" VerticalAlignment="Center"
+                               Fill="{StaticResource YomoriSurface2Brush}" />
+                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
+                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
+                            <Ellipse x:Name="WizardStepDot1" Fill="{StaticResource YomoriSurface2Brush}" />
+                            <FontIcon x:Name="WizardStepCheck1" Glyph="&#xE73E;" FontSize="12"
+                                      Visibility="Collapsed" Foreground="White"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:Name="WizardStepLabel1" Text="杀软" FontSize="11"
+                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                    <Rectangle x:Name="WizardStepLine1" Width="28" Height="2" VerticalAlignment="Center"
+                               Fill="{StaticResource YomoriSurface2Brush}" />
+                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
+                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
+                            <Ellipse x:Name="WizardStepDot2" Fill="{StaticResource YomoriSurface2Brush}" />
+                            <FontIcon x:Name="WizardStepCheck2" Glyph="&#xE73E;" FontSize="12"
+                                      Visibility="Collapsed" Foreground="White"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:Name="WizardStepLabel2" Text="检测" FontSize="11"
+                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                    <Rectangle x:Name="WizardStepLine2" Width="28" Height="2" VerticalAlignment="Center"
+                               Fill="{StaticResource YomoriSurface2Brush}" />
+                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
+                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
+                            <Ellipse x:Name="WizardStepDot3" Fill="{StaticResource YomoriSurface2Brush}" />
+                            <FontIcon x:Name="WizardStepCheck3" Glyph="&#xE73E;" FontSize="12"
+                                      Visibility="Collapsed" Foreground="White"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:Name="WizardStepLabel3" Text="INI" FontSize="11"
+                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                    <Rectangle x:Name="WizardStepLine3" Width="28" Height="2" VerticalAlignment="Center"
+                               Fill="{StaticResource YomoriSurface2Brush}" />
+                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
+                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
+                            <Ellipse x:Name="WizardStepDot4" Fill="{StaticResource YomoriSurface2Brush}" />
+                            <FontIcon x:Name="WizardStepCheck4" Glyph="&#xE73E;" FontSize="12"
+                                      Visibility="Collapsed" Foreground="White"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                        <TextBlock x:Name="WizardStepLabel4" Text="完成" FontSize="11"
+                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                   HorizontalAlignment="Center" />
+                    </StackPanel>
+                </StackPanel>
             </StackPanel>
         </Border>
 
@@ -61,9 +129,9 @@
                                HorizontalAlignment="Center" TextAlignment="Center"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。"
-                               TextWrapping="Wrap" TextAlignment="Center" Opacity="0.85" />
+                               TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <TextBlock Text="首次启动会自动完成一次初始化：检查远程桌面环境，必要时自动下载组件并解锁，让通道连接一步到位。"
-                               TextWrapping="Wrap" TextAlignment="Center" Opacity="0.7" />
+                               TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                 </StackPanel>
 
                 <!-- ===== 步骤 2：杀软提醒 ===== -->
@@ -71,13 +139,13 @@
                     <TextBlock Text="先处理杀毒软件"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="在进入下一步之前，请关闭 Windows 安全中心或其他杀毒软件的实时防护；如果弹出拦截通知，请选择放行。"
-                               TextWrapping="Wrap" Opacity="0.85" />
+                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <ToggleSwitch x:Name="AntivirusConfirm"
                                   Header="我已关闭或已设置为放行杀毒软件"
                                   IsOn="False"
                                   Toggled="OnAntivirusToggled" />
                     <TextBlock Text="不勾选就不能进入下一步：解锁需要下载组件并修改系统服务，被拦截会直接失败。"
-                               TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>
 
                 <!-- ===== 步骤 3：检测 / 解锁 ===== -->
@@ -90,9 +158,9 @@
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock x:Name="NodeText" Text=""
-                               TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <TextBlock x:Name="ProgressText" Text=""
-                               TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>
 
                 <!-- ===== 步骤 3.5：输入 INI ===== -->
@@ -107,13 +175,18 @@
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock Text="本机 rdpwrap.ini 没有覆盖上面的版本。点「获取 ini」打开 issues，找到与你系统版本对应的补丁段，整段复制到下面。"
-                               TextWrapping="Wrap" Opacity="0.8" />
+                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <TextBox x:Name="IniBox" AcceptsReturn="True" TextWrapping="Wrap"
                              MinHeight="180" MaxHeight="320"
                              PlaceholderText="粘贴 [10.0.xxxx.xxxx] 补丁段及其下面的键值行"
                              ScrollViewer.VerticalScrollBarVisibility="Auto" />
-                    <TextBlock x:Name="IniErrorText" Text="" Foreground="OrangeRed"
-                               TextWrapping="Wrap" FontSize="12" />
+                    <StackPanel Orientation="Horizontal" Spacing="6" Visibility="Collapsed"
+                                x:Name="IniErrorRow">
+                        <FontIcon Glyph="&#xE711;" FontSize="14" VerticalAlignment="Center"
+                                  Foreground="#FFFF6B6B" />
+                        <TextBlock x:Name="IniErrorText" Text="" Foreground="#FFFF6B6B"
+                                   TextWrapping="Wrap" FontSize="12" MaxLines="2" />
+                    </StackPanel>
                     <Button x:Name="IniSubmitButton" Content="提交并继续"
                             Click="OnSubmitIniClick" />
                 </StackPanel>
@@ -123,9 +196,9 @@
                     <TextBlock Text="初始化完成"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="远程桌面解锁已就绪。"
-                               TextWrapping="Wrap" Opacity="0.85" />
+                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <TextBlock Text="你可以到「通道管理」添加通道，到「任务执行」编排任务。"
-                               TextWrapping="Wrap" Opacity="0.8" />
+                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>
 
                 <!-- ===== 原因页：精简 / 重试耗尽 / 不可恢复失败 ===== -->
@@ -133,14 +206,14 @@
                     <TextBlock x:Name="FailureTitle" Text="初始化未完成"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock x:Name="FailureIntro" Text="远程桌面解锁未能完成，可以按下面的原因检查后重试。"
-                               TextWrapping="Wrap" Opacity="0.8" />
+                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <Border Padding="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" CornerRadius="4">
                         <TextBlock x:Name="FailureReasons" Text=""
-                                   TextWrapping="Wrap" FontSize="12" Opacity="0.85" />
+                                   TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     </Border>
                     <TextBlock Text="关闭窗口将退出程序，下次启动会重新初始化。"
-                               TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <Button x:Name="RetryButton" Content="重试初始化" Click="OnRetryClick" />
                 </StackPanel>
 
@@ -154,7 +227,7 @@
             <Grid>
                 <TextBlock x:Name="CloseHintText"
                            Text="关闭窗口将退出程序，下次启动会重新初始化。"
-                           TextWrapping="Wrap" FontSize="11" Opacity="0.55"
+                           TextWrapping="Wrap" FontSize="11" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                            VerticalAlignment="Center" Margin="0,0,12,0" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
                     <!-- 仅「重新观看引导」模式显示：每一步都能跳过，进了下一步；最后一步跳过关窗 -->
