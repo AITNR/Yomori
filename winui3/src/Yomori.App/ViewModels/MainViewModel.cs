@@ -3566,6 +3566,12 @@ public sealed class MainViewModel : ObservableObject
     private string _channelGrantText = string.Empty;
 
     /// <summary>
+    /// 通道预检的请求序号。快速切通道时只有最后一次探测能落地，
+    /// 避免先发后至的旧结论盖掉新通道的显示。
+    /// </summary>
+    private int _readinessRequestSeq;
+
+    /// <summary>
     /// 本机账户授权按「机器 + 账户」串行（计划书 §6）：同一账户被多条通道复用时，
     /// 后到的那次等前一次做完，然后查到"已是管理员"就不再重复弹框/记账。
     /// 单机单用户场景，一把信号量足够，不必按账户分桶。
@@ -3737,10 +3743,19 @@ public sealed class MainViewModel : ObservableObject
     /// 选中通道的预检。与全局 <see cref="RefreshRdpReadiness"/> 的区别：参数全部来自该通道，
     /// 结果的文案分开存，避免两条通道互相覆盖。
     /// </summary>
+    /// <remarks>
+    /// 探测里有 <c>net user</c> / <c>schtasks /query</c> 这些外部进程，还有 WTS 会话枚举与
+    /// 凭据管理器读取，同步跑在 UI 线程会把切页卡住约一秒（2026-12-03 实测）。
+    /// 这里只做轻量的回执清空与参数快照，重活丢线程池，结果用 <see cref="_dispatcher"/> 搬回
+    /// UI 线程再写属性 —— 与设置页的 RefreshRdpSectionAsync 同一条纪律。
+    /// <para>并发保护：<see cref="_readinessRequestSeq"/> 让快速切通道时只有最后一次探测能落地。</para>
+    /// </remarks>
     public void RefreshChannelReadiness()
     {
         // 实时判据要盖掉上一次的动作回执：不清的话卡片会同时出现
         // 「尚未部署会话代理」和「会话代理已部署（需注销重连）」两句互相打架的话。
+        // 这段留在调用线程同步执行 —— 部署代理那类调用点紧接着写回执（见 DeployChannelAgent）
+        // 才不会被异步探测的结果盖掉。
         ChannelAgentActionText = string.Empty;
 
         var channel = _selectedChannel;
@@ -3755,12 +3770,66 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // 桥目录可能刚被改过，检查前确保它存在（目录按目标账户派生）
-        RdpBridge.For(RdpChannelPaths.Resolve(channel.BridgePath, channel.User)).EnsureDirectory();
+        // 参数在 UI 线程取快照：后台不能读用户正在编辑的通道字段。
+        var seq = ++_readinessRequestSeq;
+        var channelId = channel.Id;
+        var host = channel.Host;
+        var user = channel.User;
+        var credentialSaved = channel.CredentialSaved;
+        var bridgePath = channel.BridgePath;
 
-        var readiness = RdpSessionService.CheckReadiness(
-            channel.Host, channel.User, channel.CredentialSaved, channel.BridgePath);
+        _ = ProbeAndApplyChannelReadinessAsync(
+            seq, channelId, channel, host, user, credentialSaved, bridgePath);
+    }
 
+    private async Task ProbeAndApplyChannelReadinessAsync(
+        int seq, string channelId, RdpChannel channel,
+        string host, string user, bool credentialSaved, string? bridgePath)
+    {
+        try
+        {
+            var (readiness, session) = await Task.Run(() =>
+            {
+                // 桥目录可能刚被改过，检查前确保它存在（目录按目标账户派生）
+                RdpBridge.For(RdpChannelPaths.Resolve(bridgePath, user)).EnsureDirectory();
+
+                var result = RdpSessionService.CheckReadiness(host, user, credentialSaved, bridgePath);
+                var found = result.IsLocal ? RdpSessionService.FindSession(user) : null;
+                return (result, found);
+            });
+
+            // ⚠️ await 之后不保证回到 UI 线程（工程铁律），必须显式投递。
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!IsCurrentReadinessRequest(seq, channelId)) return;
+                ApplyChannelReadiness(channel, readiness, session);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[通道预检] 探测失败（{channelId}）：{ex.GetType().Name}: {ex.Message}");
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!IsCurrentReadinessRequest(seq, channelId)) return;
+                ChannelReadinessText = "预检失败，请点「重新检查」重试。";
+                ChannelSessionSummary = "－";
+                ChannelAgentStatusText = "－";
+                ChannelCredentialText = "－";
+                ChannelGrantText = CurrentChannelGrantText(channelId);
+            });
+        }
+    }
+
+    private bool IsCurrentReadinessRequest(int seq, string channelId) =>
+        seq == _readinessRequestSeq
+        && string.Equals(_selectedChannel?.Id, channelId, StringComparison.Ordinal);
+
+    private string CurrentChannelGrantText(string channelId) =>
+        _channelGrantTexts.TryGetValue(channelId, out var text) ? text : "－";
+
+    private void ApplyChannelReadiness(
+        RdpChannel channel, RdpReadiness readiness, RdpSessionInfo? session)
+    {
         var notes = new List<string>();
         if (readiness.EditionNote.Length > 0)
         {
@@ -3771,7 +3840,6 @@ public sealed class MainViewModel : ObservableObject
 
         if (readiness.IsLocal)
         {
-            var session = RdpSessionService.FindSession(channel.User);
             ChannelSessionSummary = session is null
                 ? "目标账户当前没有会话"
                 : $"会话 {session.Id} · {session.UserName} · {session.StateText}";
@@ -3787,9 +3855,7 @@ public sealed class MainViewModel : ObservableObject
 
         ChannelAgentStatusText = DescribeAgentStatus(readiness);
         ChannelCredentialText = readiness.CredentialSaved ? "已保存" : "未保存";
-        ChannelGrantText = _channelGrantTexts.TryGetValue(channel.Id, out var grantText)
-            ? grantText
-            : "－";
+        ChannelGrantText = CurrentChannelGrantText(channel.Id);
 
         channel.CredentialSaved = readiness.CredentialSaved;
         OnPropertyChanged(nameof(ChannelResolutionKey));

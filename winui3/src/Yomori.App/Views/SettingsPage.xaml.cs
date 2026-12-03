@@ -54,6 +54,9 @@ public sealed partial class SettingsPage : Page
 
     /// <summary>页面是否已经卸载。卸载之后不能再往控件上写（会摸到失效元素）。</summary>
     private bool _unloaded;
+
+    /// <summary>外部日志占用统计的请求序号。连改「最多保留」时只让最后一次结果落地。</summary>
+    private int _externalLogUsageSeq;
     private bool _syncingClientMode;
 
     /// <summary>
@@ -993,11 +996,35 @@ public sealed partial class SettingsPage : Page
             _syncing = false;
         }
 
-        var usage = ExternalLogStore.GetUsage();
-        ExternalLogInfoText.Text = usage.FileCount == 0
-            ? "还没有外部日志文件。任务跑起来、并且任务上配了外部日志路径之后，这里会显示占用。"
-              + "（占用统计与清理同时覆盖两处：本机执行的那份，以及目标账户会话里代理写的那份。）"
-            : $"共 {usage.FileCount} 份，占用 {usage.TotalText}。每通道每天一份，超出 {VM.Config.ExternalLogKeepFiles} 份的会在启动时自动清理。";
+        // 占用统计要遍历两处日志目录（本机 + 目标账户会话），同步扫会拖住切页。
+        // 丢线程池，结果用 RunOnUi 搬回界面线程；序号防连改时旧结果盖新结果。
+        var seq = ++_externalLogUsageSeq;
+        var keepFiles = VM.Config.ExternalLogKeepFiles;
+        var queue = DispatcherQueue;
+        _ = RefreshExternalLogUsageAsync(seq, keepFiles, queue);
+    }
+
+    private async Task RefreshExternalLogUsageAsync(
+        int seq, int keepFiles, Microsoft.UI.Dispatching.DispatcherQueue? queue)
+    {
+        try
+        {
+            var usage = await Task.Run(ExternalLogStore.GetUsage);
+            if (seq != _externalLogUsageSeq || _unloaded) return;
+
+            RunOnUi(queue, () =>
+            {
+                if (seq != _externalLogUsageSeq || _unloaded) return;
+                ExternalLogInfoText.Text = usage.FileCount == 0
+                    ? "还没有外部日志文件。任务跑起来、并且任务上配了外部日志路径之后，这里会显示占用。"
+                      + "（占用统计与清理同时覆盖两处：本机执行的那份，以及目标账户会话里代理写的那份。）"
+                    : $"共 {usage.FileCount} 份，占用 {usage.TotalText}。每通道每天一份，超出 {keepFiles} 份的会在启动时自动清理。";
+            });
+        }
+        catch
+        {
+            // 扫目录失败就保留上一次的显示，不打断设置页
+        }
     }
 
     /// <summary>改「最多保留」—— 只落盘，清理交给启动流程或手动按钮。</summary>
