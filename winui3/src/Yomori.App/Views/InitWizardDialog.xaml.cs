@@ -35,6 +35,22 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         InitializeComponent();
 
+        // 欢迎页 logo：unpackaged 运行时 XAML 的 ms-appx 取不到 exe 同级 assets，
+        // 必须像 MainWindow 标题栏那样走绝对路径。缺图不阻止启动。
+        try
+        {
+            var logoPath = System.IO.Path.Combine(AppPaths.AssetsDir, "logo.png");
+            if (System.IO.File.Exists(logoPath))
+            {
+                WelcomeLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(
+                    new Uri(logoPath, UriKind.Absolute));
+            }
+        }
+        catch
+        {
+            // 图标缺失不应阻止向导
+        }
+
         // ContentDialog 的 Closing 拦 Esc / 关闭键：
         // 首次启动 = 退出程序（不写 completed，下次仍弹）；点「完成」与重看模式放行。
         Closing += (_, args) =>

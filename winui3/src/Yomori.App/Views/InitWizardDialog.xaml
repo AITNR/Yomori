@@ -41,7 +41,13 @@
 
                 <!-- ===== 步骤 1：欢迎 ===== -->
                 <StackPanel x:Name="PageWelcome" Spacing="14">
+                    <!-- logo 走代码加载（AssetsDir/logo.png）：unpackaged 运行时 ms-appx 取不到 exe 同级目录 -->
+                    <Image x:Name="WelcomeLogo"
+                           Width="96" Height="96"
+                           HorizontalAlignment="Center"
+                           Stretch="Uniform" />
                     <TextBlock Text="欢迎使用 Yomori"
+                               HorizontalAlignment="Center"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。"
                                TextWrapping="Wrap" Opacity="0.85" />
