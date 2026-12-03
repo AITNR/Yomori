@@ -1136,7 +1136,8 @@ public sealed partial class TasksPage : Page
 
     private static void SetGripHover(FrameworkElement grip, double opacity)
     {
-        if (grip.Child is FrameworkElement dots)
+        // 手柄外层是 Border（TasksPage.xaml 里 Tag="TaskGrip"），Child 只在 Border 等类型上。
+        if (grip is Border { Child: FrameworkElement dots })
         {
             dots.Opacity = opacity;
         }
