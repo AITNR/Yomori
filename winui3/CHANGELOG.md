@@ -7,6 +7,24 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页动效与主题跟随（2026-12-03）
+
+### 变更
+
+- 子任务缩进收紧：容器 `Margin="24,0,0,3"`、内层 `Padding="0,2,0,2"`，左侧 1px 连接线仍包住整段；子任务手柄保留 24px 热区。
+- 父行折叠按钮移到 ToggleSwitch 右侧（24×24、间距 6px），仍在最右；E70D/E70E + `IsSubtaskExpanded`。
+- 子任务展开/收起动画：180ms Opacity + TranslateY(-6→0)，CubicEase EaseOut；收起完成后 Collapsed；Storyboard 字段持有、先 Stop 再播；`UISettings.AnimationsEnabled == false` 时直接切换。
+- 详情切换动画：选中任务/进入或退出子任务编辑时，内容 Opacity 0→1 + TranslateX 8→0，180ms；切换后 `ChangeView(0,0,null)` 回顶；字段编辑不播。
+- 主题跟随：内容区 Grid 背景改 Transparent；新增 `YomoriSurface1TranslucentBrush`（#D9242428），`YomoriCardStyle`/`YomoriTaskCardStyle` 与窄窗底部状态条改用半透明，Mica/Acrylic 可透出；设置变更仍走 `ApplyBackdrop()`。
+
+### 影响
+
+- 动画仅在 UI 线程、只改 RenderTransform/Opacity，不触发布局；尊重系统减少动画设置。
+- 纯色模式下卡片叠在 RootGrid 深色底上，视觉与之前一致；配置 schema 不变。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准；动画观感需真机确认。
+
+---
+
 ## 未发布 — 任务编排页真机反馈修复（2026-12-03）
 
 ### 变更

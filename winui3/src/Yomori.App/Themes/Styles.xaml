@@ -35,7 +35,7 @@
 
     <!-- 卡片：Fluent 圆角 + 轻量投影 -->
     <Style x:Key="YomoriCardStyle" TargetType="Border">
-        <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+        <Setter Property="Background" Value="{ThemeResource YomoriSurface1TranslucentBrush}" />
         <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{StaticResource OverlayCornerRadius}" />
@@ -98,6 +98,8 @@
     <SolidColorBrush x:Key="YomoriNavBrush" Color="{ThemeResource YomoriNavColor}" />
     <SolidColorBrush x:Key="YomoriPageBrush" Color="{ThemeResource YomoriPageColor}" />
     <SolidColorBrush x:Key="YomoriSurface1Brush" Color="{ThemeResource YomoriSurface1Color}" />
+    <!-- 85% 不透明卡片底：Mica/Acrylic 可从卡片后透出，纯色模式下叠在深色底上视觉一致。 -->
+    <SolidColorBrush x:Key="YomoriSurface1TranslucentBrush" Color="#D9242428" />
     <SolidColorBrush x:Key="YomoriSurface2Brush" Color="{ThemeResource YomoriSurface2Color}" />
     <SolidColorBrush x:Key="YomoriSurface3Brush" Color="{ThemeResource YomoriSurface3Color}" />
     <SolidColorBrush x:Key="YomoriSemanticBorderBrush" Color="{ThemeResource YomoriSemanticBorderColor}" />
@@ -194,9 +196,9 @@
         <Setter Property="CornerRadius" Value="4" />
     </Style>
 
-    <!-- 数据卡片：不透明表面，无壁纸穿透 -->
+    <!-- 数据卡片：半透明表面，允许 Mica/Acrylic 从后面透出 -->
     <Style x:Key="YomoriTaskCardStyle" TargetType="Border">
-        <Setter Property="Background" Value="{ThemeResource YomoriSurface1Brush}" />
+        <Setter Property="Background" Value="{ThemeResource YomoriSurface1TranslucentBrush}" />
         <Setter Property="BorderBrush" Value="{ThemeResource YomoriSemanticBorderBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="8" />

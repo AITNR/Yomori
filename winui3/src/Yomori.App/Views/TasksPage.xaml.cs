@@ -371,6 +371,7 @@ public sealed partial class TasksPage : Page
         BreadcrumbParentButton.Content = parent.DisplayName;
         BreadcrumbSubtaskText.Text = $"子任务 {Math.Max(1, index + 1)}";
         _ = FocusSubtaskNameAsync();
+        PlayDetailTransition();
     }
 
     private async Task FocusSubtaskNameAsync()
@@ -394,6 +395,7 @@ public sealed partial class TasksPage : Page
         BreadcrumbBar.Visibility = Visibility.Collapsed;
         DetailTitle.Text = "任务详情";
         SyncForm();
+        PlayDetailTransition();
     }
 
     private void CommitSubtaskEditor()
@@ -1260,6 +1262,9 @@ public sealed partial class TasksPage : Page
     /// 表现就是"偶尔动一下、偶尔瞬移"。
     /// </summary>
     private readonly List<Storyboard> _activeAnimations = new();
+    private Storyboard? _detailStoryboard;
+    private Storyboard? _subtaskBodyStoryboard;
+    private readonly Windows.UI.ViewManagement.UISettings _uiSettings = new();
 
     private static void SetGripHover(FrameworkElement grip, double opacity)
     {
@@ -1986,6 +1991,49 @@ public sealed partial class TasksPage : Page
         // 换选中项即离开子任务编辑态（同一个父任务下也退出，避免表单串台）。
         ClearSubtaskEditState();
         VM.SelectedTask = TaskList.SelectedItem as TaskConfig;
+        PlayDetailTransition();
+    }
+
+    /// <summary>P1 动效：只在选中项切换时播，字段编辑不播。</summary>
+    private void PlayDetailTransition()
+    {
+        _detailStoryboard?.Stop();
+
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            DetailContent.Opacity = 1;
+            DetailTranslate.X = 0;
+            return;
+        }
+
+        DetailContent.Opacity = 0;
+        DetailTranslate.X = 8;
+
+        var storyboard = new Storyboard();
+        var opacity = new DoubleAnimation
+        {
+            To = 1,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(opacity, DetailContent);
+        Storyboard.SetTargetProperty(opacity, "Opacity");
+
+        var slide = new DoubleAnimation
+        {
+            To = 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(slide, DetailTranslate);
+        Storyboard.SetTargetProperty(slide, "X");
+
+        storyboard.Children.Add(opacity);
+        storyboard.Children.Add(slide);
+        _detailStoryboard = storyboard;
+        storyboard.Begin();
+
+        DispatcherQueue.TryEnqueue(() => DetailScrollViewer.ChangeView(0, 0, null));
     }
 
     private void ClearSubtaskEditState()
@@ -2353,9 +2401,27 @@ public sealed partial class TasksPage : Page
         AdvancedModifiedDot.Visibility = modified ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void OnSubtaskBodyLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Border body || body.DataContext is not TaskConfig task)
+        {
+            return;
+        }
+
+        if (body.RenderTransform is not TranslateTransform transform)
+        {
+            transform = new TranslateTransform();
+            body.RenderTransform = transform;
+        }
+
+        transform.Y = 0;
+        body.Opacity = 1;
+        body.Visibility = task.IsSubtaskExpanded ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void OnToggleSubtaskList(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: TaskConfig task } || !task.HasSubtasks)
+        if (sender is not FrameworkElement { DataContext: TaskConfig task } button || !task.HasSubtasks)
         {
             return;
         }
@@ -2369,6 +2435,74 @@ public sealed partial class TasksPage : Page
         {
             _expanderMemory[task] = state with { Subtask = task.IsSubtaskExpanded };
         }
+
+        var container = TaskList.ContainerFromItem(task) as FrameworkElement;
+        var body = container is null
+            ? null
+            : FindDescendants<Border>(container).FirstOrDefault(element =>
+                element.Tag is string tag && tag == "SubtaskBody");
+        if (body is not null)
+        {
+            AnimateSubtaskBody(body, task.IsSubtaskExpanded);
+        }
+    }
+
+    private void AnimateSubtaskBody(Border body, bool expanded)
+    {
+        _subtaskBodyStoryboard?.Stop();
+
+        if (body.RenderTransform is not TranslateTransform transform)
+        {
+            transform = new TranslateTransform();
+            body.RenderTransform = transform;
+        }
+
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            transform.Y = 0;
+            body.Opacity = expanded ? 1 : 0;
+            body.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            return;
+        }
+
+        body.Visibility = Visibility.Visible;
+        body.Opacity = expanded ? 0 : 1;
+        transform.Y = expanded ? -6 : 0;
+
+        var storyboard = new Storyboard();
+        var opacity = new DoubleAnimation
+        {
+            To = expanded ? 1 : 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(opacity, body);
+        Storyboard.SetTargetProperty(opacity, "Opacity");
+
+        var slide = new DoubleAnimation
+        {
+            To = expanded ? 0 : -6,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(slide, transform);
+        Storyboard.SetTargetProperty(slide, "Y");
+
+        storyboard.Children.Add(opacity);
+        storyboard.Children.Add(slide);
+        if (!expanded)
+        {
+            storyboard.Completed += (_, _) =>
+            {
+                if (body.DataContext is TaskConfig { IsSubtaskExpanded: false })
+                {
+                    body.Visibility = Visibility.Collapsed;
+                }
+            };
+        }
+
+        _subtaskBodyStoryboard = storyboard;
+        storyboard.Begin();
     }
 
     private void OnDetailExpanderChanged(object sender, object e)

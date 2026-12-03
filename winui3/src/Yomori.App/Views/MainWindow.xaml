@@ -101,7 +101,7 @@
             </NavigationView.FooterMenuItems>
 
             <NavigationView.Content>
-                <Grid Background="{ThemeResource YomoriPageBrush}">
+                <Grid Background="Transparent">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="0.81*" />
                         <ColumnDefinition Width="Auto" />
@@ -288,7 +288,7 @@
                                 Height="96"
                                 Visibility="Collapsed"
                                 Padding="12,8"
-                                Background="{ThemeResource YomoriSurface1Brush}"
+                                Background="{ThemeResource YomoriSurface1TranslucentBrush}"
                                 BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
                                 BorderThickness="0,1,0,0"
                                 Tapped="OnBottomStatusStripTapped"
