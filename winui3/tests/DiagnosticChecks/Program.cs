@@ -63,7 +63,10 @@ internal static class DiagnosticChecks
             File.WriteAllText(Path.Combine(logs, "screen.png"), Sensitive);
             File.WriteAllText(Path.Combine(logs, "dump.dmp"), Sensitive);
             var dumpFolder = Directory.CreateDirectory(Path.Combine(data, "hangdumps")).FullName;
-            File.WriteAllText(Path.Combine(dumpFolder, "crash-test.dmp"), Sensitive);
+            // 必须走 WriteAt 钉住文件时间：导出按 LastWriteTimeUtc 过滤时间窗，
+            // 用 File.WriteAllText 的话时间戳是真实当前时间，一旦跑测时刻晚于固定的 Now
+            // （2026-12-02 19:00Z），这份转储就被当成「未来文件」跳过，用例跨天必红。
+            WriteAt(Path.Combine(dumpFolder, "crash-test.dmp"), Sensitive, at);
             WriteAt(Path.Combine(dumpFolder, "crash-old.dmp"), "过期转储", Now.AddDays(-3));
             var slot = Directory.CreateDirectory(Path.Combine(data, "agent_b")).FullName;
             File.WriteAllText(Path.Combine(slot, "startup_error.log"), $"[01:02:03] {Sensitive}\r\n");
