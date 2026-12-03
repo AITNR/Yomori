@@ -23,6 +23,7 @@ using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
 using Yomori.Views;
+using Yomori.Views.Converters;
 
 namespace Yomori;
 
@@ -175,6 +176,8 @@ public sealed partial class MainWindow : Window
             // 状态栏计时器同理：窗口都没了还每秒取一次快照纯属白烧
             _sideStatusTimer?.Stop();
             _sideStatusTimer = null;
+            _errorBadgeFlashTimer?.Stop();
+            _errorBadgeFlashTimer = null;
 
             _tray?.Dispose();
             _tray = null;
@@ -196,6 +199,19 @@ public sealed partial class MainWindow : Window
 
         // 右侧执行状态栏：建行对象、恢复上次的展开/收起、起 1Hz 刷新
         InitializeSideStatus();
+
+        // P0-B：导航栏收起状态跨会话恢复；按内容区宽度决定是否自动切 Compact。
+        InitializeNavPane();
+        RootGrid.SizeChanged += OnRootGridSizeChanged;
+
+        _errorBadgeFlashTimer = DispatcherQueue.CreateTimer();
+        _errorBadgeFlashTimer.Interval = TimeSpan.FromMilliseconds(700);
+        _errorBadgeFlashTimer.IsRepeating = false;
+        _errorBadgeFlashTimer.Tick += (_, _) =>
+        {
+            SideCollapsedErrorBadge.Visibility = Visibility.Collapsed;
+            _errorBadgeFlashTimer?.Stop();
+        };
 
         // 通知铃铛：未读时每 2 秒轻摇一次（读完全部立刻停）
         InitializeNotificationBell();
@@ -992,10 +1008,10 @@ public sealed partial class MainWindow : Window
     // ---------------- 右侧执行状态栏：展开 / 收起 / 1Hz 刷新 ----------------
 
     /// <summary>展开态宽度（与 XAML 里的初值保持一致）。</summary>
-    private const double SideStatusExpandedWidth = 264;
+    private const double SideStatusExpandedWidth = 156;
 
-    /// <summary>收起态宽度：只留一个展开按钮 + 竖排文字的窄条。</summary>
-    private const double SideStatusCollapsedWidth = 44;
+    /// <summary>收起态宽度：28 DIP 语义色竖条（色点 + 图标 + 竖排百分比 + 错误角标）。</summary>
+    private const double SideStatusCollapsedWidth = 28;
 
     /// <summary>
     /// 状态栏能显示的执行项目上限。通道配置本身的硬上限就是 8 条
@@ -1189,6 +1205,15 @@ public sealed partial class MainWindow : Window
     /// <summary>状态栏当前是否收起（与配置里的 <c>window.sidebar_collapsed</c> 同步）。</summary>
     private bool _sideStatusCollapsed;
 
+    /// <summary>导航栏是否收起（200 ↔ 48 DIP），与 window.nav_pane_collapsed 同步。</summary>
+    private bool _navPaneCollapsed;
+
+    /// <summary>收起竖条上的错误角标「闪一次」定时器（一次性，字段持有防 GC）。</summary>
+    private DispatcherQueueTimer? _errorBadgeFlashTimer;
+
+    /// <summary>上一拍是否有异常，用来抓「无→有」的上升沿，避免每秒都闪。</summary>
+    private bool _lastPanelHasAbnormal;
+
     /// <summary>
     /// 上一拍写进控件的内容签名。拼字符串比对而不是无条件重设 ——
     /// 见 <see cref="RefreshSideStatus"/> 的注释。
@@ -1226,6 +1251,112 @@ public sealed partial class MainWindow : Window
 
         // 先刷一次，别让用户看到"空闲 / 0 / 0"闪一下
         RefreshSideStatus();
+    }
+
+    // ---------------- P0-B：导航栏收起 / 内容区宽度守卫 ----------------
+
+    private bool _navManuallyExpandedInNarrow;
+
+    private void InitializeNavPane()
+    {
+        SetNavPaneCollapsed(VM.Config.Window.NavPaneCollapsed, persist: false);
+        ApplyContentWidthGuard();
+    }
+
+    /// <summary>
+    /// 切导航栏。使用 NavigationView 原生 Left / LeftCompact，不自绘。
+    /// <paramref name="persist"/> 为 false 时只恢复界面，不写盘。
+    /// </summary>
+    private void SetNavPaneCollapsed(bool collapsed, bool persist)
+    {
+        _navPaneCollapsed = collapsed;
+        NavView.PaneDisplayMode = collapsed
+            ? NavigationViewPaneDisplayMode.LeftCompact
+            : NavigationViewPaneDisplayMode.Left;
+        NavView.IsPaneOpen = !collapsed;
+        ToolTipService.SetToolTip(NavToggleButton, collapsed ? "展开导航栏" : "收起导航栏");
+
+        if (persist)
+        {
+            VM.SaveNavPaneCollapsed(collapsed);
+        }
+    }
+
+    private void OnToggleNavPane(object sender, RoutedEventArgs e)
+    {
+        var next = !_navPaneCollapsed;
+        var contentWidth = RootGrid.ActualWidth - (next ? 48d : 200d);
+        if (!next && contentWidth < 920)
+        {
+            // 用户明确要在窄窗展开：记下来，宽度守卫不要再把他弹回 Compact。
+            // 通道栏收进 Flyout 是 P1 的事，本阶段只做到不横向滚动。
+            _navManuallyExpandedInNarrow = true;
+        }
+
+        SetNavPaneCollapsed(next, persist: true);
+        ApplyContentWidthGuard();
+    }
+
+    /// <summary>内容区 = 窗口宽 − 导航宽；&lt;920 DIP 且导航展开时自动切 Compact。</summary>
+    private void ApplyContentWidthGuard()
+    {
+        if (_navPaneCollapsed || _navManuallyExpandedInNarrow || RootGrid.ActualWidth <= 0)
+        {
+            return;
+        }
+
+        var contentWidth = RootGrid.ActualWidth - 200d;
+        if (contentWidth < 920d)
+        {
+            SetNavPaneCollapsed(true, persist: false);
+        }
+    }
+
+    private void OnRootGridSizeChanged(object sender, SizeChangedEventArgs e) => ApplyContentWidthGuard();
+
+    // ---------------- P0-B：状态栏收起态的语义显示 ----------------
+
+    private static readonly StatusToneToBrushConverter ToneBrushConverter = new();
+    private static readonly StatusToneToGlyphConverter ToneGlyphConverter = new();
+
+    private static string ToneFor(bool abnormal, bool running, bool paused) =>
+        abnormal ? "Failed" : running ? "Running" : paused ? "Paused" : "Idle";
+
+    private void UpdateCollapsedStatusVisuals(string tone, string percent)
+    {
+        var brush = (Brush)ToneBrushConverter.Convert(tone, typeof(Brush), null, string.Empty);
+        SideCollapsedDot.Fill = brush;
+        SideCollapsedGlyph.Foreground = brush;
+        SideCollapsedGlyph.Glyph = (string)ToneGlyphConverter.Convert(tone, typeof(string), null, string.Empty);
+        SideCollapsedProgressText.Text = percent;
+    }
+
+    /// <summary>失败时竖条 Danger 角标只闪一次（700ms 后收起），不展开、不弹窗、不抢焦点。</summary>
+    private void FlashErrorBadgeOnce()
+    {
+        if (!_sideStatusCollapsed || _errorBadgeFlashTimer is null)
+        {
+            return;
+        }
+
+        SideCollapsedErrorBadge.Visibility = Visibility.Visible;
+        _errorBadgeFlashTimer.Stop();
+        _errorBadgeFlashTimer.Start();
+    }
+
+    private void OnSideStripTapped(object sender, TappedRoutedEventArgs e)
+    {
+        // 竖条里的展开按钮自己处理 Click；这里不再重复切一次，否则一点就展开又折回。
+        if (e.OriginalSource is Button)
+        {
+            return;
+        }
+
+        // 唯一能展开收起态的入口是用户点击；运行态绝不自动展开。
+        if (_sideStatusCollapsed)
+        {
+            SetSideStatusCollapsed(false, persist: true);
+        }
     }
 
     /// <summary>
@@ -1269,6 +1400,20 @@ public sealed partial class MainWindow : Window
         SideStatusPanel.Width = collapsed ? SideStatusCollapsedWidth : SideStatusExpandedWidth;
         SideStatusExpanded.Opacity = 1;
         SideStatusCollapsed.Opacity = 1;
+
+        // 外层网格同步：收起时状态列钉成 28 DIP，余量回流给内容区
+        if (SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1)
+        {
+            host.ColumnDefinitions[1].Width = collapsed
+                ? new GridLength(SideStatusCollapsedWidth)
+                : new GridLength(0.19, GridUnitType.Star);
+        }
+
+        SideHeaderChevron.Glyph = collapsed ? "\uE76C" : "\uE76B";
+        if (collapsed)
+        {
+            SideCollapsedErrorBadge.Visibility = Visibility.Collapsed;
+        }
     }
 
     /// <summary>
@@ -1444,15 +1589,21 @@ public sealed partial class MainWindow : Window
         SideProgressText.Text = progressText;
         SideElapsedText.Text = elapsedText;
 
-        // 收起态只有 44px 宽："合计 3 / 7" 这种带空格与前缀的文本会折成三四行，
-        // 去掉空格和「合计」两个字，只留裸数字
-        SideCollapsedProgressText.Text = progressText
-            .Replace(" ", string.Empty, StringComparison.Ordinal)
-            .Replace("合计", string.Empty, StringComparison.Ordinal);
+        // 收起态 28px 竖条：语义色点 + 同色字形 + 竖排百分比。
+        // tone 与展开态的色点取自同一批语义色，绝不互相染色。
+        var tone = ToneFor(anyAbnormal, vm.IsRunning, statusText.Contains("暂停", StringComparison.Ordinal));
+        UpdateCollapsedStatusVisuals(tone, $"{ratio * 100:0}%");
 
-        // 各通道进度只在执行中出现：空闲时没有进度可看，留着只会把 44px 的窄条塞满数字。
-        // 行内容本身跟着 SideStatusRows 走（与展开态同一集合），这里只开关整块。
-        SideCollapsedRows.Visibility = vm.IsRunning ? Visibility.Visible : Visibility.Collapsed;
+        // 旧的行列表在 28px 竖条里放不下，收起态改看上面的语义组合；
+        // ItemsSource 仍共用同一集合，展开后内容不会不一致。
+        SideCollapsedRows.Visibility = Visibility.Collapsed;
+
+        // 异常从无到有的那一拍：角标闪一次，不展开、不抢焦点。
+        if (anyAbnormal && !_lastPanelHasAbnormal)
+        {
+            FlashErrorBadgeOnce();
+        }
+        _lastPanelHasAbnormal = anyAbnormal;
 
         SideProgressBar.Value = ratio;
 

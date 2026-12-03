@@ -35,6 +35,7 @@ public sealed class WindowConfig : ObservableObject, ICloneable
     private int _height;
     private bool _maximized;
     private bool _sidebarCollapsed;
+    private bool _navPaneCollapsed;
     private int _channelEventsWidth;
     private string _closeAction = CloseActionAsk;
 
@@ -89,6 +90,17 @@ public sealed class WindowConfig : ObservableObject, ICloneable
     {
         get => _sidebarCollapsed;
         set => SetProperty(ref _sidebarCollapsed, value);
+    }
+
+    /// <summary>
+    /// 左侧导航栏是否收起（200 DIP ↔ 48 DIP 图标条）。
+    /// 与 <see cref="SidebarCollapsed"/> 同属纯界面偏好，老配置缺键时默认展开。
+    /// </summary>
+    [JsonPropertyName("nav_pane_collapsed")]
+    public bool NavPaneCollapsed
+    {
+        get => _navPaneCollapsed;
+        set => SetProperty(ref _navPaneCollapsed, value);
     }
 
     /// <summary>

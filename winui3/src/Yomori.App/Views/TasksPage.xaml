@@ -20,9 +20,11 @@
          「移到通道…」的菜单在代码里 new 出来，见 TasksPage.xaml.cs。 -->
     <Grid Padding="16,12" ColumnSpacing="12">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="264" />
-            <ColumnDefinition Width="300" />
-            <ColumnDefinition Width="*" />
+            <!-- P0-B：注意力权重（详情第一焦点 ≥ 通道 2:1），先满足最小可读宽，余量给详情。
+                 基准宽窗口（内容区 ≥920 DIP）≈ 152 / 240 / 332，收起面板后余量自动流向详情。 -->
+            <ColumnDefinition Width="0.24*" MinWidth="150" />
+            <ColumnDefinition Width="0.38*" MinWidth="240" />
+            <ColumnDefinition Width="0.58*" MinWidth="360" />
         </Grid.ColumnDefinitions>
 
         <!-- ===== 左：执行通道 ===== -->
@@ -473,6 +475,20 @@
                             </StackPanel>
                         </Expander>
 
+                        <!-- P0-B：二级折叠。进阶设置与外部脚本实时日志收进「高级」，默认折叠；
+                             有错误时只在 Header 上给 Danger 角标，不自动展开（角标显隐由 P0-C 接）。 -->
+                        <Expander x:Name="AdvancedRoot" IsExpanded="False"
+                                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <Expander.Header>
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <TextBlock Text="高级" />
+                                    <InfoBadge x:Name="AdvancedErrorBadge"
+                                               Severity="Error"
+                                               Visibility="Collapsed"
+                                               AutomationProperties.Name="高级设置中有错误" />
+                                </StackPanel>
+                            </Expander.Header>
+                            <StackPanel Spacing="12">
                         <!-- 进阶：监控关键词 -->
                         <Expander x:Name="AdvancedSection" Header="进阶设置（监控关键词）"
                                   HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
@@ -649,6 +665,8 @@
                                         <ToolTip Content="用于标记日志关注点；全部新增日志均会采集，显示窗口只保留最近记录。" />
                                     </ToolTipService.ToolTip>
                                 </TextBox>
+                            </StackPanel>
+                        </Expander>
                             </StackPanel>
                         </Expander>
                     </StackPanel>

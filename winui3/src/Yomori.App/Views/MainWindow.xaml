@@ -29,20 +29,34 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
+
+            <!-- P0-B：导航栏折叠按钮（紧凑条 48 DIP / 展开 200 DIP）。 -->
+            <Button x:Name="NavToggleButton"
+                    Grid.Column="0"
+                    Width="32" Height="32" Padding="0"
+                    Margin="8,0,2,0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Click="OnToggleNavPane"
+                    ToolTipService.ToolTip="收起导航栏"
+                    AutomationProperties.Name="切换导航栏展开或收起">
+                <FontIcon x:Name="NavToggleGlyph" Glyph="&#xE700;" FontSize="16" />
+            </Button>
 
             <!-- 标题栏左侧徽标：直接用应用 logo。
                  位图在代码里加载（AssetsDir/logo.png）—— unpackaged 运行时 XAML 里的
                  ms-appx 相对路径取不到 exe 同级目录，必须走绝对路径。 -->
             <Image
                 x:Name="TitleBarLogo"
-                Grid.Column="0"
-                Width="22" Height="22" Margin="14,0,10,0"
+                Grid.Column="1"
+                Width="22" Height="22" Margin="4,0,10,0"
                 Stretch="Uniform"
                 AutomationProperties.Name="Yomori" />
 
-            <TextBlock Grid.Column="1"
+            <TextBlock Grid.Column="2"
                        Text="Yomori"
                        Style="{StaticResource CaptionTextBlockStyle}"
                        VerticalAlignment="Center"
@@ -55,15 +69,17 @@
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="Left"
-                        OpenPaneLength="196"
+                        OpenPaneLength="200"
+                        CompactPaneLength="48"
+                        IsPaneOpen="True"
                         SelectionChanged="OnNavigationSelectionChanged"
                         ItemInvoked="OnNavigationItemInvoked">
 
             <NavigationView.MenuItems>
-                <NavigationViewItem Tag="home" Content="首页" Icon="Home" />
-                <NavigationViewItem Tag="tasks" Content="任务执行" Icon="List" />
-                <NavigationViewItem Tag="stats" Content="耗时统计" Icon="Clock" />
-                <NavigationViewItem Tag="logs" Content="运行日志" Icon="Document" />
+                <NavigationViewItem Tag="home" Content="首页" Icon="Home" ToolTipService.ToolTip="首页" />
+                <NavigationViewItem Tag="tasks" Content="任务编排" Icon="List" ToolTipService.ToolTip="任务编排" />
+                <NavigationViewItem Tag="stats" Content="耗时统计" Icon="Clock" ToolTipService.ToolTip="耗时统计" />
+                <NavigationViewItem Tag="logs" Content="运行日志" Icon="Document" ToolTipService.ToolTip="运行日志" />
 
                 <!-- 「会话通道」= 父项：点它本身只展开/收起子菜单，不导航（多画面入口在子项）；
                      它下面的子菜单才是各条通道单独的画面 + 通道管理。
@@ -78,6 +94,7 @@
                                     Tag="channels"
                                     Content="会话通道"
                                     Icon="People"
+                                    ToolTipService.ToolTip="会话通道"
                                     SelectsOnInvoked="False"
                                     IsExpanded="True">
                     <!-- 子项必须放进 MenuItems 属性元素：直接写成子元素会被当成 Content（WMC0035） -->
@@ -88,14 +105,14 @@
             </NavigationView.MenuItems>
 
             <NavigationView.FooterMenuItems>
-                <NavigationViewItem Tag="settings" Content="设置" Icon="Setting" />
+                <NavigationViewItem Tag="settings" Content="设置" Icon="Setting" ToolTipService.ToolTip="设置" />
             </NavigationView.FooterMenuItems>
 
             <NavigationView.Content>
                 <Grid Background="{ThemeResource YomoriPageBrush}">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="0.81*" />
+                        <ColumnDefinition Width="0.19*" />
                     </Grid.ColumnDefinitions>
 
                     <!-- 左：运行控制栏 + 页面容器 -->
@@ -261,7 +278,8 @@
                          贴窗口边缘的三个角同样被窗口裁成直角。 -->
                     <Border x:Name="SideStatusPanel"
                             Grid.Column="1"
-                            Width="264"
+                            Width="156"
+                            HorizontalAlignment="Stretch"
                             CornerRadius="8,0,0,8"
                             BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                             BorderThickness="1,0,0,0"
@@ -299,9 +317,9 @@
                                             Click="OnToggleSideStatus"
                                             ToolTipService.ToolTip="收起状态栏"
                                             AutomationProperties.Name="收起执行状态栏">
-                                        <!-- E76C = ChevronRight。SymbolIcon 没有 FontSize，
-                                             且 Symbol 枚举里没有 Chevron* —— 一律用 FontIcon。 -->
-                                        <FontIcon Glyph="&#xE76C;" FontSize="12" />
+                                        <!-- E76B = ChevronLeft（收起），E76C = ChevronRight（展开）。
+                                             SymbolIcon 没有 FontSize，且 Symbol 枚举里没有 Chevron* —— 一律用 FontIcon。 -->
+                                        <FontIcon x:Name="SideHeaderChevron" Glyph="&#xE76B;" FontSize="12" />
                                     </Button>
                                 </Grid>
 
@@ -469,12 +487,15 @@
                                 </Grid>
                             </Grid>
 
-                            <!-- 收起态：展开按钮 + 总进度数字 -->
+                            <!-- 收起态：28 DIP 竖条。自上而下 = 语义色点 → 形状图标 → 竖排百分比 → 错误角标。
+                                 点击竖条任意处展开（OnSideStripTapped）；运行中 Accent 1px 左边线。 -->
                             <StackPanel x:Name="SideStatusCollapsed"
                                         Visibility="Collapsed"
                                         Padding="0,8,0,8"
                                         Spacing="8"
-                                        HorizontalAlignment="Stretch">
+                                        HorizontalAlignment="Stretch"
+                                        Tapped="OnSideStripTapped"
+                                        ToolTipService.ToolTip="展开执行状态栏">
 
                                 <Button Width="26" Height="26"
                                         HorizontalAlignment="Center"
@@ -484,55 +505,41 @@
                                         Click="OnToggleSideStatus"
                                         ToolTipService.ToolTip="展开状态栏"
                                         AutomationProperties.Name="展开执行状态栏">
-                                    <FontIcon Glyph="&#xE76B;" FontSize="12" />
+                                    <FontIcon Glyph="&#xE76C;" FontSize="12" />
                                 </Button>
 
-                                <!-- 44px 的窄条放不下四个字，只用两个字 + 进度数字 -->
-                                <TextBlock Text="总进度"
-                                           FontSize="11"
-                                           Opacity="0.6"
-                                           MaxWidth="40"
-                                           TextWrapping="Wrap"
-                                           TextAlignment="Center"
-                                           HorizontalAlignment="Center" />
+                                <Ellipse x:Name="SideCollapsedDot"
+                                         Width="8" Height="8"
+                                         HorizontalAlignment="Center"
+                                         Fill="{ThemeResource YomoriIdleDecorBrush}" />
+
+                                <FontIcon x:Name="SideCollapsedGlyph"
+                                          Glyph="&#xF138;"
+                                          FontSize="16"
+                                          HorizontalAlignment="Center"
+                                          Foreground="{ThemeResource YomoriIdleDecorBrush}" />
 
                                 <TextBlock x:Name="SideCollapsedProgressText"
                                            Text="0/0"
                                            FontSize="11"
-                                           Opacity="0.75"
-                                           MaxWidth="40"
+                                           MaxWidth="26"
                                            TextWrapping="Wrap"
                                            TextAlignment="Center"
-                                           HorizontalAlignment="Center" />
+                                           HorizontalAlignment="Center"
+                                           AutomationProperties.Name="总进度百分比" />
 
-                                <!-- 各通道进度：**只在执行中出现**。
-                                     空闲时这串数字没有意义，44px 的窄条不该被它常驻占着；
-                                     ItemsSource 与展开态那份是同一个集合（代码里赋值），
-                                     行数、显隐、活动色点全都跟着展开态走，不会两套数据对不上。
-                                     通道名放不下（窄条只有 44px），挂悬浮提示补齐。 -->
+                                <Border x:Name="SideCollapsedErrorBadge"
+                                        Width="10" Height="10"
+                                        CornerRadius="5"
+                                        HorizontalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        Background="{ThemeResource YomoriDangerSemanticBrush}"
+                                        ToolTipService.ToolTip="执行异常"
+                                        AutomationProperties.Name="执行异常" />
+
                                 <ItemsControl x:Name="SideCollapsedRows"
                                               Margin="0,2,0,0"
-                                              Visibility="Collapsed">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <StackPanel Orientation="Horizontal"
-                                                        Spacing="3"
-                                                        Margin="0,1"
-                                                        HorizontalAlignment="Center"
-                                                        Visibility="{Binding Visible}"
-                                                        ToolTipService.ToolTip="{Binding Name}">
-                                                <Ellipse Width="5" Height="5"
-                                                         VerticalAlignment="Center"
-                                                         Fill="{StaticResource YomoriAccentBrush}"
-                                                         Visibility="{Binding ActiveDot}" />
-                                                <TextBlock Text="{Binding ShortText}"
-                                                           FontSize="10"
-                                                           Opacity="0.7"
-                                                           VerticalAlignment="Center" />
-                                            </StackPanel>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                              Visibility="Collapsed" />
                             </StackPanel>
                         </Grid>
                     </Border>

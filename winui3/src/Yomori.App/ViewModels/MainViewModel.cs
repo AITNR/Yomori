@@ -1625,6 +1625,25 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    public void SaveNavPaneCollapsed(bool collapsed)
+    {
+        if (Config.Window.NavPaneCollapsed == collapsed)
+        {
+            return;
+        }
+
+        Config.Window.NavPaneCollapsed = collapsed;
+
+        try
+        {
+            _configManager.Save(Config);
+        }
+        catch
+        {
+            // 记不住导航栏折叠状态不该影响用户操作
+        }
+    }
+
     /// <summary>
     /// 记录"点关闭按钮时的行为"（每次询问 / 收进状态栏 / 直接退出 / 按状态自动）。
     ///
