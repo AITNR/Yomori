@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -124,7 +125,17 @@ public sealed partial class RdpSurfaceCell : UserControl
         SwapGripHost.Visibility = _swapEnabled && (_swapHover || _swapFocused || _swapDragging)
             ? Visibility.Visible
             : Visibility.Collapsed;
-        if (SwapGripHost.Child is Grid dots)
+        Grid? dots = null;
+        for (var i = 0; i < SwapGripHost.Children.Count; i++)
+        {
+            if (SwapGripHost.Children[i] is Grid grid)
+            {
+                dots = grid;
+                break;
+            }
+        }
+
+        if (dots is not null)
         {
             var brush = (Brush)Application.Current.Resources[
                 _swapDragging || _swapHover || _swapFocused ? "YomoriTextSecondaryBrush" : "YomoriTextTertiaryBrush"];

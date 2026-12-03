@@ -804,7 +804,13 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void OnSwapGripPressed(object? sender, PointerRoutedEventArgs e)
     {
-        if (sender is not RdpSurfaceCell cell || _cells.IndexOf(cell) is not { } from || from < 0)
+        if (sender is not RdpSurfaceCell cell)
+        {
+            return;
+        }
+
+        var from = _cells.IndexOf(cell);
+        if (from < 0)
         {
             return;
         }
