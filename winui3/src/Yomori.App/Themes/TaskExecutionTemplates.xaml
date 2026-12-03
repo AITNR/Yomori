@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:converters="using:Yomori.Views.Converters">
+
+    <!-- P0-A：状态徽章模板。色点 / 图标 / 文案三重编码共用同一个 StatusTone：
+         颜色与字形由两个转换器从同一字符串算出，文案由 VM 的 BadgeText 提供（≤8 字）。
+         本阶段只定义资源，不改业务逻辑；后续阶段把模板接到队列行与状态栏行。 -->
+    <converters:StatusToneToBrushConverter x:Key="StatusToneToBrush" />
+    <converters:StatusToneToGlyphConverter x:Key="StatusToneToGlyph" />
+
+    <DataTemplate x:Key="YomoriStatusBadgeTemplate">
+        <Border CornerRadius="10"
+                Padding="6,2"
+                Background="{ThemeResource YomoriSurface2Brush}"
+                BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+                BorderThickness="1">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <Ellipse Width="6" Height="6" VerticalAlignment="Center"
+                         Fill="{Binding StatusTone, Converter={StaticResource StatusToneToBrush}}" />
+                <FontIcon Glyph="{Binding StatusTone, Converter={StaticResource StatusToneToGlyph}}"
+                          FontSize="16" VerticalAlignment="Center"
+                          Foreground="{Binding StatusTone, Converter={StaticResource StatusToneToBrush}}" />
+                <TextBlock Text="{Binding BadgeText}"
+                           FontSize="11" FontWeight="Normal"
+                           Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+        </Border>
+    </DataTemplate>
+
+</ResourceDictionary>

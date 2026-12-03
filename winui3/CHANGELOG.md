@@ -7,6 +7,25 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页视觉改造 P0-A（2026-12-03）
+
+### 变更
+
+- 新增深色语义资源层（`Themes/Styles.xaml`、`Themes/TaskExecutionTemplates.xaml`，由 `App.xaml` 合并）：窗口/导航/内容/Surface1-3/边框背景，文本 Primary/Secondary/Tertiary/Idle，Accent #60CDFF 与 Success/Warning/Danger 语义色。全部使用新的 `Yomori*` key，旧 key 的值一个没动，其它页面不受影响。
+- 新增状态徽章模板 `YomoriStatusBadgeTemplate`：6px 语义色点 + FontIcon（FontSize 16，码位 E768/E769/E73E/E711/E814/F138/E71A）+ ≤8 字文案，三者由同一个 `StatusTone` 驱动；转换器放在 `Views/Converters/`（Models 不引 `Microsoft.UI.Xaml`）。
+- 标题去重：任务页左栏「执行通道」改为「通道」，中栏补「任务队列」标题（数量角标留到 P0-B）。
+- 危险按钮改为描边式：`MainWindow.xaml` 的「停止执行 F8」使用 `YomoriDangerOutlineButtonStyle`（透明底 + 1px Danger 描边 + Danger 文字），旧的 `DangerButtonStyle` 保留。
+- 数据区背景改为不透明的 `YomoriPageBrush`；`BackdropTint` 与 NavigationView 透明资源保留，Mica/Acrylic 选项不受影响。
+
+### 影响
+
+- 纯样式/资源改动，**不改执行语义、不改配置 schema、不动计划任务与代理**。
+- 状态徽章模板本阶段只定义未接入数据，运行时不会出现新的状态展示；接入在 P0-B/P0-C。
+- Idle 文本使用 #A6A6B0（满足 4.5:1）；#8A8A94 仅作装饰点/描边，禁止用于文字。
+- 本机 build 自测结果见交付报告；CI 云端编译待主理人审查并推送后验证。
+
+---
+
 ## 未发布 — 通道里 GUI 点击子任务只剩「退出码 1」（2026-12-02）
 
 ### 修复

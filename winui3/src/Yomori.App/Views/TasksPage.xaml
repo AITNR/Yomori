@@ -34,7 +34,7 @@
             </Grid.RowDefinitions>
 
             <TextBlock Grid.Row="0"
-                       Text="执行通道"
+                       Text="通道"
                        Style="{StaticResource SubtitleTextBlockStyle}"
                        Margin="0,0,0,8" />
 
@@ -139,6 +139,10 @@
             </Grid.RowDefinitions>
 
             <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="6" Margin="0,0,0,8">
+                <TextBlock Text="任务队列"
+                           Style="{StaticResource SubtitleTextBlockStyle}"
+                           VerticalAlignment="Center"
+                           Margin="0,0,6,0" />
                 <Button Content="添加" Click="OnAddTask"
                         IsEnabled="{x:Bind VM.CanAddTaskToScope, Mode=OneWay}">
                     <ToolTipService.ToolTip>

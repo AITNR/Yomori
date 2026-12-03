@@ -92,7 +92,7 @@
             </NavigationView.FooterMenuItems>
 
             <NavigationView.Content>
-                <Grid>
+                <Grid Background="{ThemeResource YomoriPageBrush}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -130,7 +130,7 @@
                                     <Button Content="停止执行  F8"
                                             IsEnabled="{x:Bind VM.CanStop, Mode=OneWay}"
                                             Click="OnStopClicked"
-                                            Background="{StaticResource YomoriDangerBrush}" />
+                                            Style="{StaticResource YomoriDangerOutlineButtonStyle}" />
                                     <Button Content="取消关机" Click="OnCancelShutdownClicked" />
                                 </StackPanel>
 

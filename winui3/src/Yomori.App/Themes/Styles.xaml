@@ -77,4 +77,130 @@
         <Setter Property="MinHeight" Value="44" />
     </Style>
 
+    <!-- =========================================================================
+         任务编排页 · 深色语义资源（P0-A）
+         全部使用 Yomori* 新 key：旧 key（YomoriAccent / YomoriDanger /
+         YomoriSurface / YomoriBorder 等）仍被其它页面引用，值一律不改。
+         颜色用 Color + ThemeResource 定义，brush 再由 Color 生成；
+         自定义语义色不写进 System* / TextFillColor* 等系统键。
+         ========================================================================= -->
+
+    <!-- 背景层级 -->
+    <Color x:Key="YomoriWindowColor">#FF1C1C1E</Color>
+    <Color x:Key="YomoriNavColor">#FF171719</Color>
+    <Color x:Key="YomoriPageColor">#FF202023</Color>
+    <Color x:Key="YomoriSurface1Color">#FF242428</Color>
+    <Color x:Key="YomoriSurface2Color">#FF2B2B30</Color>
+    <Color x:Key="YomoriSurface3Color">#FF33333A</Color>
+    <Color x:Key="YomoriSemanticBorderColor">#FF3A3A42</Color>
+
+    <SolidColorBrush x:Key="YomoriWindowBrush" Color="{ThemeResource YomoriWindowColor}" />
+    <SolidColorBrush x:Key="YomoriNavBrush" Color="{ThemeResource YomoriNavColor}" />
+    <SolidColorBrush x:Key="YomoriPageBrush" Color="{ThemeResource YomoriPageColor}" />
+    <SolidColorBrush x:Key="YomoriSurface1Brush" Color="{ThemeResource YomoriSurface1Color}" />
+    <SolidColorBrush x:Key="YomoriSurface2Brush" Color="{ThemeResource YomoriSurface2Color}" />
+    <SolidColorBrush x:Key="YomoriSurface3Brush" Color="{ThemeResource YomoriSurface3Color}" />
+    <SolidColorBrush x:Key="YomoriSemanticBorderBrush" Color="{ThemeResource YomoriSemanticBorderColor}" />
+
+    <!-- 文本层级：Idle 文字 #A6A6B0（#2B2B30 上 5.84:1、#202023 上 6.73:1）；
+         #8A8A94 仅装饰点/描边，在 #2B2B30 上只有 4.12:1，禁止用于文字。 -->
+    <Color x:Key="YomoriTextPrimaryColor">#FFF3F3F3</Color>
+    <Color x:Key="YomoriTextSecondaryColor">#FFB5B5BE</Color>
+    <Color x:Key="YomoriTextTertiaryColor">#FF7A7A85</Color>
+    <Color x:Key="YomoriTextIdleColor">#FFA6A6B0</Color>
+    <Color x:Key="YomoriIdleDecorColor">#FF8A8A94</Color>
+
+    <SolidColorBrush x:Key="YomoriTextPrimaryBrush" Color="{ThemeResource YomoriTextPrimaryColor}" />
+    <SolidColorBrush x:Key="YomoriTextSecondaryBrush" Color="{ThemeResource YomoriTextSecondaryColor}" />
+    <SolidColorBrush x:Key="YomoriTextTertiaryBrush" Color="{ThemeResource YomoriTextTertiaryColor}" />
+    <SolidColorBrush x:Key="YomoriTextIdleBrush" Color="{ThemeResource YomoriTextIdleColor}" />
+    <SolidColorBrush x:Key="YomoriIdleDecorBrush" Color="{ThemeResource YomoriIdleDecorColor}" />
+
+    <!-- 强调与语义色：新 key，避免碰旧的 YomoriAccentBrush / YomoriDangerBrush -->
+    <Color x:Key="YomoriUiAccentColor">#FF60CDFF</Color>
+    <Color x:Key="YomoriSuccessColor">#FF6CCB8C</Color>
+    <Color x:Key="YomoriWarningColor">#FFF7B955</Color>
+    <Color x:Key="YomoriDangerSemanticColor">#FFFF6B6B</Color>
+
+    <SolidColorBrush x:Key="YomoriUiAccentBrush" Color="{ThemeResource YomoriUiAccentColor}" />
+    <SolidColorBrush x:Key="YomoriSuccessBrush" Color="{ThemeResource YomoriSuccessColor}" />
+    <SolidColorBrush x:Key="YomoriWarningBrush" Color="{ThemeResource YomoriWarningColor}" />
+    <SolidColorBrush x:Key="YomoriDangerSemanticBrush" Color="{ThemeResource YomoriDangerSemanticColor}" />
+
+    <!-- 字号层级：字重只用 Normal(400) / Medium(500)，不出现 SemiBold(600) -->
+    <Style x:Key="YomoriPageTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="24" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextPrimaryBrush}" />
+    </Style>
+    <Style x:Key="YomoriColumnTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="16" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextPrimaryBrush}" />
+    </Style>
+    <Style x:Key="YomoriGroupTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextPrimaryBrush}" />
+    </Style>
+    <Style x:Key="YomoriBodyStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextPrimaryBrush}" />
+    </Style>
+    <Style x:Key="YomoriCaptionStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextSecondaryBrush}" />
+    </Style>
+    <Style x:Key="YomoriOverlineStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="11" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextTertiaryBrush}" />
+    </Style>
+
+    <!-- 2px Accent 焦点环：作为后续控件样式的 BasedOn 使用 -->
+    <Style x:Key="YomoriFocusRingStyle" TargetType="Control">
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource YomoriUiAccentBrush}" />
+        <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+        <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+    </Style>
+
+    <!-- 图标化工具按钮：32×32，触控目标 ≥32px -->
+    <Style x:Key="YomoriIconButtonStyle" TargetType="Button">
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource YomoriUiAccentBrush}" />
+        <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+        <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="MinWidth" Value="32" />
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriTextSecondaryBrush}" />
+        <Setter Property="CornerRadius" Value="4" />
+    </Style>
+
+    <!-- 停止执行：透明底 + 1px Danger 描边 + Danger 文字（旧 DangerButtonStyle 保留不删） -->
+    <Style x:Key="YomoriDangerOutlineButtonStyle" TargetType="Button">
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource YomoriUiAccentBrush}" />
+        <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+        <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="{ThemeResource YomoriDangerSemanticBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Foreground" Value="{ThemeResource YomoriDangerSemanticBrush}" />
+        <Setter Property="CornerRadius" Value="4" />
+    </Style>
+
+    <!-- 数据卡片：不透明表面，无壁纸穿透 -->
+    <Style x:Key="YomoriTaskCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource YomoriSurface1Brush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource YomoriSemanticBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="16" />
+    </Style>
+
 </ResourceDictionary>
