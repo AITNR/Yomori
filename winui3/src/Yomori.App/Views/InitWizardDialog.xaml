@@ -15,9 +15,18 @@
     Title="首次启动初始化"
     PrimaryButtonText=""
     CloseButtonText=""
-    DefaultButton="Primary">
+    DefaultButton="Primary"
+    CornerRadius="12">
 
-    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+    <!-- 云母/亚克力背景：Root 不画不透明底色，让弹窗的圆角与半透明材质透出来。
+         AcrylicBrush 的 TintOpacity 决定"看得出多少背后内容"，FallbackColor 供不支持模糊的机器兜底。 -->
+    <ContentDialog.Background>
+        <AcrylicBrush TintColor="{ThemeResource SystemChromeMediumColor}"
+                      TintOpacity="0.75"
+                      FallbackColor="{ThemeResource SystemChromeMediumColor}" />
+    </ContentDialog.Background>
+
+    <Grid x:Name="Root" Background="Transparent"
           MinWidth="520" MinHeight="460" Padding="0">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
