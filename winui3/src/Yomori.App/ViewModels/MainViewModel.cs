@@ -5450,7 +5450,7 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            var (session, message) = await Task.Run(() =>
+            var (session, message) = await Task.Run<(RdpSessionInfo? Session, string Message)>(() =>
             {
                 var found = RdpSessionService.FindSession(user);
                 if (found is null) return (null, string.Empty);
