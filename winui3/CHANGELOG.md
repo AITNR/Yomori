@@ -7,6 +7,24 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 多画面自由布局 M2（2026-12-04）
+
+### 变更
+
+- `SplitterThumb` 增 `Orientation` 属性（Vertical=SizeWestEast / Horizontal=SizeNorthSouth），默认 Vertical 兼容单通道页原用法。
+- `SurfaceLayout` 改 3×3 网格（逻辑 0/1 行列映射到物理 0/2，中间 12px 让位）：竖/横分隔条命中 12px、视觉线 2px、居中三短横、比例胶囊；悬停 40% Accent、拖动实心 Accent、最小尺寸变 Warning + NoDrop ToolTip。
+- 分隔条拖动复用 `CapturePointer`/位移→GridLength/Clamp/松手落盘；首次超 4px 阈值时 `FreezeWithCache()` 隐藏 mstscax HWND 并显示缓存模糊帧，拖动中只改 XAML GridLength，不 `MoveWindow`/不碰交换链；松手 `UnfreezeHosts()` 一次性重定位并恢复。FreeRDP/D3D 路径无需冻结。
+- 最小画面 160×90（与 20% 取大），剩余拖动行程 <40px 时禁用拖动（双击复位仍可用）；键盘 ←/→ 或 ↑/↓ ±5%、Shift ±1%、Home/双击复位均分，180ms 过渡。
+- 比例写入 `surface_layout_ratios`（键 `{mode}:vertical` / `{mode}:horizontal`）；InfoBar「比例已调整（左 60% / 右 40%）· 复位均分」5s；`_keyWatcher` 改以 PointerCaptureLost 为主、8s 仅兜底。
+
+### 影响
+
+- mstscax HWND 拖动中隐藏不销毁、RDP 不重连；FreeRDP/D3D 无需冻结；比例写 config.json，老配置缺键默认均分。
+- 逻辑格位改物理 0/2 映射，12px 让位避免 airspace 盖住分隔条；`SplitterThumb` 默认构造保持原行为。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 多画面自由布局 M1（2026-12-04）
 
 ### 变更

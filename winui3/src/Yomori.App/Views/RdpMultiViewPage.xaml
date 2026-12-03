@@ -26,7 +26,7 @@
                      IsClosable="True"
                      AutomationProperties.LiveSetting="Polite">
                 <InfoBar.ActionButton>
-                    <Button Content="撤销" Click="OnUndoLayoutClicked" />
+                    <Button x:Name="LayoutActionButton" Content="撤销" Click="OnUndoLayoutClicked" />
                 </InfoBar.ActionButton>
             </InfoBar>
             <Border Padding="14,10" Style="{StaticResource YomoriCardStyle}">
@@ -62,20 +62,97 @@
         <!-- ===== 画面区：2×2 网格 ===== -->
         <Border Grid.Row="1" Padding="0" Style="{StaticResource YomoriCardStyle}">
             <Grid>
-                <Grid x:Name="SurfaceLayout" Padding="6" RowSpacing="6" ColumnSpacing="6">
+                <Grid x:Name="SurfaceLayout" Padding="6" RowSpacing="0" ColumnSpacing="0">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
+                        <RowDefinition Height="12" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
+                    <!-- 逻辑 2×2 格位由代码映射到 0/2 行列，中间 12px 给分隔条让位。 -->
                     <views:RdpSurfaceCell x:Name="Cell0" Grid.Row="0" Grid.Column="0" />
-                    <views:RdpSurfaceCell x:Name="Cell1" Grid.Row="0" Grid.Column="1" />
-                    <views:RdpSurfaceCell x:Name="Cell2" Grid.Row="1" Grid.Column="0" />
-                    <views:RdpSurfaceCell x:Name="Cell3" Grid.Row="1" Grid.Column="1" />
+                    <views:RdpSurfaceCell x:Name="Cell1" Grid.Row="0" Grid.Column="2" />
+                    <views:RdpSurfaceCell x:Name="Cell2" Grid.Row="2" Grid.Column="0" />
+                    <views:RdpSurfaceCell x:Name="Cell3" Grid.Row="2" Grid.Column="2" />
+
+                    <!-- 竖分隔条：左右拖动，命中 12px，视觉线 2px。 -->
+                    <views:SplitterThumb x:Name="VerticalSplitter"
+                                         Grid.Row="0" Grid.RowSpan="3" Grid.Column="1"
+                                         Orientation="Vertical" Width="12"
+                                         Background="Transparent"
+                                         IsTabStop="True"
+                                         AutomationProperties.Name="调整左右画面比例"
+                                         PointerPressed="OnSplitterPointerPressed"
+                                         PointerMoved="OnSplitterPointerMoved"
+                                         PointerReleased="OnSplitterPointerReleased"
+                                         PointerCaptureLost="OnSplitterPointerCanceled"
+                                         PointerEntered="OnSplitterPointerEntered"
+                                         PointerExited="OnSplitterPointerExited"
+                                         DoubleTapped="OnSplitterDoubleTapped"
+                                         KeyDown="OnSplitterKeyDown">
+                        <Grid>
+                            <Border x:Name="VerticalSplitterLine" Width="2"
+                                    HorizontalAlignment="Center" VerticalAlignment="Stretch"
+                                    Background="#3A3A42" />
+                            <StackPanel Orientation="Vertical" HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" Spacing="3"
+                                        IsHitTestVisible="False">
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                            </StackPanel>
+                            <Border x:Name="VerticalRatioBubble" HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" Margin="0,-42,0,0"
+                                    Padding="6,2" CornerRadius="8"
+                                    Background="#D9242428" BorderBrush="#3A3A42" BorderThickness="1"
+                                    Visibility="Collapsed" IsHitTestVisible="False">
+                                <TextBlock x:Name="VerticalRatioText" FontSize="11" Foreground="#7CC4FF"
+                                           TextWrapping="NoWrap" />
+                            </Border>
+                        </Grid>
+                    </views:SplitterThumb>
+
+                    <!-- 横分隔条：上下拖动。 -->
+                    <views:SplitterThumb x:Name="HorizontalSplitter"
+                                         Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3"
+                                         Orientation="Horizontal" Height="12"
+                                         Background="Transparent"
+                                         IsTabStop="True"
+                                         AutomationProperties.Name="调整上下画面比例"
+                                         PointerPressed="OnSplitterPointerPressed"
+                                         PointerMoved="OnSplitterPointerMoved"
+                                         PointerReleased="OnSplitterPointerReleased"
+                                         PointerCaptureLost="OnSplitterPointerCanceled"
+                                         PointerEntered="OnSplitterPointerEntered"
+                                         PointerExited="OnSplitterPointerExited"
+                                         DoubleTapped="OnSplitterDoubleTapped"
+                                         KeyDown="OnSplitterKeyDown">
+                        <Grid>
+                            <Border x:Name="HorizontalSplitterLine" Height="2"
+                                    VerticalAlignment="Center" HorizontalAlignment="Stretch"
+                                    Background="#3A3A42" />
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" Spacing="3"
+                                        IsHitTestVisible="False">
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                                <Rectangle Width="2" Height="2" Fill="#9A9AA2" />
+                            </StackPanel>
+                            <Border x:Name="HorizontalRatioBubble" HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" Margin="-52,0,0,0"
+                                    Padding="6,2" CornerRadius="8"
+                                    Background="#D9242428" BorderBrush="#3A3A42" BorderThickness="1"
+                                    Visibility="Collapsed" IsHitTestVisible="False">
+                                <TextBlock x:Name="HorizontalRatioText" FontSize="11" Foreground="#7CC4FF"
+                                           TextWrapping="NoWrap" />
+                            </Border>
+                        </Grid>
+                    </views:SplitterThumb>
                 </Grid>
 
                 <!-- 一路通道都没有时的空态 -->

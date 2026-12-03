@@ -14,6 +14,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.Storage.Streams;
 using Yomori.Services;
@@ -69,6 +70,17 @@ public sealed partial class RdpMultiViewPage : Page
     private DispatcherQueueTimer? _layoutNoticeTimer;
     private Storyboard? _layoutFlyoutStoryboard;
 
+    // M2：分隔条拖动与冻结。
+    private bool _splitterDragging;
+    private bool _splitterPressing;
+    private bool _splitterFrozen;
+    private SplitterThumbOrientation _splitterOrientation;
+    private uint _splitterPointerId;
+    private double _splitterStartRatio;
+    private double _splitterStartPosition;
+    private double _splitterLastRatio;
+    private bool _splitterBlocked;
+
     /// <summary>
     /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
     /// <see cref="OnLayoutUpdatedForHosts"/> 每帧都会来一次，靠它把「没变化」的帧短路掉。
@@ -123,6 +135,8 @@ public sealed partial class RdpMultiViewPage : Page
         _previousLayoutMode = _layoutMode;
         InitializeLayoutPicker();
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(_layoutMode)}";
+        SurfaceLayout.SizeChanged += (_, _) => ApplyRatios();
+        UpdateSplitterVisibility();
 
         // SurfaceRefreshRequested 改在 OnNavigatedTo 成对订阅：OnNavigatedFrom 会退订，
         // 只在构造函数订一次的话，切页回来后这条即时刷新就永久失效。
@@ -472,9 +486,16 @@ public sealed partial class RdpMultiViewPage : Page
     }
 
     private void ShowLayoutNotice(string label)
+        => ShowNotice($"已切换为{label}", "撤销", OnUndoLayoutClicked);
+
+    private void ShowNotice(string message, string action, RoutedEventHandler handler)
     {
         _layoutNoticeTimer?.Stop();
-        LayoutNoticeBar.Message = $"已切换为{label}";
+        LayoutNoticeBar.Message = message;
+        LayoutActionButton.Content = action;
+        LayoutActionButton.Click -= OnUndoLayoutClicked;
+        LayoutActionButton.Click -= OnResetRatioClicked;
+        LayoutActionButton.Click += handler;
         LayoutNoticeBar.IsOpen = true;
         _layoutNoticeTimer = DispatcherQueue.CreateTimer();
         _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(5);
@@ -589,6 +610,9 @@ public sealed partial class RdpMultiViewPage : Page
         PrevPageButton.IsEnabled = _gridPage > 0;
         NextPageButton.IsEnabled = _gridPage < pageCount - 1;
 
+        UpdateSplitterVisibility();
+        ApplyRatios();
+
         // 一条可显示的通道都没有时的空态
         var empty = ids.Count == 0;
         SurfaceEmptyHint.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
@@ -630,6 +654,15 @@ public sealed partial class RdpMultiViewPage : Page
     }
 
     /// <summary>把第 index 格按当前模式放进 2×2 网格（1 / 2 / 3 格时自动跨行列）。</summary>
+    /// <summary>逻辑 0/1 行列映射到物理 0/2（中间的 1 行/列是 12px 分隔条让位）。</summary>
+    private static void SetCellPlacement(RdpSurfaceCell cell, int row, int column, int rowSpan, int columnSpan)
+    {
+        Grid.SetRow(cell, row == 0 ? 0 : 2);
+        Grid.SetColumn(cell, column == 0 ? 0 : 2);
+        Grid.SetRowSpan(cell, rowSpan >= 2 ? 3 : 1);
+        Grid.SetColumnSpan(cell, columnSpan >= 2 ? 3 : 1);
+    }
+
     private static void PlaceCell(RdpSurfaceCell cell, int index, int count, string mode)
     {
         if ((mode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2)
@@ -642,60 +675,36 @@ public sealed partial class RdpMultiViewPage : Page
         {
             case WindowConfig.SurfaceLayoutGrid when count == 3:
                 // 3 格等分：按 2×2 摆，空槽不画虚假格。
-                Grid.SetRow(cell, index == 2 ? 1 : 0);
-                Grid.SetColumn(cell, index == 2 ? 0 : index);
-                Grid.SetRowSpan(cell, index == 0 ? 2 : 1);
-                Grid.SetColumnSpan(cell, 1);
+                SetCellPlacement(cell, index == 2 ? 1 : 0, index == 2 ? 0 : index, index == 0 ? 2 : 1, 1);
                 break;
 
             case WindowConfig.SurfaceLayoutMain when count >= 2:
                 if (index == 0)
                 {
                     // 4 路时主格占左上 1×1（面积 2× 于小格）；2/3 路时占满左列。
-                    Grid.SetRow(cell, 0);
-                    Grid.SetColumn(cell, 0);
-                    Grid.SetRowSpan(cell, count == 4 ? 1 : 2);
-                    Grid.SetColumnSpan(cell, 1);
+                    SetCellPlacement(cell, 0, 0, count == 4 ? 1 : 2, 1);
+                }
+                else if (count == 2)
+                {
+                    SetCellPlacement(cell, 0, 1, 2, 1);
+                }
+                else if (count == 3)
+                {
+                    SetCellPlacement(cell, index - 1, 1, 1, 1);
                 }
                 else
                 {
-                    if (count == 2)
-                    {
-                        Grid.SetRow(cell, 0);
-                        Grid.SetColumn(cell, 1);
-                        Grid.SetRowSpan(cell, 2);
-                        Grid.SetColumnSpan(cell, 1);
-                    }
-                    else if (count == 3)
-                    {
-                        Grid.SetRow(cell, index - 1);
-                        Grid.SetColumn(cell, 1);
-                        Grid.SetRowSpan(cell, 1);
-                        Grid.SetColumnSpan(cell, 1);
-                    }
-                    else
-                    {
-                        var small = index - 1;
-                        Grid.SetRow(cell, small == 0 ? 0 : 1);
-                        Grid.SetColumn(cell, small == 0 ? 1 : small - 1);
-                        Grid.SetRowSpan(cell, 1);
-                        Grid.SetColumnSpan(cell, 1);
-                    }
+                    var small = index - 1;
+                    SetCellPlacement(cell, small == 0 ? 0 : 1, small == 0 ? 1 : small - 1, 1, 1);
                 }
                 break;
 
             case WindowConfig.SurfaceLayoutLeftRight:
-                Grid.SetRow(cell, 0);
-                Grid.SetColumn(cell, index);
-                Grid.SetRowSpan(cell, 2);
-                Grid.SetColumnSpan(cell, 1);
+                SetCellPlacement(cell, 0, index, 2, 1);
                 break;
 
             case WindowConfig.SurfaceLayoutTopBottom:
-                Grid.SetRow(cell, index);
-                Grid.SetColumn(cell, 0);
-                Grid.SetRowSpan(cell, 1);
-                Grid.SetColumnSpan(cell, 2);
+                SetCellPlacement(cell, index, 0, 1, 2);
                 break;
 
             default:
@@ -703,44 +712,337 @@ public sealed partial class RdpMultiViewPage : Page
                 switch (count)
                 {
                     case 1:
-                        Grid.SetRow(cell, 0);
-                        Grid.SetColumn(cell, 0);
-                        Grid.SetRowSpan(cell, 2);
-                        Grid.SetColumnSpan(cell, 2);
+                        SetCellPlacement(cell, 0, 0, 2, 2);
                         break;
-
                     case 2:
-                        Grid.SetRow(cell, 0);
-                        Grid.SetColumn(cell, index);
-                        Grid.SetRowSpan(cell, 2);
-                        Grid.SetColumnSpan(cell, 1);
+                        SetCellPlacement(cell, 0, index, 2, 1);
                         break;
-
                     case 3 when index == 0:
-                        Grid.SetRow(cell, 0);
-                        Grid.SetColumn(cell, 0);
-                        Grid.SetRowSpan(cell, 2);
-                        Grid.SetColumnSpan(cell, 1);
+                        SetCellPlacement(cell, 0, 0, 2, 1);
                         break;
-
                     case 3:
-                        Grid.SetRow(cell, index == 1 ? 0 : 1);
-                        Grid.SetColumn(cell, 1);
-                        Grid.SetRowSpan(cell, 1);
-                        Grid.SetColumnSpan(cell, 1);
+                        SetCellPlacement(cell, index == 1 ? 0 : 1, 1, 1, 1);
                         break;
-
                     default:
-                        Grid.SetRow(cell, index / 2);
-                        Grid.SetColumn(cell, index % 2);
-                        Grid.SetRowSpan(cell, 1);
-                        Grid.SetColumnSpan(cell, 1);
+                        SetCellPlacement(cell, index / 2, index % 2, 1, 1);
                         break;
                 }
                 break;
         }
 
         cell.Visibility = Visibility.Visible;
+    }
+
+    // ---------------- M2：分隔条拖动 ----------------
+
+    private string RatioKey(string axis) => $"{_layoutMode}:{axis}";
+
+    private double GetRatio(string axis)
+    {
+        var key = RatioKey(axis);
+        return VM.Config.Window.SurfaceLayoutRatios.TryGetValue(key, out var ratio)
+            ? Math.Clamp(ratio, 0.05, 0.95)
+            : 0.5;
+    }
+
+    private double AvailablePixels(string axis)
+    {
+        var padding = axis == "vertical"
+            ? SurfaceLayout.Padding.Left + SurfaceLayout.Padding.Right
+            : SurfaceLayout.Padding.Top + SurfaceLayout.Padding.Bottom;
+        var size = axis == "vertical" ? SurfaceLayout.ActualWidth : SurfaceLayout.ActualHeight;
+        return Math.Max(0, size - padding - 12);
+    }
+
+    private double ClampRatio(string axis, double value)
+    {
+        var available = AvailablePixels(axis);
+        if (available <= 0)
+        {
+            return Math.Clamp(value, 0.2, 0.8);
+        }
+
+        var minPixels = Math.Max(axis == "vertical" ? 160d : 90d, available * 0.2);
+        var min = Math.Min(0.49, minPixels / available);
+        return Math.Clamp(value, min, 1 - min);
+    }
+
+    private bool CanDrag(string axis)
+    {
+        var available = AvailablePixels(axis);
+        if (available <= 0)
+        {
+            return false;
+        }
+
+        var minPixels = Math.Max(axis == "vertical" ? 160d : 90d, available * 0.2);
+        return available - 2 * minPixels >= 40;
+    }
+
+    private void ApplyRatios()
+    {
+        if (_splitterDragging || SurfaceLayout.ColumnDefinitions.Count < 3 || SurfaceLayout.RowDefinitions.Count < 3)
+        {
+            return;
+        }
+
+        var vertical = ClampRatio("vertical", GetRatio("vertical"));
+        var horizontal = ClampRatio("horizontal", GetRatio("horizontal"));
+        SurfaceLayout.ColumnDefinitions[0].Width = new GridLength(vertical, GridUnitType.Star);
+        SurfaceLayout.ColumnDefinitions[2].Width = new GridLength(1 - vertical, GridUnitType.Star);
+        SurfaceLayout.RowDefinitions[0].Height = new GridLength(horizontal, GridUnitType.Star);
+        SurfaceLayout.RowDefinitions[2].Height = new GridLength(1 - horizontal, GridUnitType.Star);
+        UpdateRatioBubbles(vertical, horizontal);
+    }
+
+    private void UpdateRatioBubbles(double vertical, double horizontal)
+    {
+        var left = (int)Math.Round(vertical * 100);
+        var top = (int)Math.Round(horizontal * 100);
+        VerticalRatioText.Text = $"{left} : {100 - left}";
+        HorizontalRatioText.Text = $"{top} : {100 - top}";
+    }
+
+    private void UpdateSplitterVisibility()
+    {
+        var count = VM.SurfaceGridChannelIds.Count;
+        var effectiveMode = (_layoutMode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2
+            ? WindowConfig.SurfaceLayoutAuto
+            : _layoutMode;
+        var showVertical = count >= 2 && effectiveMode != WindowConfig.SurfaceLayoutTopBottom;
+        // 2 路并排只用一条线；主画面 + 小画面只用竖线控制主区 vs 小栏。
+        var showHorizontal = count >= 3
+                             || (count == 2 && effectiveMode == WindowConfig.SurfaceLayoutTopBottom);
+        VerticalSplitter.Visibility = showVertical ? Visibility.Visible : Visibility.Collapsed;
+        HorizontalSplitter.Visibility = showHorizontal ? Visibility.Visible : Visibility.Collapsed;
+        if (!showVertical)
+        {
+            VerticalRatioBubble.Visibility = Visibility.Collapsed;
+        }
+        if (!showHorizontal)
+        {
+            HorizontalRatioBubble.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void SetSplitterChrome(SplitterThumb thumb, bool hover, bool dragging, bool blocked)
+    {
+        var vertical = ReferenceEquals(thumb, VerticalSplitter);
+        var line = vertical ? VerticalSplitterLine : HorizontalSplitterLine;
+        var bubble = vertical ? VerticalRatioBubble : HorizontalRatioBubble;
+        var color = blocked
+            ? Windows.UI.Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3A)
+            : dragging || hover
+                ? Windows.UI.Color.FromArgb(0x99, 0x7C, 0xC4, 0xFF)
+                : Windows.UI.Color.FromArgb(0xFF, 0x3A, 0x3A, 0x42);
+        line.Background = new SolidColorBrush(color);
+        bubble.Visibility = dragging && !blocked ? Visibility.Visible : Visibility.Collapsed;
+        ToolTipService.SetToolTip(thumb, blocked ? "画面最小 160×90" : null);
+    }
+
+    private void OnSplitterPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is SplitterThumb thumb && !_splitterDragging)
+        {
+            SetSplitterChrome(thumb, hover: true, dragging: false, blocked: !CanDrag(thumb.Orientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal"));
+        }
+    }
+
+    private void OnSplitterPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is SplitterThumb thumb && !_splitterDragging)
+        {
+            SetSplitterChrome(thumb, hover: false, dragging: false, blocked: false);
+        }
+    }
+
+    private void OnSplitterPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not SplitterThumb thumb || thumb.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var axis = thumb.Orientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal";
+        _splitterOrientation = thumb.Orientation;
+        _splitterPointerId = e.Pointer.PointerId;
+        _splitterPressing = true;
+        _splitterStartRatio = GetRatio(axis);
+        _splitterLastRatio = _splitterStartRatio;
+        _splitterStartPosition = e.GetCurrentPoint(SurfaceLayout).Position.X;
+        if (_splitterOrientation == SplitterThumbOrientation.Horizontal)
+        {
+            _splitterStartPosition = e.GetCurrentPoint(SurfaceLayout).Position.Y;
+        }
+
+        _splitterBlocked = !CanDrag(axis);
+        thumb.CapturePointer(e.Pointer);
+        SetSplitterChrome(thumb, hover: true, dragging: false, blocked: _splitterBlocked);
+        e.Handled = true;
+    }
+
+    private void OnSplitterPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_splitterPressing || e.Pointer.PointerId != _splitterPointerId)
+        {
+            return;
+        }
+
+        if (sender is not SplitterThumb thumb)
+        {
+            return;
+        }
+
+        var axis = _splitterOrientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal";
+        var position = axis == "vertical"
+            ? e.GetCurrentPoint(SurfaceLayout).Position.X
+            : e.GetCurrentPoint(SurfaceLayout).Position.Y;
+        var delta = position - _splitterStartPosition;
+
+        if (!_splitterDragging)
+        {
+            if (Math.Abs(delta) < 4 || _splitterBlocked)
+            {
+                return;
+            }
+
+            _splitterDragging = true;
+            if (VM.IsMstscaxMode)
+            {
+                _splitterFrozen = true;
+                FreezeWithCache();
+            }
+        }
+
+        var available = AvailablePixels(axis);
+        _splitterLastRatio = ClampRatio(axis, _splitterStartRatio + delta / Math.Max(1, available));
+        var vertical = axis == "vertical" ? _splitterLastRatio : GetRatio("vertical");
+        var horizontal = axis == "horizontal" ? _splitterLastRatio : GetRatio("horizontal");
+        SurfaceLayout.ColumnDefinitions[0].Width = new GridLength(vertical, GridUnitType.Star);
+        SurfaceLayout.ColumnDefinitions[2].Width = new GridLength(1 - vertical, GridUnitType.Star);
+        SurfaceLayout.RowDefinitions[0].Height = new GridLength(horizontal, GridUnitType.Star);
+        SurfaceLayout.RowDefinitions[2].Height = new GridLength(1 - horizontal, GridUnitType.Star);
+        UpdateRatioBubbles(vertical, horizontal);
+        SetSplitterChrome(thumb, hover: true, dragging: true, blocked: false);
+        e.Handled = true;
+    }
+
+    private void OnSplitterPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        EndSplitterDrag(sender as SplitterThumb, e.Pointer, commit: true);
+    }
+
+    private void OnSplitterPointerCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        EndSplitterDrag(sender as SplitterThumb, e.Pointer, commit: true);
+    }
+
+    private void EndSplitterDrag(SplitterThumb? thumb, Pointer pointer, bool commit)
+    {
+        if (!_splitterPressing && !_splitterDragging)
+        {
+            return;
+        }
+
+        var axis = _splitterOrientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal";
+        var ratio = _splitterLastRatio;
+        _splitterDragging = false;
+        _splitterPressing = false;
+        _splitterBlocked = false;
+        _splitterPointerId = 0;
+
+        if (thumb is not null)
+        {
+            thumb.ReleasePointerCapture(pointer);
+            SetSplitterChrome(thumb, hover: false, dragging: false, blocked: false);
+        }
+
+        StopKeyWatcher();
+        if (_splitterFrozen)
+        {
+            _splitterFrozen = false;
+            UnfreezeHosts();
+        }
+
+        if (commit && ratio >= 0)
+        {
+            VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ratio;
+            try
+            {
+                VM.SaveConfig();
+            }
+            catch
+            {
+                // 配置写失败不影响本次比例。
+            }
+
+            ApplyRatios();
+            var percent = (int)Math.Round(ratio * 100);
+            var label = axis == "vertical" ? $"左 {percent}% / 右 {100 - percent}%" : $"上 {percent}% / 下 {100 - percent}%";
+            ShowNotice($"比例已调整（{label}）", "复位均分", OnResetRatioClicked);
+        }
+    }
+
+    private void StopKeyWatcher() => _keyWatcher?.Stop();
+
+    private void OnSplitterKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (sender is not SplitterThumb thumb
+            || thumb.Visibility != Visibility.Visible
+            || !CanDrag(thumb.Orientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal"))
+        {
+            return;
+        }
+
+        var axis = thumb.Orientation == SplitterThumbOrientation.Vertical ? "vertical" : "horizontal";
+        var decrease = axis == "vertical" ? Windows.System.VirtualKey.Left : Windows.System.VirtualKey.Up;
+        var increase = axis == "vertical" ? Windows.System.VirtualKey.Right : Windows.System.VirtualKey.Down;
+        var shift = Microsoft.UI.Input.InputKeyboardSource
+            .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        var step = e.Key == Windows.System.VirtualKey.Home ? 0.5
+            : Math.Clamp(GetRatio(axis) + (e.Key == decrease ? -1 : 1) * (shift ? 0.01 : 0.05), 0.05, 0.95);
+        if (e.Key != decrease && e.Key != increase && e.Key != Windows.System.VirtualKey.Home)
+        {
+            return;
+        }
+
+        VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ClampRatio(axis, step);
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 静默。
+        }
+
+        ApplyRatios();
+        ShowNotice("比例已调整", "复位均分", OnResetRatioClicked);
+        e.Handled = true;
+    }
+
+    private void OnSplitterDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+        => ResetSplitterRatio();
+
+    private void OnResetRatioClicked(object sender, RoutedEventArgs e)
+        => ResetSplitterRatio();
+
+    private void ResetSplitterRatio()
+    {
+        var axis = _splitterOrientation == SplitterThumbOrientation.Horizontal ? "horizontal" : "vertical";
+        VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = 0.5;
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 静默。
+        }
+
+        ApplyRatios();
+        ShowNotice("比例已复位均分", "撤销", OnUndoLayoutClicked);
     }
 
     // ---------------- 交互 ----------------

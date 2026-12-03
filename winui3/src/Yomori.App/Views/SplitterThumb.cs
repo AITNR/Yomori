@@ -4,6 +4,13 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Yomori.Views;
 
+/// <summary>分隔条方向：Vertical = 竖线、左右拖动；Horizontal = 横线、上下拖动。</summary>
+public enum SplitterThumbOrientation
+{
+    Vertical,
+    Horizontal,
+}
+
 /// <summary>
 /// 两栏之间可拖动的分隔条（只为把指针改成左右箭头而存在的极简控件）。
 ///
@@ -20,8 +27,28 @@ namespace Yomori.Views;
 /// </summary>
 public sealed class SplitterThumb : Grid
 {
+    private SplitterThumbOrientation _orientation = SplitterThumbOrientation.Vertical;
+
+    /// <summary>方向决定 ProtectedCursor 与拖动轴；默认竖线，兼容单通道页原有用法。</summary>
+    public SplitterThumbOrientation Orientation
+    {
+        get => _orientation;
+        set
+        {
+            _orientation = value;
+            ProtectedCursor = InputSystemCursor.Create(value == SplitterThumbOrientation.Vertical
+                ? InputSystemCursorShape.SizeWestEast
+                : InputSystemCursorShape.SizeNorthSouth);
+        }
+    }
+
     public SplitterThumb()
     {
-        ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
+        ApplyCursor();
     }
+
+    private void ApplyCursor()
+        => ProtectedCursor = InputSystemCursor.Create(_orientation == SplitterThumbOrientation.Vertical
+            ? InputSystemCursorShape.SizeWestEast
+            : InputSystemCursorShape.SizeNorthSouth);
 }
