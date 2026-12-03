@@ -27,10 +27,12 @@
 
         <!-- 标题栏：只显示进度，不提供关闭以外的操作 -->
         <Border Grid.Row="0" Padding="24,20,24,8">
-            <StackPanel Spacing="4">
+            <StackPanel Spacing="4" HorizontalAlignment="Center">
                 <TextBlock x:Name="TitleText" Text="欢迎使用 Yomori"
+                           HorizontalAlignment="Center" TextAlignment="Center"
                            Style="{StaticResource SubtitleTextBlockStyle}" />
                 <TextBlock x:Name="SubtitleText" Text="首次启动初始化"
+                           HorizontalAlignment="Center" TextAlignment="Center"
                            FontSize="12" Opacity="0.6" />
             </StackPanel>
         </Border>
@@ -47,12 +49,12 @@
                            HorizontalAlignment="Center"
                            Stretch="Uniform" />
                     <TextBlock Text="欢迎使用 Yomori"
-                               HorizontalAlignment="Center"
+                               HorizontalAlignment="Center" TextAlignment="Center"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。"
-                               TextWrapping="Wrap" Opacity="0.85" />
+                               TextWrapping="Wrap" TextAlignment="Center" Opacity="0.85" />
                     <TextBlock Text="首次启动会自动完成一次初始化：检查远程桌面环境，必要时自动下载组件并解锁，让通道连接一步到位。"
-                               TextWrapping="Wrap" Opacity="0.7" />
+                               TextWrapping="Wrap" TextAlignment="Center" Opacity="0.7" />
                 </StackPanel>
 
                 <!-- ===== 步骤 2：杀软提醒 ===== -->
