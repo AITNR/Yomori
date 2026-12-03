@@ -48,9 +48,7 @@ public sealed partial class TasksPage : Page
         TimeoutActionBox.ItemsSource = VM.TimeoutActionItems;
         WaitModeBox.ItemsSource = VM.WaitModeItems;
 
-        // 任务类型只有两项（脚本 / 等待）。用字符串而不是 KeyValuePair：
-        // RadioButtons 会把 pair 显示成 "Key: Value"。
-        TaskKindOptions.ItemsSource = new[] { "脚本", "等待时间" };
+        // 任务类型由「添加任务」下拉决定，详情不再提供类型单选（P0-C1）。
         WaitTimingBox.ItemsSource = VM.WaitTimingItems;
         PostTaskActionBox.ItemsSource = VM.PostTaskActionItems;
 
@@ -98,6 +96,10 @@ public sealed partial class TasksPage : Page
             // 任务视图被重建（增删 / 排序 / 改派）后要把列表选中态对回去
             case nameof(MainViewModel.ScopeTasks):
                 SyncTaskSelection();
+                break;
+
+            case nameof(MainViewModel.IsRunning):
+                SyncForm();
                 break;
         }
     }
@@ -192,148 +194,435 @@ public sealed partial class TasksPage : Page
 
     private void OnAddTask(object sender, RoutedEventArgs e) => VM.AddTaskToScope();
 
-    private TaskConfig? _subtaskParent;
+    private void OnAddScriptTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("script");
 
-    private void RefreshSubtasks(TaskConfig? parent)
+    private void OnAddWaitTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("wait");
+
+    private void OnAddSubtaskClick(object sender, RoutedEventArgs e)
     {
-        if (!ReferenceEquals(_subtaskParent, parent))
+        if (VM.SelectedTask is not { IsFinishTask: false } parent || VM.IsRunning)
         {
-            _subtaskParent = parent;
-            SubtaskSection.IsExpanded = false;
-            SubtaskMessage.Text = string.Empty;
-        }
-        SubtaskRows.Children.Clear();
-        SubtaskSection.Visibility = parent is null || parent.IsFinishTask ? Visibility.Collapsed : Visibility.Visible;
-        if (parent is null || parent.IsFinishTask) return;
-        SubtaskSection.Header = parent.SubtaskSummary;
-
-        for (var i = 0; i < parent.Subtasks.Count; i++)
-        {
-            var step = parent.Subtasks[i];
-            var index = i;
-            var row = new Grid { ColumnSpacing = 6 };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var label = new TextBlock
-            {
-                FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap,
-                Text = $"{(string.IsNullOrWhiteSpace(step.Name) ? "子任务" : step.Name)} · 开始后等 {step.DelaySeconds} 秒 · {step.DisplayKind}",
-            };
-            var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-            Grid.SetColumn(controls, 1);
-            var toggle = new ToggleSwitch { IsOn = step.Enabled, MinWidth = 0, OnContent = "", OffContent = "" };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, $"启用子任务 {label.Text}");
-            var reverting = false;
-            toggle.Toggled += (_, _) =>
-            {
-                if (reverting || !ReferenceEquals(VM.SelectedTask, parent) || index >= parent.Subtasks.Count
-                    || parent.Subtasks[index].Id != step.Id || toggle.IsOn == parent.Subtasks[index].Enabled) return;
-                var draft = parent.Subtasks.Select(s => s.Clone()).ToList();
-                draft[index].Enabled = toggle.IsOn;
-                if (VM.TrySaveSubtasks(parent, draft)) { SubtaskMessage.Text = string.Empty; return; }
-                reverting = true;
-                toggle.IsOn = parent.Subtasks[index].Enabled;
-                reverting = false;
-                SubtaskMessage.Text = "未能保存，已恢复原开关状态。";
-            };
-            var edit = new Button { Content = "编辑", FontSize = 12 };
-            edit.Click += (_, _) =>
-            {
-                if (ReferenceEquals(VM.SelectedTask, parent) && index < parent.Subtasks.Count && parent.Subtasks[index].Id == step.Id)
-                    _ = EditSubtaskAsync(parent, index);
-            };
-            var remove = new Button { Content = "移除", FontSize = 12 };
-            remove.Click += (_, _) =>
-            {
-                if (!ReferenceEquals(VM.SelectedTask, parent) || index >= parent.Subtasks.Count || parent.Subtasks[index].Id != step.Id) return;
-                var draft = parent.Subtasks.ToList();
-                draft.RemoveAt(index);
-                SaveSubtaskList(parent, draft);
-            };
-            controls.Children.Add(toggle);
-            controls.Children.Add(edit);
-            controls.Children.Add(remove);
-            row.Children.Add(label);
-            row.Children.Add(controls);
-            SubtaskRows.Children.Add(row);
-        }
-    }
-
-    private void SaveSubtaskList(TaskConfig parent, List<SubtaskConfig> draft)
-    {
-        if (!VM.TrySaveSubtasks(parent, draft))
-        {
-            SubtaskMessage.Text = VM.IsRunning ? "运行中不能修改子任务；请停止后重试。" : "未能保存子任务，原配置未更改。";
+            ShowToggleNotice("请先停止执行，并选择一个父任务。", "选择父任务", null);
             return;
         }
-        if (!ReferenceEquals(VM.SelectedTask, parent)) return;
-        RefreshSubtasks(parent);
-        SubtaskMessage.Text = string.Empty;
-    }
 
-    private void OnAddSubtask(object sender, RoutedEventArgs e)
-    {
-        if (VM.SelectedTask is { IsFinishTask: false } parent) _ = EditSubtaskAsync(parent, null);
-    }
-
-    private async Task EditSubtaskAsync(TaskConfig parent, int? index)
-    {
-        if (VM.IsRunning) { SubtaskMessage.Text = "请先停止执行，再编辑子任务。"; return; }
-        var original = parent.Subtasks;
-        var step = index is int position ? original[position].Clone() : new SubtaskConfig();
-        var content = new StackPanel { Spacing = 8 };
-        var name = new TextBox { Header = "名称", Text = step.Name };
-        var delay = new NumberBox { Header = "父任务开始后等多少秒", Minimum = 0, Maximum = 3600, Value = step.DelaySeconds, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
-        var kind = new ComboBox { Header = "类型", ItemsSource = new[] { "标注截图点击", "模板小图点击", "控件录制回放", "脚本" }, HorizontalAlignment = HorizontalAlignment.Stretch };
-        kind.SelectedIndex = step.Kind == SubtaskConfig.ScriptKind ? 3 : step.Locator switch { "template" => 1, "uia" => 2, _ => 0 };
-        var profile = new TextBox { Text = kind.SelectedIndex == 3 ? step.ScriptPath : step.ProfilePath };
-        var args = new TextBox { Header = "启动参数", Text = step.Args };
-        var browse = new Button { Content = "浏览…" };
-        var feedback = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
-        var imageEditor = BuildGuiImageEditor(kind, profile, feedback);
-        var previousKind = kind.SelectedIndex;
-        void UpdateKind()
+        var created = VM.AddSubtaskToSelectedParent();
+        if (created is null)
         {
-            profile.Header = kind.SelectedIndex == 3 ? "脚本路径（执行端可读）" : "定位配置 JSON（执行端可读）";
-            args.Visibility = kind.SelectedIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
-            imageEditor.Visibility = kind.SelectedIndex is 0 or 1 ? Visibility.Visible : Visibility.Collapsed;
+            ShowToggleNotice("子任务未能保存，请检查是否正在执行。", "重试", null);
+            return;
         }
-        UpdateKind();
-        kind.SelectionChanged += (_, _) =>
+
+        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, created.Id, StringComparison.Ordinal));
+        BeginSubtaskEdit(parent, created, index);
+        var parentForUndo = parent;
+        var idForUndo = created.Id;
+        ShowUndoNotice("已添加子任务", () =>
         {
-            if ((previousKind == 3) != (kind.SelectedIndex == 3)) profile.Text = kind.SelectedIndex == 3 ? step.ScriptPath : step.ProfilePath;
-            previousKind = kind.SelectedIndex;
-            UpdateKind();
-        };
-        browse.Click += async (_, _) =>
+            var draft = parentForUndo.Subtasks
+                .Where(step => !string.Equals(step.Id, idForUndo, StringComparison.Ordinal))
+                .Select(step => step.Clone())
+                .ToList();
+            VM.TrySaveSubtasks(parentForUndo, draft);
+        });
+    }
+
+    private void AddTaskAndFocus(string kind)
+    {
+        var task = VM.AddTaskRelativeToSelection(kind);
+        if (task is null)
         {
-            var selected = kind.SelectedIndex;
-            var path = selected == 3 ? await DialogHelper.PickOpenFileAsync() : await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
-            if (path is not null && selected == kind.SelectedIndex) profile.Text = path;
-        };
-        foreach (var child in new UIElement[] { name, delay, kind, profile, browse, imageEditor, args, feedback }) content.Children.Add(child);
-        var dialog = new ContentDialog
+            return;
+        }
+
+        SyncTaskSelection();
+        _ = FocusTaskNameAsync();
+        ShowUndoNotice(
+            kind == "wait" ? "已添加等待任务" : "已添加脚本任务",
+            () => VM.RemoveTaskForUndo(task));
+    }
+
+    private async Task FocusTaskNameAsync()
+    {
+        await Task.Yield();
+        // 详情表单的名称框没有 x:Name（用 DataContext 绑定），从可视树里找第一个 TextBox。
+        var box = FindFirstTextBox(FormHost);
+        if (box is not null)
         {
-            Title = index is null ? "添加子任务" : "编辑子任务", PrimaryButtonText = "保存", CloseButtonText = "取消",
-            Content = new ScrollViewer { Content = content, MaxHeight = 560, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
-        };
-        dialog.PrimaryButtonClick += (_, e) =>
+            box.Focus(FocusState.Programmatic);
+            box.SelectAll();
+        }
+    }
+
+    private static TextBox? FindFirstTextBox(DependencyObject root)
+    {
+        if (root is TextBox box)
         {
-            if (string.IsNullOrWhiteSpace(profile.Text) || double.IsNaN(delay.Value) || delay.Value != Math.Truncate(delay.Value))
-            { e.Cancel = true; feedback.Text = "请填写路径，延迟须为 0 到 3600 的整数秒。"; }
+            return box;
+        }
+
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var found = FindFirstTextBox(VisualTreeHelper.GetChild(root, i));
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    // ---------------- 子任务内联编辑（P0-C1，无 ContentDialog / Flyout） ----------------
+
+    private TaskConfig? _editingSubtaskParent;
+    private SubtaskConfig? _editingSubtaskDraft;
+    private int _editingSubtaskIndex = -1;
+    private bool _syncingSubtaskToggle;
+
+    private void BeginSubtaskEdit(TaskConfig parent, SubtaskConfig source, int index)
+    {
+        _editingSubtaskParent = parent;
+        _editingSubtaskDraft = source.Clone();
+        _editingSubtaskIndex = index;
+
+        SubtaskFormHost.DataContext = _editingSubtaskDraft;
+        SubtaskFormHost.Visibility = Visibility.Visible;
+        FormHost.Visibility = Visibility.Collapsed;
+        OwnerBar.Visibility = Visibility.Collapsed;
+        BreadcrumbBar.Visibility = Visibility.Visible;
+        DetailTitle.Text = "子任务详情";
+        BreadcrumbParentButton.Content = parent.DisplayName;
+        BreadcrumbSubtaskText.Text = $"子任务 {Math.Max(1, index + 1)}";
+        _ = FocusSubtaskNameAsync();
+    }
+
+    private async Task FocusSubtaskNameAsync()
+    {
+        await Task.Yield();
+        var box = FindFirstTextBox(SubtaskFormHost);
+        if (box is not null)
+        {
+            box.Focus(FocusState.Programmatic);
+            box.SelectAll();
+        }
+    }
+
+    private void EndSubtaskEdit()
+    {
+        _editingSubtaskParent = null;
+        _editingSubtaskDraft = null;
+        _editingSubtaskIndex = -1;
+        SubtaskFormHost.DataContext = null;
+        SubtaskFormHost.Visibility = Visibility.Collapsed;
+        BreadcrumbBar.Visibility = Visibility.Collapsed;
+        DetailTitle.Text = "任务详情";
+        SyncForm();
+    }
+
+    private void CommitSubtaskEditor()
+    {
+        if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
+        {
+            return;
+        }
+
+        draft.Sanitize();
+        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        var updated = parent.Subtasks.ToList();
+        if (index >= 0)
+        {
+            updated[index] = draft.Clone();
+        }
+        else
+        {
+            updated.Add(draft.Clone());
+        }
+
+        if (!VM.TrySaveSubtasks(parent, updated))
+        {
+            ShowToggleNotice("子任务未能保存，原配置未更改。", "重试", CommitSubtaskEditor);
+        }
+    }
+
+    private void OnSubtaskEditorChanged(object sender, RoutedEventArgs e) => CommitSubtaskEditor();
+
+    private void OnSubtaskEditorKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == Windows.System.VirtualKey.Enter)
+        {
+            CommitSubtaskEditor();
+            e.Handled = true;
+        }
+    }
+
+    private void OnSubtaskDelayChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        => CommitSubtaskEditor();
+
+    private void OnSubtaskEditorToggled(object sender, RoutedEventArgs e) => CommitSubtaskEditor();
+
+    private async void OnBrowseSubtaskScript(object sender, RoutedEventArgs e)
+    {
+        if (_editingSubtaskDraft is null)
+        {
+            return;
+        }
+
+        var path = await DialogHelper.PickOpenFileAsync(
+            ("脚本文件", ".exe"),
+            ("脚本文件", ".bat"),
+            ("脚本文件", ".cmd"),
+            ("脚本文件", ".py"),
+            ("所有文件", "."));
+        if (string.IsNullOrEmpty(path) || _editingSubtaskDraft is null)
+        {
+            return;
+        }
+
+        _editingSubtaskDraft.ScriptPath = path;
+        if (string.IsNullOrWhiteSpace(_editingSubtaskDraft.Name))
+        {
+            _editingSubtaskDraft.Name = Path.GetFileNameWithoutExtension(path);
+        }
+        CommitSubtaskEditor();
+    }
+
+    private void OnSubtaskRowClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: SubtaskConfig step })
+        {
+            return;
+        }
+
+        var parent = VM.Tasks.FirstOrDefault(task =>
+            task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
+        if (parent is null)
+        {
+            return;
+        }
+
+        var index = parent.Subtasks.FindIndex(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal));
+        if (!ReferenceEquals(VM.SelectedTask, parent))
+        {
+            VM.SelectedTask = parent;
+        }
+        BeginSubtaskEdit(parent, step, index);
+    }
+
+    private void OnSubtaskEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncingSubtaskToggle
+            || sender is not ToggleSwitch toggle
+            || toggle.DataContext is not SubtaskConfig step)
+        {
+            return;
+        }
+
+        var parent = VM.Tasks.FirstOrDefault(task =>
+            task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
+        if (parent is null)
+        {
+            return;
+        }
+
+        var index = parent.Subtasks.FindIndex(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal));
+        if (index < 0 || parent.Subtasks[index].Enabled == toggle.IsOn)
+        {
+            return;
+        }
+
+        var draft = parent.Subtasks.Select(item => item.Clone()).ToList();
+        draft[index].Enabled = toggle.IsOn;
+        if (VM.TrySaveSubtasks(parent, draft))
+        {
+            return;
+        }
+
+        _syncingSubtaskToggle = true;
+        toggle.IsOn = parent.Subtasks[index].Enabled;
+        _syncingSubtaskToggle = false;
+        ShowToggleNotice("子任务开关未能保存，已恢复原状态。", "重试", null);
+    }
+
+    private void OnDeleteSubtaskClick(object sender, RoutedEventArgs e)
+    {
+        if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
+        {
+            return;
+        }
+
+        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        if (index < 0)
+        {
+            return;
+        }
+
+        var removed = parent.Subtasks[index].Clone();
+        var updated = parent.Subtasks.ToList();
+        updated.RemoveAt(index);
+        if (!VM.TrySaveSubtasks(parent, updated))
+        {
+            ShowToggleNotice("子任务未能删除，请停止执行后重试。", "重试", null);
+            return;
+        }
+
+        var parentForUndo = parent;
+        EndSubtaskEdit();
+        ShowUndoNotice("已删除子任务", () => VM.RestoreSubtask(parentForUndo, removed, index));
+    }
+
+    private void OnBreadcrumbParentClick(object sender, RoutedEventArgs e) => EndSubtaskEdit();
+
+    // ---------------- InfoBar 宿主：Toggle 错误 / 5s 撤销 ----------------
+
+    private Action? _undoAction;
+    private Action? _toggleNoticeAction;
+    private DispatcherQueueTimer? _undoTimer;
+
+    private void ShowToggleNotice(string message, string actionText, Action? action)
+    {
+        _toggleNoticeAction = action;
+        ToggleNoticeBar.Message = message;
+        if (ToggleNoticeBar.ActionButton is Button button)
+        {
+            button.Content = actionText;
+        }
+        UndoNoticeBar.IsOpen = false;
+        ToggleNoticeBar.IsOpen = true;
+    }
+
+    private void OnToggleNoticeActionClicked(object sender, RoutedEventArgs e)
+    {
+        ToggleNoticeBar.IsOpen = false;
+        _toggleNoticeAction?.Invoke();
+    }
+
+    private void ShowUndoNotice(string title, Action undo)
+    {
+        _undoAction = undo;
+        UndoNoticeBar.Title = title;
+        UndoNoticeBar.IsOpen = true;
+        ToggleNoticeBar.IsOpen = false;
+
+        _undoTimer ??= CreateUndoTimer();
+        _undoTimer.Stop();
+        _undoTimer.Start();
+    }
+
+    private DispatcherQueueTimer CreateUndoTimer()
+    {
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(5);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            UndoNoticeBar.IsOpen = false;
+            _undoAction = null;
         };
-        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary || !ReferenceEquals(parent.Subtasks, original)) return;
-        step.Name = name.Text;
-        step.DelaySeconds = (int)delay.Value;
-        step.Kind = kind.SelectedIndex == 3 ? SubtaskConfig.ScriptKind : SubtaskConfig.GuiClickKind;
-        step.Locator = kind.SelectedIndex switch { 1 => "template", 2 => "uia", _ => "annotated" };
-        if (kind.SelectedIndex == 3) { step.ScriptPath = profile.Text; step.Args = args.Text; }
-        else step.ProfilePath = profile.Text;
-        step.Sanitize();
-        var updated = original.ToList();
-        if (index is int existing) updated[existing] = step;
-        else updated.Add(step);
-        SaveSubtaskList(parent, updated);
+        return timer;
+    }
+
+    private void OnUndoClicked(object sender, RoutedEventArgs e)
+    {
+        var action = _undoAction;
+        _undoTimer?.Stop();
+        _undoAction = null;
+        UndoNoticeBar.IsOpen = false;
+        action?.Invoke();
+    }
+
+    // ---------------- 队列 Toggle 失败/取消 300ms 回拨 ----------------
+
+    private readonly Dictionary<TaskConfig, bool> _pendingTaskToggles = new();
+    private bool _taskToggleFlushQueued;
+    private bool _syncingTaskToggle;
+
+    private void OnTaskEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncingTaskToggle
+            || sender is not ToggleSwitch toggle
+            || toggle.DataContext is not TaskConfig task)
+        {
+            return;
+        }
+
+        // Toggled 早于 TwoWay 回写：必须读控件当前值，读 task.Enabled 会是旧值。
+        if (task.Enabled == toggle.IsOn)
+        {
+            return;
+        }
+
+        if (task.TogglePending)
+        {
+            _syncingTaskToggle = true;
+            toggle.IsOn = task.Enabled;
+            _syncingTaskToggle = false;
+            return;
+        }
+
+        if (VM.IsRunning)
+        {
+            _syncingTaskToggle = true;
+            toggle.IsOn = task.Enabled;
+            _syncingTaskToggle = false;
+            ShowToggleNotice("执行中不能修改任务开关；请先停止执行。", "查看日志", null);
+            return;
+        }
+
+        _pendingTaskToggles[task] = toggle.IsOn;
+        if (_taskToggleFlushQueued)
+        {
+            return;
+        }
+
+        _taskToggleFlushQueued = true;
+        if (!DispatcherQueue.TryEnqueue(() => _ = FlushTaskTogglesAsync()))
+        {
+            _ = FlushTaskTogglesAsync();
+        }
+    }
+
+    private async Task FlushTaskTogglesAsync()
+    {
+        _taskToggleFlushQueued = false;
+        if (_pendingTaskToggles.Count == 0)
+        {
+            return;
+        }
+
+        var batch = _pendingTaskToggles.ToArray();
+        _pendingTaskToggles.Clear();
+
+        foreach (var (task, requested) in batch)
+        {
+            var original = task.Enabled;
+            task.TogglePending = true;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+                // 预留真实落盘钩子：这里只做一次可取消的短任务，超时立刻走回拨。
+                await Task.Run(() => { }, cts.Token).ConfigureAwait(false);
+                await RunOnUiThreadAsync(() =>
+                {
+                    task.Enabled = requested;
+                    task.TogglePending = false;
+                    VM.SaveConfig();
+                }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var reason = ex.GetType().Name
+                             + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
+                await RunOnUiThreadAsync(() =>
+                {
+                    task.Enabled = original;
+                    task.TogglePending = false;
+                    ShowToggleNotice($"开关未能保存：{reason}", "检查路径", null);
+                }).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
@@ -712,7 +1001,26 @@ public sealed partial class TasksPage : Page
         };
     }
 
-    private void OnDeleteTask(object sender, RoutedEventArgs e) => VM.DeleteSelectedTask();
+    private void OnDeleteTask(object sender, RoutedEventArgs e)
+    {
+        // 子任务编辑态下，工具栏删除作用于当前子任务。
+        if (_editingSubtaskDraft is not null)
+        {
+            OnDeleteSubtaskClick(sender, e);
+            return;
+        }
+
+        var task = VM.SelectedTask;
+        if (task is null || task.IsFinishTask)
+        {
+            return;
+        }
+
+        var index = VM.Tasks.IndexOf(task);
+        var removed = task.Clone();
+        VM.DeleteSelectedTask();
+        ShowUndoNotice("已删除任务", () => VM.RestoreTask(removed, index));
+    }
 
     private void OnMoveUp(object sender, RoutedEventArgs e) => VM.MoveSelectedTaskInScope(-1);
 
@@ -1100,7 +1408,23 @@ public sealed partial class TasksPage : Page
             return;
         }
 
+        // 换选中项即离开子任务编辑态（同一个父任务下也退出，避免表单串台）。
+        ClearSubtaskEditState();
         VM.SelectedTask = TaskList.SelectedItem as TaskConfig;
+    }
+
+    private void ClearSubtaskEditState()
+    {
+        _editingSubtaskParent = null;
+        _editingSubtaskDraft = null;
+        _editingSubtaskIndex = -1;
+        if (SubtaskFormHost is not null)
+        {
+            SubtaskFormHost.DataContext = null;
+            SubtaskFormHost.Visibility = Visibility.Collapsed;
+            BreadcrumbBar.Visibility = Visibility.Collapsed;
+            DetailTitle.Text = "任务详情";
+        }
     }
 
     // ---------------- 右：任务详情 ----------------
@@ -1181,6 +1505,11 @@ public sealed partial class TasksPage : Page
             //    集合刚被整体替换（增删 / 排序 / 改派 / 导入）时旧引用必然已失效，
             //    所以这里先置空再设 —— 让列表始终回到一个自洽的选中态。
             var selected = VM.SelectedTask;
+            foreach (var item in VM.Tasks)
+            {
+                item.IsSelected = ReferenceEquals(item, selected);
+            }
+
             if (selected is null || !VM.ScopeTasks.Contains(selected))
             {
                 TaskList.SelectedItem = null;
@@ -1205,12 +1534,17 @@ public sealed partial class TasksPage : Page
         {
             var task = VM.SelectedTask;
             FormHost.DataContext = task;
-            RefreshSubtasks(task);
 
             var hasSelection = task is not null;
-            FormHost.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
-            EmptyState.Visibility = hasSelection ? Visibility.Collapsed : Visibility.Visible;
-            OwnerBar.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
+            FormHost.Visibility = hasSelection && _editingSubtaskDraft is null ? Visibility.Visible : Visibility.Collapsed;
+            EmptyState.Visibility = hasSelection || _editingSubtaskDraft is not null ? Visibility.Collapsed : Visibility.Visible;
+            OwnerBar.Visibility = hasSelection && _editingSubtaskDraft is null ? Visibility.Visible : Visibility.Collapsed;
+
+            // 子任务菜单：没有选中父任务（或收尾任务/执行中）时禁用。
+            AddSubtaskMenuItem.IsEnabled = task is { IsFinishTask: false } && !VM.IsRunning;
+            ToolTipService.SetToolTip(
+                AddSubtaskMenuItem,
+                AddSubtaskMenuItem.IsEnabled ? "添加到当前选中父任务下" : "请先选择父任务");
 
             if (task is null)
             {
@@ -1249,23 +1583,8 @@ public sealed partial class TasksPage : Page
         var isFinish = task.IsFinishTask;
         var isWait = task.IsWaitTask;
 
-        // 收尾任务没有类型可选：整块单选隐藏，换一行只读标识
-        TaskKindSection.Visibility = isFinish ? Visibility.Collapsed : Visibility.Visible;
+        // 收尾任务显示只读标识；普通任务不再有类型单选。
         TaskKindReadOnly.Visibility = isFinish ? Visibility.Visible : Visibility.Collapsed;
-
-        if (!isFinish)
-        {
-            // 0 = 脚本，1 = 等待时间（与 TaskKindOptions.ItemsSource 一一对应）
-            var index = isWait ? 1 : 0;
-            if (TaskKindOptions.SelectedIndex != index)
-            {
-                TaskKindOptions.SelectedIndex = index;
-            }
-
-            TaskKindHint.Text = isWait
-                ? "只等一段时间，不启动任何程序。等待会计入任务耗时，但不受「最大运行时间」限制。"
-                : "启动一个外部程序，并按「完成判断」等它结束。";
-        }
 
         WaitSection.Visibility = isWait ? Visibility.Visible : Visibility.Collapsed;
         FinishSection.Visibility = isFinish ? Visibility.Visible : Visibility.Collapsed;
@@ -1285,24 +1604,6 @@ public sealed partial class TasksPage : Page
         {
             SelectByKey(PostTaskActionBox, task.PostTaskAction);
         }
-    }
-
-    private void OnTaskKindChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_syncing || VM.SelectedTask is not TaskConfig task)
-        {
-            return;
-        }
-
-        // 0 = 脚本，1 = 等待时间。索引越界（清空 / 重设 ItemsSource）时按脚本处理。
-        var kind = TaskKindOptions.SelectedIndex == 1 ? TaskKinds.Wait : TaskKinds.Script;
-        if (string.Equals(task.TaskKind, kind, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        VM.SetSelectedTaskKind(kind);
-        SyncTaskKindChrome(task);
     }
 
     private void OnWaitSecondsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)

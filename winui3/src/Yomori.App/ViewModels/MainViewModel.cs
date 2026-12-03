@@ -1034,6 +1034,126 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>
+    /// P0-C1：按当前选中项的位置新建任务（脚本 / 等待）。
+    /// 有选中项 → 插到它下方（选中的是子任务时插到其父任务之后）；无选中 → 队列末尾。
+    /// </summary>
+    public TaskConfig? AddTaskRelativeToSelection(string kind)
+    {
+        var scope = _selectedScope;
+        if (scope is null || !scope.CanAddTask)
+        {
+            return null;
+        }
+
+        var normalized = TaskKinds.Normalize(kind);
+        var task = new TaskConfig
+        {
+            Enabled = true,
+            TaskKind = normalized,
+            Name = normalized == TaskKinds.Wait ? $"新等待{Tasks.Count + 1}" : $"新任务{Tasks.Count + 1}",
+            ScriptPath = string.Empty,
+            Order = Tasks.Count + 1,
+            TimeoutMinutes = 30,
+            TimeoutAction = TimeoutActions.KillAndContinue,
+            WaitMode = WaitModes.DirectProcess,
+            ConcurrentPolicy = ConcurrentPolicies.WaitAll,
+            ChannelId = scope.Id,
+        };
+
+        var insertAt = Tasks.Count;
+        if (SelectedTask is { } anchor
+            && string.Equals(TaskScopePlanner.NormalizeId(anchor.ChannelId), scope.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            var anchorIndex = Tasks.IndexOf(anchor);
+            if (anchorIndex >= 0)
+            {
+                insertAt = Math.Clamp(anchorIndex + 1, 0, Tasks.Count);
+            }
+        }
+
+        Tasks.Insert(insertAt, task);
+
+        var created = TaskScopePlanner.EnsureFinishTask(Tasks, scope.Id, Config.Rdp.Channels);
+        if (created is not null)
+        {
+            AppendLog($"[任务] 已为「{scope.Name}」补上收尾任务（默认无操作）。");
+        }
+
+        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
+        RefreshChannelScopes();
+        SelectedTask = task;
+        return task;
+    }
+
+    /// <summary>P0-C1：在选中父任务下追加一个子任务；无选中/收尾/执行中返回 null。</summary>
+    public SubtaskConfig? AddSubtaskToSelectedParent()
+    {
+        if (SelectedTask is not { IsFinishTask: false } parent || IsRunning)
+        {
+            return null;
+        }
+
+        var draft = parent.Subtasks.Select(step => step.Clone()).ToList();
+        var created = new SubtaskConfig
+        {
+            Name = $"子任务{draft.Count + 1}",
+            Kind = SubtaskConfig.ScriptKind,
+            ScriptPath = string.Empty,
+        };
+        draft.Add(created);
+
+        if (!TrySaveSubtasks(parent, draft))
+        {
+            return null;
+        }
+
+        return created;
+    }
+
+    /// <summary>P0-C1：撤销「新建任务」——把刚插入的那条移除。</summary>
+    public void RemoveTaskForUndo(TaskConfig task)
+    {
+        if (!Tasks.Remove(task))
+        {
+            return;
+        }
+
+        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
+        RefreshChannelScopes();
+        if (ReferenceEquals(SelectedTask, task))
+        {
+            SelectedTask = ScopeTasks.FirstOrDefault();
+        }
+    }
+
+    /// <summary>P0-C1：撤销删除任务时按原位置放回。</summary>
+    public void RestoreTask(TaskConfig task, int index)
+    {
+        if (Tasks.Contains(task))
+        {
+            return;
+        }
+
+        Tasks.Insert(Math.Clamp(index, 0, Tasks.Count), task);
+        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
+        RefreshChannelScopes();
+        SelectedTask = task;
+    }
+
+    /// <summary>P0-C1：撤销删除子任务时按原位置放回。</summary>
+    public bool RestoreSubtask(TaskConfig parent, SubtaskConfig subtask, int index)
+    {
+        if (parent.Subtasks.Any(step => string.Equals(step.Id, subtask.Id, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        var draft = parent.Subtasks.ToList();
+        draft.Insert(Math.Clamp(index, 0, draft.Count), subtask);
+        return TrySaveSubtasks(parent, draft);
+    }
+
+    /// <summary>
     /// 改选中任务的类型。**收尾不在可选项里**（界面没有这个选项），这里再拒一次 ——
     /// 界面没有入口不等于代码层面安全（导入、批量操作、将来的快捷键都可能绕过）。
     /// </summary>

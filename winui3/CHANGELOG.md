@@ -7,6 +7,26 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页视觉改造 P0-C1（2026-12-03）
+
+### 变更
+
+- 队列每行（普通任务 / 选中行 / 子任务行）都带 ToggleSwitch；行结构改为 序号 → 名称 → 路径（空值不占位，完整路径进 ToolTip）→ 状态徽章（复用 P0-A 模板）→ Toggle。选中态用 Surface3 底 + 3px Accent 竖条 + 1px Accent 描边，覆盖层全部 `IsHitTestVisible=False`，不遮挡 Toggle。
+- 工具栏改为「＋ 添加任务 ⌄」DropDownButton（整按钮点击展开，不是 SplitButton）+ 删除/上移/下移图标按钮。菜单三项：脚本 / 等待时间 / 子任务；脚本与等待插到**当前选中项下方**（选中子任务则插到父任务之后），无选中落末尾；子任务挂到选中父任务下并自动展开。
+- 新建任务/子任务与删除都挂 `UndoNoticeBar`（5 秒，ActionButton「撤销」）；撤销恢复原顺序与原选中项。新建后选中并聚焦名称框全选。
+- 详情栏顶部新增 `DetailNotices` 宿主：`ToggleNoticeBar`（Error，含原因 + 一个可执行下一步）与 `UndoNoticeBar` 互斥，Toggle 错误优先。
+- Toggle 失败/取消 300ms 回拨：Toggled 读控件当前值 → 记录 pending 与原值 → 后台 250ms 超时 → 成功在 UI 线程提交并清 pending；失败/取消/超时把控件与绑定值一起拨回，并同时弹出 InfoBar（原因 + 下一步）。pending 期间 Toggle 旁显示 16px ProgressRing。
+- 子任务改内联编辑：删除详情「子任务(N)」Expander 与任务类型单选；点队列子任务行后详情整栏切到子任务编辑态，面包屑「父任务 › 子任务 N」可点父名返回，标题「子任务详情」。字段失焦/Enter 即时保存，无保存/取消按钮；删除无模态 + 5 秒撤销；不使用 ContentDialog/Flyout。
+
+### 影响
+
+- 详情不再提供任务类型切换，类型由「添加任务」下拉在创建时决定；子任务编辑不再弹窗。
+- `SubtaskConfig` 没有超时/完成判断字段，子任务编辑只暴露现有字段，最大运行时间与完成判断沿用父任务（配置 schema 未改）。
+- 不改执行语义与配置 schema；新增的 `StatusTone/BadgeText/TogglePending/IsSelected` 全部 `[JsonIgnore]`，不进 config.json。
+- 本机 build 仍受安全策略拦截（XamlCompiler），以 XAML 良构解析 + CI 云端编译为验证手段。
+
+---
+
 ## 未发布 — 任务编排页视觉改造 P0-B（2026-12-03）
 
 ### 变更

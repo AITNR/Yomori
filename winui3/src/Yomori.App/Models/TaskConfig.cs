@@ -143,6 +143,44 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set => SetProperty(ref _enabled, value);
     }
 
+    // ---------- 纯界面状态（P0-C1，不写盘、不参与执行） ----------
+    private string _statusTone = "Idle";
+    private string _badgeText = "空闲";
+    private bool _togglePending;
+    private bool _isSelected;
+
+    /// <summary>运行时状态语义（Idle/Running/...），只给徽章模板取色/取字形用。</summary>
+    [JsonIgnore]
+    public string StatusTone
+    {
+        get => _statusTone;
+        set => SetProperty(ref _statusTone, value);
+    }
+
+    /// <summary>徽章文案（≤8 字），与 StatusTone 同一拍更新。</summary>
+    [JsonIgnore]
+    public string BadgeText
+    {
+        get => _badgeText;
+        set => SetProperty(ref _badgeText, value);
+    }
+
+    /// <summary>行内开关正在落盘（显示 16px ProgressRing，禁止重复拨动）。</summary>
+    [JsonIgnore]
+    public bool TogglePending
+    {
+        get => _togglePending;
+        set => SetProperty(ref _togglePending, value);
+    }
+
+    /// <summary>当前是否被队列选中（用于 Surface3 底 + 3px Accent 竖条 + 描边）。</summary>
+    [JsonIgnore]
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set => SetProperty(ref _isSelected, value);
+    }
+
     [JsonPropertyName("name")]
     public string Name
     {
@@ -278,8 +316,18 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public string ScriptPath
     {
         get => _scriptPath;
-        set => SetProperty(ref _scriptPath, value);
+        set
+        {
+            if (SetProperty(ref _scriptPath, value))
+            {
+                OnPropertyChanged(nameof(HasScriptPath));
+            }
+        }
     }
+
+    /// <summary>路径为空时不占行，避免列表里出现空白占位。</summary>
+    [JsonIgnore]
+    public bool HasScriptPath => !string.IsNullOrWhiteSpace(ScriptPath);
 
     [JsonPropertyName("order")]
     public int Order

@@ -145,20 +145,61 @@
                            Style="{StaticResource SubtitleTextBlockStyle}"
                            VerticalAlignment="Center"
                            Margin="0,0,6,0" />
-                <Button Content="添加" Click="OnAddTask"
-                        IsEnabled="{x:Bind VM.CanAddTaskToScope, Mode=OneWay}">
-                    <ToolTipService.ToolTip>
-                        <ToolTip Content="新建一个「脚本」任务。这条通道第一次添加任务时，会自动补上固定那一条「收尾」任务。" />
-                    </ToolTipService.ToolTip>
+
+                <!-- 添加任务：DropDownButton 整按钮点击展开（不做 SplitButton 的主区直接添加）。 -->
+                <DropDownButton x:Name="AddTaskButton"
+                                MinWidth="88" Height="28" Padding="8,2"
+                                IsEnabled="{x:Bind VM.CanAddTaskToScope, Mode=OneWay}"
+                                ToolTipService.ToolTip="添加任务">
+                    <DropDownButton.Content>
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <FontIcon Glyph="&#xE710;" FontSize="12" />
+                            <TextBlock Text="添加任务" FontSize="12" VerticalAlignment="Center" />
+                            <FontIcon Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DropDownButton.Content>
+                    <DropDownButton.Flyout>
+                        <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                            <MenuFlyoutItem Text="脚本" Click="OnAddScriptTaskClick">
+                                <MenuFlyoutItem.KeyboardAccelerators>
+                                    <KeyboardAccelerator Key="N" Modifiers="Control" />
+                                </MenuFlyoutItem.KeyboardAccelerators>
+                                <ToolTipService.ToolTip>
+                                    <ToolTip Content="启动外部程序，按完成判断等待结束" />
+                                </ToolTipService.ToolTip>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="等待时间" Click="OnAddWaitTaskClick">
+                                <ToolTipService.ToolTip>
+                                    <ToolTip Content="等待指定时长后视为完成" />
+                                </ToolTipService.ToolTip>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem x:Name="AddSubtaskMenuItem" Text="子任务" Click="OnAddSubtaskClick">
+                                <ToolTipService.ToolTip>
+                                    <ToolTip Content="添加到当前选中父任务下" />
+                                </ToolTipService.ToolTip>
+                            </MenuFlyoutItem>
+                        </MenuFlyout>
+                    </DropDownButton.Flyout>
+                </DropDownButton>
+
+                <Button Style="{StaticResource YomoriIconButtonStyle}" Click="OnDeleteTask"
+                        IsEnabled="{x:Bind VM.CanDeleteSelected, Mode=OneWay}"
+                        ToolTipService.ToolTip="删除选中任务（5 秒内可撤销）"
+                        AutomationProperties.Name="删除选中任务">
+                    <FontIcon Glyph="&#xE74D;" FontSize="14" />
                 </Button>
-                <Button Content="删除" Click="OnDeleteTask"
-                        IsEnabled="{x:Bind VM.CanDeleteSelected, Mode=OneWay}">
-                    <ToolTipService.ToolTip>
-                        <ToolTip Content="收尾任务固定存在，不可删除。" />
-                    </ToolTipService.ToolTip>
+                <Button Style="{StaticResource YomoriIconButtonStyle}" Click="OnMoveUp"
+                        IsEnabled="{x:Bind VM.CanMoveSelected, Mode=OneWay}"
+                        ToolTipService.ToolTip="上移（Ctrl+↑）"
+                        AutomationProperties.Name="上移选中任务">
+                    <FontIcon Glyph="&#xE74A;" FontSize="14" />
                 </Button>
-                <Button Content="上移" Click="OnMoveUp" IsEnabled="{x:Bind VM.CanMoveSelected, Mode=OneWay}" />
-                <Button Content="下移" Click="OnMoveDown" IsEnabled="{x:Bind VM.CanMoveSelected, Mode=OneWay}" />
+                <Button Style="{StaticResource YomoriIconButtonStyle}" Click="OnMoveDown"
+                        IsEnabled="{x:Bind VM.CanMoveSelected, Mode=OneWay}"
+                        ToolTipService.ToolTip="下移（Ctrl+↓）"
+                        AutomationProperties.Name="下移选中任务">
+                    <FontIcon Glyph="&#xE74B;" FontSize="14" />
+                </Button>
             </StackPanel>
 
             <Grid Grid.Row="1">
@@ -172,92 +213,143 @@
                               SelectionChanged="OnSelectionChanged">
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="models:TaskConfig">
-                              <StackPanel>
-                                <Grid Padding="8,6" ColumnSpacing="8">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <!-- 选中态三重编码：Surface3 底 + 3px Accent 竖条 + 1px Accent 描边；
+                                         全部 IsHitTestVisible=false，绝不遮挡右侧 Toggle。 -->
+                                    <Border Background="{ThemeResource YomoriSurface3Brush}"
+                                            CornerRadius="8"
+                                            IsHitTestVisible="False"
+                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSelected), Mode=OneWay}" />
+                                    <Border BorderBrush="{ThemeResource YomoriUiAccentBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            IsHitTestVisible="False"
+                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSelected), Mode=OneWay}" />
+                                    <Border Width="3"
+                                            Background="{ThemeResource YomoriUiAccentBrush}"
+                                            CornerRadius="2"
+                                            HorizontalAlignment="Left"
+                                            IsHitTestVisible="False"
+                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSelected), Mode=OneWay}" />
 
-                                    <!-- 拖动抓手：按住它拖可以调整**这条通道内**的顺序。
-                                         效果是「整行跟着指针走、别的行让位」——拖动中就真在
-                                         集合里重排（ObservableCollection.Move），被拖的那行用
-                                         TranslateTransform 追着指针走。
-                                         指针全由自己接管（PointerPressed 抢 CapturePointer →
-                                         PointerMoved 追指针 + 挪位 → PointerReleased 收尾），
-                                         不走 WinUI 的拖放机制。
-                                         ⚠️ 两次实测都拖不动，别再换回去：
-                                         ① 给这里挂 CanDrag="True" 自己做 DragStarting —— 指针被
-                                            ListViewItem 的按下/选择逻辑接走，子元素的拖拽手势不启动；
-                                         ② 换 ListView 内置重排（CanReorderItems + ReorderMode）——
-                                            在这个页面上同样按不动。
-                                         所以按下时必须 e.Handled=true 抢在 ListViewItem 前面。
-                                         码位 U+E76F（两条横线）已渲染核对；E700 是汉堡菜单、
-                                         E784 是两条竖线（像暂停）、E9E9 是滑杆（像调参），别混用。 -->
-                                    <Border Grid.Column="0"
-                                            Tag="TaskGrip"
-                                            Background="Transparent"
-                                            Padding="2,0,4,0"
-                                            VerticalAlignment="Stretch"
-                                            PointerPressed="OnTaskGripPointerPressed">
-                                        <FontIcon Glyph="&#xE76F;" FontSize="14" Opacity="0.45" />
-                                        <ToolTipService.ToolTip>
-                                            <ToolTip Content="按住拖动，调整这条通道内的执行顺序（只影响本通道）。" />
-                                        </ToolTipService.ToolTip>
-                                    </Border>
+                                    <Grid Padding="8,6" ColumnSpacing="8" MinHeight="48">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
 
-                                    <TextBlock Grid.Column="1"
-                                               Text="{x:Bind ScopeOrderText, Mode=OneWay}"
-                                               Opacity="0.55"
-                                               VerticalAlignment="Center"
-                                               FontSize="12" />
+                                        <!-- 拖动抓手：沿用现有自定义指针管线（P0-C2 再改命中区/锚点）。 -->
+                                        <Border Grid.Column="0"
+                                                Tag="TaskGrip"
+                                                Background="Transparent"
+                                                Padding="2,0,4,0"
+                                                VerticalAlignment="Stretch"
+                                                PointerPressed="OnTaskGripPointerPressed">
+                                            <FontIcon Glyph="&#xE76F;" FontSize="14" Opacity="0.45" />
+                                            <ToolTipService.ToolTip>
+                                                <ToolTip Content="按住拖动，调整这条通道内的执行顺序（只影响本通道）。" />
+                                            </ToolTipService.ToolTip>
+                                        </Border>
 
-                                    <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <!-- 类型标签：脚本是默认，不显示；等待/收尾各一个词。 -->
-                                            <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                    CornerRadius="4" Padding="4,0"
-                                                    VerticalAlignment="Center"
-                                                    Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasKindTag), Mode=OneWay}">
-                                                <TextBlock Text="{x:Bind KindTag, Mode=OneWay}"
-                                                           FontSize="10" Opacity="0.75" />
-                                            </Border>
-                                            <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{x:Bind ScopeOrderText, Mode=OneWay}"
+                                                   Opacity="0.55"
+                                                   VerticalAlignment="Center"
+                                                   FontSize="12" />
+
+                                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                        CornerRadius="4" Padding="4,0"
+                                                        VerticalAlignment="Center"
+                                                        Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasKindTag), Mode=OneWay}">
+                                                    <TextBlock Text="{x:Bind KindTag, Mode=OneWay}"
+                                                               FontSize="10" Opacity="0.75" />
+                                                </Border>
+                                                <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}"
+                                                           FontSize="14"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <!-- 路径为空时整行不占位（不显示空占位符） -->
+                                            <TextBlock Text="{x:Bind ScriptPath, Mode=OneWay}"
+                                                       FontSize="12"
+                                                       Opacity="0.6"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasScriptPath), Mode=OneWay}"
+                                                       ToolTipService.ToolTip="{x:Bind ScriptPath, Mode=OneWay}" />
                                         </StackPanel>
-                                        <TextBlock Text="{x:Bind RowSummary, Mode=OneWay}"
-                                                   FontSize="11" Opacity="0.55" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
 
-                                    <!-- 任务行开关：普通任务是"这条要不要执行"，收尾任务恒启用、
-                                         开关置灰 —— 它决定跑完之后怎么处置会话（断开 / 注销），
-                                         关掉等于把配置里写明的处置静默丢掉，事后无从发现。
-                                         判定收在 Models（TaskConfig.CanToggleEnabled + Sanitize 兜底），
-                                         这里只绑结果，不在界面里判断类型。 -->
-                                    <ToggleSwitch Grid.Column="3"
-                                                  IsEnabled="{x:Bind CanToggleEnabled, Mode=OneWay}"
-                                                  IsOn="{x:Bind Enabled, Mode=TwoWay}"
-                                                  OnContent="" OffContent=""
-                                                  MinWidth="0">
-                                        <ToolTipService.ToolTip>
-                                            <ToolTip Content="{x:Bind EnabledToggleHint, Mode=OneWay}" />
-                                        </ToolTipService.ToolTip>
-                                    </ToggleSwitch>
+                                        <ContentControl Grid.Column="3"
+                                                        Content="{Binding}"
+                                                        ContentTemplate="{StaticResource YomoriStatusBadgeTemplate}"
+                                                        HorizontalContentAlignment="Right"
+                                                        VerticalAlignment="Center"
+                                                        IsTabStop="False" />
+
+                                        <Grid Grid.Column="4" VerticalAlignment="Center" MinWidth="52">
+                                            <ToggleSwitch IsEnabled="{x:Bind CanToggleEnabled, Mode=OneWay}"
+                                                          IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                                          OnContent="" OffContent=""
+                                                          MinWidth="0"
+                                                          Toggled="OnTaskEnabledToggled">
+                                                <ToolTipService.ToolTip>
+                                                    <ToolTip Content="{x:Bind EnabledToggleHint, Mode=OneWay}" />
+                                                </ToolTipService.ToolTip>
+                                            </ToggleSwitch>
+                                            <ProgressRing Width="16" Height="16" IsActive="True"
+                                                          IsHitTestVisible="False"
+                                                          HorizontalAlignment="Left"
+                                                          Margin="-22,0,0,0"
+                                                          Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(TogglePending), Mode=OneWay}" />
+                                        </Grid>
+                                    </Grid>
+
+                                    <Expander Grid.Row="1" Header="{x:Bind SubtaskSummary, Mode=OneWay}" Margin="38,0,0,3"
+                                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                              Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
+                                        <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="models:SubtaskConfig">
+                                                    <Grid Padding="24,2,8,2" ColumnSpacing="8">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <!-- 24px 缩进 + 1px 连接线 -->
+                                                        <Border Grid.Column="0" Width="1"
+                                                                Background="{ThemeResource YomoriSemanticBorderBrush}"
+                                                                Margin="0,0,10,0" />
+                                                        <Button Grid.Column="1"
+                                                                Content="{x:Bind RowText, Mode=OneWay}"
+                                                                Click="OnSubtaskRowClick"
+                                                                HorizontalAlignment="Stretch"
+                                                                HorizontalContentAlignment="Left"
+                                                                Background="Transparent"
+                                                                BorderThickness="0"
+                                                                FontSize="12" />
+                                                        <ToggleSwitch Grid.Column="2"
+                                                                      IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                                                      OnContent="" OffContent=""
+                                                                      MinWidth="0"
+                                                                      Toggled="OnSubtaskEnabledToggled">
+                                                            <ToolTipService.ToolTip>
+                                                                <ToolTip Content="这条子任务要不要执行" />
+                                                            </ToolTipService.ToolTip>
+                                                        </ToggleSwitch>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Expander>
                                 </Grid>
-                                <Expander Header="{x:Bind SubtaskSummary, Mode=OneWay}" Margin="38,0,0,3"
-                                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                          Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
-                                    <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="models:SubtaskConfig">
-                                                <TextBlock Text="{x:Bind RowText, Mode=OneWay}" FontSize="12"
-                                                           Opacity="0.75" TextWrapping="Wrap" Margin="0,2,0,2" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </Expander>
-                              </StackPanel>
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
@@ -288,7 +380,41 @@
         <ScrollViewer Grid.Column="2" Padding="4,0,8,0">
             <StackPanel Spacing="10">
 
-                <TextBlock Text="任务详情" Style="{StaticResource SubtitleTextBlockStyle}" />
+                <!-- 子任务编辑态面包屑：父任务名可点击返回；普通任务整行隐藏。 -->
+                <StackPanel x:Name="BreadcrumbBar" Orientation="Horizontal" Spacing="4"
+                            Visibility="Collapsed">
+                    <HyperlinkButton x:Name="BreadcrumbParentButton"
+                                     Padding="0" FontSize="11"
+                                     Click="OnBreadcrumbParentClick" />
+                    <TextBlock Text="›" FontSize="11" Opacity="0.6" VerticalAlignment="Center" />
+                    <TextBlock x:Name="BreadcrumbSubtaskText"
+                               FontSize="11" Opacity="0.75" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <TextBlock x:Name="DetailTitle" Text="任务详情" Style="{StaticResource SubtitleTextBlockStyle}" />
+
+                <!-- InfoBar 统一宿主：Toggle 错误优先，删除/新建的撤销其次；两条互斥。 -->
+                <StackPanel x:Name="DetailNotices" Spacing="6">
+                    <InfoBar x:Name="ToggleNoticeBar"
+                             IsOpen="False" IsClosable="True"
+                             Severity="Error"
+                             Title="开关未能保存"
+                             AutomationProperties.LiveSetting="Assertive">
+                        <InfoBar.ActionButton>
+                            <Button Content="检查路径" Click="OnToggleNoticeActionClicked" />
+                        </InfoBar.ActionButton>
+                    </InfoBar>
+                    <InfoBar x:Name="UndoNoticeBar"
+                             IsOpen="False" IsClosable="True"
+                             Severity="Informational"
+                             Title="已修改任务队列"
+                             Message="5 秒内可以撤销"
+                             AutomationProperties.LiveSetting="Polite">
+                        <InfoBar.ActionButton>
+                            <Button Content="撤销" Click="OnUndoClicked" />
+                        </InfoBar.ActionButton>
+                    </InfoBar>
+                </StackPanel>
 
                 <Border x:Name="OwnerBar" Padding="12,10" Style="{StaticResource YomoriCardStyle}">
                     <Grid ColumnSpacing="8">
@@ -314,20 +440,8 @@
                 <Border x:Name="FormHost" Padding="16" Style="{StaticResource YomoriCardStyle}">
                     <StackPanel Spacing="14">
 
-                        <!-- ===== 任务类型（最上方，常驻） =====
-                             只有两项：脚本 / 等待时间。「收尾」不出现在这里 ——
-                             每通道恰好一条收尾任务、由系统固定维护，它不是一种"可选类型"
-                             （见《任务类型与收尾计划书》§3 D4）。选中收尾任务时本块整体隐藏，
-                             换成下面那行只读标识。 -->
-                        <StackPanel x:Name="TaskKindSection" Spacing="6">
-                            <TextBlock Text="任务类型" FontWeight="SemiBold" />
-                            <RadioButtons x:Name="TaskKindOptions"
-                                          MaxColumns="2"
-                                          SelectionChanged="OnTaskKindChanged" />
-                            <TextBlock x:Name="TaskKindHint"
-                                       FontSize="12" Opacity="0.65" TextWrapping="Wrap" />
-                        </StackPanel>
-
+                        <!-- 任务类型单选已移除：新任务类型由「添加任务」下拉决定，
+                             详情不再提供类型切换（P0-C1）。 -->
                         <TextBlock x:Name="TaskKindReadOnly"
                                    FontSize="12" Opacity="0.7" TextWrapping="Wrap"
                                    Visibility="Collapsed"
@@ -673,16 +787,51 @@
                     </StackPanel>
                 </Border>
 
-                <Expander x:Name="SubtaskSection" Header="子任务" Visibility="Collapsed"
-                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                    <StackPanel Spacing="8">
-                        <TextBlock FontSize="12" Opacity="0.7" TextWrapping="Wrap"
-                                   Text="延迟从父任务开始时算起。多个子任务到期后依次执行。" />
-                        <StackPanel x:Name="SubtaskRows" Spacing="6" Margin="12,0,0,0" />
-                        <Button Content="添加子任务" Click="OnAddSubtask" />
-                        <TextBlock x:Name="SubtaskMessage" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                <!-- 子任务内联编辑（无 ContentDialog / Flyout）：点队列子任务行后整栏切换到这里。
+                     只编辑 SubtaskConfig 现有字段；最大运行时间/超时处理/完成判断沿用父任务（schema 不变）。 -->
+                <Border x:Name="SubtaskFormHost" Padding="16" Visibility="Collapsed"
+                        Style="{StaticResource YomoriCardStyle}">
+                    <StackPanel Spacing="12">
+                        <TextBox Header="名称" Text="{Binding Name, Mode=TwoWay}"
+                                 LostFocus="OnSubtaskEditorChanged"
+                                 KeyDown="OnSubtaskEditorKeyDown" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Header="脚本路径" Text="{Binding ScriptPath, Mode=TwoWay}"
+                                     LostFocus="OnSubtaskEditorChanged"
+                                     KeyDown="OnSubtaskEditorKeyDown" />
+                            <Button Grid.Column="1" Content="浏览" VerticalAlignment="Bottom"
+                                    Click="OnBrowseSubtaskScript" />
+                        </Grid>
+
+                        <NumberBox Header="父任务开始后等待（秒）"
+                                   Minimum="0" Maximum="3600"
+                                   SpinButtonPlacementMode="Compact"
+                                   Value="{Binding DelaySeconds, Mode=TwoWay}"
+                                   ValueChanged="OnSubtaskDelayChanged" />
+
+                        <TextBox Header="启动参数" Text="{Binding Args, Mode=TwoWay}"
+                                 LostFocus="OnSubtaskEditorChanged"
+                                 KeyDown="OnSubtaskEditorKeyDown" />
+
+                        <ToggleSwitch Header="启用这条子任务"
+                                      IsOn="{Binding Enabled, Mode=TwoWay}"
+                                      OnContent="启用" OffContent="关闭"
+                                      Toggled="OnSubtaskEditorToggled" />
+
+                        <TextBlock FontSize="12" Opacity="0.6" TextWrapping="Wrap"
+                                   Text="最大运行时间、超时处理与完成判断沿用父任务；字段失焦或按 Enter 即时保存。" />
+
+                        <Button Content="删除这条子任务"
+                                HorizontalAlignment="Left"
+                                Style="{StaticResource YomoriDangerOutlineButtonStyle}"
+                                Click="OnDeleteSubtaskClick" />
                     </StackPanel>
-                </Expander>
+                </Border>
 
                 <Border x:Name="EmptyState" Padding="16" Style="{StaticResource YomoriCardStyle}">
                     <TextBlock Text="在中间选一个任务就能编辑它；还没有任务的话，点「添加」新建一个。"
