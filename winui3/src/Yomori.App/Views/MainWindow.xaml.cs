@@ -10,6 +10,8 @@ using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -1854,6 +1856,32 @@ public sealed partial class MainWindow : Window
     private const int MenuEntranceStepMs = 25;
     private const int MenuEntranceMaxDelayMs = 120;
 
+    private bool _wasRunning;
+    private bool _wasAbnormal;
+    private string _lastAnnouncedTask = string.Empty;
+    private string _lastPanelStatus = string.Empty;
+
+    /// <summary>
+    /// 读屏播报：只在状态跳变时调用，1Hz 刷新不经过这里。
+    /// 必须在 UI 线程；AutomationPeer 从状态栏文本元素取。
+    /// </summary>
+    private void Announce(string message, bool assertive)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => Announce(message, assertive));
+            return;
+        }
+
+        var peer = FrameworkElementAutomationPeer.FromElement(SideStatusValue)
+                   ?? new FrameworkElementAutomationPeer(SideStatusValue);
+        peer.RaiseNotificationEvent(
+            AutomationNotificationKind.ActionCompleted,
+            assertive ? AutomationNotificationProcessing.ImportantMostRecent : AutomationNotificationProcessing.MostRecent,
+            message,
+            "YomoriStatus");
+    }
+
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         // 通道配置整体换过（ReloadChannels 会 raise Channels）→ 子菜单跟着重建
@@ -1875,6 +1903,28 @@ public sealed partial class MainWindow : Window
 
             UpdateTrayState();
 
+            if (VM.IsRunning && !_wasRunning)
+            {
+                Announce($"开始执行，共 {VM.ScopeTasks.Count} 项", assertive: false);
+            }
+            else if (!VM.IsRunning && _wasRunning)
+            {
+                if (_lastPanelStatus.Contains("停止", StringComparison.Ordinal))
+                {
+                    Announce($"已停止，完成 {VM.PanelProgressText}", assertive: false);
+                }
+                else if (VM.PanelHasAbnormal)
+                {
+                    Announce("执行失败，详见运行日志", assertive: true);
+                }
+                else
+                {
+                    Announce($"执行完成，进度 {VM.PanelProgressText}", assertive: false);
+                }
+            }
+
+            _wasRunning = VM.IsRunning;
+
             if (!VM.IsRunning && _stopPending)
             {
                 EndStop($"已停止（完成 {VM.PanelProgressText}）");
@@ -1887,6 +1937,46 @@ public sealed partial class MainWindow : Window
             {
                 ScheduleAutoExit();
             }
+        }
+
+        if (e.PropertyName == nameof(MainViewModel.PanelStatusText))
+        {
+            var status = VM.PanelStatusText;
+            if (VM.IsRunning && status.Contains("暂停", StringComparison.Ordinal)
+                && !_lastPanelStatus.Contains("暂停", StringComparison.Ordinal))
+            {
+                Announce("已暂停", assertive: false);
+            }
+            else if (VM.IsRunning && !status.Contains("暂停", StringComparison.Ordinal)
+                     && _lastPanelStatus.Contains("暂停", StringComparison.Ordinal))
+            {
+                Announce("继续执行", assertive: false);
+            }
+
+            _lastPanelStatus = status;
+        }
+
+        // 当前项变化才播报；1Hz 刷新即使重复通知，文本相同也不会再播。
+        if (e.PropertyName == nameof(MainViewModel.PanelCurrentTask) && VM.IsRunning)
+        {
+            var current = VM.CurrentTaskDisplay;
+            if (!string.IsNullOrWhiteSpace(current)
+                && !string.Equals(current, _lastAnnouncedTask, StringComparison.Ordinal)
+                && current is not "—" and not "－")
+            {
+                _lastAnnouncedTask = current;
+                Announce($"当前执行：{current}，进度 {VM.PanelProgressText}", assertive: false);
+            }
+        }
+
+        if (e.PropertyName == nameof(MainViewModel.PanelHasAbnormal))
+        {
+            if (VM.PanelHasAbnormal && !_wasAbnormal)
+            {
+                Announce("执行失败，详见运行日志", assertive: true);
+            }
+
+            _wasAbnormal = VM.PanelHasAbnormal;
         }
     }
 

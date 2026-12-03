@@ -28,6 +28,11 @@ namespace Yomori.Views;
 public sealed partial class TasksPage : Page
 {
     private bool _syncing;
+    private bool _syncingExpander;
+    private TaskConfig? _expanderTask;
+    private readonly Dictionary<string, DetailExpandState> _expanderMemory = new();
+
+    private readonly record struct DetailExpandState(bool Basic, bool Judge, bool Advanced, bool Subtask);
 
     /// <summary>
     /// VM.PropertyChanged 的处理器 —— **必须是具名字段并在 Unloaded 里退订**。
@@ -57,6 +62,9 @@ public sealed partial class TasksPage : Page
         VM.PropertyChanged += _vmPropertyChanged;
         VM.StopNoticeRequested += OnStopNoticeRequested;
         VM.StopFallbackRequested += OnStopFallbackRequested;
+
+        FormHost.AddHandler(TextBox.TextChangedEvent, new TextChangedEventHandler(OnDetailTextChanged), true);
+        FormHost.AddHandler(UIElement.LostFocusEvent, new RoutedEventHandler(OnDetailLostFocus), true);
 
         // 捕获挂在 TaskList 上，移动/松开/捕获丢失都在这一层接：
         // handledEventsToo 是保险（万一 ListViewItem 先抢了指针并标了 Handled，
@@ -121,16 +129,18 @@ public sealed partial class TasksPage : Page
                 break;
 
             case nameof(MainViewModel.PanelHasAbnormal):
-                if (VM.PanelHasAbnormal && !_failureNoticeShown
-                    && App.MainWindow?.IsSideStatusCollapsed == true)
+                if (VM.PanelHasAbnormal && !_failureNoticeShown)
                 {
                     _failureNoticeShown = true;
+                    var collapsed = App.MainWindow?.IsSideStatusCollapsed == true;
                     ShowToggleNotice(
                         string.IsNullOrWhiteSpace(VM.PanelAbnormalReason)
                             ? "执行失败，详情见运行日志。"
                             : $"执行失败：{VM.PanelAbnormalReason}",
-                        "展开状态栏",
-                        () => App.MainWindow?.ExpandSideStatus());
+                        collapsed ? "展开状态栏" : "查看日志",
+                        collapsed
+                            ? () => App.MainWindow?.ExpandSideStatus()
+                            : () => VM.Navigate("logs"));
                 }
                 else if (!VM.PanelHasAbnormal)
                 {
@@ -1800,6 +1810,7 @@ public sealed partial class TasksPage : Page
 
     private void SyncTaskSelection()
     {
+        PruneExpanderMemory();
         _syncing = true;
         try
         {
@@ -1832,9 +1843,42 @@ public sealed partial class TasksPage : Page
 
     private bool _followCurrentItem = true;
     private bool _failureNoticeShown;
+    private bool _detailDirty;
+
+    private void OnDetailTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_syncing)
+        {
+            _detailDirty = true;
+        }
+    }
+
+    private void OnDetailLostFocus(object sender, RoutedEventArgs e) => _detailDirty = false;
 
     private void OnFollowChipChanged(object sender, RoutedEventArgs e)
-        => _followCurrentItem = FollowChip.IsChecked == true;
+    {
+        _followCurrentItem = FollowChip.IsChecked == true;
+        if (_followCurrentItem)
+        {
+            ScrollToCurrentItem();
+        }
+    }
+
+    private void ScrollToCurrentItem()
+    {
+        var name = VM.CurrentTaskDisplay;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        var current = VM.ScopeTasks.FirstOrDefault(task =>
+            string.Equals(task.DisplayName, name, StringComparison.Ordinal));
+        if (current is not null)
+        {
+            DispatcherQueue.TryEnqueue(() => TaskList.ScrollIntoView(current));
+        }
+    }
 
     /// <summary>
     /// P0-C2：运行态焦点。只改状态呈现与滚动，不改集合；
@@ -1868,8 +1912,8 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        // 详情有未保存编辑（文本框正在输入）时不抢焦点、不切选中项，只让用户点 Chip。
-        if (FocusManager.GetFocusedElement() is TextBox)
+        // 详情有未提交编辑（文本已改但未失焦）时不抢焦点、不切选中项；Chip 仍可手动恢复滚动。
+        if (_detailDirty || FocusManager.GetFocusedElement() is TextBox or ComboBox or NumberBox)
         {
             return;
         }
@@ -1937,6 +1981,64 @@ public sealed partial class TasksPage : Page
         AdvancedModifiedDot.Visibility = modified ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void OnDetailExpanderChanged(object sender, object e)
+    {
+        if (_syncingExpander || _expanderTask is not { } task)
+        {
+            return;
+        }
+
+        _expanderMemory[task.Id] = CaptureExpanderState(task);
+    }
+
+    private DetailExpandState CaptureExpanderState(TaskConfig task) => new(
+        BasicSection.IsExpanded,
+        JudgeSection.IsExpanded,
+        AdvancedRoot.IsExpanded,
+        task.IsSubtaskExpanded);
+
+    private void ApplyExpanderMemory(TaskConfig task)
+    {
+        if (_expanderTask is { } previous && !ReferenceEquals(previous, task))
+        {
+            _expanderMemory[previous.Id] = CaptureExpanderState(previous);
+        }
+
+        _expanderTask = task;
+        _syncingExpander = true;
+        try
+        {
+            if (_expanderMemory.TryGetValue(task.Id, out var state))
+            {
+                BasicSection.IsExpanded = state.Basic;
+                JudgeSection.IsExpanded = state.Judge;
+                AdvancedRoot.IsExpanded = state.Advanced;
+                task.IsSubtaskExpanded = state.Subtask;
+            }
+            else
+            {
+                // 新任务默认：基础/完成判断/子任务展开，高级折叠。
+                BasicSection.IsExpanded = true;
+                JudgeSection.IsExpanded = true;
+                AdvancedRoot.IsExpanded = false;
+                task.IsSubtaskExpanded = true;
+            }
+        }
+        finally
+        {
+            _syncingExpander = false;
+        }
+    }
+
+    private void PruneExpanderMemory()
+    {
+        var alive = VM.Tasks.Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var id in _expanderMemory.Keys.Where(id => !alive.Contains(id)).ToArray())
+        {
+            _expanderMemory.Remove(id);
+        }
+    }
+
     private void SyncForm()
     {
         _syncing = true;
@@ -1977,6 +2079,7 @@ public sealed partial class TasksPage : Page
             ConfirmEnterBox.Value = task.ConfirmEnterDelaySeconds;
             SelectByKey(TimeoutActionBox, task.TimeoutAction);
             SelectByKey(WaitModeBox, task.WaitMode);
+            ApplyExpanderMemory(task);
             UpdateTimeoutHint(task.TimeoutAction);
             UpdatePathValidation(task, focusOnMissing: true);
             UpdateAdvancedModified(task);

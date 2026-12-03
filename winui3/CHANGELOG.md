@@ -7,6 +7,24 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页视觉改造 P2（2026-12-03）
+
+### 变更
+
+- live region 播报：状态跳变时通过 `AutomationPeer.RaiseNotificationEvent` 播报，常规用 MostRecent/Polite、失败用 ImportantMostRecent/Assertive。覆盖开始执行（共 N 项）、暂停/继续、停止（完成 x/y）、完成、失败、当前项切换；1Hz 进度刷新不触发播报（按属性变化 + 文本去重）。
+- 折叠记忆：基础设置 / 完成判断 / 高级 / 子任务四个 Expander 的展开状态按任务 ID 存内存字典，会话内切换任务保持原状；新任务用默认（基础/完成判断/子任务展开、高级折叠）；删除任务时清理记录；不写 config.json。
+- 自动跟随完善：`_detailDirty` 记录详情文本是否已改未提交，配合 TextBox/ComboBox/NumberBox 焦点判断，未提交时不自动切选中项；用户重新打开「跟随当前项目」Chip 时立即滚动到当前项；暂停/停止后不滚动。
+- 失败动作收敛：VM 没有逐项失败结果，失败 InfoBar 不再伪造「重试失败项/断点继续」；状态栏收起时给「展开状态栏」，展开时给「查看日志」。
+
+### 影响
+
+- 播报只在状态跳变，不按秒播；折叠状态仅当前会话内存，重启回到默认。
+- 失败重试/断点继续**未实现**：缺执行层逐项结果，列入待办，未写死数据。
+- 配置 schema 不变；新增 `IsSubtaskExpanded` 为 `[JsonIgnore]`。
+- 本机 build 仍受 XamlCompiler 安全策略拦截，以 XAML 良构 + CI 云端编译为验证手段。
+
+---
+
 ## 未发布 — 任务编排页视觉改造 P1-B（2026-12-03）
 
 ### 变更

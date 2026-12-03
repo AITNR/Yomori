@@ -365,6 +365,7 @@
                                     </Grid>
 
                                     <Expander Grid.Row="1" Header="{x:Bind SubtaskSummary, Mode=OneWay}" Margin="38,0,0,3"
+                                              IsExpanded="{x:Bind IsSubtaskExpanded, Mode=TwoWay}"
                                               HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                                               Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
                                         <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
@@ -548,7 +549,8 @@
                         </StackPanel>
 
                         <!-- 基础 -->
-                        <Expander x:Name="BasicSection" Header="基础设置" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Expander x:Name="BasicSection" Header="基础设置" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  Expanding="OnDetailExpanderChanged" Collapsed="OnDetailExpanderChanged">
                             <StackPanel Spacing="12">
                                 <TextBox Header="游戏 / 脚本名称" Text="{Binding Name, Mode=TwoWay}" />
 
@@ -651,7 +653,8 @@
                         </Expander>
 
                         <!-- 完成判断 -->
-                        <Expander x:Name="JudgeSection" Header="完成判断" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Expander x:Name="JudgeSection" Header="完成判断" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                  Expanding="OnDetailExpanderChanged" Collapsed="OnDetailExpanderChanged">
                             <StackPanel Spacing="12">
                                 <ComboBox x:Name="WaitModeBox" Header="完成判断（等待模式）"
                                           HorizontalAlignment="Stretch"
@@ -668,6 +671,7 @@
                         <!-- P0-B：二级折叠。进阶设置与外部脚本实时日志收进「高级」，默认折叠；
                              有错误时只在 Header 上给 Danger 角标，不自动展开（角标显隐由 P0-C 接）。 -->
                         <Expander x:Name="AdvancedRoot" IsExpanded="False"
+                                  Expanding="OnDetailExpanderChanged" Collapsed="OnDetailExpanderChanged"
                                   HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                             <Expander.Header>
                                 <StackPanel Orientation="Horizontal" Spacing="6">

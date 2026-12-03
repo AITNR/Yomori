@@ -160,6 +160,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private bool _togglePending;
     private bool _isSelected;
     private bool _isCurrent;
+    private bool _isSubtaskExpanded = true;
 
     /// <summary>运行时状态语义（Idle/Running/...），只给徽章模板取色/取字形用。</summary>
     [JsonIgnore]
@@ -199,6 +200,14 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     {
         get => _isCurrent;
         set => SetProperty(ref _isCurrent, value);
+    }
+
+    /// <summary>队列行「子任务」Expander 的展开状态（会话内记忆，不落盘）。</summary>
+    [JsonIgnore]
+    public bool IsSubtaskExpanded
+    {
+        get => _isSubtaskExpanded;
+        set => SetProperty(ref _isSubtaskExpanded, value);
     }
 
     [JsonPropertyName("name")]
