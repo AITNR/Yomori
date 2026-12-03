@@ -28,6 +28,9 @@ public sealed class StatRow
     /// <summary>这条统计是从哪来的：本机 / 某个会话通道的显示名。</summary>
     public string Source { get; set; } = string.Empty;
 
+    /// <summary>来源徽章：本机=Success，其余通道=Accent（来源维度，不参与状态三编码）。</summary>
+    public bool IsLocalSource => string.Equals(Source, StatsSourcePlanner.LocalLabel, StringComparison.Ordinal);
+
     public string Name { get; set; } = string.Empty;
     public int Count { get; set; }
     public string AverageText { get; set; } = "00:00";
@@ -860,6 +863,49 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>统计页的空状态提示（有数据就收起来）。表格全空时界面一片空白，容易被当成模块坏了。</summary>
     public Visibility StatsEmptyVisibility =>
         StatRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>统计页 KPI：总运行次数（各行次数之和）。只读计算，不进配置。</summary>
+    public int StatsTotalCount => StatRows.Sum(row => row.Count);
+
+    /// <summary>统计页 KPI：按次数加权的平均耗时（不是各行简单平均）。</summary>
+    public string StatsAverageText
+    {
+        get
+        {
+            var total = StatRows.Sum(row => row.Count);
+            if (total <= 0)
+            {
+                return "00:00";
+            }
+
+            var seconds = StatRows.Sum(row => row.Count * (long)ParseDurationSeconds(row.AverageText));
+            return FormatHelper.FormatSeconds(seconds / total);
+        }
+    }
+
+    /// <summary>统计页 KPI：最近完成时间（各行 LastTime 取最大）。</summary>
+    public string StatsLastTime => StatRows
+        .Select(row => row.LastTime)
+        .Where(text => !string.IsNullOrWhiteSpace(text))
+        .OrderByDescending(text => text, StringComparer.Ordinal)
+        .FirstOrDefault() ?? "—";
+
+    private static long ParseDurationSeconds(string text)
+    {
+        var parts = (text ?? string.Empty).Split(':', StringSplitOptions.RemoveEmptyEntries);
+        long seconds = 0;
+        foreach (var part in parts)
+        {
+            if (!long.TryParse(part, out var value))
+            {
+                return 0;
+            }
+
+            seconds = seconds * 60 + value;
+        }
+
+        return seconds;
+    }
 
     public event EventHandler<int>? ShutdownPromptRequested;
     public event EventHandler<string>? StopNoticeRequested;
@@ -3203,6 +3249,9 @@ public sealed class MainViewModel : ObservableObject
                     StatRows.Add(row);
                 }
                 OnPropertyChanged(nameof(StatsEmptyVisibility));
+                OnPropertyChanged(nameof(StatsTotalCount));
+                OnPropertyChanged(nameof(StatsAverageText));
+                OnPropertyChanged(nameof(StatsLastTime));
             });
         }
         catch (Exception ex)

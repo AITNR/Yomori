@@ -4,8 +4,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.Storage.Streams;
@@ -65,6 +67,9 @@ public sealed partial class HomePage : Page
     private long _bannerRequestVersion;
 
     private volatile bool _isPageActive;
+
+    /// <summary>换图反馈提示的 2s 自动关闭定时器（字段持有防 GC）。</summary>
+    private DispatcherQueueTimer? _bannerNoticeTimer;
 
     private readonly record struct BannerFileStamp(long Length, DateTime LastWriteTimeUtc);
 
@@ -127,6 +132,7 @@ public sealed partial class HomePage : Page
         // 先让页面和所有在途请求失效，再做基类导航清理。即使 SetSourceAsync 无法取消，
         // 它完成后的续体也会在 ApplyBanner / SetPlaceholder 前被世代检查挡掉。
         _isPageActive = false;
+        _bannerNoticeTimer?.Stop();
         Interlocked.Increment(ref _bannerRequestVersion);
         CancelActiveBannerRequest();
 
@@ -150,6 +156,40 @@ public sealed partial class HomePage : Page
 
     /// <summary>通道管理页（与左侧菜单「会话通道 → 通道管理…」同一个 tag）。</summary>
     private void OnOpenChannels(object sender, RoutedEventArgs e) => VM.Navigate("channel-mgmt");
+
+    private void OnCardPointerEntered(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button card)
+        {
+            card.Background = (Brush)Application.Current.Resources["YomoriSurface3Brush"];
+        }
+    }
+
+    private void OnCardPointerExited(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button card && card.FocusState == FocusState.Unfocused)
+        {
+            card.Background = (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"];
+        }
+    }
+
+    private void OnCardGotFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button card)
+        {
+            card.BorderBrush = (Brush)Application.Current.Resources["YomoriUiAccentBrush"];
+            card.BorderThickness = new Thickness(2);
+        }
+    }
+
+    private void OnCardLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button card)
+        {
+            card.BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"];
+            card.BorderThickness = new Thickness(1);
+        }
+    }
 
     // ---------------- 首页横幅图 ----------------
 
@@ -550,7 +590,7 @@ public sealed partial class HomePage : Page
         BannerImage.Source = bitmap;
         BannerImage.Visibility = Visibility.Visible;
         BannerPlaceholder.Visibility = Visibility.Collapsed;
-        BannerHint.Visibility = Visibility.Visible;
+        BannerShuffleButton.Visibility = Visibility.Visible;
     }
 
     /// <summary>退回占位：清掉图（否则旧的图会留在后面），并写上为什么没有图。</summary>
@@ -575,7 +615,7 @@ public sealed partial class HomePage : Page
         BannerImage.Source = null;
         BannerImage.Visibility = Visibility.Collapsed;
         BannerPlaceholder.Visibility = Visibility.Visible;
-        BannerHint.Visibility = Visibility.Collapsed;
+        BannerShuffleButton.Visibility = Visibility.Collapsed;
         PlaceholderTitle.Text = title;
         PlaceholderHint.Text = hint;
     }
@@ -593,7 +633,28 @@ public sealed partial class HomePage : Page
     }
 
     /// <summary>原地换一张随机图：不用切走再切回来。</summary>
-    private async void OnShuffleBanner(object sender, RoutedEventArgs e) => await UpdateBannerAsync();
+    private async void OnShuffleBanner(object sender, RoutedEventArgs e)
+    {
+        await UpdateBannerAsync();
+        ShowBannerNotice();
+    }
+
+    private void ShowBannerNotice()
+    {
+        _bannerNoticeTimer?.Stop();
+        BannerNoticeBar.IsOpen = true;
+        _bannerNoticeTimer = DispatcherQueue.CreateTimer();
+        _bannerNoticeTimer.Interval = TimeSpan.FromSeconds(2);
+        _bannerNoticeTimer.IsRepeating = false;
+        _bannerNoticeTimer.Tick += (timer, _) =>
+        {
+            timer.Stop();
+            BannerNoticeBar.IsOpen = false;
+        };
+        _bannerNoticeTimer.Start();
+    }
+
+    private void OnOpenBannerFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(BannerFolder);
 
     private async void OnChangeBannerImage(object sender, RoutedEventArgs e)
     {

@@ -1,4 +1,6 @@
 // -*- coding: utf-8 -*-
+using System;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Models;
@@ -9,6 +11,9 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage : Page
 {
+    /// <summary>刷新反馈 2s 自动收起（字段持有防 GC）。</summary>
+    private DispatcherQueueTimer? _refreshStatusTimer;
+
     public StatsPage()
     {
         InitializeComponent();
@@ -17,7 +22,22 @@ public sealed partial class StatsPage : Page
 
     public MainViewModel VM => App.ViewModel;
 
-    private void OnRefresh(object sender, RoutedEventArgs e) => VM.RefreshStats();
+    private void OnRefresh(object sender, RoutedEventArgs e)
+    {
+        VM.RefreshStats();
+        _refreshStatusTimer?.Stop();
+        RefreshStatusText.Text = $"更新于 {DateTime.Now:HH:mm:ss}";
+        RefreshStatusText.Visibility = Visibility.Visible;
+        _refreshStatusTimer = DispatcherQueue.CreateTimer();
+        _refreshStatusTimer.Interval = TimeSpan.FromSeconds(2);
+        _refreshStatusTimer.IsRepeating = false;
+        _refreshStatusTimer.Tick += (timer, _) =>
+        {
+            timer.Stop();
+            RefreshStatusText.Visibility = Visibility.Collapsed;
+        };
+        _refreshStatusTimer.Start();
+    }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 

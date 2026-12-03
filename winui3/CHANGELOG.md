@@ -7,6 +7,23 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 首页与统计页 UI 重构（2026-12-04）
+
+### 变更
+
+- 首页横幅标题 38/SemiBold/White → 24/Medium/YomoriTextPrimaryBrush；右下角黑底「右键换一张」替换为右上角 24×24 E8B1 显式换图按钮，换图后 InfoBar「已换一张」2s；右键菜单保留。
+- 首页四入口卡统一 Surface2 底 + Accent 图标，卡高 76→72；文案「任务执行」→「任务编排」、「运行耗时统计」→「耗时统计」；Hover Surface3 + 2px Accent 焦点环；图库空态压成两行 +「打开图库目录」。
+- 统计页标题改「耗时统计」/ColumnTitle；工具栏分级为 Accent 描边刷新 + 32×32 目录图标按钮；新增三张 KPI 卡（总次数/加权平均耗时/最近完成）。
+- 来源列改胶囊徽章（本机 Success #6CCB8C，其余通道 Accent #60CDFF，无色点无图标）；表头与最近完成时间改用 Tertiary/Secondary Token；刷新后「更新于 HH:MM:SS」Polite 反馈 2s；空态压成两行 +「了解如何部署代理」。
+- VM 新增只读计算属性 `StatsTotalCount` / `StatsAverageText` / `StatsLastTime` 与 `StatRow.IsLocalSource`，刷新统计时发属性通知。
+
+### 影响
+
+- 纯 UI 与 VM 只读计算属性，不改统计数据源、执行逻辑与配置 schema；不新增第三方依赖。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 多画面自由布局 M3（2026-12-04）
 
 ### 变更
