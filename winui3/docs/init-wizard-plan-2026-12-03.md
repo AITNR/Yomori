@@ -4,7 +4,7 @@
 > 本计划书设计**替代它的新流程**：首次启动弹出一个**独立窗口**做初始化，**不可跳过**，
 > 核心目标是把 RDP 解锁在首次启动时自动跑到位，而不是介绍界面。
 >
-> 状态：**已确认（2026-12-03）**。6 项待定已拍板，可以进入实现阶段。确认结果见 §8。
+> 状态：**已实现（2026-12-03）**。分四阶段完成，每阶段单独提交推送，见文末 §9。
 
 ---
 
@@ -334,3 +334,20 @@ var result = await Task.Run(() => RdpUnlockService.UnlockAsync(request, network,
 | 6 | 向导用独立 Window 吗？ | **是**，独立窗口 | §2.3、§2.4 |
 
 顺序实现：Models/Services（可冒烟）→ 窗口与页面 → App 接线 → 冒烟断言 → 编译 + 冒烟自测 → 等用户指示提交。
+
+---
+
+## 9. 实现记录（2026-12-03，用户指示「每完成一项就提交推送」）
+
+| 阶段 | commit | 内容 |
+|------|--------|------|
+| 1 | `ef866fc` | `Models/InitWizardPlan.cs`、`Services/InitWizardState.cs`、`Services/RdpSystemIntegrity.cs` + 本计划书 |
+| 2 | `70ca92d` | `Views/InitWizardWindow.xaml(.cs)`、`Views/InitWizardController.cs` |
+| 3 | `bddecbd` | `App.xaml.cs` 首次启动触发 + 完成回调接线 |
+| 4 | 本文档 | 冒烟断言补齐 + 全量自测；`_smoke` 不在 git 仓库，断言留在本地 |
+
+**自测结果**：
+- 冒烟新增 36 条 `[向导]` 断言全 PASS（步骤表 / 状态文件往返 / 精简判据 / 文案锚点 / XAML 与接线形状）；总失败 17 项全是既有问题（部署、`ndjson` 往返、执行器时序、沙箱拦 `schtasks.exe`），无新增失败
+- `dotnet build Yomori.sln -p:Platform=x64` 仍被本机安全策略拦截（XamlCompiler 未运行 → 全仓 XAML 生成字段 CS0103，非本次代码问题）；已用「非 CS0103 错误 = 0」确认本次新增的纯 C# 代码无语法/引用错误。**真机编译与 UI 流程仍需用户放行杀软后验证**
+- 本地未提交文件：`_smoke/InitWizardCheck.cs`、`_smoke/Program.cs`、`_smoke/Smoke.csproj`（`_smoke` 不是 git 仓库）
+
