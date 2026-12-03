@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 首次启动初始化向导（2026-12-03，计划书 winui3/docs/init-wizard-plan-2026-12-03.md）。
+
+     独立窗口，首次启动弹出，不可跳过（无「跳过 / 取消」按钮，Esc 不响应）。
+     5 个步骤页按 Visibility 切换：欢迎 → 杀软提醒 → 检测/解锁 → 补充 INI → 完成。
+     关闭窗口 = 退出程序（不写 completed），下次启动仍弹。
+
+     ⚠️ 所有 UI 更新必须走控制器事件（内部经 DispatcherQueue.TryEnqueue 回本窗口线程），
+        不要在 Task.Run 续体里直接写控件 —— 跨线程改绑定 = COMException 0x8001010E → 原生 AV。 -->
+<Window
+    x:Class="Yomori.Views.InitWizardWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:Yomori.ViewModels">
+
+    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+          MinWidth="520" MinHeight="460" Padding="0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题栏：只显示进度，不提供关闭以外的操作 -->
+        <Border Grid.Row="0" Padding="24,20,24,8">
+            <StackPanel Spacing="4">
+                <TextBlock x:Name="TitleText" Text="欢迎使用 Yomori"
+                           Style="{StaticResource SubtitleTextBlockStyle}" />
+                <TextBlock x:Name="SubtitleText" Text="首次启动初始化"
+                           FontSize="12" Opacity="0.6" />
+            </StackPanel>
+        </Border>
+
+        <!-- 内容区 -->
+        <ScrollViewer Grid.Row="1" Padding="24,8,24,16" VerticalScrollBarVisibility="Auto">
+            <Grid>
+
+                <!-- ===== 步骤 1：欢迎 ===== -->
+                <StackPanel x:Name="PageWelcome" Spacing="14">
+                    <TextBlock Text="欢迎使用 Yomori"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。"
+                               TextWrapping="Wrap" Opacity="0.85" />
+                    <TextBlock Text="首次启动会自动完成一次初始化：检查远程桌面环境，必要时自动下载组件并解锁，让通道连接一步到位。"
+                               TextWrapping="Wrap" Opacity="0.7" />
+                </StackPanel>
+
+                <!-- ===== 步骤 2：杀软提醒 ===== -->
+                <StackPanel x:Name="PageAntivirus" Spacing="14" Visibility="Collapsed">
+                    <TextBlock Text="先处理杀毒软件"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="在进入下一步之前，请关闭 Windows 安全中心或其他杀毒软件的实时防护；如果弹出拦截通知，请选择放行。"
+                               TextWrapping="Wrap" Opacity="0.85" />
+                    <ToggleSwitch x:Name="AntivirusConfirm"
+                                  Header="我已关闭或已设置为放行杀毒软件"
+                                  IsOn="False"
+                                  Toggled="OnAntivirusToggled" />
+                    <TextBlock Text="不勾选就不能进入下一步：解锁需要下载组件并修改系统服务，被拦截会直接失败。"
+                               TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                </StackPanel>
+
+                <!-- ===== 步骤 3：检测 / 解锁 ===== -->
+                <StackPanel x:Name="PageDetect" Spacing="14" Visibility="Collapsed">
+                    <TextBlock Text="正在初始化"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <ProgressRing x:Name="DetectRing" Width="20" Height="20" IsActive="True" />
+                        <TextBlock x:Name="StatusText" Text="正在检测系统 RDP 组件…"
+                                   TextWrapping="Wrap" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock x:Name="NodeText" Text=""
+                               TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+                    <TextBlock x:Name="ProgressText" Text=""
+                               TextWrapping="Wrap" FontSize="12" Opacity="0.65" />
+                </StackPanel>
+
+                <!-- ===== 步骤 3.5：输入 INI ===== -->
+                <StackPanel x:Name="PageIni" Spacing="12" Visibility="Collapsed">
+                    <TextBlock Text="补充 INI 配置"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <HyperlinkButton x:Name="GetIniLink" Content="获取 ini"
+                                         Click="OnGetIniClick" />
+                        <TextBlock x:Name="IniVersionText"
+                                   Text="当前 termsrv.dll 版本："
+                                   TextWrapping="Wrap" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Text="本机 rdpwrap.ini 没有覆盖上面的版本。点「获取 ini」打开 issues，找到与你系统版本对应的补丁段，整段复制到下面。"
+                               TextWrapping="Wrap" Opacity="0.8" />
+                    <TextBox x:Name="IniBox" AcceptsReturn="True" TextWrapping="Wrap"
+                             MinHeight="180" MaxHeight="320"
+                             PlaceholderText="粘贴 [10.0.xxxx.xxxx] 补丁段及其下面的键值行"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                    <TextBlock x:Name="IniErrorText" Text="" Foreground="OrangeRed"
+                               TextWrapping="Wrap" FontSize="12" />
+                    <Button x:Name="IniSubmitButton" Content="提交并继续"
+                            Click="OnSubmitIniClick" />
+                </StackPanel>
+
+                <!-- ===== 步骤 4：完成 ===== -->
+                <StackPanel x:Name="PageDone" Spacing="14" Visibility="Collapsed">
+                    <TextBlock Text="初始化完成"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock Text="远程桌面解锁已就绪。"
+                               TextWrapping="Wrap" Opacity="0.85" />
+                    <TextBlock Text="你可以到「通道管理」添加通道，到「任务执行」编排任务。"
+                               TextWrapping="Wrap" Opacity="0.8" />
+                </StackPanel>
+
+                <!-- ===== 原因页：精简 / 重试耗尽 / 不可恢复失败 ===== -->
+                <StackPanel x:Name="PageFailure" Spacing="12" Visibility="Collapsed">
+                    <TextBlock x:Name="FailureTitle" Text="初始化未完成"
+                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                    <TextBlock x:Name="FailureIntro" Text="远程桌面解锁未能完成，可以按下面的原因检查后重试。"
+                               TextWrapping="Wrap" Opacity="0.8" />
+                    <Border Padding="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" CornerRadius="4">
+                        <TextBlock x:Name="FailureReasons" Text=""
+                                   TextWrapping="Wrap" FontSize="12" Opacity="0.85" />
+                    </Border>
+                    <TextBlock Text="关闭窗口将退出程序，下次启动会重新初始化。"
+                               TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
+                    <Button x:Name="RetryButton" Content="重试初始化" Click="OnRetryClick" />
+                </StackPanel>
+
+            </Grid>
+        </ScrollViewer>
+
+        <!-- 底部：主操作 + 关闭键说明 -->
+        <Border Grid.Row="2" Padding="24,12,24,20"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="0,1,0,0">
+            <Grid>
+                <TextBlock x:Name="CloseHintText"
+                           Text="关闭窗口将退出程序，下次启动会重新初始化。"
+                           TextWrapping="Wrap" FontSize="11" Opacity="0.55"
+                           VerticalAlignment="Center" />
+                <Button x:Name="NextButton" Content="下一步" HorizontalAlignment="Right"
+                        MinWidth="110" IsEnabled="False" Click="OnNextClick" />
+                <Button x:Name="FinishButton" Content="完成" HorizontalAlignment="Right"
+                        MinWidth="110" Visibility="Collapsed" Click="OnFinishClick" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
