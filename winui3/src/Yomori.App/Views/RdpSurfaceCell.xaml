@@ -52,6 +52,12 @@
                    Opacity="0"
                    Visibility="Collapsed" />
 
+            <!-- 槽位交换时原位置的 1px 虚线占位框。 -->
+            <Rectangle x:Name="SwapPlaceholder"
+                       Margin="1,42,1,1"
+                       Stroke="#3A3A42" StrokeThickness="1" StrokeDashArray="2,2"
+                       IsHitTestVisible="False" Visibility="Collapsed" />
+
             <!-- 顶部信息条：通道名 + 状态 + 操作 -->
             <Grid x:Name="TopBar"
                   VerticalAlignment="Top"
@@ -62,7 +68,41 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <StackPanel x:Name="TitleArea" Grid.Column="0" Orientation="Horizontal" Spacing="8"
+                            VerticalAlignment="Center"
+                            PointerEntered="OnTitleAreaPointerEntered"
+                            PointerExited="OnTitleAreaPointerExited">
+                    <!-- 槽位交换把手：不是 OSD 第 5 个按钮，hover / 键盘聚焦才显。 -->
+                    <views:SwapGripThumb x:Name="SwapGripHost" Width="24" Height="24"
+                            Background="Transparent" Visibility="Collapsed"
+                            PointerPressed="OnSwapGripPointerPressed"
+                            PointerMoved="OnSwapGripPointerMoved"
+                            PointerReleased="OnSwapGripPointerReleased"
+                            PointerCaptureLost="OnSwapGripPointerCanceled"
+                            GotFocus="OnSwapGripGotFocus"
+                            LostFocus="OnSwapGripLostFocus"
+                            AutomationProperties.Name="拖动交换画面槽位"
+                            ToolTipService.ToolTip="拖动或用 Ctrl+方向键交换槽位">
+                        <Grid Width="16" Height="16" Opacity="0.9"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                              RowSpacing="1" ColumnSpacing="3">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="2" />
+                                <RowDefinition Height="2" />
+                                <RowDefinition Height="2" />
+                            </Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2" />
+                                <ColumnDefinition Width="2" />
+                            </Grid.ColumnDefinitions>
+                            <Rectangle Grid.Row="0" Grid.Column="0" Width="2" Height="2" Fill="#7A7A85" />
+                            <Rectangle Grid.Row="0" Grid.Column="1" Width="2" Height="2" Fill="#7A7A85" />
+                            <Rectangle Grid.Row="1" Grid.Column="0" Width="2" Height="2" Fill="#7A7A85" />
+                            <Rectangle Grid.Row="1" Grid.Column="1" Width="2" Height="2" Fill="#7A7A85" />
+                            <Rectangle Grid.Row="2" Grid.Column="0" Width="2" Height="2" Fill="#7A7A85" />
+                            <Rectangle Grid.Row="2" Grid.Column="1" Width="2" Height="2" Fill="#7A7A85" />
+                        </Grid>
+                    </views:SwapGripThumb>
                     <TextBlock x:Name="TitleText"
                                Text="通道"
                                FontWeight="SemiBold"
@@ -82,7 +122,7 @@
                     <!-- 弹出窗口：方框 + 箭头朝外（E8A7），单态 -->
                     <Button x:Name="PopOutButton"
                             Click="OnPopOutClicked"
-                            Width="34" Height="30"
+                            Width="34" Height="32"
                             Padding="0"
                             ToolTipService.ToolTip="弹出成独立窗口：把这一路画面单独开一个窗口，可自己摆放；关掉窗口画面会自动回到这里">
                         <Grid>
@@ -99,7 +139,7 @@
                          ToolTip 初值在这里给一份，运行时由 ApplyMuteChrome 按状态覆盖。 -->
                     <Button x:Name="MuteButton"
                             Click="OnMuteClicked"
-                            Width="34" Height="30"
+                            Width="34" Height="32"
                             Padding="0"
                             ToolTipService.ToolTip="本机静音：远端照常发声，只是这台机器不放这条通道的声音">
                         <Grid>
@@ -126,7 +166,7 @@
                          可见性由 ApplyLockChrome 切，XAML 里的初值对应「未锁定」。 -->
                     <Button x:Name="LockButton"
                             Click="OnLockClicked"
-                            Width="34" Height="30"
+                            Width="34" Height="32"
                             Padding="0"
                             ToolTipService.ToolTip="锁定画面输入：停用鼠标穿透与键盘映射，防止误操作；再点一次解锁">
                         <Grid>
@@ -149,7 +189,7 @@
                     <!-- 全屏：放大 / 缩小 两态（E740 放大箭头、E73F 缩小箭头） -->
                     <Button x:Name="FullScreenButton"
                             Click="OnFullScreenClicked"
-                            Width="34" Height="30"
+                            Width="34" Height="32"
                             Padding="0"
                             ToolTipService.ToolTip="全屏显示这一路画面（键盘一并接管；F11 退出）">
                         <Grid>
@@ -172,7 +212,7 @@
                     <!-- 断开：链条断开（E71B），单态。破坏性操作，沉在最右。 -->
                     <Button x:Name="DisconnectButton"
                             Click="OnDisconnectClicked"
-                            Width="34" Height="30"
+                            Width="34" Height="32"
                             Padding="0"
                             ToolTipService.ToolTip="断开这一路的连接（会话保留在远端，下次可再连上）">
                         <Grid>

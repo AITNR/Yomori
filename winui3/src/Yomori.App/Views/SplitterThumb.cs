@@ -25,6 +25,17 @@ public enum SplitterThumbOrientation
 ///
 /// <para>拖动本身不在这里做 —— 列宽要算页面的实际宽度、还要写配置，那些留在页面里。</para>
 /// </summary>
+/// <summary>槽位交换把手：ProtectedCursor 是 protected，只能在自己的子类里切。</summary>
+public sealed class SwapGripThumb : Grid
+{
+    public SwapGripThumb()
+        => ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.Hand);
+
+    public void SetNoDrop(bool noDrop)
+        => ProtectedCursor = InputSystemCursor.Create(
+            noDrop ? InputSystemCursorShape.UniversalNo : InputSystemCursorShape.Hand);
+}
+
 public sealed class SplitterThumb : Grid
 {
     private SplitterThumbOrientation _orientation = SplitterThumbOrientation.Vertical;

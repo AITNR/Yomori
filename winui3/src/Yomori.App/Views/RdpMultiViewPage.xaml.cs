@@ -10,6 +10,8 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -61,7 +63,11 @@ public sealed partial class RdpMultiViewPage : Page
 
     // M1：布局模式、菜单、签名去重与撤销提示。
     private string _layoutMode = WindowConfig.SurfaceLayoutAuto;
+    private string _effectiveLayoutMode = WindowConfig.SurfaceLayoutAuto;
     private string _previousLayoutMode = WindowConfig.SurfaceLayoutAuto;
+    private bool _narrowDegraded;
+    private string _modeBeforeNarrow = WindowConfig.SurfaceLayoutAuto;
+    private string CurrentLayoutMode => _effectiveLayoutMode;
     private string _lastLayoutSignature = string.Empty;
     private ListView? _layoutModeList;
     private Flyout? _layoutFlyout;
@@ -80,6 +86,18 @@ public sealed partial class RdpMultiViewPage : Page
     private double _splitterStartPosition;
     private double _splitterLastRatio;
     private bool _splitterBlocked;
+
+    // M3：槽位交换拖动与窄窗降级。
+    private bool _swapDragging;
+    private bool _swapFrozen;
+    private int _swapFrom = -1;
+    private int _swapTo = -1;
+    private uint _swapPointerId;
+    private double _swapStartX;
+    private double _swapStartY;
+    private FrameworkElement? _swapDragElement;
+    private TranslateTransform? _swapTransform;
+    private List<string> _undoSlotOrder = new();
 
     /// <summary>
     /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
@@ -129,13 +147,36 @@ public sealed partial class RdpMultiViewPage : Page
             cell.DisconnectRequested += OnCellDisconnect;
             cell.ConnectRequested += OnCellConnect;
             cell.MstscaxLockRequested += OnCellMstscaxLock;
+            cell.SwapGripPressed += OnSwapGripPressed;
+            cell.SwapGripMoved += OnSwapGripMoved;
+            cell.SwapGripReleased += OnSwapGripReleased;
+            cell.SwapGripCanceled += OnSwapGripCanceled;
+            cell.KeyDown += OnCellKeyDown;
         }
 
         _layoutMode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
+        _effectiveLayoutMode = _layoutMode;
+        _modeBeforeNarrow = _layoutMode;
         _previousLayoutMode = _layoutMode;
         InitializeLayoutPicker();
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(_layoutMode)}";
-        SurfaceLayout.SizeChanged += (_, _) => ApplyRatios();
+        AutomationProperties.SetName(LayoutButton, $"布局，当前{LayoutModeLabel(_layoutMode)}");
+        LayoutButton.TabIndex = 1;
+        ConnectAllButton.TabIndex = 2;
+        ChannelManagerButton.TabIndex = 3;
+        VerticalSplitter.TabIndex = 100;
+        HorizontalSplitter.TabIndex = 101;
+        PrevPageButton.TabIndex = 110;
+        NextPageButton.TabIndex = 111;
+        for (var i = 0; i < _cells.Count; i++)
+        {
+            _cells[i].SetOsdTabIndices(10 + i * 10);
+        }
+        SurfaceLayout.SizeChanged += (_, _) =>
+        {
+            ApplyNarrowLayoutPolicy();
+            ApplyRatios();
+        };
         UpdateSplitterVisibility();
 
         // SurfaceRefreshRequested 改在 OnNavigatedTo 成对订阅：OnNavigatedFrom 会退订，
@@ -408,6 +449,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         _syncingLayoutList = true;
         var onlyTwo = VM.SurfaceGridChannelIds.Count == 2;
+        var narrow = SurfaceLayout.ActualWidth > 0 && SurfaceLayout.ActualWidth < 920;
         foreach (var item in list.Items.OfType<ListViewItem>())
         {
             if (item.Tag is not string mode)
@@ -415,9 +457,14 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            var enabled = mode is not (WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) || onlyTwo;
+            var twoOk = mode is not (WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) || onlyTwo;
+            var widthOk = !narrow || mode is WindowConfig.SurfaceLayoutAuto
+                or WindowConfig.SurfaceLayoutGrid
+                or WindowConfig.SurfaceLayoutMain;
+            var enabled = twoOk && widthOk;
             item.IsEnabled = enabled;
-            ToolTipService.SetToolTip(item, enabled ? null : "仅 2 个画面时可用");
+            ToolTipService.SetToolTip(item,
+                !widthOk ? "宽窗口下可用" : !twoOk ? "仅 2 个画面时可用" : null);
             if (_layoutChecks.TryGetValue(mode, out var check))
             {
                 check.Visibility = mode == _layoutMode ? Visibility.Visible : Visibility.Collapsed;
@@ -476,9 +523,15 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(mode)}";
+        AutomationProperties.SetName(LayoutButton, $"布局，当前{LayoutModeLabel(mode)}");
+        _modeBeforeNarrow = mode;
+        _narrowDegraded = false;
+        _effectiveLayoutMode = mode;
+        ApplyNarrowLayoutPolicy();
         _lastLayoutSignature = string.Empty;
         _animateNextLayout = true;
         LayoutSurfaces();
+        AnnounceLayout($"布局已切换为{LayoutModeLabel(mode)}");
         if (showNotice)
         {
             ShowLayoutNotice(LayoutModeLabel(mode));
@@ -534,7 +587,7 @@ public sealed partial class RdpMultiViewPage : Page
         var pageIds = ApplySlotOrder(ids.Skip(_gridPage * GridPageSize).Take(GridPageSize).ToList());
 
         // M1：布局签名去重 —— 1Hz 定时器每秒都来，但模式和槽位没变就不再重排格子。
-        var signature = $"{_layoutMode}|{_gridPage}|{string.Join(",", pageIds)}";
+        var signature = $"{CurrentLayoutMode}|{_gridPage}|{string.Join(",", pageIds)}";
         var layoutChanged = !string.Equals(signature, _lastLayoutSignature, StringComparison.Ordinal);
         _lastLayoutSignature = signature;
         if (layoutChanged)
@@ -574,10 +627,13 @@ public sealed partial class RdpMultiViewPage : Page
             if (layoutChanged || cell.Visibility != Visibility.Visible)
             {
                 cell.Assign(id, VM.ChannelDisplayName(id));
-                PlaceCell(cell, i, pageIds.Count, _layoutMode);
+                PlaceCell(cell, i, pageIds.Count, CurrentLayoutMode);
             }
 
-            cell.SetPrimarySurface(_layoutMode == WindowConfig.SurfaceLayoutMain && i == 0);
+            cell.SetPrimarySurface(CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && i == 0);
+            var columnRatio = GetRatio("vertical");
+            AutomationProperties.SetName(cell,
+                $"画面 {i + 1}，{VM.ChannelDisplayName(id)}，{DescribeChannelState(id)}，宽度 {(Grid.GetColumn(cell) == 0 ? columnRatio : 1 - columnRatio) * 100:0}%");
 
             if (VM.IsMstscaxMode)
             {
@@ -733,9 +789,317 @@ public sealed partial class RdpMultiViewPage : Page
         cell.Visibility = Visibility.Visible;
     }
 
+    private void AnnounceLayout(string message, bool assertive = false)
+    {
+        var peer = FrameworkElementAutomationPeer.FromElement(LayoutNoticeBar)
+                   ?? new FrameworkElementAutomationPeer(LayoutNoticeBar);
+        peer.RaiseNotificationEvent(
+            AutomationNotificationKind.ActionCompleted,
+            assertive ? AutomationNotificationProcessing.ImportantMostRecent : AutomationNotificationProcessing.MostRecent,
+            message,
+            "YomoriMultiViewLayout");
+    }
+
+    // ---------------- M3：槽位交换 ----------------
+
+    private void OnSwapGripPressed(object? sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not RdpSurfaceCell cell || _cells.IndexOf(cell) is not { } from || from < 0)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(cell.ChannelId) || VM.IsSurfacePoppedOut(cell.ChannelId))
+        {
+            return;
+        }
+
+        _swapFrom = from;
+        _swapTo = -1;
+        _swapPointerId = e.Pointer.PointerId;
+        var point = e.GetCurrentPoint(SurfaceLayout).Position;
+        _swapStartX = point.X;
+        _swapStartY = point.Y;
+        cell.SwapGrip.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnSwapGripMoved(object? sender, PointerRoutedEventArgs e)
+    {
+        if (_swapFrom < 0 || e.Pointer.PointerId != _swapPointerId || sender is not RdpSurfaceCell cell)
+        {
+            return;
+        }
+
+        var point = e.GetCurrentPoint(SurfaceLayout).Position;
+        var deltaX = point.X - _swapStartX;
+        var deltaY = point.Y - _swapStartY;
+        if (!_swapDragging && Math.Abs(deltaX) < 4 && Math.Abs(deltaY) < 4)
+        {
+            return;
+        }
+
+        if (!_swapDragging)
+        {
+            _swapDragging = true;
+            _swapTransform = new TranslateTransform();
+            cell.RenderTransform = _swapTransform;
+            cell.Opacity = 0.6;
+            cell.SetSwapGripDragging(true);
+            cell.SetSwapPlaceholder(true);
+            if (VM.IsMstscaxMode)
+            {
+                _swapFrozen = true;
+                FreezeWithCache();
+            }
+        }
+
+        _swapTransform!.X = deltaX;
+        _swapTransform.Y = deltaY;
+        _swapTo = FindSwapTarget(point);
+        foreach (var target in _cells)
+        {
+            target.SetSwapCursor(_swapTo < 0);
+        }
+        ShowSwapInsertLine(_swapTo, point);
+        e.Handled = true;
+    }
+
+    private int FindSwapTarget(Windows.Foundation.Point point)
+    {
+        for (var i = 0; i < _cells.Count; i++)
+        {
+            var cell = _cells[i];
+            if (i == _swapFrom || cell.Visibility != Visibility.Visible || string.IsNullOrEmpty(cell.ChannelId)
+                || VM.IsSurfacePoppedOut(cell.ChannelId))
+            {
+                continue;
+            }
+
+            var origin = cell.TransformToVisual(SurfaceLayout).TransformPoint(new Windows.Foundation.Point(0, 0));
+            if (point.X >= origin.X && point.X <= origin.X + cell.ActualWidth
+                && point.Y >= origin.Y && point.Y <= origin.Y + cell.ActualHeight)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void ShowSwapInsertLine(int targetIndex, Windows.Foundation.Point point)
+    {
+        if (targetIndex < 0 || targetIndex >= _cells.Count)
+        {
+            SwapInsertLine.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var cell = _cells[targetIndex];
+        var origin = cell.TransformToVisual(SurfaceLayout).TransformPoint(new Windows.Foundation.Point(0, 0));
+        var centerX = origin.X + cell.ActualWidth / 2;
+        var centerY = origin.Y + cell.ActualHeight / 2;
+        SwapInsertLine.Visibility = Visibility.Visible;
+        if (Math.Abs(point.X - centerX) > Math.Abs(point.Y - centerY))
+        {
+            SwapInsertLine.Width = 2;
+            SwapInsertLine.Height = Math.Max(24, cell.ActualHeight - 8);
+            SwapInsertLine.Margin = new Thickness(point.X < centerX ? origin.X - 1 : origin.X + cell.ActualWidth - 1, origin.Y + 4, 0, 0);
+        }
+        else
+        {
+            SwapInsertLine.Width = Math.Max(24, cell.ActualWidth - 8);
+            SwapInsertLine.Height = 2;
+            SwapInsertLine.Margin = new Thickness(origin.X + 4, point.Y < centerY ? origin.Y - 1 : origin.Y + cell.ActualHeight - 1, 0, 0);
+        }
+    }
+
+    private void OnSwapGripReleased(object? sender, PointerRoutedEventArgs e)
+        => EndSwapDrag(commit: true);
+
+    private void OnSwapGripCanceled(object? sender, PointerRoutedEventArgs e)
+        => EndSwapDrag(commit: true);
+
+    private void EndSwapDrag(bool commit)
+    {
+        if (_swapFrom < 0)
+        {
+            return;
+        }
+
+        var from = _swapFrom;
+        var to = _swapTo;
+        _swapFrom = -1;
+        _swapTo = -1;
+        _swapPointerId = 0;
+        SwapInsertLine.Visibility = Visibility.Collapsed;
+
+        if (_swapDragging && from >= 0 && from < _cells.Count)
+        {
+            var cell = _cells[from];
+            cell.RenderTransform = null;
+            cell.Opacity = 1;
+            cell.SetSwapGripDragging(false);
+            cell.SetSwapPlaceholder(false);
+            _swapTransform = null;
+        }
+        foreach (var target in _cells)
+        {
+            target.SetSwapCursor(false);
+        }
+
+        if (_swapFrozen)
+        {
+            _swapFrozen = false;
+            UnfreezeHosts();
+        }
+
+        _swapDragging = false;
+        if (commit && to >= 0 && to != from)
+        {
+            SwapSlots(from, to, announce: true);
+        }
+    }
+
+    private void SwapSlots(int from, int to, bool announce)
+    {
+        var ordered = ApplySlotOrder(VM.SurfaceGridChannelIds.ToList());
+        var start = _gridPage * GridPageSize;
+        var i = start + from;
+        var j = start + to;
+        if (i < 0 || j < 0 || i >= ordered.Count || j >= ordered.Count)
+        {
+            return;
+        }
+
+        _undoSlotOrder = new List<string>(ordered);
+        (ordered[i], ordered[j]) = (ordered[j], ordered[i]);
+        VM.Config.Window.SurfaceSlotOrder = ordered;
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 静默。
+        }
+
+        var nameA = VM.ChannelDisplayName(ordered[j]);
+        var nameB = VM.ChannelDisplayName(ordered[i]);
+        _lastLayoutSignature = string.Empty;
+        _animateNextLayout = true;
+        LayoutSurfaces();
+        ShowNotice($"已交换 {nameA} 与 {nameB}", "撤销", OnUndoSwapClicked);
+        if (announce)
+        {
+            AnnounceLayout($"已与画面 {to + 1} 交换");
+        }
+    }
+
+    private void OnUndoSwapClicked(object sender, RoutedEventArgs e)
+    {
+        _layoutNoticeTimer?.Stop();
+        LayoutNoticeBar.IsOpen = false;
+        if (_undoSlotOrder.Count == 0)
+        {
+            return;
+        }
+
+        VM.Config.Window.SurfaceSlotOrder = new List<string>(_undoSlotOrder);
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 静默。
+        }
+
+        _undoSlotOrder.Clear();
+        _lastLayoutSignature = string.Empty;
+        _animateNextLayout = true;
+        LayoutSurfaces();
+        AnnounceLayout("已撤销槽位交换");
+    }
+
+    private void OnCellKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (sender is not RdpSurfaceCell cell
+            || e.Key is not (Windows.System.VirtualKey.Left or Windows.System.VirtualKey.Right
+                or Windows.System.VirtualKey.Up or Windows.System.VirtualKey.Down)
+            || !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
+                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+        {
+            return;
+        }
+
+        var from = _cells.IndexOf(cell);
+        if (from < 0 || !cell.SwapEnabled)
+        {
+            return;
+        }
+
+        var to = e.Key switch
+        {
+            Windows.System.VirtualKey.Left => from - 1,
+            Windows.System.VirtualKey.Right => from + 1,
+            Windows.System.VirtualKey.Up => from - 2,
+            _ => from + 2,
+        };
+        if (to < 0 || to >= _cells.Count)
+        {
+            return;
+        }
+
+        SwapSlots(from, to, announce: true);
+        e.Handled = true;
+    }
+
+    // ---------------- M3：窄窗功能判据降级 ----------------
+
+    /// <summary>
+    /// &lt;920px 且配置为「主画面+小画面」时临时降级为均等网格，记住原模式；变宽恢复。
+    /// 只改生效模式，不写 config，避免窄窗反复写盘。
+    /// </summary>
+    private void ApplyNarrowLayoutPolicy()
+    {
+        var width = SurfaceLayout.ActualWidth;
+        if (width <= 0)
+        {
+            return;
+        }
+
+        var narrow = width < 920;
+        if (narrow && _layoutMode == WindowConfig.SurfaceLayoutMain)
+        {
+            _modeBeforeNarrow = _layoutMode;
+            _narrowDegraded = true;
+        }
+        else if (!narrow && _narrowDegraded)
+        {
+            _narrowDegraded = false;
+            _modeBeforeNarrow = _layoutMode;
+        }
+
+        var nextEffective = _narrowDegraded ? WindowConfig.SurfaceLayoutGrid : _layoutMode;
+        if (!string.Equals(nextEffective, _effectiveLayoutMode, StringComparison.Ordinal))
+        {
+            _effectiveLayoutMode = nextEffective;
+            _lastLayoutSignature = string.Empty;
+            RefreshLayoutPicker();
+            LayoutSurfaces();
+        }
+
+        var swapEnabled = width >= 720;
+        foreach (var cell in _cells)
+        {
+            cell.SetSwapEnabled(swapEnabled);
+        }
+    }
+
     // ---------------- M2：分隔条拖动 ----------------
 
-    private string RatioKey(string axis) => $"{_layoutMode}:{axis}";
+    private string RatioKey(string axis) => $"{CurrentLayoutMode}:{axis}";
 
     private double GetRatio(string axis)
     {
@@ -801,14 +1165,18 @@ public sealed partial class RdpMultiViewPage : Page
         var top = (int)Math.Round(horizontal * 100);
         VerticalRatioText.Text = $"{left} : {100 - left}";
         HorizontalRatioText.Text = $"{top} : {100 - top}";
+        AutomationProperties.SetName(VerticalSplitter,
+            $"竖向分隔条，左右比例 {left}:{100 - left}，方向键调整，Shift 微调，双击均分");
+        AutomationProperties.SetName(HorizontalSplitter,
+            $"横向分隔条，上下比例 {top}:{100 - top}，方向键调整，Shift 微调，双击均分");
     }
 
     private void UpdateSplitterVisibility()
     {
         var count = VM.SurfaceGridChannelIds.Count;
-        var effectiveMode = (_layoutMode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2
+        var effectiveMode = (CurrentLayoutMode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2
             ? WindowConfig.SurfaceLayoutAuto
-            : _layoutMode;
+            : CurrentLayoutMode;
         var showVertical = count >= 2 && effectiveMode != WindowConfig.SurfaceLayoutTopBottom;
         // 2 路并排只用一条线；主画面 + 小画面只用竖线控制主区 vs 小栏。
         var showHorizontal = count >= 3

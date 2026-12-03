@@ -7,6 +7,23 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 多画面自由布局 M3（2026-12-04）
+
+### 变更
+
+- 每格 TopBar 左侧加槽位交换把手（24px 热区 / 16px 自绘六点，hover 或键盘聚焦才显，拖拽中保持可见），不是 OSD 第 5 按钮；自定义指针拖拽（CapturePointer、4px 阈值、TranslateTransform 跟手、Opacity 0.6、缓存帧占位、原位置 1px 虚线框、2px Accent 插入线），非法落点 NoDrop + 180ms 回弹。
+- 松手交换 `surface_slot_order` 并重定位 HWND，InfoBar「已交换 A 与 B · 撤销」5s；Ctrl+方向键与相邻槽位交换，读屏播报「已与画面 N 交换」。mstscax 交换前 `FreezeWithCache`，FreeRDP/D3D 直接换。
+- 窄窗功能判据降级：内容 &lt;920px 且配置为「主画面+小画面」时临时切均等网格并记住原模式，变宽恢复；分隔条按剩余行程 ≥40px 判据启用；&lt;720px 禁用交换把手；布局菜单在窄窗只保留自动/均等/主+小三项。
+- 读屏与 Tab 顺序：格子/分隔条/布局下拉补 AutomationName（含比例与状态）；布局下拉→连接全部→通道管理→每格 OSD 4 按钮→分隔条→把手→分页；布局与交换变化用 Polite live region 播报，1Hz 刷新不播。OSD 按钮高度 30→32 满足触控目标。
+
+### 影响
+
+- 布局、比例、槽位顺序跨会话保留；窄窗降级只改生效模式，不写 config，原模式保持不变。
+- 配置 schema 无新增键，老配置缺键仍走默认；渲染层、`ShowFullScreenButton=false`、OSD 4 按钮与状态徽章编码不变。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 多画面自由布局 M2（2026-12-04）
 
 ### 变更

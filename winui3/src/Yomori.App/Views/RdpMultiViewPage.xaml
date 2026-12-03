@@ -51,9 +51,9 @@
                                     VerticalAlignment="Center">
                         <TextBlock x:Name="LayoutButtonText" Text="布局：自动" VerticalAlignment="Center" />
                     </DropDownButton>
-                    <Button Content="连接全部通道" Click="OnConnectAllClicked"
+                    <Button x:Name="ConnectAllButton" Content="连接全部通道" Click="OnConnectAllClicked"
                             ToolTipService.ToolTip="给还没画面的通道各建一条内嵌连接（只看画面，不下发任务）" />
-                    <Button Content="通道管理…" Click="OnOpenChannelManagerClicked" />
+                    <Button x:Name="ChannelManagerButton" Content="通道管理…" Click="OnOpenChannelManagerClicked" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -153,6 +153,11 @@
                             </Border>
                         </Grid>
                     </views:SplitterThumb>
+
+                    <!-- 槽位交换插入线（拖动中由代码定位）。 -->
+                    <Border x:Name="SwapInsertLine" Width="2" Height="2"
+                            Background="#7CC4FF" IsHitTestVisible="False"
+                            Visibility="Collapsed" />
                 </Grid>
 
                 <!-- 一路通道都没有时的空态 -->

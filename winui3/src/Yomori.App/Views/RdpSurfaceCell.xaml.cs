@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.IO;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -20,6 +22,23 @@ namespace Yomori.Views;
 /// </summary>
 public sealed partial class RdpSurfaceCell : UserControl
 {
+    /// <summary>槽位交换把手是否启用（窄窗 &lt;720px 时禁用）。</summary>
+    private bool _swapEnabled = true;
+    private bool _swapHover;
+    private bool _swapFocused;
+    private bool _swapDragging;
+
+    /// <summary>供页面订阅的槽位交换指针事件（把手在本控件内）。</summary>
+    public event EventHandler<PointerRoutedEventArgs>? SwapGripPressed;
+    public event EventHandler<PointerRoutedEventArgs>? SwapGripMoved;
+    public event EventHandler<PointerRoutedEventArgs>? SwapGripReleased;
+    public event EventHandler<PointerRoutedEventArgs>? SwapGripCanceled;
+
+    /// <summary>页面用这个引用做 CapturePointer / TabIndex。</summary>
+    public FrameworkElement SwapGrip => SwapGripHost;
+
+    /// <summary>当前是否允许槽位交换（窄窗 &lt;720px 时禁用）。</summary>
+    public bool SwapEnabled => _swapEnabled;
     private RdpEmbeddedClient? _client;
     private string _channelId = string.Empty;
 
@@ -59,6 +78,110 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 这里只需要跟着刷新按钮文案。
         SurfaceView.InputLockChanged += (_, locked) => ApplyLockChrome(locked);
     }
+
+    // ---------------- M3：槽位交换把手 ----------------
+
+    public void SetSwapEnabled(bool enabled)
+    {
+        _swapEnabled = enabled;
+        if (!enabled)
+        {
+            _swapHover = false;
+            _swapFocused = false;
+            _swapDragging = false;
+        }
+        UpdateSwapGrip();
+    }
+
+    public void SetSwapGripDragging(bool dragging)
+    {
+        _swapDragging = dragging;
+        UpdateSwapGrip();
+    }
+
+    public void SetSwapPlaceholder(bool visible) => SwapPlaceholder.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SetSwapCursor(bool noDrop)
+    {
+        if (SwapGripHost is SwapGripThumb thumb)
+        {
+            thumb.SetNoDrop(noDrop);
+        }
+    }
+
+    public void SetOsdTabIndices(int start)
+    {
+        PopOutButton.TabIndex = start;
+        MuteButton.TabIndex = start + 1;
+        LockButton.TabIndex = start + 2;
+        FullScreenButton.TabIndex = start + 3;
+        DisconnectButton.TabIndex = start + 4;
+        SwapGripHost.TabIndex = start + 5;
+    }
+
+    private void UpdateSwapGrip()
+    {
+        SwapGripHost.Visibility = _swapEnabled && (_swapHover || _swapFocused || _swapDragging)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (SwapGripHost.Child is Grid dots)
+        {
+            var brush = (Brush)Application.Current.Resources[
+                _swapDragging || _swapHover || _swapFocused ? "YomoriTextSecondaryBrush" : "YomoriTextTertiaryBrush"];
+            foreach (var child in dots.Children)
+            {
+                if (child is Rectangle dot)
+                {
+                    dot.Fill = brush;
+                }
+            }
+        }
+    }
+
+    private void OnTitleAreaPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _swapHover = true;
+        UpdateSwapGrip();
+    }
+
+    private void OnTitleAreaPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_swapDragging)
+        {
+            _swapHover = false;
+            UpdateSwapGrip();
+        }
+    }
+
+    private void OnSwapGripGotFocus(object sender, RoutedEventArgs e)
+    {
+        _swapFocused = true;
+        UpdateSwapGrip();
+    }
+
+    private void OnSwapGripLostFocus(object sender, RoutedEventArgs e)
+    {
+        _swapFocused = false;
+        UpdateSwapGrip();
+    }
+
+    private void OnSwapGripPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_swapEnabled)
+        {
+            return;
+        }
+        SwapGripPressed?.Invoke(this, e);
+    }
+
+    private void OnSwapGripPointerMoved(object sender, PointerRoutedEventArgs e)
+        => SwapGripMoved?.Invoke(this, e);
+
+    private void OnSwapGripPointerReleased(object sender, PointerRoutedEventArgs e)
+        => SwapGripReleased?.Invoke(this, e);
+
+    private void OnSwapGripPointerCanceled(object sender, PointerRoutedEventArgs e)
+        => SwapGripCanceled?.Invoke(this, e);
 
     /// <summary>本格对应的通道 id（空串 = 尚未分配）。</summary>
     public string ChannelId => _channelId;
