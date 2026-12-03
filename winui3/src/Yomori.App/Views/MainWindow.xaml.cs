@@ -1378,14 +1378,12 @@ public sealed partial class MainWindow : Window
         if (narrow && SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1)
         {
             host.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
-            host.ColumnDefinitions[1].Width = new GridLength(0);
+            host.ColumnDefinitions[1].Width = GridLength.Auto;
         }
         else if (!narrow && SideStatusPanel.Parent is Grid wideHost && wideHost.ColumnDefinitions.Count > 1)
         {
-            wideHost.ColumnDefinitions[0].Width = new GridLength(_lastRunFocus ? 0.72 : 0.81, GridUnitType.Star);
-            wideHost.ColumnDefinitions[1].Width = _sideStatusCollapsed
-                ? new GridLength(SideStatusCollapsedWidth)
-                : new GridLength(_lastRunFocus ? 0.28 : 0.19, GridUnitType.Star);
+            wideHost.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+            wideHost.ColumnDefinitions[1].Width = GridLength.Auto;
         }
 
         if (ContentFrame.Content is Views.TasksPage page)
@@ -1532,8 +1530,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        host.ColumnDefinitions[0].Width = new GridLength(focus ? 0.72 : 0.81, GridUnitType.Star);
-        host.ColumnDefinitions[1].Width = new GridLength(focus ? 0.28 : 0.19, GridUnitType.Star);
+        host.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+        host.ColumnDefinitions[1].Width = GridLength.Auto;
     }
 
     /// <summary>把状态栏直接摆成某个终态（不带动画）。两套内容各留 Opacity=1。</summary>
@@ -1548,10 +1546,8 @@ public sealed partial class MainWindow : Window
         // 外层网格同步：收起时状态列钉成 28 DIP，余量回流给内容区
         if (SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1 && !_isNarrowLayout)
         {
-            host.ColumnDefinitions[1].Width = collapsed
-                ? new GridLength(SideStatusCollapsedWidth)
-                : new GridLength(_lastRunFocus ? 0.28 : 0.19, GridUnitType.Star);
-            host.ColumnDefinitions[0].Width = new GridLength(_lastRunFocus ? 0.72 : 0.81, GridUnitType.Star);
+            host.ColumnDefinitions[1].Width = GridLength.Auto;
+            host.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
         }
 
         SideHeaderChevron.Glyph = collapsed ? "\uE76C" : "\uE76B";

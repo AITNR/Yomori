@@ -104,7 +104,7 @@
                 <Grid Background="{ThemeResource YomoriPageBrush}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="0.81*" />
-                        <ColumnDefinition Width="0.19*" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <!-- 左：运行控制栏 + 页面容器 -->
