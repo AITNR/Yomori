@@ -88,7 +88,7 @@ public static class AgentAutoDeploy
         lines.Add("账户：" + Environment.UserName);
         lines.Add("程序目录：" + AppPaths.BaseDir);
 
-        // 安装期只读配置：不能提前生成默认 config.json（会吞掉首次启动引导），
+        // 安装期只读配置：不能提前生成默认 config.json（安装期不该替用户落配置），
         // 也不能为了选代理实现而覆盖一份暂时读不出来的配置。
         RdpConfig? config;
         try

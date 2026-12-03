@@ -96,7 +96,6 @@
                 </StackPanel>
 
                 <!-- 四张入口卡：只留图标 + 标题。描述文字占地方又没什么信息量，去掉后一行就够高 -->
-                <!-- 四个入口各带 x:Name：首次启动引导按名字定位并逐个聚焦（见 OnboardingPlan）。 -->
                 <Grid ColumnSpacing="10" Height="76">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />

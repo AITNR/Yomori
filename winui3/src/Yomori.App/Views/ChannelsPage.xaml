@@ -46,7 +46,6 @@
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <!-- x:Name 供首次启动引导第 6 步挖洞定位（OnboardingPlan.TargetAddChannel），改名要同步。 -->
                 <Button Grid.Column="0"
                         x:Name="AddButton" Content="新建" Click="OnCreate"
                         HorizontalAlignment="Stretch"

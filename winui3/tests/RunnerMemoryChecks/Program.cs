@@ -252,7 +252,7 @@ static Task TestDefaultConfig()
     var path = Path.Combine(fixture.Path, "config.json");
     var manager = new ConfigManager(path);
     var config = manager.Load();
-    Assert(manager.WasCreated && File.Exists(path), "first launch persists the preset and triggers onboarding");
+    Assert(File.Exists(path), "first launch persists the preset");
     Equal(WindowBackdrops.Acrylic, config.Backdrop, "installed backdrop");
     Equal(0, config.BackdropOpacity, "installed backdrop opacity");
     Equal(UpdateChannels.Beta, config.UpdateChannel, "installed update channel");
@@ -267,7 +267,7 @@ static Task TestDefaultConfig()
     Assert(!config.LocalExecutionEnabled && !config.AutoStartTasks, "local execution remains disabled like the source");
     Assert(config.Tasks.Count == 0, "no local tasks are seeded into a fresh config");
     var reloaded = manager.Load();
-    Assert(!manager.WasCreated && reloaded.Tasks.Count == 0 && reloaded.Rdp.Channels.Count == 0,
+    Assert(reloaded.Tasks.Count == 0 && reloaded.Rdp.Channels.Count == 0,
         "round-trip keeps the task list empty without creating a legacy channel");
     return Task.CompletedTask;
 }
@@ -288,7 +288,7 @@ static Task TestExistingConfig()
     File.WriteAllText(path, saved);
     var manager = new ConfigManager(path);
     var config = manager.Load();
-    Assert(!manager.WasCreated && File.ReadAllText(path) == saved, "existing config is not rewritten");
+    Assert(File.ReadAllText(path) == saved, "existing config is not rewritten");
     Assert(config.Backdrop == WindowBackdrops.Mica && config.UpdateChannel == UpdateChannels.Stable
         && config.LocalExecutionEnabled && config.UpdateProxyMode == UpdateProxyModes.System, "existing and legacy field defaults are preserved");
     Assert(config.Rdp.Channels.Single().User == "fixture-user"

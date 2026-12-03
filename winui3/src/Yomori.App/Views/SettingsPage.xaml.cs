@@ -123,8 +123,8 @@ public sealed partial class SettingsPage : Page
     /// 切到指定分类：显示对应面板、更新页眉、同步导航选中态、滚动回顶部，
     /// 并给新面板播一段入场动画。
     /// </summary>
-    /// <param name="animate">引导定位 / 主题重建恢复分类时传 false：
-    /// 位移会让 TransformToVisual 量到的坐标偏十几像素，高亮框会套歪。</param>
+    /// <param name="animate">是否播放入场动画；需要精确测量坐标时传 false，
+    /// 位移会让 TransformToVisual 量到的坐标偏十几像素。</param>
     private void ShowSection(string key, bool resetScroll = true, bool animate = true)
     {
         if (Array.IndexOf(SectionKeys, key) < 0 || _unloaded)
@@ -263,41 +263,6 @@ public sealed partial class SettingsPage : Page
 
     private void OnSectionEntranceCompleted(object? sender, object e) => CancelSectionAnimation();
 
-    /// <summary>
-    /// 引导等外部定位：把目标控件所在的分类展开，并强制同步布局。
-    /// RdpUnlockCard 在「环境检查」分类里，若分类折叠着，TransformToVisual 量不到
-    /// 正确坐标（元素高宽为 0），高亮框会套歪。见 MainWindow.ScrollOnboardingTargetToTop。
-    /// </summary>
-    internal void EnsureSectionOfTargetVisible(string targetName)
-    {
-        if (_unloaded || FindName(targetName) is not FrameworkElement target)
-        {
-            return;
-        }
-
-        DependencyObject? node = target;
-        while (node is not null)
-        {
-            if (node is FrameworkElement fe
-                && fe.Tag is string key
-                && Array.IndexOf(SectionKeys, key) >= 0)
-            {
-                ShowSection(key, resetScroll: false, animate: false);
-                // Visibility 改变只是标记布局失效，这里强制跑完一趟，
-                // 后面紧接着的 TransformToVisual 才能量到展开后的尺寸。
-                if (FindName("SettingsScroll") is ScrollViewer scroll)
-                {
-                    scroll.InvalidateMeasure();
-                    scroll.UpdateLayout();
-                }
-
-                return;
-            }
-
-            node = VisualTreeHelper.GetParent(node);
-        }
-    }
-
     private static string SectionTitleOf(string key) => key switch
     {
         "general" => "常规",
@@ -320,18 +285,9 @@ public sealed partial class SettingsPage : Page
         "updates" => "版本信息、更新渠道、启动检查方式与下载代理。",
         "data" => "配置文件的导入导出、外部脚本日志归档与常用目录。",
         "developer" => "诊断开关与 GitHub 访问令牌。",
-        "about" => "关于 Yomori、首次启动引导与开源许可。",
+        "about" => "关于 Yomori 与开源许可。",
         _ => string.Empty,
     };
-
-    /// <summary>
-    /// 「重新观看开始引导」：一次性重播，不写配置、不改首次启动标记。
-    /// 放在设置页是为了让跳过引导的用户有回头路。
-    /// </summary>
-    private void OnRestartOnboarding(object sender, RoutedEventArgs e)
-    {
-        App.MainWindow?.RestartOnboarding();
-    }
 
     public SettingsPage()
     {

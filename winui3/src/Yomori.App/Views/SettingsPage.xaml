@@ -17,8 +17,7 @@
 
       两条硬约束（改动时别破）：
       1. 所有 x:Name、事件处理器名、x:Bind 表达式保持原样。冒烟有多处按名字锚定的
-         断言，首次启动引导也靠 FindName("RdpUnlockCard") 与
-         FindName("SettingsScroll") 定位整张 RDP 卡片。
+         断言，SettingsScroll 也由本页代码用于滚动复位。
       2. 分类切换只改 Visibility，不重建集合。动态 Clear() 再 Add 会撞上树进入期
          的 stowed exception，所以导航项全部静态写在 XAML 里。
     -->
@@ -44,8 +43,7 @@
                     <TextBlock Text="按类别查找选项" FontSize="12" Opacity="0.6" TextWrapping="Wrap" />
                 </StackPanel>
 
-                <!-- 静态 8 项：Tag 即分类键，SettingsPage.xaml.cs 的 ShowSection 按它切面板。
-                     引导定位折叠分类里的 RdpUnlockCard 时，也会走同一个 ShowSection。 -->
+                <!-- 静态 8 项：Tag 即分类键，SettingsPage.xaml.cs 的 ShowSection 按它切面板。 -->
                 <ListView x:Name="SectionNav" Grid.Row="1"
                           Padding="8,4,8,12"
                           SelectionMode="Single"
@@ -403,9 +401,6 @@
                          本版（计划书 M1）只做只读检测：读注册表值、服务状态、会话枚举、文件版本与 INI，
                          不写任何键、不下载、不装组件。三个修改按钮因此保持禁用并说明原因 ——
                          宁可明确摆出「还没接」，也不要留一个点了没反应的按钮。 -->
-                    <!-- x:Name 供首次启动引导定位整张卡片（见 OnboardingPlan.TargetRdpUnlockCard）。
-                         这张卡位于「环境检查」分类里，引导会先调 EnsureSectionOfTargetVisible
-                         把分类展开，否则 TransformToVisual 量不到折叠元素的坐标。 -->
                     <Border x:Name="RdpUnlockCard" Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
                             <TextBlock Text="远程桌面解锁（RDP）" FontWeight="SemiBold" />
@@ -715,14 +710,6 @@
                     <Border Padding="16" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="12">
                             <TextBlock Text="关于" FontWeight="SemiBold" />
-
-                            <!-- 首次启动引导的手动重看入口。一次性动作、不是持续状态，
-                                 按约定用按钮而不是 ToggleSwitch；不写配置、不需要二次确认。 -->
-                            <StackPanel Spacing="4">
-                                <Button Content="重新观看开始引导" Click="OnRestartOnboarding" />
-                                <TextBlock Text="按首次启动的顺序重新播放一遍引导，不改变任何配置。"
-                                           TextWrapping="Wrap" FontSize="12" Opacity="0.6" />
-                            </StackPanel>
 
                             <TextBlock Text="Yomori —— 让每日清体力变得更省心。"
                                        TextWrapping="Wrap" Opacity="0.8" />
