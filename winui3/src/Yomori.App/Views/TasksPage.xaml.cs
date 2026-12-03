@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -202,14 +203,14 @@ public sealed partial class TasksPage : Page
     {
         if (VM.SelectedTask is not { IsFinishTask: false } parent || VM.IsRunning)
         {
-            ShowToggleNotice("请先停止执行，并选择一个父任务。", "选择父任务", null);
+            ShowToggleNotice("请先停止执行，并选择一个父任务。", "知道了", null);
             return;
         }
 
         var created = VM.AddSubtaskToSelectedParent();
         if (created is null)
         {
-            ShowToggleNotice("子任务未能保存，请检查是否正在执行。", "重试", null);
+            ShowToggleNotice("子任务未能保存，请检查是否正在执行。", "知道了", null);
             return;
         }
 
@@ -442,7 +443,7 @@ public sealed partial class TasksPage : Page
         _syncingSubtaskToggle = true;
         toggle.IsOn = parent.Subtasks[index].Enabled;
         _syncingSubtaskToggle = false;
-        ShowToggleNotice("子任务开关未能保存，已恢复原状态。", "重试", null);
+        ShowToggleNotice("子任务开关未能保存，已恢复原状态。", "知道了", null);
     }
 
     private void OnDeleteSubtaskClick(object sender, RoutedEventArgs e)
@@ -463,7 +464,7 @@ public sealed partial class TasksPage : Page
         updated.RemoveAt(index);
         if (!VM.TrySaveSubtasks(parent, updated))
         {
-            ShowToggleNotice("子任务未能删除，请停止执行后重试。", "重试", null);
+            ShowToggleNotice("子任务未能删除，请停止执行后重试。", "知道了", null);
             return;
         }
 
@@ -567,7 +568,7 @@ public sealed partial class TasksPage : Page
             _syncingTaskToggle = true;
             toggle.IsOn = task.Enabled;
             _syncingTaskToggle = false;
-            ShowToggleNotice("执行中不能修改任务开关；请先停止执行。", "查看日志", null);
+            ShowToggleNotice("执行中不能修改任务开关；请先停止执行。", "查看日志", () => VM.Navigate("logs"));
             return;
         }
 
@@ -619,7 +620,7 @@ public sealed partial class TasksPage : Page
                 {
                     task.Enabled = original;
                     task.TogglePending = false;
-                    ShowToggleNotice($"开关未能保存：{reason}", "检查路径", null);
+                    ShowToggleNotice($"开关未能保存：{reason}", "查看日志", () => VM.Navigate("logs"));
                 }).ConfigureAwait(false);
             }
         }
