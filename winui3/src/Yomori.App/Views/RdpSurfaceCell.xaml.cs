@@ -332,6 +332,15 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     private static MainViewModel VM => App.ViewModel;
 
+    /// <summary>主画面 + 小画面模式下标出主格（Accent 2px 边）。</summary>
+    public void SetPrimarySurface(bool primary)
+    {
+        CellBorder.BorderBrush = primary
+            ? (Brush)Application.Current.Resources["YomoriUiAccentBrush"]
+            : (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"];
+        CellBorder.BorderThickness = primary ? new Thickness(2) : new Thickness(1);
+    }
+
     /// <summary>把本格分配给某条通道（只设身份与标题，不碰画面）。</summary>
     public void Assign(string channelId, string displayName)
     {

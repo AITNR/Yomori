@@ -17,6 +17,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.Storage.Streams;
 using Yomori.Services;
+using Yomori.Models;
 using Yomori.ViewModels;
 
 namespace Yomori.Views;
@@ -56,6 +57,17 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>网格入场动画挂字段保活（Storyboard 不自持引用）。</summary>
     private Storyboard? _surfaceLayoutBoard;
+
+    // M1：布局模式、菜单、签名去重与撤销提示。
+    private string _layoutMode = WindowConfig.SurfaceLayoutAuto;
+    private string _previousLayoutMode = WindowConfig.SurfaceLayoutAuto;
+    private string _lastLayoutSignature = string.Empty;
+    private ListView? _layoutModeList;
+    private Flyout? _layoutFlyout;
+    private readonly Dictionary<string, FontIcon> _layoutChecks = new(StringComparer.Ordinal);
+    private bool _syncingLayoutList;
+    private DispatcherQueueTimer? _layoutNoticeTimer;
+    private Storyboard? _layoutFlyoutStoryboard;
 
     /// <summary>
     /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
@@ -106,6 +118,11 @@ public sealed partial class RdpMultiViewPage : Page
             cell.ConnectRequested += OnCellConnect;
             cell.MstscaxLockRequested += OnCellMstscaxLock;
         }
+
+        _layoutMode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
+        _previousLayoutMode = _layoutMode;
+        InitializeLayoutPicker();
+        LayoutButtonText.Text = $"布局：{LayoutModeLabel(_layoutMode)}";
 
         // SurfaceRefreshRequested 改在 OnNavigatedTo 成对订阅：OnNavigatedFrom 会退订，
         // 只在构造函数订一次的话，切页回来后这条即时刷新就永久失效。
@@ -252,6 +269,231 @@ public sealed partial class RdpMultiViewPage : Page
     /// 按当前页摆放格位、挂上各通道的内嵌画面，并刷新角标。
     /// 每拍调用是安全的：<see cref="RdpSurfaceCell.SetClient"/> 对同一实例会短路，不会把画面重挂成闪断。
     /// </summary>
+    // ---------------- M1：布局模式入口 ----------------
+
+    private static readonly (string Mode, string Title, string Hint)[] LayoutModeOptions =
+    {
+        (WindowConfig.SurfaceLayoutAuto, "自动", "按通道数选最合适摆法"),
+        (WindowConfig.SurfaceLayoutGrid, "均等网格", "每格等大，整齐排列"),
+        (WindowConfig.SurfaceLayoutMain, "主画面 + 小画面", "一路为主，其余缩略"),
+        (WindowConfig.SurfaceLayoutLeftRight, "左右分栏", "两路左右并排（仅 2 画面）"),
+        (WindowConfig.SurfaceLayoutTopBottom, "上下分栏", "两路上下并排（仅 2 画面）"),
+        (WindowConfig.SurfaceLayoutFree, "自由", "拖动分隔条与槽位（M2/M3 才生效）"),
+    };
+
+    private static string LayoutModeLabel(string mode) =>
+        LayoutModeOptions.FirstOrDefault(option => option.Mode == mode).Title ?? "自动";
+
+    private void InitializeLayoutPicker()
+    {
+        var list = new ListView
+        {
+            SelectionMode = ListViewSelectionMode.Single,
+            MaxHeight = 360,
+            MinWidth = 180,
+            MaxWidth = 180,
+        };
+
+        foreach (var option in LayoutModeOptions)
+        {
+            var title = new TextBlock
+            {
+                Text = option.Title,
+                FontSize = 14,
+                Foreground = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"],
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            var hint = new TextBlock
+            {
+                Text = option.Hint,
+                FontSize = 11,
+                Foreground = (Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+                TextWrapping = TextWrapping.Wrap,
+            };
+            var check = new FontIcon
+            {
+                Glyph = "\uE73E",
+                FontSize = 14,
+                Visibility = Visibility.Collapsed,
+                Foreground = (Brush)Application.Current.Resources["YomoriUiAccentBrush"],
+            };
+            _layoutChecks[option.Mode] = check;
+
+            var content = new Grid { ColumnSpacing = 6 };
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var texts = new StackPanel { Spacing = 2 };
+            texts.Children.Add(title);
+            texts.Children.Add(hint);
+            Grid.SetColumn(texts, 0);
+            content.Children.Add(texts);
+            Grid.SetColumn(check, 1);
+            content.Children.Add(check);
+
+            var item = new ListViewItem
+            {
+                Tag = option.Mode,
+                Content = content,
+                MinHeight = 48,
+                Padding = new Thickness(10, 6, 10, 6),
+            };
+            list.Items.Add(item);
+        }
+
+        list.SelectionChanged += (_, _) =>
+        {
+            if (_syncingLayoutList || list.SelectedItem is not ListViewItem { Tag: string mode })
+            {
+                return;
+            }
+
+            ApplyLayoutMode(mode, showNotice: true);
+            _layoutFlyout?.Hide();
+        };
+
+        var root = new StackPanel { Spacing = 6, Padding = new Thickness(6) };
+        root.Children.Add(list);
+        root.Children.Add(new TextBlock
+        {
+            Text = "布局与比例会记住，下次打开保持",
+            FontSize = 11,
+            Foreground = (Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var presenterStyle = new Style(typeof(FlyoutPresenter));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BackgroundProperty,
+            new SolidColorBrush(Windows.UI.Color.FromArgb(0xD9, 0x24, 0x24, 0x28))));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BorderBrushProperty,
+            new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x3A, 0x3A, 0x42))));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BorderThicknessProperty, new Thickness(1)));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.CornerRadiusProperty, new CornerRadius(8)));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.MinWidthProperty, 180.0));
+        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.MaxWidthProperty, 180.0));
+
+        var flyout = new Flyout
+        {
+            Content = root,
+            Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft,
+            FlyoutPresenterStyle = presenterStyle,
+        };
+        flyout.Opening += (_, _) => RefreshLayoutPicker();
+        flyout.Opened += (_, _) => PlayLayoutFlyoutFade(root);
+        _layoutFlyout = flyout;
+        _layoutModeList = list;
+        LayoutButton.Flyout = flyout;
+    }
+
+    private void RefreshLayoutPicker()
+    {
+        if (_layoutModeList is not { } list)
+        {
+            return;
+        }
+
+        _syncingLayoutList = true;
+        var onlyTwo = VM.SurfaceGridChannelIds.Count == 2;
+        foreach (var item in list.Items.OfType<ListViewItem>())
+        {
+            if (item.Tag is not string mode)
+            {
+                continue;
+            }
+
+            var enabled = mode is not (WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) || onlyTwo;
+            item.IsEnabled = enabled;
+            ToolTipService.SetToolTip(item, enabled ? null : "仅 2 个画面时可用");
+            if (_layoutChecks.TryGetValue(mode, out var check))
+            {
+                check.Visibility = mode == _layoutMode ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            if (mode == _layoutMode)
+            {
+                list.SelectedItem = item;
+            }
+        }
+        _syncingLayoutList = false;
+    }
+
+    private void PlayLayoutFlyoutFade(FrameworkElement root)
+    {
+        _layoutFlyoutStoryboard?.Stop();
+        if (!new Windows.UI.ViewManagement.UISettings().AnimationsEnabled)
+        {
+            root.Opacity = 1;
+            return;
+        }
+
+        root.Opacity = 0;
+        var fade = new DoubleAnimation
+        {
+            To = 1,
+            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(fade, root);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        _layoutFlyoutStoryboard = board;
+        board.Begin();
+    }
+
+    private void ApplyLayoutMode(string mode, bool showNotice)
+    {
+        mode = WindowConfig.NormalizeSurfaceLayoutMode(mode);
+        if (mode == _layoutMode)
+        {
+            return;
+        }
+
+        _previousLayoutMode = _layoutMode;
+        _layoutMode = mode;
+        VM.Config.Window.SurfaceLayoutMode = mode;
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 配置写失败不影响当前操作，下次切换再试。
+        }
+
+        LayoutButtonText.Text = $"布局：{LayoutModeLabel(mode)}";
+        _lastLayoutSignature = string.Empty;
+        _animateNextLayout = true;
+        LayoutSurfaces();
+        if (showNotice)
+        {
+            ShowLayoutNotice(LayoutModeLabel(mode));
+        }
+    }
+
+    private void ShowLayoutNotice(string label)
+    {
+        _layoutNoticeTimer?.Stop();
+        LayoutNoticeBar.Message = $"已切换为{label}";
+        LayoutNoticeBar.IsOpen = true;
+        _layoutNoticeTimer = DispatcherQueue.CreateTimer();
+        _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(5);
+        _layoutNoticeTimer.IsRepeating = false;
+        _layoutNoticeTimer.Tick += (sender, _) =>
+        {
+            sender.Stop();
+            LayoutNoticeBar.IsOpen = false;
+        };
+        _layoutNoticeTimer.Start();
+    }
+
+    private void OnUndoLayoutClicked(object sender, RoutedEventArgs e)
+    {
+        _layoutNoticeTimer?.Stop();
+        LayoutNoticeBar.IsOpen = false;
+        ApplyLayoutMode(_previousLayoutMode, showNotice: false);
+    }
+
     private void LayoutSurfaces()
     {
         // 定时器的一拍可能排在 OnNavigatedFrom 之后：那时页面已离开，再改画面元素的
@@ -268,13 +510,25 @@ public sealed partial class RdpMultiViewPage : Page
         var pageCount = Math.Max(1, (ids.Count + GridPageSize - 1) / GridPageSize);
         _gridPage = Math.Clamp(_gridPage, 0, pageCount - 1);
 
-        var pageIds = ids.Skip(_gridPage * GridPageSize).Take(GridPageSize).ToList();
+        var pageIds = ApplySlotOrder(ids.Skip(_gridPage * GridPageSize).Take(GridPageSize).ToList());
 
-        foreach (var cell in _cells)
+        // M1：布局签名去重 —— 1Hz 定时器每秒都来，但模式和槽位没变就不再重排格子。
+        var signature = $"{_layoutMode}|{_gridPage}|{string.Join(",", pageIds)}";
+        var layoutChanged = !string.Equals(signature, _lastLayoutSignature, StringComparison.Ordinal);
+        _lastLayoutSignature = signature;
+        if (layoutChanged)
         {
-            cell.Visibility = Visibility.Collapsed;
-            // 多画面不给全屏（会盖掉别的路），用「弹出窗口」代替
-            cell.ShowFullScreenButton = false;
+            RefreshLayoutPicker();
+        }
+
+        if (layoutChanged)
+        {
+            foreach (var cell in _cells)
+            {
+                cell.Visibility = Visibility.Collapsed;
+                // 多画面不给全屏（会盖掉别的路），用「弹出窗口」代替
+                cell.ShowFullScreenButton = false;
+            }
         }
 
         for (var i = 0; i < _cells.Count; i++)
@@ -285,6 +539,7 @@ public sealed partial class RdpMultiViewPage : Page
             {
                 // 本页用不到的格位：解挂，别让它在后台白渲染
                 cell.SetClient(null);
+                cell.SetPrimarySurface(false);
                 if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
                 {
                     // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
@@ -295,8 +550,13 @@ public sealed partial class RdpMultiViewPage : Page
 
             var id = pageIds[i];
 
-            cell.Assign(id, VM.ChannelDisplayName(id));
-            PlaceCell(cell, i, pageIds.Count);
+            if (layoutChanged || cell.Visibility != Visibility.Visible)
+            {
+                cell.Assign(id, VM.ChannelDisplayName(id));
+                PlaceCell(cell, i, pageIds.Count, _layoutMode);
+            }
+
+            cell.SetPrimarySurface(_layoutMode == WindowConfig.SurfaceLayoutMain && i == 0);
 
             if (VM.IsMstscaxMode)
             {
@@ -351,44 +611,132 @@ public sealed partial class RdpMultiViewPage : Page
         }
     }
 
-    /// <summary>把第 index 格放进 2×2 网格里合适的位置（1 / 2 / 3 格时自动跨行列）。</summary>
-    private static void PlaceCell(RdpSurfaceCell cell, int index, int count)
+    /// <summary>M1：按配置里的槽位顺序排当前页通道；没记录的通道按原顺序排在后面。</summary>
+    private static List<string> ApplySlotOrder(List<string> ids)
     {
-        switch (count)
+        var order = VM.Config.Window.SurfaceSlotOrder;
+        if (order.Count == 0)
         {
-            case 1:
-                Grid.SetRow(cell, 0);
-                Grid.SetColumn(cell, 0);
-                Grid.SetRowSpan(cell, 2);
-                Grid.SetColumnSpan(cell, 2);
+            return ids;
+        }
+
+        var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < order.Count; i++)
+        {
+            rank.TryAdd(order[i], i);
+        }
+
+        return ids.OrderBy(id => rank.TryGetValue(id, out var index) ? index : int.MaxValue).ToList();
+    }
+
+    /// <summary>把第 index 格按当前模式放进 2×2 网格（1 / 2 / 3 格时自动跨行列）。</summary>
+    private static void PlaceCell(RdpSurfaceCell cell, int index, int count, string mode)
+    {
+        if ((mode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2)
+        {
+            // 入口已禁用；万一配置里残留旧模式，回落到自动，不让画面消失。
+            mode = WindowConfig.SurfaceLayoutAuto;
+        }
+
+        switch (mode)
+        {
+            case WindowConfig.SurfaceLayoutGrid when count == 3:
+                // 3 格等分：按 2×2 摆，空槽不画虚假格。
+                Grid.SetRow(cell, index == 2 ? 1 : 0);
+                Grid.SetColumn(cell, index == 2 ? 0 : index);
+                Grid.SetRowSpan(cell, index == 0 ? 2 : 1);
+                Grid.SetColumnSpan(cell, 1);
                 break;
 
-            case 2:
+            case WindowConfig.SurfaceLayoutMain when count >= 2:
+                if (index == 0)
+                {
+                    // 4 路时主格占左上 1×1（面积 2× 于小格）；2/3 路时占满左列。
+                    Grid.SetRow(cell, 0);
+                    Grid.SetColumn(cell, 0);
+                    Grid.SetRowSpan(cell, count == 4 ? 1 : 2);
+                    Grid.SetColumnSpan(cell, 1);
+                }
+                else
+                {
+                    if (count == 2)
+                    {
+                        Grid.SetRow(cell, 0);
+                        Grid.SetColumn(cell, 1);
+                        Grid.SetRowSpan(cell, 2);
+                        Grid.SetColumnSpan(cell, 1);
+                    }
+                    else if (count == 3)
+                    {
+                        Grid.SetRow(cell, index - 1);
+                        Grid.SetColumn(cell, 1);
+                        Grid.SetRowSpan(cell, 1);
+                        Grid.SetColumnSpan(cell, 1);
+                    }
+                    else
+                    {
+                        var small = index - 1;
+                        Grid.SetRow(cell, small == 0 ? 0 : 1);
+                        Grid.SetColumn(cell, small == 0 ? 1 : small - 1);
+                        Grid.SetRowSpan(cell, 1);
+                        Grid.SetColumnSpan(cell, 1);
+                    }
+                }
+                break;
+
+            case WindowConfig.SurfaceLayoutLeftRight:
                 Grid.SetRow(cell, 0);
                 Grid.SetColumn(cell, index);
                 Grid.SetRowSpan(cell, 2);
                 Grid.SetColumnSpan(cell, 1);
                 break;
 
-            case 3 when index == 0:
-                Grid.SetRow(cell, 0);
+            case WindowConfig.SurfaceLayoutTopBottom:
+                Grid.SetRow(cell, index);
                 Grid.SetColumn(cell, 0);
-                Grid.SetRowSpan(cell, 2);
-                Grid.SetColumnSpan(cell, 1);
-                break;
-
-            case 3:
-                Grid.SetRow(cell, index == 1 ? 0 : 1);
-                Grid.SetColumn(cell, 1);
                 Grid.SetRowSpan(cell, 1);
-                Grid.SetColumnSpan(cell, 1);
+                Grid.SetColumnSpan(cell, 2);
                 break;
 
             default:
-                Grid.SetRow(cell, index / 2);
-                Grid.SetColumn(cell, index % 2);
-                Grid.SetRowSpan(cell, 1);
-                Grid.SetColumnSpan(cell, 1);
+                // 自动 / 自由 / 2 路均等：沿用原来的 1/2/3/4 分支。
+                switch (count)
+                {
+                    case 1:
+                        Grid.SetRow(cell, 0);
+                        Grid.SetColumn(cell, 0);
+                        Grid.SetRowSpan(cell, 2);
+                        Grid.SetColumnSpan(cell, 2);
+                        break;
+
+                    case 2:
+                        Grid.SetRow(cell, 0);
+                        Grid.SetColumn(cell, index);
+                        Grid.SetRowSpan(cell, 2);
+                        Grid.SetColumnSpan(cell, 1);
+                        break;
+
+                    case 3 when index == 0:
+                        Grid.SetRow(cell, 0);
+                        Grid.SetColumn(cell, 0);
+                        Grid.SetRowSpan(cell, 2);
+                        Grid.SetColumnSpan(cell, 1);
+                        break;
+
+                    case 3:
+                        Grid.SetRow(cell, index == 1 ? 0 : 1);
+                        Grid.SetColumn(cell, 1);
+                        Grid.SetRowSpan(cell, 1);
+                        Grid.SetColumnSpan(cell, 1);
+                        break;
+
+                    default:
+                        Grid.SetRow(cell, index / 2);
+                        Grid.SetColumn(cell, index % 2);
+                        Grid.SetRowSpan(cell, 1);
+                        Grid.SetColumnSpan(cell, 1);
+                        break;
+                }
                 break;
         }
 
@@ -424,7 +772,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var duration = new Duration(TimeSpan.FromMilliseconds(200));
+        var duration = new Duration(TimeSpan.FromMilliseconds(180));
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 
         var transform = new CompositeTransform { TranslateY = 10 };

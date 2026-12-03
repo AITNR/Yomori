@@ -1,5 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
 
@@ -29,6 +31,14 @@ public sealed class WindowConfig : ObservableObject, ICloneable
     /// <summary>关闭按钮：任务执行时隐藏到状态栏，空闲时退出。</summary>
     public const string CloseActionAuto = "auto";
 
+    /// <summary>多画面布局模式：按通道数自动选择。</summary>
+    public const string SurfaceLayoutAuto = "auto";
+    public const string SurfaceLayoutGrid = "grid";
+    public const string SurfaceLayoutMain = "main";
+    public const string SurfaceLayoutLeftRight = "leftright";
+    public const string SurfaceLayoutTopBottom = "topbottom";
+    public const string SurfaceLayoutFree = "free";
+
     private int? _x;
     private int? _y;
     private int _width;
@@ -38,6 +48,9 @@ public sealed class WindowConfig : ObservableObject, ICloneable
     private bool _navPaneCollapsed;
     private int _channelEventsWidth;
     private string _closeAction = CloseActionAsk;
+    private string _surfaceLayoutMode = SurfaceLayoutAuto;
+    private List<string> _surfaceSlotOrder = new();
+    private Dictionary<string, double> _surfaceLayoutRatios = new();
 
     /// <summary>窗口左上角 X（物理像素）。null = 未记录。</summary>
     [JsonPropertyName("x")]
@@ -130,6 +143,30 @@ public sealed class WindowConfig : ObservableObject, ICloneable
         set => SetProperty(ref _closeAction, NormalizeCloseAction(value));
     }
 
+    /// <summary>多画面布局模式（auto / grid / main / leftright / topbottom / free）。老配置缺键默认 auto。</summary>
+    [JsonPropertyName("surface_layout_mode")]
+    public string SurfaceLayoutMode
+    {
+        get => _surfaceLayoutMode;
+        set => SetProperty(ref _surfaceLayoutMode, NormalizeSurfaceLayoutMode(value));
+    }
+
+    /// <summary>多画面槽位顺序（通道 ID）；M1 只读取，M3 提供交换入口。</summary>
+    [JsonPropertyName("surface_slot_order")]
+    public List<string> SurfaceSlotOrder
+    {
+        get => _surfaceSlotOrder;
+        set => SetProperty(ref _surfaceSlotOrder, value ?? new List<string>());
+    }
+
+    /// <summary>多画面分隔条比例（M2 用，M1 只保留结构）。</summary>
+    [JsonPropertyName("surface_layout_ratios")]
+    public Dictionary<string, double> SurfaceLayoutRatios
+    {
+        get => _surfaceLayoutRatios;
+        set => SetProperty(ref _surfaceLayoutRatios, value ?? new Dictionary<string, double>());
+    }
+
     /// <summary>把任意字符串收敛成四个合法值之一（未知/空 → 每次询问）。</summary>
     public static string NormalizeCloseAction(string? value)
     {
@@ -142,10 +179,27 @@ public sealed class WindowConfig : ObservableObject, ICloneable
         };
     }
 
+    /// <summary>把多画面布局模式收敛到六个合法值之一（未知/空 → auto）。</summary>
+    public static string NormalizeSurfaceLayoutMode(string? value) =>
+        (value ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            SurfaceLayoutGrid => SurfaceLayoutGrid,
+            SurfaceLayoutMain => SurfaceLayoutMain,
+            SurfaceLayoutLeftRight => SurfaceLayoutLeftRight,
+            SurfaceLayoutTopBottom => SurfaceLayoutTopBottom,
+            SurfaceLayoutFree => SurfaceLayoutFree,
+            _ => SurfaceLayoutAuto,
+        };
+
     /// <summary>把明显非法的数值收敛成"未记录"，真正的范围钳制交给 WindowPlacement。</summary>
     public void Sanitize()
     {
         CloseAction = NormalizeCloseAction(CloseAction);
+        SurfaceLayoutMode = NormalizeSurfaceLayoutMode(SurfaceLayoutMode);
+        SurfaceSlotOrder = new List<string>(
+            SurfaceSlotOrder.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase));
+        SurfaceLayoutRatios = new Dictionary<string, double>(
+            SurfaceLayoutRatios.Where(pair => pair.Value >= 0.05 && pair.Value <= 0.95));
 
         if (Width < 0)
         {
@@ -174,5 +228,11 @@ public sealed class WindowConfig : ObservableObject, ICloneable
         }
     }
 
-    public object Clone() => (WindowConfig)MemberwiseClone();
+    public object Clone()
+    {
+        var clone = (WindowConfig)MemberwiseClone();
+        clone.SurfaceSlotOrder = new List<string>(SurfaceSlotOrder);
+        clone.SurfaceLayoutRatios = new Dictionary<string, double>(SurfaceLayoutRatios);
+        return clone;
+    }
 }

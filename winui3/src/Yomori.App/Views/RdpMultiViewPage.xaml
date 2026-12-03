@@ -18,8 +18,15 @@
             <RowDefinition Height="*" MinHeight="260" />
         </Grid.RowDefinitions>
 
-        <!-- ===== 头部：说明与批量操作 ===== -->
-        <Border Grid.Row="0" Padding="14,10" Style="{StaticResource YomoriCardStyle}">
+        <!-- ===== 头部：布局提示 + 说明与批量操作 ===== -->
+        <StackPanel Grid.Row="0" Spacing="6">
+            <InfoBar x:Name="LayoutNoticeBar"
+                     IsOpen="False"
+                     Severity="Informational"
+                     IsClosable="True"
+                     ActionButton="撤销"
+                     ActionButtonClick="OnUndoLayoutClicked" />
+            <Border Padding="14,10" Style="{StaticResource YomoriCardStyle}">
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -35,12 +42,19 @@
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
                             VerticalAlignment="Center">
+                    <!-- M1：布局模式选择器（Flyout 在代码里建，避免具名资源连接方式错位）。 -->
+                    <DropDownButton x:Name="LayoutButton"
+                                    Width="108" Height="32" Padding="8,0"
+                                    VerticalAlignment="Center">
+                        <TextBlock x:Name="LayoutButtonText" Text="布局：自动" VerticalAlignment="Center" />
+                    </DropDownButton>
                     <Button Content="连接全部通道" Click="OnConnectAllClicked"
                             ToolTipService.ToolTip="给还没画面的通道各建一条内嵌连接（只看画面，不下发任务）" />
                     <Button Content="通道管理…" Click="OnOpenChannelManagerClicked" />
                 </StackPanel>
             </Grid>
         </Border>
+        </StackPanel>
 
         <!-- ===== 画面区：2×2 网格 ===== -->
         <Border Grid.Row="1" Padding="0" Style="{StaticResource YomoriCardStyle}">
