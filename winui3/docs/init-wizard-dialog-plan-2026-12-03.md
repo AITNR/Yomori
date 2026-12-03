@@ -11,8 +11,8 @@
 
 | # | 步骤 | 状态 | commit | 备注 |
 |---|------|------|--------|------|
-| 1 | 改名与类改造 + 两处入口接线 | ✅ 完成 | `TBD` | 合并提交：`git mv` + XAML 根改 ContentDialog + Closing 处理 + 两处入口走 `DialogHelper.ShowAsync`；XML 解析通过、无非 CS0103 错误 |
-| 2 | 冒烟断言更新 | ⬜ 待执行 | — | `_smoke` 非 git，改动留本地 |
+| 1 | 改名与类改造 + 两处入口接线 | ✅ 完成 | `6a29e06` | 合并提交：`git mv` + XAML 根改 ContentDialog + Closing 处理 + 两处入口走 `DialogHelper.ShowAsync`；XML 解析通过、无非 CS0103 错误 |
+| 2 | 冒烟断言更新 | ✅ 完成 | `本地` | `_smoke` 非 git：46 条向导断言全 PASS，含 ContentDialog 根 / Closing+Exit / Hide / DialogHelper 入口断言 |
 | 3 | 全量自测与收尾 | ⬜ 待执行 | — | 编译 + 冒烟 + 计划书标完成 |
 
 图例：⬜ 待执行 → ✅ 完成（已提交推送）
