@@ -24,8 +24,11 @@
                      IsOpen="False"
                      Severity="Informational"
                      IsClosable="True"
-                     ActionButton="撤销"
-                     ActionButtonClick="OnUndoLayoutClicked" />
+                     AutomationProperties.LiveSetting="Polite">
+                <InfoBar.ActionButton>
+                    <Button Content="撤销" Click="OnUndoLayoutClicked" />
+                </InfoBar.ActionButton>
+            </InfoBar>
             <Border Padding="14,10" Style="{StaticResource YomoriCardStyle}">
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
