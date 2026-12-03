@@ -300,7 +300,7 @@ public sealed partial class RdpMultiViewPage : Page
             {
                 Text = option.Title,
                 FontSize = 14,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"],
+                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorPrimaryBrush"],
                 TextWrapping = TextWrapping.NoWrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
             };
@@ -308,7 +308,7 @@ public sealed partial class RdpMultiViewPage : Page
             {
                 Text = option.Hint,
                 FontSize = 11,
-                Foreground = (Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
                 TextWrapping = TextWrapping.Wrap,
             };
             var check = new FontIcon
@@ -316,7 +316,7 @@ public sealed partial class RdpMultiViewPage : Page
                 Glyph = "\uE73E",
                 FontSize = 14,
                 Visibility = Visibility.Collapsed,
-                Foreground = (Brush)Application.Current.Resources["YomoriUiAccentBrush"],
+                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["YomoriUiAccentBrush"],
             };
             _layoutChecks[option.Mode] = check;
 
@@ -358,7 +358,7 @@ public sealed partial class RdpMultiViewPage : Page
         {
             Text = "布局与比例会记住，下次打开保持",
             FontSize = 11,
-            Foreground = (Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
             TextWrapping = TextWrapping.Wrap,
         });
 
@@ -375,7 +375,7 @@ public sealed partial class RdpMultiViewPage : Page
         var flyout = new Flyout
         {
             Content = root,
-            Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft,
+            Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedLeft,
             FlyoutPresenterStyle = presenterStyle,
         };
         flyout.Opening += (_, _) => RefreshLayoutPicker();
