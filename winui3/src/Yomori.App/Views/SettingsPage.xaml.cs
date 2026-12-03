@@ -57,6 +57,9 @@ public sealed partial class SettingsPage : Page
 
     /// <summary>外部日志占用统计的请求序号。连改「最多保留」时只让最后一次结果落地。</summary>
     private int _externalLogUsageSeq;
+
+    /// <summary>GitHub 令牌状态刷新的请求序号。清除 / 保存后紧跟重读时不能让旧结果盖回来。</summary>
+    private int _tokenStateSeq;
     private bool _syncingClientMode;
 
     /// <summary>
@@ -1001,21 +1004,40 @@ public sealed partial class SettingsPage : Page
     private void OnExternalLogPrune(object sender, RoutedEventArgs e)
     {
         var keep = VM.Config.ExternalLogKeepFiles;
-        var (deleted, freed) = ExternalLogStore.Prune(keep);
-        VM.AppendLog(deleted == 0
-            ? "外部日志清理：没有超出保留份数的文件。"
-            : $"外部日志清理：已删除 {deleted} 份，释放 {ExternalLogStore.FormatBytes(freed)}。");
-        RefreshExternalLogSection();
+        _ = PruneExternalLogsAsync(keep);
+    }
 
-        // 明细面板正开着就跟着刷新，别让列表里留着已经删掉的文件
-        if (ExternalLogUsagePanel.Visibility == Visibility.Visible)
+    private async Task PruneExternalLogsAsync(int keep)
+    {
+        try
         {
-            RefreshExternalLogUsageDetail(announce: false);
-        }
+            // Prune 要遍历两处目录并删文件，丢线程池。
+            var (deleted, freed) = await Task.Run(() => ExternalLogStore.Prune(keep));
+            if (_unloaded) return;
 
-        SetExternalLogAction(deleted == 0
-            ? $"清理：没有超出 {keep} 份的文件 —— {DateTime.Now:HH:mm:ss}"
-            : $"清理：已删除 {deleted} 份，释放 {ExternalLogStore.FormatBytes(freed)} —— {DateTime.Now:HH:mm:ss}");
+            RunOnUi(DispatcherQueue, () =>
+            {
+                if (_unloaded) return;
+                VM.AppendLog(deleted == 0
+                    ? "外部日志清理：没有超出保留份数的文件。"
+                    : $"外部日志清理：已删除 {deleted} 份，释放 {ExternalLogStore.FormatBytes(freed)}。");
+                RefreshExternalLogSection();
+
+                // 明细面板正开着就跟着刷新，别让列表里留着已经删掉的文件
+                if (ExternalLogUsagePanel.Visibility == Visibility.Visible)
+                {
+                    RefreshExternalLogUsageDetail(announce: false);
+                }
+
+                SetExternalLogAction(deleted == 0
+                    ? $"清理：没有超出 {keep} 份的文件 —— {DateTime.Now:HH:mm:ss}"
+                    : $"清理：已删除 {deleted} 份，释放 {ExternalLogStore.FormatBytes(freed)} —— {DateTime.Now:HH:mm:ss}");
+            });
+        }
+        catch (Exception ex)
+        {
+            RunOnUi(DispatcherQueue, () => SetExternalLogAction("清理失败：" + ex.Message));
+        }
     }
 
     /// <summary>
@@ -1033,9 +1055,35 @@ public sealed partial class SettingsPage : Page
     /// <summary>填充并展开占用明细。<paramref name="announce"/> 为 false 时不覆盖结果文字（供清理后同步用）。</summary>
     private void RefreshExternalLogUsageDetail(bool announce)
     {
-        var usage = ExternalLogStore.GetUsage();
+        // 概览也一起刷（它自己已经走后台）；明细另起一个序号，防连点时旧结果盖新结果。
         RefreshExternalLogSection();
+        var seq = ++_externalLogUsageSeq;
+        var queue = DispatcherQueue;
+        _ = LoadExternalLogUsageDetailAsync(seq, announce, queue);
+    }
 
+    private async Task LoadExternalLogUsageDetailAsync(
+        int seq, bool announce, Microsoft.UI.Dispatching.DispatcherQueue? queue)
+    {
+        try
+        {
+            var usage = await Task.Run(ExternalLogStore.GetUsage);
+            if (seq != _externalLogUsageSeq || _unloaded) return;
+
+            RunOnUi(queue, () =>
+            {
+                if (seq != _externalLogUsageSeq || _unloaded) return;
+                RenderExternalLogUsageDetail(usage, announce);
+            });
+        }
+        catch
+        {
+            // 扫目录失败就保留上次的明细，不打断设置页
+        }
+    }
+
+    private void RenderExternalLogUsageDetail(ExternalLogUsage usage, bool announce)
+    {
         // 每次重建，不复用旧元素 —— 文件可能整批被删掉，复用容易把过期行留在界面上
         ExternalLogUsageLines.Children.Clear();
 
@@ -1820,7 +1868,30 @@ public sealed partial class SettingsPage : Page
     /// <summary>把「令牌配没配」写到界面上。只显示掩码，绝不回显整串。</summary>
     private void RefreshGitHubTokenState()
     {
-        GitHubTokenState.Text = GitHubTokenStore.DescribeState();
+        var seq = ++_tokenStateSeq;
+        var queue = DispatcherQueue;
+        _ = RefreshGitHubTokenStateAsync(seq, queue);
+    }
+
+    private async Task RefreshGitHubTokenStateAsync(
+        int seq, Microsoft.UI.Dispatching.DispatcherQueue? queue)
+    {
+        try
+        {
+            // DescribeState 内部读凭据管理器，同步跑会拖住进页。
+            var text = await Task.Run(GitHubTokenStore.DescribeState);
+            if (seq != _tokenStateSeq || _unloaded) return;
+
+            RunOnUi(queue, () =>
+            {
+                if (seq != _tokenStateSeq || _unloaded) return;
+                GitHubTokenState.Text = text;
+            });
+        }
+        catch
+        {
+            // 读失败就保留上次显示，别把空串写进状态栏
+        }
     }
 
     /// <summary>
@@ -1868,11 +1939,9 @@ public sealed partial class SettingsPage : Page
     private void OnClearGitHubToken(object sender, RoutedEventArgs e)
     {
         GitHubTokenStore.Clear();
-        PostUi(() =>
-        {
-            GitHubTokenBox.Password = "";
-            GitHubTokenState.Text = "已清除。" + GitHubTokenStore.DescribeState();
-        });
+        PostUi(() => GitHubTokenBox.Password = "");
+        // 状态文案走异步刷新（内部读凭据管理器），别在 UI 线程同步读回来。
+        RefreshGitHubTokenState();
     }
 
     private async void OnRdpRedetect(object sender, RoutedEventArgs e)

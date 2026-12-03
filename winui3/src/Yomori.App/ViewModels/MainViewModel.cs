@@ -3003,41 +3003,53 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public void RefreshStats()
     {
-        StatRows.Clear();
+        var seq = ++_statsRequestSeq;
+        _ = RefreshStatsAsync(seq);
+    }
 
+    private async Task RefreshStatsAsync(int seq)
+    {
         try
         {
-            var rows = new List<StatRow>();
-
-            AddStatRows(rows, StatsSourcePlanner.LocalLabel, _statsManager.LoadHistory());
-
-            var sources = StatsSourcePlanner.Plan(Config.Rdp, RdpSessionService.PayloadSlotDirs());
-            foreach (var (label, history) in StatsSourcePlanner.Collect(sources))
+            // LoadHistory / Collect 都要读盘（本机 + 各通道落点），丢线程池。
+            var rows = await Task.Run(() =>
             {
-                AddStatRows(rows, label, history);
-            }
+                var list = new List<StatRow>();
+                AddStatRows(list, StatsSourcePlanner.LocalLabel, _statsManager.LoadHistory());
 
-            // 同一个脚本可能在不同通道 / 本机都跑过：先按脚本名排，再按来源排，
-            // 这样同名脚本的几行挨在一起，方便横向比各账户的耗时。
-            rows.Sort((a, b) =>
-            {
-                var byName = string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
-                return byName != 0
-                    ? byName
-                    : string.Compare(a.Source, b.Source, StringComparison.CurrentCultureIgnoreCase);
+                var sources = StatsSourcePlanner.Plan(Config.Rdp, RdpSessionService.PayloadSlotDirs());
+                foreach (var (label, history) in StatsSourcePlanner.Collect(sources))
+                {
+                    AddStatRows(list, label, history);
+                }
+
+                // 同一个脚本可能在不同通道 / 本机都跑过：先按脚本名排，再按来源排，
+                // 这样同名脚本的几行挨在一起，方便横向比各账户的耗时。
+                list.Sort((a, b) =>
+                {
+                    var byName = string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+                    return byName != 0
+                        ? byName
+                        : string.Compare(a.Source, b.Source, StringComparison.CurrentCultureIgnoreCase);
+                });
+                return list;
             });
 
-            foreach (var row in rows)
+            _dispatcher.TryEnqueue(() =>
             {
-                StatRows.Add(row);
-            }
+                if (seq != _statsRequestSeq) return;
+                StatRows.Clear();
+                foreach (var row in rows)
+                {
+                    StatRows.Add(row);
+                }
+                OnPropertyChanged(nameof(StatsEmptyVisibility));
+            });
         }
         catch (Exception ex)
         {
             AppendLog($"读取统计失败：{ex.Message}");
         }
-
-        OnPropertyChanged(nameof(StatsEmptyVisibility));
     }
 
     private static void AddStatRows(
@@ -4752,15 +4764,65 @@ public sealed class MainViewModel : ObservableObject
         var user = channel?.User ?? RdpSettings.TargetUser;
         var isLocal = RdpTargets.IsLocal(host);
 
-        if (isLocal && !RdpSessionService.CheckReadiness(
-                host, user, channel?.CredentialSaved ?? RdpSettings.CredentialSaved,
-                channel?.BridgePath ?? RdpSettings.BridgePath).UserExists)
+        if (!isLocal)
         {
-            _ = DialogHelper.ShowMessageAsync("无法连接",
-                $"本机不存在账户「{user}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
+            ConnectSurfaceNowCore(channel, host, user, isLocal, null, false);
             return;
         }
 
+        // 连接前要确认账户存在、顺带看有没有可复用会话。CheckReadiness 里有
+        // net user / schtasks，TryGetReusableSession 与 EnumerateSessions 走 WTS，
+        // 同步跑会把「连接」按钮冻住一秒。全部丢线程池，结果搬回 UI 线程再继续。
+        var credentialSaved = channel?.CredentialSaved ?? RdpSettings.CredentialSaved;
+        var bridgePath = channel?.BridgePath ?? RdpSettings.BridgePath;
+        _ = CheckUserThenConnectAsync(channel, host, user, isLocal, credentialSaved, bridgePath);
+    }
+
+    private async Task CheckUserThenConnectAsync(
+        RdpChannel? channel, string host, string user, bool isLocal,
+        bool credentialSaved, string? bridgePath)
+    {
+        var exists = true;
+        RdpSessionInfo? reusable = null;
+        var singleActive = false;
+
+        try
+        {
+            (exists, reusable, singleActive) = await Task.Run(() =>
+            {
+                var ready = RdpSessionService.CheckReadiness(host, user, credentialSaved, bridgePath);
+                RdpSessionInfo? found = null;
+                var single = false;
+                if (ready.UserExists && RdpSessionService.TryGetReusableSession(user, out found) && found is not null)
+                {
+                    single = RdpSessionService.EnumerateSessions().Count(s =>
+                        s.IsActive && string.Equals(s.UserName, user, StringComparison.OrdinalIgnoreCase)) == 1;
+                }
+                return (ready.UserExists, found, single);
+            });
+        }
+        catch (Exception ex)
+        {
+            // 检查失败不拦连接：后续连接步骤会报出真实错误，假拦只会让用户卡在原地。
+            AppendLog($"[远程桌面] 连接前检查失败：{ex.Message}");
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (!exists)
+            {
+                _ = DialogHelper.ShowMessageAsync("无法连接",
+                    $"本机不存在账户「{user}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
+                return;
+            }
+            ConnectSurfaceNowCore(channel, host, user, isLocal, reusable, singleActive);
+        });
+    }
+
+    private void ConnectSurfaceNowCore(
+        RdpChannel? channel, string host, string user, bool isLocal,
+        RdpSessionInfo? reusable, bool singleActive)
+    {
         NotifyUuFixRelevantAction("连接通道");
         NotifyWorkingSetTrim("连接通道");
 
@@ -4786,7 +4848,7 @@ public sealed class MainViewModel : ObservableObject
                 RdpStatusText = "内嵌连接中…";
                 var (embedWidth, embedHeight) = RdpResolutionSize();
                 // 空 channelId = 设置页这条不属于任何会话通道的入口
-                if (TryStartEmbeddedConnect(string.Empty, host, RdpSettings.TargetUser, embedWidth, embedHeight, out var embedMessage))
+                if (TryStartEmbeddedConnect(string.Empty, host, user, embedWidth, embedHeight, out var embedMessage))
                 {
                     AppendLog("内嵌模式下画面显示在下方「内嵌画面」卡片里，不需要打开独立远程桌面窗口。");
                     RefreshRdpReadiness();
@@ -4800,14 +4862,13 @@ public sealed class MainViewModel : ObservableObject
 
             // 已经登录着就不用再连了 —— 客户端版再连一次只会把那个桌面接管过来，
             // 当前桌面反而被锁定。这里直接当成"已连接"处理。
-            if (isLocal && RdpSessionService.TryGetReusableSession(user, out var existing))
+            if (isLocal && reusable is not null)
             {
-                if (channel is not null && RdpSessionService.EnumerateSessions().Count(session =>
-                    session.IsActive && string.Equals(session.UserName, user, StringComparison.OrdinalIgnoreCase)) == 1)
+                if (channel is not null && singleActive)
                 {
-                    RegisterChannelMstsc(channel, RdpTargets.Normalize(host), existing!.Id);
+                    RegisterChannelMstsc(channel, RdpTargets.Normalize(host), reusable.Id);
                 }
-                var label = $"账户「{user}」已经登录（会话 {existing!.Id}，{existing.StateText}）";
+                var label = $"账户「{user}」已经登录（会话 {reusable.Id}，{reusable.StateText}）";
                 RdpStatusText = $"{label}，已复用现有会话";
                 AppendLog($"[远程桌面] {label}，本次不再新建连接。");
                 AppendLog("[远程桌面] Windows 客户端版同时只允许一个交互式会话，重复连接会顶掉你正在使用的那个桌面。");
@@ -5380,17 +5441,39 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var session = RdpSessionService.FindSession(RdpSettings.TargetUser);
-        if (session is null)
-        {
-            _ = DialogHelper.ShowMessageAsync("提示", "找不到目标账户的会话，可能尚未连接或已注销。");
-            return;
-        }
+        // FindSession 走 WTS 枚举、DisconnectSession 是 Win32 调用，
+        // 同步跑会卡住「断开」按钮。丢线程池，结果搬回 UI 线程再写界面。
+        _ = DisconnectTargetSessionAsync(RdpSettings.TargetUser);
+    }
 
-        RdpSessionService.DisconnectSession(session.Id, out var message);
-        RdpStatusText = "已请求断开目标会话";
-        AppendLog($"[远程桌面] {message}");
-        RefreshRdpReadiness();
+    private async Task DisconnectTargetSessionAsync(string user)
+    {
+        try
+        {
+            var (session, message) = await Task.Run(() =>
+            {
+                var found = RdpSessionService.FindSession(user);
+                if (found is null) return (null, string.Empty);
+                RdpSessionService.DisconnectSession(found.Id, out var m);
+                return (found, m);
+            });
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (session is null)
+                {
+                    _ = DialogHelper.ShowMessageAsync("提示", "找不到目标账户的会话，可能尚未连接或已注销。");
+                    return;
+                }
+                RdpStatusText = "已请求断开目标会话";
+                AppendLog($"[远程桌面] {message}");
+                RefreshRdpReadiness();
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[远程桌面] 断开会话失败：{ex.Message}");
+        }
     }
 
     /// <summary>重开一个远程桌面窗口，让新的分辨率档位生效。</summary>
@@ -6737,14 +6820,61 @@ public sealed class MainViewModel : ObservableObject
 
     // ---------------- 预检与凭据 ----------------
 
+    /// <summary>全局预检的请求序号。连续触发时只有最后一次探测能落地。</summary>
+    private int _rdpReadinessRequestSeq;
+
+    /// <summary>统计刷新的请求序号。轮询与手动刷新并发时只让最后一次落地。</summary>
+    private int _statsRequestSeq;
+
+    /// <summary>
+    /// 全局（设置页那组 target_*）预检。与 <see cref="RefreshChannelReadiness"/> 同一条纪律：
+    /// 探测里有 <c>net user</c> / <c>schtasks /query</c> / WTS / 凭据管理器，
+    /// 同步跑在 UI 线程会把「连接」「断开」「注销」「部署代理」这些按钮冻住约一秒。
+    /// </summary>
     public void RefreshRdpReadiness()
     {
-        // 桥目录可能刚被改过，每次检查前确保它存在（目录本身按目标账户派生）
-        Bridge.EnsureDirectory();
+        var seq = ++_rdpReadinessRequestSeq;
+        var host = RdpSettings.TargetHost;
+        var user = RdpSettings.TargetUser;
+        var credentialSaved = RdpSettings.CredentialSaved;
+        var bridgePath = RdpSettings.BridgePath;
 
-        var readiness = RdpSessionService.CheckReadiness(
-            RdpSettings.TargetHost, RdpSettings.TargetUser, RdpSettings.CredentialSaved, RdpSettings.BridgePath);
+        _ = ProbeAndApplyRdpReadinessAsync(seq, host, user, credentialSaved, bridgePath);
+    }
 
+    private async Task ProbeAndApplyRdpReadinessAsync(
+        int seq, string host, string user, bool credentialSaved, string? bridgePath)
+    {
+        try
+        {
+            var (readiness, session) = await Task.Run(() =>
+            {
+                RdpBridge.For(RdpChannelPaths.Resolve(bridgePath, user)).EnsureDirectory();
+                var result = RdpSessionService.CheckReadiness(host, user, credentialSaved, bridgePath);
+                var found = result.IsLocal ? RdpSessionService.FindSession(user) : null;
+                return (result, found);
+            });
+
+            // ⚠️ await 之后不保证回到 UI 线程，必须显式投递。
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (seq != _rdpReadinessRequestSeq) return;
+                ApplyRdpReadiness(host, readiness, session);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[远程桌面] 预检失败：{ex.GetType().Name}: {ex.Message}");
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (seq != _rdpReadinessRequestSeq) return;
+                RdpReadinessText = "预检失败，请稍后重试。";
+            });
+        }
+    }
+
+    private void ApplyRdpReadiness(string host, RdpReadiness readiness, RdpSessionInfo? session)
+    {
         var notes = new List<string>();
         if (readiness.EditionNote.Length > 0)
         {
@@ -6755,14 +6885,13 @@ public sealed class MainViewModel : ObservableObject
 
         if (readiness.IsLocal)
         {
-            var session = RdpSessionService.FindSession(RdpSettings.TargetUser);
             RdpSessionSummary = session is null
                 ? "目标账户当前没有会话"
                 : $"会话 {session.Id} · {session.UserName} · {session.StateText}";
         }
         else
         {
-            RdpSessionSummary = $"远程主机 {RdpTargets.Normalize(RdpSettings.TargetHost)}：会话状态无法在本机枚举";
+            RdpSessionSummary = $"远程主机 {RdpTargets.Normalize(host)}：会话状态无法在本机枚举";
         }
 
         RdpReadinessText = readiness.Problems.Count == 0
@@ -7019,16 +7148,8 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var session = RdpSessionService.FindSession(RdpSettings.TargetUser);
-        if (session is null)
-        {
-            _ = DialogHelper.ShowMessageAsync("提示", "找不到目标账户的会话，可能尚未连接或已注销。");
-            return;
-        }
-
-        RdpSessionService.DisconnectSession(session.Id, out var message);
-        AppendLog(message);
-        RefreshRdpReadiness();
+        // FindSession + DisconnectSession 走 WTS，交给后台；界面反馈由 Async 版搬回 UI 线程。
+        _ = DisconnectTargetSessionAsync(RdpSettings.TargetUser);
     }
 
     private void LogoffTargetSession()
@@ -7040,24 +7161,63 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var session = RdpSessionService.FindSession(RdpSettings.TargetUser);
-        if (session is null)
+        // 【防护】RdpIsActive / IsRdpBusy 是 UI 状态，必须在 UI 线程读，结论传给后台流程；
+        // 这个按钮紧挨着「连接并执行」，正在跑任务时误点的代价很大。
+        var needConfirm = RdpIsActive || IsRdpBusy;
+        _ = LogoffTargetSessionAsync(RdpSettings.TargetUser, needConfirm);
+    }
+
+    private async Task LogoffTargetSessionAsync(string user, bool needConfirm)
+    {
+        RdpSessionInfo? session;
+        try
         {
-            _ = DialogHelper.ShowMessageAsync("提示", "找不到目标账户的会话，可能尚未连接或已注销。");
+            // FindSession 走 WTS 枚举，丢线程池。
+            session = await Task.Run(() => RdpSessionService.FindSession(user));
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[远程桌面] 查找目标会话失败：{ex.Message}");
             return;
         }
 
-        // 【防护】注销会销毁会话，会话里的代理和脚本进程会被系统一起终止。
-        // 这个按钮紧挨着「连接并执行」，正在跑任务时误点的代价很大，所以先确认。
-        if (RdpIsActive || IsRdpBusy)
+        _dispatcher.TryEnqueue(() =>
         {
-            _ = ConfirmLogoffWhileRunningAsync(session.Id);
-            return;
-        }
+            if (session is null)
+            {
+                _ = DialogHelper.ShowMessageAsync("提示", "找不到目标账户的会话，可能尚未连接或已注销。");
+                return;
+            }
 
-        RdpSessionService.LogoffSession(session.Id, out var message);
-        AppendLog(message);
-        RefreshRdpReadiness();
+            if (needConfirm)
+            {
+                _ = ConfirmLogoffWhileRunningAsync(session.Id);
+                return;
+            }
+
+            _ = DoLogoffSessionAsync(session.Id);
+        });
+    }
+
+    private async Task DoLogoffSessionAsync(uint sessionId)
+    {
+        try
+        {
+            var message = await Task.Run(() =>
+            {
+                RdpSessionService.LogoffSession(sessionId, out var m);
+                return m;
+            });
+            _dispatcher.TryEnqueue(() =>
+            {
+                AppendLog(message);
+                RefreshRdpReadiness();
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[远程桌面] 注销会话失败：{ex.Message}");
+        }
     }
 
     /// <summary>任务还在跑时的注销确认。选「取消」则什么都不做。</summary>
