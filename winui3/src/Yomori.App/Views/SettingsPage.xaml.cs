@@ -3035,4 +3035,15 @@ public sealed partial class SettingsPage : Page
         RdpStepOutcome.Skipped => new SolidColorBrush(Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A)),
         _ => new SolidColorBrush(Color.FromArgb(0xFF, 0x8A, 0x8A, 0x8A)),
     };
+
+    /// <summary>
+    /// 「重新观看引导」：以重看模式打开初始化向导 —— 每步都能跳过、不写 completed、关窗回设置页。
+    /// 与首次启动共用同一个窗口和同一套真实检测/解锁流程（用户确认重看时第三步真跑）。
+    /// </summary>
+    private void OnRestartOnboarding(object sender, RoutedEventArgs e)
+    {
+        var wizard = new InitWizardWindow();
+        wizard.Start(VM.Config, replay: true);
+        wizard.Activate();
+    }
 }

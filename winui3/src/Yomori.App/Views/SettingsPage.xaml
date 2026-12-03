@@ -711,6 +711,10 @@
                         <StackPanel Spacing="12">
                             <TextBlock Text="关于" FontWeight="SemiBold" />
 
+                            <!-- 重新观看首次启动初始化向导：每一步都能跳过，不写完成标记、不改配置。
+                                 与旧引导的「手动重看」一样是一次性动作，按约定用按钮而非 ToggleSwitch。 -->
+                            <Button Content="重新观看引导" Click="OnRestartOnboarding" />
+
                             <TextBlock Text="Yomori —— 让每日清体力变得更省心。"
                                        TextWrapping="Wrap" Opacity="0.8" />
                             <TextBlock Text="本程序不提供任何游戏内自动化逻辑，只负责把已有脚本按预设顺序稳定地跑完。"

@@ -14,8 +14,9 @@ namespace Yomori.Views;
 /// 首次启动初始化向导窗口。步骤切换与按钮状态都在这里；异步编排在 <see cref="InitWizardController"/>。
 /// </summary>
 /// <remarks>
-/// <para>关闭键 = 退出程序（用户确认）：<c>AppWindow.Closing</c> 里不 Cancel，走 <c>Application.Current.Exit()</c>；
-/// 不写 completed，下次启动仍弹。<c>Esc</c> 不响应，没有「跳过 / 取消」按钮。</para>
+/// <para>两种模式：<b>首次启动</b>（不可跳过，关闭键 = 退出程序，完成才写 completed）；
+/// <b>重新观看</b>（设置页进入，每一步都能「跳过」进下一步，不写 completed，关闭键只关窗回设置页）。
+/// 重看模式第三步照常跑真实检测 / 解锁（用户确认）。</para>
 /// <para>控制器事件经 <see cref="DispatcherQueue.TryEnqueue(Action)"/> 回到本窗口线程，
 /// 所以这里的事件处理器可以直接写控件 —— 不需要再自己切线程。</para>
 /// </remarks>
@@ -25,28 +26,35 @@ public sealed partial class InitWizardWindow : Window
     private AppConfig? _config;
     private RdpUnlockSnapshot? _iniSnapshot;
     private bool _completing;
+    private bool _replay;
 
-    /// <summary>只有点「完成」才触发（关闭键退出程序不触发），App 据此回主窗口。</summary>
+    /// <summary>只有点「完成」才触发（关闭键退出程序不触发），App 据此回主窗口。重看模式不触发。</summary>
     public event Action? Completed;
 
     public InitWizardWindow()
     {
         InitializeComponent();
 
-        // 关闭键 = 退出程序：不 Cancel、不写 completed，下次启动仍弹
+        // 关闭键行为按模式：首次启动 = 退出程序（不写 completed，下次仍弹）；
+        // 重看 = 只关窗回设置页（用户已经在主程序里，不该把他踢出去）
         AppWindow.Closing += (_, _) =>
         {
-            if (!_completing)
+            if (!_completing && !_replay)
             {
                 Application.Current.Exit();
             }
         };
     }
 
-    /// <summary>由 App 在配置读完后调用，把当前配置交给控制器。</summary>
-    public void Start(AppConfig config)
+    /// <summary>
+    /// 由 App（首次启动）或设置页（重新观看）在配置读完后调用。
+    /// </summary>
+    /// <param name="config">当前配置，交给控制器。</param>
+    /// <param name="replay">true = 设置页「重新观看引导」：不写 completed、每步可跳过、关窗回设置页。</param>
+    public void Start(AppConfig config, bool replay = false)
     {
         _config = config;
+        _replay = replay;
         var queue = DispatcherQueue;
         _controller = new InitWizardController(queue, config);
         _controller.StatusChanged += text => StatusText.Text = text;
@@ -94,12 +102,18 @@ public sealed partial class InitWizardWindow : Window
             _ => "首次启动初始化",
         };
 
+        // 跳过按钮只在「重新观看」模式显示；首次启动坚决不给跳过的入口
+        SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
+
         // 底部按钮：欢迎页「下一步」由勾选状态决定；检测页禁用；完成页「完成」；其余隐藏
         NextButton.Visibility = step == InitWizardPlan.WelcomeId || step == InitWizardPlan.AntivirusId
             ? Visibility.Visible
             : Visibility.Collapsed;
         FinishButton.Visibility = step == InitWizardPlan.DoneId ? Visibility.Visible : Visibility.Collapsed;
         CloseHintText.Visibility = step == InitWizardPlan.DoneId ? Visibility.Collapsed : Visibility.Visible;
+        CloseHintText.Text = _replay
+            ? "关闭窗口将返回设置页。"
+            : "关闭窗口将退出程序，下次启动会重新初始化。";
 
         if (step == InitWizardPlan.WelcomeId)
         {
@@ -129,7 +143,46 @@ public sealed partial class InitWizardWindow : Window
         SubtitleText.Text = "初始化未完成";
         NextButton.Visibility = Visibility.Collapsed;
         FinishButton.Visibility = Visibility.Collapsed;  // 失败页不给「完成」（用户确认）
+        SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
         CloseHintText.Visibility = Visibility.Visible;
+        CloseHintText.Text = _replay
+            ? "关闭窗口将返回设置页。"
+            : "关闭窗口将退出程序，下次启动会重新初始化。";
+    }
+
+    /// <summary>
+    /// 重新观看模式：跳过当前步，进入下一步。
+    /// 顺序与状态机一致：欢迎 → 安全软件 → 检测 → INI → 完成；
+    /// 完成页与原因页的「跳过」= 关窗回设置页（不再往下走）。
+    /// </summary>
+    private void OnSkipClick(object sender, RoutedEventArgs e)
+    {
+        if (!_replay)
+        {
+            return;
+        }
+
+        if (PageWelcome.Visibility == Visibility.Visible)
+        {
+            ShowStep(InitWizardPlan.AntivirusId);
+        }
+        else if (PageAntivirus.Visibility == Visibility.Visible)
+        {
+            // 跳过安全软件页也照常走真实检测（用户确认重看时第三步真跑）
+            ShowStep(InitWizardPlan.DetectId);
+            _ = _controller!.RunAsync(_config!);
+        }
+        else if (PageDetect.Visibility == Visibility.Visible)
+        {
+            // 检测还在跑就先取消，避免跳过之后它在后台继续改系统
+            _controller?.Cancel();
+            ShowStep(InitWizardPlan.DoneId);
+        }
+        else
+        {
+            // INI 页 / 原因页 / 完成页的跳过都直接关窗回设置页
+            CloseReplay();
+        }
     }
 
     // ---- 事件 ----
@@ -192,11 +245,17 @@ public sealed partial class InitWizardWindow : Window
 
     private void OnFinishClick(object sender, RoutedEventArgs e) => Complete();
 
-    /// <summary>写 completed 标记并关窗（唯一出口）。</summary>
+    /// <summary>写 completed 标记并关窗（首次启动唯一出口）。重看模式不写状态、不触发 Completed。</summary>
     private void Complete()
     {
         if (_completing)
         {
+            return;
+        }
+
+        if (_replay)
+        {
+            CloseReplay();
             return;
         }
 
@@ -213,5 +272,18 @@ public sealed partial class InitWizardWindow : Window
 
         Close();
         Completed?.Invoke();
+    }
+
+    /// <summary>重看模式关窗：不写 completed、不触发 Completed（回设置页即可）。</summary>
+    private void CloseReplay()
+    {
+        if (_completing)
+        {
+            return;
+        }
+
+        _completing = true;
+        _controller?.Cancel();
+        Close();
     }
 }
