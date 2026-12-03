@@ -47,12 +47,14 @@
                     CornerRadius="8"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
                 <ListView x:Name="ScopeList"
+                          TabIndex="20"
                           ItemsSource="{x:Bind VM.ChannelScopes, Mode=OneWay}"
                           SelectionMode="Single"
                           SelectionChanged="OnScopeSelectionChanged">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:ChannelScope">
-                            <Grid Padding="8,6" ColumnSpacing="6">
+                            <Grid Padding="8,6" ColumnSpacing="6"
+                                  AutomationProperties.Name="{x:Bind AccessibleName, Mode=OneWay}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -78,7 +80,8 @@
                                     <TextBlock Grid.Row="0" Grid.Column="1"
                                                Text="{x:Bind CountText, Mode=OneWay}"
                                                FontSize="11" Opacity="0.6"
-                                               VerticalAlignment="Center" />
+                                               VerticalAlignment="Center"
+                                               ToolTipService.ToolTip="该通道当前的任务数" />
 
                                     <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
                                                Text="{x:Bind Subtitle, Mode=OneWay}"
@@ -149,6 +152,7 @@
 
                 <!-- 添加任务：DropDownButton 整按钮点击展开（不做 SplitButton 的主区直接添加）。 -->
                 <DropDownButton x:Name="AddTaskButton"
+                                TabIndex="31"
                                 MinWidth="88" Height="28" Padding="8,2"
                                 IsEnabled="{x:Bind VM.CanAddTaskToScope, Mode=OneWay}"
                                 ToolTipService.ToolTip="添加任务">
@@ -203,6 +207,7 @@
                 </Button>
 
                 <ToggleButton x:Name="FollowChip"
+                              TabIndex="32"
                               Content="跟随当前项目"
                               IsChecked="True"
                               FontSize="11"
@@ -218,6 +223,7 @@
                         CornerRadius="8"
                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
                     <ListView x:Name="TaskList"
+                              TabIndex="30"
                               ItemsSource="{x:Bind VM.ScopeTasks, Mode=OneWay}"
                               SelectionMode="Single"
                               SelectionChanged="OnSelectionChanged">
@@ -254,7 +260,8 @@
                                             IsHitTestVisible="False"
                                             Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsCurrent), Mode=OneWay}" />
 
-                                    <Grid Padding="8,6" ColumnSpacing="8" MinHeight="48">
+                                    <Grid Padding="8,6" ColumnSpacing="8" MinHeight="48"
+                                          AutomationProperties.Name="{x:Bind AccessibleName, Mode=OneWay}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
@@ -417,13 +424,23 @@
                         Padding="16"
                         Visibility="Collapsed"
                         Style="{StaticResource YomoriCardStyle}">
-                    <TextBlock Text="这条通道还没有任务，点「添加」新建一个吧。" Opacity="0.7" TextWrapping="Wrap" />
+                    <StackPanel Spacing="8" HorizontalAlignment="Center">
+                        <FontIcon Glyph="&#xE8A5;" FontSize="24"
+                                  Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
+                        <TextBlock Text="任务队列还是空的" FontSize="14" FontWeight="Medium"
+                                   HorizontalAlignment="Center" />
+                        <TextBlock Text="先加一个任务，再开始编排" FontSize="12"
+                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                   HorizontalAlignment="Center" TextWrapping="Wrap" />
+                        <Button Content="添加第一个任务" HorizontalAlignment="Center"
+                                Click="OnAddFirstTaskClick" />
+                    </StackPanel>
                 </Border>
             </Grid>
         </Grid>
 
         <!-- ===== 右：任务详情 ===== -->
-        <ScrollViewer Grid.Column="2" Padding="4,0,8,0">
+        <ScrollViewer Grid.Column="2" TabIndex="40" Padding="4,0,8,0">
             <StackPanel Spacing="10">
 
                 <!-- 子任务编辑态面包屑：父任务名可点击返回；普通任务整行隐藏。 -->
@@ -475,7 +492,9 @@
                                    Text="{x:Bind VM.ScopeOwnerText, Mode=OneWay}"
                                    VerticalAlignment="Center"
                                    TextTrimming="CharacterEllipsis" />
-                        <Button Grid.Column="2" Content="移到通道…" Click="OnMoveToChannelClick">
+                        <Button x:Name="MoveChannelButton" Grid.Column="2" Content="移到通道…"
+                                IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}"
+                                Click="OnMoveToChannelClick">
                             <ToolTipService.ToolTip>
                                 <ToolTip Content="把这条任务改派到别的通道（或本地执行），它会排到目标通道的末尾。" />
                             </ToolTipService.ToolTip>
@@ -538,9 +557,16 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBox Grid.Column="0" Header="脚本路径" Text="{Binding ScriptPath, Mode=TwoWay}" />
+                                    <TextBox x:Name="ScriptPathBox" Grid.Column="0" Header="脚本路径"
+                                             Text="{Binding ScriptPath, Mode=TwoWay}"
+                                             TextChanged="OnScriptPathTextChanged"
+                                             ToolTipService.ToolTip="{Binding ScriptPath, Mode=OneWay}" />
                                     <Button Grid.Column="1" Content="浏览" VerticalAlignment="Bottom" Click="OnBrowseScript" />
                                 </Grid>
+
+                                <TextBlock x:Name="PathErrorHint" FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource YomoriDangerSemanticBrush}"
+                                           Visibility="Collapsed" />
 
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
@@ -557,6 +583,10 @@
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
                                               SelectionChanged="OnTimeoutActionChanged" />
                                 </Grid>
+
+                                <TextBlock x:Name="TimeoutActionHint"
+                                           FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
 
                                 <ToggleSwitch Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
                                               OnContent="启用" OffContent="关闭" />
@@ -642,6 +672,12 @@
                             <Expander.Header>
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <TextBlock Text="高级" />
+                                    <Ellipse x:Name="AdvancedModifiedDot"
+                                             Width="6" Height="6"
+                                             Fill="{ThemeResource YomoriUiAccentBrush}"
+                                             VerticalAlignment="Center"
+                                             Visibility="Collapsed"
+                                             AutomationProperties.Name="高级设置已修改" />
                                     <InfoBadge x:Name="AdvancedErrorBadge"
                                                Background="{ThemeResource YomoriDangerSemanticBrush}"
                                                Value="1"
@@ -880,8 +916,20 @@
                 </Border>
 
                 <Border x:Name="EmptyState" Padding="16" Style="{StaticResource YomoriCardStyle}">
-                    <TextBlock Text="在中间选一个任务就能编辑它；还没有任务的话，点「添加」新建一个。"
-                               Opacity="0.7" TextWrapping="Wrap" />
+                    <StackPanel Spacing="8" HorizontalAlignment="Center">
+                        <FontIcon Glyph="&#xE7C3;" FontSize="24"
+                                  Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
+                        <TextBlock x:Name="EmptyTitle" Text="选择一个任务以查看配置"
+                                   FontSize="14" FontWeight="Medium"
+                                   HorizontalAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock x:Name="EmptyHint" Text="在任务队列中点击任一行"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                   HorizontalAlignment="Center" TextWrapping="Wrap" />
+                        <Button x:Name="EmptyAction" Content="添加任务"
+                                HorizontalAlignment="Center"
+                                Click="OnAddFirstTaskClick" />
+                    </StackPanel>
                 </Border>
             </StackPanel>
         </ScrollViewer>

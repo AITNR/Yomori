@@ -252,6 +252,14 @@ public sealed partial class TasksPage : Page
 
     private void OnAddScriptTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("script");
 
+    private void OnAddFirstTaskClick(object sender, RoutedEventArgs e)
+    {
+        if (AddTaskButton.Flyout is { } flyout)
+        {
+            flyout.ShowAt(AddTaskButton);
+        }
+    }
+
     private void OnAddWaitTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("wait");
 
     private void OnAddSubtaskClick(object sender, RoutedEventArgs e)
@@ -534,6 +542,44 @@ public sealed partial class TasksPage : Page
 
     private void OnTasksPageKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        var focused = FocusManager.GetFocusedElement() as DependencyObject;
+        var textEntry = focused is TextBox or NumberBox or ComboBox or PasswordBox or AutoSuggestBox;
+
+        if (!textEntry && e.Key == Windows.System.VirtualKey.N
+            && Microsoft.UI.Input.InputKeyboardSource
+                .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
+                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+        {
+            AddTaskAndFocus("script");
+            e.Handled = true;
+            return;
+        }
+
+        if (!textEntry && e.Key == Windows.System.VirtualKey.Delete)
+        {
+            OnDeleteTask(sender, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Windows.System.VirtualKey.Escape && AddTaskButton.Flyout is { } flyout)
+        {
+            flyout.Hide();
+            AddTaskButton.Focus(FocusState.Programmatic);
+            e.Handled = true;
+            return;
+        }
+
+        if (!textEntry && e.Key == Windows.System.VirtualKey.Space
+            && (focused is ListViewItem || ReferenceEquals(focused, TaskList))
+            && VM.SelectedTask is { IsFinishTask: false } selected)
+        {
+            selected.Enabled = !selected.Enabled;
+            VM.SaveConfig();
+            e.Handled = true;
+            return;
+        }
+
         if (_editingSubtaskDraft is not null)
         {
             var alt = Microsoft.UI.Input.InputKeyboardSource
@@ -1646,35 +1692,84 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void OnMoveToChannelClick(object sender, RoutedEventArgs e)
     {
-        // 收尾任务与通道绑定（"这条通道跑完做什么"），换通道没有意义
-        if (VM.SelectedTask is { } current && current.IsFinishTask)
+        if (VM.IsRunning)
         {
-            _ = DialogHelper.ShowMessageAsync("收尾任务不能换通道",
-                "收尾任务固定属于它所在的那条通道。如果不想让这条通道参与本轮执行，关掉左栏它那一行的开关即可。");
+            ShowToggleNotice("执行中不可移动任务，请先停止。", "知道了", null);
             return;
         }
 
-        var flyout = new MenuFlyout();
+        // 收尾任务与通道绑定（"这条通道跑完做什么"），换通道没有意义
+        if (VM.SelectedTask is not { } task || task.IsFinishTask)
+        {
+            ShowToggleNotice("收尾任务固定属于它所在的那条通道。", "知道了", null);
+            return;
+        }
+
+        var flyout = new Flyout();
+        var list = new ListView
+        {
+            SelectionMode = ListViewSelectionMode.Single,
+            MaxHeight = 420,
+            MinWidth = 300,
+        };
 
         foreach (var scope in VM.ChannelScopes)
         {
-            if (VM.SelectedScope is not null &&
-                string.Equals(scope.Id, VM.SelectedScope.Id, StringComparison.Ordinal))
+            var isCurrent = string.Equals(scope.Id, VM.SelectedScope?.Id, StringComparison.Ordinal);
+            var panel = new StackPanel { Spacing = 2, Padding = new Thickness(0, 4, 0, 4) };
+            panel.Children.Add(new TextBlock
             {
-                continue;
+                Text = $"{scope.Name} · {scope.TaskCount} 个任务{(isCurrent ? "（当前通道）" : string.Empty)}",
+                FontSize = 13,
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = "移动后该任务使用目标通道的全局设置，本地路径不变",
+                FontSize = 11,
+                Opacity = 0.65,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            if (!scope.IsUsable)
+            {
+                panel.Children.Add(new TextBlock
+                {
+                    Text = "该通道当前已停用，移动后不会执行",
+                    FontSize = 11,
+                    Foreground = (Brush)Application.Current.Resources["YomoriWarningBrush"],
+                    TextWrapping = TextWrapping.Wrap,
+                });
             }
 
-            var id = scope.Id;
-            var item = new MenuFlyoutItem { Text = scope.Name };
-            item.Click += (_, _) => VM.MoveSelectedTaskToScope(id);
-            flyout.Items.Add(item);
+            list.Items.Add(new ListViewItem
+            {
+                Content = panel,
+                Tag = scope.Id,
+                IsEnabled = !isCurrent,
+            });
         }
 
-        if (flyout.Items.Count == 0)
+        var sourceScopeId = task.ChannelId;
+        list.SelectionChanged += (_, _) =>
         {
-            flyout.Items.Add(new MenuFlyoutItem { Text = "没有别的通道", IsEnabled = false });
-        }
+            if (list.SelectedItem is not ListViewItem { Tag: string id })
+            {
+                return;
+            }
 
+            flyout.Hide();
+            VM.MoveSelectedTaskToScope(id);
+            ShowUndoNotice($"已移到 {VM.ScopeOwnerText}", () => VM.MoveTaskToScope(task, sourceScopeId));
+        };
+
+        flyout.Content = new StackPanel
+        {
+            Spacing = 6,
+            Children =
+            {
+                new TextBlock { Text = "移到通道…", FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.Medium },
+                list,
+            },
+        };
         flyout.ShowAt((FrameworkElement)sender);
     }
 
@@ -1789,6 +1884,59 @@ public sealed partial class TasksPage : Page
         });
     }
 
+    private void OnScriptPathTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing || VM.SelectedTask is not { } task)
+        {
+            return;
+        }
+
+        UpdatePathValidation(task);
+    }
+
+    private void UpdateTimeoutHint(string action)
+    {
+        TimeoutActionHint.Text = action switch
+        {
+            TimeoutActions.SkipAndContinue => "不结束：超时后不杀进程，直接执行下一项。",
+            TimeoutActions.StopAll => "停止全部任务：超时后结束当前项并停止本轮执行。",
+            _ => "强制结束并继续：超时后结束进程并执行下一项。",
+        };
+    }
+
+    private void UpdatePathValidation(TaskConfig task, bool focusOnMissing = false)
+    {
+        var missing = task.IsScriptTask
+                      && !string.IsNullOrWhiteSpace(task.ScriptPath)
+                      && !File.Exists(task.ScriptPath);
+        if (!missing)
+        {
+            PathErrorHint.Visibility = Visibility.Collapsed;
+            ScriptPathBox.ClearValue(Control.BorderBrushProperty);
+            return;
+        }
+
+        PathErrorHint.Text = $"找不到文件：{task.ScriptPath}";
+        PathErrorHint.Visibility = Visibility.Visible;
+        ScriptPathBox.BorderBrush = (Brush)Application.Current.Resources["YomoriDangerSemanticBrush"];
+        if (focusOnMissing && FormHost.Visibility == Visibility.Visible)
+        {
+            ScriptPathBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void UpdateAdvancedModified(TaskConfig task)
+    {
+        var modified = task.IsScriptTask
+                       && (task.ConfirmEnterDelaySeconds > 0
+                           || !string.IsNullOrWhiteSpace(task.ProcessKeywordsText)
+                           || !string.IsNullOrWhiteSpace(task.WindowKeywordsText)
+                           || !string.IsNullOrWhiteSpace(task.LauncherProcess)
+                           || !string.IsNullOrWhiteSpace(task.MainProcess)
+                           || !string.IsNullOrWhiteSpace(task.GameProcess));
+        AdvancedModifiedDot.Visibility = modified ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void SyncForm()
     {
         _syncing = true;
@@ -1810,6 +1958,18 @@ public sealed partial class TasksPage : Page
 
             if (task is null)
             {
+                if (VM.ScopeTasks.Count == 0)
+                {
+                    EmptyTitle.Text = "此通道还没有任务";
+                    EmptyHint.Text = "添加一个任务开始编排";
+                    EmptyAction.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    EmptyTitle.Text = "选择一个任务以查看配置";
+                    EmptyHint.Text = "在任务队列中点击任一行";
+                    EmptyAction.Visibility = Visibility.Collapsed;
+                }
                 return;
             }
 
@@ -1817,6 +1977,9 @@ public sealed partial class TasksPage : Page
             ConfirmEnterBox.Value = task.ConfirmEnterDelaySeconds;
             SelectByKey(TimeoutActionBox, task.TimeoutAction);
             SelectByKey(WaitModeBox, task.WaitMode);
+            UpdateTimeoutHint(task.TimeoutAction);
+            UpdatePathValidation(task, focusOnMissing: true);
+            UpdateAdvancedModified(task);
 
             SyncTaskKindChrome(task);
 
@@ -1967,6 +2130,7 @@ public sealed partial class TasksPage : Page
         if (key is not null)
         {
             VM.SelectedTask.TimeoutAction = key;
+            UpdateTimeoutHint(key);
         }
     }
 

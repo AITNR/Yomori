@@ -66,6 +66,7 @@
         <!-- ===== 主体：NavigationView 外壳 ===== -->
         <NavigationView x:Name="NavView"
                         Grid.Row="1"
+                        TabIndex="10"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="Left"
@@ -146,16 +147,20 @@
                                         </DropDownButton.Flyout>
                                     </DropDownButton>
                                     <Button Content="开始执行"
+                                            TabIndex="0"
                                             Style="{StaticResource AccentButtonStyle}"
                                             IsEnabled="{x:Bind VM.CanStart, Mode=OneWay}"
                                             Click="OnStartClicked" />
                                     <Button Content="暂停执行"
+                                            TabIndex="1"
                                             IsEnabled="{x:Bind VM.CanPause, Mode=OneWay}"
                                             Click="OnPauseClicked" />
                                     <Button Content="继续执行"
+                                            TabIndex="2"
                                             IsEnabled="{x:Bind VM.IsRunning, Mode=OneWay}"
                                             Click="OnResumeClicked" />
                                     <Button x:Name="StopButton"
+                                            TabIndex="3"
                                             IsEnabled="{x:Bind VM.CanStop, Mode=OneWay}"
                                             Click="OnStopClicked"
                                             Style="{StaticResource YomoriDangerOutlineButtonStyle}">
@@ -414,13 +419,13 @@
                                                        Opacity="0.55"
                                                        VerticalAlignment="Center" />
                                             <TextBlock x:Name="SideProgressText"
-                                                       Text="0 / 0"
+                                                       Text="0 / 0 项"
                                                        FontSize="12"
                                                        FontWeight="SemiBold"
                                                        VerticalAlignment="Center" />
                                         </StackPanel>
                                         <TextBlock x:Name="SideElapsedText"
-                                                   Text="00:00"
+                                                   Text="--:--:--"
                                                    FontSize="12"
                                                    Opacity="0.7"
                                                    HorizontalAlignment="Right" />
@@ -469,7 +474,7 @@
                                 <StackPanel Grid.Row="2" Margin="14,0,14,10" Spacing="3">
                                     <TextBlock Text="当前任务" Style="{StaticResource StatusLabelStyle}" />
                                     <TextBlock x:Name="SideCurrentTask"
-                                               Text="－"
+                                               Text="—"
                                                FontSize="13"
                                                TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
@@ -482,7 +487,7 @@
 
                                 <Grid Grid.Row="4">
                                     <TextBlock x:Name="SideEmptyHint"
-                                               Text="尚未开始执行。"
+                                               Text="尚未开始执行。点击顶部「开始执行」运行当前通道的任务。"
                                                FontSize="12"
                                                Opacity="0.55"
                                                Margin="14,0,14,0"

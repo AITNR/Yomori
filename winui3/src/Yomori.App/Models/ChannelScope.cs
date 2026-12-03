@@ -62,8 +62,19 @@ public sealed class ChannelScope : ObservableObject
     public bool Enabled
     {
         get => _enabled;
-        set => SetProperty(ref _enabled, value);
+        set
+        {
+            if (SetProperty(ref _enabled, value))
+            {
+                OnPropertyChanged(nameof(AccessibleName));
+            }
+        }
     }
+
+    /// <summary>读屏名：通道名 + 任务数 + 开关状态。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string AccessibleName =>
+        $"{Name} 通道，{_taskCount} 个任务，{(_enabled ? "开关开启" : "开关关闭")}";
 
     /// <summary>
     /// 这一行能不能切开关。
@@ -117,6 +128,7 @@ public sealed class ChannelScope : ObservableObject
             if (SetProperty(ref _taskCount, value))
             {
                 OnPropertyChanged(nameof(CountText));
+                OnPropertyChanged(nameof(AccessibleName));
             }
         }
     }

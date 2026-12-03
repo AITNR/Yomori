@@ -140,8 +140,19 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public bool Enabled
     {
         get => _enabled;
-        set => SetProperty(ref _enabled, value);
+        set
+        {
+            if (SetProperty(ref _enabled, value))
+            {
+                OnPropertyChanged(nameof(AccessibleName));
+            }
+        }
     }
+
+    /// <summary>读屏名：序号 + 名称 + 开关 + 类型 + 子任务数。</summary>
+    [JsonIgnore]
+    public string AccessibleName =>
+        $"第 {_scopeOrder} 项 {DisplayName}，{(_enabled ? "已启用" : "已停用")}，{TaskKinds.Label(_taskKind)}，包含 {Subtasks.Count} 个子任务";
 
     // ---------- 纯界面状态（P0-C1，不写盘、不参与执行） ----------
     private string _statusTone = "Idle";

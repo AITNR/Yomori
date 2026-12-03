@@ -1692,6 +1692,12 @@ public sealed partial class MainWindow : Window
         SideCurrentTask.FontWeight = vm.IsRunFocus ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
         SideProgressText.Text = vm.IsRunFocus ? $"{progressText} · {ratio * 100:0}%" : progressText;
         SideElapsedText.Text = elapsedText;
+        if (!vm.IsRunning && vm.Sessions.Count == 0)
+        {
+            SideCurrentTask.Text = "—";
+            SideProgressText.Text = "0 / 0 项";
+            SideElapsedText.Text = "--:--:--";
+        }
         ApplyRunFocusLayout(vm.IsRunFocus);
 
         // 窄窗底部 96px 粘性条与展开态共用同一批状态值。
@@ -1727,6 +1733,9 @@ public sealed partial class MainWindow : Window
         _lastPanelHasAbnormal = anyAbnormal;
 
         SideProgressBar.Value = ratio;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
+            SideProgressBar,
+            $"执行进度 {done}/{total}，{ratio * 100:0}%");
 
         // 三个色点互斥显示：颜色由主题资源给，代码只负责选哪一个露出来
         SideDotActive.Visibility = anyActive ? Visibility.Visible : Visibility.Collapsed;
