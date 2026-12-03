@@ -30,7 +30,7 @@ public sealed partial class TasksPage : Page
     private bool _syncing;
     private bool _syncingExpander;
     private TaskConfig? _expanderTask;
-    private readonly Dictionary<string, DetailExpandState> _expanderMemory = new();
+    private readonly Dictionary<TaskConfig, DetailExpandState> _expanderMemory = new();
 
     private readonly record struct DetailExpandState(bool Basic, bool Judge, bool Advanced, bool Subtask);
 
@@ -63,8 +63,9 @@ public sealed partial class TasksPage : Page
         VM.StopNoticeRequested += OnStopNoticeRequested;
         VM.StopFallbackRequested += OnStopFallbackRequested;
 
-        FormHost.AddHandler(TextBox.TextChangedEvent, new TextChangedEventHandler(OnDetailTextChanged), true);
-        FormHost.AddHandler(UIElement.LostFocusEvent, new RoutedEventHandler(OnDetailLostFocus), true);
+        // WinUI 3 没有 TextBox.TextChangedEvent / UIElement.LostFocusEvent 这种
+        // 静态 RoutedEvent 标识符，不能走 AddHandler；改为 Loaded 时遍历子树挂普通事件。
+        FormHost.Loaded += (_, _) => WireDetailDirtyTracking();
 
         // 捕获挂在 TaskList 上，移动/松开/捕获丢失都在这一层接：
         // handledEventsToo 是保险（万一 ListViewItem 先抢了指针并标了 Handled，
@@ -1853,6 +1854,67 @@ public sealed partial class TasksPage : Page
         }
     }
 
+    private static IEnumerable<T> FindDescendants<T>(DependencyObject root) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match)
+            {
+                yield return match;
+            }
+
+            foreach (var nested in FindDescendants<T>(child))
+            {
+                yield return nested;
+            }
+        }
+    }
+
+    private void WireDetailDirtyTracking()
+    {
+        foreach (var box in FindDescendants<TextBox>(FormHost))
+        {
+            box.TextChanged -= OnDetailTextChanged;
+            box.TextChanged += OnDetailTextChanged;
+            box.LostFocus -= OnDetailLostFocus;
+            box.LostFocus += OnDetailLostFocus;
+        }
+
+        foreach (var combo in FindDescendants<ComboBox>(FormHost))
+        {
+            combo.SelectionChanged -= OnDetailSelectionChanged;
+            combo.SelectionChanged += OnDetailSelectionChanged;
+            combo.LostFocus -= OnDetailLostFocus;
+            combo.LostFocus += OnDetailLostFocus;
+        }
+
+        foreach (var number in FindDescendants<NumberBox>(FormHost))
+        {
+            number.ValueChanged -= OnDetailValueChanged;
+            number.ValueChanged += OnDetailValueChanged;
+            number.LostFocus -= OnDetailLostFocus;
+            number.LostFocus += OnDetailLostFocus;
+        }
+    }
+
+    private void OnDetailSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_syncing)
+        {
+            _detailDirty = true;
+        }
+    }
+
+    private void OnDetailValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (!_syncing)
+        {
+            _detailDirty = true;
+        }
+    }
+
     private void OnDetailLostFocus(object sender, RoutedEventArgs e) => _detailDirty = false;
 
     private void OnFollowChipChanged(object sender, RoutedEventArgs e)
@@ -1988,7 +2050,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        _expanderMemory[task.Id] = CaptureExpanderState(task);
+        _expanderMemory[task] = CaptureExpanderState(task);
     }
 
     private DetailExpandState CaptureExpanderState(TaskConfig task) => new(
@@ -2001,14 +2063,14 @@ public sealed partial class TasksPage : Page
     {
         if (_expanderTask is { } previous && !ReferenceEquals(previous, task))
         {
-            _expanderMemory[previous.Id] = CaptureExpanderState(previous);
+            _expanderMemory[previous] = CaptureExpanderState(previous);
         }
 
         _expanderTask = task;
         _syncingExpander = true;
         try
         {
-            if (_expanderMemory.TryGetValue(task.Id, out var state))
+            if (_expanderMemory.TryGetValue(task, out var state))
             {
                 BasicSection.IsExpanded = state.Basic;
                 JudgeSection.IsExpanded = state.Judge;
@@ -2032,10 +2094,14 @@ public sealed partial class TasksPage : Page
 
     private void PruneExpanderMemory()
     {
-        var alive = VM.Tasks.Select(task => task.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var id in _expanderMemory.Keys.Where(id => !alive.Contains(id)).ToArray())
+        foreach (var task in _expanderMemory.Keys.Where(task => !VM.Tasks.Contains(task)).ToArray())
         {
-            _expanderMemory.Remove(id);
+            _expanderMemory.Remove(task);
+        }
+
+        if (_expanderTask is not null && !VM.Tasks.Contains(_expanderTask))
+        {
+            _expanderTask = null;
         }
     }
 
