@@ -1209,6 +1209,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>导航栏是否收起（200 ↔ 48 DIP），与 window.nav_pane_collapsed 同步。</summary>
     private bool _navPaneCollapsed;
+    private bool _syncingNavPane;
 
     /// <summary>收起竖条上的错误角标「闪一次」定时器（一次性，字段持有防 GC）。</summary>
     private DispatcherQueueTimer? _errorBadgeFlashTimer;
@@ -1271,12 +1272,19 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void SetNavPaneCollapsed(bool collapsed, bool persist)
     {
-        _navPaneCollapsed = collapsed;
-        NavView.PaneDisplayMode = collapsed
-            ? NavigationViewPaneDisplayMode.LeftCompact
-            : NavigationViewPaneDisplayMode.Left;
-        NavView.IsPaneOpen = !collapsed;
-        ToolTipService.SetToolTip(NavToggleButton, collapsed ? "展开导航栏" : "收起导航栏");
+        _syncingNavPane = true;
+        try
+        {
+            _navPaneCollapsed = collapsed;
+            NavView.PaneDisplayMode = collapsed
+                ? NavigationViewPaneDisplayMode.LeftCompact
+                : NavigationViewPaneDisplayMode.Left;
+            NavView.IsPaneOpen = !collapsed;
+        }
+        finally
+        {
+            _syncingNavPane = false;
+        }
 
         if (persist)
         {
@@ -1284,18 +1292,50 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnToggleNavPane(object sender, RoutedEventArgs e)
+    private void OnNavPaneOpening(NavigationView sender, object args)
     {
-        var next = !_navPaneCollapsed;
-        var contentWidth = RootGrid.ActualWidth - (next ? 48d : 200d);
-        if (!next && contentWidth < 920)
+        if (_syncingNavPane)
         {
-            // 用户明确要在窄窗展开：记下来，宽度守卫不要再把他弹回 Compact。
-            // 通道栏收进 Flyout 是 P1 的事，本阶段只做到不横向滚动。
+            return;
+        }
+
+        var contentWidth = RootGrid.ActualWidth - 200d;
+        if (contentWidth < 920d)
+        {
             _navManuallyExpandedInNarrow = true;
         }
 
-        SetNavPaneCollapsed(next, persist: true);
+        if (!_navPaneCollapsed)
+        {
+            return;
+        }
+
+        _syncingNavPane = true;
+        try
+        {
+            _navPaneCollapsed = false;
+            NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.Left;
+        }
+        finally
+        {
+            _syncingNavPane = false;
+        }
+
+        VM.SaveNavPaneCollapsed(false);
+        ApplyContentWidthGuard();
+    }
+
+    private void OnNavPaneClosed(NavigationView sender, object args)
+    {
+        if (_syncingNavPane || _navPaneCollapsed)
+        {
+            return;
+        }
+
+        _navPaneCollapsed = true;
+        _navManuallyExpandedInNarrow = false;
+        NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
+        VM.SaveNavPaneCollapsed(true);
         ApplyContentWidthGuard();
     }
 

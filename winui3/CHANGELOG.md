@@ -7,6 +7,23 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 任务编排页真机反馈修复（2026-12-03）
+
+### 变更
+
+- 删除顶栏自绘 `NavToggleButton`，只保留 NavigationView 原生 ≡；原生 `PaneOpening`/`PaneClosed` 同步 `_navPaneCollapsed` 并写回 `window.nav_pane_collapsed`，`_syncingNavPane` 防重入，重启保持上次 200/48 状态。
+- 右侧执行状态栏改 `HorizontalAlignment="Right"`，展开 156 / 收起 28 都紧贴窗口右边，保留左侧 1px 分隔线与 `CornerRadius="8,0,0,8"`，去掉右侧空白。
+- 子任务列表去掉 `Expander` 灰块：父行下方直接缩进列表 + 左侧 1px 连接线，无背景/标题栏；父行 Toggle 左侧新增 24×24 透明折叠按钮（E70D/E70E），继续用 `IsSubtaskExpanded`，默认展开；子任务行收紧到 `Padding="24,3,8,3"`。
+- 子任务拖拽补齐预览：被拖行 `TranslateTransform` 跟手、兄弟子任务按目标位置让位（复用 `MoveRowTo`/补间）、插入线 2px Accent、原行 Opacity 0.4；松手才 `TrySaveSubtasks`，非法落点回弹。
+
+### 影响
+
+- 只剩导航区一个折叠入口；状态栏贴右；子任务区域视觉与设计预览一致。
+- 拖拽仍走自定义指针逻辑，未启用原生拖放；配置 schema 不变。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 任务编排页 P2.1（2026-12-03）
 
 ### 变更

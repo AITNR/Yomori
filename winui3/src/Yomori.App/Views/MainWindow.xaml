@@ -33,18 +33,7 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <!-- P0-B：导航栏折叠按钮（紧凑条 48 DIP / 展开 200 DIP）。 -->
-            <Button x:Name="NavToggleButton"
-                    Grid.Column="0"
-                    Width="32" Height="32" Padding="0"
-                    Margin="8,0,2,0"
-                    Background="Transparent"
-                    BorderThickness="0"
-                    Click="OnToggleNavPane"
-                    ToolTipService.ToolTip="收起导航栏"
-                    AutomationProperties.Name="切换导航栏展开或收起">
-                <FontIcon x:Name="NavToggleGlyph" Glyph="&#xE700;" FontSize="16" />
-            </Button>
+            <!-- P0-B：导航栏折叠按钮已移除 —— 统一使用 NavigationView 自带的 PaneToggleButton。 -->
 
             <!-- 标题栏左侧徽标：直接用应用 logo。
                  位图在代码里加载（AssetsDir/logo.png）—— unpackaged 运行时 XAML 里的
@@ -67,6 +56,8 @@
         <NavigationView x:Name="NavView"
                         Grid.Row="1"
                         TabIndex="10"
+                        PaneOpening="OnNavPaneOpening"
+                        PaneClosed="OnNavPaneClosed"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="Left"
@@ -339,7 +330,7 @@
                     <Border x:Name="SideStatusPanel"
                             Grid.Column="1"
                             Width="156"
-                            HorizontalAlignment="Stretch"
+                            HorizontalAlignment="Right"
                             CornerRadius="8,0,0,8"
                             BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                             BorderThickness="1,0,0,0"

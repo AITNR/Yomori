@@ -1333,6 +1333,14 @@ public sealed partial class TasksPage : Page
         _subDragStartTime = DateTimeOffset.Now;
         _dragTask = null;
         _dragActive = false;
+        _dragSubtaskRow = row;
+        _dragTranslate = new TranslateTransform();
+        row.RenderTransform = _dragTranslate;
+        Canvas.SetZIndex(row, 100);
+        _dragSlotTop = TopOf(row);
+        _dragGrabOffset = _subDragStartY - _dragSlotTop;
+        _rowHeight = row.ActualHeight;
+        _shiftedTarget = -1;
         BuildSubRows(parent, container);
 
         TaskList.CapturePointer(e.Pointer);
@@ -1377,6 +1385,12 @@ public sealed partial class TasksPage : Page
             _dragSubtaskRow.Opacity = 0.4;
         }
 
+        // 跟手：与顶层一样只改 RenderTransform，不触发布局。
+        if (_dragTranslate is not null)
+        {
+            _dragTranslate.Y = y - _dragGrabOffset - _dragSlotTop;
+        }
+
         UpdateSubtaskDropTarget(y);
         e.Handled = true;
     }
@@ -1398,6 +1412,7 @@ public sealed partial class TasksPage : Page
         if (y < parentTop || y > parentBottom)
         {
             _subDropIndex = -1;
+            ResetSubtaskShifts();
             HideSubtaskDropLine();
             return;
         }
@@ -1405,7 +1420,8 @@ public sealed partial class TasksPage : Page
         if (y < firstTop)
         {
             // 落在父任务行标题上 = 成为末尾子任务
-            _subDropIndex = _subRows.Count;
+            _subDropIndex = _subRows.Count - 1;
+            ShiftSubtaskRows(_dragSubtaskIndex, _subDropIndex);
             ShowSubtaskDropLine(lastBottom);
             return;
         }
@@ -1421,10 +1437,47 @@ public sealed partial class TasksPage : Page
         }
 
         _subDropIndex = insertBefore > _dragSubtaskIndex ? insertBefore - 1 : insertBefore;
+        ShiftSubtaskRows(_dragSubtaskIndex, _subDropIndex);
         var lineY = insertBefore >= _subRows.Count
             ? lastBottom
             : _subRows[insertBefore].Top;
         ShowSubtaskDropLine(lineY);
+    }
+
+    /// <summary>同父兄弟让位：与顶层共用 MoveRowTo/补间，只动子任务行。</summary>
+    private void ShiftSubtaskRows(int from, int to)
+    {
+        if (to < 0 || to == _shiftedTarget || from < 0)
+        {
+            return;
+        }
+
+        _shiftedTarget = to;
+        var up = to > from;
+        var low = Math.Min(from, to);
+        var high = Math.Max(from, to);
+        for (var i = 0; i < _subRows.Count; i++)
+        {
+            if (i == from)
+            {
+                continue;
+            }
+
+            var row = _subRows[i].Row;
+            var target = to == from
+                ? 0.0
+                : i >= low && i <= high ? (up ? -_rowHeight : _rowHeight) : 0.0;
+            MoveRowTo(row, target);
+        }
+    }
+
+    private void ResetSubtaskShifts()
+    {
+        _shiftedTarget = -1;
+        foreach (var (_, row, _, _) in _subRows)
+        {
+            MoveRowTo(row, 0);
+        }
     }
 
     private void ShowSubtaskDropLine(double y)
@@ -1439,9 +1492,14 @@ public sealed partial class TasksPage : Page
     {
         if (_dragSubtaskRow is not null)
         {
+            _dragSubtaskRow.RenderTransform = null;
             _dragSubtaskRow.Opacity = 1;
+            Canvas.SetZIndex(_dragSubtaskRow, 0);
         }
 
+        ClearRowTransforms();
+        _dragTranslate = null;
+        _shiftedTarget = -1;
         _dragSubtaskParent = null;
         _dragSubtaskIndex = -1;
         _subDropIndex = -1;
@@ -2293,6 +2351,24 @@ public sealed partial class TasksPage : Page
                            || !string.IsNullOrWhiteSpace(task.MainProcess)
                            || !string.IsNullOrWhiteSpace(task.GameProcess));
         AdvancedModifiedDot.Visibility = modified ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnToggleSubtaskList(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: TaskConfig task } || !task.HasSubtasks)
+        {
+            return;
+        }
+
+        task.IsSubtaskExpanded = !task.IsSubtaskExpanded;
+        if (ReferenceEquals(_expanderTask, task))
+        {
+            _expanderMemory[task] = CaptureExpanderState(task);
+        }
+        else if (_expanderMemory.TryGetValue(task, out var state))
+        {
+            _expanderMemory[task] = state with { Subtask = task.IsSubtaskExpanded };
+        }
     }
 
     private void OnDetailExpanderChanged(object sender, object e)

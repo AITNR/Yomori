@@ -346,32 +346,52 @@
                                                         VerticalAlignment="Center"
                                                         IsTabStop="False" />
 
-                                        <Grid Grid.Column="4" VerticalAlignment="Center" MinWidth="52">
-                                            <ToggleSwitch IsEnabled="{x:Bind CanToggleEnabled, Mode=OneWay}"
-                                                          IsOn="{x:Bind Enabled, Mode=TwoWay}"
-                                                          OnContent="" OffContent=""
-                                                          MinWidth="0"
-                                                          Toggled="OnTaskEnabledToggled">
-                                                <ToolTipService.ToolTip>
-                                                    <ToolTip Content="{x:Bind EnabledToggleHint, Mode=OneWay}" />
-                                                </ToolTipService.ToolTip>
-                                            </ToggleSwitch>
-                                            <ProgressRing Width="16" Height="16" IsActive="True"
-                                                          IsHitTestVisible="False"
-                                                          HorizontalAlignment="Left"
-                                                          Margin="-22,0,0,0"
-                                                          Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(TogglePending), Mode=OneWay}" />
-                                        </Grid>
+                                        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="2"
+                                                    VerticalAlignment="Center">
+                                            <Button Width="24" Height="24" Padding="0"
+                                                    Background="Transparent" BorderThickness="0"
+                                                    Click="OnToggleSubtaskList"
+                                                    Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}"
+                                                    ToolTipService.ToolTip="展开 / 收起子任务"
+                                                    AutomationProperties.Name="展开或收起子任务">
+                                                <Grid>
+                                                    <FontIcon Glyph="&#xE70D;" FontSize="12"
+                                                              Visibility="{x:Bind helpers:XamlHelpers.ToVisibilityInverse(IsSubtaskExpanded), Mode=OneWay}" />
+                                                    <FontIcon Glyph="&#xE70E;" FontSize="12"
+                                                              Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSubtaskExpanded), Mode=OneWay}" />
+                                                </Grid>
+                                            </Button>
+                                            <Grid VerticalAlignment="Center" MinWidth="52">
+                                                <ToggleSwitch IsEnabled="{x:Bind CanToggleEnabled, Mode=OneWay}"
+                                                              IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                                              OnContent="" OffContent=""
+                                                              MinWidth="0"
+                                                              Toggled="OnTaskEnabledToggled">
+                                                    <ToolTipService.ToolTip>
+                                                        <ToolTip Content="{x:Bind EnabledToggleHint, Mode=OneWay}" />
+                                                    </ToolTipService.ToolTip>
+                                                </ToggleSwitch>
+                                                <ProgressRing Width="16" Height="16" IsActive="True"
+                                                              IsHitTestVisible="False"
+                                                              HorizontalAlignment="Left"
+                                                              Margin="-22,0,0,0"
+                                                              Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(TogglePending), Mode=OneWay}" />
+                                            </Grid>
+                                        </StackPanel>
                                     </Grid>
 
-                                    <Expander Grid.Row="1" Header="{x:Bind SubtaskSummary, Mode=OneWay}" Margin="38,0,0,3"
-                                              IsExpanded="{x:Bind IsSubtaskExpanded, Mode=TwoWay}"
-                                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                              Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
+                                    <!-- 子任务列表：无 Expander 灰块，直接缩进 + 左侧 1px 连接线；
+                                         展开/收起由父行右侧 24×24 小按钮控制。 -->
+                                    <Border Grid.Row="1" Margin="38,0,0,3"
+                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasSubtasks), Mode=OneWay}">
+                                        <Border BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+                                                BorderThickness="1,0,0,0"
+                                                Padding="12,2,0,2"
+                                                Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsSubtaskExpanded), Mode=OneWay}">
                                         <ItemsControl ItemsSource="{x:Bind Subtasks, Mode=OneWay}">
                                             <ItemsControl.ItemTemplate>
                                                 <DataTemplate x:DataType="models:SubtaskConfig">
-                                                    <Grid Tag="SubtaskRow" Padding="24,2,8,2" ColumnSpacing="8">
+                                                    <Grid Tag="SubtaskRow" Padding="24,3,8,3" ColumnSpacing="8">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="Auto" />
                                                             <ColumnDefinition Width="*" />
@@ -432,7 +452,8 @@
                                                 </DataTemplate>
                                             </ItemsControl.ItemTemplate>
                                         </ItemsControl>
-                                    </Expander>
+                                        </Border>
+                                    </Border>
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>

@@ -28,4 +28,8 @@ public static class XamlHelpers
     /// <summary>true → <see cref="Visibility.Visible"/>，false → <see cref="Visibility.Collapsed"/>。</summary>
     public static Visibility ToVisibility(bool visible)
         => visible ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>true → Collapsed，false → Visible（成对图标切换用）。</summary>
+    public static Visibility ToVisibilityInverse(bool visible)
+        => visible ? Visibility.Collapsed : Visibility.Visible;
 }
