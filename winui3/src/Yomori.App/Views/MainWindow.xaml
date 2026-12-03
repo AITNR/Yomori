@@ -329,7 +329,7 @@
                          贴窗口边缘的三个角同样被窗口裁成直角。 -->
                     <Border x:Name="SideStatusPanel"
                             Grid.Column="1"
-                            Width="156"
+                            Width="176"
                             HorizontalAlignment="Right"
                             CornerRadius="8,0,0,8"
                             BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
@@ -358,7 +358,9 @@
                                                Text="执行状态"
                                                FontSize="12"
                                                Opacity="0.7"
-                                               VerticalAlignment="Center" />
+                                               VerticalAlignment="Center"
+                                               TextWrapping="NoWrap"
+                                               TextTrimming="CharacterEllipsis" />
 
                                     <Button Grid.Column="1"
                                             Width="28" Height="28"
@@ -395,6 +397,7 @@
                                                    FontSize="15"
                                                    FontWeight="SemiBold"
                                                    VerticalAlignment="Center"
+                                                   TextWrapping="NoWrap"
                                                    TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
 
@@ -403,23 +406,32 @@
                                                  Minimum="0" Maximum="1" Value="0"
                                                  Height="6" />
 
-                                    <Grid>
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
                                             <TextBlock Text="总进度"
                                                        FontSize="11"
                                                        Opacity="0.55"
-                                                       VerticalAlignment="Center" />
+                                                       VerticalAlignment="Center"
+                                                       TextWrapping="NoWrap" />
                                             <TextBlock x:Name="SideProgressText"
                                                        Text="0 / 0 项"
                                                        FontSize="12"
                                                        FontWeight="SemiBold"
-                                                       VerticalAlignment="Center" />
+                                                       VerticalAlignment="Center"
+                                                       TextWrapping="NoWrap"
+                                                       TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
-                                        <TextBlock x:Name="SideElapsedText"
+                                        <TextBlock Grid.Column="1" x:Name="SideElapsedText"
                                                    Text="--:--:--"
                                                    FontSize="12"
                                                    Opacity="0.7"
-                                                   HorizontalAlignment="Right" />
+                                                   VerticalAlignment="Center"
+                                                   HorizontalAlignment="Right"
+                                                   TextWrapping="NoWrap" />
                                     </Grid>
 
                                     <!-- 异常原因：只写「已完成（有异常）」等于没说 —— 这里给出
@@ -467,6 +479,7 @@
                                     <TextBlock x:Name="SideCurrentTask"
                                                Text="—"
                                                FontSize="13"
+                                               TextWrapping="NoWrap"
                                                TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
 

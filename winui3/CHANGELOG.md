@@ -7,6 +7,21 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 状态栏与徽章显示修复（2026-12-03）
+
+### 变更
+
+- 执行状态栏「总进度 / 计时」改为两列 Grid（`*` + `Auto`），不再同格叠放；进度文案压成短格式 `2/5 · 40%`（去掉「合计」与空格）；标题与单行值补 `TextWrapping="NoWrap"` + `TextTrimming="CharacterEllipsis"`。
+- 状态栏展开宽度 156 → 176（`SideStatusExpandedWidth` 同步），Auto 列跟随，仍贴右。
+- 任务行状态徽章列 64 → 80，模板 `BadgeText` 补 `NoWrap`/`Ellipsis`，避免「空闲」被裁成「空」；Toggle 仍 44 宽、右边界不变，父/子任务开关继续对齐。
+
+### 影响
+
+- 只改显示与宽度，不动状态数据、集合与执行语义；配置 schema 不变。
+- 本机 build 仍受 XamlCompiler 拦截，以 XAML 良构 + CI 为准。
+
+---
+
 ## 未发布 — 任务编排页动效与主题跟随（2026-12-03）
 
 ### 变更

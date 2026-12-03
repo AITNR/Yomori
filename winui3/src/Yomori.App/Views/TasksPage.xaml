@@ -340,7 +340,7 @@
                                         </StackPanel>
 
                                         <ContentControl Grid.Column="3"
-                                                        Width="64"
+                                                        Width="80"
                                                         Content="{Binding}"
                                                         ContentTemplate="{StaticResource YomoriStatusBadgeTemplate}"
                                                         HorizontalContentAlignment="Right"

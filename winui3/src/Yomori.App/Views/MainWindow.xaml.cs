@@ -1010,7 +1010,7 @@ public sealed partial class MainWindow : Window
     // ---------------- 右侧执行状态栏：展开 / 收起 / 1Hz 刷新 ----------------
 
     /// <summary>展开态宽度（与 XAML 里的初值保持一致）。</summary>
-    private const double SideStatusExpandedWidth = 156;
+    private const double SideStatusExpandedWidth = 176;
 
     /// <summary>收起态宽度：28 DIP 语义色竖条（色点 + 图标 + 竖排百分比 + 错误角标）。</summary>
     private const double SideStatusCollapsedWidth = 28;
@@ -1653,6 +1653,11 @@ public sealed partial class MainWindow : Window
     /// 和上一拍一样就立刻返回。项目里多画面页那套 1Hz 全量重设已经三次掀掉进程，
     /// 状态栏宁可多拼一个字符串，也不每秒重写一遍控件属性。</para>
     /// </summary>
+    /// <summary>把「合计 2 / 5」压成「2/5」，避免状态栏一行放不下。</summary>
+    private static string CompactProgress(string text) =>
+        text.Replace("合计", string.Empty, StringComparison.Ordinal)
+            .Replace(" ", string.Empty, StringComparison.Ordinal);
+
     private void RefreshSideStatus()
     {
         // 计时器在 UI 线程上跑，但留一道闸：这条链上以后若有人从后台调它，也不至于炸。
@@ -1728,7 +1733,7 @@ public sealed partial class MainWindow : Window
         SideStatusValue.Text = statusText;
         SideCurrentTask.Text = taskText;
         SideCurrentTask.FontWeight = vm.IsRunFocus ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
-        SideProgressText.Text = vm.IsRunFocus ? $"{progressText} · {ratio * 100:0}%" : progressText;
+        SideProgressText.Text = $"{CompactProgress(progressText)} · {ratio * 100:0}%";
         SideElapsedText.Text = elapsedText;
         if (!vm.IsRunning && vm.Sessions.Count == 0)
         {
