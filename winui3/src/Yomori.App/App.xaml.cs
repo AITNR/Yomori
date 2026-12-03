@@ -36,6 +36,8 @@ public partial class App : Application
     {
         ViewModel = new ViewModels.MainViewModel();
         MainWindow = new MainWindow();
+        // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
+        // 首次启动向导会在延后的检查里把主窗口 Hide 掉，用户只看到向导。
         MainWindow.Activate();
         NotificationService.Initialize(MainWindow.DispatcherQueue);
         ViewModel.Initialize();
@@ -69,6 +71,35 @@ public partial class App : Application
             Services.CrashLog.WriteNote(
                 "系统通知注册失败：" + Environment.NewLine + NotificationService.DisabledDetail);
         }
+
+        // 首次启动初始化向导（计划书 winui3/docs/init-wizard-plan-2026-12-03.md）。
+        // 判据用独立 init-wizard.json（不用 config.json 是否存在：部署路径可能提前生成它，
+        // 且强退后 config.json 已落盘会让向导不再弹，与「不可跳过」冲突）。
+        // 延后一拍：等主窗口与首页布局完成再切窗口，避免抢在 InitializeComponent 之前。
+        MainWindow.DispatcherQueue.TryEnqueue(
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                var state = new InitWizardState(
+                    System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
+                if (!state.IsPending())
+                {
+                    // 非首次：主窗口已经 Activate，无需额外动作
+                    return;
+                }
+
+                ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化窗口。");
+                MainWindow!.AppWindow.Hide();   // 向导期间不显示主窗口（HWND 已建，看门狗不受影响）
+
+                var wizard = new Views.InitWizardWindow();
+                wizard.Completed += () =>
+                {
+                    // 向导完成：回主窗口并落在首页
+                    MainWindow!.Activate();
+                    ViewModel.Navigate("home");
+                };
+                wizard.Activate();
+                wizard.Start(ViewModel.Config);
+            });
     }
 
     /// <summary>

@@ -26,6 +26,9 @@ public sealed partial class InitWizardWindow : Window
     private RdpUnlockSnapshot? _iniSnapshot;
     private bool _completing;
 
+    /// <summary>只有点「完成」才触发（关闭键退出程序不触发），App 据此回主窗口。</summary>
+    public event Action? Completed;
+
     public InitWizardWindow()
     {
         InitializeComponent();
@@ -209,5 +212,6 @@ public sealed partial class InitWizardWindow : Window
         }
 
         Close();
+        Completed?.Invoke();
     }
 }
