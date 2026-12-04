@@ -253,6 +253,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _freezeCacheTimer = null;
         _freezeKeyWatcher?.Stop();
         _freezeKeyWatcher = null;
+        MstscaxCaptureSurface.Detach();
         UnfreezeHosts();
         };
 
@@ -426,6 +427,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             // 回来时先用「离开前那一帧」顶上，再渐变到真实画面
             BeginReturnTransition();
         }
+        else if (VM.IsMstscaxCaptureMode)
+        {
+            // 纹理模式：画面是 WinUI 元素，随页面重建自动重新绑定；
+            // 没有原生窗口要摆位，也不能用「屏幕抓图」做冻结缓存（宿主是隐身的，抓到的是别的窗口）。
+            MstscaxCaptureSurface.Attach(_channelId);
+        }
         RaiseAllChanged();
 
         // 与主控端 1Hz 轮询同节奏刷新展示，避免每通道再开一套通知机制
@@ -467,6 +474,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         _mstscaxLayoutTimer?.Stop();
         _mstscaxLayoutTimer = null;
 
+        // 纹理视图：先解绑（停捕获、释放交换链），连接保留；回来时重新绑。
+        MstscaxCaptureSurface.Detach();
+
         StopMstscaxBoundsTimer();
         _refreshTimer?.Stop();
         _refreshTimer = null;
@@ -493,11 +503,38 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// </summary>
     private void RefreshSurface()
     {
-        var showMstscax = VM.IsMstscaxMode && PreviewChannel is not null;
-        MstscaxAnchor.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
+        // 两种 mstscax 共用连接与工具条，但呈现方式不同：
+        //  · mstscax        → 原生子窗口，按锚点摆位置；
+        //  · mstscax_capture→ WinUI 里的纹理视图（SwapChainPanel），宿主窗口隐身。
+        var showCapture = VM.IsMstscaxCaptureMode && PreviewChannel is not null;
+        var showNative = VM.IsMstscaxMode && PreviewChannel is not null;
+        var showMstscax = showCapture || showNative;
+
+        MstscaxAnchor.Visibility = showNative ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxCaptureSurface.Visibility = showCapture ? Visibility.Visible : Visibility.Collapsed;
         MstscaxToolbar.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
         Cell0.Visibility = showMstscax ? Visibility.Collapsed : Visibility.Visible;
-        if (showMstscax)
+
+        if (showCapture)
+        {
+            // 纹理模式：解挂 FreeRDP 画面，把 SwapChainPanel 交给捕获会话。
+            // 连接由「连接本通道」/ 开始执行驱动，视图自己不会创建连接。
+            Cell0.SetClient(null);
+            SurfaceEmptyHint.Visibility = Visibility.Collapsed;
+            UpdateMstscaxChrome();
+            if (!VM.HasMstscaxSession(_channelId))
+            {
+                // 断开 / 宿主退出后会话已销毁：先把旧视图解绑，Attach 才会重建
+                MstscaxCaptureSurface.Detach();
+            }
+
+            MstscaxCaptureSurface.Attach(_channelId);
+            return;
+        }
+
+        MstscaxCaptureSurface.Detach();
+
+        if (showNative)
         {
             Cell0.SetClient(null);
             SurfaceEmptyHint.Visibility = Visibility.Collapsed;
@@ -570,6 +607,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void SyncMstscaxBounds()
     {
+        // 纹理模式的宿主是固定位置的隐身窗口：不跟随画面区，也不该被隐藏。
+        if (VM.IsMstscaxCaptureMode)
+        {
+            return;
+        }
+
         // 全屏期间宿主已经被搬进独立窗口，这里再按画面区拉一次会把它拽回来
         // 冻结期间宿主是故意藏着的（显示静态帧），同理不能动
         if (_mstscaxFullScreen?.IsFullScreen == true || _hostsFrozen)
@@ -642,11 +685,14 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 全屏里这个按钮就是 F11 之外唯一的退出入口，图标与提示都要跟着状态走
         var fullScreen = _mstscaxFullScreen?.IsFullScreen == true;
+        var capture = VM.IsMstscaxCaptureMode;
         MstscaxFullScreenIcon.Glyph = fullScreen ? "\uE73F" : "\uE740";
-        ToolTipService.SetToolTip(MstscaxFullScreenButton, fullScreen
-            ? "退出全屏，回到内嵌显示（也可以按 F11）"
-            : "全屏显示这一路画面（独立窗口，F11 退出）");
-        MstscaxFullScreenButton.IsEnabled = fullScreen || state is MstscaxSurfaceState.Connected;
+        ToolTipService.SetToolTip(MstscaxFullScreenButton, capture
+            ? "纹理模式不支持弹独立全屏窗口：把主窗口最大化即可，画面会等比铺满"
+            : fullScreen
+                ? "退出全屏，回到内嵌显示（也可以按 F11）"
+                : "全屏显示这一路画面（独立窗口，F11 退出）");
+        MstscaxFullScreenButton.IsEnabled = !capture && (fullScreen || state is MstscaxSurfaceState.Connected);
 
         // 状态文字 = 画面（RDP）状态 + 目标机会话代理状态
         var rdpText = state switch

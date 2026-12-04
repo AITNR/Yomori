@@ -288,6 +288,8 @@ public sealed partial class RdpMultiViewPage : Page
             // 布局强制锁只属于「多画面页的缩略格」这一处境：离开页面必须解除，
             // 否则同一条通道在单画面页里也点不动（那种「点了没反应」极难自查）。
             cell.SetLayoutInputLocked(false);
+            // 纹理视图随页面销毁自动不可见，但捕获要显式解绑（GPU 资源不能跟着泄漏）
+            cell.CaptureView.Detach();
             // mstscax 宿主是真实窗口，离开页面必须藏起来，否则会留在屏幕上
             if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
             {
@@ -1000,10 +1002,12 @@ public sealed partial class RdpMultiViewPage : Page
             // 折叠起来的格子不属于「缩略画面」，别让它带着布局锁回场：
             // 下一轮它可能被当成主格，锁着就操作不了。
             cell.SetLayoutInputLocked(false);
-            if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
+            if (cell.IsMstscaxFamily && cell.ChannelId.Length > 0)
             {
-                // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
+                // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵；
+                // 纹理视图是 XAML 元素，折叠即可，但捕获要解绑省 GPU。
                 HideMstscaxHost(cell.ChannelId);
+                cell.CaptureView.Detach();
             }
 
             cell.Visibility = Visibility.Collapsed;
@@ -1058,12 +1062,31 @@ public sealed partial class RdpMultiViewPage : Page
             AutomationProperties.SetName(cell,
                 $"画面 {i + 1}，{VM.ChannelDisplayName(id)}，{DescribeChannelState(id)}，宽度 {(Grid.GetColumn(cell) == 0 ? columnRatio : 1 - columnRatio) * 100:0}%");
 
-            if (VM.IsMstscaxMode)
+            if (VM.UsesMstscaxMode)
             {
-                // mstscax 后端：原生宿主按格定位，FreeRDP 的 client 一律解挂
+                // mstscax 后端：FreeRDP 的 client 一律解挂。
+                //  · 原生子窗口 → 宿主按格定位；
+                //  · 纹理模式   → 格子里的 SwapChainPanel 直接绑捕获会话，宿主不参与布局。
                 cell.SetClient(null);
-                cell.SetMstscaxMode(true);
-                PlaceMstscaxHost(cell, id);
+                cell.SetMstscaxMode(true, VM.IsMstscaxCaptureMode);
+
+                if (VM.IsMstscaxCaptureMode)
+                {
+                    HideMstscaxHost(id);
+                    if (!VM.HasMstscaxSession(id))
+                    {
+                        // 断开后会话已销毁：旧视图必须先解绑，Attach 才会重建
+                        cell.CaptureView.Detach();
+                    }
+
+                    cell.CaptureView.Attach(id);
+                }
+                else
+                {
+                    cell.CaptureView.Detach();
+                    PlaceMstscaxHost(cell, id);
+                }
+
                 cell.ApplyMstscaxChrome(
                     VM.MstscaxState(id) is MstscaxSurfaceState.Connected,
                     VM.IsMstscaxInputLocked(id),
@@ -1071,10 +1094,11 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            // 切回 FreeRDP 后端：把 mstscax 宿主收掉
-            if (cell.IsMstscaxMode)
+            // 切回 FreeRDP 后端：把 mstscax 宿主 / 纹理视图都收掉
+            if (cell.IsMstscaxFamily)
             {
                 HideMstscaxHost(cell.ChannelId);
+                cell.CaptureView.Detach();
                 cell.SetMstscaxMode(false);
             }
 
@@ -1099,12 +1123,12 @@ public sealed partial class RdpMultiViewPage : Page
         {
             // ⚠️ 三态，不是二选一：原来只判 IsEmbeddedMode，mstscax（内嵌控件）
             // 也被算成「独立窗口（mstsc）」，用户选了内嵌控件却一直被告知是 mstsc 模式。
-            SurfaceEmptyText.Text = VM.IsEmbeddedMode || VM.IsMstscaxMode
+            SurfaceEmptyText.Text = VM.IsEmbeddedMode || VM.UsesMstscaxMode
                 ? "还没有可显示的通道。到「通道管理…」新建并启用一条通道，或者直接开始执行任务。"
                 : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里，应用内不显示。";
         }
 
-        MultiViewHintText.Text = VM.IsEmbeddedMode || VM.IsMstscaxMode
+        MultiViewHintText.Text = VM.IsEmbeddedMode || VM.UsesMstscaxMode
             ? "这里并列显示全部通道的画面；每格右上角可把它弹成独立窗口，想单独放大请看左侧菜单里它自己的那一项。"
             : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里；要在这里并排看画面，请到「设置 → 执行与通知」把连接方式改成「内嵌」。";
 
@@ -2073,7 +2097,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void OnCellConnect(object? sender, string channelId)
     {
-        if (!VM.IsMstscaxMode)
+        if (!VM.UsesMstscaxMode)
         {
             VM.ConnectChannelSurface(channelId);
             return;
@@ -2096,7 +2120,7 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>「断开」：只释放该通道的内嵌连接，目标会话与代理照常保留。</summary>
     private void OnCellDisconnect(object? sender, string channelId)
     {
-        if (VM.IsMstscaxMode)
+        if (VM.UsesMstscaxMode)
         {
             // mstscax：断开 = 销毁这一路的宿主与控件（远端会话保留）
             VM.CloseMstscaxChannel(channelId);
@@ -2123,6 +2147,12 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private void PlaceMstscaxHost(RdpSurfaceCell cell, string channelId)
     {
+        // 纹理模式的宿主是固定位置的隐身窗口，不参与格子布局。
+        if (VM.IsMstscaxCaptureMode)
+        {
+            return;
+        }
+
         // 冻结期间宿主是故意藏着的（显示的是缓存帧）。
         // 1Hz 的 LayoutSurfaces 也会走到这里 —— 不拦住它会把宿主又显示出来。
         if (_hostsFrozen)

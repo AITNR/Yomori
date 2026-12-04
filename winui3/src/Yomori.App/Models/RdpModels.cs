@@ -11,6 +11,8 @@ namespace Yomori.Models;
 /// <summary>
 /// 远程桌面连接方式（计划书 §5.6 client_mode）：
 /// mstscax = 系统 ActiveX 控件内嵌并直接接收输入（默认，2026-11-30 起）；
+/// mstscax_capture = 同一套 ActiveX 控件跑在独立宿主进程，但宿主是「无边框 + DWM 隐身」
+///   的顶层窗口，主控用 WGC 把它的画面取成纹理画进 WinUI（可在画面上叠 XAML，见纹理模式计划书）；
 /// embedded = FreeRDP 内嵌画面；mstsc = 系统自带远程桌面独立窗口（永久回退路径）。
 /// 注意「默认」与「非法值回退」是两回事：Normalize 对空值/非法值仍回退 mstsc。
 /// </summary>
@@ -20,24 +22,62 @@ public static class ClientModes
     public const string Embedded = "embedded";
     public const string Mstscax = "mstscax";
 
+    /// <summary>
+    /// 第四种方式：ActiveX 纹理模式。
+    ///
+    /// <para><b>为什么单列一个值</b>：它与 <see cref="Mstscax"/> 共用控件、连接参数与宿主进程，
+    /// 但呈现路径完全不同 —— 宿主窗口不上屏（DWM cloak）、不是主控的子窗口，画面由主控
+    /// 经 Windows.Graphics.Capture 采成 GPU 纹理再画进 WinUI。两者不能混用同一套
+    /// 「原生 HWND 跟随布局」的代码，所以值必须分开，路由时按族判断。</para>
+    /// </summary>
+    public const string MstscaxCapture = "mstscax_capture";
+
     public static readonly IReadOnlyList<KeyValuePair<string, string>> Items =
         new List<KeyValuePair<string, string>>
         {
             new(Mstsc, "独立远程桌面窗口（mstsc，稳定）"),
             new(Mstscax, "内嵌远程桌面控件（mstscax，默认，可操作）"),
+            new(MstscaxCapture, "内嵌远程桌面控件（mstscax 纹理，画面可叠加界面）"),
             new(Embedded, "内嵌到Yomori窗口（FreeRDP）"),
         };
 
     public static string Normalize(string? value)
     {
-        var text = (value ?? string.Empty).Trim().ToLowerInvariant();
+        var text = (value ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            // 兼容早期写成中划线 / 驼峰的尝试值，统一收敛
+            "mstscax-capture" => MstscaxCapture,
+            "mstscaxtexture" => MstscaxCapture,
+            var raw => raw,
+        };
+
         return text switch
         {
             Embedded => Embedded,
             Mstscax => Mstscax,
+            MstscaxCapture => MstscaxCapture,
             _ => Mstsc,
         };
     }
+
+    /// <summary>是否使用 ActiveX 控件（mstscax 原生嵌入 或 mstscax 纹理）——决定连接路由。</summary>
+    public static bool UsesMstscax(string? value)
+    {
+        var mode = Normalize(value);
+        return mode == Mstscax || mode == MstscaxCapture;
+    }
+
+    /// <summary>是否 mstscax 纹理模式（宿主窗口 DWM 隐身 + WGC 取纹理）。</summary>
+    public static bool IsCaptureTexture(string? value) => Normalize(value) == MstscaxCapture;
+
+    /// <summary>连接方式的短标签（日志 / 状态文案用）。</summary>
+    public static string Label(string? value) => Normalize(value) switch
+    {
+        Embedded => "FreeRDP 内嵌",
+        Mstscax => "mstscax 控件",
+        MstscaxCapture => "mstscax 纹理",
+        _ => "mstsc 独立窗口",
+    };
 }
 
 /// <summary>

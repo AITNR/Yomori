@@ -29,6 +29,13 @@
                   Background="Black"
                   Visibility="Collapsed" />
 
+            <!-- 纹理模式（mstscax_capture）：画面是 XAML 里的 SwapChainPanel，
+                 与原生锚点互斥显示。它不受 airspace 限制，但仍给顶条留 44 ——
+                 免得缩略格里画面盖住通道名与「主画面」按钮。 -->
+            <views:MstscaxCaptureView x:Name="MstscaxCaptureSurface"
+                                      Margin="1,44,1,1"
+                                      Visibility="Collapsed" />
+
             <!-- 拖动期间的冻结层（两层叠放做「清晰 → 模糊」的过渡）：
                  SharpFrame = 清晰缓存帧，进冻结时先显示它；
                  FreezeFrame = 模糊缓存帧，Opacity 从 0 淡入盖住清晰帧。

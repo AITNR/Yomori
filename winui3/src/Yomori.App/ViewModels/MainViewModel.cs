@@ -4992,7 +4992,7 @@ public sealed class MainViewModel : ObservableObject
         NotifyUuFixRelevantAction("连接通道");
         NotifyWorkingSetTrim("连接通道");
 
-        if (IsMstscaxMode)
+        if (UsesMstscaxMode)
         {
             if (!StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero, _mstscaxConnectWidth, _mstscaxConnectHeight, out var mstscaxMessage))
             {
@@ -5006,7 +5006,7 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        if (!IsEmbeddedMode && !IsMstscaxMode)
+        if (!IsEmbeddedMode && !UsesMstscaxMode)
         {
             // 用 Now 版：单会话策略已经在外面问过了，别再弹第二次。
             ConnectSurfaceNow(channel);
@@ -5243,7 +5243,7 @@ public sealed class MainViewModel : ObservableObject
             // 而 mstscax 的画面必须挂在某一格的锚点上 —— 直接拒绝，别让它掉进
             // 下面的 mstsc 分支真去开一个独立窗口（那正是用户报的「明明选了内嵌控件
             // 却弹出独立远程桌面窗口」）。
-            if (IsMstscaxMode && channel is null)
+            if (UsesMstscaxMode && channel is null)
             {
                 RdpStatusText = "请在通道页连接";
                 AppendLog("[mstscax] 这条入口不属于任何通道；内嵌控件画面要挂在具体某一路上，请到该通道的页面里点「连接」。");
@@ -5339,9 +5339,21 @@ public sealed class MainViewModel : ObservableObject
         {
             // 画面已失效（宿主进程崩溃、或连接失败）：丢掉重来，否则永远是个死实例，
             // 页面怎么点都连不上 —— 这条路径在宿主崩溃后是唯一的恢复入口。
-            if (existing.State == MstscaxSurfaceState.Failed)
+            // 连接方式在「原生子窗口 ↔ 纹理」之间切换过：同一个通道的承载形态必须跟着换，
+            // 否则画面会继续挂在旧形态上（纹理模式拿到零捕获句柄，或者反过来把隐身窗口
+            // 摆进布局里）。发现形态不符就丢掉重建。
+            if (existing.IsCapturePresentation != IsMstscaxCaptureMode)
+            {
+                AppendLog($"[mstscax] 通道「{channelId}」的连接方式已切换，重建画面承载。");
+                DisposeCaptureSession(channelId);
+                try { existing.Dispose(); } catch { }
+                _channelMstscax.TryRemove(channelId, out _);
+            }
+            else if (existing.State == MstscaxSurfaceState.Failed)
             {
                 AppendLog($"[mstscax] 通道「{channelId}」画面已失效（{existing.LastError}），重新创建承载。");
+                // 捕获会话钉在旧宿主句柄上，必须一起丢掉，否则重建后仍抓一个已销毁的窗口。
+                DisposeCaptureSession(channelId);
                 _channelMstscax.TryRemove(channelId, out _);
                 try { existing.Dispose(); } catch { }
             }
@@ -5353,11 +5365,19 @@ public sealed class MainViewModel : ObservableObject
 
         if (parentHwnd == IntPtr.Zero || width <= 0 || height <= 0) { error = "有效画面区域尺寸尚未就绪。"; return null; }
 
-        IMstscaxSurface surface = s_mstscaxInProc
+        // 纹理模式的宿主必须是独立顶层窗口（WGC 按 HWND 捕获），
+        // 所以只有「非纹理 + 诊断开关 --mstscax-inproc」才走进程内承载。
+        var capture = IsMstscaxCaptureMode;
+        IMstscaxSurface surface = s_mstscaxInProc && !capture
             ? new MstscaxSurface()
-            : new RemoteMstscaxSurface(channelId);
+            : new RemoteMstscaxSurface(channelId, capture);
 
-        if (!surface.CreateHost(width, height, parentHwnd, AppendLog))
+        var hostOk = surface is MstscaxSurface inProc
+            ? inProc.CreateHost(width, height, parentHwnd,
+                capture ? MstscaxPresentation.CaptureTopLevel : MstscaxPresentation.ChildWindow, AppendLog)
+            : surface.CreateHost(width, height, parentHwnd, AppendLog);
+
+        if (!hostOk)
         {
             error = surface.LastError;
             surface.Dispose();
@@ -5413,6 +5433,9 @@ public sealed class MainViewModel : ObservableObject
     public void SetMstscaxBounds(string channelId, IntPtr parentHwnd,
         int x, int y, int width, int height, bool visible)
     {
+        // 纹理模式的宿主是固定位置的隐身顶层窗口：不跟随布局，也不能被隐藏。
+        if (IsMstscaxCaptureMode) return;
+
         if (!_channelMstscax.TryGetValue(channelId, out var surface))
         {
             // 布局只负责摆位置，**不创建会话**：surface 由 StartMstscaxChannel 建立。
@@ -5566,8 +5589,47 @@ public sealed class MainViewModel : ObservableObject
     public IMstscaxSurface? GetMstscaxSurface(string channelId)
         => _channelMstscax.TryGetValue(channelId, out var surface) ? surface : null;
 
+    // ---------------- 纹理模式的捕获会话（一通道一源一活动视图） ----------------
+
+    /// <summary>通道 → WGC 捕获会话。只有纹理模式会往里放东西。</summary>
+    private readonly Dictionary<string, MstscaxCaptureSession> _channelCapture
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 取（必要时创建）某通道的捕获会话。
+    ///
+    /// <para>返回 null = 这一路还不是纹理模式，或者宿主尚未上报可捕获的顶层窗口。</para>
+    /// <para><b>只建会话、不绑视图</b>：视图（SwapChainPanel）由页面/格子在自己 Attach 时
+    /// 交给会话，切页/换格不会破坏连接。</para>
+    /// </summary>
+    public MstscaxCaptureSession? GetOrCreateCaptureSession(string channelId)
+    {
+        if (!IsMstscaxCaptureMode || string.IsNullOrEmpty(channelId)) return null;
+
+        if (_channelCapture.TryGetValue(channelId, out var existing)) return existing;
+
+        var surface = GetMstscaxSurface(channelId);
+        if (surface is null || surface.CaptureHwnd == IntPtr.Zero) return null;
+
+        var session = new MstscaxCaptureSession(channelId, surface, _dispatcher, AppendLog);
+        session.Faulted += reason =>
+        {
+            AppendLog($"[mstscax-capture] 通道「{channelId}」画面停止：{reason}");
+            SurfaceRefreshRequested?.Invoke();
+        };
+
+        _channelCapture[channelId] = session;
+        return session;
+    }
+
+    public void DisposeCaptureSession(string channelId)
+    {
+        if (_channelCapture.Remove(channelId, out var session)) session.Dispose();
+    }
+
     public void DisposeMstscaxSurface(string channelId)
     {
+        DisposeCaptureSession(channelId);
         IMstscaxSurface? surface;
         lock (GetChannelMstscaxLock(channelId))
         {
@@ -5864,6 +5926,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         AppendLog($"[mstscax] 断开通道「{SurfaceDisplayName(key)}」的画面会话。");
+        DisposeCaptureSession(key);
         surface.CloseSession(AppendLog);
         RequestSurfaceRefresh();
     }
@@ -5960,7 +6023,7 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        if (IsMstscaxMode)
+        if (UsesMstscaxMode)
         {
             foreach (var surface in _channelMstscax.Values) surface.Disconnect(AppendLog);
             RdpStatusText = "mstscax ActiveX 已断开";
@@ -6387,7 +6450,21 @@ public sealed class MainViewModel : ObservableObject
 
     /// <summary>当前是否为内嵌连接模式（client_mode = embedded）。</summary>
     public bool IsEmbeddedMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Embedded;
+
+    /// <summary>原生子窗口形态的 mstscax（控件直接接收键鼠，宿主是主控的子窗口）。</summary>
     public bool IsMstscaxMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Mstscax;
+
+    /// <summary>
+    /// 纹理形态的 mstscax：宿主窗口 DWM 隐身、主控用 WGC 取纹理画进 WinUI。
+    ///
+    /// <para>它与 <see cref="IsMstscaxMode"/> 共用连接/宿主/凭据/锁定这一整套生命周期，
+    /// 差别只在「呈现与输入投递」；因此**路由判断一律用 <see cref="UsesMstscaxMode"/>**，
+    /// 只有涉及原生 HWND 定位、reparent、全屏 overlay 的地方才区分这两个属性。</para>
+    /// </summary>
+    public bool IsMstscaxCaptureMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.MstscaxCapture;
+
+    /// <summary>是否使用 ActiveX 控件（原生嵌入 或 纹理），决定连接路由与宿主生命周期。</summary>
+    public bool UsesMstscaxMode => IsMstscaxMode || IsMstscaxCaptureMode;
 
     /// <summary>
     /// 画面静态帧缓存：通道 → （清晰, 模糊）。
@@ -8267,7 +8344,7 @@ public sealed class MainViewModel : ObservableObject
         // 而这对"把任务跑起来"毫无帮助 —— 代理直接在那个已有会话里跑就行。
         // 内嵌模式例外：画面要嵌进窗口就必须真正建立连接（重连会接回同一会话，无副作用）。
         RdpSessionInfo? reusableSession = null;
-        var hasReusableSession = !IsEmbeddedMode && !IsMstscaxMode
+        var hasReusableSession = !IsEmbeddedMode && !UsesMstscaxMode
             && isLocal
             && RdpSessionService.TryGetReusableSession(user, out reusableSession);
 
@@ -8277,7 +8354,7 @@ public sealed class MainViewModel : ObservableObject
         var reuseEmbedded = IsEmbeddedMode && HasSurface(channel.Id);
         // 开跑前已经连过（代理都上线了）就别再连一次：mstscax 模式下重复 StartMstscaxChannel
         // 会重建连接，画面会闪一下；mstsc 模式还会多开一个窗口。
-        var usesMstscax = IsMstscaxMode && !preConnected;
+        var usesMstscax = UsesMstscaxMode && !preConnected;
 
         if (reuseEmbedded)
         {
@@ -8316,7 +8393,9 @@ public sealed class MainViewModel : ObservableObject
                 FinishRunPart();
                 return;
             }
-            AppendChannelLog(session, "mstscax ActiveX 远程桌面已嵌入本通道页，可直接操作。");
+            AppendChannelLog(session, IsMstscaxCaptureMode
+                ? "mstscax 纹理模式已连接：画面以纹理显示在本通道页，可直接操作。"
+                : "mstscax ActiveX 远程桌面已嵌入本通道页，可直接操作。");
         }
         else if (!preConnected)
         {

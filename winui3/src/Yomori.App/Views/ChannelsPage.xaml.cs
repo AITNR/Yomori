@@ -819,7 +819,7 @@ public sealed partial class ChannelsPage : Page
         // 却被告知「当前是 mstsc 独立窗口模式」。
         if (!VM.IsEmbeddedMode)
         {
-            EmbedStatusText.Text = VM.IsMstscaxMode
+            EmbedStatusText.Text = VM.UsesMstscaxMode
                 ? "当前是「内嵌远程桌面控件（mstscax）」模式；这一路画面在通道页 / 多画面页里，不用这张卡片。"
                 : "当前是 mstsc 独立窗口模式；要内嵌画面请先把连接方式切到「内嵌」。";
             return;

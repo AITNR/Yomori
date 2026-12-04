@@ -18,11 +18,24 @@ namespace Yomori.Services;
 /// </summary>
 public interface IMstscaxSurface : IDisposable
 {
-    /// <summary>宿主窗口句柄。远程实现下这是宿主进程的顶层窗口，仅用于诊断，主控不建立父子关系。</summary>
+    /// <summary>
+    /// ATL ActiveX 宿主窗口句柄（控件挂载点）。远程实现下跨进程只用于诊断，主控不建立父子关系；
+    /// 纹理形态下它是外层容器里的子窗口，**不是**捕获目标（见 <see cref="CaptureHwnd"/>）。
+    /// </summary>
     IntPtr HostHwnd { get; }
 
     /// <summary>ActiveX 控件的窗口句柄。</summary>
     IntPtr ControlHwnd { get; }
+
+    /// <summary>
+    /// 纹理模式下可用于 <c>Windows.Graphics.Capture</c> 的**外层顶层容器**句柄
+    /// （普通 STATIC 窗口，ATL 宿主是它的子窗口）；
+    /// 原生子窗口实现返回 <see cref="IntPtr.Zero"/>。
+    /// </summary>
+    IntPtr CaptureHwnd { get; }
+
+    /// <summary>是否纹理模式（宿主窗口 DWM 隐身、画面经 WGC 取走）。</summary>
+    bool IsCapturePresentation { get; }
 
     MstscaxSurfaceState State { get; }
 
@@ -98,4 +111,20 @@ public interface IMstscaxSurface : IDisposable
     /// 进程内多路共用一个会话，静一路就是全静。</para>
     /// </summary>
     bool SetLocalMuted(bool muted, Action<string>? log);
+
+    // ---------------- 定向输入（纹理模式） ----------------
+    //
+    // 纹理模式的宿主窗口对用户不可见、也没有前台焦点，用户不可能直接操作它。
+    // 这三个方法把 XAML 上的输入按「有效内容矩形」换算后交给宿主，由宿主 PostMessage
+    // 到控件 HWND。原生子窗口实现可以返回 false（它本来就能直接接收键鼠）。
+
+    /// <summary>投递一次指针事件。<paramref name="normalizedX"/>/<paramref name="normalizedY"/> 为 0..1。</summary>
+    bool SendPointer(string action, string? button, double normalizedX, double normalizedY, int delta,
+        Action<string>? log);
+
+    /// <summary>投递一次按键（<paramref name="down"/> = false 为抬起）。</summary>
+    bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log);
+
+    /// <summary>投递一段文本（按 WM_CHAR）。</summary>
+    bool SendText(string text, Action<string>? log);
 }

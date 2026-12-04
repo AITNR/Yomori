@@ -177,6 +177,12 @@
                         <views:RdpSurfaceCell x:Name="Cell0" Margin="6" />
                         <Grid x:Name="MstscaxAnchor" Margin="6" Background="Black" Visibility="Collapsed" />
 
+                        <!-- 纹理模式（mstscax_capture）：画面是 WinUI 自己的 SwapChainPanel，
+                             与原生子窗口不同，可以往上叠 XAML。两种 mstscax 互斥显示。 -->
+                        <views:MstscaxCaptureView x:Name="MstscaxCaptureSurface"
+                                                  Margin="6"
+                                                  Visibility="Collapsed" />
+
                         <!-- 拖动期间的静态帧（与多画面同一套）：先清晰、再淡入模糊。
                              放在锚点之后，Z 序本来就在上面。 -->
                         <Image x:Name="MstscaxSharpFrame"

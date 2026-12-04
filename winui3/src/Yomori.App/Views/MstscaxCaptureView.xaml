@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 纹理模式（mstscax_capture）的画面视图：
+     源是宿主进程里一个 DWM 隐身的顶层窗口，这里用 SwapChainPanel 承接
+     MstscaxCaptureSession 采到的 GPU 纹理。外层 Viewbox 做等比缩放与黑边，
+     因此画面永远是「整块远端桌面」，不会因为格子比例被拉伸。
+
+     与原生子窗口（mstscax）最大的不同：这块是真正的 XAML 元素，
+     可以往上叠按钮、对话框、拖拽把手，没有 airspace 问题。 -->
+<UserControl
+    x:Class="Yomori.Views.MstscaxCaptureView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="True"
+    UseSystemFocusVisuals="False">
+
+    <Grid x:Name="Root" Background="Black" IsTabStop="False">
+        <Viewbox Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+            <SwapChainPanel x:Name="CapturePanel" />
+        </Viewbox>
+
+        <StackPanel x:Name="StatusPanel"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                    MaxWidth="520" Spacing="8" Padding="16">
+            <TextBlock x:Name="StatusText"
+                       Text="正在准备画面…"
+                       TextWrapping="Wrap"
+                       TextAlignment="Center"
+                       Foreground="#B3FFFFFF" />
+        </StackPanel>
+    </Grid>
+</UserControl>

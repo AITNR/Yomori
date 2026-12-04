@@ -30,6 +30,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(3);
 
     private readonly string _channelId;
+
+    /// <summary>是否纹理模式（宿主以无边框顶层 + DWM 隐身运行，画面由主控 WGC 取走）。</summary>
+    private readonly bool _capture;
+
     private readonly object _writeLock = new();
     private readonly object _stateLock = new();
 
@@ -40,19 +44,30 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     private IntPtr _mainHwnd;
     private IntPtr _hostHwnd;
     private IntPtr _controlHwnd;
+    private IntPtr _captureHwnd;
     private MstscaxSurfaceState _state = MstscaxSurfaceState.Idle;
     private (int X, int Y, int Cx, int Cy, bool Visible)? _lastBounds;
     private MstscaxConnectOptions? _options;
     private bool _disposed;
 
-    public RemoteMstscaxSurface(string channelId)
+    public RemoteMstscaxSurface(string channelId) : this(channelId, capture: false)
+    {
+    }
+
+    public RemoteMstscaxSurface(string channelId, bool capture)
     {
         _channelId = channelId;
+        _capture = capture;
     }
 
     public IntPtr HostHwnd => _hostHwnd;
 
     public IntPtr ControlHwnd => _controlHwnd;
+
+    /// <summary>纹理模式下宿主上报的捕获目标顶层窗口；其他模式为零。</summary>
+    public IntPtr CaptureHwnd => _captureHwnd;
+
+    public bool IsCapturePresentation => _capture;
 
     public MstscaxSurfaceState State
     {
@@ -89,13 +104,30 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
                 return false;
             }
 
-            if (!wait.Wait(HandshakeTimeout))
+            // 分段等待：宿主可能在握手前就退出（例如 DWM 隐身失败、配置缺凭据、单实例冲突）。
+            // 这时立刻报出退出码，比干等 15 秒再说「握手超时」有用得多 ——
+            // 用户要的是「这一路为什么失败」以及重试入口。
+            var deadline = DateTime.UtcNow + HandshakeTimeout;
+            while (!wait.Wait(TimeSpan.FromMilliseconds(250)))
             {
-                Fail($"宿主进程未在 {HandshakeTimeout.TotalSeconds:F0} 秒内完成管道握手。");
-                try { _pipe?.Dispose(); } catch { }
-                _pipe = null;
-                KillHostProcess();
-                return false;
+                if (_process is { HasExited: true })
+                {
+                    var code = TryReadExitCode();
+                    Fail($"通道宿主在握手前退出（exit={code}）。详见日志 rdp-host-{_channelId}.log。");
+                    try { _pipe?.Dispose(); } catch { }
+                    _pipe = null;
+                    KillHostProcess();
+                    return false;
+                }
+
+                if (DateTime.UtcNow >= deadline)
+                {
+                    Fail($"宿主进程未在 {HandshakeTimeout.TotalSeconds:F0} 秒内完成管道握手。");
+                    try { _pipe?.Dispose(); } catch { }
+                    _pipe = null;
+                    KillHostProcess();
+                    return false;
+                }
             }
 
             _writer = new StreamWriter(_pipe, new UTF8Encoding(false)) { AutoFlush = true };
@@ -118,7 +150,22 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             {
                 _hostHwnd = new IntPtr(ready.HostHwnd);
                 _controlHwnd = new IntPtr(ready.ControlHwnd);
-                _log?.Invoke($"[mstscax-host] 宿主就绪 pid={_process?.Id} host=0x{ready.HostHwnd:X} control=0x{ready.ControlHwnd:X}");
+                if (ready.CaptureHwnd != 0)
+                {
+                    _captureHwnd = new IntPtr(ready.CaptureHwnd);
+                }
+
+                _log?.Invoke($"[mstscax-host] 宿主就绪 pid={_process?.Id} host=0x{ready.HostHwnd:X} " +
+                             $"control=0x{ready.ControlHwnd:X} capture=0x{ready.CaptureHwnd:X} " +
+                             $"presentation={ready.Presentation ?? "?"}");
+
+                // 接线校验：纹理模式必须真的拿到可捕获的顶层句柄，否则后面只会得到一片黑。
+                if (_capture && _captureHwnd == IntPtr.Zero)
+                {
+                    Fail("宿主以纹理模式启动，但没有上报可捕获的顶层窗口句柄。");
+                    KillHostProcess();
+                    return false;
+                }
             }
             else
             {
@@ -204,6 +251,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public void SetWindowBounds(int x, int y, int width, int height, bool visible)
     {
+        // 纹理模式的宿主是隐身的固定顶层窗口：位置/尺寸与会话无关，更不能因为
+        // 「页面不可见」去隐藏它 —— 一隐藏 WGC 就断流。
+        if (_capture) return;
+
         // 只下发「锚点相对主控客户区」的矩形，屏幕坐标由窗口管理器按父子关系自动维护。
         //
         // 去重是必须的：WinUI 的布局事件比实际变化多得多（实测同一矩形连发 8 次，
@@ -233,6 +284,13 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public void SuspendForDialog()
     {
+        // 纹理模式：宿主不上屏，对话框直接盖在 WinUI 纹理之上；
+        // 这里绝不能 ShowWindow(SW_HIDE) —— 隐身宿主一隐藏，捕获链立刻断。
+        if (_capture)
+        {
+            return;
+        }
+
         // 连接中不藏窗口。
         //
         // mstscax 的 Connect 要求窗口保持可见（见 MstscaxSurface 的建窗注释），
@@ -269,6 +327,11 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public void ResumeFromDialog()
     {
+        if (_capture)
+        {
+            return;
+        }
+
         var suspended = _dialogSuspendedBounds;
         _dialogSuspendedBounds = null;
         _lastBounds = null;
@@ -317,8 +380,52 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         return true;
     }
 
-    public bool TryUpdateSessionDisplay(int width, int height, Action<string>? log)    {
-        if (!Send(new MstscaxHostIpc.Command
+    // ---------------- 定向输入（纹理模式） ----------------
+
+    /// <summary>
+    /// 把指针事件交给宿主，由它换算成控件客户区坐标并 PostMessage 给控件。
+    ///
+    /// <para>主控不做任何坐标猜算：归一化坐标与「捕获到的画面」一一对应，
+    /// 换到控件坐标是宿主的事（它才知道控件客户区的真实尺寸）。</para>
+    /// </summary>
+    public bool SendPointer(string action, string? button, double normalizedX, double normalizedY, int delta,
+        Action<string>? log)
+    {
+        if (!_capture) return false;
+
+        return Send(new MstscaxHostIpc.Command
+        {
+            Kind = "pointer",
+            Action = action,
+            Button = button,
+            Delta = delta,
+            X = (int)Math.Round(Math.Clamp(normalizedX, 0, 1) * 10000),
+            Y = (int)Math.Round(Math.Clamp(normalizedY, 0, 1) * 10000),
+        });
+    }
+
+    public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
+    {
+        if (!_capture) return false;
+
+        return Send(new MstscaxHostIpc.Command
+        {
+            Kind = "key",
+            Vk = virtualKey,
+            Scan = scanCode,
+            Down = down,
+            Modifiers = modifiers,
+        });
+    }
+
+    public bool SendText(string text, Action<string>? log)
+    {
+        if (!_capture || string.IsNullOrEmpty(text)) return false;
+
+        return Send(new MstscaxHostIpc.Command { Kind = "text", Text = text });
+    }
+
+    public bool TryUpdateSessionDisplay(int width, int height, Action<string>? log)    {        if (!Send(new MstscaxHostIpc.Command
             {
                 Kind = "updateDisplay",
                 Cx = width,
@@ -383,6 +490,14 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     /// </summary>
     private void AttachAsChildWindow()
     {
+        // 纹理模式绝不能走这条路：它的 HostHwnd 是外层容器里的 ATL 子宿主，
+        // 把它挂到主控窗口下会直接拆掉「容器 → ATL 子宿主」的层级（捕获与 cloak 全失效）。
+        if (_capture)
+        {
+            _log?.Invoke("[mstscax-host] 纹理模式不挂父窗口，跳过 AttachAsChildWindow。");
+            return;
+        }
+
         if (_hostHwnd == IntPtr.Zero || _mainHwnd == IntPtr.Zero)
         {
             _log?.Invoke("[mstscax-host] 缺少窗口句柄，无法嵌入主控窗口。");
@@ -460,8 +575,15 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         psi.ArgumentList.Add(RdpHostMain.ParentPidSwitch);
         psi.ArgumentList.Add(Environment.ProcessId.ToString());
 
+        // 纹理模式：告诉宿主建「无边框顶层 + DWM 隐身」的窗口，而不是主控的子窗口。
+        if (_capture)
+        {
+            psi.ArgumentList.Add(RdpHostMain.PresentationCaptureSwitch);
+        }
+
         // 传主控窗口作为 owner：宿主据此建立 owner 关系，画面才会始终排主控之上
-        if (_mainHwnd != IntPtr.Zero)
+        // （纹理模式不设 owner —— 隐身宿主不需要 z 序关系，也不该抢前台）。
+        if (!_capture && _mainHwnd != IntPtr.Zero)
         {
             psi.ArgumentList.Add(RdpHostMain.OwnerSwitch);
             psi.ArgumentList.Add(_mainHwnd.ToInt64().ToString());
@@ -626,6 +748,18 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         LastError = reason;
         lock (_stateLock) { _state = MstscaxSurfaceState.Failed; }
         _log?.Invoke($"[mstscax-host] 失败：{reason}");
+    }
+
+    private string TryReadExitCode()
+    {
+        try
+        {
+            return _process is { HasExited: true } ? _process.ExitCode.ToString() : "?";
+        }
+        catch
+        {
+            return "?";
+        }
     }
 
     private void KillHostProcess()

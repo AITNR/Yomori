@@ -54,6 +54,27 @@ public sealed class MstscaxConnectOptions
 }
 
 /// <summary>
+/// 宿主窗口的呈现形态。
+/// </summary>
+public enum MstscaxPresentation
+{
+    /// <summary>
+    /// 原生子窗口：宿主以主控窗口为父窗口创建（WS_CHILD），控件直接接收键鼠 ——
+    /// 现有 <see cref="ClientModes.Mstscax"/> 用的就是这种。
+    /// </summary>
+    ChildWindow,
+
+    /// <summary>
+    /// 纹理模式：两层窗口 —— 外层是无边框顶层容器（普通 <c>STATIC</c>，不占任务栏、无 owner），
+    /// 创建后立刻用 <c>DWMWA_CLOAK</c> 隐身，主控用 Windows.Graphics.Capture 采它的画面；
+    /// 内层是 ATL 宿主，作为容器的 <c>WS_CHILD | WS_VISIBLE</c> 子窗口承载控件
+    /// （ATL 的 OLE 就地激活只接受子窗口）。
+    /// <para>窗口仍处于「可见」状态（连接要求），只是 DWM 不把它画到桌面上。</para>
+    /// </summary>
+    CaptureTopLevel,
+}
+
+/// <summary>
 /// 一路 mstscax 内嵌会话的完整生命周期：ATL 宿主窗口 → 挂控件 → 设连接参数 → Connect →
 /// 状态轮询 → Disconnect → 释放。
 ///
@@ -73,7 +94,26 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 {
     private object? _ocx;
     private Type? _ocxType;
+
+    /// <summary>
+    /// ATL ActiveX 宿主窗口（类 <c>AtlAxWin</c>）。
+    /// 原生子窗口形态与调试弹窗形态下它就是根窗口；纹理形态下它是**外层容器里的 WS_CHILD 子窗口**，
+    /// 控件挂载、<c>AtlAxGetControl</c>、EnableWindow 都走它。
+    /// </summary>
     private IntPtr _hostHwnd;
+
+    /// <summary>
+    /// 纹理形态专用的外层顶层容器（普通 <c>STATIC</c>，无边框、不占任务栏）。
+    ///
+    /// <para><b>为什么必须多这一层：</b>ATL 的 OLE 就地激活要求宿主是子窗口；把
+    /// <c>AtlAxWin</c> 直接建成顶层 <c>WS_POPUP</c>，<c>DoVerb(OLEIVERB_INPLACEACTIVATE)</c>
+    /// 会返回 <c>E_UNEXPECTED(0x8000FFFF)</c>，表现为「参数能设、Connect 也返回成功、
+    /// 状态却永远停在连接中」。所以外层只做「普通顶层容器」，ATL 在那个容器里当子窗口。</para>
+    ///
+    /// <para>DWM cloak、显隐、WGC 捕获都作用在这一层；其他形态该字段恒为 0。</para>
+    /// </summary>
+    private IntPtr _containerHwnd;
+
     private IntPtr _controlHwnd;
     private IntPtr _parentHwnd;
     private bool _isLayeredChild;
@@ -87,6 +127,32 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private DateTime _lastParentRefreshAttemptUtc;
     private Action? _connectedDispatchSink;
     private Action<string>? _connectionLog;
+
+    /// <summary>本实例的呈现形态（决定窗口样式、是否隐身、是否跟随布局）。</summary>
+    public MstscaxPresentation Presentation { get; private set; } = MstscaxPresentation.ChildWindow;
+
+    /// <summary>
+    /// 供 Windows.Graphics.Capture 使用的顶层窗口句柄。
+    ///
+    /// <para>纹理模式下 = DWM 隐身的**外层顶层容器**（普通 STATIC 窗口，ATL 宿主是它的子窗口）；
+    /// 其他模式返回 0，主控不会用它去捕获（原生子窗口不是有效捕获目标）。</para>
+    /// </summary>
+    public IntPtr CaptureHwnd => Presentation == MstscaxPresentation.CaptureTopLevel ? _containerHwnd : IntPtr.Zero;
+
+    /// <summary>
+    /// 该呈现形态的根窗口：纹理模式是外层顶层容器，其他模式就是 ATL 宿主本身。
+    /// 生命周期判断（是否还存在）与销毁都应作用在它上面。
+    /// </summary>
+    public IntPtr RootHwnd => _containerHwnd != IntPtr.Zero ? _containerHwnd : _hostHwnd;
+
+    /// <summary>是否纹理模式（宿主 DWM 隐身、画面由主控用 WGC 取走）。</summary>
+    public bool IsCapturePresentation => Presentation == MstscaxPresentation.CaptureTopLevel;
+
+    /// <summary>DWM 隐身是否真的生效（<c>DWMWA_CLOAKED</c> 回读为 1）。</summary>
+    public bool IsCloaked { get; private set; }
+
+    /// <summary>隐身失败的原始原因（hr 或回读值），便于日志与界面提示。</summary>
+    public string CloakDiagnostic { get; private set; } = string.Empty;
 
     // AdvancedSettings 是控件的另一个 COM 对象，取一次留着复用：
     // 宿主尺寸变化时要重新下发 SmartSizing，每次重取会多一次 IDispatch 往返。
@@ -103,7 +169,10 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
     private static readonly Guid IidMsTscAxEvents = new("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
 
-    /// <summary>ATL ActiveX 原生宿主窗口。</summary>
+    /// <summary>
+    /// ATL ActiveX 原生宿主窗口（控件挂载与 <c>AtlAxGetControl</c> 的对象）。
+    /// 纹理形态下它是外层容器里的子窗口，<b>不是</b>捕获目标。
+    /// </summary>
     public IntPtr HostHwnd => _hostHwnd;
 
     /// <summary>控件自身的子窗口（类名 <c>ATL:...</c>）。仅用于诊断。</summary>
@@ -213,25 +282,44 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     }
 
     /// <summary>
-    /// 建宿主窗口 + 挂 mstscax 控件。
+    /// 建宿主窗口 + 挂 mstscax 控件（原生子窗口形态，等价于
+    /// <see cref="MstscaxPresentation.ChildWindow"/>）。
     ///
     /// <para><paramref name="belowHwnd"/> 非零时把宿主压到该窗口之下（正常使用时传主窗口句柄，
     /// 用户就看不见这个中间窗口了）；为零时留在屏幕可见处 —— 居中于屏幕上方一点，便于调试。</para>
     /// </summary>
     public bool CreateHost(int width, int height, IntPtr belowHwnd, Action<string>? log)
+        => CreateHost(width, height, belowHwnd, MstscaxPresentation.ChildWindow, log);
+
+    /// <summary>
+    /// 建宿主窗口 + 挂 mstscax 控件。
+    ///
+    /// <para><b>纹理模式与原生子窗口的差别只在建窗这一段</b>：控件、参数、事件、轮询完全一样。
+    /// 纹理模式是两层结构 —— 外层顶层容器（<c>STATIC</c>，创建后立刻 DWM 隐身，WGC 捕获对象）
+    /// + 内部 ATL 子宿主（<c>WS_CHILD | WS_VISIBLE</c>，控件挂载点）。外层必须真实可见
+    /// （<c>Connect</c> 的硬要求），但用户看不见，画面由主控采走。</para>
+    /// </summary>
+    public bool CreateHost(int width, int height, IntPtr belowHwnd, MstscaxPresentation presentation,
+        Action<string>? log)
     {
         if (_disposed) { return false; }
-        if (_hostHwnd != IntPtr.Zero) { return true; }
+        if (RootHwnd != IntPtr.Zero) { return true; }
         if (width <= 0 || height <= 0)
         {
             Fail($"宿主初始尺寸无效 {width}x{height}", log);
             return false;
         }
-        if (belowHwnd != IntPtr.Zero && !NativeMethods.IsWindow(belowHwnd))
+
+        // 纹理模式不使用主控窗口做父窗口 —— 传进来的句柄只当作「主控窗口还活着」的校验，
+        // 拿到 capture 的顶层窗口必须与主控解耦（否则跨进程 SetParent 会并输入队列）。
+        var capture = presentation == MstscaxPresentation.CaptureTopLevel;
+        if (!capture && belowHwnd != IntPtr.Zero && !NativeMethods.IsWindow(belowHwnd))
         {
             Fail($"宿主父窗口无效 0x{belowHwnd.ToInt64():X}", log);
             return false;
         }
+
+        Presentation = presentation;
 
         // ActiveX 需要 OLE；重复调用返回 S_FALSE(1) 也算成功
         var hrOle = NativeMethods.OleInitialize(IntPtr.Zero);
@@ -247,24 +335,53 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             return false;
         }
 
-        // 宿主窗口的两种形态：
-        //  · belowHwnd != 0 → 做成该窗口的 **WS_CHILD**。ATL 的 OLE 就地激活要求宿主是子窗口，
-        //    做成顶层 WS_POPUP 会让 IOleObject::DoVerb(OLEIVERB_INPLACEACTIVATE) 返回
-        //    E_UNEXPECTED(0x8000FFFF)，控件的内部会话管理器根本起不来 ——
-        //    表现就是「参数能设、密码能下发、Connect() 也返回成功，但状态永远停在连接中」。
-        //  · belowHwnd == 0 → 顶层无边框窗口（仅用于调试/探针）。
+        // ATL 的 OLE 就地激活**要求宿主是子窗口**：把 AtlAxWin 直接建成顶层 WS_POPUP，
+        // IOleObject::DoVerb(OLEIVERB_INPLACEACTIVATE) 会返回 E_UNEXPECTED(0x8000FFFF)，
+        // 控件的内部会话管理器根本起不来 —— 表现就是「参数能设、密码能下发、Connect() 也
+        // 返回成功，但状态永远停在连接中」。
+        //
+        // 因此纹理形态必须两层：
+        //  ① 外层：普通顶层无边框容器（STATIC，不占任务栏、不激活）—— DWM cloak 与 WGC 捕获的对象；
+        //  ② 内层：ATL 宿主，作为容器的 WS_CHILD|WS_VISIBLE 子窗口 —— 控件的挂载点。
+        // 外层先建好并摆到有效显示器区域（屏幕外 DWM 不合成，WGC 采不到帧），但**先不显示**；
+        // 内层建好、控件激活完成后，先 cloak 再显示外层，用户全程看不到它。
         uint style;
+        uint extendedStyle;
         IntPtr parent;
-        if (belowHwnd != IntPtr.Zero)
+
+        if (capture)
+        {
+            _containerHwnd = NativeMethods.CreateWindowExW(
+                CaptureNative.WsExToolWindow | CaptureNative.WsExNoActivate,
+                CaptureNative.ContainerClass, string.Empty,
+                NativeMethods.WsPopup | NativeMethods.WsClipChildren,
+                0, 0, width, height,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+
+            if (_containerHwnd == IntPtr.Zero)
+            {
+                Fail($"CreateWindowEx({CaptureNative.ContainerClass} 容器) failed error={Marshal.GetLastWin32Error()}", log);
+                return false;
+            }
+
+            // ATL 宿主是容器的子窗口：样式与原生子窗口形态一致（WS_CHILD | WS_VISIBLE），
+            // 但不加 WS_EX_LAYERED —— 分层是为了对抗 WinUI 的 DComp 合成，容器是独立顶层，不需要。
+            style = NativeMethods.WsChild | NativeMethods.WsVisible;
+            extendedStyle = 0;
+            parent = _containerHwnd;
+        }
+        else if (belowHwnd != IntPtr.Zero)
         {
             // Match the working reference host styles exactly: WS_CHILD | WS_VISIBLE only.
             // WS_CLIPCHILDREN changes the host to 0x52000000 and was present in the failed build.
             style = NativeMethods.WsChild | NativeMethods.WsVisible;
+            extendedStyle = NativeMethods.WsExLayered | NativeMethods.WsExTransparent;
             parent = belowHwnd;
         }
         else
         {
             style = NativeMethods.WsPopup | NativeMethods.WsClipChildren;
+            extendedStyle = 0;
             parent = IntPtr.Zero;
         }
 
@@ -273,14 +390,11 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // ✅ 采用 castorix（微软 issue #4670 里的可运行示例）的写法：
         //    **窗口文本直接传 ProgID**，让 ATL 在 WM_CREATE 里自己把控件建出来并完成激活。
         //    先试这条路；失败再退回「空宿主 + AtlAxCreateControlEx」。
-        // ⚠️ WS_EX_LAYERED 是必需的：去掉之后画面整个不显示（实测 2026-11-29）。
+        // ⚠️ WS_EX_LAYERED 是必需的（原生子窗口形态）：去掉之后画面整个不显示（实测 2026-11-29）。
         // 原因应是 WinUI 的 DComp 合成路径只认分层子窗口，普通子窗口会被 XAML 层盖住。
         // 白闪问题不能靠去 layered 解决，改用「连接稳定后预热一次控件焦点」（见 PrewarmFirstActivation）。
-        var extendedStyle = belowHwnd != IntPtr.Zero
-            ? (NativeMethods.WsExLayered | NativeMethods.WsExTransparent)
-            : 0u;
-        var initX = belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
-        var initY = belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
+        var initX = !capture && belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
+        var initY = !capture && belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
         var created = false;
         foreach (var (windowText, _) in MstscaxInterop.Candidates)
         {
@@ -292,7 +406,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             if (_hostHwnd == IntPtr.Zero)
             {
                 Log(log, $"[mstscax] CreateWindowExW class={NativeMethods.AtlAxWindowClass} title={windowText} " +
-                    $"parent=0x{belowHwnd.ToInt64():X} style=0x{style:X8} exStyle=0x{extendedStyle:X8} " +
+                    $"parent=0x{parent.ToInt64():X} style=0x{style:X8} exStyle=0x{extendedStyle:X8} " +
                     $"hInstance=0 error={Marshal.GetLastWin32Error()}");
                 continue;
             }
@@ -325,20 +439,28 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         if (_hostHwnd == IntPtr.Zero)
         {
             var parentClass = string.Empty;
-            if (belowHwnd != IntPtr.Zero)
+            if (parent != IntPtr.Zero)
             {
                 var className = new StringBuilder(128);
-                NativeMethods.GetClassNameW(belowHwnd, className, className.Capacity);
+                NativeMethods.GetClassNameW(parent, className, className.Capacity);
                 parentClass = className.ToString();
             }
-            Fail($"CreateWindowEx(AtlAxWin) failed; parent=0x{belowHwnd.ToInt64():X} " +
+
+            // 容器已经建出来了但没有可用的 ATL 宿主：整层销毁，别在桌面上留一个空壳窗口
+            if (_containerHwnd != IntPtr.Zero)
+            {
+                NativeMethods.DestroyWindow(_containerHwnd);
+                _containerHwnd = IntPtr.Zero;
+            }
+
+            Fail($"CreateWindowEx(AtlAxWin) failed; parent=0x{parent.ToInt64():X} " +
                 $"parentClass={parentClass} style=0x{style:X8} exStyle=0x{extendedStyle:X8} hInstance=0 " +
                 $"error={Marshal.GetLastWin32Error()}", log);
             return false;
         }
 
-        _parentHwnd = belowHwnd;
-        _isLayeredChild = belowHwnd != IntPtr.Zero;
+        _parentHwnd = capture ? IntPtr.Zero : belowHwnd;
+        _isLayeredChild = !capture && belowHwnd != IntPtr.Zero;
         if (_isLayeredChild)
         {
             // 初始设为全透明 + 鼠标穿透：在页面尚未下发 visible=true 锚点前绝不露出白块或拦截首页点击
@@ -352,7 +474,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // 宿主窗口（AtlAxWin 类）默认用系统**白刷**擦背景：控件第一次获得焦点重绘时，
         // 系统先把整块客户区擦成白色再画内容 —— 用户看到的就是「画面出现后第一次点击闪一帧白」。
         // 把类背景刷换成黑色，擦出来的就是黑底，视觉上完全无感（远端桌面本身接近黑）。
-        if (belowHwnd != IntPtr.Zero)
+        if (!capture && belowHwnd != IntPtr.Zero)
         {
             s_hostBackgroundBrush = s_hostBackgroundBrush == IntPtr.Zero
                 ? NativeMethods.CreateSolidBrush(0)
@@ -371,21 +493,71 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             }
         }
 
-        // 建好之后**先挪到窗口外，再显示**。
-        //
-        // ① 不能干脆不显示：mstscax 的 Connect 要求窗口处于可见状态，
-        //    在隐藏窗口上调用会直接失败（TargetInvocationException 0x80131604）——
-        //    随后 surface 变 Failed、主控丢弃重建，变成「连接失败 → 重建 → 再失败」的死循环。
-        // ② 也不能原地显示：此刻窗口还是默认位置/尺寸（父窗口左上角 1920x1080），
-        //    会先露出一帧黑底再被搬走 —— 多画面页切页时看到的就是这个。
-        // 挪到父窗口之外的坐标既满足「可见」，又不会让用户看到；
-        // 首次 SetWindowBounds 再把它搬进锚点区。
-        NativeMethods.SetWindowPos(_hostHwnd, IntPtr.Zero, OffscreenOffset, OffscreenOffset, width, height,
-            NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
-        NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
-        _hostHidden = false;
+        if (capture)
+        {
+            // 纹理模式：外层容器先摆到一块**有效显示器区域**（不能是屏幕外 ——
+            // DWM 不会合成完全在可见区域之外的窗口，WGC 也采不到帧），
+            // 然后 cloak，再显示。顺序不能反：先 ShowWindow 再 cloak 会闪出一帧源窗口。
+            var placement = CaptureNative.PlaceOnPrimaryMonitor(_containerHwnd, width, height);
+            Log(log, $"[mstscax] 纹理容器摆位 {width}x{height} @({placement.X},{placement.Y})");
 
-        Log(log, $"[mstscax] 宿主窗口 0x{_hostHwnd:X} {width}x{height} mode={(belowHwnd != IntPtr.Zero ? "layered-child" : "popup")} style=0x{style:X8} exStyle=0x{extendedStyle:X8}");
+            // ⚠️ 隐身失败必须在**显示之前**中止并销毁窗口：否则源窗口会直接出现在桌面上。
+            var cloak = CaptureNative.TryCloak(_containerHwnd, out var cloakDetail);
+            IsCloaked = cloak;
+            CloakDiagnostic = cloakDetail;
+            if (!cloak)
+            {
+                Log(log, $"[mstscax] ⚠ 纹理容器隐身失败（{cloakDetail}），销毁窗口并中止（不能露出桌面）");
+                NativeMethods.DestroyWindow(_containerHwnd);
+                _containerHwnd = IntPtr.Zero;
+                _hostHwnd = IntPtr.Zero;
+                _controlHwnd = IntPtr.Zero;
+                Fail($"纹理宿主 DWM 隐身失败（{cloakDetail}）", log);
+                return false;
+            }
+
+            Log(log, $"[mstscax] 纹理容器已 DWM 隐身（{cloakDetail}）");
+
+            // Connect 要求窗口处于可见状态；cloak 之后的 ShowWindow 不会让用户看见。
+            NativeMethods.ShowWindow(_containerHwnd, NativeMethods.SwShowNoActivate);
+            _hostHidden = false;
+
+            // 显示后再回读一次：窗口真正进入合成之后 DWMWA_CLOAKED 才是权威值。
+            // 万一被系统/组策略放行成未隐身，立刻隐藏销毁，绝不留一个可见的源窗口。
+            if (CaptureNative.TryReadCloaked(_containerHwnd, out var cloakedNow) && cloakedNow == 0)
+            {
+                Log(log, "[mstscax] ⚠ 显示后回读 DWMWA_CLOAKED=0，立即隐藏并中止");
+                NativeMethods.ShowWindow(_containerHwnd, NativeMethods.SwHide);
+                NativeMethods.DestroyWindow(_containerHwnd);
+                _containerHwnd = IntPtr.Zero;
+                _hostHwnd = IntPtr.Zero;
+                _controlHwnd = IntPtr.Zero;
+                IsCloaked = false;
+                CloakDiagnostic = "cloaked=0 after show";
+                Fail("纹理宿主显示后不再是隐身状态（DWMWA_CLOAKED=0）", log);
+                return false;
+            }
+        }
+        else
+        {
+            // 建好之后**先挪到窗口外，再显示**。
+            //
+            // ① 不能干脆不显示：mstscax 的 Connect 要求窗口处于可见状态，
+            //    在隐藏窗口上调用会直接失败（TargetInvocationException 0x80131604）——
+            //    随后 surface 变 Failed、主控丢弃重建，变成「连接失败 → 重建 → 再失败」的死循环。
+            // ② 也不能原地显示：此刻窗口还是默认位置/尺寸（父窗口左上角 1920x1080），
+            //    会先露出一帧黑底再被搬走 —— 多画面页切页时看到的就是这个。
+            // 挪到父窗口之外的坐标既满足「可见」，又不会让用户看到；
+            // 首次 SetWindowBounds 再把它搬进锚点区。
+            NativeMethods.SetWindowPos(_hostHwnd, IntPtr.Zero, OffscreenOffset, OffscreenOffset, width, height,
+                NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+            NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
+            _hostHidden = false;
+        }
+
+        Log(log, $"[mstscax] 宿主窗口 0x{_hostHwnd:X} {width}x{height} " +
+                 $"mode={(capture ? $"capture-container=0x{_containerHwnd.ToInt64():X} atl-child" : belowHwnd != IntPtr.Zero ? "layered-child" : "popup")} " +
+                 $"style=0x{style:X8} exStyle=0x{extendedStyle:X8}");
 
         // ① ATL 自建成功 → 直接用 AtlAxGetControl 拿控件对象
         if (created)
@@ -456,14 +628,16 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         NativeMethods.MoveWindow(_controlHwnd, 0, 0, width, height, true);
 
-        if (belowHwnd != IntPtr.Zero)
+        if (capture || belowHwnd != IntPtr.Zero)
         {
-            // 子窗口：位置固定 (0,0)，由上层 MoveWindow 控制
+            // 子窗口：位置固定 (0,0)，由父窗口/上层 MoveWindow 控制。
+            // 纹理形态下这里铺满的是外层容器，WGC 捕获的整块内容就是它。
             NativeMethods.MoveWindow(_hostHwnd, 0, 0, width, height, true);
         }
 
         _state = MstscaxSurfaceState.Hosting;
-        _parentHwnd = belowHwnd;
+        // 纹理模式下宿主与主控窗口无关：绝不能把主控窗口当成「父窗口」去做刷新
+        _parentHwnd = capture ? IntPtr.Zero : belowHwnd;
         Log(log, $"[mstscax] 控件就绪 0x{_controlHwnd:X} class={ClassOf(_controlHwnd)}");
         SubscribeConnectionEvents(log);
 
@@ -832,6 +1006,134 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     }
 
     /// <summary>
+    /// 把一次指针事件定向投递给控件窗口（纹理模式专用）。
+    ///
+    /// <para><b>为什么不是 SendInput</b>：纹理模式的宿主窗口对用户不可见，也不拥有前台焦点，
+    /// 全局 <c>SendInput</c> 只会打进主控自己的窗口。这里按「有效内容矩形」把 XAML 上的
+    /// 归一化坐标换算成控件客户区坐标，再 <c>PostMessage</c> 给控件 HWND。</para>
+    ///
+    /// <para>⚠️ 该路径**尚未在真实会话上验证**（计划书 §5 要求实测鼠标抓取、松键与滚轮）。
+    /// 若控件对合成消息做了来源校验，需要改成宿主侧窗口过程转发或
+    /// <c>IMsRdpClientNonScriptable</c> 的非脚本接口。</para>
+    /// </summary>
+    /// <param name="action">move / down / up / wheel</param>
+    /// <param name="button">left / right / middle</param>
+    /// <param name="normalizedX">0..1，相对捕获画面宽度。</param>
+    /// <param name="normalizedY">0..1，相对捕获画面高度。</param>
+    /// <param name="delta">滚轮量（120 = 一格）。</param>
+    public bool SendPointer(string action, string? button, double normalizedX, double normalizedY, int delta,
+        Action<string>? log)
+    {
+        if (_controlHwnd == IntPtr.Zero) { return false; }
+
+        if (!NativeMethods.GetClientRect(_controlHwnd, out var client) ||
+            client.Right <= 0 || client.Bottom <= 0)
+        {
+            return false;
+        }
+
+        var x = (int)Math.Round(Math.Clamp(normalizedX, 0, 1) * (client.Right - 1));
+        var y = (int)Math.Round(Math.Clamp(normalizedY, 0, 1) * (client.Bottom - 1));
+        var lParam = CaptureNative.MakeLParam(x, y);
+
+        var normalized = (action ?? "move").ToLowerInvariant();
+        var which = (button ?? "left").ToLowerInvariant();
+
+        if (normalized == "wheel")
+        {
+            var wheelPoint = new NativeMethods.POINT { X = x, Y = y };
+            if (!NativeMethods.ClientToScreen(_controlHwnd, ref wheelPoint)) { return false; }
+
+            // 滚轮消息的 lParam 是**屏幕坐标**（与其它鼠标消息不同），wParam 高字是滚动量。
+            var wheelWParam = ((delta & 0xFFFF) << 16);
+            return NativeMethods.PostMessageW(_controlHwnd, CaptureNative.WmMouseWheel,
+                (IntPtr)wheelWParam,
+                (IntPtr)CaptureNative.MakeLParam(wheelPoint.X, wheelPoint.Y));
+        }
+
+        uint message;
+        var keyState = 0;
+        if (normalized == "down")
+        {
+            if (which == "right") { message = CaptureNative.WmRButtonDown; keyState = CaptureNative.MkRButton; }
+            else if (which == "middle") { message = CaptureNative.WmMButtonDown; keyState = CaptureNative.MkMButton; }
+            else { message = CaptureNative.WmLButtonDown; keyState = CaptureNative.MkLButton; }
+        }
+        else if (normalized == "up")
+        {
+            if (which == "right") { message = CaptureNative.WmRButtonUp; }
+            else if (which == "middle") { message = CaptureNative.WmMButtonUp; }
+            else { message = CaptureNative.WmLButtonUp; }
+        }
+        else
+        {
+            message = CaptureNative.WmMouseMove;
+            keyState = CaptureNative.IsLeftDown() ? CaptureNative.MkLButton
+                : CaptureNative.IsRightDown() ? CaptureNative.MkRButton
+                : CaptureNative.IsMiddleDown() ? CaptureNative.MkMButton : 0;
+        }
+
+        var ok = NativeMethods.PostMessageW(_controlHwnd, message, (IntPtr)keyState, (IntPtr)lParam);
+        if (!ok)
+        {
+            Log(log, $"[mstscax] 定向指针消息失败 action={action} err={Marshal.GetLastWin32Error()}");
+        }
+
+        return ok;
+    }
+
+    /// <summary>
+    /// 把一次按键定向投递给控件窗口（纹理模式专用）。
+    ///
+    /// <para>用 <c>PostMessage(WM_KEYDOWN/WM_KEYUP)</c> 而不是全局键鼠注入：宿主窗口不可见、
+    /// 也没有前台焦点，只能靠消息直达控件。宿主消息泵会执行 <c>TranslateMessage</c>，
+    /// 因此可打印字符会照常生成 <c>WM_CHAR</c>。</para>
+    ///
+    /// <para>⚠️ 同样**未在真实会话上验证**（组合键、IME、远端热键都待实测）。</para>
+    /// </summary>
+    public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
+    {
+        if (_controlHwnd == IntPtr.Zero || virtualKey <= 0) { return false; }
+
+        uint scan = scanCode > 0 ? (uint)scanCode : CaptureNative.MapVirtualKey((uint)virtualKey, 0);
+        uint lParam = 1u | (scan << 16);
+        if (!down)
+        {
+            lParam |= (1u << 30) | (1u << 31);
+        }
+
+        var message = down ? CaptureNative.WmKeyDown : CaptureNative.WmKeyUp;
+
+        // 扩展键（方向键、Insert/Delete 等）必须置第 24 位，否则远端会当成小键盘
+        if (CaptureNative.IsExtendedKey(virtualKey))
+        {
+            lParam |= 1u << 24;
+        }
+
+        var ok = NativeMethods.PostMessageW(_controlHwnd, message, (IntPtr)virtualKey, unchecked((nint)lParam));
+        if (!ok)
+        {
+            Log(log, $"[mstscax] 定向按键失败 vk={virtualKey} down={down} err={Marshal.GetLastWin32Error()}");
+        }
+
+        return ok;
+    }
+
+    /// <summary>把一段文本按 <c>WM_CHAR</c> 送进控件（IME / 粘贴路径）。同样待真机验证。</summary>
+    public bool SendText(string text, Action<string>? log)
+    {
+        if (_controlHwnd == IntPtr.Zero || string.IsNullOrEmpty(text)) { return false; }
+
+        var ok = true;
+        foreach (var ch in text)
+        {
+            ok &= NativeMethods.PostMessageW(_controlHwnd, CaptureNative.WmChar, (IntPtr)ch, (IntPtr)1);
+        }
+
+        return ok;
+    }
+
+    /// <summary>
     /// 提前消费「首次点击画面闪白」的那一次焦点切换。
     ///
     /// <para><b>白闪怎么来的：</b>点画面内部 → 控件第一次得到焦点 → 分层子窗口整块重绘，
@@ -977,6 +1279,13 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     /// <summary>弹窗要盖住画面：藏起宿主窗口并记住矩形。</summary>
     public void SuspendForDialog()
     {
+        // 纹理模式：宿主本来就不上屏，也不参与 XAML 的 airspace 争夺 ——
+        // 对话框能正常盖在 WinUI 纹理上，绝不能在这里 SW_HIDE（一藏 WGC 立刻断流）。
+        if (Presentation == MstscaxPresentation.CaptureTopLevel)
+        {
+            return;
+        }
+
         // 连接中不藏窗口：Connect 要求窗口保持可见，藏起来会直接打断连接。
         if (_state is MstscaxSurfaceState.Connecting)
         {
@@ -1046,6 +1355,15 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     public void SetWindowBounds(int x, int y, int width, int height, bool visible)
     {
         if (_hostHwnd == IntPtr.Zero) return;
+
+        // 纹理模式不跟随布局：宿主是隐身的固定顶层窗口，位置/尺寸与会话无关。
+        // 关键是不能响应 visible=false 去 SW_HIDE —— 窗口一隐藏，WGC 就停流，
+        // 页面切走再回来时得重建整条捕获链，代价远大于让它继续隐身跑着。
+        if (Presentation == MstscaxPresentation.CaptureTopLevel)
+        {
+            return;
+        }
+
         if (!visible || width <= 0 || height <= 0)
         {
             // 连接中途不能 SW_HIDE（会打断 mstscax Connect），改用全透明 + 穿透保持连接不断
@@ -1165,6 +1483,131 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         return sb.ToString();
     }
 
+    /// <summary>
+    /// 纹理模式专用的 Win32 声明与辅助（DWM 隐身、有效区域摆位、定向输入常量）。
+    ///
+    /// <para>就近声明而不动 <see cref="NativeMethods"/>：那个文件被整条 RDP 链共享，
+    /// 这里的常量/导出只服务「宿主 TopLevel + 隐身」这一种形态，放一起便于审查影响面。</para>
+    /// </summary>
+    private static class CaptureNative
+    {
+        public const uint WsExToolWindow = 0x00000080;
+        public const uint WsExNoActivate = 0x08000000;
+
+        /// <summary>
+        /// 纹理形态外层容器用的系统窗口类：普通 STATIC —— 无边框、无标题、无默认输入处理，
+        /// 只当「顶层容器 + WGC 捕获目标 + DWM cloak 对象」。不能用 AtlAxWin：
+        /// 那正是本类要拆开的两种职责。
+        /// </summary>
+        public const string ContainerClass = "STATIC";
+
+        public const int DwmwaCloak = 13;
+        public const int DwmwaCloaked = 14;
+
+        public const uint WmKeyDown = 0x0100;
+        public const uint WmKeyUp = 0x0101;
+        public const uint WmChar = 0x0102;
+        public const uint WmMouseMove = 0x0200;
+        public const uint WmLButtonDown = 0x0201;
+        public const uint WmLButtonUp = 0x0202;
+        public const uint WmRButtonDown = 0x0204;
+        public const uint WmRButtonUp = 0x0205;
+        public const uint WmMButtonDown = 0x0207;
+        public const uint WmMButtonUp = 0x0208;
+        public const uint WmMouseWheel = 0x020A;
+
+        public const int MkLButton = 0x0001;
+        public const int MkRButton = 0x0002;
+        public const int MkMButton = 0x0010;
+
+        private const int SmCxScreen = 0;
+        private const int SmCyScreen = 1;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int virtualKey);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKeyW(uint code, uint mapType);
+
+        /// <summary>
+        /// 把宿主摆到主显示器中央。
+        ///
+        /// <para>为什么必须落在可见区域：完全位于屏幕外的窗口 DWM 不做合成，WGC 也就没有帧 ——
+        /// 这是「纹理模式一片黑」最容易被误判成捕获失败的原因之一。</para>
+        /// </summary>
+        public static (int X, int Y) PlaceOnPrimaryMonitor(IntPtr hwnd, int width, int height)
+        {
+            var screenWidth = Math.Max(GetSystemMetrics(SmCxScreen), width);
+            var screenHeight = Math.Max(GetSystemMetrics(SmCyScreen), height);
+            var x = Math.Max(0, (screenWidth - width) / 2);
+            var y = Math.Max(0, (screenHeight - height) / 2);
+            NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height,
+                NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
+            return (x, y);
+        }
+
+        /// <summary>
+        /// 设置 <c>DWMWA_CLOAK</c> 并用 <c>DWMWA_CLOAKED</c> 回读校验。
+        ///
+        /// <para>只信 SetWindowAttribute 的返回值不够：系统 / 组策略可能显式允许或拒绝，
+        /// 回读才是「窗口此刻确实不可见」的证据。回读为 2（被父窗口带隐）也视为成功。</para>
+        /// </summary>
+        public static bool TryCloak(IntPtr hwnd, out string detail)
+        {
+            var value = 1;
+            var hr = DwmSetWindowAttribute(hwnd, DwmwaCloak, ref value, sizeof(int));
+            if (hr != 0)
+            {
+                detail = $"DwmSetWindowAttribute(DWMWA_CLOAK) hr=0x{hr:X8}";
+                return false;
+            }
+
+            var read = 0;
+            var readHr = DwmGetWindowAttribute(hwnd, DwmwaCloaked, out read, sizeof(int));
+            if (readHr != 0)
+            {
+                detail = $"DwmSetWindowAttribute 成功，但回读 DWMWA_CLOAKED 失败 hr=0x{readHr:X8}";
+                return false;
+            }
+
+            detail = $"cloaked={read}";
+            return read == 1 || read == 2;
+        }
+
+        /// <summary>只回读 <c>DWMWA_CLOAKED</c>（用于显示之后再确认一次隐身状态）。</summary>
+        public static bool TryReadCloaked(IntPtr hwnd, out int value)
+            => DwmGetWindowAttribute(hwnd, DwmwaCloaked, out value, sizeof(int)) == 0;
+
+        public static int MakeLParam(int low, int high) => (high << 16) | (low & 0xFFFF);
+
+        public static uint MapVirtualKey(uint code, uint mapType) => MapVirtualKeyW(code, mapType);
+
+        public static bool IsLeftDown() => (GetAsyncKeyState(0x01) & 0x8000) != 0;
+        public static bool IsRightDown() => (GetAsyncKeyState(0x02) & 0x8000) != 0;
+        public static bool IsMiddleDown() => (GetAsyncKeyState(0x04) & 0x8000) != 0;
+
+        /// <summary>需要第 24 位置位的扩展键（否则远端会把方向键当小键盘）。</summary>
+        public static bool IsExtendedKey(int virtualKey) => virtualKey switch
+        {
+            0x21 or 0x22 or 0x23 or 0x24 => true,          // PageUp/Down/End/Home
+            0x25 or 0x26 or 0x27 or 0x28 => true,          // ← ↑ → ↓
+            0x2D or 0x2E => true,                          // Insert / Delete
+            0x5B or 0x5C or 0x5D => true,                  // Win / Apps
+            0x6F => true,                                  // 小键盘 /
+            0xA3 or 0xA5 => true,                          // 右 Ctrl / 右 Alt
+            _ => false,
+        };
+    }
+
     public void Dispose()
     {
         if (_disposed) { return; }
@@ -1185,10 +1628,13 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // 实测不等这一下，句柄数会残留数百个。
         System.Threading.Thread.Sleep(600);
 
-        // 先销毁宿主：控件的子窗口随父窗口一起销毁
-        if (_hostHwnd != IntPtr.Zero)
+        // 先销毁根窗口：纹理形态销毁外层容器（ATL 子宿主随父窗口一起销毁），
+        // 原生形态销毁 ATL 宿主本身。
+        if (_hostHwnd != IntPtr.Zero || _containerHwnd != IntPtr.Zero)
         {
-            NativeMethods.DestroyWindow(_hostHwnd);
+            var root = RootHwnd;
+            if (root != IntPtr.Zero) { NativeMethods.DestroyWindow(root); }
+            _containerHwnd = IntPtr.Zero;
             _hostHwnd = IntPtr.Zero;
             _controlHwnd = IntPtr.Zero;
         }

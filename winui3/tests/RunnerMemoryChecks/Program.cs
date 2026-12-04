@@ -17,6 +17,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
+    ("Client mode keeps three legacy values and routes the 4th as mstscax", () => { TestClientModes(); return Task.CompletedTask; }),
 };
 
 var failures = new List<string>();
@@ -42,6 +43,48 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+/// <summary>
+/// 第四种连接方式（mstscax_capture）的归一化与路由：
+///  · 三种旧值原样保留（mstsc / embedded / mstscax），不能被新值挤掉；
+///  · 纹理模式必须归到 mstscax 家族（连接/宿主/锁定共用），但呈现判断只认它自己；
+///  · 配置往返（含落盘 JSON）不能把它降级成 mstsc。
+/// </summary>
+static void TestClientModes()
+{
+    AssertMode(ClientModes.Normalize("mstsc") == ClientModes.Mstsc, "mstsc 应原样保留");
+    AssertMode(ClientModes.Normalize("embedded") == ClientModes.Embedded, "embedded 应原样保留");
+    AssertMode(ClientModes.Normalize("mstscax") == ClientModes.Mstscax, "mstscax 应原样保留");
+    AssertMode(ClientModes.Normalize("mstscax_capture") == ClientModes.MstscaxCapture, "纹理模式值应被识别");
+    AssertMode(ClientModes.Normalize(" MSTSCAX-CAPTURE ") == ClientModes.MstscaxCapture, "兼容写法应收敛");
+    AssertMode(ClientModes.Normalize("") == ClientModes.Mstsc, "空值仍回退 mstsc");
+    AssertMode(ClientModes.Normalize("bogus") == ClientModes.Mstsc, "非法值仍回退 mstsc");
+
+    AssertMode(ClientModes.UsesMstscax(ClientModes.Mstscax), "mstscax 属于 ActiveX 家族");
+    AssertMode(ClientModes.UsesMstscax(ClientModes.MstscaxCapture), "纹理模式属于 ActiveX 家族");
+    AssertMode(!ClientModes.UsesMstscax(ClientModes.Mstsc), "mstsc 不属于 ActiveX 家族");
+    AssertMode(!ClientModes.UsesMstscax(ClientModes.Embedded), "embedded 不属于 ActiveX 家族");
+
+    AssertMode(ClientModes.IsCaptureTexture(ClientModes.MstscaxCapture), "只有纹理模式是捕获呈现");
+    AssertMode(!ClientModes.IsCaptureTexture(ClientModes.Mstscax), "原生 mstscax 不是捕获呈现");
+
+    AssertMode(ClientModes.Items.Count == 4, $"下拉项应为 4 个，实际 {ClientModes.Items.Count}");
+    AssertMode(ClientModes.Items.Select(i => i.Key).Distinct().Count() == 4, "下拉项 key 不应重复");
+    AssertMode(ClientModes.Items.Any(i => i.Key == ClientModes.MstscaxCapture), "下拉项必须包含纹理模式");
+
+    var config = new RdpConfig { ClientMode = ClientModes.MstscaxCapture };
+    config.Sanitize();
+    AssertMode(config.ClientMode == ClientModes.MstscaxCapture, "Sanitize 不应改写纹理模式");
+
+    var json = System.Text.Json.JsonSerializer.Serialize(config);
+    var back = System.Text.Json.JsonSerializer.Deserialize<RdpConfig>(json);
+    AssertMode(back is not null && back.ClientMode == ClientModes.MstscaxCapture, "配置往返不应丢失纹理模式");
+}
+
+static void AssertMode(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
 
 static async Task TestRunAsyncIsIdempotent()
 {

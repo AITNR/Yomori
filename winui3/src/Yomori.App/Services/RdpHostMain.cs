@@ -33,6 +33,14 @@ internal static class RdpHostMain
     /// <summary>命令行开关。</summary>
     public const string SwitchName = "--rdp-host";
 
+    /// <summary>
+    /// 纹理模式开关：建「无边框顶层 + DWM 隐身」的宿主窗口，并在 ready 里上报可捕获句柄。
+    ///
+    /// <para>不带这个开关时行为与原来完全一致（主控窗口的跨进程子窗口），
+    /// 三种既有连接方式不受影响。</para>
+    /// </summary>
+    public const string PresentationCaptureSwitch = "--capture";
+
     /// <summary>可选：<c>--geom x,y,w,h</c>，不传则按通道分辨率居中显示。</summary>
     private const string GeometrySwitch = "--geom";
 
@@ -142,6 +150,9 @@ internal static class RdpHostMain
 
     /// <summary>收到了 connect 指令但窗口还没定位，等 bounds 到达后再连。</summary>
     private static bool s_pendingConnect;
+
+    /// <summary>本宿主是否纹理模式（无边框顶层 + DWM 隐身）。</summary>
+    private static bool s_captureMode;
 
     /// <summary>连接后静置多久再回收工作集（毫秒）。</summary>
     private const int TrimDelayMs = 15000;
@@ -258,26 +269,50 @@ internal static class RdpHostMain
 
         var surface = new MstscaxSurface();
         s_surface = surface;
+        s_captureMode = HasSwitch(args, PresentationCaptureSwitch);
 
-        // 关键：宿主窗口从**创建那一刻**就以主控窗口为父窗口（WS_CHILD），
+        // 关键：原生子窗口形态下，宿主窗口从**创建那一刻**就以主控窗口为父窗口（WS_CHILD），
         // 而不是建好之后再 SetParent。
         //
         // mstscax 不接受被搬父窗口 —— 建好连接之后再 reparent，它的渲染表面直接作废（实测黑屏）。
         // 反过来，带着父窗口一起 CreateWindowEx 就没有「搬家」这个动作，
         // 控件从出生到连接全程在同一个父子关系里，与主控内嵌形态完全一致。
-        var ownerHwnd = ParseOwner(args);
+        //
+        // 纹理模式相反：宿主必须是顶层窗口（主控用 WGC 按 HWND 捕获），
+        // 创建时即 DWM 隐身、不占任务栏、不抢前台，位置固定在一块有效显示器区域。
+        var ownerHwnd = s_captureMode ? IntPtr.Zero : ParseOwner(args);
         s_ownerHwnd = ownerHwnd;
 
-        if (!surface.CreateHost(channel.DesktopWidth, channel.DesktopHeight, ownerHwnd, Log))
+        var presentation = s_captureMode
+            ? MstscaxPresentation.CaptureTopLevel
+            : MstscaxPresentation.ChildWindow;
+
+        if (!surface.CreateHost(channel.DesktopWidth, channel.DesktopHeight, ownerHwnd, presentation, Log))
         {
             Log($"!! 建宿主窗口失败：{surface.LastError}");
             surface.Dispose();
             return 6;
         }
 
-        Log(ownerHwnd != IntPtr.Zero
-            ? $"宿主窗口已作为主控窗口 0x{ownerHwnd.ToInt64():X} 的子窗口创建"
-            : "未指定主控窗口，宿主以独立顶层窗口运行（调试模式）");
+        if (s_captureMode)
+        {
+            // 纹理模式是两层窗口：外层 STATIC 容器（cloak + WGC 捕获目标）+ 内部 ATL 子宿主（控件挂载点）。
+            Log($"纹理模式宿主：外层容器 0x{surface.CaptureHwnd.ToInt64():X} " +
+                $"ATL 子宿主 0x{surface.HostHwnd.ToInt64():X} cloak={surface.IsCloaked} " +
+                $"（{surface.CloakDiagnostic}）");
+            if (!surface.IsCloaked)
+            {
+                Log("!! DWMWA_CLOAK 未生效，源窗口会出现在桌面上；按计划书要求中止本次纹理模式启动。");
+                surface.Dispose();
+                return 8;
+            }
+        }
+        else
+        {
+            Log(ownerHwnd != IntPtr.Zero
+                ? $"宿主窗口已作为主控窗口 0x{ownerHwnd.ToInt64():X} 的子窗口创建"
+                : "未指定主控窗口，宿主以独立顶层窗口运行（调试模式）");
+        }
 
         Log($"宿主窗口 0x{surface.HostHwnd.ToInt64():X}，控件 0x{surface.ControlHwnd.ToInt64():X}");
 
@@ -298,14 +333,13 @@ internal static class RdpHostMain
             return 7;
         }
 
-        // 内嵌子窗口形态（ownerHwnd != 0）不得按屏幕光标居中定位，否则会把子窗口搬进首页右下角变成白块；
-        // 仅在独立顶层调试模式或显式传入 --geom 时才套用初始矩形。
-        if (ownerHwnd == IntPtr.Zero || !string.IsNullOrWhiteSpace(GetOption(args, GeometrySwitch)))
+        // 不在这里直接连接：统一由 connect IPC 指令驱动；原生窗口需先收到 bounds，
+        // 纹理窗口则已在创建时定位并隐身。纹理窗口不走 --geom / 光标居中路径。
+        if (!s_captureMode &&
+            (ownerHwnd == IntPtr.Zero || !string.IsNullOrWhiteSpace(GetOption(args, GeometrySwitch))) &&
+            !TryApplyGeometry(surface, args, channel))
         {
-            if (!TryApplyGeometry(surface, args, channel))
-            {
-                Log("位置设置失败，窗口保持在默认位置。");
-            }
+            Log("位置设置失败，窗口保持在默认位置。");
         }
 
         surface.Connected += () =>
@@ -343,6 +377,14 @@ internal static class RdpHostMain
     /// </summary>
     private static void ApplyOwner(MstscaxSurface surface, string[] args)
     {
+        // 纹理模式：HostHwnd 是外层容器里的 ATL 子宿主，对子窗口写 GWLP_HWNDPARENT
+        // 等于把子窗口从容器里摘出来，捕获与 cloak 全部失效。纹理模式从不归属主控窗口。
+        if (s_captureMode)
+        {
+            Log("[owner] 纹理模式不设 owner，跳过。");
+            return;
+        }
+
         var raw = GetOption(args, OwnerSwitch);
         if (string.IsNullOrWhiteSpace(raw) || !long.TryParse(raw, out var value) || value == 0)
         {
@@ -487,7 +529,7 @@ internal static class RdpHostMain
                         SendEvent("state", Wire(surface.State));
                     }
 
-                    if (s_boundsVisible)
+                    if (!s_captureMode && s_boundsVisible)
                     {
                         // 分层子窗口里的 mstscax 连上后不会主动把首帧推上去，父窗口不重绘就一直黑着
                         // （表现：连接后要拖一下窗口才有画面）。这里每秒补刷一次，成功 3 次即停；
@@ -508,7 +550,7 @@ internal static class RdpHostMain
                             surface.PrewarmFirstActivation(Log);
                         }
                     }
-                    else if (s_ownerHwnd != IntPtr.Zero &&
+                    else if (!s_captureMode && s_ownerHwnd != IntPtr.Zero &&
                              surface.State is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
                     {
                         // 首页静默连接完成后，只要页面还没进入画面页，就把宿主窗口彻底收起（SW_HIDE）
@@ -517,7 +559,8 @@ internal static class RdpHostMain
 
                     TrimWorkingSetOnceConnected(surface);
 
-                    if (surface.HostHwnd == IntPtr.Zero || !NativeMethods.IsWindow(surface.HostHwnd))
+                    // 根窗口（纹理模式是外层容器，其他模式是 ATL 宿主）不存在就退出。
+                    if (surface.RootHwnd == IntPtr.Zero || !NativeMethods.IsWindow(surface.RootHwnd))
                     {
                         Log("宿主窗口已不存在，退出消息循环。");
                         break;
@@ -554,6 +597,9 @@ internal static class RdpHostMain
     /// </summary>
     private static void ApplyFollowBounds(bool force)
     {
+        // 纹理模式：窗口不跟随主控布局，任何 SetWindowPos 都会把它挪出有效区域/改变捕获尺寸。
+        if (s_captureMode) return;
+
         var surface = s_surface;
         if (surface is null || surface.HostHwnd == IntPtr.Zero) return;
         if (!s_boundsVisible) return;
@@ -600,6 +646,10 @@ internal static class RdpHostMain
 
         return null;
     }
+
+    /// <summary>命令行里是否有这个**无参数**开关。</summary>
+    private static bool HasSwitch(string[] args, string name)
+        => Array.Exists(args, a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// 连接主控管道并启动读线程。
@@ -664,7 +714,9 @@ internal static class RdpHostMain
         Log($"[ipc] 已连上主控管道 {pipeName}");
 
         SendEvent("ready", null, null,
-            surface.HostHwnd.ToInt64(), surface.ControlHwnd.ToInt64());
+            surface.HostHwnd.ToInt64(), surface.ControlHwnd.ToInt64(),
+            surface.CaptureHwnd.ToInt64(),
+            s_captureMode ? "capture" : "child");
 
         var reader = new StreamReader(client, Encoding.UTF8);
         _ = Task.Run(() => ReadLoop(reader));
@@ -718,6 +770,18 @@ internal static class RdpHostMain
             switch (cmd.Kind)
             {
                 case "bounds":
+                    // 纹理模式不跟随布局：窗口固定隐身，只驱动连接时机。
+                    if (s_captureMode)
+                    {
+                        if (s_pendingConnect)
+                        {
+                            s_pendingConnect = false;
+                            surface.Connect(Log);
+                        }
+
+                        break;
+                    }
+
                     // 主控已把本窗口挂成跨进程子窗口，这里直接按父窗口客户区坐标摆放，
                     // 跟随/裁剪/最小化都由窗口管理器负责。
                     // 相对矩形仍记一份：万一没挂成功（独立调试模式）由跟随定时器兜底。
@@ -759,7 +823,8 @@ internal static class RdpHostMain
                     break;
 
                 case "connect":
-                    if (s_relCx > 0 && s_boundsVisible)
+                    // 原生窗口等锚点位置就绪后连接；纹理窗口创建时已在有效屏幕区域。
+                    if (s_captureMode || (s_relCx > 0 && s_boundsVisible))
                     {
                         surface.Connect(Log);
                     }
@@ -806,6 +871,25 @@ internal static class RdpHostMain
                 case "shutdown":
                     return false;
 
+                // ---- 纹理模式的定向输入：XAML 上的事件 → 控件 HWND 的消息 ----
+                case "pointer":
+                    surface.SendPointer(
+                        cmd.Action ?? "move",
+                        cmd.Button,
+                        cmd.X / 10000.0,
+                        cmd.Y / 10000.0,
+                        cmd.Delta,
+                        null);
+                    break;
+
+                case "key":
+                    surface.SendKey(cmd.Vk, cmd.Scan, cmd.Down, cmd.Modifiers, null);
+                    break;
+
+                case "text":
+                    surface.SendText(cmd.Text ?? string.Empty, null);
+                    break;
+
                 default:
                     Log($"[cmd] 未知指令：{cmd.Kind}");
                     break;
@@ -816,7 +900,7 @@ internal static class RdpHostMain
     }
 
     private static void SendEvent(string kind, string? value = null, string? text = null,
-        long hostHwnd = 0, long controlHwnd = 0)
+        long hostHwnd = 0, long controlHwnd = 0, long captureHwnd = 0, string? presentation = null)
     {
         if (!s_ipcOnline || s_pipeOut is null) return;
 
@@ -829,6 +913,8 @@ internal static class RdpHostMain
                 Text = text,
                 HostHwnd = hostHwnd,
                 ControlHwnd = controlHwnd,
+                CaptureHwnd = captureHwnd,
+                Presentation = presentation,
             });
 
             lock (s_pipeLock)

@@ -73,7 +73,10 @@ internal static class MstscaxHostIpc
     /// </summary>
     internal sealed class Command
     {
-        /// <summary>bounds / input / connect / disconnect / fullscreen / shutdown / mute / updateDisplay</summary>
+        /// <summary>
+        /// bounds / input / connect / disconnect / fullscreen / shutdown / mute / updateDisplay /
+        /// pointer / key / text（后三项只用于纹理模式：主控把 XAML 上的输入转给隐身宿主）
+        /// </summary>
         public string Kind { get; set; } = string.Empty;
 
         public int X { get; set; }
@@ -83,6 +86,30 @@ internal static class MstscaxHostIpc
 
         /// <summary>bounds 的可见性；input 的目标状态；fullscreen 的进入/退出；mute 的静音状态。</summary>
         public bool Value { get; set; } = true;
+
+        /// <summary>pointer 的动作：move / down / up / wheel。</summary>
+        public string? Action { get; set; }
+
+        /// <summary>pointer 的按键：left / right / middle（wheel 时忽略）。</summary>
+        public string? Button { get; set; }
+
+        /// <summary>wheel 的滚动量（120 = 一格）。</summary>
+        public int Delta { get; set; }
+
+        /// <summary>key 的虚拟键码。</summary>
+        public int Vk { get; set; }
+
+        /// <summary>key 的扫描码（lParam 用）。</summary>
+        public int Scan { get; set; }
+
+        /// <summary>key 是否为按下（false = 抬起）。</summary>
+        public bool Down { get; set; } = true;
+
+        /// <summary>key 的修饰键快照（MK_CONTROL 等），用于补齐 mstscax 需要的按键状态。</summary>
+        public int Modifiers { get; set; }
+
+        /// <summary>text 的正文（IME / 粘贴路径）。</summary>
+        public string? Text { get; set; }
     }
 
     /// <summary>宿主 → 主控的事件。</summary>
@@ -97,8 +124,17 @@ internal static class MstscaxHostIpc
         /// <summary>log 的正文 / state 的原因说明。</summary>
         public string? Text { get; set; }
 
-        /// <summary>ready 时的宿主窗口与控件句柄（仅诊断用途，主控不再依赖它做父子关系）。</summary>
+        /// <summary>ready 时的 ATL 宿主窗口与控件句柄（仅诊断用途，主控不再依赖它做父子关系）。</summary>
         public long HostHwnd { get; set; }
         public long ControlHwnd { get; set; }
+
+        /// <summary>
+        /// ready 时的「捕获目标」句柄：纹理模式下是**外层顶层容器**（STATIC，DWM 隐身，
+        /// ATL 子宿主在它里面）；其他模式为 0（主控不用它）。
+        /// </summary>
+        public long CaptureHwnd { get; set; }
+
+        /// <summary>ready 时宿主实际使用的呈现形态：child / capture。主控据此校验接线。</summary>
+        public string? Presentation { get; set; }
     }
 }

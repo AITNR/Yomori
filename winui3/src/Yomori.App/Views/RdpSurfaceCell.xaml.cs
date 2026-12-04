@@ -196,6 +196,9 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>本格是否显示 mstscax 后端（画面是原生 HWND，顶条改由页面驱动）。</summary>
     private bool _mstscaxMode;
 
+    /// <summary>本格是否显示 mstscax 纹理后端（画面是 XAML SwapChainPanel）。</summary>
+    private bool _mstscaxCaptureMode;
+
     // 上一次设置过的 tooltip 文案。1Hz 刷新每秒都会走一遍 UpdateChrome，
     // 而 ToolTipService.SetToolTip 每次都会重建 ToolTip 对象；指针恰好停在该按钮上时，
     // 工具提示管理器会在重建过程中访问元素的子树 —— 栈上就是这样崩的：
@@ -363,8 +366,17 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>mstscax 模式的画面锚点：页面把原生宿主摆到这块矩形上。</summary>
     public FrameworkElement MstscaxHostTarget => MstscaxAnchor;
 
-    /// <summary>本格此刻是否 mstscax 后端。</summary>
+    /// <summary>本格此刻是否 mstscax 原生子窗口后端。</summary>
     public bool IsMstscaxMode => _mstscaxMode;
+
+    /// <summary>本格此刻是否 mstscax 纹理后端。</summary>
+    public bool IsMstscaxCaptureMode => _mstscaxCaptureMode;
+
+    /// <summary>本格此刻是否是任何一种 mstscax 后端（原生 / 纹理）。</summary>
+    public bool IsMstscaxFamily => _mstscaxMode || _mstscaxCaptureMode;
+
+    /// <summary>纹理视图（多画面页在切格 / 退出时用它解绑）。</summary>
+    public MstscaxCaptureView CaptureView => MstscaxCaptureSurface;
 
     /// <summary>
     /// 切换画面后端：mstscax 用原生锚点，FreeRDP 用 <see cref="RdpView"/>。
@@ -372,15 +384,37 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <para>mstscax 模式隐藏静音按钮 —— 那是进程级音频会话，做不到按通道静音，
     /// 摆在那儿只会误导。</para>
     /// </summary>
-    public void SetMstscaxMode(bool on)
+    public void SetMstscaxMode(bool on) => SetMstscaxMode(on, capture: false);
+
+    /// <summary>
+    /// 切换画面后端：<paramref name="capture"/> = true 时用纹理视图（mstscax_capture），
+    /// 否则用原生 HWND 锚点（mstscax）。
+    ///
+    /// <para>两种 mstscax 互斥：切过去之前先解绑另一种，避免原生窗口和纹理同时挂在一路会话上。</para>
+    /// </summary>
+    public void SetMstscaxMode(bool on, bool capture)
     {
-        if (_mstscaxMode == on)
+        if (_mstscaxMode == on && _mstscaxCaptureMode == (on && capture))
         {
             return;
         }
 
-        _mstscaxMode = on;
-        MstscaxAnchor.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        if (!on)
+        {
+            // 离开 mstscax 家族：两种视图都收掉，纹理视图顺手解绑（停捕获、留连接）
+            if (_mstscaxCaptureMode)
+            {
+                MstscaxCaptureSurface.Detach();
+            }
+
+            _mstscaxCaptureMode = false;
+        }
+
+        _mstscaxMode = on && !capture;
+        _mstscaxCaptureMode = on && capture;
+
+        MstscaxAnchor.Visibility = _mstscaxMode ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxCaptureSurface.Visibility = _mstscaxCaptureMode ? Visibility.Visible : Visibility.Collapsed;
         SurfaceView.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
 
         // 命中层能不能接住点击取决于画背后是谁：原生宿主一上来就要收掉。
@@ -733,12 +767,12 @@ public sealed partial class RdpSurfaceCell : UserControl
         }
 
         // 旧通道要放行：格子换人之后，上一路已经不在缩略位上了。
-        if (channelChanged && previousChannel.Length > 0 && _mstscaxMode)
+        if (channelChanged && previousChannel.Length > 0 && IsMstscaxFamily)
         {
             VM.SetMstscaxLayoutLocked(previousChannel, false);
         }
 
-        if (_mstscaxMode)
+        if (IsMstscaxFamily)
         {
             VM.SetMstscaxLayoutLocked(_channelId, locked);
             return;
@@ -794,7 +828,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     public void UpdateChrome()
     {
         // mstscax 后端的顶条由页面通过 ApplyMstscaxChrome 驱动（没有 RdpEmbeddedClient）
-        if (_mstscaxMode)
+        if (IsMstscaxFamily)
         {
             return;
         }
@@ -844,7 +878,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         {
             PlaceholderText.Text = "这路画面正在独立窗口里显示。\n关掉那个窗口，画面会自动回到这里。";
         }
-        else if (!VM.IsEmbeddedMode && !VM.IsMstscaxMode)
+        else if (!VM.IsEmbeddedMode && !VM.UsesMstscaxMode)
         {
             // 只有真正选「独立窗口（mstsc）」才走这串提示。
             // 原来只判 !IsEmbeddedMode，把 mstscax 也算成了 mstsc。
@@ -898,8 +932,8 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// </summary>
     private void OnLockClicked(object sender, RoutedEventArgs e)
     {
-        // mstscax 后端：锁定由页面驱动（宿主窗口 EnableWindow），这里只抛事件
-        if (_mstscaxMode)
+        // mstscax 后端：锁定由页面驱动（宿主窗口 EnableWindow / 纹理视图拒绝转发），这里只抛事件
+        if (IsMstscaxFamily)
         {
             MstscaxLockRequested?.Invoke(this, _channelId);
             return;
