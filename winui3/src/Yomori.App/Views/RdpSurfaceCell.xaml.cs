@@ -75,6 +75,23 @@ public sealed partial class RdpSurfaceCell : UserControl
         PromoteRequested?.Invoke(this, _channelId);
     }
 
+    /// <summary>
+    /// 双击也算一次切主。
+    /// <para>用独立处理器而不是复用 Tapped：两者的事件参数类型不同
+    /// （<see cref="DoubleTappedRoutedEventArgs"/> vs <see cref="TappedRoutedEventArgs"/>），
+    /// 复用会报 CS0123「没有与委托匹配的重载」。</para>
+    /// </summary>
+    private void OnPromoteLayerDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (!_isPromoteTarget || _channelId.Length == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        PromoteRequested?.Invoke(this, _channelId);
+    }
+
     /// <summary>页面用这个引用做 CapturePointer / TabIndex。</summary>
     public FrameworkElement SwapGrip => SwapGripHost;
 

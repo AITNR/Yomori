@@ -67,7 +67,7 @@
                     IsHitTestVisible="False"
                     Visibility="Collapsed"
                     Tapped="OnPromoteLayerTapped"
-                    DoubleTapped="OnPromoteLayerTapped"
+                    DoubleTapped="OnPromoteLayerDoubleTapped"
                     ToolTipService.ToolTip="点击切换为主画面"
                     AutomationProperties.Name="切换为主画面" />
 
