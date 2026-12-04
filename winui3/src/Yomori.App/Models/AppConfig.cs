@@ -36,6 +36,8 @@ public sealed class AppConfig : ObservableObject
     private bool _enableTimeoutScreenshot = true;
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
+    private bool _mcpEnabled;
+    private int _mcpPort = 23100;
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
     private string _updateChannel = UpdateChannels.Stable;
@@ -147,6 +149,25 @@ public sealed class AppConfig : ObservableObject
     {
         get => _developerMode;
         set => SetProperty(ref _developerMode, value);
+    }
+
+    /// <summary>
+    /// 是否启用主控进程内本机回环 MCP 服务（默认关闭，仅监听 <c>127.0.0.1</c>）。
+    /// 也可通过环境变量 <c>YOMORI_MCP_ENABLE=1</c> 或 <c>YOMORI_MCP_TOKEN</c> 临时开启。
+    /// </summary>
+    [JsonPropertyName("mcp_enabled")]
+    public bool McpEnabled
+    {
+        get => _mcpEnabled;
+        set => SetProperty(ref _mcpEnabled, value);
+    }
+
+    /// <summary>本机回环 MCP 监听端口（1024–65535，默认 23100）。</summary>
+    [JsonPropertyName("mcp_port")]
+    public int McpPort
+    {
+        get => _mcpPort;
+        set => SetProperty(ref _mcpPort, value is >= 1024 and <= 65535 ? value : 23100);
     }
 
     /// <summary>
@@ -318,6 +339,7 @@ public sealed class AppConfig : ObservableObject
         UpdateProxyUrl = (UpdateProxyUrl ?? string.Empty).Trim();
         ExternalLogKeepFiles = Math.Max(1, ExternalLogKeepFiles);
         EventLineLimit = ExternalLogDefaults.NormalizeEventLineLimit(EventLineLimit);
+        McpPort = McpPort is >= 1024 and <= 65535 ? McpPort : 23100;
 
         Tasks ??= new List<TaskConfig>();
         Tasks.Sort((a, b) => a.Order.CompareTo(b.Order));
@@ -437,6 +459,8 @@ public sealed class AppConfig : ObservableObject
         EnableTimeoutScreenshot = EnableTimeoutScreenshot,
         TrimWorkingSetOnIdle = TrimWorkingSetOnIdle,
         DeveloperMode = DeveloperMode,
+        McpEnabled = McpEnabled,
+        McpPort = McpPort,
         UpdateChannel = UpdateChannel,
         UpdateCheckMode = UpdateCheckMode,
         UpdateProxyMode = UpdateProxyMode,

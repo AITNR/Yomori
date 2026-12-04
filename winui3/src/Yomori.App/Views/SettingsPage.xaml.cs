@@ -314,6 +314,10 @@ public sealed partial class SettingsPage : Page
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
+            if (App.McpServer is { } mcp)
+            {
+                mcp.StatusChanged -= RefreshMcpSettingsUi;
+            }
         };
         Loaded += async (_, _) =>
         {
@@ -358,11 +362,17 @@ public sealed partial class SettingsPage : Page
         Loaded += OnReadinessSectionLoaded;
         VM.PropertyChanged += OnReadinessPropertyChanged;
         GlassEffectSettings.LevelChanged += SyncCardGlassFromExternal;
+        if (App.McpServer is { } mcpServer)
+        {
+            mcpServer.StatusChanged += RefreshMcpSettingsUi;
+        }
 
         _syncing = true;
         try
         {
             ShutdownDelayBox.Value = VM.Config.ShutdownDelaySeconds;
+            McpEnableSwitch.IsOn = VM.Config.McpEnabled;
+            McpPortBox.Value = VM.Config.McpPort;
             CardGlassSlider.Value = GlassEffectSettings.Level;
             CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
 
@@ -406,6 +416,7 @@ public sealed partial class SettingsPage : Page
 
         RefreshVersionText();
         RefreshExternalLogSection();
+        RefreshMcpSettingsUi();
 
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
         // XAML 里第一项带 IsSelected="True"，构造期间那次回调要挡掉。
@@ -507,6 +518,69 @@ public sealed partial class SettingsPage : Page
 
     private void OnSettingsOpenWallpaperFolder(object sender, RoutedEventArgs e) =>
         App.MainWindow?.OpenWallpaperFolder();
+
+    private void OnMcpEnableToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing) return;
+        VM.Config.McpEnabled = McpEnableSwitch.IsOn;
+        VM.SaveConfig();
+        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+        RefreshMcpSettingsUi();
+        ShowSaveStatus();
+    }
+
+    private void OnMcpPortChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_syncing || double.IsNaN(args.NewValue)) return;
+        var port = Math.Clamp((int)Math.Round(args.NewValue), 1024, 65535);
+        if (VM.Config.McpPort == port) return;
+        VM.Config.McpPort = port;
+        VM.SaveConfig();
+        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+        RefreshMcpSettingsUi();
+        ShowSaveStatus();
+    }
+
+    private void OnCopySettingsMcpEndpoint(object sender, RoutedEventArgs e)
+    {
+        var endpoint = App.McpServer?.Endpoint ?? $"http://127.0.0.1:{VM.Config.McpPort}/mcp/";
+        var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        pkg.SetText(endpoint);
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+    }
+
+    private void RefreshMcpSettingsUi()
+    {
+        if (_unloaded) return;
+        var server = App.McpServer;
+        var port = server?.Port ?? VM.Config.McpPort;
+        McpSettingsEndpointText.Text = $"http://127.0.0.1:{port}/mcp/";
+
+        if (server is null || !server.IsEnabled)
+        {
+            McpSettingsStateText.Text = server?.IsEnvOverridden == true
+                ? "已由环境变量 YOMORI_MCP_DISABLE=1 强制关闭"
+                : "已关闭（默认不监听任何端口）";
+            return;
+        }
+
+        var snap = server.GetUiSnapshot();
+        var envNote = server.IsEnvOverridden ? " · 环境变量生效中" : string.Empty;
+        if (!snap.IsStarted)
+        {
+            McpSettingsStateText.Text = $"启用失败：端口 {snap.Port} 监听未建立（详见运行日志）{envNote}";
+        }
+        else if (snap.LeaseActive)
+        {
+            McpSettingsStateText.Text = $"运行中（控制租约激活，剩余 {snap.LeaseRemainingSeconds}s）{envNote}";
+        }
+        else
+        {
+            McpSettingsStateText.Text = snap.InputTokenConfigured
+                ? $"运行中（读写模式，写操作需短期租约）{envNote}"
+                : $"运行中（只读模式，未配置 YOMORI_MCP_TOKEN）{envNote}";
+        }
+    }
 
     private void ShowSaveStatus()
     {

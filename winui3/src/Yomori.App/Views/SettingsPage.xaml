@@ -881,6 +881,47 @@
                         </StackPanel>
                     </Border>
                     <TextBlock x:Name="GitHubTokenState" Margin="6,0" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+
+                    <StackPanel Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="自动化接入（MCP）" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                            <yc:HelpTip Title="本机 MCP 服务说明"
+                                        Body="仅绑定 127.0.0.1 本机回环，供本地客户端读取 FreeRDP 内嵌画面或经短期租约执行受控输入；自动拦截携带 Origin 头的浏览器跨站请求。连接与键鼠写操作还需通过环境变量 YOMORI_MCP_TOKEN 提供写令牌。" />
+                        </StackPanel>
+                        <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
+                            <StackPanel>
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Text="启用本机 MCP 服务" Style="{StaticResource YomoriBodyStyle}" />
+                                        <TextBlock x:Name="McpSettingsStateText" Text="已关闭（默认）" FontSize="11.5" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="McpEnableSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
+                                                  Toggled="OnMcpEnableToggled" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Text="回环监听端口" Style="{StaticResource YomoriBodyStyle}" />
+                                        <TextBlock x:Name="McpSettingsEndpointText"
+                                                   Text="http://127.0.0.1:23100/mcp/"
+                                                   FontSize="11.5"
+                                                   FontFamily="Cascadia Mono, Consolas, monospace"
+                                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
+                                                   IsTextSelectionEnabled="True" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <NumberBox x:Name="McpPortBox" Width="120" Minimum="1024" Maximum="65535"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   ValueChanged="OnMcpPortChanged" />
+                                        <Button Content="复制地址" Click="OnCopySettingsMcpEndpoint" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
                 </StackPanel>
 
                 <!-- ==================== 分类 8：关于 ==================== -->

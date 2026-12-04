@@ -190,8 +190,24 @@ YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused);
 /* 输入注入。flags = FreeRDP PTR_FLAGS_*（C# 侧定义同名常量） */
 YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t y);
 
+/* Tracked mouse API: accepts MOVE(0x0800), left down(0x9000), drag MOVE(0x1800), left up(0x1000),
+ * and vertical wheel (0x0200 | optional 0x0100 | non-zero 8-bit rotation units 1..0xFF).
+ * ticket identifies queue admission; poll receipt for actual FreeRDP dispatch.
+ * Non-release requests expire after 2s. outcome: 0 pending, 1 dispatched, 2 failed/expired.
+ * Dispatch success is not proof of remote application processing. Old DLLs lack these exports. */
+YCN_API int ycn_rdp_send_mouse_tracked(int session, uint32_t flags, uint16_t x, uint16_t y, uint64_t* ticket);
+YCN_API int ycn_rdp_mouse_receipt(int session, uint64_t ticket, int* outcome);
+
 /* 键盘注入。scancode 为 RDP 扫描码（VSC），extended 为扩展键位 */
 YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scancode);
+/* Tracked key events wake the event thread. Outcome: 0 pending, 1 dispatched,
+ * 2 failed/expired/cancelled. A pending down expires after 2s; up does not expire.
+ * Dispatch is not a remote application acknowledgement. */
+YCN_API int ycn_rdp_send_key_tracked(int session, int down, int extended, uint16_t scancode, uint64_t* ticket);
+YCN_API int ycn_rdp_key_receipt(int session, uint64_t ticket, int* outcome);
+/* Cancel a queued key-down only if the event thread has not claimed it. */
+YCN_API int ycn_rdp_cancel_key_down(int session, uint64_t ticket);
+YCN_API uint32_t ycn_rdp_key_tracking_api_version(void);
 
 /* ---- 键盘 toggle 同步位（KBD_SYNC_*，TS_SYNCHRONIZE；与 FreeRDP input.h 同值） ----
  * ⚠️ 每位只在对应锁**开启**时置 1 —— 这是状态快照，不是「按一下」的动作。
