@@ -42,6 +42,23 @@ public partial class App : Application
         // 首次启动向导会在延后的检查里把主窗口 Hide 掉，用户只看到向导。
         MainWindow.Activate();
         NotificationService.Initialize(MainWindow.DispatcherQueue);
+
+        // 共用命令类的界面间接层（见 Helpers/UiBridge 的类注释）：
+        // 主控端在这里挂真实现；代理进程不链接 App，保持默认空实现。
+        Helpers.UiBridge.Post = static action =>
+        {
+            var queue = MainWindow?.DispatcherQueue;
+            if (queue is null || queue.HasThreadAccess)
+            {
+                action();
+                return;
+            }
+
+            // 队列已关闭（退出中）就丢弃：这时抛出去只会让退出过程再崩一次。
+            queue.TryEnqueue(() => action());
+        };
+        Helpers.UiBridge.Notify = static (title, body) => NotificationService.Show(title, body);
+
         ViewModel.Initialize();
 
         // 配置读完之后才能拿到真正的「窗口背景」取值，所以背景在这里落一次

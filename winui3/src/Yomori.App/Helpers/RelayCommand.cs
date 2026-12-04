@@ -73,10 +73,11 @@ public sealed class AsyncRelayCommand : ICommand
             //    让用户看到一次操作没成功，远好过整个程序静默退出。
             CrashLog.WriteManaged("异步命令执行失败", ex);
 
-            // 落盘只解决"查得到"，用户眼前还得有个交代 —— 通知投递内部会切回 UI 线程。
-            // 通知不可用（未注册/被关掉）时 Show 返回 false，此时至少日志里还有记录。
+            // 落盘只解决"查得到"，用户眼前还得有个交代。
+            // 走 UiBridge 而不是直接调 NotificationService：本文件与代理工程共用，
+            // 代理里没有 NotificationService（连编译范围都不含），直接引用会让代理工期 CS0103。
             var detail = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
-            NotificationService.Show("操作没完成", detail);
+            UiBridge.Notify("操作没完成", detail);
         }
         finally
         {
@@ -99,13 +100,8 @@ public sealed class AsyncRelayCommand : ICommand
             return;
         }
 
-        var queue = App.MainWindow?.DispatcherQueue;
-        if (queue is not null && !queue.HasThreadAccess)
-        {
-            queue.TryEnqueue(() => handler(this, EventArgs.Empty));
-            return;
-        }
-
-        handler(this, EventArgs.Empty);
+        // 走 UiBridge 拿界面线程（主控端挂的是 DispatcherQueue，代理里就是就地执行）：
+        // 本文件与代理共用一个源，直接写 App.MainWindow 会让代理工程编译失败。
+        UiBridge.Post(() => handler(this, EventArgs.Empty));
     }
 }
