@@ -58,6 +58,19 @@
                        Stroke="#3A3A42" StrokeThickness="1" StrokeDashArray="2,2"
                        IsHitTestVisible="False" Visibility="Collapsed" />
 
+            <!-- 主画面布局下「点我变大画面」的命中层：
+                 只在缩略画面（非主格）上挂，主格必须保持 IsHitTestVisible=false，
+                 否则这层透明 Border 会挡在 mstscax 原生 HWND 前面，主画面就没法操作了。 -->
+            <Border x:Name="PromoteHitLayer"
+                    Margin="1,42,1,1"
+                    Background="Transparent"
+                    IsHitTestVisible="False"
+                    Visibility="Collapsed"
+                    Tapped="OnPromoteLayerTapped"
+                    DoubleTapped="OnPromoteLayerTapped"
+                    ToolTipService.ToolTip="点击切换为主画面"
+                    AutomationProperties.Name="切换为主画面" />
+
             <!-- 顶部信息条：通道名 + 状态 + 操作 -->
             <Grid x:Name="TopBar"
                   VerticalAlignment="Top"

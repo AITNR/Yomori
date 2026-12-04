@@ -35,6 +35,46 @@ public sealed partial class RdpSurfaceCell : UserControl
     public event EventHandler<PointerRoutedEventArgs>? SwapGripReleased;
     public event EventHandler<PointerRoutedEventArgs>? SwapGripCanceled;
 
+    /// <summary>
+    /// 「点我变大画面」被触发（只在主画面布局的缩略画面上挂）。
+    /// 参数是本格通道 ID。
+    /// </summary>
+    public event EventHandler<string>? PromoteRequested;
+
+    private bool _isPromoteTarget;
+
+    /// <summary>
+    /// 本格是否作为「点我变大画面」的命中目标。
+    /// 页面只在主画面布局、且本格是缩略画面时置 true；
+    /// 主格必须保持 false —— 那层透明 Border 会盖住原生 HWND，主画面就点不动了。
+    /// </summary>
+    public bool IsPromoteTarget
+    {
+        get => _isPromoteTarget;
+        set
+        {
+            if (_isPromoteTarget == value)
+            {
+                return;
+            }
+
+            _isPromoteTarget = value;
+            PromoteHitLayer.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+            PromoteHitLayer.IsHitTestVisible = value;
+        }
+    }
+
+    private void OnPromoteLayerTapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (!_isPromoteTarget || _channelId.Length == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        PromoteRequested?.Invoke(this, _channelId);
+    }
+
     /// <summary>页面用这个引用做 CapturePointer / TabIndex。</summary>
     public FrameworkElement SwapGrip => SwapGripHost;
 

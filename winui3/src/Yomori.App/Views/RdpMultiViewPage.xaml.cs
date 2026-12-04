@@ -151,6 +151,7 @@ public sealed partial class RdpMultiViewPage : Page
             cell.SwapGripMoved += OnSwapGripMoved;
             cell.SwapGripReleased += OnSwapGripReleased;
             cell.SwapGripCanceled += OnSwapGripCanceled;
+            cell.PromoteRequested += OnCellPromoteRequested;
             cell.KeyDown += OnCellKeyDown;
         }
 
@@ -548,18 +549,241 @@ public sealed partial class RdpMultiViewPage : Page
         LayoutActionButton.Content = action;
         LayoutActionButton.Click -= OnUndoLayoutClicked;
         LayoutActionButton.Click -= OnResetRatioClicked;
+        LayoutActionButton.Click -= OnUndoPromoteClicked;
         LayoutActionButton.Click += handler;
         LayoutNoticeBar.IsOpen = true;
         _layoutNoticeTimer = DispatcherQueue.CreateTimer();
         _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(5);
         _layoutNoticeTimer.IsRepeating = false;
+        LayoutNoticeBar.PointerEntered -= OnNoticePointerEntered;
+        LayoutNoticeBar.PointerEntered += OnNoticePointerEntered;
+        LayoutNoticeBar.PointerExited -= OnNoticePointerExited;
+        LayoutNoticeBar.PointerExited += OnNoticePointerExited;
         _layoutNoticeTimer.Tick += (sender, _) =>
         {
             sender.Stop();
             LayoutNoticeBar.IsOpen = false;
         };
         _layoutNoticeTimer.Start();
+        _noticePinned = false;
     }
+
+    /// <summary>鼠标停在提示条上时暂停自动关闭，否则刚想点「撤销」就没了。</summary>
+    private void OnNoticePointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _noticePinned = true;
+        _layoutNoticeTimer?.Stop();
+    }
+
+    /// <summary>移开后重新起一个 3s 的短计时，而不是原来的 5s。</summary>
+    private void OnNoticePointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_noticePinned)
+        {
+            return;
+        }
+
+        _noticePinned = false;
+        _layoutNoticeTimer?.Stop();
+        _layoutNoticeTimer = DispatcherQueue.CreateTimer();
+        _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(3);
+        _layoutNoticeTimer.IsRepeating = false;
+        _layoutNoticeTimer.Tick += (sender2, _) =>
+        {
+            sender2.Stop();
+            LayoutNoticeBar.IsOpen = false;
+        };
+        _layoutNoticeTimer.Start();
+    }
+
+    // ---- 「主画面 + 小画面」：点缩略画面把它变主画面 ----
+
+    /// <summary>换主前的通道，供撤销用。</summary>
+    private string _previousMainChannel = string.Empty;
+
+    /// <summary>换主动画进行中：挡住重复点击与 1Hz 重排的干扰。</summary>
+    private bool _promoteAnimating;
+
+    /// <summary>鼠标悬停在提示条上（暂停自动关闭）。</summary>
+    private bool _noticePinned;
+
+    private void OnCellPromoteRequested(object? sender, string channelId)
+    {
+        if (_promoteAnimating || channelId.Length == 0)
+        {
+            return;
+        }
+
+        if (string.Equals(channelId, VM.Config.Window.SurfaceMainChannel, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        PromoteToMain(channelId, announce: true, undoable: true);
+    }
+
+    /// <summary>
+    /// 把指定通道切成主画面，并播 FLIP 动画。
+    /// <para>mstscax 路径先冻结（复用 750ms 缓存帧，不新增抓帧），换完再解冻重定位；
+    /// FreeRDP / D3D 没有原生宿主，直接换。</para>
+    /// </summary>
+    private void PromoteToMain(string channelId, bool announce, bool undoable)
+    {
+        if (!_pageAlive || _promoteAnimating)
+        {
+            return;
+        }
+
+        var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
+        if (freeze)
+        {
+            FreezeWithCache();
+        }
+
+        // 换主前记录每格的位置，后面做 FLIP。
+        var before = CaptureCellBounds();
+
+        _previousMainChannel = VM.Config.Window.SurfaceMainChannel;
+        VM.Config.Window.SurfaceMainChannel = channelId;
+        try
+        {
+            VM.SaveConfig();
+        }
+        catch
+        {
+            // 落盘失败不影响本次切换的观感；下次启动退回旧主画面而已。
+        }
+
+        _promoteAnimating = true;
+        _lastLayoutSignature = string.Empty; // 强制重排
+        LayoutSurfaces();
+        SurfaceLayout.UpdateLayout();
+
+        PlayPromoteAnimation(before, freeze ? () => UnfreezeHosts() : (Action?)null);
+
+        if (announce)
+        {
+            AnnounceLayout($"已将{VM.ChannelDisplayName(channelId)}设为主画面");
+        }
+
+        if (undoable)
+        {
+            ShowNotice($"已将{VM.ChannelDisplayName(channelId)}设为主画面", "撤销", OnUndoPromoteClicked);
+        }
+    }
+
+    private void OnUndoPromoteClicked(object sender, RoutedEventArgs e)
+    {
+        _layoutNoticeTimer?.Stop();
+        LayoutNoticeBar.IsOpen = false;
+        PromoteToMain(_previousMainChannel, announce: false, undoable: false);
+    }
+
+    /// <summary>记录每格当前在 SurfaceLayout 坐标系里的位置（FLIP 的 First）。</summary>
+    private List<(RdpSurfaceCell Cell, Windows.Foundation.Rect Bounds)> CaptureCellBounds()
+    {
+        var list = new List<(RdpSurfaceCell, Windows.Foundation.Rect)>();
+        foreach (var cell in _cells)
+        {
+            if (cell.Visibility != Visibility.Visible || cell.ActualWidth <= 0 || cell.ActualHeight <= 0)
+            {
+                continue;
+            }
+
+            var bounds = cell
+                .TransformToVisual(SurfaceLayout)
+                .TransformBounds(new Windows.Foundation.Rect(0, 0, cell.ActualWidth, cell.ActualHeight));
+            list.Add((cell, bounds));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// FLIP 动画：把每格从旧位置平移回新位置（先瞬移到旧位置，再动画到 0）。
+    /// 280ms + 三次曲线收尾，足够看出「谁换到哪去了」又不拖沓。
+    /// <para>动画结束后才解冻原生宿主，否则宿主会在动画中途按旧矩形重定位。</para>
+    /// </summary>
+    private void PlayPromoteAnimation(List<(RdpSurfaceCell Cell, Windows.Foundation.Rect Bounds)> before, Action? onCompleted)
+    {
+        if (before.Count == 0)
+        {
+            onCompleted?.Invoke();
+            _promoteAnimating = false;
+            return;
+        }
+
+        var board = new Storyboard();
+        var animated = 0;
+
+        foreach (var (cell, oldBounds) in before)
+        {
+            if (cell.Visibility != Visibility.Visible || cell.ActualWidth <= 0)
+            {
+                continue;
+            }
+
+            var newBounds = cell
+                .TransformToVisual(SurfaceLayout)
+                .TransformBounds(new Windows.Foundation.Rect(0, 0, cell.ActualWidth, cell.ActualHeight));
+            var dx = oldBounds.X - newBounds.X;
+            var dy = oldBounds.Y - newBounds.Y;
+            if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5)
+            {
+                continue;
+            }
+
+            var transform = new TranslateTransform { X = dx, Y = dy };
+            cell.RenderTransform = transform;
+            animated++;
+
+            foreach (var (property, to) in new (string, double)[] { ("X", dx), ("Y", dy) })
+            {
+                var animation = new DoubleAnimation
+                {
+                    From = to,
+                    To = 0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(280)),
+                    EasingFunction = new ExponentialEase { Exponent = 3, EasingMode = EasingMode.EaseOut },
+                    // 必须开：RenderTransform 属于依赖动画，不开就整段不动。
+                    EnableDependentAnimation = true,
+                };
+                Storyboard.SetTarget(animation, transform);
+                Storyboard.SetTargetProperty(animation, property);
+                board.Children.Add(animation);
+            }
+        }
+
+        if (animated == 0)
+        {
+            foreach (var (cell, _) in before)
+            {
+                cell.RenderTransform = null;
+            }
+
+            onCompleted?.Invoke();
+            _promoteAnimating = false;
+            return;
+        }
+
+        board.Completed += (_, _) =>
+        {
+            foreach (var (cell, _) in before)
+            {
+                cell.RenderTransform = null;
+            }
+
+            onCompleted?.Invoke();
+            _promoteAnimating = false;
+        };
+
+        // Storyboard 不自持引用，挂字段保活，否则动画可能被 GC 掉停下。
+        _promoteBoard = board;
+        board.Begin();
+    }
+
+    /// <summary>换主动画挂字段保活。</summary>
+    private Storyboard? _promoteBoard;
 
     private void OnUndoLayoutClicked(object sender, RoutedEventArgs e)
     {
@@ -586,8 +810,13 @@ public sealed partial class RdpMultiViewPage : Page
 
         var pageIds = ApplySlotOrder(ids.Skip(_gridPage * GridPageSize).Take(GridPageSize).ToList());
 
+        // 「主画面 + 小画面」：主通道排到显示顺序首位，其余保持原槽位顺序。
+        // 只改显示用的数组，不回写 SurfaceSlotOrder —— 别的模式不该被这次换主影响。
+        var displayIds = BuildDisplayOrder(pageIds);
+
         // M1：布局签名去重 —— 1Hz 定时器每秒都来，但模式和槽位没变就不再重排格子。
-        var signature = $"{CurrentLayoutMode}|{_gridPage}|{string.Join(",", pageIds)}";
+        // 显示顺序进签名：换主必须重排，否则签名不变会被短路掉。
+        var signature = $"{CurrentLayoutMode}|{_gridPage}|{string.Join(",", displayIds)}";
         var layoutChanged = !string.Equals(signature, _lastLayoutSignature, StringComparison.Ordinal);
         _lastLayoutSignature = signature;
         if (layoutChanged)
@@ -609,11 +838,12 @@ public sealed partial class RdpMultiViewPage : Page
         {
             var cell = _cells[i];
 
-            if (i >= pageIds.Count)
+            if (i >= displayIds.Count)
             {
                 // 本页用不到的格位：解挂，别让它在后台白渲染
                 cell.SetClient(null);
                 cell.SetPrimarySurface(false);
+                cell.IsPromoteTarget = false;
                 if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
                 {
                     // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
@@ -622,15 +852,22 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            var id = pageIds[i];
+            var id = displayIds[i];
+
+            // 主画面模式下格位 0 恒为主格。
+            var isMainCell = CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && displayIds.Count >= 2 && i == 0;
 
             if (layoutChanged || cell.Visibility != Visibility.Visible)
             {
                 cell.Assign(id, VM.ChannelDisplayName(id));
-                PlaceCell(cell, i, pageIds.Count, CurrentLayoutMode);
+                PlaceCell(cell, i, displayIds.Count, CurrentLayoutMode, isMainCell);
             }
 
-            cell.SetPrimarySurface(CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && i == 0);
+            cell.SetPrimarySurface(isMainCell);
+            // 「点我变大画面」只挂在缩略画面上；主格必须关掉，否则透明命中层会盖住原生 HWND。
+            cell.IsPromoteTarget = CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
+                                   && displayIds.Count >= 2
+                                   && !isMainCell;
             var columnRatio = GetRatio("vertical");
             AutomationProperties.SetName(cell,
                 $"画面 {i + 1}，{VM.ChannelDisplayName(id)}，{DescribeChannelState(id)}，宽度 {(Grid.GetColumn(cell) == 0 ? columnRatio : 1 - columnRatio) * 100:0}%");
@@ -709,6 +946,61 @@ public sealed partial class RdpMultiViewPage : Page
         return ids.OrderBy(id => rank.TryGetValue(id, out var index) ? index : int.MaxValue).ToList();
     }
 
+    /// <summary>
+    /// 算出本页实际显示顺序。
+    /// <para>「主画面 + 小画面」模式把配置指定的主通道提到首位（格位 0 即主格），
+    /// 其余保持槽位顺序；其他模式原样返回。<b>不要回写</b> <see cref="WindowConfig.SurfaceSlotOrder"/>
+    /// —— 那是跨模式共用的排序，为换主去改它会让自动/均等模式的排列跟着变。</para>
+    /// </summary>
+    private List<string> BuildDisplayOrder(List<string> pageIds)
+    {
+        if (pageIds.Count < 2 || CurrentLayoutMode != WindowConfig.SurfaceLayoutMain)
+        {
+            return pageIds;
+        }
+
+        var mainIndex = IndexOfMainChannel(pageIds);
+        if (mainIndex <= 0)
+        {
+            return pageIds;
+        }
+
+        var result = new List<string>(pageIds);
+        var mainId = result[mainIndex];
+        result.RemoveAt(mainIndex);
+        result.Insert(0, mainId);
+        return result;
+    }
+
+    /// <summary>
+    /// 找到当前页里应当占据大画面的通道下标。
+    /// <para>配置里的 <see cref="WindowConfig.SurfaceMainChannel"/> 不在本页时回落到 0
+    /// （即第 0 路），保证任何时候都有主画面。</para>
+    /// </summary>
+    private static int IndexOfMainChannel(List<string> pageIds)
+    {
+        if (pageIds.Count == 0)
+        {
+            return -1;
+        }
+
+        var configured = VM.Config.Window.SurfaceMainChannel;
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            return 0;
+        }
+
+        for (var i = 0; i < pageIds.Count; i++)
+        {
+            if (string.Equals(pageIds[i], configured, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return 0;
+    }
+
     /// <summary>把第 index 格按当前模式放进 2×2 网格（1 / 2 / 3 格时自动跨行列）。</summary>
     /// <summary>逻辑 0/1 行列映射到物理 0/2（中间的 1 行/列是 12px 分隔条让位）。</summary>
     private static void SetCellPlacement(RdpSurfaceCell cell, int row, int column, int rowSpan, int columnSpan)
@@ -719,7 +1011,32 @@ public sealed partial class RdpMultiViewPage : Page
         Grid.SetColumnSpan(cell, columnSpan >= 2 ? 3 : 1);
     }
 
-    private static void PlaceCell(RdpSurfaceCell cell, int index, int count, string mode)
+    /// <summary>
+    /// 「主画面 + 小画面」的排版：主格占满左列全部 5 行，缩略画面竖排在右列。
+    ///
+    /// <para>右列物理行 0/2/4，行间 12px 让位带不带分隔条（缩略画面固定等分，不给拖动）。
+    /// 第 4 行平时是 0 高（见 <see cref="ApplyRatios"/>），只有 3 个缩略画面时才展开。</para>
+    /// </summary>
+    private static void SetMainPlacement(RdpSurfaceCell cell, bool isMain, int smallIndex, int smallCount)
+    {
+        if (isMain)
+        {
+            Grid.SetRow(cell, 0);
+            Grid.SetRowSpan(cell, 5);
+            Grid.SetColumn(cell, 0);
+            Grid.SetColumnSpan(cell, 1);
+            return;
+        }
+
+        // 缩略画面：按数量均分右列可见高度，第 4 行没展开时 smallIndex 不会到 2。
+        var slot = smallCount <= 1 ? 0 : smallIndex % 3;
+        Grid.SetRow(cell, slot * 2);
+        Grid.SetRowSpan(cell, 1);
+        Grid.SetColumn(cell, 2);
+        Grid.SetColumnSpan(cell, 1);
+    }
+
+    private static void PlaceCell(RdpSurfaceCell cell, int index, int count, string mode, bool isMain)
     {
         if ((mode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2)
         {
@@ -735,24 +1052,9 @@ public sealed partial class RdpMultiViewPage : Page
                 break;
 
             case WindowConfig.SurfaceLayoutMain when count >= 2:
-                if (index == 0)
-                {
-                    // 4 路时主格占左上 1×1（面积 2× 于小格）；2/3 路时占满左列。
-                    SetCellPlacement(cell, 0, 0, count == 4 ? 1 : 2, 1);
-                }
-                else if (count == 2)
-                {
-                    SetCellPlacement(cell, 0, 1, 2, 1);
-                }
-                else if (count == 3)
-                {
-                    SetCellPlacement(cell, index - 1, 1, 1, 1);
-                }
-                else
-                {
-                    var small = index - 1;
-                    SetCellPlacement(cell, small == 0 ? 0 : 1, small == 0 ? 1 : small - 1, 1, 1);
-                }
+                // 主格铺满左列，其余全部竖排进右列缩略栏（最多 3 个）。
+                // displayIds 已把主通道排在 0 位，所以 index 0 就是主格。
+                SetMainPlacement(cell, isMain, index == 0 ? 0 : index - 1, Math.Min(3, count - 1));
                 break;
 
             case WindowConfig.SurfaceLayoutLeftRight:
@@ -1110,9 +1412,13 @@ public sealed partial class RdpMultiViewPage : Page
     private double GetRatio(string axis)
     {
         var key = RatioKey(axis);
-        return VM.Config.Window.SurfaceLayoutRatios.TryGetValue(key, out var ratio)
-            ? Math.Clamp(ratio, 0.05, 0.95)
-            : 0.5;
+        if (VM.Config.Window.SurfaceLayoutRatios.TryGetValue(key, out var ratio))
+        {
+            return Math.Clamp(ratio, 0.05, 0.95);
+        }
+
+        // 「主画面 + 小画面」的主区默认占 72%，其余模式左右/上下均分。
+        return CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && axis == "vertical" ? 0.72 : 0.5;
     }
 
     private double AvailablePixels(string axis)
@@ -1134,6 +1440,14 @@ public sealed partial class RdpMultiViewPage : Page
 
         var minPixels = Math.Max(axis == "vertical" ? 160d : 90d, available * 0.2);
         var min = Math.Min(0.49, minPixels / available);
+
+        // 「主画面 + 小画面」：主区不窄于 160，右栏（缩略栏）同样不窄于 160。
+        if (CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && axis == "vertical")
+        {
+            var minSide = Math.Min(0.45, 160d / available);
+            min = Math.Max(min, minSide);
+        }
+
         return Math.Clamp(value, min, 1 - min);
     }
 
@@ -1156,13 +1470,34 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
+        // 第 4 行（索引 4）平时是 0 高；只有「主画面 + 小画面」放满 3 个缩略画面时才展开。
+        if (SurfaceLayout.RowDefinitions.Count >= 5)
+        {
+            var needThirdRail = CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
+                                && VM.SurfaceGridChannelIds.Count >= 4;
+            SurfaceLayout.RowDefinitions[4].Height = needThirdRail
+                ? new GridLength(1, GridUnitType.Star)
+                : new GridLength(0);
+        }
+
         var vertical = ClampRatio("vertical", GetRatio("vertical"));
-        var horizontal = ClampRatio("horizontal", GetRatio("horizontal"));
         SurfaceLayout.ColumnDefinitions[0].Width = new GridLength(vertical, GridUnitType.Star);
         SurfaceLayout.ColumnDefinitions[2].Width = new GridLength(1 - vertical, GridUnitType.Star);
-        SurfaceLayout.RowDefinitions[0].Height = new GridLength(horizontal, GridUnitType.Star);
-        SurfaceLayout.RowDefinitions[2].Height = new GridLength(1 - horizontal, GridUnitType.Star);
-        UpdateRatioBubbles(vertical, horizontal);
+
+        if (CurrentLayoutMode == WindowConfig.SurfaceLayoutMain)
+        {
+            // 主格跨全部行，行高交给缩略画面：右栏可见的每一行都取 1*，才可能等分。
+            SurfaceLayout.RowDefinitions[0].Height = new GridLength(1, GridUnitType.Star);
+            SurfaceLayout.RowDefinitions[2].Height = new GridLength(1, GridUnitType.Star);
+        }
+        else
+        {
+            var horizontal = ClampRatio("horizontal", GetRatio("horizontal"));
+            SurfaceLayout.RowDefinitions[0].Height = new GridLength(horizontal, GridUnitType.Star);
+            SurfaceLayout.RowDefinitions[2].Height = new GridLength(1 - horizontal, GridUnitType.Star);
+        }
+
+        UpdateRatioBubbles(vertical, GetRatio("horizontal"));
     }
 
     private void UpdateRatioBubbles(double vertical, double horizontal)
@@ -1184,8 +1519,9 @@ public sealed partial class RdpMultiViewPage : Page
             ? WindowConfig.SurfaceLayoutAuto
             : CurrentLayoutMode;
         var showVertical = count >= 2 && effectiveMode != WindowConfig.SurfaceLayoutTopBottom;
-        // 2 路并排只用一条线；主画面 + 小画面只用竖线控制主区 vs 小栏。
-        var showHorizontal = count >= 3
+        // 2 路并排只用一条线；主画面 + 小画面只用竖线控制主区 vs 小栏
+        //（右栏内部是固定等分的缩略画面，不给横分隔条）。
+        var showHorizontal = (count >= 3 && effectiveMode != WindowConfig.SurfaceLayoutMain)
                              || (count == 2 && effectiveMode == WindowConfig.SurfaceLayoutTopBottom);
         VerticalSplitter.Visibility = showVertical ? Visibility.Visible : Visibility.Collapsed;
         HorizontalSplitter.Visibility = showHorizontal ? Visibility.Visible : Visibility.Collapsed;

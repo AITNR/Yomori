@@ -51,6 +51,7 @@ public sealed class WindowConfig : ObservableObject, ICloneable
     private string _surfaceLayoutMode = SurfaceLayoutAuto;
     private List<string> _surfaceSlotOrder = new();
     private Dictionary<string, double> _surfaceLayoutRatios = new();
+    private string _surfaceMainChannel = string.Empty;
 
     /// <summary>窗口左上角 X（物理像素）。null = 未记录。</summary>
     [JsonPropertyName("x")]
@@ -167,6 +168,20 @@ public sealed class WindowConfig : ObservableObject, ICloneable
         set => SetProperty(ref _surfaceLayoutRatios, value ?? new Dictionary<string, double>());
     }
 
+    /// <summary>
+    /// 「主画面 + 小画面」布局里当前占据大画面的通道 ID。
+    ///
+    /// <para>空串或该通道已不在当前页时，回落到当前页第 0 路。
+    /// 不写进 <see cref="SurfaceSlotOrder"/>：那个顺序是跨模式共用的排序，
+    /// 为换主画面去改它会让自动/均等模式的排列跟着变。</para>
+    /// </summary>
+    [JsonPropertyName("surface_main_channel")]
+    public string SurfaceMainChannel
+    {
+        get => _surfaceMainChannel;
+        set => SetProperty(ref _surfaceMainChannel, value ?? string.Empty);
+    }
+
     /// <summary>把任意字符串收敛成四个合法值之一（未知/空 → 每次询问）。</summary>
     public static string NormalizeCloseAction(string? value)
     {
@@ -200,6 +215,7 @@ public sealed class WindowConfig : ObservableObject, ICloneable
             SurfaceSlotOrder.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase));
         SurfaceLayoutRatios = new Dictionary<string, double>(
             SurfaceLayoutRatios.Where(pair => pair.Value >= 0.05 && pair.Value <= 0.95));
+        SurfaceMainChannel = (SurfaceMainChannel ?? string.Empty).Trim();
 
         if (Width < 0)
         {
