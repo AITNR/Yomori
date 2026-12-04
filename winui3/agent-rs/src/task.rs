@@ -27,6 +27,7 @@ pub mod task_kind {
 
 pub mod wait_mode {
     pub const DIRECT_PROCESS: &str = "direct_process";
+    pub const EXIT_CODE: &str = "exit_code";
     pub const PROCESS_NAME: &str = "process_name";
     pub const FIRE_AND_CONTINUE: &str = "fire_and_continue";
     pub const WINDOW_TITLE: &str = "window_title";
@@ -34,6 +35,7 @@ pub mod wait_mode {
 
     pub fn normalize(value: &str) -> &'static str {
         match value.trim().to_lowercase().as_str() {
+            EXIT_CODE => EXIT_CODE,
             PROCESS_NAME => PROCESS_NAME,
             FIRE_AND_CONTINUE => FIRE_AND_CONTINUE,
             WINDOW_TITLE => WINDOW_TITLE,
@@ -470,5 +472,12 @@ mod tests {
             assert_eq!(parsed.len(), tasks.len(), "{name} 任务条数不一致");
             assert!(!plan(parsed).is_empty(), "{name} 规划后为空");
         }
+    }
+
+    #[test]
+    fn exit_code_wait_mode_is_preserved() {
+        let mut task = spec(r#"{"name":"预检","wait_mode":"exit_code"}"#);
+        task.sanitize(1);
+        assert_eq!(task.wait_mode, wait_mode::EXIT_CODE);
     }
 }

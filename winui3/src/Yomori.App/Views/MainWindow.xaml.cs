@@ -2075,6 +2075,7 @@ public sealed partial class MainWindow : Window
         }
 
         SyncToolbarContextualButtons();
+        RefreshMcpStatusUi();
 
         // 「有异常」由 VM 统一判（多块并行时那是整轮汇总的结论，单块各有各的收尾时机）
         var anyAbnormal = vm.PanelHasAbnormal;
@@ -3069,7 +3070,16 @@ public sealed partial class MainWindow : Window
         VM.NotifyStopNotice(message);
     }
 
-    // ---------------- 双主题与毛玻璃画刷实时同步 ----------------
+    // ---------------- 双主题与毛玻璃画刷实时同步 + 本机 MCP 状态胶囊 ----------------
+
+    private YomoriMcpServer? _mcpServer;
+
+    public void InitializeMcpStatus(YomoriMcpServer server)
+    {
+        _mcpServer = server;
+        server.StatusChanged += RefreshMcpStatusUi;
+        RefreshMcpStatusUi();
+    }
 
     private static void SyncSemanticThemePalette(bool dark, int glassLevel)
     {
@@ -3265,6 +3275,81 @@ public sealed partial class MainWindow : Window
             : Visibility.Collapsed;
 
         UpdateCurrentChannelButton();
+    }
+
+    private void RefreshMcpStatusUi()
+    {
+        var server = _mcpServer ?? App.McpServer;
+        var resources = Application.Current?.Resources;
+        if (resources is null) return;
+
+        if (server is null || !server.IsEnabled)
+        {
+            HeaderMcpGroup.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        HeaderMcpGroup.Visibility = Visibility.Visible;
+        var snap = server.GetUiSnapshot();
+        McpFlyoutEndpointText.Text = snap.Endpoint;
+
+        if (!snap.IsStarted)
+        {
+            McpStatusDot.Fill = (Brush)resources["YomoriDangerSemanticBrush"];
+            McpStatusText.Text = "MCP 离线";
+            McpFlyoutModeBadge.Text = "离线";
+            McpFlyoutLeaseText.Text = "端口监听未建立，详见运行日志。";
+            McpReleaseLeaseButton.IsEnabled = false;
+            return;
+        }
+
+        if (snap.LeaseActive)
+        {
+            var channelLabel = VM.Channels.FirstOrDefault(c =>
+                string.Equals(c.Id, snap.LeaseChannelId, StringComparison.OrdinalIgnoreCase))?.DisplayName
+                ?? snap.LeaseChannelId;
+            McpStatusDot.Fill = (Brush)resources["YomoriWarningBrush"];
+            McpStatusText.Text = $"MCP 接管中 ({snap.LeaseRemainingSeconds}s)";
+            McpFlyoutModeBadge.Text = "控制中";
+            McpFlyoutLeaseText.Text = $"正在接管「{channelLabel}」（剩余 {snap.LeaseRemainingSeconds}s）。如需手动操作可先释放租约。";
+            McpReleaseLeaseButton.IsEnabled = true;
+            return;
+        }
+
+        McpReleaseLeaseButton.IsEnabled = false;
+        if (snap.InputTokenConfigured)
+        {
+            McpStatusDot.Fill = (Brush)resources["YomoriUiAccentBrush"];
+            McpStatusText.Text = "MCP";
+            McpFlyoutModeBadge.Text = "可读写";
+            McpFlyoutLeaseText.Text = "服务在线，当前无活动控制租约。";
+        }
+        else
+        {
+            McpStatusDot.Fill = (Brush)resources["YomoriSuccessBrush"];
+            McpStatusText.Text = "MCP";
+            McpFlyoutModeBadge.Text = "只读";
+            McpFlyoutLeaseText.Text = "仅开放状态与内嵌画面只读观察。";
+        }
+    }
+
+    private void OnMcpFlyoutOpened(object sender, object e) => RefreshMcpStatusUi();
+
+    private void OnCopyMcpEndpointClicked(object sender, RoutedEventArgs e)
+    {
+        var server = _mcpServer ?? App.McpServer;
+        if (server is null) return;
+        var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        pkg.SetText(server.Endpoint);
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+    }
+
+    private async void OnReleaseMcpLeaseClicked(object sender, RoutedEventArgs e)
+    {
+        var server = _mcpServer ?? App.McpServer;
+        if (server is null) return;
+        await server.ForceReleaseLeaseFromUiAsync();
+        RefreshMcpStatusUi();
     }
 
     /// <summary>P1-A：任务页失败 InfoBar 的「展开状态栏」动作（仅用户点击路径）。</summary>

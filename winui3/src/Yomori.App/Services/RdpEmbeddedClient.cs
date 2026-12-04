@@ -106,6 +106,17 @@ namespace Yomori.Services
 
         /// <summary>抓帧复用缓冲（避免每帧分配 8MB 触发 GC）。长度 ≥ 最近一帧的 stride*height。</summary>
         private byte[] _frameBuffer = Array.Empty<byte>();
+        private long _frameSequence;
+        private long _lastFrameTimestampMs;
+
+        /// <summary>本会话自连接以来原生层实际送达的新帧序号（单调递增，0 = 尚未收到任何帧）。</summary>
+        public long FrameSequence => System.Threading.Interlocked.Read(ref _frameSequence);
+
+        /// <summary>最近一帧由原生层送达时的 Unix 毫秒时间戳（无新帧到达时保持不变，用于陈旧帧检测）。</summary>
+        public long LastFrameTimestampMs => System.Threading.Volatile.Read(ref _lastFrameTimestampMs);
+
+        /// <summary>综合本会话消费者与进程级暂停标志后，当前解码是否实际处于暂停态。</summary>
+        public bool IsEffectivelyDecodePaused => DecodePausedFlag() == "1";
 
         // ---- 归因计数（只加计数，不改变行为）----
         // 用途：分清「托管帧缓冲常驻」与「native/解码表面」各占多少；配合每分钟 [memory] 行判断
@@ -183,6 +194,8 @@ namespace Yomori.Services
                 }
                 if (!_completion.Task.IsCompleted) { return false; }
                 _disconnectRequested = false;
+                System.Threading.Interlocked.Exchange(ref _frameSequence, 0);
+                System.Threading.Volatile.Write(ref _lastFrameTimestampMs, 0);
                 _completion = new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
                 _callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(this);
                 _state = next;
@@ -231,7 +244,11 @@ namespace Yomori.Services
                 Connected?.Invoke(this, (session, w, h));
             };
             _onFrameReady = (user, session, w, h, stride) =>
+            {
+                System.Threading.Interlocked.Increment(ref _frameSequence);
+                System.Threading.Volatile.Write(ref _lastFrameTimestampMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 FrameArrived?.Invoke(this, new RdpFrameEventArgs { Session = session, Width = w, Height = h, Stride = stride });
+            };
             _onResize = (user, session, w, h) =>
                 DesktopResized?.Invoke(this, (session, w, h));
             _onDisconnected = (user, session, reason, detail) =>
@@ -674,6 +691,34 @@ namespace Yomori.Services
         /// <summary>注入鼠标事件（flags 取 YcnPtrFlags）。</summary>
         public bool SendMouse(uint flags, ushort x, ushort y)
             => RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y) == 0;
+
+        /// <summary>等待原生事件循环将指针/滚轮事件交给 FreeRDP 发送（不代表远端游戏已响应），绝不静默退回仅入队模式。</summary>
+        public async System.Threading.Tasks.Task<bool> SendMouseDispatchedAsync(uint flags, ushort x, ushort y)
+        {
+            var session = _session;
+            if (session <= 0) return false;
+            try
+            {
+                if (RdpNativeInterop.ycn_rdp_send_mouse_tracked(session, flags, x, y, out var ticket) != 0)
+                    return false;
+                var deadline = Environment.TickCount64 + 2500;
+                while (Environment.TickCount64 < deadline)
+                {
+                    if (RdpNativeInterop.ycn_rdp_mouse_receipt(session, ticket, out var outcome) != 0)
+                        return false;
+                    if (outcome != 0) return outcome == 1;
+                    await System.Threading.Tasks.Task.Delay(5).ConfigureAwait(false);
+                }
+                // 按键抬起回执超时时，仍在原会话补发一次非跟踪抬起兜底，防止鼠标左键悬空卡按。
+                if (flags == YcnPointerFlags.Button1)
+                    RdpNativeInterop.ycn_rdp_send_mouse(session, flags, x, y);
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                throw new NotSupportedException("Native DLL lacks tracked mouse dispatch; update the matching runtime.");
+            }
+        }
 
         /// <summary>注入键盘事件（VSC 扫描码；扩展键如方向键/Right Ctrl 传 extended=true）。</summary>
         public bool SendKey(bool down, bool extended, ushort scancode) => SendKeyRc(down, extended, scancode) == 0;

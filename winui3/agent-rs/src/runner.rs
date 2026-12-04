@@ -789,8 +789,19 @@ impl Runner {
             self.log(&format!("启动参数：{}", task.args.trim()));
         }
 
-        let monitor_spec = monitor::build(task);
-        let fire_and_continue = wait_mode::normalize(&task.wait_mode) == wait_mode::FIRE_AND_CONTINUE;
+        let normalized_wait = wait_mode::normalize(&task.wait_mode);
+        let check_exit_code = normalized_wait == wait_mode::EXIT_CODE;
+        let fire_and_continue = normalized_wait == wait_mode::FIRE_AND_CONTINUE;
+        let monitor_spec = if check_exit_code {
+            MonitorSpec {
+                kind: monitor::MonitorKind::Direct,
+                label: "直接启动进程（按退出码）",
+                keywords: Vec::new(),
+                source: "exit_code",
+            }
+        } else {
+            monitor::build(task)
+        };
 
         if fire_and_continue {
             self.log("等待模式：启动后不等待；此任务启动成功后会立即进入后续任务。");
@@ -876,7 +887,7 @@ impl Runner {
 
         let started = Instant::now();
 
-        if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec) {
+        if !check_exit_code && !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec) {
             if self.stop.is_stopped() {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
@@ -978,6 +989,12 @@ impl Runner {
                 monitor::MonitorKind::Direct => {
                     if let Some(code) = exit_code {
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), started.elapsed().as_millis() as u64);
+                        if check_exit_code && code != 0 {
+                            let status = format!("异常结束，退出码：{code}");
+                            self.mark_task_error(&format!("任务「{name}」{status}"));
+                            return self.finish_task_with_log(
+                                task, pid, &name, index, total, started, &status, true);
+                        }
                         return self.finish_task_with_log(
                             task, pid, &name, index, total, started,
                             &format!("正常结束，退出码：{code}"), false);

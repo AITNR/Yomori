@@ -103,6 +103,8 @@ typedef struct
 	uint32_t flags;
 	uint16_t x;
 	uint16_t y;
+	uint64_t receipt_id; /* 0 for legacy/UI events */
+	ULONGLONG expires_at; /* release events must not expire */
 } YcnMouseReq;
 
 typedef struct
@@ -110,9 +112,17 @@ typedef struct
 	int down;
 	int extended;
 	uint16_t scancode;
+	uint64_t receipt_id;
+	ULONGLONG expires_at;
 } YcnKeyReq;
 
 #define YCN_INPUT_QUEUE_CAP 64
+
+typedef struct { uint64_t id; int outcome; } YcnMouseReceipt;
+typedef struct { uint64_t id; int outcome; int down; } YcnKeyReceipt;
+/* Process-wide IDs prevent a reconnect from aliasing an old receipt. g_lock protected. */
+static uint64_t g_mouse_receipt_next = 0;
+static uint64_t g_key_receipt_next = 0;
 
 typedef struct
 {
@@ -122,6 +132,7 @@ typedef struct
 	freerdp* instance;
 	HANDLE thread;
 	HANDLE stop_event;
+	HANDLE key_event; /* auto-reset; tracked keyboard input wakes the RDP thread */
 	volatile LONG state;      /* YcnState */
 	volatile LONG disconnected_reported; /* on_disconnected 恰好一次 */
 	volatile LONG abort_in_progress; /* CONNECTING abort protects context lifetime */
@@ -155,7 +166,9 @@ typedef struct
 	YcnMouseReq mouse_q[YCN_INPUT_QUEUE_CAP];
 	int mouse_head;
 	int mouse_tail;
+	YcnMouseReceipt mouse_receipts[YCN_INPUT_QUEUE_CAP];
 	YcnKeyReq key_q[YCN_INPUT_QUEUE_CAP];
+	YcnKeyReceipt key_receipts[YCN_INPUT_QUEUE_CAP];
 	int key_head;
 	int key_tail;
 	/* 待同步的键盘 toggle 状态（KBD_SYNC_* 位掩码）。
@@ -602,6 +615,8 @@ static void ycn_abandon_connect(YcnSession* s, freerdp* instance, HANDLE stop_ev
 		CloseHandle(thread);
 	if (stop_event)
 		CloseHandle(stop_event);
+	if (s->key_event)
+		CloseHandle(s->key_event);
 	if (instance)
 	{
 		if (instance->context)
@@ -617,6 +632,7 @@ static void ycn_abandon_connect(YcnSession* s, freerdp* instance, HANDLE stop_ev
 	s->instance = NULL;
 	s->thread = NULL;
 	s->stop_event = NULL;
+	s->key_event = NULL;
 	s->cb.on_connected = NULL;
 	s->cb.on_frame_ready = NULL;
 	s->cb.on_desktop_resize = NULL;
@@ -3031,6 +3047,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 	freerdp* instance = NULL;
 	HANDLE thread_handle = NULL;
 	HANDLE stop_event = NULL;
+	HANDLE key_event = NULL;
 	ycn_rdp_callbacks callbacks;
 	void* callback_user = NULL;
 	int callback_id = 0;
@@ -3082,10 +3099,14 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
+			const DWORD transport_count = count;
 			if (count < 64)
 				handles[count++] = s->stop_event;
+			if (count < 64)
+				handles[count++] = s->key_event;
 
-			DWORD st = WaitForMultipleObjects(count, handles, FALSE, 500);
+			/* In the unlikely full-handle case, poll the input queue more often. */
+			DWORD st = WaitForMultipleObjects(count, handles, FALSE, transport_count >= 63 ? 15 : 500);
 			if (st == WAIT_FAILED)
 			{
 				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "WaitForMultipleObjects failed");
@@ -3093,6 +3114,9 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
+
+			if (InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_STOPPING)
+				break;
 
 			/* A full refresh is not guaranteed to contain an IDR. Bound recovery
 			 * even when the server stops sending packets, rather than retaining
@@ -3150,22 +3174,50 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				}
 				if (have_m)
 				{
-					BOOL sent = freerdp_input_send_mouse_event(instance->context->input, m.flags, m.x, m.y);
-					WLog_DBG(TAG, "input drain: mouse sent=%d flags=0x%04X", sent, m.flags);
-					if (!sent)
-						WLog_WARN(TAG, "input drain: mouse NOT sent (回调未注册或队列状态异常)");
+					BOOL sent = FALSE;
+					if (!m.receipt_id || !m.expires_at || GetTickCount64() < m.expires_at)
+						sent = freerdp_input_send_mouse_event(instance->context->input, m.flags, m.x, m.y);
+					if (m.receipt_id)
+					{
+						EnterCriticalSection(&g_lock);
+						YcnMouseReceipt* receipt = &s->mouse_receipts[m.receipt_id % YCN_INPUT_QUEUE_CAP];
+						if (receipt->id == m.receipt_id) receipt->outcome = sent ? 1 : 2;
+						LeaveCriticalSection(&g_lock);
+						WLog_INFO(TAG, "mouse receipt: id=%llu sent=%d flags=0x%04X", (unsigned long long)m.receipt_id, sent, m.flags);
+					}
+					if (!sent) WLog_WARN(TAG, "input drain: mouse NOT sent or expired");
 				}
 				if (have_k)
 				{
 					UINT32 rdp_scancode = MAKE_RDP_SCANCODE(k.scancode, k.extended ? TRUE : FALSE);
-					freerdp_input_send_keyboard_event_ex(instance->context->input,
-					                                     k.down ? TRUE : FALSE, TRUE, rdp_scancode);
+					BOOL sent = FALSE;
+				BOOL dispatch = TRUE;
+				if (k.receipt_id)
+				{
+					EnterCriticalSection(&g_lock);
+					YcnKeyReceipt* receipt = &s->key_receipts[k.receipt_id % YCN_INPUT_QUEUE_CAP];
+					dispatch = receipt->id == k.receipt_id && receipt->outcome == 0 &&
+					           (!k.expires_at || GetTickCount64() < k.expires_at);
+					if (dispatch) receipt->outcome = 3; /* claimed by this thread */
+					else if (receipt->id == k.receipt_id) receipt->outcome = 2;
+					LeaveCriticalSection(&g_lock);
+				}
+				if (dispatch)
+					sent = freerdp_input_send_keyboard_event_ex(instance->context->input,
+					                                           k.down ? TRUE : FALSE, TRUE, rdp_scancode);
+				if (dispatch && k.receipt_id)
+				{
+					EnterCriticalSection(&g_lock);
+					YcnKeyReceipt* receipt = &s->key_receipts[k.receipt_id % YCN_INPUT_QUEUE_CAP];
+					if (receipt->id == k.receipt_id) receipt->outcome = sent ? 1 : 2;
+					LeaveCriticalSection(&g_lock);
+					}
 				}
 				if (!have_m && !have_k && !have_sync)
 					break;
 			}
 
-			if (!freerdp_check_event_handles(instance->context))
+			if (st < WAIT_OBJECT_0 + transport_count && !freerdp_check_event_handles(instance->context))
 			{
 				UINT32 err = freerdp_get_last_error(instance->context);
 				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "transport: %s (0x%08X)",
@@ -3199,8 +3251,6 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				set_session_error(s, "refresh-rect %ux%u sent=%d", desktop_w, desktop_h, (int)sent);
 			}
 
-			/* 停止信号：stop_event 已在句柄数组里，被触发时上面 WaitFor 返回后
-			 * 本拍 check 照常跑一次，下一拍循环条件退出 */
 		}
 	}
 	InterlockedExchange(&s->connect_in_progress, 0);
@@ -3276,6 +3326,7 @@ teardown:
 	EnterCriticalSection(&g_lock);
 	thread_handle = s->thread;
 	stop_event = s->stop_event;
+	key_event = s->key_event;
 	s->instance = NULL;
 	s->frame_width = 0;
 	s->frame_height = 0;
@@ -3283,6 +3334,7 @@ teardown:
 	s->frame_capacity = 0;
 	s->thread = NULL;
 	s->stop_event = NULL;
+	s->key_event = NULL;
 	{
 		int k;
 		for (k = 0; k < YCN_RDPSND_SLOTS; k++)
@@ -3307,6 +3359,8 @@ teardown:
 
 	if (stop_event)
 		CloseHandle(stop_event);
+	if (key_event)
+		CloseHandle(key_event);
 	if (thread_handle)
 		CloseHandle(thread_handle);
 
@@ -3517,6 +3571,14 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	{
 		set_session_error(s, "CreateEvent 失败");
 		ycn_abandon_connect(s, instance, NULL, NULL);
+		return YCN_ERR_NO_MEMORY;
+	}
+
+	s->key_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!s->key_event)
+	{
+		set_session_error(s, "Keyboard wake event creation failed");
+		ycn_abandon_connect(s, instance, s->stop_event, NULL);
 		return YCN_ERR_NO_MEMORY;
 	}
 
@@ -3766,7 +3828,7 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 			uint32_t tailFlags = s->mouse_q[tail].flags;
 			/* 仅当新旧 flags 完全相同且是移动类（含 MOVE 位、非按下）时覆盖队尾。
 			 * 拖拽 MOVE(0x1800) 也合并（RDP 语义允许丢中间点）；滚轮/按下/释放不动 */
-			if (tailFlags == flags && (flags & 0x0800u) != 0 && (flags & 0x8000u) == 0)
+			if (!s->mouse_q[tail].receipt_id && tailFlags == flags && (flags & 0x0800u) != 0 && (flags & 0x8000u) == 0)
 			{
 				s->mouse_q[tail].x = x;
 				s->mouse_q[tail].y = y;
@@ -3777,11 +3839,64 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 		s->mouse_q[s->mouse_head].flags = flags;
 		s->mouse_q[s->mouse_head].x = x;
 		s->mouse_q[s->mouse_head].y = y;
+		s->mouse_q[s->mouse_head].receipt_id = 0;
+		s->mouse_q[s->mouse_head].expires_at = 0;
 		s->mouse_head = next;
 		rc = YCN_OK;
 	}
 	LeaveCriticalSection(&g_lock);
 	return rc;
+}
+
+static int ycn_is_valid_tracked_mouse_flags(uint32_t flags)
+{
+	if (flags == 0x0800u || flags == 0x9000u || flags == 0x1800u || flags == 0x1000u)
+		return 1;
+	/* Vertical wheel: PTR_FLAGS_WHEEL(0x0200), optional PTR_FLAGS_WHEEL_NEGATIVE(0x0100),
+	 * and non-zero 8-bit rotation units (1..0xFF). */
+	if ((flags & ~0x03FFu) == 0u && (flags & 0x0200u) != 0u && (flags & 0x00FFu) != 0u)
+		return 1;
+	return 0;
+}
+
+/* Additive ABI: queue admission is distinct from FreeRDP dispatch. Never call from a callback. */
+YCN_API int ycn_rdp_send_mouse_tracked(int session, uint32_t flags, uint16_t x, uint16_t y, uint64_t* ticket)
+{
+	if (!ticket || !ycn_is_valid_tracked_mouse_flags(flags)) return YCN_ERR_INVALID_ARG;
+	*ticket = 0;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (!s || s->state != YCN_STATE_RUNNING) { LeaveCriticalSection(&g_lock); return YCN_ERR_NOT_CONNECTED; }
+	int next = (s->mouse_head + 1) % YCN_INPUT_QUEUE_CAP;
+	if (next == s->mouse_tail || g_mouse_receipt_next == UINT64_MAX || (s->key_event && !SetEvent(s->key_event)))
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_NOT_CONNECTED;
+	}
+	uint64_t id = ++g_mouse_receipt_next;
+	YcnMouseReq* request = &s->mouse_q[s->mouse_head];
+	request->flags = flags; request->x = x; request->y = y; request->receipt_id = id;
+	request->expires_at = flags == 0x1000u ? 0 : GetTickCount64() + 2000;
+	s->mouse_receipts[id % YCN_INPUT_QUEUE_CAP].id = id;
+	s->mouse_receipts[id % YCN_INPUT_QUEUE_CAP].outcome = 0;
+	s->mouse_head = next; *ticket = id;
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
+}
+
+/* outcome: 0 pending, 1 FreeRDP accepted dispatch, 2 failed/expired. Not a game acknowledgement. */
+YCN_API int ycn_rdp_mouse_receipt(int session, uint64_t ticket, int* outcome)
+{
+	if (!ticket || !outcome) return YCN_ERR_INVALID_ARG;
+	*outcome = 0;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (!s) { LeaveCriticalSection(&g_lock); return YCN_ERR_SESSION_NOT_FOUND; }
+	YcnMouseReceipt* receipt = &s->mouse_receipts[ticket % YCN_INPUT_QUEUE_CAP];
+	if (receipt->id != ticket) { LeaveCriticalSection(&g_lock); return YCN_ERR_INVALID_ARG; }
+	*outcome = receipt->outcome;
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
 }
 
 YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scancode)
@@ -3803,7 +3918,8 @@ YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scanc
 	/* 只入队（extended 位在事件循环线程经 MAKE_RDP_SCANCODE 编码） */
 	{
 		int next = (s->key_head + 1) % YCN_INPUT_QUEUE_CAP;
-		if (next == s->key_tail)
+		/* Leave one slot for the tracked MCP key-up even during UI traffic. */
+		if (next == s->key_tail || (next + 1) % YCN_INPUT_QUEUE_CAP == s->key_tail)
 		{
 			LeaveCriticalSection(&g_lock);
 			return YCN_ERR_NOT_CONNECTED; /* 队列满：丢键 */
@@ -3811,11 +3927,88 @@ YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scanc
 		s->key_q[s->key_head].down = down;
 		s->key_q[s->key_head].extended = extended;
 		s->key_q[s->key_head].scancode = scancode;
+		s->key_q[s->key_head].receipt_id = 0;
+		s->key_q[s->key_head].expires_at = 0;
 		s->key_head = next;
 		rc = YCN_OK;
 	}
 	LeaveCriticalSection(&g_lock);
 	return rc;
+}
+
+YCN_API int ycn_rdp_send_key_tracked(int session, int down, int extended, uint16_t scancode, uint64_t* ticket)
+{
+	if (!ticket || !scancode || (down != 0 && down != 1) || (extended != 0 && extended != 1))
+		return YCN_ERR_INVALID_ARG;
+	*ticket = 0;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (!s || s->state != YCN_STATE_RUNNING || g_key_receipt_next == UINT64_MAX)
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_NOT_CONNECTED;
+	}
+	int next = (s->key_head + 1) % YCN_INPUT_QUEUE_CAP;
+	uint64_t id = g_key_receipt_next + 1;
+	YcnKeyReceipt* receipt = &s->key_receipts[id % YCN_INPUT_QUEUE_CAP];
+	if (next == s->key_tail || (down && (next + 1) % YCN_INPUT_QUEUE_CAP == s->key_tail) ||
+	    (receipt->id && (receipt->outcome == 0 || receipt->outcome == 3)) || !SetEvent(s->key_event))
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_NOT_CONNECTED;
+	}
+	g_key_receipt_next = id;
+	YcnKeyReq* request = &s->key_q[s->key_head];
+	request->down = down;
+	request->extended = extended;
+	request->scancode = scancode;
+	request->receipt_id = id;
+	request->expires_at = down ? GetTickCount64() + 2000 : 0;
+	receipt->id = id;
+	receipt->outcome = 0;
+	receipt->down = down;
+	s->key_head = next;
+	*ticket = id;
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
+}
+
+YCN_API int ycn_rdp_key_receipt(int session, uint64_t ticket, int* outcome)
+{
+	if (!ticket || !outcome) return YCN_ERR_INVALID_ARG;
+	*outcome = 0;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (!s) { LeaveCriticalSection(&g_lock); return YCN_ERR_SESSION_NOT_FOUND; }
+	YcnKeyReceipt* receipt = &s->key_receipts[ticket % YCN_INPUT_QUEUE_CAP];
+	if (receipt->id != ticket) { LeaveCriticalSection(&g_lock); return YCN_ERR_INVALID_ARG; }
+	*outcome = receipt->outcome == 1 || receipt->outcome == 2 ? receipt->outcome :
+	           (s->state == YCN_STATE_RUNNING ? 0 : 2);
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
+}
+
+/* Only cancels a pending down. A claimed event may already be in the transport. */
+YCN_API int ycn_rdp_cancel_key_down(int session, uint64_t ticket)
+{
+	if (!ticket) return YCN_ERR_INVALID_ARG;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (!s) { LeaveCriticalSection(&g_lock); return YCN_ERR_SESSION_NOT_FOUND; }
+	YcnKeyReceipt* receipt = &s->key_receipts[ticket % YCN_INPUT_QUEUE_CAP];
+	if (receipt->id != ticket || !receipt->down || receipt->outcome != 0)
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_INVALID_ARG;
+	}
+	receipt->outcome = 2;
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
+}
+
+YCN_API uint32_t ycn_rdp_key_tracking_api_version(void)
+{
+	return 1;
 }
 
 /* 同步键盘 toggle 状态（NumLock / CapsLock / ScrollLock）到服务器。

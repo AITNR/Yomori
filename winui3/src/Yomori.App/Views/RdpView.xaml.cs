@@ -50,22 +50,49 @@ namespace Yomori.Views
         /// 只停呈现能省下的不到两成。不可见时整帧丢弃（见 SuspendAllForHiddenWindow）。</para>
         /// </summary>
         private static volatile bool s_windowOccluded;
+        private static int s_backgroundDecodeConsumers;
+
+        /// <summary>主窗口当前是否最小化或收进托盘。</summary>
+        public static bool IsWindowOccluded => s_windowOccluded;
 
         /// <summary>本实例上次 tick 时是否被窗口可见性挡住；恢复后要补一帧。</summary>
         private bool _resumeNeedsFirstFrame;
 
-        /// <summary>主窗口隐藏/最小化：暂停所有画面的抓帧、呈现与解码。</summary>
+        /// <summary>主窗口隐藏/最小化：暂停 UI 呈现，并在无后台观察/控制消费者时暂停全局解码。</summary>
         public static void SuspendAllForHiddenWindow()
         {
             s_windowOccluded = true;
-            SetDecodePaused(true);
+            SyncGlobalDecodePause();
         }
 
         /// <summary>主窗口恢复可见：恢复解码并允许各画面继续呈现（下一拍自行补首帧）。</summary>
         public static void ResumeAllForHiddenWindow()
         {
             s_windowOccluded = false;
-            SetDecodePaused(false);
+            SyncGlobalDecodePause();
+        }
+
+        /// <summary>后台消费者（如活跃 MCP 观察/输入租约）请求在窗口最小化期间保持原生解码不断帧。</summary>
+        public static void AddBackgroundDecodeConsumer()
+        {
+            System.Threading.Interlocked.Increment(ref s_backgroundDecodeConsumers);
+            SyncGlobalDecodePause();
+        }
+
+        /// <summary>释放后台解码保活请求；若此时窗口仍最小化且无其他后台消费者，自动恢复暂停解码。</summary>
+        public static void RemoveBackgroundDecodeConsumer()
+        {
+            if (System.Threading.Interlocked.Decrement(ref s_backgroundDecodeConsumers) < 0)
+            {
+                System.Threading.Interlocked.Exchange(ref s_backgroundDecodeConsumers, 0);
+            }
+            SyncGlobalDecodePause();
+        }
+
+        private static void SyncGlobalDecodePause()
+        {
+            var shouldPause = s_windowOccluded && System.Threading.Volatile.Read(ref s_backgroundDecodeConsumers) <= 0;
+            SetDecodePaused(shouldPause);
         }
 
         /// <summary>
