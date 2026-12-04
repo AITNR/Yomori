@@ -2326,9 +2326,9 @@ public sealed partial class RdpMultiViewPage : Page
             //   Window  = 控件窗口的屏幕矩形（PrintWindow 抓的是这个尺寸，用来对齐）
             //   Content = 其中「远端桌面内容」的那块（16:9 等比，裁帧用这个）
             var bounds = Rectangle.Empty;
-            foreach (var (_, _, _, window) in cells)
+            foreach (var (_, _, _, controlRect) in cells)
             {
-                bounds = bounds.IsEmpty ? window : Rectangle.Union(bounds, window);
+                bounds = bounds.IsEmpty ? controlRect : Rectangle.Union(bounds, controlRect);
             }
 
             if (bounds.Width <= 0 || bounds.Height <= 0)
