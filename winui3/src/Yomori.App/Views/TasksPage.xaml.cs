@@ -636,7 +636,7 @@ public sealed partial class TasksPage : Page
 
     private async void OnBrowseSubtaskScript(object sender, RoutedEventArgs e)
     {
-        if (_editingSubtaskDraft is null)
+        if (_editingSubtaskDraft is not { } draft)
         {
             return;
         }
@@ -647,15 +647,18 @@ public sealed partial class TasksPage : Page
             ("脚本文件", ".cmd"),
             ("脚本文件", ".py"),
             ("所有文件", "."));
-        if (string.IsNullOrEmpty(path) || _editingSubtaskDraft is null)
+
+        // 选文件期间草稿可能已被关闭、或换成了另一条子任务：认准同一个对象再写。
+        // 跨 await 直接读字段会把路径写到别的子任务上（也可能撞空引用）。
+        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft))
         {
             return;
         }
 
-        _editingSubtaskDraft.ScriptPath = path;
-        if (string.IsNullOrWhiteSpace(_editingSubtaskDraft.Name))
+        draft.ScriptPath = path;
+        if (string.IsNullOrWhiteSpace(draft.Name))
         {
-            _editingSubtaskDraft.Name = Path.GetFileNameWithoutExtension(path);
+            draft.Name = Path.GetFileNameWithoutExtension(path);
         }
         CommitSubtaskEditor();
     }
@@ -3805,7 +3808,7 @@ public sealed partial class TasksPage : Page
 
     private async void OnBrowseScript(object sender, RoutedEventArgs e)
     {
-        if (VM.SelectedTask is null)
+        if (VM.SelectedTask is not { } task)
         {
             return;
         }
@@ -3817,16 +3820,18 @@ public sealed partial class TasksPage : Page
             ("脚本文件", ".py"),
             ("所有文件", "."));
 
-        if (string.IsNullOrEmpty(path))
+        // 选文件期间用户可能切走、删掉或新建了任务：认准同一个对象再写，
+        // 否则脚本路径与自动生成的任务名会落到相邻那一条上。
+        if (string.IsNullOrEmpty(path) || !ReferenceEquals(VM.SelectedTask, task))
         {
             return;
         }
 
-        VM.SelectedTask.ScriptPath = path;
+        task.ScriptPath = path;
 
-        if (string.IsNullOrWhiteSpace(VM.SelectedTask.Name) || VM.SelectedTask.Name.StartsWith("新任务", StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(task.Name) || task.Name.StartsWith("新任务", StringComparison.Ordinal))
         {
-            VM.SelectedTask.Name = Path.GetFileNameWithoutExtension(path);
+            task.Name = Path.GetFileNameWithoutExtension(path);
         }
 
         // 选了新脚本 = 候选集可能整个换掉：重新识别、换 ItemsSource、回填文本，

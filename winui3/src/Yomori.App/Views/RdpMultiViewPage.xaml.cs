@@ -2042,12 +2042,33 @@ public sealed partial class RdpMultiViewPage : Page
         // 每条各问一次的话，用户会连着看到 N 个同样的对话框。
         await VM.ConfirmSingleSessionBeforeConnectAsync($"「连接全部通道」（{pending.Count} 条）");
 
-        foreach (var id in pending)
+        // 建连会改会话集合与一堆绑定属性，必须在 UI 线程上跑：
+        // 本工程界面线程没有 SynchronizationContext，续体可能落在线程池。
+        void ConnectAll()
         {
-            VM.ConnectChannelSurfaceNow(id);
+            try
+            {
+                foreach (var id in pending)
+                {
+                    VM.ConnectChannelSurfaceNow(id);
+                }
+
+                VM.AppendLog($"[汇总] 正在为 {pending.Count} 条通道建立内嵌画面连接…");
+            }
+            catch (Exception ex)
+            {
+                // async void 接不住异常，漏出去就是掀进程
+                AppPaths.WriteStartupError(ex);
+            }
         }
 
-        VM.AppendLog($"[汇总] 正在为 {pending.Count} 条通道建立内嵌画面连接…");
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            ConnectAll();
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(ConnectAll);
     }
 
     private void OnCellConnect(object? sender, string channelId)

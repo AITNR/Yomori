@@ -174,6 +174,15 @@ public static class DialogHelper
     /// 唯一允许打开 ContentDialog 的入口：补 XamlRoot → 排队 → 显示 → 吞异常。
     /// 调用方拿到的永远是结果（失败时是 <see cref="ContentDialogResult.None"/>），不会拿到异常。
     /// </summary>
+    /// <remarks>
+    /// <para>【结果必须在 UI 线程上交付】只有"关掉对话框"这一步天然在 UI 线程，<c>await dialog.ShowAsync()</c>
+    /// 的续体落在线程池（本工程界面线程没有 SynchronizationContext），于是**方法的 Task 在线程池上完成**，
+    /// 调用方的 <c>await ShowAsync(...)</c> 也跟着在线程池上继续 —— 下一句写控件就是 0x8001010E。</para>
+    /// <para>2026-12-04 的致命崩溃正是这条链（<c>OnShuffleWallpaperClicked → ShowWallpaperToast
+    /// → InfoBar.set_Message</c>）；另外三处（指定 INI 读 <c>box.Text</c>、诊断弹窗读剪贴板、
+    /// 清空通知写侧栏）也是同一个形状。选择器那条路早就用 <see cref="ReturnToUiThreadAsync{T}"/>
+    /// 收口了，对话框这条路当时漏了 —— 护栏只护一半最坑，这里补齐。</para>
+    /// </remarks>
     public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
     {
         if (dialog.XamlRoot is null && App.MainWindow?.Content?.XamlRoot is { } root)
@@ -191,6 +200,7 @@ public static class DialogHelper
 
         // 原生子窗口（mstscax 宿主）恒在 XAML 之上，不先藏起来对话框会被画面压住。
         // 嵌套弹窗由闸门自己按引用计数处理。
+        ContentDialogResult result;
         MstscaxVisibilityGate.Enter();
         try
         {
@@ -198,18 +208,25 @@ public static class DialogHelper
             // SynchronizationContext，await 之后的续体不保证回界面线程，
             // 而 ContentDialog.ShowAsync() 必须在界面线程调用 —— 否则异常被下面吞掉、
             // 返回 None，表现就是「点确认后没反应」。连续弹窗的间隔由调用方负责。
-            return await dialog.ShowAsync();
+            result = await dialog.ShowAsync();
         }
         catch (Exception ex)
         {
             // 关键：吞掉。调用方多是 fire-and-forget，抛出去就是未观察异常 = 崩溃。
             AppPaths.WriteStartupError(ex);
-            return ContentDialogResult.None;
+            result = ContentDialogResult.None;
         }
         finally
         {
             MstscaxVisibilityGate.Exit();
+            // 闸门先放：下一个排队的对话框可以立刻进来，别等调用方跑完
             Gate.Release();
         }
+
+        // 收口：让本方法的 Task 在 UI 线程上完成，调用方的续体才会回到界面线程。
+        // 拿不到窗口（正在退出）就按原线程交付，宁可冒险也不让调用方永远挂着。
+        return App.MainWindow is { } window
+            ? await ReturnToUiThreadAsync(window, result)
+            : result;
     }
 }

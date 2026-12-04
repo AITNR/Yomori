@@ -72,6 +72,11 @@ public sealed class AsyncRelayCommand : ICommand
             //    这里是全项目所有异步命令的统一出口，异常必须就地接住并落盘：
             //    让用户看到一次操作没成功，远好过整个程序静默退出。
             CrashLog.WriteManaged("异步命令执行失败", ex);
+
+            // 落盘只解决"查得到"，用户眼前还得有个交代 —— 通知投递内部会切回 UI 线程。
+            // 通知不可用（未注册/被关掉）时 Show 返回 false，此时至少日志里还有记录。
+            var detail = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
+            NotificationService.Show("操作没完成", detail);
         }
         finally
         {
@@ -80,5 +85,27 @@ public sealed class AsyncRelayCommand : ICommand
         }
     }
 
-    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+    /// <summary>
+    /// 通知界面重查 <see cref="CanExecute"/>。
+    /// <para>不能直接 <c>Invoke</c>：<see cref="Execute"/> 的续体落在线程池（本工程界面线程没有
+    /// SynchronizationContext），XAML 收到事件后会当场调 <c>CanExecute</c> 并刷新命令状态 ——
+    /// 在非 UI 线程上做这件事同样是 0x8001010E。所以这里统一切回 UI 线程再抛。</para>
+    /// </summary>
+    public void RaiseCanExecuteChanged()
+    {
+        var handler = CanExecuteChanged;
+        if (handler is null)
+        {
+            return;
+        }
+
+        var queue = App.MainWindow?.DispatcherQueue;
+        if (queue is not null && !queue.HasThreadAccess)
+        {
+            queue.TryEnqueue(() => handler(this, EventArgs.Empty));
+            return;
+        }
+
+        handler(this, EventArgs.Empty);
+    }
 }

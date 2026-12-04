@@ -3,6 +3,7 @@ using System;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
@@ -666,29 +667,41 @@ public sealed partial class HomePage : Page
         StageRestoreRandomItem.IsEnabled = pinned;
     }
 
-    private async void OnShuffleWallpaperClicked(object sender, RoutedEventArgs e)
-    {
-        if (App.MainWindow is not null)
-        {
-            await App.MainWindow.ShuffleWallpaperAsync();
-            ShowWallpaperToast("已切换全屏壁纸");
-        }
-    }
+    private async void OnShuffleWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await RunWallpaperCommandAsync(
+            () => App.MainWindow?.ShuffleWallpaperAsync() ?? Task.CompletedTask,
+            "已切换全屏壁纸");
 
-    private async void OnPinWallpaperClicked(object sender, RoutedEventArgs e)
-    {
-        if (App.MainWindow is not null)
-        {
-            await App.MainWindow.PickPinnedWallpaperAsync();
-        }
-    }
+    private async void OnPinWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await RunWallpaperCommandAsync(
+            () => App.MainWindow?.PickPinnedWallpaperAsync() ?? Task.CompletedTask,
+            toast: null);
 
-    private async void OnRestoreRandomWallpaperClicked(object sender, RoutedEventArgs e)
+    private async void OnRestoreRandomWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await RunWallpaperCommandAsync(
+            () => App.MainWindow?.RestoreRandomWallpaperAsync() ?? Task.CompletedTask,
+            "已恢复随机壁纸轮换");
+
+    /// <summary>
+    /// 壁纸命令的统一出口。
+    /// <para>两个作用：① 异常就地收口 —— 这几个都是 <c>async void</c>，漏出去就是未处理异常直接掀进程
+    /// （2026-12-04 实测：点「换一张随机壁纸」→ InfoBar 跨线程 → 0x8001010E → 0xE0434352）；
+    /// ② 提示由 <see cref="ShowWallpaperToast"/> 自己判断线程，调用方不必关心 await 之后落在哪。</para>
+    /// </summary>
+    private async Task RunWallpaperCommandAsync(Func<Task> command, string? toast)
     {
-        if (App.MainWindow is not null)
+        try
         {
-            await App.MainWindow.RestoreRandomWallpaperAsync();
-            ShowWallpaperToast("已恢复随机壁纸轮换");
+            await command();
+
+            if (toast is not null)
+            {
+                ShowWallpaperToast(toast);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppPaths.WriteStartupError(ex);
         }
     }
 
@@ -697,6 +710,14 @@ public sealed partial class HomePage : Page
 
     private void ShowWallpaperToast(string message)
     {
+        // 续体可能在非 UI 线程（本工程界面线程没有 SynchronizationContext）：
+        // InfoBar 是 DependencyObject，跨线程 set_Message 直接 0x8001010E。
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => ShowWallpaperToast(message));
+            return;
+        }
+
         _bannerNoticeTimer?.Stop();
         BannerNoticeBar.Message = message;
         BannerNoticeBar.IsOpen = true;
