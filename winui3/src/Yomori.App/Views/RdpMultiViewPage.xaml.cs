@@ -47,6 +47,12 @@ public sealed partial class RdpMultiViewPage : Page
 
     private readonly List<RdpSurfaceCell> _cells = new();
 
+    /// <summary>槽位号 → 格子。<see cref="_cells"/> 的顺序是控件创建顺序，不等于槽位。</summary>
+    private readonly List<RdpSurfaceCell> _slotCells = new();
+
+    /// <summary>格子 → 槽位号。格子跟着通道走之后，槽位与控件下标不再等价。</summary>
+    private readonly Dictionary<RdpSurfaceCell, int> _slotOf = new();
+
     private DispatcherQueueTimer? _refreshTimer;
 
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
@@ -530,13 +536,70 @@ public sealed partial class RdpMultiViewPage : Page
         _effectiveLayoutMode = mode;
         ApplyNarrowLayoutPolicy();
         _lastLayoutSignature = string.Empty;
-        _animateNextLayout = true;
-        LayoutSurfaces();
-        AnnounceLayout($"布局已切换为{LayoutModeLabel(mode)}");
+
+        // 换布局也走 FLIP：每格从旧形态插值到新形态，比整块淡入更能说明
+        // 「谁被挪到哪了」—— 从 2×2 切到主画面+缩略栏时尤其明显。
+        RelayoutWithFlip(announce: $"布局已切换为{LayoutModeLabel(mode)}");
         if (showNotice)
         {
             ShowLayoutNotice(LayoutModeLabel(mode));
         }
+    }
+
+    /// <summary>
+    /// 重排并播 FLIP 动画：先记每格旧矩形 → 重排 → 从旧矩形插值回新矩形。
+    ///
+    /// <para>原生宿主（mstscax）在动画期间要冻住，否则它会按新矩形立刻跳位，
+    /// 而 XAML 层还在动画，两层错位看起来像分裂。</para>
+    /// </summary>
+    private void RelayoutWithFlip(string? announce = null)
+    {
+        // 上一轮 FLIP 还没播完就又重排（连点布局 / 连按 Ctrl+方向键）：
+        // 先把旧动画停掉并复位变换，否则旧 board 的 Completed 会在新一轮中途
+        // 把 RenderTransform 清空，新动画当场定在半路。
+        CancelPromoteAnimation();
+
+        var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
+        if (freeze)
+        {
+            FreezeWithCache();
+        }
+
+        // 必须在复位之后再量旧矩形：RenderTransform 会算进 TransformToVisual，
+        // 带着上一次的位移去量，FLIP 的起点就是错的。
+        var before = CaptureCellBounds();
+
+        _promoteAnimating = true;
+        LayoutSurfaces();
+        SurfaceLayout.UpdateLayout();
+
+        PlayPromoteAnimation(before, freeze ? () => UnfreezeHosts() : (Action?)null);
+
+        if (announce is not null)
+        {
+            AnnounceLayout(announce);
+        }
+    }
+
+    /// <summary>停掉进行中的换主动画并把变换复位。</summary>
+    private void CancelPromoteAnimation()
+    {
+        if (_promoteBoard is Storyboard board)
+        {
+            _promoteBoard = null;
+            board.Stop();
+        }
+
+        foreach (var cell in _cells)
+        {
+            cell.RenderTransform = null;
+        }
+
+        _promoteAnimating = false;
+
+        // 上一轮是靠 Completed 解冻的；动画被中途掐断就不会有 Completed，
+        // 不在这里补一次，原生宿主会一直藏着（画面冻在缓存帧上）。
+        UnfreezeHosts();
     }
 
     private void ShowLayoutNotice(string label)
@@ -634,15 +697,6 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
-        if (freeze)
-        {
-            FreezeWithCache();
-        }
-
-        // 换主前记录每格的位置，后面做 FLIP。
-        var before = CaptureCellBounds();
-
         _previousMainChannel = VM.Config.Window.SurfaceMainChannel;
         VM.Config.Window.SurfaceMainChannel = channelId;
         try
@@ -654,17 +708,9 @@ public sealed partial class RdpMultiViewPage : Page
             // 落盘失败不影响本次切换的观感；下次启动退回旧主画面而已。
         }
 
-        _promoteAnimating = true;
+        // 重排 + FLIP 由 RelayoutWithFlip 统一处理（冻结、记录旧矩形、动画、解冻）。
         _lastLayoutSignature = string.Empty; // 强制重排
-        LayoutSurfaces();
-        SurfaceLayout.UpdateLayout();
-
-        PlayPromoteAnimation(before, freeze ? () => UnfreezeHosts() : (Action?)null);
-
-        if (announce)
-        {
-            AnnounceLayout($"已将{VM.ChannelDisplayName(channelId)}设为主画面");
-        }
+        RelayoutWithFlip(announce ? $"已将{VM.ChannelDisplayName(channelId)}设为主画面" : null);
 
         if (undoable)
         {
@@ -700,8 +746,13 @@ public sealed partial class RdpMultiViewPage : Page
     }
 
     /// <summary>
-    /// FLIP 动画：把每格从旧位置平移回新位置（先瞬移到旧位置，再动画到 0）。
+    /// FLIP 动画：把每格从旧位置/旧尺寸动画到新位置/新尺寸。
     /// 280ms + 三次曲线收尾，足够看出「谁换到哪去了」又不拖沓。
+    ///
+    /// <para>只做平移不够：换主时格子的大小同时从缩略图尺寸跳到主画面尺寸，
+    /// 位置插值而尺寸不插值，看起来仍是「瞬间变大 + 慢慢移位」的错位感。
+    /// 所以同时插值 ScaleX/ScaleY，并把变换原点钉在左上角 —— 与 Translate 组合即标准 FLIP。</para>
+    ///
     /// <para>动画结束后才解冻原生宿主，否则宿主会在动画中途按旧矩形重定位。</para>
     /// </summary>
     private void PlayPromoteAnimation(List<(RdpSurfaceCell Cell, Windows.Foundation.Rect Bounds)> before, Action? onCompleted)
@@ -728,21 +779,47 @@ public sealed partial class RdpMultiViewPage : Page
                 .TransformBounds(new Windows.Foundation.Rect(0, 0, cell.ActualWidth, cell.ActualHeight));
             var dx = oldBounds.X - newBounds.X;
             var dy = oldBounds.Y - newBounds.Y;
-            if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5)
+
+            // 尺寸比：1 表示大小没变（同级槽位互换），动画退化为纯平移。
+            var scaleX = newBounds.Width > 1 ? oldBounds.Width / newBounds.Width : 1;
+            var scaleY = newBounds.Height > 1 ? oldBounds.Height / newBounds.Height : 1;
+            var sizeChanged = Math.Abs(scaleX - 1) > 0.01 || Math.Abs(scaleY - 1) > 0.01;
+
+            if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5 && !sizeChanged)
             {
                 continue;
             }
 
-            var transform = new TranslateTransform { X = dx, Y = dy };
+            // 原点钉在左上角：否则缩放绕中心进行，画面会额外漂移一段，
+            // 看起来像「先弹一下再归位」。
+            var transform = new CompositeTransform
+            {
+                CenterX = 0,
+                CenterY = 0,
+                TranslateX = dx,
+                TranslateY = dy,
+                ScaleX = scaleX,
+                ScaleY = scaleY,
+            };
             cell.RenderTransform = transform;
             animated++;
 
-            foreach (var (property, to) in new (string, double)[] { ("X", dx), ("Y", dy) })
+            var targets = sizeChanged
+                ? new (string Property, double From, double To)[]
+                {
+                    ("TranslateX", dx, 0), ("TranslateY", dy, 0), ("ScaleX", scaleX, 1), ("ScaleY", scaleY, 1),
+                }
+                : new (string Property, double From, double To)[]
+                {
+                    ("TranslateX", dx, 0), ("TranslateY", dy, 0),
+                };
+
+            foreach (var (property, from, to) in targets)
             {
                 var animation = new DoubleAnimation
                 {
-                    From = to,
-                    To = 0,
+                    From = from,
+                    To = to,
                     Duration = new Duration(TimeSpan.FromMilliseconds(280)),
                     EasingFunction = new ExponentialEase { Exponent = 3, EasingMode = EasingMode.EaseOut },
                     // 必须开：RenderTransform 属于依赖动画，不开就整段不动。
@@ -828,42 +905,130 @@ public sealed partial class RdpMultiViewPage : Page
         {
             foreach (var cell in _cells)
             {
-                cell.Visibility = Visibility.Collapsed;
                 // 多画面不给全屏（会盖掉别的路），用「弹出窗口」代替
                 cell.ShowFullScreenButton = false;
             }
         }
 
-        for (var i = 0; i < _cells.Count; i++)
-        {
-            var cell = _cells[i];
+        // 格子跟着通道走 —— 这是换主动画能看见位移的前提。
+        //
+        // 以前按 index 摆放（第 i 格恒在第 i 个槽位，只换里面的通道），
+        // 换主时格子位置一个像素都没变、只有内容换人，FLIP 算出的位移恒为 0，
+        // 于是每次都走 animated == 0 的短路分支，280ms 动画从来没播过。
+        // 现在先按「每格当前装的是谁」建映射，再按新顺序把同一个格子摆到新槽位：
+        // 格子真的会移动，位移才有得插值。
+        var cellByChannel = new Dictionary<string, RdpSurfaceCell>(StringComparer.OrdinalIgnoreCase);
+        var claimed = new HashSet<RdpSurfaceCell>();
 
-            if (i >= displayIds.Count)
+        // 两趟：先让「当前可见」的格子认领自己的通道，再轮到折叠着的格子。
+        // 折叠格的 ChannelId 不会在隐藏时清空（Assign 只在显示路径上调），
+        // 不清两趟的话，一个上一页留下的折叠格可能先把通道认领走，
+        // 真正在显示的那格反而被挤进 spareCells 折叠掉。
+        for (var pass = 0; pass < 2; pass++)
+        {
+            foreach (var cell in _cells)
             {
-                // 本页用不到的格位：解挂，别让它在后台白渲染
-                cell.SetClient(null);
-                cell.SetPrimarySurface(false);
-                cell.IsPromoteTarget = false;
-                if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
+                if (claimed.Contains(cell))
                 {
-                    // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
-                    HideMstscaxHost(cell.ChannelId);
+                    continue;
                 }
-                continue;
+
+                var visible = cell.Visibility == Visibility.Visible;
+                if ((pass == 0) != visible)
+                {
+                    continue;
+                }
+
+                var current = cell.ChannelId;
+                if (current.Length > 0
+                    && displayIds.Contains(current, StringComparer.OrdinalIgnoreCase)
+                    && !cellByChannel.ContainsKey(current))
+                {
+                    cellByChannel[current] = cell;
+                    claimed.Add(cell);
+                }
+            }
+        }
+
+        var spareCells = _cells.Where(c => !claimed.Contains(c)).ToList();
+
+        var placed = new List<(RdpSurfaceCell Cell, string Id)>(displayIds.Count);
+        foreach (var id in displayIds)
+        {
+            if (!cellByChannel.TryGetValue(id, out var seat))
+            {
+                if (spareCells.Count == 0)
+                {
+                    // 格子不够（不该发生：_cells 恒 4 个，每页最多 4 路）
+                    break;
+                }
+
+                seat = spareCells[0];
+                spareCells.RemoveAt(0);
             }
 
-            var id = displayIds[i];
+            placed.Add((seat, id));
+        }
+
+        // 槽位归属每次重排都重建：交换把手、命中测试、键盘导航都按槽位号算，
+        // 而格子已经跟着通道走了，控件下标不再等于槽位号。
+        _slotCells.Clear();
+        _slotOf.Clear();
+        for (var slot = 0; slot < placed.Count; slot++)
+        {
+            _slotCells.Add(placed[slot].Cell);
+            _slotOf[placed[slot].Cell] = slot;
+        }
+
+        // 本页用不到的格位：解挂 + 折叠，别让它在后台白渲染。
+        // 折叠放在这里而不是统一前置，是为了不动那些马上要被摆放的格子 ——
+        // 先折再放会让它们中途掉一帧宽高为 0 的布局，FLIP 的旧矩形就白记了。
+        foreach (var cell in spareCells)
+        {
+            cell.SetClient(null);
+            cell.SetPrimarySurface(false);
+            cell.IsPromoteTarget = false;
+            if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
+            {
+                // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
+                HideMstscaxHost(cell.ChannelId);
+            }
+
+            cell.Visibility = Visibility.Collapsed;
+        }
+
+        // 先摘后挂：两格互换通道时，若边遍历边挂，目标 client 会短暂被两个
+        // RdpView 同时持有（原生侧一个 client 只允许挂一个渲染视图）。
+        // 这里凡是「即将换人」的格子一律先解挂，主循环里再按新通道逐个挂回去。
+        foreach (var (cell, id) in placed)
+        {
+            if (!string.Equals(cell.ChannelId, id, StringComparison.OrdinalIgnoreCase))
+            {
+                cell.SetClient(null);
+            }
+        }
+
+        for (var i = 0; i < placed.Count; i++)
+        {
+            var (cell, id) = placed[i];
 
             // 主画面模式下格位 0 恒为主格。
             var isMainCell = CurrentLayoutMode == WindowConfig.SurfaceLayoutMain && displayIds.Count >= 2 && i == 0;
 
-            if (layoutChanged || cell.Visibility != Visibility.Visible)
+            // 换通道 / 换槽位 / 从折叠里回来 —— 三种情况都要重新 Assign 并定位。
+            // 「换槽位」不能漏：同一个格子换了槽位却不再 PlaceCell，它会留在旧位置。
+            var cellMoved = layoutChanged
+                            || !string.Equals(cell.ChannelId, id, StringComparison.OrdinalIgnoreCase)
+                            || cell.Visibility != Visibility.Visible;
+            if (cellMoved)
             {
                 cell.Assign(id, VM.ChannelDisplayName(id));
                 PlaceCell(cell, i, displayIds.Count, CurrentLayoutMode, isMainCell);
             }
 
             cell.SetPrimarySurface(isMainCell);
+            // OSD 的 Tab 序跟着槽位走（格子会换位置，控件下标不再等于槽位号）。
+            cell.SetOsdTabIndices(10 + i * 10);
             // 「点我变大画面」只挂在缩略画面上；主格必须关掉，否则透明命中层会盖住原生 HWND。
             cell.IsPromoteTarget = CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
                                    && displayIds.Count >= 2
@@ -1111,7 +1276,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var from = _cells.IndexOf(cell);
+        var from = _slotOf.TryGetValue(cell, out var slot) ? slot : -1;
         if (from < 0)
         {
             return;
@@ -1175,10 +1340,10 @@ public sealed partial class RdpMultiViewPage : Page
 
     private int FindSwapTarget(Windows.Foundation.Point point)
     {
-        for (var i = 0; i < _cells.Count; i++)
+        for (var slot = 0; slot < _slotCells.Count; slot++)
         {
-            var cell = _cells[i];
-            if (i == _swapFrom || cell.Visibility != Visibility.Visible || string.IsNullOrEmpty(cell.ChannelId)
+            var cell = _slotCells[slot];
+            if (slot == _swapFrom || cell.Visibility != Visibility.Visible || string.IsNullOrEmpty(cell.ChannelId)
                 || VM.IsSurfacePoppedOut(cell.ChannelId))
             {
                 continue;
@@ -1188,7 +1353,7 @@ public sealed partial class RdpMultiViewPage : Page
             if (point.X >= origin.X && point.X <= origin.X + cell.ActualWidth
                 && point.Y >= origin.Y && point.Y <= origin.Y + cell.ActualHeight)
             {
-                return i;
+                return slot;
             }
         }
 
@@ -1197,13 +1362,13 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void ShowSwapInsertLine(int targetIndex, Windows.Foundation.Point point)
     {
-        if (targetIndex < 0 || targetIndex >= _cells.Count)
+        if (targetIndex < 0 || targetIndex >= _slotCells.Count)
         {
             SwapInsertLine.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var cell = _cells[targetIndex];
+        var cell = _slotCells[targetIndex];
         var origin = cell.TransformToVisual(SurfaceLayout).TransformPoint(new Windows.Foundation.Point(0, 0));
         var centerX = origin.X + cell.ActualWidth / 2;
         var centerY = origin.Y + cell.ActualHeight / 2;
@@ -1242,9 +1407,9 @@ public sealed partial class RdpMultiViewPage : Page
         _swapPointerId = 0;
         SwapInsertLine.Visibility = Visibility.Collapsed;
 
-        if (_swapDragging && from >= 0 && from < _cells.Count)
+        if (_swapDragging && from >= 0 && from < _slotCells.Count)
         {
-            var cell = _cells[from];
+            var cell = _slotCells[from];
             cell.RenderTransform = null;
             cell.Opacity = 1;
             cell.SetSwapGripDragging(false);
@@ -1295,8 +1460,8 @@ public sealed partial class RdpMultiViewPage : Page
         var nameA = VM.ChannelDisplayName(ordered[j]);
         var nameB = VM.ChannelDisplayName(ordered[i]);
         _lastLayoutSignature = string.Empty;
-        _animateNextLayout = true;
-        LayoutSurfaces();
+        // 交换也走 FLIP：两格互换本身就是位移，动画比淡入更能说明「换到哪了」。
+        RelayoutWithFlip();
         ShowNotice($"已交换 {nameA} 与 {nameB}", "撤销", OnUndoSwapClicked);
         if (announce)
         {
@@ -1325,8 +1490,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         _undoSlotOrder.Clear();
         _lastLayoutSignature = string.Empty;
-        _animateNextLayout = true;
-        LayoutSurfaces();
+        RelayoutWithFlip();
         AnnounceLayout("已撤销槽位交换");
     }
 
@@ -1341,7 +1505,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var from = _cells.IndexOf(cell);
+        var from = _slotOf.TryGetValue(cell, out var keySlot) ? keySlot : -1;
         if (from < 0 || !cell.SwapEnabled)
         {
             return;
@@ -1354,7 +1518,7 @@ public sealed partial class RdpMultiViewPage : Page
             Windows.System.VirtualKey.Up => from - 2,
             _ => from + 2,
         };
-        if (to < 0 || to >= _cells.Count)
+        if (to < 0 || to >= _slotCells.Count)
         {
             return;
         }
