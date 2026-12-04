@@ -7,7 +7,6 @@ namespace Yomori.Models;
 public static class WaitModes
 {
     public const string DirectProcess = "direct_process";
-    public const string ExitCode = "exit_code";
     public const string ProcessName = "process_name";
     public const string FireAndContinue = "fire_and_continue";
     public const string WindowTitle = "window_title";
@@ -16,7 +15,6 @@ public static class WaitModes
     public static readonly IReadOnlyList<KeyValuePair<string, string>> Items = new List<KeyValuePair<string, string>>
     {
         new(DirectProcess, "等启动的进程退出即完成"),
-        new(ExitCode, "按直接进程退出码判断（0 为成功）"),
         new(ProcessName, "等目标进程出现，再消失 15 秒后完成"),
         new(FireAndContinue, "启动即完成，不等待结束"),
         new(WindowTitle, "等目标窗口出现，再关闭 15 秒后完成"),
@@ -24,7 +22,7 @@ public static class WaitModes
     };
 
     public static string Normalize(string? value) =>
-        value is DirectProcess or ExitCode or ProcessName or FireAndContinue or WindowTitle or CmdlineKeyword
+        value is DirectProcess or ProcessName or FireAndContinue or WindowTitle or CmdlineKeyword
             ? value
             : DirectProcess;
 

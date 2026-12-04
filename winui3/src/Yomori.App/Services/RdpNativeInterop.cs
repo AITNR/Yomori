@@ -128,13 +128,7 @@ namespace Yomori.Services
         [DllImport(Lib, CallingConvention = CC)] internal static extern void ycn_rdp_set_decode_paused(int paused);
         [DllImport(Lib, CallingConvention = CC)] internal static extern void ycn_rdp_set_session_decode_paused(int session, int paused);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_mouse(int session, uint flags, ushort x, ushort y);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_mouse_tracked(int session, uint flags, ushort x, ushort y, out ulong ticket);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_mouse_receipt(int session, ulong ticket, out int outcome);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_key(int session, int down, int extended, ushort scancode);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_key_tracked(int session, int down, int extended, ushort scancode, out ulong ticket);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_key_receipt(int session, ulong ticket, out int outcome);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_cancel_key_down(int session, ulong ticket);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern uint ycn_rdp_key_tracking_api_version();
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_keyboard_sync(int session, uint flags);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_set_muted(int session, int muted);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_get_muted(int session);

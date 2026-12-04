@@ -12,8 +12,6 @@ public partial class App : Application
     /// <summary>全局共享视图模型，必须在 UI 线程上创建（内部会捕获 DispatcherQueue）。</summary>
     public static ViewModels.MainViewModel ViewModel { get; private set; } = null!;
 
-    public static YomoriMcpServer? McpServer { get; private set; }
-
     public App()
     {
         InitializeComponent();
@@ -90,11 +88,6 @@ public partial class App : Application
             Services.CrashLog.WriteNote(
                 "系统通知注册失败：" + Environment.NewLine + NotificationService.DisabledDetail);
         }
-
-        McpServer = new YomoriMcpServer(ViewModel, MainWindow.DispatcherQueue, ViewModel.AppendLog);
-        McpServer.Start();
-        MainWindow.InitializeMcpStatus(McpServer);
-        MainWindow.Closed += (_, _) => McpServer?.Dispose();
 
         // 首次启动初始化向导（计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
         // 判据用独立 init-wizard.json（不用 config.json 是否存在：部署路径可能提前生成它，
