@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -18,10 +19,40 @@ public sealed partial class LogsPage : Page
     public LogsPage()
     {
         InitializeComponent();
-        Loaded += (_, _) => ScrollToBottom();
+        Loaded += (_, _) =>
+        {
+            SyncLevelSegmentedSelection();
+            ScrollToBottom();
+        };
     }
 
     public MainViewModel VM => App.ViewModel;
+
+    private void SyncLevelSegmentedSelection()
+    {
+        if (LevelSegmented is null)
+        {
+            return;
+        }
+
+        var target = VM.LogLevelFilter ?? "all";
+        for (var i = 0; i < LevelSegmented.Items.Count; i++)
+        {
+            if (LevelSegmented.Items[i] is SegmentedItem item && string.Equals(item.Tag as string, target, StringComparison.Ordinal))
+            {
+                LevelSegmented.SelectedIndex = i;
+                return;
+            }
+        }
+    }
+
+    private void OnLevelSegmentedChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (LevelSegmented?.SelectedItem is SegmentedItem item && item.Tag is string filter)
+        {
+            VM.LogLevelFilter = filter;
+        }
+    }
 
     /// <summary>新日志进来时保持吸附在底部；关掉跟随就停。</summary>
     private void OnLogItemRendering(ListViewBase sender, ContainerContentChangingEventArgs args)
@@ -69,18 +100,6 @@ public sealed partial class LogsPage : Page
             _clearedLines.Clear();
         }
     }
-
-    private void SetLevelFilter(string filter, string label)
-    {
-        VM.LogLevelFilter = filter;
-        LevelFilterButton.Content = $"级别筛选：{label}";
-    }
-
-    private void OnLevelFilterAll(object sender, RoutedEventArgs e) => SetLevelFilter("all", "全部");
-
-    private void OnLevelFilterWarnings(object sender, RoutedEventArgs e) => SetLevelFilter("warnings", "警告和错误");
-
-    private void OnLevelFilterErrors(object sender, RoutedEventArgs e) => SetLevelFilter("errors", "仅错误");
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.LogDir);
 }
