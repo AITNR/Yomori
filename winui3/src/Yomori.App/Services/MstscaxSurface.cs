@@ -115,6 +115,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private IntPtr _containerHwnd;
 
     private IntPtr _controlHwnd;
+    private IntPtr _captureInputHwnd;
+    private int _captureMouseButtons;
+    private bool _captureKeyFailureLogged;
     private IntPtr _parentHwnd;
     private bool _isLayeredChild;
     private bool _stealthHidden;
@@ -474,7 +477,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // 宿主窗口（AtlAxWin 类）默认用系统**白刷**擦背景：控件第一次获得焦点重绘时，
         // 系统先把整块客户区擦成白色再画内容 —— 用户看到的就是「画面出现后第一次点击闪一帧白」。
         // 把类背景刷换成黑色，擦出来的就是黑底，视觉上完全无感（远端桌面本身接近黑）。
-        if (!capture && belowHwnd != IntPtr.Zero)
+        if (capture || belowHwnd != IntPtr.Zero)
         {
             s_hostBackgroundBrush = s_hostBackgroundBrush == IntPtr.Zero
                 ? NativeMethods.CreateSolidBrush(0)
@@ -879,6 +882,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         _connectedRefreshPending = false;
         _hasForcedFirstFrameRefresh = false;
         _activationPrewarmed = false;
+        _captureInputHwnd = IntPtr.Zero;
+        _captureMouseButtons = 0;
+        _captureKeyFailureLogged = false;
         if (!MstscaxInterop.TryCall(_ocx, _ocxType, "Connect", null, log))
         {
             Fail("Connect 调用失败", log);
@@ -986,6 +992,13 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     {
         if (_hostHwnd == IntPtr.Zero) { return false; }
 
+        if (IsCapturePresentation)
+        {
+            InputEnabled = enabled;
+            Log(log, $"[mstscax] 纹理模式本机输入闸门已{(enabled ? "解锁" : "锁定")}（不改变 ActiveX 窗口状态）");
+            return true;
+        }
+
         if (_ocx is not null && _ocxType is not null &&
             MstscaxInterop.TrySet(_ocx, _ocxType, "Enabled", enabled, null))
         {
@@ -1012,9 +1025,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     /// 全局 <c>SendInput</c> 只会打进主控自己的窗口。这里按「有效内容矩形」把 XAML 上的
     /// 归一化坐标换算成控件客户区坐标，再 <c>PostMessage</c> 给控件 HWND。</para>
     ///
-    /// <para>⚠️ 该路径**尚未在真实会话上验证**（计划书 §5 要求实测鼠标抓取、松键与滚轮）。
-    /// 若控件对合成消息做了来源校验，需要改成宿主侧窗口过程转发或
-    /// <c>IMsRdpClientNonScriptable</c> 的非脚本接口。</para>
+    /// <para>优先投递到当前控件内部的 IHWindowClass。该窗口类名属于实现细节，
+    /// 需要在真实会话中验证点击、拖动和滚轮。</para>
     /// </summary>
     /// <param name="action">move / down / up / wheel</param>
     /// <param name="button">left / right / middle</param>
@@ -1024,105 +1036,101 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     public bool SendPointer(string action, string? button, double normalizedX, double normalizedY, int delta,
         Action<string>? log)
     {
-        if (_controlHwnd == IntPtr.Zero) { return false; }
+        if (!IsCapturePresentation || _state != MstscaxSurfaceState.Connected ||
+            (!InputEnabled && action != "up") ||
+            !NativeMethods.GetClientRect(_controlHwnd, out var client) ||
+            client.Right <= 0 || client.Bottom <= 0) return false;
 
-        if (!NativeMethods.GetClientRect(_controlHwnd, out var client) ||
-            client.Right <= 0 || client.Bottom <= 0)
+        var target = ResolveCaptureInputWindow();
+        if (target == IntPtr.Zero) return false;
+
+        var mask = button switch
         {
-            return false;
-        }
-
-        var x = (int)Math.Round(Math.Clamp(normalizedX, 0, 1) * (client.Right - 1));
-        var y = (int)Math.Round(Math.Clamp(normalizedY, 0, 1) * (client.Bottom - 1));
-        var lParam = CaptureNative.MakeLParam(x, y);
-
-        var normalized = (action ?? "move").ToLowerInvariant();
-        var which = (button ?? "left").ToLowerInvariant();
-
-        if (normalized == "wheel")
+            "left" => CaptureNative.MkLButton,
+            "right" => CaptureNative.MkRButton,
+            "middle" => CaptureNative.MkMButton,
+            _ => 0,
+        };
+        var message = (action, button) switch
         {
-            var wheelPoint = new NativeMethods.POINT { X = x, Y = y };
-            if (!NativeMethods.ClientToScreen(_controlHwnd, ref wheelPoint)) { return false; }
+            ("down", "left") => CaptureNative.WmLButtonDown,
+            ("down", "right") => CaptureNative.WmRButtonDown,
+            ("down", "middle") => CaptureNative.WmMButtonDown,
+            ("up", "left") => CaptureNative.WmLButtonUp,
+            ("up", "right") => CaptureNative.WmRButtonUp,
+            ("up", "middle") => CaptureNative.WmMButtonUp,
+            ("wheel", _) => CaptureNative.WmMouseWheel,
+            ("move", _) => CaptureNative.WmMouseMove,
+            _ => 0u,
+        };
+        if (message == 0 || (action == "up" && (_captureMouseButtons & mask) == 0)) return false;
 
-            // 滚轮消息的 lParam 是**屏幕坐标**（与其它鼠标消息不同），wParam 高字是滚动量。
-            var wheelWParam = ((delta & 0xFFFF) << 16);
-            return NativeMethods.PostMessageW(_controlHwnd, CaptureNative.WmMouseWheel,
-                (IntPtr)wheelWParam,
-                (IntPtr)CaptureNative.MakeLParam(wheelPoint.X, wheelPoint.Y));
-        }
+        var point = new NativeMethods.POINT
+        {
+            X = (int)Math.Round(Math.Clamp(normalizedX, 0, 1) * (client.Right - 1)),
+            Y = (int)Math.Round(Math.Clamp(normalizedY, 0, 1) * (client.Bottom - 1)),
+        };
+        if (!NativeMethods.ClientToScreen(_controlHwnd, ref point) ||
+            (action != "wheel" && !CaptureNative.ScreenToClient(target, ref point))) return false;
 
-        uint message;
-        var keyState = 0;
-        if (normalized == "down")
+        var buttons = action switch
         {
-            if (which == "right") { message = CaptureNative.WmRButtonDown; keyState = CaptureNative.MkRButton; }
-            else if (which == "middle") { message = CaptureNative.WmMButtonDown; keyState = CaptureNative.MkMButton; }
-            else { message = CaptureNative.WmLButtonDown; keyState = CaptureNative.MkLButton; }
-        }
-        else if (normalized == "up")
-        {
-            if (which == "right") { message = CaptureNative.WmRButtonUp; }
-            else if (which == "middle") { message = CaptureNative.WmMButtonUp; }
-            else { message = CaptureNative.WmLButtonUp; }
-        }
-        else
-        {
-            message = CaptureNative.WmMouseMove;
-            keyState = CaptureNative.IsLeftDown() ? CaptureNative.MkLButton
-                : CaptureNative.IsRightDown() ? CaptureNative.MkRButton
-                : CaptureNative.IsMiddleDown() ? CaptureNative.MkMButton : 0;
-        }
-
-        var ok = NativeMethods.PostMessageW(_controlHwnd, message, (IntPtr)keyState, (IntPtr)lParam);
-        if (!ok)
-        {
-            Log(log, $"[mstscax] 定向指针消息失败 action={action} err={Marshal.GetLastWin32Error()}");
-        }
-
+            "down" => _captureMouseButtons | mask,
+            "up" => _captureMouseButtons & ~mask,
+            _ => _captureMouseButtons,
+        };
+        var wParam = (uint)buttons;
+        if (action == "wheel") wParam |= (uint)(delta & 0xFFFF) << 16;
+        var ok = NativeMethods.PostMessageW(target, message, (IntPtr)wParam,
+            (IntPtr)CaptureNative.MakeLParam(point.X, point.Y));
+        if (ok) _captureMouseButtons = buttons;
+        else Log(log, $"[mstscax] 定向指针消息失败 action={action} err={Marshal.GetLastWin32Error()}");
         return ok;
     }
 
-    /// <summary>
-    /// 把一次按键定向投递给控件窗口（纹理模式专用）。
-    ///
-    /// <para>用 <c>PostMessage(WM_KEYDOWN/WM_KEYUP)</c> 而不是全局键鼠注入：宿主窗口不可见、
-    /// 也没有前台焦点，只能靠消息直达控件。宿主消息泵会执行 <c>TranslateMessage</c>，
-    /// 因此可打印字符会照常生成 <c>WM_CHAR</c>。</para>
-    ///
-    /// <para>⚠️ 同样**未在真实会话上验证**（组合键、IME、远端热键都待实测）。</para>
-    /// </summary>
+    private IntPtr ResolveCaptureInputWindow()
+    {
+        if (_captureInputHwnd != IntPtr.Zero && CaptureNative.IsChild(_controlHwnd, _captureInputHwnd))
+        {
+            return _captureInputHwnd;
+        }
+
+        _captureInputHwnd = IntPtr.Zero;
+        NativeMethods.EnumChildWindows(_controlHwnd, (hwnd, _) =>
+        {
+            if (ClassOf(hwnd) != "IHWindowClass") return true;
+            _captureInputHwnd = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        if (_captureInputHwnd != IntPtr.Zero)
+        {
+            Log(_connectionLog, $"[mstscax] 纹理鼠标输入目标 IHWindowClass=0x{_captureInputHwnd:X}");
+        }
+        return _captureInputHwnd != IntPtr.Zero ? _captureInputHwnd : _controlHwnd;
+    }
+
+    /// <summary>通过 ActiveX 的 SendKeys 接口转发物理键（纹理模式专用）。</summary>
     public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
     {
-        if (_controlHwnd == IntPtr.Zero || virtualKey <= 0) { return false; }
+        if (!IsCapturePresentation || _state != MstscaxSurfaceState.Connected || _ocx is null ||
+            virtualKey is <= 0 or > 255 || (!InputEnabled && down)) return false;
 
-        uint scan = scanCode > 0 ? (uint)scanCode : CaptureNative.MapVirtualKey((uint)virtualKey, 0);
-        uint lParam = 1u | (scan << 16);
-        if (!down)
-        {
-            lParam |= (1u << 30) | (1u << 31);
-        }
-
-        var message = down ? CaptureNative.WmKeyDown : CaptureNative.WmKeyUp;
-
-        // 扩展键（方向键、Insert/Delete 等）必须置第 24 位，否则远端会当成小键盘
-        if (CaptureNative.IsExtendedKey(virtualKey))
-        {
-            lParam |= 1u << 24;
-        }
-
-        var ok = NativeMethods.PostMessageW(_controlHwnd, message, (IntPtr)virtualKey, unchecked((nint)lParam));
-        if (!ok)
-        {
-            Log(log, $"[mstscax] 定向按键失败 vk={virtualKey} down={down} err={Marshal.GetLastWin32Error()}");
-        }
-
+        // IPC 的扫描码用 0xE0 前缀携带物理扩展键标志。缺少扫描码时用 MAPVK_VK_TO_VSC_EX。
+        var scan = scanCode > 0 ? (uint)scanCode : CaptureNative.MapVirtualKey((uint)virtualKey, 4);
+        if ((scan & 0xFF) == 0) return false;
+        var keyData = 1u | ((scan & 0xFF) << 16);
+        if ((scan & 0xFF00) == 0xE000) keyData |= 1u << 24;
+        if (!down) keyData |= 3u << 30;
+        var ok = MstscaxInterop.TrySendKey(_ocx, unchecked((int)keyData), down,
+            _captureKeyFailureLogged ? null : log);
+        if (!ok && log is not null) _captureKeyFailureLogged = true;
         return ok;
     }
 
     /// <summary>把一段文本按 <c>WM_CHAR</c> 送进控件（IME / 粘贴路径）。同样待真机验证。</summary>
     public bool SendText(string text, Action<string>? log)
     {
-        if (_controlHwnd == IntPtr.Zero || string.IsNullOrEmpty(text)) { return false; }
+        if (!InputEnabled || _controlHwnd == IntPtr.Zero || string.IsNullOrEmpty(text)) { return false; }
 
         var ok = true;
         foreach (var ch in text)
@@ -1533,7 +1541,10 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         private static extern int GetSystemMetrics(int index);
 
         [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int virtualKey);
+        public static extern bool ScreenToClient(IntPtr hwnd, ref NativeMethods.POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsChild(IntPtr parent, IntPtr child);
 
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKeyW(uint code, uint mapType);
@@ -1591,21 +1602,6 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         public static uint MapVirtualKey(uint code, uint mapType) => MapVirtualKeyW(code, mapType);
 
-        public static bool IsLeftDown() => (GetAsyncKeyState(0x01) & 0x8000) != 0;
-        public static bool IsRightDown() => (GetAsyncKeyState(0x02) & 0x8000) != 0;
-        public static bool IsMiddleDown() => (GetAsyncKeyState(0x04) & 0x8000) != 0;
-
-        /// <summary>需要第 24 位置位的扩展键（否则远端会把方向键当小键盘）。</summary>
-        public static bool IsExtendedKey(int virtualKey) => virtualKey switch
-        {
-            0x21 or 0x22 or 0x23 or 0x24 => true,          // PageUp/Down/End/Home
-            0x25 or 0x26 or 0x27 or 0x28 => true,          // ← ↑ → ↓
-            0x2D or 0x2E => true,                          // Insert / Delete
-            0x5B or 0x5C or 0x5D => true,                  // Win / Apps
-            0x6F => true,                                  // 小键盘 /
-            0xA3 or 0xA5 => true,                          // 右 Ctrl / 右 Alt
-            _ => false,
-        };
     }
 
     public void Dispose()

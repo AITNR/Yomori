@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -29,6 +30,10 @@ public sealed partial class MstscaxCaptureView : UserControl
     private string _channelId = string.Empty;
     private MstscaxCaptureSession? _session;
     private bool _attached;
+    private readonly Dictionary<int, int> _pressedKeys = new();
+    private readonly HashSet<string> _pressedButtons = new();
+    private Point _lastPointerPosition;
+    private uint? _capturedPointerId;
 
     /// <summary>本轮连续自动重绑次数（成功后清零）。防止源窗口已销毁时每秒重试刷屏。</summary>
     private int _bindAttempts;
@@ -39,33 +44,18 @@ public sealed partial class MstscaxCaptureView : UserControl
     {
         InitializeComponent();
 
-        PointerPressed += OnPointerPressed;
-        PointerMoved += OnPointerMoved;
-        PointerReleased += OnPointerReleased;
+        AddHandler(PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
+        AddHandler(PointerMovedEvent, new PointerEventHandler(OnPointerMoved), true);
+        AddHandler(PointerReleasedEvent, new PointerEventHandler(OnPointerReleased), true);
         PointerCanceled += OnPointerCanceled;
         PointerCaptureLost += OnPointerCanceled;
-        PointerWheelChanged += OnPointerWheelChanged;
-        KeyDown += OnKeyDown;
-        KeyUp += OnKeyUp;
+        AddHandler(PointerWheelChangedEvent, new PointerEventHandler(OnPointerWheelChanged), true);
+        AddHandler(KeyDownEvent, new KeyEventHandler(OnKeyDown), true);
+        AddHandler(KeyUpEvent, new KeyEventHandler(OnKeyUp), true);
+        LostFocus += (_, _) => ReleaseRemoteInput();
 
-        // OnNavigatedTo 可能早于 SwapChainPanel 真正挂上视觉树；那时 SetSwapChain 会失败。
-        // 加载完成后再补一次绑定：先把状态复位再 Attach，走的是同一条重建路径。
-        Loaded += (_, _) =>
-        {
-            if (!_attached || _session is null)
-            {
-                return;
-            }
-
-            if (_session.IsRunning)
-            {
-                return;
-            }
-
-            var channelId = _channelId;
-            Detach();
-            Attach(channelId);
-        };
+        // OnNavigatedTo 可能早于面板挂上视觉树，Loaded 后补绑一次。
+        Loaded += (_, _) => { if (_attached) Attach(_channelId); };
     }
 
     /// <summary>本视图当前展示的通道（空串 = 未占用）。</summary>
@@ -89,7 +79,18 @@ public sealed partial class MstscaxCaptureView : UserControl
         // 首次 Attach 往往发生在「还没点连接」的时候，短路过早会把状态永久钉在等待文案上。
         if (_attached && string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase) && _session is not null)
         {
-            return;
+            if (VM.MstscaxState(channelId) == MstscaxSurfaceState.Connected && _session.IsRunning &&
+                ReferenceEquals(_session.BoundPanel, CapturePanel))
+            {
+                if (!InputAllowed) ReleaseRemoteInput();
+                return;
+            }
+
+            ReleaseRemoteInput();
+            _session.Faulted -= OnSessionFaulted;
+            _session.FramePresented -= OnFramePresented;
+            _session.Unbind(CapturePanel);
+            _session = null;
         }
 
         if (_attached && !string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase))
@@ -99,6 +100,21 @@ public sealed partial class MstscaxCaptureView : UserControl
 
         _channelId = channelId;
         _attached = true;
+
+        var state = VM.MstscaxState(channelId);
+        if (!IsLoaded || state != MstscaxSurfaceState.Connected)
+        {
+            _bindAttempts = 0;
+            ShowStatus(state switch
+            {
+                MstscaxSurfaceState.Connected => "正在准备远程桌面画面…",
+                MstscaxSurfaceState.Connecting => "正在连接远程桌面…",
+                MstscaxSurfaceState.Failed => "远程桌面连接失败，请查看运行日志。",
+                MstscaxSurfaceState.Disconnected => "远程桌面已断开。",
+                _ => "等待远程桌面连接…",
+            });
+            return;
+        }
 
         var session = VM.GetOrCreateCaptureSession(channelId);
         if (session is null)
@@ -111,6 +127,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 
         _session = session;
         session.Faulted += OnSessionFaulted;
+        session.FramePresented += OnFramePresented;
 
         if (_bindAttempts >= MaxBindAttempts)
         {
@@ -124,7 +141,8 @@ public sealed partial class MstscaxCaptureView : UserControl
         if (session.Bind(CapturePanel))
         {
             _bindAttempts = 0;
-            HideStatus();
+            if (session.PresentedFrames > 0) HideStatus();
+            else ShowStatus("正在等待远程桌面画面…");
         }
         else
         {
@@ -139,7 +157,9 @@ public sealed partial class MstscaxCaptureView : UserControl
     {
         if (_session is not null)
         {
+            ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
+            _session.FramePresented -= OnFramePresented;
             try { _session.Unbind(CapturePanel); } catch { }
             _session = null;
         }
@@ -153,23 +173,23 @@ public sealed partial class MstscaxCaptureView : UserControl
     public void Retarget(IntPtr captureHwnd)
     {
         if (_session is null || captureHwnd == IntPtr.Zero) return;
+        ReleaseRemoteInput();
         _session.RetargetWindow(captureHwnd);
-        if (_session.IsRunning) { HideStatus(); }
+        if (_session.IsRunning && _session.PresentedFrames == 0) ShowStatus("正在等待远程桌面画面…");
     }
 
     private void OnSessionFaulted(string reason)
     {
-        // 事件可能来自捕获线程 / 宿主读线程：必须回 UI 线程再碰 XAML
+        var failedSession = _session;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_attached) return;
+            if (!_attached || failedSession is null || !ReferenceEquals(_session, failedSession) ||
+                !ReferenceEquals(failedSession.BoundPanel, CapturePanel)) return;
 
-            // 把这条会话从 VM 里丢掉并置空本视图的引用：状态提示照常显示，
-            // 下一次布局刷新（1 Hz）会重新 Attach 并对**同一个宿主窗口**重建捕获 ——
-            // 这就是「捕获失败后的重试入口」，不需要用户去点断开再连接。
-            VM.DisposeCaptureSession(_channelId);
+            ReleaseRemoteInput();
+            VM.DisposeCaptureSession(_channelId, failedSession);
             _session = null;
-            ShowStatus($"画面已停止：{reason}\n正在等待重连（1 秒后自动重试捕获）。");
+            ShowStatus($"画面已停止：{reason}\n正在等待重新捕获。");
         });
     }
 
@@ -181,129 +201,148 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     private void HideStatus() => StatusPanel.Visibility = Visibility.Collapsed;
 
+    private void OnFramePresented()
+    {
+        if (_attached && ReferenceEquals(_session?.BoundPanel, CapturePanel)) HideStatus();
+    }
+
+    private void ReleaseRemoteInput()
+    {
+        var session = _session;
+        foreach (var button in _pressedButtons)
+        {
+            session?.SendPointer("up", button, _lastPointerPosition.X, _lastPointerPosition.Y, 0, null);
+        }
+        _pressedButtons.Clear();
+        _capturedPointerId = null;
+        ReleasePointerCaptures();
+
+        foreach (var (keyId, vk) in _pressedKeys)
+        {
+            session?.SendKey(vk, Math.Max(0, keyId), down: false, modifiers: 0, null);
+        }
+        _pressedKeys.Clear();
+    }
+
     // ---------------- 输入转发 ----------------
 
     /// <summary>XAML 上的指针坐标 → 捕获画面内的归一化坐标（0..1）。</summary>
-    private bool TryGetNormalized(Point point, out double x, out double y)
+    private bool TryGetNormalized(PointerRoutedEventArgs e, bool clamp, out double x, out double y)
     {
-        x = 0;
-        y = 0;
-        var width = Root.ActualWidth;
-        var height = Root.ActualHeight;
-        if (width <= 0 || height <= 0) return false;
+        x = y = 0;
+        if (CapturePanel.ActualWidth <= 0 || CapturePanel.ActualHeight <= 0) return false;
 
-        // Viewbox 是等比内缩的：把黑边去掉再归一化，否则坐标会整体偏移。
-        var sourceWidth = CapturePanel.Width > 0 ? CapturePanel.Width : 16.0;
-        var sourceHeight = CapturePanel.Height > 0 ? CapturePanel.Height : 9.0;
-        var scale = Math.Min(width / sourceWidth, height / sourceHeight);
-        var displayWidth = sourceWidth * scale;
-        var displayHeight = sourceHeight * scale;
-        var offsetX = (width - displayWidth) / 2;
-        var offsetY = (height - displayHeight) / 2;
-
-        if (point.X < offsetX || point.Y < offsetY ||
-            point.X > offsetX + displayWidth || point.Y > offsetY + displayHeight)
-        {
-            return false;
-        }
-
-        x = (point.X - offsetX) / displayWidth;
-        y = (point.Y - offsetY) / displayHeight;
+        // 直接用面板坐标，WinUI 会把 Viewbox 的缩放与留边反算进去。
+        var point = e.GetCurrentPoint(CapturePanel).Position;
+        x = point.X / CapturePanel.ActualWidth;
+        y = point.Y / CapturePanel.ActualHeight;
+        if (!double.IsFinite(x) || !double.IsFinite(y)) return false;
+        if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return false;
+        x = Math.Clamp(x, 0, 1);
+        y = Math.Clamp(y, 0, 1);
         return true;
     }
 
-    /// <summary>这一路此刻是否允许把输入送进远端（未挂通道 / 用户锁定 → 不转发）。</summary>
-    private bool InputAllowed
-        => _attached && _session is not null && !VM.IsMstscaxInputLocked(_channelId);
+    private bool InputAllowed => _attached && _session is { IsRunning: true } &&
+        ReferenceEquals(_session.BoundPanel, CapturePanel) &&
+        !VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId) &&
+        !MstscaxVisibilityGate.IsSuspended;
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
+        if (!InputAllowed || _session is null ||
+            (_capturedPointerId is { } id && id != e.Pointer.PointerId) ||
+            !TryGetNormalized(e, false, out var x, out var y)) return;
 
-        // 键盘要往这里送，必须先拿到焦点；纹理是 XAML 元素，可以正常抢焦点。
+        var button = e.GetCurrentPoint(CapturePanel).Properties.PointerUpdateKind switch
+        {
+            Microsoft.UI.Input.PointerUpdateKind.RightButtonPressed => "right",
+            Microsoft.UI.Input.PointerUpdateKind.MiddleButtonPressed => "middle",
+            Microsoft.UI.Input.PointerUpdateKind.LeftButtonPressed => "left",
+            _ => null,
+        };
+        if (button is null || _pressedButtons.Contains(button)) return;
+
         Focus(FocusState.Pointer);
+        if (_capturedPointerId is null)
+        {
+            if (!CapturePointer(e.Pointer)) return;
+            _capturedPointerId = e.Pointer.PointerId;
+        }
 
-        var point = e.GetCurrentPoint(Root);
-        if (!TryGetNormalized(point.Position, out var x, out var y)) return;
-
-        var button = point.Properties.IsRightButtonPressed ? "right"
-            : point.Properties.IsMiddleButtonPressed ? "middle"
-            : "left";
-
-        CapturePointer(e.Pointer);
-        _session.SendPointer("down", button, x, y, 0, VM.AppendLog);
+        _lastPointerPosition = new Point(x, y);
+        if (_session.SendPointer("down", button, x, y, 0, VM.AppendLog)) _pressedButtons.Add(button);
+        else if (_pressedButtons.Count == 0) ReleaseRemoteInput();
         e.Handled = true;
     }
 
     private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
+        if (!InputAllowed || _session is null || (_capturedPointerId is { } id && id != e.Pointer.PointerId) ||
+            !TryGetNormalized(e, _capturedPointerId.HasValue, out var x, out var y)) return;
 
-        var point = e.GetCurrentPoint(Root);
-        if (!TryGetNormalized(point.Position, out var x, out var y)) return;
-
+        _lastPointerPosition = new Point(x, y);
         _session.SendPointer("move", null, x, y, 0, null);
         e.Handled = true;
     }
 
     private void OnPointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
+        if (_session is null || _capturedPointerId != e.Pointer.PointerId) return;
+        var button = e.GetCurrentPoint(CapturePanel).Properties.PointerUpdateKind switch
+        {
+            Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased => "right",
+            Microsoft.UI.Input.PointerUpdateKind.MiddleButtonReleased => "middle",
+            Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased => "left",
+            _ => null,
+        };
+        if (button is null || !_pressedButtons.Remove(button)) return;
 
-        var point = e.GetCurrentPoint(Root);
-        if (!TryGetNormalized(point.Position, out var x, out var y)) return;
-
-        // 松键必须按「之前按下的是哪个键」发，不然远端会卡住一个按钮。
-        var button = point.Properties.IsRightButtonPressed ? "right"
-            : point.Properties.IsMiddleButtonPressed ? "middle"
-            : "left";
-
-        _session.SendPointer("up", button, x, y, 0, VM.AppendLog);
-        ReleasePointerCapture(e.Pointer);
+        if (TryGetNormalized(e, true, out var x, out var y)) _lastPointerPosition = new Point(x, y);
+        _session.SendPointer("up", button, _lastPointerPosition.X, _lastPointerPosition.Y, 0, VM.AppendLog);
+        if (_pressedButtons.Count == 0)
+        {
+            _capturedPointerId = null;
+            ReleasePointerCapture(e.Pointer);
+        }
         e.Handled = true;
     }
 
     private void OnPointerCanceled(object sender, PointerRoutedEventArgs e)
     {
-        if (!_attached || _session is null) return;
-
-        // 指针被系统抢走（切换窗口 / 触控取消）：把三个键都抬起，别在远端留下按下的状态。
-        var point = e.GetCurrentPoint(Root);
-        TryGetNormalized(point.Position, out var x, out var y);
-        _session.SendPointer("up", "left", x, y, 0, null);
-        _session.SendPointer("up", "right", x, y, 0, null);
-        _session.SendPointer("up", "middle", x, y, 0, null);
+        if (_capturedPointerId == e.Pointer.PointerId) ReleaseRemoteInput();
     }
 
     private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
+        if (!InputAllowed || _session is null || !TryGetNormalized(e, false, out var x, out var y)) return;
 
-        var point = e.GetCurrentPoint(Root);
-        if (!TryGetNormalized(point.Position, out var x, out var y)) return;
-
-        _session.SendPointer("wheel", null, x, y, point.Properties.MouseWheelDelta, null);
+        _session.SendPointer("wheel", null, x, y, e.GetCurrentPoint(CapturePanel).Properties.MouseWheelDelta, null);
         e.Handled = true;
     }
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
-        if (TryMapKey(e.Key, out var vk))
-        {
-            _session.SendKey(vk, 0, down: true, modifiers: 0, VM.AppendLog);
-            e.Handled = true;
-        }
+        if (!InputAllowed || _session is null || !TryMapKey(e.Key, out var vk)) return;
+        var scan = GetScanCode(e);
+        var keyId = scan == 0 ? -vk : scan;
+        if (_session.SendKey(vk, scan, down: true, modifiers: 0, VM.AppendLog)) _pressedKeys[keyId] = vk;
+        e.Handled = true;
     }
 
     private void OnKeyUp(object sender, KeyRoutedEventArgs e)
     {
-        if (!InputAllowed || _session is null) return;
-        if (TryMapKey(e.Key, out var vk))
-        {
-            _session.SendKey(vk, 0, down: false, modifiers: 0, null);
-            e.Handled = true;
-        }
+        if (_session is null || !TryMapKey(e.Key, out var vk)) return;
+        var scan = GetScanCode(e);
+        if (!_pressedKeys.Remove(scan == 0 ? -vk : scan)) return;
+        _session.SendKey(vk, scan, down: false, modifiers: 0, null);
+        e.Handled = true;
+    }
+
+    private static int GetScanCode(KeyRoutedEventArgs e)
+    {
+        var scan = (int)e.KeyStatus.ScanCode & 0xFF;
+        return scan != 0 && e.KeyStatus.IsExtendedKey ? scan | 0xE000 : scan;
     }
 
     /// <summary>

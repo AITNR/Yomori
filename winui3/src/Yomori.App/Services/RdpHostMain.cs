@@ -815,7 +815,7 @@ internal static class RdpHostMain
 
                     // 解锁后立刻补一次预热：轮询里那条要等两次父窗口刷新（约 2 秒），
                     // 用户在这两秒内点画面仍会闪白。两路都会调用，surface 内部幂等。
-                    if (cmd.Value && surface.State == MstscaxSurfaceState.Connected)
+                    if (!s_captureMode && cmd.Value && surface.State == MstscaxSurfaceState.Connected)
                     {
                         surface.PrewarmFirstActivation(Log);
                     }
@@ -871,7 +871,7 @@ internal static class RdpHostMain
                 case "shutdown":
                     return false;
 
-                // ---- 纹理模式的定向输入：XAML 上的事件 → 控件 HWND 的消息 ----
+                // 纹理模式的定向输入。日志只记投递故障，不记录按键或输入文本。
                 case "pointer":
                     surface.SendPointer(
                         cmd.Action ?? "move",
@@ -879,11 +879,11 @@ internal static class RdpHostMain
                         cmd.X / 10000.0,
                         cmd.Y / 10000.0,
                         cmd.Delta,
-                        null);
+                        cmd.Action == "down" ? Log : null);
                     break;
 
                 case "key":
-                    surface.SendKey(cmd.Vk, cmd.Scan, cmd.Down, cmd.Modifiers, null);
+                    surface.SendKey(cmd.Vk, cmd.Scan, cmd.Down, cmd.Modifiers, Log);
                     break;
 
                 case "text":

@@ -50,6 +50,8 @@ public sealed class MstscaxCaptureSession : IDisposable
     private IDirect3DDevice? _rtDevice;
     private IDXGISwapChain1? _swapChain;
     private ID3D11Texture2D? _backBuffer;
+    private bool _swapChainAttached;
+    private const int CaptureBufferCount = 2;
 
     private GraphicsCaptureItem? _item;
     private Direct3D11CaptureFramePool? _pool;
@@ -89,6 +91,8 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// <summary>当前绑定的面板（null = 没有视图）。</summary>
     public SwapChainPanel? BoundPanel => _panel;
 
+    internal bool IsForSurface(IMstscaxSurface surface) => ReferenceEquals(_surface, surface);
+
     /// <summary>最近一次致命错误（源窗口关闭 / 设备丢失 / 启动失败）。</summary>
     public string LastError => _lastFault ?? string.Empty;
 
@@ -100,6 +104,9 @@ public sealed class MstscaxCaptureSession : IDisposable
 
     /// <summary>画面尺寸（捕获到的内容像素）变化时触发，供上层记录/诊断。</summary>
     public event Action<int, int>? FrameSizeChanged;
+
+    /// <summary>至少一帧已复制并呈现到交换链（在 UI 线程触发）。</summary>
+    public event Action? FramePresented;
 
     /// <summary>
     /// 绑定一个视图并开始捕获。重复绑定同一个面板是空操作；换面板会先解绑旧的。
@@ -116,6 +123,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         _panel = panel;
         _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
         _lastFault = null;
+        Interlocked.Exchange(ref _frames, 0);
 
         try
         {
@@ -150,7 +158,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             }
 
             _pool = Direct3D11CaptureFramePool.Create(
-                _rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _size);
+                _rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, CaptureBufferCount, _size);
             if (_pool is null) { return Fault("创建捕获帧池失败。"); }
 
             if (!CreateSwapChain(_size.Width, _size.Height)) { return false; }
@@ -279,7 +287,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
         if (_panelPtr == IntPtr.Zero || _panel is null) { return Fault("视图面板已失效。"); }
 
-        SetPanelSwapChain(_swapChain.NativePointer);
+        // 首帧成功 Present 后再挂交换链，避免显示未写入的后台缓冲。
+        _swapChainAttached = false;
 
         // 面板 DIP 尺寸 = 捕获像素尺寸，外层 Viewbox(Uniform) 负责等比缩放 + 黑边。
         _panel.Width = width;
@@ -306,7 +315,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
     }
 
-    /// <summary>捕获线程回调：只取帧并投递，绝不在这里碰 D3D。</summary>
+    /// <summary>帧到达时只取最新帧，D3D 操作统一排到 UI 调度队列。</summary>
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
         if (sender != _pool || _disposed) { return; }
@@ -318,7 +327,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
-            PostFault($"取帧失败：{ex.GetType().Name}: {ex.Message}");
+            PostFault($"取帧失败：{ex.GetType().Name}: {ex.Message}", sender);
             return;
         }
 
@@ -330,18 +339,19 @@ public sealed class MstscaxCaptureSession : IDisposable
 
         if (Interlocked.Exchange(ref _presentQueued, 1) == 0)
         {
-            if (!_dispatcher.TryEnqueue(PresentPending))
+            if (!_dispatcher.TryEnqueue(() => PresentPending(sender)))
             {
+                Interlocked.Exchange(ref _pendingFrame, null)?.Dispose();
                 Interlocked.Exchange(ref _presentQueued, 0);
             }
         }
     }
 
     /// <summary>UI 线程：把最新帧拷进交换链并呈现。</summary>
-    private void PresentPending()
+    private void PresentPending(Direct3D11CaptureFramePool sender)
     {
+        if (_disposed || sender != _pool) return;
         Interlocked.Exchange(ref _presentQueued, 0);
-        if (_disposed) return;
 
         var frame = Interlocked.Exchange(ref _pendingFrame, null);
         if (frame is null) return;
@@ -353,7 +363,11 @@ public sealed class MstscaxCaptureSession : IDisposable
 
             if (content.Width != _size.Width || content.Height != _size.Height)
             {
-                if (!Resize(content)) { return; }
+                // Recreate 会回收池中的纹理，本帧必须先归还，且不能继续拷贝旧尺寸表面。
+                frame.Dispose();
+                frame = null;
+                Resize(content);
+                return;
             }
 
             if (_swapChain is null || _context is null || _backBuffer is null) { return; }
@@ -361,22 +375,22 @@ public sealed class MstscaxCaptureSession : IDisposable
             using var source = GetTexture(frame.Surface);
             if (source is null) { return; }
 
-            // 尺寸一致时 CopyResource 最快；万一有一帧尺寸对不上（会话重建的瞬态），退到区域拷贝。
+            // Recreate 后池中可能还有旧尺寸表面，等下一张匹配的帧，避免越界拷贝和呈现残留像素。
             var sourceDesc = source.Description;
-            if (sourceDesc.Width == _backBuffer.Description.Width &&
-                sourceDesc.Height == _backBuffer.Description.Height)
-            {
-                _context.CopyResource(_backBuffer, source);
-            }
-            else
-            {
-                _context.CopySubresourceRegion(_backBuffer, 0, 0, 0, 0, source, 0);
-            }
+            if (sourceDesc.Width != (uint)content.Width || sourceDesc.Height != (uint)content.Height) return;
+            _context.CopyResource(_backBuffer, source);
 
             // 不等待 vsync：UI 线程在这里阻塞会拖慢整个 XAML 树；
             // 帧节奏本来就由捕获源决定，合成器自己会在下一次合成时取最新内容。
-            _swapChain.Present(0, PresentFlags.None);
+            _swapChain.Present(0, PresentFlags.None).CheckError();
+            var firstForChain = !_swapChainAttached;
+            if (firstForChain)
+            {
+                SetPanelSwapChain(_swapChain.NativePointer);
+                _swapChainAttached = true;
+            }
             Interlocked.Increment(ref _frames);
+            if (firstForChain) FramePresented?.Invoke();
         }
         catch (Exception ex)
         {
@@ -384,7 +398,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         finally
         {
-            frame.Dispose();
+            frame?.Dispose();
         }
     }
 
@@ -394,7 +408,8 @@ public sealed class MstscaxCaptureSession : IDisposable
 
         try
         {
-            _pool?.Recreate(_rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+            Interlocked.Exchange(ref _pendingFrame, null)?.Dispose();
+            _pool?.Recreate(_rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, CaptureBufferCount, size);
 
             _backBuffer?.Dispose();
             _backBuffer = null;
@@ -482,14 +497,13 @@ public sealed class MstscaxCaptureSession : IDisposable
     }
 
     private void OnItemClosed(GraphicsCaptureItem sender, object args)
-        => PostFault("捕获源窗口已关闭（宿主可能已退出）。");
+        => PostFault("捕获源窗口已关闭（宿主可能已退出）。", sender);
 
-    private void PostFault(string reason)
+    private void PostFault(string reason, object source)
     {
-        if (_disposed) return;
         _dispatcher.TryEnqueue(() =>
         {
-            if (_disposed) return;
+            if (_disposed || (!ReferenceEquals(source, _pool) && !ReferenceEquals(source, _item))) return;
             Fault(reason);
         });
     }
@@ -504,26 +518,26 @@ public sealed class MstscaxCaptureSession : IDisposable
 
     private void StopCapture()
     {
-        try
+        var pool = _pool;
+        var item = _item;
+        var session = _session;
+        _pool = null;
+        _item = null;
+        _session = null;
+
+        if (pool is not null)
         {
-            if (_pool is not null) { _pool.FrameArrived -= OnFrameArrived; }
-            if (_item is not null) { _item.Closed -= OnItemClosed; }
-
-            try { _session?.Dispose(); } catch { }
-            try { _pool?.Dispose(); } catch { }
-
-            _session = null;
-            _pool = null;
-            _item = null;
+            try { pool.FrameArrived -= OnFrameArrived; } catch { }
         }
-        catch (Exception ex)
+        if (item is not null)
         {
-            Log($"停止捕获异常：{ex.GetType().Name}");
+            try { item.Closed -= OnItemClosed; } catch { }
         }
 
-        var pending = Interlocked.Exchange(ref _pendingFrame, null);
-        pending?.Dispose();
+        try { Interlocked.Exchange(ref _pendingFrame, null)?.Dispose(); } catch { }
         Interlocked.Exchange(ref _presentQueued, 0);
+        try { session?.Dispose(); } catch { }
+        try { pool?.Dispose(); } catch { }
 
         // 先摘交换链再释放：面板还引用着它的时候释放会掉进 DComp 的悬空引用
         if (_panelPtr != IntPtr.Zero)
@@ -536,10 +550,13 @@ public sealed class MstscaxCaptureSession : IDisposable
         _swapChain?.Dispose();
         _swapChain = null;
 
+        _swapChainAttached = false;
+        (_rtDevice as IDisposable)?.Dispose();
+        _rtDevice = null;
+        _context?.Dispose();
+        _context = null;
         _device?.Dispose();
         _device = null;
-        _context = null;
-        _rtDevice = null;
     }
 
     private void Log(string message) => _log?.Invoke($"{ChannelTag} [{_channelId}] {message}");
@@ -553,6 +570,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         _panelPtr = IntPtr.Zero;
         Faulted = null;
         FrameSizeChanged = null;
+        FramePresented = null;
     }
 
     /// <summary>把 DXGI 设备包成 WinRT 的 <see cref="IDirect3DDevice"/>（WGC 帧池要求）。</summary>

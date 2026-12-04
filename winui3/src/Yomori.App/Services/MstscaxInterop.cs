@@ -53,6 +53,43 @@ internal static class MstscaxInterop
     /// vtable 顺序依据 mstsclib_h：put_ClearTextPassword / put|get_PortablePassword /
     /// put|get_PortableSalt / put|get_BinaryPassword / put|get_BinarySalt / ResetPassword / …</summary>
     private const int SlotPutClearTextPassword = 3;
+    // IUnknown (3) + IMsTscNonScriptable (10) + NotifyRedirectDeviceChange (1).
+    private const int SlotSendKeys = 14;
+
+    /// <summary>通过公开的非脚本接口向当前远程会话投递物理键。</summary>
+    internal static unsafe bool TrySendKey(object ocx, int keyData, bool down, Action<string>? log)
+    {
+        IntPtr punk = IntPtr.Zero;
+        IntPtr nonScriptable = IntPtr.Zero;
+        try
+        {
+            punk = Marshal.GetIUnknownForObject(ocx);
+            var iid = IidNonScriptable;
+            var hr = Marshal.QueryInterface(punk, ref iid, out nonScriptable);
+            if (hr != 0 || nonScriptable == IntPtr.Zero)
+            {
+                log?.Invoke($"[mstscax] QI IMsRdpClientNonScriptable for SendKeys failed 0x{hr:X8}");
+                return false;
+            }
+
+            short keyUp = down ? (short)0 : (short)-1; // VARIANT_BOOL
+            var vtable = *(IntPtr**)nonScriptable;
+            var sendKeys = (delegate* unmanaged[Stdcall]<IntPtr, int, short*, int*, int>)vtable[SlotSendKeys];
+            hr = sendKeys(nonScriptable, 1, &keyUp, &keyData);
+            if (hr != 0) log?.Invoke($"[mstscax] IMsRdpClientNonScriptable::SendKeys failed 0x{hr:X8}");
+            return hr == 0;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[mstscax] SendKeys exception {ex.GetType().Name} 0x{ex.HResult:X8}");
+            return false;
+        }
+        finally
+        {
+            if (nonScriptable != IntPtr.Zero) Marshal.Release(nonScriptable);
+            if (punk != IntPtr.Zero) Marshal.Release(punk);
+        }
+    }
 
     /// <summary>
     /// <c>IID_IMsRdpExtendedSettings</c>（MS Learn: 302D8188-0052-4807-806A-362B628F9AC5）。

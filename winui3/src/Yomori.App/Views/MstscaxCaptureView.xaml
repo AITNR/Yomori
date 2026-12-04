@@ -17,6 +17,7 @@
         <Viewbox Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
             <SwapChainPanel x:Name="CapturePanel" />
         </Viewbox>
+        <Border Background="Transparent" />
 
         <StackPanel x:Name="StatusPanel"
                     HorizontalAlignment="Center" VerticalAlignment="Center"

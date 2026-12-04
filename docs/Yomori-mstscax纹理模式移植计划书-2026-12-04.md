@@ -5,10 +5,10 @@
 | 阶段 | 交付 | 状态 |
 | --- | --- | --- |
 | P1 | 第四个连接值、配置回读、连接路由和状态文案 | 已实现：`ClientModes.MstscaxCapture` + `UsesMstscax` / `IsCaptureTexture`；连接、批量执行、断开、锁定、静音按「ActiveX 家族」路由，呈现判断仍区分原生/纹理；冒烟 13/13 覆盖归一化与配置往返 |
-| P2 | 独立宿主窗口、DWM cloak、捕获句柄和退出回收 | **结构已改，仍未完成（待真机验证）**：2026-12-05 起 `MstscaxSurface` 改为两层窗口 —— 外层普通 `STATIC` 顶层容器（cloak 与 WGC 捕获目标）+ 内部 ATL 子宿主 `WS_CHILD \| WS_VISIBLE`（OLE 就地激活与控件挂载点）；句柄按职责拆为 `CaptureHwnd`（容器）/ `HostHwnd`（ATL 子宿主）/ `ControlHwnd`（控件）/ `RootHwnd`（根窗口）；cloak 在 `ShowWindow` 之前完成，失败即销毁并返回失败，显示后再回读 `DWMWA_CLOAKED` 兜底。编译与冒烟通过，但**真实 Connect、WGC 连续出帧、定向输入均未实测**，本行不得标完成。 |
+| P2 | 独立宿主窗口、DWM cloak、捕获句柄和退出回收 | **结构已改，仍未完成（待真机验证）**：2026-12-05 起 `MstscaxSurface` 改为两层窗口 —— 外层普通 `STATIC` 顶层容器（cloak 与 WGC 捕获目标）+ 内部 ATL 子宿主 `WS_CHILD \| WS_VISIBLE`（OLE 就地激活与控件挂载点）；句柄按职责拆为 `CaptureHwnd`（容器）/ `HostHwnd`（ATL 子宿主）/ `ControlHwnd`（控件）/ `RootHwnd`（根窗口）；cloak 在 `ShowWindow` 之前完成，失败即销毁并返回失败，显示后再回读 `DWMWA_CLOAKED` 兜底。用户已确认集成版连接有画面。修订版的连续出帧、重连和跨 DPI 仍待复测。 |
 | P3 | WGC GPU 画面、WinUI 布局及视图交接 | 已实现：`MstscaxCaptureSession` 走 `CreateForWindow` + `Direct3D11CaptureFramePool` + 同设备合成交换链，帧只经 `CopyResource`（无 CPU 回读/编码）；`MstscaxCaptureView` 用 `Viewbox(Uniform)+SwapChainPanel`；页面与多画面格各自 Attach/Detach，切页先解绑旧视图 |
-| P4 | 主画面输入、锁定、认证和重连流程 | 部分实现：锁定复用「控件 Enabled + 视图拒绝转发」；认证沿用宿主的凭据管理器流程（无需可见窗口）；输入走 IPC → 宿主 `PostMessage` 到控件 HWND（鼠标/滚轮/按键/文本）。**未在真实会话验证**，见 §8 |
-| P5 | 编译、冒烟、真实会话回归 | 本机 `Platform=x64 / Release` 编译 0 错；`RunnerMemoryChecks` 13/13、`DiagnosticChecks` 9/9 通过（2026-12-05 两层窗口改造后重跑，结果相同）。真实 RDP 回归未执行（任务禁止擅自连远端/使用凭据）——待验 |
+| P4 | 主画面输入、锁定、认证和重连流程 | 用户实测初版有画面，键鼠无响应。修订版键盘走 `SendKeys`，鼠标优先投递到 `IHWindowClass`。纹理模式锁定只切换输入闸门。键鼠与锁定体验待真机复测，见 §0.2。 |
+| P5 | 编译、冒烟、真实会话回归 | 2026-12-05 修订版的主程序与 .NET 会话代理 x64 Release 构建均为 0 错误。`RunnerMemoryChecks` 13/13、`DiagnosticChecks` 9/9 通过。修订版的远端输入、白闪和显存回归待实测。 |
 
 每阶段完成后更新本表，写明证据及待验项。工作基线 `4cc699c`。执行使用 DeepSeek-v4-Flash 子代理，代码留在本地工作树供审阅。
 
@@ -31,13 +31,14 @@
 - `Views/ChannelsPage.xaml.cs`、`Views/SettingsPage.xaml.cs`：文案按家族判断、切换连接方式写日志。
 - `winui3/tests/RunnerMemoryChecks/Program.cs`：新增第四值归一化/路由/配置往返断言。
 
-## 0.2 未验证项（如实记录）
+## 0.2 真实会话反馈与复测（2026-12-05）
 
-1. 真实 RDP 会话：纹理模式下远端视频是否连续、连接/重连/断开、遮挡与最小化恢复、跨 DPI、四路同屏。
-2. 定向输入：`PostMessage` 到控件 HWND 的鼠标（按下/拖动/松键/滚轮）、键盘（含组合键与远端热键）、`TranslateMessage` 生成的 `WM_CHAR`、IME。计划书 §5 明确要求实测，本次未做，**不能把当前构建当成「完整可操作」**。
-3. 认证界面：沿用既有凭据流程；需要交互认证时的可见入口未在纹理模式下复核。
-4. `DWMWA_CLOAK` 在目标机组的组策略/远程会话下的可用性（本机此前已由用户以参考探针验证 cloak 下 WGC 连续出帧）。
-5. GitHub Actions 未跑（工作树未提交、未推送）。
+用户确认集成版已有远程画面，反馈键鼠无响应、连接和解锁时偶发白闪、显存约翻倍。
+
+1. 键盘改用 ActiveX `SendKeys`，鼠标优先送至本会话控件内的 `IHWindowClass`。复测单画面及多画面主格的键盘、左右键、拖动、滚轮、失焦松键，验证缩略格保持只读。鼠标投递成功只表示消息进入窗口队列。IME 和文本仍待测。
+2. 源控件使用黑色背景刷，连接后才启动捕获，合成交换链在首帧呈现后挂到面板。锁定只切换输入闸门，纹理模式解锁跳过原生焦点预热。复测初连、重连及连续锁定/解锁时的画面。
+3. 切页、换源和断开时释放待呈现帧、WGC 与 D3D 资源。保留两个 WGC 池缓冲和两个交换链缓冲，1080p 每路的四张 BGRA 表面约 31.6 MiB，另有 ActiveX、DWM 与驱动开销。用同一分辨率比较单路和四路，连续切页后观察显存是否回落及是否累积。实际降幅待测。
+4. 认证交互、最小化恢复、跨 DPI 和不同设备上的 cloak 兼容性仍待复测。
 
 ## 0.3 纹理模式窗口结构（2026-12-05 修正）
 

@@ -5592,7 +5592,7 @@ public sealed class MainViewModel : ObservableObject
     // ---------------- 纹理模式的捕获会话（一通道一源一活动视图） ----------------
 
     /// <summary>通道 → WGC 捕获会话。只有纹理模式会往里放东西。</summary>
-    private readonly Dictionary<string, MstscaxCaptureSession> _channelCapture
+    private readonly ConcurrentDictionary<string, MstscaxCaptureSession> _channelCapture
         = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -5606,25 +5606,30 @@ public sealed class MainViewModel : ObservableObject
     {
         if (!IsMstscaxCaptureMode || string.IsNullOrEmpty(channelId)) return null;
 
-        if (_channelCapture.TryGetValue(channelId, out var existing)) return existing;
-
         var surface = GetMstscaxSurface(channelId);
         if (surface is null || surface.CaptureHwnd == IntPtr.Zero) return null;
 
-        var session = new MstscaxCaptureSession(channelId, surface, _dispatcher, AppendLog);
-        session.Faulted += reason =>
+        if (_channelCapture.TryGetValue(channelId, out var existing))
         {
-            AppendLog($"[mstscax-capture] 通道「{channelId}」画面停止：{reason}");
-            SurfaceRefreshRequested?.Invoke();
-        };
+            if (existing.IsForSurface(surface)) return existing;
+            DisposeCaptureSession(channelId, existing);
+        }
 
+        var session = new MstscaxCaptureSession(channelId, surface, _dispatcher, AppendLog);
         _channelCapture[channelId] = session;
-        return session;
+        // 宿主可能在后台被移除或替换，不能把捕获钉在旧 HWND 上。
+        if (ReferenceEquals(surface, GetMstscaxSurface(channelId))) return session;
+        DisposeCaptureSession(channelId, session);
+        return null;
     }
 
-    public void DisposeCaptureSession(string channelId)
+    public void DisposeCaptureSession(string channelId, MstscaxCaptureSession? expected = null)
     {
-        if (_channelCapture.Remove(channelId, out var session)) session.Dispose();
+        if (expected is not null && !_channelCapture.TryRemove(new KeyValuePair<string, MstscaxCaptureSession>(channelId, expected))) return;
+        if (expected is null && !_channelCapture.TryRemove(channelId, out expected)) return;
+        var session = expected;
+        if (_dispatcher.HasThreadAccess) session.Dispose();
+        else _dispatcher.TryEnqueue(session.Dispose);
     }
 
     public void DisposeMstscaxSurface(string channelId)
