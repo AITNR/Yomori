@@ -64,27 +64,24 @@ public sealed partial class RdpSurfaceCell : UserControl
             PromoteButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
 
             // 缩略格同时切紧凑顶条 —— 右栏只有窗口宽度的 ~28%（约 300px），
-            // 四个 34px 按钮 + 间距就吃掉 154px，再塞「主画面」按钮标题会被挤成 0 宽。
-            // 收掉的两个都是缩略格里本来就点不动的：「弹出窗口」在多画面里被禁用、
+            // 四颗 34px 按钮 + 间距就吃掉 154px，再塞「主画面」按钮标题会被挤成 0 宽。
+            // 收掉的两颗都是缩略格里本来就点不动的：「弹出窗口」在多画面里被禁用、
             // 「锁定」在这里没有意义（输入已被布局强制锁住）。
             ApplyCompactChrome(value);
-
-            // 紧凑态会改变状态文字的写法（缩略格只留「仅主画面可操作」）。
-            // 重排时 SetLayoutInputLocked 先跑、IsPromoteTarget 后跑，不在这里补一笔，
-            // 顶条就会带着上一拍的字停到下一次 1Hz 刷新。
-            if (_stateTextBase.Length > 0)
-            {
-                StateText.Text = ComposeStateText(_stateTextBase);
-            }
 
             UpdatePromoteHitLayer();
         }
     }
 
     /// <summary>
-    /// 紧凑顶条（缩略格）：收起「弹出窗口」和「锁定」，把宽度留给标题与「主画面」。
+    /// 紧凑顶条（缩略格）：收起「弹出窗口」和「锁定」。
     ///
-    /// <para>只动这两颗：静音是本地偏好、断开是这一路自己的事，缩略格里都用得上。</para>
+    /// <para>右栏只有 ~250px，四颗 34px 按钮 + 间距就吃掉 154px，再加「主画面」按钮
+    /// 标题会被挤成 0 宽。收掉的两颗在缩略格里都不成立：弹出窗口这点宽度弹出去没意义，
+    /// 锁定则被布局强制锁盖住了（点了看不到任何变化）。</para>
+    ///
+    /// <para><b>静音和断开必须留</b>：缩略格也可能在出声、也可能是要单独断掉的那一路，
+    /// 逼用户先切主再操作没道理。</para>
     /// </summary>
     private void ApplyCompactChrome(bool compact)
     {
@@ -93,13 +90,42 @@ public sealed partial class RdpSurfaceCell : UserControl
         PopOutButton.Visibility = chrome;
         LockButton.Visibility = chrome;
 
-        // 静音的可见性由 SetMstscaxMode 管（两套后端都支持之后恒为可见），
-        // 这里不能直接盖掉，记个标志让它下次判断时尊重紧凑态。
-        MuteButton.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        // 紧凑态会改变状态文字的写法（缩略格只留连接状态，丢掉了「· 代理离线」）。
+        // 重排时 SetLayoutInputLocked 先跑、IsPromoteTarget 后跑，不在这里补一笔，
+        // 顶条就会带着上一拍的长文案停到下一次 1Hz 刷新。
+        if (_stateTextBase.Length > 0)
+        {
+            StateText.Text = ComposeStateText(_stateTextBase);
+        }
     }
 
     /// <summary>本格是否处于紧凑顶条（缩略格）。</summary>
     private bool _compactChrome;
+
+    /// <summary>
+    /// 顶条状态文字：缩略格只用前半段（连接状态），丢掉「· 代理在线/离线」。
+    ///
+    /// <para><b>不再追加「仅主画面可操作」</b>：用户明确说这串字不要了。缩略格点不动
+    /// 已经由「主画面」按钮本身 + 无障碍名称表达，多一句话只会把标题挤掉。</para>
+    ///
+    /// <para>缩略格仍要截掉后缀：右栏约 280px，标题、「主画面」、静音、断开摆完只剩 ~70px，
+    /// 「未连接 · 代理离线」放不下，留着会把前半段（真正要看的状态）也一起裁掉。</para>
+    /// </summary>
+    private string ComposeStateText(string baseText)
+    {
+        _stateTextBase = baseText;
+
+        if (!_compactChrome)
+        {
+            return baseText;
+        }
+
+        var sep = baseText.IndexOf(" · ", StringComparison.Ordinal);
+        return sep > 0 ? baseText[..sep] : baseText;
+    }
+
+    /// <summary>上一次算状态文字用的基础文案（紧凑态切换时要重算）。</summary>
+    private string _stateTextBase = string.Empty;
 
     /// <summary>
     /// 铺满画面区的透明命中层只在 **FreeRDP** 下有意义。
@@ -380,8 +406,8 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 静音两种承载都支持了：mstscax 走宿主进程的 WASAPI 会话，FreeRDP 走 rdpsnd。
         // 以前 mstscax 模式确实做不到（同进程多路共用一个会话），所以这里会藏掉它；
         // 「一通道一进程」之后按 PID 就能单独静音，不再需要隐藏。
-        // 缩略格的紧凑顶条例外：那里连标题都放不下，按钮一律收着。
-        MuteButton.Visibility = _compactChrome ? Visibility.Collapsed : Visibility.Visible;
+        // 缩略格也保留：那一格可能在出声，不该逼用户先切主再静音。
+        MuteButton.Visibility = Visibility.Visible;
     }
 
     /// <summary>淡入过渡的 Storyboard（必须挂字段，局部变量会被 GC，动画就停在中途）。</summary>
@@ -549,6 +575,13 @@ public sealed partial class RdpSurfaceCell : UserControl
     {
         Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
         StateText.Text = ComposeStateText(stateText);
+
+        // 未连上时必须刷占位文案 —— 不刷就一直是上一次写的旧文案
+        // （「当前客户端模式是独立窗口」那种），用户会以为模式没切过来。
+        if (!connected)
+        {
+            RefreshPlaceholderText();
+        }
 
         // 锁按钮保持可用：锁定是「本机输入闸门」的本地偏好，不是操作远端。
         // （缩略格的紧凑顶条会把它整体收起 —— 那里输入本来就被布局强制锁住了，
@@ -790,6 +823,19 @@ public sealed partial class RdpSurfaceCell : UserControl
             return;
         }
 
+        RefreshPlaceholderText();
+    }
+
+    /// <summary>
+    /// 计算并写入占位文案（两种后端共用）。
+    ///
+    /// <para><b>为什么必须共用</b>：mstscax 那条路径（<see cref="ApplyMstscaxChrome"/>）
+    /// 原来只切占位区可见性、不刷文案，于是文案一直是上一拍留下的 ——
+    /// 从 mstsc 切到 mstscax 之后，占位区还在念「当前客户端模式是独立窗口」。
+    /// 用户看到的「明明选了内嵌控件，它还说是 mstsc」就是这个。</para>
+    /// </summary>
+    private void RefreshPlaceholderText()
+    {
         if (_channelId.Length == 0)
         {
             PlaceholderText.Text = "这一格还没有分配通道。";
@@ -798,8 +844,10 @@ public sealed partial class RdpSurfaceCell : UserControl
         {
             PlaceholderText.Text = "这路画面正在独立窗口里显示。\n关掉那个窗口，画面会自动回到这里。";
         }
-        else if (!VM.IsEmbeddedMode)
+        else if (!VM.IsEmbeddedMode && !VM.IsMstscaxMode)
         {
+            // 只有真正选「独立窗口（mstsc）」才走这串提示。
+            // 原来只判 !IsEmbeddedMode，把 mstscax 也算成了 mstsc。
             PlaceholderText.Text =
                 "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里，应用内不显示。\n" +
                 "想在这里看到内嵌画面，请到「设置 → 执行与通知」把连接方式改为「内嵌」。";
@@ -818,41 +866,6 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     private void OnConnectClicked(object sender, RoutedEventArgs e)
         => ConnectRequested?.Invoke(this, _channelId);
-
-    /// <summary>
-    /// 顶条状态文字 + 缩略画面的「仅主画面可操作」提示。
-    ///
-    /// <para>缩略画面真的不响应鼠标键盘，不给一句说明，用户会当成卡死/没连上。</para>
-    ///
-    /// <para><b>紧凑顶条要换一套文案</b>：缩略格宽度只有 ~300px，标题、「主画面」按钮、
-    /// 断开按钮之外剩下的余量放不下「已连接 · 代理在线 · 仅主画面可操作」这一长串
-    /// （它会挤掉标题，或者自己被裁成「已连接 · 代…」，正好把关键提示裁掉）。
-    /// 缩略格只留「仅主画面可操作」—— 连没连上看画面就知道了（有画面才是连上了）。</para>
-    /// </summary>
-    private string ComposeStateText(string baseText)
-    {
-        // 记下来：紧凑态切换时要重算，不能只靠下一次 1Hz 刷新。
-        _stateTextBase = baseText;
-
-        if (!_layoutInputLocked)
-        {
-            return baseText;
-        }
-
-        // "已连接 · 代理在线" → "已连接"：代理在线与否跟「能不能操作」无关，
-        // 缩略格这么窄，留着只会把真正要说的挤走。
-        var rdpOnly = baseText;
-        var sep = baseText.IndexOf(" · ", StringComparison.Ordinal);
-        if (sep > 0)
-        {
-            rdpOnly = baseText[..sep];
-        }
-
-        return _compactChrome ? "仅主画面可操作" : $"{rdpOnly} · 仅主画面可操作";
-    }
-
-    /// <summary>上一次算状态文字用的基础文案（不含「仅主画面可操作」后缀）。</summary>
-    private string _stateTextBase = string.Empty;
 
     private void OnPopOutClicked(object sender, RoutedEventArgs e)
         => PopOutRequested?.Invoke(this, _channelId);

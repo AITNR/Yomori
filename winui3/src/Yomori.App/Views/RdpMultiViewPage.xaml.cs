@@ -1097,12 +1097,14 @@ public sealed partial class RdpMultiViewPage : Page
         SurfaceEmptyHint.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
         if (empty)
         {
-            SurfaceEmptyText.Text = VM.IsEmbeddedMode
+            // ⚠️ 三态，不是二选一：原来只判 IsEmbeddedMode，mstscax（内嵌控件）
+            // 也被算成「独立窗口（mstsc）」，用户选了内嵌控件却一直被告知是 mstsc 模式。
+            SurfaceEmptyText.Text = VM.IsEmbeddedMode || VM.IsMstscaxMode
                 ? "还没有可显示的通道。到「通道管理…」新建并启用一条通道，或者直接开始执行任务。"
                 : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里，应用内不显示。";
         }
 
-        MultiViewHintText.Text = VM.IsEmbeddedMode
+        MultiViewHintText.Text = VM.IsEmbeddedMode || VM.IsMstscaxMode
             ? "这里并列显示全部通道的画面；每格右上角可把它弹成独立窗口，想单独放大请看左侧菜单里它自己的那一项。"
             : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里；要在这里并排看画面，请到「设置 → 执行与通知」把连接方式改成「内嵌」。";
 

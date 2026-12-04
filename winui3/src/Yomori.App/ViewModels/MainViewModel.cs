@@ -5209,6 +5209,18 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
 
+            // mstscax：设置页 / 通道页这条「连接目标账户」入口没有通道归属，
+            // 而 mstscax 的画面必须挂在某一格的锚点上 —— 直接拒绝，别让它掉进
+            // 下面的 mstsc 分支真去开一个独立窗口（那正是用户报的「明明选了内嵌控件
+            // 却弹出独立远程桌面窗口」）。
+            if (IsMstscaxMode && channel is null)
+            {
+                RdpStatusText = "请在通道页连接";
+                AppendLog("[mstscax] 这条入口不属于任何通道；内嵌控件画面要挂在具体某一路上，请到该通道的页面里点「连接」。");
+                RefreshRdpReadiness();
+                return;
+            }
+
             // 已经登录着就不用再连了 —— 客户端版再连一次只会把那个桌面接管过来，
             // 当前桌面反而被锁定。这里直接当成"已连接"处理。
             if (isLocal && reusable is not null)
