@@ -107,6 +107,14 @@
       "homepage": "https://github.com/dotnet/runtime"
     },
     {
+      "package": "CommunityToolkit.WinUI.Controls.Segmented",
+      "name": "Windows Community Toolkit — Segmented",
+      "license": "MIT License",
+      "copyright": "Copyright (c) .NET Foundation and Contributors",
+      "purpose": "Fluent 2 分段胶囊切换器控件",
+      "homepage": "https://github.com/CommunityToolkit/Windows"
+    },
+    {
       "package": "",
       "name": ".NET Runtime",
       "version": "8.0（自包含包内随附）",

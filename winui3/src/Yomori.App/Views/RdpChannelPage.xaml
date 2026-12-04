@@ -21,24 +21,41 @@
         </Grid.RowDefinitions>
 
         <!-- ===== 通道头：目标与快捷操作 ===== -->
-        <Border x:Name="ChannelHeader" Grid.Row="0" Padding="14,10" Style="{StaticResource YomoriCardStyle}">
-            <Grid ColumnSpacing="12">
+        <Border x:Name="ChannelHeader" Grid.Row="0" Padding="16,12" Style="{StaticResource YomoriCardStyle}">
+            <Grid ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" Spacing="3">
+                <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10" VerticalAlignment="Center"
+                        Background="{ThemeResource YomoriAccentTintBrush}">
+                    <FontIcon Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource YomoriUiAccentBrush}"
+                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+
+                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Text="{x:Bind ChannelName, Mode=OneWay}"
-                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                               Style="{StaticResource YomoriColumnTitleStyle}" />
                     <TextBlock Text="{x:Bind TargetText, Mode=OneWay}"
-                               Opacity="0.7" FontSize="12" TextWrapping="Wrap" />
+                               Style="{StaticResource YomoriCaptionStyle}" TextWrapping="Wrap" />
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8"
                             VerticalAlignment="Center">
-                    <Button Content="连接本通道" Click="OnConnectPreviewClicked" />
-                    <Button Content="打开桥目录" Click="OnOpenBridgeClicked" />
+                    <Button Style="{StaticResource AccentButtonStyle}" Click="OnConnectPreviewClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE703;" FontSize="13" />
+                            <TextBlock Text="连接本通道" />
+                        </StackPanel>
+                    </Button>
+                    <Button Click="OnOpenBridgeClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE838;" FontSize="13" />
+                            <TextBlock Text="打开桥目录" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
             </Grid>
         </Border>

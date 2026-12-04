@@ -4,10 +4,12 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -19,6 +21,7 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.Graphics;
+using Windows.Storage.Streams;
 using Windows.UI;
 using Yomori.Helpers;
 using Yomori.Models;
@@ -166,6 +169,10 @@ public sealed partial class MainWindow : Window
         // 否则非后台线程会拖住进程退出）
         Closed += (_, _) =>
         {
+            TryFlushAutoSave();
+            GlassEffectSettings.LevelChanged -= OnGlassLevelChanged;
+            GlassEffectSettings.FlushSave();
+
             // 关窗时把最后一次几何同步写掉：防抖定时器很可能还来不及触发
             _placementSaveTimer.Stop();
             PersistWindowPlacement();
@@ -196,15 +203,23 @@ public sealed partial class MainWindow : Window
 
         NavigateTo("home");
 
-        // 子菜单先按当前配置铺一遍（配置里已启用的通道一启动就该出现在「会话通道」下面）
+        // 子菜单与顶栏中央通道胶囊先按当前配置铺一遍
         RebuildChannelMenuItems();
+        UpdateCurrentChannelButton();
 
         // 右侧执行状态栏：建行对象、恢复上次的展开/收起、起 1Hz 刷新
         InitializeSideStatus();
 
-        // P0-B：导航栏收起状态跨会话恢复；按内容区宽度决定是否自动切 Compact。
+        // Collapse 54px 极窄半透明纯图标侧轨 + 监听全局毛玻璃浓度变更
+        GlassEffectSettings.LevelChanged += OnGlassLevelChanged;
         InitializeNavPane();
         RootGrid.SizeChanged += OnRootGridSizeChanged;
+        HeaderBarHost.Loaded += (_, _) => RefreshTitleBarPassthroughRegions();
+        HeaderCenterCapsule.SizeChanged += (_, _) => RefreshTitleBarPassthroughRegions();
+        HeaderRightCluster.SizeChanged += (_, _) => RefreshTitleBarPassthroughRegions();
+
+        // 启动时异步解码唯一一张跨窗壁纸（限宽 1366px，无多图缓存）
+        _ = UpdateWindowWallpaperAsync();
 
         _errorBadgeFlashTimer = DispatcherQueue.CreateTimer();
         _errorBadgeFlashTimer.Interval = TimeSpan.FromMilliseconds(700);
@@ -230,6 +245,316 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ---------------- Collapse 跨窗单壁纸低内存引擎 + 透明顶栏交互区 ----------------
+
+    private const long MaxWallpaperBytes = 32L * 1024 * 1024;
+
+    /// <summary>
+    /// 单张全窗壁纸物理像素限宽（1366px 对应 ~4.1MB BGRA 位图，比旧版 3×2048px 静态缓存省约 24MB 常驻内存）。
+    /// </summary>
+    private const int WallpaperDecodeWidth = 1366;
+
+    private static string? _lastRandomWallpaper;
+    private long _wallpaperRequestVersion;
+    private bool _hasWindowWallpaper;
+    private string _loadedWallpaperStamp = string.Empty;
+
+    public bool HasWindowWallpaper => _hasWindowWallpaper;
+
+    public object? CurrentPage => ContentFrame?.Content;
+
+    private bool _didInitialRemoteScopeSelect;
+
+    public event EventHandler? WallpaperStateChanged;
+
+    private static string WallpaperFolder => Path.Combine(AppPaths.AssetsDir, "home_banners");
+
+    public async Task UpdateWindowWallpaperAsync(bool forceRandomShuffle = false)
+    {
+        var generation = Interlocked.Increment(ref _wallpaperRequestVersion);
+        try
+        {
+            var configured = (VM.Config.HomeBannerPath ?? string.Empty).Trim();
+            var pinned = !forceRandomShuffle && configured.Length > 0 && File.Exists(configured);
+            string? path = pinned
+                ? configured
+                : HomeBannerPicker.PickRandom(WallpaperFolder, _lastRandomWallpaper);
+
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                ApplyWindowWallpaper(null, string.Empty, generation);
+                return;
+            }
+
+            if (!pinned)
+            {
+                _lastRandomWallpaper = path;
+            }
+
+            var info = new FileInfo(path);
+            if (info.Length <= 0 || info.Length > MaxWallpaperBytes)
+            {
+                ApplyWindowWallpaper(null, string.Empty, generation);
+                return;
+            }
+
+            var stamp = $"{Path.GetFullPath(path)}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+            if (!forceRandomShuffle && _hasWindowWallpaper && string.Equals(stamp, _loadedWallpaperStamp, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var bytes = await File.ReadAllBytesAsync(path);
+            if (generation != Interlocked.Read(ref _wallpaperRequestVersion))
+            {
+                return;
+            }
+
+            var bitmap = await DecodeSingleWallpaperOnUiAsync(bytes);
+            bytes = Array.Empty<byte>();
+            if (generation != Interlocked.Read(ref _wallpaperRequestVersion))
+            {
+                return;
+            }
+
+            ApplyWindowWallpaper(bitmap, stamp, generation);
+
+            // 及时回收临时文件字节缓冲，避免 PNG 原字节滞留托管堆
+            GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
+        }
+        catch
+        {
+            if (generation == Interlocked.Read(ref _wallpaperRequestVersion))
+            {
+                ApplyWindowWallpaper(null, string.Empty, generation);
+            }
+        }
+    }
+
+    private Task<BitmapImage> DecodeSingleWallpaperOnUiAsync(byte[] bytes)
+    {
+        var tcs = new TaskCompletionSource<BitmapImage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async void DecodeCore()
+        {
+            try
+            {
+                var bmp = new BitmapImage
+                {
+                    DecodePixelType = DecodePixelType.Physical,
+                    DecodePixelWidth = WallpaperDecodeWidth,
+                };
+                using var stream = new InMemoryRandomAccessStream();
+                using (var writer = new DataWriter(stream))
+                {
+                    writer.WriteBytes(bytes);
+                    await writer.StoreAsync();
+                    await writer.FlushAsync();
+                    writer.DetachStream();
+                }
+                stream.Seek(0);
+                await bmp.SetSourceAsync(stream);
+                tcs.TrySetResult(bmp);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            DecodeCore();
+        }
+        else if (!DispatcherQueue.TryEnqueue(DecodeCore))
+        {
+            tcs.TrySetCanceled();
+        }
+
+        return tcs.Task;
+    }
+
+    private void ApplyWindowWallpaper(BitmapImage? bitmap, string stamp, long generation)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => ApplyWindowWallpaper(bitmap, stamp, generation));
+            return;
+        }
+
+        if (generation != Interlocked.Read(ref _wallpaperRequestVersion))
+        {
+            return;
+        }
+
+        // 先断旧引用再挂新位图，确保始终最多驻留 1 份解码表面
+        WindowWallpaperImage.Source = null;
+        _loadedWallpaperStamp = stamp;
+        _hasWindowWallpaper = bitmap is not null;
+
+        if (bitmap is not null)
+        {
+            WindowWallpaperImage.Source = bitmap;
+            WindowWallpaperImage.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            WindowWallpaperImage.Visibility = Visibility.Collapsed;
+        }
+
+        SyncWallpaperVeilAndRunBar();
+        ApplyBackdrop();
+        WallpaperStateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void SyncWallpaperVeilAndRunBar()
+    {
+        var isHome = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
+        WindowWallpaperStageVignette.Visibility = _hasWindowWallpaper && isHome
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        WindowWallpaperSubpageVeil.Visibility = _hasWindowWallpaper && !isHome
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        var showHeaderRun = !isHome || VM.IsRunning || VM.CanStop || VM.Config.ShutdownAfterDone;
+        HeaderSubpageRunGroup.Visibility = showHeaderRun ? Visibility.Visible : Visibility.Collapsed;
+        UpdateTitleBarCaptionColors(RootGrid.ActualTheme == ElementTheme.Dark);
+    }
+
+    private void UpdateTitleBarCaptionColors(bool dark)
+    {
+        try
+        {
+            if (!AppWindowTitleBar.IsCustomizationSupported())
+            {
+                return;
+            }
+
+            var tb = AppWindow.TitleBar;
+            var isHome = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
+            var lightForeground = dark || (isHome && _hasWindowWallpaper);
+            var fg = lightForeground
+                ? Color.FromArgb(0xF0, 0xF8, 0xFA, 0xFC)
+                : Color.FromArgb(0xE8, 0x0F, 0x17, 0x2A);
+
+            tb.ButtonBackgroundColor = Colors.Transparent;
+            tb.ButtonInactiveBackgroundColor = Colors.Transparent;
+            tb.ButtonForegroundColor = fg;
+            tb.ButtonInactiveForegroundColor = Color.FromArgb(0x88, fg.R, fg.G, fg.B);
+            tb.ButtonHoverForegroundColor = lightForeground ? Colors.White : Color.FromArgb(0xFF, 0x0F, 0x17, 0x2A);
+            tb.ButtonHoverBackgroundColor = lightForeground
+                ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0x18, 0x0F, 0x17, 0x2A);
+        }
+        catch
+        {
+            // 无窗口句柄或自定义标题栏不支持时静默跳过
+        }
+    }
+
+    private void RefreshTitleBarPassthroughRegions()
+    {
+        try
+        {
+            if (Content?.XamlRoot is null || AppWindow is null)
+            {
+                return;
+            }
+
+            var scale = Content.XamlRoot.RasterizationScale;
+            if (scale <= 0)
+            {
+                scale = 1.0;
+            }
+
+            var rects = new List<RectInt32>(2);
+            TryAddPassthroughRect(HeaderCenterCapsule, scale, rects);
+            TryAddPassthroughRect(HeaderRightCluster, scale, rects);
+
+            var nonClient = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+            nonClient.SetRegionRects(NonClientRegionKind.Passthrough, rects.ToArray());
+        }
+        catch
+        {
+            // 早期尚未附着窗口时跳过，Loaded / SizeChanged 会再次补齐
+        }
+    }
+
+    private void TryAddPassthroughRect(FrameworkElement element, double scale, List<RectInt32> target)
+    {
+        if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.ActualHeight <= 0)
+        {
+            return;
+        }
+
+        var transform = element.TransformToVisual(RootGrid);
+        var bounds = transform.TransformBounds(new Rect(0, 0, element.ActualWidth, element.ActualHeight));
+        target.Add(new RectInt32(
+            (int)Math.Floor(bounds.X * scale),
+            (int)Math.Floor(bounds.Y * scale),
+            (int)Math.Ceiling(bounds.Width * scale),
+            (int)Math.Ceiling(bounds.Height * scale)));
+    }
+
+    public async Task ShuffleWallpaperAsync()
+    {
+        if (!string.IsNullOrWhiteSpace(VM.Config.HomeBannerPath))
+        {
+            VM.SaveHomeBanner(string.Empty);
+        }
+        await UpdateWindowWallpaperAsync(forceRandomShuffle: true);
+    }
+
+    public async Task PickPinnedWallpaperAsync()
+    {
+        var path = await DialogHelper.PickOpenFileAsync(
+            ("图片", ".png"),
+            ("图片", ".jpg"),
+            ("图片", ".jpeg"),
+            ("图片", ".bmp"),
+            ("图片", ".gif"),
+            ("图片", ".webp"));
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        VM.SaveHomeBanner(path);
+        await UpdateWindowWallpaperAsync();
+    }
+
+    public async Task RestoreRandomWallpaperAsync()
+    {
+        VM.SaveHomeBanner(string.Empty);
+        await UpdateWindowWallpaperAsync(forceRandomShuffle: true);
+    }
+
+    public void OpenWallpaperFolder() => VM.OpenDirectory(WallpaperFolder);
+
+    private void OnWindowWallpaperMenuOpening(object sender, object e)
+    {
+        var pinned = (VM.Config.HomeBannerPath ?? string.Empty).Trim().Length > 0;
+        WindowShuffleMenuItem.IsEnabled = !pinned;
+        WindowRestoreRandomMenuItem.IsEnabled = pinned;
+    }
+
+    private async void OnWindowShuffleWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await ShuffleWallpaperAsync();
+
+    private void OnHeaderSettingsClicked(object sender, RoutedEventArgs e) =>
+        NavigateTo("settings");
+
+    private async void OnWindowPinWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await PickPinnedWallpaperAsync();
+
+    private void OnWindowOpenWallpaperFolderClicked(object sender, RoutedEventArgs e) =>
+        OpenWallpaperFolder();
+
+    private async void OnWindowRestoreRandomWallpaperClicked(object sender, RoutedEventArgs e) =>
+        await RestoreRandomWallpaperAsync();
+
     // ---------------- 窗口背景（云母 / 纯色） ----------------
 
     /// <summary>
@@ -244,6 +569,9 @@ public sealed partial class MainWindow : Window
     /// <summary>纯色模式的底板画刷（复用，只改 Color，不换实例）。</summary>
     private SolidColorBrush? _solidBrush;
 
+    /// <summary>保持侧轨透明的共享画刷，避免每次 ApplyBackdrop 反复分配。</summary>
+    private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
+
     /// <summary>
     /// 当前系统是否支持云母。<c>MicaController</c> 要 Windows 11 22H2 起才有；
     /// Win10 与某些无合成环境返回 false。
@@ -253,17 +581,6 @@ public sealed partial class MainWindow : Window
     /// <summary>当前系统是否支持亚克力（真模糊）。同样要 Windows 11 22H2 起。</summary>
     public static bool IsAcrylicSupported => DesktopAcrylicController.IsSupported();
 
-    /// <summary>
-    /// 把「窗口背景」设置落到窗口上：云母 / 纯色，以及云母之上那层着色层的不透明度。
-    /// </summary>
-    /// <remarks>
-    /// <para>三层各管一段，别混：①系统画的 Mica；②本方法设的着色层 <c>BackdropTint</c>；
-    /// ③内容自己的画刷（卡片、列表 —— 不受这里影响）。所以「背景不透明度」调的是②，
-    /// 不是整窗透明度。</para>
-    /// <para>切云母时必须把 <c>NavigationView</c> 与 <c>RootGrid</c> 自己的底色清掉 ——
-    /// 它们默认自带一层不透明底，不清就整块盖住 Mica，表现出来是"选了云母没反应"。</para>
-    /// <para>明暗变了要重算着色层颜色，所以 <c>RootGrid.ActualThemeChanged</c> 也走这里。</para>
-    /// </remarks>
     public void ApplyBackdrop()
     {
         var config = App.ViewModel?.Config;
@@ -277,14 +594,26 @@ public sealed partial class MainWindow : Window
         var acrylic = WindowBackdrops.IsAcrylic(kind);
         var wantsBackdrop = WindowBackdrops.UsesBackdrop(kind);
         var supported = acrylic ? IsAcrylicSupported : IsMicaSupported;
-        var useBackdrop = wantsBackdrop && supported;
+
+        // 全窗无界壁纸已加载时跳过底层 DWM Mica/Acrylic 合成表面分配，节省显存与工作集内存
+        var useBackdrop = !_hasWindowWallpaper && wantsBackdrop && supported;
+
+        var desiredTheme = (config.Theme ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "light" => ElementTheme.Light,
+            "dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+        if (RootGrid.RequestedTheme != desiredTheme)
+        {
+            RootGrid.RequestedTheme = desiredTheme;
+        }
 
         var dark = RootGrid.ActualTheme == ElementTheme.Dark;
+        SyncSemanticThemePalette(dark, GlassEffectSettings.Level);
+        UpdateTitleBarCaptionColors(dark);
         var (r, g, b) = WindowBackdrops.TintColor(dark);
 
-        // ---- 只有"模式"变了才碰 SystemBackdrop ----
-        // 重建 SystemBackdrop 等于让 DWM 把背景拆掉再装一次；拖不透明度时若每帧都这么干，
-        // 表现出来就是窗口一直闪。不透明度只影响着色层的颜色，与背景对象本身无关。
         var key = useBackdrop ? kind + "|on" : kind + "|off";
         if (!string.Equals(_appliedBackdropKey, key, StringComparison.Ordinal))
         {
@@ -292,8 +621,6 @@ public sealed partial class MainWindow : Window
 
             if (useBackdrop)
             {
-                // 亚克力：把窗口后面的桌面真模糊掉，深色主题下也看得出来
-                // 云母：只取壁纸色调、不显示壁纸，深色下会被系统压到接近 #202020（效果天然很淡）
                 SystemBackdrop = acrylic
                     ? new DesktopAcrylicBackdrop()
                     : new MicaBackdrop
@@ -301,19 +628,16 @@ public sealed partial class MainWindow : Window
                         Kind = WindowBackdrops.IsAlt(kind) ? MicaKind.BaseAlt : MicaKind.Base,
                     };
 
-                // 外壳不许有自己的底色，否则背景只在边角几像素露出来
                 RootGrid.Background = null;
-                NavView.Background = new SolidColorBrush(Colors.Transparent);
                 BackdropTint.Visibility = Visibility.Visible;
             }
             else
             {
-                // 纯色，或者这台机器根本画不了所选背景：自己画底色，着色层收起
                 SystemBackdrop = null;
                 BackdropTint.Background = null;
                 BackdropTint.Visibility = Visibility.Collapsed;
 
-                if (wantsBackdrop)
+                if (!_hasWindowWallpaper && wantsBackdrop && !supported)
                 {
                     App.ViewModel?.AppendLog(acrylic
                         ? "[界面] 当前系统不支持亚克力（需要 Windows 11 22H2 及以上），已退回纯色背景。"
@@ -322,7 +646,9 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        // ---- 每帧只更新颜色 ----
+        // NavView 始终保持全透明，让底层全窗壁纸无接缝贯通侧轨与画布
+        NavView.Background = TransparentBrush;
+
         var alpha = WindowBackdrops.ToAlphaByte(opacity);
 
         if (useBackdrop)
@@ -336,7 +662,6 @@ public sealed partial class MainWindow : Window
             _solidBrush ??= new SolidColorBrush();
             _solidBrush.Color = Color.FromArgb(byte.MaxValue, r, g, b);
             RootGrid.Background = _solidBrush;
-            NavView.Background = _solidBrush;
         }
     }
 
@@ -935,15 +1260,35 @@ public sealed partial class MainWindow : Window
     /// "改动留在内存里"两种糟糕结果，而落盘失败自有
     /// <c>MainViewModel.ReportAutoSaveFailure</c> 那条链路留痕。</para>
     /// </summary>
+    private void OnGlassLevelChanged(int level)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnGlassLevelChanged(level));
+            return;
+        }
+
+        SyncSemanticThemePalette(RootGrid.ActualTheme == ElementTheme.Dark, level);
+    }
+
     private void TryFlushAutoSave()
     {
         try
         {
+            if (ContentFrame?.Content is Views.TasksPage leavingTasks)
+            {
+                leavingTasks.CommitAndFlushBeforeLeaving();
+            }
+            else if (ContentFrame?.Content is Views.ChannelsPage leavingChannels)
+            {
+                leavingChannels.CommitAndFlushBeforeLeaving();
+            }
+
             VM.FlushAutoSave();
         }
         catch
         {
-            // 退出不因为落盘失败而中断
+            // 退出或切页不因为落盘失败而中断
         }
     }
 
@@ -1010,10 +1355,10 @@ public sealed partial class MainWindow : Window
     // ---------------- 右侧执行状态栏：展开 / 收起 / 1Hz 刷新 ----------------
 
     /// <summary>展开态宽度（与 XAML 里的初值保持一致）。</summary>
-    private const double SideStatusExpandedWidth = 176;
+    private const double SideStatusExpandedWidth = 196;
 
-    /// <summary>收起态宽度：28 DIP 语义色竖条（色点 + 图标 + 竖排百分比 + 错误角标）。</summary>
-    private const double SideStatusCollapsedWidth = 28;
+    /// <summary>收起态宽度：0 DIP（完全收进顶栏状态胶囊，零视觉占位）。</summary>
+    private const double SideStatusCollapsedWidth = 0;
 
     /// <summary>
     /// 状态栏能显示的执行项目上限。通道配置本身的硬上限就是 8 条
@@ -1244,7 +1589,8 @@ public sealed partial class MainWindow : Window
         // "收起时 3/7、展开时 5/7" 这种对不上的情况。
         SideCollapsedRows.ItemsSource = SideStatusRows;
 
-        SetSideStatusCollapsed(VM.Config.Window.SidebarCollapsed, persist: false);
+        // 默认保持空闲态极简无侧栏（用户点顶栏状态胶囊可随时滑出）
+        SetSideStatusCollapsed(true, persist: false);
 
         _sideStatusTimer = DispatcherQueue.CreateTimer();
         _sideStatusTimer.Interval = TimeSpan.FromSeconds(1);
@@ -1258,37 +1604,29 @@ public sealed partial class MainWindow : Window
 
     // ---------------- P0-B：导航栏收起 / 内容区宽度守卫 ----------------
 
-    private bool _navManuallyExpandedInNarrow;
-
     private void InitializeNavPane()
     {
-        SetNavPaneCollapsed(VM.Config.Window.NavPaneCollapsed, persist: false);
+        SetNavPaneCollapsed(true, persist: false);
         ApplyContentWidthGuard();
     }
 
     /// <summary>
-    /// 切导航栏。使用 NavigationView 原生 Left / LeftCompact，不自绘。
-    /// <paramref name="persist"/> 为 false 时只恢复界面，不写盘。
+    /// Collapse 风格固定采用 54px 极窄半透明纯图标侧轨，不再展开 200px 宽文字面板。
     /// </summary>
     private void SetNavPaneCollapsed(bool collapsed, bool persist)
     {
+        _ = collapsed;
+        _ = persist;
         _syncingNavPane = true;
         try
         {
-            _navPaneCollapsed = collapsed;
-            NavView.PaneDisplayMode = collapsed
-                ? NavigationViewPaneDisplayMode.LeftCompact
-                : NavigationViewPaneDisplayMode.Left;
-            NavView.IsPaneOpen = !collapsed;
+            _navPaneCollapsed = true;
+            NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
+            NavView.IsPaneOpen = false;
         }
         finally
         {
             _syncingNavPane = false;
-        }
-
-        if (persist)
-        {
-            VM.SaveNavPaneCollapsed(collapsed);
         }
     }
 
@@ -1299,47 +1637,24 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var contentWidth = RootGrid.ActualWidth - 200d;
-        if (contentWidth < 920d)
-        {
-            _navManuallyExpandedInNarrow = true;
-        }
-
-        if (!_navPaneCollapsed)
-        {
-            return;
-        }
-
         _syncingNavPane = true;
         try
         {
-            _navPaneCollapsed = false;
-            NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.Left;
+            _navPaneCollapsed = true;
+            NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
+            NavView.IsPaneOpen = false;
         }
         finally
         {
             _syncingNavPane = false;
         }
-
-        VM.SaveNavPaneCollapsed(false);
-        ApplyContentWidthGuard();
     }
 
     private void OnNavPaneClosed(NavigationView sender, object args)
     {
-        if (_syncingNavPane || _navPaneCollapsed)
-        {
-            return;
-        }
-
         _navPaneCollapsed = true;
-        _navManuallyExpandedInNarrow = false;
-        NavView.PaneDisplayMode = NavigationViewPaneDisplayMode.LeftCompact;
-        VM.SaveNavPaneCollapsed(true);
-        ApplyContentWidthGuard();
     }
 
-    /// <summary>内容区 = 窗口宽 − 导航宽；&lt;920 DIP 且导航展开时自动切 Compact。</summary>
     private void ApplyContentWidthGuard()
     {
         if (RootGrid.ActualWidth <= 0)
@@ -1347,18 +1662,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var navWidth = _navPaneCollapsed ? 48d : 200d;
-        var contentWidth = RootGrid.ActualWidth - navWidth;
-
-        if (!_navPaneCollapsed && !_navManuallyExpandedInNarrow && contentWidth < 920d)
-        {
-            SetNavPaneCollapsed(true, persist: false);
-            navWidth = 48d;
-            contentWidth = RootGrid.ActualWidth - navWidth;
-        }
-
-        // Compact 后仍 <920：进入窄窗降级（通道 Flyout + 底部状态条）。
-        ApplyNarrowLayout(contentWidth < 920d);
+        var contentWidth = RootGrid.ActualWidth - 54d;
+        ApplyNarrowLayout(contentWidth < 860d);
     }
 
     private bool _isNarrowLayout;
@@ -1373,18 +1678,7 @@ public sealed partial class MainWindow : Window
         _isNarrowLayout = narrow;
         SideStatusPanel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
         BottomStatusStrip.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-        CurrentChannelButton.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-
-        if (narrow && SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1)
-        {
-            host.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
-            host.ColumnDefinitions[1].Width = GridLength.Auto;
-        }
-        else if (!narrow && SideStatusPanel.Parent is Grid wideHost && wideHost.ColumnDefinitions.Count > 1)
-        {
-            wideHost.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
-            wideHost.ColumnDefinitions[1].Width = GridLength.Auto;
-        }
+        CurrentChannelButton.Visibility = Visibility.Visible;
 
         if (ContentFrame.Content is Views.TasksPage page)
         {
@@ -1396,21 +1690,57 @@ public sealed partial class MainWindow : Window
 
     private void UpdateCurrentChannelButton()
     {
-        var text = $"当前通道：{VM.ScopeOwnerText}  ▾";
-        if (!string.Equals(CurrentChannelButton.Content as string, text, StringComparison.Ordinal))
+        if (CurrentChannelButton is null)
         {
-            CurrentChannelButton.Content = text;
+            return;
+        }
+
+        // 首次启动时若默认停在无脚本的「本地执行」，自动对齐到首条已启用后台通道，顶栏胶囊与任务页立即直指主力通道
+        if (!_didInitialRemoteScopeSelect && VM.Channels.Count > 0 && VM.ChannelScopes.Count > 1)
+        {
+            _didInitialRemoteScopeSelect = true;
+            var localScriptCount = VM.Config.Tasks.Count(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId));
+            if (localScriptCount == 0)
+            {
+                var firstRemote = VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.CanAddTask);
+                if (firstRemote is not null)
+                {
+                    VM.SelectedScope = firstRemote;
+                }
+            }
+        }
+
+        CurrentChannelButton.Visibility = Visibility.Visible;
+        var owner = (VM.ScopeOwnerText ?? string.Empty).Trim();
+        string label;
+        if (VM.Channels.Count == 0 && string.IsNullOrEmpty(owner))
+        {
+            label = "新建后台通道";
+        }
+        else
+        {
+            var primaryName = !string.IsNullOrEmpty(owner)
+                ? owner
+                : VM.Channels.FirstOrDefault()?.DisplayName ?? "本机通道";
+            var enabledCount = VM.Config.Tasks.Count(t => t.Enabled && !t.IsFinishTask);
+            label = enabledCount > 0 ? $"{primaryName} · {enabledCount} 项日常" : $"{primaryName} · 通道就绪";
+        }
+
+        if (!string.Equals(CurrentChannelButton.Content as string, label, StringComparison.Ordinal))
+        {
+            CurrentChannelButton.Content = label;
         }
     }
 
     private void OnCurrentChannelFlyoutOpening(object? sender, object e)
     {
         CurrentChannelFlyout.Items.Clear();
+
         foreach (var scope in VM.ChannelScopes)
         {
             var item = new MenuFlyoutItem
             {
-                Text = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount}）",
+                Text = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）",
                 IsEnabled = scope.CanAddTask,
             };
             if (string.Equals(scope.Id, VM.SelectedScope?.Id, StringComparison.Ordinal))
@@ -1418,14 +1748,64 @@ public sealed partial class MainWindow : Window
                 item.Icon = new FontIcon { Glyph = "\uE73E" };
             }
             var id = scope.Id;
-            item.Click += (_, _) => VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == id);
+            item.Click += (_, _) =>
+            {
+                VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == id);
+                UpdateCurrentChannelButton();
+            };
             CurrentChannelFlyout.Items.Add(item);
         }
+
+        var entries = EnumerateChannelMenuEntries();
+        if (entries.Count > 0)
+        {
+            if (CurrentChannelFlyout.Items.Count > 0)
+            {
+                CurrentChannelFlyout.Items.Add(new MenuFlyoutSeparator());
+            }
+
+            foreach (var (id, name, _) in entries)
+            {
+                var viewItem = new MenuFlyoutItem
+                {
+                    Text = $"查看「{name}」实时画面",
+                    Icon = new FontIcon { Glyph = "\uE7F4" },
+                };
+                var channelId = id;
+                viewItem.Click += (_, _) => NavigateTo(ChannelTagPrefix + channelId);
+                CurrentChannelFlyout.Items.Add(viewItem);
+            }
+        }
+
+        if (CurrentChannelFlyout.Items.Count > 0)
+        {
+            CurrentChannelFlyout.Items.Add(new MenuFlyoutSeparator());
+        }
+
+        var multiItem = new MenuFlyoutItem
+        {
+            Text = "同屏画面（全部通道）",
+            Icon = new FontIcon { Glyph = "\uE80A" },
+        };
+        multiItem.Click += (_, _) => NavigateTo(MultiViewTag);
+        CurrentChannelFlyout.Items.Add(multiItem);
+
+        var mgmtItem = new MenuFlyoutItem
+        {
+            Text = "通道与账户管理…",
+            Icon = new FontIcon { Glyph = "\uE77B" },
+        };
+        mgmtItem.Click += (_, _) => NavigateTo(ChannelMgmtTag);
+        CurrentChannelFlyout.Items.Add(mgmtItem);
     }
 
     private void OnBottomStatusStripTapped(object sender, TappedRoutedEventArgs e) => NavigateTo("logs");
 
-    private void OnRootGridSizeChanged(object sender, SizeChangedEventArgs e) => ApplyContentWidthGuard();
+    private void OnRootGridSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyContentWidthGuard();
+        RefreshTitleBarPassthroughRegions();
+    }
 
     // ---------------- P0-B：状态栏收起态的语义显示 ----------------
 
@@ -1520,7 +1900,7 @@ public sealed partial class MainWindow : Window
 
         _lastRunFocus = focus;
 
-        SideStatusPanel.BorderThickness = new Thickness(focus ? 2 : 1, 0, 0, 0);
+        SideStatusPanel.BorderThickness = new Thickness(focus ? 2 : 1);
         SideStatusPanel.BorderBrush = focus
             ? (Brush)Application.Current.Resources["YomoriUiAccentBrush"]
             : (Brush)Application.Current.Resources["YomoriSemanticBorderBrush"];
@@ -1537,13 +1917,13 @@ public sealed partial class MainWindow : Window
     /// <summary>把状态栏直接摆成某个终态（不带动画）。两套内容各留 Opacity=1。</summary>
     private void ApplySideStatusLayout(bool collapsed)
     {
+        SideStatusPanel.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         SideStatusExpanded.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
-        SideStatusCollapsed.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;
-        SideStatusPanel.Width = collapsed ? SideStatusCollapsedWidth : SideStatusExpandedWidth;
+        SideStatusCollapsed.Visibility = Visibility.Collapsed;
+        SideStatusPanel.Width = collapsed ? 0 : SideStatusExpandedWidth;
         SideStatusExpanded.Opacity = 1;
         SideStatusCollapsed.Opacity = 1;
 
-        // 外层网格同步：收起时状态列钉成 28 DIP，余量回流给内容区
         if (SideStatusPanel.Parent is Grid host && host.ColumnDefinitions.Count > 1 && !_isNarrowLayout)
         {
             host.ColumnDefinitions[1].Width = GridLength.Auto;
@@ -1573,6 +1953,11 @@ public sealed partial class MainWindow : Window
         // Stop 会把动画值释放回基础值，所以下面显式把两边的 Opacity 归 1 再重新淡出。
         _sideStatusBoard?.Stop();
         _sideStatusBoard = null;
+        if (!collapsed)
+        {
+            SideStatusPanel.Visibility = Visibility.Visible;
+            SideStatusExpanded.Visibility = Visibility.Visible;
+        }
         SideStatusExpanded.Opacity = 1;
         SideStatusCollapsed.Opacity = 1;
 
@@ -1689,6 +2074,8 @@ public sealed partial class MainWindow : Window
             anyActive |= session.IsActive;
         }
 
+        SyncToolbarContextualButtons();
+
         // 「有异常」由 VM 统一判（多块并行时那是整轮汇总的结论，单块各有各的收尾时机）
         var anyAbnormal = vm.PanelHasAbnormal;
 
@@ -1784,6 +2171,13 @@ public sealed partial class MainWindow : Window
         SideDotActive.Visibility = anyActive ? Visibility.Visible : Visibility.Collapsed;
         SideDotAbnormal.Visibility = anyAbnormal ? Visibility.Visible : Visibility.Collapsed;
         SideDotIdle.Visibility = anyActive || anyAbnormal ? Visibility.Collapsed : Visibility.Visible;
+
+        if (TopStatusPillDot is not null && TopStatusPillText is not null)
+        {
+            TopStatusPillDot.Fill = (Brush)Application.Current.Resources[
+                anyAbnormal ? "YomoriDangerSemanticBrush" : anyActive || vm.IsRunning ? "YomoriUiAccentBrush" : "YomoriIdleDecorBrush"];
+            TopStatusPillText.Text = vm.IsRunning && total > 0 ? $"{statusText} · {done}/{total}" : statusText;
+        }
 
         RefreshSideAbnormalBox(vm);
 
@@ -2088,8 +2482,8 @@ public sealed partial class MainWindow : Window
         parent.MenuItems.Add(new NavigationViewItem
         {
             Tag = MultiViewTag,
-            Content = "多画面（全部通道）",
-            Icon = new SymbolIcon(Symbol.ViewAll),
+            Content = "同屏画面",
+            Icon = new FontIcon { Glyph = "\uE80A" },
         });
 
         foreach (var (id, name, tooltip) in entries)
@@ -2098,7 +2492,7 @@ public sealed partial class MainWindow : Window
             {
                 Tag = ChannelTagPrefix + id,
                 Content = name,
-                Icon = new SymbolIcon(Symbol.Link),
+                Icon = new FontIcon { Glyph = "\uE7F4" },
             };
 
             ToolTipService.SetToolTip(item, tooltip);
@@ -2109,8 +2503,8 @@ public sealed partial class MainWindow : Window
         parent.MenuItems.Add(new NavigationViewItem
         {
             Tag = ChannelMgmtTag,
-            Content = "通道管理…",
-            Icon = new SymbolIcon(Symbol.Setting),
+            Content = "通道设置",
+            Icon = new FontIcon { Glyph = "\uE713" },
         });
 
         // 重建会把原来的项对象整体换掉 → 选中态需按 tag 复原，
@@ -2342,11 +2736,13 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void NavigateTo(string tag, bool animate = true)
     {
-        // 旧 tag "channels"（原「会话通道」父项入口，ChannelsPage「打开多画面」还在用）
-        // 统一落到「多画面」子项：父项不再作为导航目标，选中态也要落在子项上。
         if (string.Equals(tag, "channels", StringComparison.Ordinal))
         {
             tag = MultiViewTag;
+        }
+        else if (tag.StartsWith("channel:", StringComparison.Ordinal))
+        {
+            tag = ChannelTagPrefix + tag["channel:".Length..];
         }
 
         if (string.Equals(_currentTag, tag, StringComparison.Ordinal))
@@ -2354,13 +2750,17 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        // 切页前先把离开页面上未失焦的输入与 600ms 去抖改动完整落盘，杜绝切页返回后数据回退
+        TryFlushAutoSave();
+
         _currentTag = tag;
+        SyncWallpaperVeilAndRunBar();
+        UpdateCurrentChannelButton();
 
         // 单条通道页：把通道 id 作为导航参数带过去
         if (tag.StartsWith(ChannelTagPrefix, StringComparison.Ordinal))
         {
             ContentFrame.Navigate(typeof(Views.RdpChannelPage), tag[ChannelTagPrefix.Length..]);
-            ChannelsNavItem.IsExpanded = true;
             SyncNavigationSelection(tag);
             if (animate)
             {
@@ -2370,8 +2770,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var channelPage = string.Equals(tag, MultiViewTag, StringComparison.Ordinal)
-                          || string.Equals(tag, ChannelMgmtTag, StringComparison.Ordinal);
+        var isSubpage = !string.Equals(tag, "home", StringComparison.Ordinal);
 
         switch (tag)
         {
@@ -2389,7 +2788,6 @@ public sealed partial class MainWindow : Window
                 ContentFrame.Navigate(typeof(Views.LogsPage));
                 break;
             case MultiViewTag:
-                // 「多画面（全部通道）」子项：多画面页（父项点击不走这里，见 OnNavigationItemInvoked）
                 ContentFrame.Navigate(typeof(Views.RdpMultiViewPage));
                 break;
             case ChannelMgmtTag:
@@ -2399,13 +2797,16 @@ public sealed partial class MainWindow : Window
                 ContentFrame.Navigate(typeof(Views.SettingsPage));
                 break;
             default:
+                _currentTag = "home";
+                SyncWallpaperVeilAndRunBar();
                 ContentFrame.Navigate(typeof(Views.HomePage));
+                isSubpage = false;
                 break;
         }
 
-        SyncNavigationSelection(tag);
+        SyncNavigationSelection(_currentTag);
 
-        if (animate && channelPage)
+        if (animate && isSubpage)
         {
             PlayChannelPageEntrance();
         }
@@ -2520,10 +2921,14 @@ public sealed partial class MainWindow : Window
 
     private void SyncNavigationSelection(string tag)
     {
-        var target = FindNavItemByTag(NavView.MenuItems, tag)
-            ?? FindNavItemByTag(NavView.FooterMenuItems, tag);
+        var lookupTag = tag.StartsWith(ChannelTagPrefix, StringComparison.Ordinal)
+            ? MultiViewTag
+            : tag;
 
-        if (target is not null)
+        var target = FindNavItemByTag(NavView.MenuItems, lookupTag)
+            ?? FindNavItemByTag(NavView.FooterMenuItems, lookupTag);
+
+        if (target is not null && target.Visibility == Visibility.Visible)
         {
             NavView.SelectedItem = target;
         }
@@ -2619,6 +3024,7 @@ public sealed partial class MainWindow : Window
 
         _stopPending = true;
         StopProgress.Visibility = Visibility.Visible;
+        StopIcon.Visibility = Visibility.Collapsed;
         StopButtonText.Text = "停止中…";
         StopButton.IsEnabled = false;
 
@@ -2657,9 +3063,208 @@ public sealed partial class MainWindow : Window
         _stopPending = false;
         _stopTimeoutTimer?.Stop();
         StopProgress.Visibility = Visibility.Collapsed;
+        StopIcon.Visibility = Visibility.Visible;
         StopButtonText.Text = "停止执行  F8";
         StopButton.IsEnabled = VM.CanStop;
         VM.NotifyStopNotice(message);
+    }
+
+    // ---------------- 双主题与毛玻璃画刷实时同步 ----------------
+
+    private static void SyncSemanticThemePalette(bool dark, int glassLevel)
+    {
+        var resources = Application.Current?.Resources;
+        if (resources is null) return;
+
+        var clampedGlass = Math.Clamp(glassLevel, 0, 100);
+        var t = clampedGlass / 100.0;
+        var fallbackOnly = clampedGlass <= 0;
+
+        static double Lerp(double a, double b, double ratio) => a + (b - a) * ratio;
+        static byte LerpByte(byte a, byte b, double ratio) =>
+            (byte)Math.Clamp((int)Math.Round(a + (b - a) * ratio), 0, 255);
+
+        static void ApplyGlassToDict(ResourceDictionary dict, bool isDark, double ratio, bool useFallback)
+        {
+            static void TuneAcrylic(
+                ResourceDictionary d, string key, Color tint, Color fallback,
+                double tintOpacity, double lumOpacity, bool forceFallback)
+            {
+                if (d.TryGetValue(key, out var obj) && obj is AcrylicBrush acrylic)
+                {
+                    acrylic.TintColor = tint;
+                    acrylic.FallbackColor = fallback;
+                    acrylic.TintOpacity = Math.Clamp(tintOpacity, 0.0, 1.0);
+                    acrylic.TintLuminosityOpacity = Math.Clamp(lumOpacity, 0.0, 1.0);
+                    acrylic.AlwaysUseFallback = forceFallback;
+                }
+            }
+
+            static void TuneSolid(ResourceDictionary d, string key, byte a, byte r, byte g, byte b)
+            {
+                if (d.TryGetValue(key, out var obj) && obj is SolidColorBrush brush)
+                {
+                    brush.Color = Color.FromArgb(a, r, g, b);
+                }
+            }
+
+            if (isDark)
+            {
+                TuneAcrylic(dict, "YomoriTaskCardGlassBrush",
+                    Color.FromArgb(0xFF, 0x16, 0x1D, 0x2E),
+                    Color.FromArgb(0xF0, 0x17, 0x1C, 0x28),
+                    Lerp(0.86, 0.16, ratio), Lerp(0.84, 0.30, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriSurface1TranslucentBrush",
+                    Color.FromArgb(0xFF, 0x12, 0x17, 0x23),
+                    Color.FromArgb(0xF2, 0x15, 0x19, 0x24),
+                    Lerp(0.90, 0.28, ratio), Lerp(0.88, 0.40, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriGlassHudBrush",
+                    Color.FromArgb(0xFF, 0x0E, 0x13, 0x1E),
+                    Color.FromArgb(0xEE, 0x10, 0x15, 0x21),
+                    Lerp(0.88, 0.24, ratio), Lerp(0.86, 0.36, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriGlassChipBrush",
+                    Color.FromArgb(0xFF, 0x11, 0x17, 0x26),
+                    Color.FromArgb(0xEA, 0x12, 0x18, 0x26),
+                    Lerp(0.86, 0.20, ratio), Lerp(0.84, 0.34, ratio), useFallback);
+
+                var veilAlpha = useFallback ? (byte)0xE6 : LerpByte(0xD6, 0x36, ratio);
+                var borderAlpha = useFallback ? (byte)0x20 : LerpByte(0x22, 0x52, ratio);
+                var specAlpha = useFallback ? (byte)0x08 : LerpByte(0x16, 0x6A, ratio);
+                var trayAlpha = useFallback ? (byte)0x88 : LerpByte(0x52, 0x18, ratio);
+
+                TuneSolid(dict, "YomoriSubpageVeilBrush", veilAlpha, 0x08, 0x0B, 0x12);
+                TuneSolid(dict, "YomoriGlassBorderBrush", borderAlpha, 0xFF, 0xFF, 0xFF);
+                TuneSolid(dict, "YomoriGlassSpecularBrush", specAlpha, 0xFF, 0xFF, 0xFF);
+                TuneSolid(dict, "YomoriGlassTrayBrush", trayAlpha, 0x08, 0x0B, 0x12);
+                TuneSolid(dict, "YomoriTaskCardSelectedTintBrush", 0x2E, 0x4F, 0x8C, 0xFF);
+            }
+            else
+            {
+                TuneAcrylic(dict, "YomoriTaskCardGlassBrush",
+                    Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                    Color.FromArgb(0xF6, 0xFF, 0xFF, 0xFF),
+                    Lerp(0.90, 0.22, ratio), Lerp(0.88, 0.42, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriSurface1TranslucentBrush",
+                    Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                    Color.FromArgb(0xF8, 0xFF, 0xFF, 0xFF),
+                    Lerp(0.92, 0.34, ratio), Lerp(0.90, 0.48, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriGlassHudBrush",
+                    Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                    Color.FromArgb(0xF6, 0xFF, 0xFF, 0xFF),
+                    Lerp(0.90, 0.30, ratio), Lerp(0.88, 0.46, ratio), useFallback);
+                TuneAcrylic(dict, "YomoriGlassChipBrush",
+                    Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                    Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF),
+                    Lerp(0.88, 0.26, ratio), Lerp(0.86, 0.42, ratio), useFallback);
+
+                var veilAlpha = useFallback ? (byte)0xEC : LerpByte(0xE0, 0x42, ratio);
+                var borderAlpha = useFallback ? (byte)0x1A : LerpByte(0x1C, 0x38, ratio);
+                var specAlpha = useFallback ? (byte)0x30 : LerpByte(0x48, 0xB8, ratio);
+                var trayAlpha = useFallback ? (byte)0x98 : LerpByte(0x64, 0x28, ratio);
+
+                TuneSolid(dict, "YomoriSubpageVeilBrush", veilAlpha, 0xF3, 0xF7, 0xFC);
+                TuneSolid(dict, "YomoriGlassBorderBrush", borderAlpha, 0x0F, 0x17, 0x2A);
+                TuneSolid(dict, "YomoriGlassSpecularBrush", specAlpha, 0xFF, 0xFF, 0xFF);
+                TuneSolid(dict, "YomoriGlassTrayBrush", trayAlpha, 0xFF, 0xFF, 0xFF);
+                TuneSolid(dict, "YomoriTaskCardSelectedTintBrush", 0x1F, 0x25, 0x63, 0xEB);
+            }
+        }
+
+        // 同步更新 MergedDictionaries 内的 Dark/Light 主题字典与顶层动态字典，确保 ThemeResource 实时响应
+        ApplyGlassToDict(resources, dark, t, fallbackOnly);
+        foreach (var md in resources.MergedDictionaries)
+        {
+            ApplyGlassToDict(md, dark, t, fallbackOnly);
+            if (md.ThemeDictionaries.TryGetValue("Dark", out var darkObj) && darkObj is ResourceDictionary darkDict)
+            {
+                ApplyGlassToDict(darkDict, isDark: true, t, fallbackOnly);
+            }
+            if (md.ThemeDictionaries.TryGetValue("Light", out var lightObj) && lightObj is ResourceDictionary lightDict)
+            {
+                ApplyGlassToDict(lightDict, isDark: false, t, fallbackOnly);
+            }
+        }
+
+        static void SetBrush(ResourceDictionary dict, string key, byte a, byte r, byte g, byte b)
+        {
+            if (dict.TryGetValue(key, out var item) && item is SolidColorBrush brush)
+            {
+                brush.Color = Color.FromArgb(a, r, g, b);
+            }
+        }
+
+        if (dark)
+        {
+            SetBrush(resources, "YomoriWindowBrush", 0xFF, 0x0B, 0x0E, 0x14);
+            SetBrush(resources, "YomoriNavBrush", 0x3D, 0x09, 0x0C, 0x12);
+            SetBrush(resources, "YomoriPageBrush", 0x00, 0x00, 0x00, 0x00);
+            SetBrush(resources, "YomoriSurface1Brush", 0xFF, 0x16, 0x1A, 0x24);
+            SetBrush(resources, "YomoriSurface2Brush", 0xCC, 0x1D, 0x23, 0x31);
+            SetBrush(resources, "YomoriSurface3Brush", 0xD9, 0x27, 0x2F, 0x40);
+            SetBrush(resources, "YomoriSemanticBorderBrush", 0x24, 0xFF, 0xFF, 0xFF);
+            SetBrush(resources, "YomoriSubtleDividerBrush", 0x16, 0xFF, 0xFF, 0xFF);
+            SetBrush(resources, "YomoriAccentTintBrush", 0x22, 0x4F, 0x8C, 0xFF);
+            SetBrush(resources, "YomoriSuccessTintBrush", 0x20, 0x34, 0xD3, 0x99);
+            SetBrush(resources, "YomoriWarningTintBrush", 0x20, 0xFB, 0xBF, 0x24);
+            SetBrush(resources, "YomoriPurpleTintBrush", 0x22, 0xA7, 0x8B, 0xFA);
+            SetBrush(resources, "YomoriPurpleAccentBrush", 0xFF, 0xA7, 0x8B, 0xFA);
+            SetBrush(resources, "YomoriTextPrimaryBrush", 0xFF, 0xF8, 0xFA, 0xFC);
+            SetBrush(resources, "YomoriTextSecondaryBrush", 0xFF, 0x9A, 0xA3, 0xB5);
+            SetBrush(resources, "YomoriTextTertiaryBrush", 0xFF, 0x69, 0x72, 0x85);
+            SetBrush(resources, "YomoriTextIdleBrush", 0xFF, 0x84, 0x8D, 0x9F);
+            SetBrush(resources, "YomoriIdleDecorBrush", 0xFF, 0x64, 0x6D, 0x80);
+            SetBrush(resources, "YomoriUiAccentBrush", 0xFF, 0x4F, 0x8C, 0xFF);
+            SetBrush(resources, "YomoriSuccessBrush", 0xFF, 0x34, 0xD3, 0x99);
+            SetBrush(resources, "YomoriStatusConnectedBrush", 0xFF, 0x34, 0xD3, 0x99);
+            SetBrush(resources, "YomoriWarningBrush", 0xFF, 0xFB, 0xBF, 0x24);
+            SetBrush(resources, "YomoriStatusBusyBrush", 0xFF, 0xFB, 0xBF, 0x24);
+            SetBrush(resources, "YomoriDangerSemanticBrush", 0xFF, 0xF8, 0x71, 0x71);
+        }
+        else
+        {
+            SetBrush(resources, "YomoriWindowBrush", 0xFF, 0xF4, 0xF7, 0xFC);
+            SetBrush(resources, "YomoriNavBrush", 0x66, 0xF1, 0xF5, 0xFB);
+            SetBrush(resources, "YomoriPageBrush", 0x00, 0xFF, 0xFF, 0xFF);
+            SetBrush(resources, "YomoriSurface1Brush", 0xFF, 0xFF, 0xFF, 0xFF);
+            SetBrush(resources, "YomoriSurface2Brush", 0xD9, 0xEF, 0xF4, 0xFB);
+            SetBrush(resources, "YomoriSurface3Brush", 0xE6, 0xE2, 0xEA, 0xF5);
+            SetBrush(resources, "YomoriSemanticBorderBrush", 0x1A, 0x0F, 0x17, 0x2A);
+            SetBrush(resources, "YomoriSubtleDividerBrush", 0x12, 0x0F, 0x17, 0x2A);
+            SetBrush(resources, "YomoriAccentTintBrush", 0x14, 0x25, 0x63, 0xEB);
+            SetBrush(resources, "YomoriSuccessTintBrush", 0x14, 0x05, 0x96, 0x69);
+            SetBrush(resources, "YomoriWarningTintBrush", 0x16, 0xD9, 0x77, 0x06);
+            SetBrush(resources, "YomoriPurpleTintBrush", 0x14, 0x7C, 0x3A, 0xED);
+            SetBrush(resources, "YomoriPurpleAccentBrush", 0xFF, 0x7C, 0x3A, 0xED);
+            SetBrush(resources, "YomoriTextPrimaryBrush", 0xFF, 0x0F, 0x17, 0x2A);
+            SetBrush(resources, "YomoriTextSecondaryBrush", 0xFF, 0x47, 0x55, 0x69);
+            SetBrush(resources, "YomoriTextTertiaryBrush", 0xFF, 0x64, 0x74, 0x8B);
+            SetBrush(resources, "YomoriTextIdleBrush", 0xFF, 0x64, 0x74, 0x8B);
+            SetBrush(resources, "YomoriIdleDecorBrush", 0xFF, 0x94, 0xA3, 0xB8);
+            SetBrush(resources, "YomoriUiAccentBrush", 0xFF, 0x25, 0x63, 0xEB);
+            SetBrush(resources, "YomoriSuccessBrush", 0xFF, 0x05, 0x96, 0x69);
+            SetBrush(resources, "YomoriStatusConnectedBrush", 0xFF, 0x05, 0x96, 0x69);
+            SetBrush(resources, "YomoriWarningBrush", 0xFF, 0xD9, 0x77, 0x06);
+            SetBrush(resources, "YomoriStatusBusyBrush", 0xFF, 0xD9, 0x77, 0x06);
+            SetBrush(resources, "YomoriDangerSemanticBrush", 0xFF, 0xDC, 0x26, 0x26);
+        }
+    }
+
+    private void SyncToolbarContextualButtons()
+    {
+        var running = VM.IsRunning;
+        var isPaused = running && !VM.CanPause;
+        StartButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
+        PauseButton.Visibility = running && !isPaused ? Visibility.Visible : Visibility.Collapsed;
+        ResumeButton.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
+        StopButton.Visibility = running || VM.CanStop ? Visibility.Visible : Visibility.Collapsed;
+        CancelShutdownButton.Visibility = VM.Config.ShutdownAfterDone ? Visibility.Visible : Visibility.Collapsed;
+
+        var isHome = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
+        HeaderSubpageRunGroup.Visibility = (!isHome || running || VM.CanStop || VM.Config.ShutdownAfterDone)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        UpdateCurrentChannelButton();
     }
 
     /// <summary>P1-A：任务页失败 InfoBar 的「展开状态栏」动作（仅用户点击路径）。</summary>

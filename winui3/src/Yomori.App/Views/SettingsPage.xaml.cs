@@ -83,9 +83,12 @@ public sealed partial class SettingsPage : Page
     /// <summary>分类键。与 XAML 里 Section_&lt;key&gt; 面板、导航项 Tag 一一对应。</summary>
     private static readonly string[] SectionKeys =
     {
-        "general", "connection", "notifications", "environment",
+        "general", "appearance", "connection", "notifications", "environment",
         "updates", "data", "developer", "about",
     };
+
+    /// <summary>外部跳转指定首次进入时展开的分类（例如 "appearance"）。</summary>
+    public static string? PendingInitialSection { get; set; }
 
     /// <summary>当前显示的分类。主题切换会重建内容树、Loaded 再来一次，靠它把分类补回去。</summary>
     private string _currentSection = SectionKeys[0];
@@ -175,9 +178,10 @@ public sealed partial class SettingsPage : Page
             {
                 foreach (var navItem in nav.Items)
                 {
-                    if (navItem is ListViewItem li && li.Tag is string tag)
+                    if (navItem is ListViewItem li && li.Tag is string tag && tag == key)
                     {
-                        li.IsSelected = tag == key;
+                        nav.SelectedItem = li;
+                        break;
                     }
                 }
             }
@@ -271,6 +275,7 @@ public sealed partial class SettingsPage : Page
     private static string SectionTitleOf(string key) => key switch
     {
         "general" => "常规",
+        "appearance" => "外观与壁纸",
         "connection" => "连接与显示",
         "notifications" => "通知",
         "environment" => "环境检查",
@@ -283,7 +288,8 @@ public sealed partial class SettingsPage : Page
 
     private static string SectionSubtitleOf(string key) => key switch
     {
-        "general" => "程序启动、收尾与界面相关的常用设置。",
+        "general" => "程序启动、收尾与窗口常驻相关的常用设置。",
+        "appearance" => "界面明暗主题、卡片亚克力毛玻璃浓度与全局背景壁纸。",
         "connection" => "远程桌面的连接方式、画面解码与会话行为；改动大多在下次连接生效。",
         "notifications" => "任务与通道跑完时，本机主控端弹出的通知。",
         "environment" => "连接前的通道预检，以及本机多账户远程桌面（RDP）的只读检测与解锁。",
@@ -307,6 +313,7 @@ public sealed partial class SettingsPage : Page
             _themeHintCts?.Cancel();
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
+            GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
         };
         Loaded += async (_, _) =>
         {
@@ -350,11 +357,14 @@ public sealed partial class SettingsPage : Page
 
         Loaded += OnReadinessSectionLoaded;
         VM.PropertyChanged += OnReadinessPropertyChanged;
+        GlassEffectSettings.LevelChanged += SyncCardGlassFromExternal;
 
         _syncing = true;
         try
         {
             ShutdownDelayBox.Value = VM.Config.ShutdownDelaySeconds;
+            CardGlassSlider.Value = GlassEffectSettings.Level;
+            CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
 
             var theme = VM.Config.Theme;
             var index = 0;
@@ -400,11 +410,103 @@ public sealed partial class SettingsPage : Page
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
         // XAML 里第一项带 IsSelected="True"，构造期间那次回调要挡掉。
         _sectionsReady = true;
+
+        if (!string.IsNullOrWhiteSpace(PendingInitialSection))
+        {
+            var initial = PendingInitialSection!;
+            PendingInitialSection = null;
+            ShowSection(initial, resetScroll: true, animate: false);
+        }
     }
 
     public MainViewModel VM => App.ViewModel;
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
+
+    private void SyncCardGlassFromExternal(int level)
+    {
+        if (_unloaded)
+        {
+            return;
+        }
+
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => SyncCardGlassFromExternal(level));
+            return;
+        }
+
+        _syncing = true;
+        try
+        {
+            CardGlassSlider.Value = level;
+            CardGlassValueText.Text = GlassEffectSettings.FormatBadge(level);
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    private void OnCardGlassChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_syncing || _unloaded)
+        {
+            return;
+        }
+
+        var v = (int)Math.Round(e.NewValue);
+        CardGlassValueText.Text = GlassEffectSettings.FormatBadge(v);
+        GlassEffectSettings.SetLevel(v, persist: true);
+    }
+
+    private void OnCardGlassPresetClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string raw } || !int.TryParse(raw, out var preset))
+        {
+            return;
+        }
+
+        _syncing = true;
+        try
+        {
+            CardGlassSlider.Value = preset;
+            CardGlassValueText.Text = GlassEffectSettings.FormatBadge(preset);
+        }
+        finally
+        {
+            _syncing = false;
+        }
+        GlassEffectSettings.SetLevel(preset, persist: true);
+        ShowSaveStatus();
+    }
+
+    private async void OnSettingsShuffleWallpaper(object sender, RoutedEventArgs e)
+    {
+        if (App.MainWindow is { } win)
+        {
+            await win.ShuffleWallpaperAsync();
+        }
+    }
+
+    private async void OnSettingsPinWallpaper(object sender, RoutedEventArgs e)
+    {
+        if (App.MainWindow is { } win)
+        {
+            await win.PickPinnedWallpaperAsync();
+        }
+    }
+
+    private async void OnSettingsRestoreRandomWallpaper(object sender, RoutedEventArgs e)
+    {
+        if (App.MainWindow is { } win)
+        {
+            await win.RestoreRandomWallpaperAsync();
+        }
+    }
+
+    private void OnSettingsOpenWallpaperFolder(object sender, RoutedEventArgs e) =>
+        App.MainWindow?.OpenWallpaperFolder();
 
     private void ShowSaveStatus()
     {
@@ -497,13 +599,7 @@ public sealed partial class SettingsPage : Page
         // 滑块对云母和亚克力都有效，只有纯色下不生效
         BackdropOpacitySlider.IsEnabled = usesBackdrop;
 
-        BackdropOpacityText.Text = usesBackdrop
-            ? opacity <= 0
-                ? $"{opacity}%（完全透出{(acrylic ? "桌面模糊" : "云母")}）"
-                : opacity >= 100
-                    ? $"{opacity}%（完全盖住，观感等同纯色）"
-                    : $"{opacity}%"
-            : $"{opacity}%（纯色模式下不生效）";
+        BackdropOpacityText.Text = $"{opacity}%";
 
         BackdropHintText.Text = !supported
             ? $"这台机器画不了{(acrylic ? "亚克力" : "云母")}（需要 Windows 11 22H2 及以上）："
@@ -1681,11 +1777,9 @@ public sealed partial class SettingsPage : Page
         SyncClientModeSelection();
         SyncRenderBackendSelection();
         SyncDecodeBackendSelection();
+        ShowSection(_currentSection, resetScroll: false, animate: false);
         if (_rdpAutoDetectDone)
         {
-            // 改主题会让根元素 RequestedTheme 变化、内容树重建，Loaded 再来一次。
-            // 这时把当前分类补回去，否则用户正在看的分类会莫名跳回「常规」。
-            ShowSection(_currentSection, resetScroll: false, animate: false);
             return;
         }
 

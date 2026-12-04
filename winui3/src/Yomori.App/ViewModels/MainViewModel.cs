@@ -235,19 +235,14 @@ public sealed class MainViewModel : ObservableObject
 
         Config = _configManager.Load();
 
-        // TCP 监听必须在用户点「开始执行」之前开好：代理由目标账户登录拉起，
-        // 主控后启动是常态，靠客户端重连补上；开跑闸门再按在线判据拦人。
-        _agentSessions.StartListeners(Config.Rdp.Channels);
-        if (Config.Rdp.Channels.Count == 0 && !string.IsNullOrWhiteSpace(Config.Rdp.TargetUser))
-        {
-            _agentSessions.StartListeners(new[] { ChannelFromSettings() });
-        }
-
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
         Config.PropertyChanged += OnConfigPropertyChanged;
 
         Tasks = new ObservableCollection<TaskConfig>(Config.Tasks);
 
+        // 日志与统计集合必须在 StartListeners 之前就位：StartListeners 内部遇到端口或
+        // agent.key 权限问题会立即同步调用 AppendLog，若集合尚未创建会直接抛 NullReferenceException
+        // 中断 MainViewModel 构造并导致后续 XAML 绑定空指针崩溃。
         LogLines = new ObservableCollection<string>();
         FilteredLogLines = new ObservableCollection<LogLineView>();
         StatRows = new ObservableCollection<StatRow>();
@@ -262,6 +257,14 @@ public sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(NotifyDotVisibility));
             OnPropertyChanged(nameof(HasUnreadNotifications));
         };
+
+        // TCP 监听必须在用户点「开始执行」之前开好：代理由目标账户登录拉起，
+        // 主控后启动是常态，靠客户端重连补上；开跑闸门再按在线判据拦人。
+        _agentSessions.StartListeners(Config.Rdp.Channels);
+        if (Config.Rdp.Channels.Count == 0 && !string.IsNullOrWhiteSpace(Config.Rdp.TargetUser))
+        {
+            _agentSessions.StartListeners(new[] { ChannelFromSettings() });
+        }
     }
 
     // ---------------- 通知中心（铃铛） ----------------
@@ -1512,6 +1515,9 @@ public sealed class MainViewModel : ObservableObject
         return false;
     }
 
+    /// <summary>每次配置成功写入 config.json 后触发（供任务页/通道页刷新「已保存」状态指示）。</summary>
+    public event Action? ConfigSaved;
+
     private bool SaveConfigNow(bool announce)
     {
         if (_applyingConfig)
@@ -1544,6 +1550,8 @@ public sealed class MainViewModel : ObservableObject
             {
                 RefreshScopeTasks();
             }
+
+            ConfigSaved?.Invoke();
             return true;
         }
         catch (Exception ex)
@@ -1772,7 +1780,26 @@ public sealed class MainViewModel : ObservableObject
         channel.PropertyChanged += OnNestedConfigChangedForAutoSave;
     }
 
-    private void OnTaskChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
+    private void OnTaskChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
+    {
+        // 排除纯界面瞬态字段（选中高亮 / 运行徽章 / 子任务折叠 / 通道显示名），避免切行或切页空转写盘
+        switch (e.PropertyName)
+        {
+            case nameof(TaskConfig.IsSelected):
+            case nameof(TaskConfig.IsCurrent):
+            case nameof(TaskConfig.IsSubtaskExpanded):
+            case nameof(TaskConfig.StatusTone):
+            case nameof(TaskConfig.BadgeText):
+            case nameof(TaskConfig.TogglePending):
+            case nameof(TaskConfig.ChannelDisplay):
+            case nameof(TaskConfig.ScopeOrder):
+            case nameof(TaskConfig.ScopeOrderText):
+            case nameof(TaskConfig.AccessibleName):
+                return;
+        }
+
+        ScheduleAutoSave();
+    }
 
     private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
 
@@ -2120,13 +2147,12 @@ public sealed class MainViewModel : ObservableObject
 
         if (options.IncludePasswords)
         {
-            // 从凭据管理器现取明文密码，填进副本。Clone 里已经清过一次了，
-            // 这里填的是**只用于导出、随后就丢**的那份。
-            rdp.ExportPassword = RdpCredentialStore.Read(rdp.TargetHost, rdp.TargetUser) ?? string.Empty;
+            // 从凭据管理器现取明文密码（含 127.0.0.2 → 127.0.0.1 升级回落兼容）
+            rdp.ExportPassword = RdpSessionService.TryLoadPassword(rdp.TargetHost, rdp.TargetUser) ?? string.Empty;
 
             foreach (var channel in rdp.Channels)
             {
-                channel.ExportPassword = RdpCredentialStore.Read(channel.Host, channel.User) ?? string.Empty;
+                channel.ExportPassword = RdpSessionService.TryLoadPassword(channel.Host, channel.User) ?? string.Empty;
             }
         }
         else
@@ -3705,6 +3731,10 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(ScopeOwnerText));
                 OnPropertyChanged(nameof(CanAddTaskToScope));
                 RefreshScopeTasks();
+                if (SelectedTask is null || !ScopeTasks.Contains(SelectedTask))
+                {
+                    SelectedTask = ScopeTasks.FirstOrDefault();
+                }
             }
         }
     }
@@ -4028,7 +4058,7 @@ public sealed class MainViewModel : ObservableObject
             : RdpResolutions.ToValue(_selectedChannel.DesktopWidth, _selectedChannel.DesktopHeight);
         set
         {
-            if (_selectedChannel is null)
+            if (_selectedChannel is null || string.IsNullOrWhiteSpace(value))
             {
                 return;
             }
@@ -6374,8 +6404,8 @@ public sealed class MainViewModel : ObservableObject
         var key = channelId ?? string.Empty;
         var normalized = RdpTargets.Normalize(host);
 
-        // 按「主机 + 账户」取凭据：多通道并行时，同主机不同账户各有各的密码
-        var password = RdpCredentialStore.Read(normalized, targetUser);
+        // 按「主机 + 账户」取凭据（走 ResolvePassword 兼容 127.0.0.1 升级到 127.0.0.2 的历史凭据键）
+        var password = RdpSessionService.ResolvePassword(normalized, targetUser);
         if (password is null)
         {
             message = "该主机还没有保存凭据，请先在「会话通道」页点「保存凭据」。";

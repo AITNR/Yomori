@@ -94,8 +94,22 @@ public sealed partial class ChannelsPage : Page
         }
     }
 
+    public void CommitAndFlushBeforeLeaving()
+    {
+        if (VM.SelectedChannel is { } channel)
+        {
+            if (ChannelNameBox is not null) channel.Name = ChannelNameBox.Text ?? string.Empty;
+            if (ChannelHostBox is not null) channel.Host = ChannelHostBox.Text ?? string.Empty;
+            if (ChannelUserTextBox is { Visibility: Visibility.Visible }) channel.User = ChannelUserTextBox.Text ?? string.Empty;
+            if (ChannelBridgeBox is not null) channel.BridgePath = ChannelBridgeBox.Text ?? string.Empty;
+        }
+        VM.FlushAutoSave();
+    }
+
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        VM.FlushAutoSave();
+
         // 页面卸载后动画回调不能再碰控件
         CancelChannelEditorAnimation();
         _saveStatusTimer?.Stop();

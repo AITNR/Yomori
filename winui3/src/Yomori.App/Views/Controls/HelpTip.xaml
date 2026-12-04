@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Yomori.Views.Controls.HelpTip"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    VerticalAlignment="Center">
+
+    <Button x:Name="TriggerButton"
+            Width="20"
+            Height="20"
+            MinWidth="20"
+            MinHeight="20"
+            Padding="0"
+            CornerRadius="10"
+            VerticalAlignment="Center"
+            Background="{ThemeResource YomoriSurface2Brush}"
+            BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+            BorderThickness="1"
+            Opacity="0.62"
+            PointerEntered="OnPointerEntered"
+            PointerExited="OnPointerExited"
+            ToolTipService.ToolTip="点击查看说明"
+            AutomationProperties.Name="查看说明">
+        <Button.Flyout>
+            <Flyout Placement="Bottom">
+                <Flyout.FlyoutPresenterStyle>
+                    <Style TargetType="FlyoutPresenter">
+                        <Setter Property="CornerRadius" Value="14" />
+                        <Setter Property="Padding" Value="16,14" />
+                        <Setter Property="MaxWidth" Value="340" />
+                        <Setter Property="Background" Value="{ThemeResource YomoriSurface1Brush}" />
+                        <Setter Property="BorderBrush" Value="{ThemeResource YomoriSemanticBorderBrush}" />
+                        <Setter Property="BorderThickness" Value="1" />
+                    </Style>
+                </Flyout.FlyoutPresenterStyle>
+                <StackPanel Spacing="6" MaxWidth="308">
+                    <StackPanel x:Name="TitleRow" Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE946;" FontSize="13" Foreground="{ThemeResource YomoriUiAccentBrush}" VerticalAlignment="Center" />
+                        <TextBlock x:Name="TitleText"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource YomoriTextPrimaryBrush}"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                    <TextBlock x:Name="BodyText"
+                               FontSize="12.5"
+                               LineHeight="19"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               IsTextSelectionEnabled="True" />
+                </StackPanel>
+            </Flyout>
+        </Button.Flyout>
+
+        <TextBlock Text="?"
+                   FontSize="11"
+                   FontWeight="Bold"
+                   Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center"
+                   Margin="0,-1,0,0" />
+    </Button>
+</UserControl>
