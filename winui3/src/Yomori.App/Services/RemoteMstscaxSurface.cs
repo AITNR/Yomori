@@ -78,11 +78,11 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
         try
         {
-            // 先建服务端再拉子进程，避免「宿主起来了但管道还没建」的竞态
-            _pipe = MstscaxHostIpc.CreateServer(_channelId);
+            // 先建服务端再拉子进程，每次使用独立管道名，避免并发/旧宿主残留引发 ERROR_PIPE_BUSY
+            _pipe = MstscaxHostIpc.CreateServer(_channelId, out var pipeName);
             var wait = _pipe.WaitForConnectionAsync();
 
-            if (!StartHostProcess())
+            if (!StartHostProcess(pipeName))
             {
                 _pipe.Dispose();
                 _pipe = null;
@@ -92,6 +92,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             if (!wait.Wait(HandshakeTimeout))
             {
                 Fail($"宿主进程未在 {HandshakeTimeout.TotalSeconds:F0} 秒内完成管道握手。");
+                try { _pipe?.Dispose(); } catch { }
+                _pipe = null;
                 KillHostProcess();
                 return false;
             }
@@ -103,6 +105,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             if (first is null)
             {
                 Fail("宿主未上报 ready。");
+                try { _writer?.Dispose(); } catch { }
+                try { _pipe?.Dispose(); } catch { }
+                _writer = null;
+                _pipe = null;
                 KillHostProcess();
                 return false;
             }
@@ -131,6 +137,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         catch (Exception ex)
         {
             Fail($"拉起宿主失败：{ex.GetType().Name}: {ex.Message}");
+            try { _writer?.Dispose(); } catch { }
+            try { _pipe?.Dispose(); } catch { }
+            _writer = null;
+            _pipe = null;
             KillHostProcess();
             return false;
         }
@@ -428,7 +438,7 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     // ---------------- 内部 ----------------
 
-    private bool StartHostProcess()
+    private bool StartHostProcess(string pipeName)
     {
         var exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe))
@@ -445,6 +455,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         };
         psi.ArgumentList.Add(RdpHostMain.SwitchName);
         psi.ArgumentList.Add(_channelId);
+        psi.ArgumentList.Add(RdpHostMain.PipeSwitch);
+        psi.ArgumentList.Add(pipeName);
+        psi.ArgumentList.Add(RdpHostMain.ParentPidSwitch);
+        psi.ArgumentList.Add(Environment.ProcessId.ToString());
 
         // 传主控窗口作为 owner：宿主据此建立 owner 关系，画面才会始终排主控之上
         if (_mainHwnd != IntPtr.Zero)

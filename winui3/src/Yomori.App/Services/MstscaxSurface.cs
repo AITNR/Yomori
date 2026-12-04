@@ -76,6 +76,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private IntPtr _hostHwnd;
     private IntPtr _controlHwnd;
     private IntPtr _parentHwnd;
+    private bool _isLayeredChild;
+    private bool _stealthHidden;
     private MstscaxSurfaceState _state = MstscaxSurfaceState.Idle;
     private bool _disposed;
     private bool _hasForcedFirstFrameRefresh;
@@ -274,13 +276,17 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // ⚠️ WS_EX_LAYERED 是必需的：去掉之后画面整个不显示（实测 2026-11-29）。
         // 原因应是 WinUI 的 DComp 合成路径只认分层子窗口，普通子窗口会被 XAML 层盖住。
         // 白闪问题不能靠去 layered 解决，改用「连接稳定后预热一次控件焦点」（见 PrewarmFirstActivation）。
-        var extendedStyle = belowHwnd != IntPtr.Zero ? NativeMethods.WsExLayered : 0u;
+        var extendedStyle = belowHwnd != IntPtr.Zero
+            ? (NativeMethods.WsExLayered | NativeMethods.WsExTransparent)
+            : 0u;
+        var initX = belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
+        var initY = belowHwnd != IntPtr.Zero ? OffscreenOffset : 0;
         var created = false;
         foreach (var (windowText, _) in MstscaxInterop.Candidates)
         {
             _hostHwnd = NativeMethods.CreateWindowExW(
                 extendedStyle, NativeMethods.AtlAxWindowClass, windowText, style,
-                0, 0, width, height,
+                initX, initY, width, height,
                 parent, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
 
             if (_hostHwnd == IntPtr.Zero)
@@ -312,7 +318,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             // 退回：空宿主 + AtlAxCreateControlEx
             _hostHwnd = NativeMethods.CreateWindowExW(
                 extendedStyle, NativeMethods.AtlAxWindowClass, string.Empty, style,
-                0, 0, width, height,
+                initX, initY, width, height,
                 parent, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         }
 
@@ -331,10 +337,16 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             return false;
         }
 
-        if (extendedStyle == NativeMethods.WsExLayered &&
-            !NativeMethods.SetLayeredWindowAttributes(_hostHwnd, 0, 255, NativeMethods.LwaAlpha))
+        _parentHwnd = belowHwnd;
+        _isLayeredChild = belowHwnd != IntPtr.Zero;
+        if (_isLayeredChild)
         {
-            Log(log, $"[mstscax] SetLayeredWindowAttributes 失败 err={Marshal.GetLastWin32Error()}");
+            // 初始设为全透明 + 鼠标穿透：在页面尚未下发 visible=true 锚点前绝不露出白块或拦截首页点击
+            _stealthHidden = true;
+            if (!NativeMethods.SetLayeredWindowAttributes(_hostHwnd, 0, 0, NativeMethods.LwaAlpha))
+            {
+                Log(log, $"[mstscax] SetLayeredWindowAttributes(alpha=0) 失败 err={Marshal.GetLastWin32Error()}");
+            }
         }
 
         // 宿主窗口（AtlAxWin 类）默认用系统**白刷**擦背景：控件第一次获得焦点重绘时，
@@ -990,11 +1002,60 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         SetWindowBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, true);
     }
 
+    private void SetLayeredStealth(bool stealth)
+    {
+        if (!_isLayeredChild || _hostHwnd == IntPtr.Zero || _stealthHidden == stealth)
+        {
+            return;
+        }
+
+        var exStyle = (ulong)NativeMethods.GetWindowLongPtrW(_hostHwnd, NativeMethods.GwlExStyle).ToInt64();
+        var nextEx = stealth
+            ? (exStyle | NativeMethods.WsExLayered | NativeMethods.WsExTransparent)
+            : ((exStyle | NativeMethods.WsExLayered) & ~NativeMethods.WsExTransparent);
+        NativeMethods.SetWindowLongPtrW(_hostHwnd, NativeMethods.GwlExStyle, new IntPtr((long)nextEx));
+        NativeMethods.SetLayeredWindowAttributes(_hostHwnd, 0, stealth ? (byte)0 : (byte)255, NativeMethods.LwaAlpha);
+        _stealthHidden = stealth;
+    }
+
+    /// <summary>
+    /// 在页面锚点尚未可见（如首页直接点击「开始执行」）时，以全透明 + 鼠标穿透形态置于有效客户区，
+    /// 既满足 mstscax <c>Connect()</c> 对可见子窗口的要求，又保证首页不出现任何白窗或遮挡点击。
+    /// </summary>
+    public void PrepareHiddenConnect()
+    {
+        if (_hostHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        SetLayeredStealth(true);
+        var w = Math.Max(320, DesktopWidth > 0 ? Math.Min(DesktopWidth, 640) : 320);
+        var h = Math.Max(180, DesktopHeight > 0 ? Math.Min(DesktopHeight, 360) : 180);
+        NativeMethods.MoveWindow(_hostHwnd, 0, 0, w, h, false);
+        if (_controlHwnd != IntPtr.Zero)
+        {
+            NativeMethods.MoveWindow(_controlHwnd, 0, 0, w, h, false);
+        }
+
+        NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
+        _hostHidden = false;
+        _lastHostBounds = null;
+    }
+
     public void SetWindowBounds(int x, int y, int width, int height, bool visible)
     {
         if (_hostHwnd == IntPtr.Zero) return;
         if (!visible || width <= 0 || height <= 0)
         {
+            // 连接中途不能 SW_HIDE（会打断 mstscax Connect），改用全透明 + 穿透保持连接不断
+            if (_isLayeredChild && _state == MstscaxSurfaceState.Connecting)
+            {
+                SetLayeredStealth(true);
+                return;
+            }
+
+            SetLayeredStealth(true);
             // 不能只看 _hostHidden：全屏 overlay 会把窗口搬来搬去，可见性可能被外部改过，
             // 标记却还停在旧值 —— 那样这次的隐藏会被跳过，窗口就留在屏幕上变成黑块。
             var visibleNow = NativeMethods.IsWindowVisible(_hostHwnd);
@@ -1011,6 +1072,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             return;
         }
 
+        var wasStealth = _stealthHidden;
         var bounds = (X: x, Y: y, Width: width, Height: height);
 
         // 去重要同时核对窗口的真实位置。
@@ -1041,9 +1103,11 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             }
         }
 
-        if (_hostHidden || !NativeMethods.IsWindowVisible(_hostHwnd))
+        SetLayeredStealth(false);
+
+        if (_hostHidden || wasStealth || !NativeMethods.IsWindowVisible(_hostHwnd))
         {
-            var wasHidden = !NativeMethods.IsWindowVisible(_hostHwnd);
+            var wasHidden = !NativeMethods.IsWindowVisible(_hostHwnd) || wasStealth;
             NativeMethods.ShowWindow(_hostHwnd, NativeMethods.SwShowNoActivate);
             _hostHidden = false;
             if (wasHidden)

@@ -88,6 +88,12 @@ internal static class RdpHostMain
     /// <summary>主控窗口句柄：作为本窗口的 owner。owned 窗口恒在 owner 之上，且随 owner 最小化。</summary>
     public const string OwnerSwitch = "--owner";
 
+    /// <summary>主控侧本次会话分配的独立命名管道名。</summary>
+    public const string PipeSwitch = "--pipe";
+
+    /// <summary>主控进程 PID：主控异常退出时宿主立即自动退出，不留孤儿进程与白块窗口。</summary>
+    public const string ParentPidSwitch = "--parent-pid";
+
     /// <summary>1 Hz 状态轮询（控件的 Connected 属性不可信，靠 Poll 做跃迁判定）。</summary>
     private const int PollTimerId = 1;
 
@@ -187,14 +193,37 @@ internal static class RdpHostMain
 
     private static int RunCore(string channelId, string[] args)
     {
-        // 单实例约束：同一通道只允许一个宿主，避免重复连接触发服务端会话互踢
-        using var single = new Mutex(true, @"Global\yomori-rdp-host-" + channelId, out var isFirst);
-        if (!isFirst)
+        // 单实例约束：同一通道只允许一个宿主，避免重复连接触发服务端会话互踢。
+        // 若上一实例正在收尾退出，短暂等待最多 2 秒再判定。
+        using var single = new Mutex(false, @"Global\yomori-rdp-host-" + channelId);
+        var ownsMutex = false;
+        try
+        {
+            ownsMutex = single.WaitOne(TimeSpan.FromSeconds(2));
+        }
+        catch (AbandonedMutexException)
+        {
+            ownsMutex = true;
+        }
+
+        if (!ownsMutex)
         {
             Log($"!! 通道 {channelId} 已有宿主进程在运行，本实例退出。");
             return 3;
         }
 
+        try
+        {
+            return RunCoreLocked(channelId, args);
+        }
+        finally
+        {
+            try { single.ReleaseMutex(); } catch { }
+        }
+    }
+
+    private static int RunCoreLocked(string channelId, string[] args)
+    {
         var config = new ConfigManager(AppPaths.ConfigPath).Load();
         var channel = config.Rdp.Channels.Find(c =>
             string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
@@ -269,19 +298,14 @@ internal static class RdpHostMain
             return 7;
         }
 
-        // 不在这里发起连接。
-        //
-        // Connect 要求窗口已经位于最终位置：宿主刚建好时窗口还在屏幕外（等主控下发锚点），
-        // 此时 Connect 会抛 TargetInvocationException 0x80131604。
-        // 更糟的是主控的 StartMstscaxChannel 还会另发一次 connect 指令 ——
-        // 于是「宿主自连成功 + 指令再连一次」变成重复连接，后者必然失败，
-        // surface 转 Failed 后主控丢弃重建，形成「连接失败 → 重建 → 再失败」的死循环。
-        // 现在统一由 connect 指令驱动，且延迟到 bounds 应用之后（见 ExecuteCommands）。
-
-        // 定位：有 --geom 用给定的，否则按通道分辨率在光标所在显示器居中
-        if (!TryApplyGeometry(surface, args, channel))
+        // 内嵌子窗口形态（ownerHwnd != 0）不得按屏幕光标居中定位，否则会把子窗口搬进首页右下角变成白块；
+        // 仅在独立顶层调试模式或显式传入 --geom 时才套用初始矩形。
+        if (ownerHwnd == IntPtr.Zero || !string.IsNullOrWhiteSpace(GetOption(args, GeometrySwitch)))
         {
-            Log("位置设置失败，窗口保持在默认位置。");
+            if (!TryApplyGeometry(surface, args, channel))
+            {
+                Log("位置设置失败，窗口保持在默认位置。");
+            }
         }
 
         surface.Connected += () =>
@@ -296,7 +320,8 @@ internal static class RdpHostMain
         };
 
         // 接管主控下发的指令。连不上则退回独立调试模式（单独跑宿主排查画面问题时会用到）。
-        StartIpc(surface);
+        StartIpc(surface, args);
+        StartParentProcessWatch(args);
 
         RunMessageLoop(surface);
 
@@ -462,23 +487,32 @@ internal static class RdpHostMain
                         SendEvent("state", Wire(surface.State));
                     }
 
-                    // 分层子窗口里的 mstscax 连上后不会主动把首帧推上去，父窗口不重绘就一直黑着
-                    // （表现：连接后要拖一下窗口才有画面）。这里每秒补刷一次，成功 3 次即停；
-                    // 用「定时刷新」而不是「抓帧判首帧」，是为了不碰控件的渲染表面。
-                    if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount < 3)
+                    if (s_boundsVisible)
                     {
-                        if (surface.ForceRefreshParentWindow(Log))
+                        // 分层子窗口里的 mstscax 连上后不会主动把首帧推上去，父窗口不重绘就一直黑着
+                        // （表现：连接后要拖一下窗口才有画面）。这里每秒补刷一次，成功 3 次即停；
+                        // 用「定时刷新」而不是「抓帧判首帧」，是为了不碰控件的渲染表面。
+                        if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount < 3)
                         {
-                            s_parentRefreshCount++;
+                            if (surface.ForceRefreshParentWindow(Log))
+                            {
+                                s_parentRefreshCount++;
+                            }
+                        }
+
+                        // 首次点击画面闪白：控件第一次得到焦点时做的一次性整块重绘会露出白底。
+                        // 画面刷新稳定两次之后再主动给一次焦点，把这次重绘挪到用户点击之前。
+                        // 只在输入已解锁时做 —— 控件 Enabled=false 时 SetFocus 不生效。
+                        if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount >= 2)
+                        {
+                            surface.PrewarmFirstActivation(Log);
                         }
                     }
-
-                    // 首次点击画面闪白：控件第一次得到焦点时做的一次性整块重绘会露出白底。
-                    // 画面刷新稳定两次之后再主动给一次焦点，把这次重绘挪到用户点击之前。
-                    // 只在输入已解锁时做 —— 控件 Enabled=false 时 SetFocus 不生效。
-                    if (surface.State == MstscaxSurfaceState.Connected && s_parentRefreshCount >= 2)
+                    else if (s_ownerHwnd != IntPtr.Zero &&
+                             surface.State is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
                     {
-                        surface.PrewarmFirstActivation(Log);
+                        // 首页静默连接完成后，只要页面还没进入画面页，就把宿主窗口彻底收起（SW_HIDE）
+                        surface.SetWindowBounds(0, 0, 0, 0, false);
                     }
 
                     TrimWorkingSetOnceConnected(surface);
@@ -574,14 +608,47 @@ internal static class RdpHostMain
     /// （单独排查画面问题时会这样用）。连上之后，管道断开即视为主控已退出或崩溃，
     /// 宿主必须跟着退出，不能留下孤儿窗口。</para>
     /// </summary>
-    private static void StartIpc(MstscaxSurface surface)
+    private static void StartParentProcessWatch(string[] args)
+    {
+        var raw = GetOption(args, ParentPidSwitch);
+        if (string.IsNullOrWhiteSpace(raw) || !int.TryParse(raw, out var parentPid) || parentPid <= 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var parent = Process.GetProcessById(parentPid);
+                parent.WaitForExit();
+                Log($"[ipc] 主控进程 pid={parentPid} 已退出，宿主自动收尾。");
+            }
+            catch
+            {
+                Log($"[ipc] 主控进程 pid={parentPid} 已不存在，宿主自动收尾。");
+            }
+
+            if (s_mainThreadId != 0)
+            {
+                HostNative.PostThreadMessageW(s_mainThreadId, HostNative.WmQuit, IntPtr.Zero, IntPtr.Zero);
+            }
+        });
+    }
+
+    private static void StartIpc(MstscaxSurface surface, string[] args)
     {
         s_mainThreadId = HostNative.GetCurrentThreadId();
+        var pipeName = GetOption(args, PipeSwitch);
+        if (string.IsNullOrWhiteSpace(pipeName))
+        {
+            pipeName = MstscaxHostIpc.PipeName(s_channelId);
+        }
 
         NamedPipeClientStream? client = null;
         try
         {
-            client = MstscaxHostIpc.CreateClient(s_channelId);
+            client = MstscaxHostIpc.CreateClientByName(pipeName);
             client.Connect((int)MstscaxHostIpc.ConnectTimeout.TotalMilliseconds);
         }
         catch (Exception ex)
@@ -594,7 +661,7 @@ internal static class RdpHostMain
         s_pipe = client;
         s_pipeOut = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
         s_ipcOnline = true;
-        Log($"[ipc] 已连上主控管道 {MstscaxHostIpc.PipeName(s_channelId)}");
+        Log($"[ipc] 已连上主控管道 {pipeName}");
 
         SendEvent("ready", null, null,
             surface.HostHwnd.ToInt64(), surface.ControlHwnd.ToInt64());
@@ -692,10 +759,16 @@ internal static class RdpHostMain
                     break;
 
                 case "connect":
-                    // 窗口还没定位就先把连接挂起：等 bounds 到达（见下面的分支）再连。
-                    // 否则控件会在屏幕外的窗口上连接，直接失败。
                     if (s_relCx > 0 && s_boundsVisible)
                     {
+                        surface.Connect(Log);
+                    }
+                    else if (s_ownerHwnd != IntPtr.Zero)
+                    {
+                        // 首页启动任务等场景下页面锚点尚未可见：用全透明 + 穿透子窗口先行完成 RDP 登录，不露白块也不挂起
+                        s_pendingConnect = false;
+                        surface.PrepareHiddenConnect();
+                        Log("[cmd] 页面锚点尚未可见，启用全透明静默子窗口先行连接");
                         surface.Connect(Log);
                     }
                     else

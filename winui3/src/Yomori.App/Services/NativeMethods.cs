@@ -34,7 +34,15 @@ internal static class NativeMethods
     public const uint WsPopup = 0x80000000;
     public const int SwShowNoActivate = 8;
     public const string AtlAxWindowClass = "AtlAxWin";
+    public const uint WsExTransparent = 0x00000020;
     public const uint WsExLayered = 0x00080000;
+    public const int GwlExStyle = -20;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetWindowLongPtrW(IntPtr hwnd, int index, IntPtr value);
 
     [DllImport("ole32.dll")]
     public static extern int OleInitialize(IntPtr reserved);
