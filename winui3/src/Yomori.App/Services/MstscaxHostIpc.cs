@@ -22,8 +22,12 @@ namespace Yomori.Services;
 /// </summary>
 internal static class MstscaxHostIpc
 {
-    /// <summary>管道名按通道区分，保证一通道一宿主一管道。</summary>
+    /// <summary>默认管道名（独立调试时按通道推导）。</summary>
     public static string PipeName(string channelId) => "yomori-rdp-host-" + channelId;
+
+    /// <summary>每次拉起宿主生成独立管道名，彻底消除旧宿主残留导致的「所有的管道范例都在使用中」。</summary>
+    public static string NewPipeName(string channelId)
+        => $"yomori-rdp-host-{channelId}-{Guid.NewGuid().ToString("N")[..8]}";
 
     /// <summary>宿主连接主控的等待上限。超时即认为主控不在，宿主退回独立调试模式。</summary>
     public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
@@ -36,11 +40,23 @@ internal static class MstscaxHostIpc
     };
 
     public static NamedPipeServerStream CreateServer(string channelId) =>
-        new(PipeName(channelId), PipeDirection.InOut, 1,
+        CreateServerByName(PipeName(channelId));
+
+    public static NamedPipeServerStream CreateServer(string channelId, out string pipeName)
+    {
+        pipeName = NewPipeName(channelId);
+        return CreateServerByName(pipeName);
+    }
+
+    public static NamedPipeServerStream CreateServerByName(string pipeName) =>
+        new(pipeName, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 
     public static NamedPipeClientStream CreateClient(string channelId) =>
-        new(".", PipeName(channelId), PipeDirection.InOut, PipeOptions.Asynchronous);
+        CreateClientByName(PipeName(channelId));
+
+    public static NamedPipeClientStream CreateClientByName(string pipeName) =>
+        new(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
 
     public static T? Read<T>(string line) where T : class
     {

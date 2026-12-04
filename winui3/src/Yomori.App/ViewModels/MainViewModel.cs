@@ -5291,8 +5291,25 @@ public sealed class MainViewModel : ObservableObject
 
     private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client)> _channelMstsc
         = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, IMstscaxSurface> _channelMstscax
+    private readonly ConcurrentDictionary<string, IMstscaxSurface> _channelMstscax
         = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, object> _channelMstscaxLocks
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    private object GetChannelMstscaxLock(string channelId)
+        => _channelMstscaxLocks.GetOrAdd(channelId ?? string.Empty, static _ => new object());
+
+    private void RequestSurfaceRefresh()
+    {
+        if (_dispatcher.HasThreadAccess)
+        {
+            SurfaceRefreshRequested?.Invoke();
+        }
+        else
+        {
+            _dispatcher.TryEnqueue(() => SurfaceRefreshRequested?.Invoke());
+        }
+    }
 
     /// <summary>
     /// 诊断开关：<c>--mstscax-inproc</c> 退回进程内承载。
@@ -5325,8 +5342,8 @@ public sealed class MainViewModel : ObservableObject
             if (existing.State == MstscaxSurfaceState.Failed)
             {
                 AppendLog($"[mstscax] 通道「{channelId}」画面已失效（{existing.LastError}），重新创建承载。");
+                _channelMstscax.TryRemove(channelId, out _);
                 try { existing.Dispose(); } catch { }
-                _channelMstscax.Remove(channelId);
             }
             else
             {
@@ -5489,58 +5506,60 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
-        var surface = GetOrCreateMstscaxSurface(channelId, parentHwnd, width, height, out message);
-        if (surface is null) return false;
-        if (surface.State is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected) return true;
-
-        var (address, port) = RdpSessionService.SplitHostPort(RdpTargets.Normalize(channel.Host));
-        var connectAddress = RdpTargets.ForMstscClient(address);
-        if (!string.Equals(connectAddress, address, StringComparison.OrdinalIgnoreCase))
+        lock (GetChannelMstscaxLock(channelId))
         {
-            AppendLog($"[mstscax] 目标 {address} 直接自连会被 Windows 拒绝，改用同段环回 {connectAddress} 连接。");
-            address = connectAddress;
-        }
-        var userName = channel.User.Trim();
-        var slash = userName.LastIndexOf('\\');
-        var domain = slash > 0 ? userName[..slash] : string.Empty;
-        if (slash > 0) userName = userName[(slash + 1)..];
+            var surface = GetOrCreateMstscaxSurface(channelId, parentHwnd, width, height, out message);
+            if (surface is null) return false;
+            if (surface.State is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected) return true;
 
-        if (!surface.Configure(new MstscaxConnectOptions
+            var (address, port) = RdpSessionService.SplitHostPort(RdpTargets.Normalize(channel.Host));
+            var connectAddress = RdpTargets.ForMstscClient(address);
+            if (!string.Equals(connectAddress, address, StringComparison.OrdinalIgnoreCase))
             {
-                Server = address,
-                Port = port > 0 ? port : 3389,
-                UserName = userName,
-                Domain = domain,
-                Password = password,
-                // 全屏 / 退出全屏时按目标显示区域重连，走 override；平时用通道配置的分辨率
-                DesktopWidth = desktopWidthOverride > 0 ? desktopWidthOverride : channel.DesktopWidth,
-                DesktopHeight = desktopHeightOverride > 0 ? desktopHeightOverride : channel.DesktopHeight,
-                SmartSizing = true,
-            }, AppendLog))
-        {
-            message = surface.LastError;
-            return false;
+                AppendLog($"[mstscax] 目标 {address} 直接自连会被 Windows 拒绝，改用同段环回 {connectAddress} 连接。");
+                address = connectAddress;
+            }
+            var userName = channel.User.Trim();
+            var slash = userName.LastIndexOf('\\');
+            var domain = slash > 0 ? userName[..slash] : string.Empty;
+            if (slash > 0) userName = userName[(slash + 1)..];
+
+            if (!surface.Configure(new MstscaxConnectOptions
+                {
+                    Server = address,
+                    Port = port > 0 ? port : 3389,
+                    UserName = userName,
+                    Domain = domain,
+                    Password = password,
+                    // 全屏 / 退出全屏时按目标显示区域重连，走 override；平时用通道配置的分辨率
+                    DesktopWidth = desktopWidthOverride > 0 ? desktopWidthOverride : channel.DesktopWidth,
+                    DesktopHeight = desktopHeightOverride > 0 ? desktopHeightOverride : channel.DesktopHeight,
+                    SmartSizing = true,
+                }, AppendLog))
+            {
+                message = surface.LastError;
+                return false;
+            }
+
+            if (!surface.Connect(AppendLog))
+            {
+                message = surface.LastError;
+                return false;
+            }
+
+            // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
+            // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
+            // 一并算上布局强制锁（这一格此刻可能是缩略画面）。
+            if (channel.InputLocked || IsMstscaxLayoutLocked(channelId))
+            {
+                surface.SetInputEnabled(false, AppendLog);
+            }
+
+            AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
         }
 
-        if (!surface.Connect(AppendLog))
-        {
-            message = surface.LastError;
-            return false;
-        }
-
-        // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
-        // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
-        // 一并算上布局强制锁（这一格此刻可能是缩略画面）。
-        if (channel.InputLocked || IsMstscaxLayoutLocked(channelId))
-        {
-            surface.SetInputEnabled(false, AppendLog);
-        }
-
-        AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
-
-        // 立刻让页面重新布局一次：宿主要拿到窗口位置（bounds visible=true）才会真正
-        // 发起连接，否则会一直挂在「等待主控下发窗口位置」上 —— 表现就是点了连接没画面。
-        SurfaceRefreshRequested?.Invoke();
+        // 立刻让页面重新布局一次（切回 UI 线程，避免后台并行启动通道时跨线程触碰 XAML）
+        RequestSurfaceRefresh();
         return true;
     }
 
@@ -5549,7 +5568,13 @@ public sealed class MainViewModel : ObservableObject
 
     public void DisposeMstscaxSurface(string channelId)
     {
-        if (_channelMstscax.Remove(channelId, out var surface)) surface.Dispose();
+        IMstscaxSurface? surface;
+        lock (GetChannelMstscaxLock(channelId))
+        {
+            _channelMstscax.TryRemove(channelId, out surface);
+        }
+
+        surface?.Dispose();
     }
 
     /// <summary>关闭窗口时释放主控侧 TCP 监听，避免端口被本进程占着。</summary>
@@ -5671,7 +5696,7 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>按通道记的代理在线结果（900ms 有效，后台刷新）。</summary>
-    private readonly Dictionary<string, (bool Online, DateTime CheckedAt, bool Refreshing)> _channelAgentOnlineCache
+    private readonly ConcurrentDictionary<string, (bool Online, DateTime CheckedAt, bool Refreshing)> _channelAgentOnlineCache
         = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -5742,7 +5767,7 @@ public sealed class MainViewModel : ObservableObject
     }
 
     /// <summary>按通道记的「布局强制锁」意图（缩略画面 = true）。纯内存，不落盘。</summary>
-    private readonly Dictionary<string, bool> _mstscaxLayoutLocked
+    private readonly ConcurrentDictionary<string, bool> _mstscaxLayoutLocked
         = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>某通道当前是否被布局强制锁住输入。</summary>
@@ -5829,15 +5854,18 @@ public sealed class MainViewModel : ObservableObject
     public void CloseMstscaxChannel(string? channelId)
     {
         var key = channelId ?? string.Empty;
-        if (!_channelMstscax.TryGetValue(key, out var surface))
+        IMstscaxSurface? surface;
+        lock (GetChannelMstscaxLock(key))
         {
-            return;
+            if (!_channelMstscax.TryRemove(key, out surface))
+            {
+                return;
+            }
         }
 
         AppendLog($"[mstscax] 断开通道「{SurfaceDisplayName(key)}」的画面会话。");
-        _channelMstscax.Remove(key);
         surface.CloseSession(AppendLog);
-        SurfaceRefreshRequested?.Invoke();
+        RequestSurfaceRefresh();
     }
 
 
