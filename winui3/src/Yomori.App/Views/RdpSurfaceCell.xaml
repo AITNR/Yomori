@@ -33,24 +33,29 @@
                  SharpFrame = 清晰缓存帧，进冻结时先显示它；
                  FreezeFrame = 模糊缓存帧，Opacity 从 0 淡入盖住清晰帧。
                  淡入完成后清晰层折叠，只剩模糊帧。松手两个都撤。
-                 Stretch 用 UniformToFill：换主时格子要缩放，Uniform 会把帧缩得
-                 比格子小、四周露黑边，看起来像"画面在跟着动画变形"。 -->
+
+                 ⚠️ Stretch 必须是 **Uniform**（保持宽高比、完整显示、多余处留黑边），
+                 不能写 UniformToFill。缓存帧是远端桌面的 16:9 画面，UniformToFill
+                 会为了让帧盖满格子而裁掉两侧/上下 —— 用户看到的就是「画面被拉伸铺满」，
+                 与远端真实画面比例不符。宁可留黑边（MstscaxAnchor 的黑底）也别裁。
+                 换主缩放时同样走 Uniform：缩放的是这张 16:9 的图，比例始终不变。 -->
             <Image x:Name="SharpFrame"
                    Margin="1,44,1,1"
-                   Stretch="UniformToFill"
+                   Stretch="Uniform"
                    IsHitTestVisible="False"
                    Visibility="Collapsed" />
             <Image x:Name="FreezeFrame"
                    Margin="1,44,1,1"
-                   Stretch="UniformToFill"
+                   Stretch="Uniform"
                    IsHitTestVisible="False"
                    Opacity="0"
                    Visibility="Collapsed" />
 
-            <!-- 弹窗过渡用的模糊底图：原生画面窗口藏起来之后才看得见 -->
+            <!-- 弹窗过渡用的模糊底图：原生画面窗口藏起来之后才看得见。
+                 同样 Uniform —— 它和上面两层是同一份缓存帧，比例必须一致。 -->
             <Image x:Name="DialogBlur"
                    Margin="1,44,1,1"
-                   Stretch="UniformToFill"
+                   Stretch="Uniform"
                    IsHitTestVisible="False"
                    Opacity="0"
                    Visibility="Collapsed" />

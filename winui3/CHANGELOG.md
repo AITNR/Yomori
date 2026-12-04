@@ -40,7 +40,7 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 - **换主时画面跟着动画跑**。两处叠加造成：
   - 冻结路径改走新增的 `RdpSurfaceCell.ShowBlurFreeze`：**直接铺已有模糊缓存帧**，不再播「清晰→模糊」280ms 过渡（换主动画本身只有 280ms，两者叠加就成了「一边缩放一边变糊」）。
   - `FreezeWithCache(blurFreeze: true)` 不再 `StartKeyWatcher()`：那个 60ms 守望以「左键已松开」为解冻条件，而换主是程序主动重排、点击早已结束，第一拍就把宿主放回动画中途的位置 —— 现在换主冻结只由动画 `Completed` 解除。
-  - 三层缓存帧的 `Stretch` 由 `Uniform` 改 `UniformToFill`：换主缩放时 `Uniform` 会让帧比格子小、四周露黑边，看起来像画面在变形。
+  - 三层缓存帧的 `Stretch` 保持 `Uniform`（**不能用 `UniformToFill`**）：缓存帧就是远端桌面那张 16:9 的画面，`UniformToFill` 会为了盖满格子而裁掉两侧/上下，看起来就是「画面被拉伸铺满」。宁可让黑底锚点补出 letterbox。
 
 ### 变更
 
