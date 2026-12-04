@@ -7,6 +7,19 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
+## 未发布 — 模糊帧保持 16:9 不拉伸（2026-12-04）
+
+### 修复
+
+- **拖动 / 换主时的模糊图被拉伸铺满格位。** 两层原因：
+  1. `Stretch` 是 `UniformToFill` —— 为了盖满格子会裁掉两侧或上下。
+  2. **更根本的一层**：缓存帧是从**控件窗口矩形**抓的，而 mstscax 的 `SmartSizing` 会把远端桌面按原比例缩放后**居中**放进控件，控件多出来的部分是它自己画的黑色边条。所以帧的宽高比其实是「格子比例」，不是远端桌面的比例 —— 这时候怎么设 `Stretch` 都对不上。
+  - 新增 `FitContentRect`：在控件矩形里按 `surface.DesktopWidth/Height` 算出居中的等比内容区，只抓这一块。缓存帧从此恒为远端桌面的真实比例（默认 1920×1080 = 16:9）。
+  - 三层缓存帧（`SharpFrame` / `FreezeFrame` / `DialogBlur`）`Stretch` 改回 `Uniform`：完整显示、多余处留黑边（黑边由 `MstscaxAnchor` 的黑底补足），绝不裁切。
+  - `CollectCells` 现在返回两个矩形：`Window`（控件窗口，`PrintWindow` 回填对齐用）与 `Content`（等比内容区，裁帧用）。两者不能混用 —— 用 `Content` 尺寸去比对 `PrintWindow` 的产物会因尺寸对不上而被跳过。
+
+---
+
 ## 未发布 — 修正 mstscax 被当成 mstsc 播报 / 去掉多余提示字（2026-12-04）
 
 ### 修复
@@ -41,7 +54,6 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
   - 冻结路径改走新增的 `RdpSurfaceCell.ShowBlurFreeze`：**直接铺已有模糊缓存帧**，不再播「清晰→模糊」280ms 过渡（换主动画本身只有 280ms，两者叠加就成了「一边缩放一边变糊」）。
   - `FreezeWithCache(blurFreeze: true)` 不再 `StartKeyWatcher()`：那个 60ms 守望以「左键已松开」为解冻条件，而换主是程序主动重排、点击早已结束，第一拍就把宿主放回动画中途的位置 —— 现在换主冻结只由动画 `Completed` 解除。
   - 三层缓存帧的 `Stretch` 保持 `Uniform`（**不能用 `UniformToFill`**）：缓存帧就是远端桌面那张 16:9 的画面，`UniformToFill` 会为了盖满格子而裁掉两侧/上下，看起来就是「画面被拉伸铺满」。宁可让黑底锚点补出 letterbox。
-
 ### 变更
 
 - 格子顶条高度显式固定为 44，与各层 `Margin` 顶边（由 42 改为 44）对齐。之前按 42 留位、顶条实际 44，最底下 2px 一直被原生宿主压着。

@@ -2322,10 +2322,13 @@ public sealed partial class RdpMultiViewPage : Page
                 return;
             }
 
+            // 两个矩形不是一回事，别混用：
+            //   Window  = 控件窗口的屏幕矩形（PrintWindow 抓的是这个尺寸，用来对齐）
+            //   Content = 其中「远端桌面内容」的那块（16:9 等比，裁帧用这个）
             var bounds = Rectangle.Empty;
-            foreach (var (_, _, rect) in cells)
+            foreach (var (_, _, _, window) in cells)
             {
-                bounds = bounds.IsEmpty ? rect : Rectangle.Union(bounds, rect);
+                bounds = bounds.IsEmpty ? window : Rectangle.Union(bounds, window);
             }
 
             if (bounds.Width <= 0 || bounds.Height <= 0)
@@ -2334,8 +2337,15 @@ public sealed partial class RdpMultiViewPage : Page
                 return;
             }
 
+            // PrintWindow 回填的落点是整块控件窗口；裁帧才用内容区。
+            var windowLocals = cells
+                .Select(c => new Rectangle(c.Window.X - bounds.X, c.Window.Y - bounds.Y,
+                    c.Window.Width, c.Window.Height))
+                .ToList();
+
             var locals = cells
-                .Select(c => new Rectangle(c.Rect.X - bounds.X, c.Rect.Y - bounds.Y, c.Rect.Width, c.Rect.Height))
+                .Select(c => new Rectangle(c.Content.X - bounds.X, c.Content.Y - bounds.Y,
+                    c.Content.Width, c.Content.Height))
                 .ToList();
 
             // ① UI 线程：抓图（必须在这里，后台 CopyFromScreen 拿不到内容）
@@ -2344,7 +2354,7 @@ public sealed partial class RdpMultiViewPage : Page
             var targets = cells
                 .Select((c, i) => (
                     Hwnd: VM.GetMstscaxSurface(c.ChannelId)?.ControlHwnd ?? IntPtr.Zero,
-                    Local: locals[i]))
+                    Local: windowLocals[i]))
                 .ToList();
 
             var screen = CaptureScreenSnapshot(bounds, targets);
@@ -2413,7 +2423,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>UI 线程：把编码结果解码成 XAML 位图并入库。</summary>
     private async Task ApplyEncodedFramesAsync(
-        List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Rect)> cells,
+        List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Content, Rectangle Window)> cells,
         List<(byte[] Sharp, byte[] Blurred)> encoded)
     {
         for (var i = 0; i < cells.Count && i < encoded.Count; i++)
@@ -2460,11 +2470,15 @@ public sealed partial class RdpMultiViewPage : Page
         return results;
     }
 
-    /// <summary>收集本次要处理的格：可见 + mstscax 模式 + 有通道 + 有画面。</summary>
-    private List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Rect)> CollectCells()
+    /// <summary>
+    /// 收集本次要处理的格：可见 + mstscax 模式 + 有通道 + 有画面。
+    ///
+    /// <para>返回两个矩形：<c>Window</c> = 控件窗口的屏幕矩形（PrintWindow 抓图对齐用），
+    /// <c>Content</c> = 其中远端桌面内容所占的等比子矩形（裁帧用）。</para>
+    /// </summary>
+    private List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Content, Rectangle Window)> CollectCells()
     {
-        var scale = XamlRoot?.RasterizationScale ?? 1.0;
-        var cells = new List<(RdpSurfaceCell, string, Rectangle)>();
+        var cells = new List<(RdpSurfaceCell, string, Rectangle, Rectangle)>();
 
         foreach (var cell in _cells)
         {
@@ -2485,10 +2499,7 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            // 只抓画面本身（控件窗口的屏幕矩形），不抓格子的留白和黑边：
-            // ① 要抓的像素少得多（画面 1920×1080 vs 格子 2560×1600）；
-            // ② 缓存帧本身就是画面内容，显示时 Image 用 Uniform 铺回锚点，
-            //    比例一致、黑边由黑底锚点补，视觉上和实时画面完全对齐。
+            // 只抓画面本身（控件窗口的屏幕矩形），不抓格子的留白和黑边。
             if (!NativeMethods.GetWindowRect(surface.ControlHwnd, out var windowRect))
             {
                 continue;
@@ -2501,11 +2512,61 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
-            cells.Add((cell, channelId, rect));
+            // ⚠️ 控件窗口 ≠ 远端桌面内容：mstscax 的 SmartSizing 会把远端桌面按**原比例**
+            // 缩放后**居中**放进控件，控件多出来的部分是控件自己画的黑色边条。
+            // 直接把整个控件矩形抓下来，缓存帧的宽高比就成了「格子比例」——
+            // 回到别的格子（换主 / 换布局）时再怎么设 Stretch 都对不上，看着就是被拉伸铺满。
+            // 这里按远端桌面比例把内容区裁出来，缓存帧从此恒为 16:9（或该分辩率本身的比），
+            // 显示端 Uniform 就能原样等比摆回去，黑边由黑底锚点补 —— 和实时画面完全一致。
+            var content = FitContentRect(windowRect.Left, windowRect.Top, width, height,
+                surface.DesktopWidth, surface.DesktopHeight);
+            if (content.Width < 8 || content.Height < 8)
+            {
+                continue;
+            }
+
+            var window = new Rectangle(windowRect.Left, windowRect.Top, width, height);
+            cells.Add((cell, channelId, content, window));
         }
 
         return cells;
+    }
+
+    /// <summary>
+    /// 在 widget 矩形里算出「远端桌面内容」所占的子矩形（居中、等比）。
+    ///
+    /// <para>mstscax 的 SmartSizing 语义：把远端桌面（<paramref name="desktopWidth"/>×
+    /// <paramref name="desktopHeight"/>）按原比例缩放到能放进控件，居中，四周留黑。
+    /// 所以内容区就是控件矩形里最大的那个同比例居中矩形。</para>
+    ///
+    /// <para>远端分辨率缺失（0）时退回整个矩形 —— 宁可按格子比例抓，也别返回空。</para>
+    /// </summary>
+    private static Rectangle FitContentRect(int x, int y, int width, int height, int desktopWidth, int desktopHeight)
+    {
+        if (desktopWidth <= 0 || desktopHeight <= 0)
+        {
+            return new Rectangle(x, y, width, height);
+        }
+
+        var aspect = (double)desktopWidth / desktopHeight;
+        var contentWidth = width;
+        var contentHeight = (int)Math.Round(width / aspect);
+        if (contentHeight > height)
+        {
+            contentHeight = height;
+            contentWidth = (int)Math.Round(height * aspect);
+        }
+
+        if (contentWidth <= 0 || contentHeight <= 0)
+        {
+            return new Rectangle(x, y, width, height);
+        }
+
+        return new Rectangle(
+            x + (width - contentWidth) / 2,
+            y + (height - contentHeight) / 2,
+            contentWidth,
+            contentHeight);
     }
 
     /// <summary>某一格尺寸变了 → 进入拖动冻结（用缓存帧顶住，零延迟）。</summary>
