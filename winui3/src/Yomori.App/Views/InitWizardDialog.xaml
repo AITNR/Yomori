@@ -45,71 +45,47 @@
                            FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                            AutomationProperties.LiveSetting="Polite" />
 
-                <!-- 五步进度条：圆点 20 + 连线 2px + 步名 11。由 ShowStep 统一驱动。 -->
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="4" Margin="0,6,0,0">
-                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
-                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
-                            <Ellipse x:Name="WizardStepDot0" Fill="{StaticResource YomoriSurface2Brush}" />
-                            <FontIcon x:Name="WizardStepCheck0" Glyph="&#xE73E;" FontSize="12"
-                                      Visibility="Collapsed" Foreground="White"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Grid>
-                        <TextBlock x:Name="WizardStepLabel0" Text="欢迎" FontSize="11"
-                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
+                <!-- 五步进度条：只留圆点（20）+ 连线（2px），不显示步名；
+                     当前步文案由 SubtitleText 播报，避免两处重复。由 ShowStep 统一驱动。 -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="0" Margin="0,6,0,0">
+                    <Grid Width="22" Height="22" HorizontalAlignment="Center">
+                        <Ellipse x:Name="WizardStepDot0" Fill="{StaticResource YomoriSurface2Brush}" />
+                        <FontIcon x:Name="WizardStepCheck0" Glyph="&#xE73E;" FontSize="12"
+                                  Visibility="Collapsed" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                     <Rectangle x:Name="WizardStepLine0" Width="28" Height="2" VerticalAlignment="Center"
                                Fill="{StaticResource YomoriSurface2Brush}" />
-                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
-                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
-                            <Ellipse x:Name="WizardStepDot1" Fill="{StaticResource YomoriSurface2Brush}" />
-                            <FontIcon x:Name="WizardStepCheck1" Glyph="&#xE73E;" FontSize="12"
-                                      Visibility="Collapsed" Foreground="White"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Grid>
-                        <TextBlock x:Name="WizardStepLabel1" Text="杀软" FontSize="11"
-                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
+                    <Grid Width="22" Height="22" HorizontalAlignment="Center">
+                        <Ellipse x:Name="WizardStepDot1" Fill="{StaticResource YomoriSurface2Brush}" />
+                        <FontIcon x:Name="WizardStepCheck1" Glyph="&#xE73E;" FontSize="12"
+                                  Visibility="Collapsed" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                     <Rectangle x:Name="WizardStepLine1" Width="28" Height="2" VerticalAlignment="Center"
                                Fill="{StaticResource YomoriSurface2Brush}" />
-                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
-                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
-                            <Ellipse x:Name="WizardStepDot2" Fill="{StaticResource YomoriSurface2Brush}" />
-                            <FontIcon x:Name="WizardStepCheck2" Glyph="&#xE73E;" FontSize="12"
-                                      Visibility="Collapsed" Foreground="White"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Grid>
-                        <TextBlock x:Name="WizardStepLabel2" Text="检测" FontSize="11"
-                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
+                    <Grid Width="22" Height="22" HorizontalAlignment="Center">
+                        <Ellipse x:Name="WizardStepDot2" Fill="{StaticResource YomoriSurface2Brush}" />
+                        <FontIcon x:Name="WizardStepCheck2" Glyph="&#xE73E;" FontSize="12"
+                                  Visibility="Collapsed" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                     <Rectangle x:Name="WizardStepLine2" Width="28" Height="2" VerticalAlignment="Center"
                                Fill="{StaticResource YomoriSurface2Brush}" />
-                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
-                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
-                            <Ellipse x:Name="WizardStepDot3" Fill="{StaticResource YomoriSurface2Brush}" />
-                            <FontIcon x:Name="WizardStepCheck3" Glyph="&#xE73E;" FontSize="12"
-                                      Visibility="Collapsed" Foreground="White"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Grid>
-                        <TextBlock x:Name="WizardStepLabel3" Text="INI" FontSize="11"
-                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
+                    <Grid Width="22" Height="22" HorizontalAlignment="Center">
+                        <Ellipse x:Name="WizardStepDot3" Fill="{StaticResource YomoriSurface2Brush}" />
+                        <FontIcon x:Name="WizardStepCheck3" Glyph="&#xE73E;" FontSize="12"
+                                  Visibility="Collapsed" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                     <Rectangle x:Name="WizardStepLine3" Width="28" Height="2" VerticalAlignment="Center"
                                Fill="{StaticResource YomoriSurface2Brush}" />
-                    <StackPanel Orientation="Vertical" Spacing="4" Width="52">
-                        <Grid Width="20" Height="20" HorizontalAlignment="Center">
-                            <Ellipse x:Name="WizardStepDot4" Fill="{StaticResource YomoriSurface2Brush}" />
-                            <FontIcon x:Name="WizardStepCheck4" Glyph="&#xE73E;" FontSize="12"
-                                      Visibility="Collapsed" Foreground="White"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Grid>
-                        <TextBlock x:Name="WizardStepLabel4" Text="完成" FontSize="11"
-                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
+                    <Grid Width="22" Height="22" HorizontalAlignment="Center">
+                        <Ellipse x:Name="WizardStepDot4" Fill="{StaticResource YomoriSurface2Brush}" />
+                        <FontIcon x:Name="WizardStepCheck4" Glyph="&#xE73E;" FontSize="12"
+                                  Visibility="Collapsed" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                 </StackPanel>
             </StackPanel>
         </Border>

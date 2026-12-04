@@ -32,7 +32,6 @@ public sealed partial class InitWizardDialog : ContentDialog
 
     private readonly Ellipse[] _stepDots;
     private readonly FontIcon[] _stepChecks;
-    private readonly TextBlock[] _stepLabels;
     private readonly Rectangle[] _stepLines;
 
     /// <summary>只有点「完成」才触发（关闭弹窗走 Exit，不触发），App 据此回主窗口。重看模式不触发。</summary>
@@ -44,7 +43,6 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         _stepDots = new[] { WizardStepDot0, WizardStepDot1, WizardStepDot2, WizardStepDot3, WizardStepDot4 };
         _stepChecks = new[] { WizardStepCheck0, WizardStepCheck1, WizardStepCheck2, WizardStepCheck3, WizardStepCheck4 };
-        _stepLabels = new[] { WizardStepLabel0, WizardStepLabel1, WizardStepLabel2, WizardStepLabel3, WizardStepLabel4 };
         _stepLines = new[] { WizardStepLine0, WizardStepLine1, WizardStepLine2, WizardStepLine3 };
 
         // 欢迎页 logo：unpackaged 运行时 XAML 的 ms-appx 取不到 exe 同级 assets，
@@ -147,8 +145,6 @@ public sealed partial class InitWizardDialog : ContentDialog
         var accent = (Brush)Application.Current.Resources["YomoriUiAccentBrush"];
         var success = (Brush)Application.Current.Resources["YomoriSuccessBrush"];
         var idle = (Brush)Application.Current.Resources["YomoriSurface2Brush"];
-        var primary = (Brush)Application.Current.Resources["YomoriTextPrimaryBrush"];
-        var tertiary = (Brush)Application.Current.Resources["YomoriTextTertiaryBrush"];
 
         for (var i = 0; i < _stepDots.Length; i++)
         {
@@ -156,7 +152,6 @@ public sealed partial class InitWizardDialog : ContentDialog
             var active = index == i;
             _stepDots[i].Fill = done ? success : active ? accent : idle;
             _stepChecks[i].Visibility = done ? Visibility.Visible : Visibility.Collapsed;
-            _stepLabels[i].Foreground = done || active ? primary : tertiary;
             if (i < _stepLines.Length)
             {
                 _stepLines[i].Fill = index >= 0 && i < index ? success : idle;
