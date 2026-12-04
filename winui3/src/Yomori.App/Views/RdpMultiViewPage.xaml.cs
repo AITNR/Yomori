@@ -285,6 +285,9 @@ public sealed partial class RdpMultiViewPage : Page
         // 只解挂、不断开：会话与画面流照旧，切回来继续用同一个 client
         foreach (var cell in _cells)
         {
+            // 布局强制锁只属于「多画面页的缩略格」这一处境：离开页面必须解除，
+            // 否则同一条通道在单画面页里也点不动（那种「点了没反应」极难自查）。
+            cell.SetLayoutInputLocked(false);
             // mstscax 宿主是真实窗口，离开页面必须藏起来，否则会留在屏幕上
             if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
             {
@@ -299,6 +302,10 @@ public sealed partial class RdpMultiViewPage : Page
 
             cell.SetClient(null);
         }
+
+        // 页面退场：布局强制锁全部收回。逐格 SetLayoutInputLocked(false) 只覆盖当前页的
+        // 可见格，字典里其它通道（别的页 / 已折叠）的 true 会留到下次进单画面页才发作。
+        VM.ClearMstscaxLayoutLocks();
 
         base.OnNavigatedFrom(e);
     }
@@ -562,7 +569,9 @@ public sealed partial class RdpMultiViewPage : Page
         var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
         if (freeze)
         {
-            FreezeWithCache();
+            // 只铺模糊帧，不播清晰→模糊过渡：换主的语义是「这一格换位置」，
+            // 画面本体不参与动画（原生宿主本来就动不了，让它跟着淡变就是撕裂）。
+            FreezeWithCache(blurFreeze: true);
         }
 
         // 必须在复位之后再量旧矩形：RenderTransform 会算进 TransformToVisual，
@@ -988,6 +997,9 @@ public sealed partial class RdpMultiViewPage : Page
             cell.SetClient(null);
             cell.SetPrimarySurface(false);
             cell.IsPromoteTarget = false;
+            // 折叠起来的格子不属于「缩略画面」，别让它带着布局锁回场：
+            // 下一轮它可能被当成主格，锁着就操作不了。
+            cell.SetLayoutInputLocked(false);
             if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
             {
                 // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵
@@ -1027,6 +1039,15 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             cell.SetPrimarySurface(isMainCell);
+
+            // 缩略画面直接禁止操作 RDP，只有主画面能操作。
+            // 只在「主画面 + 小画面」布局下成立 —— 其它布局里各格地位平等，
+            // 锁掉任意一格都是砍功能。
+            cell.SetLayoutInputLocked(
+                CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
+                && displayIds.Count >= 2
+                && !isMainCell);
+
             // OSD 的 Tab 序跟着槽位走（格子会换位置，控件下标不再等于槽位号）。
             cell.SetOsdTabIndices(10 + i * 10);
             // 「点我变大画面」只挂在缩略画面上；主格必须关掉，否则透明命中层会盖住原生 HWND。
@@ -2505,7 +2526,29 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private void FreezeWithCache()
     {
+        FreezeWithCache(blurFreeze: false);
+    }
+
+    /// <summary>
+    /// 进入冻结：藏宿主 + 显示缓存帧。
+    ///
+    /// <para><paramref name="blurFreeze"/>=true 用于「换主 / 换布局」：只铺模糊帧、不播
+    /// 清晰→模糊的 280ms 过渡。换主动画自己也 280ms，两者叠在一起会变成
+    /// 「画面一边缩放一边变糊」，也就是用户说的「画面跟着动画跑」。</para>
+    ///
+    /// <para><paramref name="blurFreeze"/>=false 用于拖动分隔条 / 交换槽位这类手势：
+    /// 那里需要「拖着慢慢变糊」的手感。</para>
+    /// </summary>
+    private void FreezeWithCache(bool blurFreeze)
+    {
         _hostsFrozen = true;
+
+        // 手势冻结的「松手就解冻」守望要停掉：换主时它会第一拍就看到左键已松开，
+        // 当场解冻，把宿主放回动画中途的位置。
+        if (blurFreeze)
+        {
+            _keyWatcher?.Stop();
+        }
 
         foreach (var cell in _cells)
         {
@@ -2520,9 +2563,15 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
+            if (blurFreeze)
+            {
+                // 换主：直接定格在模糊帧上，画面本体不参与动画。
+                _freezeCache.TryGetValue(channelId, out var blurredFrame);
+                cell.ShowBlurFreeze(blurredFrame);
+            }
             // 有清晰+模糊两份就走「清晰 → 模糊」过渡；只有模糊版就直接铺上
-            if (_sharpCache.TryGetValue(channelId, out var sharp) &&
-                _freezeCache.TryGetValue(channelId, out var blurred))
+            else if (_sharpCache.TryGetValue(channelId, out var sharp) &&
+                     _freezeCache.TryGetValue(channelId, out var blurred))
             {
                 cell.ShowFreezeTransition(sharp, blurred);
             }
@@ -2534,7 +2583,16 @@ public sealed partial class RdpMultiViewPage : Page
             HideMstscaxHost(channelId);
         }
 
-        StartKeyWatcher();
+        // ⚠️ 手势冻结才起「松手就解冻」的守望。
+        //
+        // 换主/换布局是程序主动的重排，与鼠标按键毫无关系：那个 60ms 计时器
+        // 第一拍就会看到左键已松开（点按钮/按 Ctrl+方向键之后），当场解冻 ——
+        // 于是宿主动画中途就跳位，两层错位，正是「画面跟着动画跑」的现场。
+        // 这条路径的冻结只由动画的 Completed 解除。
+        if (!blurFreeze)
+        {
+            StartKeyWatcher();
+        }
     }
 
     /// <summary>退出冻结：撤掉静态帧，宿主摆回锚点。</summary>

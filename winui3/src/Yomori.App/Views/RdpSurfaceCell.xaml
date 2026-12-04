@@ -21,48 +21,53 @@
 
             <!-- mstscax 后端的画面锚点：页面会把真实 HWND 宿主摆到这块矩形上。
                  与 RdpView 二选一显示（SetMstscaxMode 切换）。
-                 顶部留 42 给 TopBar —— 原生 HWND 永远画在 XAML 之上，
-                 不留出来会把顶条整条盖掉。 -->
+                 顶部留 44 给 TopBar —— 原生 HWND 永远画在 XAML 之上，
+                 不留出来会把顶条整条盖掉（按 42 留过一段时间，实际顶条高 44，
+                 最底下 2px 一直被宿主压着，兼且缩略格的切主按钮正落在那条缝里）。 -->
             <Grid x:Name="MstscaxAnchor"
-                  Margin="1,42,1,1"
+                  Margin="1,44,1,1"
                   Background="Black"
                   Visibility="Collapsed" />
 
             <!-- 拖动期间的冻结层（两层叠放做「清晰 → 模糊」的过渡）：
                  SharpFrame = 清晰缓存帧，进冻结时先显示它；
                  FreezeFrame = 模糊缓存帧，Opacity 从 0 淡入盖住清晰帧。
-                 淡入完成后清晰层折叠，只剩模糊帧。松手两个都撤。 -->
+                 淡入完成后清晰层折叠，只剩模糊帧。松手两个都撤。
+                 Stretch 用 UniformToFill：换主时格子要缩放，Uniform 会把帧缩得
+                 比格子小、四周露黑边，看起来像"画面在跟着动画变形"。 -->
             <Image x:Name="SharpFrame"
-                   Margin="1,42,1,1"
-                   Stretch="Uniform"
+                   Margin="1,44,1,1"
+                   Stretch="UniformToFill"
                    IsHitTestVisible="False"
                    Visibility="Collapsed" />
             <Image x:Name="FreezeFrame"
-                   Margin="1,42,1,1"
-                   Stretch="Uniform"
+                   Margin="1,44,1,1"
+                   Stretch="UniformToFill"
                    IsHitTestVisible="False"
                    Opacity="0"
                    Visibility="Collapsed" />
 
             <!-- 弹窗过渡用的模糊底图：原生画面窗口藏起来之后才看得见 -->
             <Image x:Name="DialogBlur"
-                   Margin="1,42,1,1"
-                   Stretch="Uniform"
+                   Margin="1,44,1,1"
+                   Stretch="UniformToFill"
                    IsHitTestVisible="False"
                    Opacity="0"
                    Visibility="Collapsed" />
 
             <!-- 槽位交换时原位置的 1px 虚线占位框。 -->
             <Rectangle x:Name="SwapPlaceholder"
-                       Margin="1,42,1,1"
+                       Margin="1,44,1,1"
                        Stroke="#3A3A42" StrokeThickness="1" StrokeDashArray="2,2"
                        IsHitTestVisible="False" Visibility="Collapsed" />
 
-            <!-- 主画面布局下「点我变大画面」的命中层：
-                 只在缩略画面（非主格）上挂，主格必须保持 IsHitTestVisible=false，
-                 否则这层透明 Border 会挡在 mstscax 原生 HWND 前面，主画面就没法操作了。 -->
+            <!-- 主画面布局下「点我变大画面」的命中层（**只对 FreeRDP 有效**）。
+                 仅当画面是 XAML 内的 RdpView 时这层才有机会接住点击：
+                 mstscax 的画面是原生 HWND、恒在 XAML 之上，铺满锚点的透明层永远收不到鼠标。
+                 那种形态的切主入口在顶条上的 PromoteButton（见下）。
+                 主格必须保持 IsHitTestVisible=false，否则主画面就没法操作了。 -->
             <Border x:Name="PromoteHitLayer"
-                    Margin="1,42,1,1"
+                    Margin="1,44,1,1"
                     Background="Transparent"
                     IsHitTestVisible="False"
                     Visibility="Collapsed"
@@ -71,8 +76,11 @@
                     ToolTipService.ToolTip="点击切换为主画面"
                     AutomationProperties.Name="切换为主画面" />
 
-            <!-- 顶部信息条：通道名 + 状态 + 操作 -->
+            <!-- 顶部信息条：通道名 + 状态 + 操作。
+                 Height 必须固定成与上面各层 Margin 顶边一致（44）：
+                 原生宿主按 44 让位，顶条若被主题撑高就会钻到宿主下面去。 -->
             <Grid x:Name="TopBar"
+                  Height="44"
                   VerticalAlignment="Top"
                   Padding="8,6"
                   Background="{ThemeResource LayerFillColorDefaultBrush}">
@@ -81,12 +89,20 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel x:Name="TitleArea" Grid.Column="0" Orientation="Horizontal" Spacing="8"
-                            VerticalAlignment="Center"
-                            PointerEntered="OnTitleAreaPointerEntered"
-                            PointerExited="OnTitleAreaPointerExited">
+                <!-- 标题区用 Grid 而不是 StackPanel：StackPanel 里 TextTrimming 不生效，
+                     缩略格很窄时标题会被硬裁掉、把「主画面」按钮挤出格位。 -->
+                <Grid x:Name="TitleArea" Grid.Column="0" ColumnSpacing="8"
+                      VerticalAlignment="Center"
+                      PointerEntered="OnTitleAreaPointerEntered"
+                      PointerExited="OnTitleAreaPointerExited">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <!-- 槽位交换把手：不是 OSD 第 5 个按钮，hover / 键盘聚焦才显。 -->
-                    <views:SwapGripThumb x:Name="SwapGripHost" Width="24" Height="24"
+                    <views:SwapGripThumb x:Name="SwapGripHost" Grid.Column="0" Width="24" Height="24"
                             Background="Transparent" Visibility="Collapsed"
                             PointerPressed="OnSwapGripPointerPressed"
                             PointerMoved="OnSwapGripPointerMoved"
@@ -117,16 +133,42 @@
                         </Grid>
                     </views:SwapGripThumb>
                     <TextBlock x:Name="TitleText"
+                               Grid.Column="1"
                                Text="通道"
                                FontWeight="SemiBold"
-                               TextTrimming="CharacterEllipsis" />
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+
+                    <!-- 设为主画面（只在主画面布局的缩略画面上显示）。
+                         这是 mstscax 形态下**唯一**可靠的切主入口：画面是原生 HWND，
+                         铺在画面区的透明命中层收不到鼠标，点击全被原生窗口吃掉，
+                         只有顶条这块纯 XAML 区点得到。
+                         放在标题区而不是右侧按钮排：缩略格很窄，右侧已经有 5 个按钮，
+                         再塞一个会把整排顶出去；标题能压缩，这里放得下。
+                         图标 U+E718 = 图钉（已肉眼核对），不用 E740 —— 那个是「放大箭头」，
+                         同一排的全屏按钮已在用，重复会让人以为两者是一回事。 -->
+                    <Button x:Name="PromoteButton"
+                            Grid.Column="2"
+                            Click="OnPromoteButtonClicked"
+                            Height="24" Padding="8,0"
+                            VerticalAlignment="Center"
+                            Visibility="Collapsed"
+                            ToolTipService.ToolTip="把这一路设为主画面"
+                            AutomationProperties.Name="设为主画面">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <FontIcon Glyph="&#xE718;" FontSize="12" />
+                            <TextBlock Text="主画面" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <TextBlock x:Name="StateText"
+                               Grid.Column="3"
                                Text="未连接"
                                Opacity="0.7"
                                FontSize="12"
                                VerticalAlignment="Center"
+                               MaxWidth="180"
                                TextTrimming="CharacterEllipsis" />
-                </StackPanel>
+                </Grid>
 
                 <!-- 按钮顺序：**弹出窗口 → 静音 → 锁定 → 全屏 → 断开**。
                      弹出窗口放最左：它是「换种看法看这一路」，不是操作画面本身，

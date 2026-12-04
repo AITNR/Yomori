@@ -5488,7 +5488,8 @@ public sealed class MainViewModel : ObservableObject
 
         // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
         // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
-        if (channel.InputLocked)
+        // 一并算上布局强制锁（这一格此刻可能是缩略画面）。
+        if (channel.InputLocked || IsMstscaxLayoutLocked(channelId))
         {
             surface.SetInputEnabled(false, AppendLog);
         }
@@ -5631,9 +5632,107 @@ public sealed class MainViewModel : ObservableObject
     private readonly Dictionary<string, (bool Online, DateTime CheckedAt, bool Refreshing)> _channelAgentOnlineCache
         = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 这条通道的 mstscax 画面是否由**用户**锁定（顶条锁图标的状态）。
+    ///
+    /// <para>刻意排除「布局强制锁」：缩略画面本来就不许操作，如果那也算锁定，
+    /// 锁图标会在切主时自己亮/灭，用户根本分不清哪个是自己锁的。</para>
+    /// </summary>
     public bool IsMstscaxInputLocked(string? channelId)
-        => (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) && !surface.InputEnabled)
-           || SurfaceChannelPreference(channelId)?.InputLocked == true;
+        => SurfaceChannelPreference(channelId)?.InputLocked == true
+           || (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
+               && !surface.InputEnabled
+               && !IsMstscaxLayoutLocked(channelId));
+
+    /// <summary>
+    /// 布局级强制锁（多画面的缩略画面 = 不允许操作 RDP）。
+    ///
+    /// <para><b>为什么不复用 <see cref="SetMstscaxInputLocked"/></b>：那个会把状态写回
+    /// <c>RdpChannel.InputLocked</c> 并落盘，是「用户偏好」。缩略格的锁是布局临时决定的，
+    /// 落盘后切回主画面仍然锁着、重启也还锁着，等于把用户的设置改坏了。</para>
+    ///
+    /// <para>这里只下发一次、只记内存：1Hz 重排每拍都会调进来，靠
+    /// <c>_mstscaxLayoutLocked</c> 的前后值比较挡住重复下发（管道写是有成本的）。</para>
+    /// </summary>
+    public void SetMstscaxLayoutLocked(string? channelId, bool locked)
+    {
+        var key = channelId ?? string.Empty;
+        if (key.Length == 0)
+        {
+            return;
+        }
+
+        var wasLocked = _mstscaxLayoutLocked.TryGetValue(key, out var flag) && flag;
+        _mstscaxLayoutLocked[key] = locked;
+        if (wasLocked == locked)
+        {
+            return;
+        }
+
+        ApplyMstscaxInputGate(key);
+    }
+
+    /// <summary>
+    /// 按「用户手锁 或 布局强制锁」算出这一路该不该收输入，并下发。
+    ///
+    /// <para>所有改动输入闸门的地方都走这里，避免两处状态各说各话：
+    /// 缩略格变主画面时不能无脑解锁（用户可能自己锁着），
+    /// 主画面变缩略格时也不能只看布局（用户本来就锁着就还是锁着）。</para>
+    ///
+    /// <returns>下发后的实际锁定状态；<c>null</c> = 这一路还没有可用画面（或下发失败）。</returns>
+    /// <param name="manualLocked">
+    /// 本次要写入的「用户手锁」值。传 <c>null</c> 表示按配置里已有的值算
+    /// （布局锁那边就是这样调的）；<see cref="SetMstscaxInputLocked"/> 传新值，
+    /// 这样可以在**写盘之前**先算出结果，下发失败就不改用户设置。
+    /// </param>
+    private bool? ApplyMstscaxInputGate(string key, bool? manualLocked = null)
+    {
+        if (!_channelMstscax.TryGetValue(key, out var surface) || surface.HostHwnd == IntPtr.Zero)
+        {
+            // 宿主还没起来：意图已经记在 _mstscaxLayoutLocked / 通道配置里，
+            // 连接时会由 StartMstscaxChannel 再调一次。
+            return null;
+        }
+
+        var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
+        var locked = manual || IsMstscaxLayoutLocked(key);
+        return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
+    }
+
+    /// <summary>按通道记的「布局强制锁」意图（缩略画面 = true）。纯内存，不落盘。</summary>
+    private readonly Dictionary<string, bool> _mstscaxLayoutLocked
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>某通道当前是否被布局强制锁住输入。</summary>
+    public bool IsMstscaxLayoutLocked(string? channelId)
+        => _mstscaxLayoutLocked.TryGetValue(channelId ?? string.Empty, out var locked) && locked;
+
+    /// <summary>
+    /// 清空所有布局强制锁（离开多画面页 / 切回其它布局时）。
+    ///
+    /// <para>必须整体清：字典按通道记，而页面只覆盖「当前这一页」的通道 ——
+    /// 第 2 页的通道如果带着 true 离开，下次在单画面页里打开它就会点不动，
+    /// 且界面上没有任何「已锁定」的提示，极难自查。</para>
+    /// </summary>
+    public void ClearMstscaxLayoutLocks()
+    {
+        if (_mstscaxLayoutLocked.Count == 0)
+        {
+            return;
+        }
+
+        var lockedKeys = _mstscaxLayoutLocked
+            .Where(pair => pair.Value)
+            .Select(pair => pair.Key)
+            .ToArray();
+
+        _mstscaxLayoutLocked.Clear();
+
+        foreach (var key in lockedKeys)
+        {
+            ApplyMstscaxInputGate(key);
+        }
+    }
 
     /// <summary>
     /// 锁定 / 解锁这条通道的 mstscax 画面输入。
@@ -5650,17 +5749,33 @@ public sealed class MainViewModel : ObservableObject
             return null;
         }
 
-        if (!surface.SetInputEnabled(!locked, AppendLog))
+        // 先下发、成功了再写盘。
+        //
+        // 反过来（先写盘再下发）在这里行不通：布局强制锁把缩略画面锁住时，
+        // 用户在缩略格里点「解锁」→ 偏好被写成 false 落盘，但输入其实仍然锁着
+        // （布局锁还在），下次连上就变成「设置说没锁、实际锁着」。
+        // 这里传新值算结果，落盘只跟着成功的那一次走。
+        var applied = ApplyMstscaxInputGate(key, locked);
+        if (applied is null)
         {
             return null;
         }
 
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
-        AppendLog(locked
-            ? "已锁定画面输入：鼠标与键盘不再送进这一路（画面照常刷新，远端不受影响）。"
-            : "已解锁画面输入：鼠标与键盘恢复。");
+
+        // 日志按**实际结果**写，不按请求值：缩略画面里点「解锁」时手锁清掉了，
+        // 但布局锁还在、输入仍然进不去；这时候回一句「已解锁」就是把用户骗了。
+        AppendLog(applied.Value == locked
+            ? (locked
+                ? "已锁定画面输入：鼠标与键盘不再送进这一路（画面照常刷新，远端不受影响）。"
+                : "已解锁画面输入：鼠标与键盘恢复。")
+            : "手锁已解除，但这一格是缩略画面，输入仍被布局锁住。");
+
         SurfaceRefreshRequested?.Invoke();
-        return locked;
+
+        // 返回**实际生效**的状态，不是请求值：缩略画面里点「解锁」时手锁虽然清掉了，
+        // 布局强制锁还在，输入仍然进不去 —— 按请求值返回会让调用方以为已经放行。
+        return applied.Value;
     }
 
     /// <summary>

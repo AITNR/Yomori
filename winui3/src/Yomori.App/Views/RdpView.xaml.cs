@@ -243,6 +243,7 @@ namespace Yomori.Views
         private double _remoteWidth;
         private double _remoteHeight;
         private bool _inputLocked;             // 锁定：鼠标穿透 + 键盘映射全部停用
+        private bool _layoutLocked;            // 布局强制锁（缩略格）：与用户手锁分离，不进配置、不亮锁图标
 
         private const ulong VkNumLock = 0x90;  // 见 OnKeyDown：切换后需补发锁状态快照
 
@@ -603,7 +604,7 @@ namespace Yomori.Views
 
         /// <summary>注入键盘事件。</summary>
         public bool SendKey(bool down, bool extended, ushort scancode)
-            => _inputLocked ? false : (_client?.SendKey(down, extended, scancode) ?? false);
+            => _inputLocked || _layoutLocked ? false : (_client?.SendKey(down, extended, scancode) ?? false);
 
         /// <summary>
         /// 锁定 / 解锁本画面的输入转发。
@@ -630,6 +631,35 @@ namespace Yomori.Views
                 }
 
                 InputLockChanged?.Invoke(this, value);
+            }
+        }
+
+        /// <summary>
+        /// 布局级强制锁：多画面的缩略格恒为 true，主格恒为 false。
+        ///
+        /// <para><b>为什么不能复用 <see cref="IsInputLocked"/></b>：那个状态会写回
+        /// <c>RdpChannel.InputLocked</c>（用户的持久化偏好），并驱动顶条的锁图标。
+        /// 缩略格被布局强制锁住是「暂时的、由布局决定的」，绝不能污染用户的设置，
+        /// 也不该让锁图标亮起来 —— 否则用户会以为是自己锁的，切回主画面后还留着。</para>
+        ///
+        /// <para>与手锁是**或**关系：两者任一为真都不送输入。</para>
+        /// </summary>
+        public bool IsLayoutInputLocked
+        {
+            get => _layoutLocked;
+            set
+            {
+                if (_layoutLocked == value)
+                {
+                    return;
+                }
+
+                _layoutLocked = value;
+
+                if (value)
+                {
+                    ReleaseStuckButtons();
+                }
             }
         }
 
@@ -1401,7 +1431,7 @@ namespace Yomori.Views
         /// ⚠️ 锁定也走这里 —— 但**只拦转发**，不拦「锁定」按钮自己（它在格子顶部条上，不走本控件）。
         /// </summary>
         private bool InputForwardingEnabled =>
-            _client is not null && !_inputLocked && PartOverlay.Visibility == Visibility.Collapsed;
+            _client is not null && !_inputLocked && !_layoutLocked && PartOverlay.Visibility == Visibility.Collapsed;
 
         private bool TryForwardPointer(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e, uint extraFlags)
         {

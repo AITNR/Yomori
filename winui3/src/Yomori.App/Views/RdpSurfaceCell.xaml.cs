@@ -44,9 +44,8 @@ public sealed partial class RdpSurfaceCell : UserControl
     private bool _isPromoteTarget;
 
     /// <summary>
-    /// 本格是否作为「点我变大画面」的命中目标。
-    /// 页面只在主画面布局、且本格是缩略画面时置 true；
-    /// 主格必须保持 false —— 那层透明 Border 会盖住原生 HWND，主画面就点不动了。
+    /// 本格是否作为「点我变大画面」的目标。
+    /// 页面只在主画面布局、且本格是缩略画面时置 true。
     /// </summary>
     public bool IsPromoteTarget
     {
@@ -59,9 +58,61 @@ public sealed partial class RdpSurfaceCell : UserControl
             }
 
             _isPromoteTarget = value;
-            PromoteHitLayer.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-            PromoteHitLayer.IsHitTestVisible = value;
+
+            // 顶条上的「设为主画面」按钮：纯 XAML 区，mstscax 的原生宿主盖不到这里，
+            // 所以它是连接画面后唯一可靠的切主入口。
+            PromoteButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+
+            // 缩略格同时切紧凑顶条 —— 右栏只有窗口宽度的 ~28%（约 300px），
+            // 四个 34px 按钮 + 间距就吃掉 154px，再塞「主画面」按钮标题会被挤成 0 宽。
+            // 收掉的两个都是缩略格里本来就点不动的：「弹出窗口」在多画面里被禁用、
+            // 「锁定」在这里没有意义（输入已被布局强制锁住）。
+            ApplyCompactChrome(value);
+
+            // 紧凑态会改变状态文字的写法（缩略格只留「仅主画面可操作」）。
+            // 重排时 SetLayoutInputLocked 先跑、IsPromoteTarget 后跑，不在这里补一笔，
+            // 顶条就会带着上一拍的字停到下一次 1Hz 刷新。
+            if (_stateTextBase.Length > 0)
+            {
+                StateText.Text = ComposeStateText(_stateTextBase);
+            }
+
+            UpdatePromoteHitLayer();
         }
+    }
+
+    /// <summary>
+    /// 紧凑顶条（缩略格）：收起「弹出窗口」和「锁定」，把宽度留给标题与「主画面」。
+    ///
+    /// <para>只动这两颗：静音是本地偏好、断开是这一路自己的事，缩略格里都用得上。</para>
+    /// </summary>
+    private void ApplyCompactChrome(bool compact)
+    {
+        _compactChrome = compact;
+        var chrome = compact ? Visibility.Collapsed : Visibility.Visible;
+        PopOutButton.Visibility = chrome;
+        LockButton.Visibility = chrome;
+
+        // 静音的可见性由 SetMstscaxMode 管（两套后端都支持之后恒为可见），
+        // 这里不能直接盖掉，记个标志让它下次判断时尊重紧凑态。
+        MuteButton.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>本格是否处于紧凑顶条（缩略格）。</summary>
+    private bool _compactChrome;
+
+    /// <summary>
+    /// 铺满画面区的透明命中层只在 **FreeRDP** 下有意义。
+    ///
+    /// <para>mstscax 的画面是另一个进程的原生 HWND，恒在 XAML 之上 ——
+    /// 这层 Border 再透明也收不到鼠标，点击全被原生窗口吃掉。
+    /// 「没有画面时能切、连上画面就切不动」就是这个原因。</para>
+    /// </summary>
+    private void UpdatePromoteHitLayer()
+    {
+        var active = _isPromoteTarget && !_mstscaxMode;
+        PromoteHitLayer.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        PromoteHitLayer.IsHitTestVisible = active;
     }
 
     private void OnPromoteLayerTapped(object sender, TappedRoutedEventArgs e)
@@ -89,6 +140,22 @@ public sealed partial class RdpSurfaceCell : UserControl
         }
 
         e.Handled = true;
+        PromoteRequested?.Invoke(this, _channelId);
+    }
+
+    /// <summary>
+    /// 顶条上的「设为主画面」。
+    ///
+    /// <para>与画面区的命中层走同一个事件：页面只认通道 id，不关心是谁触发的。
+    /// 这个按钮的存在理由见 <see cref="UpdatePromoteHitLayer"/> —— 原生宿主挡住了画面区。</para>
+    /// </summary>
+    private void OnPromoteButtonClicked(object sender, RoutedEventArgs e)
+    {
+        if (_channelId.Length == 0)
+        {
+            return;
+        }
+
         PromoteRequested?.Invoke(this, _channelId);
     }
 
@@ -169,12 +236,13 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     public void SetOsdTabIndices(int start)
     {
-        PopOutButton.TabIndex = start;
-        MuteButton.TabIndex = start + 1;
-        LockButton.TabIndex = start + 2;
-        FullScreenButton.TabIndex = start + 3;
-        DisconnectButton.TabIndex = start + 4;
-        SwapGripHost.TabIndex = start + 5;
+        PromoteButton.TabIndex = start;
+        PopOutButton.TabIndex = start + 1;
+        MuteButton.TabIndex = start + 2;
+        LockButton.TabIndex = start + 3;
+        FullScreenButton.TabIndex = start + 4;
+        DisconnectButton.TabIndex = start + 5;
+        SwapGripHost.TabIndex = start + 6;
     }
 
     private void UpdateSwapGrip()
@@ -289,10 +357,31 @@ public sealed partial class RdpSurfaceCell : UserControl
         MstscaxAnchor.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         SurfaceView.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
 
+        // 命中层能不能接住点击取决于画背后是谁：原生宿主一上来就要收掉。
+        UpdatePromoteHitLayer();
+
+        // 布局强制锁要在这里补一刀：页面重排时先调 SetLayoutInputLocked（那时本格
+        // 可能还是 FreeRDP 形态，锁只落在 RdpView 上），紧接着才切到 mstscax。
+        // 不补的话缩略格的宿主进程根本不知道要收输入 —— 缩略画面照样能操作，正是要修的症状。
+        if (on && _layoutInputLocked && _channelId.Length > 0)
+        {
+            VM.SetMstscaxLayoutLocked(_channelId, true);
+        }
+
+        // 反过来：切回 FreeRDP 时要把 mstscax 那本账上的锁清掉。
+        // 上面 SetLayoutInputLocked 遇到 mstscax 形态才会写 VM，而这一拍它是先跑的
+        // （那时 _mstscaxMode 还是 true），于是字典里会留一条 true；后端再切回 mstscax
+        // 时这条陈旧记录会让画面莫名其妙地不能操作。FreeRDP 不认这本账，直接清。
+        if (!on && _channelId.Length > 0)
+        {
+            VM.SetMstscaxLayoutLocked(_channelId, false);
+        }
+
         // 静音两种承载都支持了：mstscax 走宿主进程的 WASAPI 会话，FreeRDP 走 rdpsnd。
         // 以前 mstscax 模式确实做不到（同进程多路共用一个会话），所以这里会藏掉它；
         // 「一通道一进程」之后按 PID 就能单独静音，不再需要隐藏。
-        MuteButton.Visibility = Visibility.Visible;
+        // 缩略格的紧凑顶条例外：那里连标题都放不下，按钮一律收着。
+        MuteButton.Visibility = _compactChrome ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>淡入过渡的 Storyboard（必须挂字段，局部变量会被 GC，动画就停在中途）。</summary>
@@ -382,6 +471,45 @@ public sealed partial class RdpSurfaceCell : UserControl
         board.Begin();
     }
 
+    /// <summary>
+    /// 换主 / 换布局时进入冻结：**立刻**把已有模糊帧铺满画面区，不播任何过渡。
+    ///
+    /// <para><b>为什么不复用 <see cref="ShowFreezeTransition"/></b>：那条会先铺清晰帧、
+    /// 再用 280ms 把模糊帧淡上来。换主动画本身也只有 280ms，两者叠加会出现
+    /// 「画面一边缩放一边变糊」，看起来就是用户说的「画面跟着动画跑」。
+    /// 换主的语义是「这一格换位置」，画面本体不需要参与任何渐变 —— 直接用模糊帧定格。</para>
+    ///
+    /// <para>没有模糊缓存时保持锚点黑底（等价 letterbox），也比跟着动好。</para>
+    /// </summary>
+    public void ShowBlurFreeze(ImageSource? blurred)
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        SharpFrame.Visibility = Visibility.Collapsed;
+        SharpFrame.Source = null;
+        SharpFrame.Opacity = 1;
+
+        if (blurred is null)
+        {
+            FreezeFrame.Visibility = Visibility.Collapsed;
+            FreezeFrame.Source = null;
+            FreezeFrame.Opacity = 0;
+        }
+        else
+        {
+            FreezeFrame.Source = blurred;
+            FreezeFrame.Opacity = 1;
+            FreezeFrame.Visibility = Visibility.Visible;
+        }
+
+        if (_mstscaxMode)
+        {
+            // 锚点保持可见：它是黑底，当 letterbox 背景
+            MstscaxAnchor.Visibility = Visibility.Visible;
+        }
+    }
+
     /// <summary>只撤两层静态帧（不碰锚点可见性与宿主）。</summary>
     private void ClearFreezeFrames()
     {
@@ -420,8 +548,11 @@ public sealed partial class RdpSurfaceCell : UserControl
     public void ApplyMstscaxChrome(bool connected, bool locked, string stateText)
     {
         Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
-        StateText.Text = stateText;
+        StateText.Text = ComposeStateText(stateText);
 
+        // 锁按钮保持可用：锁定是「本机输入闸门」的本地偏好，不是操作远端。
+        // （缩略格的紧凑顶条会把它整体收起 —— 那里输入本来就被布局强制锁住了，
+        //   留着这颗只会挤掉标题。）
         LockButton.IsEnabled = connected;
         DisconnectButton.IsEnabled = connected;
         MuteButton.IsEnabled = connected;
@@ -532,6 +663,58 @@ public sealed partial class RdpSurfaceCell : UserControl
         CellBorder.BorderThickness = primary ? new Thickness(2) : new Thickness(1);
     }
 
+    /// <summary>本格当前是否被布局强制锁住输入（缩略画面）。</summary>
+    private bool _layoutInputLocked;
+
+    /// <summary>上次把布局锁下发给了哪个通道（格子会换通道，同一格里换人必须重下发）。</summary>
+    private string _layoutLockChannelId = string.Empty;
+
+    /// <summary>
+    /// 布局强制锁：缩略画面不允许操作 RDP，只有主画面可以。
+    ///
+    /// <para><b>与用户「锁定」的区别：</b>这里是布局决定的临时状态，
+    /// 不写 <c>RdpChannel.InputLocked</c>、不点亮锁图标、不进配置 ——
+    /// 否则切回主画面后锁还留着，用户会以为是自己锁的。</para>
+    ///
+    /// <para>两种后端各走各的闸门：FreeRDP 用 <see cref="RdpView.IsLayoutInputLocked"/>，
+    /// mstscax 交给页面下发到宿主进程（那边有真实 HWND，只能在原生侧拦）。</para>
+    /// </summary>
+    public void SetLayoutInputLocked(bool locked)
+    {
+        var changed = _layoutInputLocked != locked;
+        _layoutInputLocked = locked;
+
+        // 格子跟着通道走：同一格里换成另一条通道时，即使锁定意图没变，
+        // 也必须把新通道的门关掉（否则新通道进来就是可操作的），
+        // 且要把**上一条**通道的锁解除（否则它会永久锁在字典里）。
+        var channelChanged = !string.Equals(_layoutLockChannelId, _channelId, StringComparison.OrdinalIgnoreCase);
+        var previousChannel = _layoutLockChannelId;
+        _layoutLockChannelId = _channelId;
+
+        // RdpView 的锁不分通道（一个格子一个 RdpView），每次按当前值刷一遍即可。
+        SurfaceView.IsLayoutInputLocked = locked;
+
+        if (!changed && !channelChanged)
+        {
+            return;
+        }
+
+        // 旧通道要放行：格子换人之后，上一路已经不在缩略位上了。
+        if (channelChanged && previousChannel.Length > 0 && _mstscaxMode)
+        {
+            VM.SetMstscaxLayoutLocked(previousChannel, false);
+        }
+
+        if (_mstscaxMode)
+        {
+            VM.SetMstscaxLayoutLocked(_channelId, locked);
+            return;
+        }
+
+        // 顶条状态文字补一句，否则用户点了没反应会以为卡了
+        UpdateChrome();
+    }
+
     /// <summary>把本格分配给某条通道（只设身份与标题，不碰画面）。</summary>
     public void Assign(string channelId, string displayName)
     {
@@ -600,7 +783,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         ApplyLockChrome(hasClient && VM.IsSurfaceInputLocked(_channelId));
         ApplyMuteChrome(hasClient && VM.IsSurfaceMuted(_channelId));
 
-        StateText.Text = VM.SurfaceStateText(_channelId);
+        StateText.Text = ComposeStateText(VM.SurfaceStateText(_channelId));
 
         if (hasClient)
         {
@@ -635,6 +818,41 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     private void OnConnectClicked(object sender, RoutedEventArgs e)
         => ConnectRequested?.Invoke(this, _channelId);
+
+    /// <summary>
+    /// 顶条状态文字 + 缩略画面的「仅主画面可操作」提示。
+    ///
+    /// <para>缩略画面真的不响应鼠标键盘，不给一句说明，用户会当成卡死/没连上。</para>
+    ///
+    /// <para><b>紧凑顶条要换一套文案</b>：缩略格宽度只有 ~300px，标题、「主画面」按钮、
+    /// 断开按钮之外剩下的余量放不下「已连接 · 代理在线 · 仅主画面可操作」这一长串
+    /// （它会挤掉标题，或者自己被裁成「已连接 · 代…」，正好把关键提示裁掉）。
+    /// 缩略格只留「仅主画面可操作」—— 连没连上看画面就知道了（有画面才是连上了）。</para>
+    /// </summary>
+    private string ComposeStateText(string baseText)
+    {
+        // 记下来：紧凑态切换时要重算，不能只靠下一次 1Hz 刷新。
+        _stateTextBase = baseText;
+
+        if (!_layoutInputLocked)
+        {
+            return baseText;
+        }
+
+        // "已连接 · 代理在线" → "已连接"：代理在线与否跟「能不能操作」无关，
+        // 缩略格这么窄，留着只会把真正要说的挤走。
+        var rdpOnly = baseText;
+        var sep = baseText.IndexOf(" · ", StringComparison.Ordinal);
+        if (sep > 0)
+        {
+            rdpOnly = baseText[..sep];
+        }
+
+        return _compactChrome ? "仅主画面可操作" : $"{rdpOnly} · 仅主画面可操作";
+    }
+
+    /// <summary>上一次算状态文字用的基础文案（不含「仅主画面可操作」后缀）。</summary>
+    private string _stateTextBase = string.Empty;
 
     private void OnPopOutClicked(object sender, RoutedEventArgs e)
         => PopOutRequested?.Invoke(this, _channelId);
