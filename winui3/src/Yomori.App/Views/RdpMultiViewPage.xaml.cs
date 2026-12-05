@@ -772,6 +772,7 @@ public sealed partial class RdpMultiViewPage : Page
         {
             onCompleted?.Invoke();
             _promoteAnimating = false;
+            UpdateSplitterVisibility();
             return;
         }
 
@@ -851,6 +852,7 @@ public sealed partial class RdpMultiViewPage : Page
 
             onCompleted?.Invoke();
             _promoteAnimating = false;
+            UpdateSplitterVisibility();
             return;
         }
 
@@ -863,6 +865,7 @@ public sealed partial class RdpMultiViewPage : Page
 
             onCompleted?.Invoke();
             _promoteAnimating = false;
+            UpdateSplitterVisibility();
         };
 
         // Storyboard 不自持引用，挂字段保活，否则动画可能被 GC 掉停下。
@@ -1729,11 +1732,12 @@ public sealed partial class RdpMultiViewPage : Page
         var effectiveMode = (CurrentLayoutMode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2
             ? WindowConfig.SurfaceLayoutAuto
             : CurrentLayoutMode;
-        var showVertical = count >= 2 && effectiveMode != WindowConfig.SurfaceLayoutTopBottom;
+        var showVertical = !_promoteAnimating && count >= 2 && effectiveMode != WindowConfig.SurfaceLayoutTopBottom;
         // 2 路并排只用一条线；主画面 + 小画面只用竖线控制主区 vs 小栏
         //（右栏内部是固定等分的缩略画面，不给横分隔条）。
-        var showHorizontal = (count >= 3 && effectiveMode != WindowConfig.SurfaceLayoutMain)
-                             || (count == 2 && effectiveMode == WindowConfig.SurfaceLayoutTopBottom);
+        var showHorizontal = !_promoteAnimating
+                             && ((count >= 3 && effectiveMode != WindowConfig.SurfaceLayoutMain)
+                                 || (count == 2 && effectiveMode == WindowConfig.SurfaceLayoutTopBottom));
         VerticalSplitter.Visibility = showVertical ? Visibility.Visible : Visibility.Collapsed;
         HorizontalSplitter.Visibility = showHorizontal ? Visibility.Visible : Visibility.Collapsed;
         if (!showVertical)
