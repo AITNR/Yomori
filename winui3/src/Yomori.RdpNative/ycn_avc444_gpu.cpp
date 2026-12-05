@@ -4,6 +4,7 @@
 #include <freerdp/gdi/region.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -102,7 +103,7 @@ public:
     }
 
     void update(ID3D11Texture2D* decoder, UINT slice, UINT frameWidth, UINT frameHeight,
-                BOOL chroma, const RECTANGLE_16* rects, UINT count)
+                BOOL chroma, const RECTANGLE_16* rects, UINT count, char* error, size_t errorSize)
     {
         D3D11_TEXTURE2D_DESC desc{};
         decoder->GetDesc(&desc);
@@ -112,7 +113,12 @@ public:
         if (desc.Format != DXGI_FORMAT_NV12 || desc.MipLevels != 1 || slice >= desc.ArraySize ||
             frameWidth < width_ || frameHeight < height_ || desc.Width < frameWidth ||
             desc.Height < frameHeight || (chroma && codec_ == 15 && frameWidth < packedWidth))
+        {
+            std::snprintf(error, errorSize, "texture format=%u slice=%u frame=%ux%u size=%ux%u",
+                          static_cast<unsigned>(desc.Format), slice, frameWidth, frameHeight,
+                          desc.Width, desc.Height);
             throw E_INVALIDARG;
+        }
 
         for (UINT i = 0; i < count; ++i)
         {
@@ -122,7 +128,12 @@ public:
                 rect.bottom > surfaceHeight || rect.right > frameWidth || rect.bottom > frameHeight ||
                 rect.left % alignment || (rect.right < width_ && rect.right % alignment) ||
                 rect.top % 2 || (rect.bottom < height_ && rect.bottom % 2))
+            {
+                std::snprintf(error, errorSize, "rectangle=%u,%u,%u,%u chroma=%d",
+                              unsigned(rect.left), unsigned(rect.top), unsigned(rect.right),
+                              unsigned(rect.bottom), chroma);
                 throw E_INVALIDARG;
+            }
         }
 
         // Decoder array textures cannot generally be bound as plane SRVs. Copy the
@@ -299,6 +310,7 @@ struct YcnAvc444Gpu
     bool enabled = true;
     bool published = false;
     bool refreshRequested = false;
+    char updateError[96]{};
 };
 
 YcnAvc444Gpu* ycn_avc444_gpu_new()
@@ -374,8 +386,12 @@ BOOL ycn_avc444_gpu_update(YcnAvc444Gpu* gpu, void* texture, UINT32 slice,
                           UINT32 codec, BOOL chroma, const RECTANGLE_16* rects, UINT32 count)
 {
     const std::lock_guard lock(gpu->mutex);
+    gpu->updateError[0] = 0;
     if (!gpu->enabled || !texture || !rects || !count)
+    {
+        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "update unavailable rects=%u", count);
         return FALSE;
+    }
 
     try
     {
@@ -385,19 +401,40 @@ BOOL ycn_avc444_gpu_update(YcnAvc444Gpu* gpu, void* texture, UINT32 slice,
         if (!gpu->surface)
         {
             if (chroma || !coversDesktop(rects, count, width, height))
+            {
+                std::snprintf(gpu->updateError, sizeof(gpu->updateError), "waiting for full luma update");
                 return FALSE;
+            }
             gpu->surface = std::make_unique<Avc444Surface>(device.Get(), width, height, codec);
         }
         if (!gpu->surface->matches(device.Get(), width, height, codec))
+        {
+            std::snprintf(gpu->updateError, sizeof(gpu->updateError), "device, dimensions or codec changed");
             return FALSE;
-        gpu->surface->update(decoder, slice, frameWidth, frameHeight, chroma, rects, count);
+        }
+        gpu->surface->update(decoder, slice, frameWidth, frameHeight, chroma, rects, count,
+                             gpu->updateError, sizeof(gpu->updateError));
         return TRUE;
+    }
+    catch (HRESULT result)
+    {
+        if (!gpu->updateError[0])
+            std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 error=0x%08lX",
+                          static_cast<unsigned long>(result));
+        gpu->enabled = false;
+        return FALSE;
     }
     catch (...)
     {
         gpu->enabled = false;
         return FALSE;
     }
+}
+
+void ycn_avc444_gpu_update_error(YcnAvc444Gpu* gpu, char* error, size_t size)
+{
+    const std::lock_guard lock(gpu->mutex);
+    strncpy_s(error, size, gpu->updateError, _TRUNCATE);
 }
 
 BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu)

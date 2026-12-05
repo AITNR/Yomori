@@ -226,6 +226,9 @@ typedef struct
 	UINT16 avc444_surface_id;
 	BOOL avc444_surface_valid;
 	BOOL avc444_pending;
+	uint64_t avc444_direct_frames; /* g_lock protected */
+	uint64_t avc444_direct_empty_updates; /* g_lock protected */
+	char avc444_direct_fallback[160]; /* g_lock protected */
 	pcRdpgfxCapsConfirm orig_gfx_caps_confirm;
 	pcRdpgfxCapsAdvertise orig_gfx_caps_advertise;
 
@@ -1176,12 +1179,18 @@ typedef struct
 	UINT32 codec;
 	UINT32 submitted;
 	BOOL attempted;
+	char rejection[96];
 } YcnAvc444Command;
 
-static void ycn_avc444_fallback(YcnSession* s, RdpgfxClientContext* ctx, BOOL preserve_pending)
+static void ycn_avc444_fallback(YcnSession* s, RdpgfxClientContext* ctx, BOOL preserve_pending,
+                                const char* reason)
 {
 	if (!s->avc444_surface_valid)
 		return;
+
+	EnterCriticalSection(&g_lock);
+	strncpy_s(s->avc444_direct_fallback, sizeof(s->avc444_direct_fallback), reason, _TRUNCATE);
+	LeaveCriticalSection(&g_lock);
 
 	gdiGfxSurface* surface = ctx->GetSurfaceData(ctx, s->avc444_surface_id);
 	rdpGdi* gdi = ctx->custom;
@@ -1213,14 +1222,26 @@ static BOOL ycn_avc444_frame(void* user, void* texture, UINT32 slice, UINT32 wid
 	YcnAvc444Command* command = user;
 	const BYTE op = command->stream->LC;
 	const UINT32 index = op == 0 && chroma ? 1u : 0u;
-	if ((op == 0 && index != command->submitted) ||
-	    (op != 0 && (command->submitted || chroma != (op == 2))))
-		return FALSE;
 	const RDPGFX_H264_METABLOCK* meta = &command->stream->bitstream[index].meta;
+	const UINT32 precedingUpdates = index != 0 && command->stream->bitstream[0].meta.numRegionRects != 0;
+	if ((op != 0 && chroma != (op == 2)) ||
+	    (meta->numRegionRects != 0 && command->submitted != precedingUpdates))
+	{
+		strcpy_s(command->rejection, sizeof(command->rejection), "unexpected bitstream order");
+		return FALSE;
+	}
+	/* The decoder consumed this bitstream, but there are no surface pixels to update. */
+	if (meta->numRegionRects == 0)
+		return TRUE;
+
 	if (!ycn_avc444_gpu_update(command->session->avc444_gpu, texture, slice, width, height,
 	                           command->width, command->height, command->codec, chroma,
 	                           meta->regionRects, meta->numRegionRects))
+	{
+		ycn_avc444_gpu_update_error(command->session->avc444_gpu, command->rejection,
+		                            sizeof(command->rejection));
 		return FALSE;
+	}
 	command->submitted++;
 	return TRUE;
 }
@@ -1270,9 +1291,12 @@ static void ycn_avc444_publish(YcnSession* s, RdpgfxClientContext* ctx)
 	s->avc444_pending = FALSE;
 	if (!ycn_avc444_gpu_publish(s->avc444_gpu))
 	{
-		ycn_avc444_fallback(s, ctx, FALSE);
+		ycn_avc444_fallback(s, ctx, FALSE, "GPU publish failed or presenter disabled");
 		return;
 	}
+	EnterCriticalSection(&g_lock);
+	s->avc444_direct_frames++;
+	LeaveCriticalSection(&g_lock);
 	const rdpGdi* gdi = ctx->custom;
 	if (s->cb.on_frame_ready && gdi)
 		s->cb.on_frame_ready(s->user, s->id, (UINT32)gdi->width, (UINT32)gdi->height,
@@ -1288,7 +1312,7 @@ static UINT name(RdpgfxClientContext* ctx, const pdu_type* pdu) \
 	if (!s || !s->original) \
 		return ERROR_INTERNAL_ERROR; \
 	EnterCriticalSection(&ctx->mux); \
-	ycn_avc444_fallback(s, ctx, TRUE); \
+	ycn_avc444_fallback(s, ctx, TRUE, #pdu_type); \
 	const UINT rc = s->original(ctx, pdu); \
 	LeaveCriticalSection(&ctx->mux); \
 	return rc; \
@@ -1392,28 +1416,46 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 		if (admitted)
 			ycn_avc444_direct_set_thread_v1(ycn_avc444_frame, &direct, s->avc444_surface_valid,
 			                                &direct.attempted);
-		else
-			ycn_avc444_fallback(s, ctx, TRUE);
+		else if (s->avc444_surface_valid)
+		{
+			char reason[96];
+			_snprintf_s(reason, sizeof(reason), _TRUNCATE, "surface command rejected codec=%u id=%u enabled=%d",
+			            cmd->codecId, cmd->surfaceId, ycn_avc444_gpu_enabled(s->avc444_gpu));
+			ycn_avc444_fallback(s, ctx, TRUE, reason);
+		}
 		rc = orig(ctx, cmd);
 		if (admitted)
 		{
 			ycn_avc444_direct_set_thread_v1(NULL, NULL, FALSE, NULL);
-			const UINT32 expected = direct.stream->LC == 0 ? 2u : 1u;
+			const UINT32 expected = (direct.stream->bitstream[0].meta.numRegionRects != 0) +
+			                        (direct.stream->LC == 0 && direct.stream->bitstream[1].meta.numRegionRects != 0);
 			if (rc == CHANNEL_RC_OK && direct.submitted == expected)
 			{
-				s->avc444_surface_id = (UINT16)cmd->surfaceId;
-				s->avc444_surface_valid = TRUE;
-				s->avc444_pending = TRUE;
-				const rdpGdi* gdi = ctx->custom;
-				if (gdi && !gdi->inGfxFrame)
-					ycn_avc444_publish(s, ctx);
+				if (direct.submitted != 0)
+				{
+					s->avc444_surface_id = (UINT16)cmd->surfaceId;
+					s->avc444_surface_valid = TRUE;
+					s->avc444_pending = TRUE;
+					const rdpGdi* gdi = ctx->custom;
+					if (gdi && !gdi->inGfxFrame)
+						ycn_avc444_publish(s, ctx);
+				}
+				else
+				{
+					EnterCriticalSection(&g_lock);
+					s->avc444_direct_empty_updates++;
+					LeaveCriticalSection(&g_lock);
+				}
 			}
 			else if ((direct.attempted || rc != CHANNEL_RC_OK) &&
 			         (direct.submitted || s->avc444_surface_valid))
 			{
 				s->avc444_surface_id = (UINT16)cmd->surfaceId;
 				s->avc444_surface_valid = TRUE;
-				ycn_avc444_fallback(s, ctx, FALSE);
+				char reason[160];
+				_snprintf_s(reason, sizeof(reason), _TRUNCATE, "codec=%u op=%u streams=%u/%u rc=%u %s",
+				            cmd->codecId, direct.stream->LC, direct.submitted, expected, rc, direct.rejection);
+				ycn_avc444_fallback(s, ctx, FALSE, reason);
 			}
 		}
 		LeaveCriticalSection(&ctx->mux);
@@ -1622,7 +1664,7 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		if (rc == CHANNEL_RC_OK)
 			ycn_avc444_publish(s, ctx);
 		else
-			ycn_avc444_fallback(s, ctx, FALSE);
+			ycn_avc444_fallback(s, ctx, FALSE, "GFX EndFrame failed");
 		LeaveCriticalSection(&ctx->mux);
 	}
 	return rc;
@@ -4809,6 +4851,7 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 		            "decode_policy=%u decode_effective=%u decode_codec=%u decoder=[%s] "
 		            "hw_compiled=%u hw_init=%u hwactive=%u hw_frames=%llu sw_frames=%llu decode_fail=%llu "
 		            "recovery_pending=%u fallback=%u fallback_detail=[%s] decode_error=%d "
+		            "avc444_direct=[frames:%llu empty_updates:%llu fallback:%s] "
 		            "avc_surface=%llu non_avc_surface=%llu codec_counts_by_id=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]",
 		            live, (long)InterlockedCompareExchange(&s->teardown_stage, 0, 0), s->addins_rc,
 		            settings ? (unsigned)freerdp_settings_get_uint32(settings, FreeRDP_StaticChannelCount) : 0u,
@@ -4840,6 +4883,8 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 		            (unsigned long long)s->decode_failures,
 		            (unsigned)s->decode_recovery_pending, (unsigned)s->decode_fallback,
 		            s->decode_fallback_detail, (int)s->decode_last_error,
+		            (unsigned long long)s->avc444_direct_frames,
+		            (unsigned long long)s->avc444_direct_empty_updates, s->avc444_direct_fallback,
 		            (unsigned long long)s->gfx_avc_surface_count,
 		            (unsigned long long)s->gfx_non_avc_surface_count,
 		            (unsigned long long)s->gfx_codec_counts[0], (unsigned long long)s->gfx_codec_counts[1],
