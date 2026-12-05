@@ -21,8 +21,10 @@ YCN_DECODE_CAP_AVC = 0x1
 YCN_DECODE_CAP_DIAGNOSTICS = 0x2
 YCN_DECODE_CAP_HW_COMPILED = 0x4
 YCN_DECODE_CAP_AVC444_LOW_CHROMA = 0x8
+YCN_DECODE_CAP_AVC444_DIRECT = 0x10
 YCN_KNOWN_CAPS = (YCN_DECODE_CAP_AVC | YCN_DECODE_CAP_DIAGNOSTICS |
-                  YCN_DECODE_CAP_HW_COMPILED | YCN_DECODE_CAP_AVC444_LOW_CHROMA)
+                  YCN_DECODE_CAP_HW_COMPILED | YCN_DECODE_CAP_AVC444_LOW_CHROMA |
+                  YCN_DECODE_CAP_AVC444_DIRECT)
 
 YCN_H264_DIAGNOSTICS_VERSION = 1
 YCN_GRAPHICS_SETTINGS_PROBE_VERSION = 1
@@ -264,6 +266,12 @@ def check_bridge_abi(lib: ctypes.CDLL) -> dict[str, object]:
         rc = int(connect_ex2(None, None, None, 1, 0x80000000))
         if rc >= 0:
             raise AssertionError(f"connect_ex2 accepted an unknown graphics option: rc={rc}")
+
+    if capabilities & YCN_DECODE_CAP_AVC444_DIRECT:
+        assert capabilities & YCN_DECODE_CAP_HW_COMPILED, "direct display requires hardware decode"
+        for operation in ("present", "release", "disable", "active"):
+            name = f"ycn_rdp_avc444_{operation}_v1"
+            assert hasattr(lib, name), f"direct display capability advertised without {name}"
 
     return {"api_version": api_version, "capabilities": capabilities}
 

@@ -5,7 +5,7 @@
 #   1) 应用依赖 Yomori.RdpNative 编出来的 ycn_rdp.dll（FreeRDP 桥接层），
 #      而那是**构建产物、没有入库**（.gitignore 掉了），GitHub 上必须自己编；
 #   2) 它走 vcpkg 源码编译 FreeRDP，首次约 20-40 分钟 —— 所以做了两级缓存：
-#        · 原生源码（CMakeLists / ycn_rdp.c / ycn_rdp.h）没变 → 直接复用 DLL，跳过 vcpkg；
+#        · 原生源码（CMakeLists / C/C++ 源码 / shader）没变 → 直接复用 DLL，跳过 vcpkg；
 #        · 源码变了 → vcpkg 依赖仍在缓存里，只需要重新编译链接（分钟级）。
 #
 # 打包为什么不直接用 `dotnet publish` 的输出：
@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: native-out
-          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
+          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cpp', 'winui3/src/Yomori.RdpNative/*.hlsl', 'winui3/src/Yomori.RdpNative/*.h.in', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
 
       - name: 还原固定依赖缓存
         id: vcpkg-cache
@@ -140,7 +140,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: native-out
-          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
+          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cpp', 'winui3/src/Yomori.RdpNative/*.hlsl', 'winui3/src/Yomori.RdpNative/*.h.in', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
 
       - name: 上传原生层产物
         uses: actions/upload-artifact@v4

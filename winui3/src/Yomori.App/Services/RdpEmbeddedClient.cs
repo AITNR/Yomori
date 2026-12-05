@@ -79,6 +79,10 @@ namespace Yomori.Services
         private bool _lowChromaAvc444Active;
         private static readonly bool s_forceSoftwareFromCommandLine = Array.Exists(
             Environment.GetCommandLineArgs(), a => a == "--embed-nod3d");
+        private static readonly bool s_enableAvc444Direct = Array.Exists(
+            Environment.GetCommandLineArgs(), a => a == "--embed-avc444-direct");
+
+        internal bool Avc444DirectRequested { get; private set; }
         // 最近一次「静音意图」。原生 ycn_rdp_set_muted 在会话不是 RUNNING 时**直接拒绝**，
         // 而调用方普遍在 Connect() 之前就下发（见 MainViewModel.TryStartEmbeddedConnect /
         // RdpSurfaceCell.SetClient）——那一刻 session 还是 0，必然被拒。
@@ -294,11 +298,15 @@ namespace Yomori.Services
                 // 能力位没确认时一律当作关闭——不静默忽略选项却按「已开启」跑原路径。
                 // 关掉 GFX 时即使配置为开启也不下发，否则诊断会显示「on」而实际根本没有
                 // AVC 命令流。
-                var wantLowChroma = info.UseGfx
+                var wantDirect = useVersionedEntry && s_enableAvc444Direct && info.UseGfx
+                    && requestedPolicy == YcnDecodePolicies.AutoHardwarePreferred
+                    && (decodeCapabilities & (uint)YcnDecodeCapabilities.Avc444Direct) != 0;
+                var wantLowChroma = !wantDirect && info.UseGfx
                                     && info.LowChromaAvc444
                                     && (decodeCapabilities
                                         & (uint)YcnDecodeCapabilities.Avc444LowChroma) != 0;
-                var gfxOptions = wantLowChroma ? YcnGfxOptions.LowChromaAvc444 : YcnGfxOptions.None;
+                var gfxOptions = wantDirect ? YcnGfxOptions.Avc444Direct
+                    : (wantLowChroma ? YcnGfxOptions.LowChromaAvc444 : YcnGfxOptions.None);
 
                 lock (_gate)
                 {
@@ -310,6 +318,7 @@ namespace Yomori.Services
                     _usedVersionedDecodeEntry = useVersionedEntry;
                     _lowChromaAvc444Requested = info.LowChromaAvc444;
                     _lowChromaAvc444Active = wantLowChroma;
+                    Avc444DirectRequested = wantDirect;
                 }
 
                 if (useVersionedEntry)
@@ -330,6 +339,7 @@ namespace Yomori.Services
                         {
                             _usedVersionedDecodeEntry = false;
                             _lowChromaAvc444Active = false;
+                            Avc444DirectRequested = false;
                         }
                         session = RdpNativeInterop.ycn_rdp_connect(ref p, ref cb, IntPtr.Zero);
                     }
@@ -430,6 +440,14 @@ namespace Yomori.Services
             pixels = buffer;
             return true;
         }
+
+        internal bool Avc444DirectActive => Avc444DirectRequested &&
+            RdpNativeInterop.ycn_rdp_avc444_active_v1(_session) != 0;
+
+        internal int PresentAvc444(ref IntPtr presenter, out IntPtr chain, out uint width, out uint height) =>
+            RdpNativeInterop.ycn_rdp_avc444_present_v1(_session, ref presenter, out chain, out width, out height);
+
+        internal void DisableAvc444Direct() => RdpNativeInterop.ycn_rdp_avc444_disable_v1(_session);
 
         internal bool SupportsDirtyFrameCopy => RdpNativeInterop.SupportsDirtyApi;
 

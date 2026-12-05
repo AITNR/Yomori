@@ -105,6 +105,17 @@ typedef struct ycn_rdp_callbacks
  * 只解主流、跳过 aux 与逐像素色度重建，画面停在 4:2:0。服务端照旧推 aux，
  * 所以带宽不会下降；色度-only 更新的区域会保留旧颜色。默认关闭。 */
 #define YCN_GFX_OPTION_LOW_CHROMA_AVC444 0x00000001u
+#define YCN_GFX_OPTION_AVC444_DIRECT     0x00000002u
+#define YCN_DECODE_CAP_AVC444_DIRECT     0x00000010u
+
+/* UI-thread presenter. swap_chain is borrowed until the next call or release.
+ * Returns 1 on present, 2 when the swap chain is busy, 0 when GDI owns output,
+ * or -1 on GPU failure. Initialize *presenter to NULL. */
+YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap_chain,
+                                     uint32_t* width, uint32_t* height);
+YCN_API void ycn_rdp_avc444_release_v1(void* presenter);
+YCN_API void ycn_rdp_avc444_disable_v1(int session);
+YCN_API int ycn_rdp_avc444_active_v1(int session);
 
 /* 建立会话：立即返回，连接在后台线程进行；成功返回 session id(>0)，失败返回负错误码。
  * 旧入口保持 non-AVC 行为；新代码用 connect_ex 选择解码策略。 */

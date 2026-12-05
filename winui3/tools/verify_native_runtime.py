@@ -435,8 +435,15 @@ exports = [
     # gdi_SurfaceCommand_AVC444. Its presence proves the patch is compiled in.
     "ycn_gdi_set_avc444_low_chroma",
     "ycn_gdi_set_session_paused",
+    "ycn_avc444_direct_set_thread_v1",
 ]
 info = {"exports": [], "decode_api_version": None, "decode_capabilities": None}
+avc444_exports = ["ycn_rdp_avc444_" + name + "_v1"
+                  for name in ("present", "release", "disable", "active")]
+info["avc444_exports"] = [name for name in avc444_exports if hasattr(dll, name)]
+if hasattr(dll, "ycn_rdp_decode_capabilities"):
+    dll.ycn_rdp_decode_capabilities.restype = ctypes.c_uint32
+    info["bridge_decode_capabilities"] = int(dll.ycn_rdp_decode_capabilities())
 try:
     fd = ctypes.WinDLL(os.path.join(app, "freerdp3.dll"))
 except OSError as exc:
@@ -630,6 +637,15 @@ def verify(
                 required_caps = 0x1 | 0x2 | 0x4
                 if not isinstance(caps, int) or (caps & required_caps) != required_caps:
                     problems.append("ycn_h264_decode_capabilities=%r，缺少 AVC/诊断/硬件编译标志" % caps)
+
+                direct_patch = "freerdp-3.32.0-ycnzz-avc444-direct.patch"
+                if patch_dir is not None and (patch_dir / direct_patch).is_file():
+                    if "ycn_avc444_direct_set_thread_v1" not in actual_exports:
+                        problems.append("freerdp3.dll 缺少 AVC444 直显回调导出")
+                    if len(load_info.get("avc444_exports", [])) != 4:
+                        problems.append("ycn_rdp.dll 缺少 AVC444 直显接口")
+                    if not load_info.get("bridge_decode_capabilities", 0) & 0x10:
+                        problems.append("ycn_rdp.dll 缺少 AVC444 直显能力位")
 
     return problems, report
 

@@ -235,6 +235,8 @@ namespace Yomori.Views
         private long _maxArrivalGapMs;         // 统计窗口内最大帧间隔（原生线程写）
         private long _statsWindowStart;        // 统计窗口起点（UI 线程写）
         private int _frameSeq;                 // 帧到达序号（原生线程递增）
+        private IntPtr _avc444Presenter;
+        private IntPtr _avc444SwapChain;
         private int _presentedSeq;             // 已呈现到的序号（UI 线程写）
         private long _windowStartFrames;       // 统计窗口起点时的 FramesRendered（算呈现帧率用）
         private readonly RdpFramePhaseStats _phaseStats = new(); // 5 秒窗口的分阶段计时/字节聚合
@@ -416,6 +418,7 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
+            ReleaseAvc444Presenter();
             _renderer?.Dispose();
             _renderer = null;
             _initQueued = false;
@@ -464,6 +467,7 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
+            ReleaseAvc444Presenter();
             _renderer?.Dispose();
             _renderer = null;
             _initQueued = false;
@@ -802,7 +806,8 @@ namespace Yomori.Views
             // 惰性初始化 D3D（用事件参数里的尺寸，无需 memcpy）；失败后本实例固定走软渲染。
             // 注意：panel 尺寸直接用帧尺寸 —— VM 路径下 Connected 事件可能在挂钩前
             // 已错过（_remoteWidth 为 0），不能依赖它（M5 黑屏根因）
-            if (_renderer is null && !_initQueued && !_d3dFailed && !Yomori.Services.RdpD3DRenderer.ShouldUseSoftware)
+            if (_renderer is null && !_initQueued && !_d3dFailed && !client.Avc444DirectRequested
+                && !RdpD3DRenderer.ShouldUseSoftware)
             {
                 _initQueued = true;
                 if (!IsCurrentClient(client, generation))
@@ -944,6 +949,11 @@ namespace Yomori.Views
             var tickStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
+                if (client.Avc444DirectRequested && PresentAvc444(client, seq))
+                {
+                    return;
+                }
+
                 if (!_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && client.SupportsDirtyFrameCopy)
                 {
                     if (_renderer is not { Initialized: true })
@@ -1107,6 +1117,99 @@ namespace Yomori.Views
             finally
             {
                 _phaseStats.RecordTick(System.Diagnostics.Stopwatch.GetTimestamp() - tickStart);
+            }
+        }
+
+        private bool PresentAvc444(RdpEmbeddedClient client, int seq)
+        {
+            if (RdpD3DRenderer.ShouldUseSoftware)
+            {
+                client.DisableAvc444Direct();
+            }
+
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = client.PresentAvc444(ref _avc444Presenter, out var chain, out var width, out var height);
+            if (result == 0)
+            {
+                var wasDirect = _avc444SwapChain != IntPtr.Zero;
+                ReleaseAvc444Presenter();
+                if (wasDirect && (_d3dFailed || RdpD3DRenderer.ShouldUseSoftware))
+                {
+                    CreateSoftRenderState();
+                    PartFrame.Visibility = Visibility.Visible;
+                    PartPanel.Visibility = Visibility.Collapsed;
+                    PartViewbox.Visibility = Visibility.Collapsed;
+                }
+                return false;
+            }
+            if (result == 2)
+            {
+                return true;
+            }
+            if (result < 0)
+            {
+                DiagnosticLog?.Invoke("[embed] AVC444 直显呈现失败，正在切回 GDI");
+                return true;
+            }
+
+            if (chain != _avc444SwapChain)
+            {
+                _renderer?.DetachDirtyClient(client);
+                _renderer?.Dispose();
+                _renderer = null;
+                try
+                {
+                    RdpD3DRenderer.SetPanelSwapChain(PartPanel, chain);
+                    _avc444SwapChain = chain;
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链绑定失败（0x{ex.HResult:X8}）");
+                    client.DisableAvc444Direct();
+                    return true;
+                }
+
+                RetireSoftRenderState();
+                _remoteWidth = width;
+                _remoteHeight = height;
+                PartPanel.Visibility = Visibility.Visible;
+                PartFrame.Visibility = Visibility.Collapsed;
+                UpdatePanelLayout();
+                DiagnosticLog?.Invoke($"[embed] AVC444 / D3D11VA 直显（{width}×{height}）");
+            }
+
+            _phaseStats.RecordD3D(System.Diagnostics.Stopwatch.GetTimestamp() - start,
+                width, height, width * 4, uploaded: false);
+            _presentedSeq = seq;
+            _pendingFirstFrame = false;
+            FramesRendered++;
+            ClearEndingOverlay();
+            return true;
+        }
+
+        private void ReleaseAvc444Presenter()
+        {
+            if (_avc444Presenter == IntPtr.Zero)
+            {
+                return;
+            }
+
+            try
+            {
+                if (_avc444SwapChain != IntPtr.Zero)
+                {
+                    RdpD3DRenderer.SetPanelSwapChain(PartPanel, IntPtr.Zero);
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链解绑失败（0x{ex.HResult:X8}）");
+            }
+            finally
+            {
+                _avc444SwapChain = IntPtr.Zero;
+                RdpNativeInterop.ycn_rdp_avc444_release_v1(_avc444Presenter);
+                _avc444Presenter = IntPtr.Zero;
             }
         }
 
@@ -1394,6 +1497,7 @@ namespace Yomori.Views
                     return;
                 }
 
+                ReleaseAvc444Presenter();
                 ShowOverlay($"已断开：{e.Detail}", progress: false);
                 SessionDisconnected?.Invoke(this, e);
             });

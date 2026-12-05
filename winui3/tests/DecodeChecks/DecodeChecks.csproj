@@ -15,6 +15,7 @@
     <Compile Include="..\..\src\Yomori.App\Helpers\KeywordHelper.cs" Link="Production\Helpers\KeywordHelper.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\Helpers\FormatHelper.cs" />
 
+    <Compile Include="..\..\src\Yomori.App\Models\AgentImpls.cs" Link="Production\Models\AgentImpls.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs" Link="Production\Models\ExternalLogGrammar.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />

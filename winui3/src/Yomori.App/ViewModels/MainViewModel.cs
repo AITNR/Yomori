@@ -6736,12 +6736,17 @@ public sealed class MainViewModel : ObservableObject
                 // client 可能在这一拍里被换掉 / 断开：拿不到帧就当作「还没有帧」
                 if (client.State != RdpClientState.Connected)
                 {
-                    return (Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
+                    return (Direct: false, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
+                }
+
+                if (client.Avc444DirectActive)
+                {
+                    return (Direct: true, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
                 }
 
                 if (!client.TryCopyFrame(out var w, out var h, out var st, out var px))
                 {
-                    return (Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
+                    return (Direct: false, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
                 }
 
                 long sum = 0;
@@ -6755,7 +6760,7 @@ public sealed class MainViewModel : ObservableObject
                 }
 
                 var brightness = samples > 0 ? sum / samples : 0;
-                return (Copied: true, Width: w, Height: h, Brightness: brightness, Ticks: ticks);
+                return (Direct: false, Copied: true, Width: w, Height: h, Brightness: brightness, Ticks: ticks);
             }).ContinueWith(t =>
             {
                 System.Threading.Interlocked.Exchange(ref sampling, 0);
@@ -6770,6 +6775,14 @@ public sealed class MainViewModel : ObservableObject
                     AppendSurfaceLog(conn.Key, "画面采样失败：" + Flatten(t.Exception?.GetBaseException().Message ?? "未知错误"));
                     timer.Stop();
                     conn.Watchdog = null;
+                    return;
+                }
+
+                if (t.Result.Direct)
+                {
+                    timer.Stop();
+                    conn.Watchdog = null;
+                    conn.RetryCount = 0;
                     return;
                 }
 

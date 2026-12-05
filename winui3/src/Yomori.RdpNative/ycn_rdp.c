@@ -28,6 +28,8 @@
 
 #include <freerdp/freerdp.h>
 #include <freerdp/gdi/gdi.h>
+#include <freerdp/gdi/gfx.h>
+#include "ycn_avc444_gpu.h"
 #include <freerdp/error.h>
 #include <freerdp/scancode.h>
 #include <freerdp/client/cmdline.h>
@@ -205,11 +207,25 @@ typedef struct
 	int gfx_progressive_null;      /* gfx->codecs->progressive 是否为 NULL：1 = NULL（GFX 帧处理会崩的嫌疑点） */
 
 	/* GFX hook 必须按会话保存；进程级函数指针会在多会话间串线。 */
-	RdpgfxClientContext* gfx;
 	pcRdpgfxSurfaceCommand orig_gfx_surface;
 	pcRdpgfxResetGraphics orig_gfx_reset;
 	pcRdpgfxStartFrame orig_gfx_start;
 	pcRdpgfxEndFrame orig_gfx_end;
+	pcRdpgfxOnClose orig_gfx_close;
+	pcRdpgfxCreateSurface orig_gfx_create_surface;
+	pcRdpgfxDeleteSurface orig_gfx_delete_surface;
+	pcRdpgfxSolidFill orig_gfx_solid_fill;
+	pcRdpgfxSurfaceToSurface orig_gfx_surface_to_surface;
+	pcRdpgfxSurfaceToCache orig_gfx_surface_to_cache;
+	pcRdpgfxCacheToSurface orig_gfx_cache_to_surface;
+	pcRdpgfxMapSurfaceToOutput orig_gfx_map_output;
+	pcRdpgfxMapSurfaceToScaledOutput orig_gfx_map_scaled_output;
+	pcRdpgfxMapSurfaceToWindow orig_gfx_map_window;
+	pcRdpgfxMapSurfaceToScaledWindow orig_gfx_map_scaled_window;
+	YcnAvc444Gpu* avc444_gpu;
+	UINT16 avc444_surface_id;
+	BOOL avc444_surface_valid;
+	BOOL avc444_pending;
 	pcRdpgfxCapsConfirm orig_gfx_caps_confirm;
 	pcRdpgfxCapsAdvertise orig_gfx_caps_advertise;
 
@@ -1151,6 +1167,183 @@ static UINT ycn_gfx_caps_confirm(RdpgfxClientContext* ctx,
 	return orig ? orig(ctx, pdu) : CHANNEL_RC_OK;
 }
 
+typedef struct
+{
+	YcnSession* session;
+	const RDPGFX_AVC444_BITMAP_STREAM* stream;
+	UINT32 width;
+	UINT32 height;
+	UINT32 codec;
+	UINT32 submitted;
+	BOOL attempted;
+} YcnAvc444Command;
+
+static void ycn_avc444_fallback(YcnSession* s, RdpgfxClientContext* ctx, BOOL preserve_pending)
+{
+	if (!s->avc444_surface_valid)
+		return;
+
+	gdiGfxSurface* surface = ctx->GetSurfaceData(ctx, s->avc444_surface_id);
+	rdpGdi* gdi = ctx->custom;
+	if (preserve_pending && s->avc444_pending)
+		ycn_avc444_gpu_publish(s->avc444_gpu);
+	s->avc444_surface_valid = FALSE;
+	s->avc444_pending = FALSE;
+	ycn_avc444_gpu_disable(s->avc444_gpu);
+	/* The CPU AVC444 planes missed the GPU updates. Continue with the existing
+	 * main-stream conversion until the next graphics reset. */
+	if (gdi)
+		ycn_gdi_set_avc444_low_chroma(gdi->context, TRUE);
+	if (surface && ycn_avc444_gpu_copy(s->avc444_gpu, surface->data, surface->scanline,
+	                                 surface->mappedWidth, surface->mappedHeight))
+	{
+		const RECTANGLE_16 rect = { 0, 0, (UINT16)surface->mappedWidth, (UINT16)surface->mappedHeight };
+		region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &rect);
+		if (gdi && !gdi->inGfxFrame && ctx->UpdateSurfaces)
+			ctx->UpdateSurfaces(ctx);
+	}
+	ycn_avc444_gpu_finish_fallback(s->avc444_gpu);
+	WLog_INFO(TAG, "AVC444 direct display returned to GDI (session=%d)", s->id);
+	ycn_request_full_refresh(s);
+}
+
+static BOOL ycn_avc444_frame(void* user, void* texture, UINT32 slice, UINT32 width,
+                            UINT32 height, BOOL chroma)
+{
+	YcnAvc444Command* command = user;
+	const BYTE op = command->stream->LC;
+	const UINT32 index = op == 0 && chroma ? 1u : 0u;
+	if ((op == 0 && index != command->submitted) ||
+	    (op != 0 && (command->submitted || chroma != (op == 2))))
+		return FALSE;
+	const RDPGFX_H264_METABLOCK* meta = &command->stream->bitstream[index].meta;
+	if (!ycn_avc444_gpu_update(command->session->avc444_gpu, texture, slice, width, height,
+	                           command->width, command->height, command->codec, chroma,
+	                           meta->regionRects, meta->numRegionRects))
+		return FALSE;
+	command->submitted++;
+	return TRUE;
+}
+
+/* Caller owns ctx->mux. Only a single unscaled desktop surface can bypass GDI. */
+static BOOL ycn_avc444_prepare(YcnSession* s, RdpgfxClientContext* ctx,
+                              const RDPGFX_SURFACE_COMMAND* cmd, YcnAvc444Command* command)
+{
+	if (!ycn_avc444_gpu_enabled(s->avc444_gpu) || !cmd->extra ||
+	    (cmd->codecId != RDPGFX_CODECID_AVC444 && cmd->codecId != RDPGFX_CODECID_AVC444v2) ||
+	    cmd->surfaceId > UINT16_MAX)
+		return FALSE;
+	const rdpGdi* gdi = ctx->custom;
+	const gdiGfxSurface* surface = ctx->GetSurfaceData(ctx, (UINT16)cmd->surfaceId);
+	if (!surface || !gdi || !surface->outputMapped || surface->windowMapped ||
+	    surface->outputOriginX || surface->outputOriginY || gdi->suppressOutput ||
+	    (surface->format != PIXEL_FORMAT_BGRA32 && surface->format != PIXEL_FORMAT_BGRX32) ||
+	    surface->mappedWidth != (UINT32)gdi->width || surface->mappedHeight != (UINT32)gdi->height ||
+	    surface->outputTargetWidth != surface->mappedWidth ||
+	    surface->outputTargetHeight != surface->mappedHeight ||
+	    ((surface->mappedWidth | surface->mappedHeight) & 1u))
+		return FALSE;
+	if (!s->avc444_surface_valid)
+	{
+		UINT16 count = 0;
+		UINT16* ids = NULL;
+		const UINT rc = ctx->GetSurfaceIds(ctx, &ids, &count);
+		free(ids);
+		if (rc != CHANNEL_RC_OK || count != 1)
+			return FALSE;
+	}
+	else if (s->avc444_surface_id != cmd->surfaceId)
+		return FALSE;
+
+	command->session = s;
+	command->stream = cmd->extra;
+	command->width = surface->mappedWidth;
+	command->height = surface->mappedHeight;
+	command->codec = cmd->codecId;
+	return command->stream->LC <= 2;
+}
+
+static void ycn_avc444_publish(YcnSession* s, RdpgfxClientContext* ctx)
+{
+	if (!s->avc444_pending)
+		return;
+	s->avc444_pending = FALSE;
+	if (!ycn_avc444_gpu_publish(s->avc444_gpu))
+	{
+		ycn_avc444_fallback(s, ctx, FALSE);
+		return;
+	}
+	const rdpGdi* gdi = ctx->custom;
+	if (s->cb.on_frame_ready && gdi)
+		s->cb.on_frame_ready(s->user, s->id, (UINT32)gdi->width, (UINT32)gdi->height,
+		                     (UINT32)gdi->width * 4);
+}
+
+/* GDI cache and surface operations need current CPU pixels before reading or
+ * changing any surface. Reset and delete can discard those pixels entirely. */
+#define YCN_AVC444_GFX_FALLBACK(name, pdu_type, original) \
+static UINT name(RdpgfxClientContext* ctx, const pdu_type* pdu) \
+{ \
+	YcnSession* s = ycn_find_session_for_gfx(ctx); \
+	if (!s || !s->original) \
+		return ERROR_INTERNAL_ERROR; \
+	EnterCriticalSection(&ctx->mux); \
+	ycn_avc444_fallback(s, ctx, TRUE); \
+	const UINT rc = s->original(ctx, pdu); \
+	LeaveCriticalSection(&ctx->mux); \
+	return rc; \
+}
+
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_create_surface, RDPGFX_CREATE_SURFACE_PDU, orig_gfx_create_surface)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_solid_fill, RDPGFX_SOLID_FILL_PDU, orig_gfx_solid_fill)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_surface_to_surface, RDPGFX_SURFACE_TO_SURFACE_PDU, orig_gfx_surface_to_surface)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_surface_to_cache, RDPGFX_SURFACE_TO_CACHE_PDU, orig_gfx_surface_to_cache)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_cache_to_surface, RDPGFX_CACHE_TO_SURFACE_PDU, orig_gfx_cache_to_surface)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_map_output, RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU, orig_gfx_map_output)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_map_scaled_output, RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU, orig_gfx_map_scaled_output)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_map_window, RDPGFX_MAP_SURFACE_TO_WINDOW_PDU, orig_gfx_map_window)
+YCN_AVC444_GFX_FALLBACK(ycn_gfx_map_scaled_window, RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU, orig_gfx_map_scaled_window)
+#undef YCN_AVC444_GFX_FALLBACK
+
+static UINT ycn_gfx_delete_surface(RdpgfxClientContext* ctx, const RDPGFX_DELETE_SURFACE_PDU* pdu)
+{
+	YcnSession* s = ycn_find_session_for_gfx(ctx);
+	if (!s || !s->orig_gfx_delete_surface)
+		return ERROR_INTERNAL_ERROR;
+	EnterCriticalSection(&ctx->mux);
+	if (s->avc444_surface_valid && pdu && pdu->surfaceId == s->avc444_surface_id)
+	{
+		s->avc444_surface_valid = FALSE;
+		s->avc444_pending = FALSE;
+		ycn_avc444_gpu_reset(s->avc444_gpu);
+	}
+	const UINT rc = s->orig_gfx_delete_surface(ctx, pdu);
+	LeaveCriticalSection(&ctx->mux);
+	return rc;
+}
+
+static UINT ycn_gfx_close(RdpgfxClientContext* ctx)
+{
+	YcnSession* s = ycn_find_session_for_gfx(ctx);
+	if (!s)
+		return CHANNEL_RC_OK;
+
+	/* FreeRDP calls OnClose after deleting surfaces and evicting cache slots. */
+	s->avc444_surface_valid = FALSE;
+	s->avc444_pending = FALSE;
+	ycn_avc444_gpu_reset(s->avc444_gpu);
+	const UINT rc = s->orig_gfx_close ? s->orig_gfx_close(ctx) : CHANNEL_RC_OK;
+	rdpGdi* gdi = ctx->custom;
+	if (gdi)
+	{
+		gdi->inGfxFrame = FALSE;
+		ycn_gdi_set_avc444_low_chroma(gdi->context, FALSE);
+		gdi_graphics_pipeline_uninit(gdi, ctx);
+	}
+	ctx->OnClose = s->orig_gfx_close;
+	return rc;
+}
+
 static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd)
 {
 	const YcnFreeRdpDecodeProbe* probe = decode_probe();
@@ -1191,7 +1384,42 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 	}
 
 	t0 = ycn_qpc_now();
-	rc = orig(ctx, cmd);
+	if (s->avc444_gpu)
+	{
+		YcnAvc444Command direct = { 0 };
+		EnterCriticalSection(&ctx->mux);
+		const BOOL admitted = ycn_avc444_prepare(s, ctx, cmd, &direct);
+		if (admitted)
+			ycn_avc444_direct_set_thread_v1(ycn_avc444_frame, &direct, s->avc444_surface_valid,
+			                                &direct.attempted);
+		else
+			ycn_avc444_fallback(s, ctx, TRUE);
+		rc = orig(ctx, cmd);
+		if (admitted)
+		{
+			ycn_avc444_direct_set_thread_v1(NULL, NULL, FALSE, NULL);
+			const UINT32 expected = direct.stream->LC == 0 ? 2u : 1u;
+			if (rc == CHANNEL_RC_OK && direct.submitted == expected)
+			{
+				s->avc444_surface_id = (UINT16)cmd->surfaceId;
+				s->avc444_surface_valid = TRUE;
+				s->avc444_pending = TRUE;
+				const rdpGdi* gdi = ctx->custom;
+				if (gdi && !gdi->inGfxFrame)
+					ycn_avc444_publish(s, ctx);
+			}
+			else if ((direct.attempted || rc != CHANNEL_RC_OK) &&
+			         (direct.submitted || s->avc444_surface_valid))
+			{
+				s->avc444_surface_id = (UINT16)cmd->surfaceId;
+				s->avc444_surface_valid = TRUE;
+				ycn_avc444_fallback(s, ctx, FALSE);
+			}
+		}
+		LeaveCriticalSection(&ctx->mux);
+	}
+	else
+		rc = orig(ctx, cmd);
 	if (rc != CHANNEL_RC_OK)
 	{
 		EnterCriticalSection(&g_lock);
@@ -1307,6 +1535,17 @@ static UINT ycn_gfx_reset_graphics(RdpgfxClientContext* ctx, const RDPGFX_RESET_
 		ycn_dirty_force_full_locked(s);
 		LeaveCriticalSection(&g_lock);
 	}
+	if (s && s->avc444_gpu)
+	{
+		EnterCriticalSection(&ctx->mux);
+		s->avc444_surface_valid = FALSE;
+		s->avc444_pending = FALSE;
+		ycn_avc444_gpu_reset(s->avc444_gpu);
+		const rdpGdi* gdi = ctx->custom;
+		if (gdi)
+			ycn_gdi_set_avc444_low_chroma(gdi->context, FALSE);
+		LeaveCriticalSection(&ctx->mux);
+	}
 	if (orig)
 	{
 		__try
@@ -1376,6 +1615,15 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 			ycn_note_av("EndFrame-AV swallowed");
 			rc = CHANNEL_RC_OK;
 		}
+	}
+	if (s && s->avc444_gpu)
+	{
+		EnterCriticalSection(&ctx->mux);
+		if (rc == CHANNEL_RC_OK)
+			ycn_avc444_publish(s, ctx);
+		else
+			ycn_avc444_fallback(s, ctx, FALSE);
+		LeaveCriticalSection(&ctx->mux);
 	}
 	return rc;
 }
@@ -2642,11 +2890,12 @@ static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs*
 			{
 				/* 原回调按会话保存，避免多会话互相覆盖函数指针。 */
 				EnterCriticalSection(&g_lock);
-				s->gfx = gfx;
 				s->orig_gfx_surface = gfx->SurfaceCommand;
 				s->orig_gfx_reset = gfx->ResetGraphics;
 				s->orig_gfx_start = gfx->StartFrame;
 				s->orig_gfx_end = gfx->EndFrame;
+				if ((s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT) && !s->avc444_gpu)
+					s->avc444_gpu = ycn_avc444_gpu_new();
 				s->orig_gfx_caps_confirm = gfx->CapsConfirm;
 				s->orig_gfx_caps_advertise = gfx->CapsAdvertise;
 				LeaveCriticalSection(&g_lock);
@@ -2655,6 +2904,22 @@ static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs*
 				gfx->ResetGraphics = ycn_gfx_reset_graphics;
 				gfx->StartFrame = ycn_gfx_start_frame;
 				gfx->EndFrame = ycn_gfx_end_frame;
+				if (s->avc444_gpu)
+				{
+#define YCN_AVC444_HOOK(member, original, hook) s->original = gfx->member; gfx->member = hook
+					YCN_AVC444_HOOK(OnClose, orig_gfx_close, ycn_gfx_close);
+					YCN_AVC444_HOOK(CreateSurface, orig_gfx_create_surface, ycn_gfx_create_surface);
+					YCN_AVC444_HOOK(DeleteSurface, orig_gfx_delete_surface, ycn_gfx_delete_surface);
+					YCN_AVC444_HOOK(SolidFill, orig_gfx_solid_fill, ycn_gfx_solid_fill);
+					YCN_AVC444_HOOK(SurfaceToSurface, orig_gfx_surface_to_surface, ycn_gfx_surface_to_surface);
+					YCN_AVC444_HOOK(SurfaceToCache, orig_gfx_surface_to_cache, ycn_gfx_surface_to_cache);
+					YCN_AVC444_HOOK(CacheToSurface, orig_gfx_cache_to_surface, ycn_gfx_cache_to_surface);
+					YCN_AVC444_HOOK(MapSurfaceToOutput, orig_gfx_map_output, ycn_gfx_map_output);
+					YCN_AVC444_HOOK(MapSurfaceToScaledOutput, orig_gfx_map_scaled_output, ycn_gfx_map_scaled_output);
+					YCN_AVC444_HOOK(MapSurfaceToWindow, orig_gfx_map_window, ycn_gfx_map_window);
+					YCN_AVC444_HOOK(MapSurfaceToScaledWindow, orig_gfx_map_scaled_window, ycn_gfx_map_scaled_window);
+#undef YCN_AVC444_HOOK
+				}
 				gfx->CapsConfirm = ycn_gfx_caps_confirm;
 				gfx->CapsAdvertise = ycn_gfx_caps_advertise;
 			}
@@ -3093,6 +3358,13 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
+			/* Wake a static desktop after Present or panel binding fails. The GFX
+			 * worker owns the surface and restores it before the next update. */
+			EnterCriticalSection(&g_lock);
+			YcnAvc444Gpu* gpu = s->avc444_gpu;
+			LeaveCriticalSection(&g_lock);
+			if (ycn_avc444_gpu_take_refresh(gpu))
+				ycn_request_full_refresh(s);
 
 			/* A full refresh is not guaranteed to contain an IDR. Bound recovery
 			 * even when the server stops sending packets, rather than retaining
@@ -3271,6 +3543,8 @@ teardown:
 	InterlockedExchange(&s->teardown_stage, 5);
 	freerdp_free(instance);
 	free(frame);
+	ycn_avc444_gpu_release(s->avc444_gpu);
+	s->avc444_gpu = NULL;
 
 	/* FreeRDP and every channel are gone. Release the slot. */
 	EnterCriticalSection(&g_lock);
@@ -3401,6 +3675,10 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->decode_request_policy = requested_decode_policy;
 	s->decode_effective_policy = effective_decode_policy;
 	s->gfx_options = gfx_options;
+	if (effective_decode_policy != YCN_DECODE_POLICY_AUTO_HW)
+		s->gfx_options &= ~YCN_GFX_OPTION_AVC444_DIRECT;
+	if (s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT)
+		s->gfx_options &= ~YCN_GFX_OPTION_LOW_CHROMA_AVC444;
 	s->decode_hw_compiled = (probe->capabilities & YCN_DECODE_CAP_HW_COMPILED) ? 1u : 0u;
 	s->decode_backend = 0;
 	s->decode_fallback = 0;
@@ -3616,7 +3894,7 @@ YCN_API int ycn_rdp_connect_ex2(const ycn_rdp_params* params, const ycn_rdp_call
 		set_global_error("invalid decode_policy: %u", (unsigned)decode_policy);
 		return YCN_ERR_INVALID_ARG;
 	}
-	if ((gfx_options & ~(uint32_t)YCN_GFX_OPTION_LOW_CHROMA_AVC444) != 0u)
+	if ((gfx_options & ~(uint32_t)(YCN_GFX_OPTION_LOW_CHROMA_AVC444 | YCN_GFX_OPTION_AVC444_DIRECT)) != 0u)
 	{
 		set_global_error("unknown graphics option: 0x%08X", (unsigned)gfx_options);
 		return YCN_ERR_INVALID_ARG;
@@ -3638,7 +3916,56 @@ YCN_API uint32_t ycn_rdp_decode_capabilities(void)
 	 * 无法链接，构建就失败，所以这里可以无条件报告。 */
 	return (probe->capabilities & (YCN_DECODE_CAP_AVC | YCN_DECODE_CAP_DIAGNOSTICS |
 	                               YCN_DECODE_CAP_HW_COMPILED)) |
-	       YCN_DECODE_CAP_AVC444_LOW_CHROMA;
+	       YCN_DECODE_CAP_AVC444_LOW_CHROMA |
+	       ((probe->capabilities & YCN_DECODE_CAP_HW_COMPILED) ? YCN_DECODE_CAP_AVC444_DIRECT : 0u);
+}
+
+static YcnAvc444Gpu* ycn_avc444_acquire(int session)
+{
+	process_init();
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	YcnAvc444Gpu* gpu = (s && s->state == YCN_STATE_RUNNING) ? s->avc444_gpu : NULL;
+	ycn_avc444_gpu_retain(gpu);
+	LeaveCriticalSection(&g_lock);
+	return gpu;
+}
+
+YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap_chain,
+                                     uint32_t* width, uint32_t* height)
+{
+	if (!presenter || !swap_chain || !width || !height)
+		return 0;
+	*swap_chain = NULL;
+	*width = 0;
+	*height = 0;
+	YcnAvc444Gpu* gpu = ycn_avc444_acquire(session);
+	if (!gpu)
+		return 0;
+	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height);
+	ycn_avc444_gpu_release(gpu);
+	return result;
+}
+
+YCN_API void ycn_rdp_avc444_release_v1(void* presenter)
+{
+	ycn_avc444_gpu_free_presenter(presenter);
+}
+
+YCN_API void ycn_rdp_avc444_disable_v1(int session)
+{
+	YcnAvc444Gpu* gpu = ycn_avc444_acquire(session);
+	if (gpu)
+		ycn_avc444_gpu_disable(gpu);
+	ycn_avc444_gpu_release(gpu);
+}
+
+YCN_API int ycn_rdp_avc444_active_v1(int session)
+{
+	YcnAvc444Gpu* gpu = ycn_avc444_acquire(session);
+	const int active = ycn_avc444_gpu_active(gpu);
+	ycn_avc444_gpu_release(gpu);
+	return active;
 }
 
 /* 窗口不可见时暂停解码：paused != 0 时丢弃整帧（不解码、不合成、不通知上层），

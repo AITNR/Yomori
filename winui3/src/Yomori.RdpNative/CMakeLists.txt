@@ -15,7 +15,7 @@
 #       WITH_MEDIA_FOUNDATION=OFF，WITH_OPENH264=OFF。
 
 cmake_minimum_required(VERSION 3.20)
-project(Yomori.RdpNative C)
+project(Yomori.RdpNative LANGUAGES C CXX)
 
 if(NOT DEFINED VCPKG_INST OR "${VCPKG_INST}" STREQUAL "")
   get_filename_component(VCPKG_INST
@@ -104,7 +104,14 @@ foreach(_dll IN LISTS YCN_COPY_RUNTIME_DLLS)
   endif()
 endforeach()
 
-add_library(ycn_rdp SHARED ycn_rdp.c ycn_dirty_diag.c ycn_dirty_snapshot.c ycn_dirty_pending.c ycn_dirty_stats.c)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS avc444.hlsl)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/avc444.hlsl" YCN_AVC444_SHADER)
+configure_file(avc444_shader.h.in avc444_shader.h @ONLY)
+
+add_library(ycn_rdp SHARED ycn_rdp.c ycn_dirty_diag.c ycn_dirty_snapshot.c ycn_dirty_pending.c
+                          ycn_dirty_stats.c ycn_avc444_gpu.cpp)
+target_compile_features(ycn_rdp PRIVATE cxx_std_17)
+target_include_directories(ycn_rdp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 # 注意：不要定义 UNICODE/_UNICODE —— 会引发 freerdp rail.h 的 NIIF_* 与 shellapi.h 宏冲突
 target_compile_definitions(ycn_rdp PRIVATE YCN_RDP_EXPORTS)
 target_compile_options(ycn_rdp PRIVATE /utf-8 $<$<CONFIG:Release>:/Zi>)
@@ -119,7 +126,7 @@ target_link_libraries(ycn_rdp PRIVATE
   "${VCPKG_INST}/lib/freerdp-client3.lib"
   "${VCPKG_INST}/lib/freerdp3.lib"
   "${VCPKG_INST}/lib/winpr3.lib"
-  ws2_32.lib)
+  ws2_32.lib d3dcompiler.lib)
 
 # Pure tests for the read-only dirty-rectangle aggregator.  They do not link
 # FreeRDP and do not exercise the render or frame-copy behaviour.

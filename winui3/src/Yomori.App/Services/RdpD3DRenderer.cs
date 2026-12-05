@@ -224,11 +224,16 @@ namespace Yomori.Services
             }
         }
 
-        private unsafe void SetPanelSwapChain(IntPtr swapChain)
+        private void SetPanelSwapChain(IntPtr swapChain) => SetPanelSwapChain(_panel, _panelPtr, swapChain);
+
+        internal static void SetPanelSwapChain(Microsoft.UI.Xaml.Controls.SwapChainPanel panel, IntPtr swapChain) =>
+            SetPanelSwapChain(panel, ((IWinRTObject)panel).NativeObject.ThisPtr, swapChain);
+
+        private static unsafe void SetPanelSwapChain(object? panel, IntPtr panelPtr, IntPtr swapChain)
         {
-            if (_panelPtr == IntPtr.Zero) { return; }
+            if (panelPtr == IntPtr.Zero) { return; }
             var iid = new Guid("63aad0b8-7c24-40ff-85a8-640d944cc325");
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(panelPtr, ref iid, out var native));
             try
             {
                 // Balance QueryInterface directly; an RCW would hold another COM reference
@@ -240,7 +245,7 @@ namespace Yomori.Services
             finally
             {
                 Marshal.Release(native);
-                GC.KeepAlive(_panel);
+                GC.KeepAlive(panel);
             }
         }
 

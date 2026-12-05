@@ -88,6 +88,7 @@ namespace Yomori.Services
         /// <summary>AVC444 低色度：只解主流并直接 YUV420→BGRA，跳过 aux 与色度重建。
         /// 协议仍是 AVC444，带宽不降；色度-only 更新的区域保留旧颜色。</summary>
         public const uint LowChromaAvc444 = 1u << 0;
+        public const uint Avc444Direct = 1u << 1;
     }
 
     /// <summary>ycn_rdp_decode_capabilities 的位定义。</summary>
@@ -100,6 +101,7 @@ namespace Yomori.Services
         HardwareCompiled = 1u << 2,
         /// <summary>上游补丁已编入：支持 AVC444 低色度模式（connect_ex2）。</summary>
         Avc444LowChroma = 1u << 3,
+        Avc444Direct = 1u << 4,
     }
 
     /// <summary>P/Invoke 入口（签名与 ycn_rdp.h 冻结版一致，勿单独改动）。</summary>
@@ -119,6 +121,18 @@ namespace Yomori.Services
         // 不能静默忽略选项继续按已开启处理。
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_connect_ex2")]
         internal static extern int ycn_rdp_connect_ex2(ref YcnRdpParams parameters, ref YcnRdpCallbacks callbacks, IntPtr user, uint decodePolicy, uint gfxOptions);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern int ycn_rdp_avc444_present_v1(int session, ref IntPtr presenter, out IntPtr swapChain, out uint width, out uint height);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern void ycn_rdp_avc444_release_v1(IntPtr presenter);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern void ycn_rdp_avc444_disable_v1(int session);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern int ycn_rdp_avc444_active_v1(int session);
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_decode_api_version")]
         private static extern uint ycn_rdp_decode_api_version();
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_decode_capabilities")]
