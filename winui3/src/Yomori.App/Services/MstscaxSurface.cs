@@ -736,6 +736,13 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         // 写 True 之后，SmartSizing 才允许把画面放大到本机分辨率之上。必须在 Connect 之前写。
         MstscaxInterop.TrySetExtendedProperty(_ocx, "EnableZoom", true, log);
 
+        if (IsCapturePresentation)
+        {
+            // 远端程序移动光标时，Windows RDP 控件默认也会移动本机光标。
+            // 忽略纹理模式服务器生成的光标更新，避免隐身宿主抢走桌面鼠标。
+            MstscaxInterop.TrySetExtendedProperty(_ocx, "IgnoreServerGeneratedMouseMoves", true, log);
+        }
+
         // ⚠️ 必须开 CredSSP：关着的时候，要求 NLA 的服务器即使连上也只给一片空白
         // （社区经验 + 本机实测白屏都指向这一点）。
         ok &= MstscaxInterop.TrySet(advanced, advType, "EnableCredSspSupport", true, log);
