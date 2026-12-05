@@ -14,6 +14,7 @@
     xmlns:helpers="using:Yomori.Helpers"
     xmlns:models="using:Yomori.Models"
     xmlns:yc="using:Yomori.Views.Controls"
+    PreviewKeyDown="OnTasksPagePreviewKeyDown"
     KeyDown="OnTasksPageKeyDown">
 
     <Grid Padding="22,8,22,18" ColumnSpacing="16">
@@ -216,7 +217,7 @@
 
                     <Button Style="{StaticResource YomoriIconButtonStyle}" Width="32" Height="32" MinWidth="32" MinHeight="32" Click="OnDeleteTask"
                             IsEnabled="{x:Bind VM.CanDeleteSelected, Mode=OneWay}"
-                            ToolTipService.ToolTip="删除选中任务（5 秒内可撤销）"
+                            ToolTipService.ToolTip="删除选中任务（Ctrl+Z 可撤回）"
                             AutomationProperties.Name="删除选中任务">
                         <FontIcon Glyph="&#xE74D;" FontSize="13" />
                     </Button>
@@ -574,7 +575,7 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- InfoBar 统一宿主：Toggle 错误优先，删除/新建的撤销其次；两条互斥。 -->
+                <!-- 保存错误和停止提示使用 InfoBar；撤回通过 Ctrl+Z 执行。 -->
                 <StackPanel x:Name="DetailNotices" Spacing="6">
                     <InfoBar x:Name="ToggleNoticeBar"
                              IsOpen="False" IsClosable="True"
@@ -583,16 +584,6 @@
                              AutomationProperties.LiveSetting="Assertive">
                         <InfoBar.ActionButton>
                             <Button Content="检查路径" Click="OnToggleNoticeActionClicked" />
-                        </InfoBar.ActionButton>
-                    </InfoBar>
-                    <InfoBar x:Name="UndoNoticeBar"
-                             IsOpen="False" IsClosable="True"
-                             Severity="Informational"
-                             Title="已修改任务队列"
-                             Message="5 秒内可以撤销"
-                             AutomationProperties.LiveSetting="Polite">
-                        <InfoBar.ActionButton>
-                            <Button Content="撤销" Click="OnUndoClicked" />
                         </InfoBar.ActionButton>
                     </InfoBar>
                 </StackPanel>

@@ -28,6 +28,8 @@ namespace Yomori.Views;
 /// </summary>
 public sealed partial class TasksPage : Page
 {
+    private const int MaxUndoSteps = 20;
+    private readonly List<Func<bool>> _undoActions = new(MaxUndoSteps);
     private bool _syncing;
     private bool _isPageLoaded;
     private bool _syncingExpander;
@@ -267,7 +269,7 @@ public sealed partial class TasksPage : Page
 
         foreach (var (task, requested) in batch)
         {
-            task.Enabled = requested;
+            SetTaskEnabledWithUndo(task, requested);
             task.TogglePending = false;
         }
         VM.SaveConfig();
@@ -439,8 +441,6 @@ public sealed partial class TasksPage : Page
 
     // ---------------- 中：通道内的任务 ----------------
 
-    private void OnAddTask(object sender, RoutedEventArgs e) => VM.AddTaskToScope();
-
     private void OnAddScriptTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("script");
 
     private void OnAddFirstTaskClick(object sender, RoutedEventArgs e)
@@ -468,18 +468,10 @@ public sealed partial class TasksPage : Page
             return;
         }
 
+        RecordUndo(() => !VM.Tasks.Contains(parent) || VM.TrySaveSubtasks(parent,
+            parent.Subtasks.Where(step => step.Id != created.Id).ToList()));
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, created.Id, StringComparison.Ordinal));
         BeginSubtaskEdit(parent, created, index);
-        var parentForUndo = parent;
-        var idForUndo = created.Id;
-        ShowUndoNotice("已添加子任务", () =>
-        {
-            var draft = parentForUndo.Subtasks
-                .Where(step => !string.Equals(step.Id, idForUndo, StringComparison.Ordinal))
-                .Select(step => step.Clone())
-                .ToList();
-            VM.TrySaveSubtasks(parentForUndo, draft);
-        });
     }
 
     private void AddTaskAndFocus(string kind)
@@ -492,9 +484,11 @@ public sealed partial class TasksPage : Page
 
         SyncTaskSelection();
         FocusTaskName();
-        ShowUndoNotice(
-            kind == "wait" ? "已添加等待任务" : "已添加脚本任务",
-            () => VM.RemoveTaskForUndo(task));
+        RecordUndo(() =>
+        {
+            VM.RemoveTaskForUndo(task);
+            return true;
+        });
     }
 
     private void FocusTaskName()
@@ -602,20 +596,35 @@ public sealed partial class TasksPage : Page
 
         draft.Sanitize();
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
-        var updated = parent.Subtasks.ToList();
-        if (index >= 0)
+        if (index < 0 || SameSubtask(parent.Subtasks[index], draft))
         {
-            updated[index] = draft.Clone();
-        }
-        else
-        {
-            updated.Add(draft.Clone());
+            return;
         }
 
-        if (!VM.TrySaveSubtasks(parent, updated))
+        var updated = parent.Subtasks.ToList();
+        updated[index] = draft.Clone();
+        if (!SaveSubtasksWithUndo(parent, updated))
         {
             ShowToggleNotice("子任务未能保存，原配置未更改。", "重试", CommitSubtaskEditor);
         }
+    }
+
+    private static bool SameSubtask(SubtaskConfig left, SubtaskConfig right)
+        => left.Id == right.Id && left.Name == right.Name && left.Enabled == right.Enabled
+           && left.Kind == right.Kind && left.DelaySeconds == right.DelaySeconds
+           && left.Locator == right.Locator && left.ProfilePath == right.ProfilePath
+           && left.ScriptPath == right.ScriptPath && left.Args == right.Args;
+
+    private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated)
+    {
+        var previous = parent.Subtasks.Select(step => step.Clone()).ToList();
+        if (!VM.TrySaveSubtasks(parent, updated))
+        {
+            return false;
+        }
+
+        RecordUndo(() => !VM.Tasks.Contains(parent) || VM.TrySaveSubtasks(parent, previous));
+        return true;
     }
 
     private void OnSubtaskEditorChanged(object sender, RoutedEventArgs e) => CommitSubtaskEditor();
@@ -711,8 +720,12 @@ public sealed partial class TasksPage : Page
 
         var draft = parent.Subtasks.Select(item => item.Clone()).ToList();
         draft[index].Enabled = toggle.IsOn;
-        if (VM.TrySaveSubtasks(parent, draft))
+        if (SaveSubtasksWithUndo(parent, draft))
         {
+            if (ReferenceEquals(_editingSubtaskParent, parent) && _editingSubtaskDraft?.Id == step.Id)
+            {
+                _editingSubtaskDraft.Enabled = toggle.IsOn;
+            }
             Controls.SafeToggle.SyncFromControl(toggle);
             return;
         }
@@ -736,23 +749,49 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        var removed = parent.Subtasks[index].Clone();
         var updated = parent.Subtasks.ToList();
         updated.RemoveAt(index);
-        if (!VM.TrySaveSubtasks(parent, updated))
+        if (!SaveSubtasksWithUndo(parent, updated))
         {
             ShowToggleNotice("子任务未能删除，请停止执行后重试。", "知道了", null);
             return;
         }
 
-        var parentForUndo = parent;
         EndSubtaskEdit();
-        ShowUndoNotice("已删除子任务", () => VM.RestoreSubtask(parentForUndo, removed, index));
     }
 
     private void OnBreadcrumbParentClick(object sender, RoutedEventArgs e) => EndSubtaskEdit();
 
     // ---------------- 键盘排序（Ctrl+↑/↓ 队内，Alt+↑/↓ 子任务内） ----------------
+
+    private void OnTasksPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Z)
+        {
+            return;
+        }
+
+        const Windows.UI.Core.CoreVirtualKeyStates down = Windows.UI.Core.CoreVirtualKeyStates.Down;
+        if (!Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control).HasFlag(down)
+            || Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift).HasFlag(down)
+            || Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu).HasFlag(down))
+        {
+            return;
+        }
+
+        // 新建任务后名称框会自动获得焦点。有文字改动时先让输入框处理撤回。
+        var focused = FocusManager.GetFocusedElement(XamlRoot);
+        if (focused is TextBox { CanUndo: true } or PasswordBox || _undoActions.Count == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        if (!e.KeyStatus.WasKeyDown)
+        {
+            UndoLastTaskEdit();
+        }
+    }
 
     private void OnTasksPageKeyDown(object sender, KeyRoutedEventArgs e)
     {
@@ -799,8 +838,11 @@ public sealed partial class TasksPage : Page
             && (focused is ListViewItem || ReferenceEquals(focused, TaskList))
             && VM.SelectedTask is { IsFinishTask: false } selected)
         {
-            selected.Enabled = !selected.Enabled;
-            VM.SaveConfig();
+            if (!VM.IsRunning)
+            {
+                SetTaskEnabledWithUndo(selected, !selected.Enabled);
+                VM.SaveConfig();
+            }
             e.Handled = true;
             return;
         }
@@ -823,7 +865,7 @@ public sealed partial class TasksPage : Page
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (ctrl && (e.Key == Windows.System.VirtualKey.Up || e.Key == Windows.System.VirtualKey.Down))
         {
-            VM.MoveSelectedTaskInScope(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
+            MoveSelectedTaskWithUndo(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
             e.Handled = true;
         }
     }
@@ -846,7 +888,7 @@ public sealed partial class TasksPage : Page
         var moved = updated[index];
         updated.RemoveAt(index);
         updated.Insert(target, moved);
-        if (!VM.TrySaveSubtasks(parent, updated))
+        if (!SaveSubtasksWithUndo(parent, updated))
         {
             ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
             return;
@@ -859,11 +901,9 @@ public sealed partial class TasksPage : Page
         }
     }
 
-    // ---------------- InfoBar 宿主：Toggle 错误 / 5s 撤销 ----------------
+    // ---------------- 保存错误和停止提示 ----------------
 
-    private Action? _undoAction;
     private Action? _toggleNoticeAction;
-    private DispatcherQueueTimer? _undoTimer;
 
     private void ShowToggleNotice(string message, string actionText, Action? action)
     {
@@ -873,7 +913,6 @@ public sealed partial class TasksPage : Page
         {
             button.Content = actionText;
         }
-        UndoNoticeBar.IsOpen = false;
         ToggleNoticeBar.IsOpen = true;
     }
 
@@ -905,39 +944,104 @@ public sealed partial class TasksPage : Page
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    private void ShowUndoNotice(string title, Action undo)
+    private void RecordUndo(Func<bool> undo)
     {
-        _undoAction = undo;
-        UndoNoticeBar.Title = title;
-        UndoNoticeBar.IsOpen = true;
-        ToggleNoticeBar.IsOpen = false;
-
-        _undoTimer ??= CreateUndoTimer();
-        _undoTimer.Stop();
-        _undoTimer.Start();
-    }
-
-    private DispatcherQueueTimer CreateUndoTimer()
-    {
-        var timer = DispatcherQueue.CreateTimer();
-        timer.Interval = TimeSpan.FromSeconds(5);
-        timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
+        if (_undoActions.Count == MaxUndoSteps)
         {
-            timer.Stop();
-            UndoNoticeBar.IsOpen = false;
-            _undoAction = null;
-        };
-        return timer;
+            _undoActions.RemoveAt(0);
+        }
+        _undoActions.Add(undo);
     }
 
-    private void OnUndoClicked(object sender, RoutedEventArgs e)
+    private void UndoLastTaskEdit()
     {
-        var action = _undoAction;
-        _undoTimer?.Stop();
-        _undoAction = null;
-        UndoNoticeBar.IsOpen = false;
-        action?.Invoke();
+        if (VM.IsRunning || _dragTask is not null || _dragSubtaskParent is not null)
+        {
+            return;
+        }
+
+        FlushPendingTaskTogglesSync();
+        if (_editingSubtaskDraft is not null)
+        {
+            EndSubtaskEdit();
+        }
+        if (_undoActions.Count == 0)
+        {
+            return;
+        }
+
+        var index = _undoActions.Count - 1;
+        if (_undoActions[index]())
+        {
+            _undoActions.RemoveAt(index);
+        }
+        else
+        {
+            ShowToggleNotice("未能撤回任务改动，按 Ctrl+Z 可重试。", "知道了", null);
+        }
+    }
+
+    private void MoveSelectedTaskWithUndo(int delta)
+    {
+        if (VM.SelectedTask is { } task)
+        {
+            RecordTaskMove(task, () => VM.MoveSelectedTaskInScope(delta));
+        }
+    }
+
+    private void RecordTaskMove(TaskConfig task, Action move)
+    {
+        var scopeId = TaskScopePlanner.NormalizeId(task.ChannelId);
+        var previousIndex = TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task);
+        if (previousIndex < 0)
+        {
+            return;
+        }
+
+        move();
+        if (!string.Equals(scopeId, TaskScopePlanner.NormalizeId(task.ChannelId), StringComparison.OrdinalIgnoreCase)
+            || TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task) != previousIndex)
+        {
+            RecordUndo(() => RestoreTaskPosition(task, scopeId, previousIndex));
+        }
+    }
+
+    private bool RestoreTaskPosition(TaskConfig task, string scopeId, int index)
+    {
+        if (!VM.Tasks.Contains(task))
+        {
+            return true;
+        }
+
+        if (!string.Equals(task.ChannelId, scopeId, StringComparison.OrdinalIgnoreCase))
+        {
+            VM.MoveTaskToScope(task, scopeId);
+        }
+
+        var scope = VM.ChannelScopes.FirstOrDefault(item => string.Equals(item.Id, scopeId, StringComparison.OrdinalIgnoreCase));
+        if (scope is not null)
+        {
+            VM.SelectedScope = scope;
+            VM.MoveTaskInScopeTo(task, index);
+            VM.SelectedTask = task;
+        }
+        return true;
+    }
+
+    private void SetTaskEnabledWithUndo(TaskConfig task, bool enabled)
+    {
+        var previous = task.Enabled;
+        if (previous == enabled)
+        {
+            return;
+        }
+
+        task.Enabled = enabled;
+        RecordUndo(() =>
+        {
+            task.Enabled = previous;
+            return true;
+        });
     }
 
     // ---------------- 队列行内开关：UI 线程合并落盘（与通道开关一致，绝不跨线程改绑定属性） ----------------
@@ -1004,7 +1108,7 @@ public sealed partial class TasksPage : Page
         foreach (var (task, requested) in batch)
         {
             task.TogglePending = false;
-            task.Enabled = requested;
+            SetTaskEnabledWithUndo(task, requested);
         }
 
         try
@@ -1411,14 +1515,25 @@ public sealed partial class TasksPage : Page
         }
 
         var index = VM.Tasks.IndexOf(task);
-        var removed = task.Clone();
+        if (index < 0)
+        {
+            return;
+        }
+
+        var scopeId = TaskScopePlanner.NormalizeId(task.ChannelId);
+        var scopeIndex = TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task);
         VM.DeleteSelectedTask();
-        ShowUndoNotice("已删除任务", () => VM.RestoreTask(removed, index));
+        RecordUndo(() =>
+        {
+            // 恢复原实例，让更早的排序、开关和子任务记录仍能找到这条任务。
+            VM.RestoreTask(task, index);
+            return RestoreTaskPosition(task, scopeId, scopeIndex);
+        });
     }
 
-    private void OnMoveUp(object sender, RoutedEventArgs e) => VM.MoveSelectedTaskInScope(-1);
+    private void OnMoveUp(object sender, RoutedEventArgs e) => MoveSelectedTaskWithUndo(-1);
 
-    private void OnMoveDown(object sender, RoutedEventArgs e) => VM.MoveSelectedTaskInScope(1);
+    private void OnMoveDown(object sender, RoutedEventArgs e) => MoveSelectedTaskWithUndo(1);
 
     // ---------------- 中：拖放排序（抓手拖动） ----------------
 
@@ -1835,7 +1950,7 @@ public sealed partial class TasksPage : Page
         var updated = parent.Subtasks.ToList();
         updated.RemoveAt(index);
         updated.Insert(Math.Clamp(target, 0, updated.Count), item);
-        if (!VM.TrySaveSubtasks(parent, updated))
+        if (!SaveSubtasksWithUndo(parent, updated))
         {
             ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
             return;
@@ -1877,12 +1992,11 @@ public sealed partial class TasksPage : Page
             if (channel is not null && !VM.IsRunning
                 && !string.Equals(channel.Id, sourceScopeId, StringComparison.OrdinalIgnoreCase))
             {
-                VM.MoveTaskToScope(task, channel.Id);
-                ShowUndoNotice($"已移到 {channel.Name}", () => VM.MoveTaskToScope(task, sourceScopeId));
+                RecordTaskMove(task, () => VM.MoveTaskToScope(task, channel.Id));
             }
             else
             {
-                VM.MoveTaskInScopeTo(task, target);
+                RecordTaskMove(task, () => VM.MoveTaskInScopeTo(task, target));
             }
         }
         else if (elapsed < TimeSpan.FromMilliseconds(300))
@@ -2321,7 +2435,6 @@ public sealed partial class TasksPage : Page
             });
         }
 
-        var sourceScopeId = task.ChannelId;
         list.SelectionChanged += (_, _) =>
         {
             if (list.SelectedItem is not ListViewItem { Tag: string id })
@@ -2330,8 +2443,10 @@ public sealed partial class TasksPage : Page
             }
 
             flyout.Hide();
-            VM.MoveSelectedTaskToScope(id);
-            ShowUndoNotice($"已移到 {VM.ScopeOwnerText}", () => VM.MoveTaskToScope(task, sourceScopeId));
+            if (!VM.IsRunning)
+            {
+                RecordTaskMove(task, () => VM.MoveTaskToScope(task, id));
+            }
         };
 
         flyout.Content = new StackPanel

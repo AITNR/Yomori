@@ -67,10 +67,9 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>网格入场动画挂字段保活（Storyboard 不自持引用）。</summary>
     private Storyboard? _surfaceLayoutBoard;
 
-    // M1：布局模式、菜单、签名去重与撤销提示。
+    // M1：布局模式、菜单与签名去重。
     private string _layoutMode = WindowConfig.SurfaceLayoutAuto;
     private string _effectiveLayoutMode = WindowConfig.SurfaceLayoutAuto;
-    private string _previousLayoutMode = WindowConfig.SurfaceLayoutAuto;
     private bool _narrowDegraded;
     private string _modeBeforeNarrow = WindowConfig.SurfaceLayoutAuto;
     private string CurrentLayoutMode => _effectiveLayoutMode;
@@ -79,7 +78,6 @@ public sealed partial class RdpMultiViewPage : Page
     private Flyout? _layoutFlyout;
     private readonly Dictionary<string, FontIcon> _layoutChecks = new(StringComparer.Ordinal);
     private bool _syncingLayoutList;
-    private DispatcherQueueTimer? _layoutNoticeTimer;
     private Storyboard? _layoutFlyoutStoryboard;
 
     // M2：分隔条拖动与冻结。
@@ -103,7 +101,6 @@ public sealed partial class RdpMultiViewPage : Page
     private double _swapStartY;
     private FrameworkElement? _swapDragElement;
     private TranslateTransform? _swapTransform;
-    private List<string> _undoSlotOrder = new();
 
     /// <summary>
     /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
@@ -164,7 +161,6 @@ public sealed partial class RdpMultiViewPage : Page
         _layoutMode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
         _effectiveLayoutMode = _layoutMode;
         _modeBeforeNarrow = _layoutMode;
-        _previousLayoutMode = _layoutMode;
         InitializeLayoutPicker();
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(_layoutMode)}";
         AutomationProperties.SetName(LayoutButton, $"布局，当前{LayoutModeLabel(_layoutMode)}");
@@ -419,7 +415,7 @@ public sealed partial class RdpMultiViewPage : Page
                 return;
             }
 
-            ApplyLayoutMode(mode, showNotice: true);
+            ApplyLayoutMode(mode);
             _layoutFlyout?.Hide();
         };
 
@@ -518,7 +514,7 @@ public sealed partial class RdpMultiViewPage : Page
         board.Begin();
     }
 
-    private void ApplyLayoutMode(string mode, bool showNotice)
+    private void ApplyLayoutMode(string mode)
     {
         mode = WindowConfig.NormalizeSurfaceLayoutMode(mode);
         if (mode == _layoutMode)
@@ -526,7 +522,6 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        _previousLayoutMode = _layoutMode;
         _layoutMode = mode;
         VM.Config.Window.SurfaceLayoutMode = mode;
         try
@@ -549,10 +544,6 @@ public sealed partial class RdpMultiViewPage : Page
         // 换布局也走 FLIP：每格从旧形态插值到新形态，比整块淡入更能说明
         // 「谁被挪到哪了」—— 从 2×2 切到主画面+缩略栏时尤其明显。
         RelayoutWithFlip(announce: $"布局已切换为{LayoutModeLabel(mode)}");
-        if (showNotice)
-        {
-            ShowLayoutNotice(LayoutModeLabel(mode));
-        }
     }
 
     /// <summary>
@@ -613,73 +604,10 @@ public sealed partial class RdpMultiViewPage : Page
         UnfreezeHosts();
     }
 
-    private void ShowLayoutNotice(string label)
-        => ShowNotice($"已切换为{label}", "撤销", OnUndoLayoutClicked);
-
-    private void ShowNotice(string message, string action, RoutedEventHandler handler)
-    {
-        _layoutNoticeTimer?.Stop();
-        LayoutNoticeBar.Message = message;
-        LayoutActionButton.Content = action;
-        LayoutActionButton.Click -= OnUndoLayoutClicked;
-        LayoutActionButton.Click -= OnResetRatioClicked;
-        LayoutActionButton.Click -= OnUndoPromoteClicked;
-        LayoutActionButton.Click += handler;
-        LayoutNoticeBar.IsOpen = true;
-        _layoutNoticeTimer = DispatcherQueue.CreateTimer();
-        _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(5);
-        _layoutNoticeTimer.IsRepeating = false;
-        LayoutNoticeBar.PointerEntered -= OnNoticePointerEntered;
-        LayoutNoticeBar.PointerEntered += OnNoticePointerEntered;
-        LayoutNoticeBar.PointerExited -= OnNoticePointerExited;
-        LayoutNoticeBar.PointerExited += OnNoticePointerExited;
-        _layoutNoticeTimer.Tick += (sender, _) =>
-        {
-            sender.Stop();
-            LayoutNoticeBar.IsOpen = false;
-        };
-        _layoutNoticeTimer.Start();
-        _noticePinned = false;
-    }
-
-    /// <summary>鼠标停在提示条上时暂停自动关闭，否则刚想点「撤销」就没了。</summary>
-    private void OnNoticePointerEntered(object sender, PointerRoutedEventArgs e)
-    {
-        _noticePinned = true;
-        _layoutNoticeTimer?.Stop();
-    }
-
-    /// <summary>移开后重新起一个 3s 的短计时，而不是原来的 5s。</summary>
-    private void OnNoticePointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_noticePinned)
-        {
-            return;
-        }
-
-        _noticePinned = false;
-        _layoutNoticeTimer?.Stop();
-        _layoutNoticeTimer = DispatcherQueue.CreateTimer();
-        _layoutNoticeTimer.Interval = TimeSpan.FromSeconds(3);
-        _layoutNoticeTimer.IsRepeating = false;
-        _layoutNoticeTimer.Tick += (sender2, _) =>
-        {
-            sender2.Stop();
-            LayoutNoticeBar.IsOpen = false;
-        };
-        _layoutNoticeTimer.Start();
-    }
-
     // ---- 「主画面 + 小画面」：点缩略画面把它变主画面 ----
-
-    /// <summary>换主前的通道，供撤销用。</summary>
-    private string _previousMainChannel = string.Empty;
 
     /// <summary>换主动画进行中：挡住重复点击与 1Hz 重排的干扰。</summary>
     private bool _promoteAnimating;
-
-    /// <summary>鼠标悬停在提示条上（暂停自动关闭）。</summary>
-    private bool _noticePinned;
 
     private void OnCellPromoteRequested(object? sender, string channelId)
     {
@@ -693,7 +621,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        PromoteToMain(channelId, announce: true, undoable: true);
+        PromoteToMain(channelId);
     }
 
     /// <summary>
@@ -701,14 +629,13 @@ public sealed partial class RdpMultiViewPage : Page
     /// <para>mstscax 路径先冻结（复用 750ms 缓存帧，不新增抓帧），换完再解冻重定位；
     /// FreeRDP / D3D 没有原生宿主，直接换。</para>
     /// </summary>
-    private void PromoteToMain(string channelId, bool announce, bool undoable)
+    private void PromoteToMain(string channelId)
     {
         if (!_pageAlive || _promoteAnimating)
         {
             return;
         }
 
-        _previousMainChannel = VM.Config.Window.SurfaceMainChannel;
         VM.Config.Window.SurfaceMainChannel = channelId;
         try
         {
@@ -721,19 +648,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         // 重排 + FLIP 由 RelayoutWithFlip 统一处理（冻结、记录旧矩形、动画、解冻）。
         _lastLayoutSignature = string.Empty; // 强制重排
-        RelayoutWithFlip(announce ? $"已将{VM.ChannelDisplayName(channelId)}设为主画面" : null);
-
-        if (undoable)
-        {
-            ShowNotice($"已将{VM.ChannelDisplayName(channelId)}设为主画面", "撤销", OnUndoPromoteClicked);
-        }
-    }
-
-    private void OnUndoPromoteClicked(object sender, RoutedEventArgs e)
-    {
-        _layoutNoticeTimer?.Stop();
-        LayoutNoticeBar.IsOpen = false;
-        PromoteToMain(_previousMainChannel, announce: false, undoable: false);
+        RelayoutWithFlip($"已将{VM.ChannelDisplayName(channelId)}设为主画面");
     }
 
     /// <summary>记录每格当前在 SurfaceLayout 坐标系里的位置（FLIP 的 First）。</summary>
@@ -875,13 +790,6 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>换主动画挂字段保活。</summary>
     private Storyboard? _promoteBoard;
-
-    private void OnUndoLayoutClicked(object sender, RoutedEventArgs e)
-    {
-        _layoutNoticeTimer?.Stop();
-        LayoutNoticeBar.IsOpen = false;
-        ApplyLayoutMode(_previousLayoutMode, showNotice: false);
-    }
 
     private void LayoutSurfaces()
     {
@@ -1308,8 +1216,8 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void AnnounceLayout(string message, bool assertive = false)
     {
-        var peer = FrameworkElementAutomationPeer.FromElement(LayoutNoticeBar)
-                   ?? new FrameworkElementAutomationPeer(LayoutNoticeBar);
+        var peer = FrameworkElementAutomationPeer.FromElement(this)
+                   ?? new FrameworkElementAutomationPeer(this);
         peer.RaiseNotificationEvent(
             AutomationNotificationKind.ActionCompleted,
             assertive ? AutomationNotificationProcessing.ImportantMostRecent : AutomationNotificationProcessing.MostRecent,
@@ -1495,7 +1403,6 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        _undoSlotOrder = new List<string>(ordered);
         (ordered[i], ordered[j]) = (ordered[j], ordered[i]);
         VM.Config.Window.SurfaceSlotOrder = ordered;
         try
@@ -1507,41 +1414,13 @@ public sealed partial class RdpMultiViewPage : Page
             // 静默。
         }
 
-        var nameA = VM.ChannelDisplayName(ordered[j]);
-        var nameB = VM.ChannelDisplayName(ordered[i]);
         _lastLayoutSignature = string.Empty;
         // 交换也走 FLIP：两格互换本身就是位移，动画比淡入更能说明「换到哪了」。
         RelayoutWithFlip();
-        ShowNotice($"已交换 {nameA} 与 {nameB}", "撤销", OnUndoSwapClicked);
         if (announce)
         {
             AnnounceLayout($"已与画面 {to + 1} 交换");
         }
-    }
-
-    private void OnUndoSwapClicked(object sender, RoutedEventArgs e)
-    {
-        _layoutNoticeTimer?.Stop();
-        LayoutNoticeBar.IsOpen = false;
-        if (_undoSlotOrder.Count == 0)
-        {
-            return;
-        }
-
-        VM.Config.Window.SurfaceSlotOrder = new List<string>(_undoSlotOrder);
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 静默。
-        }
-
-        _undoSlotOrder.Clear();
-        _lastLayoutSignature = string.Empty;
-        RelayoutWithFlip();
-        AnnounceLayout("已撤销槽位交换");
     }
 
     private void OnCellKeyDown(object sender, KeyRoutedEventArgs e)
@@ -1902,9 +1781,6 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             ApplyRatios();
-            var percent = (int)Math.Round(ratio * 100);
-            var label = axis == "vertical" ? $"左 {percent}% / 右 {100 - percent}%" : $"上 {percent}% / 下 {100 - percent}%";
-            ShowNotice($"比例已调整（{label}）", "复位均分", OnResetRatioClicked);
         }
     }
 
@@ -1943,14 +1819,10 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         ApplyRatios();
-        ShowNotice("比例已调整", "复位均分", OnResetRatioClicked);
         e.Handled = true;
     }
 
     private void OnSplitterDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
-        => ResetSplitterRatio();
-
-    private void OnResetRatioClicked(object sender, RoutedEventArgs e)
         => ResetSplitterRatio();
 
     private void ResetSplitterRatio()
@@ -1967,7 +1839,6 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         ApplyRatios();
-        ShowNotice("比例已复位均分", "撤销", OnUndoLayoutClicked);
     }
 
     // ---------------- 交互 ----------------
