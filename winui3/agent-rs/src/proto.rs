@@ -226,6 +226,62 @@ pub enum Frame {
         #[serde(default)]
         reason: String,
     },
+    McpCall {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        op: String,
+        #[serde(default)]
+        x: i32,
+        #[serde(default)]
+        y: i32,
+        #[serde(rename = "endX", default)]
+        end_x: i32,
+        #[serde(rename = "endY", default)]
+        end_y: i32,
+        #[serde(default)]
+        width: i32,
+        #[serde(default)]
+        height: i32,
+        #[serde(rename = "maxWidth", default)]
+        max_width: i32,
+        #[serde(default)]
+        delta: i32,
+        #[serde(default)]
+        scancode: i32,
+        #[serde(default)]
+        extended: bool,
+        #[serde(rename = "holdMs", default)]
+        hold_ms: i32,
+        #[serde(default)]
+        button: String,
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        text: String,
+    },
+    McpReply {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        width: i32,
+        #[serde(default)]
+        height: i32,
+        #[serde(rename = "sourceWidth", default)]
+        source_width: i32,
+        #[serde(rename = "sourceHeight", default)]
+        source_height: i32,
+        #[serde(rename = "frameSeq", default)]
+        frame_seq: i64,
+        #[serde(rename = "capturedAtMs", default)]
+        captured_at_ms: i64,
+        #[serde(default)]
+        data: String,
+    },
 }
 
 fn default_level() -> String { "info".to_string() }
@@ -235,7 +291,7 @@ impl Frame {
     pub fn to_line(&self) -> Result<String, String> {
         let line = serde_json::to_string(self).map_err(|e| e.to_string())?;
         let limit = match self {
-            Frame::Shot { .. } => MAX_SHOT_LINE_BYTES,
+            Frame::Shot { .. } | Frame::McpReply { .. } => MAX_SHOT_LINE_BYTES,
             _ => MAX_LINE_BYTES,
         };
         if line.as_bytes().len() > limit {
@@ -260,7 +316,9 @@ impl Frame {
             | Frame::Shot { id, .. }
             | Frame::Ping { id, .. }
             | Frame::Pong { id, .. }
-            | Frame::Bye { id, .. } => id,
+            | Frame::Bye { id, .. }
+            | Frame::McpCall { id, .. }
+            | Frame::McpReply { id, .. } => id,
         }
     }
 }

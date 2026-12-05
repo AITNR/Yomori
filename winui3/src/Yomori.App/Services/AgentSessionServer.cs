@@ -10,6 +10,7 @@
 //   3. 同一账户只保留一条会话，新连接顶掉旧连接（旧连接收到 bye）；
 //   4. 写端单线程独占，见 AgentFrameWriter。
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -31,6 +32,7 @@ public sealed class AgentSessionServer : IDisposable
     private readonly Channel<LogFrame> _logs = Channel.CreateUnbounded<LogFrame>();
     private readonly Channel<StatsFrame> _stats = Channel.CreateUnbounded<StatsFrame>();
     private readonly Channel<ShotFrame> _shots = Channel.CreateUnbounded<ShotFrame>();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<McpReplyFrame>> _pendingMcp = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
     private TcpListener? _listener;
@@ -204,6 +206,13 @@ public sealed class AgentSessionServer : IDisposable
             {
                 if (_session?.Tcp == tcp) _session = null;
             }
+            foreach (var kv in _pendingMcp)
+            {
+                if (_pendingMcp.TryRemove(kv.Key, out var tcs))
+                {
+                    tcs.TrySetResult(new McpReplyFrame { Id = kv.Key, Ok = false, Error = "会话代理连接已断开" });
+                }
+            }
             tcp.Dispose();
         }
     }
@@ -232,8 +241,17 @@ public sealed class AgentSessionServer : IDisposable
                 case ShotFrame shot:
                     await _shots.Writer.WriteAsync(shot, token).ConfigureAwait(false);
                     break;
+                case McpReplyFrame mcpReply:
+                    if (_pendingMcp.TryRemove(mcpReply.Id, out var waiter))
+                    {
+                        waiter.TrySetResult(mcpReply);
+                    }
+                    break;
                 case PingFrame ping:
-                    session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
+                    if (string.Equals(ping.Type, AgentMessageTypes.Ping, StringComparison.Ordinal))
+                    {
+                        session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
+                    }
                     break;
                 case AckFrame ack:
                     Trace("master_ack", ack.Id, 0, ack.Ok ? 1 : 0, 0);
@@ -333,6 +351,36 @@ public sealed class AgentSessionServer : IDisposable
         session.Send(new StopFrame { Id = id, Emergency = emergency });
         Trace("master_stop", id, 0, emergency ? 1 : 0, 0);
         return true;
+    }
+
+    public bool SupportsMcpDesktop =>
+        _session is { IsFresh: true } s
+        && string.Equals(s.Implementation, "rust", StringComparison.OrdinalIgnoreCase)
+        && Version.TryParse(s.Version, out var ver) && ver >= new Version(3, 1, 0);
+
+    public async Task<McpReplyFrame> CallMcpAsync(McpCallFrame call, TimeSpan timeout, CancellationToken cancellation)
+    {
+        if (_session is not { IsFresh: true } session)
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理未连接" };
+        if (!SupportsMcpDesktop)
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理需为默认 Rust 3.1.0+（当前 {session.Implementation} {session.Version}），请在设置页重新部署代理" };
+
+        if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
+        var tcs = new TaskCompletionSource<McpReplyFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingMcp[call.Id] = tcs;
+        try
+        {
+            session.Send(call);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            cts.CancelAfter(timeout);
+            return await tcs.Task.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"代理调用超时：{call.Op}" };
+        }
+        catch (Exception ex) { return new McpReplyFrame { Id = call.Id, Ok = false, Error = ex.Message }; }
+        finally { _pendingMcp.TryRemove(call.Id, out _); }
     }
 
     public void Dispose()
