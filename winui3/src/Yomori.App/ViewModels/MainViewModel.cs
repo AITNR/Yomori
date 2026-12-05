@@ -5647,6 +5647,38 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>关闭窗口时释放主控侧 TCP 监听，避免端口被本进程占着。</summary>
     public void DisposeAgentSessions() => _agentSessions.Dispose();
 
+    /// <summary>获取通道对应的会话代理 TCP 服务端（供本机回环 MCP 转发桌面截图与输入）。</summary>
+    public AgentSessionServer? GetAgentServer(RdpChannel channel) => _agentSessions.GetOrCreate(channel)?.Server;
+
+    /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
+    public bool TryConnectChannelFromMcp(string channelId, out string error)
+    {
+        error = string.Empty;
+        var channel = Config.Rdp.Channels.FirstOrDefault(c =>
+            c is not null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel is null)
+        {
+            error = $"找不到通道「{channelId}」";
+            return false;
+        }
+
+        NotifyUuFixRelevantAction("MCP 连接通道");
+        NotifyWorkingSetTrim("MCP 连接通道");
+
+        if (UsesMstscaxMode)
+        {
+            return StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero, _mstscaxConnectWidth, _mstscaxConnectHeight, out error);
+        }
+
+        if (IsEmbeddedMode)
+        {
+            return HasSurface(channel.Id) || TryStartEmbeddedConnect(channel.Id, channel.Host, channel.User, channel.DesktopWidth, channel.DesktopHeight, out error);
+        }
+
+        ConnectSurfaceNow(channel);
+        return true;
+    }
+
     public void DisposeAllMstscaxSurfaces()
     {
         foreach (var channelId in _channelMstscax.Keys.ToArray()) DisposeMstscaxSurface(channelId);
