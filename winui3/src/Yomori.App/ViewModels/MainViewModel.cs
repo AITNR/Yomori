@@ -5695,15 +5695,9 @@ public sealed class MainViewModel : ObservableObject
     public MstscaxSurfaceState? MstscaxState(string? channelId)
         => _channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) ? surface.State : null;
 
-    /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
     /// <summary>
-    /// 某通道目标机上的**会话代理**此刻是否在线。
-    ///
-    /// <para>UI 线程只读内存缓存，过期就在后台刷新 —— 读桥接状态文件要走
-    /// <see cref="RdpBridge"/> 的静态锁并访问磁盘，杀软扫描时能阻塞上百毫秒，
-    /// 而画面顶条是 1Hz × 每格一次地调用它。</para>
-    ///
-    /// <para>返回 <c>null</c> = 还没有结果（首次调用会触发后台刷新）。</para>
+    /// 某通道当前 TCP 会话中的代理是否在线。
+    /// 与任务启动闸门使用同一信号，避免旧版 status.json 残留把已断开的代理显示为在线。
     /// </summary>
     public bool? IsChannelAgentOnline(string? channelId)
     {
@@ -5714,57 +5708,9 @@ public sealed class MainViewModel : ObservableObject
 
         var channel = Config.Rdp.Channels.FirstOrDefault(c =>
             string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
-        if (channel is null)
-        {
-            return null;
-        }
-
-        if (_channelAgentOnlineCache.TryGetValue(channel.Id, out var cached))
-        {
-            if (!cached.Refreshing &&
-                DateTime.UtcNow - cached.CheckedAt > TimeSpan.FromMilliseconds(900))
-            {
-                ScheduleChannelAgentOnlineRefresh(channel, cached);
-            }
-
-            return cached.Online;
-        }
-
-        ScheduleChannelAgentOnlineRefresh(channel, null);
-        return null;
+        return channel is null ? null : _agentSessions.IsOnline(channel);
     }
 
-    /// <summary>排队一次后台刷新（同一通道同时只允许一个在跑）。</summary>
-    private void ScheduleChannelAgentOnlineRefresh(
-        RdpChannel channel,
-        (bool Online, DateTime CheckedAt, bool Refreshing)? previous)
-    {
-        _channelAgentOnlineCache[channel.Id] = (
-            previous?.Online ?? false,
-            previous?.CheckedAt ?? DateTime.MinValue,
-            true);
-
-        _ = Task.Run(() =>
-        {
-            bool online;
-            try
-            {
-                var bridgeDir = RdpChannelPaths.BridgeDirFor(channel);
-                var status = RdpBridge.For(bridgeDir).TryReadStatus();
-                online = RdpSessionService.IsAgentOnline(status, channel.User, DateTimeOffset.Now);
-            }
-            catch
-            {
-                online = false;
-            }
-
-            _channelAgentOnlineCache[channel.Id] = (online, DateTime.UtcNow, false);
-        });
-    }
-
-    /// <summary>按通道记的代理在线结果（900ms 有效，后台刷新）。</summary>
-    private readonly ConcurrentDictionary<string, (bool Online, DateTime CheckedAt, bool Refreshing)> _channelAgentOnlineCache
-        = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 这条通道的 mstscax 画面是否由**用户**锁定（顶条锁图标的状态）。
@@ -5772,6 +5718,7 @@ public sealed class MainViewModel : ObservableObject
     /// <para>刻意排除「布局强制锁」：缩略画面本来就不许操作，如果那也算锁定，
     /// 锁图标会在切主时自己亮/灭，用户根本分不清哪个是自己锁的。</para>
     /// </summary>
+    /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
     public bool IsMstscaxInputLocked(string? channelId)
         => SurfaceChannelPreference(channelId)?.InputLocked == true
            || (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
