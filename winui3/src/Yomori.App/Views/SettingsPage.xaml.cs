@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media.Animation;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.UI;
 using Yomori.Helpers;
 using Yomori.Models;
@@ -365,6 +366,7 @@ public sealed partial class SettingsPage : Page
             ShutdownDelayBox.Value = VM.Config.ShutdownDelaySeconds;
             CardGlassSlider.Value = GlassEffectSettings.Level;
             CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
+            SyncMcpControlsUnsafe();
 
             var theme = VM.Config.Theme;
             var index = 0;
@@ -3231,5 +3233,66 @@ public sealed partial class SettingsPage : Page
         var dialog = new InitWizardDialog();
         dialog.Start(VM.Config, replay: true);
         _ = DialogHelper.ShowAsync(dialog);
+    }
+
+    private void SyncMcpControls()
+    {
+        var prev = _syncing;
+        _syncing = true;
+        try
+        {
+            SyncMcpControlsUnsafe();
+        }
+        finally
+        {
+            _syncing = prev;
+        }
+    }
+
+    private void SyncMcpControlsUnsafe()
+    {
+        var mcpLocked = App.McpServer?.IsEnvOverridden == true;
+        McpAllowControlBox.IsChecked = VM.Config.McpAllowControl;
+        McpPortBox.Value = VM.Config.McpPort;
+        McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
+        McpPortBox.IsEnabled = !mcpLocked;
+        McpEnabledSwitch.IsEnabled = !mcpLocked;
+    }
+
+    private void OnMcpAllowControlChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not CheckBox box) return;
+        var allow = box.IsChecked == true;
+        if (VM.Config.McpAllowControl == allow) return;
+        VM.Config.McpAllowControl = allow;
+        VM.FlushAutoSave();
+    }
+
+    private void OnMcpEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle) return;
+        if (VM.Config.McpEnabled == toggle.IsOn) return;
+        VM.Config.McpEnabled = toggle.IsOn;
+        VM.FlushAutoSave();
+        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+    }
+
+    private void OnMcpPortChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_syncing || _unloaded || double.IsNaN(args.NewValue)) return;
+        var port = Math.Clamp((int)Math.Round(args.NewValue), 1024, 65535);
+        if (VM.Config.McpPort == port) return;
+        VM.Config.McpPort = port;
+        VM.FlushAutoSave();
+        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+    }
+
+    private void OnCopyMcpEndpoint(object sender, RoutedEventArgs e)
+    {
+        var url = App.McpServer?.Endpoint ?? $"http://127.0.0.1:{VM.Config.McpPort}/mcp/";
+        var pkg = new DataPackage();
+        pkg.SetText(url);
+        Clipboard.SetContent(pkg);
+        VM.AppendLog($"[MCP] 已复制接入地址：{url}");
     }
 }

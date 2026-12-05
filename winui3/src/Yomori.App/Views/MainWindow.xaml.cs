@@ -191,6 +191,7 @@ public sealed partial class MainWindow : Window
             _tray?.Dispose();
             _tray = null;
 
+            App.McpServer?.Dispose();
             VM.DisposeEmbedClient();
             VM.DisposeAllMstscaxSurfaces();
             VM.DisposeAgentSessions();

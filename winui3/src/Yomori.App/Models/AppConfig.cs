@@ -36,6 +36,9 @@ public sealed class AppConfig : ObservableObject
     private bool _enableTimeoutScreenshot = true;
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
+    private bool _mcpEnabled;
+    private bool _mcpAllowControl = true;
+    private int _mcpPort = 23100;
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
     private string _updateChannel = UpdateChannels.Stable;
@@ -147,6 +150,27 @@ public sealed class AppConfig : ObservableObject
     {
         get => _developerMode;
         set => SetProperty(ref _developerMode, value);
+    }
+
+    [JsonPropertyName("mcp_enabled")]
+    public bool McpEnabled
+    {
+        get => _mcpEnabled;
+        set => SetProperty(ref _mcpEnabled, value);
+    }
+
+    [JsonPropertyName("mcp_allow_control")]
+    public bool McpAllowControl
+    {
+        get => _mcpAllowControl;
+        set => SetProperty(ref _mcpAllowControl, value);
+    }
+
+    [JsonPropertyName("mcp_port")]
+    public int McpPort
+    {
+        get => _mcpPort;
+        set => SetProperty(ref _mcpPort, Math.Clamp(value, 1024, 65535));
     }
 
     /// <summary>
@@ -437,6 +461,9 @@ public sealed class AppConfig : ObservableObject
         EnableTimeoutScreenshot = EnableTimeoutScreenshot,
         TrimWorkingSetOnIdle = TrimWorkingSetOnIdle,
         DeveloperMode = DeveloperMode,
+        McpEnabled = McpEnabled,
+        McpAllowControl = McpAllowControl,
+        McpPort = McpPort,
         UpdateChannel = UpdateChannel,
         UpdateCheckMode = UpdateCheckMode,
         UpdateProxyMode = UpdateProxyMode,

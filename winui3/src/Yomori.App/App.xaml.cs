@@ -8,6 +8,7 @@ namespace Yomori;
 public partial class App : Application
 {
     public static MainWindow? MainWindow { get; private set; }
+    public static YomoriMcpServer? McpServer { get; private set; }
 
     /// <summary>全局共享视图模型，必须在 UI 线程上创建（内部会捕获 DispatcherQueue）。</summary>
     public static ViewModels.MainViewModel ViewModel { get; private set; } = null!;
@@ -58,6 +59,9 @@ public partial class App : Application
         Helpers.UiBridge.Notify = static (title, body) => NotificationService.Show(title, body);
 
         ViewModel.Initialize();
+
+        McpServer = new YomoriMcpServer(ViewModel, MainWindow.DispatcherQueue, ViewModel.AppendLog);
+        McpServer.Start();
 
         // 配置读完之后才能拿到真正的「窗口背景」取值，所以背景在这里落一次
         // （MainWindow 构造时配置还是空的，那里只订阅了明暗变化）。

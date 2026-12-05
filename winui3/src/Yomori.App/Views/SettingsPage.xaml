@@ -866,6 +866,24 @@
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
+                            <Grid x:Name="McpSettingRow" Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="本机 MCP 控制服务" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="通用 AI 客户端接入（127.0.0.1）" Body="默认关闭。开启后本机免密监听 http://127.0.0.1:&lt;端口&gt;/mcp/，支持截图、键鼠/文本输入、通道连接与任务队列控制；取消勾选「允许控制」可切为纯只读观察模式。" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <Button x:Name="McpCopyEndpointButton" Content="复制地址" Click="OnCopyMcpEndpoint" />
+                                    <CheckBox x:Name="McpAllowControlBox" Content="允许控制" MinWidth="0"
+                                              Checked="OnMcpAllowControlChanged" Unchecked="OnMcpAllowControlChanged" />
+                                    <NumberBox x:Name="McpPortBox" Minimum="1024" Maximum="65535" Width="112"
+                                               SpinButtonPlacementMode="Compact" ValueChanged="OnMcpPortChanged" />
+                                    <ToggleSwitch x:Name="McpEnabledSwitch" OnContent="" OffContent="" MinWidth="0"
+                                                  Toggled="OnMcpEnabledToggled" />
+                                </StackPanel>
+                            </Grid>
+                            <Border x:Name="McpSettingDivider" Style="{StaticResource YomoriRowDividerStyle}" />
+
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
