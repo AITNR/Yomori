@@ -6,6 +6,7 @@
 //      清进程树），stop 就进不来，这正是旧实现里"点停止后代理卡住不动"的病根；
 //   3. 断线不中断任务：连接只是汇报通道，不是执行前提。
 
+use crate::desktop::{self, CallParams};
 use crate::log::AgentLog;
 use crate::proto::{self, Frame};
 use crate::runner::{Runner, RunnerConfig, StopFlag};
@@ -191,7 +192,34 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         let _ = tx.send(frame);
     }
 
-    let result = read_loop(&mut reader, &tx, shared, config, Duration::from_secs(seconds));
+    let mcp_abort = Arc::new(AtomicBool::new(false));
+    let (mcp_tx, mcp_rx): (Sender<CallParams>, Receiver<CallParams>) = mpsc::channel();
+    let mcp_worker = thread::spawn({
+        let tx_mcp = tx.clone();
+        let abort_mcp = Arc::clone(&mcp_abort);
+        move || {
+            while let Ok(call) = mcp_rx.recv() {
+                abort_mcp.store(false, Ordering::Relaxed);
+                let reply = desktop::execute(call, &abort_mcp);
+                if tx_mcp.send(reply).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let result = read_loop(
+        &mut reader,
+        &tx,
+        &mcp_tx,
+        &mcp_abort,
+        shared,
+        config,
+        Duration::from_secs(seconds),
+    );
+    mcp_abort.store(true, Ordering::Relaxed);
+    drop(mcp_tx);
+    let _ = mcp_worker.join();
     drop(tx);
     let _ = writer.join();
     result
@@ -290,6 +318,8 @@ fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>, log: Arc<AgentLog>) {
 fn read_loop<R: std::io::Read>(
     reader: &mut LineReader<R>,
     tx: &Sender<Frame>,
+    mcp_tx: &Sender<CallParams>,
+    mcp_abort: &Arc<AtomicBool>,
     shared: &Arc<Shared>,
     config: &SessionConfig,
     heartbeat: Duration,
@@ -339,6 +369,32 @@ fn read_loop<R: std::io::Read>(
                 }
             }
             Frame::Pong { .. } => {}
+            Frame::McpCall {
+                id, op, x, y, end_x, end_y, width, height, max_width,
+                delta, scancode, extended, hold_ms, button, key, text,
+            } => {
+                if matches!(op.trim().to_ascii_lowercase().as_str(), "abort" | "release_all") {
+                    mcp_abort.store(true, Ordering::Relaxed);
+                    desktop::release_all();
+                    let _ = tx.send(Frame::McpReply {
+                        id,
+                        ok: true,
+                        error: String::new(),
+                        width: 0,
+                        height: 0,
+                        source_width: 0,
+                        source_height: 0,
+                        frame_seq: 0,
+                        captured_at_ms: desktop::now_ms(),
+                        data: String::new(),
+                    });
+                } else {
+                    let _ = mcp_tx.send(CallParams {
+                        id, op, x, y, end_x, end_y, width, height, max_width,
+                        delta, scancode, extended, hold_ms, button, key, text,
+                    });
+                }
+            }
             Frame::Bye { reason, .. } => return Ok(format!("主控结束会话：{reason}")),
             other => shared.log.line(&format!("忽略未预期的协议消息：{other:?}")),
         }

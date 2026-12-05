@@ -29,6 +29,8 @@ public static class AgentMessageTypes
     public const string Ping = "ping";
     public const string Pong = "pong";
     public const string Bye = "bye";
+    public const string McpCall = "mcp_call";
+    public const string McpReply = "mcp_reply";
 }
 
 public abstract class AgentFrame
@@ -310,6 +312,38 @@ public sealed class ByeFrame : AgentFrame
     public string Reason { get; set; } = "";
 }
 
+public sealed class McpCallFrame : AgentFrame
+{
+    [JsonPropertyName("op")] public string Op { get; set; } = "";
+    [JsonPropertyName("x")] public int X { get; set; }
+    [JsonPropertyName("y")] public int Y { get; set; }
+    [JsonPropertyName("endX")] public int EndX { get; set; }
+    [JsonPropertyName("endY")] public int EndY { get; set; }
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("maxWidth")] public int MaxWidth { get; set; }
+    [JsonPropertyName("delta")] public int Delta { get; set; }
+    [JsonPropertyName("scancode")] public int Scancode { get; set; }
+    [JsonPropertyName("extended")] public bool Extended { get; set; }
+    [JsonPropertyName("holdMs")] public int HoldMs { get; set; }
+    [JsonPropertyName("button")] public string Button { get; set; } = "";
+    [JsonPropertyName("key")] public string Key { get; set; } = "";
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+}
+
+public sealed class McpReplyFrame : AgentFrame
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("error")] public string Error { get; set; } = "";
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("sourceWidth")] public int SourceWidth { get; set; }
+    [JsonPropertyName("sourceHeight")] public int SourceHeight { get; set; }
+    [JsonPropertyName("frameSeq")] public long FrameSeq { get; set; }
+    [JsonPropertyName("capturedAtMs")] public long CapturedAtMs { get; set; }
+    [JsonPropertyName("data")] public string Data { get; set; } = "";
+}
+
 public static class AgentProtocol
 {
     /// <summary>普通帧单行上限 1 MB。</summary>
@@ -436,6 +470,34 @@ public static class AgentProtocol
             case ByeFrame f:
                 fields["reason"] = f.Reason;
                 break;
+            case McpCallFrame f:
+                fields["op"] = f.Op;
+                fields["x"] = f.X;
+                fields["y"] = f.Y;
+                fields["endX"] = f.EndX;
+                fields["endY"] = f.EndY;
+                fields["width"] = f.Width;
+                fields["height"] = f.Height;
+                fields["maxWidth"] = f.MaxWidth;
+                fields["delta"] = f.Delta;
+                fields["scancode"] = f.Scancode;
+                fields["extended"] = f.Extended;
+                fields["holdMs"] = f.HoldMs;
+                fields["button"] = f.Button;
+                fields["key"] = f.Key;
+                fields["text"] = f.Text;
+                break;
+            case McpReplyFrame f:
+                fields["ok"] = f.Ok;
+                fields["error"] = f.Error;
+                fields["width"] = f.Width;
+                fields["height"] = f.Height;
+                fields["sourceWidth"] = f.SourceWidth;
+                fields["sourceHeight"] = f.SourceHeight;
+                fields["frameSeq"] = f.FrameSeq;
+                fields["capturedAtMs"] = f.CapturedAtMs;
+                fields["data"] = f.Data;
+                break;
             default:
                 throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}");
         }
@@ -459,6 +521,8 @@ public static class AgentProtocol
         ShotFrame => AgentMessageTypes.Shot,
         PingFrame => string.IsNullOrEmpty(frame.Type) ? AgentMessageTypes.Ping : frame.Type,
         ByeFrame => AgentMessageTypes.Bye,
+        McpCallFrame => AgentMessageTypes.McpCall,
+        McpReplyFrame => AgentMessageTypes.McpReply,
         _ => throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}"),
     };
 
@@ -483,12 +547,14 @@ public static class AgentProtocol
             AgentMessageTypes.Shot => JsonSerializer.Deserialize<ShotFrame>(line, ReadOptions)!,
             AgentMessageTypes.Ping or AgentMessageTypes.Pong => JsonSerializer.Deserialize<PingFrame>(line, ReadOptions)!,
             AgentMessageTypes.Bye => JsonSerializer.Deserialize<ByeFrame>(line, ReadOptions)!,
+            AgentMessageTypes.McpCall => JsonSerializer.Deserialize<McpCallFrame>(line, ReadOptions)!,
+            AgentMessageTypes.McpReply => JsonSerializer.Deserialize<McpReplyFrame>(line, ReadOptions)!,
             _ => throw new InvalidDataException($"未知协议消息类型：{type}"),
         };
     }
 
     public static int LimitFor(string type) =>
-        type == AgentMessageTypes.Shot ? MaxShotLineBytes : MaxLineBytes;
+        type is AgentMessageTypes.Shot or AgentMessageTypes.McpReply ? MaxShotLineBytes : MaxLineBytes;
 }
 
 /// <summary>

@@ -48,7 +48,7 @@
 
 3.2 JSON 采用紧凑格式（无缩进）。中文不转义，与现有 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` 行为一致。
 
-3.3 单行长度上限为 1 MB。`shot` 消息单独放宽到 12 MB。超限即断开连接，不做"尽量解析"。
+3.3 单行长度上限为 1 MB。`shot` 与 `mcp_reply` 消息单独放宽到 12 MB。超限即断开连接，不做"尽量解析"。
 
 3.4 接收方按换行分帧。允许粘包（一次读取含多行）与拆包（一条消息分多次到达）；只处理以换行结尾的完整行，残余字节缓存到下一次读取。
 
@@ -133,6 +133,8 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | `shot` | 代理 → 主控 | `type`、`id`、`taskName`、`stage`（`before_kill` / `after_kill`）、`mime`（`image/png`）、`width`、`height`、`data`（base64） |
 | `ping` / `pong` | 双向 | `type`、`id`、`t` |
 | `bye` | 双向 | `type`、`id`、`reason` |
+| `mcp_call` | 主控 → 代理 | `type`、`id`、`op`、`x`、`y`、`endX`、`endY`、`width`、`height`、`maxWidth`、`delta`、`scancode`、`extended`、`holdMs`、`button`、`key`、`text`（Rust 3.1.0+） |
+| `mcp_reply` | 代理 → 主控 | `type`、`id`、`ok`、`error`、`width`、`height`、`sourceWidth`、`sourceHeight`、`frameSeq`、`capturedAtMs`、`data` |
 
 ### 5.3 嵌套结构
 
