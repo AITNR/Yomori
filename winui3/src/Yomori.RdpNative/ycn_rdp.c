@@ -249,6 +249,8 @@ typedef struct
 	ULONGLONG gfx_last_ack_tick;
 	volatile LONG gfx_hold_ack;
 	volatile LONG direct_suppressed;
+	volatile LONG session_decode_paused;
+	int direct_clip_allow_full;
 	int gfx_has_held_ack;
 	uint32_t gfx_held_ack_count;
 	uint32_t gfx_held_q_head;
@@ -1392,6 +1394,35 @@ static UINT ycn_gfx_close(RdpgfxClientContext* ctx)
 	return rc;
 }
 
+static volatile LONG g_global_decode_paused = 0;
+
+/* direct_gpu（use_gfx == 2）的统一裁剪与零解码判定：
+ * 只要处于以下任一状态，就应将服务端裁剪至 1×1 并跳过客户端 RFX/GDI 解码：
+ *   1) DirectGpuBridge 已通过预热并接管呈现（direct_suppressed != 0）；
+ *   2) 当前通道无可见预览消费者（session_decode_paused != 0，如首页/MCP 后台挂机）；
+ *   3) 整个主控窗口最小化/不可见（g_global_decode_paused != 0）。
+ * 避免 direct_gpu 走 h264=0（RFX codec=9）在后台无预览页时白白满载 CPU 软解。 */
+static int ycn_direct_want_allow_full_locked(YcnSession* s)
+{
+	const LONG sup = InterlockedCompareExchange(&s->direct_suppressed, 0, 0);
+	const LONG sess_paused = InterlockedCompareExchange(&s->session_decode_paused, 0, 0);
+	const LONG glob_paused = InterlockedCompareExchange(&g_global_decode_paused, 0, 0);
+	return (sup == 0 && sess_paused == 0 && glob_paused == 0) ? 1 : 0;
+}
+
+static BOOL ycn_direct_skip_decode(YcnSession* s)
+{
+	if (!s)
+		return FALSE;
+	if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
+		return TRUE;
+	if (s->use_gfx == 2 &&
+	    (InterlockedCompareExchange(&s->session_decode_paused, 0, 0) != 0 ||
+	     InterlockedCompareExchange(&g_global_decode_paused, 0, 0) != 0))
+		return TRUE;
+	return FALSE;
+}
+
 static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd)
 {
 	const YcnFreeRdpDecodeProbe* probe = decode_probe();
@@ -1405,7 +1436,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 
 	if (!s || !cmd)
 		return ERROR_INTERNAL_ERROR;
-	if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
+	if (ycn_direct_skip_decode(s))
 		return CHANNEL_RC_OK;
 	EnterCriticalSection(&g_lock);
 	orig = s->orig_gfx_surface;
@@ -1638,7 +1669,7 @@ static UINT ycn_gfx_start_frame(RdpgfxClientContext* ctx, const RDPGFX_START_FRA
 	pcRdpgfxStartFrame orig = NULL;
 	if (s)
 	{
-		if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
+		if (ycn_direct_skip_decode(s))
 			return CHANNEL_RC_OK;
 		EnterCriticalSection(&g_lock);
 		orig = s->orig_gfx_start;
@@ -1708,7 +1739,7 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		orig = s->orig_gfx_end;
 		send_ack = s->orig_gfx_frame_ack;
 		manual_ack = s->gfx_manual_ack;
-		skip_decode = (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0);
+		skip_decode = ycn_direct_skip_decode(s);
 		LeaveCriticalSection(&g_lock);
 	}
 	if (orig && !skip_decode)
@@ -3602,7 +3633,6 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					 * 改为永不扣留 ACK（held_q 恒为 0），叠加 1×1 裁剪区 + 客户端跳过编解码/EndPaint，
 					 * 既杜绝 RDPUDD 拥塞降频，又把主控与服务端 CPU 同时压至极低水平，且绝不发 SuppressOutput(0)。 */
 					InterlockedExchange(&s->gfx_hold_ack, 0);
-					InterlockedExchange(&s->direct_suppressed, suppress_allow ? 0 : 1);
 					if (s->gfx_has_held_ack)
 					{
 						held_pdu = s->gfx_held_ack_pdu;
@@ -3850,6 +3880,8 @@ teardown:
 	s->gfx_last_ack_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
 	InterlockedExchange(&s->direct_suppressed, 0);
+	InterlockedExchange(&s->session_decode_paused, 0);
+	s->direct_clip_allow_full = 1;
 	s->gfx_has_held_ack = 0;
 	s->gfx_held_ack_count = 0;
 	s->gfx_held_q_head = 0;
@@ -4016,6 +4048,8 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->gfx_last_ack_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
 	InterlockedExchange(&s->direct_suppressed, 0);
+	InterlockedExchange(&s->session_decode_paused, 0);
+	s->direct_clip_allow_full = 1;
 	s->gfx_has_held_ack = 0;
 	s->gfx_held_ack_count = 0;
 	s->gfx_held_q_head = 0;
@@ -4278,7 +4312,31 @@ YCN_API int ycn_rdp_avc444_active_v1(int session)
  * 都不可见」时才应该置 paused，否则会把可见那路的画面一起冻住。 */
 YCN_API void ycn_rdp_set_decode_paused(int paused)
 {
+	int i;
+
 	SetEnvironmentVariableW(L"YOMORI_DECODE_PAUSED", paused ? L"1" : L"0");
+	InterlockedExchange(&g_global_decode_paused, paused ? 1 : 0);
+
+	EnterCriticalSection(&g_lock);
+	for (i = 0; i < YCN_MAX_SESSIONS; i++)
+	{
+		YcnSession* s = &g_sessions[i];
+		if (!s->used || s->use_gfx != 2)
+			continue;
+		{
+			LONG st = InterlockedCompareExchange(&s->state, 0, 0);
+			if (st == YCN_STATE_RUNNING || st == YCN_STATE_CONNECTING)
+			{
+				int want_full = ycn_direct_want_allow_full_locked(s);
+				if (want_full != s->direct_clip_allow_full)
+				{
+					s->pending_suppress = want_full;
+					s->direct_clip_allow_full = want_full;
+				}
+			}
+		}
+	}
+	LeaveCriticalSection(&g_lock);
 }
 
 YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
@@ -4287,10 +4345,28 @@ YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
 
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
-	if (s && s->instance && s->instance->context)
+	if (s)
 	{
-		BOOL effective_paused = (paused || InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0) ? TRUE : FALSE;
-		ycn_gdi_set_session_paused(s->instance->context, effective_paused);
+		InterlockedExchange(&s->session_decode_paused, paused ? 1 : 0);
+		if (s->instance && s->instance->context)
+		{
+			BOOL effective_paused =
+			    (paused || InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0) ? TRUE : FALSE;
+			ycn_gdi_set_session_paused(s->instance->context, effective_paused);
+		}
+		if (s->use_gfx == 2)
+		{
+			LONG st = InterlockedCompareExchange(&s->state, 0, 0);
+			if (st == YCN_STATE_RUNNING || st == YCN_STATE_CONNECTING)
+			{
+				int want_full = ycn_direct_want_allow_full_locked(s);
+				if (want_full != s->direct_clip_allow_full)
+				{
+					s->pending_suppress = want_full;
+					s->direct_clip_allow_full = want_full;
+				}
+			}
+		}
 	}
 	LeaveCriticalSection(&g_lock);
 }
@@ -4501,7 +4577,12 @@ YCN_API int ycn_rdp_suppress_output(int session, int allow)
 		LeaveCriticalSection(&g_lock);
 		return YCN_ERR_NOT_CONNECTED;
 	}
-	s->pending_suppress = allow ? 1 : 0;
+	InterlockedExchange(&s->direct_suppressed, allow ? 0 : 1);
+	{
+		int want_full = ycn_direct_want_allow_full_locked(s);
+		s->pending_suppress = want_full;
+		s->direct_clip_allow_full = want_full;
+	}
 	LeaveCriticalSection(&g_lock);
 	return YCN_OK;
 }
