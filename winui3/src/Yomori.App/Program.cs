@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Yomori.Services;
 
@@ -222,7 +223,13 @@ public static class Program
         {
             // 走 WinUI 的标准启动流程。unpackaged 模式下用 Application.Start，
             // 由它创建 App 实例并驱动消息循环。
-            Application.Start(_ => new App());
+            Application.Start(_ =>
+            {
+                // 自定义入口同样需要建立 UI 同步上下文，让界面事件的 await 回到 UI 线程。
+                var queue = DispatcherQueue.GetForCurrentThread();
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
+                new App();
+            });
             DiagnosticRun.Finish();
         }
         catch (Exception ex)

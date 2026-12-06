@@ -1741,7 +1741,7 @@ public sealed partial class MainWindow : Window
         CurrentChannelFlyoutPanel.Children.Clear();
         _channelFlyoutControls.Clear();
 
-        foreach (var scope in VM.ChannelScopes)
+        foreach (var scope in VM.ChannelScopes.Where(scope => scope.Enabled && scope.CanAddTask))
         {
             var row = new Grid { ColumnSpacing = 6 };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1752,7 +1752,6 @@ public sealed partial class MainWindow : Window
             var select = new Button
             {
                 Content = new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis },
-                IsEnabled = scope.CanAddTask,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
                 Background = new SolidColorBrush(Colors.Transparent),
@@ -1761,9 +1760,15 @@ public sealed partial class MainWindow : Window
             ToolTipService.SetToolTip(select, title);
             select.Click += (_, _) =>
             {
-                VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == scope.Id);
-                UpdateCurrentChannelButton();
+                var target = VM.ChannelScopes.FirstOrDefault(s => s.Enabled && s.CanAddTask &&
+                    string.Equals(s.Id, scope.Id, StringComparison.OrdinalIgnoreCase));
+                if (target is null) return;
+
+                if (ContentFrame.Content is Views.TasksPage) TryFlushAutoSave();
                 CurrentChannelFlyout.Hide();
+                VM.SelectedScope = target;
+                NavigateTo("tasks");
+                UpdateCurrentChannelButton();
             };
             row.Children.Add(select);
 
@@ -1779,7 +1784,8 @@ public sealed partial class MainWindow : Window
             Grid.SetColumn(action, 1);
             row.Children.Add(action);
 
-            var stop = new Button { Content = "停止", MinWidth = 56 };
+            var stop = new Button { MinWidth = 56 };
+            ApplyFlyoutRunButtonStyle(stop, StopButton, "停止", "\uE71A", iconSize: 9);
             AutomationProperties.SetName(stop, $"停止 {scope.Name}");
             stop.Click += (_, _) =>
             {
@@ -1793,7 +1799,9 @@ public sealed partial class MainWindow : Window
             CurrentChannelFlyoutPanel.Children.Add(row);
         }
 
-        var entries = EnumerateChannelMenuEntries();
+        var enabledScopeIds = _channelFlyoutControls.Select(controls => controls.Scope.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var entries = EnumerateChannelMenuEntries().Where(entry => enabledScopeIds.Contains(entry.Id)).ToList();
         if (_channelFlyoutControls.Count > 0) AddChannelFlyoutSeparator();
         foreach (var (id, name, _) in entries)
         {
@@ -1820,23 +1828,50 @@ public sealed partial class MainWindow : Window
         foreach (var (scope, action, stop) in _channelFlyoutControls)
         {
             var state = VM.GetChannelRunControls(scope.Id);
-            var label = state.Action switch
+            if (!Equals(action.Tag, state.Action))
             {
-                ChannelRunAction.Start => "开始",
-                ChannelRunAction.Pause => "暂停",
-                ChannelRunAction.Resume => "继续",
-                ChannelRunAction.Starting => "启动中",
-                _ => "停止中",
-            };
-            if (!Equals(action.Content, label))
-            {
-                action.Content = label;
+                var (toolbarButton, label, glyph) = state.Action switch
+                {
+                    ChannelRunAction.Start => (StartButton, "开始", "\uE768"),
+                    ChannelRunAction.Pause => (PauseButton, "暂停", "\uE769"),
+                    ChannelRunAction.Resume => (ResumeButton, "继续", "\uE768"),
+                    ChannelRunAction.Starting => (PauseButton, "启动中", "\uE768"),
+                    _ => (StopButton, "停止中", "\uE71A"),
+                };
+                ApplyFlyoutRunButtonStyle(action, toolbarButton, label, glyph,
+                    iconSize: toolbarButton == StopButton ? 9 : 10);
                 AutomationProperties.SetName(action, $"{label} {scope.Name}");
+                action.Tag = state.Action;
             }
-            action.IsEnabled = state.CanAct && (state.Action != ChannelRunAction.Start || scope.CanAddTask);
+            action.IsEnabled = state.CanAct && (state.Action != ChannelRunAction.Start || scope.Enabled);
             stop.Visibility = state.ShowStop ? Visibility.Visible : Visibility.Collapsed;
             stop.IsEnabled = state.CanStop;
         }
+    }
+
+    private void ApplyFlyoutRunButtonStyle(Button button, Button toolbarButton, string label, string glyph, double iconSize)
+    {
+        button.Style = toolbarButton.Style;
+        button.Height = toolbarButton.Height;
+        button.Padding = toolbarButton.Padding;
+        button.CornerRadius = toolbarButton.CornerRadius;
+
+        var icon = new FontIcon { Glyph = glyph, FontSize = iconSize };
+        if (toolbarButton == ResumeButton)
+        {
+            icon.Foreground = (Brush)Application.Current.Resources["YomoriUiAccentBrush"];
+        }
+
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        content.Children.Add(icon);
+        content.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            FontWeight = toolbarButton == StartButton ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        button.Content = content;
     }
 
     private void AddChannelFlyoutSeparator()
@@ -2391,6 +2426,12 @@ public sealed partial class MainWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnViewModelPropertyChanged(sender, e));
+            return;
+        }
+
         // 通道配置整体换过（ReloadChannels 会 raise Channels）→ 子菜单跟着重建
         if (e.PropertyName == nameof(MainViewModel.Channels))
         {
@@ -2400,14 +2441,6 @@ public sealed partial class MainWindow : Window
 
         if (e.PropertyName == nameof(MainViewModel.IsRunning))
         {
-            // IsRunning 理论上由 UI 线程改，但这条链上还接着托盘图标与计时器，
-            // 一旦将来有人从后台线程改它，碰控件/建计时器都会立刻炸 —— 先回 UI 线程再说。
-            if (!DispatcherQueue.HasThreadAccess)
-            {
-                DispatcherQueue.TryEnqueue(() => OnViewModelPropertyChanged(sender, e));
-                return;
-            }
-
             UpdateTrayState();
 
             if (VM.IsRunning && !_wasRunning)

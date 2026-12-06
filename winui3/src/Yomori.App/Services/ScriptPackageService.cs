@@ -120,7 +120,7 @@ internal static class ScriptPackageService
         // CDN 下载地址可能不带文件名。根据已校验的文件头选择现有安装流程。
         Span<byte> header = stackalloc byte[6];
         using var stream = File.OpenRead(verifiedPath);
-        var signature = header[..stream.ReadAtLeast(header, header.Length, false)];
+        var signature = header[..stream.ReadAtLeast(header, header.Length, throwIfEndOfStream: false)];
         var extension = signature switch
         {
             _ when signature.StartsWith(new byte[] { 0x50, 0x4b, 0x03, 0x04 }) => ".zip",
