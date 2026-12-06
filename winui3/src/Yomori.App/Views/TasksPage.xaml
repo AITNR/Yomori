@@ -1138,6 +1138,13 @@
                                     Click="OnBrowseSubtaskScript" />
                         </Grid>
 
+                        <StackPanel x:Name="SubtaskScreenshotPanel" Spacing="8" Visibility="Collapsed">
+                            <Button x:Name="SubtaskScreenshotButton" Content="截屏" Click="OnCaptureSubtaskScreenshot" />
+                            <TextBlock x:Name="SubtaskScreenshotStatus" TextWrapping="Wrap" />
+                            <Image x:Name="SubtaskScreenshotPreview" Stretch="Uniform" MaxHeight="320"
+                                   HorizontalAlignment="Left" AutomationProperties.Name="截图点击预览" />
+                        </StackPanel>
+
                         <StackPanel x:Name="SubtaskProfilePanel" Spacing="8" Visibility="Collapsed">
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>

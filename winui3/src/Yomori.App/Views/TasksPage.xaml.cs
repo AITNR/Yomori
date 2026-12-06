@@ -665,12 +665,12 @@ public sealed partial class TasksPage : Page
         var isScript = index == 3;
         SubtaskScriptPathRow.Visibility = isScript ? Visibility.Visible : Visibility.Collapsed;
         SubtaskArgsBox.Visibility = SubtaskScriptPathRow.Visibility;
-        SubtaskProfilePanel.Visibility = isScript ? Visibility.Collapsed : Visibility.Visible;
-        SubtaskImageEditorHost.Visibility = index is 0 or 1 ? Visibility.Visible : Visibility.Collapsed;
+        SubtaskProfilePanel.Visibility = index is 1 or 2 ? Visibility.Visible : Visibility.Collapsed;
+        SubtaskImageEditorHost.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
         SubtaskImageEditorHost.Content = null;
-        if (index is 0 or 1)
+        if (index == 1)
         {
-            var editor = BuildGuiImageEditor(annotated: index == 0, applyProfile: (source, path) =>
+            var editor = BuildGuiImageEditor(annotated: false, applyProfile: (source, path) =>
             {
                 if (!ReferenceEquals(_editingSubtaskDraft, draft)
                     || !ReferenceEquals(SubtaskImageEditorHost.Content, source))
@@ -693,6 +693,8 @@ public sealed partial class TasksPage : Page
             }
             CommitSubtaskEditor();
         }
+
+        UpdateSubtaskScreenshotPanel(index == 0 ? draft : null);
     }
 
     private async void OnBrowseSubtaskProfile(object sender, RoutedEventArgs e)
