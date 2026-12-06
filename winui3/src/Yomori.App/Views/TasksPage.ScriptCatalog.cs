@@ -460,23 +460,28 @@ public sealed partial class TasksPage
                 return;
             }
 
+            string? folder;
             if (update)
             {
+                folder = ScriptUpdateFolder(originalPath);
                 var updateDescription = mirror is not null
                     ? "将通过 Mirror 酱下载完整脚本包。压缩包会解压到独立目录，安装程序可手动运行。"
                     : package!.IsArchive
                     ? "新版将解压到独立目录并绑定到这条任务。原目录及脚本自身的配置会保留在原处。"
                     : "将下载上游安装程序。安装完成后可选择新目录。";
                 var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {availableVersion}",
-                    $"{installedText}\n{updateDescription}", closeText: "取消", primaryText: "下载");
+                    $"{installedText}\n{updateDescription}\n保存目录 · {folder}", closeText: "取消", primaryText: "下载");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (confirmation != ContentDialogResult.Primary) return;
             }
+            else
+            {
+                token.ThrowIfCancellationRequested();
+                ReportScriptTransfer("请选择保存目录…");
+                folder = await DialogHelper.PickFolderAsync();
+                await DialogHelper.ToUiThreadAsync(window);
+            }
 
-            token.ThrowIfCancellationRequested();
-            ReportScriptTransfer("请选择保存目录…");
-            var folder = await DialogHelper.PickFolderAsync();
-            await DialogHelper.ToUiThreadAsync(window);
             if (folder is null || !CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
             token.ThrowIfCancellationRequested();
 
@@ -542,8 +547,11 @@ public sealed partial class TasksPage
             {
                 var target = AvailableDownloadPath(folder, package.Name);
                 File.Move(download, target);
+                var installHint = update
+                    ? "请运行安装包。若安装位置有变化，可在第三列更换目录。"
+                    : "安装完成后在第三列选择脚本目录。";
                 var resultAction = await ShowScriptPackageDialogAsync("安装包已下载",
-                    $"安装完成后在第三列选择脚本目录。\n{target}", closeText: "关闭", primaryText: "打开保存目录");
+                    $"{installHint}\n{target}", closeText: "关闭", primaryText: "打开保存目录");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (resultAction == ContentDialogResult.Primary) VM.OpenDirectory(folder);
                 return;
@@ -612,6 +620,24 @@ public sealed partial class TasksPage
             _scriptTransferTask = null;
             if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
         }
+    }
+
+    private static string ScriptUpdateFolder(string scriptPath)
+    {
+        const string updatesFolderName = "YomoriScriptUpdates";
+        var path = Environment.ExpandEnvironmentVariables(scriptPath.Trim().Trim('"'));
+        if (!Path.IsPathFullyQualified(path) || Path.GetDirectoryName(path) is not { } entryFolder)
+            throw new IOException("无法根据当前脚本路径确定更新目录，请检查已配置的脚本路径。");
+
+        var entryDirectory = new DirectoryInfo(entryFolder);
+        // 入口可能在新版发布包的子目录内，后续更新仍使用同一个保存目录。
+        for (DirectoryInfo? directory = entryDirectory; directory is not null; directory = directory.Parent)
+        {
+            if (directory.Name.Equals(updatesFolderName, StringComparison.OrdinalIgnoreCase))
+                return directory.FullName;
+        }
+
+        return Path.Combine((entryDirectory.Parent ?? entryDirectory).FullName, updatesFolderName);
     }
 
     private static string AvailableDownloadPath(string folder, string name)
