@@ -17,6 +17,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
+    ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
+    ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
 };
 
@@ -100,9 +102,56 @@ static void TestClientModes()
     }
 }
 
+static void TestTaskConfigClone()
+{
+    var source = new TaskConfig { Name = "source" };
+    source.Subtasks.Add(new SubtaskConfig { Name = "child" });
+
+    var sourceNotifications = 0;
+    source.PropertyChanged += (_, _) => sourceNotifications++;
+
+    var clone = source.Clone();
+    Equal(0, sourceNotifications, "clone does not notify listeners attached to the source");
+    Assert(!ReferenceEquals(source.Subtasks, clone.Subtasks), "clone owns an independent subtask list");
+    Assert(!ReferenceEquals(source.Subtasks[0], clone.Subtasks[0]), "clone owns an independent subtask object");
+
+    clone.Name = "clone";
+    clone.Subtasks[0].Name = "clone child";
+    Equal(0, sourceNotifications, "editing the clone does not notify source listeners");
+    Equal("child", source.Subtasks[0].Name, "editing the cloned subtask leaves source data unchanged");
+
+    source.Name = "updated source";
+    Assert(sourceNotifications > 0, "source listeners remain attached to the source");
+}
+
 static void AssertMode(bool condition, string message)
 {
     if (!condition) throw new InvalidOperationException(message);
+}
+
+static void TestCatalogTaskPlanning()
+{
+    var pending = new TaskConfig { Name = "BetterGI", ScriptProjectId = "bgi", Order = 1, ChannelId = "remote" };
+    var json = System.Text.Json.JsonSerializer.Serialize(pending);
+    var task = System.Text.Json.JsonSerializer.Deserialize<TaskConfig>(json)!;
+    Equal("bgi", task.ScriptProjectId!, "selected project persists without a path");
+    Equal("待配置", task.BadgeText, "pending task is labeled in the queue");
+    var legacy = System.Text.Json.JsonSerializer.Deserialize<TaskConfig>("{}");
+    Assert(legacy is { IsPendingScriptSetup: false }, "legacy tasks retain their previous behavior");
+
+    var channel = new RdpChannel { Id = "remote", User = "tester", Enabled = true };
+    var finish = TaskConfig.CreateFinish(channel.Id, 2);
+    var tasks = new[] { task, finish };
+    var pendingPlan = RdpChannelPlanner.Plan(tasks, new[] { channel }, rdpEnabled: true);
+    Equal(0, pendingPlan.ToLaunch.Count, "a pending task and finish alone do not start the channel");
+    Assert(pendingPlan.Skipped.Single().Tasks.SequenceEqual(tasks), "pending task and finish appear in the skip report");
+    Equal(2, pendingPlan.EnabledTaskCount, "skipped finish still counts as enabled");
+    Equal(0, RdpChannelPlanner.Plan(tasks, null, rdpEnabled: false).LocalTasks.Count,
+        "pending and finish alone do not run in local mode");
+
+    task.ScriptPath = @"C:\Scripts\BetterGI.exe";
+    var readyPlan = RdpChannelPlanner.Plan(tasks, new[] { channel }, rdpEnabled: true);
+    Assert(readyPlan.ToLaunch.Single().Tasks.SequenceEqual(tasks), "binding the entry restores queue order and finish");
 }
 
 static async Task TestRunAsyncIsIdempotent()

@@ -23,6 +23,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\MonitorSpec.cs" Link="Production\Models\MonitorSpec.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpModels.cs" Link="Production\Models\RdpModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannel.cs" Link="Production\Models\RdpChannel.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpChannelPlanner.cs" Link="Production\Models\RdpChannelPlanner.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannelPaths.cs" Link="Production\Models\RdpChannelPaths.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\WindowConfig.cs" Link="Production\Models\WindowConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExportOptions.cs" Link="Production\Models\ExportOptions.cs" />

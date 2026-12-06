@@ -193,10 +193,7 @@
                         </DropDownButton.Content>
                         <DropDownButton.Flyout>
                             <MenuFlyout Placement="BottomEdgeAlignedLeft">
-                                <MenuFlyoutItem Text="脚本" Click="OnAddScriptTaskClick">
-                                    <MenuFlyoutItem.KeyboardAccelerators>
-                                        <KeyboardAccelerator Key="N" Modifiers="Control" />
-                                    </MenuFlyoutItem.KeyboardAccelerators>
+                                <MenuFlyoutItem Text="添加脚本…" Click="OnAddScriptTaskClick" KeyboardAcceleratorTextOverride="Ctrl+N">
                                     <ToolTipService.ToolTip>
                                         <ToolTip Content="启动外部程序，按完成判断等待结束" />
                                     </ToolTipService.ToolTip>
@@ -664,7 +661,29 @@
                             <StackPanel Spacing="12">
                                 <TextBox x:Name="TaskNameBox" Header="游戏 / 脚本名称" Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
 
-                                <Grid ColumnSpacing="8">
+                                <Border x:Name="ScriptSummaryCard" Padding="12" Visibility="Collapsed"
+                                        Style="{StaticResource YomoriCardStyle}">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="ScriptProjectName" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="ScriptProjectMeta" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <TextBlock x:Name="ScriptDirectoryText" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <Button x:Name="ScriptFolderButton" Content="选择目录" Click="OnChooseScriptDirectory" />
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button x:Name="ScriptDownloadButton" Content="下载"
+                                                    Style="{StaticResource AccentButtonStyle}" Click="OnDownloadScript" />
+                                            <Button x:Name="ScriptUpdateButton" Content="检查更新" Click="OnUpdateScript" />
+                                        </StackPanel>
+                                        <ProgressBar x:Name="ScriptTransferProgress" Visibility="Collapsed" />
+                                        <TextBlock x:Name="ScriptTransferStatus" FontSize="12" TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Polite" />
+                                        <Button x:Name="CancelScriptTransferButton" Content="取消下载" Visibility="Collapsed"
+                                                Click="OnCancelScriptTransfer" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Grid x:Name="LegacyScriptPathRow" ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />

@@ -824,6 +824,7 @@ public sealed class MainViewModel : ObservableObject
             if (SetProperty(ref _isRunning, value))
             {
                 OnPropertyChanged(nameof(CanEdit));
+                OnPropertyChanged(nameof(CanAddTaskToScope));
                 OnPropertyChanged(nameof(CanStart));
                 OnPropertyChanged(nameof(CanPause));
                 OnPropertyChanged(nameof(CanStop));
@@ -1199,10 +1200,10 @@ public sealed class MainViewModel : ObservableObject
     /// P0-C1：按当前选中项的位置新建任务（脚本 / 等待）。
     /// 有选中项 → 插到它下方（选中的是子任务时插到其父任务之后）；无选中 → 队列末尾。
     /// </summary>
-    public TaskConfig? AddTaskRelativeToSelection(string kind)
+    public TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false)
     {
         var scope = _selectedScope;
-        if (scope is null || !scope.CanAddTask)
+        if (scope is null || !scope.CanAddTask || !CanEdit)
         {
             return null;
         }
@@ -1212,7 +1213,8 @@ public sealed class MainViewModel : ObservableObject
         {
             Enabled = true,
             TaskKind = normalized,
-            Name = normalized == TaskKinds.Wait ? $"新等待{Tasks.Count + 1}" : $"新任务{Tasks.Count + 1}",
+            Name = project?.Name ?? (normalized == TaskKinds.Wait ? $"新等待{Tasks.Count + 1}" : $"新任务{Tasks.Count + 1}"),
+            ScriptProjectId = project?.Id,
             ScriptPath = string.Empty,
             Order = Tasks.Count + 1,
             TimeoutMinutes = 30,
@@ -1223,7 +1225,7 @@ public sealed class MainViewModel : ObservableObject
         };
 
         var insertAt = Tasks.Count;
-        if (SelectedTask is { } anchor
+        if (!append && SelectedTask is { } anchor
             && string.Equals(TaskScopePlanner.NormalizeId(anchor.ChannelId), scope.Id, StringComparison.OrdinalIgnoreCase))
         {
             var anchorIndex = Tasks.IndexOf(anchor);
@@ -3744,7 +3746,7 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>详情卡顶部那行"所属：X"。x:Bind 走不了 null 属性链，所以在 VM 里算好。</summary>
     public string ScopeOwnerText => SelectedScope is null ? "－" : SelectedScope.Name;
 
-    public bool CanAddTaskToScope => SelectedScope is { CanAddTask: true };
+    public bool CanAddTaskToScope => CanEdit && SelectedScope is { CanAddTask: true };
 
     /// <summary>
     /// 当前通道的任务 —— 是 <see cref="Tasks"/> 的**派生视图**。
@@ -7894,7 +7896,12 @@ public sealed class MainViewModel : ObservableObject
     public async Task ConnectAndRunAsync()
     {
         var channel = ChannelFromSettings();
-        var tasks = Tasks.Where(t => t.Enabled).ToList();
+        var plan = RdpChannelPlanner.Plan(Tasks, null, rdpEnabled: false);
+        foreach (var skipped in plan.Skipped)
+        {
+            AppendLog($"[任务] {skipped.Describe()}");
+        }
+        var tasks = plan.LocalTasks;
 
         if (!ValidateChannel(channel, tasks))
         {
@@ -8313,9 +8320,24 @@ public sealed class MainViewModel : ObservableObject
             preConnected = true;
         }
 
+        List<TaskConfig> commandTasks;
+        try
+        {
+            commandTasks = tasks.Select(t => t.Clone()).ToList();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[通道：{tag}] ✗ 任务配置准备失败，未下发指令：{ex.GetType().Name}: {ex.Message}");
+            session.SetStatusText("任务配置准备失败");
+            MirrorSessionIfActive(session);
+            session.MarkCompletionReported();
+            FinishRunPart();
+            return;
+        }
+
         var command = new RdpCommand
         {
-            Tasks = tasks.Select(t => (TaskConfig)t.Clone()).ToList(),
+            Tasks = commandTasks,
             ShutdownAfterDone = Config.ShutdownAfterDone,
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,

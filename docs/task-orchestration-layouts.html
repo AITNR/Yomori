@@ -1,0 +1,352 @@
+
+<style>
+.yomori-demo {
+  color-scheme: dark;
+  --ink: #edf2fa;
+  --soft: #b7c3d5;
+  --line: #ffffff27;
+  --accent: #62c9f3;
+  --accent-fill: #48bde9;
+  --panel: #151e2de8;
+  --row: #263345;
+  --warn: #ffe198;
+  --ready: #a4ead2;
+  font: 13px/1.45 "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+  color: var(--ink);
+}
+.yomori-demo *, .yomori-demo *::before, .yomori-demo *::after { box-sizing: border-box; }
+[data-variant][hidden], .yomori-demo [hidden] { display: none !important; }
+.yomori-demo h2, .yomori-demo h3, .yomori-demo p { margin: 0; }
+.yomori-demo h2 { font-size: 15px; font-weight: 650; }
+.yomori-demo h3 { font-size: 13px; font-weight: 650; }
+.yomori-demo :is(button,input) { font: inherit; color: inherit; }
+.yomori-demo button { cursor: pointer; }
+.yomori-demo button:disabled { opacity: .43; cursor: default; }
+.yomori-demo :is(button,input,summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.yomori-demo .y-window { position: relative; overflow: hidden; border-radius: 12px; background: linear-gradient(110deg,#0b1424ed,#101c31b5 56%,#0b1424de), url("../assets/home_banners/希儿1.jpg") 52% 43%/cover, #111b29; }
+.yomori-demo .y-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; background: #0e1624; border-bottom: 1px solid var(--line); }
+.yomori-demo .y-brand, .yomori-demo .y-identity { display: flex; align-items: center; gap: 9px; }
+.yomori-demo .y-brand-icon, .yomori-demo .y-mark { display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 8px; background: #315578; color: #e6f4ff; font-weight: 650; }
+.yomori-demo .y-brand-icon { width: 25px; height: 25px; border-radius: 50%; }
+.yomori-demo .y-scope-label { color: var(--soft); }
+.yomori-demo .y-body { display: grid; grid-template-columns: 39px minmax(0, 1fr); }
+.yomori-demo .y-rail { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 13px 3px; border-right: 1px solid var(--line); background: #0d1623; color: var(--soft); }
+.yomori-demo .y-rail span { display: grid; width: 30px; height: 31px; place-items: center; border-radius: 6px; font-size: 17px; }
+.yomori-demo .y-rail .current { background: #213e56; color: var(--accent); box-shadow: inset 2px 0 var(--accent); }
+.yomori-demo .y-columns { display: grid; grid-template-columns: minmax(100px,.68fr) minmax(154px,1fr) minmax(242px,1.58fr); gap: 9px; padding: 13px 12px; min-width: 0; }
+.yomori-demo .y-column { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.yomori-demo .y-heading { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 34px; }
+.yomori-demo .y-panel { flex: 1; min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.yomori-demo .y-scope, .yomori-demo .y-task, .yomori-demo .y-fixed, .yomori-demo .y-option { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--row); text-align: left; }
+.yomori-demo .y-scope + .y-scope { margin-top: 6px; }
+.yomori-demo :is(.y-task,.y-scope,.y-option)[aria-pressed="true"] { background: #254661; border-color: #62c9f3a5; box-shadow: inset 3px 0 var(--accent); }
+.yomori-demo .y-count { margin: 2px 0 8px; }
+.yomori-demo .y-queue, .yomori-demo .y-results { display: grid; gap: 6px; }
+.yomori-demo .y-task { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px; align-items: center; }
+.yomori-demo .y-name { font-weight: 650; overflow-wrap: anywhere; }
+.yomori-demo .y-small { display: block; color: var(--soft); font-size: 11px; }
+.yomori-demo .y-status { width: max-content; padding: 2px 6px; border-radius: 5px; background: #57798829; color: var(--ready); font-size: 11px; }
+.yomori-demo .y-status.pending { background: #c099341f; color: var(--warn); }
+.yomori-demo .y-fixed { display: flex; justify-content: space-between; gap: 4px; background: #1c2736; }
+.yomori-demo .y-owner, .yomori-demo .y-card-title { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 5px; }
+.yomori-demo .y-card { margin-top: 9px; border-radius: 8px; border: 1px solid var(--line); padding: 11px; background: #202c3de8; }
+.yomori-demo .y-card-title { margin-bottom: 10px; }
+.yomori-demo .y-path, .yomori-demo .y-input { display: block; width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #141d2a; padding: 7px 9px; overflow-wrap: anywhere; }
+.yomori-demo .y-path { color: var(--soft); }
+.yomori-demo .y-input { min-width: 0; }
+.yomori-demo .y-field { display: grid; gap: 4px; margin-top: 9px; min-width: 0; }
+.yomori-demo .y-btn { padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: #303e50; white-space: nowrap; }
+.yomori-demo .y-btn:not(:disabled):hover { filter: brightness(1.13); }
+.yomori-demo .y-btn.primary { background: var(--accent-fill); color: #0b2433; border-color: #86dbf5; font-weight: 650; }
+.yomori-demo .y-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.yomori-demo .y-feedback { min-height: 17px; margin-top: 8px; }
+.yomori-demo .y-operation { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
+.yomori-demo .y-operation:first-of-type { margin-top: 9px; }
+.yomori-demo .y-operation > div { flex: 1; min-width: 100px; }
+.yomori-demo .y-card summary { cursor: pointer; font-weight: 650; }
+.yomori-demo .y-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; border-bottom: 1px solid var(--line); }
+.yomori-demo .y-tab { padding: 7px 10px; border: 0; border-bottom: 2px solid transparent; background: transparent; }
+.yomori-demo .y-tab[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.yomori-demo .y-demo-label { display: block; text-align: right; padding: 2px 14px 9px; }
+.yomori-demo .y-dialog { width: min(520px, calc(100% - 24px)); padding: 0; border: 1px solid #536278; border-radius: 12px; background: #1d2838; color: var(--ink); box-shadow: 0 15px 50px #0008; }
+.yomori-demo .y-dialog::backdrop { background: #050910bb; }
+.yomori-demo .y-dialog header, .yomori-demo .y-dialog footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; padding: 12px 14px; }
+.yomori-demo .y-dialog header { border-bottom: 1px solid var(--line); }
+.yomori-demo .y-dialog footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.yomori-demo .y-picker-body { display: grid; gap: 7px; padding: 12px 14px; }
+.yomori-demo .y-results { max-height: 245px; overflow-y: auto; padding: 2px 4px 2px 2px; }
+.yomori-demo .y-option { display: flex; align-items: center; gap: 8px; }
+.yomori-demo .y-operation .y-small { overflow-wrap: anywhere; }
+.yomori-demo .y-version { color: var(--soft); font-size: 11px; overflow-wrap: anywhere; }
+@media (min-width: 690px) { .yomori-demo .y-columns { min-height: 478px; } }
+@media (max-width: 689px) {
+  .yomori-demo .y-columns { grid-template-columns: minmax(98px,.7fr) minmax(0,1fr); }
+  .yomori-demo .y-detail { grid-column: 1/-1; }
+}
+@media (max-width: 410px) {
+  .yomori-demo .y-body { grid-template-columns: minmax(0,1fr); }
+  .yomori-demo .y-rail { display: none; }
+  .yomori-demo .y-columns { padding: 9px; gap: 7px; }
+  .yomori-demo .y-heading { flex-wrap: wrap; }
+  .yomori-demo .y-task { grid-template-columns: 1fr; }
+}
+@media (pointer: coarse) { .yomori-demo :is(.y-btn,.y-tab,.y-input) { min-height: 44px; } }
+</style>
+<div id="yomori-variant-carousel" class="viz-carousel" aria-label="任务编排设计方案" data-previous-label="上一个布局" data-next-label="下一个布局">
+  <section class="yomori-demo" data-variant="集中操作" aria-label="集中操作"></section>
+  <section class="yomori-demo" data-variant="分行操作" aria-label="分行操作" hidden></section>
+  <section class="yomori-demo" data-variant="管理与运行分页" aria-label="管理与运行分页" hidden></section>
+</div>
+<template id="yomori-screen">
+  <div class="y-window">
+    <header class="y-top">
+      <div class="y-brand"><b class="y-brand-icon" aria-hidden="true">Y</b><strong>Yomori</strong><span>任务编排</span></div>
+      <span class="y-scope-label" data-active-scope></span>
+    </header>
+    <div class="y-body">
+      <div class="y-rail" aria-hidden="true"><span>⌂</span><span>▣</span><span class="current">☷</span><span>▤</span><span>⚙</span></div>
+      <div class="y-columns">
+        <section class="y-column" aria-label="选通道">
+          <div class="y-heading"><h2>选通道</h2></div>
+          <div class="y-panel" data-scopes></div>
+        </section>
+        <section class="y-column" aria-label="排队列">
+          <div class="y-heading"><h2>排队列</h2><button class="y-btn primary" data-open>＋ 添加脚本</button></div>
+          <div class="y-panel">
+            <div class="y-small y-count" data-count></div>
+            <div class="y-queue" data-queue></div>
+          </div>
+        </section>
+        <section class="y-column y-detail" aria-label="参数配置">
+          <div class="y-heading"><h2>参数配置</h2></div>
+          <div class="y-panel">
+            <div class="y-owner"><strong data-owner></strong><span class="y-small">✓ 自动保存</span></div>
+            <div data-details></div>
+            <p class="y-small y-feedback" role="status" data-feedback></p>
+          </div>
+        </section>
+      </div>
+    </div>
+    <span class="y-small y-demo-label">交互预览 · 目录和下载使用演示数据</span>
+    <dialog class="y-dialog" aria-label="选择脚本" data-picker>
+      <header><h2>选择脚本</h2></header>
+      <div class="y-picker-body">
+        <label class="y-field">搜索脚本<input class="y-input" data-search type="search" placeholder="游戏、脚本或框架" autocomplete="off"></label>
+        <div class="y-small" role="status" data-result-count></div>
+        <div class="y-results" data-results></div>
+      </div>
+      <footer><button class="y-btn" data-close>取消</button><button class="y-btn primary" data-confirm disabled>选择并加入队列</button></footer>
+    </dialog>
+    <dialog class="y-dialog" aria-label="选择目录" data-folder-picker>
+      <form data-folder-form>
+        <header><h2>选择脚本目录</h2></header>
+        <div class="y-picker-body"><label class="y-field">本地目录<input class="y-input" data-folder required></label></div>
+        <footer><button class="y-btn" type="button" data-cancel-folder>取消</button><button class="y-btn primary" type="submit">使用该目录</button></footer>
+      </form>
+    </dialog>
+  </div>
+</template>
+
+<script>
+(() => {
+  const projects = [["m7a","三月七小助手","崩坏：星穹铁道","独立项目","March7th Launcher.exe","main -e","logs\\20??-??-??.log",true],["bgi","BetterGI","原神","独立项目","BetterGI.exe","startOneDragon","log\\better-genshin-impact*.log",true],["zzz","绝区零 一条龙","绝区零","独立项目","OneDragon-Launcher.exe","-o -c",".log\\log.txt",true],["sra","SRA（StarRailAssistant）","崩坏：星穹铁道","独立项目","SRA.exe","","log\\SRA*.log",false],["maa","MAA","明日方舟","独立项目","MAA.exe","","debug\\asst.log",true],["man","火影忍者手游MAA","火影忍者手游","MaaFramework","MaaAutoNaruto_cli.exe","","debug\\maafw.log",false],["maaend","MaaEnd","终末地","MaaFramework","MaaEnd.exe","","debug\\maafw.log",true],["m9a","M9A","重返未来：1999","MaaFramework · MFAAvalonia","M9A.exe","","debug\\maafw.log",true],["maayuan","MaaYuan","代号鸢 / 如鸢","MaaFramework · MFAAvalonia","MaaYuan.exe","","debug\\maafw.log",false],["maayys","MaaYYs","阴阳师","MaaFramework · MXU","MaaYYs.exe","","debug\\maafw.log",false],["maabd2","MaaBD2","棕色尘埃2","MaaFramework · MFAAvalonia","MaaBD2.exe","","debug\\maafw.log",false],["maafgo","MaaFgo","FGO","MaaFramework · MFAAvalonia","MaaFgo.exe","","debug\\maafw.log",false],["matr","MATR","刀剑乱舞","MaaFramework · MFAAvalonia","MATR.exe","","debug\\maafw.log",false],["maabbb","识宝小助手","崩坏3","MaaFramework · MFW","mab.exe","","debug\\maafw.log",false],["maapvz","MaaPVZ","植物大战僵尸2","MaaFramework · MFAAvalonia","MaaPVZ.exe","","debug\\maafw.log",false],["maaadr","MaaADr","龙脉R","MaaFramework · MFAAvalonia","MaaADr.exe","","debug\\maafw.log",false],["ssah","MaaStellaSora","星塔旅人","MaaFramework · MFAAvalonia","MaaStellaSora.exe","","debug\\maafw.log",false],["mabrowndust2","Maa-Assistant-Browndust2","棕色尘埃2","MaaFramework · MXU","MaaBd2.exe","","debug\\maafw.log",false],["maagf2","MaaGF2Exilium","少女前线2：追放","MaaFramework · MFAAvalonia","MaaGF2Exilium.exe","","debug\\maafw.log",false],["maagb","MaaGumballs","不思议迷宫","MaaFramework · MFAAvalonia","MaaGumballs.exe","","debug\\maafw.log",false],["maakes","Maa_KES","卡厄思梦境","MaaFramework · MFAAvalonia","Maa_KES.exe","","debug\\maafw.log",false],["maalysk","MaaLYSK","恋与深空","MaaFramework · MFAAvalonia","MaaLYSK.exe","","debug\\maafw.log",false],["maagakumasu","MaaGakumasu","学园偶像大师","MaaFramework · MFAAvalonia","MaaGakumasu.exe","","debug\\maafw.log",false],["mbcctools","MBCCtools","无期迷途","MaaFramework · MFAAvalonia","MBCCtools.exe","","debug\\maafw.log",false],["mcca","MCCA","交错战线","MaaFramework · MFAAvalonia","MCCA.exe","","debug\\maafw.log",false],["mra","MRA（战舰少女R）","战舰少女R","MaaFramework · MFAAvalonia","MRA.exe","","debug\\maafw.log",false],["maamhxy","Maa_MHXY_MG","梦幻西游手游","MaaFramework · MFAAvalonia","Maa_MHXY_MG.exe","","debug\\maafw.log",false],["maatree","MAATree","悠久之树","MaaFramework · MFAAvalonia","MAATree.exe","","debug\\maafw.log",false],["slimeim","SLIMEIM_Maa","魔王与龙的建国谭","MaaFramework · MFAAvalonia","SLIMEIM_Maa.exe","","debug\\maafw.log",false],["mr3a","MR3A","忍者必须死3","MaaFramework · MFAAvalonia","MR3A.exe","","debug\\maafw.log",false],["maadudul","MaaDuDuL","嘟嘟脸恶作剧","MaaFramework · MFAAvalonia","MaaDuDuL.exe","","debug\\maafw.log",false],["maahbr","Maa-HBR","炽焰天穹","MaaFramework · MFAAvalonia","Maa-HBR.exe","","debug\\maafw.log",false],["mmleo","MMleo","偶像梦幻祭2","MaaFramework · MFAAvalonia","MMleo.exe","","debug\\maafw.log",false],["maasnowbreak","MAA_SnowBreak","尘白禁区","MaaFramework · MFW","MAA_SnowBreak.exe","","debug\\maafw.log",false],["mccframework","MCC_Framework","交错战线（开发中）","MaaFramework · MFAAvalonia","MCC_Framework.exe","","debug\\maafw.log",false],["maakedr","MaaKEDR","雪松","MaaFramework · MFAAvalonia","MaaKEDR.exe","","debug\\maafw.log",false],["maaresonance","MaaResonance","雷索纳斯","MaaFramework · MFAAvalonia","MaaResonance.exe","","debug\\maafw.log",false],["maaash","MaaAshEchoes","白荆回廊","MaaFramework · MFAAvalonia","MaaAshEchoes.exe","","debug\\maafw.log",false],["maawoa","MaaWoA","机场世界","MaaFramework · MFAAvalonia","MaaWoA.exe","","debug\\maafw.log",false],["maadxcb3","MaaDxcb3","地下城堡3","MaaFramework · MFAAvalonia","MaaDxcb3.exe","","debug\\maafw.log",false],["maaqnzl","MaaQNZL","千年之旅","MaaFramework · MFAAvalonia","MaaQNZL.exe","","debug\\maafw.log",false],["maanikki","MaaShiningNikki","闪耀暖暖","MaaFramework · MFAAvalonia","MaaShiningNikki.exe","","debug\\maafw.log",false],["maasr","MaaStarResonance","星痕共鸣","MaaFramework · MFAAvalonia","MaaStarResonance.exe","","debug\\maafw.log",false],["maavc","MaaVillageConquest","村长征战团","MaaFramework · MFAAvalonia","MaaVillageConquest.exe","","debug\\maafw.log",false],["maagc","MaaGC（诸神皇冠）","诸神皇冠","MaaFramework · MFAAvalonia","maagc.exe","","debug\\maafw.log",false],["maash","MaaSH","时空中的绘旅人","MaaFramework · MFAAvalonia","MaaSH.exe","","debug\\maafw.log",false],["baah","BAAH 爱丽丝助手","碧蓝档案","MaaFramework · MFAAvalonia","BAAH.exe","","debug\\maafw.log",false],["okww","鸣潮 ok-ww","鸣潮","ok-script","ok-ww.exe","-t 1 -e","logs\\*.log",true],["okgi","原神 ok-gi","原神","ok-script","ok-gi.exe","-t 1 -e","logs\\*.log",false],["okgf2","少前2 ok-gf2","少女前线2：追放","ok-script","ok-gf2.exe","-t 1 -e","logs\\*.log",true],["oknte","异环 ok-nte","异环","ok-script","ok-nte.exe","-t 1 -e","logs\\*.log",true],["okef","终末地 ok-ef","终末地","ok-script","ok-ef.exe","-t 1 -e","logs\\*.log",true],["okkes","ok-kes","卡厄思梦境","ok-script","ok-kes.exe","-t 1 -e","logs\\*.log",true],["okonmyoji","ok-Onmyoji","阴阳师","ok-script","ok-Onmyoji.exe","-t 1 -e","logs\\ok-script*.log",true],["oketheria","ok-er（伊瑟）","伊瑟","ok-script","ok-etheria.exe","-t 1 -e","logs\\*.log",true]].map(([id, name, game, framework, executable, args, log, downloadable]) => ({
+    id, name, game, framework, executable, args, log, downloadable,
+  })).sort((a, b) => a.game.localeCompare(b.game, 'zh-Hans') || a.name.localeCompare(b.name, 'zh-Hans'));
+  const byId = new Map(projects.map(project => [project.id, project]));
+  const queues = [[], [task('bgi', true), task('okww')], [task('maa', true)]];
+  const scopes = ['本地执行', 'zdh', 'bh3'];
+  const selection = [0, 1, 0];
+  let scope = 1;
+  const carousel = document.getElementById('yomori-variant-carousel');
+  const template = document.getElementById('yomori-screen');
+
+  function task(id, ready = false) {
+    const project = byId.get(id);
+    return { project, args: project.args, path: ready ? 'D:\\MirrorScripts\\' + id : '', version: '', update: false };
+  }
+
+  function escapeText(text) {
+    return String(text).replace(/[&<>"']/g, character => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[character]));
+  }
+
+  function render(screen) {
+    const { find, variant, tab } = screen;
+    const queue = queues[scope];
+    const selected = selection[scope];
+    const current = queue[selected];
+    find('active-scope').textContent = scopes[scope];
+    find('owner').textContent = '所属 · ' + scopes[scope];
+    find('scopes').innerHTML = scopes.map((label, index) => {
+      const subtitle = index === 0 ? '当前 Windows 账户' : 'RDP 通道';
+      return '<button class="y-scope" data-scope="' + index + '" aria-pressed="' + (index === scope) + '"><strong>' + label + '</strong><span class="y-small">' + subtitle + '</span><span class="y-small">' + queues[index].length + ' 个脚本</span></button>';
+    }).join('');
+    find('count').textContent = queue.length + ' 个脚本';
+    find('queue').innerHTML = queue.map((item, index) => {
+      const status = item.path ? '就绪' : '待配置';
+      return '<button class="y-task" data-task="' + index + '" aria-pressed="' + (index === selected) + '"><span><span class="y-name">' + escapeText(item.project.name) + '</span><span class="y-small">' + escapeText(item.project.framework) + '</span></span><span class="y-status ' + (item.path ? '' : 'pending') + '">' + status + '</span></button>';
+    }).join('') + (scope === 0 ? '' : '<div class="y-fixed"><span>通道收尾</span><span class="y-small">固定</span></div>');
+    if (!current) {
+      find('details').innerHTML = '<div class="y-card y-small">添加脚本后可配置目录和运行参数。</div>';
+      return;
+    }
+
+    const project = current.project;
+    const path = '<div class="y-path">' + escapeText(current.path || '尚未配置脚本目录') + '</div>';
+    const version = current.update ? '发现新版 · v2.1.0' : current.version || '版本尚未检查';
+    const status = current.path ? '就绪' : '待配置';
+    const identity = '<div class="y-identity"><span class="y-mark" aria-hidden="true">' + escapeText(project.game.slice(0, 1)) + '</span><div><div class="y-name">' + escapeText(project.name) + '</div><div class="y-small">' + escapeText(project.framework) + '</div></div></div>';
+    const header = '<div class="y-card-title">' + identity + '<span class="y-status ' + (current.path ? '' : 'pending') + '">' + status + '</span></div>';
+    const folder = '<button class="y-btn" data-action="folder">' + (current.path ? '更换目录' : '选择目录') + '</button>';
+    const download = '<button class="y-btn' + (!current.path && project.downloadable ? ' primary' : '') + '" data-action="download">' + (project.downloadable ? '下载' : '打开下载页') + '</button>';
+    const updateLabel = project.downloadable ? (current.update ? '更新到新版' : '检查更新') : '查看发布页';
+    const update = '<button class="y-btn" data-action="update"' + (current.path ? '' : ' disabled') + '>' + updateLabel + '</button>';
+    const folderField = '<div class="y-field">脚本目录' + path + '</div>';
+    const actions = '<div class="y-actions">' + folder + download + update + '</div>';
+    const launch = '<div class="y-field">启动入口<div class="y-path">' + escapeText(project.executable || '随项目安装位置确定') + '</div></div>' +
+      '<label class="y-field">启动参数<input class="y-input" data-args value="' + escapeText(current.args) + '" placeholder="可填写启动参数"></label>' +
+      '<div class="y-field">推荐日志<div class="y-path">' + escapeText(project.log || '待配置') + '</div></div>';
+    const versionMark = '<div class="y-field y-version">' + escapeText(version) + '</div>';
+
+    if (variant === 0) {
+      find('details').innerHTML = '<section class="y-card" aria-label="脚本管理">' + header + folderField + actions + versionMark + '</section>' +
+        '<section class="y-card"><h3>启动与日志</h3>' + launch + '</section>';
+    } else if (variant === 1) {
+      const row = (label, detail, action) => '<div class="y-operation"><div><strong>' + label + '</strong><span class="y-small">' + detail + '</span></div>' + action + '</div>';
+      find('details').innerHTML = '<section class="y-card" aria-label="脚本管理">' + header +
+        row('脚本目录', escapeText(current.path || '尚未配置'), folder) +
+        row('下载', project.downloadable ? 'GitHub Releases' : '项目下载页', download) +
+        row('版本', escapeText(version), update) + '</section>' +
+        '<details class="y-card"' + (screen.expanded ? ' open' : '') + '><summary>启动与日志</summary>' + launch + '</details>';
+    } else {
+      const tabs = '<div class="y-tabs" role="group" aria-label="配置区域"><button class="y-tab" data-tab="manage" aria-pressed="' + (tab === 'manage') + '">脚本管理</button><button class="y-tab" data-tab="run" aria-pressed="' + (tab === 'run') + '">启动与日志</button></div>';
+      find('details').innerHTML = '<section class="y-card" aria-label="脚本配置">' + header + tabs +
+        (tab === 'manage' ? folderField + actions + versionMark : launch) + '</section>';
+    }
+  }
+
+  function filter(screen) {
+    const { find, chosen } = screen;
+    const words = find('search').value.toLowerCase().trim().split(/\s+/);
+    const results = projects.filter(project => {
+      const text = [project.name, project.game, project.framework, project.id, project.executable].join(' ').toLowerCase();
+      return words.every(word => text.includes(word));
+    });
+    if (!results.some(project => project.id === chosen)) screen.chosen = null;
+    find('confirm').disabled = !screen.chosen;
+    find('result-count').textContent = results.length ? results.length + ' 个已适配脚本' : '没有找到匹配的脚本';
+    find('results').innerHTML = results.map(project => '<button class="y-option" data-project="' + escapeText(project.id) + '" aria-pressed="' + (project.id === screen.chosen) + '"><span class="y-mark" aria-hidden="true">' + escapeText(project.game.slice(0, 1)) + '</span><span><span class="y-name">' + escapeText(project.name) + '</span><span class="y-small">' + escapeText(project.game + ' · ' + project.framework) + '</span></span></button>').join('');
+  }
+
+  const screens = Array.from(carousel.children, (root, variant) => {
+    root.append(template.content.cloneNode(true));
+    return { root, variant, find: key => root.querySelector('[data-' + key + ']'), tab: 'manage', chosen: null, expanded: false };
+  });
+  function refresh(message = '') {
+    for (const screen of screens) {
+      render(screen);
+      screen.find('feedback').textContent = message;
+    }
+  }
+  function showManager() {
+    for (const screen of screens) screen.tab = 'manage';
+  }
+
+  for (const screen of screens) {
+    const { root, find } = screen;
+    const picker = find('picker');
+    const folderPicker = find('folder-picker');
+    let folderTask;
+    root.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      const current = queues[scope][selection[scope]];
+      if (button.hasAttribute('data-open')) {
+        screen.chosen = null;
+        find('search').value = '';
+        filter(screen);
+        picker.showModal();
+        find('search').focus();
+      } else if (button.hasAttribute('data-close')) {
+        picker.close();
+      } else if (button.dataset.project) {
+        screen.chosen = button.dataset.project;
+        for (const option of find('results').children) option.setAttribute('aria-pressed', String(option === button));
+        find('confirm').disabled = false;
+      } else if (button.hasAttribute('data-confirm') && screen.chosen) {
+        selection[scope] = queues[scope].push(task(screen.chosen)) - 1;
+        showManager();
+        picker.close();
+        refresh('已加入队列 · 待配置');
+        find('queue').querySelector('[aria-pressed="true"]')?.focus();
+      } else if (button.dataset.scope !== undefined) {
+        scope = Number(button.dataset.scope);
+        showManager();
+        refresh();
+        find('scopes').querySelector('[aria-pressed="true"]').focus();
+      } else if (button.dataset.task !== undefined) {
+        selection[scope] = Number(button.dataset.task);
+        refresh();
+        find('queue').querySelector('[aria-pressed="true"]').focus();
+      } else if (button.dataset.tab) {
+        screen.tab = button.dataset.tab;
+        render(screen);
+        find('details').querySelector('.y-tab[aria-pressed="true"]').focus();
+      } else if (button.hasAttribute('data-cancel-folder')) {
+        folderPicker.close();
+      } else if (button.dataset.action === 'folder') {
+        folderTask = current;
+        find('folder').value = current.path || 'D:\\MirrorScripts\\' + current.project.id;
+        folderPicker.showModal();
+        find('folder').focus();
+        find('folder').select();
+      } else if (button.dataset.action === 'download' || button.dataset.action === 'update') {
+        const action = button.dataset.action;
+        if (!current.project.downloadable) {
+          refresh(action === 'download' ? '已打开项目下载页（演示）' : '已打开项目发布页（演示）');
+        } else if (action === 'download') {
+          current.path = 'D:\\MirrorScripts\\' + current.project.id;
+          current.version = '已下载 · v2.1.0';
+          current.update = false;
+          refresh('下载并绑定到当前任务（演示）');
+        } else if (current.update) {
+          current.version = '已更新 · v2.1.0';
+          current.update = false;
+          refresh('已更新当前任务（演示）');
+        } else if (current.version) {
+          refresh('当前已是最新版本（演示）');
+        } else {
+          current.update = true;
+          refresh('发现可用更新（演示）');
+        }
+        find('details').querySelector('[data-action="' + action + '"]')?.focus();
+      }
+    });
+    find('search').addEventListener('input', () => filter(screen));
+    root.addEventListener('input', event => {
+      if (event.target.matches('[data-args]')) {
+        queues[scope][selection[scope]].args = event.target.value;
+        for (const other of screens) {
+          const box = other.find('args');
+          if (other !== screen && box) box.value = event.target.value;
+        }
+      }
+    });
+    root.addEventListener('toggle', event => {
+      if (event.target.matches('details')) screen.expanded = event.target.open;
+    }, true);
+    find('folder-form').addEventListener('submit', event => {
+      event.preventDefault();
+      const path = find('folder').value.trim();
+      if (path && folderTask) {
+        folderTask.path = path;
+        folderTask.version = '';
+        folderTask.update = false;
+        folderPicker.close();
+        refresh('已绑定脚本目录（演示）');
+        find('details').querySelector('[data-action="folder"]').focus();
+      }
+    });
+  }
+  refresh();
+})();
+</script>

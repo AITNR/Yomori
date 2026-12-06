@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
@@ -28,11 +30,20 @@ public static class DialogHelper
     /// <summary>全局对话框闸门：保证同一时刻只有一个 ContentDialog 存活。</summary>
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
-    /// <summary>
-    /// 把当前续体搬回 UI 线程（无返回值）。
-    /// 见 <see cref="ReturnToUiThreadAsync{T}"/> 的说明。
-    /// </summary>
-    private static Task ToUiThreadAsync(Window window) => ReturnToUiThreadAsync(window, true);
+    /// <summary>直接把续体投递到 UI 队列，避免 Task 在注册续体之前已经完成。</summary>
+    internal static UiThreadAwaiter ToUiThreadAsync(Window window) => new(window.DispatcherQueue);
+
+    internal readonly struct UiThreadAwaiter(DispatcherQueue queue) : INotifyCompletion
+    {
+        public UiThreadAwaiter GetAwaiter() => this;
+        public bool IsCompleted => queue.HasThreadAccess;
+        public void GetResult() { }
+
+        public void OnCompleted(Action continuation)
+        {
+            if (!queue.TryEnqueue(() => continuation())) continuation();
+        }
+    }
 
     /// <summary>
     /// 在 UI 线程上交付选择器结果。
@@ -151,6 +162,28 @@ public static class DialogHelper
     private static bool IsWildcard(string pattern) =>
         pattern is "." or "*" or "*.*";
 
+    public static async Task<string?> PickFolderAsync()
+    {
+        var window = App.MainWindow;
+        if (window is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var picker = new FolderPicker(window.AppWindow.Id);
+            var folder = await picker.PickSingleFolderAsync();
+            return await ReturnToUiThreadAsync(window, folder?.Path);
+        }
+        catch (Exception ex)
+        {
+            await ToUiThreadAsync(window);
+            await ShowMessageAsync("无法打开目录选择器", ex.Message);
+            return null;
+        }
+    }
+
     public static async Task<ContentDialogResult> ShowMessageAsync(
         string title,
         string message,
@@ -185,7 +218,11 @@ public static class DialogHelper
     /// </remarks>
     public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
     {
-        if (dialog.XamlRoot is null && App.MainWindow?.Content?.XamlRoot is { } root)
+        var window = App.MainWindow;
+        if (window is null) return ContentDialogResult.None;
+
+        await ToUiThreadAsync(window);
+        if (dialog.XamlRoot is null && window.Content?.XamlRoot is { } root)
         {
             dialog.XamlRoot = root;
         }
@@ -197,6 +234,7 @@ public static class DialogHelper
         }
 
         await Gate.WaitAsync();
+        await ToUiThreadAsync(window);
 
         // 原生子窗口（mstscax 宿主）恒在 XAML 之上，不先藏起来对话框会被画面压住。
         // 嵌套弹窗由闸门自己按引用计数处理。
@@ -204,10 +242,6 @@ public static class DialogHelper
         MstscaxVisibilityGate.Enter();
         try
         {
-            // ⚠️ 这里**不能**插 await Task.Delay 之类的异步等待：WinUI 3 没有
-            // SynchronizationContext，await 之后的续体不保证回界面线程，
-            // 而 ContentDialog.ShowAsync() 必须在界面线程调用 —— 否则异常被下面吞掉、
-            // 返回 None，表现就是「点确认后没反应」。连续弹窗的间隔由调用方负责。
             result = await dialog.ShowAsync();
         }
         catch (Exception ex)
@@ -218,6 +252,7 @@ public static class DialogHelper
         }
         finally
         {
+            await ToUiThreadAsync(window);
             MstscaxVisibilityGate.Exit();
             // 闸门先放：下一个排队的对话框可以立刻进来，别等调用方跑完
             Gate.Release();
@@ -225,8 +260,6 @@ public static class DialogHelper
 
         // 收口：让本方法的 Task 在 UI 线程上完成，调用方的续体才会回到界面线程。
         // 拿不到窗口（正在退出）就按原线程交付，宁可冒险也不让调用方永远挂着。
-        return App.MainWindow is { } window
-            ? await ReturnToUiThreadAsync(window, result)
-            : result;
+        return result;
     }
 }
