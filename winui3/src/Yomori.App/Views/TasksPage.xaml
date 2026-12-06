@@ -25,7 +25,7 @@
             <Setter Property="BorderBrush" Value="{ThemeResource YomoriGlassBorderBrush}" />
         </Style>
         <ItemsPanelTemplate x:Key="ScriptCatalogItemsPanel">
-            <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="2" ItemHeight="72" />
+            <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="2" ItemHeight="84" />
         </ItemsPanelTemplate>
         <Style x:Key="ScriptCatalogItemStyle" TargetType="GridViewItem" BasedOn="{StaticResource DefaultGridViewItemStyle}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -75,6 +75,8 @@
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                         <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{x:Bind Metadata}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        <TextBlock Text="{x:Bind Compatibility}" FontSize="11" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     </StackPanel>
                 </Grid>
@@ -746,11 +748,10 @@
                                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                         <TextBlock x:Name="ScriptDirectoryText" FontSize="12" TextWrapping="Wrap"
                                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <Button x:Name="ScriptFolderButton" Content="选择目录" Click="OnChooseScriptDirectory" />
                                         <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <Button x:Name="ScriptDownloadButton" Content="下载"
-                                                    Style="{StaticResource AccentButtonStyle}" Click="OnDownloadScript" />
-                                            <Button x:Name="ScriptUpdateButton" Content="检查更新" Click="OnUpdateScript" />
+                                            <Button x:Name="ScriptFolderButton" Content="选择目录" Click="OnChooseScriptDirectory" />
+                                            <Button x:Name="ScriptPackageButton" Content="下载"
+                                                    Style="{StaticResource AccentButtonStyle}" Click="OnManageScriptPackage" />
                                         </StackPanel>
                                         <ProgressBar x:Name="ScriptTransferProgress" Visibility="Collapsed" />
                                         <TextBlock x:Name="ScriptTransferStatus" FontSize="12" TextWrapping="Wrap"

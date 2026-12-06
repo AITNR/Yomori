@@ -16,11 +16,11 @@ using Yomori.Views.Controls;
 
 namespace Yomori.Views;
 
-public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ImageSource? Icon)
+public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, string Compatibility, ImageSource? Icon)
 {
     public string Name => Project.Name;
-    public string AccessibleName => $"{Name}，{Metadata}";
-    public string SearchText { get; } = $"{Project.Name} {Project.Id} {Metadata} {string.Join(" ", Project.Entries)}";
+    public string AccessibleName => $"{Name}，{Metadata}，{Compatibility}";
+    public string SearchText { get; } = $"{Project.Name} {Project.Id} {Metadata} {Compatibility} {string.Join(" ", Project.Entries)}";
 }
 
 public sealed partial class TasksPage
@@ -45,15 +45,26 @@ public sealed partial class TasksPage
         _ => "独立项目",
     };
 
+    private static string ScriptCompatibility(LaunchProject project, bool remote)
+    {
+        var resolution = LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, scriptPath: null);
+        var log = project.Log ?? resolution.Frontend?.Log;
+        var launch = project.Commands.Count > 0 || resolution.Frontend?.Commands.Count > 0 ? "参数预设" : "手动配置";
+        var logSupport = log is { Enabled: true } && log.Dirs.Count > 0 ? "日志预设" : "无日志预设";
+        var download = !remote && ScriptPackageService.GetSource(project) is not null ? "自动下载" : "上游下载";
+        return $"{launch} · {logSupport} · {download}";
+    }
+
     private async void OnAddScriptTaskClick(object sender, RoutedEventArgs e)
     {
         if (_scriptCatalogOpen || !_isPageLoaded || !VM.CanEdit || App.MainWindow is not { } window
             || VM.SelectedScope is not { CanAddTask: true } scope) return;
 
+        var remote = ScriptRunsOnRemoteHost(scope.Id);
         var catalog = LaunchPresetStore.Library.Projects.OrderBy(project => project.Game)
             .ThenBy(project => project.Name)
             .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(project)}",
-                ScriptProjectIcons.ForProject(project.Id))).ToArray();
+                ScriptCompatibility(project, remote), ScriptProjectIcons.ForProject(project.Id))).ToArray();
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
         var list = new GridView
@@ -171,12 +182,13 @@ public sealed partial class TasksPage
         ScriptDirectoryText.Text = task.HasScriptPath ? task.ScriptPath : "待配置 · 选择脚本目录或下载后即可配置运行";
         ScriptFolderButton.Content = remote ? "填写远端路径" : task.HasScriptPath ? "更换目录" : "选择目录";
         var transferringTask = ReferenceEquals(task, _scriptTransferTask);
-        var canTransfer = VM.CanEdit && _scriptTransfer is null && _scriptFolderTask is null;
-        ScriptFolderButton.IsEnabled = VM.CanEdit && _scriptFolderTask is null && _scriptTransfer is null;
-        ScriptDownloadButton.IsEnabled = canTransfer;
-        ScriptDownloadButton.Content = remote || ScriptPackageService.GetSource(project) is null ? "打开下载页" : "下载";
-        ScriptUpdateButton.IsEnabled = canTransfer && task.HasScriptPath;
-        ScriptUpdateButton.Content = remote || ScriptPackageService.GetSource(project) is null ? "查看发布页" : "检查更新";
+        var canManage = VM.CanEdit && _scriptTransfer is null && _scriptFolderTask is null;
+        ScriptFolderButton.IsEnabled = canManage;
+        ScriptPackageButton.IsEnabled = canManage;
+        ScriptPackageButton.Content = task.HasScriptPath ? "检查更新" : "下载";
+        ToolTipService.SetToolTip(ScriptPackageButton, remote || ScriptPackageService.GetSource(project) is null
+            ? (task.HasScriptPath ? "打开上游页面查看版本" : "打开上游下载页")
+            : null);
         CancelScriptTransferButton.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.IsIndeterminate = _scriptTransferPercent <= 0;
@@ -185,10 +197,12 @@ public sealed partial class TasksPage
         ScriptTransferStatus.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private bool ScriptRunsOnRemoteHost(TaskConfig task)
+    private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(task.ChannelId);
+
+    private bool ScriptRunsOnRemoteHost(string channelId)
     {
         var channel = VM.Config.Rdp.Channels.FirstOrDefault(item =>
-            string.Equals(item.Id, task.ChannelId, StringComparison.OrdinalIgnoreCase));
+            string.Equals(item.Id, channelId, StringComparison.OrdinalIgnoreCase));
         return VM.RdpSettings.Enabled && channel is not null && !RdpTargets.IsLocal(channel.Host);
     }
 
@@ -317,18 +331,16 @@ public sealed partial class TasksPage
         if (ReferenceEquals(task, VM.SelectedTask)) SyncForm();
     }
 
-    private void OnDownloadScript(object sender, RoutedEventArgs e) => _ = TransferScriptAsync(update: false);
-
-    private void OnUpdateScript(object sender, RoutedEventArgs e) => _ = TransferScriptAsync(update: true);
+    private void OnManageScriptPackage(object sender, RoutedEventArgs e) => _ = TransferScriptAsync();
 
     private void OnCancelScriptTransfer(object sender, RoutedEventArgs e) => _scriptTransfer?.Cancel();
 
-    private async Task TransferScriptAsync(bool update)
+    private async Task TransferScriptAsync()
     {
         if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task) is not { } project
-            || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null
-            || (update && !task.HasScriptPath)) return;
+            || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
+        var update = task.HasScriptPath;
         var page = ScriptPackageService.DownloadPage(project);
         var source = ScriptPackageService.GetSource(project);
         if (source is null || ScriptRunsOnRemoteHost(task))
