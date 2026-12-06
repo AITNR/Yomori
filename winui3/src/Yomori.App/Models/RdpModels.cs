@@ -21,6 +21,7 @@ public static class ClientModes
     public const string Mstsc = "mstsc";
     public const string Embedded = "embedded";
     public const string Mstscax = "mstscax";
+    public const string DirectGpu = "direct_gpu";
 
     /// <summary>
     /// 第四种方式：ActiveX 纹理模式。
@@ -38,6 +39,7 @@ public static class ClientModes
             new(Mstsc, "独立远程桌面窗口（mstsc，稳定）"),
             new(Mstscax, "内嵌远程桌面控件（mstscax，默认，可操作）"),
             new(MstscaxCapture, "内嵌远程桌面控件（mstscax 纹理，画面可叠加界面）"),
+            new(DirectGpu, "内嵌显存直传（DXGI 共享显存，零拷贝）"),
             new(Embedded, "内嵌到Yomori窗口（FreeRDP）"),
         };
 
@@ -48,6 +50,7 @@ public static class ClientModes
             // 兼容早期写成中划线 / 驼峰的尝试值，统一收敛
             "mstscax-capture" => MstscaxCapture,
             "mstscaxtexture" => MstscaxCapture,
+            "direct-gpu" => DirectGpu,
             var raw => raw,
         };
 
@@ -56,6 +59,7 @@ public static class ClientModes
             Embedded => Embedded,
             Mstscax => Mstscax,
             MstscaxCapture => MstscaxCapture,
+            DirectGpu => DirectGpu,
             _ => Mstsc,
         };
     }
@@ -67,6 +71,16 @@ public static class ClientModes
         return mode == Mstscax || mode == MstscaxCapture;
     }
 
+    /// <summary>是否使用 RdpView 渲染表面（FreeRDP 内嵌 或 显存直传）。</summary>
+    public static bool UsesEmbeddedSurface(string? value)
+    {
+        var mode = Normalize(value);
+        return mode == Embedded || mode == DirectGpu;
+    }
+
+    /// <summary>是否为本机显存直传模式（跨会话 DXGI 共享纹理 + RDPEGFX FrameAck 流控停帧）。</summary>
+    public static bool IsDirectGpu(string? value) => Normalize(value) == DirectGpu;
+
     /// <summary>是否 mstscax 纹理模式（宿主窗口 DWM 隐身 + WGC 取纹理）。</summary>
     public static bool IsCaptureTexture(string? value) => Normalize(value) == MstscaxCapture;
 
@@ -74,6 +88,7 @@ public static class ClientModes
     public static string Label(string? value) => Normalize(value) switch
     {
         Embedded => "FreeRDP 内嵌",
+        DirectGpu => "显存直传",
         Mstscax => "mstscax 控件",
         MstscaxCapture => "mstscax 纹理",
         _ => "mstsc 独立窗口",

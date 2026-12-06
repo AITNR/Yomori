@@ -6434,8 +6434,11 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>内嵌画面渲染后端选项（绑到设置页的下拉框）。</summary>
     public IReadOnlyList<KeyValuePair<string, string>> RenderBackendItems => RenderBackends.Items;
 
-    /// <summary>当前是否为内嵌连接模式（client_mode = embedded）。</summary>
-    public bool IsEmbeddedMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Embedded;
+    /// <summary>当前是否为 RdpView 内嵌表面模式（FreeRDP 内嵌 或 显存直传）。</summary>
+    public bool IsEmbeddedMode => ClientModes.UsesEmbeddedSurface(RdpSettings.ClientMode);
+
+    /// <summary>当前是否为显存直传模式（client_mode = direct_gpu）。</summary>
+    public bool IsDirectGpuMode => ClientModes.IsDirectGpu(RdpSettings.ClientMode);
 
     /// <summary>原生子窗口形态的 mstscax（控件直接接收键鼠，宿主是主控的子窗口）。</summary>
     public bool IsMstscaxMode => ClientModes.Normalize(RdpSettings.ClientMode) == ClientModes.Mstscax;
@@ -6564,6 +6567,24 @@ public sealed class MainViewModel : ObservableObject
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
         var connectAt = Stopwatch.GetTimestamp();
         var client = new RdpEmbeddedClient();
+        var useDirectGpu = RdpTargets.IsLocal(normalized)
+            && (IsDirectGpuMode || Array.Exists(Environment.GetCommandLineArgs(), a =>
+                string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
+        if (useDirectGpu)
+        {
+            var targetChannel = Channels.FirstOrDefault(c => string.Equals(c.Id, key, StringComparison.OrdinalIgnoreCase));
+            var slug = string.IsNullOrWhiteSpace(key) ? user : key;
+            var gpuBridge = new DirectGpuBridge(
+                slug,
+                targetUser ?? user,
+                (uint)Math.Max(width, 640),
+                (uint)Math.Max(height, 480),
+                client,
+                () => targetChannel is null ? null : _agentSessions.TryGetServer(targetChannel),
+                msg => AppendSurfaceLog(key, msg));
+            gpuBridge.SetTaskQueueActive(IsRunning);
+            client.DirectBridge = gpuBridge;
+        }
         client.SurfaceLifecycle = attached => WriteRdpTrace(key, attached ? "rdp_attach" : "rdp_detach", 0, 0);
         client.ErrorOccurred += (_, e) => WriteRdpTrace(key, "rdp_failed", e.Code, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
         WriteRdpTrace(key, "rdp_connect", 0, 0);
@@ -6604,10 +6625,11 @@ public sealed class MainViewModel : ObservableObject
             DesktopHeight = (uint)(height > 0 ? height : 720),
             AllowSelfsigned = true,
             EnableAudio = RdpSettings.AudioEnabled,
-            UseGfx = RdpSettings.GfxEnabled,
-            LowChromaAvc444 = RdpSettings.LowChromaAvc444,
-            DecodeBackend = RdpSettings.DecodeBackend,
-            RenderBackend = RdpSettings.RenderBackend,
+            UseGfx = useDirectGpu ? true : RdpSettings.GfxEnabled,
+            DirectNonAvcGfx = useDirectGpu,
+            LowChromaAvc444 = useDirectGpu ? false : RdpSettings.LowChromaAvc444,
+            DecodeBackend = useDirectGpu ? DecodeBackends.Software : RdpSettings.DecodeBackend,
+            RenderBackend = useDirectGpu ? RenderBackends.Auto : RdpSettings.RenderBackend,
         });
         if (!started)
         {
@@ -6617,9 +6639,10 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
+        var modeTag = useDirectGpu ? "direct_gpu（跨会话共享显存零拷贝 + 30s 单帧流控停帧）" : "embedded";
         AppendSurfaceLog(key, conn.RetryCount > 0
             ? $"黑屏自愈重试 #{conn.RetryCount}：请求 {normalized} @ {(width > 0 ? width : 1280) + 2 * conn.RetryCount}×{(height > 0 ? height : 720)}（宽 +{2 * conn.RetryCount} 强制会话刷新）"
-            : $"正在连接 {normalized}（client_mode=embedded，音频={(RdpSettings.AudioEnabled ? "开" : "关")}）…");
+            : $"正在连接 {normalized}（client_mode={modeTag}，音频={(RdpSettings.AudioEnabled ? "开" : "关")}）…");
         StartEmbedWatchdog(conn);
         return true;
     }
@@ -6741,7 +6764,7 @@ public sealed class MainViewModel : ObservableObject
                     return (Direct: false, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
                 }
 
-                if (client.Avc444DirectActive)
+                if (client.Avc444DirectActive || client.DirectBridge is DirectGpuBridge { IsGpuActive: true, IsSuppressed: true })
                 {
                     return (Direct: true, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
                 }

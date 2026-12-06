@@ -26,6 +26,8 @@ namespace Yomori.Services
         public bool AllowSelfsigned { get; init; } = true;
         public bool EnableAudio { get; init; } = true;
         public bool UseGfx { get; init; }
+        /// <summary>显存直传模式：开启无 AVC/H.264 的轻量 GFX 管线（UseGfx=2），以便靠扣住 FrameAck 停帧。</summary>
+        public bool DirectNonAvcGfx { get; init; }
         /// <summary>AVC444 低色度模式（只解主流、跳过 aux 与色度重建）。默认开启，可关。</summary>
         public bool LowChromaAvc444 { get; init; }
         public string DecodeBackend { get; init; } = DecodeBackends.Auto;
@@ -282,7 +284,7 @@ namespace Yomori.Services
                 UseNla = -1,
                 AllowSelfsigned = info.AllowSelfsigned ? 1 : 0,
                 EnableAudio = info.EnableAudio ? 1 : 0,
-                UseGfx = info.UseGfx ? 1 : 0,
+                UseGfx = info.DirectNonAvcGfx ? 2 : (info.UseGfx ? 1 : 0),
             };
 
             var cb = _nativeCallbacks.Value;
@@ -295,8 +297,8 @@ namespace Yomori.Services
                     out var decodeApiVersion, out var decodeCapabilities);
 
                 // AVC444 GPU 直显默认开启，但必须确认 native 能力、硬件解码策略和 GFX 管线。
-                // 能力不足或使用 --embed-no-avc444-direct 时，继续走现有低色度/标准显示路径。
-                var wantDirect = useVersionedEntry && s_enableAvc444Direct && info.UseGfx
+                // direct_gpu 模式（DirectNonAvcGfx）显式跳过 AVC444 直显与视频解码。
+                var wantDirect = !info.DirectNonAvcGfx && useVersionedEntry && s_enableAvc444Direct && info.UseGfx
                     && requestedPolicy == YcnDecodePolicies.AutoHardwarePreferred
                     && (decodeCapabilities & (uint)YcnDecodeCapabilities.Avc444Direct) != 0;
                 var wantLowChroma = !wantDirect && info.UseGfx
@@ -840,8 +842,29 @@ namespace Yomori.Services
             catch (EntryPointNotFoundException) { }
         }
 
+        /// <summary>
+        /// 显存直传桥接器（仅 client_mode = direct_gpu 时挂载；以 IDisposable 持有，
+        /// 避免 RdpEmbeddedClient 耦合 D3D11/WinUI 渲染类型，保持 DecodeChecks 独立编译）。
+        /// </summary>
+        public IDisposable? DirectBridge { get; set; }
+
+        /// <summary>启用/撤销 RDPEGFX FrameAck 流控停帧（仅 direct_gpu 使用）。</summary>
+        public bool SetSuppressOutput(bool suppress)
+        {
+            var session = System.Threading.Volatile.Read(ref _session);
+            if (session == 0) return false;
+            try
+            {
+                return RdpNativeInterop.ycn_rdp_suppress_output(session, suppress ? 0 : 1) == 0;
+            }
+            catch (DllNotFoundException) { return false; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+
         public void Dispose()
         {
+            DirectBridge?.Dispose();
+            DirectBridge = null;
             Disconnect();
         }
     }

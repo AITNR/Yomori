@@ -218,6 +218,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         Duration::from_secs(seconds),
     );
     mcp_abort.store(true, Ordering::Relaxed);
+    crate::gpu_direct_capture::stop_publisher();
     drop(mcp_tx);
     let _ = mcp_worker.join();
     drop(tx);
