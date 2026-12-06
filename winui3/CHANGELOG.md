@@ -7,9 +7,9 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ---
 
-## 未发布 — 正式版更新接入 Mirror 酱
+## 未发布 — 版本更新接入 Mirror 酱
 
-- 「版本更新」支持保存 Mirror 酱 CDK。正式版可匿名检查更新，填写 CDK 后优先从 Mirror 酱下载并校验安装包，失败时改用 GitHub。GitHub 发布页仍可下载绿色版。
+- 「版本更新」支持保存 Mirror 酱 CDK。正式版和测试版均可匿名检查更新，填写 CDK 后优先从对应的 Mirror 酱通道下载并校验安装包，失败时改用 GitHub。GitHub 发布页仍可下载绿色版。
 
 ---
 

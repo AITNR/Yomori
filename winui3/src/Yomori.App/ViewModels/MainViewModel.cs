@@ -530,12 +530,11 @@ public sealed class MainViewModel : ObservableObject
     private async Task<(bool Ok, string Message)> DownloadFromUpdateSourceAsync(
         string githubUrl, string fileName, string targetPath, UpdateNetworkSettings network, IProgress<double> progress)
     {
-        var version = MirrorChyanUpdate.MatchInstallerVersion(githubUrl, fileName);
-        var cdk = version is null ? null : MirrorChyanUpdate.ReadCdk();
-        if (version is not null && !string.IsNullOrEmpty(cdk))
+        if (MirrorChyanUpdate.MatchInstaller(githubUrl, fileName) is { } installer
+            && MirrorChyanUpdate.ReadCdk() is { Length: > 0 } cdk)
         {
-            var (mirror, error) = await MirrorChyanUpdate.QueryAsync(network, cdk).ConfigureAwait(false);
-            if (mirror is { Url: { } url, Sha256: { } sha256 } && mirror.Version == version)
+            var (mirror, error) = await MirrorChyanUpdate.QueryAsync(network, installer.Channel, cdk).ConfigureAwait(false);
+            if (mirror is { Url: { } url, Sha256: { } sha256 } && mirror.Version == installer.Version)
             {
                 using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(5));
                 var result = await UpdateService.DownloadAsync(

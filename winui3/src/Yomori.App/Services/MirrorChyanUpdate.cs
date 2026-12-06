@@ -2,16 +2,18 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using Yomori.Models;
 
 namespace Yomori.Services;
 
 internal static class MirrorChyanUpdate
 {
     private const string CredentialTarget = "Yomori/MirrorChyan/CDK";
-    private const string LatestUrl = "https://mirrorchyan.com/api/resources/Yomori/latest?current_version=&os=win&arch=x64&channel=stable&user_agent=yomori_desktop";
+    private const string LatestUrl = "https://mirrorchyan.com/api/resources/Yomori/latest?current_version=&os=win&arch=x64&user_agent=yomori_desktop";
+    private const string DevVersionSeparator = "-dev.";
     public const string Website = "https://mirrorchyan.com/?source=yomori_settings";
 
-    internal sealed record Release(string Version, string Notes, string? Url, string? Sha256);
+    internal sealed record Release(string Version, string Tag, string Notes, string? Url, string? Sha256);
 
     public static string? ReadCdk() => RdpCredentialStore.ReadSecret(CredentialTarget);
 
@@ -26,12 +28,12 @@ internal static class MirrorChyanUpdate
 
     public static string InstallerName(string version) => $"Yomori-{version}-setup.exe";
 
-    public static string ReleasePage(string version) => $"{UpdateService.RepoUrl}/releases/tag/v{version}";
+    public static string ReleasePage(string tag) => $"{UpdateService.RepoUrl}/releases/tag/{tag}";
 
-    public static string InstallerUrl(string version) =>
-        $"{UpdateService.RepoUrl}/releases/download/v{version}/{InstallerName(version)}";
+    public static string InstallerUrl(string tag, string version) =>
+        $"{UpdateService.RepoUrl}/releases/download/{tag}/{InstallerName(version)}";
 
-    public static string? MatchInstallerVersion(string url, string fileName)
+    public static (string Version, string Channel)? MatchInstaller(string url, string fileName)
     {
         const string prefix = "Yomori-";
         const string suffix = "-setup.exe";
@@ -43,21 +45,54 @@ internal static class MirrorChyanUpdate
         }
 
         var version = fileName[prefix.Length..^suffix.Length];
-        return IsStableVersion(version) && url == InstallerUrl(version) ? version : null;
+        var channel = version.Contains(DevVersionSeparator, StringComparison.Ordinal)
+            ? UpdateChannels.Beta : UpdateChannels.Stable;
+        var tag = ReleaseTag(version, channel);
+        if (tag is null)
+        {
+            return null;
+        }
+
+        return url == InstallerUrl(tag, version)
+            || (channel == UpdateChannels.Beta && url == InstallerUrl("test-build", version))
+            ? (version, channel) : null;
     }
 
     private static bool IsStableVersion(string version) =>
         Version.TryParse(version, out var parsed)
         && parsed.Build >= 0 && parsed.Revision < 0 && parsed.ToString(3) == version;
 
-    public static async Task<(Release? Release, string? Error)> QueryAsync(
-        UpdateNetworkSettings network, string? cdk, CancellationToken cancellationToken = default)
+    private static string? ReleaseTag(string version, string channel)
     {
+        if (channel == UpdateChannels.Stable)
+        {
+            return IsStableVersion(version) ? $"v{version}" : null;
+        }
+
+        var separator = version.IndexOf(DevVersionSeparator, StringComparison.Ordinal);
+        if (separator < 0 || !IsStableVersion(version[..separator]))
+        {
+            return null;
+        }
+
+        var runNumber = version[(separator + DevVersionSeparator.Length)..];
+        return runNumber.Length > 0 && runNumber[0] != '0' && runNumber.All(char.IsAsciiDigit)
+            ? $"build-{runNumber}" : null;
+    }
+
+    public static async Task<(Release? Release, string? Error)> QueryAsync(
+        UpdateNetworkSettings network, string channel, string? cdk, CancellationToken cancellationToken = default)
+    {
+        channel = UpdateChannels.Normalize(channel);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
-            var url = string.IsNullOrEmpty(cdk) ? LatestUrl : LatestUrl + "&cdk=" + Uri.EscapeDataString(cdk);
+            var url = $"{LatestUrl}&channel={channel}";
+            if (!string.IsNullOrEmpty(cdk))
+            {
+                url += "&cdk=" + Uri.EscapeDataString(cdk);
+            }
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var response = await UpdateService.NetworkClient(network)
@@ -76,14 +111,19 @@ internal static class MirrorChyanUpdate
             }
 
             var version = ReadString(release, "version_name")?.Trim().TrimStart('v', 'V');
-            if (version is null || !IsStableVersion(version))
+            if (channel == UpdateChannels.Beta && version is not null && IsStableVersion(version))
             {
-                return (null, "Mirror 酱返回了无法识别的正式版版本号。");
+                return (null, null);
+            }
+
+            if (version is null || ReleaseTag(version, channel) is not { } tag)
+            {
+                return (null, $"Mirror 酱返回了无法识别的{UpdateChannels.Label(channel)}版本号。");
             }
 
             if (string.IsNullOrEmpty(cdk))
             {
-                return (new Release(version, ReadString(release, "release_note") ?? "", null, null), null);
+                return (new Release(version, tag, ReadString(release, "release_note") ?? "", null, null), null);
             }
 
             var downloadUrl = ReadString(release, "url");
@@ -96,7 +136,7 @@ internal static class MirrorChyanUpdate
                 return (null, "Mirror 酱未返回可校验的完整安装包。");
             }
 
-            return (new Release(version, "", downloadUrl, sha256), null);
+            return (new Release(version, tag, "", downloadUrl, sha256), null);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

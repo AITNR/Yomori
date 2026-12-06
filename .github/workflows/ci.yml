@@ -269,3 +269,91 @@ jobs:
             --prerelease
 
           echo "滚动测试版已更新到 \`$VER\`（固定归档 \`$ARCHIVE_TAG\`）" >> "$GITHUB_STEP_SUMMARY"
+
+  mirrorchyan-beta:
+    name: 同步 Mirror 酱测试版
+    needs: [build, archive, rolling]
+    if: github.repository == 'AITNR/Yomori' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: 检查 Mirror 酱测试版上传条件
+        id: mirrorchyan
+        env:
+          UPLOAD_TOKEN: ${{ secrets.MirrorChyanUploadToken }}
+          VER: ${{ needs.build.outputs.version }}
+          SETUP: ${{ needs.build.outputs.setup_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UPLOAD_TOKEN" ]]; then
+            echo "::notice::未配置 MirrorChyanUploadToken，跳过测试版同步。"
+            exit 0
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.${GITHUB_RUN_NUMBER}$ ]]; then
+            echo "::error::测试版版本号与构建编号不匹配。"
+            exit 1
+          fi
+          if [[ -z "$SETUP" ]]; then
+            echo "::notice::本次构建没有安装包，跳过 Mirror 酱测试版同步。"
+            exit 0
+          fi
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+
+      - name: 取回发布包
+        if: steps.mirrorchyan.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: 读取固定归档的更新日志
+        if: steps.mirrorchyan.outputs.enabled == 'true'
+        id: mirrorchyan-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_TAG: ${{ needs.archive.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$ARCHIVE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          delimiter="$(openssl rand -hex 16)"
+          {
+            echo "notes<<$delimiter"
+            cat notes.md
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 上传测试版安装包到 Mirror 酱
+        if: steps.mirrorchyan.outputs.enabled == 'true'
+        uses: MirrorChyan/uploading-action@v1
+        with:
+          filetype: local
+          filename: dist/${{ needs.build.outputs.setup_name }}
+          version_name: v${{ needs.build.outputs.version }}
+          channel: beta
+          mirrorchyan_rid: Yomori
+          os: win
+          arch: x64
+          upload_token: ${{ secrets.MirrorChyanUploadToken }}
+
+      - name: 上传测试版绿色包到 Mirror 酱
+        if: steps.mirrorchyan.outputs.enabled == 'true'
+        uses: MirrorChyan/uploading-action@v1
+        with:
+          filetype: local
+          filename: dist/${{ needs.build.outputs.zip_name }}
+          version_name: v${{ needs.build.outputs.version }}
+          channel: beta
+          mirrorchyan_rid: Yomori
+          os: win
+          upload_token: ${{ secrets.MirrorChyanUploadToken }}
+
+      - name: 同步测试版更新日志到 Mirror 酱
+        if: steps.mirrorchyan.outputs.enabled == 'true'
+        uses: MirrorChyan/release-note-action@v1
+        with:
+          version_name: v${{ needs.build.outputs.version }}
+          release_note: ${{ steps.mirrorchyan-notes.outputs.notes }}
+          channel: beta
+          mirrorchyan_rid: Yomori
+          upload_token: ${{ secrets.MirrorChyanUploadToken }}

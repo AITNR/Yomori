@@ -441,13 +441,9 @@ public static class UpdateService
         CancellationToken cancellationToken = default)
     {
         var normalized = UpdateChannels.Normalize(channel);
-        if (normalized != UpdateChannels.Stable)
-        {
-            return await CheckGitHubAsync(normalized, network, cancellationToken).ConfigureAwait(false);
-        }
-
+        var channelLabel = UpdateChannels.Label(normalized);
         var githubTask = CheckGitHubAsync(normalized, network, cancellationToken);
-        var mirrorTask = MirrorChyanUpdate.QueryAsync(network, cdk: null, cancellationToken: cancellationToken);
+        var mirrorTask = MirrorChyanUpdate.QueryAsync(network, normalized, cdk: null, cancellationToken: cancellationToken);
         await Task.WhenAll(githubTask, mirrorTask).ConfigureAwait(false);
         var github = await githubTask.ConfigureAwait(false);
         var (mirror, mirrorError) = await mirrorTask.ConfigureAwait(false);
@@ -481,21 +477,21 @@ public static class UpdateService
             Status = status,
             Message = status switch
             {
-                UpdateCheckStatus.UpdateAvailable => $"发现新版本 {mirror.Version}（正式版），当前为 {CurrentVersion}。",
-                UpdateCheckStatus.UpToDate => $"已是最新版本（{CurrentVersion}，正式版）。",
-                UpdateCheckStatus.LocalBuild => $"当前为本机自编译版（{CurrentVersion}），最新正式版为 {mirror.Version}。",
-                _ => $"当前版本（{CurrentVersion}）比 Mirror 酱的正式版 {mirror.Version} 更新。",
+                UpdateCheckStatus.UpdateAvailable => $"发现新版本 {mirror.Version}（{channelLabel}），当前为 {CurrentVersion}。",
+                UpdateCheckStatus.UpToDate => $"已是最新版本（{CurrentVersion}，{channelLabel}）。",
+                UpdateCheckStatus.LocalBuild => $"当前为本机自编译版（{CurrentVersion}），最新{channelLabel}为 {mirror.Version}。",
+                _ => $"当前版本（{CurrentVersion}）比 Mirror 酱的{channelLabel} {mirror.Version} 更新。",
             },
             LogLine = $"[更新检查 · Mirror 酱] 本机 {CurrentVersion}，远端 {mirror.Version}，{status}。 {github.LogLine}",
             Latest = new GitHubRelease
             {
-                Tag = $"v{mirror.Version}",
+                Tag = mirror.Tag,
                 Title = $"Yomori {mirror.Version}",
                 Version = mirror.Version,
-                PageUrl = MirrorChyanUpdate.ReleasePage(mirror.Version),
+                PageUrl = MirrorChyanUpdate.ReleasePage(mirror.Tag),
                 Body = mirror.Notes,
-                SetupUrl = MirrorChyanUpdate.InstallerUrl(mirror.Version),
-                IsPrerelease = false,
+                SetupUrl = MirrorChyanUpdate.InstallerUrl(mirror.Tag, mirror.Version),
+                IsPrerelease = normalized == UpdateChannels.Beta,
             },
         };
     }

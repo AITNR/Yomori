@@ -1298,7 +1298,7 @@ public sealed partial class SettingsPage : Page
         var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
         ClearMirrorChyanCdkButton.IsEnabled = configured;
         MirrorChyanCdkState.Text = message ?? (configured
-            ? "已保存 CDK，正式版安装包会优先通过 Mirror 酱下载。"
+            ? "已保存 CDK，正式版和测试版安装包会优先通过 Mirror 酱下载。"
             : "CDK 选填。未填写时，安装包通过 GitHub 下载。");
     }
 
