@@ -413,7 +413,7 @@ public sealed partial class TasksPage
                 var comparison = UpdateService.CompareVersions(currentVersion, publishedVersion);
                 if (comparison >= 0)
                 {
-                    await DialogHelper.ShowMessageAsync(comparison == 0 ? "已是当前版本" : "本地版本较新",
+                    await ShowScriptPackageDialogAsync(comparison == 0 ? "已是当前版本" : "本地版本较新",
                         $"{project.Name}\n{installedText}\n上游版本 · {latest!.Version}");
                     return;
                 }
@@ -433,7 +433,7 @@ public sealed partial class TasksPage
                 var updateDescription = package.IsArchive
                     ? "新版将解压到独立目录并绑定到这条任务。原目录及脚本自身的配置会保留在原处。"
                     : "将下载上游安装程序。安装完成后可选择新目录。";
-                var confirmation = await DialogHelper.ShowMessageAsync($"下载 {project.Name} {package.Version}",
+                var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {package.Version}",
                     $"{installedText}\n{updateDescription}", closeText: "取消", primaryText: "下载");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (confirmation != ContentDialogResult.Primary) return;
@@ -480,7 +480,7 @@ public sealed partial class TasksPage
             {
                 var target = AvailableDownloadPath(folder, package.Name);
                 File.Move(download, target);
-                var resultAction = await DialogHelper.ShowMessageAsync("安装包已下载",
+                var resultAction = await ShowScriptPackageDialogAsync("安装包已下载",
                     $"安装完成后在第三列选择脚本目录。\n{target}", closeText: "关闭", primaryText: "打开保存目录");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (resultAction == ContentDialogResult.Primary) VM.OpenDirectory(folder);
@@ -572,14 +572,25 @@ public sealed partial class TasksPage
         string primaryText = "打开下载页")
     {
         if (!_isPageLoaded || App.MainWindow is not { } window) return;
-        var result = await DialogHelper.ShowMessageAsync(title, message,
+        var result = await ShowScriptPackageDialogAsync(title, message,
             closeText: "关闭", primaryText: primaryText);
         await DialogHelper.ToUiThreadAsync(window);
         if (result == ContentDialogResult.Primary) OpenScriptDownloadPage(page);
     }
 
-    private static void OpenScriptDownloadPage(string page)
+    private void OpenScriptDownloadPage(string page)
     {
-        if (!UpdateService.OpenUrl(page)) _ = DialogHelper.ShowMessageAsync("无法打开下载页", page);
+        if (!UpdateService.OpenUrl(page)) _ = ShowScriptPackageDialogAsync("无法打开下载页", page);
     }
+
+    private Task<ContentDialogResult> ShowScriptPackageDialogAsync(string title, string message,
+        string closeText = "知道了", string? primaryText = null)
+        => DialogHelper.ShowAsync(new ContentDialog
+        {
+            Title = title,
+            Content = message,
+            CloseButtonText = closeText,
+            PrimaryButtonText = primaryText,
+            Style = (Style)Resources["ScriptCatalogDialogStyle"],
+        });
 }
