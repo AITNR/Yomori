@@ -79,8 +79,8 @@ namespace Yomori.Services
         private bool _lowChromaAvc444Active;
         private static readonly bool s_forceSoftwareFromCommandLine = Array.Exists(
             Environment.GetCommandLineArgs(), a => a == "--embed-nod3d");
-        private static readonly bool s_enableAvc444Direct = Array.Exists(
-            Environment.GetCommandLineArgs(), a => a == "--embed-avc444-direct");
+        private static readonly bool s_enableAvc444Direct =
+            !Array.Exists(Environment.GetCommandLineArgs(), a => a == "--embed-no-avc444-direct");
 
         internal bool Avc444DirectRequested { get; private set; }
         // 最近一次「静音意图」。原生 ycn_rdp_set_muted 在会话不是 RUNNING 时**直接拒绝**，
@@ -294,10 +294,8 @@ namespace Yomori.Services
                 var useVersionedEntry = RdpNativeInterop.TryProbeDecodeApi(
                     out var decodeApiVersion, out var decodeCapabilities);
 
-                // AVC444 低色度默认开启；仍要过两道闸：能力位确认、以及 GFX 管线真的开着。
-                // 能力位没确认时一律当作关闭——不静默忽略选项却按「已开启」跑原路径。
-                // 关掉 GFX 时即使配置为开启也不下发，否则诊断会显示「on」而实际根本没有
-                // AVC 命令流。
+                // AVC444 GPU 直显默认开启，但必须确认 native 能力、硬件解码策略和 GFX 管线。
+                // 能力不足或使用 --embed-no-avc444-direct 时，继续走现有低色度/标准显示路径。
                 var wantDirect = useVersionedEntry && s_enableAvc444Direct && info.UseGfx
                     && requestedPolicy == YcnDecodePolicies.AutoHardwarePreferred
                     && (decodeCapabilities & (uint)YcnDecodeCapabilities.Avc444Direct) != 0;

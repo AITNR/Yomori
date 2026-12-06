@@ -90,7 +90,7 @@ cp -rf <临时目录>/. bin/x64/Release/net8.0-windows10.0.19041.0/
 
 内嵌画面默认 `decode_backend=auto`：使用带诊断补丁的 FFmpeg/DXVA2 优先解码 AVC420/AVC444，硬件初始化失败时软件回退。`decode_backend=software` 强制禁用视频硬解；`render_backend=software` 和 `--embed-nod3d` 同时禁止视频硬解。设置在下次连接生效。旧 DLL 缺少版本化接口时，回到原来的非 AVC 路径。
 
-日志区分请求策略、协商 codec、设备初始化和 `hw_frames`；只有成功硬件输出帧计数增加才算硬解。运行中硬解失败只尝试一次软件 decoder 恢复，等待关键帧超过 5 秒明确断开并报错，不重发任务。当前首版保留 CPU BGRA 回读和显示链，未实现 GPU 表面直显；CPU 降幅须在实际多路会话测量。
+日志区分请求策略、协商 codec、设备初始化和 `hw_frames`；只有成功硬件输出帧计数增加才算硬解。AVC444 GPU 直显在 GFX、硬件解码及 native 能力均可用时默认启用，可用 `--embed-no-avc444-direct` 关闭。直显初始化或运行条件不满足时会回退到现有显示路径，并记录回退原因。运行中硬解失败只尝试一次软件 decoder 恢复，等待关键帧超过 5 秒明确断开并报错，不重发任务；CPU 降幅须在实际多路会话测量。
 
 D3D11VA 仅作诊断实验，当前本机测试曾出现初始化成功但帧解码失败，默认仍用 DXVA2。构建与发布守卫验证 PE 传递依赖、FFmpeg、真实补丁导出以及动态加载的 OpenSSL `legacy.dll`（MD4/RC4）；只拷贝运行所需 DLL，不打包系统显卡驱动。
 
