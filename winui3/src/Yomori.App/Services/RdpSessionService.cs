@@ -166,7 +166,6 @@ public static class RdpSessionService
     ///    连续 6 轮「触发计划任务失败：错误: 找不到元素。」，代理根本起不来
     ///    （见 memory/2026-09-25.md 阶段十六）。公共启动目录快捷方式才是验证过的选型。
     /// </summary>
-    private const string AgentManifestFileName = "Yomori.agent.manifest";
 
     /// <summary>
     /// 刚保存凭据时暂存的密码（只在内存里，不写配置文件）。
@@ -964,7 +963,7 @@ public static class RdpSessionService
     /// </summary>
     public static string AgentProgramDirSpare => Path.Combine(AgentPayloadRoot, "agent_b");
 
-    /// <summary>精简代理的主程序名（独立工程 <c>src/Yomori.Agent</c> 的产物）。</summary>
+    /// <summary>随包 Rust 代理的主程序名。</summary>
     internal const string AgentExeName = "Yomori.Agent.exe";
 
     /// <summary>
@@ -973,46 +972,31 @@ public static class RdpSessionService
     /// </summary>
     internal const string LegacyAgentExeName = "Yomori.exe";
 
-    /// <summary>
-    /// 随包分发的精简代理目录：安装目录下的 <c>agent\</c>（打包脚本铺、安装包带）。
-    ///
-    /// 为什么不在部署时现场编译/挑文件：代理副本必须是「目标账户读得到、**不依赖主控端目录**」
-    /// 的一整套程序，现场挑文件的规则一旦和主控端的依赖图脱节，就会变成
-    /// 「主控端好用、目标账户 FileNotFound」这种最难查的故障。发布时由 CI 用独立的
-    /// 工程（不含 WinUI）产出一份完整可运行的程序，部署只负责搬运。
-    /// </summary>
-    public static string ShippedAgentDir => ShippedAgentDirFor(AgentImpls.Default);
+    /// <summary>安装包内的 Rust 代理载荷。部署时复制到目标账户可读的公共目录。</summary>
+    public static string ShippedAgentDir => Path.Combine(AppPaths.BaseDir, "agent-rust");
 
-    /// <summary>某一套实现的随包载荷目录：<c>agent\</c>（.NET）或 <c>agent-rust\</c>（Rust）。</summary>
-    public static string ShippedAgentDirFor(string? impl) =>
-        Path.Combine(AppPaths.BaseDir, AgentImpls.ShippedDirName(impl));
+    // 旧 .NET 副本与 Rust 副本使用相同的 exe 名，升级时用标记识别需要重建的目录。
+    private const string AgentImplMarkerName = "agent_impl.txt";
 
-    /// <summary>
-    /// 副本目录里标记「这一份是哪套实现」的文件。
-    ///
-    /// <para>为什么需要它：两套载荷的 exe **同名**（<c>Yomori.Agent.exe</c>），
-    /// 只看文件名分不出目录里躺的是哪一套。切换实现时若不整目录重建，
-    /// .NET 那份的 300 多个依赖文件会一直留着（Rust 单文件不需要它们，纯属 140MB 垃圾），
-    /// 反向切换时 Rust 的 exe 会被 .NET 的文件覆盖得面目不全。</para>
-    ///
-    /// <para>缺失时按 .NET 处理：P7 之前部署的副本一定是 .NET 那份，
-    /// 不能因为升级后多了个标记文件就把所有人的代理判成"要重建"。</para>
-    /// </summary>
-    internal const string AgentImplMarkerName = "agent_impl.txt";
-
-    /// <summary>读副本目录标记的实现；文件缺失或内容不可识别时返回 <c>dotnet</c>。</summary>
-    internal static string ReadDeployedImpl(string dir)
+    internal static bool IsRustAgentPayload(string exe)
     {
+        if (!File.Exists(exe))
+        {
+            return false;
+        }
+
         try
         {
-            var path = Path.Combine(dir, AgentImplMarkerName);
-            return File.Exists(path)
-                ? AgentImpls.Normalize(File.ReadAllText(path))
-                : AgentImpls.DotNet;
+            var marker = Path.Combine(Path.GetDirectoryName(exe)!, AgentImplMarkerName);
+            return string.Equals(File.ReadAllText(marker).Trim(), "rust", StringComparison.OrdinalIgnoreCase);
         }
-        catch
+        catch (IOException)
         {
-            return AgentImpls.DotNet;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -1061,12 +1045,11 @@ public static class RdpSessionService
     /// </summary>
     /// <param name="sourceExe">主控端正在运行的主程序。</param>
     /// <param name="targetUser">目标账户，用于判断代理是不是正在执行任务。</param>
-    /// <param name="impl">要铺哪一套实现（决定标记文件与形态重建判据）。</param>
     /// <param name="targetExe">最终生效的代理主程序完整路径。</param>
     /// <param name="error">失败原因。</param>
     /// <param name="note">过程说明（送走了旧代理 / 改用了备用目录）。</param>
     private static bool EnsureAgentPayload(
-        string sourceExe, string? targetUser, string? impl,
+        string sourceExe, string? targetUser,
         out string targetExe, out string error, out string note, bool stopRunningAgent = true)
     {
         error = string.Empty;
@@ -1100,7 +1083,7 @@ public static class RdpSessionService
             var exe = Path.Combine(slot, sourceExeName);
 
             // ① 业务 DLL / 配置 / PRI 内容一致才复用；manifest 改写后的 EXE 时间不代表版本。
-            if (AgentPayloadIdentity.Matches(sourceExe, exe))
+            if (IsRustAgentPayload(exe) && AgentPayloadIdentity.Matches(sourceExe, exe))
             {
                 chosen = slot;
                 break;
@@ -1109,7 +1092,7 @@ public static class RdpSessionService
             // ② 空槽 → 直接铺一份
             if (!Directory.Exists(slot))
             {
-                if (CopyPayload(sourceDir, slot, impl, out var createError))
+                if (CopyPayload(sourceDir, slot, out var createError))
                 {
                     chosen = slot;
                     notes.Add(DescribeSlot(slot));
@@ -1147,10 +1130,8 @@ public static class RdpSessionService
                 }
             }
 
-            // ③.5 形态变了（旧部署是整目录复制的 Yomori.exe，新部署是精简的 Yomori.Agent.exe）
-            //      → 必须整目录重建。只覆盖不但降不下占用，反而更糟：
-            //      旧副本里那 150MB 界面栈不在新载荷清单里，永远不会被覆盖，会一直躺着。
-            if (NeedsShapeRebuild(slot, sourceExeName, impl))
+            // 旧副本需整目录重建，以清除 Rust 载荷不使用的托管依赖。
+            if (!IsRustAgentPayload(exe))
             {
                 if (!TryDeleteDirectory(slot, out var deleteError))
                 {
@@ -1159,7 +1140,7 @@ public static class RdpSessionService
                     continue;
                 }
 
-                if (CopyPayload(sourceDir, slot, impl, out var rebuildError))
+                if (CopyPayload(sourceDir, slot, out var rebuildError))
                 {
                     chosen = slot;
                     var rebuilt = DescribeSlot(slot);
@@ -1175,7 +1156,7 @@ public static class RdpSessionService
             }
 
             // ④ 没被锁 → 原地覆盖
-            if (CopyPayload(sourceDir, slot, impl, out var copyError))
+            if (CopyPayload(sourceDir, slot, out var copyError))
             {
                 chosen = slot;
                 notes.Add(DescribeSlot(slot));
@@ -1263,18 +1244,8 @@ public static class RdpSessionService
             ? string.Empty
             : $"首选副本目录被运行中的代理占用，已改用备用目录 {slot}";
 
-    /// <summary>把主程序连同依赖铺到一个副本目录里。</summary>
+    /// <summary>复制完成后再标记为 Rust，避免把未铺完的副本当成已部署。</summary>
     private static bool CopyPayload(string sourceDir, string targetDir, out string error)
-        => CopyPayload(sourceDir, targetDir, null, out error);
-
-    /// <summary>
-    /// 同上，并写下「这一份是哪套实现」的标记。
-    ///
-    /// <para>标记必须在复制**之后**写：复制中途失败时目录里留着半套文件，
-    /// 若标记已经落盘，下次部署会认为"实现对了"从而只做增量覆盖，
-    /// 半套文件的缺漏就再也补不上。</para>
-    /// </summary>
-    private static bool CopyPayload(string sourceDir, string targetDir, string? impl, out string error)
     {
         error = string.Empty;
 
@@ -1283,13 +1254,7 @@ public static class RdpSessionService
             Directory.CreateDirectory(targetDir);
             CopyDirectory(sourceDir, targetDir);
 
-            if (impl is not null)
-            {
-                File.WriteAllText(
-                    Path.Combine(targetDir, AgentImplMarkerName),
-                    AgentImpls.Normalize(impl));
-            }
-
+            File.WriteAllText(Path.Combine(targetDir, AgentImplMarkerName), "rust");
             return true;
         }
         catch (Exception ex)
@@ -1330,38 +1295,6 @@ public static class RdpSessionService
         }
 
         return false;
-    }
-
-    /// <summary>
-    /// 这个槽里的旧副本是不是「另一种形态」，需要整目录重建而不是覆盖。
-    ///
-    /// 判定只看主程序名：旧部署 = 主控端 exe 的整目录副本（<c>Yomori.exe</c> 在），
-    /// 新部署 = 精简代理（<c>Yomori.Agent.exe</c> 在）。两者同名文件极少，
-    /// 覆盖式更新会让旧形态独有的文件（WinUI / WindowsAppSDK / ONNX 那些）永久留存 ——
-    /// 而这次改工程的全部目的就是把它们清掉。
-    /// </summary>
-    internal static bool NeedsShapeRebuild(string dir, string sourceExeName)
-        => NeedsShapeRebuild(dir, sourceExeName, AgentImpls.DotNet);
-
-    /// <summary>
-    /// 副本目录要不要整目录重建。两个判据，任一成立就必须重建：
-    ///
-    /// <para>① 目录里没有本次要铺的主程序名 —— 空壳目录，或旧形态（<c>Yomori.exe</c>）。</para>
-    ///
-    /// <para>② 标记的实现与本次不符（P7）。两套载荷的 exe 同名，光看文件名分不出
-    /// 目录里躺的是 .NET 那份还是 Rust 那份；不重建就会在 Rust 单文件目录里留下
-    /// 一整套托管依赖，或者反过来让 Rust exe 与 .NET 的依赖混在一起，
-    /// 体积与可观测性都说不清。缺失标记 = P7 之前的 .NET 部署，不与 Rust 冲突。</para>
-    /// </summary>
-    internal static bool NeedsShapeRebuild(string dir, string sourceExeName, string? impl)
-    {
-        var expected = Path.Combine(dir, sourceExeName);
-        if (!File.Exists(expected))
-        {
-            return true;
-        }
-
-        return !string.Equals(ReadDeployedImpl(dir), AgentImpls.Normalize(impl), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -1659,105 +1592,29 @@ public static class RdpSessionService
     /// `--agent --connect:127.0.0.1:&lt;port&gt;` 拉起（最高权限）；没给就退回 `.lnk`
     /// 并明说"未提权"。端口写了就不能随便改 —— 换端口等于重新注册任务。
     /// </param>
-    /// <param name="impl">
-    /// 部署哪一套实现（<c>dotnet</c> / <c>rust</c>，见 <see cref="AgentImpls"/>）。<c>null</c> = .NET。
-    ///
-    /// <para>⚠️ Rust 载荷缺失时**直接失败**，绝不回退成"复制主控端整个目录"：
-    /// 用户已经把开关拨到 Rust，回退等于静默把 .NET 那份又铺一遍，他看到的
-    /// "部署成功"与"实际跑的是老实现"完全对不上，而两种实现的日志与状态长得几乎一样，
-    /// 这种错很难在现场认出来。</para>
-    /// </param>
     public static bool DeployAgent(
-        out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0,
-        string? impl = null)
-        => DeployAgent(out message, bridgePath, targetUser, agentPort, impl, null);
+        out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0)
+        => DeployAgent(out message, bridgePath, targetUser, agentPort, null);
 
     internal static bool DeployAgent(out string message, string? bridgePath, string? targetUser, int agentPort,
-        string? impl, List<AgentAutoStartTask.AutoStartTarget>? gateTargets)
+        List<AgentAutoStartTask.AutoStartTarget>? gateTargets)
     {
-        message = string.Empty;
-        impl = AgentImpls.Normalize(impl);
-
-        // 顺手收掉改名前留下的旧自启项。放在最前面是因为它和"这次要不要重写自启项"无关：
-        // 「新 lnk 已存在 → 保留不动」正是最常见的升级路径，而旧 lnk 恰好永远不会被那条路径碰到。
-        //
-        // P6：现在连**当前名**的 lnk 也要收掉。升级用户同时有 lnk 和计划任务 = 登录时起两个代理，
-        // 抢同一路通道（IgnoreNew 只挡同一个任务，挡不住 lnk 拉起的那一份）。
         if (gateTargets is null) CleanupAllStartupShortcuts();
 
-        // 代理载荷的来源有两种，优先用随包分发的精简版：
-        //   ① <BaseDir>\agent\Yomori.Agent.exe —— 正式安装版 / CI 产物走这条。
-        //      独立工程产出的纯后台程序，没有 WinUI / WindowsAppSDK / ONNX，
-        //      约 73MB 而不是整套程序的 228MB（见 src/Yomori.Agent/Yomori.Agent.csproj）。
-        //      P7 起 <c>agent_impl=rust</c> 改为取 <BaseDir>\agent-rust\（单文件、静态 CRT）。
-        //   ② 没有 agent\ 子目录时回退旧行为：复制主控端整个目录、按 --rdp-agent 拉起
-        //      Yomori.exe。开发期直接 dotnet build 就是这个情形（没有发布步骤就没有 agent\）。
-        //      这只是兜底 —— 它正是这次要摆脱的 228MB，别把它当常态。
-        var shippedAgentDir = ShippedAgentDirFor(impl);
-        var shippedAgentExe = Path.Combine(shippedAgentDir, AgentExeName);
-        var usingShippedAgent = File.Exists(shippedAgentExe);
-
-        // Rust 载荷缺失 = 明确的配置错误，不许静默回退（见 impl 参数的说明）。
-        if (!usingShippedAgent && AgentImpls.IsRust(impl))
-        {
-            message = $"配置要求部署 Rust 代理（agent_impl=rust），但安装目录下没有载荷：{shippedAgentExe}\n"
-                + "要么这个版本还没随包带上 agent-rust\\，要么安装包不完整。"
-                + "可以先把 agent_impl 改回 dotnet 并重新部署，或重新安装完整包。";
-            return false;
-        }
-
-        var sourceExe = usingShippedAgent ? shippedAgentExe : Environment.ProcessPath;
-        if (string.IsNullOrEmpty(sourceExe))
-        {
-            sourceExe = Path.Combine(AppPaths.BaseDir, LegacyAgentExeName);
-        }
-
+        var sourceExe = Path.Combine(ShippedAgentDir, AgentExeName);
         if (!File.Exists(sourceExe))
         {
-            message = $"找不到会话代理载荷：{sourceExe}\n"
-                + $"安装目录下应有 {AgentImpls.ShippedDirName(impl)}\\{AgentExeName}；缺失说明安装包不完整，请重新安装。";
+            message = $"找不到 Rust 会话代理载荷：{sourceExe}。请重新安装完整安装包。";
             return false;
         }
 
-        // 关键一步：先把程序复制到所有用户都能读的公共目录。
-        // 之前直接指向主控端 exe，目标账户没权限读那个目录，快捷方式静默失败，
-        // 表现为"连上了但任务不执行"。
-        if (!EnsureAgentPayload(sourceExe, targetUser, impl, out var exe, out var copyError, out var payloadNote))
+        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote))
         {
             message = copyError;
             return false;
         }
 
-        // 提权这件事按载荷分两种，别混：
-        //    ① 精简代理（Yomori.Agent.exe）：它自己的 manifest 就是 asInvoker，这里会直接
-        //       判成「本就不要求管理员」，mt.exe 一次都不跑 —— 独立工程顺带削掉了
-        //       这段「改不成就中止部署」的脆弱逻辑。
-        //    ② 回退成全量副本时：代理就是主控端那个 exe，而主控端 manifest 是
-        //       requireAdministrator（编译期静态，没法按参数豁免）。它由登录自启在目标账户
-        //       登录时**无人值守**拉起，没人能点 UAC —— 不改写就永远起不来。
-        //    两种情况都走同一个入口，让它自己判断现状，省得调用方维护分支。
-        if (!TryDowngradeAgentManifest(exe, out var manifestNote))
-        {
-            message = $"{manifestNote}\n"
-                + "代理副本的提权豁免没做成，为避免部署出一个起不来的代理，本次部署已中止。";
-            return false;
-        }
-
-        if (!usingShippedAgent)
-        {
-            payloadNote = JoinNotes(new List<string>
-            {
-                payloadNote,
-                "本次没有使用精简代理载荷（安装目录缺少 agent\\），已回退为复制整个程序目录"
-            });
-        }
-
-        var notes = new StringBuilder();
-
-        // 第一句就说清"这次铺的是哪一套实现"。切换 agent_impl 之后，两套实现的界面
-        // 表现几乎一样，只有这句与版本号前缀（3.x = Rust / 2.x = .NET）能分辨，
-        // 而部署结果是用户唯一一定会看到的地方。
-        notes.Append($"代理实现：{AgentImpls.Display(impl)}");
+        var notes = new StringBuilder("代理实现：Rust");
 
         // 登录自启：**一次部署把所有通道的任务都建好**（2026-12-01 用户要求）。
         // 一条任务只承载一个代理进程，而每条通道各有自己的 agent_port，所以"多通道"
@@ -1777,7 +1634,7 @@ public static class RdpSessionService
             // 参数形状只有一个正确答案：--agent --connect:127.0.0.1:<port>。
             // .lnk 这条路以前写的是 --rdp-agent（文件桥时代），Rust 代理只认 --connect，
             // 拉起后立刻写一行「缺少 --connect」退出 —— 现象就是"装完、也启动了，代理永远离线"。
-            var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, impl);
+            var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort);
             if (autoStartArguments is null)
             {
                 notes.Append("登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect），"
@@ -1810,11 +1667,6 @@ public static class RdpSessionService
             {
                 notes.Append("；部分通道未注册：").Append(string.Join("；", autoStart.Failures));
             }
-        }
-
-        if (manifestNote.Length > 0)
-        {
-            notes.Append("；").Append(manifestNote);
         }
 
         if (payloadNote.Length > 0)
@@ -1863,7 +1715,6 @@ public static class RdpSessionService
         // P8.7：先按「配置里的所有通道」把任务补齐/覆盖一遍。
         // 覆盖是有意的 —— 端口改了、任务名加了通道后缀之后，旧任务要么连错端口，
         // 要么不会被任何判据认到，留着就是"看起来有自启、实际连不上"。
-        var deployedImpl = ReadDeployedImpl(Path.GetDirectoryName(exe) ?? AgentProgramDir);
         var autoStart = RegisterAutoStartForAllChannels(exe, targetUser);
 
         if (autoStart.Registered.Count > 0)
@@ -1883,7 +1734,7 @@ public static class RdpSessionService
         // 一条任务都没建成（非管理员 / 端口没分配 / 被策略拦）：退回 .lnk。
         // Rust 代理只认 --connect，拿不到端口时**不写**这个自启项 ——
         // 写一个注定起不来的，只会把「没自启」伪装成「自启了但连不上」。
-        var fallbackArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort, bridgePath, deployedImpl);
+        var fallbackArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort);
         var causes = autoStart.Failures.Count > 0
             ? $"\n（{string.Join("；", autoStart.Failures)}）"
             : string.Empty;
@@ -1936,18 +1787,11 @@ public static class RdpSessionService
                  })
         {
             var exe = Path.Combine(slot, AgentExeName);
-            if (File.Exists(exe))
+            if (IsRustAgentPayload(exe))
             {
                 return exe;
             }
 
-            // 没有随包 agent\ 时 DeployAgent 会回退成整目录复制的旧形态；
-            // 自启项参数（--rdp-agent）两种形态通用，别让「只缺自启」时判成没部署。
-            var legacy = Path.Combine(slot, LegacyAgentExeName);
-            if (File.Exists(legacy))
-            {
-                return legacy;
-            }
         }
 
         return null;
@@ -2351,75 +2195,19 @@ public static class RdpSessionService
     /// 老载荷（本改动之前编出来的 exe）没有这个版本号，只能替换一次；
     /// 复制过程中被截断/权限异常同理 —— 宁可多做一次，不可留下来路不明的旧代理。
     /// </summary>
-    public static bool IsAgentPayloadCurrent() => IsAgentPayloadCurrent(null);
+    public static bool IsAgentPayloadCurrent() => FindCurrentAgentPayload() is not null;
 
-    /// <summary>
-    /// 同上，按实现判。两套载荷的判据**不同**，不能共用一套：
-    ///
-    /// <para>· <c>dotnet</c>：比文件版本资源里的 <c>&lt;AgentVersion&gt;</c>（上面那段说明）。</para>
-    ///
-    /// <para>· <c>rust</c>：Rust 产物**没有 VERSIONINFO 资源**（没接 <c>build.rs</c> 嵌 rc，
-    /// 静态 CRT 也不需要），<c>FileVersionInfo</c> 读出来是空串 —— 拿它判会恒 false，
-    /// 每次安装都重铺一遍（288KB 虽然不贵，但"装一次就替换一次"会让安装日志每天都报更新）。
-    /// 所以改比**整文件 SHA-256**：Rust 构建产物字节稳定（<c>opt-level=z</c> + <c>lto=fat</c>
-    /// 下同一份源码同一份工具链产出同一份二进制），比内容正是"是不是同一份构建"的原义。</para>
-    /// </summary>
-    public static bool IsAgentPayloadCurrent(string? impl) => FindCurrentAgentPayload(impl) is not null;
-
-    private static string? FindCurrentAgentPayload(string? impl)
+    private static string? FindCurrentAgentPayload()
     {
-        impl = AgentImpls.Normalize(impl);
-
-        var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
-        if (!File.Exists(shippedExe)) return null;
-
-        var rust = AgentImpls.IsRust(impl);
-        var shippedVersion = rust ? string.Empty : ReadAgentExeVersion(shippedExe);
-        foreach (var slot in PayloadSlotDirs())
-        {
-            if (!string.Equals(ReadDeployedImpl(slot), impl, StringComparison.Ordinal)) continue;
-
-            var exe = Path.Combine(slot, AgentExeName);
-            if (rust ? AgentPayloadIdentity.Matches(shippedExe, exe)
-                     : AgentVersionInfo.Same(shippedVersion, ReadAgentExeVersion(exe)))
-            {
-                return exe;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// 读一个代理 exe 的版本号（规范化成 <c>2.0.0</c> 这种形状）。读不到返回空串。
-    ///
-    /// <para>读的是**文件版本资源**而不是程序集元数据：安装器（Inno 的
-    /// <c>GetVersionNumbersString</c>）与主控端要能按同一口径判断，
-    /// 而安装器根本读不到托管程序集属性。两处数值来自 csproj 同一个属性，不会漂移。</para>
-    /// </summary>
-    public static string ReadAgentExeVersion(string exePath)
-    {
-        try
-        {
-            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
-            {
-                return string.Empty;
-            }
-
-            return AgentVersionInfo.Normalize(FileVersionInfo.GetVersionInfo(exePath).FileVersion);
-        }
-        catch
-        {
-            // 文件被独占到读不出属性：当作没有版本号（调用方会判「需要替换」）
-            return string.Empty;
-        }
+        var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
+        return PayloadSlotDirs().Select(slot => Path.Combine(slot, AgentExeName)).FirstOrDefault(exe =>
+            IsRustAgentPayload(exe) && AgentPayloadIdentity.Matches(shippedExe, exe));
     }
 
     /// <summary>安装期强停旧代理后准备副本，并为已配置的本机账户登记登录自启。</summary>
     internal static int AutoDeployForInstall(RdpConfig? config, out string message)
     {
-        var impl = AgentImpls.Normalize(config?.AgentImpl ?? AgentImpls.Default);
-        var shippedExe = Path.Combine(ShippedAgentDirFor(impl), AgentExeName);
+        var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
         if (!File.Exists(shippedExe))
         {
             message = $"安装目录下缺少代理载荷：{shippedExe}。请重新安装完整安装包。";
@@ -2433,9 +2221,9 @@ public static class RdpSessionService
             return AgentAutoDeploy.ExitAgentStopFailed;
         }
 
-        var exe = FindCurrentAgentPayload(impl);
+        var exe = FindCurrentAgentPayload();
         var payloadNote = "已有副本可复用";
-        if (exe is null && !EnsureAgentPayload(shippedExe, null, impl, out exe, out var copyError, out payloadNote,
+        if (exe is null && !EnsureAgentPayload(shippedExe, null, out exe, out var copyError, out payloadNote,
                 stopRunningAgent: false))
         {
             message = stopNote.Length == 0 ? copyError : stopNote + "\n" + copyError;
@@ -2540,279 +2328,6 @@ public static class RdpSessionService
                 ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip,
                 AllowTrailingCommas = true,
             });
-    }
-
-    /// <summary>
-    /// 把代理副本那份 exe 的内嵌 manifest 从 requireAdministrator 改回 asInvoker。
-    ///
-    /// 为什么非做不可：主控端要管理员（双击即弹 UAC，是用户要的行为），
-    /// 代理**绝对不能**要 —— 它无人值守自启，弹 UAC 就等于永远起不来。
-    /// 同一个 exe 同一份 manifest 改不了，所以只能在铺完副本后**就地改写**它的资源。
-    ///
-    /// 做法：mt.exe -manifest &lt;asInvoker 版&gt; -outputresource:&lt;exe&gt;#1。
-    /// mt.exe 随 Microsoft.Windows.SDK.BuildTools 一起装，构建机上必有；
-    /// 本机则在 Windows SDK 常见位置找。两条路都找不到 → 返回失败并中止部署，
-    /// 绝不"先部署上去再说" —— 那会留下一个连上了却从不执行任务的代理，比部署失败更难查。
-    ///
-    /// ✅ 已实测（2026-10-06，440KB 的 Release 产物）：
-    ///   · exit code 0，manifest 确实从 requireAdministrator 变成 asInvoker
-    ///     （反向 -inputresource 抽出来核对过）
-    ///   · 资源类型表前后一致 [RT_ICON(3), RT_GROUP_ICON(14), 16, 24]，
-    ///     图标与组图标都还在 —— **不会丢图标**
-    ///   · 文件从 440KB 变 312KB：这是 mt.exe 按默认对齐重写了整个 .rsrc 节，
-    ///     **不是资源丢失**。别看到体积缩水就以为改坏了。
-    /// </summary>
-    /// <param name="note">实际做了什么（成功时也会说明"本就已是不提权"），失败时是原因。</param>
-    /// <returns>false 表示没做成，调用方必须中止部署。</returns>
-    private static bool TryDowngradeAgentManifest(string exe, out string note)
-    {
-        note = string.Empty;
-
-        try
-        {
-            // 先看现状：已经是 asInvoker、或压根没声明要管理员，都不用动。
-            var bytes = File.ReadAllBytes(exe);
-            var asIsInvoker = System.Text.Encoding.UTF8.GetString(bytes).Contains("asInvoker", StringComparison.Ordinal);
-            var wantsAdmin = System.Text.Encoding.UTF8.GetString(bytes).Contains("requireAdministrator", StringComparison.Ordinal);
-
-            if (!wantsAdmin)
-            {
-                // P7：Rust 载荷没有嵌入 manifest（没有 build.rs 嵌 rc），两个标记都不含。
-                // 没有 requestedExecutionLevel 的 exe 按 Windows 默认就是 asInvoker ——
-                // 这种情况**绝不能**再让 mt.exe 去写一份：它会整段重写 .rsrc，
-                // 而这份 exe 本就没有资源目录，改写的唯一结果是多出一个我们不需要的 manifest，
-                // 顺带把"文件字节变了"这件事混进部署日志里。
-                note = asIsInvoker
-                    ? "代理副本本就不要求管理员"
-                    : "代理副本没有声明 requireAdministrator（默认 asInvoker），无需改写";
-                return true;
-            }
-
-            var mt = FindMtExe();
-            if (string.IsNullOrEmpty(mt))
-            {
-                note = "找不到 mt.exe（Windows SDK 资源工具），无法改写代理副本的 manifest。"
-                    + "请安装 Microsoft.Windows.SDK.BuildTools 后重试。";
-                return false;
-            }
-
-            var manifestPath = WriteAgentManifestFile();
-            if (manifestPath.Length == 0)
-            {
-                note = "无法写出代理专用的 asInvoker manifest 临时文件。";
-                return false;
-            }
-
-            try
-            {
-                // -outputresource:<exe>;#1 —— 覆盖资源 ID 1（应用清单固定就是 1）。
-                // ⚠️ 必须用 ArgumentList：手工拼字符串会被 .NET 再转义一次，
-                //    路径里的反斜杠会把参数拆碎（当年 schtasks 的 /TR 就这么丢过参数，
-                //    见 memory/2026-09-25.md 阶段十五）。
-                //    但注意 ArgumentList **只保证"一个元素 = 一个 argv"**，
-                //    拼错参数形状它救不了 —— 见下面关于 `#1` 的说明。
-                var psi = new ProcessStartInfo(mt)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
-                };
-
-                psi.ArgumentList.Add("-manifest");
-                psi.ArgumentList.Add(manifestPath);
-                // 🔑🔑 `-outputresource:<exe>;#1` 必须作为**一个**参数传给 mt.exe。
-                //
-                // 错在哪：早先写成两个参数
-                //     ArgumentList.Add($"-outputresource:{exe}");
-                //     ArgumentList.Add("#1");            // <-- 独立参数
-                // mt.exe 于是把 `#1` 当成未知选项：
-                //     mt.exe : command line error c1010007: Unexpected/Unknown option "#1".
-                // 退出码 31，整个代理部署被中止（"为避免部署出起不来的代理，本次部署已中止"）。
-                //
-                // ⚠️ `ArgumentList` 只保证"每个元素作为一个参数传给子进程"，
-                //   **不保证 mt.exe 自己会把它当一个选项值** —— 拼错的是参数本身的形状，
-                //   不是转义问题。所以"用 ArgumentList 就不会再拆参数"这个说法只对了一半：
-                //   它解决的是 .NET 二次转义（路径里的反斜杠/分号），解决不了语义拼写。
-                //
-                // ✅ 实测（2026-10-07，440320 字节的 Release 产物，本机 mt.exe 10.0.26100.0）：
-                //     写法 A（分开）：exit=31，c1010007，manifest 未改写
-                //     写法 B（合并）：exit=0，回读 -inputresource 得 level="asInvoker"
-                //   B 的体积 440320 -> 312320，这是 mt.exe 按默认对齐重写整个 .rsrc 节，
-                //   **不是资源丢失**（见方法头注释）。
-                psi.ArgumentList.Add($"-outputresource:{exe};#1");
-
-                using var process = Process.Start(psi);
-                if (process is null)
-                {
-                    note = "无法启动 mt.exe。";
-                    return false;
-                }
-
-                var stdout = process.StandardOutput.ReadToEnd();
-                var stderr = process.StandardError.ReadToEnd();
-                process.WaitForExit();
-
-                if (process.ExitCode != 0)
-                {
-                    note = $"mt.exe 改写代理 manifest 失败（exit {process.ExitCode}）："
-                        + (stderr.Length > 0 ? stderr.Trim() : stdout.Trim());
-                    return false;
-                }
-            }
-            finally
-            {
-                // 临时 manifest 用完即删，别留在公共目录里让人摸不着头脑。
-                try
-                {
-                    if (manifestPath.Length > 0 && File.Exists(manifestPath))
-                    {
-                        File.Delete(manifestPath);
-                    }
-                }
-                catch
-                {
-                    // 删不掉不算失败，文件在副本目录里，下次部署会覆盖
-                }
-            }
-
-            note = "已把代理副本的 manifest 改回 asInvoker（主控端保持 requireAdministrator 不变）";
-            return true;
-        }
-        catch (Exception ex)
-        {
-            note = $"改写代理 manifest 时出错：{ex.Message}";
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// 找 mt.exe（Windows SDK 的资源工具，用来改 exe 内嵌 manifest）。
-    ///
-    /// 优先用 NuGet 缓存里随 Microsoft.Windows.SDK.BuildTools 装的那份 ——
-    /// 版本与构建时一致，最可靠；找不到再退回 Windows SDK 的默认安装位置。
-    ///
-    /// ⚠️ 必须**按当前进程架构筛掉其它架构的 mt.exe**：那个包里同时躺着
-    ///    arm64 / x64 / x86 三个 mt.exe，而目录枚举不保证先给哪个。
-    ///    命中 arm64 的那份就会以"BadImageFormatException"失败，
-    ///    或者更糟：恰好在 ARM64 机器上部署时挑到 x86 的，静默出错。
-    ///    程序集本身是 x64（csproj 的 PlatformTarget），所以按 ProcessArchitecture 选最稳。
-    /// </summary>
-    private static string FindMtExe()
-    {
-        var wanted = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
-
-        // ① NuGet 包缓存：…\microsoft.windows.sdk.buildtools\<版本>\bin\<版本>\<arch>\mt.exe
-        var nugetRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-
-        if (Directory.Exists(nugetRoot))
-        {
-            var pkgDir = Path.Combine(nugetRoot, "microsoft.windows.sdk.buildtools");
-            if (Directory.Exists(pkgDir))
-            {
-                var candidate = Directory.GetDirectories(pkgDir)
-                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
-                    .SelectMany(d => SafeEnumerateMtExe(d))
-                    .FirstOrDefault(p => PathMatchesArchitecture(p, wanted));
-
-                if (!string.IsNullOrEmpty(candidate))
-                {
-                    return candidate;
-                }
-            }
-        }
-
-        // ② Windows SDK 默认位置：C:\Program Files (x86)\Windows Kits\10\bin\<ver>\<arch>\mt.exe
-        var kits = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Windows Kits", "10", "bin");
-
-        if (Directory.Exists(kits))
-        {
-            var candidate = Directory.GetDirectories(kits)
-                .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
-                .SelectMany(d => SafeEnumerateMtExe(d))
-                .FirstOrDefault(p => PathMatchesArchitecture(p, wanted));
-
-            if (!string.IsNullOrEmpty(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return string.Empty;
-    }
-
-    /// <summary>
-    /// mt.exe 的路径里，架构那一层目录名要跟当前进程架构对得上。
-    ///
-    /// 认三种写法：目录名本身就是 arch（…\x64\mt.exe）、含 arch 的 bin 子目录，
-    /// 以及万一路径里压根没有 arch 段（保守放行，让 mt.exe 自己去报错）。
-    /// </summary>
-    private static bool PathMatchesArchitecture(string mtPath, string wanted)
-    {
-        var dir = Path.GetDirectoryName(mtPath);
-        if (string.IsNullOrEmpty(dir))
-        {
-            return false;
-        }
-
-        var leaf = Path.GetFileName(dir).ToLowerInvariant();
-        if (leaf.Length > 0 && !char.IsDigit(leaf[0]) && !leaf.StartsWith("v", StringComparison.Ordinal))
-        {
-            // 末级目录名不是版本号也不是纯数字 → 它就是架构目录（x64 / x86 / arm64）
-            return leaf == wanted;
-        }
-
-        var parent = Path.GetDirectoryName(dir);
-        return !string.IsNullOrEmpty(parent)
-            && string.Equals(Path.GetFileName(parent), wanted, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static IEnumerable<string> SafeEnumerateMtExe(string dir)
-    {
-        try
-        {
-            return Directory.EnumerateFiles(dir, "mt.exe", SearchOption.AllDirectories);
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    /// <summary>
-    /// 写一份 asInvoker 版的 manifest 到代理副本目录，返回路径（失败返回空串）。
-    /// </summary>
-    private static string WriteAgentManifestFile()
-    {
-        var target = Path.Combine(
-            Path.GetDirectoryName(AgentProgramPath) ?? AgentPayloadRoot, AgentManifestFileName);
-
-        var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-            + "<assembly manifestVersion=\"1.0\" xmlns=\"urn:schemas-microsoft-com:asm.v1\">\n"
-            + "  <assemblyIdentity version=\"1.0.0.0\" name=\"Yomori.app\" />\n"
-            + "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v2\">\n"
-            + "    <security>\n"
-            + "      <requestedPrivileges xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n"
-            + "        <!-- 代理专用：不要求管理员。代理由公共启动目录快捷方式无人值守拉起，\n"
-            + "             弹 UAC 就等于永远起不来。内容与主控端 app.manifest 的差别仅在此行。 -->\n"
-            + "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\" />\n"
-            + "      </requestedPrivileges>\n"
-            + "    </security>\n"
-            + "  </trustInfo>\n"
-            + "</assembly>\n";
-
-        try
-        {
-            // ASCII 写法：manifest 解析器对编码敏感，且这里没有任何需要非 ASCII 的内容。
-            File.WriteAllText(target, xml, new System.Text.UTF8Encoding(false));
-            return target;
-        }
-        catch
-        {
-            return string.Empty;
-        }
     }
 
     /// <summary>当前进程是否以管理员身份运行（写公共启动目录、放行防火墙都需要）。</summary>
@@ -3216,10 +2731,8 @@ public static class RdpSessionService
     {
         try
         {
-            // 两套实现的映像名不同（Yomori.Agent.exe / yomori-agent.exe），必须都认。
-            // 只查 .NET 那个名字的话，切到 Rust 之后这个判据恒为 false，
-            // 界面会把"正在跑但没连上"显示成"未启动"—— R14 的残留提示也跟着失效。
-            foreach (var name in AgentImpls.AllProcessNames)
+            // 同时识别直接运行的 Cargo 产物和部署时重命名的 exe。
+            foreach (var name in new[] { Path.GetFileNameWithoutExtension(AgentExeName), "yomori-agent" })
             {
                 var processes = Process.GetProcessesByName(name);
                 try

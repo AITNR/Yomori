@@ -59,15 +59,9 @@
 
 #define MyAppName "Yomori"
 #define MyAppExe "Yomori.exe"
-#define MyAgentExe "Yomori.Agent.exe"
 #define MyAppPublisher "AITNR"
 ; 仓库地址（产品已从 Anigame-script-manager 改名为 Yomori，旧名会 301 跳转 —— 这里写新名）
 #define MyAppURL "https://github.com/AITNR/Yomori"
-
-; 代理端版本号，由 CI 从 Yomori.Agent.csproj 的 <AgentVersion> 读出来传进来
-; （/DAgentVersion=2.0.0）。留空 = 判据不可用，代理载荷按「每次都写」处理 ——
-; 手头没有版本号时宁可多写一次，不要留下一个来路不明的旧代理。
-#define AgentVersion ""
 
 ; 改名前（v2.1.1 及更早）的安装目录名。仅用于升级后收掉旧目录的空壳，
 ; 不参与任何路径安装逻辑 —— 见 [Setup] 里 UsePreviousAppDir 的说明。
@@ -137,37 +131,14 @@ Name: "chinesesimplified"; MessagesFile: "{#LangFile}"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标："
 
+[InstallDelete]
+; 清除旧安装包铺设的 .NET 代理目录，目标会话副本由代理部署流程迁移。
+Type: filesandordirs; Name: "{app}\agent"
+
 [Files]
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。
-; 代理载荷与 UU 修复载荷各自单列，按判据决定写不写（见下两条）。
-Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\agent\*,\uu_session_fix.dll"; Flags: recursesubdirs createallsubdirs ignoreversion
-
-; 代理载荷（{app}\agent\，约 73 MB、几百个文件）
-;
-; 为什么要单列：代理端有自己的版本号（Yomori.Agent.csproj 的 <AgentVersion>），
-; 升级安装十有八九只是主程序动了、代理一个字节没变，把 73MB 重写一遍纯属浪费；
-; 而且写完后 --deploy-agent 还会再拿版本比一次才决定要不要重铺 ProgramData 里的副本，
-; 于是同一次安装要为同一批没变的文件搬两遍。
-;
-; 判据只看版本号（ShouldInstallAgent）：
-;   · 已安装 exe 的版本 == 本次随包版本 → 整块跳过；
-;   · 读不到 / 不同 / 没装过 → 照常写入。
-; 忘给 <AgentVersion> +1 的后果是「代理不更新」，不是安装失败 —— 见 csproj 里的说明。
-Source: "{#SrcDir}\agent\*"; DestDir: "{app}\agent"; Flags: recursesubdirs createallsubdirs ignoreversion; Check: ShouldInstallAgent
-
-; Rust 代理载荷（{app}\agent-rust\，单文件约 300 KB）。
-;
-; 与上面的 agent\ 并列存在，两者是一件事的两套实现（config.json 的 agent_impl 选哪套）。
-;
-; **P8 起 Rust 是默认实现，这一份是必需项**：缺了它，装完点部署会直接失败
-; （DeployAgent 刻意不回退 .NET）。所以这里不再用 #if 兜住 —— 打包漏铺就在编译期
-; 报"源文件缺失"，比装完才发现在目标机上出事好得多。
-;
-; 不做版本比对：Rust 产物没有 VERSIONINFO 资源（静态 CRT 单文件，没嵌 rc），
-; Inno 的 GetVersionNumbersString 读出来是空串，按它判会让每次安装都重写。
-; 300 KB 直接覆盖，代价可以忽略；真正的"要不要替换 ProgramData 副本"由
-; --deploy-agent 按整文件哈希判（见 RdpSessionService.IsAgentPayloadCurrent）。
-Source: "{#SrcDir}\agent-rust\Yomori.Agent.exe"; DestDir: "{app}\agent-rust"; Flags: ignoreversion
+; UU 修复载荷单列，按内容决定是否更新。
+Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 ; GUI 操作录制 / 回放脚本（2026-12-01）：装到公共目录，代理在目标会话里以脚本任务
 ; 调用它们。录的是控件身份（ControlType + Name + AutomationId + 同名序号）而不是
@@ -244,82 +215,6 @@ Type: files; Name: "{app}\uu_session_fix.dll"
 Type: files; Name: "{app}\uu_session_fix.dll.new"
 
 [Code]
-// ── 代理载荷：按版本号决定要不要重写 ─────────────────────────────────────
-// 判据与主程序的 RdpSessionService.ReadAgentExeVersion 同一口径：读 exe 的**文件版本
-// 资源**（安装器读不到托管程序集属性），按四段数字比较、缺位补 0，
-// 免得 "2.0.0" 与 "2.0.0.0" 被当成两个不同的版本而白写一遍 73MB。
-//
-// 结果缓存进 AgentSkipDecision：通配条目会展开成几百个文件，每个都重新读一次版本
-// 既慢又可能因为中途文件被替换而前后不一致。
-var
-  AgentSkipDecision: Integer;   // -1 = 还没算过；0 = 需要写入；1 = 跳过
-
-function VersionPart(const Value: String; Index: Integer): Integer;
-var
-  I, Part, Start: Integer;
-begin
-  Result := 0;
-  Part := 1;
-  Start := 1;
-  for I := 1 to Length(Value) + 1 do
-  begin
-    if (I > Length(Value)) or (Value[I] = '.') then
-    begin
-      if Part = Index then
-      begin
-        if I > Start then
-          Result := StrToIntDef(Copy(Value, Start, I - Start), 0);
-        Exit;
-      end;
-      Inc(Part);
-      Start := I + 1;
-    end;
-  end;
-end;
-
-function SameVersion(const A, B: String): Boolean;
-begin
-  Result := (VersionPart(A, 1) = VersionPart(B, 1))
-        and (VersionPart(A, 2) = VersionPart(B, 2))
-        and (VersionPart(A, 3) = VersionPart(B, 3))
-        and (VersionPart(A, 4) = VersionPart(B, 4));
-end;
-
-function ShouldInstallAgent(): Boolean;
-var
-  InstalledExe, Installed: String;
-begin
-  if AgentSkipDecision < 0 then
-  begin
-    // 默认：写入。判据不可用（没传 /DAgentVersion、或读不到版本）时宁可多写一次。
-    AgentSkipDecision := 0;
-    // ⚠️ 这里用**运行时**的字符串比较而不是 #if：ISPP 的 #if 对字符串比较不可靠
-    //    （写成 #if AgentVersion != "" 时整段会被静默丢掉，变量变成"从未使用"，
-    //     编译照样成功 —— 判据就这么没了，只有 ISCC 的 Hint 里能看出端倪）。
-    if '{#AgentVersion}' <> '' then
-    begin
-      InstalledExe := ExpandConstant('{app}\agent\{#MyAgentExe}');
-      if FileExists(InstalledExe) then
-      begin
-        if GetVersionNumbersString(InstalledExe, Installed)
-           and SameVersion(Installed, '{#AgentVersion}') then
-        begin
-          AgentSkipDecision := 1;
-          Log('代理载荷版本未变（{#AgentVersion}），跳过写入：' + ExpandConstant('{app}\agent'));
-        end
-        else
-          Log('代理载荷需要更新：已安装 ' + Installed + ' → 本次 {#AgentVersion}');
-      end
-      else
-        Log('代理载荷未安装过，按首次安装写入：' + InstalledExe);
-    end
-    else
-      Log('未传 /DAgentVersion，代理载荷按「每次写入」处理');
-  end;
-
-  Result := AgentSkipDecision = 0;
-end;
-
 // 兜底：万一谁用「没打补丁的编译器模板」编出这个安装包（外层清单还是 asInvoker），
 // 至少别让它静默地以普通用户身份往 Program Files 里写 —— 那样会装一半失败，报错还看不懂。
 // ⚠️ [Code] 是 Pascal Script：注释只能写 // 或 { }，不能用分号（分号是语句分隔符）。

@@ -48,7 +48,7 @@ const HEARTBEAT_FALLBACK_SECONDS: u64 = 10;
 struct Shared {
     log: Arc<AgentLog>,
     last_command: Mutex<(String, String)>,
-    stop: Mutex<Option<Arc<StopFlag>>>,
+    stop: Mutex<Option<(String, Arc<StopFlag>)>>,
     busy: AtomicBool,
     /// 统计跨轮累计，所以要活到进程退出，不能每轮新建。
     stats: Arc<StatsRecorder>,
@@ -158,6 +158,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         pid: std::process::id() as i32,
         last_command_id,
         last_phase,
+        supports_pause: true,
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
@@ -359,7 +360,7 @@ fn read_loop<R: std::io::Read>(
                     enable_timeout_screenshot, pre_wait_done_for_order);
             }
             Frame::Stop { id, emergency } => {
-                let flag = shared.stop.lock().ok().and_then(|slot| slot.clone());
+                let flag = command_control(shared, &id);
                 shared.log.trace("agent_stop", &id, 0, if flag.is_none() { 2 } else { i64::from(emergency) }, 0);
                 match flag {
                     Some(flag) => {
@@ -367,6 +368,11 @@ fn read_loop<R: std::io::Read>(
                         flag.request(emergency);
                     }
                     None => shared.log.line("收到停止请求，但当前没有在执行的任务。"),
+                }
+            }
+            Frame::SetPaused { id, paused } => {
+                if let Some(flag) = command_control(shared, &id) {
+                    flag.set_paused(paused);
                 }
             }
             Frame::Pong { .. } => {}
@@ -403,6 +409,12 @@ fn read_loop<R: std::io::Read>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn command_control(shared: &Shared, id: &str) -> Option<Arc<StopFlag>> {
+    let slot = shared.stop.lock().ok()?;
+    let (command_id, flag) = slot.as_ref()?;
+    (command_id == id).then(|| Arc::clone(flag))
+}
+
 fn start_command(
     shared: &Arc<Shared>,
     tx: &Sender<Frame>,
@@ -438,7 +450,7 @@ fn start_command(
 
     let stop = StopFlag::new();
     if let Ok(mut slot) = shared.stop.lock() {
-        *slot = Some(Arc::clone(&stop));
+        *slot = Some((id.clone(), Arc::clone(&stop)));
     }
 
     let runner = Runner::new(
@@ -482,10 +494,10 @@ fn start_command(
         let outcome = if summary.stopped { 2 } else if summary.had_error { 1 } else { 0 };
         shared_for_task.log.trace("agent_finished", &id, 0, outcome, began.elapsed().as_millis() as u64);
         finish_session(&shared_for_task, &notify, &summary);
-        shared_for_task.busy.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = shared_for_task.stop.lock() {
             *slot = None;
         }
+        shared_for_task.busy.store(false, Ordering::SeqCst);
     });
 }
 

@@ -100,30 +100,8 @@ public static class AgentAutoDeploy
             lines.Add("无法读取通道配置，本次保留原有代理副本和自启项：" + ex.Message);
             return ExitFailed;
         }
-        var impl = AgentImpls.Normalize(config?.AgentImpl ?? AgentImpls.Default);
-        lines.Add("代理实现：" + AgentImpls.Display(impl) + $"（agent_impl={impl}）");
-
-        var shippedExe = Path.Combine(
-            RdpSessionService.ShippedAgentDirFor(impl), RdpSessionService.AgentExeName);
-        lines.Add("代理载荷：" + shippedExe);
-
-        // 版本号是「要不要替换代理」的判据（2026-10-30）：代理端自己有版本，
-        // 没动过就不该因为主程序发版而重铺一遍。Rust 载荷没有 VERSIONINFO，
-        // 判据换成整文件哈希，所以这里也不该硬读版本号。
-        var shippedVersion = RdpSessionService.ReadAgentExeVersion(shippedExe);
-        var deployedVersion = ReadDeployedVersion();
-        if (AgentImpls.IsRust(impl))
-        {
-            lines.Add("替换判据：整文件 SHA-256（Rust 载荷无文件版本资源）");
-        }
-        else
-        {
-            lines.Add("代理版本（随包）：" + (shippedVersion.Length > 0 ? shippedVersion : "未知（载荷缺失或无版本号）"));
-            if (deployedVersion.Length > 0)
-            {
-                lines.Add("代理版本（已部署）：" + deployedVersion);
-            }
-        }
+        lines.Add("代理载荷：" + Path.Combine(RdpSessionService.ShippedAgentDir, RdpSessionService.AgentExeName));
+        lines.Add("替换判据：整文件 SHA-256");
 
         // 写 ProgramData 与公共启动目录都要管理员。安装器本身是提权的，
         // 走到这里说不是管理员，只可能是有人手动跑了这个开关 —— 说清楚就好，别去弹 UAC。
@@ -137,28 +115,6 @@ public static class AgentAutoDeploy
         var result = RdpSessionService.AutoDeployForInstall(config, out var message);
         lines.AddRange(Split(message));
         return result;
-    }
-
-    /// <summary>
-    /// 已部署副本的代理版本（两个槽里谁先读出来就用谁）。都没部署或都读不到时返回空串。
-    ///
-    /// 只用于日志里说清「从哪个版本换到哪个版本」，<b>不参与判定</b> ——
-    /// 判定统一走 <see cref="RdpSessionService.IsAgentPayloadCurrent"/>，
-    /// 两套口径迟早会一个说"要更新"一个说"不用"，那种矛盾最难查。
-    /// </summary>
-    private static string ReadDeployedVersion()
-    {
-        foreach (var slot in RdpSessionService.PayloadSlotDirs())
-        {
-            var version = RdpSessionService.ReadAgentExeVersion(
-                Path.Combine(slot, RdpSessionService.AgentExeName));
-            if (version.Length > 0)
-            {
-                return version;
-            }
-        }
-
-        return string.Empty;
     }
 
     private static string DescribeCode(int code) => code switch

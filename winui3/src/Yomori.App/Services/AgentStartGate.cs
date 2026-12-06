@@ -152,7 +152,7 @@ public static class AgentStartGate
                 validPath = (string.Equals(command, Path.Combine(root, "agent", RdpSessionService.AgentExeName),
                                  StringComparison.OrdinalIgnoreCase)
                              || string.Equals(command, Path.Combine(root, "agent_b", RdpSessionService.AgentExeName),
-                                 StringComparison.OrdinalIgnoreCase)) && File.Exists(command);
+                                 StringComparison.OrdinalIgnoreCase)) && RdpSessionService.IsRustAgentPayload(command);
             }
             else
             {
@@ -193,10 +193,11 @@ public static class AgentStartGate
         }
 
         if (address.Contains(':')) address = address.Replace(':', '-').Replace('%', 's') + ".ipv6-literal.net";
-        return File.Exists($@"\\{address}\{parts[0][0]}${command[2..]}");
+        var exe = $@"\\{address}\{parts[0][0]}${command[2..]}";
+        return RdpSessionService.IsRustAgentPayload(exe);
     }
 
-    internal static string RepairLocal(IReadOnlyList<Check> gaps, string agentImpl)
+    internal static string RepairLocal(IReadOnlyList<Check> gaps)
     {
         var targets = new List<AgentAutoStartTask.AutoStartTarget>();
         Check? missingPayload = null;
@@ -213,7 +214,7 @@ public static class AgentStartGate
         {
             var target = missing.Channel;
             RdpSessionService.DeployAgent(out var message, target.BridgePath, target.User,
-                target.AgentPort, agentImpl, targets);
+                target.AgentPort, targets);
             return message;
         }
 

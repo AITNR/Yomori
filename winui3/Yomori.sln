@@ -9,8 +9,6 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.App", "src\Yomori.Ap
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Watchdog", "src\Yomori.Watchdog\Yomori.Watchdog.csproj", "{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Agent", "src\Yomori.Agent\Yomori.Agent.csproj", "{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF}"
-EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -28,14 +26,9 @@ Global
 		{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F}.Debug|x64.Build.0 = Debug|x64
 		{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F}.Release|x64.ActiveCfg = Release|x64
 		{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F}.Release|x64.Build.0 = Release|x64
-		{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF}.Debug|x64.ActiveCfg = Debug|x64
-		{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF}.Debug|x64.Build.0 = Debug|x64
-		{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF}.Release|x64.ActiveCfg = Release|x64
-		{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{1948D553-1597-4C66-827C-99F2438E3818} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
 		{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
-		{88B1D294-EF5E-4A8E-B8CD-4120C6E725CF} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
 	EndGlobalSection
 EndGlobal

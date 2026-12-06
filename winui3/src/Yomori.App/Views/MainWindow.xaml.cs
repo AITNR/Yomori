@@ -1733,71 +1733,142 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private readonly List<(ChannelScope Scope, Button Action, Button Stop)> _channelFlyoutControls = new();
+    private DispatcherQueueTimer? _channelFlyoutTimer;
+
     private void OnCurrentChannelFlyoutOpening(object? sender, object e)
     {
-        CurrentChannelFlyout.Items.Clear();
+        CurrentChannelFlyoutPanel.Children.Clear();
+        _channelFlyoutControls.Clear();
 
         foreach (var scope in VM.ChannelScopes)
         {
-            var item = new MenuFlyoutItem
+            var row = new Grid { ColumnSpacing = 6 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var title = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）";
+            var select = new Button
             {
-                Text = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）",
+                Content = new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis },
                 IsEnabled = scope.CanAddTask,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
             };
-            if (string.Equals(scope.Id, VM.SelectedScope?.Id, StringComparison.Ordinal))
+            ToolTipService.SetToolTip(select, title);
+            select.Click += (_, _) =>
             {
-                item.Icon = new FontIcon { Glyph = "\uE73E" };
-            }
-            var id = scope.Id;
-            item.Click += (_, _) =>
-            {
-                VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == id);
+                VM.SelectedScope = VM.ChannelScopes.FirstOrDefault(s => s.Id == scope.Id);
                 UpdateCurrentChannelButton();
+                CurrentChannelFlyout.Hide();
             };
-            CurrentChannelFlyout.Items.Add(item);
+            row.Children.Add(select);
+
+            var action = new Button { MinWidth = 68 };
+            action.Click += async (_, _) =>
+            {
+                if (VM.GetChannelRunControls(scope.Id).Action == ChannelRunAction.Start)
+                    await VM.StartScopeAsync(scope.Id);
+                else
+                    VM.ToggleScopePause(scope.Id);
+                RefreshChannelFlyoutControls();
+            };
+            Grid.SetColumn(action, 1);
+            row.Children.Add(action);
+
+            var stop = new Button { Content = "停止", MinWidth = 56 };
+            AutomationProperties.SetName(stop, $"停止 {scope.Name}");
+            stop.Click += (_, _) =>
+            {
+                VM.StopScope(scope.Id);
+                RefreshChannelFlyoutControls();
+            };
+            Grid.SetColumn(stop, 2);
+            row.Children.Add(stop);
+
+            _channelFlyoutControls.Add((scope, action, stop));
+            CurrentChannelFlyoutPanel.Children.Add(row);
         }
 
         var entries = EnumerateChannelMenuEntries();
-        if (entries.Count > 0)
+        if (_channelFlyoutControls.Count > 0) AddChannelFlyoutSeparator();
+        foreach (var (id, name, _) in entries)
         {
-            if (CurrentChannelFlyout.Items.Count > 0)
-            {
-                CurrentChannelFlyout.Items.Add(new MenuFlyoutSeparator());
-            }
-
-            foreach (var (id, name, _) in entries)
-            {
-                var viewItem = new MenuFlyoutItem
-                {
-                    Text = $"查看「{name}」实时画面",
-                    Icon = new FontIcon { Glyph = "\uE7F4" },
-                };
-                var channelId = id;
-                viewItem.Click += (_, _) => NavigateTo(ChannelTagPrefix + channelId);
-                CurrentChannelFlyout.Items.Add(viewItem);
-            }
+            AddChannelFlyoutLink($"查看「{name}」实时画面", "\uE7F4", ChannelTagPrefix + id);
         }
+        if (entries.Count > 0) AddChannelFlyoutSeparator();
+        AddChannelFlyoutLink("同屏画面（全部通道）", "\uE80A", MultiViewTag);
+        AddChannelFlyoutLink("通道与账户管理…", "\uE77B", ChannelMgmtTag);
 
-        if (CurrentChannelFlyout.Items.Count > 0)
+        RefreshChannelFlyoutControls();
+        if (_channelFlyoutTimer is null)
         {
-            CurrentChannelFlyout.Items.Add(new MenuFlyoutSeparator());
+            _channelFlyoutTimer = DispatcherQueue.CreateTimer();
+            _channelFlyoutTimer.Interval = TimeSpan.FromMilliseconds(250);
+            _channelFlyoutTimer.Tick += (_, _) => RefreshChannelFlyoutControls();
         }
+        _channelFlyoutTimer.Start();
+    }
 
-        var multiItem = new MenuFlyoutItem
-        {
-            Text = "同屏画面（全部通道）",
-            Icon = new FontIcon { Glyph = "\uE80A" },
-        };
-        multiItem.Click += (_, _) => NavigateTo(MultiViewTag);
-        CurrentChannelFlyout.Items.Add(multiItem);
+    private void OnCurrentChannelFlyoutClosed(object? sender, object e) => _channelFlyoutTimer?.Stop();
 
-        var mgmtItem = new MenuFlyoutItem
+    private void RefreshChannelFlyoutControls()
+    {
+        foreach (var (scope, action, stop) in _channelFlyoutControls)
         {
-            Text = "通道与账户管理…",
-            Icon = new FontIcon { Glyph = "\uE77B" },
+            var state = VM.GetChannelRunControls(scope.Id);
+            var label = state.Action switch
+            {
+                ChannelRunAction.Start => "开始",
+                ChannelRunAction.Pause => "暂停",
+                ChannelRunAction.Resume => "继续",
+                ChannelRunAction.Starting => "启动中",
+                _ => "停止中",
+            };
+            if (!Equals(action.Content, label))
+            {
+                action.Content = label;
+                AutomationProperties.SetName(action, $"{label} {scope.Name}");
+            }
+            action.IsEnabled = state.CanAct && (state.Action != ChannelRunAction.Start || scope.CanAddTask);
+            stop.Visibility = state.ShowStop ? Visibility.Visible : Visibility.Collapsed;
+            stop.IsEnabled = state.CanStop;
+        }
+    }
+
+    private void AddChannelFlyoutSeparator()
+    {
+        CurrentChannelFlyoutPanel.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(0, 4, 0, 4),
+            Background = new SolidColorBrush(Color.FromArgb(64, 128, 128, 128)),
+        });
+    }
+
+    private void AddChannelFlyoutLink(string title, string glyph, string tag)
+    {
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        content.Children.Add(new FontIcon { Glyph = glyph, FontSize = 16 });
+        content.Children.Add(new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis });
+        var link = new Button
+        {
+            Content = content,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0),
         };
-        mgmtItem.Click += (_, _) => NavigateTo(ChannelMgmtTag);
-        CurrentChannelFlyout.Items.Add(mgmtItem);
+        AutomationProperties.SetName(link, title);
+        link.Click += (_, _) =>
+        {
+            CurrentChannelFlyout.Hide();
+            NavigateTo(tag);
+        };
+        CurrentChannelFlyoutPanel.Children.Add(link);
     }
 
     private void OnBottomStatusStripTapped(object sender, TappedRoutedEventArgs e) => NavigateTo("logs");
@@ -2377,6 +2448,7 @@ public sealed partial class MainWindow : Window
 
         if (e.PropertyName == nameof(MainViewModel.PanelStatusText))
         {
+            SyncToolbarContextualButtons();
             var status = VM.PanelStatusText;
             if (VM.IsRunning && status.Contains("暂停", StringComparison.Ordinal)
                 && !_lastPanelStatus.Contains("暂停", StringComparison.Ordinal))
@@ -3253,9 +3325,10 @@ public sealed partial class MainWindow : Window
     private void SyncToolbarContextualButtons()
     {
         var running = VM.IsRunning;
-        var isPaused = running && !VM.CanPause;
+        var localAction = VM.GetChannelRunControls(TaskScopePlanner.LocalScopeId).Action;
+        var isPaused = running && localAction == ChannelRunAction.Resume;
         StartButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
-        PauseButton.Visibility = running && !isPaused ? Visibility.Visible : Visibility.Collapsed;
+        PauseButton.Visibility = running && localAction == ChannelRunAction.Pause ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
         StopButton.Visibility = running || VM.CanStop ? Visibility.Visible : Visibility.Collapsed;
         CancelShutdownButton.Visibility = VM.Config.ShutdownAfterDone ? Visibility.Visible : Visibility.Collapsed;

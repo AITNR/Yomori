@@ -12,6 +12,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -348,8 +349,22 @@ public sealed class AgentSessionServer : IDisposable
     {
         var session = _session;
         if (session is null || !session.IsFresh) return false;
-        session.Send(new StopFrame { Id = id, Emergency = emergency });
+        try { session.Send(new StopFrame { Id = id, Emergency = emergency }); }
+        catch (IOException) { return false; }
+        catch (ObjectDisposedException) { return false; }
         Trace("master_stop", id, 0, emergency ? 1 : 0, 0);
+        return true;
+    }
+
+    public bool SupportsPause => _session is { IsFresh: true, SupportsPause: true };
+
+    public bool SendPause(string id, bool paused)
+    {
+        var session = _session;
+        if (session is not { IsFresh: true, SupportsPause: true }) return false;
+        try { session.Send(new SetPausedFrame { Id = id, Paused = paused }); }
+        catch (IOException) { return false; }
+        catch (ObjectDisposedException) { return false; }
         return true;
     }
 
@@ -408,6 +423,7 @@ public sealed class AgentSessionServer : IDisposable
             Pid = hello.Pid;
             LastCommandId = hello.LastCommandId;
             LastPhase = hello.LastPhase;
+            SupportsPause = hello.SupportsPause;
         }
 
         public TcpClient Tcp { get; }
@@ -418,6 +434,7 @@ public sealed class AgentSessionServer : IDisposable
         public int Pid { get; }
         public string LastCommandId { get; }
         public string LastPhase { get; }
+        public bool SupportsPause { get; }
         public StatusFrame? LastStatus { get; set; }
 
         /// <summary>

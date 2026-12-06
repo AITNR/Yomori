@@ -434,7 +434,7 @@ public static class RdpTargets
     /// 写一个注定起不来的东西比不写更坏 —— 它把"没自启"伪装成"自启了但连不上"。
     /// .NET 实现仍可退回旧参数（它两种形状都认，P0.5 的迁移期就是靠这个）。</para>
     /// </summary>
-    internal static string? BuildAgentAutoStartArguments(int port, string? bridgePath, string? impl)
+    internal static string? BuildAgentAutoStartArguments(int port)
     {
         // 端口范围与 RdpConfig.AgentPortStart/End 一致；越界按"没拿到"处理，
         // 免得把 0 / -1 这种值写进 --connect 让代理连一个不存在的端口。
@@ -443,7 +443,7 @@ public static class RdpTargets
             return BuildAgentConnectArguments(AgentLoopbackHost, port);
         }
 
-        return AgentImpls.IsRust(impl) ? null : BuildAgentArguments(bridgePath);
+        return null;
     }
 
     /// <summary>
@@ -744,7 +744,6 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private string _bridgePath = string.Empty;
     private string _targetUser = string.Empty;
     private int _targetAgentPort = AgentPortStart;
-    private string _agentImpl = AgentImpls.Default;
     private string _sessionFinish = SessionFinishModes.Keep;
     private bool _notifyOnTaskDone = true;
     private bool _notifyOnChannelDone = true;
@@ -824,23 +823,6 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         get => _targetAgentPort;
         set => SetProperty(ref _targetAgentPort,
             value is >= AgentPortStart and <= AgentPortEnd ? value : AgentPortStart);
-    }
-
-    /// <summary>
-    /// 用哪一份代理实现部署：<c>dotnet</c>（默认）或 <c>rust</c>。
-    ///
-    /// <para>这决定了两件事，且只在这两处被读：**随包载荷取哪个目录**
-    /// （<c>agent\</c> / <c>agent-rust\</c>）与**部署时铺哪一套文件**。
-    /// 切换实现等于换一整套程序，必须重新部署，不能只改这个值就以为生效了。</para>
-    ///
-    /// <para>P8 真机矩阵跑通之前不要改成 <c>rust</c>：Rust 版还没验证过提权链路
-    /// （计划任务真机往返）与断开/注销这类无人值守路径。</para>
-    /// </summary>
-    [JsonPropertyName("agent_impl")]
-    public string AgentImpl
-    {
-        get => _agentImpl;
-        set => SetProperty(ref _agentImpl, AgentImpls.Normalize(value));
     }
 
     /// <summary>凭据是否已存入 Windows 凭据管理器。</summary>
@@ -1089,7 +1071,6 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         BridgePath = (BridgePath ?? string.Empty).Trim();
         TargetUser = (TargetUser ?? string.Empty).Trim();
         SessionFinish = SessionFinishModes.Normalize(SessionFinish);
-        AgentImpl = AgentImpls.Normalize(AgentImpl);
         ClientMode = ClientModes.Normalize(ClientMode);
         DecodeBackend = DecodeBackends.Normalize(DecodeBackend);
         RenderBackend = RenderBackends.Normalize(RenderBackend);
@@ -1405,14 +1386,7 @@ public sealed class RdpStatus
 {
     public string CommandId { get; set; } = string.Empty;
     public string AgentUser { get; set; } = string.Empty;
-    /// <summary>
-    /// 代理端版本号（形如 <c>2.0.0</c>），由代理进程每次回写状态时填入
-    /// （见 <c>RdpBridge.UpdateStatusCore</c>，取自 <see cref="AgentVersionInfo.Current"/>）。
-    ///
-    /// <para>旧代理不写这个字段 → 反序列化为空串。**空串只能表达「未知」**，
-    /// 不要拿它当 "没有问题"：主控端想判断"在线代理是不是落后了"，
-    /// 必须用空串判失败（不知道就先不提示）。</para>
-    /// </summary>
+    /// <summary>状态中记录的代理版本。空值表示版本未知。</summary>
     public string AgentVersion { get; set; } = string.Empty;
 
     /// <summary>idle / running / done / stopped / error</summary>

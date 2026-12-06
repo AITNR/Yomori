@@ -167,7 +167,7 @@ public sealed class RdpChannelSession
     /// <summary>
     /// 最近一次从代理读到的「本次运行新出现的进程」候选。
     ///
-    /// <para>为什么存在 Session 上：代理每次 Update 都会带上它（见 RdpAgentRunner.Update），
+    /// <para>为什么存在 Session 上：代理每次 Update 都会带上它，
     /// 而界面是在"任务页"里读的，没法自己去翻桥文件。存在这里等于把它跟着其余状态一起缓存。</para>
     /// </summary>
     public List<RdpCandidateProcess> LastCandidates { get; private set; } = new();
@@ -182,6 +182,9 @@ public sealed class RdpChannelSession
     public DateTimeOffset? LastHeartbeatAt { get; private set; }
 
     public bool IsActive => Phase is "running";
+
+    public bool PausedByController { get; set; }
+    public bool StopBeforeCommand { get; set; }
 
     public bool HasCommand => !string.IsNullOrEmpty(CommandId);
 

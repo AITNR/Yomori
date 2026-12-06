@@ -273,6 +273,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
     }
 
+    public bool SupportsPause => _server.SupportsPause;
+
+    public bool WritePause(string commandId, bool paused) => _server.SendPause(commandId, paused);
+
     public bool WriteStop(string commandId, bool emergency)
     {
         LastError = string.Empty;

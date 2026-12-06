@@ -83,6 +83,8 @@ pub enum Frame {
         last_command_id: String,
         #[serde(rename = "lastPhase", default)]
         last_phase: String,
+        #[serde(rename = "supportsPause", default)]
+        supports_pause: bool,
     },
     HelloOk {
         #[serde(default)]
@@ -183,6 +185,13 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         emergency: bool,
+    },
+    #[serde(rename = "set_paused")]
+    SetPaused {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        paused: bool,
     },
     Stats {
         #[serde(default)]
@@ -312,6 +321,7 @@ impl Frame {
             | Frame::Status { id, .. }
             | Frame::Log { id, .. }
             | Frame::Stop { id, .. }
+            | Frame::SetPaused { id, .. }
             | Frame::Stats { id, .. }
             | Frame::Shot { id, .. }
             | Frame::Ping { id, .. }

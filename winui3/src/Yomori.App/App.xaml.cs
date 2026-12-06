@@ -29,7 +29,7 @@ public partial class App : Application
     ///
     /// <b>注意：这里不再处理 <c>--rdp-agent</c>。</b>
     /// 代理模式由 <see cref="Program"/> 在调 <c>Application.Start</c> <b>之前</b>就分流走
-    /// <see cref="Services.AgentHost"/> 了 —— 那条路不加载 XAML 运行时，
+    /// Rust 会话代理 了 —— 那条路不加载 XAML 运行时，
     /// 空载常驻内存比走完整 WinUI 启动低几十 MB（每个目标账户一份、全天常驻）。
     /// 所以能走到 OnLaunched 的，一定是主控端。
     /// </summary>

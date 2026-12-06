@@ -275,23 +275,9 @@ python tools/agent-fixtures/verify_fixtures.py tests/fixtures/agent
 
 ---
 
-## 11 双实现并存（`agent_impl`）
+## 11 Rust 代理部署
 
-P7 起主控端可以部署两套代理实现。**P8 起 `rust` 是默认值**，`dotnet` 作为回滚路径保留一个版本周期。协议层面**只有一处差别**：`hello.impl` 上报的实际实现（`rust` / `dotnet`），主控据此在状态行显示版本与实现，并据此选择整套载荷。
-
-| 项 | .NET（2.x） | Rust（3.0.0 起） |
-|---|---|---|
-| 随包载荷目录 | `<BaseDir>\agent\` | `<BaseDir>\agent-rust\` |
-| 部署目标目录 | `%ProgramData%\Yomori\agent\`（两者相同） | 同左 |
-| 载荷形态 | exe + dll + deps.json + runtimeconfig.json | **单文件 exe**（静态 CRT） |
-| 「是否同一份构建」判据 | 三件套逐字节一致 | 整文件 SHA-256 |
-| 版本号来源 | VERSIONINFO（`<AgentVersion>`） | 二进制里没有版本资源，主控不读版本号 |
-| 副本目录标记 | `agent_impl.txt` 内容 `dotnet`（缺失时按此处理） | 同文件内容 `rust` |
-| 进程外形（PE 子系统） | WinExe（窗口子系统，不分配控制台） | Release 编成窗口子系统；debug 保留控制台 |
-
-切换实现的完整动作是「改 `config.json` 的 `agent_impl` → 重新部署」：`DeployAgent` 发现副本目录的标记与目标实现不符时**整目录重建**，否则两套文件会混在同一个目录里。`agent_impl=rust` 而安装目录没有 `agent-rust\` 时部署**直接失败**，不回退成 .NET —— 静默回退会让用户看到"部署成功"却仍在跑老实现。
-
-**P8 起打包侧把 `--agent-rust-dir` 定为必需**：默认实现是 Rust，包里没有这一份就等于装完谁都部署不了。CI 在打包前跑 `cargo build --release`，并把产物（`yomori-agent.exe`）**重命名为 `Yomori.Agent.exe`** 放进 `agent-rust\` —— Cargo 不允许 crate 名带点号，改不了产物名；而部署侧是按 `Yomori.Agent.exe` 这个常量找主程序的。两个名字分叉过一次，代价是「代理进程在不在」恒为 false（`IsAgentProcessRunning` 只认 .NET 的映像名），界面会把正在跑的代理报成"未启动"。
+`agent-rs` 是目标会话代理的实现。CI 将 `yomori-agent.exe` 重命名为 `Yomori.Agent.exe` 并放进随包的 `agent-rust/`。部署将载荷复制到 `%ProgramData%\Yomori\agent` 或备用槽 `agent_b`，用可执行文件内容判断是否复用副本。副本目录的 `agent_impl.txt` 标记用于识别需要重建的旧部署。
 
 ### 11.1 进程外形：窗口子系统（2026-12-01）
 

@@ -213,7 +213,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: nuget-${{ runner.os }}-${{ hashFiles('winui3/src/Yomori.App/Yomori.App.csproj', 'winui3/src/Yomori.Agent/Yomori.Agent.csproj') }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('winui3/src/Yomori.App/Yomori.App.csproj') }}
           restore-keys: nuget-${{ runner.os }}-
 
       # 放回 csproj 期望的位置：它按 ..\Yomori.RdpNative\build\Release\ 拷 ycn_rdp.dll，
@@ -281,29 +281,7 @@ jobs:
             -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
             -r win-x64 --self-contained true -o $pub
 
-      # 会话代理是**独立工程**，不引 WinUI / WindowsAppSDK：它只跑桥协议 + 任务执行，
-      # 一辈子不开窗。复用主控端 exe 的代价是部署时必须把整个程序目录复制到
-      # %ProgramData%\Yomori\agent（每台目标机 228MB，其中 128MB 是界面栈和 ONNX）。
-      # 这里单独发布一份纯后台程序，约 73MB，铺进安装目录的 agent\。
-      # 自包含开关与主控端保持一致：包装成"解压即用"，代理也不能要求另装运行时。
-      - name: 发布会话代理（不含界面栈）
-        shell: pwsh
-        run: |
-          $pub = Join-Path $env:GITHUB_WORKSPACE 'ci-agent'
-          $extra = @()
-          if ('${{ inputs.self_contained }}' -eq 'true') { $extra += @('-r', 'win-x64', '--self-contained', 'true') }
-          dotnet publish winui3/src/Yomori.Agent/Yomori.Agent.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} @extra -o $pub
-          if ($LASTEXITCODE -ne 0) { throw '代理工程发布失败' }
-          if (-not (Test-Path (Join-Path $pub 'Yomori.Agent.exe'))) { throw '代理载荷里没有 Yomori.Agent.exe' }
-          $mb = ((Get-ChildItem $pub -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
-          Write-Host ("代理载荷 {0:N1} MB（主控端整套约 228MB）" -f $mb)
-
-      # Rust 代理（P8 起是**默认实现**）：单文件、静态 CRT，约 300 KB。
-      # 与 .NET 那份并列进安装包（agent\ 与 agent-rust\），由 config.json 的
-      # agent_impl 决定部署哪一份。默认值是 rust，所以这一份缺席 = 装完点部署直接失败
-      # （DeployAgent 刻意不回退 .NET，避免"以为切了其实没切"）。
-      - name: 构建 Rust 代理（默认实现）
+      - name: 构建 Rust 会话代理
         shell: pwsh
         run: |
           cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
@@ -392,7 +370,6 @@ jobs:
             'winui3/tools/package_release.py',
             '--build-dir', 'ci-build',
             '--assets', 'assets',
-            '--agent-dir', 'ci-agent',
             # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
             '--agent-rust-dir', 'winui3/agent-rs/target/release',
             '--out', 'dist',
@@ -504,16 +481,8 @@ jobs:
           }
           Write-Host '✅ 安装时自动部署会话代理：已接线'
 
-          # 代理载荷按版本号跳过（2026-10-30）：主通配必须把 agent\* 排出去，否则
-          # 「代理没变就不重铺 73MB」这件事根本没发生 —— 而两种写法都不会报错，
-          # 只能等到有人量安装耗时才发现。Check 少了同理：条目还在，判据形同虚设。
-          # ⚠️ 断言只认「Excludes 里出现 \agent\*」，别把整串写死：后来又加了
-          #    uu_session_fix.dll，写死的锚点会误红（冒烟那边已经踩过一次）。
-          if (-not ($issLines -match 'Excludes:\s*"[^"]*\\agent\\\*')) {
-            throw 'installer.iss 的主通配没有排除 agent\*：代理载荷会被无条件重写'
-          }
-          if (-not ($issLines -match 'Check:\s*ShouldInstallAgent')) {
-            throw 'installer.iss 里找不到 Check: ShouldInstallAgent：代理版本判据没接上'
+          if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'dist/app/agent-rust/Yomori.Agent.exe'))) {
+            throw '安装包缺少 Rust 会话代理载荷'
           }
           # UU 修复载荷必须走 dontcopy：只要它回到安装列表，占用检查就会把
           # GameViewerService 列出来，用户又被逼着停服务（= 断远控）。
@@ -523,22 +492,8 @@ jobs:
           if (-not ($issLines -match 'Flags:\s*dontcopy')) {
             throw 'installer.iss 里找不到 dontcopy：UU 修复载荷落盘链路没接上'
           }
-          Write-Host '✅ 载荷落盘判据：代理按版本号、UU 修复按内容'
+          Write-Host '✅ Rust 会话代理和 UU 修复载荷已接线'
 
-          # 代理端版本号的唯一来源是 csproj 的 <AgentVersion>，安装器靠它判断
-          # 「{app}\agent 要不要重写」。读不到就判红：判据缺失时安装器会退回
-          # 「每次都写」，等于静默退回旧行为，而这正是本次改动要消掉的东西。
-          [xml]$agentProject = Get-Content 'winui3/src/Yomori.Agent/Yomori.Agent.csproj'
-          $agentVersion = @($agentProject.Project.PropertyGroup.AgentVersion) |
-            Where-Object { $_ } | Select-Object -First 1
-          if (-not $agentVersion) { throw 'Yomori.Agent.csproj 里找不到 <AgentVersion>' }
-          if ($agentVersion -notmatch '^\d+(\.\d+){1,3}$') {
-            throw "AgentVersion 必须是纯点分数字（2.0.0 这种），实际是：$agentVersion"
-          }
-          Write-Host "✅ 代理端版本：$agentVersion"
-
-          # 中文语言文件已随仓库入库（winui3/tools/lang/ChineseSimplified.isl）。
-          #
           # ⚠️ 不要再改成「构建时下载」：以前从 issrc 的 Unofficial 目录拉，上游 2026-06-23
           #    把这个翻译提升为正式翻译并挪到了 Files\Languages\ 下，旧地址从此 404；
           #    而失败只打一条 warning，于是之后每一个安装包都是英文向导，长期没人发现。
@@ -556,7 +511,6 @@ jobs:
             "/DSrcDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist\app')",
             "/DOutDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist')",
             "/DIconFile=$(Join-Path $env:GITHUB_WORKSPACE 'assets\icon.ico')",
-            "/DAgentVersion=$agentVersion",
             "/DLangFile=$lang"
           )
           & $iscc @isccArgs

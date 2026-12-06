@@ -129,29 +129,13 @@ public static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        var isAgent = IsAgentInvocation(args);
+        // 旧的登录自启项可能仍指向主控程序。收到旧参数时直接退出。
+        if (IsAgentInvocation(args)) return;
 
         // 崩溃日志必须先于一切业务代码装上：装晚了，从进程起到装上之间这段代码崩掉就没人管。
         //
-        // 顺序上有两处讲究：
-        //   ① 先置 AgentMode 再 Install —— CrashLog 的落盘位置跟着 AppPaths.LogDir 走，
-        //      而代理模式与主控端的 LogDir 不同（logs/<账户>/ vs logs/）。装的时候就要定好。
-        //   ② 在提权判定之前 —— UAC 被拒后退出那一轮不是"上一轮"的真实结局，
-        //      标记逻辑见下面的 MarkHandoff。
-        AppPaths.AgentMode = isAgent;
         Services.CrashLog.Install();
-
-        if (isAgent)
-        {
-            WriteAgentBootLog(args);
-        }
-        else if (RdpSessionService.IsElevated)
-        {
-            // 管理员身份已就位，继续往下走。
-            // 提权由 app.manifest 的 requireAdministrator **声明式**完成，不再自己 runas 重启
-            // （那套要先起普通权限进程再拉第二个，双进程且偶发窗口闪烁）。
-        }
-        else
+        if (!RdpSessionService.IsElevated)
         {
             // manifest 已经声明 requireAdministrator，还能走到这里只有两种可能：
             // 用户在 UAC 上点了「否」，或进程被非交互式宿主拉起（弹不出 UAC）。
@@ -168,7 +152,7 @@ public static class Program
                 Environment.Exit(AgentAutoDeploy.Run());
             }
 
-            ReportElevationRefused(isAgent: false);
+            ReportElevationRefused();
             return;
         }
 
@@ -181,33 +165,6 @@ public static class Program
                 EmbedNoKeys = Array.Exists(args, a => a == "--embed-nokeys");
                 break;
             }
-        }
-
-        // 会话代理：在这里就分流，**不进 WinUI 启动**。
-        //
-        // 为什么必须放在 Application.Start 之前：Application.Start 会加载 App.xaml 的
-        // 主题资源与 XBF、并把整个 XAML 运行时拉起来（空载就要几十 MB 常驻内存）。
-        // 而代理的执行链（RdpAgentRunner / ScriptRunner / RdpBridge / 截图 / 关机）
-        // 不引用任何 XAML 类型，那个运行时纯属白付 —— 代理是每个目标账户一份、全天常驻。
-        // AgentHost 现在是纯后台宿主：不开窗口、不建消息泵、不碰 WinRT，
-        // 主线程同步等常驻循环就是"让进程别退出"的全部手段（详见 AgentHost 类注释）。
-        //
-        // 放在这里还有一个附带好处：XAML 启动失败（窗口站非交互、缺桌面会话）这条老故障
-        // 对代理彻底不存在了 —— 代理根本不需要 XAML。
-        if (isAgent)
-        {
-            try
-            {
-                AgentHost.Run(args);
-            }
-            catch (Exception ex)
-            {
-                AppPaths.WriteStartupError(ex);
-                AppendAgentBootLog("代理宿主启动失败：" + ex);
-                Environment.Exit(1);
-            }
-
-            return;
         }
 
         // 通道宿主（<c>--rdp-host</c>）：一个通道一个进程，承载该通道的 mstscax。
@@ -243,24 +200,20 @@ public static class Program
             Environment.Exit(RdpDiagnoseCli.Run());
         }
 
-        // 任务栏身份要在第一个窗口创建之前定下来，代理模式不涉及窗口、跳过。
-        if (!isAgent)
+        ApplyAppUserModelId();
+
+        // 单实例：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe。
+        // 没有这道闸门就是两个进程、两个托盘图标、两套任务（两条脚本可能抢同一个存档）。
+        // 必须放在创建窗口之前：已有实例时把它的窗口叫出来，本进程立刻退出。
+        if (!SingleInstance.TryClaim())
         {
-            ApplyAppUserModelId();
+            SingleInstance.SignalExisting();
 
-            // 单实例：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe。
-            // 没有这道闸门就是两个进程、两个托盘图标、两套任务（两条脚本可能抢同一个存档）。
-            // 必须放在创建窗口之前：已有实例时把它的窗口叫出来，本进程立刻退出。
-            if (!SingleInstance.TryClaim())
-            {
-                SingleInstance.SignalExisting();
-
-                // 这一轮什么活都没干，绝不能把自己的退出写成 clean-exit ——
-                // 那会把正在跑的那一份的"上次是否正常退出"证据覆盖掉（真正的崩溃会被误报成正常）。
-                // handoff 标记的语义正是"本进程只做了交接"，见 CrashLog.MarkCleanExit。
-                Services.CrashLog.MarkHandoff();
-                return;
-            }
+            // 这一轮什么活都没干，绝不能把自己的退出写成 clean-exit ——
+            // 那会把正在跑的那一份的"上次是否正常退出"证据覆盖掉（真正的崩溃会被误报成正常）。
+            // handoff 标记的语义正是"本进程只做了交接"，见 CrashLog.MarkCleanExit。
+            Services.CrashLog.MarkHandoff();
+            return;
         }
 
         // 所有 CLI、宿主及单实例交接都已分流；它们不能覆盖主控的运行记录。
@@ -299,15 +252,10 @@ public static class Program
     /// 拿到的本来就是管理员令牌，进到这里说明环境异常，但也别弹窗打断 ——
     /// 没人看得见弹窗，只会把日志写下来就算。
     /// </summary>
-    private static void ReportElevationRefused(bool isAgent)
+    private static void ReportElevationRefused()
     {
         AppPaths.WriteStartupError(new InvalidOperationException(
             "进程未以管理员权限运行（UAC 被拒绝或无法交互），主控端无法写入安装目录与 ProgramData。"));
-
-        if (isAgent)
-        {
-            Environment.Exit(2);
-        }
 
         try
         {
@@ -366,19 +314,6 @@ public static class Program
         catch
         {
             // 写日志失败不应影响启动
-        }
-    }
-
-    private static void AppendAgentBootLog(string message)
-    {
-        try
-        {
-            var path = Path.Combine(AppContext.BaseDirectory, AgentBootLogName);
-            File.AppendAllText(path, message + Environment.NewLine, new UTF8Encoding(false));
-        }
-        catch
-        {
-            // 同上
         }
     }
 

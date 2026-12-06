@@ -24,6 +24,7 @@ public static class AgentMessageTypes
     public const string Status = "status";
     public const string Log = "log";
     public const string Stop = "stop";
+    public const string SetPaused = "set_paused";
     public const string Stats = "stats";
     public const string Shot = "shot";
     public const string Ping = "ping";
@@ -82,6 +83,9 @@ public sealed class HelloFrame : AgentFrame
 
     [JsonPropertyName("lastPhase")]
     public string LastPhase { get; set; } = "";
+
+    [JsonPropertyName("supportsPause")]
+    public bool SupportsPause { get; set; }
 }
 
 public sealed class HelloOkFrame : AgentFrame
@@ -139,6 +143,12 @@ public sealed class StopFrame : AgentFrame
 {
     [JsonPropertyName("emergency")]
     public bool Emergency { get; set; }
+}
+
+public sealed class SetPausedFrame : AgentFrame
+{
+    [JsonPropertyName("paused")]
+    public bool Paused { get; set; }
 }
 
 public sealed class StatusFrame : AgentFrame
@@ -402,6 +412,7 @@ public static class AgentProtocol
                 fields["pid"] = f.Pid;
                 fields["lastCommandId"] = f.LastCommandId;
                 fields["lastPhase"] = f.LastPhase;
+                fields["supportsPause"] = f.SupportsPause;
                 break;
             case HelloOkFrame f:
                 fields["serverVersion"] = f.ServerVersion;
@@ -426,6 +437,9 @@ public static class AgentProtocol
                 break;
             case StopFrame f:
                 fields["emergency"] = f.Emergency;
+                break;
+            case SetPausedFrame f:
+                fields["paused"] = f.Paused;
                 break;
             case StatusFrame f:
                 fields["agentUser"] = f.AgentUser;
@@ -517,6 +531,7 @@ public static class AgentProtocol
         StatusFrame => AgentMessageTypes.Status,
         LogFrame => AgentMessageTypes.Log,
         StopFrame => AgentMessageTypes.Stop,
+        SetPausedFrame => AgentMessageTypes.SetPaused,
         StatsFrame => AgentMessageTypes.Stats,
         ShotFrame => AgentMessageTypes.Shot,
         PingFrame => string.IsNullOrEmpty(frame.Type) ? AgentMessageTypes.Ping : frame.Type,
@@ -543,6 +558,7 @@ public static class AgentProtocol
             AgentMessageTypes.Status => JsonSerializer.Deserialize<StatusFrame>(line, ReadOptions)!,
             AgentMessageTypes.Log => JsonSerializer.Deserialize<LogFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stop => JsonSerializer.Deserialize<StopFrame>(line, ReadOptions)!,
+            AgentMessageTypes.SetPaused => JsonSerializer.Deserialize<SetPausedFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stats => JsonSerializer.Deserialize<StatsFrame>(line, ReadOptions)!,
             AgentMessageTypes.Shot => JsonSerializer.Deserialize<ShotFrame>(line, ReadOptions)!,
             AgentMessageTypes.Ping or AgentMessageTypes.Pong => JsonSerializer.Deserialize<PingFrame>(line, ReadOptions)!,

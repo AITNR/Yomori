@@ -107,9 +107,14 @@
                                     FontWeight="Medium"
                                     ToolTipService.ToolTip="切换当前通道或直达实时画面">
                         <DropDownButton.Flyout>
-                            <MenuFlyout x:Name="CurrentChannelFlyout"
-                                        Opening="OnCurrentChannelFlyoutOpening"
-                                        Placement="Bottom" />
+                            <Flyout x:Name="CurrentChannelFlyout"
+                                    Opening="OnCurrentChannelFlyoutOpening"
+                                    Closed="OnCurrentChannelFlyoutClosed"
+                                    Placement="Bottom">
+                                <ScrollViewer MaxHeight="480" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="CurrentChannelFlyoutPanel" MinWidth="348" Spacing="4" />
+                                </ScrollViewer>
+                            </Flyout>
                         </DropDownButton.Flyout>
                     </DropDownButton>
 

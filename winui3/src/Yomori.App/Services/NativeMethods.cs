@@ -392,9 +392,4 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool Process32NextW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
 
-    // 消息循环那几个 P/Invoke（PeekMessageW / TranslateMessage / DispatchMessageW /
-    // PostQuitMessage / Message 结构）已随代理宿主一起删除：代理是纯后台进程，
-    // 不开窗、不收窗口消息，历史上那套消息泵只是为了让"隐藏的 XAML 窗口"有个替代品，
-    // 且 DispatcherQueueController 在真实代理里 100% 建不起来（0x80040111）。
-    // 进程存活现在靠主线程同步等常驻循环（见 Services/AgentHost.cs）。
 }

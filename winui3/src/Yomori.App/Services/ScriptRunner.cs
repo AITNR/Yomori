@@ -165,7 +165,7 @@ public sealed class ScriptRunner
     /// 当前运行中任务的外部日志跟踪器。
     ///
     /// 为什么放在 runner 里：<c>ScriptRunner</c> 同时被主控端本地执行与
-    /// 远程代理（<see cref="RdpAgentRunner"/>）复用，挂在这里两条路都有，
+    /// 远程代理（会话代理）复用，挂在这里两条路都有，
     /// 不用各写一遍。每个任务始终由独立 worker 抽取，暂停/启动确认也不停读。
     /// </summary>
     private readonly Dictionary<TaskConfig, ExternalLogTailState> _externalLogTails = new();
@@ -227,7 +227,7 @@ public sealed class ScriptRunner
 
     /// <summary>
     /// 【收尾】本轮的会话处置动作，由收尾任务登记，队列结束后由
-    /// <c>RdpAgentRunner.FinishSession</c> 读取执行。没有收尾任务时保持 <c>keep</c>。
+    /// 远程执行收尾 读取执行。没有收尾任务时保持 <c>keep</c>。
     ///
     /// <para>为什么用属性而不是事件：主控端本地执行组根本没有订阅者，事件会变成"发了没人听"；
     /// 而代理侧是在 runner 跑完之后才需要这个值，读属性最直接，也不会跨轮残留
@@ -1050,7 +1050,7 @@ public sealed class ScriptRunner
 
     /// <summary>
     /// 收尾任务：只登记"跑完之后对通道做什么"，真正的注销 / 断开仍在
-    /// <c>RdpAgentRunner.FinishSession</c> 里执行（那里已经有两条现成的会话操作路径）。
+    /// 远程执行收尾 里执行（那里已经有两条现成的会话操作路径）。
     ///
     /// <para>不在这里动作的理由：收尾跑完时队列还没真正结束（还有日志落盘、报告保存），
     /// 此刻注销会把写盘也一起带走；让队列自然收束、由代理统一收尾才安全。</para>

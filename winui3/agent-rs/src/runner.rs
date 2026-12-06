@@ -60,15 +60,22 @@ const CANDIDATE_LIMIT: usize = 12;
 
 /// 可取消的等待。`wait()` 等到超时或被停止打断，等价于 C# 的 `_stopSignal.Wait(ms)`。
 pub struct StopFlag {
-    stopped: Mutex<bool>,
+    state: Mutex<RunControl>,
     signal: Condvar,
     emergency: AtomicBool,
+}
+
+#[derive(Default)]
+struct RunControl {
+    stopped: bool,
+    paused_at: Option<Instant>,
+    paused_duration: Duration,
 }
 
 impl StopFlag {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            stopped: Mutex::new(false),
+            state: Mutex::new(RunControl::default()),
             signal: Condvar::new(),
             emergency: AtomicBool::new(false),
         })
@@ -78,29 +85,54 @@ impl StopFlag {
         if emergency {
             self.emergency.store(true, Ordering::SeqCst);
         }
-        if let Ok(mut stopped) = self.stopped.lock() {
-            *stopped = true;
+        if let Ok(mut state) = self.state.lock() {
+            state.stopped = true;
         }
         self.signal.notify_all();
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped.lock().map(|flag| *flag).unwrap_or(true)
+        self.state.lock().map(|state| state.stopped).unwrap_or(true)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let Ok(mut state) = self.state.lock() else { return };
+        if state.stopped { return; }
+        match (paused, state.paused_at) {
+            (true, None) => state.paused_at = Some(Instant::now()),
+            (false, Some(start)) => {
+                state.paused_duration += start.elapsed();
+                state.paused_at = None;
+                self.signal.notify_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn active_time(&self) -> Instant {
+        self.state.lock().map(|state| {
+            state.paused_at.unwrap_or_else(Instant::now) - state.paused_duration
+        }).unwrap_or_else(|_| Instant::now())
+    }
+
+    fn elapsed(&self, start: Instant) -> Duration {
+        self.active_time().saturating_duration_since(start)
+    }
+
+    // Returns true when stopped, including a stop that interrupts a pause.
+    fn wait_while_paused(&self) -> bool {
+        let Ok(state) = self.state.lock() else { return true };
+        self.signal.wait_while(state, |state| state.paused_at.is_some() && !state.stopped)
+            .map(|state| state.stopped).unwrap_or(true)
     }
 
     pub fn is_emergency(&self) -> bool { self.emergency.load(Ordering::SeqCst) }
 
     /// 等 `timeout` 或停止请求。返回 true = 已停止。
     pub fn wait(&self, timeout: Duration) -> bool {
-        let Ok(stopped) = self.stopped.lock() else { return true };
-        if *stopped {
-            return true;
-        }
-        let (guard, _) = match self.signal.wait_timeout(stopped, timeout) {
-            Ok(result) => result,
-            Err(_) => return true,
-        };
-        *guard
+        let Ok(state) = self.state.lock() else { return true };
+        self.signal.wait_timeout_while(state, timeout, |state| !state.stopped)
+            .map(|(state, _)| state.stopped).unwrap_or(true)
     }
 }
 
@@ -600,7 +632,7 @@ impl Runner {
         let mut index = 0usize;
 
         while index < queue.len() {
-            if self.stop.is_stopped() {
+            if self.stop.wait_while_paused() {
                 stopped = true;
                 self.log("检测到停止请求，后续任务不再执行。");
                 break;
@@ -694,7 +726,7 @@ impl Runner {
             let mut worker = None;
             let outcome = self.run_one_task_core(task, index, total, &mut || {
                 if task.subtasks.iter().any(|step| step.enabled) {
-                    let start = Instant::now();
+                    let start = self.stop.active_time();
                     let cancel = &cancel;
                     worker = Some(scope.spawn(move || self.run_subtasks(task, start, cancel)));
                 }
@@ -724,7 +756,11 @@ impl Runner {
         };
         for step in steps {
             let offset = Duration::from_secs(step.delay_seconds.clamp(0, 3600) as u64);
-            while let Some(left) = offset.checked_sub(start.elapsed()) {
+            loop {
+                if self.stop.wait_while_paused() { return; }
+                let elapsed = self.stop.elapsed(start);
+                if elapsed >= offset { break; }
+                let left = offset - elapsed;
                 if cancelled() { return; }
                 heartbeat();
                 self.stop.wait(left.min(Duration::from_millis(100)));
@@ -734,9 +770,10 @@ impl Runner {
             self.report_subtask(&label, "开始", start, false);
             let result = (|| -> Result<(), String> {
                 let mut child = start_subtask(step)?;
-                let launched = Instant::now();
+                let launched = self.stop.active_time();
                 loop {
-                    if cancelled() || launched.elapsed() >= Duration::from_secs(120) {
+                    self.stop.wait_while_paused();
+                    if cancelled() || self.stop.elapsed(launched) >= Duration::from_secs(120) {
                         if child.poll().is_none() { child.terminate_tree(); }
                         return Err(if cancelled() { "已取消" } else { "超过 2 分钟" }.to_string());
                     }
@@ -759,12 +796,12 @@ impl Runner {
     }
 
     fn report_subtask(&self, name: &str, result: &str, start: Instant, abnormal: bool) {
-        let message = format!("{result}（父任务开始后 {:.1} 秒）", start.elapsed().as_secs_f64());
+        let message = format!("{result}（父任务开始后 {:.1} 秒）", self.stop.elapsed(start).as_secs_f64());
         self.log.line(&format!("[子任务] {name} {message}"));
         self.push_status(|state| {
             let index = state.status.progress;
             let total = state.status.total;
-            push_event(state, "subtask", &message, name, index, total, start.elapsed().as_secs() as i32, abnormal);
+            push_event(state, "subtask", &message, name, index, total, self.stop.elapsed(start).as_secs() as i32, abnormal);
         });
     }
 
@@ -874,7 +911,7 @@ impl Runner {
             self.log(&format!("已登记可强制结束的同名进程：{}", process_names.join(", ")));
         }
 
-        let started = Instant::now();
+        let started = self.stop.active_time();
 
         if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec) {
             if self.stop.is_stopped() {
@@ -885,7 +922,7 @@ impl Runner {
             }
 
             self.untrack(pid);
-            let elapsed = started.elapsed().as_secs() as i32;
+            let elapsed = self.stop.elapsed(started).as_secs() as i32;
             self.stats.add(&name, elapsed as i64, "启动失败或提前退出", &task.wait_mode);
             self.raise_task_completed(&name, index, total, elapsed, "启动失败或提前退出", true);
             return RunOutcome::Continue;
@@ -907,20 +944,21 @@ impl Runner {
         let mut monitor_seen = false;
         let mut monitor_wait_logged = false;
         let mut monitor_absent_since: Option<f64> = None;
-        let mut last_sweep = started.elapsed();
+        let mut last_sweep = self.stop.elapsed(started);
 
         loop {
-            if self.stop.is_stopped() {
+            if self.stop.wait_while_paused() {
                 self.log(&format!("任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。"));
                 self.cleanup_for_stop();
                 return RunOutcome::StopRequested;
             }
 
             let exit_code = self.poll_tracked(pid);
-            let now = started.elapsed().as_secs_f64();
+            let elapsed = self.stop.elapsed(started);
+            let now = elapsed.as_secs_f64();
 
-            if (started.elapsed() - last_sweep).as_secs_f64() >= DESCENDANT_SWEEP_SECONDS {
-                last_sweep = started.elapsed();
+            if (elapsed.saturating_sub(last_sweep)).as_secs_f64() >= DESCENDANT_SWEEP_SECONDS {
+                last_sweep = elapsed;
                 self.learn_script_descendants(&[pid]);
             }
 
@@ -977,7 +1015,7 @@ impl Runner {
                 }
                 monitor::MonitorKind::Direct => {
                     if let Some(code) = exit_code {
-                        self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), started.elapsed().as_millis() as u64);
+                        self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
                         return self.finish_task_with_log(
                             task, pid, &name, index, total, started,
                             &format!("正常结束，退出码：{code}"), false);
@@ -1042,7 +1080,7 @@ impl Runner {
         status: &str,
         abnormal: bool,
     ) -> RunOutcome {
-        let elapsed = started.elapsed().as_secs() as i32;
+        let elapsed = self.stop.elapsed(started).as_secs() as i32;
         self.raise_elapsed(elapsed);
         self.log(&session_marker(name, "END"));
         self.log(&format!("任务「{name}」{status}，耗时：{}。", time::format_seconds(elapsed as i64)));
@@ -1061,13 +1099,13 @@ impl Runner {
         started: Instant,
         monitor_spec: &MonitorSpec,
     ) -> bool {
-        while started.elapsed().as_secs_f64() < LAUNCH_CONFIRM_SECONDS {
-            if self.stop.is_stopped() {
+        while self.stop.elapsed(started).as_secs_f64() < LAUNCH_CONFIRM_SECONDS {
+            if self.stop.wait_while_paused() {
                 return false;
             }
 
             if let Some(exit_code) = self.poll_tracked(pid) {
-                self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(exit_code), started.elapsed().as_millis() as u64);
+                self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(exit_code), self.stop.elapsed(started).as_millis() as u64);
                 if let Some(keyword) = monitor_spec.present() {
                     self.log(&format!(
                         "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定启动成功。",
@@ -1114,8 +1152,8 @@ impl Runner {
             }
         }
 
-        while started.elapsed().as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
-            if self.stop.is_stopped() {
+        while self.stop.elapsed(started).as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
+            if self.stop.wait_while_paused() {
                 return false;
             }
 
@@ -1170,14 +1208,14 @@ impl Runner {
         self.log(&format!("[等待] 等待 {seconds} 秒。"));
         self.raise_status(&format!("等待 {seconds} 秒"));
 
-        let started = Instant::now();
+        let started = self.stop.active_time();
         // 分片等待：既让停止能立刻打断，也让耗时每秒刷一次。
-        while started.elapsed().as_secs() < seconds as u64 {
-            if self.stop.is_stopped() {
+        while self.stop.elapsed(started).as_secs() < seconds as u64 {
+            if self.stop.wait_while_paused() {
                 self.log("[等待] 等待被停止请求打断。");
                 return RunOutcome::StopRequested;
             }
-            self.raise_elapsed(started.elapsed().as_secs() as i32);
+            self.raise_elapsed(self.stop.elapsed(started).as_secs() as i32);
             self.stop.wait(Duration::from_millis(POLL_MILLIS));
         }
 
@@ -1186,7 +1224,7 @@ impl Runner {
             return RunOutcome::StopRequested;
         }
 
-        let elapsed = started.elapsed().as_secs() as i32;
+        let elapsed = self.stop.elapsed(started).as_secs() as i32;
         self.log(&format!("[等待] 等待结束，用时 {elapsed} 秒。"));
         self.stats.add(&name, elapsed as i64, "等待完成", "");
         self.raise_task_completed(&name, index, total, elapsed, "等待完成", false);
@@ -1688,8 +1726,12 @@ impl Runner {
         let task_name = task_name.to_string();
 
         std::thread::spawn(move || {
-            if stop.wait(Duration::from_secs(delay_seconds.max(0) as u64)) {
-                return;
+            let deadline = stop.active_time() + Duration::from_secs(delay_seconds.max(0) as u64);
+            loop {
+                if stop.wait_while_paused() { return; }
+                let left = deadline.saturating_duration_since(stop.active_time());
+                if left.is_zero() { break; }
+                if stop.wait(left.min(Duration::from_millis(POLL_MILLIS))) { return; }
             }
             press_enter();
             log.line(&format!("任务「{task_name}」已按配置在 {delay_seconds} 秒后发送一次回车。"));
