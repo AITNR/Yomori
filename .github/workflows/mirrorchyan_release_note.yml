@@ -1,0 +1,26 @@
+name: mirrorchyan_release_note
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        default: ''
+        required: false
+        type: string
+  release:
+    types: [published, edited]
+
+jobs:
+  mirrorchyan:
+    if: ${{ github.repository_owner == 'AITNR' && (github.event_name != 'release' || !github.event.release.prerelease) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: MirrorChyan/release-note-action@v1
+        with:
+          mirrorchyan_rid: Yomori
+          version_name: ${{ inputs.tag || github.event.release.tag_name }}
+
+          owner: AITNR
+          repo: Yomori
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          upload_token: ${{ secrets.MirrorChyanUploadToken }}
