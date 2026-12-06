@@ -884,6 +884,20 @@
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4" VerticalAlignment="Center">
+                                    <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" />
+                                    <TextBlock Text="在 FreeRDP、显存直传和 mstscax 纹理画面的左上角显示每秒呈现的新帧数。"
+                                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                              AutomationProperties.Name="显示内嵌 RDP 帧率"
+                                              IsOn="{x:Bind VM.Config.ShowEmbeddedRdpFps, Mode=OneWay}"
+                                              Toggled="OnShowEmbeddedRdpFpsToggled" />
+                            </Grid>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
                             <Grid x:Name="McpSettingRow" Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">

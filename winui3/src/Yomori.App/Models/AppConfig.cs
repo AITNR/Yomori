@@ -36,6 +36,7 @@ public sealed class AppConfig : ObservableObject
     private bool _enableTimeoutScreenshot = true;
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
+    private bool _showEmbeddedRdpFps;
     private bool _mcpEnabled;
     private bool _mcpAllowControl = true;
     private int _mcpPort = 23100;
@@ -151,6 +152,13 @@ public sealed class AppConfig : ObservableObject
     {
         get => _developerMode;
         set => SetProperty(ref _developerMode, value);
+    }
+
+    [JsonPropertyName("show_embedded_rdp_fps")]
+    public bool ShowEmbeddedRdpFps
+    {
+        get => _showEmbeddedRdpFps;
+        set => SetProperty(ref _showEmbeddedRdpFps, value);
     }
 
     [JsonPropertyName("mcp_enabled")]
@@ -469,6 +477,7 @@ public sealed class AppConfig : ObservableObject
         EnableTimeoutScreenshot = EnableTimeoutScreenshot,
         TrimWorkingSetOnIdle = TrimWorkingSetOnIdle,
         DeveloperMode = DeveloperMode,
+        ShowEmbeddedRdpFps = ShowEmbeddedRdpFps,
         McpEnabled = McpEnabled,
         McpAllowControl = McpAllowControl,
         McpPort = McpPort,

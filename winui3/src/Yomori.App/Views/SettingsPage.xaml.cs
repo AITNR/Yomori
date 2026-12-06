@@ -740,6 +740,17 @@ public sealed partial class SettingsPage : Page
             : "已关闭开发者模式：运行日志页不再显示带 embed 标签的内嵌画面诊断日志（日志文件里仍完整保留）。");
     }
 
+    private void OnShowEmbeddedRdpFpsToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.ShowEmbeddedRdpFps == toggle.IsOn)
+        {
+            return;
+        }
+
+        VM.Config.ShowEmbeddedRdpFps = toggle.IsOn;
+        VM.SaveConfig();
+    }
+
     /// <summary>
     /// 自动切回主控会话开关。
     ///

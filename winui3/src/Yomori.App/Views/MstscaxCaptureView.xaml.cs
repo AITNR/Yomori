@@ -1,6 +1,8 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -29,6 +31,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 {
     private string _channelId = string.Empty;
     private MstscaxCaptureSession? _session;
+    private DispatcherQueueTimer? _fpsTimer;
     private bool _attached;
     private readonly Dictionary<int, int> _pressedKeys = new();
     private readonly HashSet<string> _pressedButtons = new();
@@ -53,9 +56,21 @@ public sealed partial class MstscaxCaptureView : UserControl
         AddHandler(KeyDownEvent, new KeyEventHandler(OnKeyDown), true);
         AddHandler(KeyUpEvent, new KeyEventHandler(OnKeyUp), true);
         LostFocus += (_, _) => ReleaseRemoteInput();
+        SizeChanged += (_, _) => UpdateFpsOverlayPosition();
+        CapturePanel.SizeChanged += (_, _) => UpdateFpsOverlayPosition();
 
         // OnNavigatedTo 可能早于面板挂上视觉树，Loaded 后补绑一次。
-        Loaded += (_, _) => { if (_attached) Attach(_channelId); };
+        Loaded += (_, _) =>
+        {
+            VM.Config.PropertyChanged += OnFpsSettingChanged;
+            if (_attached) Attach(_channelId);
+            UpdateFpsTimer();
+        };
+        Unloaded += (_, _) =>
+        {
+            VM.Config.PropertyChanged -= OnFpsSettingChanged;
+            StopFpsTimer();
+        };
     }
 
     /// <summary>本视图当前展示的通道（空串 = 未占用）。</summary>
@@ -91,6 +106,7 @@ public sealed partial class MstscaxCaptureView : UserControl
             _session.FramePresented -= OnFramePresented;
             _session.Unbind(CapturePanel);
             _session = null;
+            StopFpsTimer();
         }
 
         if (_attached && !string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase))
@@ -167,6 +183,7 @@ public sealed partial class MstscaxCaptureView : UserControl
         _attached = false;
         _channelId = string.Empty;
         _bindAttempts = 0;
+        StopFpsTimer();
     }
 
     /// <summary>宿主重启 / 换了捕获窗口后，让会话改抓新句柄。</summary>
@@ -197,9 +214,53 @@ public sealed partial class MstscaxCaptureView : UserControl
     {
         StatusText.Text = text;
         StatusPanel.Visibility = Visibility.Visible;
+        StopFpsTimer();
     }
 
-    private void HideStatus() => StatusPanel.Visibility = Visibility.Collapsed;
+    private void HideStatus()
+    {
+        StatusPanel.Visibility = Visibility.Collapsed;
+        UpdateFpsTimer();
+    }
+
+    private void OnFpsSettingChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AppConfig.ShowEmbeddedRdpFps))
+        {
+            UpdateFpsTimer();
+        }
+    }
+
+    private void UpdateFpsTimer()
+    {
+        if (!IsLoaded || !VM.Config.ShowEmbeddedRdpFps || StatusPanel.Visibility == Visibility.Visible
+            || _session is not { IsRunning: true } session || !ReferenceEquals(session.BoundPanel, CapturePanel))
+        {
+            StopFpsTimer();
+            return;
+        }
+
+        FpsOverlay.Sample(Environment.TickCount64, (ulong)session.PresentedFrames);
+        UpdateFpsOverlayPosition();
+        if (_fpsTimer is null)
+        {
+            _fpsTimer = DispatcherQueue.CreateTimer();
+            _fpsTimer.Interval = TimeSpan.FromSeconds(1);
+            _fpsTimer.Tick += (_, _) => UpdateFpsTimer();
+            _fpsTimer.Start();
+        }
+
+    }
+
+    private void UpdateFpsOverlayPosition() =>
+        FpsOverlay.UpdatePosition(ActualWidth, ActualHeight, CapturePanel.ActualWidth, CapturePanel.ActualHeight);
+
+    private void StopFpsTimer()
+    {
+        _fpsTimer?.Stop();
+        _fpsTimer = null;
+        FpsOverlay.Reset();
+    }
 
     private void OnFramePresented()
     {
