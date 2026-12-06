@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -31,7 +30,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 {
     private string _channelId = string.Empty;
     private MstscaxCaptureSession? _session;
-    private DispatcherQueueTimer? _fpsTimer;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _fpsTimer;
     private bool _attached;
     private readonly Dictionary<int, int> _pressedKeys = new();
     private readonly HashSet<string> _pressedButtons = new();
