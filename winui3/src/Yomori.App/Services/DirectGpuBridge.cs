@@ -510,7 +510,7 @@ public sealed class DirectGpuBridge : IDisposable
                     Volatile.Write(ref _suppressed, true);
                     renderer.ReleaseDirtyFrameTexture();
                     renderer.ReleaseStaging();
-                    _log?.Invoke($"[direct-gpu] 纯显存直传预热校验通过（seq={pubSeq}，非黑采样={nonBlack}/16，WGC 自愈重建={_wgcResetCount} 次），已无感接管画面并启用 30s 单帧滑动窗口流控停帧。");
+                    _log?.Invoke($"[direct-gpu] 纯显存直传预热校验通过（seq={pubSeq}，非黑采样={nonBlack}/16，WGC 自愈重建={_wgcResetCount} 次），已无感接管画面并启用零拥塞零解码静默。");
                 }
             }
             return presented ? DirectTickOutcome.NewFrame : DirectTickOutcome.UseRdp;
@@ -607,7 +607,7 @@ public sealed class DirectGpuBridge : IDisposable
     private static int SampleSharedTextureNonBlack(RdpD3DRenderer renderer)
     {
         int count = 0;
-        var ok = renderer.TryCaptureSharedTextureBgra((pixels, width, height, stride) =>
+        renderer.TryCaptureSharedTextureBgra((pixels, width, height, stride) =>
         {
             if (width < 8 || height < 8 || stride < width * 4) return false;
             const int cols = 4;
@@ -629,9 +629,9 @@ public sealed class DirectGpuBridge : IDisposable
                     }
                 }
             }
-            return true;
-        });
-        return ok ? count : 0;
+            return count >= MinWarmupNonBlackSamples;
+        }, releaseKey0OnReject: true);
+        return count;
     }
 
     /// <summary>

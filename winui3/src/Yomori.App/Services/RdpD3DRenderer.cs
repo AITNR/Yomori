@@ -521,7 +521,8 @@ namespace Yomori.Services
                 var vtbl = *(IntPtr**)mutexPtr;
                 var acquireSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, uint, int>)vtbl[8];
                 var releaseSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)vtbl[9];
-                var hrAcq = acquireSync(mutexPtr, 1, 0);
+                // 给 GPU 命令队列（尤其 NVIDIA Laptop 异步队列）留 2ms 同步余量，避免 0ms 瞬时 WAIT_TIMEOUT 掉帧。
+                var hrAcq = acquireSync(mutexPtr, 1, 2);
                 if (hrAcq == WaitTimeoutHr)
                 {
                     skippedBusy = true;
@@ -554,7 +555,7 @@ namespace Yomori.Services
         /// 仅在本次调用期间临时创建并立即释放 staging 纹理（平时零 staging 显存残留），
         /// 兼容 key=0 与 key=1 两种锁态，且原样归还 key 不打扰渲染状态机。
         /// </summary>
-        public unsafe bool TryCaptureSharedTextureBgra(DirectBgraSpanConsumer consumer)
+        public unsafe bool TryCaptureSharedTextureBgra(DirectBgraSpanConsumer consumer, bool releaseKey0OnReject = false)
         {
             lock (_gate)
             {
@@ -571,7 +572,7 @@ namespace Yomori.Services
                     var releaseSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)vtbl[9];
 
                     ulong acquiredKey = ulong.MaxValue;
-                    foreach (var key in new ulong[] { 0, 1 })
+                    foreach (var key in new ulong[] { 1, 0 })
                     {
                         var hr = acquireSync(mutexPtr, key, 16);
                         if (hr == 0)
@@ -607,16 +608,26 @@ namespace Yomori.Services
                     }
 
                     var mapped = _context.Map(tempStaging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                    bool accepted;
                     try
                     {
                         int totalBytes = checked((int)(mapped.RowPitch * _remoteHeight));
                         var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, totalBytes);
-                        return consumer(span, _remoteWidth, _remoteHeight, mapped.RowPitch);
+                        accepted = consumer(span, _remoteWidth, _remoteHeight, mapped.RowPitch);
                     }
                     finally
                     {
                         _context.Unmap(tempStaging, 0);
                     }
+                    if (releaseKey0OnReject && !accepted && acquiredKey == 1)
+                    {
+                        // 预热拒收黑帧时必须把 KeyedMutex 归还为 key=0，否则 WGC 生产者会一直 WAIT_TIMEOUT，永远写不出第 2 帧。
+                        if (acquireSync(mutexPtr, 1, 4) == 0)
+                        {
+                            _ = releaseSync(mutexPtr, 0);
+                        }
+                    }
+                    return accepted;
                 }
                 catch (Exception ex)
                 {

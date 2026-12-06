@@ -536,7 +536,7 @@ namespace Yomori.Views
         {
             if (_client?.DirectBridge is not DirectGpuBridge bridge) return;
             var active = !s_windowOccluded && !_renderSuspended;
-            var fpsCap = _layoutLocked ? 15 : 60;
+            var fpsCap = _layoutLocked ? 30 : 60;
             bridge.UpdatePreviewConsumer(_previewConsumerId, active, fpsCap);
         }
 
@@ -633,7 +633,9 @@ namespace Yomori.Views
             {
                 return;
             }
-            _presentTimer.Interval = TimeSpan.FromMilliseconds(16);
+            // 8ms 轮询节拍（仅在 PublishedSeq / _frameSeq 变化时才 Present，空拍零拷贝），
+            // 避免 16ms 定时与 60Hz（16.67ms）DWM VSync 产生拍频抖动。
+            _presentTimer.Interval = TimeSpan.FromMilliseconds(8);
             _presentTimer.Tick += OnPresentTick;
             _presentTimer.Start();
         }
