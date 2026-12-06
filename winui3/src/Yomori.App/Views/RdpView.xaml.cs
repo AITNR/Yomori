@@ -35,6 +35,7 @@ namespace Yomori.Views
         private bool _occlusionLogged;         // 遮挡闸门变化诊断只记一次（不逐拍刷屏）
         private long _lastFrameArrivedTick;    // 最近一次 end_paint（原生线程写，帧节奏统计用）
         private Microsoft.UI.Dispatching.DispatcherQueueTimer? _presentTimer;  // 16ms 呈现节拍器（≈60Hz）
+        internal double FpsOverlayTopInset { set => PartFpsOverlay.TopInset = value; }
         private static long s_liveSoftRenderStates;
         private static long s_softRendersInFlight;
 
@@ -278,6 +279,8 @@ namespace Yomori.Views
                 IsTabStop = true;
                 IsHitTestVisible = true;
             };
+            Unloaded += (_, _) => PartFpsOverlay.Reset();
+            SizeChanged += (_, _) => UpdateFpsOverlayPosition();
 
             // ---- 指针（M3）----
             PointerMoved += OnPointerMoved;
@@ -517,6 +520,7 @@ namespace Yomori.Views
         public void SuspendRendering()
         {
             _renderSuspended = true;
+            PartFpsOverlay.Reset();
             SyncDirectPreviewConsumer();
         }
 
@@ -962,6 +966,7 @@ namespace Yomori.Views
             if (occluded)
             {
                 _resumeNeedsFirstFrame = true;
+                PartFpsOverlay.Reset();
                 return;
             }
             if (_resumeNeedsFirstFrame)
@@ -984,6 +989,8 @@ namespace Yomori.Views
             {
                 return;
             }
+
+            UpdateFpsOverlay(now, client);
 
             // 跨会话共享显存直传（direct_gpu）：WGC → DXGI 命名共享纹理 → SwapChainPanel 零拷贝呈现；
             // 预热期未通过或未就绪时返回 UseRdp，自然回落下方原生 RDP 帧渲染，消除首次连接黑屏。
@@ -1597,7 +1604,28 @@ namespace Yomori.Views
             PartPanel.Width = _remoteWidth;
             PartPanel.Height = _remoteHeight;
             PartViewbox.Visibility = PartPanel.Visibility;
+            UpdateFpsOverlayPosition();
         }
+
+        private void UpdateFpsOverlay(long now, RdpEmbeddedClient client)
+        {
+            if (!App.ViewModel.Config.ShowEmbeddedRdpFps || FramesRendered == 0
+                || PartOverlay.Visibility == Visibility.Visible || client.State != RdpClientState.Connected)
+            {
+                PartFpsOverlay.Reset();
+                return;
+            }
+
+            var wasHidden = PartFpsOverlay.Visibility == Visibility.Collapsed;
+            PartFpsOverlay.Sample(now, FramesRendered);
+            if (wasHidden)
+            {
+                UpdateFpsOverlayPosition();
+            }
+        }
+
+        private void UpdateFpsOverlayPosition() =>
+            PartFpsOverlay.UpdatePosition(ActualWidth, ActualHeight, _remoteWidth, _remoteHeight);
 
         private void ShowOverlay(string text, bool progress, bool hide = false)
         {
@@ -1605,6 +1633,10 @@ namespace Yomori.Views
             PartProgress.IsActive = progress;
             PartProgress.Visibility = progress ? Visibility.Visible : Visibility.Collapsed;
             PartOverlay.Visibility = hide ? Visibility.Collapsed : Visibility.Visible;
+            if (!hide)
+            {
+                PartFpsOverlay.Reset();
+            }
         }
 
         // ---- 输入映射（M3）----

@@ -224,6 +224,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     public RdpSurfaceCell()
     {
         InitializeComponent();
+        SurfaceView.FpsOverlayTopInset = TopBar.Height;
 
         // 画面上的 F11 全屏请求 —— 带上本格通道 id，页面才知道该全屏哪一路
         SurfaceView.FullScreenToggleRequested += (_, _) => FullScreenRequested?.Invoke(this, _channelId);

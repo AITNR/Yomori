@@ -36,13 +36,13 @@ public sealed class AppConfig : ObservableObject
     private bool _enableTimeoutScreenshot = true;
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
+    private bool _showEmbeddedRdpFps;
     private bool _mcpEnabled;
     private bool _mcpAllowControl = true;
     private int _mcpPort = 23100;
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
     private string _updateChannel = UpdateChannels.Stable;
-    private bool _preferMirrorChyanForScripts;
     private string _updateCheckMode = UpdateCheckModes.Notify;
     private string _updateProxyMode = UpdateProxyModes.System;
     private string _updateProxyUrl = string.Empty;
@@ -153,6 +153,13 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _developerMode, value);
     }
 
+    [JsonPropertyName("show_embedded_rdp_fps")]
+    public bool ShowEmbeddedRdpFps
+    {
+        get => _showEmbeddedRdpFps;
+        set => SetProperty(ref _showEmbeddedRdpFps, value);
+    }
+
     [JsonPropertyName("mcp_enabled")]
     public bool McpEnabled
     {
@@ -209,13 +216,6 @@ public sealed class AppConfig : ObservableObject
     {
         get => _updateChannel;
         set => SetProperty(ref _updateChannel, value);
-    }
-
-    [JsonPropertyName("prefer_mirrorchyan_for_scripts")]
-    public bool PreferMirrorChyanForScripts
-    {
-        get => _preferMirrorChyanForScripts;
-        set => SetProperty(ref _preferMirrorChyanForScripts, value);
     }
 
     /// <summary>
@@ -469,11 +469,11 @@ public sealed class AppConfig : ObservableObject
         EnableTimeoutScreenshot = EnableTimeoutScreenshot,
         TrimWorkingSetOnIdle = TrimWorkingSetOnIdle,
         DeveloperMode = DeveloperMode,
+        ShowEmbeddedRdpFps = ShowEmbeddedRdpFps,
         McpEnabled = McpEnabled,
         McpAllowControl = McpAllowControl,
         McpPort = McpPort,
         UpdateChannel = UpdateChannel,
-        PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,
         UpdateCheckMode = UpdateCheckMode,
         UpdateProxyMode = UpdateProxyMode,
         UpdateProxyUrl = UpdateProxyUrl,

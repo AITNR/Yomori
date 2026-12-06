@@ -766,6 +766,8 @@
                     </Border>
 
                     <StackPanel Spacing="4">
+                        <TextBlock Text="程序和脚本更新优先使用 Mirror 酱，镜像不可用时通过此设置访问上游。浏览器和外部程序使用各自的网络设置。"
+                                   TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                         <TextBox x:Name="UpdateProxyUrlBox" Header="自定义代理地址" PlaceholderText="http://127.0.0.1:7890"
                                  Visibility="Collapsed" LostFocus="OnUpdateProxyUrlLostFocus" />
                         <TextBlock x:Name="UpdateProxyUrlHint" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
@@ -881,6 +883,20 @@
                                 <ToggleSwitch x:Name="DeveloperModeSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
                                               IsOn="{x:Bind VM.Config.DeveloperMode, Mode=OneWay}"
                                               Toggled="OnDeveloperModeToggled" />
+                            </Grid>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4" VerticalAlignment="Center">
+                                    <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" />
+                                    <TextBlock Text="在 FreeRDP、显存直传和 mstscax 纹理画面的左上角显示每秒呈现的新帧数。"
+                                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                              AutomationProperties.Name="显示内嵌 RDP 帧率"
+                                              IsOn="{x:Bind VM.Config.ShowEmbeddedRdpFps, Mode=OneWay}"
+                                              Toggled="OnShowEmbeddedRdpFpsToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 

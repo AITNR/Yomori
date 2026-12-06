@@ -740,6 +740,17 @@ public sealed partial class SettingsPage : Page
             : "已关闭开发者模式：运行日志页不再显示带 embed 标签的内嵌画面诊断日志（日志文件里仍完整保留）。");
     }
 
+    private void OnShowEmbeddedRdpFpsToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.ShowEmbeddedRdpFps == toggle.IsOn)
+        {
+            return;
+        }
+
+        VM.Config.ShowEmbeddedRdpFps = toggle.IsOn;
+        VM.SaveConfig();
+    }
+
     /// <summary>
     /// 自动切回主控会话开关。
     ///
@@ -1298,8 +1309,8 @@ public sealed partial class SettingsPage : Page
         var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
         ClearMirrorChyanCdkButton.IsEnabled = configured;
         MirrorChyanCdkState.Text = message ?? (configured
-            ? "已保存 CDK，正式版和测试版安装包会优先通过 Mirror 酱下载。"
-            : "CDK 选填。未填写时，安装包通过 GitHub 下载。");
+            ? "已保存 CDK。程序安装包和支持的脚本包优先从 Mirror 酱下载，不可用时回退上游。"
+            : "CDK 选填。无需 CDK 即可查询 Mirror 酱版本；未填写时通过上游下载。");
     }
 
     private void OnSaveMirrorChyanCdk(object sender, RoutedEventArgs e)
@@ -1456,7 +1467,7 @@ public sealed partial class SettingsPage : Page
         {
             VM.Config.UpdateProxyMode = mode;
             VM.SaveConfig();
-            VM.AppendLog($"更新下载代理已切换为「{UpdateProxyModes.Label(mode)}」。");
+            VM.AppendLog($"网络代理已切换为「{UpdateProxyModes.Label(mode)}」。");
 
             // 换模式等于换出口：缓存里按旧模式建的 client 不能再复用
             UpdateService.InvalidateClients();
@@ -1527,7 +1538,7 @@ public sealed partial class SettingsPage : Page
         if (changed || commit.SecretTouched)
         {
             UpdateService.InvalidateClients();
-            VM.AppendLog("更新下载代理：" + commit.Status);
+            VM.AppendLog("网络代理：" + commit.Status);
         }
 
         // 回显落盘后的形状（密码不在里面），免得用户以为没存住又反复重填

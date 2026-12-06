@@ -2125,6 +2125,7 @@ public sealed class MainViewModel : ObservableObject
             export.AutoStartTasks = Config.AutoStartTasks;
             export.EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot;
             export.DeveloperMode = Config.DeveloperMode;
+            export.ShowEmbeddedRdpFps = Config.ShowEmbeddedRdpFps;
             export.Window = Config.Window;
         }
         else
