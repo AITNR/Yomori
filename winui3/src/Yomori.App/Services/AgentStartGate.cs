@@ -1,6 +1,9 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using Yomori.Models;
 
 namespace Yomori.Services;
 
@@ -107,6 +110,115 @@ public static class AgentStartGate
         RdpSessionService.IsAgentDeployed,
         RdpSessionService.AgentExeName,
         RdpSessionService.LegacyAgentExeName);
+
+    internal readonly record struct Target(string Name, string Host, string User, string TaskChannelId,
+        int AgentPort, string? BridgePath, bool AllowLegacyTask);
+
+    internal readonly record struct Check(Target Channel, bool IsLocal, string? DeploymentIssue, string? AutoStartIssue)
+    {
+        public bool Ready => DeploymentIssue is null && AutoStartIssue is null;
+    }
+
+    internal static Check CheckTarget(Target target)
+    {
+        var host = RdpTargets.Normalize(target.Host);
+        var local = RdpTargets.IsLocal(host);
+        var address = RdpSessionService.SplitHostPort(host).Address.Trim('[', ']');
+        var remoteOption = string.Empty;
+        if (!local)
+        {
+            if (!IPAddress.TryParse(address, out _) && Uri.CheckHostName(address) != UriHostNameType.Dns)
+            {
+                return new Check(target, false, "无法核验远程代理部署", "无法核验远程登录自启计划");
+            }
+
+            remoteOption = $" /s \"{address}\"";
+        }
+
+        var deployed = local && RdpSessionService.FindDeployedAgentExeIn(RdpSessionService.AgentPayloadRoot) is not null;
+        var taskName = AgentAutoStartTask.TaskName(target.User, target.TaskChannelId);
+        var task = ReadTask(taskName);
+        if (!task.Queried && target.AllowLegacyTask)
+        {
+            task = ReadTask(AgentAutoStartTask.TaskName(target.User));
+        }
+
+        var validPath = false;
+        if (task.Command is { } command)
+        {
+            if (local)
+            {
+                var root = RdpSessionService.AgentPayloadRoot;
+                validPath = (string.Equals(command, Path.Combine(root, "agent", RdpSessionService.AgentExeName),
+                                 StringComparison.OrdinalIgnoreCase)
+                             || string.Equals(command, Path.Combine(root, "agent_b", RdpSessionService.AgentExeName),
+                                 StringComparison.OrdinalIgnoreCase)) && File.Exists(command);
+            }
+            else
+            {
+                validPath = RemotePayloadExists(address, command);
+                deployed = validPath;
+            }
+        }
+
+        return new Check(target, local,
+            deployed ? null : local ? "代理未部署" : "无法确认目标机已部署代理",
+            task.Enabled && validPath ? null : !local && !task.Queried
+                ? "无法读取目标机的登录自启计划"
+                : $"登录自启计划缺失、已禁用或配置无效（{taskName}）");
+
+        (bool Queried, bool Enabled, string? Command) ReadTask(string name)
+        {
+            var result = ProcessHelper.RunCommand("schtasks", $"/query{remoteOption} /tn \"{name}\" /xml",
+                8000, preserveOutput: true);
+            if (!result.Ok) return default;
+            var taskInfo = AgentAutoStartTask.ReadLogonTask(result.Detail, target.AgentPort,
+                local ? RdpSessionService.AgentConnectHost : null);
+            return (true, taskInfo.Enabled, taskInfo.Command);
+        }
+    }
+
+    private static bool RemotePayloadExists(string address, string command)
+    {
+        // 只读取目标机上由计划任务引用的 Yomori 代理副本。
+        var parts = command.Split('\\');
+        if (parts.Length < 5 || parts[0].Length != 2 || parts[0][1] != ':' || !char.IsAsciiLetter(parts[0][0])
+            || Array.Exists(parts, part => part is "" or "." or ".." || part.Contains('/'))
+            || !string.Equals(parts[^1], RdpSessionService.AgentExeName, StringComparison.OrdinalIgnoreCase)
+            || !(parts[^2].Equals("agent", StringComparison.OrdinalIgnoreCase)
+                 || parts[^2].Equals("agent_b", StringComparison.OrdinalIgnoreCase))
+            || !parts[^3].Equals("Yomori", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (address.Contains(':')) address = address.Replace(':', '-').Replace('%', 's') + ".ipv6-literal.net";
+        return File.Exists($@"\\{address}\{parts[0][0]}${command[2..]}");
+    }
+
+    internal static string RepairLocal(IReadOnlyList<Check> gaps, string agentImpl)
+    {
+        var targets = new List<AgentAutoStartTask.AutoStartTarget>();
+        Check? missingPayload = null;
+        foreach (var gap in gaps)
+        {
+            if (!gap.IsLocal) continue;
+            var target = gap.Channel;
+            targets.Add(new AgentAutoStartTask.AutoStartTarget(target.User, target.AgentPort, target.TaskChannelId));
+            if (gap.DeploymentIssue is not null) missingPayload ??= gap;
+        }
+
+        if (targets.Count == 0) return string.Empty;
+        if (missingPayload is { } missing)
+        {
+            var target = missing.Channel;
+            RdpSessionService.DeployAgent(out var message, target.BridgePath, target.User,
+                target.AgentPort, agentImpl, targets);
+            return message;
+        }
+
+        return RdpSessionService.RegisterAgentAutoStartForGate(targets);
+    }
 
     /// <summary>
     /// 缺哪样做哪样：缺副本时一步到位走「部署」（部署本身会连自启项一起建好），

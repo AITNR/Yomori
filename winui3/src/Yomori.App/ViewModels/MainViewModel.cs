@@ -2556,134 +2556,115 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // 执行前闸门：部署与登录自启都是全局单例状态（ProgramData 副本 + 公共启动目录快捷方式），
-        // 整轮只查一次，不能下沉到逐通道的 ValidateChannel —— 多通道并行会弹 N 个窗抢闸门。
-        // 只有本轮确实要启动「本机通道」时才查；远程通道的代理在对方机器上，本机查不到也不该拦。
-        if (HasLocalChannelToLaunch(plan) && !AgentStartGate.EvaluateDefault().Ready)
-        {
-            LaunchAgentStartGate(plan);
-            return;
-        }
-
-        StartCore(plan);
+        _ = StartWithChannelAgentsAsync(plan);
     }
 
-    /// <summary>本轮是否有要启动的本机会话通道（远程通道不算）。</summary>
-    private static bool HasLocalChannelToLaunch(ExecutionPlan plan) =>
-        plan.ToLaunch.Any(p => RdpTargets.IsLocal(RdpTargets.Normalize(p.Channel.Host)));
-
-    /// <summary>
-    /// 闸门不满足时的入口：保证整个异步流程从 UI 线程起步（ContentDialog 必须在 UI 线程创建），
-    /// 用 fire-and-forget 发起 —— Start() 保持同步 void，按钮 / 托盘两处调用方都不用改。
-    /// </summary>
-    private void LaunchAgentStartGate(ExecutionPlan plan)
+    private async Task StartWithChannelAgentsAsync(ExecutionPlan plan)
     {
-        if (!_dispatcher.HasThreadAccess)
+        if (!await EnsureChannelAgentsAsync(plan.ToLaunch.Select(entry => entry.Channel))) return;
+        await RunOnUiThreadAsync(() =>
         {
-            _dispatcher.TryEnqueue(() => LaunchAgentStartGate(plan));
-            return;
-        }
-
-        // 连点两次「开始」不要叠两个窗、也不要部署两遍
-        if (_agentGatePending)
-        {
-            return;
-        }
-
-        _agentGatePending = true;
-        _ = EnsureAgentAndStartAsync(plan);
-    }
-
-    /// <summary>
-    /// 弹窗 → 用户点动作 → 等动作做完 → 才回 UI 线程继续 <see cref="StartCore"/>（连接通道）。
-    ///
-    /// <para>⚠️ 每条纪律都对应一次真机事故：</para>
-    /// <para>① DialogHelper.ShowAsync 的 Gate 只在 ShowAsync 返回后才释放，所以必须先 await 完弹窗
-    /// 再触发动作，否则动作自带的完成/失败弹窗会和当前窗抢闸门，排队到「看着没反应」。</para>
-    /// <para>② WinUI 3 没有 SynchronizationContext，await 续体不保证回 UI 线程，而 StartCore 里
-    /// 全是绑定修改（ResetSessions / IsRunning / RaisePanelChanged），跨线程改会 0x8001010E → 原生 AV。
-    /// 所以所有 UI 动作一律经 <see cref="RunOnUiThreadAsync"/> 收口。</para>
-    /// <para>③ fire-and-forget 的异常必须吞掉，未观察异常会掀掉进程。</para>
-    /// </summary>
-    private async Task EnsureAgentAndStartAsync(ExecutionPlan plan)
-    {
-        try
-        {
-            var gate = AgentStartGate.EvaluateDefault();
-            var result = await DialogHelper.ShowMessageAsync(
-                AgentStartGate.Title(gate),
-                AgentStartGate.Body(gate),
-                "取消",
-                primaryText: AgentStartGate.PrimaryText(gate));
-
-            if (result != ContentDialogResult.Primary)
-            {
-                return;   // 取消 / None：本轮不连接通道
-            }
-
-            // 弹窗已关闭（Gate 已释放），下面再触发动作不会撞闸门
-            (bool Ok, string Message) done;
-
-            if (AgentStartGate.ChooseAction(gate) == AgentStartGate.Action.Deploy)
-            {
-                // 部署会顺带建自启项，一步到位；showDialogs=false 让闸门流程自己给回执，
-                // 避免完成窗与随后连接流程的窗叠在一起。
-                done = await DeployAgentAsync(showDialogs: false);
-            }
-            else
-            {
-                done = await EnableAutoStartAsync();
-                await RunOnUiThreadAsync(() =>
-                {
-                    AppendLog(done.Ok
-                        ? $"会话代理：{Flatten(done.Message)}"
-                        : $"[远程桌面] 开启登录自启失败：{Flatten(done.Message)}");
-                    RefreshRdpReadiness();
-                });
-            }
-
-            if (!done.Ok)
-            {
-                // 动作失败就不连接通道：别明知代理没起来还去跑一轮
-                await RunOnUiThreadAsync(() =>
-                    _ = DialogHelper.ShowMessageAsync("处理未完成", done.Message));
-                return;
-            }
-
-            await RunOnUiThreadAsync(() =>
-            {
-                AppendLog("会话代理已就绪，开始连接通道。");
-                StartCore(plan);
-            });
-        }
-        catch (Exception ex)
-        {
-            _dispatcher.TryEnqueue(() =>
-                AppendLog($"[界面] 执行前检查异常：{ex.Message}"));
-        }
-        finally
-        {
-            _dispatcher.TryEnqueue(() => _agentGatePending = false);
-        }
-    }
-
-    /// <summary>只补登录自启：注册计划任务（提权版）或回退 .lnk，丢到线程池，回来只回填状态。</summary>
-    private async Task<(bool Ok, string Message)> EnableAutoStartAsync()
-    {
-        var bridge = RdpSettings.BridgePath;
-        // 端口决定计划任务的 --connect: 参数；没分配就只能退回普通权限的 .lnk
-        var port = RdpSettings.TargetAgentPort;
-        var user = RdpSettings.TargetUser;
-        return await Task.Run(() =>
-        {
-            var ok = RdpSessionService.EnableAgentAutoStart(bridge, out var message, port, user);
-            return (Ok: ok, Message: message);
+            if (!IsRunning) StartCore(plan);
         });
     }
 
-    /// <summary>
-    /// 本轮真正的执行主体（连接通道）。只允许从 UI 线程进入 —— 见 <see cref="EnsureAgentAndStartAsync"/>。
-    /// </summary>
+    private AgentStartGate.Target GetAgentTarget(RdpChannel channel)
+    {
+        var isSettings = string.Equals(channel.Id, SettingsChannelId, StringComparison.Ordinal);
+        var configured = isSettings ? Config.Rdp.Channels.FirstOrDefault(candidate =>
+            candidate.AgentPort == channel.AgentPort
+            && string.Equals(candidate.User, channel.User, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(RdpTargets.Normalize(candidate.Host), RdpTargets.Normalize(channel.Host),
+                StringComparison.OrdinalIgnoreCase)) : null;
+        var taskId = configured?.Id ?? (isSettings ? RdpChannel.LegacyDefaultId : channel.Id);
+        return new AgentStartGate.Target(channel.DisplayName, channel.Host, channel.User, taskId,
+            channel.AgentPort, channel.BridgePath, isSettings && configured is null);
+    }
+
+    private async Task<bool> EnsureChannelAgentsAsync(IEnumerable<RdpChannel> channels)
+    {
+        var selected = channels.ToArray();
+        if (selected.Length == 0) return true;
+
+        await _channelAgentPreflight.WaitAsync();
+        try
+        {
+            AgentStartGate.Target[] targets = Array.Empty<AgentStartGate.Target>();
+            var impl = string.Empty;
+            await RunOnUiThreadAsync(() =>
+            {
+                targets = selected.Select(GetAgentTarget).Distinct().ToArray();
+                impl = RdpSettings.AgentImpl;
+            });
+
+            var repairMessage = string.Empty;
+            while (true)
+            {
+                var checks = await Task.WhenAll(targets.Select(CheckChannelAgentAsync));
+                var gaps = checks.Where(check => !check.Ready).ToArray();
+                if (gaps.Length == 0)
+                {
+                    var sameTargets = false;
+                    await RunOnUiThreadAsync(() =>
+                    {
+                        sameTargets = targets.SequenceEqual(selected.Select(GetAgentTarget).Distinct());
+                        if (!sameTargets) AppendLog("[会话代理] 检查期间通道配置已变更，请重新发起操作。");
+                    });
+                    return sameTargets;
+                }
+
+                var localGaps = gaps.Any(check => check.IsLocal);
+                var body = string.Join("\n", gaps.Select(check =>
+                    $"{check.Channel.Name}（{check.Channel.Host} / {check.Channel.User}）\n"
+                    + string.Join("；", new[] { check.DeploymentIssue, check.AutoStartIssue }
+                        .Where(issue => issue is not null))));
+                if (gaps.Any(check => !check.IsLocal))
+                {
+                    body += "\n\n请在目标机部署会话代理并开启登录自启，同时确认主控有权读取目标机的计划任务和代理文件，再点「重新检查」。";
+                }
+                if (repairMessage.Length > 0) body += "\n\n上次修复结果\n" + repairMessage;
+
+                Task<ContentDialogResult> prompt = Task.FromResult(ContentDialogResult.None);
+                await RunOnUiThreadAsync(() =>
+                {
+                    prompt = DialogHelper.ShowMessageAsync("通道代理未就绪", body, "取消",
+                        primaryText: localGaps ? "修复" : "重新检查",
+                        secondaryText: localGaps ? "重新检查" : null);
+                });
+                var answer = await prompt;
+                if (answer == ContentDialogResult.None) return false;
+                if (answer == ContentDialogResult.Primary && localGaps)
+                {
+                    repairMessage = await Task.Run(() => AgentStartGate.RepairLocal(gaps, impl));
+                    await RunOnUiThreadAsync(() => AppendLog($"[会话代理] {Flatten(repairMessage)}"));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _dispatcher.TryEnqueue(() => AppendLog($"[会话代理] 检查或修复失败：{ex.Message}"));
+            return false;
+        }
+        finally
+        {
+            _channelAgentPreflight.Release();
+        }
+    }
+
+    private static async Task<AgentStartGate.Check> CheckChannelAgentAsync(AgentStartGate.Target target)
+    {
+        try
+        {
+            return await Task.Run(() => AgentStartGate.CheckTarget(target)).WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        catch (TimeoutException)
+        {
+            return new AgentStartGate.Check(target, RdpTargets.IsLocal(RdpTargets.Normalize(target.Host)),
+                "代理部署检查超时", "无法核验登录自启计划");
+        }
+    }
+
+    /// <summary>检查目标通道的代理之后，在 UI 线程开始执行。</summary>
     private void StartCore(ExecutionPlan plan)
     {
         // 没启动的任务必须说明原因（通道停用 / 没配账户 / 超并发上限 / 引用了不存在的通道）。
@@ -4973,52 +4954,36 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public void ConnectChannelSurface(string channelId) => _ = ConnectChannelSurfaceGuardedAsync(channelId);
 
-    /// <summary>
-    /// <see cref="ConnectChannelSurface"/> 的前置检查版本。
-    ///
-    /// <para>已经连着（只是复用）时<b>不弹</b>：没有新建会话的风险，问了只是打扰。
-    /// 批量入口（多画面页的「连接全部通道」）由页面自己先问一次，再循环调
-    /// <see cref="ConnectChannelSurfaceNow"/> —— 否则 N 条通道会弹 N 次。</para>
-    /// </summary>
     private async Task ConnectChannelSurfaceGuardedAsync(string channelId)
     {
-        if (IsRdpBusy)
-        {
-            return;
-        }
-
-        if (IsEmbeddedMode && HasSurface(channelId))
-        {
-            ConnectChannelSurfaceNow(channelId);
-            return;
-        }
-
-        if (!await ConfirmSingleSessionBeforeConnectAsync($"通道「{channelId}」"))
-        {
-            return;
-        }
-
-        ConnectChannelSurfaceNow(channelId);
+        if (IsRdpBusy) return;
+        if (!(IsEmbeddedMode && HasSurface(channelId))
+            && !await ConfirmSingleSessionBeforeConnectAsync($"通道「{channelId}」")) return;
+        await ConnectChannelsSurfaceNowAsync(new[] { channelId });
     }
 
-    /// <summary>真正的连接动作（<b>不做</b>单会话策略检查，调用方负责先确认）。</summary>
-    public void ConnectChannelSurfaceNow(string channelId)
+    // 批量连接一次检查全部目标，窗口确认由调用方统一完成。
+    public async Task ConnectChannelsSurfaceNowAsync(IReadOnlyList<string> channelIds)
     {
-        var session = _sessions.FirstOrDefault(s =>
-            s.IsRemote && string.Equals(s.ChannelId, channelId, StringComparison.OrdinalIgnoreCase));
-
-        // 还没跑过任务时 _sessions 是空的 —— 回退到配置里找通道，
-        // 这样通道页上点「连接到这条通道」在开跑之前也能用。
-        var channel = session?.Channel
-            ?? Config.Rdp.Channels.FirstOrDefault(c =>
-                string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
-
-        if (channel is null)
+        RdpChannel[] channels = Array.Empty<RdpChannel>();
+        await RunOnUiThreadAsync(() =>
         {
-            AppendLog("找不到要连接的会话通道（可能已被删除）。");
-            return;
-        }
+            channels = channelIds.Select(id => Config.Rdp.Channels.FirstOrDefault(channel =>
+                string.Equals(channel.Id, id, StringComparison.OrdinalIgnoreCase)))
+                .OfType<RdpChannel>().ToArray();
+            if (channels.Length != channelIds.Count) AppendLog("找不到要连接的会话通道（可能已被删除）。");
+        });
+        if (channels.Length != channelIds.Count || !await EnsureChannelAgentsAsync(channels)) return;
+        await RunOnUiThreadAsync(() =>
+        {
+            if (IsRdpBusy || channels.Any(channel => !Config.Rdp.Channels.Contains(channel))) return;
+            foreach (var channel in channels) ConnectChannelSurfaceCore(channel);
+        });
+    }
 
+    private void ConnectChannelSurfaceCore(RdpChannel channel)
+    {
+        var channelId = channel.Id;
         // 会话通道的主入口（「连接通道」「连接全部」都走这里）。
         // 独立窗口模式会在下面再进 ConnectSurfaceNow，那里也会通知一次 ——
         // 调度器按状态机合并，重复通知只会重置 18 秒，不会叠加执行。
@@ -5159,11 +5124,14 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        ConnectSurfaceNow();
+        RdpChannel target = null!;
+        await RunOnUiThreadAsync(() => { target = ChannelFromSettings(); });
+        if (!await EnsureChannelAgentsAsync(new[] { target })) return;
+        await RunOnUiThreadAsync(() =>
+        {
+            if (GetAgentTarget(target) == GetAgentTarget(ChannelFromSettings())) ConnectSurfaceNow(null);
+        });
     }
-
-    /// <summary>真正的连接动作（<b>不做</b>单会话策略检查，调用方负责先确认）。</summary>
-    public void ConnectSurfaceNow() => ConnectSurfaceNow(null);
 
     private void ConnectSurfaceNow(RdpChannel? channel)
     {
@@ -5684,7 +5652,27 @@ public sealed class MainViewModel : ObservableObject
     public AgentSessionServer? GetAgentServer(RdpChannel channel) => _agentSessions.GetOrCreate(channel)?.Server;
 
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
-    public bool TryConnectChannelFromMcp(string channelId, out string error)
+    public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
+    {
+        RdpChannel? channel = null;
+        await RunOnUiThreadAsync(() =>
+        {
+            channel = Config.Rdp.Channels.FirstOrDefault(candidate =>
+                string.Equals(candidate.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        });
+        if (channel is null) return (false, $"找不到通道「{channelId}」");
+        if (!await EnsureChannelAgentsAsync(new[] { channel })) return (false, "通道代理检查未通过或已取消。");
+
+        (bool Started, string Error) result = (false, "目标通道已改变或正在处理其他操作。");
+        await RunOnUiThreadAsync(() =>
+        {
+            if (!IsRdpBusy && Config.Rdp.Channels.Contains(channel))
+                result = (TryConnectChannelFromMcp(channelId, out var error), error);
+        });
+        return result;
+    }
+
+    private bool TryConnectChannelFromMcp(string channelId, out string error)
     {
         error = string.Empty;
         var channel = Config.Rdp.Channels.FirstOrDefault(c =>
@@ -6582,7 +6570,7 @@ public sealed class MainViewModel : ObservableObject
             }
         }
         conn.LastHost = normalized;
-        conn.User = user;
+        conn.User = (targetUser ?? string.Empty).Trim();
         conn.Width = width;
         conn.Height = height;
         conn.UserDisconnect = false; // 主动连接：解除自动重连抑制
@@ -6682,9 +6670,26 @@ public sealed class MainViewModel : ObservableObject
     /// 按上次的参数重连内嵌画面（黑屏自愈重试与意外掉线自动重连共用）。
     /// 必须带上原来那组主机 / 账户 / 分辨率 —— 换成默认值会登错账户，或让会话尺寸跳变。
     /// </summary>
-    private void ReconnectEmbedded(EmbedConnection conn)
+    private void ReconnectEmbedded(EmbedConnection conn) => _ = ReconnectEmbeddedAsync(conn);
+
+    private async Task ReconnectEmbeddedAsync(EmbedConnection conn)
     {
-        _ = TryStartEmbeddedConnect(conn.Key, conn.LastHost, conn.User, conn.Width, conn.Height, out _);
+        var channel = conn.Key.Length == 0 || conn.Key == SettingsChannelId ? ChannelFromSettings() : Config.Rdp.Channels.FirstOrDefault(
+            candidate => string.Equals(candidate.Id, conn.Key, StringComparison.OrdinalIgnoreCase));
+        if (channel is null || !string.Equals(RdpTargets.Normalize(channel.Host), conn.LastHost, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(channel.User.Trim(), conn.User, StringComparison.OrdinalIgnoreCase)) return;
+
+        var generation = conn.ConnectGeneration;
+        if (!await EnsureChannelAgentsAsync(new[] { channel })) return;
+        await RunOnUiThreadAsync(() =>
+        {
+            if (conn.ConnectGeneration == generation && !conn.UserDisconnect
+                && string.Equals(RdpTargets.Normalize(channel.Host), conn.LastHost, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(channel.User.Trim(), conn.User, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = TryStartEmbeddedConnect(conn.Key, conn.LastHost, conn.User, conn.Width, conn.Height, out _);
+            }
+        });
     }
 
     /// <summary>内嵌画面的日志：通道内嵌带通道前缀，设置页入口则只有 [内嵌]。</summary>
@@ -7934,27 +7939,24 @@ public sealed class MainViewModel : ObservableObject
         }
         var tasks = plan.LocalTasks;
 
-        if (!ValidateChannel(channel, tasks))
-        {
-            return;
-        }
+        if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
-        if (!IsRunning)
+        Task run = Task.CompletedTask;
+        await RunOnUiThreadAsync(() =>
         {
-            // 从设置页单独点「连接并执行」时也要把本轮状态归零（不然上一轮的异常标志会残留）
+            if (IsRunning || IsRdpBusy || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
+
             _runStoppedOrError = false;
+            _runAbortRequested = false;
             ResetRunSummaryState();
-        }
-
-        var session = EnsureSession(channel);
-        ActiveSession = session;
-
-        // 单通道入口也计入本轮运行：这样"停止执行"可用，收尾也走同一套
-        _pendingRuns = Math.Max(1, _pendingRuns);
-        IsRunning = true;
-        StartRdpPolling();
-
-        await RunChannelAsync(session, tasks);
+            var session = EnsureSession(channel);
+            ActiveSession = session;
+            _pendingRuns = Math.Max(1, _pendingRuns);
+            IsRunning = true;
+            StartRdpPolling();
+            run = RunChannelAsync(session, tasks);
+        });
+        await run;
     }
 
     /// <summary>
@@ -8147,8 +8149,8 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private volatile bool _runAbortRequested;
 
-    /// <summary>「开始执行前闸门」是否正在等待用户操作；防连点两次叠窗 / 重复部署。</summary>
-    private bool _agentGatePending;
+    /// <summary>串行检查和修复通道代理，避免并发覆盖同一条计划任务。</summary>
+    private readonly System.Threading.SemaphoreSlim _channelAgentPreflight = new(1, 1);
 
     /// <summary>
     /// 可中止的等待（连接前等待用）。按 200ms 切片检查中止标志，返回 true = 被中止。
@@ -8308,6 +8310,16 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
 
+            // 等待期间代理文件或计划任务可能已被移除，建连或下发之前重新核验。
+            if ((seconds > 0 && !await EnsureChannelAgentsAsync(new[] { channel })) || _runAbortRequested)
+            {
+                session.SetStatusText(_runAbortRequested ? "已停止" : "通道代理未就绪");
+                MirrorSessionIfActive(session);
+                session.MarkCompletionReported();
+                FinishRunPart();
+                return;
+            }
+
             AppendLog($"[通道：{tag}] [等待] 连接前等待结束，开始下发指令。");
         }
 
@@ -8324,7 +8336,11 @@ public sealed class MainViewModel : ObservableObject
 
             // 走「连接本通道」按钮同一条路径（mstscax / 内嵌 / mstsc 三种模式都由它分派），
             // 已经连上的会自己复用，不会重复建会话。
-            ConnectChannelSurfaceNow(channel.Id);
+            await RunOnUiThreadAsync(() =>
+            {
+                if (channel.Id == SettingsChannelId) ConnectSurfaceNow(channel);
+                else ConnectChannelSurfaceCore(channel);
+            });
 
             if (!await WaitForAgentOnlineAsync(channel, tag, AgentOnlineTimeoutSeconds))
             {

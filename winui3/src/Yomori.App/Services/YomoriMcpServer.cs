@@ -372,7 +372,7 @@ public sealed class YomoriMcpServer : IDisposable
         }
 
         var (targetId, targetName) = (ch.Id, ch.Name);
-        var (started, startErr) = await OnUiAsync(() => (_vm.TryConnectChannelFromMcp(targetId, out var msg), msg)).ConfigureAwait(false);
+        var (started, startErr) = await _vm.ConnectChannelFromMcpAsync(targetId).ConfigureAwait(false);
         if (!started) return Err($"通道「{targetName}」发起连接失败：{startErr}");
 
         var deadline = DateTimeOffset.UtcNow.AddSeconds(15);

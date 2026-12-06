@@ -18,7 +18,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Xml.Linq;
 
 namespace Yomori.Services;
 
@@ -267,6 +269,41 @@ public static class AgentAutoStartTask
         var name = TaskName(user, channelId);
         var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000);
         return result.Ok;
+    }
+
+    internal static (bool Enabled, string? Command) ReadLogonTask(string xml, int agentPort, string? connectHost)
+    {
+        try
+        {
+            var task = XDocument.Parse(xml.TrimStart('\uFEFF')).Root;
+            if (task is null) return default;
+
+            var ns = task.Name.Namespace;
+            var action = task.Element(ns + "Actions")?.Elements(ns + "Exec").FirstOrDefault(exec =>
+                MatchesEndpoint(exec.Element(ns + "Arguments")?.Value, agentPort, connectHost));
+            var command = action?.Element(ns + "Command")?.Value.Trim();
+            var trigger = task.Element(ns + "Triggers")?.Elements(ns + "LogonTrigger")
+                .Any(logon => IsEnabled(logon.Element(ns + "Enabled"))) == true;
+            var enabled = IsEnabled(task.Element(ns + "Settings")?.Element(ns + "Enabled"));
+            return (enabled && trigger && !string.IsNullOrWhiteSpace(command), command);
+        }
+        catch (System.Xml.XmlException)
+        {
+            return default;
+        }
+
+        static bool IsEnabled(XElement? value) => value is null || value.Value.Trim() is "true" or "1";
+    }
+
+    private static bool MatchesEndpoint(string? arguments, int agentPort, string? connectHost)
+    {
+        if (arguments is null || agentPort <= 0) return false;
+        var endpoint = arguments.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(arg => arg.StartsWith("--connect:", StringComparison.OrdinalIgnoreCase));
+        if (endpoint is null) return false;
+        return connectHost is null
+            ? endpoint.EndsWith($":{agentPort}", StringComparison.Ordinal)
+            : endpoint.Equals($"--connect:{connectHost}:{agentPort}", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool TryDelete(string? user, out string error) => TryDelete(user, null, out error);

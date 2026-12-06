@@ -1670,6 +1670,10 @@ public static class RdpSessionService
     public static bool DeployAgent(
         out string message, string? bridgePath = null, string? targetUser = null, int agentPort = 0,
         string? impl = null)
+        => DeployAgent(out message, bridgePath, targetUser, agentPort, impl, null);
+
+    internal static bool DeployAgent(out string message, string? bridgePath, string? targetUser, int agentPort,
+        string? impl, List<AgentAutoStartTask.AutoStartTarget>? gateTargets)
     {
         message = string.Empty;
         impl = AgentImpls.Normalize(impl);
@@ -1679,7 +1683,7 @@ public static class RdpSessionService
         //
         // P6：现在连**当前名**的 lnk 也要收掉。升级用户同时有 lnk 和计划任务 = 登录时起两个代理，
         // 抢同一路通道（IgnoreNew 只挡同一个任务，挡不住 lnk 拉起的那一份）。
-        CleanupAllStartupShortcuts();
+        if (gateTargets is null) CleanupAllStartupShortcuts();
 
         // 代理载荷的来源有两种，优先用随包分发的精简版：
         //   ① <BaseDir>\agent\Yomori.Agent.exe —— 正式安装版 / CI 产物走这条。
@@ -1759,7 +1763,13 @@ public static class RdpSessionService
         // 一条任务只承载一个代理进程，而每条通道各有自己的 agent_port，所以"多通道"
         // 必然是"多条任务"。以前这里只给当前选中的那一条通道注册，切到另一条通道后
         // 它永远没有自启，界面还会一直报"未开启登录自启"。
-        var autoStart = RegisterAutoStartForAllChannels(exe, targetUser);
+        var autoStart = RegisterAutoStartForAllChannels(exe, targetUser, gateTargets);
+
+        if (gateTargets is not null && autoStart.Registered.Count == 0)
+        {
+            message = string.Join("；", autoStart.Failures);
+            return false;
+        }
 
         if (autoStart.Registered.Count == 0)
         {
@@ -1894,6 +1904,18 @@ public static class RdpSessionService
         message = $"已写入登录自启项：{AgentShortcutPath}（只能承载一路通道；"
             + "以管理员身份重新部署可改成按通道的计划任务）" + causes;
         return true;
+    }
+
+    internal static string RegisterAgentAutoStartForGate(List<AgentAutoStartTask.AutoStartTarget> targets)
+    {
+        var exe = FindDeployedAgentExeIn(AgentPayloadRoot);
+        if (exe is null) return "找不到已部署的会话代理，请重新检查后再修复。";
+
+        var result = RegisterAutoStartForAllChannels(exe, null, targets);
+        if (result.Registered.Count > 0) CleanupAllStartupShortcuts();
+        return result.Failures.Count > 0
+            ? string.Join("；", result.Failures)
+            : $"已注册 {result.Registered.Count} 条登录自启计划。";
     }
 
     /// <summary>

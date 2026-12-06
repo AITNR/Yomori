@@ -939,10 +939,11 @@ public static class ProcessHelper
     /// 子进程写满缓冲时同步读 `WaitForExit` 会死锁，这是本项目点名过的写法。</para>
     /// </summary>
     public static (bool Ok, int ExitCode, string Detail) RunCommand(
-        string fileName, string arguments, int timeoutMs = 20000)
-        => RunHidden(fileName, arguments, timeoutMs);
+        string fileName, string arguments, int timeoutMs = 20000, bool preserveOutput = false)
+        => RunHidden(fileName, arguments, timeoutMs, preserveOutput);
 
-    private static (bool Ok, int ExitCode, string Detail) RunHidden(string fileName, string arguments, int timeoutMs)
+    private static (bool Ok, int ExitCode, string Detail) RunHidden(
+        string fileName, string arguments, int timeoutMs, bool preserveOutput = false)
     {
         try
         {
@@ -981,6 +982,11 @@ public static class ProcessHelper
                 }
 
                 return (false, -1, $"{fileName} 超时（>{timeoutMs}ms）");
+            }
+
+            if (preserveOutput && process.ExitCode == 0)
+            {
+                return (true, 0, stdout.Result.Trim());
             }
 
             var text = ((stderr.Result ?? string.Empty) + (stdout.Result ?? string.Empty)).Trim();
