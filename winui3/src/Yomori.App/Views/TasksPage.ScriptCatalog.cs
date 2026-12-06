@@ -461,16 +461,19 @@ public sealed partial class TasksPage
             }
 
             string? folder;
+            string? installedEntry = null;
             if (update)
             {
-                folder = ScriptUpdateFolder(originalPath);
+                installedEntry = ScriptPackageService.InstalledEntryPath(originalPath);
+                folder = Path.GetDirectoryName(installedEntry)!;
+                const string archiveDescription = "压缩包会覆盖原目录中的同名文件，任务启动路径保持不变。";
                 var updateDescription = mirror is not null
-                    ? "将通过 Mirror 酱下载完整脚本包。压缩包会解压到独立目录，安装程序可手动运行。"
+                    ? $"将通过 Mirror 酱下载完整脚本包。{archiveDescription}安装包保存后可手动运行。"
                     : package!.IsArchive
-                    ? "新版将解压到独立目录并绑定到这条任务。原目录及脚本自身的配置会保留在原处。"
-                    : "将下载上游安装程序。安装完成后可选择新目录。";
+                    ? archiveDescription
+                    : "安装包将保存到现有脚本目录，可手动运行。";
                 var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {availableVersion}",
-                    $"{installedText}\n{updateDescription}\n保存目录 · {folder}", closeText: "取消", primaryText: "下载");
+                    $"{installedText}\n{updateDescription}\n现有启动路径 · {installedEntry}", closeText: "取消", primaryText: "下载");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (confirmation != ContentDialogResult.Primary) return;
             }
@@ -559,12 +562,24 @@ public sealed partial class TasksPage
 
             ReportScriptTransfer("正在解压并检查脚本入口…");
             var extracted = Path.Combine(stage, "extracted");
-            var entries = await ScriptPackageService.ExtractAsync(project, package, download, extracted, token);
+            var entries = await ScriptPackageService.ExtractAsync(project, package, download, extracted, token,
+                writeVersionMarker: !update);
             await DialogHelper.ToUiThreadAsync(window);
             token.ThrowIfCancellationRequested();
-            if (entries.Count == 0) throw new IOException("发布包中没有找到适配的启动入口。");
-            if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
+            if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath || ScriptRunsOnRemoteHost(task)) return;
 
+            if (installedEntry is not null)
+            {
+                ReportScriptTransfer("正在覆盖原目录…");
+                await Task.Run(() => ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installedEntry, stage, token), token);
+                await DialogHelper.ToUiThreadAsync(window);
+                VM.AppendLog($"[脚本] {project.Name} 已在原目录更新至 {package.Version}。");
+                if (_isPageLoaded)
+                    await ShowScriptPackageDialogAsync("脚本已更新", $"{project.Name} · {package.Version}\n启动路径 · {installedEntry}");
+                return;
+            }
+
+            if (entries.Count == 0) throw new IOException("发布包中没有找到适配的启动入口。");
             var path = await ChooseScriptEntryAsync(project, entries, extracted);
             await DialogHelper.ToUiThreadAsync(window);
             if (path is not null && CanSetScriptPath(task, channelId) && task.ScriptPath == originalPath
@@ -586,6 +601,13 @@ public sealed partial class TasksPage
         {
             await DialogHelper.ToUiThreadAsync(window);
             var message = ex.Message;
+            if (ex is ScriptPackageService.UpdateRollbackException)
+            {
+                keepDownload = true;
+                VM.AppendLog($"[脚本] {project.Name} · {message.Replace('\n', ' ')}");
+                if (_isPageLoaded) await ShowScriptPackageDialogAsync("部分更新文件未能恢复", message);
+                return;
+            }
             if (!token.IsCancellationRequested && download is not null && File.Exists(download))
             {
                 try
@@ -620,24 +642,6 @@ public sealed partial class TasksPage
             _scriptTransferTask = null;
             if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
         }
-    }
-
-    private static string ScriptUpdateFolder(string scriptPath)
-    {
-        const string updatesFolderName = "YomoriScriptUpdates";
-        var path = Environment.ExpandEnvironmentVariables(scriptPath.Trim().Trim('"'));
-        if (!Path.IsPathFullyQualified(path) || Path.GetDirectoryName(path) is not { } entryFolder)
-            throw new IOException("无法根据当前脚本路径确定更新目录，请检查已配置的脚本路径。");
-
-        var entryDirectory = new DirectoryInfo(entryFolder);
-        // 入口可能在新版发布包的子目录内，后续更新仍使用同一个保存目录。
-        for (DirectoryInfo? directory = entryDirectory; directory is not null; directory = directory.Parent)
-        {
-            if (directory.Name.Equals(updatesFolderName, StringComparison.OrdinalIgnoreCase))
-                return directory.FullName;
-        }
-
-        return Path.Combine((entryDirectory.Parent ?? entryDirectory).FullName, updatesFolderName);
     }
 
     private static string AvailableDownloadPath(string folder, string name)

@@ -162,9 +162,10 @@ internal static class ScriptPackageService
         return names.Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(name => matches[name]).ToList();
     }
 
-    // 版本放到独立目录。解压、检查入口全部成功后才把目录交给任务。
+    // 先在暂存目录解压并检查入口，再安装新脚本或覆盖已有版本。
     public static async Task<IReadOnlyList<string>> ExtractAsync(
-        LaunchProject project, Package package, string archive, string destination, CancellationToken cancellationToken)
+        LaunchProject project, Package package, string archive, string destination, CancellationToken cancellationToken,
+        bool writeVersionMarker = true)
     {
         if (package.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
@@ -200,6 +201,7 @@ internal static class ScriptPackageService
             catch (OperationCanceledException)
             {
                 if (!process.HasExited) process.Kill();
+                await process.WaitForExitAsync().ConfigureAwait(false);
                 throw;
             }
 
@@ -211,11 +213,168 @@ internal static class ScriptPackageService
 
         cancellationToken.ThrowIfCancellationRequested();
         var entries = FindEntries(project, destination, includeSubdirectories: true);
-        if (entries.Count > 0)
+        if (writeVersionMarker && entries.Count > 0)
         {
             await File.WriteAllLinesAsync(Path.Combine(destination, ScriptInstalledVersion.Marker), new[] { project.Id, package.Version }, cancellationToken)
                 .ConfigureAwait(false);
         }
         return entries;
+    }
+
+    internal sealed class UpdateRollbackException(string message, Exception innerException)
+        : IOException(message, innerException) { }
+
+    public static string InstalledEntryPath(string scriptPath)
+    {
+        var path = Environment.ExpandEnvironmentVariables(scriptPath.Trim().Trim('"'));
+        if (!Path.IsPathFullyQualified(path) || Path.GetDirectoryName(Path.GetFullPath(path)) is not { } folder)
+            throw new IOException("无法确定现有脚本目录，请检查已配置的启动路径。");
+
+        for (DirectoryInfo? directory = new(folder); directory is not null; directory = directory.Parent)
+        {
+            if (UpdateAttributes(directory.FullName) is not { } attributes || !attributes.HasFlag(FileAttributes.Directory))
+                throw new DirectoryNotFoundException($"找不到脚本目录：{directory.FullName}");
+        }
+
+        return Path.GetFullPath(path);
+    }
+
+    public static void ApplyArchiveUpdate(LaunchProject project, Package package, string extracted, string installedEntry,
+        string stage, CancellationToken cancellationToken)
+    {
+        installedEntry = InstalledEntryPath(installedEntry);
+        if (UpdateAttributes(installedEntry) is not { } installedAttributes || installedAttributes.HasFlag(FileAttributes.Directory))
+            throw new FileNotFoundException("找不到已配置的脚本启动文件。", installedEntry);
+
+        // 发布包可能多套了一层目录（例如 March7thAssistant_full）。只去掉单一外层，保留包内其他文件。
+        var archiveRoot = extracted;
+        while (Directory.GetFileSystemEntries(archiveRoot) is [var wrapper]
+               && UpdateAttributes(wrapper) is { } wrapperAttributes && wrapperAttributes.HasFlag(FileAttributes.Directory))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            archiveRoot = wrapper;
+        }
+
+        var files = new List<string>();
+        var directories = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(archiveRoot);
+        while (pending.TryPop(out var sourceDirectory))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var item in Directory.EnumerateFileSystemEntries(sourceDirectory))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (UpdateAttributes(item) is not { } attributes)
+                    throw new IOException($"解压文件已丢失：{item}");
+                if (attributes.HasFlag(FileAttributes.Directory))
+                {
+                    directories.Add(item);
+                    pending.Push(item);
+                }
+                else if (!Path.GetFileName(item).Equals(ScriptInstalledVersion.Marker, StringComparison.OrdinalIgnoreCase))
+                {
+                    files.Add(item);
+                }
+            }
+        }
+
+        // 用包内启动文件的相对路径反推安装根目录。路径不唯一时不覆盖。
+        var installRoots = files.Where(file => Path.GetFileName(file).Equals(Path.GetFileName(installedEntry), StringComparison.OrdinalIgnoreCase))
+            .Select(file => Path.GetRelativePath(archiveRoot, file))
+            .Where(relative => installedEntry.EndsWith(Path.DirectorySeparatorChar + relative, StringComparison.OrdinalIgnoreCase))
+            .Select(relative => installedEntry[..^relative.Length])
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (installRoots.Count != 1 || Path.TrimEndingDirectorySeparator(installRoots[0]) == Path.GetPathRoot(installRoots[0]))
+            throw new IOException("新版启动文件无法唯一对应现有路径，请手动处理下载包。");
+        var installRoot = installRoots[0];
+
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newDirectories = new List<string>();
+        foreach (var directory in directories)
+        {
+            var target = Path.Combine(installRoot, Path.GetRelativePath(archiveRoot, directory));
+            if (!targets.Add(target) || UpdateAttributes(target) is { } attributes && !attributes.HasFlag(FileAttributes.Directory))
+                throw new IOException($"更新目录发生冲突：{target}");
+            if (!Directory.Exists(target)) newDirectories.Add(target);
+        }
+
+        var versionFile = Path.Combine(stage, "updated-version");
+        File.WriteAllLines(versionFile, new[] { project.Id, package.Version });
+        var replacements = files.Select(file => (Source: file, Target: Path.Combine(installRoot, Path.GetRelativePath(archiveRoot, file))))
+            .Append((Source: versionFile, Target: Path.Combine(Path.GetDirectoryName(installedEntry)!, ScriptInstalledVersion.Marker)))
+            .ToList();
+        foreach (var (_, target) in replacements)
+        {
+            if (!targets.Add(target) || UpdateAttributes(target) is { } attributes && attributes.HasFlag(FileAttributes.Directory))
+                throw new IOException($"更新文件发生冲突：{target}");
+        }
+
+        var backupFolder = Path.Combine(stage, "backup");
+        Directory.CreateDirectory(backupFolder);
+        var applied = new Stack<(string Target, string? Backup)>();
+        var created = new Stack<string>();
+        try
+        {
+            foreach (var directory in newDirectories)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(directory);
+                created.Push(directory);
+            }
+
+            foreach (var (source, target) in replacements)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (File.Exists(target))
+                {
+                    var backup = Path.Combine(backupFolder, Path.GetRelativePath(installRoot, target));
+                    Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                    applied.Push((target, backup));
+                    File.Replace(source, target, backup, ignoreMetadataErrors: false);
+                }
+                else
+                {
+                    File.Move(source, target);
+                    applied.Push((target, null));
+                }
+            }
+        }
+        catch (Exception updateError)
+        {
+            var rollbackErrors = new List<Exception>();
+            foreach (var (target, backup) in applied)
+            {
+                try
+                {
+                    if (backup is null) File.Delete(target);
+                    else if (File.Exists(backup)) File.Move(backup, target, overwrite: true);
+                }
+                catch (Exception error) { rollbackErrors.Add(error); }
+            }
+            foreach (var directory in created)
+            {
+                try { Directory.Delete(directory); }
+                catch (Exception error) { rollbackErrors.Add(error); }
+            }
+
+            if (rollbackErrors.Count > 0)
+                throw new UpdateRollbackException($"更新失败且部分文件未能恢复。备份目录：{backupFolder}\n{updateError.Message}",
+                    new AggregateException(rollbackErrors.Prepend(updateError)));
+            throw;
+        }
+    }
+
+    private static FileAttributes? UpdateAttributes(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"更新路径包含链接或目录联接：{path}");
+            return attributes;
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
     }
 }
