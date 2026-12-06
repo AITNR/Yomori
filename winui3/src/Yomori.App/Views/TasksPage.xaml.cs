@@ -152,6 +152,7 @@ public sealed partial class TasksPage : Page
     {
         CommitAndFlushBeforeLeaving();
         _isPageLoaded = false;
+        _scriptTransfer?.Cancel();
         _syncing = true;
         try
         {
@@ -441,8 +442,6 @@ public sealed partial class TasksPage : Page
 
     // ---------------- 中：通道内的任务 ----------------
 
-    private void OnAddScriptTaskClick(object sender, RoutedEventArgs e) => AddTaskAndFocus("script");
-
     private void OnAddFirstTaskClick(object sender, RoutedEventArgs e)
     {
         if (AddTaskButton.Flyout is { } flyout)
@@ -484,6 +483,11 @@ public sealed partial class TasksPage : Page
 
         SyncTaskSelection();
         FocusTaskName();
+        RecordAddedTask(task);
+    }
+
+    private void RecordAddedTask(TaskConfig task)
+    {
         RecordUndo(() =>
         {
             VM.RemoveTaskForUndo(task);
@@ -809,12 +813,9 @@ public sealed partial class TasksPage : Page
         var focused = FocusManager.GetFocusedElement() as DependencyObject;
         var textEntry = focused is TextBox or NumberBox or ComboBox or PasswordBox or AutoSuggestBox;
 
-        if (!textEntry && e.Key == Windows.System.VirtualKey.N
-            && Microsoft.UI.Input.InputKeyboardSource
-                .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
-                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+        if (!textEntry && ctrlDown && e.Key == Windows.System.VirtualKey.N)
         {
-            AddTaskAndFocus("script");
+            OnAddScriptTaskClick(sender, e);
             e.Handled = true;
             return;
         }
@@ -2691,6 +2692,7 @@ public sealed partial class TasksPage : Page
     {
         var missing = task.IsScriptTask
                       && !string.IsNullOrWhiteSpace(task.ScriptPath)
+                      && (task.ScriptProjectId is null || !ScriptRunsOnRemoteHost(task))
                       && !File.Exists(task.ScriptPath);
         if (!missing)
         {
@@ -2893,6 +2895,7 @@ public sealed partial class TasksPage : Page
         {
             var task = VM.SelectedTask;
             FormHost.DataContext = task;
+            RefreshScriptSummary(task);
 
             var hasSelection = task is not null;
             FormHost.Visibility = hasSelection && _editingSubtaskDraft is null ? Visibility.Visible : Visibility.Collapsed;
@@ -2930,7 +2933,7 @@ public sealed partial class TasksPage : Page
             SelectByTag(ExternalLogEncodingBox, ExternalLogEncodings.Normalize(task.ExternalLogEncoding));
             ApplyExpanderMemory(task);
             UpdateTimeoutHint(task.TimeoutAction);
-            UpdatePathValidation(task, focusOnMissing: true);
+            UpdatePathValidation(task, focusOnMissing: task.ScriptProjectId is null);
             UpdateAdvancedModified(task);
 
             SyncTaskKindChrome(task);
@@ -3313,29 +3316,30 @@ public sealed partial class TasksPage : Page
             _argsLogPlan = null;
 
             var path = (task?.ScriptPath ?? string.Empty).Trim();
-            ArgsBox.IsEnabled = task is not null && path.Length > 0;
+            var project = FindScriptProject(task);
+            ArgsBox.IsEnabled = task is not null && (path.Length > 0 || project is not null);
             ApplyRecommendedCheck.IsEnabled = task is not null;
             // 没有候选时把箭头也停掉 —— 按钮点了没反应比灰着更让人困惑
             ArgsDropButton.IsEnabled = ArgsBox.IsEnabled;
 
-            if (task is null || path.Length == 0)
+            if (task is not null && (path.Length > 0 || project is not null))
             {
-                _argsChoices = new List<LaunchChoice>();
-            }
-            else
-            {
-                var (resolution, profile) = LaunchPresetStore.Resolve(path);
+                var (resolution, profile) = project is not null
+                    ? (LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, path),
+                        ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path))
+                    : LaunchPresetStore.Resolve(path);
                 _argsChoices = LaunchPresetResolver.BuildChoices(resolution, profile, out var manualHint);
                 _argsBasis = resolution.Basis;
                 _argsManualHint = manualHint;
                 _argsLogPlan = LaunchPresetResolver.ResolveLog(
-                    LaunchPresetStore.Library, resolution, profile, path);
+                    LaunchPresetStore.Library, resolution, profile, path, useKnownLogLocation: project is not null);
                 ArgsDropButton.IsEnabled = _argsChoices.Count > 0;
 
                 // 只在参数为空时才预填主推项：绝不因为换了脚本就重写用户已经填好的参数。
                 if (autoFillPrimary && string.IsNullOrWhiteSpace(task.Args))
                 {
-                    var primary = LaunchPresetResolver.Primary(_argsChoices);
+                    var primary = LaunchPresetResolver.Primary(project is null ? _argsChoices :
+                        _argsChoices.Where(choice => choice.Verified).ToList());
                     if (primary is not null)
                     {
                         LaunchPresetResolver.Apply(primary, task, ApplyRecommendedCheck.IsChecked == true,

@@ -172,6 +172,13 @@ public static class LaunchPresetResolver
         return null;
     }
 
+    public static LaunchResolution ForProject(LaunchPresetLibrary library, LaunchProject project, string? scriptPath) => new()
+    {
+        Project = project,
+        Frontend = PickFrontend(library, FileName(scriptPath), project),
+        Basis = $"已选项目 · {project.Name}",
+    };
+
     /// <summary>
     /// 决定用哪套前端参数：**先看用户选的那个 exe 本身是谁**，再回落到项目声明的前端。
     ///
@@ -321,7 +328,8 @@ public static class LaunchPresetResolver
     /// **只取第一个存在的**：采集器一次只跟一个根路径。</para>
     /// </summary>
     public static LaunchLogPlan? ResolveLog(
-        LaunchPresetLibrary? library, LaunchResolution? resolution, LauncherProfile? profile, string? scriptPath)
+        LaunchPresetLibrary? library, LaunchResolution? resolution, LauncherProfile? profile, string? scriptPath,
+        bool useKnownLogLocation = false)
     {
         if (library is null)
         {
@@ -379,6 +387,15 @@ public static class LaunchPresetResolver
                 directory = CombineUnder(profile.ExeDirectory, relative);
                 break;
             }
+        }
+
+        // 明确选过的项目可使用已核实的唯一位置，目录可能要等脚本首次启动后才创建。
+        if (directory.Length == 0 && useKnownLogLocation && preset.Enabled && preset.Dirs.Count == 1
+            && LaunchLogConfidences.Normalize(preset.Confidence) != LaunchLogConfidences.Guess
+            && !string.IsNullOrWhiteSpace(preset.Dirs[0]) && !string.IsNullOrWhiteSpace(scriptPath))
+        {
+            var exeDirectory = Path.GetDirectoryName(scriptPath);
+            if (!string.IsNullOrWhiteSpace(exeDirectory)) directory = CombineUnder(exeDirectory, preset.Dirs[0]);
         }
 
         return new LaunchLogPlan
@@ -592,6 +609,11 @@ public static class LaunchPresetResolver
             task.CleanupRev = rev;
         }
 
+        ApplyLog(task, logPlan, rev);
+    }
+
+    public static void ApplyLog(TaskConfig task, LaunchLogPlan? logPlan, int rev, bool clearMissingDirectory = false)
+    {
         // 日志：预设只「填入」不「锁定」。用户手改过（ExternalLogTouched）就一个字不动 ——
         // 否则每次换脚本重算都会把他刚填的路径冲掉。
         if (logPlan is null || task.ExternalLogTouched)
@@ -610,6 +632,12 @@ public static class LaunchPresetResolver
 
         if (!logPlan.HasDirectory)
         {
+            if (clearMissingDirectory && task.ExternalLogPresetId.Length > 0)
+            {
+                task.ExternalLogEnabled = false;
+                task.ExternalLogPath = string.Empty;
+                task.ExternalLogPresetId = string.Empty;
+            }
             // 启用但目录没探测到：保持现状。既不能写不存在的路径，也不该关掉用户原本开着的采集
             return;
         }

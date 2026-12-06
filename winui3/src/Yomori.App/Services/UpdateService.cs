@@ -1179,6 +1179,31 @@ public static class UpdateService
     /// </summary>
     public static HttpClient NetworkClient(UpdateNetworkSettings network) => GetClient(network);
 
+    internal static async Task<JsonDocument?> GetLatestGitHubReleaseAsync(
+        string repository, UpdateNetworkSettings network, CancellationToken cancellationToken)
+    {
+        var call = new GitHubCallContext();
+        var url = $"https://api.github.com/repos/{repository}/releases/latest";
+        using var response = await GetGitHubAsync(GetClient(network), url, call, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        try
+        {
+            await ThrowIfNotSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RateLimitedException ex)
+        {
+            var hint = call.UsedToken ? string.Empty : "。可在「设置 → 开发者工具」配置 GitHub 访问令牌";
+            throw new HttpRequestException(WithTokenNote($"GitHub API 请求达上限（{ex.ResetHint}）{hint}", call), ex);
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
     public static async Task<(bool Ok, string Message)> DownloadAsync(
         string url,
         string targetPath,

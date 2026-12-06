@@ -115,6 +115,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     // ---------- 启动方式来源（仅用于展示与追溯，**不参与执行**） ----------
 
     private string _launchPresetId = string.Empty;
+    private string _scriptProjectId = string.Empty;
     private int _launchPresetRev;
     // ---------- 外部脚本实时日志（可选） ----------
 
@@ -174,7 +175,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public string BadgeText
     {
-        get => _badgeText;
+        get => IsPendingScriptSetup ? "待配置" : _badgeText;
         set => SetProperty(ref _badgeText, value);
     }
 
@@ -243,6 +244,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasKindTag));
                 OnPropertyChanged(nameof(RowSummary));
                 OnPropertyChanged(nameof(IsScriptTask));
+                OnPropertyChanged(nameof(BadgeText));
                 OnPropertyChanged(nameof(IsWaitTask));
                 OnPropertyChanged(nameof(IsFinishTask));
                 OnPropertyChanged(nameof(CanToggleEnabled));
@@ -350,6 +352,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
             if (SetProperty(ref _scriptPath, value))
             {
                 OnPropertyChanged(nameof(HasScriptPath));
+                OnPropertyChanged(nameof(BadgeText));
             }
         }
     }
@@ -357,6 +360,23 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     /// <summary>路径为空时不占行，避免列表里出现空白占位。</summary>
     [JsonIgnore]
     public bool HasScriptPath => !string.IsNullOrWhiteSpace(ScriptPath);
+
+    [JsonPropertyName("script_project_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string? ScriptProjectId
+    {
+        get => _scriptProjectId.Length == 0 ? null : _scriptProjectId;
+        set
+        {
+            if (SetProperty(ref _scriptProjectId, (value ?? string.Empty).Trim()))
+            {
+                OnPropertyChanged(nameof(BadgeText));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public bool IsPendingScriptSetup => IsScriptTask && ScriptProjectId is not null && !HasScriptPath;
 
     [JsonPropertyName("order")]
     public int Order
@@ -793,12 +813,13 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public TaskConfig Clone()
     {
         var copy = (TaskConfig)MemberwiseClone();
-        copy.Subtasks = new List<SubtaskConfig>();
+        copy.ClearPropertyChangedHandlers();
+        copy._subtasks = new List<SubtaskConfig>();
         if (!IsFinishTask && Subtasks is not null)
         {
             foreach (var step in Subtasks)
             {
-                if (step is not null) copy.Subtasks.Add(step.Clone());
+                if (step is not null) copy._subtasks.Add(step.Clone());
             }
         }
         copy._processKeywords = new List<string>(_processKeywords);

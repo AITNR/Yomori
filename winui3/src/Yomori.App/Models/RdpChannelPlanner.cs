@@ -72,6 +72,25 @@ public static class RdpChannelPlanner
             .Where(t => t is not null && t.Enabled)
             .OrderBy(t => t.Order)
             .ToList();
+        string ScopeId(TaskConfig task) => rdpEnabled ? TaskScopePlanner.NormalizeId(task.ChannelId) : string.Empty;
+        var readyScopes = enabledTasks.Where(t => !t.IsFinishTask && !t.IsPendingScriptSetup)
+            .Select(ScopeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var skipped = new List<SkippedChannelPlan>();
+        foreach (var group in enabledTasks.Where(t => t.IsPendingScriptSetup)
+                     .GroupBy(ScopeId, StringComparer.OrdinalIgnoreCase).ToList())
+        {
+            var channel = rdpEnabled ? channels?.FirstOrDefault(c => c is not null &&
+                string.Equals(c.Id, group.Key, StringComparison.OrdinalIgnoreCase)) : null;
+            var pending = group.ToList();
+            // 队列里的普通任务全在等目录时，不单独执行固定收尾。
+            if (!readyScopes.Contains(group.Key))
+            {
+                pending.AddRange(enabledTasks.Where(t => t.IsFinishTask &&
+                    string.Equals(ScopeId(t), group.Key, StringComparison.OrdinalIgnoreCase)));
+            }
+            foreach (var task in pending) enabledTasks.Remove(task);
+            skipped.Add(new SkippedChannelPlan(channel, "脚本目录待配置", pending));
+        }
 
         // RDP 总开关关掉：所有任务都在本地跑，行为与改造前一致
         // （例外：本地执行组自己也被关掉 → 本轮什么都不跑，按"跳过"如实说清）
@@ -79,16 +98,14 @@ public static class RdpChannelPlanner
         {
             if (!localEnabled && enabledTasks.Count > 0)
             {
-                return new ExecutionPlan(
-                    Array.Empty<TaskConfig>(),
-                    Array.Empty<ChannelPlan>(),
-                    new[] { new SkippedChannelPlan(null, "本地执行已停用", enabledTasks) });
+                skipped.Add(new SkippedChannelPlan(null, "本地执行已停用", enabledTasks));
+                enabledTasks = new List<TaskConfig>();
             }
 
             return new ExecutionPlan(
                 enabledTasks,
                 Array.Empty<ChannelPlan>(),
-                Array.Empty<SkippedChannelPlan>());
+                skipped);
         }
 
         // 通道按 id 建索引，同时记住它们在配置里的顺序（决定谁先占用并发名额）
@@ -139,8 +156,6 @@ public static class RdpChannelPlanner
 
             orphans.Add(task);
         }
-
-        var skipped = new List<SkippedChannelPlan>();
 
         // 本地执行组被关掉：本机那批任务本轮不下发，但要如实说清"它们去哪了"。
         // 不能静默清空 —— 用户看到进度总数变小会以为是任务丢了。
