@@ -168,6 +168,9 @@ typedef struct
 	uint32_t sync_flags;
 	int pending_sync;
 	int pending_suppress;       /* -1 = 无待发，0 = 启用 FrameAck 流控停帧，1 = 恢复推流 */
+	int pending_refresh;        /* 位掩码：1 = RefreshRect，2 = embedded 通过 SuppressOutput(0→1) 强制恢复 IDR */
+	int embedded_paused;        /* embedded 会话上次暂停态（用于 1→0 恢复时请求 IDR 关键帧） */
+	ULONGLONG last_idr_req_tick;/* SuppressOutput(0→1) 节流基准 */
 
 	/* 连接参数副本（connect 时深拷贝，C# 侧内存随时可释放） */
 	char host[256];
@@ -1064,36 +1067,26 @@ static void ycn_update_decode_diag(YcnSession* s, RdpgfxClientContext* ctx,
 	LeaveCriticalSection(&g_lock);
 }
 
-static void ycn_request_full_refresh(YcnSession* s)
-{
-	freerdp* instance = NULL;
-	rdpUpdate* update = NULL;
-	rdpSettings* settings = NULL;
-	uint32_t width = 0;
-	uint32_t height = 0;
-	RECTANGLE_16 rect;
+#define YCN_REFRESH_RECT_FLAG 1
+#define YCN_REFRESH_IDR_FLAG  2
+#define YCN_IDR_THROTTLE_MS   1500ULL
 
+/* 禁止在 DVC/GFX/UI 线程直接调用 update->RefreshRect / SuppressOutput（与 event_loop 并发写 TLS 会触发 0x0002000D）。
+ * 所有刷新与 IDR 关键帧恢复请求统一入队，由 event_loop 唯一网络线程串行发送。 */
+static void ycn_queue_refresh(YcnSession* s, int flags)
+{
 	EnterCriticalSection(&g_lock);
-	if (s && s->used && s->instance && s->instance->context)
+	if (s && s->used)
 	{
-		instance = s->instance;
-		settings = instance->context->settings;
+		s->pending_refresh |= flags;
 		ycn_dirty_force_full_locked(s);
 	}
 	LeaveCriticalSection(&g_lock);
-	if (!instance || !settings || !instance->context->update)
-		return;
-	update = instance->context->update;
-	if (!update->RefreshRect)
-		return;
+}
 
-	width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-	height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
-	rect.left = 0;
-	rect.top = 0;
-	rect.right = (uint16_t)(width > UINT16_MAX ? UINT16_MAX : width);
-	rect.bottom = (uint16_t)(height > UINT16_MAX ? UINT16_MAX : height);
-	update->RefreshRect(instance->context, 1, &rect);
+static void ycn_request_full_refresh(YcnSession* s)
+{
+	ycn_queue_refresh(s, YCN_REFRESH_RECT_FLAG);
 }
 
 /* 链式挂在即将序列化的 CAPSADVERTISE 之前：只记录 PDU 与当时设置，
@@ -1494,6 +1487,10 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 		ycn_dirty_force_full_locked(s);
 		LeaveCriticalSection(&g_lock);
 	}
+	uint64_t prev_failures = 0;
+	uint64_t now_failures = 0;
+	uint64_t now_frames = 0;
+	int use_gfx_mode = 0;
 	{
 		const uint64_t t1 = ycn_qpc_now();
 		EnterCriticalSection(&g_lock);
@@ -1501,14 +1498,19 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 		{
 			s->gfx_codec_ticks[cmd->codecId] += t1 - t0;
 		}
+		prev_failures = s->decode_failures;
+		use_gfx_mode = s->use_gfx;
 		LeaveCriticalSection(&g_lock);
 	}
 	ycn_update_decode_diag(s, ctx, cmd);
 	EnterCriticalSection(&g_lock);
 	recoveryNowPending = s->decode_recovery_pending ? TRUE : FALSE;
+	now_failures = s->decode_failures;
+	now_frames = s->decode_frames;
 	LeaveCriticalSection(&g_lock);
-	if (!recoveryWasPending && recoveryNowPending)
-		ycn_request_full_refresh(s);
+	if ((!recoveryWasPending && recoveryNowPending) ||
+	    (use_gfx_mode != 2 && now_failures > prev_failures && now_frames == 0))
+		ycn_queue_refresh(s, YCN_REFRESH_RECT_FLAG | YCN_REFRESH_IDR_FLAG);
 	return rc;
 }
 
@@ -3547,7 +3549,10 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				int have_sync = 0;
 				int have_suppress = 0;
 				int suppress_allow = 1;
+				int refresh_flags = 0;
+				int use_gfx_mode = 0;
 				EnterCriticalSection(&g_lock);
+				use_gfx_mode = s->use_gfx;
 				if (s->mouse_head != s->mouse_tail)
 				{
 					m = s->mouse_q[s->mouse_tail];
@@ -3571,6 +3576,11 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					suppress_allow = s->pending_suppress;
 					s->pending_suppress = -1;
 					have_suppress = 1;
+				}
+				if (s->pending_refresh != 0)
+				{
+					refresh_flags = s->pending_refresh;
+					s->pending_refresh = 0;
 				}
 				LeaveCriticalSection(&g_lock);
 				/* 同步必须排在键事件**之前**：它是服务器解释后续扫描码的基准，
@@ -3642,6 +3652,36 @@ static DWORD WINAPI event_loop(LPVOID arg)
 						InterlockedExchange(&s->dirty_force_full, 1);
 					}
 				}
+				if (refresh_flags != 0)
+				{
+					rdpUpdate* update = instance->context->update;
+					rdpSettings* settings = instance->context->settings;
+					if (update && settings)
+					{
+						UINT32 dw = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+						UINT32 dh = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+						RECTANGLE_16 full = {
+							0, 0,
+							(UINT16)(dw > UINT16_MAX ? UINT16_MAX : dw),
+							(UINT16)(dh > UINT16_MAX ? UINT16_MAX : dh)
+						};
+						if ((refresh_flags & YCN_REFRESH_IDR_FLAG) != 0 && use_gfx_mode != 2 && update->SuppressOutput)
+						{
+							ULONGLONG now_tick = GetTickCount64();
+							if (s->last_idr_req_tick == 0 || now_tick - s->last_idr_req_tick >= YCN_IDR_THROTTLE_MS)
+							{
+								s->last_idr_req_tick = now_tick;
+								(void)update->SuppressOutput(instance->context, 0 /* SUPPRESS_DISPLAY_UPDATES */, NULL);
+								(void)update->SuppressOutput(instance->context, 1 /* ALLOW_DISPLAY_UPDATES */, &full);
+								WLog_INFO(TAG, "embedded IDR recovery: toggled SuppressOutput(0->1) %ux%u",
+								          (unsigned)full.right, (unsigned)full.bottom);
+							}
+						}
+						if (update->RefreshRect)
+							(void)update->RefreshRect(instance->context, 1, &full);
+						InterlockedExchange(&s->dirty_force_full, 1);
+					}
+				}
 				if (have_m)
 				{
 					BOOL sent = freerdp_input_send_mouse_event(instance->context->input, m.flags, m.x, m.y);
@@ -3655,7 +3695,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					freerdp_input_send_keyboard_event_ex(instance->context->input,
 					                                     k.down ? TRUE : FALSE, TRUE, rdp_scancode);
 				}
-				if (!have_m && !have_k && !have_sync && !have_suppress)
+				if (!have_m && !have_k && !have_sync && !have_suppress && !refresh_flags)
 					break;
 			}
 
@@ -3839,6 +3879,9 @@ teardown:
 	s->sync_flags = 0;
 	s->pending_sync = 0;
 	s->pending_suppress = -1;
+	s->pending_refresh = 0;
+	s->embedded_paused = 0;
+	s->last_idr_req_tick = 0;
 	s->gfx = NULL;
 	s->orig_gfx_on_open = NULL;
 	s->orig_gfx_frame_ack = NULL;
@@ -4005,6 +4048,9 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->sync_flags = 0;
 	s->pending_sync = 0;
 	s->pending_suppress = -1;
+	s->pending_refresh = 0;
+	s->embedded_paused = 0;
+	s->last_idr_req_tick = 0;
 	s->gfx = NULL;
 	s->orig_gfx_on_open = NULL;
 	s->orig_gfx_frame_ack = NULL;
@@ -4290,6 +4336,16 @@ YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
 	if (s && s->instance && s->instance->context)
 	{
 		BOOL effective_paused = (paused || InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0) ? TRUE : FALSE;
+		int was_embedded_paused = s->embedded_paused;
+		if (s->use_gfx != 2)
+		{
+			s->embedded_paused = paused ? 1 : 0;
+			if (was_embedded_paused != 0 && !paused)
+			{
+				s->pending_refresh |= (YCN_REFRESH_RECT_FLAG | YCN_REFRESH_IDR_FLAG);
+				ycn_dirty_force_full_locked(s);
+			}
+		}
 		ycn_gdi_set_session_paused(s->instance->context, effective_paused);
 	}
 	LeaveCriticalSection(&g_lock);
