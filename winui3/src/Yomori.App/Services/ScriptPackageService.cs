@@ -14,6 +14,8 @@ internal static class ScriptPackageService
 {
     internal sealed record Source(string Repository, params string[] AssetPatterns);
 
+    internal sealed record Release(string Version, Package? Package);
+
     internal sealed record Package(string Version, string Name, string Url)
     {
         public bool IsArchive => Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -41,6 +43,23 @@ internal static class ScriptPackageService
 
     public static Source? GetSource(LaunchProject project) => Sources.GetValueOrDefault(project.Id);
 
+    public static string? ReleaseRepository(LaunchProject project)
+    {
+        if (GetSource(project) is { } source) return source.Repository;
+        var repository = project.Id switch
+        {
+            "sra" => "Shasnow/StarRailAssistant",
+            "maayuan" => "syoius/MaaYuan",
+            "maagb" => "KhazixW2/MaaGumballs",
+            "maadudul" => "kqcoxn/MaaDuDuL",
+            _ => null,
+        };
+        if (repository is not null) return repository;
+        if (!Uri.TryCreate(project.Source, UriKind.Absolute, out var uri) || uri.Host != "github.com") return null;
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 ? $"{parts[0]}/{parts[1]}" : null;
+    }
+
     public static string DownloadPage(LaunchProject project)
     {
         if (project.Id.Equals("okgi", StringComparison.OrdinalIgnoreCase))
@@ -53,22 +72,16 @@ internal static class ScriptPackageService
             return $"https://github.com/{source.Repository}/releases/latest";
         }
 
-        if (Uri.TryCreate(project.Source, UriKind.Absolute, out var uri) && uri.Host == "github.com")
-        {
-            var parts = uri.AbsolutePath.Trim('/').Split('/');
-            if (parts.Length >= 2)
-            {
-                return $"https://github.com/{parts[0]}/{parts[1]}/releases";
-            }
-        }
-
-        return project.Source;
+        return ReleaseRepository(project) is { } repository
+            ? $"https://github.com/{repository}/releases" : project.Source;
     }
 
-    public static async Task<Package?> GetLatestAsync(
-        Source source, UpdateNetworkSettings network, CancellationToken cancellationToken)
+    public static async Task<Release?> GetLatestAsync(
+        LaunchProject project, UpdateNetworkSettings network, CancellationToken cancellationToken)
     {
-        using var json = await UpdateService.GetLatestGitHubReleaseAsync(source.Repository, network, cancellationToken)
+        var repository = ReleaseRepository(project);
+        if (repository is null) return null;
+        using var json = await UpdateService.GetLatestGitHubReleaseAsync(repository, network, cancellationToken)
             .ConfigureAwait(false);
         if (json is null)
         {
@@ -78,6 +91,7 @@ internal static class ScriptPackageService
         var release = json.RootElement;
         var version = release.GetProperty("tag_name").GetString() ?? string.Empty;
         if (version.Length == 0) return null;
+        if (GetSource(project) is not { } source) return new Release(version, null);
 
         foreach (var pattern in source.AssetPatterns)
         {
@@ -93,12 +107,12 @@ internal static class ScriptPackageService
                     && uri.AbsolutePath.StartsWith($"/{source.Repository}/releases/download/", StringComparison.OrdinalIgnoreCase)
                     && Uri.UnescapeDataString(uri.Segments[^1]) == name)
                 {
-                    return new Package(version, name, url!);
+                    return new Release(version, new Package(version, name, url!));
                 }
             }
         }
 
-        return null;
+        return new Release(version, null);
     }
 
     public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories)
@@ -129,26 +143,6 @@ internal static class ScriptPackageService
             .ToLookup(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase);
         return names.Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(name => matches[name]).ToList();
     }
-
-    public static string? ReadInstalledVersion(LaunchProject project, string scriptPath)
-    {
-        var directory = Path.GetDirectoryName(scriptPath);
-        // 下载包可能自带一层外部目录，版本记录与解压根目录同级。
-        for (var level = 0; level < 4 && !string.IsNullOrEmpty(directory); level++)
-        {
-            var marker = Path.Combine(directory, VersionFile);
-            if (File.Exists(marker))
-            {
-                var lines = File.ReadAllLines(marker);
-                return lines.Length == 2 && project.Id.Equals(lines[0], StringComparison.OrdinalIgnoreCase) ? lines[1] : null;
-            }
-            directory = Path.GetDirectoryName(directory);
-        }
-
-        return null;
-    }
-
-    private const string VersionFile = ".yomori-script-version";
 
     // 版本放到独立目录。解压、检查入口全部成功后才把目录交给任务。
     public static async Task<IReadOnlyList<string>> ExtractAsync(
@@ -201,7 +195,7 @@ internal static class ScriptPackageService
         var entries = FindEntries(project, destination, includeSubdirectories: true);
         if (entries.Count > 0)
         {
-            await File.WriteAllLinesAsync(Path.Combine(destination, VersionFile), new[] { project.Id, package.Version }, cancellationToken)
+            await File.WriteAllLinesAsync(Path.Combine(destination, ScriptInstalledVersion.Marker), new[] { project.Id, package.Version }, cancellationToken)
                 .ConfigureAwait(false);
         }
         return entries;

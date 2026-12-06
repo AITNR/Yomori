@@ -210,7 +210,7 @@ public sealed partial class TasksPage
         ScriptFolderButton.IsEnabled = canManage;
         ScriptPackageButton.IsEnabled = canManage;
         ScriptPackageButton.Content = task.HasScriptPath ? "检查更新" : "下载";
-        ToolTipService.SetToolTip(ScriptPackageButton, remote || ScriptPackageService.GetSource(project) is null
+        ToolTipService.SetToolTip(ScriptPackageButton, remote || !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
             ? (task.HasScriptPath ? "打开上游页面查看版本" : "打开上游下载页")
             : null);
         CancelScriptTransferButton.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
@@ -366,8 +366,7 @@ public sealed partial class TasksPage
 
         var update = task.HasScriptPath;
         var page = ScriptPackageService.DownloadPage(project);
-        var source = ScriptPackageService.GetSource(project);
-        if (source is null || ScriptRunsOnRemoteHost(task))
+        if (ScriptRunsOnRemoteHost(task) || !update && ScriptPackageService.GetSource(project) is null)
         {
             OpenScriptDownloadPage(page);
             return;
@@ -382,35 +381,60 @@ public sealed partial class TasksPage
         string? download = null;
         var keepDownload = false;
         var stage = "";
+        var installedText = string.Empty;
         try
         {
+            ScriptInstalledVersion? installed = null;
+            if (update)
+            {
+                ReportScriptTransfer("正在读取已安装版本…");
+                installed = await Task.Run(() => ScriptInstalledVersion.Read(project, originalPath), token);
+                await DialogHelper.ToUiThreadAsync(window);
+                token.ThrowIfCancellationRequested();
+                if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
+                installedText = installed switch
+                {
+                    null => "此安装目录没有可识别的版本信息。",
+                    { CanCompare: true } => $"本地版本 · {installed.Value}（{installed.Origin}）",
+                    _ => $"本地版本参考 · {installed.Value}（{installed.Origin}）",
+                };
+            }
+
             ReportScriptTransfer("正在查询上游版本…");
             var network = UpdateNetworkSettings.FromConfig(VM.Config);
-            var package = await ScriptPackageService.GetLatestAsync(source, network, token);
+            var latest = await ScriptPackageService.GetLatestAsync(project, network, token);
             await DialogHelper.ToUiThreadAsync(window);
             token.ThrowIfCancellationRequested();
-            if (package is null)
+            if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
+
+            if (installed is { CanCompare: true } && ScriptInstalledVersion.Normalize(installed.Value) is { } currentVersion
+                && ScriptInstalledVersion.NormalizeRelease(project, latest?.Version) is { } publishedVersion)
             {
-                await OfferScriptDownloadPageAsync(page, "上游目前没有匹配的发布包。");
+                var comparison = UpdateService.CompareVersions(currentVersion, publishedVersion);
+                if (comparison >= 0)
+                {
+                    await DialogHelper.ShowMessageAsync(comparison == 0 ? "已是当前版本" : "本地版本较新",
+                        $"{project.Name}\n{installedText}\n上游版本 · {latest!.Version}");
+                    return;
+                }
+            }
+
+            if (latest?.Package is not { } package)
+            {
+                var published = latest is null ? "未查到可比对的上游发布版本。" : $"上游版本 · {latest.Version}";
+                var message = update ? $"{installedText}\n{published}" : "上游目前没有匹配的发布包。";
+                await OfferScriptDownloadPageAsync(page, message, update ? "检查更新" : "无法自动获取脚本",
+                    update ? "打开上游页面" : "打开下载页");
                 return;
             }
 
-            if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
             if (update)
             {
-                var installed = ScriptPackageService.ReadInstalledVersion(project, originalPath);
-                if (File.Exists(originalPath) && string.Equals(installed, package.Version, StringComparison.OrdinalIgnoreCase))
-                {
-                    await DialogHelper.ShowMessageAsync("已是当前版本", $"{project.Name} · {package.Version}");
-                    return;
-                }
-
-                var versionInfo = installed is null ? "当前版本未知。" : $"当前版本为 {installed}。";
                 var updateDescription = package.IsArchive
                     ? "新版将解压到独立目录并绑定到这条任务。原目录及脚本自身的配置会保留在原处。"
                     : "将下载上游安装程序。安装完成后可选择新目录。";
                 var confirmation = await DialogHelper.ShowMessageAsync($"下载 {project.Name} {package.Version}",
-                    $"{versionInfo}\n{updateDescription}", closeText: "取消", primaryText: "下载新版");
+                    $"{installedText}\n{updateDescription}", closeText: "取消", primaryText: "下载");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (confirmation != ContentDialogResult.Primary) return;
             }
@@ -506,7 +530,8 @@ public sealed partial class TasksPage
                     message += $"\n下载包位于 {download}\n{saveError.Message}";
                 }
             }
-            if (!token.IsCancellationRequested) await OfferScriptDownloadPageAsync(page, message);
+            if (!token.IsCancellationRequested)
+                await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}".TrimStart() : message);
         }
         finally
         {
@@ -543,11 +568,12 @@ public sealed partial class TasksPage
         if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
     }
 
-    private async Task OfferScriptDownloadPageAsync(string page, string message)
+    private async Task OfferScriptDownloadPageAsync(string page, string message, string title = "无法自动获取脚本",
+        string primaryText = "打开下载页")
     {
         if (!_isPageLoaded || App.MainWindow is not { } window) return;
-        var result = await DialogHelper.ShowMessageAsync("无法自动获取脚本", message,
-            closeText: "关闭", primaryText: "打开下载页");
+        var result = await DialogHelper.ShowMessageAsync(title, message,
+            closeText: "关闭", primaryText: primaryText);
         await DialogHelper.ToUiThreadAsync(window);
         if (result == ContentDialogResult.Primary) OpenScriptDownloadPage(page);
     }

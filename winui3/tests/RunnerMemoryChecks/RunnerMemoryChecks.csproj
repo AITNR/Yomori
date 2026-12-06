@@ -10,6 +10,10 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="ScriptVersionChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptInstalledVersion.cs" Link="Production\Services\ScriptInstalledVersion.cs" />
+    <None Include="..\..\src\Yomori.App\Presets\launch_presets.json" Link="launch_presets.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Production\Tools\GuiLocatorMath.cs" />
     <Compile Include="TestStubs.cs" />
 
