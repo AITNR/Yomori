@@ -9,11 +9,14 @@ namespace Yomori.Services;
 internal static class MirrorChyanUpdate
 {
     private const string CredentialTarget = "Yomori/MirrorChyan/CDK";
-    private const string LatestUrl = "https://mirrorchyan.com/api/resources/Yomori/latest?current_version=&os=win&arch=x64&user_agent=yomori_desktop";
+    private const string LatestUrl = "https://mirrorchyan.com/api/resources";
+    private const string WindowsX64 = "&os=win&arch=x64";
     private const string DevVersionSeparator = "-dev.";
     public const string Website = "https://mirrorchyan.com/?source=yomori_settings";
 
     internal sealed record Release(string Version, string Tag, string Notes, string? Url, string? Sha256);
+
+    internal sealed record ScriptRelease(string Version, bool WindowsPackage, string? Url, string? Sha256);
 
     public static string? ReadCdk() => RdpCredentialStore.ReadSecret(CredentialTarget);
 
@@ -84,11 +87,68 @@ internal static class MirrorChyanUpdate
         UpdateNetworkSettings network, string channel, string? cdk, CancellationToken cancellationToken = default)
     {
         channel = UpdateChannels.Normalize(channel);
+        var (data, error, _) = await QueryResourceAsync("Yomori", network, channel, cdk, WindowsX64, cancellationToken)
+            .ConfigureAwait(false);
+        if (data is not { } release) return (null, error);
+
+        var version = ReadString(release, "version_name")?.Trim().TrimStart('v', 'V');
+        if (channel == UpdateChannels.Beta && version is not null && IsStableVersion(version))
+            return (null, null);
+        if (version is null || ReleaseTag(version, channel) is not { } tag)
+            return (null, $"Mirror 酱返回了无法识别的{UpdateChannels.Label(channel)}版本号。");
+        if (string.IsNullOrEmpty(cdk))
+            return (new Release(version, tag, ReadString(release, "release_note") ?? "", null, null), null);
+
+        return ReadFullPackage(release) is { } package
+            ? (new Release(version, tag, "", package.Url, package.Sha256), null)
+            : (null, "Mirror 酱未返回可校验的完整安装包。");
+    }
+
+    public static string ScriptPage(string resourceId) =>
+        $"https://mirrorchyan.com/zh/projects?rid={Uri.EscapeDataString(resourceId)}";
+
+    public static async Task<(ScriptRelease? Release, string? Error)> QueryScriptAsync(
+        string resourceId, UpdateNetworkSettings network, string? cdk, CancellationToken cancellationToken,
+        bool? windowsPackage = null)
+    {
+        var windows = windowsPackage ?? true;
+        var (data, error, code) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk,
+            windows ? WindowsX64 : "", cancellationToken).ConfigureAwait(false);
+        // 有些项目把完整 Windows 包注册为不区分平台的资源。
+        if (windowsPackage is null && code == 8001)
+        {
+            windows = false;
+            (data, error, _) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk, "", cancellationToken)
+                .ConfigureAwait(false);
+        }
+        if (data is not { } release) return (null, error);
+        var version = ReadString(release, "version_name")?.Trim();
+        if (string.IsNullOrEmpty(version)) return (null, "Mirror 酱未返回版本信息。");
+        if (string.IsNullOrEmpty(cdk)) return (new ScriptRelease(version, windows, null, null), null);
+
+        return ReadFullPackage(release) is { } package
+            ? (new ScriptRelease(version, windows, package.Url, package.Sha256), null)
+            : (null, "Mirror 酱未返回可校验的完整脚本包。");
+    }
+
+    private static (string Url, string Sha256)? ReadFullPackage(JsonElement release)
+    {
+        var url = ReadString(release, "url");
+        var sha256 = ReadString(release, "sha256");
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0
+            && sha256 is { Length: 64 } && sha256.All(Uri.IsHexDigit) && ReadString(release, "update_type") == "full"
+            ? (uri.AbsoluteUri, sha256) : null;
+    }
+
+    private static async Task<(JsonElement? Release, string? Error, int? Code)> QueryResourceAsync(
+        string resourceId, UpdateNetworkSettings network, string channel, string? cdk, string platform,
+        CancellationToken cancellationToken)
+    {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
-            var url = $"{LatestUrl}&channel={channel}";
+            var url = $"{LatestUrl}/{Uri.EscapeDataString(resourceId)}/latest?current_version=&user_agent=yomori_desktop&channel={channel}{platform}";
             if (!string.IsNullOrEmpty(cdk))
             {
                 url += "&cdk=" + Uri.EscapeDataString(cdk);
@@ -102,49 +162,23 @@ internal static class MirrorChyanUpdate
             var code = ReadErrorCode(root);
             if (!response.IsSuccessStatusCode || code != 0)
             {
-                return (null, DescribeError(code, (int)response.StatusCode));
+                return (null, DescribeError(code, (int)response.StatusCode), code);
             }
 
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var release))
             {
-                return (null, "Mirror 酱未返回版本信息。");
+                return (null, "Mirror 酱未返回版本信息。", null);
             }
 
-            var version = ReadString(release, "version_name")?.Trim().TrimStart('v', 'V');
-            if (channel == UpdateChannels.Beta && version is not null && IsStableVersion(version))
-            {
-                return (null, null);
-            }
-
-            if (version is null || ReleaseTag(version, channel) is not { } tag)
-            {
-                return (null, $"Mirror 酱返回了无法识别的{UpdateChannels.Label(channel)}版本号。");
-            }
-
-            if (string.IsNullOrEmpty(cdk))
-            {
-                return (new Release(version, tag, ReadString(release, "release_note") ?? "", null, null), null);
-            }
-
-            var downloadUrl = ReadString(release, "url");
-            var sha256 = ReadString(release, "sha256");
-            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var downloadUri)
-                || downloadUri.Scheme != Uri.UriSchemeHttps || downloadUri.UserInfo.Length > 0
-                || sha256 is not { Length: 64 } || !sha256.All(Uri.IsHexDigit)
-                || ReadString(release, "update_type") != "full")
-            {
-                return (null, "Mirror 酱未返回可校验的完整安装包。");
-            }
-
-            return (new Release(version, tag, "", downloadUrl, sha256), null);
+            return (release.Clone(), null, null);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return (null, "Mirror 酱查询超时。");
+            return (null, "Mirror 酱查询超时。", null);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException)
         {
-            return (null, "Mirror 酱暂时无法连接或响应格式异常。");
+            return (null, "Mirror 酱暂时无法连接或响应格式异常。", null);
         }
     }
 
@@ -181,7 +215,7 @@ internal static class MirrorChyanUpdate
         7001 => "Mirror 酱 CDK 已过期。",
         7002 => "Mirror 酱 CDK 无效，请检查设置中的 CDK。",
         7003 => "Mirror 酱 CDK 今日下载次数已达上限。",
-        7004 => "此 CDK 不适用于 Yomori。",
+        7004 => "此 CDK 不适用于当前项目。",
         7005 => "Mirror 酱 CDK 已被封禁。",
         8001 => "Mirror 酱暂无适用于当前平台的安装包。",
         8002 or 8003 or 8004 => "Mirror 酱不支持当前更新平台或通道参数。",

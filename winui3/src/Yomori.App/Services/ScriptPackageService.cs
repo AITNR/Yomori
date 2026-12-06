@@ -115,6 +115,24 @@ internal static class ScriptPackageService
         return new Release(version, null);
     }
 
+    internal static string? MirrorPackageName(LaunchProject project, string version, string verifiedPath)
+    {
+        // CDN 下载地址可能不带文件名。根据已校验的文件头选择现有安装流程。
+        Span<byte> header = stackalloc byte[6];
+        using var stream = File.OpenRead(verifiedPath);
+        var signature = header[..stream.ReadAtLeast(header, header.Length, throwIfEndOfStream: false)];
+        var extension = signature switch
+        {
+            _ when signature.StartsWith(new byte[] { 0x50, 0x4b, 0x03, 0x04 }) => ".zip",
+            _ when signature.SequenceEqual(new byte[] { 0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c }) => ".7z",
+            _ when signature.StartsWith("MZ"u8) => ".exe",
+            _ => null,
+        };
+        if (extension is null) return null;
+        var suffix = new string(version.Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.').Take(80).ToArray());
+        return $"{project.Id}-{suffix}{extension}";
+    }
+
     public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories)
     {
         var frontend = LaunchPresetResolver.FindFrontend(LaunchPresetStore.Library, project.Frontend);

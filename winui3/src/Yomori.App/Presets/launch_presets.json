@@ -307,6 +307,7 @@
   "projects": [
     {
       "id": "m7a",
+      "mirrorChyanRid": "March7thAssistant",
       "name": "三月七小助手",
       "game": "崩坏：星穹铁道",
       "entries": [
@@ -441,6 +442,7 @@
     },
     {
       "id": "bgi",
+      "mirrorChyanRid": "BGI",
       "name": "BetterGI",
       "game": "原神",
       "entries": [
@@ -518,6 +520,7 @@
     },
     {
       "id": "zzz",
+      "mirrorChyanRid": "ZZZ-OneDragon",
       "name": "绝区零 一条龙",
       "game": "绝区零",
       "entries": [
@@ -565,6 +568,7 @@
     },
     {
       "id": "sra",
+      "mirrorChyanRid": "StarRailAssistant",
       "name": "SRA（StarRailAssistant）",
       "game": "崩坏：星穹铁道",
       "entries": [
@@ -605,6 +609,7 @@
     },
     {
       "id": "maa",
+      "mirrorChyanRid": "MAA",
       "name": "MAA",
       "game": "明日方舟",
       "entries": [
@@ -635,6 +640,7 @@
     },
     {
       "id": "man",
+      "mirrorChyanRid": "MaaAutoNaruto",
       "name": "火影忍者手游MAA",
       "game": "火影忍者手游",
       "entries": [
@@ -664,6 +670,7 @@
     },
     {
       "id": "maaend",
+      "mirrorChyanRid": "MaaEnd",
       "name": "MaaEnd",
       "game": "终末地",
       "entries": [
@@ -738,6 +745,7 @@
     },
     {
       "id": "m9a",
+      "mirrorChyanRid": "M9A",
       "name": "M9A",
       "game": "重返未来：1999",
       "entries": [
@@ -750,6 +758,7 @@
     },
     {
       "id": "maayuan",
+      "mirrorChyanRid": "MaaYuan",
       "name": "MaaYuan",
       "game": "代号鸢 / 如鸢",
       "entries": [
@@ -762,6 +771,7 @@
     },
     {
       "id": "maayys",
+      "mirrorChyanRid": "MaaYYs",
       "name": "MaaYYs",
       "game": "阴阳师",
       "entries": [
@@ -774,6 +784,7 @@
     },
     {
       "id": "maabd2",
+      "mirrorChyanRid": "MFABD2",
       "name": "MaaBD2",
       "game": "棕色尘埃2",
       "entries": [
@@ -786,6 +797,7 @@
     },
     {
       "id": "maafgo",
+      "mirrorChyanRid": "MaaFgo",
       "name": "MaaFgo",
       "game": "FGO",
       "entries": [
@@ -798,6 +810,7 @@
     },
     {
       "id": "matr",
+      "mirrorChyanRid": "MATR",
       "name": "MATR",
       "game": "刀剑乱舞",
       "entries": [
@@ -810,6 +823,7 @@
     },
     {
       "id": "maabbb",
+      "mirrorChyanRid": "Maa_bbb",
       "name": "识宝小助手",
       "game": "崩坏3",
       "entries": [
@@ -852,6 +866,7 @@
     },
     {
       "id": "maapvz",
+      "mirrorChyanRid": "MaaPVZ",
       "name": "MaaPVZ",
       "game": "植物大战僵尸2",
       "entries": [
@@ -864,6 +879,7 @@
     },
     {
       "id": "maaadr",
+      "mirrorChyanRid": "MaaADr",
       "name": "MaaADr",
       "game": "龙脉R",
       "entries": [
@@ -876,6 +892,7 @@
     },
     {
       "id": "ssah",
+      "mirrorChyanRid": "SSAH",
       "name": "MaaStellaSora",
       "game": "星塔旅人",
       "entries": [
@@ -888,6 +905,7 @@
     },
     {
       "id": "mabrowndust2",
+      "mirrorChyanRid": "Maa-Assistant-Browndust2",
       "name": "Maa-Assistant-Browndust2",
       "game": "棕色尘埃2",
       "entries": [
@@ -900,6 +918,7 @@
     },
     {
       "id": "maagf2",
+      "mirrorChyanRid": "MaaGF2Exilium",
       "name": "MaaGF2Exilium",
       "game": "少女前线2：追放",
       "entries": [
@@ -912,6 +931,7 @@
     },
     {
       "id": "maagb",
+      "mirrorChyanRid": "MaaGB",
       "name": "MaaGumballs",
       "game": "不思议迷宫",
       "entries": [
@@ -924,6 +944,7 @@
     },
     {
       "id": "maakes",
+      "mirrorChyanRid": "MaaKes",
       "name": "Maa_KES",
       "game": "卡厄思梦境",
       "entries": [
@@ -936,6 +957,7 @@
     },
     {
       "id": "maalysk",
+      "mirrorChyanRid": "MaaLYSK",
       "name": "MaaLYSK",
       "game": "恋与深空",
       "entries": [
@@ -948,6 +970,7 @@
     },
     {
       "id": "maagakumasu",
+      "mirrorChyanRid": "MaaGakumasu",
       "name": "MaaGakumasu",
       "game": "学园偶像大师",
       "entries": [
@@ -960,6 +983,7 @@
     },
     {
       "id": "mbcctools",
+      "mirrorChyanRid": "MBCCtools",
       "name": "MBCCtools",
       "game": "无期迷途",
       "entries": [
@@ -972,6 +996,7 @@
     },
     {
       "id": "mcca",
+      "mirrorChyanRid": "MCCA",
       "name": "MCCA",
       "game": "交错战线",
       "entries": [
@@ -984,6 +1009,7 @@
     },
     {
       "id": "mra",
+      "mirrorChyanRid": "MaaJR",
       "name": "MRA（战舰少女R）",
       "game": "战舰少女R",
       "entries": [
@@ -996,6 +1022,7 @@
     },
     {
       "id": "maamhxy",
+      "mirrorChyanRid": "Maa_MHXY_MG",
       "name": "Maa_MHXY_MG",
       "game": "梦幻西游手游",
       "entries": [
@@ -1008,6 +1035,7 @@
     },
     {
       "id": "maatree",
+      "mirrorChyanRid": "MAATree",
       "name": "MAATree",
       "game": "悠久之树",
       "entries": [
@@ -1020,6 +1048,7 @@
     },
     {
       "id": "slimeim",
+      "mirrorChyanRid": "SLIMEIM_Maa",
       "name": "SLIMEIM_Maa",
       "game": "魔王与龙的建国谭",
       "entries": [
@@ -1033,6 +1062,7 @@
     },
     {
       "id": "mr3a",
+      "mirrorChyanRid": "MR3A",
       "name": "MR3A",
       "game": "忍者必须死3",
       "entries": [
@@ -1045,6 +1075,7 @@
     },
     {
       "id": "maadudul",
+      "mirrorChyanRid": "MaaDuDuL",
       "name": "MaaDuDuL",
       "game": "嘟嘟脸恶作剧",
       "entries": [
@@ -1057,6 +1088,7 @@
     },
     {
       "id": "maahbr",
+      "mirrorChyanRid": "Maa-HBR",
       "name": "Maa-HBR",
       "game": "炽焰天穹",
       "entries": [
@@ -1069,6 +1101,7 @@
     },
     {
       "id": "mmleo",
+      "mirrorChyanRid": "MMleo",
       "name": "MMleo",
       "game": "偶像梦幻祭2",
       "entries": [
@@ -1081,6 +1114,7 @@
     },
     {
       "id": "maasnowbreak",
+      "mirrorChyanRid": "MAA_SnowBreak",
       "name": "MAA_SnowBreak",
       "game": "尘白禁区",
       "entries": [
@@ -1093,6 +1127,7 @@
     },
     {
       "id": "mccframework",
+      "mirrorChyanRid": "MCC_Framework",
       "name": "MCC_Framework",
       "game": "交错战线（开发中）",
       "entries": [
@@ -1105,6 +1140,7 @@
     },
     {
       "id": "maakedr",
+      "mirrorChyanRid": "MaaKEDR",
       "name": "MaaKEDR",
       "game": "雪松",
       "entries": [
@@ -1117,6 +1153,7 @@
     },
     {
       "id": "maaresonance",
+      "mirrorChyanRid": "MaaResonance",
       "name": "MaaResonance",
       "game": "雷索纳斯",
       "entries": [
@@ -1129,6 +1166,7 @@
     },
     {
       "id": "maaash",
+      "mirrorChyanRid": "MaaAshEchoes",
       "name": "MaaAshEchoes",
       "game": "白荆回廊",
       "entries": [
@@ -1141,6 +1179,7 @@
     },
     {
       "id": "maawoa",
+      "mirrorChyanRid": "MaaWoA",
       "name": "MaaWoA",
       "game": "机场世界",
       "entries": [
@@ -1153,6 +1192,7 @@
     },
     {
       "id": "maadxcb3",
+      "mirrorChyanRid": "MaaDxcb3",
       "name": "MaaDxcb3",
       "game": "地下城堡3",
       "entries": [
@@ -1165,6 +1205,7 @@
     },
     {
       "id": "maaqnzl",
+      "mirrorChyanRid": "MaaQNZL",
       "name": "MaaQNZL",
       "game": "千年之旅",
       "entries": [
@@ -1177,6 +1218,7 @@
     },
     {
       "id": "maanikki",
+      "mirrorChyanRid": "MaaShiningNikki",
       "name": "MaaShiningNikki",
       "game": "闪耀暖暖",
       "entries": [
@@ -1189,6 +1231,7 @@
     },
     {
       "id": "maasr",
+      "mirrorChyanRid": "MaaStarResonance",
       "name": "MaaStarResonance",
       "game": "星痕共鸣",
       "entries": [
@@ -1201,6 +1244,7 @@
     },
     {
       "id": "maavc",
+      "mirrorChyanRid": "MaaVillageConquest",
       "name": "MaaVillageConquest",
       "game": "村长征战团",
       "entries": [
@@ -1213,6 +1257,7 @@
     },
     {
       "id": "maagc",
+      "mirrorChyanRid": "MAAGC",
       "name": "MaaGC（诸神皇冠）",
       "game": "诸神皇冠",
       "entries": [
@@ -1225,6 +1270,7 @@
     },
     {
       "id": "maash",
+      "mirrorChyanRid": "MaaSH",
       "name": "MaaSH",
       "game": "时空中的绘旅人",
       "entries": [
@@ -1237,6 +1283,7 @@
     },
     {
       "id": "baah",
+      "mirrorChyanRid": "BAAH",
       "name": "BAAH 爱丽丝助手",
       "game": "碧蓝档案",
       "entries": [
@@ -1249,6 +1296,7 @@
     },
     {
       "id": "okww",
+      "mirrorChyanRid": "okww",
       "name": "鸣潮 ok-ww",
       "game": "鸣潮",
       "entries": [
@@ -1272,6 +1320,7 @@
     },
     {
       "id": "okgi",
+      "mirrorChyanRid": "okgi",
       "name": "原神 ok-gi",
       "game": "原神",
       "entries": [
@@ -1296,6 +1345,7 @@
     },
     {
       "id": "okgf2",
+      "mirrorChyanRid": "okgf2",
       "name": "少前2 ok-gf2",
       "game": "少女前线2：追放",
       "entries": [
@@ -1308,6 +1358,7 @@
     },
     {
       "id": "oknte",
+      "mirrorChyanRid": "ok-nte-zip",
       "name": "异环 ok-nte",
       "game": "异环",
       "entries": [
@@ -1320,6 +1371,7 @@
     },
     {
       "id": "okef",
+      "mirrorChyanRid": "ok-end-field",
       "name": "终末地 ok-ef",
       "game": "终末地",
       "entries": [
@@ -1345,6 +1397,7 @@
     },
     {
       "id": "okkes",
+      "mirrorChyanRid": "ok-kes",
       "name": "ok-kes",
       "game": "卡厄思梦境",
       "entries": [
@@ -1357,6 +1410,7 @@
     },
     {
       "id": "okonmyoji",
+      "mirrorChyanRid": "ok-Onmyoji",
       "name": "ok-Onmyoji",
       "game": "阴阳师",
       "entries": [
@@ -1384,6 +1438,7 @@
     },
     {
       "id": "oketheria",
+      "mirrorChyanRid": "ok-etheria",
       "name": "ok-er（伊瑟）",
       "game": "伊瑟",
       "entries": [

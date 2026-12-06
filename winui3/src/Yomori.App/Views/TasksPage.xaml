@@ -776,6 +776,9 @@
                                             <Button x:Name="ScriptFolderButton" Content="选择目录" Click="OnChooseScriptDirectory" />
                                             <Button x:Name="ScriptPackageButton" Content="下载"
                                                     Style="{StaticResource AccentButtonStyle}" Click="OnManageScriptPackage" />
+                                            <CheckBox x:Name="ScriptMirrorChyanCheckBox" Content="通过 Mirror 酱" MinWidth="0"
+                                                      VerticalAlignment="Center" Click="OnScriptMirrorChyanClick"
+                                                      ToolTipService.ToolTip="所有脚本共用此选项。勾选后通过 Mirror 酱检查更新和下载。" />
                                         </StackPanel>
                                         <ProgressBar x:Name="ScriptTransferProgress" Visibility="Collapsed" />
                                         <TextBlock x:Name="ScriptTransferStatus" FontSize="12" TextWrapping="Wrap"

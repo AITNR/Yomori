@@ -209,10 +209,15 @@ public sealed partial class TasksPage
         var canManage = VM.CanEdit && _scriptTransfer is null && _scriptFolderTask is null;
         ScriptFolderButton.IsEnabled = canManage;
         ScriptPackageButton.IsEnabled = canManage;
+        ScriptMirrorChyanCheckBox.IsEnabled = canManage;
+        ScriptMirrorChyanCheckBox.IsChecked = VM.Config.PreferMirrorChyanForScripts;
         ScriptPackageButton.Content = task.HasScriptPath ? "检查更新" : "下载";
-        ToolTipService.SetToolTip(ScriptPackageButton, remote || !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
-            ? (task.HasScriptPath ? "打开上游页面查看版本" : "打开上游下载页")
-            : null);
+        var viaMirror = VM.Config.PreferMirrorChyanForScripts && project.MirrorChyanRid.Length > 0;
+        ToolTipService.SetToolTip(ScriptPackageButton, viaMirror
+            ? (remote ? "打开 Mirror 酱项目页" : "通过 Mirror 酱检查更新或下载")
+            : remote || !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
+                ? (task.HasScriptPath ? "打开上游页面查看版本" : "打开上游下载页")
+                : null);
         CancelScriptTransferButton.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.IsIndeterminate = _scriptTransferPercent <= 0;
@@ -357,6 +362,12 @@ public sealed partial class TasksPage
 
     private void OnManageScriptPackage(object sender, RoutedEventArgs e) => _ = TransferScriptAsync();
 
+    private void OnScriptMirrorChyanClick(object sender, RoutedEventArgs e)
+    {
+        VM.Config.PreferMirrorChyanForScripts = ScriptMirrorChyanCheckBox.IsChecked == true;
+        RefreshScriptSummary(VM.SelectedTask);
+    }
+
     private void OnCancelScriptTransfer(object sender, RoutedEventArgs e) => _scriptTransfer?.Cancel();
 
     private async Task TransferScriptAsync()
@@ -365,8 +376,9 @@ public sealed partial class TasksPage
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         var update = task.HasScriptPath;
-        var page = ScriptPackageService.DownloadPage(project);
-        if (ScriptRunsOnRemoteHost(task) || !update && ScriptPackageService.GetSource(project) is null)
+        var viaMirror = VM.Config.PreferMirrorChyanForScripts && project.MirrorChyanRid.Length > 0;
+        var page = viaMirror ? MirrorChyanUpdate.ScriptPage(project.MirrorChyanRid) : ScriptPackageService.DownloadPage(project);
+        if (ScriptRunsOnRemoteHost(task) || !viaMirror && !update && ScriptPackageService.GetSource(project) is null)
         {
             OpenScriptDownloadPage(page);
             return;
@@ -400,26 +412,46 @@ public sealed partial class TasksPage
                 };
             }
 
-            ReportScriptTransfer("正在查询上游版本…");
+            var versionSource = viaMirror ? "Mirror 酱" : "上游";
+            ReportScriptTransfer($"正在查询{versionSource}版本…");
             var network = UpdateNetworkSettings.FromConfig(VM.Config);
-            var latest = await ScriptPackageService.GetLatestAsync(project, network, token);
+            ScriptPackageService.Release? latest = null;
+            MirrorChyanUpdate.ScriptRelease? mirror = null;
+            string? mirrorError = null;
+            if (viaMirror)
+                (mirror, mirrorError) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk: null, token);
+            else
+                latest = await ScriptPackageService.GetLatestAsync(project, network, token);
             await DialogHelper.ToUiThreadAsync(window);
             token.ThrowIfCancellationRequested();
             if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
 
+            var availableVersion = mirror?.Version ?? latest?.Version;
             if (installed is { CanCompare: true } && ScriptInstalledVersion.Normalize(installed.Value) is { } currentVersion
-                && ScriptInstalledVersion.NormalizeRelease(project, latest?.Version) is { } publishedVersion)
+                && ScriptInstalledVersion.NormalizeRelease(project, availableVersion) is { } publishedVersion)
             {
                 var comparison = UpdateService.CompareVersions(currentVersion, publishedVersion);
                 if (comparison >= 0)
                 {
                     await ShowScriptPackageDialogAsync(comparison == 0 ? "已是当前版本" : "本地版本较新",
-                        $"{project.Name}\n{installedText}\n上游版本 · {latest!.Version}");
+                        $"{project.Name}\n{installedText}\n{versionSource}版本 · {availableVersion}");
                     return;
                 }
             }
 
-            if (latest?.Package is not { } package)
+            var package = latest?.Package;
+            var cdk = mirror is null ? null : MirrorChyanUpdate.ReadCdk();
+            if (viaMirror && (mirror is null || string.IsNullOrEmpty(cdk)))
+            {
+                var message = mirror is null ? mirrorError ?? "未查到 Mirror 酱发布版本。"
+                    : $"Mirror 酱版本 · {mirror.Version}\n请在设置的「版本更新」中保存 Mirror 酱 CDK，或打开项目页。";
+                VM.AppendLog($"[脚本] {project.Name} · {message.Replace('\n', ' ')}");
+                await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}" : message,
+                    update ? "检查更新" : "通过 Mirror 酱下载", "打开 Mirror 酱项目页");
+                return;
+            }
+
+            if (mirror is null && package is null)
             {
                 var published = latest is null ? "未查到可比对的上游发布版本。" : $"上游版本 · {latest.Version}";
                 var message = update ? $"{installedText}\n{published}" : "上游目前没有匹配的发布包。";
@@ -430,10 +462,12 @@ public sealed partial class TasksPage
 
             if (update)
             {
-                var updateDescription = package.IsArchive
+                var updateDescription = mirror is not null
+                    ? "将通过 Mirror 酱下载完整脚本包。压缩包会解压到独立目录，安装程序可手动运行。"
+                    : package!.IsArchive
                     ? "新版将解压到独立目录并绑定到这条任务。原目录及脚本自身的配置会保留在原处。"
                     : "将下载上游安装程序。安装完成后可选择新目录。";
-                var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {package.Version}",
+                var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {availableVersion}",
                     $"{installedText}\n{updateDescription}", closeText: "取消", primaryText: "下载");
                 await DialogHelper.ToUiThreadAsync(window);
                 if (confirmation != ContentDialogResult.Primary) return;
@@ -445,6 +479,24 @@ public sealed partial class TasksPage
             await DialogHelper.ToUiThreadAsync(window);
             if (folder is null || !CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
             token.ThrowIfCancellationRequested();
+
+            string? expectedSha256 = null;
+            if (mirror is not null)
+            {
+                ReportScriptTransfer("正在获取 Mirror 酱下载地址…");
+                var (delivery, error) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk,
+                    token, mirror.WindowsPackage);
+                await DialogHelper.ToUiThreadAsync(window);
+                token.ThrowIfCancellationRequested();
+                if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
+                if (delivery is not { Url: { } url, Sha256: { } sha256 })
+                    throw new IOException(error ?? "无法获取 Mirror 酱下载地址。");
+                if (!string.Equals(delivery.Version, mirror.Version, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Mirror 酱发布了新版本，请重新检查后下载。");
+                package = new ScriptPackageService.Package(delivery.Version, "mirror-script.download", url);
+                expectedSha256 = sha256;
+            }
+            if (package is null) return;
 
             stage = Path.Combine(folder, ".yomori-script-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stage);
@@ -467,14 +519,24 @@ public sealed partial class TasksPage
                 });
             });
 
-            ReportScriptTransfer($"正在下载 {package.Name}…");
+            ReportScriptTransfer(viaMirror ? $"正在通过 Mirror 酱下载 {project.Name}…" : $"正在下载 {package.Name}…");
             var result = await UpdateService.DownloadAsync(package.Url, download, network, progress, token,
-                timeout: TimeSpan.FromMinutes(60));
+                timeout: TimeSpan.FromMinutes(60), expectedSha256: expectedSha256);
             await DialogHelper.ToUiThreadAsync(window);
             isDownloading = false;
             token.ThrowIfCancellationRequested();
             if (!result.Ok) throw new IOException(result.Message);
             if (!CanSetScriptPath(task, channelId) || task.ScriptPath != originalPath) return;
+
+            if (viaMirror)
+            {
+                var name = ScriptPackageService.MirrorPackageName(project, package.Version, download)
+                    ?? throw new IOException("此脚本包的格式需要从 Mirror 酱项目页手动处理。");
+                package = package with { Name = name };
+                var namedDownload = Path.Combine(stage, name);
+                File.Move(download, namedDownload);
+                download = namedDownload;
+            }
 
             if (!package.IsArchive)
             {
@@ -531,7 +593,8 @@ public sealed partial class TasksPage
                 }
             }
             if (!token.IsCancellationRequested)
-                await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}".TrimStart() : message);
+                await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}".TrimStart() : message,
+                    primaryText: viaMirror ? "打开 Mirror 酱项目页" : "打开下载页");
         }
         finally
         {

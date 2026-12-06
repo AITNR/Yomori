@@ -190,6 +190,9 @@ public sealed class LaunchProject
     [JsonPropertyName("game")]
     public string Game { get; set; } = string.Empty;
 
+    [JsonPropertyName("mirrorChyanRid")]
+    public string MirrorChyanRid { get; set; } = string.Empty;
+
     /// <summary>该项目的启动文件候选（不含路径），用于 L1 识别。</summary>
     [JsonPropertyName("entries")]
     public List<string> Entries { get; set; } = new();
