@@ -93,6 +93,21 @@ public static class GuiRplNative {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    public static RECT GetPhysicalWindowRect(IntPtr hwnd) {
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per Monitor V2
+        try {
+            RECT rect;
+            if (!GetWindowRect(hwnd, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+                throw new InvalidOperationException("目标窗口边界不可用。");
+            return rect;
+        } finally {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -366,10 +381,17 @@ function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
     [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
 }
 
+function Get-AnnotatedBounds($element, [IntPtr]$hwnd, [bool]$useWindowRect) {
+    if (-not $useWindowRect) { return $element.Current.BoundingRectangle }
+    $outer = [GuiRplNative]::GetPhysicalWindowRect($hwnd)
+    return [System.Windows.Rect]::new($outer.Left, $outer.Top, ($outer.Right - $outer.Left), ($outer.Bottom - $outer.Top))
+}
+
 if ($Mode -eq 'annotated') {
     # 阶段 1：使用按截图标注的窗口内比例坐标。
     $hwnd = [IntPtr]$window.Current.NativeWindowHandle
-    $probe = $window.Current.BoundingRectangle
+    $useWindowRect = $doc.PSObject.Properties['coordinateSpace'] -and $doc.coordinateSpace -eq 'windowRect'
+    $probe = Get-AnnotatedBounds $window $hwnd $useWindowRect
     $markedW = 0.0; $markedH = 0.0
     if ($doc.imageSize) { $markedW = [double]$doc.imageSize.w; $markedH = [double]$doc.imageSize.h }
     Write-RplLog ('[annotated] 当前窗口 (' + [int]$probe.X + ',' + [int]$probe.Y + ') ' + [int]$probe.Width + '×' + [int]$probe.Height +
@@ -395,7 +417,7 @@ if ($Mode -eq 'annotated') {
         $lastMs = [int]$step.ms
         if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
 
-        $rect = $window.Current.BoundingRectangle
+        $rect = Get-AnnotatedBounds $window $hwnd $useWindowRect
         $x = 0.0
         $y = 0.0
         $ok = [Yomori.Tools.GuiLocatorMath]::TryResolveAnnotated(

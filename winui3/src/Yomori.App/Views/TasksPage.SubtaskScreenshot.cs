@@ -43,16 +43,16 @@ public sealed partial class TasksPage
 
         _capturingSubtaskScreenshot = true;
         SubtaskScreenshotButton.IsEnabled = false;
-        SubtaskScreenshotStatus.Text = "点击要截取的窗口，按 Esc 取消。";
+        SubtaskScreenshotStatus.Text = "请在 Windows 选择器中选择应用窗口。";
         try
         {
-            var target = await SubtaskWindowCapture.SelectWindowAsync(DispatcherQueue, () => IsEditingScreenshot(draft));
-            if (target == IntPtr.Zero) return;
+            if (App.MainWindow is not { } owner) return;
+            using var snapshot = await SubtaskWindowCapture.PickAndCaptureAsync(owner.NativeHandle);
+            if (snapshot is null) return;
             await RunOnUiThreadAsync<Task>(async () =>
             {
                 if (!IsEditingScreenshot(draft)) return;
                 SubtaskScreenshotStatus.Text = string.Empty;
-                using var snapshot = SubtaskWindowCapture.Capture(target);
                 var bitmap = new BitmapImage();
                 using var png = new MemoryStream();
                 snapshot.Image.Save(png, System.Drawing.Imaging.ImageFormat.Png);
@@ -122,7 +122,7 @@ public sealed partial class TasksPage
             presenter.IsResizable = false;
             presenter.IsMaximizable = false;
         }
-        var bounds = snapshot.Bounds;
+        var bounds = snapshot.CaptureBounds;
         window.AppWindow.Move(new PointInt32(bounds.Left, bounds.Top));
         var area = DisplayArea.GetFromWindowId(window.AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
         var width = snapshot.Image.Width;
@@ -191,12 +191,14 @@ public sealed partial class TasksPage
         var profile = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json");
         var preview = Path.ChangeExtension(profile, ".preview.png");
         var image = snapshot.Image;
+        var (windowX, windowY) = snapshot.ToWindowRelative(x, y);
         var payload = new
         {
             version = 2,
             window = new { process = snapshot.Process + ".exe", titleContains = snapshot.Title },
-            imageSize = new { w = image.Width, h = image.Height },
-            steps = new[] { new { kind = "annotated", xRel = x, yRel = y, ms = 0 } },
+            imageSize = new { w = snapshot.WindowBounds.Width, h = snapshot.WindowBounds.Height },
+            coordinateSpace = "windowRect",
+            steps = new[] { new { kind = "annotated", xRel = windowX, yRel = windowY, ms = 0 } },
         };
         var saved = false;
         try

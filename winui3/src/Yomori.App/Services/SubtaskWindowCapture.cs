@@ -1,131 +1,172 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.UI.Dispatching;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Windows.Graphics;
+using Windows.Graphics.Capture;
+using Windows.Graphics.DirectX;
+using Windows.Graphics.DirectX.Direct3D11;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+using WinRT;
 
 namespace Yomori.Services;
 
 internal static class SubtaskWindowCapture
 {
-    internal sealed record Snapshot(Bitmap Image, string Process, string Title, NativeMethods.NativeRect Bounds) : IDisposable
+    internal sealed record Snapshot(Bitmap Image, string Process, string Title, Rectangle CaptureBounds,
+        Rectangle WindowBounds) : IDisposable
     {
         public void Dispose() => Image.Dispose();
+
+        public (double X, double Y) ToWindowRelative(double x, double y) =>
+            ((CaptureBounds.Left - WindowBounds.Left + x * CaptureBounds.Width) / WindowBounds.Width,
+             (CaptureBounds.Top - WindowBounds.Top + y * CaptureBounds.Height) / WindowBounds.Height);
     }
 
-    internal static async Task<IntPtr> SelectWindowAsync(DispatcherQueue queue, Func<bool> stillSelecting)
+    private sealed record Target(IntPtr Handle, uint ProcessId, Rectangle CaptureBounds, Rectangle WindowBounds);
+
+    internal static async Task<Snapshot?> PickAndCaptureAsync(IntPtr owner)
     {
-        const int mouseHook = 14;
-        const int leftDown = 0x0201;
-        const int leftUp = 0x0202;
-        const int escape = 0x1B;
-        var result = new TaskCompletionSource<IntPtr>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var selection = IntPtr.Zero;
-        var pressed = false;
-        var hook = IntPtr.Zero;
-        HookProc callback = (code, message, data) =>
+        if (!GraphicsCaptureSession.IsSupported())
         {
-            if (code == 0 && message.ToInt64() == leftDown)
-            {
-                var point = Marshal.PtrToStructure<NativeMethods.POINT>(data);
-                selection = GetAncestor(WindowFromPoint(point), 2); // GA_ROOT
-                pressed = true;
-                return new IntPtr(1);
-            }
-            if (code == 0 && message.ToInt64() == leftUp && pressed)
-            {
-                queue.TryEnqueue(() => result.TrySetResult(selection));
-                return new IntPtr(1);
-            }
-            return CallNextHookEx(hook, code, message, data);
-        };
-        hook = SetWindowsHookExW(mouseHook, callback, GetModuleHandleW(null), 0);
-        if (hook == IntPtr.Zero)
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            throw new InvalidOperationException("当前设备不支持 Windows 窗口捕获。");
         }
 
-        var deadline = Stopwatch.StartNew();
-        var timer = queue.CreateTimer();
-        timer.Interval = TimeSpan.FromMilliseconds(80);
-        timer.Tick += (_, _) =>
+        var picker = new GraphicsCapturePicker();
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, owner);
+        var item = await picker.PickSingleItemAsync();
+        if (item is null) return null;
+
+        var title = item.DisplayName;
+        var size = item.Size;
+        var target = FindTarget(title, size);
+        using var process = Process.GetProcessById(checked((int)target.ProcessId));
+        var processName = process.ProcessName;
+        using var device = CreateDevice();
+        var captureDevice = WrapDevice(device);
+        using var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(captureDevice,
+            DirectXPixelFormat.B8G8R8A8UIntNormalized, 1, size);
+        using var session = pool.CreateCaptureSession(item);
+        if (Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+                "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled"))
         {
-            if (deadline.Elapsed >= TimeSpan.FromSeconds(20) || (!pressed && (!stillSelecting() || GetAsyncKeyState(escape) < 0)))
+            session.IsCursorCaptureEnabled = false;
+        }
+        session.StartCapture();
+
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            using var frame = pool.TryGetNextFrame();
+            if (frame is null)
             {
-                result.TrySetResult(IntPtr.Zero);
+                await Task.Delay(25);
+                continue;
             }
-        };
-        timer.Start();
+
+            if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height
+                || FindTarget(title, size) != target)
+            {
+                throw new InvalidOperationException("截图期间目标窗口发生变化，请重新截屏。");
+            }
+
+            using var pixels = await SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Ignore);
+            using var stream = new InMemoryRandomAccessStream();
+            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+            encoder.SetSoftwareBitmap(pixels);
+            encoder.BitmapTransform.Bounds = new BitmapBounds { Width = (uint)size.Width, Height = (uint)size.Height };
+            await encoder.FlushAsync();
+            stream.Seek(0);
+            using var reader = new DataReader(stream);
+            var length = checked((uint)stream.Size);
+            if (await reader.LoadAsync(length) != length) throw new IOException("截图读取不完整。");
+            var bytes = new byte[checked((int)length)];
+            reader.ReadBytes(bytes);
+            using var png = new MemoryStream(bytes);
+            using var decoded = new Bitmap(png);
+            return new Snapshot(new Bitmap(decoded), processName, title, target.CaptureBounds, target.WindowBounds);
+        }
+
+        throw new TimeoutException("未收到目标窗口的画面，请恢复窗口后重试。");
+    }
+
+    private static Target FindTarget(string title, SizeInt32 size)
+    {
+        if (string.IsNullOrWhiteSpace(title) || size.Width <= 0 || size.Height <= 0
+            || size.Width > 16384 || size.Height > 16384)
+        {
+            throw new InvalidOperationException("请选择有标题的应用窗口。");
+        }
+
+        var matches = new List<Target>();
+        // 原生选取器返回捕获对象，不直接返回 HWND。用标题和捕获尺寸校验回放目标。
+        NativeMethods.EnumWindows((window, _) =>
+        {
+            if (!NativeMethods.IsWindowVisible(window) || NativeMethods.IsIconic(window)) return true;
+            var length = NativeMethods.GetWindowTextLengthW(window);
+            if (length == 0) return true;
+            var text = new StringBuilder(length + 1);
+            NativeMethods.GetWindowTextW(window, text, text.Capacity);
+            if (!string.Equals(text.ToString(), title, StringComparison.OrdinalIgnoreCase)
+                || !NativeMethods.GetWindowRect(window, out var windowRect)) return true;
+
+            var bounds = ToRectangle(windowRect);
+            var capture = DwmGetWindowAttribute(window, 9, out var frameRect, Marshal.SizeOf<NativeMethods.NativeRect>()) == 0
+                ? ToRectangle(frameRect) : bounds;
+            if (capture.Width != size.Width || capture.Height != size.Height)
+            {
+                if (bounds.Width != size.Width || bounds.Height != size.Height) return true;
+                capture = bounds;
+            }
+
+            NativeMethods.GetWindowThreadProcessId(window, out var pid);
+            if (pid != 0) matches.Add(new Target(window, pid, capture, bounds));
+            return true;
+        }, IntPtr.Zero);
+
+        if (matches.Count != 1 || matches[0].ProcessId == (uint)Environment.ProcessId)
+        {
+            throw new InvalidOperationException("请选择一个可唯一识别的目标应用窗口。若有同名、同尺寸的窗口，请先关闭其他窗口。");
+        }
+        return matches[0];
+    }
+
+    private static Rectangle ToRectangle(NativeMethods.NativeRect rect) =>
+        Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+
+    private static ID3D11Device CreateDevice()
+    {
+        var levels = new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 };
+        var result = D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport, levels, out var device);
+        if (result.Success && device is not null) return device;
+        device?.Dispose();
+        result = D3D11.D3D11CreateDevice(null, DriverType.Warp, DeviceCreationFlags.BgraSupport, levels, out device);
+        if (result.Success && device is not null) return device;
+        device?.Dispose();
+        throw new InvalidOperationException("无法初始化 Windows 窗口捕获设备。");
+    }
+
+    private static IDirect3DDevice WrapDevice(ID3D11Device device)
+    {
+        using var dxgi = device.QueryInterface<IDXGIDevice>();
+        Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi.NativePointer, out var pointer));
         try
         {
-            return await result.Task.ConfigureAwait(false);
+            return MarshalInterface<IDirect3DDevice>.FromAbi(pointer);
         }
         finally
         {
-            UnhookWindowsHookEx(hook);
-            GC.KeepAlive(callback);
-            queue.TryEnqueue(() => timer.Stop());
+            Marshal.Release(pointer);
         }
     }
 
-    internal static Snapshot Capture(IntPtr window)
-    {
-        NativeMethods.GetWindowThreadProcessId(window, out var pid);
-        if (pid == 0 || pid == (uint)Environment.ProcessId || !NativeMethods.GetWindowRect(window, out var bounds))
-        {
-            throw new InvalidOperationException("请选择目标应用窗口。");
-        }
+    [DllImport("d3d11.dll", ExactSpelling = true)]
+    private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr device, out IntPtr captureDevice);
 
-        using var process = Process.GetProcessById(checked((int)pid));
-        var title = new StringBuilder(NativeMethods.GetWindowTextLengthW(window) + 1);
-        NativeMethods.GetWindowTextW(window, title, title.Capacity);
-        var windowRect = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
-        var desktop = new Rectangle(NativeMethods.GetSystemMetrics(NativeMethods.SmXVirtualScreen),
-            NativeMethods.GetSystemMetrics(NativeMethods.SmYVirtualScreen),
-            NativeMethods.GetSystemMetrics(NativeMethods.SmCxVirtualScreen),
-            NativeMethods.GetSystemMetrics(NativeMethods.SmCyVirtualScreen));
-        var visible = Rectangle.Intersect(windowRect, desktop);
-        if (visible.Width <= 0 || visible.Height <= 0 || windowRect.Width > 16384 || windowRect.Height > 16384)
-        {
-            throw new InvalidOperationException("目标窗口没有可截取的画面。");
-        }
-
-        var image = new Bitmap(windowRect.Width, windowRect.Height);
-        try
-        {
-            using var graphics = Graphics.FromImage(image);
-            // 保留整个窗口包围盒，含屏幕外的部分，确保落点比例与回放一致。
-            graphics.CopyFromScreen(visible.X, visible.Y, visible.X - windowRect.X, visible.Y - windowRect.Y, visible.Size);
-            return new Snapshot(image, process.ProcessName, title.ToString(), bounds);
-        }
-        catch
-        {
-            image.Dispose();
-            throw;
-        }
-    }
-
-    private delegate IntPtr HookProc(int code, IntPtr message, IntPtr data);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetWindowsHookExW(int hook, HookProc callback, IntPtr module, uint threadId);
-
-    [DllImport("user32.dll")]
-    private static extern bool UnhookWindowsHookEx(IntPtr hook);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern IntPtr GetModuleHandleW(string? module);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr WindowFromPoint(NativeMethods.POINT point);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int key);
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out NativeMethods.NativeRect rect, int size);
 }
