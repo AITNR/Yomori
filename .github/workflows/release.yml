@@ -61,6 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - name: 取回发布包
         uses: actions/download-artifact@v4
@@ -125,3 +126,12 @@ jobs:
 
           echo "✅ 已发布 v$VER" >> "$GITHUB_STEP_SUMMARY"
           echo "资产：$SETUP（安装版）、$ZIP（绿色版，自包含：${{ inputs.self_contained }}）" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger MirrorChyanUploading
+        if: ${{ !inputs.draft }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release.yml -f "tag=v$VER"
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f "tag=v$VER"
