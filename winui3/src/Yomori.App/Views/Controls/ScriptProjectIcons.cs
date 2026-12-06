@@ -2,7 +2,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Yomori.Services;
 
-namespace Yomori.Helpers;
+namespace Yomori.Views.Controls;
 
 public static class ScriptProjectIcons
 {

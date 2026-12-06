@@ -424,7 +424,7 @@
                                             </Grid.ColumnDefinitions>
                                             <yc:ScriptProjectIcon Width="26" Height="26" VerticalAlignment="Center"
                                                                   Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsScriptTask), Mode=OneWay}"
-                                                                  Source="{x:Bind helpers:ScriptProjectIcons.ForQueue(ScriptProjectId, Name, ScriptPath), Mode=OneWay}" />
+                                                                  Source="{x:Bind yc:ScriptProjectIcons.ForQueue(ScriptProjectId, Name, ScriptPath), Mode=OneWay}" />
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                 <Grid ColumnSpacing="6">
                                                     <Grid.ColumnDefinitions>

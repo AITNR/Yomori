@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.Views.Controls;
 
 namespace Yomori.Views;
 
