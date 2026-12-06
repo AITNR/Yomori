@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -438,6 +439,71 @@ public static class UpdateService
         string channel,
         UpdateNetworkSettings network,
         CancellationToken cancellationToken = default)
+    {
+        var normalized = UpdateChannels.Normalize(channel);
+        if (normalized != UpdateChannels.Stable)
+        {
+            return await CheckGitHubAsync(normalized, network, cancellationToken).ConfigureAwait(false);
+        }
+
+        var githubTask = CheckGitHubAsync(normalized, network, cancellationToken);
+        var mirrorTask = MirrorChyanUpdate.QueryAsync(network, cdk: null, cancellationToken: cancellationToken);
+        await Task.WhenAll(githubTask, mirrorTask).ConfigureAwait(false);
+        var github = await githubTask.ConfigureAwait(false);
+        var (mirror, mirrorError) = await mirrorTask.ConfigureAwait(false);
+
+        if (mirror is null || (github.Latest is { Version.Length: > 0 } githubRelease
+            && CompareVersions(githubRelease.Version, mirror.Version) >= 0))
+        {
+            if (mirrorError is null)
+            {
+                return github;
+            }
+
+            return new UpdateCheckResult
+            {
+                Status = github.Status,
+                Latest = github.Latest,
+                Message = github.Message,
+                LogLine = $"{github.LogLine} {mirrorError}",
+            };
+        }
+
+        var comparison = CompareVersions(mirror.Version, CurrentVersion);
+        var status = IsLocalBuild ? UpdateCheckStatus.LocalBuild : comparison switch
+        {
+            > 0 => UpdateCheckStatus.UpdateAvailable,
+            0 => UpdateCheckStatus.UpToDate,
+            _ => UpdateCheckStatus.LocalNewer,
+        };
+        return new UpdateCheckResult
+        {
+            Status = status,
+            Message = status switch
+            {
+                UpdateCheckStatus.UpdateAvailable => $"发现新版本 {mirror.Version}（正式版），当前为 {CurrentVersion}。",
+                UpdateCheckStatus.UpToDate => $"已是最新版本（{CurrentVersion}，正式版）。",
+                UpdateCheckStatus.LocalBuild => $"当前为本机自编译版（{CurrentVersion}），最新正式版为 {mirror.Version}。",
+                _ => $"当前版本（{CurrentVersion}）比 Mirror 酱的正式版 {mirror.Version} 更新。",
+            },
+            LogLine = $"[更新检查 · Mirror 酱] 本机 {CurrentVersion}，远端 {mirror.Version}，{status}。 {github.LogLine}",
+            Latest = new GitHubRelease
+            {
+                Tag = $"v{mirror.Version}",
+                Title = $"Yomori {mirror.Version}",
+                Version = mirror.Version,
+                PageUrl = MirrorChyanUpdate.ReleasePage(mirror.Version),
+                Body = mirror.Notes,
+                SetupUrl = MirrorChyanUpdate.InstallerUrl(mirror.Version),
+                IsPrerelease = false,
+            },
+        };
+    }
+
+    private static async Task<UpdateCheckResult> CheckGitHubAsync(
+        string channel,
+        UpdateNetworkSettings network,
+        CancellationToken cancellationToken)
     {
         var normalized = UpdateChannels.Normalize(channel);
         var channelLabel = UpdateChannels.Label(normalized);
@@ -1210,7 +1276,8 @@ public static class UpdateService
         UpdateNetworkSettings network,
         IProgress<double>? progress = null,
         CancellationToken cancellationToken = default,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        string? expectedSha256 = null)
     {
         var partPath = targetPath + ".part";
 
@@ -1222,6 +1289,14 @@ public static class UpdateService
                 .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
 
+            if (expectedSha256 is not null && !response.IsSuccessStatusCode)
+            {
+                TryDelete(partPath);
+                var error = await MirrorChyanUpdate.DescribeDownloadErrorAsync(response, cancellationToken)
+                    .ConfigureAwait(false);
+                return (false, error);
+            }
+
             await ThrowIfNotSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
             var total = response.Content.Headers.ContentLength ?? 0;
@@ -1232,6 +1307,7 @@ public static class UpdateService
                 Directory.CreateDirectory(directory);
             }
 
+            using var hash = expectedSha256 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var source = await response.Content
                              .ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
             await using (var sink = new FileStream(
@@ -1245,6 +1321,7 @@ public static class UpdateService
                 while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
                 {
                     await sink.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    hash?.AppendData(buffer, 0, read);
                     received += read;
 
                     if (total > 0)
@@ -1254,12 +1331,14 @@ public static class UpdateService
                 }
             }
 
-            if (File.Exists(targetPath))
+            if (hash is not null && !string.Equals(Convert.ToHexString(hash.GetHashAndReset()),
+                    expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
-                File.Delete(targetPath);
+                TryDelete(partPath);
+                return (false, "Mirror 酱安装包 SHA-256 校验失败，已丢弃。");
             }
 
-            File.Move(partPath, targetPath);
+            File.Move(partPath, targetPath, overwrite: true);
             return (true, $"已下载 {Path.GetFileName(targetPath)}");
         }
         catch (OperationCanceledException)
@@ -1270,7 +1349,7 @@ public static class UpdateService
         catch (Exception ex)
         {
             TryDelete(partPath);
-            return (false, $"下载失败：{ex.Message}");
+            return (false, expectedSha256 is null ? $"下载失败：{ex.Message}" : "Mirror 酱下载失败。");
         }
     }
 

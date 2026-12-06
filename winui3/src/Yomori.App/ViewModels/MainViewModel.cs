@@ -360,7 +360,7 @@ public sealed class MainViewModel : ObservableObject
     public static string UpdateDownloadDir => Path.Combine(AppPaths.BaseDir, "updates");
 
     /// <summary>是否已有一次下载在跑（并发写同一个 *.part 会把文件搞坏）。</summary>
-    private bool _updateDownloadBusy;
+    private int _updateDownloadBusy;
 
     /// <summary>
     /// 启动时按设置检查一次更新（取值见 <see cref="UpdateCheckModes"/>）。
@@ -470,13 +470,12 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private async Task DownloadPackageAsync(string url, string fileName, UpdateNetworkSettings network)
     {
-        if (_updateDownloadBusy)
+        if (Interlocked.CompareExchange(ref _updateDownloadBusy, 1, 0) != 0)
         {
             AppendLog("[更新检查] 已经有一个安装包在下载了，忽略这次请求。");
             return;
         }
 
-        _updateDownloadBusy = true;
         var target = Path.Combine(UpdateDownloadDir, fileName);
 
         // 立刻挂一条"正在下载"：下载可能几十秒到几分钟，没有回执用户会以为点了没反应。
@@ -497,8 +496,7 @@ public sealed class MainViewModel : ObservableObject
         {
             AppendLog($"[更新检查] 开始下载 {fileName}（代理：{UpdateProxyModes.Label(network.ProxyMode)}）。");
 
-            var (ok, message) = await UpdateService
-                .DownloadAsync(url, target, network, progress)
+            var (ok, message) = await DownloadFromUpdateSourceAsync(url, fileName, target, network, progress)
                 .ConfigureAwait(false);
 
             AppendLog($"[更新检查] {message}");
@@ -525,9 +523,43 @@ public sealed class MainViewModel : ObservableObject
         }
         finally
         {
-            _updateDownloadBusy = false;
+            Interlocked.Exchange(ref _updateDownloadBusy, 0);
         }
     }
+
+    private async Task<(bool Ok, string Message)> DownloadFromUpdateSourceAsync(
+        string githubUrl, string fileName, string targetPath, UpdateNetworkSettings network, IProgress<double> progress)
+    {
+        var version = MirrorChyanUpdate.MatchInstallerVersion(githubUrl, fileName);
+        var cdk = version is null ? null : MirrorChyanUpdate.ReadCdk();
+        if (version is not null && !string.IsNullOrEmpty(cdk))
+        {
+            var (mirror, error) = await MirrorChyanUpdate.QueryAsync(network, cdk).ConfigureAwait(false);
+            if (mirror is { Url: { } url, Sha256: { } sha256 } && mirror.Version == version)
+            {
+                using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                var result = await UpdateService.DownloadAsync(
+                    url, targetPath, network, progress, budget.Token, expectedSha256: sha256).ConfigureAwait(false);
+                if (result.Ok)
+                {
+                    return (true, $"已通过 Mirror 酱下载并校验 {fileName}");
+                }
+
+                error = result.Message;
+            }
+
+            error ??= "Mirror 酱当前提供的安装包与所选更新版本不一致。";
+            var warning = error + " 已改用 GitHub 下载。";
+            AppendLog($"[更新检查] {warning}");
+            Post(() => Notifications.Add("Mirror 酱下载回退", warning, AppNotificationKinds.Warning));
+            progress.Report(0);
+        }
+
+        return await UpdateService.DownloadAsync(githubUrl, targetPath, network, progress).ConfigureAwait(false);
+    }
+
+    public Task DownloadUpdateInstallerAsync(GitHubRelease release) =>
+        release.SetupUrl is { Length: > 0 } url ? StartNotificationDownloadAsync(url) : Task.CompletedTask;
 
     /// <summary>
     /// 在 UI 线程上执行并拿回返回值（通知集合只能 UI 线程碰）。

@@ -407,6 +407,7 @@ public sealed partial class SettingsPage : Page
         }
 
         RefreshVersionText();
+        RefreshMirrorChyanCdkState();
         RefreshExternalLogSection();
 
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
@@ -1292,6 +1293,44 @@ public sealed partial class SettingsPage : Page
         VersionDetailText.Text = detail;
     }
 
+    private void RefreshMirrorChyanCdkState(string? message = null)
+    {
+        var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
+        ClearMirrorChyanCdkButton.IsEnabled = configured;
+        MirrorChyanCdkState.Text = message ?? (configured
+            ? "已保存 CDK，正式版安装包会优先通过 Mirror 酱下载。"
+            : "CDK 选填。未填写时，安装包通过 GitHub 下载。");
+    }
+
+    private void OnSaveMirrorChyanCdk(object sender, RoutedEventArgs e)
+    {
+        var cdk = MirrorChyanCdkBox.Password;
+        if (string.IsNullOrWhiteSpace(cdk))
+        {
+            RefreshMirrorChyanCdkState("请输入 Mirror 酱 CDK。");
+            return;
+        }
+
+        if (!MirrorChyanUpdate.SaveCdk(cdk))
+        {
+            RefreshMirrorChyanCdkState("无法将 CDK 保存到 Windows 凭据管理器。");
+            return;
+        }
+
+        MirrorChyanCdkBox.Password = "";
+        RefreshMirrorChyanCdkState();
+    }
+
+    private void OnClearMirrorChyanCdk(object sender, RoutedEventArgs e)
+    {
+        MirrorChyanCdkBox.Password = "";
+        var cleared = MirrorChyanUpdate.ClearCdk();
+        RefreshMirrorChyanCdkState(cleared ? null : "无法从 Windows 凭据管理器清除 CDK。");
+    }
+
+    private void OnOpenMirrorChyan(object sender, RoutedEventArgs e) =>
+        UpdateService.OpenUrl(MirrorChyanUpdate.Website);
+
     /// <summary>
     /// 在更新渠道下拉项里找当前配置对应的下标（找不到就回到第一项 —— 正式版）。
     /// 与主题下拉同一套路：<c>SelectedIndex</c> 不依赖 <c>SelectedValue</c> 的绑定解析，最稳。
@@ -1662,6 +1701,8 @@ public sealed partial class SettingsPage : Page
         UpdateDownloadButton.Visibility = result.Latest is { } latest && latest.PageUrl.Length > 0
             ? Visibility.Visible
             : Visibility.Collapsed;
+        UpdateInstallerButton.Visibility = result is { Status: UpdateCheckStatus.UpdateAvailable,
+            Latest.SetupUrl.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
 
         UpdateResultBar.IsOpen = true;
 
@@ -1710,7 +1751,16 @@ public sealed partial class SettingsPage : Page
     {
         _latestRelease = null;
         UpdateResultBar.IsOpen = false;
+        UpdateInstallerButton.Visibility = Visibility.Collapsed;
         UpdateDownloadButton.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnDownloadUpdateInstaller(object sender, RoutedEventArgs e)
+    {
+        if (_latestRelease is { } release)
+        {
+            _ = VM.DownloadUpdateInstallerAsync(release);
+        }
     }
 
     /// <summary>
@@ -1727,8 +1777,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        // 优先给安装版直链；没有就给发布页（里面两个资产都在）
-        var target = release.SetupUrl ?? release.PageUrl;
+        var target = release.PageUrl;
         if (UpdateService.OpenUrl(target))
         {
             VM.AppendLog($"已在浏览器打开下载页：{target}");

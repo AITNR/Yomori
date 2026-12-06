@@ -1,0 +1,151 @@
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+namespace Yomori.Services;
+
+internal static class MirrorChyanUpdate
+{
+    private const string CredentialTarget = "Yomori/MirrorChyan/CDK";
+    private const string LatestUrl = "https://mirrorchyan.com/api/resources/Yomori/latest?current_version=&os=win&arch=x64&channel=stable&user_agent=yomori_desktop";
+    public const string Website = "https://mirrorchyan.com/?source=yomori_settings";
+
+    internal sealed record Release(string Version, string Notes, string? Url, string? Sha256);
+
+    public static string? ReadCdk() => RdpCredentialStore.ReadSecret(CredentialTarget);
+
+    public static bool SaveCdk(string value) =>
+        RdpCredentialStore.WriteSecret(CredentialTarget, "mirrorchyan-cdk", value.Trim());
+
+    public static bool ClearCdk()
+    {
+        RdpCredentialStore.DeleteSecret(CredentialTarget);
+        return string.IsNullOrEmpty(ReadCdk());
+    }
+
+    public static string InstallerName(string version) => $"Yomori-{version}-setup.exe";
+
+    public static string ReleasePage(string version) => $"{UpdateService.RepoUrl}/releases/tag/v{version}";
+
+    public static string InstallerUrl(string version) =>
+        $"{UpdateService.RepoUrl}/releases/download/v{version}/{InstallerName(version)}";
+
+    public static string? MatchInstallerVersion(string url, string fileName)
+    {
+        const string prefix = "Yomori-";
+        const string suffix = "-setup.exe";
+        if (!fileName.StartsWith(prefix, StringComparison.Ordinal)
+            || !fileName.EndsWith(suffix, StringComparison.Ordinal)
+            || fileName.Length <= prefix.Length + suffix.Length)
+        {
+            return null;
+        }
+
+        var version = fileName[prefix.Length..^suffix.Length];
+        return IsStableVersion(version) && url == InstallerUrl(version) ? version : null;
+    }
+
+    private static bool IsStableVersion(string version) =>
+        Version.TryParse(version, out var parsed)
+        && parsed.Build >= 0 && parsed.Revision < 0 && parsed.ToString(3) == version;
+
+    public static async Task<(Release? Release, string? Error)> QueryAsync(
+        UpdateNetworkSettings network, string? cdk, CancellationToken cancellationToken = default)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            var url = string.IsNullOrEmpty(cdk) ? LatestUrl : LatestUrl + "&cdk=" + Uri.EscapeDataString(cdk);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var response = await UpdateService.NetworkClient(network)
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token).ConfigureAwait(false);
+            using var data = await ReadJsonAsync(response, budget.Token).ConfigureAwait(false);
+            var root = data.RootElement;
+            var code = ReadErrorCode(root);
+            if (!response.IsSuccessStatusCode || code != 0)
+            {
+                return (null, DescribeError(code, (int)response.StatusCode));
+            }
+
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var release))
+            {
+                return (null, "Mirror 酱未返回版本信息。");
+            }
+
+            var version = ReadString(release, "version_name")?.Trim().TrimStart('v', 'V');
+            if (version is null || !IsStableVersion(version))
+            {
+                return (null, "Mirror 酱返回了无法识别的正式版版本号。");
+            }
+
+            if (string.IsNullOrEmpty(cdk))
+            {
+                return (new Release(version, ReadString(release, "release_note") ?? "", null, null), null);
+            }
+
+            var downloadUrl = ReadString(release, "url");
+            var sha256 = ReadString(release, "sha256");
+            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var downloadUri)
+                || downloadUri.Scheme != Uri.UriSchemeHttps || downloadUri.UserInfo.Length > 0
+                || sha256 is not { Length: 64 } || !sha256.All(Uri.IsHexDigit)
+                || ReadString(release, "update_type") != "full")
+            {
+                return (null, "Mirror 酱未返回可校验的完整安装包。");
+            }
+
+            return (new Release(version, "", downloadUrl, sha256), null);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return (null, "Mirror 酱查询超时。");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException)
+        {
+            return (null, "Mirror 酱暂时无法连接或响应格式异常。");
+        }
+    }
+
+    public static async Task<string> DescribeDownloadErrorAsync(
+        HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var data = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+            return DescribeError(ReadErrorCode(data.RootElement), (int)response.StatusCode);
+        }
+        catch (JsonException)
+        {
+            return DescribeError(null, (int)response.StatusCode);
+        }
+    }
+
+    private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string? ReadString(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property)
+        && property.ValueKind == JsonValueKind.String ? property.GetString() : null;
+
+    private static int? ReadErrorCode(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var code)
+        && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out var number) ? number : null;
+
+    private static string DescribeError(int? code, int status) => code switch
+    {
+        7001 => "Mirror 酱 CDK 已过期。",
+        7002 => "Mirror 酱 CDK 无效，请检查设置中的 CDK。",
+        7003 => "Mirror 酱 CDK 今日下载次数已达上限。",
+        7004 => "此 CDK 不适用于 Yomori。",
+        7005 => "Mirror 酱 CDK 已被封禁。",
+        8001 => "Mirror 酱暂无适用于当前平台的安装包。",
+        8002 or 8003 or 8004 => "Mirror 酱不支持当前更新平台或通道参数。",
+        8009 => "Mirror 酱流程测试 CDK 无法下载，请使用正式 CDK。",
+        _ => $"Mirror 酱请求失败（HTTP {status}，错误码 {code?.ToString() ?? "未知"}）。",
+    };
+}
