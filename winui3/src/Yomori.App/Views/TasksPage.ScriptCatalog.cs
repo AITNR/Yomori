@@ -239,10 +239,14 @@ public sealed partial class TasksPage
         ScriptPackageButton.IsEnabled = canManage;
         ScriptPackageButton.Content = task.HasScriptPath ? "检查更新" : "下载";
         var hasMirror = project.MirrorChyanRid.Length > 0;
+        ScriptMirrorChyanCheckBox.Visibility = hasMirror && !remote ? Visibility.Visible : Visibility.Collapsed;
+        ScriptMirrorChyanCheckBox.IsEnabled = canManage;
+        ScriptMirrorChyanCheckBox.IsChecked = VM.Config.PreferMirrorChyanForScripts;
+        var tryMirror = hasMirror && VM.Config.PreferMirrorChyanForScripts;
         ToolTipService.SetToolTip(ScriptPackageButton,
-            remote || !hasMirror && !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
+            remote || !tryMirror && !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
                 ? (task.HasScriptPath ? "打开项目页面查看版本" : "打开项目下载页")
-                : hasMirror ? "优先使用 Mirror 酱，不可用时按设置的代理访问上游" : null);
+                : tryMirror ? "优先使用 Mirror 酱，不可用时按设置的代理访问上游" : null);
         CancelScriptTransferButton.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
         ScriptTransferProgress.IsIndeterminate = _scriptTransferPercent <= 0;
@@ -387,6 +391,12 @@ public sealed partial class TasksPage
 
     private void OnManageScriptPackage(object sender, RoutedEventArgs e) => _ = TransferScriptAsync();
 
+    private void OnScriptMirrorChyanClick(object sender, RoutedEventArgs e)
+    {
+        VM.Config.PreferMirrorChyanForScripts = ScriptMirrorChyanCheckBox.IsChecked == true;
+        RefreshScriptSummary(VM.SelectedTask);
+    }
+
     private void OnCancelScriptTransfer(object sender, RoutedEventArgs e) => _scriptTransfer?.Cancel();
 
     private async Task TransferScriptAsync()
@@ -395,15 +405,16 @@ public sealed partial class TasksPage
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         var update = task.HasScriptPath;
-        var hasMirror = project.MirrorChyanRid.Length > 0;
-        var upstreamPage = ScriptPackageService.DownloadPage(project);
-        if (ScriptRunsOnRemoteHost(task) || !hasMirror && !update && ScriptPackageService.GetSource(project) is null)
+        var tryMirror = VM.Config.PreferMirrorChyanForScripts && project.MirrorChyanRid.Length > 0;
+        var remote = ScriptRunsOnRemoteHost(task);
+        var upstreamPage = ScriptPackageService.DownloadPage(project, allowMirrorPage: remote);
+        if (remote || !tryMirror && !update && ScriptPackageService.GetSource(project) is null)
         {
             OpenScriptDownloadPage(upstreamPage);
             return;
         }
 
-        var mirrorPage = hasMirror ? MirrorChyanUpdate.ScriptPage(project.MirrorChyanRid) : null;
+        var mirrorPage = tryMirror ? MirrorChyanUpdate.ScriptPage(project.MirrorChyanRid) : null;
         var page = mirrorPage ?? upstreamPage;
         var originalPath = task.ScriptPath;
         var channelId = task.ChannelId;
@@ -438,7 +449,7 @@ public sealed partial class TasksPage
 
             MirrorChyanUpdate.ScriptRelease? mirror = null;
             string? mirrorError = null;
-            if (hasMirror)
+            if (tryMirror)
             {
                 ReportScriptTransfer("正在查询 Mirror 酱版本…");
                 (mirror, mirrorError) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk: null, token);
@@ -462,7 +473,7 @@ public sealed partial class TasksPage
                 var availableVersion = mirror?.Version;
                 if (!viaMirror)
                 {
-                    if (hasMirror)
+                    if (tryMirror)
                     {
                         mirrorError ??= "Mirror 酱暂无此项目的发布包。";
                         VM.AppendLog($"[脚本] {project.Name} · {mirrorError} 正在查询上游。");

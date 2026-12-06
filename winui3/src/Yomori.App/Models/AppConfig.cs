@@ -43,6 +43,7 @@ public sealed class AppConfig : ObservableObject
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
     private string _updateChannel = UpdateChannels.Stable;
+    private bool _preferMirrorChyanForScripts;
     private string _updateCheckMode = UpdateCheckModes.Notify;
     private string _updateProxyMode = UpdateProxyModes.System;
     private string _updateProxyUrl = string.Empty;
@@ -216,6 +217,13 @@ public sealed class AppConfig : ObservableObject
     {
         get => _updateChannel;
         set => SetProperty(ref _updateChannel, value);
+    }
+
+    [JsonPropertyName("prefer_mirrorchyan_for_scripts")]
+    public bool PreferMirrorChyanForScripts
+    {
+        get => _preferMirrorChyanForScripts;
+        set => SetProperty(ref _preferMirrorChyanForScripts, value);
     }
 
     /// <summary>
@@ -474,6 +482,7 @@ public sealed class AppConfig : ObservableObject
         McpAllowControl = McpAllowControl,
         McpPort = McpPort,
         UpdateChannel = UpdateChannel,
+        PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,
         UpdateCheckMode = UpdateCheckMode,
         UpdateProxyMode = UpdateProxyMode,
         UpdateProxyUrl = UpdateProxyUrl,

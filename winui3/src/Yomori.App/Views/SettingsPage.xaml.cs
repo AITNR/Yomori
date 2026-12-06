@@ -1309,7 +1309,7 @@ public sealed partial class SettingsPage : Page
         var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
         ClearMirrorChyanCdkButton.IsEnabled = configured;
         MirrorChyanCdkState.Text = message ?? (configured
-            ? "已保存 CDK。程序安装包和支持的脚本包优先从 Mirror 酱下载，不可用时回退上游。"
+            ? "已保存 CDK。程序安装包以及勾选「通过 Mirror 酱」的脚本优先从镜像下载，不可用时回退上游。"
             : "CDK 选填。无需 CDK 即可查询 Mirror 酱版本；未填写时通过上游下载。");
     }
 

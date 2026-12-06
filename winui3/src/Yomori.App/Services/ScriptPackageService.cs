@@ -60,9 +60,9 @@ internal static class ScriptPackageService
         return parts.Length >= 2 ? $"{parts[0]}/{parts[1]}" : null;
     }
 
-    public static string DownloadPage(LaunchProject project)
+    public static string DownloadPage(LaunchProject project, bool allowMirrorPage)
     {
-        if (project.Id.Equals("okgi", StringComparison.OrdinalIgnoreCase))
+        if (allowMirrorPage && project.Id.Equals("okgi", StringComparison.OrdinalIgnoreCase))
         {
             return "https://mirrorchyan.com/zh/projects?rid=okgi";
         }
