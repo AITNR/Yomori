@@ -248,6 +248,7 @@ typedef struct
 	uint32_t gfx_heartbeat_ack_count;
 	ULONGLONG gfx_last_ack_tick;
 	volatile LONG gfx_hold_ack;
+	volatile LONG direct_suppressed;
 	int gfx_has_held_ack;
 	uint32_t gfx_held_ack_count;
 	uint32_t gfx_held_q_head;
@@ -1404,6 +1405,8 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 
 	if (!s || !cmd)
 		return ERROR_INTERNAL_ERROR;
+	if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
+		return CHANNEL_RC_OK;
 	EnterCriticalSection(&g_lock);
 	orig = s->orig_gfx_surface;
 	policy = s->decode_effective_policy;
@@ -1635,6 +1638,8 @@ static UINT ycn_gfx_start_frame(RdpgfxClientContext* ctx, const RDPGFX_START_FRA
 	pcRdpgfxStartFrame orig = NULL;
 	if (s)
 	{
+		if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
+			return CHANNEL_RC_OK;
 		EnterCriticalSection(&g_lock);
 		orig = s->orig_gfx_start;
 		LeaveCriticalSection(&g_lock);
@@ -1695,6 +1700,7 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 	BOOL hold = FALSE;
 	RDPGFX_FRAME_ACKNOWLEDGE_PDU ack;
 
+	BOOL skip_decode = FALSE;
 	memset(&ack, 0, sizeof(ack));
 	if (s)
 	{
@@ -1702,9 +1708,10 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		orig = s->orig_gfx_end;
 		send_ack = s->orig_gfx_frame_ack;
 		manual_ack = s->gfx_manual_ack;
+		skip_decode = (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0);
 		LeaveCriticalSection(&g_lock);
 	}
-	if (orig)
+	if (orig && !skip_decode)
 	{
 		__try
 		{
@@ -3580,6 +3587,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					UINT16 desktop_w = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 					UINT16 desktop_h = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 					RECTANGLE_16 full = { 0, 0, desktop_w, desktop_h };
+					RECTANGLE_16 tiny = { 0, 0, 1, 1 };
 					RdpgfxClientContext* gfx_ctx = NULL;
 					pcRdpgfxFrameAcknowledge orig_ack = NULL;
 					RDPGFX_FRAME_ACKNOWLEDGE_PDU held_pdu;
@@ -3588,36 +3596,50 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					EnterCriticalSection(&g_lock);
 					gfx_ctx = s->gfx;
 					orig_ack = s->orig_gfx_frame_ack;
-					if (!suppress_allow)
+					/* 零拥塞 + 客户端零解码（替代扣留 FrameAck）：
+					 * 实测在 NVIDIA Laptop GPU / 局部脏区场景下，扣留 FrameAck 把未确认窗口顶满 11/11
+					 * 会在 5~10 秒内触发 Windows RDPUDD 拥塞反压，将副会话 DWM 降频至 0~4 fps。
+					 * 改为永不扣留 ACK（held_q 恒为 0），叠加 1×1 裁剪区 + 客户端跳过编解码/EndPaint，
+					 * 既杜绝 RDPUDD 拥塞降频，又把主控与服务端 CPU 同时压至极低水平，且绝不发 SuppressOutput(0)。 */
+					InterlockedExchange(&s->gfx_hold_ack, 0);
+					InterlockedExchange(&s->direct_suppressed, suppress_allow ? 0 : 1);
+					if (s->gfx_has_held_ack)
 					{
-						InterlockedExchange(&s->gfx_hold_ack, 1);
-					}
-					else
-					{
-						InterlockedExchange(&s->gfx_hold_ack, 0);
-						if (s->gfx_has_held_ack)
-						{
-							held_pdu = s->gfx_held_ack_pdu;
-							s->gfx_has_held_ack = 0;
-							s->gfx_held_q_head = 0;
-							s->gfx_held_q_len = 0;
-							had_held = 1;
-						}
+						held_pdu = s->gfx_held_ack_pdu;
+						s->gfx_has_held_ack = 0;
+						s->gfx_held_q_head = 0;
+						s->gfx_held_q_len = 0;
+						had_held = 1;
 					}
 					LeaveCriticalSection(&g_lock);
 
-					if (gfx_ctx && orig_ack && suppress_allow)
+					if (gfx_ctx && orig_ack && had_held)
 					{
-						if (had_held)
-						{
-							EnterCriticalSection(&g_lock);
-							s->gfx_sent_ack_count++;
-							s->gfx_last_ack_tick = GetTickCount64();
-							LeaveCriticalSection(&g_lock);
-							(void)orig_ack(gfx_ctx, &held_pdu);
-						}
+						EnterCriticalSection(&g_lock);
+						s->gfx_sent_ack_count++;
+						s->gfx_last_ack_tick = GetTickCount64();
+						LeaveCriticalSection(&g_lock);
+						(void)orig_ack(gfx_ctx, &held_pdu);
+					}
+
+					ycn_gdi_set_session_paused(instance->context, suppress_allow ? FALSE : TRUE);
+
+					if (update && update->SuppressOutput)
+					{
+						BOOL sent = update->SuppressOutput(
+							instance->context,
+							1 /* ALLOW_DISPLAY_UPDATES */,
+							suppress_allow ? &full : &tiny);
+						WLog_INFO(TAG, "direct_gpu clip suppress: allow_full=%d sent=%d rect=%ux%u",
+						          suppress_allow, sent,
+						          suppress_allow ? desktop_w : 1u,
+						          suppress_allow ? desktop_h : 1u);
+					}
+					if (suppress_allow)
+					{
 						if (update && update->RefreshRect)
 							update->RefreshRect(instance->context, 1, &full);
+						InterlockedExchange(&s->dirty_force_full, 1);
 					}
 				}
 				if (have_m)
@@ -3827,6 +3849,7 @@ teardown:
 	s->gfx_heartbeat_ack_count = 0;
 	s->gfx_last_ack_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
+	InterlockedExchange(&s->direct_suppressed, 0);
 	s->gfx_has_held_ack = 0;
 	s->gfx_held_ack_count = 0;
 	s->gfx_held_q_head = 0;
@@ -3992,6 +4015,7 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->gfx_heartbeat_ack_count = 0;
 	s->gfx_last_ack_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
+	InterlockedExchange(&s->direct_suppressed, 0);
 	s->gfx_has_held_ack = 0;
 	s->gfx_held_ack_count = 0;
 	s->gfx_held_q_head = 0;
@@ -4264,7 +4288,10 @@ YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
 	if (s && s->instance && s->instance->context)
-		ycn_gdi_set_session_paused(s->instance->context, paused ? TRUE : FALSE);
+	{
+		BOOL effective_paused = (paused || InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0) ? TRUE : FALSE;
+		ycn_gdi_set_session_paused(s->instance->context, effective_paused);
+	}
 	LeaveCriticalSection(&g_lock);
 }
 

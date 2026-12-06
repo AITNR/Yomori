@@ -6790,7 +6790,7 @@ public sealed class MainViewModel : ObservableObject
             return false;
         }
 
-        var modeTag = useDirectGpu ? "direct_gpu（跨会话共享显存零拷贝 + 30s 单帧流控停帧）" : "embedded";
+        var modeTag = useDirectGpu ? "direct_gpu（跨会话共享显存零拷贝 + 零拥塞零解码）" : "embedded";
         AppendSurfaceLog(key, conn.RetryCount > 0
             ? $"黑屏自愈重试 #{conn.RetryCount}：请求 {normalized} @ {(width > 0 ? width : 1280) + 2 * conn.RetryCount}×{(height > 0 ? height : 720)}（宽 +{2 * conn.RetryCount} 强制会话刷新）"
             : $"正在连接 {normalized}（client_mode={modeTag}，音频={(RdpSettings.AudioEnabled ? "开" : "关")}）…");

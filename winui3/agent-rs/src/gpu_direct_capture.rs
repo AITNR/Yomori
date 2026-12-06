@@ -532,7 +532,10 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                 fps
             };
             fps_cap_bg.store(effective_fps, Ordering::Relaxed);
-            let frame_interval = if effective_fps == fps {
+            let frame_interval = if effective_fps >= 60 {
+                // 60fps 档直接由 WGC FrameArrived 跟随副会话 DWM VSync 1:1 驱动，避免额外 16ms 截断睡眠。
+                Duration::ZERO
+            } else if effective_fps == fps {
                 default_frame_interval
             } else {
                 Duration::from_millis((1000 / effective_fps) as u64)
