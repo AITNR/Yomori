@@ -91,7 +91,7 @@ public sealed class GitHubRelease
 }
 
 /// <summary>
-/// 「检查更新」：拿 GitHub Releases 和本机版本号比一比。
+/// 「检查更新」：优先用 Mirror 酱的版本与本机比较，镜像不可用时查 GitHub Releases。
 ///
 /// 为什么直接查 GitHub Releases 而不是另外搭一个版本接口：
 ///   程序本来就是从 GitHub 分发的（正式版由 release.yml 手动发 vX.Y.Z，测试版由 ci.yml
@@ -135,10 +135,6 @@ public static class UpdateService
 
     /// <summary>本机自编译标记（与 csproj 里 Version 的兜底值一致）。</summary>
     public const string LocalBuildMarker = "-dev.local";
-
-    /// <summary>默认网络设置（跟随系统代理）。界面上的「检查更新」按钮没传设置时用它。</summary>
-    public static readonly UpdateNetworkSettings DefaultNetwork =
-        new(UpdateProxyModes.System, string.Empty);
 
     /// <summary>
     /// 按「代理模式 + 地址」缓存 HttpClient。
@@ -426,14 +422,7 @@ public static class UpdateService
 
     /// <summary>
     /// 按给定通道查一次更新。**不抛异常** —— 失败也会变成一条 <see cref="UpdateCheckStatus.Failed"/> 结果，
-    /// 让调用方（界面）只有一个分支要写。
-    /// </summary>
-    public static Task<UpdateCheckResult> CheckAsync(string channel, CancellationToken cancellationToken = default)
-        => CheckAsync(channel, DefaultNetwork, cancellationToken);
-
-    /// <summary>
-    /// 带网络设置的重载：启动时自动检查与手动「检查更新」都走这里，
-    /// 代理模式由设置页决定（系统 / 自定义 / 不使用）。
+    /// 启动时自动检查与手动「检查更新」共用设置页的网络代理。
     /// </summary>
     public static async Task<UpdateCheckResult> CheckAsync(
         string channel,
@@ -442,26 +431,28 @@ public static class UpdateService
     {
         var normalized = UpdateChannels.Normalize(channel);
         var channelLabel = UpdateChannels.Label(normalized);
-        var githubTask = CheckGitHubAsync(normalized, network, cancellationToken);
-        var mirrorTask = MirrorChyanUpdate.QueryAsync(network, normalized, cdk: null, cancellationToken: cancellationToken);
-        await Task.WhenAll(githubTask, mirrorTask).ConfigureAwait(false);
-        var github = await githubTask.ConfigureAwait(false);
-        var (mirror, mirrorError) = await mirrorTask.ConfigureAwait(false);
-
-        if (mirror is null || (github.Latest is { Version.Length: > 0 } githubRelease
-            && CompareVersions(githubRelease.Version, mirror.Version) >= 0))
+        MirrorChyanUpdate.Release? mirror;
+        string? mirrorError;
+        try
         {
-            if (mirrorError is null)
-            {
-                return github;
-            }
+            (mirror, mirrorError) = await MirrorChyanUpdate.QueryAsync(network, normalized, cdk: null,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return Failed(channelLabel, "请求被取消", "检查更新已取消。");
+        }
 
+        if (mirror is null)
+        {
+            var github = await CheckGitHubAsync(normalized, network, cancellationToken).ConfigureAwait(false);
             return new UpdateCheckResult
             {
                 Status = github.Status,
                 Latest = github.Latest,
                 Message = github.Message,
-                LogLine = $"{github.LogLine} {mirrorError}",
+                LogLine = $"[更新检查] {mirrorError ?? $"Mirror 酱暂无{channelLabel}。"} 回退至 GitHub。 {github.LogLine}",
             };
         }
 
@@ -482,7 +473,7 @@ public static class UpdateService
                 UpdateCheckStatus.LocalBuild => $"当前为本机自编译版（{CurrentVersion}），最新{channelLabel}为 {mirror.Version}。",
                 _ => $"当前版本（{CurrentVersion}）比 Mirror 酱的{channelLabel} {mirror.Version} 更新。",
             },
-            LogLine = $"[更新检查 · Mirror 酱] 本机 {CurrentVersion}，远端 {mirror.Version}，{status}。 {github.LogLine}",
+            LogLine = $"[更新检查 · Mirror 酱 · {channelLabel}] 本机 {CurrentVersion}，远端 {mirror.Version}，{status}。",
             Latest = new GitHubRelease
             {
                 Tag = mirror.Tag,
