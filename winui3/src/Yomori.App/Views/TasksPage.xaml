@@ -1114,7 +1114,15 @@
                                  LostFocus="OnSubtaskEditorChanged"
                                  KeyDown="OnSubtaskEditorKeyDown" />
 
-                        <Grid ColumnSpacing="8">
+                        <ComboBox x:Name="SubtaskKindBox" Header="类型" HorizontalAlignment="Stretch"
+                                  SelectionChanged="OnSubtaskKindChanged">
+                            <ComboBoxItem Content="标注截图点击" />
+                            <ComboBoxItem Content="模板小图点击" />
+                            <ComboBoxItem Content="控件录制回放" />
+                            <ComboBoxItem Content="脚本" />
+                        </ComboBox>
+
+                        <Grid x:Name="SubtaskScriptPathRow" ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -1126,6 +1134,20 @@
                                     Click="OnBrowseSubtaskScript" />
                         </Grid>
 
+                        <StackPanel x:Name="SubtaskProfilePanel" Spacing="8" Visibility="Collapsed">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox Header="定位配置 JSON" Text="{Binding ProfilePath, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                         LostFocus="OnSubtaskEditorChanged" KeyDown="OnSubtaskEditorKeyDown" />
+                                <Button Grid.Column="1" Content="浏览" VerticalAlignment="Bottom"
+                                        Click="OnBrowseSubtaskProfile" />
+                            </Grid>
+                            <ContentControl x:Name="SubtaskImageEditorHost" HorizontalContentAlignment="Stretch" />
+                        </StackPanel>
+
                         <NumberBox x:Name="SubtaskDelayBox"
                                    Header="父任务开始后等待（秒）"
                                    Minimum="0" Maximum="3600"
@@ -1133,7 +1155,7 @@
                                    Value="{Binding DelaySeconds, Mode=TwoWay}"
                                    ValueChanged="OnSubtaskDelayChanged" />
 
-                        <TextBox Header="启动参数" Text="{Binding Args, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                        <TextBox x:Name="SubtaskArgsBox" Header="启动参数" Text="{Binding Args, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                  LostFocus="OnSubtaskEditorChanged"
                                  KeyDown="OnSubtaskEditorKeyDown" />
 

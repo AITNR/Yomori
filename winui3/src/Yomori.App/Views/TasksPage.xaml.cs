@@ -541,11 +541,13 @@ public sealed partial class TasksPage : Page
 
     private void BeginSubtaskEdit(TaskConfig parent, SubtaskConfig source, int index)
     {
+        SubtaskKindBox.SelectedIndex = -1;
         _editingSubtaskParent = parent;
         _editingSubtaskDraft = source.Clone();
         _editingSubtaskIndex = index;
 
         SubtaskFormHost.DataContext = _editingSubtaskDraft;
+        SubtaskKindBox.SelectedIndex = GetSubtaskKindIndex(source);
         SubtaskFormHost.Visibility = Visibility.Visible;
         FormHost.Visibility = Visibility.Collapsed;
         OwnerBar.Visibility = Visibility.Collapsed;
@@ -583,6 +585,7 @@ public sealed partial class TasksPage : Page
         _editingSubtaskParent = null;
         _editingSubtaskDraft = null;
         _editingSubtaskIndex = -1;
+        SubtaskImageEditorHost.Content = null;
         SubtaskFormHost.DataContext = null;
         SubtaskFormHost.Visibility = Visibility.Collapsed;
         BreadcrumbBar.Visibility = Visibility.Collapsed;
@@ -647,6 +650,70 @@ public sealed partial class TasksPage : Page
 
     private void OnSubtaskEditorToggled(object sender, RoutedEventArgs e) => CommitSubtaskEditor();
 
+    private static int GetSubtaskKindIndex(SubtaskConfig step) => step.Kind == SubtaskConfig.ScriptKind
+        ? 3
+        : step.Locator switch { "template" => 1, "uia" => 2, _ => 0 };
+
+    private void OnSubtaskKindChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_editingSubtaskDraft is not { } draft || SubtaskKindBox.SelectedIndex is < 0 or > 3)
+        {
+            return;
+        }
+
+        var index = SubtaskKindBox.SelectedIndex;
+        var isScript = index == 3;
+        SubtaskScriptPathRow.Visibility = isScript ? Visibility.Visible : Visibility.Collapsed;
+        SubtaskArgsBox.Visibility = SubtaskScriptPathRow.Visibility;
+        SubtaskProfilePanel.Visibility = isScript ? Visibility.Collapsed : Visibility.Visible;
+        SubtaskImageEditorHost.Visibility = index is 0 or 1 ? Visibility.Visible : Visibility.Collapsed;
+        SubtaskImageEditorHost.Content = null;
+        if (index is 0 or 1)
+        {
+            var editor = BuildGuiImageEditor(annotated: index == 0, applyProfile: (source, path) =>
+            {
+                if (!ReferenceEquals(_editingSubtaskDraft, draft)
+                    || !ReferenceEquals(SubtaskImageEditorHost.Content, source))
+                {
+                    return;
+                }
+
+                draft.ProfilePath = path;
+                CommitSubtaskEditor();
+            });
+            SubtaskImageEditorHost.Content = editor;
+        }
+
+        if (index != GetSubtaskKindIndex(draft))
+        {
+            draft.Kind = isScript ? SubtaskConfig.ScriptKind : SubtaskConfig.GuiClickKind;
+            if (!isScript)
+            {
+                draft.Locator = index switch { 1 => "template", 2 => "uia", _ => "annotated" };
+            }
+            CommitSubtaskEditor();
+        }
+    }
+
+    private async void OnBrowseSubtaskProfile(object sender, RoutedEventArgs e)
+    {
+        if (_editingSubtaskDraft is not { Kind: SubtaskConfig.GuiClickKind } draft)
+        {
+            return;
+        }
+
+        var locator = draft.Locator;
+        var path = await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
+        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft)
+            || draft.Kind != SubtaskConfig.GuiClickKind || draft.Locator != locator)
+        {
+            return;
+        }
+
+        draft.ProfilePath = path;
+        CommitSubtaskEditor();
+    }
+
     private async void OnBrowseSubtaskScript(object sender, RoutedEventArgs e)
     {
         if (_editingSubtaskDraft is not { } draft)
@@ -663,7 +730,8 @@ public sealed partial class TasksPage : Page
 
         // 选文件期间草稿可能已被关闭、或换成了另一条子任务：认准同一个对象再写。
         // 跨 await 直接读字段会把路径写到别的子任务上（也可能撞空引用）。
-        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft))
+        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft)
+            || draft.Kind != SubtaskConfig.ScriptKind)
         {
             return;
         }
@@ -1127,9 +1195,7 @@ public sealed partial class TasksPage : Page
     /// <summary>
     /// 把 UI 动作投递回主窗口的 UI 线程（fire-and-forget）。
     /// <para>WinUI 3 没有 SynchronizationContext：<c>await File.WriteAllTextAsync</c> 之类
-    /// 不捕获上下文的 await 之后续体会落到 ThreadPool，直接读 ComboBox.SelectedIndex
-    /// 会抛 COMException 0x8001010E，而 async void 事件处理器接不住 → 掀进程
-    /// （2026-12-02 现场栈：Selector.get_SelectedIndex ← BuildGuiImageEditor）。</para>
+    /// 不捕获上下文的 await 之后续体可能落到 ThreadPool，直接访问控件会抛 COMException 0x8001010E。</para>
     /// <para>队列已关（窗口退出中）时静默丢弃；UI 回调里万一抛异常也落盘吞掉，
     /// 绝不让 fire-and-forget 变成未观察异常。</para>
     /// </summary>
@@ -1182,9 +1248,16 @@ public sealed partial class TasksPage : Page
     private static Task RunOnUiThreadAsync(Action action) =>
         RunOnUiThreadAsync(() => { action(); return true; });
 
-    private static Expander BuildGuiImageEditor(ComboBox kind, TextBox profile, TextBlock feedback)
+    private static Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
     {
         var editor = new StackPanel { Spacing = 8 };
+        var expander = new Expander
+        {
+            Header = "从图片创建定位配置", Content = editor,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        };
+        var feedback = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var process = new TextBox { Header = "目标进程名", PlaceholderText = "例如 TRRAS.exe" };
         var title = new TextBox { Header = "窗口标题包含（可选）" };
         var help = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
@@ -1262,11 +1335,10 @@ public sealed partial class TasksPage : Page
 
         void Refresh()
         {
-            var annotated = kind.SelectedIndex == 0;
             help.Text = annotated
                 ? "选择只包含目标窗口的截图，直接在预览上点选目标位置；点不准就放大（滑块 / Ctrl+滚轮 / 1:1）再点。图上已经画好红圈时，点「识别红圈」会把已有标记吸附到圈心。"
                 : "选择裁剪好的按钮小图（应有明显纹理）。回放时在目标窗口内找图，未找到或结果有歧义时不点。";
-            rowActions.Visibility = rowMarks.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
+            rowMarks.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
             scan.Visibility = undo.Visibility = clear.Visibility = removeMark.Visibility = remove.Visibility = annotated ? Visibility.Visible : Visibility.Collapsed;
             rowZoom.Visibility = previewHost.Visibility = preview.Visibility = path is null ? Visibility.Collapsed : Visibility.Visible;
             removeMark.ItemsSource = Enumerable.Range(1, marks.Count).Select(i => $"标记 {i}").ToArray();
@@ -1298,7 +1370,6 @@ public sealed partial class TasksPage : Page
             }
         }
 
-        kind.SelectionChanged += (_, _) => Refresh();
         zoom.ValueChanged += (_, _) =>
         {
             zoomFactor = zoom.Value;
@@ -1380,7 +1451,7 @@ public sealed partial class TasksPage : Page
         };
         preview.PointerPressed += (_, e) =>
         {
-            if (busy || kind.SelectedIndex != 0 || path is null || preview.Width <= 0 || preview.Height <= 0) return;
+            if (busy || !annotated || path is null || preview.Width <= 0 || preview.Height <= 0) return;
             var point = e.GetCurrentPoint(preview);
             if (!point.Properties.IsLeftButtonPressed) return;
             var x = point.Position.X / preview.Width;
@@ -1454,16 +1525,14 @@ public sealed partial class TasksPage : Page
                 feedback.Text = "请填写目标进程名，不要填写路径。";
                 return;
             }
-            var annotated = kind.SelectedIndex == 0;
             if (annotated && marks.Count == 0) return;
-            var mode = kind.SelectedIndex;
             var windowTitle = title.Text.Trim();
             busy = true;
             Refresh();
             try
             {
                 var output = await DialogHelper.PickSaveFileAsync("gui-profile", ("定位配置", ".json"));
-                if (output is null || mode != kind.SelectedIndex) return;
+                if (output is null) return;
                 if (string.Equals(Path.GetFullPath(output), Path.GetFullPath(selected), StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(Path.GetExtension(output), ".json", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1476,28 +1545,18 @@ public sealed partial class TasksPage : Page
                 var payload = new { version = 2, window = new { process = target, titleContains = windowTitle }, imageSize = new { w = width, h = height }, steps };
                 await File.WriteAllTextAsync(output, System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
 
-                // WriteAllTextAsync 不捕获 UI 上下文 → 续体在 ThreadPool，
-                // 下面的 SelectedIndex / Text 必须投递回 UI 线程，否则 0x8001010E 掀进程。
                 DispatchToUi(() =>
                 {
-                    if (mode == kind.SelectedIndex)
-                    {
-                        profile.Text = output;
-                        feedback.Text = "定位配置已导出。请保存子任务；远程执行时，目标账户需要能读取配置和模板图。";
-                    }
+                    applyProfile(expander, output);
+                    feedback.Text = "定位配置已导出。远程执行时，目标账户需要能读取配置和模板图。";
                 });
             }
             catch (Exception ex) { DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}"); }
             finally { busy = false; DispatchToUi(Refresh); }
         };
-        foreach (var child in new UIElement[] { help, process, title, rowActions, rowMarks, rowSave, rowZoom, previewHost }) editor.Children.Add(child);
+        foreach (var child in new UIElement[] { help, process, title, rowActions, rowMarks, rowSave, rowZoom, previewHost, feedback }) editor.Children.Add(child);
         Refresh();
-        return new Expander
-        {
-            Header = "从图片创建定位配置", Content = editor,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-        };
+        return expander;
     }
 
     private void OnDeleteTask(object sender, RoutedEventArgs e)
@@ -2362,6 +2421,7 @@ public sealed partial class TasksPage : Page
         _editingSubtaskIndex = -1;
         if (SubtaskFormHost is not null)
         {
+            SubtaskImageEditorHost.Content = null;
             SubtaskFormHost.DataContext = null;
             SubtaskFormHost.Visibility = Visibility.Collapsed;
             BreadcrumbBar.Visibility = Visibility.Collapsed;
