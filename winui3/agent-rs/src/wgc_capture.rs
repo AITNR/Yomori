@@ -384,6 +384,7 @@ pub enum WgcCaptureStatus {
 
 /// WGC（Windows.Graphics.Capture）GPU 桌面采集器，支持 RDP 会话内运行。
 pub struct WgcCapturer {
+    hmon: isize,
     device: *mut c_void,
     context: *mut c_void,
     winrt_device: *mut c_void,
@@ -431,6 +432,11 @@ unsafe fn query_adapter_info(dxgi_dev: *mut c_void) -> (String, i64) {
     (name, luid)
 }
 
+/// 查询当前主显示器句柄（用于检测全屏/分辨率/显示拓扑切换）。
+pub fn query_primary_monitor() -> isize {
+    unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
 impl WgcCapturer {
     pub fn new(wake: Arc<(Mutex<u64>, Condvar)>) -> Result<Self, String> {
         let hr_ro = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
@@ -438,7 +444,7 @@ impl WgcCapturer {
             return Err(format!("RoInitialize 失败：0x{:08X}", hr_ro as u32));
         }
 
-        let hmon = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let hmon = query_primary_monitor();
         if hmon == 0 {
             return Err("MonitorFromPoint 未找到主显示器".to_string());
         }
@@ -696,6 +702,7 @@ impl WgcCapturer {
         }
 
         Ok(Self {
+            hmon,
             device,
             context,
             winrt_device,
@@ -719,6 +726,10 @@ impl WgcCapturer {
             last_gpu_format: 0,
             has_last_gpu_frame: false,
         })
+    }
+
+    pub fn bound_monitor(&self) -> isize {
+        self.hmon
     }
 
     pub fn adapter_name(&self) -> &str {

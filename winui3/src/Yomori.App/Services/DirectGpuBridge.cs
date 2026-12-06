@@ -26,10 +26,11 @@ public enum DirectTickOutcome
 
 public sealed class DirectGpuBridge : IDisposable
 {
-    private const int MinWarmupNonBlackSamples = 8;
+    private const int MinWarmupNonBlackSamples = 2;
+    private const long RdpWarmupGraceMs = 1500;
     private const long NonBlackRecheckIntervalMs = 300;
-    private const long WgcResetMinIntervalMs = 800;
-    private const int MaxStaleWgcResets = 4;
+    private const long WgcResetMinIntervalMs = 1500;
+    private const int MaxStaleWgcResets = 8;
     private const long HeartbeatStaleMs = 5000;
 
     private readonly string _channelSlug;
@@ -52,6 +53,7 @@ public sealed class DirectGpuBridge : IDisposable
     private bool _waitingAgentLogged;
     private bool _fatal;
     private bool _fatalStatusLogged;
+    private long _firstRdpFrameTickMs;
     private long _nextAttemptTick;
     private long _lastNonBlackCheckTickMs;
     private long _lastWgcResetTickMs;
@@ -161,6 +163,10 @@ public sealed class DirectGpuBridge : IDisposable
         if (_disposed != 0) return;
         // 切页新建 RdpD3DRenderer 时，EnsureBoundOnUi 会触发 gpu_direct_rebind 并从显存末帧缓存立刻补绘 1 帧。
         Volatile.Write(ref _lastSeq, 0);
+        lock (_gate)
+        {
+            _wgcResetCount = 0;
+        }
     }
 
     private void SyncConsumerControl()
@@ -241,9 +247,24 @@ public sealed class DirectGpuBridge : IDisposable
         string? sid;
         lock (_gate)
         {
-            if (!_agentStarted && rdpFrameSeq < 1)
+            if (!_agentStarted)
             {
-                return;
+                if (rdpFrameSeq < 1)
+                {
+                    return;
+                }
+                var nowTick = Environment.TickCount64;
+                if (_firstRdpFrameTickMs == 0)
+                {
+                    _firstRdpFrameTickMs = nowTick;
+                    return;
+                }
+                // 先让原生 RDP 画面稳定展示 RdpWarmupGraceMs（1.5s），再通知代理启动 WGC，
+                // 避开冷登录瞬间 Winlogon / 锁屏切换窗口。
+                if (nowTick - _firstRdpFrameTickMs < RdpWarmupGraceMs)
+                {
+                    return;
+                }
             }
             ctrl = EnsureControlBlockLocked();
             if (ctrl is null) return;
@@ -440,6 +461,12 @@ public sealed class DirectGpuBridge : IDisposable
         var ctrl = _ctrl;
         if (ctrl is null || !ctrl.ProducerOnline)
         {
+            if (_warmupVerified || Volatile.Read(ref _suppressed))
+            {
+                _warmupVerified = false;
+                Volatile.Write(ref _lastSeq, 0);
+                ReleaseSuppressIfActive("显存代理离线");
+            }
             return DirectTickOutcome.UseRdp;
         }
 
@@ -464,12 +491,22 @@ public sealed class DirectGpuBridge : IDisposable
         var hbMs = ctrl.HeartbeatMs;
         if (hbMs > 0 && nowMs - hbMs > HeartbeatStaleMs)
         {
+            _warmupVerified = false;
+            Volatile.Write(ref _lastSeq, 0);
             ReleaseSuppressIfActive("显存代理心跳超时");
             return DirectTickOutcome.UseRdp;
         }
 
         if (!ctrl.IsGpuSharedActive)
         {
+            // 代理端在锁屏 / UAC / 全屏切换或 WGC 重建期间会主动清零 FLAG_GPU_SHARED_ACTIVE，
+            // 主控立即解除静默并重置预热状态，无缝退回原生 RDP 画面，绝不黑屏。
+            if (_warmupVerified || Volatile.Read(ref _suppressed))
+            {
+                _warmupVerified = false;
+                Volatile.Write(ref _lastSeq, 0);
+                ReleaseSuppressIfActive("副会话切换桌面或重建采集");
+            }
             return DirectTickOutcome.UseRdp;
         }
 
@@ -479,7 +516,8 @@ public sealed class DirectGpuBridge : IDisposable
             return DirectTickOutcome.UseRdp;
         }
 
-        // 预热校验阶段：未采到真实非黑显存帧前，绝不接管 SwapChain，继续让 RdpView 绘制底层真实 RDP 画面！
+        // 预热校验阶段：未采到真实非黑显存帧并确认真正 Present 上屏前，绝不接管 SwapChain，
+        // 也绝不静默 RDP，继续让 RdpView 绘制底层真实 RDP 画面！
         if (!_warmupVerified)
         {
             var nowTick = Environment.TickCount64;
@@ -496,13 +534,15 @@ public sealed class DirectGpuBridge : IDisposable
                 return DirectTickOutcome.UseRdp;
             }
 
-            _warmupVerified = true;
-            if (renderer.TryPresentFromSharedTexture(out _))
+            if (!renderer.TryPresentFromSharedTexture(out _, allowKey0Fallback: true))
             {
-                Volatile.Write(ref _lastSeq, pubSeq);
-                presented = true;
-                _presentedCount++;
+                return DirectTickOutcome.UseRdp;
             }
+
+            _warmupVerified = true;
+            Volatile.Write(ref _lastSeq, pubSeq);
+            presented = true;
+            _presentedCount++;
             if (!Volatile.Read(ref _suppressed) && EffectiveSuppressAllowed)
             {
                 if (_client.SetSuppressOutput(true))
@@ -510,10 +550,10 @@ public sealed class DirectGpuBridge : IDisposable
                     Volatile.Write(ref _suppressed, true);
                     renderer.ReleaseDirtyFrameTexture();
                     renderer.ReleaseStaging();
-                    _log?.Invoke($"[direct-gpu] 纯显存直传预热校验通过（seq={pubSeq}，非黑采样={nonBlack}/16，WGC 自愈重建={_wgcResetCount} 次），已无感接管画面并启用零拥塞零解码静默。");
+                    _log?.Invoke($"[direct-gpu] 纯显存直传预热校验通过（seq={pubSeq}，非黑采样={nonBlack}/16，WGC 自愈重建={_wgcResetCount} 次），首帧已上屏并启用零拥塞零解码静默。");
                 }
             }
-            return presented ? DirectTickOutcome.NewFrame : DirectTickOutcome.UseRdp;
+            return DirectTickOutcome.NewFrame;
         }
 
         if (!forceLatest && pubSeq == Volatile.Read(ref _lastSeq))
@@ -521,7 +561,7 @@ public sealed class DirectGpuBridge : IDisposable
             return DirectTickOutcome.KeepLastFrame;
         }
 
-        if (renderer.TryPresentFromSharedTexture(out var skippedBusy))
+        if (renderer.TryPresentFromSharedTexture(out var skippedBusy, allowKey0Fallback: forceLatest))
         {
             Volatile.Write(ref _lastSeq, pubSeq);
             presented = true;

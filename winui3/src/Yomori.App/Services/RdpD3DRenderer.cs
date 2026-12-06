@@ -499,16 +499,18 @@ namespace Yomori.Services
 
         /// <summary>
         /// 显存零拷贝直出：直接从跨会话共享纹理 CopyResource 到 SwapChain BackBuffer 并 DoNotWait Present。
+        /// 当 <paramref name="allowKey0Fallback"/> 为 true（首次预热接管或切页强制补绘静止桌面）且 key=1 超时时，
+        /// 允许以 key=0 读取当前已发布纹理并原样归还 key=0，避免静止桌面卡在黑屏。
         /// </summary>
-        public bool TryPresentFromSharedTexture(out bool skippedBusy)
+        public bool TryPresentFromSharedTexture(out bool skippedBusy, bool allowKey0Fallback = false)
         {
             lock (_gate)
             {
-                return TryPresentFromSharedTextureLocked(out skippedBusy);
+                return TryPresentFromSharedTextureLocked(out skippedBusy, allowKey0Fallback);
             }
         }
 
-        private unsafe bool TryPresentFromSharedTextureLocked(out bool skippedBusy)
+        private unsafe bool TryPresentFromSharedTextureLocked(out bool skippedBusy, bool allowKey0Fallback)
         {
             skippedBusy = false;
             if (!Initialized || _sharedTexture is null || _sharedMutex is null || _backBuffer is null || _context is null)
@@ -523,6 +525,10 @@ namespace Yomori.Services
                 var releaseSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)vtbl[9];
                 // 给 GPU 命令队列（尤其 NVIDIA Laptop 异步队列）留 2ms 同步余量，避免 0ms 瞬时 WAIT_TIMEOUT 掉帧。
                 var hrAcq = acquireSync(mutexPtr, 1, 2);
+                if (hrAcq == WaitTimeoutHr && allowKey0Fallback)
+                {
+                    hrAcq = acquireSync(mutexPtr, 0, 2);
+                }
                 if (hrAcq == WaitTimeoutHr)
                 {
                     skippedBusy = true;

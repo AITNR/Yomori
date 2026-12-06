@@ -126,8 +126,8 @@ namespace Yomori.Views
         /// <summary><see cref="_pendingFirstFrame"/> 的重试次数（抓帧失败时的退避上限）。</summary>
         private int _pendingFirstFrameTries;
 
-        /// <summary>首帧重试上限：约 10 秒（16ms 一拍）。超过就停手，避免会话已断时空转 P/Invoke。</summary>
-        private const int PendingFirstFrameMaxTries = 600;
+        /// <summary>首帧重试上限：约 20 秒（8ms 一拍），覆盖冷登录 Winlogon 与代理首次拉起。超过就停手，避免会话已断时空转 P/Invoke。</summary>
+        private const int PendingFirstFrameMaxTries = 2500;
 
         /// <summary>
         /// 「画面已结束」兜底覆盖层是否正在显示。
@@ -993,17 +993,23 @@ namespace Yomori.Views
             UpdateFpsOverlay(now, client);
 
             // 跨会话共享显存直传（direct_gpu）：WGC → DXGI 命名共享纹理 → SwapChainPanel 零拷贝呈现；
-            // 预热期未通过或未就绪时返回 UseRdp，自然回落下方原生 RDP 帧渲染，消除首次连接黑屏。
+            // 仅在 RDP 已出首帧或共享显存通道已激活时才为 direct_gpu 建渲染器，避免连接前挂出黑屏 SwapChainPanel
+            // 或提前误伤下方 TryPresentDirty 路径；预热期未通过时返回 UseRdp，自然回落原生 RDP 帧渲染。
             if (client.DirectBridge is DirectGpuBridge gpuBridge)
             {
-                if (_renderer is null && !_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && gpuBridge.Width > 0 && gpuBridge.Height > 0)
+                var rdpFrameSeq = System.Threading.Volatile.Read(ref _frameSeq);
+                if (_renderer is null
+                    && !_d3dFailed
+                    && !RdpD3DRenderer.ShouldUseSoftware
+                    && (rdpFrameSeq >= 1 || gpuBridge.IsGpuActive)
+                    && gpuBridge.Width > 0
+                    && gpuBridge.Height > 0)
                 {
                     EnsureRendererOnUi(gpuBridge.Width, gpuBridge.Height);
                 }
 
                 if (_renderer is { Initialized: true } activeRenderer)
                 {
-                    var rdpFrameSeq = System.Threading.Volatile.Read(ref _frameSeq);
                     var gpuOutcome = gpuBridge.Tick(activeRenderer, rdpFrameSeq, out var gpuPresented, forceLatest: _pendingFirstFrame);
                     if (gpuOutcome == DirectTickOutcome.KeepLastFrame)
                     {
@@ -1018,6 +1024,10 @@ namespace Yomori.Views
                         _pendingFirstFrame = false;
                         FramesRendered++;
                         ClearEndingOverlay();
+                        if (PartOverlay.Visibility == Visibility.Visible && client.State == Yomori.Models.RdpClientState.Connected)
+                        {
+                            ShowOverlay(string.Empty, progress: false, hide: true);
+                        }
                         return;
                     }
                 }

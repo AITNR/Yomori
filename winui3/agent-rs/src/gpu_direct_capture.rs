@@ -10,8 +10,7 @@
 //   4. 切页重建 SwapChain 时支持 `rebind_shared_texture` 原地换绑新纹理，并立刻从 VRAM 末帧缓存补绘 1 帧。
 
 use crate::desktop::now_ms;
-use crate::wgc_capture::{WgcCaptureStatus, WgcCapturer};
-#[cfg(test)]
+use crate::wgc_capture::{query_primary_monitor, WgcCaptureStatus, WgcCapturer};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -40,6 +39,26 @@ const FILE_MAP_READ_WRITE: u32 = FILE_MAP_READ | FILE_MAP_WRITE;
 const PAGE_READWRITE: u32 = 0x04;
 #[cfg(test)]
 const INVALID_HANDLE_VALUE: isize = -1;
+
+const DESKTOP_READOBJECTS: u32 = 0x0001;
+const UOI_NAME: i32 = 2;
+const DESKTOP_SETTLE_DELAY: Duration = Duration::from_millis(500);
+const SHELL_WAIT_MAX: Duration = Duration::from_secs(6);
+const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+    fn CloseDesktop(h_desktop: isize) -> i32;
+    fn GetUserObjectInformationW(
+        h_obj: isize,
+        n_index: i32,
+        pv_info: *mut c_void,
+        n_length: u32,
+        lpn_length_needed: *mut u32,
+    ) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -92,6 +111,110 @@ const _: () = assert!(std::mem::size_of::<DirectGpuControlHeader>() == GPU_CTRL_
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 查询当前活跃输入桌面名（如 `"Default"`）。
+/// 处于锁屏 / Winlogon / UAC 安全桌面或会话尚未激活时，普通用户进程调用 `OpenInputDesktop`
+/// 会返回 0（如 ERROR_ACCESS_DENIED），此处返回 `None`，避免 WGC 绑到锁屏/黑屏桌面。
+pub fn query_input_desktop_name() -> Option<String> {
+    let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if hdesk == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            &mut needed,
+        )
+    };
+    unsafe {
+        CloseDesktop(hdesk);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..nul]))
+}
+
+pub fn is_default_input_desktop() -> bool {
+    matches!(query_input_desktop_name(), Some(name) if name.eq_ignore_ascii_case("Default"))
+}
+
+pub fn has_desktop_shell() -> bool {
+    let class_name = to_wide("Shell_TrayWnd");
+    unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) != 0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopReadiness {
+    WaitingDesktop,
+    WaitingShell,
+    Settling,
+    Ready,
+}
+
+impl DesktopReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingDesktop => "waiting_desktop",
+            Self::WaitingShell => "waiting_shell",
+            Self::Settling => "settling",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// 交互桌面就绪门控状态机：
+/// 1. 严格等待输入桌面切换为 `"Default"` 且主显示器存在（彻底跳过锁屏 / Winlogon / UAC）；
+/// 2. 等待 Explorer 桌面外壳（`Shell_TrayWnd`）就绪，最多等待 `SHELL_WAIT_MAX`（兼容精简无外壳会话）；
+/// 3. 就绪后再稳定 `DESKTOP_SETTLE_DELAY`（500ms）避开登录淡入/全屏切换瞬态，才允许初始化 WGC。
+pub struct DesktopReadyGate {
+    default_since: Option<Instant>,
+    ready_since: Option<Instant>,
+}
+
+impl DesktopReadyGate {
+    pub fn new() -> Self {
+        Self {
+            default_since: None,
+            ready_since: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.default_since = None;
+        self.ready_since = None;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        now: Instant,
+        is_default_desktop: bool,
+        has_shell: bool,
+        has_monitor: bool,
+    ) -> DesktopReadiness {
+        if !is_default_desktop || !has_monitor {
+            self.reset();
+            return DesktopReadiness::WaitingDesktop;
+        }
+        let default_since = *self.default_since.get_or_insert(now);
+        let shell_ready = has_shell || now.saturating_duration_since(default_since) >= SHELL_WAIT_MAX;
+        if !shell_ready {
+            self.ready_since = None;
+            return DesktopReadiness::WaitingShell;
+        }
+        let ready_since = *self.ready_since.get_or_insert(now);
+        if now.saturating_duration_since(ready_since) < DESKTOP_SETTLE_DELAY {
+            return DesktopReadiness::Settling;
+        }
+        DesktopReadiness::Ready
+    }
 }
 
 pub struct DirectGpuControlBlock {
@@ -265,12 +388,14 @@ struct ActiveGpuPublisher {
     frames: Arc<AtomicU64>,
     paused_ticks: Arc<AtomicU64>,
     wgc_retries: Arc<AtomicU64>,
+    desktop_switches: Arc<AtomicU64>,
     is_paused: Arc<AtomicBool>,
     current_fps_cap: Arc<AtomicU32>,
     adapter_name: Arc<Mutex<String>>,
     adapter_luid: Arc<AtomicU64>,
     gpu_shared_active: Arc<AtomicBool>,
     fatal_error: Arc<AtomicBool>,
+    desktop_state: Arc<Mutex<String>>,
     last_error: Arc<Mutex<String>>,
     rebind: Arc<RebindChannel>,
     worker: Option<JoinHandle<()>>,
@@ -349,12 +474,14 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
     let frames = Arc::new(AtomicU64::new(0));
     let paused_ticks = Arc::new(AtomicU64::new(0));
     let wgc_retries = Arc::new(AtomicU64::new(0));
+    let desktop_switches = Arc::new(AtomicU64::new(0));
     let is_paused = Arc::new(AtomicBool::new(false));
     let current_fps_cap = Arc::new(AtomicU32::new(fps));
     let adapter_name = Arc::new(Mutex::new(String::new()));
     let adapter_luid = Arc::new(AtomicU64::new(0));
     let gpu_shared_active = Arc::new(AtomicBool::new(false));
     let fatal_error = Arc::new(AtomicBool::new(false));
+    let desktop_state = Arc::new(Mutex::new("waiting_desktop".to_string()));
     let last_error = Arc::new(Mutex::new(String::new()));
     let shared_tex_name = Arc::new(Mutex::new(initial_tex_name.clone()));
     let rebind = Arc::new(RebindChannel::new());
@@ -364,12 +491,14 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
     let frames_bg = Arc::clone(&frames);
     let paused_ticks_bg = Arc::clone(&paused_ticks);
     let wgc_retries_bg = Arc::clone(&wgc_retries);
+    let desktop_switches_bg = Arc::clone(&desktop_switches);
     let is_paused_bg = Arc::clone(&is_paused);
     let fps_cap_bg = Arc::clone(&current_fps_cap);
     let adapter_name_bg = Arc::clone(&adapter_name);
     let adapter_luid_bg = Arc::clone(&adapter_luid);
     let gpu_shared_bg = Arc::clone(&gpu_shared_active);
     let fatal_bg = Arc::clone(&fatal_error);
+    let desktop_state_bg = Arc::clone(&desktop_state);
     let err_bg = Arc::clone(&last_error);
     let tex_name_bg = Arc::clone(&shared_tex_name);
     let rebind_bg = Arc::clone(&rebind);
@@ -381,6 +510,8 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
         let mut wgc: Option<WgcCapturer> = None;
         let mut wgc_attempts: u32 = 0;
         let mut wgc_retry_after = Instant::now();
+        let mut desktop_gate = DesktopReadyGate::new();
+        let mut last_desktop_check = Instant::now() - DESKTOP_POLL_INTERVAL;
         let mut last_hb = Instant::now();
         let mut seen_wake_gen: u64 = 0;
         let mut current_tex_name = initial_tex_name;
@@ -429,13 +560,17 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                             }
                         }
                         GpuCmd::ResetWgc => {
-                            // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍立即重建并重挂当前共享纹理。
+                            // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
                             wgc = None;
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             fatal_bg.store(false, Ordering::Relaxed);
                             wgc_attempts = 0;
                             wgc_retry_after = Instant::now();
+                            desktop_gate.reset();
                             ctrl.set_producer_flags(0);
+                            if let Ok(mut ds) = desktop_state_bg.lock() {
+                                *ds = "resetting_wgc".to_string();
+                            }
                             if let Ok(mut e) = err_bg.lock() {
                                 e.clear();
                             }
@@ -447,8 +582,58 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                 }
             }
 
-            // 2. 初始化 WGC 并挂载跨会话显存纹理（绝不降级 DD/GDI；瞬态冷启报错自动重试 WGC）。
+            // 1.5 运行期监测桌面切换（锁屏 / Winlogon / UAC）与主显示器句柄变更（全屏模式/显示拓扑切换）：
+            // 一旦离开 "Default" 桌面或 HMONITOR 变更，主动释放旧 WGC 并清零 FLAG_GPU_SHARED_ACTIVE，
+            // 让主控立即解除静默切回原生 RDP 显示；待交互桌面恢复并稳定后自动重建 WGC。
+            if let Some(ref capturer) = wgc {
+                if last_desktop_check.elapsed() >= DESKTOP_POLL_INTERVAL {
+                    last_desktop_check = Instant::now();
+                    let default_desktop = is_default_input_desktop();
+                    let cur_mon = query_primary_monitor();
+                    if !default_desktop {
+                        wgc = None;
+                        gpu_shared_bg.store(false, Ordering::Relaxed);
+                        wgc_attempts = 0;
+                        desktop_gate.reset();
+                        desktop_switches_bg.fetch_add(1, Ordering::Relaxed);
+                        ctrl.set_producer_flags(0);
+                        if let Ok(mut ds) = desktop_state_bg.lock() {
+                            *ds = "waiting_desktop".to_string();
+                        }
+                    } else if cur_mon != 0 && cur_mon != capturer.bound_monitor() {
+                        wgc = None;
+                        gpu_shared_bg.store(false, Ordering::Relaxed);
+                        wgc_attempts = 0;
+                        desktop_gate.reset();
+                        desktop_switches_bg.fetch_add(1, Ordering::Relaxed);
+                        ctrl.set_producer_flags(0);
+                        if let Ok(mut ds) = desktop_state_bg.lock() {
+                            *ds = "rebuilding_monitor_changed".to_string();
+                        }
+                    }
+                }
+            }
+
+            // 2. 检测到真实交互桌面（"Default" + 桌面外壳稳定 500ms）后，再初始化 WGC 并挂载跨会话显存纹理；
+            //    处于锁屏 / Winlogon / UAC 时绝不创建 WGC、不消耗冷启重试额度，让主控继续展示原生 RDP 画面。
             if wgc.is_none() && !fatal_bg.load(Ordering::Relaxed) && Instant::now() >= wgc_retry_after {
+                let readiness = desktop_gate.evaluate(
+                    Instant::now(),
+                    is_default_input_desktop(),
+                    has_desktop_shell(),
+                    query_primary_monitor() != 0,
+                );
+                if readiness != DesktopReadiness::Ready {
+                    if let Ok(mut ds) = desktop_state_bg.lock() {
+                        *ds = readiness.as_str().to_string();
+                    }
+                    if last_hb.elapsed() >= Duration::from_millis(450) {
+                        ctrl.write_heartbeat();
+                        last_hb = Instant::now();
+                    }
+                    let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, Duration::from_millis(100));
+                    continue;
+                }
                 match WgcCapturer::new(Arc::clone(&wake_bg)) {
                     Ok(mut inst) => {
                         if let Ok(mut an) = adapter_name_bg.lock() {
@@ -459,10 +644,14 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                             Ok(_) => {
                                 gpu_shared_bg.store(true, Ordering::Relaxed);
                                 fatal_bg.store(false, Ordering::Relaxed);
+                                if let Ok(mut ds) = desktop_state_bg.lock() {
+                                    *ds = "capturing".to_string();
+                                }
                                 if let Ok(mut e) = err_bg.lock() {
                                     e.clear();
                                 }
                                 ctrl.set_online(true, FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                last_desktop_check = Instant::now();
                                 wgc = Some(inst);
                             }
                             Err(err) => {
@@ -568,7 +757,12 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                             if let Ok(mut e) = err_bg.lock() {
                                 *e = err;
                             }
+                            if let Ok(mut ds) = desktop_state_bg.lock() {
+                                *ds = "rebuilding_after_error".to_string();
+                            }
                             wgc = None;
+                            wgc_attempts = 0;
+                            desktop_gate.reset();
                             wgc_retry_after = Instant::now() + Duration::from_secs(1);
                             ctrl.set_producer_flags(0);
                             continue;
@@ -596,12 +790,14 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
             frames,
             paused_ticks,
             wgc_retries,
+            desktop_switches,
             is_paused,
             current_fps_cap,
             adapter_name,
             adapter_luid,
             gpu_shared_active,
             fatal_error,
+            desktop_state,
             last_error,
             rebind,
             worker: Some(worker),
@@ -676,6 +872,7 @@ pub fn publisher_status_json() -> String {
     };
     let adapter = p.adapter_name.lock().map(|g| g.clone()).unwrap_or_default();
     let tex = p.shared_tex_name.lock().map(|g| g.clone()).unwrap_or_default();
+    let desktop_state = p.desktop_state.lock().map(|g| g.clone()).unwrap_or_default();
     let err = p.last_error.lock().map(|g| g.clone()).unwrap_or_default();
     serde_json::json!({
         "active": true,
@@ -687,6 +884,8 @@ pub fn publisher_status_json() -> String {
         "paused": p.is_paused.load(Ordering::Relaxed),
         "fpsCap": p.current_fps_cap.load(Ordering::Relaxed),
         "wgcRetries": p.wgc_retries.load(Ordering::Relaxed),
+        "desktopSwitches": p.desktop_switches.load(Ordering::Relaxed),
+        "desktopState": desktop_state,
         "adapter": adapter,
         "adapterLuid": p.adapter_luid.load(Ordering::Relaxed) as i64,
         "gpuShared": p.gpu_shared_active.load(Ordering::Relaxed),
@@ -734,5 +933,62 @@ mod tests {
         let (c, t) = parse_start_payload("Global\\Ctrl|Global\\Tex_g1").unwrap();
         assert_eq!(c, "Global\\Ctrl");
         assert_eq!(t, "Global\\Tex_g1");
+    }
+
+    #[test]
+    fn desktop_ready_gate_waits_for_default_shell_and_settle() {
+        let mut gate = DesktopReadyGate::new();
+        let t0 = Instant::now();
+
+        // 锁屏 / Winlogon 阶段：始终等待桌面
+        assert_eq!(gate.evaluate(t0, false, false, true), DesktopReadiness::WaitingDesktop);
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(2), false, true, true),
+            DesktopReadiness::WaitingDesktop
+        );
+
+        // 刚切入 Default 桌面但 Explorer 外壳尚未就绪：等待外壳
+        let t_def = t0 + Duration::from_secs(3);
+        assert_eq!(gate.evaluate(t_def, true, false, true), DesktopReadiness::WaitingShell);
+
+        // 外壳出现后进入 500ms 稳定期，满 500ms 才允许启动 WGC
+        let t_shell = t_def + Duration::from_millis(800);
+        assert_eq!(gate.evaluate(t_shell, true, true, true), DesktopReadiness::Settling);
+        assert_eq!(
+            gate.evaluate(t_shell + Duration::from_millis(499), true, true, true),
+            DesktopReadiness::Settling
+        );
+        assert_eq!(
+            gate.evaluate(t_shell + DESKTOP_SETTLE_DELAY, true, true, true),
+            DesktopReadiness::Ready
+        );
+
+        // 中途切去锁屏/UAC 必须重置状态机，回来后重新走稳定期
+        let t_lock = t_shell + Duration::from_secs(2);
+        assert_eq!(gate.evaluate(t_lock, false, true, true), DesktopReadiness::WaitingDesktop);
+        let t_back = t_lock + Duration::from_secs(1);
+        assert_eq!(gate.evaluate(t_back, true, true, true), DesktopReadiness::Settling);
+        assert_eq!(
+            gate.evaluate(t_back + DESKTOP_SETTLE_DELAY, true, true, true),
+            DesktopReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn desktop_ready_gate_allows_shellless_after_fallback_timeout() {
+        let mut gate = DesktopReadyGate::new();
+        let t0 = Instant::now();
+        assert_eq!(gate.evaluate(t0, true, false, true), DesktopReadiness::WaitingShell);
+        assert_eq!(
+            gate.evaluate(t0 + SHELL_WAIT_MAX - Duration::from_millis(10), true, false, true),
+            DesktopReadiness::WaitingShell
+        );
+        // 超过 SHELL_WAIT_MAX（6s）仍无 Explorer 外壳时，允许经 500ms 稳定期后继续
+        let t_fb = t0 + SHELL_WAIT_MAX;
+        assert_eq!(gate.evaluate(t_fb, true, false, true), DesktopReadiness::Settling);
+        assert_eq!(
+            gate.evaluate(t_fb + DESKTOP_SETTLE_DELAY, true, false, true),
+            DesktopReadiness::Ready
+        );
     }
 }
