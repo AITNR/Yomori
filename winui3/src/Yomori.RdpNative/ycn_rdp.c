@@ -167,6 +167,7 @@ typedef struct
 	 * 置 pending_sync=1 让事件循环线程下一拍发 TS_SYNCHRONIZE（跨线程直发同 send_* 禁忌）。*/
 	uint32_t sync_flags;
 	int pending_sync;
+	int pending_suppress;       /* -1 = 无待发，0 = 启用 FrameAck 流控停帧，1 = 恢复推流 */
 
 	/* 连接参数副本（connect 时深拷贝，C# 侧内存随时可释放） */
 	char host[256];
@@ -207,6 +208,7 @@ typedef struct
 	int gfx_progressive_null;      /* gfx->codecs->progressive 是否为 NULL：1 = NULL（GFX 帧处理会崩的嫌疑点） */
 
 	/* GFX hook 必须按会话保存；进程级函数指针会在多会话间串线。 */
+	RdpgfxClientContext* gfx;
 	pcRdpgfxSurfaceCommand orig_gfx_surface;
 	pcRdpgfxResetGraphics orig_gfx_reset;
 	pcRdpgfxStartFrame orig_gfx_start;
@@ -231,6 +233,27 @@ typedef struct
 	char avc444_direct_fallback[160]; /* g_lock protected */
 	pcRdpgfxCapsConfirm orig_gfx_caps_confirm;
 	pcRdpgfxCapsAdvertise orig_gfx_caps_advertise;
+	pcRdpgfxOnOpen orig_gfx_on_open;
+	pcRdpgfxFrameAcknowledge orig_gfx_frame_ack;
+	/* direct_gpu 方案 B（[MS-RDPEGFX] 手动 FrameAck 流控停帧 + 30s 单帧滑动窗口保活）：
+	 * 仅在 use_gfx == 2 时挂接 OnOpen 接管自动 FrameAck；常规 embedded / AVC444 模式完全不触碰。
+	 * Windows 11 RDPUDD 连续约 65s 收不到 FrameAck 会将副会话 DWM 限频至 0.2fps；
+	 * 每 30s 仅弹出并 ACK 队列最老的 1 帧，兼顾零降频卡死与零 11 帧突发。 */
+#define YCN_GFX_HELD_QUEUE_CAP 32
+#define YCN_GFX_HEARTBEAT_INTERVAL_MS 30000ULL
+	int gfx_on_open_called;
+	int gfx_manual_ack;
+	uint32_t gfx_total_frames_decoded;
+	uint32_t gfx_sent_ack_count;
+	uint32_t gfx_heartbeat_ack_count;
+	ULONGLONG gfx_last_ack_tick;
+	volatile LONG gfx_hold_ack;
+	int gfx_has_held_ack;
+	uint32_t gfx_held_ack_count;
+	uint32_t gfx_held_q_head;
+	uint32_t gfx_held_q_len;
+	RDPGFX_FRAME_ACKNOWLEDGE_PDU gfx_held_ack_queue[YCN_GFX_HELD_QUEUE_CAP];
+	RDPGFX_FRAME_ACKNOWLEDGE_PDU gfx_held_ack_pdu;
 
 	/* 本次会话实际下发的 GFX/AVC 设置与服务器 CAPSCONFIRM 结果。 */
 	uint32_t gfx_cfg_support_pipeline;
@@ -1633,15 +1656,52 @@ static UINT ycn_gfx_start_frame(RdpgfxClientContext* ctx, const RDPGFX_START_FRA
 	return rc;
 }
 
+static UINT ycn_gfx_on_open(RdpgfxClientContext* ctx, BOOL* do_caps_advertise, BOOL* do_frame_acks)
+{
+	UINT rc = CHANNEL_RC_OK;
+	YcnSession* s = ycn_find_session_for_gfx(ctx);
+	pcRdpgfxOnOpen orig = NULL;
+	int manual_ack = 0;
+
+	if (s)
+	{
+		EnterCriticalSection(&g_lock);
+		orig = s->orig_gfx_on_open;
+		s->gfx_on_open_called = 1;
+		if (s->use_gfx == 2)
+		{
+			s->gfx_manual_ack = 1;
+			manual_ack = 1;
+		}
+		LeaveCriticalSection(&g_lock);
+	}
+	if (orig)
+		rc = orig(ctx, do_caps_advertise, do_frame_acks);
+	if (manual_ack && do_frame_acks)
+	{
+		/* 关闭 FreeRDP 内置自动 FrameAck，改由 ycn_gfx_end_frame 按 gfx_hold_ack 决定回发或入队扣留。 */
+		*do_frame_acks = FALSE;
+	}
+	return rc;
+}
+
 static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_PDU* pdu)
 {
 	UINT rc = CHANNEL_RC_OK;
 	YcnSession* s = ycn_find_session_for_gfx(ctx);
 	pcRdpgfxEndFrame orig = NULL;
+	pcRdpgfxFrameAcknowledge send_ack = NULL;
+	int manual_ack = 0;
+	BOOL hold = FALSE;
+	RDPGFX_FRAME_ACKNOWLEDGE_PDU ack;
+
+	memset(&ack, 0, sizeof(ack));
 	if (s)
 	{
 		EnterCriticalSection(&g_lock);
 		orig = s->orig_gfx_end;
+		send_ack = s->orig_gfx_frame_ack;
+		manual_ack = s->gfx_manual_ack;
 		LeaveCriticalSection(&g_lock);
 	}
 	if (orig)
@@ -1666,6 +1726,39 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		else
 			ycn_avc444_fallback(s, ctx, FALSE, "GFX EndFrame failed");
 		LeaveCriticalSection(&ctx->mux);
+	}
+	if (s && manual_ack && pdu)
+	{
+		EnterCriticalSection(&g_lock);
+		s->gfx_total_frames_decoded++;
+		ack.queueDepth = QUEUE_DEPTH_UNAVAILABLE;
+		ack.frameId = pdu->frameId;
+		ack.totalFramesDecoded = s->gfx_total_frames_decoded;
+		hold = (InterlockedCompareExchange(&s->gfx_hold_ack, 0, 0) != 0);
+		if (hold)
+		{
+			s->gfx_held_ack_pdu = ack;
+			s->gfx_has_held_ack = 1;
+			s->gfx_held_ack_count++;
+			if (s->gfx_held_q_len >= YCN_GFX_HELD_QUEUE_CAP)
+			{
+				s->gfx_held_q_head = (s->gfx_held_q_head + 1) % YCN_GFX_HELD_QUEUE_CAP;
+				s->gfx_held_q_len--;
+			}
+			s->gfx_held_ack_queue[(s->gfx_held_q_head + s->gfx_held_q_len) % YCN_GFX_HELD_QUEUE_CAP] = ack;
+			s->gfx_held_q_len++;
+		}
+		else
+		{
+			s->gfx_sent_ack_count++;
+			s->gfx_last_ack_tick = GetTickCount64();
+		}
+		LeaveCriticalSection(&g_lock);
+
+		if (!hold && send_ack)
+		{
+			(void)send_ack(ctx, &ack);
+		}
 	}
 	return rc;
 }
@@ -2938,14 +3031,24 @@ static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs*
 				s->orig_gfx_end = gfx->EndFrame;
 				if ((s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT) && !s->avc444_gpu)
 					s->avc444_gpu = ycn_avc444_gpu_new();
+				s->gfx = gfx;
 				s->orig_gfx_caps_confirm = gfx->CapsConfirm;
 				s->orig_gfx_caps_advertise = gfx->CapsAdvertise;
+				if (s->use_gfx == 2)
+				{
+					s->orig_gfx_on_open = gfx->OnOpen;
+					s->orig_gfx_frame_ack = gfx->FrameAcknowledge;
+				}
 				LeaveCriticalSection(&g_lock);
 
 				gfx->SurfaceCommand = ycn_gfx_surface_command;
 				gfx->ResetGraphics = ycn_gfx_reset_graphics;
 				gfx->StartFrame = ycn_gfx_start_frame;
 				gfx->EndFrame = ycn_gfx_end_frame;
+				if (s->use_gfx == 2)
+				{
+					gfx->OnOpen = ycn_gfx_on_open;
+				}
 				if (s->avc444_gpu)
 				{
 #define YCN_AVC444_HOOK(member, original, hook) s->original = gfx->member; gfx->member = hook
@@ -3435,6 +3538,8 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				int have_k = 0;
 				uint32_t sync_flags = 0;
 				int have_sync = 0;
+				int have_suppress = 0;
+				int suppress_allow = 1;
 				EnterCriticalSection(&g_lock);
 				if (s->mouse_head != s->mouse_tail)
 				{
@@ -3454,6 +3559,12 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					s->pending_sync = 0;
 					have_sync = 1;
 				}
+				if (s->pending_suppress >= 0)
+				{
+					suppress_allow = s->pending_suppress;
+					s->pending_suppress = -1;
+					have_suppress = 1;
+				}
 				LeaveCriticalSection(&g_lock);
 				/* 同步必须排在键事件**之前**：它是服务器解释后续扫描码的基准，
 				 * 反过来（先按 NumLock 再同步）会让本拍按键仍按旧锁状态解释。 */
@@ -3461,6 +3572,53 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				{
 					BOOL sent = freerdp_input_send_synchronize_event(instance->context->input, sync_flags);
 					WLog_DBG(TAG, "input drain: keyboard sync sent=%d flags=0x%08X", sent, sync_flags);
+				}
+				if (have_suppress)
+				{
+					rdpUpdate* update = instance->context->update;
+					rdpSettings* settings = instance->context->settings;
+					UINT16 desktop_w = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+					UINT16 desktop_h = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+					RECTANGLE_16 full = { 0, 0, desktop_w, desktop_h };
+					RdpgfxClientContext* gfx_ctx = NULL;
+					pcRdpgfxFrameAcknowledge orig_ack = NULL;
+					RDPGFX_FRAME_ACKNOWLEDGE_PDU held_pdu;
+					int had_held = 0;
+
+					EnterCriticalSection(&g_lock);
+					gfx_ctx = s->gfx;
+					orig_ack = s->orig_gfx_frame_ack;
+					if (!suppress_allow)
+					{
+						InterlockedExchange(&s->gfx_hold_ack, 1);
+					}
+					else
+					{
+						InterlockedExchange(&s->gfx_hold_ack, 0);
+						if (s->gfx_has_held_ack)
+						{
+							held_pdu = s->gfx_held_ack_pdu;
+							s->gfx_has_held_ack = 0;
+							s->gfx_held_q_head = 0;
+							s->gfx_held_q_len = 0;
+							had_held = 1;
+						}
+					}
+					LeaveCriticalSection(&g_lock);
+
+					if (gfx_ctx && orig_ack && suppress_allow)
+					{
+						if (had_held)
+						{
+							EnterCriticalSection(&g_lock);
+							s->gfx_sent_ack_count++;
+							s->gfx_last_ack_tick = GetTickCount64();
+							LeaveCriticalSection(&g_lock);
+							(void)orig_ack(gfx_ctx, &held_pdu);
+						}
+						if (update && update->RefreshRect)
+							update->RefreshRect(instance->context, 1, &full);
+					}
 				}
 				if (have_m)
 				{
@@ -3475,7 +3633,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					freerdp_input_send_keyboard_event_ex(instance->context->input,
 					                                     k.down ? TRUE : FALSE, TRUE, rdp_scancode);
 				}
-				if (!have_m && !have_k && !have_sync)
+				if (!have_m && !have_k && !have_sync && !have_suppress)
 					break;
 			}
 
@@ -3493,6 +3651,49 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			 * 所以每拍（500ms）试一次；device 被换掉时也会重挂（函数内部判指针）。
 			 * 必须在**本线程**调 —— 这是 RDP 线程，FreeRDP 结构只在这里安全访问。 */
 			(void)ycn_rdpsnd_hook(s);
+
+			/* direct_gpu 30 秒单帧滑动窗口保活心跳（仅在 use_gfx == 2 且 hold_ack != 0 时激活）：
+			 * 实测 Windows 11 RDPUDD 在持续游戏负载下连续 ~65 秒零 FrameAck 会把 DWM 合成降频到 ~0.2fps；
+			 * 每 30 秒仅弹出并 ACK 队列最老的 1 帧，窗口只前滑 1 帧（避免累积 ACK 诱发 11 帧突发）。 */
+			{
+				RdpgfxClientContext* hb_gfx = NULL;
+				pcRdpgfxFrameAcknowledge hb_send = NULL;
+				RDPGFX_FRAME_ACKNOWLEDGE_PDU hb_pdu;
+				int do_hb = 0;
+				ULONGLONG now_tick = GetTickCount64();
+
+				EnterCriticalSection(&g_lock);
+				if (s->gfx_manual_ack &&
+				    InterlockedCompareExchange(&s->gfx_hold_ack, 0, 0) != 0 &&
+				    s->gfx_has_held_ack &&
+				    s->gfx && s->orig_gfx_frame_ack &&
+				    now_tick - s->gfx_last_ack_tick >= YCN_GFX_HEARTBEAT_INTERVAL_MS)
+				{
+					hb_gfx = s->gfx;
+					hb_send = s->orig_gfx_frame_ack;
+					if (s->gfx_held_q_len > 0)
+					{
+						hb_pdu = s->gfx_held_ack_queue[s->gfx_held_q_head];
+						s->gfx_held_q_head = (s->gfx_held_q_head + 1) % YCN_GFX_HELD_QUEUE_CAP;
+						s->gfx_held_q_len--;
+						s->gfx_has_held_ack = (s->gfx_held_q_len > 0) ? 1 : 0;
+					}
+					else
+					{
+						hb_pdu = s->gfx_held_ack_pdu;
+						s->gfx_has_held_ack = 0;
+					}
+					s->gfx_last_ack_tick = now_tick;
+					s->gfx_sent_ack_count++;
+					s->gfx_heartbeat_ack_count++;
+					do_hb = 1;
+				}
+				LeaveCriticalSection(&g_lock);
+				if (do_hb && hb_gfx && hb_send)
+				{
+					(void)hb_send(hb_gfx, &hb_pdu);
+				}
+			}
 
 			/* 重连已有会话时，服务器按 RDP 协议假设「客户端仍持有屏幕缓存」，
 			 * 不主动重推桌面帧 —— 恢复瞬间最多一帧（常为纯黑），之后画面永远静止（M5 黑屏根因）。
@@ -3615,6 +3816,21 @@ teardown:
 	s->key_head = s->key_tail = 0;
 	s->sync_flags = 0;
 	s->pending_sync = 0;
+	s->pending_suppress = -1;
+	s->gfx = NULL;
+	s->orig_gfx_on_open = NULL;
+	s->orig_gfx_frame_ack = NULL;
+	s->gfx_on_open_called = 0;
+	s->gfx_manual_ack = 0;
+	s->gfx_total_frames_decoded = 0;
+	s->gfx_sent_ack_count = 0;
+	s->gfx_heartbeat_ack_count = 0;
+	s->gfx_last_ack_tick = GetTickCount64();
+	InterlockedExchange(&s->gfx_hold_ack, 0);
+	s->gfx_has_held_ack = 0;
+	s->gfx_held_ack_count = 0;
+	s->gfx_held_q_head = 0;
+	s->gfx_held_q_len = 0;
 	InterlockedExchange(&s->state, YCN_STATE_IDLE);
 	s->used = 0;
 	InterlockedIncrement(&g_total_released);
@@ -3660,9 +3876,9 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	if (requested_decode_policy > YCN_DECODE_POLICY_LEGACY && probe->ready &&
 	    ((probe->capabilities & YCN_DECODE_CAP_AVC) != 0) && params->use_gfx)
 		effective_decode_policy = requested_decode_policy;
-	/* p.use_gfx 优先：GFX 关闭时 AVC 无承载通道，明确退回 non-AVC，
-	 * 不留下一个永远 pending 的伪 AVC 会话语义。 */
-	if (!params->use_gfx)
+	/* p.use_gfx==0（关闭 GFX）或 p.use_gfx==2（direct_gpu 轻量无 AVC 管线）均强制 non-AVC，
+	 * 不留下一个永远 pending 的伪 AVC 会话语义，也不初始化 AVC444 硬解直显。 */
+	if (!params->use_gfx || params->use_gfx == 2)
 		effective_decode_policy = YCN_DECODE_POLICY_LEGACY;
 
 	EnterCriticalSection(&g_lock);
@@ -3765,6 +3981,21 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->key_tail = 0;
 	s->sync_flags = 0;
 	s->pending_sync = 0;
+	s->pending_suppress = -1;
+	s->gfx = NULL;
+	s->orig_gfx_on_open = NULL;
+	s->orig_gfx_frame_ack = NULL;
+	s->gfx_on_open_called = 0;
+	s->gfx_manual_ack = 0;
+	s->gfx_total_frames_decoded = 0;
+	s->gfx_sent_ack_count = 0;
+	s->gfx_heartbeat_ack_count = 0;
+	s->gfx_last_ack_tick = GetTickCount64();
+	InterlockedExchange(&s->gfx_hold_ack, 0);
+	s->gfx_has_held_ack = 0;
+	s->gfx_held_ack_count = 0;
+	s->gfx_held_q_head = 0;
+	s->gfx_held_q_len = 0;
 
 	instance = freerdp_new();
 	if (!instance)
@@ -4224,6 +4455,26 @@ YCN_API int ycn_rdp_send_keyboard_sync(int session, uint32_t flags)
 	}
 	s->sync_flags = flags;
 	s->pending_sync = 1;
+	LeaveCriticalSection(&g_lock);
+	return YCN_OK;
+}
+
+YCN_API int ycn_rdp_suppress_output(int session, int allow)
+{
+	YcnSession* s;
+	EnterCriticalSection(&g_lock);
+	s = find_session(session);
+	if (!s)
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_SESSION_NOT_FOUND;
+	}
+	if (InterlockedCompareExchange(&s->state, 0, 0) != YCN_STATE_RUNNING)
+	{
+		LeaveCriticalSection(&g_lock);
+		return YCN_ERR_NOT_CONNECTED;
+	}
+	s->pending_suppress = allow ? 1 : 0;
 	LeaveCriticalSection(&g_lock);
 	return YCN_OK;
 }
@@ -4904,7 +5155,7 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 		            "clipped_rects:%llu overflow_events:%llu bad_capacity:%llu missing:%llu] "
 		            "snapshot=[dirty:%llu full:%llu fallback:%llu merged:%llu] "
 			"dirty_api=[copy_ok:%llu copy_fail:%llu empty:%llu boxes:%llu full:%llu box_n:%llu box_max:%llu B:%llu ack_ok:%llu ack_fail:%llu attach_fail:%llu detach_fail:%llu fail_natt:%llu fail_stale:%llu fail_seq:%llu fail_nconn:%llu fail_inval:%llu fail_nomem:%llu fail_nsess:%llu fail_other:%llu] "
-		            "names=[%.31s]]",
+		            "open_ack=%d manual_ack=%d hold_ack=%ld sent_acks=%u held_acks=%u held_q=%u hb_acks=%u names=[%.31s]]",
 		            (unsigned long long)s->endpaint_memcpy_count,
 		            (unsigned long long)s->endpaint_memcpy_bytes,
 		            ycn_ticks_to_ms(s->endpaint_memcpy_ticks),
@@ -4964,6 +5215,13 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 			(unsigned long long)s->dirty_stats.reason[YCN_DIRTY_REASON_NO_MEMORY],
 			(unsigned long long)s->dirty_stats.reason[YCN_DIRTY_REASON_SESSION_NOT_FOUND],
 			(unsigned long long)s->dirty_stats.reason[YCN_DIRTY_REASON_OTHER],
+		            s->gfx_on_open_called,
+		            s->gfx_manual_ack,
+		            (long)InterlockedCompareExchange(&s->gfx_hold_ack, 0, 0),
+		            (unsigned)s->gfx_sent_ack_count,
+		            (unsigned)s->gfx_held_ack_count,
+		            (unsigned)s->gfx_held_q_len,
+		            (unsigned)s->gfx_heartbeat_ack_count,
 		            s->dvc_names);
 		strncat_s(buf, buflen, perf, _TRUNCATE);
 	}

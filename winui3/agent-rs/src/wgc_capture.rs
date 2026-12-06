@@ -1,0 +1,1092 @@
+// Windows.Graphics.Capture（WGC）GPU 跨会话采集后端（零外部 crate 依赖）。
+//
+// 设计动机：
+//   1. 实机已验证 Windows 在非 Console 的 RDP 副会话中拒绝 IDXGIOutput1::DuplicateOutput（0x80070005）；
+//   2. WGC（IGraphicsCaptureItemInterop::CreateForMonitor + Direct3D11CaptureFramePool::CreateFreeThreaded）
+//      是微软官方支持在 RDP 会话内运行的 GPU 合成帧采集 API，且通过 FrameArrived 事件驱动：
+//      - 静止桌面：不触发回调，工作线程在 Condvar 上休眠，CPU 接近 0.00%；
+//      - 高动态 3D 游戏：DWM 在 GPU 侧直接出帧，省去 GDI BitBlt 的 CPU 合成回读开销。
+//   3. 全部 COM/WinRT IID 与 vtable 索引均已对照 Windows 10.0.26100.0 SDK 头文件核实。
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+const RO_INIT_MULTITHREADED: u32 = 1;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
+const D3D_DRIVER_TYPE_WARP: u32 = 5;
+const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
+const D3D11_SDK_VERSION: u32 = 7;
+const DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM: i32 = 87;
+const DXGI_SHARED_RESOURCE_READ: u32 = 0x8000_0000;
+const DXGI_SHARED_RESOURCE_WRITE: u32 = 1;
+const WAIT_TIMEOUT_HR: i32 = 0x0000_0102;
+
+const S_OK: i32 = 0;
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+// IUnknown: 00000000-0000-0000-C000-000000000046
+const IID_IUNKNOWN: Guid = Guid {
+    d1: 0x0000_0000,
+    d2: 0x0000,
+    d3: 0x0000,
+    d4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+// IAgileObject: 94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90
+const IID_IAGILE_OBJECT: Guid = Guid {
+    d1: 0x94ea_2b94,
+    d2: 0xe9cc,
+    d3: 0x49e0,
+    d4: [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90],
+};
+// IDXGIDevice: 54EC77FA-1377-44E6-8C32-88FD5F44C84C
+const IID_IDXGIDEVICE: Guid = Guid {
+    d1: 0x54ec_77fa,
+    d2: 0x1377,
+    d3: 0x44e6,
+    d4: [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+};
+// ID3D11Texture2D: 6F15AAF2-D208-4E89-9AB4-489535D34F9C
+const IID_ID3D11TEXTURE2D: Guid = Guid {
+    d1: 0x6f15_aaf2,
+    d2: 0xd208,
+    d3: 0x4e89,
+    d4: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c],
+};
+// ID3D11Device1: A04BFB29-08EF-43D6-A49C-A9BDBDCBE686
+const IID_ID3D11DEVICE1: Guid = Guid {
+    d1: 0xa04b_fb29,
+    d2: 0x08ef,
+    d3: 0x43d6,
+    d4: [0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86],
+};
+// IDXGIKeyedMutex: 9D8E1289-D7B3-465F-8126-250E349AF85D
+const IID_IDXGIKEYEDMUTEX: Guid = Guid {
+    d1: 0x9d8e_1289,
+    d2: 0xd7b3,
+    d3: 0x465f,
+    d4: [0x81, 0x26, 0x25, 0x0e, 0x34, 0x9a, 0xf8, 0x5d],
+};
+// IDirect3DDevice: A37624AB-8D5F-4650-9D3E-9EAE3D9BC670
+const IID_IDIRECT3D_DEVICE: Guid = Guid {
+    d1: 0xa376_24ab,
+    d2: 0x8d5f,
+    d3: 0x4650,
+    d4: [0x9d, 0x3e, 0x9e, 0xae, 0x3d, 0x9b, 0xc6, 0x70],
+};
+// IDirect3DDxgiInterfaceAccess: A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1
+const IID_IDIRECT3D_DXGI_INTERFACE_ACCESS: Guid = Guid {
+    d1: 0xa9b3_d012,
+    d2: 0x3df2,
+    d3: 0x4ee3,
+    d4: [0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1],
+};
+// IGraphicsCaptureItemInterop: 3628E81B-3CAC-4C60-B7F4-23CE0E0C3356
+const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: Guid = Guid {
+    d1: 0x3628_e81b,
+    d2: 0x3cac,
+    d3: 0x4c60,
+    d4: [0xb7, 0xf4, 0x23, 0xce, 0x0e, 0x0c, 0x33, 0x56],
+};
+// IGraphicsCaptureItem: 79C3F95B-31F7-4EC2-A464-632EF5D30760
+const IID_IGRAPHICS_CAPTURE_ITEM: Guid = Guid {
+    d1: 0x79c3_f95b,
+    d2: 0x31f7,
+    d3: 0x4ec2,
+    d4: [0xa4, 0x64, 0x63, 0x2e, 0xf5, 0xd3, 0x07, 0x60],
+};
+// IDirect3D11CaptureFramePoolStatics2: 589B103F-6BBC-5DF5-A991-02E28B3B66D5
+const IID_IDIRECT3D11_CAPTURE_FRAME_POOL_STATICS2: Guid = Guid {
+    d1: 0x589b_103f,
+    d2: 0x6bbc,
+    d3: 0x5df5,
+    d4: [0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5],
+};
+// IGraphicsCaptureSession2: 2C39AE40-7D2E-5044-804E-8B6799D4CF9E
+const IID_IGRAPHICS_CAPTURE_SESSION2: Guid = Guid {
+    d1: 0x2c39_ae40,
+    d2: 0x7d2e,
+    d3: 0x5044,
+    d4: [0x80, 0x4e, 0x8b, 0x67, 0x99, 0xd4, 0xcf, 0x9e],
+};
+// IGraphicsCaptureSession3: F2CDD966-22AE-5EA1-9596-3A289344C3BE
+const IID_IGRAPHICS_CAPTURE_SESSION3: Guid = Guid {
+    d1: 0xf2cd_d966,
+    d2: 0x22ae,
+    d3: 0x5ea1,
+    d4: [0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe],
+};
+// IClosable: 30D5A829-7FA4-4026-83BB-D75BAE4EA99E
+const IID_ICLOSABLE: Guid = Guid {
+    d1: 0x30d5_a829,
+    d2: 0x7fa4,
+    d3: 0x4026,
+    d4: [0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e],
+};
+// ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*>: 51A947F7-79CF-5A3E-A3A5-1289CFA6DFE8
+const IID_FRAME_ARRIVED_HANDLER: Guid = Guid {
+    d1: 0x51a9_47f7,
+    d2: 0x79cf,
+    d3: 0x5a3e,
+    d4: [0xa3, 0xa5, 0x12, 0x89, 0xcf, 0xa6, 0xdf, 0xe8],
+};
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct SizeInt32 {
+    width: i32,
+    height: i32,
+}
+
+#[repr(C)]
+struct HStringHeader {
+    reserved: [usize; 3], // 24 bytes on x64 (matches hstring.h)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct DxgiSampleDesc {
+    count: u32,
+    quality: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct D3d11Texture2dDesc {
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_size: u32,
+    format: u32,
+    sample_desc: DxgiSampleDesc,
+    usage: u32,
+    bind_flags: u32,
+    cpu_access_flags: u32,
+    misc_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct DxgiLuid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DxgiAdapterDesc {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    adapter_luid: DxgiLuid,
+}
+
+const _: () = assert!(std::mem::size_of::<DxgiAdapterDesc>() == 304);
+
+#[link(name = "runtimeobject")]
+unsafe extern "system" {
+    fn RoInitialize(init_type: u32) -> i32;
+    fn RoGetActivationFactory(activatable_class_id: isize, iid: *const Guid, factory: *mut *mut c_void) -> i32;
+    fn WindowsCreateStringReference(
+        source_string: *const u16,
+        length: u32,
+        hstring_header: *mut HStringHeader,
+        string: *mut isize,
+    ) -> i32;
+}
+
+#[link(name = "d3d11")]
+unsafe extern "system" {
+    fn D3D11CreateDevice(
+        p_adapter: *mut c_void,
+        driver_type: u32,
+        software: isize,
+        flags: u32,
+        p_feature_levels: *const u32,
+        feature_levels: u32,
+        sdk_version: u32,
+        pp_device: *mut *mut c_void,
+        p_feature_level: *mut u32,
+        pp_immediate_context: *mut *mut c_void,
+    ) -> i32;
+    fn CreateDirect3D11DeviceFromDXGIDevice(dxgi_device: *mut c_void, graphics_device: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+}
+
+unsafe fn com_vtbl(obj: *mut c_void) -> *const usize {
+    *(obj as *const *const usize)
+}
+
+unsafe fn com_release(obj: *mut c_void) {
+    if !obj.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*com_vtbl(obj).add(2));
+        let _ = f(obj);
+    }
+}
+
+unsafe fn com_qi(obj: *mut c_void, iid: &Guid) -> Result<*mut c_void, i32> {
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*com_vtbl(obj).add(0));
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = f(obj, iid, &mut out);
+    if hr >= 0 && !out.is_null() {
+        Ok(out)
+    } else {
+        Err(hr)
+    }
+}
+
+unsafe fn com_close_and_release(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    if let Ok(closable) = com_qi(obj, &IID_ICLOSABLE) {
+        let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+            std::mem::transmute(*com_vtbl(closable).add(6));
+        let _ = close_fn(closable);
+        com_release(closable);
+    }
+    com_release(obj);
+}
+
+fn get_activation_factory(class_name: &str, iid: &Guid) -> Result<*mut c_void, String> {
+    let wide: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut header = HStringHeader { reserved: [0; 3] };
+    let mut hstr: isize = 0;
+    let hr_str = unsafe {
+        WindowsCreateStringReference(wide.as_ptr(), (wide.len() - 1) as u32, &mut header, &mut hstr)
+    };
+    if hr_str < 0 {
+        return Err(format!("WindowsCreateStringReference({class_name}) 失败：0x{:08X}", hr_str as u32));
+    }
+    let mut factory: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { RoGetActivationFactory(hstr, iid, &mut factory) };
+    if hr < 0 || factory.is_null() {
+        return Err(format!("RoGetActivationFactory({class_name}) 失败：0x{:08X}", hr as u32));
+    }
+    Ok(factory)
+}
+
+// ---- 最小零依赖 FrameArrived 事件处理器（ITypedEventHandler + IAgileObject）----
+
+#[repr(C)]
+struct FrameArrivedVtbl {
+    query_interface: unsafe extern "system" fn(*mut FrameArrivedHandler, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut FrameArrivedHandler) -> u32,
+    release: unsafe extern "system" fn(*mut FrameArrivedHandler) -> u32,
+    invoke: unsafe extern "system" fn(*mut FrameArrivedHandler, *mut c_void, *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct FrameArrivedHandler {
+    vtbl: *const FrameArrivedVtbl,
+    ref_count: AtomicU32,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+static FRAME_ARRIVED_VTBL: FrameArrivedVtbl = FrameArrivedVtbl {
+    query_interface: handler_qi,
+    add_ref: handler_add_ref,
+    release: handler_release,
+    invoke: handler_invoke,
+};
+
+unsafe extern "system" fn handler_qi(
+    this: *mut FrameArrivedHandler,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() || riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    let iid = *riid;
+    if iid == IID_IUNKNOWN || iid == IID_IAGILE_OBJECT || iid == IID_FRAME_ARRIVED_HANDLER {
+        handler_add_ref(this);
+        *ppv = this as *mut c_void;
+        S_OK
+    } else {
+        *ppv = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn handler_add_ref(this: *mut FrameArrivedHandler) -> u32 {
+    (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn handler_release(this: *mut FrameArrivedHandler) -> u32 {
+    let prev = (*this).ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn handler_invoke(
+    this: *mut FrameArrivedHandler,
+    _sender: *mut c_void,
+    _args: *mut c_void,
+) -> i32 {
+    let wake = &(*this).wake;
+    if let Ok(mut gen) = wake.0.lock() {
+        *gen = gen.wrapping_add(1);
+        wake.1.notify_all();
+    }
+    S_OK
+}
+
+impl FrameArrivedHandler {
+    fn new(wake: Arc<(Mutex<u64>, Condvar)>) -> *mut c_void {
+        let boxed = Box::new(Self {
+            vtbl: &FRAME_ARRIVED_VTBL,
+            ref_count: AtomicU32::new(1),
+            wake,
+        });
+        Box::into_raw(boxed) as *mut c_void
+    }
+}
+
+pub enum WgcCaptureStatus {
+    FramePublished(u64),
+    NoNewFrame,
+}
+
+/// WGC（Windows.Graphics.Capture）GPU 桌面采集器，支持 RDP 会话内运行。
+pub struct WgcCapturer {
+    device: *mut c_void,
+    context: *mut c_void,
+    winrt_device: *mut c_void,
+    item: *mut c_void,
+    frame_pool: *mut c_void,
+    session: *mut c_void,
+    handler: *mut c_void,
+    event_token: i64,
+    pool_size: SizeInt32,
+    adapter_name: String,
+    adapter_luid: i64,
+    shared_tex: *mut c_void,
+    shared_mutex: *mut c_void,
+    shared_w: u32,
+    shared_h: u32,
+    shared_format: u32,
+    shared_has_frame: bool,
+    last_gpu_tex: *mut c_void,
+    last_gpu_w: u32,
+    last_gpu_h: u32,
+    last_gpu_format: u32,
+    has_last_gpu_frame: bool,
+}
+
+unsafe impl Send for WgcCapturer {}
+
+unsafe fn query_adapter_info(dxgi_dev: *mut c_void) -> (String, i64) {
+    let mut adapter: *mut c_void = std::ptr::null_mut();
+    let get_adapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*com_vtbl(dxgi_dev).add(7));
+    if get_adapter(dxgi_dev, &mut adapter) < 0 || adapter.is_null() {
+        return (String::new(), 0);
+    }
+    let mut desc: DxgiAdapterDesc = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc) -> i32 =
+        std::mem::transmute(*com_vtbl(adapter).add(8));
+    let hr = get_desc(adapter, &mut desc);
+    com_release(adapter);
+    if hr < 0 {
+        return (String::new(), 0);
+    }
+    let nul = desc.description.iter().position(|&c| c == 0).unwrap_or(desc.description.len());
+    let name = String::from_utf16_lossy(&desc.description[..nul]).trim().to_string();
+    let luid = ((desc.adapter_luid.high_part as i64) << 32) | (desc.adapter_luid.low_part as u32 as i64);
+    (name, luid)
+}
+
+impl WgcCapturer {
+    pub fn new(wake: Arc<(Mutex<u64>, Condvar)>) -> Result<Self, String> {
+        let hr_ro = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        if hr_ro < 0 && hr_ro != RPC_E_CHANGED_MODE {
+            return Err(format!("RoInitialize 失败：0x{:08X}", hr_ro as u32));
+        }
+
+        let hmon = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if hmon == 0 {
+            return Err("MonitorFromPoint 未找到主显示器".to_string());
+        }
+
+        // 创建带 BGRA_SUPPORT 的 D3D11 设备（优先硬件，失败退 WARP）。
+        let mut device: *mut c_void = std::ptr::null_mut();
+        let mut context: *mut c_void = std::ptr::null_mut();
+        let mut fl: u32 = 0;
+        let mut hr_d3d = unsafe {
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                0,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut device,
+                &mut fl,
+                &mut context,
+            )
+        };
+        if hr_d3d < 0 || device.is_null() || context.is_null() {
+            hr_d3d = unsafe {
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    D3D_DRIVER_TYPE_WARP,
+                    0,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    std::ptr::null(),
+                    0,
+                    D3D11_SDK_VERSION,
+                    &mut device,
+                    &mut fl,
+                    &mut context,
+                )
+            };
+        }
+        if hr_d3d < 0 || device.is_null() || context.is_null() {
+            return Err(format!("WGC D3D11CreateDevice 失败：0x{:08X}", hr_d3d as u32));
+        }
+
+        let dxgi_dev = match unsafe { com_qi(device, &IID_IDXGIDEVICE) } {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    com_release(context);
+                    com_release(device);
+                }
+                return Err(format!("WGC QI IDXGIDevice 失败：0x{:08X}", e as u32));
+            }
+        };
+
+        let (adapter_name, adapter_luid) = unsafe { query_adapter_info(dxgi_dev) };
+        let mut inspectable_dev: *mut c_void = std::ptr::null_mut();
+        let hr_wrap = unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev, &mut inspectable_dev) };
+        unsafe { com_release(dxgi_dev) };
+        if hr_wrap < 0 || inspectable_dev.is_null() {
+            unsafe {
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("CreateDirect3D11DeviceFromDXGIDevice 失败：0x{:08X}", hr_wrap as u32));
+        }
+
+        let winrt_device = match unsafe { com_qi(inspectable_dev, &IID_IDIRECT3D_DEVICE) } {
+            Ok(p) => {
+                unsafe { com_release(inspectable_dev) };
+                p
+            }
+            Err(e) => {
+                unsafe {
+                    com_release(inspectable_dev);
+                    com_release(context);
+                    com_release(device);
+                }
+                return Err(format!("WGC QI IDirect3DDevice 失败：0x{:08X}", e as u32));
+            }
+        };
+
+        // 1. 创建主显示器 GraphicsCaptureItem
+        let item_factory = match get_activation_factory(
+            "Windows.Graphics.Capture.GraphicsCaptureItem",
+            &IID_IGRAPHICS_CAPTURE_ITEM_INTEROP,
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                unsafe {
+                    com_release(winrt_device);
+                    com_release(context);
+                    com_release(device);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut item: *mut c_void = std::ptr::null_mut();
+        let hr_item = unsafe {
+            let create_for_mon: unsafe extern "system" fn(*mut c_void, isize, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(item_factory).add(4));
+            create_for_mon(item_factory, hmon, &IID_IGRAPHICS_CAPTURE_ITEM, &mut item)
+        };
+        unsafe { com_release(item_factory) };
+        if hr_item < 0 || item.is_null() {
+            unsafe {
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("CreateForMonitor 失败：0x{:08X}", hr_item as u32));
+        }
+
+        let mut size = SizeInt32::default();
+        let hr_sz = unsafe {
+            let get_size: unsafe extern "system" fn(*mut c_void, *mut SizeInt32) -> i32 =
+                std::mem::transmute(*com_vtbl(item).add(7));
+            get_size(item, &mut size)
+        };
+        if hr_sz < 0 || size.width <= 0 || size.height <= 0 {
+            unsafe {
+                com_release(item);
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!(
+                "IGraphicsCaptureItem::get_Size 失败：0x{:08X} ({}x{})",
+                hr_sz as u32, size.width, size.height
+            ));
+        }
+
+        // 2. 创建 FreeThreaded 帧池（无需 DispatcherQueue 消息循环）
+        let pool_statics = match get_activation_factory(
+            "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
+            &IID_IDIRECT3D11_CAPTURE_FRAME_POOL_STATICS2,
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                unsafe {
+                    com_release(item);
+                    com_release(winrt_device);
+                    com_release(context);
+                    com_release(device);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut frame_pool: *mut c_void = std::ptr::null_mut();
+        let hr_pool = unsafe {
+            let create_ft: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                i32,
+                i32,
+                SizeInt32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*com_vtbl(pool_statics).add(6));
+            create_ft(
+                pool_statics,
+                winrt_device,
+                DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM,
+                2,
+                size,
+                &mut frame_pool,
+            )
+        };
+        unsafe { com_release(pool_statics) };
+        if hr_pool < 0 || frame_pool.is_null() {
+            unsafe {
+                com_release(item);
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("CreateFreeThreaded 失败：0x{:08X}", hr_pool as u32));
+        }
+
+        // 3. 注册 FrameArrived 回调唤醒工作线程
+        let handler = FrameArrivedHandler::new(wake);
+        let mut event_token: i64 = 0;
+        let hr_add = unsafe {
+            let add_fa: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*com_vtbl(frame_pool).add(8));
+            add_fa(frame_pool, handler, &mut event_token)
+        };
+        if hr_add < 0 {
+            unsafe {
+                com_release(handler);
+                com_close_and_release(frame_pool);
+                com_release(item);
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("add_FrameArrived 失败：0x{:08X}", hr_add as u32));
+        }
+
+        // 4. 创建并启动 CaptureSession（尽力关闭黄色边框、开启光标采集）
+        let mut session: *mut c_void = std::ptr::null_mut();
+        let hr_sess = unsafe {
+            let create_sess: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(frame_pool).add(10));
+            create_sess(frame_pool, item, &mut session)
+        };
+        if hr_sess < 0 || session.is_null() {
+            unsafe {
+                let rem_fa: unsafe extern "system" fn(*mut c_void, i64) -> i32 =
+                    std::mem::transmute(*com_vtbl(frame_pool).add(9));
+                let _ = rem_fa(frame_pool, event_token);
+                com_release(handler);
+                com_close_and_release(frame_pool);
+                com_release(item);
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("CreateCaptureSession 失败：0x{:08X}", hr_sess as u32));
+        }
+
+        unsafe {
+            if let Ok(sess3) = com_qi(session, &IID_IGRAPHICS_CAPTURE_SESSION3) {
+                let put_border: unsafe extern "system" fn(*mut c_void, u8) -> i32 =
+                    std::mem::transmute(*com_vtbl(sess3).add(7));
+                let _ = put_border(sess3, 0);
+                com_release(sess3);
+            }
+            if let Ok(sess2) = com_qi(session, &IID_IGRAPHICS_CAPTURE_SESSION2) {
+                let put_cursor: unsafe extern "system" fn(*mut c_void, u8) -> i32 =
+                    std::mem::transmute(*com_vtbl(sess2).add(7));
+                let _ = put_cursor(sess2, 1);
+                com_release(sess2);
+            }
+        }
+
+        let hr_start = unsafe {
+            let start_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(session).add(6));
+            start_fn(session)
+        };
+        if hr_start < 0 {
+            unsafe {
+                let rem_fa: unsafe extern "system" fn(*mut c_void, i64) -> i32 =
+                    std::mem::transmute(*com_vtbl(frame_pool).add(9));
+                let _ = rem_fa(frame_pool, event_token);
+                com_close_and_release(session);
+                com_release(handler);
+                com_close_and_release(frame_pool);
+                com_release(item);
+                com_release(winrt_device);
+                com_release(context);
+                com_release(device);
+            }
+            return Err(format!("StartCapture 失败：0x{:08X}", hr_start as u32));
+        }
+
+        Ok(Self {
+            device,
+            context,
+            winrt_device,
+            item,
+            frame_pool,
+            session,
+            handler,
+            event_token,
+            pool_size: size,
+            adapter_name,
+            adapter_luid,
+            shared_tex: std::ptr::null_mut(),
+            shared_mutex: std::ptr::null_mut(),
+            shared_w: 0,
+            shared_h: 0,
+            shared_format: 0,
+            shared_has_frame: false,
+            last_gpu_tex: std::ptr::null_mut(),
+            last_gpu_w: 0,
+            last_gpu_h: 0,
+            last_gpu_format: 0,
+            has_last_gpu_frame: false,
+        })
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn adapter_luid(&self) -> i64 {
+        self.adapter_luid
+    }
+
+    pub fn is_gpu_shared_attached(&self) -> bool {
+        !self.shared_tex.is_null() && !self.shared_mutex.is_null()
+    }
+
+    pub fn detach_shared_texture(&mut self) {
+        unsafe {
+            com_release(self.shared_mutex);
+            com_release(self.shared_tex);
+        }
+        self.shared_mutex = std::ptr::null_mut();
+        self.shared_tex = std::ptr::null_mut();
+        self.shared_w = 0;
+        self.shared_h = 0;
+        self.shared_format = 0;
+        self.shared_has_frame = false;
+    }
+
+    /// 尝试打开主控创建的跨会话命名 NT 共享纹理（Global\YomoriGpu_*），用于 GPU 零 CPU 拷贝直传。
+    pub fn attach_shared_texture(&mut self, global_name: &str) -> Result<String, String> {
+        self.detach_shared_texture();
+        let trimmed = global_name.trim();
+        if trimmed.is_empty() {
+            return Err("共享纹理名为空".to_string());
+        }
+        let dev1 = unsafe { com_qi(self.device, &IID_ID3D11DEVICE1) }
+            .map_err(|hr| format!("QI ID3D11Device1 失败：0x{:08X}", hr as u32))?;
+        let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut tex: *mut c_void = std::ptr::null_mut();
+        let hr_open = unsafe {
+            let open_by_name: unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*com_vtbl(dev1).add(49));
+            open_by_name(
+                dev1,
+                wide.as_ptr(),
+                DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                &IID_ID3D11TEXTURE2D,
+                &mut tex,
+            )
+        };
+        unsafe { com_release(dev1) };
+        if hr_open < 0 || tex.is_null() {
+            return Err(format!(
+                "OpenSharedResourceByName({trimmed}) 失败：0x{:08X} (adapter={} luid=0x{:016X})",
+                hr_open as u32, self.adapter_name, self.adapter_luid as u64
+            ));
+        }
+
+        let mutex = match unsafe { com_qi(tex, &IID_IDXGIKEYEDMUTEX) } {
+            Ok(m) => m,
+            Err(hr) => {
+                unsafe { com_release(tex) };
+                return Err(format!("QI IDXGIKeyedMutex 失败：0x{:08X}", hr as u32));
+            }
+        };
+
+        let mut desc = D3d11Texture2dDesc::default();
+        unsafe {
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) =
+                std::mem::transmute(*com_vtbl(tex).add(10));
+            get_desc(tex, &mut desc);
+        }
+
+        self.shared_tex = tex;
+        self.shared_mutex = mutex;
+        self.shared_w = desc.width;
+        self.shared_h = desc.height;
+        self.shared_format = desc.format;
+        self.shared_has_frame = false;
+        Ok(format!(
+            "已挂载跨会话显存纹理 {trimmed} ({}x{}，adapter={}，luid=0x{:016X})",
+            desc.width, desc.height, self.adapter_name, self.adapter_luid as u64
+        ))
+    }
+
+    fn ensure_last_gpu_tex(&mut self, src_desc: &D3d11Texture2dDesc) -> bool {
+        if !self.last_gpu_tex.is_null()
+            && self.last_gpu_w == src_desc.width
+            && self.last_gpu_h == src_desc.height
+            && self.last_gpu_format == src_desc.format
+        {
+            return true;
+        }
+        unsafe { com_release(self.last_gpu_tex) };
+        self.last_gpu_tex = std::ptr::null_mut();
+        self.has_last_gpu_frame = false;
+
+        let desc = D3d11Texture2dDesc {
+            width: src_desc.width,
+            height: src_desc.height,
+            mip_levels: 1,
+            array_size: 1,
+            format: src_desc.format,
+            sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
+            usage: 0, // D3D11_USAGE_DEFAULT（纯显存，零 CPU 拷贝）
+            bind_flags: 0,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut tex: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *const D3d11Texture2dDesc, *const c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(self.device).add(5));
+            f(self.device, &desc, std::ptr::null(), &mut tex)
+        };
+        if hr < 0 || tex.is_null() {
+            return false;
+        }
+        self.last_gpu_tex = tex;
+        self.last_gpu_w = src_desc.width;
+        self.last_gpu_h = src_desc.height;
+        self.last_gpu_format = src_desc.format;
+        true
+    }
+
+    /// 切页重建 SwapChain 换绑新共享纹理后，立刻将显存内缓存的末帧补绘到新共享纹理，静止桌面也能 <2ms 出画面。
+    pub fn reblit_last_gpu_to_shared(&mut self) -> bool {
+        if !self.is_gpu_shared_attached()
+            || !self.has_last_gpu_frame
+            || self.last_gpu_tex.is_null()
+            || self.last_gpu_w != self.shared_w
+            || self.last_gpu_h != self.shared_h
+        {
+            return false;
+        }
+        let hr_acq = unsafe {
+            let acq: unsafe extern "system" fn(*mut c_void, u64, u32) -> i32 =
+                std::mem::transmute(*com_vtbl(self.shared_mutex).add(8));
+            acq(self.shared_mutex, 0, 16)
+        };
+        if hr_acq != S_OK {
+            return false;
+        }
+        unsafe {
+            let copy_res: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(*com_vtbl(self.context).add(47));
+            copy_res(self.context, self.shared_tex, self.last_gpu_tex);
+            let flush_fn: unsafe extern "system" fn(*mut c_void) =
+                std::mem::transmute(*com_vtbl(self.context).add(111));
+            flush_fn(self.context);
+            let rel: unsafe extern "system" fn(*mut c_void, u64) -> i32 =
+                std::mem::transmute(*com_vtbl(self.shared_mutex).add(9));
+            let _ = rel(self.shared_mutex, 1);
+        }
+        self.shared_has_frame = true;
+        true
+    }
+
+    /// 纯共享显存模式专用（Direct GPU）：排空 WGC 帧池并直接 GPU→GPU 拷贝进跨会话共享纹理，
+    /// 绝不创建或映射 CPU staging 纹理。
+    pub fn capture_latest_to_shared_gpu(&mut self) -> Result<WgcCaptureStatus, String> {
+        if !self.is_gpu_shared_attached() {
+            return Err("跨会话共享显存纹理尚未挂载".to_string());
+        }
+        let mut latest_frame: *mut c_void = std::ptr::null_mut();
+        loop {
+            let mut next_frame: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                let try_next: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*com_vtbl(self.frame_pool).add(7));
+                try_next(self.frame_pool, &mut next_frame)
+            };
+            if hr < 0 {
+                unsafe { com_close_and_release(latest_frame) };
+                return Err(format!("TryGetNextFrame 失败：0x{:08X}", hr as u32));
+            }
+            if next_frame.is_null() {
+                break;
+            }
+            if !latest_frame.is_null() {
+                unsafe { com_close_and_release(latest_frame) };
+            }
+            latest_frame = next_frame;
+        }
+        if latest_frame.is_null() {
+            return Ok(WgcCaptureStatus::NoNewFrame);
+        }
+
+        let mut skipped_busy = false;
+        let res = (|| -> Result<u64, String> {
+            let mut content_sz = SizeInt32::default();
+            let hr_csz = unsafe {
+                let get_csz: unsafe extern "system" fn(*mut c_void, *mut SizeInt32) -> i32 =
+                    std::mem::transmute(*com_vtbl(latest_frame).add(8));
+                get_csz(latest_frame, &mut content_sz)
+            };
+            if hr_csz >= 0 && content_sz.width > 0 && content_sz.height > 0 && content_sz != self.pool_size {
+                self.pool_size = content_sz;
+                let _ = unsafe {
+                    let recreate: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, SizeInt32) -> i32 =
+                        std::mem::transmute(*com_vtbl(self.frame_pool).add(6));
+                    recreate(
+                        self.frame_pool,
+                        self.winrt_device,
+                        DIRECTX_PIXEL_FORMAT_B8G8R8A8_UNORM,
+                        2,
+                        content_sz,
+                    )
+                };
+            }
+
+            let mut surface: *mut c_void = std::ptr::null_mut();
+            let hr_surf = unsafe {
+                let get_surf: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*com_vtbl(latest_frame).add(6));
+                get_surf(latest_frame, &mut surface)
+            };
+            if hr_surf < 0 || surface.is_null() {
+                return Err(format!("IDirect3D11CaptureFrame::get_Surface 失败：0x{:08X}", hr_surf as u32));
+            }
+
+            let access = match unsafe { com_qi(surface, &IID_IDIRECT3D_DXGI_INTERFACE_ACCESS) } {
+                Ok(p) => {
+                    unsafe { com_release(surface) };
+                    p
+                }
+                Err(e) => {
+                    unsafe { com_release(surface) };
+                    return Err(format!("QI IDirect3DDxgiInterfaceAccess 失败：0x{:08X}", e as u32));
+                }
+            };
+
+            let mut tex: *mut c_void = std::ptr::null_mut();
+            let hr_tex = unsafe {
+                let get_iface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*com_vtbl(access).add(3));
+                get_iface(access, &IID_ID3D11TEXTURE2D, &mut tex)
+            };
+            unsafe { com_release(access) };
+            if hr_tex < 0 || tex.is_null() {
+                return Err(format!("GetInterface(ID3D11Texture2D) 失败：0x{:08X}", hr_tex as u32));
+            }
+
+            let mut desc = D3d11Texture2dDesc::default();
+            unsafe {
+                let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) =
+                    std::mem::transmute(*com_vtbl(tex).add(10));
+                get_desc(tex, &mut desc);
+            }
+            if desc.width != self.shared_w || desc.height != self.shared_h {
+                unsafe { com_release(tex) };
+                return Err(format!(
+                    "WGC 帧分辨率({}x{})与共享显存纹理({}x{})不一致",
+                    desc.width, desc.height, self.shared_w, self.shared_h
+                ));
+            }
+
+            let hr_acq = unsafe {
+                let acq: unsafe extern "system" fn(*mut c_void, u64, u32) -> i32 =
+                    std::mem::transmute(*com_vtbl(self.shared_mutex).add(8));
+                acq(self.shared_mutex, 0, 16)
+            };
+            if hr_acq == S_OK {
+                let cache_ready = self.ensure_last_gpu_tex(&desc);
+                unsafe {
+                    let copy_res: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(*com_vtbl(self.context).add(47));
+                    copy_res(self.context, self.shared_tex, tex);
+                    if cache_ready {
+                        copy_res(self.context, self.last_gpu_tex, tex);
+                    }
+                    let flush_fn: unsafe extern "system" fn(*mut c_void) =
+                        std::mem::transmute(*com_vtbl(self.context).add(111));
+                    flush_fn(self.context);
+                    let rel: unsafe extern "system" fn(*mut c_void, u64) -> i32 =
+                        std::mem::transmute(*com_vtbl(self.shared_mutex).add(9));
+                    let _ = rel(self.shared_mutex, 1);
+                    com_release(tex);
+                }
+                self.shared_has_frame = true;
+                if cache_ready {
+                    self.has_last_gpu_frame = true;
+                }
+                Ok(1)
+            } else if hr_acq == WAIT_TIMEOUT_HR {
+                unsafe { com_release(tex) };
+                skipped_busy = true;
+                Ok(0)
+            } else {
+                unsafe { com_release(tex) };
+                self.detach_shared_texture();
+                Err(format!("IDXGIKeyedMutex::AcquireSync 失败：0x{:08X}", hr_acq as u32))
+            }
+        })();
+
+        unsafe { com_close_and_release(latest_frame) };
+        if skipped_busy {
+            return Ok(WgcCaptureStatus::NoNewFrame);
+        }
+        res.map(WgcCaptureStatus::FramePublished)
+    }
+
+}
+
+impl Drop for WgcCapturer {
+    fn drop(&mut self) {
+        self.detach_shared_texture();
+        unsafe {
+            if !self.frame_pool.is_null() && self.event_token != 0 {
+                let rem_fa: unsafe extern "system" fn(*mut c_void, i64) -> i32 =
+                    std::mem::transmute(*com_vtbl(self.frame_pool).add(9));
+                let _ = rem_fa(self.frame_pool, self.event_token);
+                self.event_token = 0;
+            }
+            com_close_and_release(self.session);
+            com_close_and_release(self.frame_pool);
+            com_release(self.item);
+            com_release(self.winrt_device);
+            com_release(self.last_gpu_tex);
+            com_release(self.context);
+            com_release(self.device);
+            com_release(self.handler);
+        }
+        self.session = std::ptr::null_mut();
+        self.frame_pool = std::ptr::null_mut();
+        self.item = std::ptr::null_mut();
+        self.winrt_device = std::ptr::null_mut();
+        self.last_gpu_tex = std::ptr::null_mut();
+        self.context = std::ptr::null_mut();
+        self.device = std::ptr::null_mut();
+        self.handler = std::ptr::null_mut();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hstring_header_matches_win64_sdk_size() {
+        assert_eq!(std::mem::size_of::<HStringHeader>(), 24);
+        assert_eq!(std::mem::size_of::<SizeInt32>(), 8);
+    }
+
+    #[test]
+    fn frame_arrived_handler_com_refcount_and_invoke_work() {
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let ptr = FrameArrivedHandler::new(Arc::clone(&wake));
+        unsafe {
+            let mut queried: *mut c_void = std::ptr::null_mut();
+            let hr_agile = com_qi(ptr, &IID_IAGILE_OBJECT).map(|p| {
+                queried = p;
+                S_OK
+            });
+            assert!(hr_agile.is_ok());
+            assert_eq!(queried, ptr);
+            com_release(queried);
+
+            let invoke_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(ptr).add(3));
+            assert_eq!(invoke_fn(ptr, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+            assert_eq!(*wake.0.lock().unwrap(), 1);
+
+            com_release(ptr);
+        }
+    }
+}

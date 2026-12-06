@@ -133,6 +133,9 @@ namespace Yomori.Services
 
         [DllImport(Lib, CallingConvention = CC)]
         internal static extern int ycn_rdp_avc444_active_v1(int session);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        internal static extern int ycn_rdp_suppress_output(int session, int allow);
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_decode_api_version")]
         private static extern uint ycn_rdp_decode_api_version();
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_decode_capabilities")]

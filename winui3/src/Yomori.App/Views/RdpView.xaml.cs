@@ -50,6 +50,9 @@ namespace Yomori.Views
         /// 只停呈现能省下的不到两成。不可见时整帧丢弃（见 SuspendAllForHiddenWindow）。</para>
         /// </summary>
         private static volatile bool s_windowOccluded;
+        private static int s_nextPreviewConsumerId;
+        private readonly int _previewConsumerId = System.Threading.Interlocked.Increment(ref s_nextPreviewConsumerId);
+        private static event Action? s_windowOcclusionChanged;
 
         /// <summary>本实例上次 tick 时是否被窗口可见性挡住；恢复后要补一帧。</summary>
         private bool _resumeNeedsFirstFrame;
@@ -59,6 +62,7 @@ namespace Yomori.Views
         {
             s_windowOccluded = true;
             SetDecodePaused(true);
+            s_windowOcclusionChanged?.Invoke();
         }
 
         /// <summary>主窗口恢复可见：恢复解码并允许各画面继续呈现（下一拍自行补首帧）。</summary>
@@ -66,6 +70,7 @@ namespace Yomori.Views
         {
             s_windowOccluded = false;
             SetDecodePaused(false);
+            s_windowOcclusionChanged?.Invoke();
         }
 
         /// <summary>
@@ -347,11 +352,16 @@ namespace Yomori.Views
 
             _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             // 切页回来 / 全屏接管：远端可能自始至终没画过任何东西（静止桌面），
-            // FrameArrived 一次都不会来，必须允许节拍器主动抓一次原生缓存的最后一帧。
+            // FrameArrived 一次都不会来，必须允许节拍器主动抓一次原生缓存或共享显存的最后一帧。
+            (client.DirectBridge as DirectGpuBridge)?.RequestRepaintOnReattach();
             MarkPendingFirstFrame();
             StartPresentTimer();
             ShowOverlay("全屏会话", progress: false, hide: true);
             UpdatePanelLayout();
+            s_windowOcclusionChanged -= OnWindowOcclusionChanged;
+            s_windowOcclusionChanged += OnWindowOcclusionChanged;
+            SyncDirectSuppressPolicy("画面视图已挂接");
+            SyncDirectPreviewConsumer();
         }
 
         /// <summary>
@@ -395,9 +405,11 @@ namespace Yomori.Views
         /// <summary>只解除事件绑定与画面，不断开会话（交还另一处 RdpView 时用）。</summary>
         public void DetachClient()
         {
+            s_windowOcclusionChanged -= OnWindowOcclusionChanged;
             var oldClient = _client;
             if (oldClient is not null)
             {
+                (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
                 _renderer?.DetachDirtyClient(oldClient);
                 oldClient.Connected -= OnClientConnected;
                 oldClient.FrameArrived -= OnFrameArrived;
@@ -409,6 +421,7 @@ namespace Yomori.Views
                 if (oldClient.DecodePaused)
                 {
                     DiagnosticLog?.Invoke("[embed] 已摘除画面：本通道无消费者，暂停解码（服务端仍推帧，带宽不变）");
+                    (oldClient.DirectBridge as DirectGpuBridge)?.SetSuppressAllowed(true, "画面视图已摘除");
                 }
                 _client = null;
             }
@@ -452,11 +465,13 @@ namespace Yomori.Views
         /// <summary>断开会话并复位画面。幂等。</summary>
         public void Disconnect()
         {
+            s_windowOcclusionChanged -= OnWindowOcclusionChanged;
             if (_client is null)
             {
                 return;
             }
             var oldClient = _client;
+            (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
             UnhookClient(oldClient);
             _renderer?.DetachDirtyClient(oldClient);
             oldClient.Dispose();
@@ -499,9 +514,27 @@ namespace Yomori.Views
         }
 
         /// <summary>暂停本渲染器（全屏时页面内实例用），恢复用 ResumeRendering。</summary>
-        public void SuspendRendering() => _renderSuspended = true;
+        public void SuspendRendering()
+        {
+            _renderSuspended = true;
+            SyncDirectPreviewConsumer();
+        }
 
-        public void ResumeRendering() => _renderSuspended = false;
+        public void ResumeRendering()
+        {
+            _renderSuspended = false;
+            SyncDirectPreviewConsumer();
+        }
+
+        private void OnWindowOcclusionChanged() => SyncDirectPreviewConsumer();
+
+        private void SyncDirectPreviewConsumer()
+        {
+            if (_client?.DirectBridge is not DirectGpuBridge bridge) return;
+            var active = !s_windowOccluded && !_renderSuspended;
+            var fpsCap = _layoutLocked ? 15 : 60;
+            bridge.UpdatePreviewConsumer(_previewConsumerId, active, fpsCap);
+        }
 
         private void RetireSoftRenderState()
         {
@@ -540,12 +573,13 @@ namespace Yomori.Views
             }
 
             _renderer = new RdpD3DRenderer();
-            if (_renderer.Initialize(PartPanel, width, height))
+            var preferredLuid = (_client?.DirectBridge as DirectGpuBridge)?.PreferredAdapterLuid ?? 0;
+            if (_renderer.Initialize(PartPanel, width, height, preferredLuid != 0 ? preferredLuid : null))
             {
                 PartPanel.Visibility = Visibility.Visible;
                 PartViewbox.Visibility = Visibility.Visible;
                 PartFrame.Visibility = Visibility.Collapsed;
-                DiagnosticLog?.Invoke($"[embed] D3D 渲染器初始化成功（{width}×{height}）");
+                DiagnosticLog?.Invoke($"[embed] D3D 渲染器初始化成功（{width}×{height}，adapter={_renderer.AdapterName}，luid=0x{_renderer.AdapterLuid:X16}）");
                 LogRenderPathOnce("D3D11 / SwapChainPanel");
             }
             else
@@ -635,6 +669,7 @@ namespace Yomori.Views
                 }
 
                 InputLockChanged?.Invoke(this, value);
+                SyncDirectSuppressPolicy(value ? "用户锁定输入" : "用户解锁可操作");
             }
         }
 
@@ -664,7 +699,19 @@ namespace Yomori.Views
                 {
                     ReleaseStuckButtons();
                 }
+
+                SyncDirectSuppressPolicy(value ? "缩略格布局锁定" : "切回主画面可操作");
+                SyncDirectPreviewConsumer();
             }
+        }
+
+        private void SyncDirectSuppressPolicy(string reason)
+        {
+            if (_client?.DirectBridge is not DirectGpuBridge bridge)
+            {
+                return;
+            }
+            bridge.SetSuppressAllowed(true, reason);
         }
 
         /// <summary>锁定状态变化（参数 = 新的锁定状态）。</summary>
@@ -900,6 +947,7 @@ namespace Yomori.Views
                 DiagnosticLog?.Invoke(occluded
                     ? "[embed] 已暂停：窗口隐藏闸门生效，呈现与解码一并停止（服务端仍在推帧，带宽不变）"
                     : "[embed] 已恢复：窗口隐藏闸门解除，恢复解码并请求一次全帧刷新");
+                SyncDirectSuppressPolicy(occluded ? "主控窗口隐藏" : "主控窗口恢复");
             }
 
             if (_renderSuspended)
@@ -929,6 +977,43 @@ namespace Yomori.Views
             var now = Environment.TickCount64;
             EmitFrameRhythmStats(now);
 
+            var client = _client;
+            if (client is null)
+            {
+                return;
+            }
+
+            // 跨会话共享显存直传（direct_gpu）：WGC → DXGI 命名共享纹理 → SwapChainPanel 零拷贝呈现；
+            // 预热期未通过或未就绪时返回 UseRdp，自然回落下方原生 RDP 帧渲染，消除首次连接黑屏。
+            if (client.DirectBridge is DirectGpuBridge gpuBridge)
+            {
+                if (_renderer is null && !_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && gpuBridge.Width > 0 && gpuBridge.Height > 0)
+                {
+                    EnsureRendererOnUi(gpuBridge.Width, gpuBridge.Height);
+                }
+
+                if (_renderer is { Initialized: true } activeRenderer)
+                {
+                    var rdpFrameSeq = System.Threading.Volatile.Read(ref _frameSeq);
+                    var gpuOutcome = gpuBridge.Tick(activeRenderer, rdpFrameSeq, out var gpuPresented, forceLatest: _pendingFirstFrame);
+                    if (gpuOutcome == DirectTickOutcome.KeepLastFrame)
+                    {
+                        if (!_pendingFirstFrame)
+                        {
+                            return;
+                        }
+                    }
+                    else if (gpuOutcome == DirectTickOutcome.NewFrame && gpuPresented)
+                    {
+                        LogRenderPathOnce("跨会话共享显存直传（WGC → DXGI Shared Texture → SwapChainPanel）");
+                        _pendingFirstFrame = false;
+                        FramesRendered++;
+                        ClearEndingOverlay();
+                        return;
+                    }
+                }
+            }
+
             var seq = System.Threading.Volatile.Read(ref _frameSeq);
 
             // 「还没呈现过第一帧」时不受 _frameSeq 约束：远端静止的桌面永远不会触发
@@ -937,11 +1022,6 @@ namespace Yomori.Views
             if (seq == _presentedSeq && !_pendingFirstFrame)
             {
                 return; // 还没有新帧：保留最后一帧即可
-            }
-            var client = _client;
-            if (client is null)
-            {
-                return;
             }
 
             // 只计「真正开始取帧之后」的同步工作：EmitFrameRhythmStats 每 5 秒一次，

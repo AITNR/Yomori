@@ -93,6 +93,12 @@ namespace Yomori.Services
         private IDXGISwapChain1? _swapChain;
         private ID3D11Texture2D? _staging;
         private ID3D11Texture2D? _frameTexture;
+        private ID3D11Texture2D? _sharedTexture;
+        private IDXGIKeyedMutex? _sharedMutex;
+        private IntPtr _sharedHandle;
+        private string? _sharedName;
+        private long _adapterLuid;
+        private string _adapterName = string.Empty;
         private bool _frameTextureValid;
         private bool _dirtyAttachAttempted;
         private bool _dirtyAttached;
@@ -133,44 +139,93 @@ namespace Yomori.Services
                    + $"staging_alloc={System.Threading.Interlocked.Read(ref s_stagingAllocs)} "
                    + $"frame_alloc={System.Threading.Interlocked.Read(ref s_frameTextureAllocs)}";
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Win32SecurityAttributes
+        {
+            public uint nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private const int DxgiErrorWasStillDrawing = unchecked((int)0x887A000A);
+        private const int WaitTimeoutHr = 0x00000102;
+        private const uint DxgiSharedResourceReadWrite = 0x80000001u;
+
         public bool Initialized { get; private set; }
+        public long AdapterLuid => _adapterLuid;
+        public string AdapterName => _adapterName;
+        public uint RemoteWidth => _remoteWidth;
+        public uint RemoteHeight => _remoteHeight;
+        public bool HasSharedTexture => _sharedTexture is not null && _sharedMutex is not null;
 
         public string? LastError { get; private set; }
 
         /// <summary>创建设备/交换链（远端分辨率）并绑定到 SwapChainPanel。
         /// ⚠️ **必须在 UI 线程调**：内部 SetSwapChain 要触碰 XAML 面板。</summary>
         public bool Initialize(Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-            uint remoteWidth, uint remoteHeight)
+            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid = null)
         {
             lock (_gate)
             {
-                return InitializeLocked(panel, remoteWidth, remoteHeight);
+                return InitializeLocked(panel, remoteWidth, remoteHeight, preferredAdapterLuid);
             }
         }
 
         private bool InitializeLocked(Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-            uint remoteWidth, uint remoteHeight)
+            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid)
         {
             try
             {
-                var rc = D3D11.D3D11CreateDevice(
-                    null,
-                    DriverType.Hardware,
-                    DeviceCreationFlags.BgraSupport,
-                    new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
-                    out var device);
-                if (rc.Failure || device is null)
+                ID3D11Device? device = null;
+                if (preferredAdapterLuid is long wantedLuid && wantedLuid != 0)
                 {
-                    rc = D3D11.D3D11CreateDevice(
+                    using var enumFactory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+                    for (uint idx = 0; enumFactory.EnumAdapters1(idx, out var cand).Success; idx++)
+                    {
+                        using (cand)
+                        {
+                            var ad = cand.Description1;
+                            var candLuid = ((long)ad.Luid.HighPart << 32) | (uint)ad.Luid.LowPart;
+                            if (candLuid == wantedLuid)
+                            {
+                                var rcMatch = D3D11.D3D11CreateDevice(
+                                    cand,
+                                    DriverType.Unknown,
+                                    DeviceCreationFlags.BgraSupport,
+                                    new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
+                                    out device);
+                                if (rcMatch.Failure) device = null;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (device is null)
+                {
+                    var rc = D3D11.D3D11CreateDevice(
                         null,
-                        DriverType.Warp,
+                        DriverType.Hardware,
                         DeviceCreationFlags.BgraSupport,
-                        new[] { FeatureLevel.Level_11_0 },
+                        new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
                         out device);
                     if (rc.Failure || device is null)
                     {
-                        LastError = "D3D11CreateDevice failed (HW+WARP)";
-                        return false;
+                        rc = D3D11.D3D11CreateDevice(
+                            null,
+                            DriverType.Warp,
+                            DeviceCreationFlags.BgraSupport,
+                            new[] { FeatureLevel.Level_11_0 },
+                            out device);
+                        if (rc.Failure || device is null)
+                        {
+                            LastError = "D3D11CreateDevice failed (HW+WARP)";
+                            return false;
+                        }
                     }
                 }
 
@@ -180,6 +235,9 @@ namespace Yomori.Services
 
                 using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
                 using var adapter = dxgiDevice.GetAdapter();
+                var adapterDesc = adapter.Description;
+                _adapterName = (adapterDesc.Description ?? string.Empty).Trim('\0', ' ');
+                _adapterLuid = ((long)adapterDesc.Luid.HighPart << 32) | (uint)adapterDesc.Luid.LowPart;
                 using var factory = adapter.GetParent<IDXGIFactory2>();
 
                 _remoteWidth = remoteWidth;
@@ -210,8 +268,7 @@ namespace Yomori.Services
                 _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
                 SetPanelSwapChain(_swapChain.NativePointer);
 
-                CreateStaging();
-                CreateFrameTexture();
+                // _staging 与 _frameTexture 按需懒创建：direct_gpu 共享显存零拷贝模式不分配闲置显存。
                 _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
                 if (!Initialized) { System.Threading.Interlocked.Increment(ref _liveRenderers); }
                 Initialized = true;
@@ -246,6 +303,330 @@ namespace Yomori.Services
             {
                 Marshal.Release(native);
                 GC.KeepAlive(panel);
+            }
+        }
+
+        private void EnsureStagingLocked()
+        {
+            if (_staging is null && _device is not null && _remoteWidth > 0 && _remoteHeight > 0)
+            {
+                CreateStaging();
+            }
+        }
+
+        private void EnsureFrameTextureLocked()
+        {
+            if (_frameTexture is null && _device is not null && _remoteWidth > 0 && _remoteHeight > 0)
+            {
+                CreateFrameTexture();
+            }
+        }
+
+        /// <summary>切入共享显存直传后释放 RDP dirty 路径临时创建的 _frameTexture（每路立省 7.91 MiB 显存）。</summary>
+        public void ReleaseDirtyFrameTexture()
+        {
+            lock (_gate)
+            {
+                if (_frameTexture is null) return;
+                _frameTexture.Dispose();
+                _frameTexture = null;
+                _frameTextureValid = false;
+                TrackFrameTextureBytes();
+            }
+        }
+
+        /// <summary>切入共享显存直传后释放预热期/补画期临时创建的 _staging（每路再省 7.91 MiB）。</summary>
+        public void ReleaseStaging()
+        {
+            lock (_gate)
+            {
+                if (_staging is null) return;
+                _staging.Dispose();
+                _staging = null;
+                TrackStagingBytes();
+            }
+        }
+
+        private bool PresentSwapChainLocked()
+        {
+            // 使用 DoNotWait 避免 3D 游戏打满 GPU 时阻塞 WinUI 3 主线程。
+            var presentResult = _swapChain!.Present(0, PresentFlags.DoNotWait);
+            if (presentResult.Code == DxgiErrorWasStillDrawing)
+            {
+                return true;
+            }
+            if (presentResult.Failure)
+            {
+                LastError = $"Present failed: 0x{presentResult.Code:X8}";
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 创建带目标用户 SID ACL 的跨会话命名 NT 共享纹理（Global\YomoriGpu_*），供副会话 WGC 零 CPU 拷贝直写。
+        /// </summary>
+        public bool TryCreateSharedTexture(string globalName, string? targetUserSid, out string? error)
+        {
+            lock (_gate)
+            {
+                return TryCreateSharedTextureLocked(globalName, targetUserSid, out error);
+            }
+        }
+
+        private unsafe bool TryCreateSharedTextureLocked(string globalName, string? targetUserSid, out string? error)
+        {
+            error = null;
+            if (!Initialized || _device is null || _remoteWidth == 0 || _remoteHeight == 0)
+            {
+                error = "renderer not initialized";
+                return false;
+            }
+            if (_sharedTexture is not null && _sharedMutex is not null && string.Equals(_sharedName, globalName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            ReleaseSharedTextureLocked();
+
+            IntPtr sd = IntPtr.Zero;
+            ID3D11Texture2D? tex = null;
+            IDXGIKeyedMutex? mutex = null;
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                tex = _device.CreateTexture2D(new Texture2DDescription
+                {
+                    Width = _remoteWidth,
+                    Height = _remoteHeight,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
+                });
+
+                mutex = tex.QueryInterface<IDXGIKeyedMutex>();
+
+                if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(targetUserSid, out sd, out var sdErr))
+                {
+                    error = $"构造显存共享 SDDL 失败（err={sdErr}）";
+                    return false;
+                }
+
+                // 直接调用 IDXGIResource1::CreateSharedHandle（vtable[13]）传入 SID 安全描述符与 Global\ 对象名。
+                var iidRes1 = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
+                var hrQi = Marshal.QueryInterface(tex.NativePointer, ref iidRes1, out var res1Ptr);
+                if (hrQi < 0 || res1Ptr == IntPtr.Zero)
+                {
+                    error = $"QI IDXGIResource1 失败：0x{hrQi:X8}";
+                    return false;
+                }
+                try
+                {
+                    var vtbl = *(IntPtr**)res1Ptr;
+                    var createSharedHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, char*, IntPtr*, int>)vtbl[13];
+                    var sa = new Win32SecurityAttributes
+                    {
+                        nLength = (uint)Marshal.SizeOf<Win32SecurityAttributes>(),
+                        lpSecurityDescriptor = sd,
+                        bInheritHandle = 0,
+                    };
+                    var saPtr = sd != IntPtr.Zero ? (IntPtr)(&sa) : IntPtr.Zero;
+                    fixed (char* namePtr = globalName)
+                    {
+                        var hrCreate = createSharedHandle(res1Ptr, saPtr, DxgiSharedResourceReadWrite, namePtr, &handle);
+                        if (hrCreate < 0 || handle == IntPtr.Zero)
+                        {
+                            error = $"IDXGIResource1::CreateSharedHandle({globalName}) 失败：0x{hrCreate:X8}";
+                            return false;
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.Release(res1Ptr);
+                }
+
+                _sharedTexture = tex;
+                _sharedMutex = mutex;
+                _sharedHandle = handle;
+                _sharedName = globalName;
+                tex = null;
+                mutex = null;
+                handle = IntPtr.Zero;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"创建跨会话共享纹理异常：{ex.Message}";
+                return false;
+            }
+            finally
+            {
+                DirectGpuControlBlock.FreeSecurityDescriptor(sd);
+                if (handle != IntPtr.Zero) CloseHandle(handle);
+                mutex?.Dispose();
+                tex?.Dispose();
+            }
+        }
+
+        /// <summary>释放跨会话共享纹理（断开连接或分辨率变更时调用，确保零显存残留）。</summary>
+        public void ReleaseSharedTexture()
+        {
+            lock (_gate)
+            {
+                ReleaseSharedTextureLocked();
+            }
+        }
+
+        private void ReleaseSharedTextureLocked()
+        {
+            _sharedMutex?.Dispose();
+            _sharedMutex = null;
+            _sharedTexture?.Dispose();
+            _sharedTexture = null;
+            if (_sharedHandle != IntPtr.Zero)
+            {
+                CloseHandle(_sharedHandle);
+                _sharedHandle = IntPtr.Zero;
+            }
+            _sharedName = null;
+        }
+
+        /// <summary>
+        /// 显存零拷贝直出：直接从跨会话共享纹理 CopyResource 到 SwapChain BackBuffer 并 DoNotWait Present。
+        /// </summary>
+        public bool TryPresentFromSharedTexture(out bool skippedBusy)
+        {
+            lock (_gate)
+            {
+                return TryPresentFromSharedTextureLocked(out skippedBusy);
+            }
+        }
+
+        private unsafe bool TryPresentFromSharedTextureLocked(out bool skippedBusy)
+        {
+            skippedBusy = false;
+            if (!Initialized || _sharedTexture is null || _sharedMutex is null || _backBuffer is null || _context is null)
+            {
+                return false;
+            }
+            try
+            {
+                var mutexPtr = _sharedMutex.NativePointer;
+                var vtbl = *(IntPtr**)mutexPtr;
+                var acquireSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, uint, int>)vtbl[8];
+                var releaseSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)vtbl[9];
+                var hrAcq = acquireSync(mutexPtr, 1, 0);
+                if (hrAcq == WaitTimeoutHr)
+                {
+                    skippedBusy = true;
+                    return false;
+                }
+                if (hrAcq < 0)
+                {
+                    LastError = $"Shared AcquireSync failed: 0x{hrAcq:X8}";
+                    return false;
+                }
+                try
+                {
+                    _context.CopyResource(_backBuffer, _sharedTexture);
+                }
+                finally
+                {
+                    _ = releaseSync(mutexPtr, 0);
+                }
+                return PresentSwapChainLocked();
+            }
+            catch (Exception ex)
+            {
+                LastError = "TryPresentFromSharedTexture: " + ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 按需从跨会话共享显存纹理回读一帧 BGRA32：
+        /// 仅在本次调用期间临时创建并立即释放 staging 纹理（平时零 staging 显存残留），
+        /// 兼容 key=0 与 key=1 两种锁态，且原样归还 key 不打扰渲染状态机。
+        /// </summary>
+        public unsafe bool TryCaptureSharedTextureBgra(DirectBgraSpanConsumer consumer)
+        {
+            lock (_gate)
+            {
+                if (!Initialized || _device is null || _context is null || _sharedTexture is null || _sharedMutex is null)
+                {
+                    return false;
+                }
+                ID3D11Texture2D? tempStaging = null;
+                try
+                {
+                    var mutexPtr = _sharedMutex.NativePointer;
+                    var vtbl = *(IntPtr**)mutexPtr;
+                    var acquireSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, uint, int>)vtbl[8];
+                    var releaseSync = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)vtbl[9];
+
+                    ulong acquiredKey = ulong.MaxValue;
+                    foreach (var key in new ulong[] { 0, 1 })
+                    {
+                        var hr = acquireSync(mutexPtr, key, 16);
+                        if (hr == 0)
+                        {
+                            acquiredKey = key;
+                            break;
+                        }
+                    }
+                    if (acquiredKey == ulong.MaxValue)
+                    {
+                        return false;
+                    }
+
+                    tempStaging = _device.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = _remoteWidth,
+                        Height = _remoteHeight,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = Format.B8G8R8A8_UNorm,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Staging,
+                        BindFlags = BindFlags.None,
+                        CPUAccessFlags = CpuAccessFlags.Read,
+                    });
+                    try
+                    {
+                        _context.CopyResource(tempStaging, _sharedTexture);
+                    }
+                    finally
+                    {
+                        _ = releaseSync(mutexPtr, acquiredKey);
+                    }
+
+                    var mapped = _context.Map(tempStaging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                    try
+                    {
+                        int totalBytes = checked((int)(mapped.RowPitch * _remoteHeight));
+                        var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, totalBytes);
+                        return consumer(span, _remoteWidth, _remoteHeight, mapped.RowPitch);
+                    }
+                    finally
+                    {
+                        _context.Unmap(tempStaging, 0);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LastError = "TryCaptureSharedTextureBgra: " + ex.Message;
+                    return false;
+                }
+                finally
+                {
+                    tempStaging?.Dispose();
+                }
             }
         }
 
@@ -339,7 +720,10 @@ namespace Yomori.Services
         private bool TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
         {
             width = height = stride = 0; copyTicks = presentTicks = 0;
-            if (!_dirtyAttached || !Initialized || _frameTexture is null || _staging is null || _backBuffer is null || _context is null) return false;
+            if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null) return false;
+            EnsureStagingLocked();
+            EnsureFrameTextureLocked();
+            if (_frameTexture is null || _staging is null) return false;
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             var mapped = false;
             try
@@ -413,11 +797,17 @@ namespace Yomori.Services
             {
                 _backBuffer?.Dispose();
                 _backBuffer = null;
+                ReleaseSharedTextureLocked();
+                _staging?.Dispose();
+                _staging = null;
+                TrackStagingBytes();
+                _frameTexture?.Dispose();
+                _frameTexture = null;
+                _frameTextureValid = false;
+                TrackFrameTextureBytes();
                 _swapChain!.ResizeBuffers(0, width, height, Format.B8G8R8A8_UNorm, 0);
                 _remoteWidth = width;
                 _remoteHeight = height;
-                CreateStaging();
-                CreateFrameTexture();
                 _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
                 return true;
             }
@@ -461,9 +851,15 @@ namespace Yomori.Services
             var totalStart = System.Diagnostics.Stopwatch.GetTimestamp();
             presentTicks = 0;
 
-            if (!Initialized || _staging is null || _backBuffer is null || _context is null)
+            if (!Initialized || _backBuffer is null || _context is null)
             {
                 LastError = "renderer not initialized";
+                return RdpD3DPresentResult.FatalFailure;
+            }
+            EnsureStagingLocked();
+            if (_staging is null)
+            {
+                LastError = "staging texture unavailable";
                 return RdpD3DPresentResult.FatalFailure;
             }
 
@@ -474,6 +870,12 @@ namespace Yomori.Services
                 var mappedDimensions = false;
                 try
                 {
+                    EnsureStagingLocked();
+                    if (_staging is null)
+                    {
+                        LastError = "staging texture unavailable after resize";
+                        return RdpD3DPresentResult.FatalFailure;
+                    }
                     var map = _context.Map(_staging, 0, MapMode.Write, Vortice.Direct3D11.MapFlags.None);
                     mapped = true; // Map 已成功；任何后续失败和 return 都必须在 finally 中 Unmap
 
@@ -579,7 +981,7 @@ namespace Yomori.Services
 
         private bool PresentLocked(ReadOnlySpan<byte> pixels, uint width, uint height, uint stride)
         {
-            if (!Initialized || _staging is null || _backBuffer is null || _context is null)
+            if (!Initialized || _backBuffer is null || _context is null)
             {
                 LastError = "renderer not initialized";
                 return false;
@@ -590,6 +992,12 @@ namespace Yomori.Services
                 {
                     return false;
                 }
+            }
+            EnsureStagingLocked();
+            if (_staging is null)
+            {
+                LastError = "staging texture unavailable";
+                return false;
             }
 
             try
@@ -628,10 +1036,7 @@ namespace Yomori.Services
                     _context.Unmap(_staging, 0);
                 }
                 _context.CopyResource(_backBuffer, _staging);
-                // SyncInterval=0：立即返回不等待 vsync（vsync 阻塞会卡住 FreeRDP 事件循环线程）
-                var presentResult = _swapChain.Present(0, 0);
-                if (presentResult.Failure) { LastError = $"Present failed: {presentResult.Code}"; return false; }
-                return true;
+                return PresentSwapChainLocked();
             }
             catch (Exception ex)
             {
@@ -654,6 +1059,7 @@ namespace Yomori.Services
                     _panelPtr = IntPtr.Zero;
                     _panel = null;
                 }
+                ReleaseSharedTextureLocked();
                 _staging?.Dispose();
                 _frameTexture?.Dispose();
                 _backBuffer?.Dispose();

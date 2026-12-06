@@ -110,14 +110,47 @@ pub fn execute(call: CallParams, abort: &AtomicBool) -> Frame {
     ensure_dpi_aware();
     match call.op.trim().to_ascii_lowercase().as_str() {
         "observe" => capture_screen(&call),
-        "move" => mouse_move(&call),
-        "click" => mouse_click(&call, 1, abort),
-        "double_click" => mouse_click(&call, 2, abort),
-        "drag" => mouse_drag(&call, abort),
-        "wheel" => mouse_wheel(&call),
-        "key" | "key_press" => key_press(&call, abort),
-        "type" => type_text(&call, abort),
-        "abort" | "release_all" => { release_all(); ok_reply(&call.id, 0, 0) }
+        "move" => { let r = mouse_move(&call); crate::gpu_direct_capture::notify_input_activity(); r }
+        "click" => { let r = mouse_click(&call, 1, abort); crate::gpu_direct_capture::notify_input_activity(); r }
+        "double_click" => { let r = mouse_click(&call, 2, abort); crate::gpu_direct_capture::notify_input_activity(); r }
+        "drag" => { let r = mouse_drag(&call, abort); crate::gpu_direct_capture::notify_input_activity(); r }
+        "wheel" => { let r = mouse_wheel(&call); crate::gpu_direct_capture::notify_input_activity(); r }
+        "key" | "key_press" => { let r = key_press(&call, abort); crate::gpu_direct_capture::notify_input_activity(); r }
+        "type" => { let r = type_text(&call, abort); crate::gpu_direct_capture::notify_input_activity(); r }
+        "abort" | "release_all" => { release_all(); crate::gpu_direct_capture::notify_input_activity(); ok_reply(&call.id, 0, 0) }
+        "gpu_direct_start" => {
+            let fps = if call.hold_ms > 0 { call.hold_ms as u32 } else { 60 };
+            match crate::gpu_direct_capture::start_publisher(call.text.clone(), fps) {
+                Ok(msg) => Frame::McpReply {
+                    id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
+                    source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+                },
+                Err(err) => fail_reply(&call.id, err),
+            }
+        }
+        "gpu_direct_rebind" => match crate::gpu_direct_capture::rebind_shared_texture(call.text.clone()) {
+            Ok(msg) => Frame::McpReply {
+                id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
+                source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+            },
+            Err(err) => fail_reply(&call.id, err),
+        },
+        "gpu_direct_reset_wgc" => match crate::gpu_direct_capture::reset_wgc() {
+            Ok(msg) => Frame::McpReply {
+                id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
+                source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+            },
+            Err(err) => fail_reply(&call.id, err),
+        },
+        "gpu_direct_stop" => {
+            crate::gpu_direct_capture::stop_publisher();
+            ok_reply(&call.id, 0, 0)
+        }
+        "gpu_direct_status" => Frame::McpReply {
+            id: call.id, ok: true, error: String::new(), width: 0, height: 0,
+            source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(),
+            data: crate::gpu_direct_capture::publisher_status_json(),
+        },
         _ => fail_reply(&call.id, format!("未知桌面操作：{}", call.op)),
     }
 }
