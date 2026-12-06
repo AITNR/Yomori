@@ -10,8 +10,8 @@ namespace Yomori.Models;
 
 /// <summary>
 /// 远程桌面连接方式（计划书 §5.6 client_mode）：
-/// mstscax = 系统 ActiveX 控件内嵌并直接接收输入（默认，2026-11-30 起）；
-/// mstscax_capture = 同一套 ActiveX 控件跑在独立宿主进程，但宿主是「无边框 + DWM 隐身」
+/// mstscax = 系统 ActiveX 控件内嵌并直接接收输入；
+/// mstscax_capture（默认）= 同一套 ActiveX 控件跑在独立宿主进程，但宿主是「无边框 + DWM 隐身」
 ///   的顶层窗口，主控用 WGC 把它的画面取成纹理画进 WinUI（可在画面上叠 XAML，见纹理模式计划书）；
 /// embedded = FreeRDP 内嵌画面；mstsc = 系统自带远程桌面独立窗口（永久回退路径）。
 /// 注意「默认」与「非法值回退」是两回事：Normalize 对空值/非法值仍回退 mstsc。
@@ -37,8 +37,8 @@ public static class ClientModes
         new List<KeyValuePair<string, string>>
         {
             new(Mstsc, "独立远程桌面窗口（mstsc，稳定）"),
-            new(Mstscax, "内嵌远程桌面控件（mstscax，默认，可操作）"),
-            new(MstscaxCapture, "内嵌远程桌面控件（mstscax 纹理，画面可叠加界面）"),
+            new(Mstscax, "内嵌远程桌面控件（mstscax，可操作）"),
+            new(MstscaxCapture, "内嵌远程桌面控件（mstscax 纹理，画面可叠加界面，默认）"),
             new(DirectGpu, "内嵌显存直传（DXGI 共享显存，零拷贝）"),
             new(Embedded, "内嵌到Yomori窗口（FreeRDP）"),
         };
@@ -755,10 +755,10 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private int _connectTimeoutSeconds = 120;
     private bool _credentialSaved;
     private bool _embedRemoteDesktop;
-    private string _clientMode = ClientModes.Mstscax;
+    private string _clientMode = ClientModes.MstscaxCapture;
     private bool _audioEnabled = true;
     private bool _gfxEnabled = true;
-    private bool _lowChromaAvc444 = true;
+    private bool _lowChromaAvc444;
     private string _decodeBackend = DecodeBackends.Auto;
     private string _renderBackend = RenderBackends.Auto;
     private int _desktopWidth = RdpResolutions.DefaultWidth;
@@ -955,7 +955,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         set => SetProperty(ref _embedRemoteDesktop, value);
     }
 
-    /// <summary>连接方式：mstscax 内嵌控件（默认）、内嵌 FreeRDP 画面或 mstsc 独立窗口（client_mode，计划书 §5.6）。</summary>
+    /// <summary>远程桌面连接方式（client_mode），默认使用 mstscax 纹理模式。</summary>
     [JsonPropertyName("client_mode")]
     public string ClientMode
     {
@@ -980,7 +980,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     }
 
     /// <summary>
-    /// AVC444 低色度模式（low_chroma_avc444，默认<b>开启</b>）。
+    /// AVC444 低色度模式（low_chroma_avc444，默认关闭）。
     ///
     /// <para>协商仍是 AVC444/AVC444v2（服务端实际发 codec 14/15），只是客户端解码时
     /// 只解主流、跳过 aux 与逐像素色度重建，画面停在 4:2:0。服务端照旧推 aux，

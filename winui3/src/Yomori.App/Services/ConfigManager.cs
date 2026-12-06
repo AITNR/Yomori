@@ -79,14 +79,10 @@ public sealed class ConfigManager
     {
         Backdrop = WindowBackdrops.Acrylic,
         BackdropOpacity = 0,
-        UpdateChannel = UpdateChannels.Beta,
-        UpdateProxyMode = UpdateProxyModes.Custom,
-        UpdateProxyUrl = "http://127.0.0.1:7897",
         LocalExecutionEnabled = false,
         Rdp = new RdpConfig
         {
             AutoReturnToControllerSession = true,
-            UuSessionFixEnabled = true,
         },
         Window = new WindowConfig
         {

@@ -367,12 +367,13 @@ static Task TestDefaultConfig()
     Assert(File.Exists(path), "first launch persists the preset");
     Equal(WindowBackdrops.Acrylic, config.Backdrop, "installed backdrop");
     Equal(0, config.BackdropOpacity, "installed backdrop opacity");
-    Equal(UpdateChannels.Beta, config.UpdateChannel, "installed update channel");
-    Equal(UpdateProxyModes.Custom, config.UpdateProxyMode, "installed proxy mode");
-    Equal("http://127.0.0.1:7897", config.UpdateProxyUrl, "installed proxy endpoint");
+    Equal(UpdateChannels.Stable, config.UpdateChannel, "installed update channel");
+    Equal(UpdateProxyModes.System, config.UpdateProxyMode, "installed proxy mode");
+    Equal(string.Empty, config.UpdateProxyUrl, "custom proxy endpoint is unset");
     Equal((66, 635, 2567, 1205, 311), (config.Window.X ?? 0, config.Window.Y ?? 0,
         config.Window.Width, config.Window.Height, config.Window.ChannelEventsWidth), "installed window layout");
-    Assert(config.Rdp.AutoReturnToControllerSession && config.Rdp.UuSessionFixEnabled, "installed RDP preferences");
+    Assert(config.Rdp.AutoReturnToControllerSession, "return to the controller session by default");
+    Assert(!config.Rdp.UuSessionFixEnabled, "UU session fix is off by default");
     Assert(config.Rdp.Channels.Count == 0 && string.IsNullOrEmpty(config.Rdp.TargetUser)
         && string.IsNullOrEmpty(config.Rdp.BridgePath) && !config.Rdp.CredentialSaved
         && string.IsNullOrEmpty(config.Rdp.ExportPassword), "no channel accounts or credentials in the preset");

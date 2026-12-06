@@ -28,7 +28,7 @@ namespace Yomori.Services
         public bool UseGfx { get; init; }
         /// <summary>显存直传模式：开启无 AVC/H.264 的轻量 GFX 管线（UseGfx=2），以便靠扣住 FrameAck 停帧。</summary>
         public bool DirectNonAvcGfx { get; init; }
-        /// <summary>AVC444 低色度模式（只解主流、跳过 aux 与色度重建）。默认开启，可关。</summary>
+        /// <summary>AVC444 低色度模式（只解主流、跳过 aux 与色度重建）。默认关闭。</summary>
         public bool LowChromaAvc444 { get; init; }
         public string DecodeBackend { get; init; } = DecodeBackends.Auto;
         public string RenderBackend { get; init; } = RenderBackends.Auto;
