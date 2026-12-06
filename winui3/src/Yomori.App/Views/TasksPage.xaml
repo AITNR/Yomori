@@ -30,7 +30,7 @@
             <Setter Property="BorderBrush" Value="{ThemeResource YomoriGlassBorderBrush}" />
         </Style>
         <ItemsPanelTemplate x:Key="ScriptCatalogItemsPanel">
-            <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="2" ItemHeight="84" />
+            <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="2" ItemHeight="64" />
         </ItemsPanelTemplate>
         <Style x:Key="ScriptCatalogItemStyle" TargetType="GridViewItem" BasedOn="{StaticResource DefaultGridViewItemStyle}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -71,16 +71,20 @@
                     BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1"
                     ToolTipService.ToolTip="{x:Bind AccessibleName}"
                     AutomationProperties.Name="{x:Bind AccessibleName}">
-                <Grid ColumnSpacing="10" RowSpacing="3">
+                <Grid ColumnSpacing="8" RowSpacing="2" VerticalAlignment="Center">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <ItemsControl Grid.ColumnSpan="2" HorizontalAlignment="Right" ItemsSource="{x:Bind Badges}">
+                    <yc:ScriptProjectIcon Grid.RowSpan="2" Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
+                    <TextBlock Grid.Column="1" Text="{x:Bind Name}" VerticalAlignment="Center"
+                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <ItemsControl Grid.Column="2" VerticalAlignment="Center" ItemsSource="{x:Bind Badges}">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>
                                 <StackPanel Orientation="Horizontal" Spacing="3" />
@@ -96,12 +100,9 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                    <yc:ScriptProjectIcon Grid.Row="1" Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
-                    <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                        <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{x:Bind Metadata}" FontSize="12" TextTrimming="CharacterEllipsis"
-                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                    </StackPanel>
+                    <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{x:Bind Metadata}"
+                               FontSize="12" TextTrimming="CharacterEllipsis"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                 </Grid>
             </Border>
         </DataTemplate>
