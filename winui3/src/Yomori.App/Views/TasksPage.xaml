@@ -13,9 +13,74 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:helpers="using:Yomori.Helpers"
     xmlns:models="using:Yomori.Models"
+    xmlns:views="using:Yomori.Views"
     xmlns:yc="using:Yomori.Views.Controls"
     PreviewKeyDown="OnTasksPagePreviewKeyDown"
     KeyDown="OnTasksPageKeyDown">
+
+    <Page.Resources>
+        <Style x:Key="ScriptCatalogDialogStyle" TargetType="ContentDialog" BasedOn="{StaticResource DefaultContentDialogStyle}">
+            <Setter Property="CornerRadius" Value="16" />
+            <Setter Property="Background" Value="{ThemeResource YomoriGlassTrayBrush}" />
+            <Setter Property="BorderBrush" Value="{ThemeResource YomoriGlassBorderBrush}" />
+        </Style>
+        <ItemsPanelTemplate x:Key="ScriptCatalogItemsPanel">
+            <ItemsWrapGrid Orientation="Horizontal" MaximumRowsOrColumns="2" ItemHeight="72" />
+        </ItemsPanelTemplate>
+        <Style x:Key="ScriptCatalogItemStyle" TargetType="GridViewItem" BasedOn="{StaticResource DefaultGridViewItemStyle}">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+            <Setter Property="Margin" Value="4" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource YomoriUiAccentBrush}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GridViewItem">
+                        <ListViewItemPresenter Control.IsTemplateFocusTarget="True"
+                                               FocusVisualPrimaryBrush="{TemplateBinding FocusVisualPrimaryBrush}"
+                                               FocusVisualPrimaryThickness="{TemplateBinding FocusVisualPrimaryThickness}"
+                                               FocusVisualSecondaryBrush="{TemplateBinding FocusVisualSecondaryBrush}"
+                                               FocusVisualSecondaryThickness="{TemplateBinding FocusVisualSecondaryThickness}"
+                                               CornerRadius="{TemplateBinding CornerRadius}"
+                                               ContentMargin="{TemplateBinding Padding}"
+                                               HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                               VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                               PointerOverBorderBrush="{ThemeResource YomoriGlassBorderBrush}"
+                                               PointerOverBackground="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                               PressedBackground="{ThemeResource SubtleFillColorTertiaryBrush}"
+                                               SelectedBackground="{ThemeResource YomoriTaskCardSelectedTintBrush}"
+                                               SelectedPointerOverBackground="{ThemeResource YomoriTaskCardSelectedTintBrush}"
+                                               SelectedPressedBackground="{ThemeResource YomoriTaskCardSelectedTintBrush}"
+                                               SelectedBorderThickness="1"
+                                               SelectedBorderBrush="{ThemeResource YomoriUiAccentBrush}"
+                                               SelectedPointerOverBorderBrush="{ThemeResource YomoriUiAccentBrush}"
+                                               SelectedPressedBorderBrush="{ThemeResource YomoriUiAccentBrush}" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <DataTemplate x:Key="ScriptCatalogItemTemplate" x:DataType="views:ScriptCatalogItem">
+            <Border CornerRadius="12" Padding="10,0"
+                    Background="{ThemeResource YomoriTaskCardGlassBrush}"
+                    BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1"
+                    ToolTipService.ToolTip="{x:Bind AccessibleName}"
+                    AutomationProperties.Name="{x:Bind AccessibleName}">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <yc:ScriptProjectIcon Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                        <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{x:Bind Metadata}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
+    </Page.Resources>
 
     <Grid Padding="22,8,22,18" ColumnSpacing="16">
         <Grid.ColumnDefinitions>
@@ -352,27 +417,39 @@
                                                    VerticalAlignment="Center"
                                                    FontSize="12" />
 
-                                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
-                                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                                <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                        CornerRadius="4" Padding="4,0"
-                                                        VerticalAlignment="Center"
-                                                        Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasKindTag), Mode=OneWay}">
-                                                    <TextBlock Text="{x:Bind KindTag, Mode=OneWay}"
-                                                               FontSize="10" Opacity="0.75" />
-                                                </Border>
-                                                <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}"
-                                                           FontSize="14"
-                                                           TextTrimming="CharacterEllipsis" />
+                                        <Grid Grid.Column="2" ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <yc:ScriptProjectIcon Width="26" Height="26" VerticalAlignment="Center"
+                                                                  Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsScriptTask), Mode=OneWay}"
+                                                                  Source="{x:Bind helpers:ScriptProjectIcons.ForQueue(ScriptProjectId, Name, ScriptPath), Mode=OneWay}" />
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                <Grid ColumnSpacing="6">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                            CornerRadius="4" Padding="4,0"
+                                                            VerticalAlignment="Center"
+                                                            Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasKindTag), Mode=OneWay}">
+                                                        <TextBlock Text="{x:Bind KindTag, Mode=OneWay}"
+                                                                   FontSize="10" Opacity="0.75" />
+                                                    </Border>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind DisplayName, Mode=OneWay}"
+                                                               FontSize="14" TextTrimming="CharacterEllipsis" />
+                                                </Grid>
+                                                <!-- 路径为空时整行不占位（不显示空占位符） -->
+                                                <TextBlock Text="{x:Bind ScriptPath, Mode=OneWay}"
+                                                           FontSize="12"
+                                                           Opacity="0.6"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasScriptPath), Mode=OneWay}"
+                                                           ToolTipService.ToolTip="{x:Bind ScriptPath, Mode=OneWay}" />
                                             </StackPanel>
-                                            <!-- 路径为空时整行不占位（不显示空占位符） -->
-                                            <TextBlock Text="{x:Bind ScriptPath, Mode=OneWay}"
-                                                       FontSize="12"
-                                                       Opacity="0.6"
-                                                       TextTrimming="CharacterEllipsis"
-                                                       Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(HasScriptPath), Mode=OneWay}"
-                                                       ToolTipService.ToolTip="{x:Bind ScriptPath, Mode=OneWay}" />
-                                        </StackPanel>
+                                        </Grid>
 
                                         <ContentControl Grid.Column="3"
                                                         Width="80"

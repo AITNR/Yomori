@@ -1,0 +1,14 @@
+<UserControl
+    x:Class="Yomori.Views.Controls.ScriptProjectIcon"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsHitTestVisible="False"
+    AutomationProperties.AccessibilityView="Raw">
+    <Border CornerRadius="7" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+        <Grid>
+            <FontIcon x:Name="Fallback" Glyph="&#xE943;" FontSize="14"
+                      Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+            <Image x:Name="ProjectImage" Stretch="Uniform" ImageOpened="OnImageOpened" />
+        </Grid>
+    </Border>
+</UserControl>

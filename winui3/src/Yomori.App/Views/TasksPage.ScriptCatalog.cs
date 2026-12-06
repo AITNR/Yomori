@@ -8,11 +8,19 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 
 namespace Yomori.Views;
+
+public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ImageSource? Icon)
+{
+    public string Name => Project.Name;
+    public string AccessibleName => $"{Name}，{Metadata}";
+    public string SearchText { get; } = $"{Project.Name} {Project.Id} {Metadata} {string.Join(" ", Project.Entries)}";
+}
 
 public sealed partial class TasksPage
 {
@@ -42,10 +50,23 @@ public sealed partial class TasksPage
             || VM.SelectedScope is not { CanAddTask: true } scope) return;
 
         var catalog = LaunchPresetStore.Library.Projects.OrderBy(project => project.Game)
-            .ThenBy(project => project.Name).ToArray();
+            .ThenBy(project => project.Name)
+            .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(project)}",
+                ScriptProjectIcons.ForProject(project.Id))).ToArray();
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
-        var list = new ListView { SelectionMode = ListViewSelectionMode.Single, Height = 290 };
+        var list = new GridView
+        {
+            SelectionMode = ListViewSelectionMode.Single,
+            ItemsPanel = (ItemsPanelTemplate)Resources["ScriptCatalogItemsPanel"],
+            ItemContainerStyle = (Style)Resources["ScriptCatalogItemStyle"],
+            ItemTemplate = (DataTemplate)Resources["ScriptCatalogItemTemplate"],
+            Height = Math.Clamp(XamlRoot.Size.Height - 220, 165, 364),
+        };
+        ScrollViewer.SetHorizontalScrollMode(list, ScrollMode.Disabled);
+        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+        ScrollViewer.SetVerticalScrollMode(list, ScrollMode.Enabled);
+        ScrollViewer.SetVerticalScrollBarVisibility(list, ScrollBarVisibility.Auto);
         AutomationProperties.SetName(list, "已适配脚本");
         var noResults = new TextBlock
         {
@@ -56,7 +77,7 @@ public sealed partial class TasksPage
         var results = new Grid();
         results.Children.Add(list);
         results.Children.Add(noResults);
-        var content = new StackPanel { Spacing = 12 };
+        var content = new StackPanel { Spacing = 12, Width = Math.Clamp(XamlRoot.Size.Width - 96, 240, 660) };
         content.Children.Add(search);
         content.Children.Add(results);
         var dialog = new ContentDialog
@@ -67,34 +88,40 @@ public sealed partial class TasksPage
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
             Content = content,
+            Style = (Style)Resources["ScriptCatalogDialogStyle"],
         };
+        dialog.Resources["ContentDialogMaxWidth"] = 740d;
+
+        void SizeColumns()
+        {
+            if (list.ItemsPanelRoot is ItemsWrapGrid panel && list.ActualWidth > 12)
+            {
+                // 给滚动条留出空间，并向下取整，避免缩放时第二张卡片被挤到下一行。
+                panel.ItemWidth = Math.Floor((list.ActualWidth - 12) / 2);
+            }
+        }
 
         void Filter()
         {
             var words = search.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            var selected = (list.SelectedItem as ListViewItem)?.Tag;
-            list.Items.Clear();
-            foreach (var project in catalog)
-            {
-                var meta = $"{project.Game} · {FrameworkName(project)}";
-                var searchable = $"{project.Name} {project.Id} {meta} {string.Join(" ", project.Entries)}";
-                if (!words.All(word => searchable.Contains(word, StringComparison.OrdinalIgnoreCase))) continue;
-
-                var row = new StackPanel { Spacing = 3, Margin = new Thickness(0, 5, 0, 5) };
-                row.Children.Add(new TextBlock { Text = project.Name, TextTrimming = TextTrimming.CharacterEllipsis });
-                row.Children.Add(new TextBlock { Text = meta, FontSize = 12, Opacity = 0.72,
-                    TextTrimming = TextTrimming.CharacterEllipsis });
-                var item = new ListViewItem { Tag = project, Content = row };
-                AutomationProperties.SetName(item, $"{project.Name}，{meta}");
-                list.Items.Add(item);
-                if (ReferenceEquals(selected, project)) list.SelectedItem = item;
-            }
-            noResults.Visibility = list.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var selected = list.SelectedItem as ScriptCatalogItem;
+            var matches = catalog.Where(item => words.All(word =>
+                item.SearchText.Contains(word, StringComparison.OrdinalIgnoreCase))).ToArray();
+            list.ItemsSource = matches;
+            if (selected is not null && matches.Contains(selected)) list.SelectedItem = selected;
+            noResults.Visibility = matches.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            SizeColumns();
         }
 
-        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is ListViewItem;
+        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem;
+        list.Loaded += (_, _) => SizeColumns();
+        list.SizeChanged += (_, _) => SizeColumns();
         search.TextChanged += (_, _) => Filter();
-        dialog.Opened += (_, _) => search.Focus(FocusState.Programmatic);
+        dialog.Opened += (_, _) =>
+        {
+            SizeColumns();
+            search.Focus(FocusState.Programmatic);
+        };
         Filter();
 
         _scriptCatalogOpen = true;
@@ -103,7 +130,7 @@ public sealed partial class TasksPage
             var result = await DialogHelper.ShowAsync(dialog);
             await DialogHelper.ToUiThreadAsync(window);
             if (result == ContentDialogResult.Primary
-                && list.SelectedItem is ListViewItem { Tag: LaunchProject project }
+                && list.SelectedItem is ScriptCatalogItem { Project: var project }
                 && _isPageLoaded && VM.SelectedScope?.Id == scope.Id
                 && VM.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
             {
