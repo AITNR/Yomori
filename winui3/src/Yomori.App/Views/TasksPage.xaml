@@ -21,7 +21,12 @@
     <Page.Resources>
         <Style x:Key="ScriptCatalogDialogStyle" TargetType="ContentDialog" BasedOn="{StaticResource DefaultContentDialogStyle}">
             <Setter Property="CornerRadius" Value="16" />
-            <Setter Property="Background" Value="{ThemeResource YomoriGlassTrayBrush}" />
+            <Setter Property="Background">
+                <Setter.Value>
+                    <AcrylicBrush TintColor="{ThemeResource SystemChromeMediumColor}" TintOpacity="0.70"
+                                  FallbackColor="{ThemeResource SystemChromeMediumColor}" />
+                </Setter.Value>
+            </Setter>
             <Setter Property="BorderBrush" Value="{ThemeResource YomoriGlassBorderBrush}" />
         </Style>
         <ItemsPanelTemplate x:Key="ScriptCatalogItemsPanel">
@@ -61,22 +66,40 @@
             </Setter>
         </Style>
         <DataTemplate x:Key="ScriptCatalogItemTemplate" x:DataType="views:ScriptCatalogItem">
-            <Border CornerRadius="12" Padding="10,0"
+            <Border CornerRadius="12" Padding="8,5"
                     Background="{ThemeResource YomoriTaskCardGlassBrush}"
                     BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1"
                     ToolTipService.ToolTip="{x:Bind AccessibleName}"
                     AutomationProperties.Name="{x:Bind AccessibleName}">
-                <Grid ColumnSpacing="10">
+                <Grid ColumnSpacing="10" RowSpacing="3">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <yc:ScriptProjectIcon Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                    <ItemsControl Grid.ColumnSpan="2" HorizontalAlignment="Right" ItemsSource="{x:Bind Badges}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="3" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="views:ScriptCatalogBadge">
+                                <Border CornerRadius="5" Padding="2,0" BorderThickness="1" BorderBrush="{x:Bind Color}"
+                                        ToolTipService.ToolTip="{x:Bind Description}" AutomationProperties.Name="{x:Bind Description}">
+                                    <TextBlock Text="{x:Bind Label}" FontSize="11" FontWeight="SemiBold"
+                                               Foreground="{x:Bind Color}" />
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <yc:ScriptProjectIcon Grid.Row="1" Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
+                    <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                         <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{x:Bind Metadata}" FontSize="12" TextTrimming="CharacterEllipsis"
-                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                        <TextBlock Text="{x:Bind Compatibility}" FontSize="11" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     </StackPanel>
                 </Grid>

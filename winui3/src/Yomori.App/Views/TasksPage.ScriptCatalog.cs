@@ -16,11 +16,14 @@ using Yomori.Views.Controls;
 
 namespace Yomori.Views;
 
-public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, string Compatibility, ImageSource? Icon)
+public sealed record ScriptCatalogBadge(string Label, string Description, Brush Color);
+
+public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ScriptCatalogBadge[] Badges, ImageSource? Icon)
 {
     public string Name => Project.Name;
+    public string Compatibility { get; } = string.Join(" · ", Badges.Select(badge => badge.Description));
     public string AccessibleName => $"{Name}，{Metadata}，{Compatibility}";
-    public string SearchText { get; } = $"{Project.Name} {Project.Id} {Metadata} {Compatibility} {string.Join(" ", Project.Entries)}";
+    public string SearchText => $"{Name} {Project.Id} {Metadata} {Compatibility} {string.Join(" ", Project.Entries)}";
 }
 
 public sealed partial class TasksPage
@@ -45,14 +48,30 @@ public sealed partial class TasksPage
         _ => "独立项目",
     };
 
-    private static string ScriptCompatibility(LaunchProject project, bool remote)
+    private static ScriptCatalogBadge[] ScriptCompatibilityBadges(LaunchProject project, bool remote,
+        Brush success, Brush warning, Brush danger)
     {
         var resolution = LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, scriptPath: null);
         var log = project.Log ?? resolution.Frontend?.Log;
-        var launch = project.Commands.Count > 0 || resolution.Frontend?.Commands.Count > 0 ? "参数预设" : "手动配置";
-        var logSupport = log is { Enabled: true } && log.Dirs.Count > 0 ? "日志预设" : "无日志预设";
-        var download = !remote && ScriptPackageService.GetSource(project) is not null ? "自动下载" : "上游下载";
-        return $"{launch} · {logSupport} · {download}";
+        var hasLaunchPreset = project.Commands.Count > 0 || resolution.Frontend?.Commands.Count > 0;
+        var hasAutoDownload = !remote && ScriptPackageService.GetSource(project) is not null;
+        var logBadge = log switch
+        {
+            not { Enabled: true, Dirs.Count: > 0 } => new ScriptCatalogBadge("日志", "日志未适配", danger),
+            _ when project.Log is not null && LaunchLogConfidences.Normalize(log.Confidence) is
+                LaunchLogConfidences.Measured or LaunchLogConfidences.Source =>
+                new ScriptCatalogBadge("日志", "日志深度适配", success),
+            _ => new ScriptCatalogBadge("日志", "日志基础适配", warning),
+        };
+
+        return new[]
+        {
+            new ScriptCatalogBadge("启动", hasLaunchPreset ? "启动参数已适配" : "启动参数需手动配置",
+                hasLaunchPreset ? success : warning),
+            logBadge,
+            new ScriptCatalogBadge("下载", hasAutoDownload ? "已适配自动下载" : "从上游页面下载",
+                hasAutoDownload ? success : warning),
+        };
     }
 
     private async void OnAddScriptTaskClick(object sender, RoutedEventArgs e)
@@ -61,10 +80,15 @@ public sealed partial class TasksPage
             || VM.SelectedScope is not { CanAddTask: true } scope) return;
 
         var remote = ScriptRunsOnRemoteHost(scope.Id);
+        var theme = Application.Current.Resources;
+        var success = (Brush)theme["YomoriSuccessBrush"];
+        var warning = (Brush)theme["YomoriWarningBrush"];
+        var danger = (Brush)theme["YomoriDangerSemanticBrush"];
         var catalog = LaunchPresetStore.Library.Projects.OrderBy(project => project.Game)
             .ThenBy(project => project.Name)
             .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(project)}",
-                ScriptCompatibility(project, remote), ScriptProjectIcons.ForProject(project.Id))).ToArray();
+                ScriptCompatibilityBadges(project, remote, success, warning, danger),
+                ScriptProjectIcons.ForProject(project.Id))).ToArray();
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
         var list = new GridView
