@@ -34,10 +34,6 @@ public sealed class DirectGpuBridge : IDisposable
     private const long WgcResetMinIntervalMs = 800;
     private const int MaxStaleWgcResets = 4;
     private const long HeartbeatStaleMs = 5000;
-    private const long GraphicsStopSampleMs = 2000;
-    private const int GraphicsStopWarmupFrames = 30;
-    private static readonly bool StopRdpGraphicsEnabled = !Array.Exists(Environment.GetCommandLineArgs(),
-        arg => arg == "--direct-gpu-no-stop-rdp-graphics");
 
     private readonly string _channelSlug;
     private readonly string _targetUser;
@@ -73,10 +69,6 @@ public sealed class DirectGpuBridge : IDisposable
     private ulong _lastSeq;
     private int _presentedCount;
     private bool _suppressed;
-    private bool _graphicsStopAttempted;
-    private bool _graphicsStopActive;
-    private int _graphicsStopFrameCount;
-    private long _graphicsStopWindowTick;
     private bool _suppressAllowed = true;
     private bool _taskQueueActive;
     private int _tempUnsuppressCount;
@@ -120,7 +112,7 @@ public sealed class DirectGpuBridge : IDisposable
     public void SetTaskQueueActive(bool active)
     {
         Volatile.Write(ref _taskQueueActive, active);
-        if (active && StopRdpGraphicsEnabled)
+        if (active)
             ReleaseSuppressIfActive("任务队列已启动");
     }
 
@@ -192,8 +184,6 @@ public sealed class DirectGpuBridge : IDisposable
         ctrl.SetConsumerControl(anyActive, effectiveCap);
 
         var paused = !anyActive;
-        if (paused && Volatile.Read(ref _graphicsStopActive))
-            ReleaseSuppressIfActive("直呈预览已隐藏");
         if (paused != _lastLoggedPaused)
         {
             _lastLoggedPaused = paused;
@@ -463,7 +453,6 @@ public sealed class DirectGpuBridge : IDisposable
     {
         lock (_gate)
         {
-            Volatile.Write(ref _graphicsStopActive, false);
             if (!Volatile.Read(ref _suppressed)) return;
             _client.SetSuppressOutput(false);
             Volatile.Write(ref _suppressed, false);
@@ -726,30 +715,7 @@ public sealed class DirectGpuBridge : IDisposable
             renderer.ReleaseDirtyFrameTexture();
             renderer.ReleaseStaging();
         }
-        TryStopRdpGraphics();
         return DirectTickOutcome.NewDirectFrame;
-    }
-
-    private void TryStopRdpGraphics()
-    {
-        if (!StopRdpGraphicsEnabled || _graphicsStopAttempted || !Volatile.Read(ref _suppressed)) return;
-
-        var now = Environment.TickCount64;
-        if (now - _graphicsStopWindowTick >= GraphicsStopSampleMs)
-        {
-            _graphicsStopWindowTick = now;
-            _graphicsStopFrameCount = 0;
-        }
-        if (++_graphicsStopFrameCount < GraphicsStopWarmupFrames) return;
-
-        lock (_gate)
-        {
-            if (_disposed != 0 || _fatal || !EffectiveSuppressAllowed || !Volatile.Read(ref _suppressed)) return;
-            _graphicsStopAttempted = true;
-            if (!_client.SetSuppressOutput(true, stopGraphics: true)) return;
-            Volatile.Write(ref _graphicsStopActive, true);
-        }
-        _log?.Invoke("[direct-gpu] 已排队发送停发 RDP 图形请求。");
     }
 
     private void FallBackFromDirect(RdpD3DRenderer renderer, string reason)

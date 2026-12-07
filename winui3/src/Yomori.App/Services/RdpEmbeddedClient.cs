@@ -848,14 +848,15 @@ namespace Yomori.Services
         /// </summary>
         public IDisposable? DirectBridge { get; set; }
 
-        /// <summary>为显存直传裁剪 RDP 图形、请求停发图形或恢复全屏输出。</summary>
-        public bool SetSuppressOutput(bool suppress, bool stopGraphics = false)
+        /// <summary>为显存直传裁剪 RDP 图形或恢复全屏输出。</summary>
+        public bool SetSuppressOutput(bool suppress)
         {
             var session = System.Threading.Volatile.Read(ref _session);
             if (session == 0) return false;
             try
             {
-                int mode = !suppress ? 1 : stopGraphics ? 2 : 0;
+                // CLIP keeps remote desktop updates available to WGC while the native client skips decode.
+                int mode = suppress ? 0 : 1;
                 return RdpNativeInterop.ycn_rdp_suppress_output(session, mode) == 0;
             }
             catch (DllNotFoundException) { return false; }
