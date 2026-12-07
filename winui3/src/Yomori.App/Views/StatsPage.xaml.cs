@@ -7,8 +7,9 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation;
 using Windows.UI;
 using Yomori.Helpers;
 using Yomori.Models;
@@ -20,8 +21,10 @@ namespace Yomori.Views;
 public sealed partial class StatsPage : Page
 {
     private const double SingleColumnWidth = 680;
+    private const double CardDragThreshold = 4;
     private const string AllSources = "全部通道";
     private const double PlotHeight = 104;
+    private const double HeatmapCellSize = 24;
     private static readonly string[] Weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 
     private readonly List<Border> _cards = new();
@@ -29,7 +32,12 @@ public sealed partial class StatsPage : Page
     private readonly Dictionary<DateTime, Button> _heatButtons = new();
     private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
     private DateTime _selectedDate = DateTime.Today;
+    private Border? _dragHandle;
     private Border? _draggedCard;
+    private Border? _cardDropTarget;
+    private uint _cardDragPointerId;
+    private Point _cardDragStart;
+    private bool _cardDragStarted;
     private DispatcherQueueTimer? _refreshStatusTimer;
     private bool _active;
     private bool _updatingSources;
@@ -61,7 +69,7 @@ public sealed partial class StatsPage : Page
         VM.StatsUpdated -= OnStatsUpdated;
         _active = false;
         _manualRefresh = false;
-        _draggedCard = null;
+        ClearCardDrag();
         _refreshStatusTimer?.Stop();
         RefreshStatusText.Visibility = Visibility.Collapsed;
     }
@@ -233,36 +241,59 @@ public sealed partial class StatsPage : Page
         _heatButtons.Clear();
         var palette = HeatPalette();
         var labelBrush = ActualTheme == ElementTheme.Dark ? Rgb(166, 176, 194) : Rgb(82, 96, 117);
-        for (var index = 0; index < Weekdays.Length; index++)
+        var daysPerWeek = Weekdays.Length;
+        var startRow = (int)first.DayOfWeek;
+        var weeks = (startRow + RuntimeStatsTimeline.HeatmapDays + daysPerWeek - 1) / daysPerWeek;
+        HeatmapGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+        for (var week = 0; week < weeks; week++)
         {
-            HeatmapGrid.ColumnDefinitions.Add(new ColumnDefinition());
-            var weekday = new TextBlock { Text = Weekdays[index], FontSize = 11, Foreground = labelBrush, HorizontalAlignment = HorizontalAlignment.Center };
-            Grid.SetColumn(weekday, index);
+            HeatmapGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(HeatmapCellSize) });
+        }
+
+        HeatmapGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (var day = 0; day < daysPerWeek; day++)
+        {
+            HeatmapGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(HeatmapCellSize) });
+        }
+        for (var day = 1; day <= 5; day += 2)
+        {
+            var weekday = new TextBlock
+            {
+                Text = $"周{Weekdays[day - 1]}",
+                FontSize = 11,
+                Foreground = labelBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetRow(weekday, day + 1);
             HeatmapGrid.Children.Add(weekday);
         }
-        var startColumn = ((int)first.DayOfWeek + 6) % 7;
-        var rows = (startColumn + RuntimeStatsTimeline.HeatmapDays + 6) / 7;
-        HeatmapGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        for (var row = 0; row < rows; row++) HeatmapGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
+
+        var monthsByColumn = new Dictionary<int, int>();
         for (var index = 0; index < RuntimeStatsTimeline.HeatmapDays; index++)
         {
             var date = first.AddDays(index);
+            var slot = startRow + index;
+            var column = 1 + slot / daysPerWeek;
+            if (index == 0 || date.Day == 1) monthsByColumn[column] = date.Month;
+
             var button = CreateDateButton(date);
-            var level = HeatLevel(date);
-            button.Background = palette[level];
-            button.Content = new TextBlock
-            {
-                Text = index == 0 || date.Day == 1 ? $"{date:M/d}" : $"{date:dd}",
-                FontSize = 11,
-                Foreground = level == 4 || ActualTheme == ElementTheme.Dark ? Rgb(248, 250, 252) : Rgb(15, 23, 42),
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                IsHitTestVisible = false,
-            };
-            Grid.SetColumn(button, (startColumn + index) % 7);
-            Grid.SetRow(button, 1 + (startColumn + index) / 7);
+            button.Background = palette[HeatLevel(date)];
+            Grid.SetColumn(button, column);
+            Grid.SetRow(button, 1 + slot % daysPerWeek);
             HeatmapGrid.Children.Add(button);
             _heatButtons.Add(date, button);
+        }
+        foreach (var (column, month) in monthsByColumn)
+        {
+            var monthLabel = new TextBlock
+            {
+                Text = $"{month}月",
+                FontSize = 10,
+                Foreground = labelBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            Grid.SetColumn(monthLabel, column);
+            HeatmapGrid.Children.Add(monthLabel);
         }
 
         string[] labels = ["无记录", "不足 30 分钟", "30 至不足 60 分钟", "60 至不足 90 分钟", "90 分钟及以上"];
@@ -328,39 +359,99 @@ public sealed partial class StatsPage : Page
         }
     }
 
-    private void OnCardDragStarting(UIElement sender, DragStartingEventArgs e)
+    private void OnCardHandlePressed(object sender, PointerRoutedEventArgs e)
     {
-        if (sender is not Border { Tag: string name } || _cards.Find(card => Equals(card.Tag, name)) is not { } card)
-        {
-            e.Cancel = true;
-            return;
-        }
-        _draggedCard = card;
-        e.Data.SetText(name);
-        e.AllowedOperations = DataPackageOperation.Move;
-    }
+        if (_dragHandle is not null || sender is not Border { Tag: string name } handle ||
+            _cards.Find(card => Equals(card.Tag, name)) is not { } card) return;
 
-    private void OnCardDragOver(object sender, DragEventArgs e)
-    {
-        e.AcceptedOperation = _draggedCard is not null && !ReferenceEquals(_draggedCard, sender)
-            ? DataPackageOperation.Move : DataPackageOperation.None;
+        var point = e.GetCurrentPoint(StatsScrollViewer);
+        if (!point.Properties.IsLeftButtonPressed || !handle.CapturePointer(e.Pointer)) return;
+
+        _draggedCard = card;
+        _dragHandle = handle;
+        _cardDragPointerId = e.Pointer.PointerId;
+        _cardDragStart = point.Position;
+        handle.CancelDirectManipulations();
         e.Handled = true;
     }
 
-    private void OnCardDrop(object sender, DragEventArgs e)
+    private void OnCardHandleMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (_draggedCard is not { } card || sender is not Border target || ReferenceEquals(target, card)) return;
+        if (_draggedCard is not { } card || e.Pointer.PointerId != _cardDragPointerId) return;
+
+        e.Handled = true;
+        var point = e.GetCurrentPoint(StatsScrollViewer).Position;
+        if (!_cardDragStarted)
+        {
+            if (Math.Abs(point.X - _cardDragStart.X) < CardDragThreshold &&
+                Math.Abs(point.Y - _cardDragStart.Y) < CardDragThreshold) return;
+
+            _cardDragStarted = true;
+            card.Opacity = 0.6;
+        }
+
+        SetCardDropTarget(FindCardDropTarget(point));
+    }
+
+    private void OnCardHandleReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_draggedCard is not { } card || e.Pointer.PointerId != _cardDragPointerId) return;
+
+        var target = _cardDragStarted ? FindCardDropTarget(e.GetCurrentPoint(StatsScrollViewer).Position) : null;
+        ClearCardDrag();
+        e.Handled = true;
+        if (target is null) return;
+
         var targetIndex = _cards.IndexOf(target);
         _cards.Remove(card);
         _cards.Insert(targetIndex, card);
-        _draggedCard = null;
-        e.AcceptedOperation = DataPackageOperation.Move;
-        e.Handled = true;
         ArrangeCards(CardBoard.ActualWidth);
         SaveCardOrder();
     }
 
-    private void OnCardDropCompleted(UIElement sender, DropCompletedEventArgs e) => _draggedCard = null;
+    private void OnCardHandleCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_dragHandle is not null && e.Pointer.PointerId == _cardDragPointerId) ClearCardDrag();
+    }
+
+    private Border? FindCardDropTarget(Point point)
+    {
+        var viewport = new Rect(0, 0, StatsScrollViewer.ViewportWidth, StatsScrollViewer.ViewportHeight);
+        if (!viewport.Contains(point)) return null;
+
+        foreach (var card in _cards)
+        {
+            if (ReferenceEquals(card, _draggedCard)) continue;
+
+            var bounds = card.TransformToVisual(StatsScrollViewer)
+                .TransformBounds(new Rect(0, 0, card.ActualWidth, card.ActualHeight));
+            if (bounds.Contains(point)) return card;
+        }
+        return null;
+    }
+
+    private void SetCardDropTarget(Border? target)
+    {
+        if (ReferenceEquals(_cardDropTarget, target)) return;
+
+        _cardDropTarget?.ClearValue(Border.BorderBrushProperty);
+        _cardDropTarget = target;
+        if (target is not null)
+        {
+            target.BorderBrush = ActualTheme == ElementTheme.Dark ? Rgb(79, 140, 255) : Rgb(37, 99, 235);
+        }
+    }
+
+    private void ClearCardDrag()
+    {
+        var handle = _dragHandle;
+        _dragHandle = null;
+        if (_cardDragStarted) _draggedCard?.ClearValue(OpacityProperty);
+        _draggedCard = null;
+        _cardDragStarted = false;
+        SetCardDropTarget(null);
+        handle?.ReleasePointerCaptures();
+    }
 
     private void RestoreCardOrder()
     {

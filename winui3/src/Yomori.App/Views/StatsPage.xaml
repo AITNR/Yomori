@@ -18,6 +18,7 @@
             <Setter Property="Height" Value="28" />
             <Setter Property="CornerRadius" Value="8" />
             <Setter Property="Background" Value="{ThemeResource YomoriSubtleDividerBrush}" />
+            <Setter Property="ManipulationMode" Value="None" />
         </Style>
         <Style x:Key="StatsDateButtonStyle" TargetType="Button">
             <Setter Property="MinWidth" Value="0" />
@@ -39,7 +40,7 @@
             </Setter>
         </Style>
     </Page.Resources>
-    <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer x:Name="StatsScrollViewer" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Padding="22,8,22,18" Spacing="14">
             <Grid>
             <Grid.ColumnDefinitions>
@@ -124,7 +125,7 @@
                 </Grid.RowDefinitions>
 
                 <Border x:Name="TrendCard" Tag="trend" Grid.ColumnSpan="2" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" AllowDrop="True" DragOver="OnCardDragOver" Drop="OnCardDrop">
+                        Style="{StaticResource YomoriCardStyle}">
                     <StackPanel Spacing="8">
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
@@ -136,9 +137,10 @@
                                 <TextBlock Text="每日累计耗时" Style="{StaticResource YomoriCaptionStyle}" />
                             </StackPanel>
                             <Border Grid.Column="1" Tag="trend" Style="{StaticResource StatsDragHandleStyle}"
-                                    CanDrag="True" DragStarting="OnCardDragStarting" DropCompleted="OnCardDropCompleted"
+                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
+                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
                                     ToolTipService.ToolTip="拖动排序：耗时趋势" AutomationProperties.Name="拖动排序：耗时趋势">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
                         <Grid x:Name="TrendPlot" Height="104" />
@@ -153,7 +155,7 @@
                 </Border>
 
                 <Border x:Name="HeatmapCard" Tag="heatmap" Grid.Row="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" AllowDrop="True" DragOver="OnCardDragOver" Drop="OnCardDrop">
+                        Style="{StaticResource YomoriCardStyle}">
                     <StackPanel Spacing="8">
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
@@ -165,13 +167,14 @@
                                 <TextBlock x:Name="HeatmapPeriod" Style="{StaticResource YomoriCaptionStyle}" />
                             </StackPanel>
                             <Border Grid.Column="1" Tag="heatmap" Style="{StaticResource StatsDragHandleStyle}"
-                                    CanDrag="True" DragStarting="OnCardDragStarting" DropCompleted="OnCardDropCompleted"
+                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
+                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
                                     ToolTipService.ToolTip="拖动排序：热力图" AutomationProperties.Name="拖动排序：热力图">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
-                        <Grid x:Name="HeatmapGrid" ColumnSpacing="4" RowSpacing="4" />
-                        <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                        <Grid x:Name="HeatmapGrid" ColumnSpacing="4" RowSpacing="4" HorizontalAlignment="Left" />
+                        <StackPanel Orientation="Horizontal" Spacing="6" Margin="30,0,0,0">
                             <TextBlock Text="无记录" Style="{StaticResource YomoriCaptionStyle}" />
                             <StackPanel x:Name="HeatSwatches" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center" />
                             <TextBlock Text="90 分钟+" Style="{StaticResource YomoriCaptionStyle}" />
@@ -180,7 +183,7 @@
                 </Border>
 
                 <Border x:Name="DetailCard" Tag="detail" Grid.Row="1" Grid.Column="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" AllowDrop="True" DragOver="OnCardDragOver" Drop="OnCardDrop">
+                        Style="{StaticResource YomoriCardStyle}">
                     <StackPanel Spacing="8">
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
@@ -193,9 +196,10 @@
                                            AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
                             </StackPanel>
                             <Border Grid.Column="1" Tag="detail" Style="{StaticResource StatsDragHandleStyle}"
-                                    CanDrag="True" DragStarting="OnCardDragStarting" DropCompleted="OnCardDropCompleted"
+                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
+                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
                                     ToolTipService.ToolTip="拖动排序：执行明细" AutomationProperties.Name="拖动排序：执行明细">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
                         <ListView x:Name="RunList" SelectionMode="None" MaxHeight="310" HorizontalContentAlignment="Stretch"
