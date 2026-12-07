@@ -1565,7 +1565,6 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 	uint64_t prev_failures = 0;
 	uint64_t now_failures = 0;
 	uint64_t now_frames = 0;
-	int use_gfx_mode = 0;
 	{
 		const uint64_t t1 = ycn_qpc_now();
 		EnterCriticalSection(&g_lock);
@@ -1574,7 +1573,6 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 			s->gfx_codec_ticks[cmd->codecId] += t1 - t0;
 		}
 		prev_failures = s->decode_failures;
-		use_gfx_mode = s->use_gfx;
 		LeaveCriticalSection(&g_lock);
 	}
 	ycn_update_decode_diag(s, ctx, cmd);
@@ -1584,7 +1582,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 	now_frames = s->decode_frames;
 	LeaveCriticalSection(&g_lock);
 	if ((!recoveryWasPending && recoveryNowPending) ||
-	    (use_gfx_mode != 2 && now_failures > prev_failures && now_frames == 0))
+	    (policy != YCN_DECODE_POLICY_LEGACY && now_failures > prev_failures && now_frames == 0))
 		ycn_queue_refresh(s, YCN_REFRESH_RECT_FLAG | YCN_REFRESH_IDR_FLAG);
 	return rc;
 }
@@ -3616,6 +3614,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			BOOL decodeRecoveryExpired = FALSE;
 			EnterCriticalSection(&g_lock);
 			decodeRecoveryExpired = s->decode_recovery_pending &&
+			    InterlockedCompareExchange(&s->direct_suppressed, 0, 0) == 0 &&
 			    s->decode_recovery_started != 0 &&
 			    GetTickCount64() - s->decode_recovery_started >= 5000;
 			LeaveCriticalSection(&g_lock);
@@ -3640,9 +3639,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				int have_suppress = 0;
 				int output_mode = YCN_RDP_OUTPUT_FULL;
 				int refresh_flags = 0;
-				int use_gfx_mode = 0;
 				EnterCriticalSection(&g_lock);
-				use_gfx_mode = s->use_gfx;
 				if (s->mouse_head != s->mouse_tail)
 				{
 					m = s->mouse_q[s->mouse_tail];
@@ -3673,13 +3670,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					s->pending_refresh = 0;
 				}
 				LeaveCriticalSection(&g_lock);
-				/* Restore graphics before forwarding input. Keep local RDP decoding paused while WGC is presenting. */
-				if ((have_m || have_k || have_sync) &&
-				    (output_mode == YCN_RDP_OUTPUT_STOP || (graphics_stopped && !have_suppress)))
-				{
-					output_mode = YCN_RDP_OUTPUT_CLIP;
-					have_suppress = 1;
-				}
+				/* Input PDUs can still be sent while RDP graphics output is suppressed. */
 				if (have_suppress)
 				{
 					const BOOL suppress_allow = output_mode == YCN_RDP_OUTPUT_FULL;
@@ -3700,7 +3691,12 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					orig_ack = s->orig_gfx_frame_ack;
 					/* 扣留 FrameAck 会触发 RDPUDD 拥塞降频。即使已请求停发，也确认所有到达的帧。 */
 					InterlockedExchange(&s->gfx_hold_ack, 0);
-					InterlockedExchange(&s->direct_suppressed, suppress_allow ? 0 : 1);
+					const BOOL was_suppressed = InterlockedExchange(&s->direct_suppressed,
+					                                                suppress_allow ? 0 : 1) != 0;
+					const BOOL resume_avc = suppress_allow && was_suppressed &&
+					                        s->decode_effective_policy != YCN_DECODE_POLICY_LEGACY;
+					if (resume_avc && s->decode_recovery_pending)
+						s->decode_recovery_started = GetTickCount64();
 					if (s->gfx_has_held_ack)
 					{
 						held_pdu = s->gfx_held_ack_pdu;
@@ -3725,6 +3721,15 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					int clip_sent = -1;
 					if (update && update->SuppressOutput)
 					{
+						/* CLIP kept display updates enabled while skipping decode. Request a
+						 * fresh keyframe via the same 0->1 transition as embedded recovery.
+						 * After STOP, the full-output request already performs that transition. */
+						if (resume_avc)
+						{
+							if (!graphics_stopped)
+								(void)update->SuppressOutput(instance->context, 0, NULL);
+							s->last_idr_req_tick = GetTickCount64();
+						}
 						clip_sent = update->SuppressOutput(
 							instance->context,
 							stop_graphics ? 0 : 1,
@@ -3744,13 +3749,10 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					s->perf_clip_sent = clip_sent;
 					LeaveCriticalSection(&g_lock);
 					if (suppress_allow)
-					{
-						if (update && update->RefreshRect)
-							update->RefreshRect(instance->context, 1, &full);
-						InterlockedExchange(&s->dirty_force_full, 1);
-					}
+						refresh_flags |= YCN_REFRESH_RECT_FLAG;
 				}
-				if (refresh_flags != 0)
+				if (refresh_flags != 0 &&
+				    InterlockedCompareExchange(&s->direct_suppressed, 0, 0) == 0)
 				{
 					rdpUpdate* update = instance->context->update;
 					rdpSettings* settings = instance->context->settings;
@@ -3763,7 +3765,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 							(UINT16)(dw > UINT16_MAX ? UINT16_MAX : dw),
 							(UINT16)(dh > UINT16_MAX ? UINT16_MAX : dh)
 						};
-						if ((refresh_flags & YCN_REFRESH_IDR_FLAG) != 0 && use_gfx_mode != 2 && update->SuppressOutput)
+						if ((refresh_flags & YCN_REFRESH_IDR_FLAG) != 0 && update->SuppressOutput)
 						{
 							ULONGLONG now_tick = GetTickCount64();
 							if (s->last_idr_req_tick == 0 || now_tick - s->last_idr_req_tick >= YCN_IDR_THROTTLE_MS)
@@ -4068,10 +4070,6 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	if (requested_decode_policy > YCN_DECODE_POLICY_LEGACY && probe->ready &&
 	    ((probe->capabilities & YCN_DECODE_CAP_AVC) != 0) && params->use_gfx)
 		effective_decode_policy = requested_decode_policy;
-	/* p.use_gfx==0（关闭 GFX）或 p.use_gfx==2（direct_gpu 轻量无 AVC 管线）均强制 non-AVC，
-	 * 不留下一个永远 pending 的伪 AVC 会话语义，也不初始化 AVC444 硬解直显。 */
-	if (!params->use_gfx || params->use_gfx == 2)
-		effective_decode_policy = YCN_DECODE_POLICY_LEGACY;
 
 	EnterCriticalSection(&g_lock);
 	for (id = 0; id < YCN_MAX_SESSIONS; id++)

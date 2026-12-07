@@ -6778,10 +6778,10 @@ public sealed class MainViewModel : ObservableObject
             AllowSelfsigned = true,
             EnableAudio = RdpSettings.AudioEnabled,
             UseGfx = useDirectGpu ? true : RdpSettings.GfxEnabled,
-            DirectNonAvcGfx = useDirectGpu,
+            DirectGpuGfx = useDirectGpu,
             LowChromaAvc444 = useDirectGpu ? false : RdpSettings.LowChromaAvc444,
-            DecodeBackend = useDirectGpu ? DecodeBackends.Software : RdpSettings.DecodeBackend,
-            RenderBackend = useDirectGpu ? RenderBackends.Auto : RdpSettings.RenderBackend,
+            DecodeBackend = RdpSettings.DecodeBackend,
+            RenderBackend = RdpSettings.RenderBackend,
         });
         if (!started)
         {

@@ -26,8 +26,8 @@ namespace Yomori.Services
         public bool AllowSelfsigned { get; init; } = true;
         public bool EnableAudio { get; init; } = true;
         public bool UseGfx { get; init; }
-        /// <summary>显存直传模式：开启无 AVC/H.264 的轻量 GFX 管线（UseGfx=2），以便靠扣住 FrameAck 停帧。</summary>
-        public bool DirectNonAvcGfx { get; init; }
+        /// <summary>显存直传模式：使用支持输出抑制的 GFX 管线（UseGfx=2）。</summary>
+        public bool DirectGpuGfx { get; init; }
         /// <summary>AVC444 低色度模式（只解主流、跳过 aux 与色度重建）。默认关闭。</summary>
         public bool LowChromaAvc444 { get; init; }
         public string DecodeBackend { get; init; } = DecodeBackends.Auto;
@@ -284,7 +284,7 @@ namespace Yomori.Services
                 UseNla = -1,
                 AllowSelfsigned = info.AllowSelfsigned ? 1 : 0,
                 EnableAudio = info.EnableAudio ? 1 : 0,
-                UseGfx = info.DirectNonAvcGfx ? 2 : (info.UseGfx ? 1 : 0),
+                UseGfx = info.DirectGpuGfx ? 2 : (info.UseGfx ? 1 : 0),
             };
 
             var cb = _nativeCallbacks.Value;
@@ -297,8 +297,8 @@ namespace Yomori.Services
                     out var decodeApiVersion, out var decodeCapabilities);
 
                 // AVC444 GPU 直显默认开启，但必须确认 native 能力、硬件解码策略和 GFX 管线。
-                // direct_gpu 模式（DirectNonAvcGfx）显式跳过 AVC444 直显与视频解码。
-                var wantDirect = !info.DirectNonAvcGfx && useVersionedEntry && s_enableAvc444Direct && info.UseGfx
+                // 显存直传由 WGC 管理呈现，FreeRDP 预热与回退复用现有解码器和 RDP 渲染器。
+                var wantDirect = !info.DirectGpuGfx && useVersionedEntry && s_enableAvc444Direct && info.UseGfx
                     && requestedPolicy == YcnDecodePolicies.AutoHardwarePreferred
                     && (decodeCapabilities & (uint)YcnDecodeCapabilities.Avc444Direct) != 0;
                 var wantLowChroma = !wantDirect && info.UseGfx

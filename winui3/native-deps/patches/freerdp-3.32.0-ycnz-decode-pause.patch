@@ -18,7 +18,7 @@
  #define TAG FREERDP_TAG("gdi")
  
  /* Yomori AVC444 low chroma mode: per-rdpContext opt-in. Defined at the end of
-@@ -826,6 +830,87 @@
+@@ -826,6 +830,92 @@
  #endif
  }
  
@@ -100,13 +100,18 @@
 +	YCN_PAUSE_ENTRY* entry = ycn_pause_entry(context);
 +
 +	if (entry)
++	{
 +		InterlockedExchange(&entry->paused, paused ? 1 : 0);
++		/* Graphics can be suppressed upstream, before this GDI callback sees a frame. */
++		if (paused)
++			InterlockedExchange(&entry->needs_refresh, 1);
++	}
 +}
 +
  /**
   * Function description
   *
-@@ -843,10 +928,21 @@
+@@ -843,10 +933,21 @@
  	RDPGFX_H264_METABLOCK* meta1 = nullptr;
  	RDPGFX_AVC420_BITMAP_STREAM* avc2 = nullptr;
  	RDPGFX_H264_METABLOCK* meta2 = nullptr;
@@ -128,7 +133,7 @@
  	WINPR_ASSERT(context->GetSurfaceData);
  	surface =
  	    (gdiGfxSurface*)context->GetSurfaceData(context, (UINT16)MIN(UINT16_MAX, cmd->surfaceId));
-@@ -857,6 +953,12 @@
+@@ -857,6 +958,12 @@
  		return ERROR_NOT_FOUND;
  	}
  
@@ -141,7 +146,7 @@
  	if (!surface->h264)
  	{
  		const UINT32 decodePolicy = ycn_gdi_thread_h264_policy();
-@@ -884,6 +986,11 @@
+@@ -884,6 +991,11 @@
  	if (!surface->h264)
  		return ERROR_NOT_SUPPORTED;
  
