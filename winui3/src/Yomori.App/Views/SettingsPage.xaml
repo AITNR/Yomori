@@ -375,7 +375,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="客户端模式" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="连接客户端差异" Body="「内嵌到 Yomori 窗口（FreeRDP）」支持软件/硬件解码切换与弹出独立小窗；「内嵌远程桌面控件（mstscax）」使用系统内置控件；改动下次连接生效。" />
+                                        <yc:HelpTip Title="连接客户端差异" Body="「内嵌显存直传（DXGI 共享显存）」与「内嵌到 Yomori 窗口（FreeRDP）」均支持下方视频解码与画面渲染设置（显存直传需 D3D11 硬件渲染）；「内嵌远程桌面控件（mstscax）」使用系统内置控件；改动下次连接生效。" />
                                     </StackPanel>
                                     <ComboBox x:Name="ClientModeCombo" Grid.Column="1"
                                               Width="230"
@@ -410,7 +410,7 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- 画面与解码（仅 FreeRDP 内嵌显示） -->
+                    <!-- 画面与解码（FreeRDP 内嵌与显存直传共用） -->
                     <StackPanel x:Name="DecodeCard" Spacing="6">
                         <TextBlock Text="内嵌解码" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
@@ -437,7 +437,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="画面渲染" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="渲染后端" Body="遇特定显卡驱动导致窗口假死时，切换为软件渲染即可解决（下次连接生效）。" />
+                                        <yc:HelpTip Title="渲染后端" Body="遇特定显卡驱动导致窗口假死时，切换为软件渲染即可解决（下次连接生效）。注意：「内嵌显存直传」依赖 D3D11 硬件加速，设为软件渲染时会回退底层 RDP 画面。" />
                                     </StackPanel>
                                     <ComboBox x:Name="RenderBackendCombo" Grid.Column="1" Width="200"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
