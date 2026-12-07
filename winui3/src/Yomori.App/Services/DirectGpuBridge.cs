@@ -34,6 +34,11 @@ public sealed class DirectGpuBridge : IDisposable
     private const long WgcResetMinIntervalMs = 800;
     private const int MaxStaleWgcResets = 4;
     private const long HeartbeatStaleMs = 5000;
+    private const long GraphicsStopSampleMs = 2000;
+    private const int GraphicsStopWarmupFrames = 30;
+    private const int GraphicsStopMinimumFrames = 20;
+    private static readonly bool StopRdpGraphicsRequested = Array.Exists(Environment.GetCommandLineArgs(),
+        arg => arg == "--direct-gpu-stop-rdp-graphics");
 
     private readonly string _channelSlug;
     private readonly string _targetUser;
@@ -69,6 +74,10 @@ public sealed class DirectGpuBridge : IDisposable
     private ulong _lastSeq;
     private int _presentedCount;
     private bool _suppressed;
+    private bool _graphicsStopAttempted;
+    private bool _graphicsStopActive;
+    private int _graphicsStopFrameCount;
+    private long _graphicsStopWindowTick;
     private bool _suppressAllowed = true;
     private bool _taskQueueActive;
     private int _tempUnsuppressCount;
@@ -112,7 +121,8 @@ public sealed class DirectGpuBridge : IDisposable
     public void SetTaskQueueActive(bool active)
     {
         Volatile.Write(ref _taskQueueActive, active);
-        // 方案 B 不发 SuppressOutput(0)，仅靠扣住 RDPEGFX FrameAck 停帧，任务队列运行期同样不阻断 SendInput。
+        if (active && StopRdpGraphicsRequested)
+            ReleaseSuppressIfActive("任务队列已启动");
     }
 
     public void SetSuppressAllowed(bool allow, string reason)
@@ -120,23 +130,15 @@ public sealed class DirectGpuBridge : IDisposable
         var prev = Volatile.Read(ref _suppressAllowed);
         if (prev == allow) return;
         Volatile.Write(ref _suppressAllowed, allow);
-        if (!allow && Volatile.Read(ref _suppressed))
-        {
-            _client.SetSuppressOutput(false);
-            Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 已暂停流控停帧（{reason}）。");
-        }
+        if (!allow)
+            ReleaseSuppressIfActive(reason);
     }
 
     public void AcquireTempUnsuppress(string reason)
     {
         var c = Interlocked.Increment(ref _tempUnsuppressCount);
-        if (c == 1 && Volatile.Read(ref _suppressed))
-        {
-            _client.SetSuppressOutput(false);
-            Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 临时恢复 RDP 画面（{reason}）。");
-        }
+        if (c == 1)
+            ReleaseSuppressIfActive(reason);
     }
 
     public void ReleaseTempUnsuppress()
@@ -191,6 +193,8 @@ public sealed class DirectGpuBridge : IDisposable
         ctrl.SetConsumerControl(anyActive, effectiveCap);
 
         var paused = !anyActive;
+        if (paused && Volatile.Read(ref _graphicsStopActive))
+            ReleaseSuppressIfActive("直呈预览已隐藏");
         if (paused != _lastLoggedPaused)
         {
             _lastLoggedPaused = paused;
@@ -458,12 +462,14 @@ public sealed class DirectGpuBridge : IDisposable
 
     private void ReleaseSuppressIfActive(string reason)
     {
-        if (Volatile.Read(ref _suppressed))
+        lock (_gate)
         {
+            Volatile.Write(ref _graphicsStopActive, false);
+            if (!Volatile.Read(ref _suppressed)) return;
             _client.SetSuppressOutput(false);
             Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 已解除 RDPEGFX 流控停帧（{reason}）。");
         }
+        _log?.Invoke($"[direct-gpu] 已恢复全屏 RDP 图形（{reason}）。");
     }
 
     /// <summary>
@@ -705,6 +711,7 @@ public sealed class DirectGpuBridge : IDisposable
                 return DirectTickOutcome.UseRdp;
             }
             if (nonBlack >= 0) TryTriggerStaleWgcReset(nonBlack, ctrl.PublishedSeq);
+            CheckGraphicsStop(presented: false);
             return _warmupVerified ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.UseRdp;
         }
 
@@ -721,7 +728,44 @@ public sealed class DirectGpuBridge : IDisposable
             renderer.ReleaseDirtyFrameTexture();
             renderer.ReleaseStaging();
         }
+        CheckGraphicsStop(presented: true);
         return DirectTickOutcome.NewDirectFrame;
+    }
+
+    private void CheckGraphicsStop(bool presented)
+    {
+        if (!StopRdpGraphicsRequested) return;
+
+        var now = Environment.TickCount64;
+        if (Volatile.Read(ref _graphicsStopActive))
+        {
+            if (presented) _graphicsStopFrameCount++;
+            if (now - _graphicsStopWindowTick < GraphicsStopSampleMs) return;
+            if (_graphicsStopFrameCount < GraphicsStopMinimumFrames)
+                ReleaseSuppressIfActive($"停发 RDP 图形后的 2 秒内仅提交 {_graphicsStopFrameCount} 帧");
+            _graphicsStopWindowTick = now;
+            _graphicsStopFrameCount = 0;
+            return;
+        }
+
+        if (!presented || _graphicsStopAttempted || !Volatile.Read(ref _suppressed)) return;
+        if (now - _graphicsStopWindowTick >= GraphicsStopSampleMs)
+        {
+            _graphicsStopWindowTick = now;
+            _graphicsStopFrameCount = 0;
+        }
+        if (++_graphicsStopFrameCount < GraphicsStopWarmupFrames) return;
+
+        lock (_gate)
+        {
+            if (_disposed != 0 || _fatal || !EffectiveSuppressAllowed || !Volatile.Read(ref _suppressed)) return;
+            _graphicsStopAttempted = true;
+            if (!_client.SetSuppressOutput(true, stopGraphics: true)) return;
+            _graphicsStopFrameCount = 0;
+            _graphicsStopWindowTick = now;
+            Volatile.Write(ref _graphicsStopActive, true);
+        }
+        _log?.Invoke("[direct-gpu] 已排队发送停发 RDP 图形请求，将监测直呈帧。");
     }
 
     private void FallBackFromDirect(RdpD3DRenderer renderer, string reason)

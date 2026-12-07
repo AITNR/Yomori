@@ -848,14 +848,15 @@ namespace Yomori.Services
         /// </summary>
         public IDisposable? DirectBridge { get; set; }
 
-        /// <summary>启用/撤销 RDPEGFX FrameAck 流控停帧（仅 direct_gpu 使用）。</summary>
-        public bool SetSuppressOutput(bool suppress)
+        /// <summary>为显存直传裁剪 RDP 图形、请求停发图形或恢复全屏输出。</summary>
+        public bool SetSuppressOutput(bool suppress, bool stopGraphics = false)
         {
             var session = System.Threading.Volatile.Read(ref _session);
             if (session == 0) return false;
             try
             {
-                return RdpNativeInterop.ycn_rdp_suppress_output(session, suppress ? 0 : 1) == 0;
+                int mode = !suppress ? 1 : stopGraphics ? 2 : 0;
+                return RdpNativeInterop.ycn_rdp_suppress_output(session, mode) == 0;
             }
             catch (DllNotFoundException) { return false; }
             catch (EntryPointNotFoundException) { return false; }
