@@ -964,6 +964,9 @@ public sealed class MainViewModel : ObservableObject
     internal DateTime StatsThrough { get; private set; } = DateTime.Today;
     internal event Action? StatsUpdated;
 
+    /// <summary>首页展示的累计平均耗时，按任务执行次数加权。</summary>
+    public string StatsAverageText { get; private set; } = "00:00";
+
     /// <summary>
     /// 本次会话里是不是**真的**藏起过诊断行（<c>[embed]</c> / <c>[memory]</c>）。
     /// 只在 false → true 那一刻发一次变更通知，不用每条日志都刷一遍绑定。
@@ -3463,13 +3466,26 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            var runs = await Task.Run(() => RuntimeStatsTimeline.Load(_statsManager.StatsDir,
-                StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs()), today));
+            var (runs, average) = await Task.Run(() =>
+            {
+                var sources = StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs());
+                var timelineRuns = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today);
+                var history = _statsManager.LoadHistory().Values
+                    .Concat(StatsSourcePlanner.Collect(sources).SelectMany(source => source.History.Values))
+                    .ToArray();
+                var count = history.Sum(item => (long)item.Count);
+                var averageText = count > 0
+                    ? FormatHelper.FormatSeconds(history.Sum(item => item.TotalSeconds) / count)
+                    : "00:00";
+                return (timelineRuns, averageText);
+            });
             _dispatcher.TryEnqueue(() =>
             {
                 if (request != _statsRequestSeq) return;
                 StatsRuns = runs;
                 StatsThrough = today;
+                StatsAverageText = average;
+                OnPropertyChanged(nameof(StatsAverageText));
                 StatsUpdated?.Invoke();
             });
         }
