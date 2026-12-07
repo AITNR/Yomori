@@ -9,8 +9,10 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Foundation;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
@@ -22,14 +24,23 @@ public sealed partial class StatsPage : Page
 {
     private const double SingleColumnWidth = 680;
     private const double CardDragThreshold = 4;
+    private const double MinCardWidth = 224;
+    private const double MaxCardHeight = 720;
     private const string AllSources = "全部通道";
     private const double PlotHeight = 104;
     private const double HeatmapCellSize = 24;
     private static readonly string[] Weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 
+    private sealed record CardSize(double? Width = null, double? Height = null);
+    private sealed record CardLayout(string[]? Order, Dictionary<string, CardSize>? Sizes);
+    private sealed record CardResize(Border Handle, Border Card, uint PointerId, Point Start, Size InitialSize, CardSize Original);
+
     private readonly List<Border> _cards = new();
+    private readonly Dictionary<string, CardSize> _cardSizes = new(StringComparer.Ordinal);
+    private readonly List<(Border Line, TextBlock Label)> _trendTicks = new();
     private readonly Dictionary<DateTime, Button> _trendButtons = new();
     private readonly Dictionary<DateTime, Button> _heatButtons = new();
+    private readonly UISettings _uiSettings = new();
     private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
     private DateTime _selectedDate = DateTime.Today;
     private Border? _dragHandle;
@@ -37,7 +48,11 @@ public sealed partial class StatsPage : Page
     private Border? _cardDropTarget;
     private uint _cardDragPointerId;
     private Point _cardDragStart;
-    private bool _cardDragStarted;
+    private TranslateTransform? _cardDragTransform;
+    private Storyboard? _cardSettleAnimation;
+    private Storyboard? _resizePreviewAnimation;
+    private CardResize? _cardResize;
+    private double _trendMaxSeconds;
     private DispatcherQueueTimer? _refreshStatusTimer;
     private bool _active;
     private bool _updatingSources;
@@ -47,7 +62,7 @@ public sealed partial class StatsPage : Page
     {
         InitializeComponent();
         _cards.AddRange([TrendCard, HeatmapCard, DetailCard]);
-        RestoreCardOrder();
+        RestoreCardLayout();
         ArrangeCards(CardBoard.ActualWidth);
     }
 
@@ -70,6 +85,8 @@ public sealed partial class StatsPage : Page
         _active = false;
         _manualRefresh = false;
         ClearCardDrag();
+        StopCardSettle();
+        FinishCardResize(save: false);
         _refreshStatusTimer?.Stop();
         RefreshStatusText.Visibility = Visibility.Collapsed;
     }
@@ -179,45 +196,43 @@ public sealed partial class StatsPage : Page
         TrendPlot.Children.Clear();
         TrendPlot.ColumnDefinitions.Clear();
         _trendButtons.Clear();
+        _trendTicks.Clear();
         TrendPlot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(35) });
         var days = Enumerable.Range(0, RuntimeStatsTimeline.TrendDays).Select(offset => first.AddDays(offset)).ToArray();
         foreach (var _ in days) TrendPlot.ColumnDefinitions.Add(new ColumnDefinition());
-        var maxSeconds = Math.Max(3600, Math.Ceiling(days.Max(SecondsOn) / 3600.0) * 3600);
+        _trendMaxSeconds = Math.Max(3600, Math.Ceiling(days.Max(SecondsOn) / 3600.0) * 3600);
         var gridBrush = ActualTheme == ElementTheme.Dark ? Rgb(67, 75, 91) : Rgb(218, 225, 237);
         var textBrush = ActualTheme == ElementTheme.Dark ? Rgb(166, 176, 194) : Rgb(82, 96, 117);
         for (var tick = 0; tick < 3; tick++)
         {
-            var top = tick * (PlotHeight - 1) / 2;
             var line = new Border
             {
                 Background = gridBrush,
                 Height = 1,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, top, 0, 0),
                 IsHitTestVisible = false,
             };
             Grid.SetColumn(line, 1);
             Grid.SetColumnSpan(line, days.Length);
             TrendPlot.Children.Add(line);
-            TrendPlot.Children.Add(new TextBlock
+            var label = new TextBlock
             {
-                Text = $"{(maxSeconds / 3600) * (2 - tick) / 2:0.#}h",
+                Text = $"{(_trendMaxSeconds / 3600) * (2 - tick) / 2:0.#}h",
                 FontSize = 10,
                 Foreground = textBrush,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, Math.Clamp(top - 7, 0, PlotHeight - 15), 4, 0),
                 TextAlignment = TextAlignment.Right,
-            });
+            };
+            TrendPlot.Children.Add(label);
+            _trendTicks.Add((line, label));
         }
 
         for (var index = 0; index < days.Length; index++)
         {
             var date = days[index];
-            var seconds = SecondsOn(date);
             var button = CreateDateButton(date);
             button.Content = new Border
             {
-                Height = Math.Max(2, PlotHeight * seconds / maxSeconds),
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0.5, 0, 0.5, 0),
                 CornerRadius = new CornerRadius(2, 2, 0, 0),
@@ -230,6 +245,29 @@ public sealed partial class StatsPage : Page
         TrendFirst.Text = $"{days[0]:MM/dd}";
         TrendMiddle.Text = $"{days[days.Length / 2]:MM/dd}";
         TrendLast.Text = $"{days[^1]:MM/dd}";
+        UpdateTrendGeometry(TrendPlot.ActualHeight > 0 ? TrendPlot.ActualHeight : PlotHeight);
+    }
+
+    private void OnTrendPlotSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Height != e.PreviousSize.Height) UpdateTrendGeometry(e.NewSize.Height);
+    }
+
+    private void UpdateTrendGeometry(double height)
+    {
+        if (height < 1) return;
+
+        for (var tick = 0; tick < _trendTicks.Count; tick++)
+        {
+            var (line, label) = _trendTicks[tick];
+            var top = tick * (height - 1) / 2;
+            line.Margin = new Thickness(0, top, 0, 0);
+            label.Margin = new Thickness(0, Math.Clamp(top - 7, 0, Math.Max(0, height - 15)), 4, 0);
+        }
+        foreach (var (date, button) in _trendButtons)
+        {
+            ((Border)button.Content).Height = Math.Clamp(height * SecondsOn(date) / _trendMaxSeconds, 1, height);
+        }
     }
 
     private void RenderHeatmap(DateTime first)
@@ -345,7 +383,10 @@ public sealed partial class StatsPage : Page
         RunList.Visibility = records.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void OnBoardSizeChanged(object sender, SizeChangedEventArgs e) => ArrangeCards(e.NewSize.Width);
+    private void OnBoardSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Width != e.PreviousSize.Width) ArrangeCards(e.NewSize.Width);
+    }
 
     private void ArrangeCards(double width)
     {
@@ -356,17 +397,19 @@ public sealed partial class StatsPage : Page
             Grid.SetRow(card, singleColumn ? index : Math.Min(index, 1));
             Grid.SetColumn(card, !singleColumn && index == 2 ? 1 : 0);
             Grid.SetColumnSpan(card, singleColumn || index == 0 ? 2 : 1);
+            ApplyCardSize(card, width);
         }
     }
 
     private void OnCardHandlePressed(object sender, PointerRoutedEventArgs e)
     {
-        if (_dragHandle is not null || sender is not Border { Tag: string name } handle ||
+        if (_dragHandle is not null || _cardResize is not null || sender is not Border { Tag: string name } handle ||
             _cards.Find(card => Equals(card.Tag, name)) is not { } card) return;
 
-        var point = e.GetCurrentPoint(StatsScrollViewer);
+        var point = e.GetCurrentPoint(CardBoard);
         if (!point.Properties.IsLeftButtonPressed || !handle.CapturePointer(e.Pointer)) return;
 
+        StopCardSettle();
         _draggedCard = card;
         _dragHandle = handle;
         _cardDragPointerId = e.Pointer.PointerId;
@@ -380,38 +423,55 @@ public sealed partial class StatsPage : Page
         if (_draggedCard is not { } card || e.Pointer.PointerId != _cardDragPointerId) return;
 
         e.Handled = true;
-        var point = e.GetCurrentPoint(StatsScrollViewer).Position;
-        if (!_cardDragStarted)
+        var point = e.GetCurrentPoint(CardBoard).Position;
+        var deltaX = point.X - _cardDragStart.X;
+        var deltaY = point.Y - _cardDragStart.Y;
+        if (_cardDragTransform is null)
         {
-            if (Math.Abs(point.X - _cardDragStart.X) < CardDragThreshold &&
-                Math.Abs(point.Y - _cardDragStart.Y) < CardDragThreshold) return;
+            if (Math.Abs(deltaX) < CardDragThreshold && Math.Abs(deltaY) < CardDragThreshold) return;
 
-            _cardDragStarted = true;
-            card.Opacity = 0.6;
+            _cardDragTransform = new TranslateTransform();
+            card.RenderTransform = _cardDragTransform;
+            card.Opacity = 0.88;
+            Canvas.SetZIndex(card, 10);
         }
 
-        SetCardDropTarget(FindCardDropTarget(point));
+        _cardDragTransform.X = deltaX;
+        _cardDragTransform.Y = deltaY;
+        SetCardDropTarget(FindCardDropTarget(e.GetCurrentPoint(StatsScrollViewer).Position));
     }
 
     private void OnCardHandleReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (_draggedCard is not { } card || e.Pointer.PointerId != _cardDragPointerId) return;
+        if (_draggedCard is null || e.Pointer.PointerId != _cardDragPointerId) return;
 
-        var target = _cardDragStarted ? FindCardDropTarget(e.GetCurrentPoint(StatsScrollViewer).Position) : null;
-        ClearCardDrag();
+        var target = _cardDragTransform is not null ? FindCardDropTarget(e.GetCurrentPoint(StatsScrollViewer).Position) : null;
+        FinishCardDrag(target);
         e.Handled = true;
-        if (target is null) return;
+    }
 
-        var targetIndex = _cards.IndexOf(target);
-        _cards.Remove(card);
-        _cards.Insert(targetIndex, card);
-        ArrangeCards(CardBoard.ActualWidth);
-        SaveCardOrder();
+    private void FinishCardDrag(Border? target)
+    {
+        if (_draggedCard is not { } card) return;
+
+        var previousPositions = _cardDragTransform is not null && _uiSettings.AnimationsEnabled
+            ? _cards.ToDictionary(item => item, GetCardPosition)
+            : null;
+        ClearCardDrag();
+        if (target is not null)
+        {
+            var targetIndex = _cards.IndexOf(target);
+            _cards.Remove(card);
+            _cards.Insert(targetIndex, card);
+            ArrangeCards(CardBoard.ActualWidth);
+        }
+        if (previousPositions is not null) PlayCardSettle(previousPositions);
+        if (target is not null) SaveCardLayout();
     }
 
     private void OnCardHandleCanceled(object sender, PointerRoutedEventArgs e)
     {
-        if (_dragHandle is not null && e.Pointer.PointerId == _cardDragPointerId) ClearCardDrag();
+        if (_dragHandle is not null && e.Pointer.PointerId == _cardDragPointerId) FinishCardDrag(null);
     }
 
     private Border? FindCardDropTarget(Point point)
@@ -446,29 +506,238 @@ public sealed partial class StatsPage : Page
     {
         var handle = _dragHandle;
         _dragHandle = null;
-        if (_cardDragStarted) _draggedCard?.ClearValue(OpacityProperty);
+        if (_cardDragTransform is not null && _draggedCard is { } card)
+        {
+            card.RenderTransform = null;
+            card.ClearValue(OpacityProperty);
+            Canvas.SetZIndex(card, 0);
+        }
         _draggedCard = null;
-        _cardDragStarted = false;
+        _cardDragTransform = null;
         SetCardDropTarget(null);
         handle?.ReleasePointerCaptures();
     }
 
-    private void RestoreCardOrder()
+    private Point GetCardPosition(Border card) => card.TransformToVisual(CardBoard).TransformPoint(new Point(0, 0));
+
+    private void PlayCardSettle(Dictionary<Border, Point> previousPositions)
+    {
+        CardBoard.UpdateLayout();
+        var animation = new Storyboard();
+        foreach (var (card, previous) in previousPositions)
+        {
+            var current = GetCardPosition(card);
+            var deltaX = previous.X - current.X;
+            var deltaY = previous.Y - current.Y;
+            if (Math.Abs(deltaX) < 0.5 && Math.Abs(deltaY) < 0.5) continue;
+
+            var transform = new TranslateTransform();
+            card.RenderTransform = transform;
+            AddPreviewAnimation(animation, transform, nameof(TranslateTransform.X), deltaX, 0, 180);
+            AddPreviewAnimation(animation, transform, nameof(TranslateTransform.Y), deltaY, 0, 180);
+        }
+        if (animation.Children.Count == 0) return;
+
+        _cardSettleAnimation = animation;
+        animation.Completed += (_, _) =>
+        {
+            if (ReferenceEquals(_cardSettleAnimation, animation)) StopCardSettle();
+        };
+        animation.Begin();
+    }
+
+    private void StopCardSettle()
+    {
+        if (_cardSettleAnimation is not { } animation) return;
+
+        _cardSettleAnimation = null;
+        animation.Stop();
+        foreach (var card in _cards) card.RenderTransform = null;
+    }
+
+    private static void AddPreviewAnimation(Storyboard storyboard, DependencyObject target, string property,
+        double from, double to, double milliseconds)
+    {
+        var animation = new DoubleAnimation
+        {
+            From = from,
+            To = to,
+            Duration = new Duration(TimeSpan.FromMilliseconds(milliseconds)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.Stop,
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(animation, target);
+        Storyboard.SetTargetProperty(animation, property);
+        storyboard.Children.Add(animation);
+    }
+
+    private void OnCardResizePressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_cardResize is not null || _dragHandle is not null || sender is not Border { Tag: string name } handle ||
+            _cards.Find(card => Equals(card.Tag, name)) is not { } card) return;
+
+        var point = e.GetCurrentPoint(StatsScrollViewer);
+        if (!point.Properties.IsLeftButtonPressed || !handle.CapturePointer(e.Pointer)) return;
+
+        StopCardSettle();
+        _cardResize = new CardResize(handle, card, e.Pointer.PointerId, point.Position,
+            new Size(card.ActualWidth, card.ActualHeight), GetCardSize(card));
+        handle.CancelDirectManipulations();
+        e.Handled = true;
+    }
+
+    private void OnCardResizeMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_cardResize is not { } resize || resize.PointerId != e.Pointer.PointerId) return;
+
+        UpdateCardResize(resize, e.GetCurrentPoint(StatsScrollViewer).Position);
+        e.Handled = true;
+    }
+
+    private void OnCardResizeReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_cardResize is not { } resize || resize.PointerId != e.Pointer.PointerId) return;
+
+        UpdateCardResize(resize, e.GetCurrentPoint(StatsScrollViewer).Position);
+        FinishCardResize(save: true);
+        e.Handled = true;
+    }
+
+    private void OnCardResizeCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_cardResize?.PointerId == e.Pointer.PointerId) FinishCardResize(save: false);
+    }
+
+    private void UpdateCardResize(CardResize resize, Point point)
+    {
+        var slotWidth = CardSlotWidth(resize.Card, CardBoard.ActualWidth);
+        var width = ResizeDimension(resize.InitialSize.Width, point.X - resize.Start.X, resize.Original.Width,
+            Math.Min(MinCardWidth, slotWidth), slotWidth);
+        var height = ResizeDimension(resize.InitialSize.Height, point.Y - resize.Start.Y, resize.Original.Height,
+            MinCardHeight(resize.Card), MaxCardHeight);
+        var size = new CardSize(width, height);
+        SetCardSize(resize.Card, size);
+        if (CardResizePreview.Visibility == Visibility.Visible) UpdateResizePreview(resize.Card);
+        else if (size != resize.Original) ShowResizePreview(resize.Card);
+    }
+
+    private void OnStatsCardSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_cardResize is { } resize && ReferenceEquals(sender, resize.Card) &&
+            CardResizePreview.Visibility == Visibility.Visible)
+        {
+            UpdateResizePreview(resize.Card);
+        }
+    }
+
+    private void ShowResizePreview(Border card)
+    {
+        UpdateResizePreview(card);
+        CardResizePreview.Visibility = Visibility.Visible;
+        if (!_uiSettings.AnimationsEnabled) return;
+
+        var animation = new Storyboard();
+        AddPreviewAnimation(animation, CardResizePreview, nameof(Opacity), 0, 1, 120);
+        _resizePreviewAnimation = animation;
+        animation.Begin();
+    }
+
+    private void UpdateResizePreview(Border card)
+    {
+        var position = GetCardPosition(card);
+        Canvas.SetLeft(CardResizePreview, position.X);
+        Canvas.SetTop(CardResizePreview, position.Y);
+        CardResizePreview.Width = card.ActualWidth;
+        CardResizePreview.Height = card.ActualHeight;
+        CardResizePreviewSize.Text = $"{card.ActualWidth:0} × {card.ActualHeight:0}";
+    }
+
+    private static double? ResizeDimension(double initial, double delta, double? original, double min, double max)
+    {
+        if (Math.Abs(delta) < CardDragThreshold) return original;
+
+        var dimension = Math.Clamp(initial + delta, Math.Min(min, initial), max);
+        return Math.Abs(dimension - initial) < 0.5 ? original : dimension;
+    }
+
+    private void FinishCardResize(bool save)
+    {
+        if (_cardResize is not { } resize) return;
+
+        _cardResize = null;
+        _resizePreviewAnimation?.Stop();
+        _resizePreviewAnimation = null;
+        CardResizePreview.Visibility = Visibility.Collapsed;
+        resize.Handle.ReleasePointerCaptures();
+        if (!save) SetCardSize(resize.Card, resize.Original);
+        else if (GetCardSize(resize.Card) != resize.Original) SaveCardLayout();
+    }
+
+    private CardSize GetCardSize(Border card) => _cardSizes.GetValueOrDefault((string)card.Tag) ?? new CardSize();
+
+    private void SetCardSize(Border card, CardSize size)
+    {
+        if (GetCardSize(card) == size) return;
+
+        if (size.Width is null && size.Height is null) _cardSizes.Remove((string)card.Tag);
+        else _cardSizes[(string)card.Tag] = size;
+        ApplyCardSize(card, CardBoard.ActualWidth);
+    }
+
+    private double CardSlotWidth(Border card, double boardWidth)
+    {
+        if (Grid.GetColumnSpan(card) == 2) return boardWidth;
+
+        var columns = CardBoard.ColumnDefinitions;
+        var weight = columns[Grid.GetColumn(card)].Width.Value;
+        return Math.Max(0, boardWidth - CardBoard.ColumnSpacing) * weight / (columns[0].Width.Value + columns[1].Width.Value);
+    }
+
+    private double MinCardHeight(Border card) => card == TrendCard ? 180 : card == HeatmapCard ? 230 : 88;
+
+    private void ApplyCardSize(Border card, double boardWidth)
+    {
+        var size = GetCardSize(card);
+        var slotWidth = CardSlotWidth(card, boardWidth);
+        var customWidth = size.Width is { } width && slotWidth > 0 ? Math.Clamp(width, Math.Min(MinCardWidth, slotWidth), slotWidth) : double.NaN;
+        card.Width = customWidth;
+        card.HorizontalAlignment = double.IsNaN(customWidth) ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
+        card.Height = size.Height is { } height ? Math.Clamp(height, MinCardHeight(card), MaxCardHeight) : double.NaN;
+        if (card == TrendCard) TrendPlot.Height = size.Height.HasValue ? double.NaN : PlotHeight;
+        if (card == HeatmapCard) HeatmapView.StretchDirection = size.Height.HasValue ? StretchDirection.Both : StretchDirection.DownOnly;
+        if (card == DetailCard) RunList.MaxHeight = size.Height.HasValue ? double.PositiveInfinity : 310;
+    }
+
+    private void RestoreCardLayout()
     {
         try
         {
             if (!File.Exists(LayoutPath)) return;
-            var order = JsonSerializer.Deserialize<string[]>(File.ReadAllText(LayoutPath));
-            if (order is null || order.Length != _cards.Count || order.Distinct(StringComparer.Ordinal).Count() != _cards.Count ||
-                _cards.Any(card => !order.Contains((string)card.Tag, StringComparer.Ordinal))) return;
-            _cards.Sort((left, right) => Array.IndexOf(order, (string)left.Tag).CompareTo(Array.IndexOf(order, (string)right.Tag)));
+            using var json = JsonDocument.Parse(File.ReadAllText(LayoutPath));
+            var layout = json.RootElement.ValueKind == JsonValueKind.Array
+                ? new CardLayout(json.RootElement.Deserialize<string[]>(), null)
+                : json.RootElement.Deserialize<CardLayout>();
+            if (layout?.Order is { } order && order.Length == _cards.Count &&
+                _cards.All(card => order.Contains((string)card.Tag, StringComparer.Ordinal)))
+            {
+                _cards.Sort((left, right) => Array.IndexOf(order, (string)left.Tag).CompareTo(Array.IndexOf(order, (string)right.Tag)));
+            }
+            if (layout?.Sizes is { } sizes)
+            {
+                foreach (var card in _cards)
+                {
+                    var tag = (string)card.Tag;
+                    if (sizes.GetValueOrDefault(tag) is { } size) _cardSizes[tag] = size;
+                }
+            }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         catch (JsonException) { }
     }
 
-    private void SaveCardOrder()
+    private void SaveCardLayout()
     {
         var path = LayoutPath;
         var temporary = path + $".{Guid.NewGuid():N}.tmp";
@@ -477,7 +746,8 @@ public sealed partial class StatsPage : Page
             try
             {
                 Directory.CreateDirectory(AppPaths.StatsDir);
-                File.WriteAllText(temporary, JsonSerializer.Serialize(_cards.Select(card => (string)card.Tag).ToArray()));
+                var layout = new CardLayout(_cards.Select(card => (string)card.Tag).ToArray(), _cardSizes);
+                File.WriteAllText(temporary, JsonSerializer.Serialize(layout));
                 File.Move(temporary, path, overwrite: true);
             }
             finally

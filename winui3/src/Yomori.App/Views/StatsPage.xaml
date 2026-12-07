@@ -20,6 +20,14 @@
             <Setter Property="Background" Value="{ThemeResource YomoriSubtleDividerBrush}" />
             <Setter Property="ManipulationMode" Value="None" />
         </Style>
+        <Style x:Key="StatsResizeHandleStyle" TargetType="Border">
+            <Setter Property="Width" Value="24" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="CornerRadius" Value="5" />
+            <Setter Property="Background" Value="{ThemeResource YomoriSubtleDividerBrush}" />
+            <Setter Property="ManipulationMode" Value="None" />
+        </Style>
         <Style x:Key="StatsDateButtonStyle" TargetType="Button">
             <Setter Property="MinWidth" Value="0" />
             <Setter Property="MinHeight" Value="0" />
@@ -125,8 +133,14 @@
                 </Grid.RowDefinitions>
 
                 <Border x:Name="TrendCard" Tag="trend" Grid.ColumnSpan="2" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}">
-                    <StackPanel Spacing="8">
+                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
+                    <Grid RowSpacing="8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -143,20 +157,33 @@
                                 <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
-                        <Grid x:Name="TrendPlot" Height="104" />
-                        <Grid Margin="35,0,0,0">
+                        <Grid x:Name="TrendPlot" Grid.Row="1" Height="104" SizeChanged="OnTrendPlotSizeChanged" />
+                        <Grid Grid.Row="2" Margin="35,0,0,0">
                             <TextBlock x:Name="TrendFirst" HorizontalAlignment="Left" Style="{StaticResource YomoriCaptionStyle}" />
                             <TextBlock x:Name="TrendMiddle" HorizontalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
                             <TextBlock x:Name="TrendLast" HorizontalAlignment="Right" Style="{StaticResource YomoriCaptionStyle}" />
                         </Grid>
-                        <TextBlock x:Name="TrendSelectedText" HorizontalAlignment="Right" TextWrapping="Wrap"
+                        <TextBlock x:Name="TrendSelectedText" Grid.Row="3" Margin="0,0,32,0"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap"
                                    Style="{StaticResource YomoriCaptionStyle}" />
-                    </StackPanel>
+                        <Border Grid.Row="3" Tag="trend" Style="{StaticResource StatsResizeHandleStyle}"
+                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
+                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
+                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整耗时趋势卡片大小">
+                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        </Border>
+                    </Grid>
                 </Border>
 
                 <Border x:Name="HeatmapCard" Tag="heatmap" Grid.Row="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}">
-                    <StackPanel Spacing="8">
+                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
+                    <Grid RowSpacing="8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -173,18 +200,33 @@
                                 <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
-                        <Grid x:Name="HeatmapGrid" ColumnSpacing="4" RowSpacing="4" HorizontalAlignment="Left" />
-                        <StackPanel Orientation="Horizontal" Spacing="6" Margin="30,0,0,0">
+                        <Viewbox x:Name="HeatmapView" Grid.Row="1" Stretch="Uniform" StretchDirection="DownOnly"
+                                 HorizontalAlignment="Left" VerticalAlignment="Top">
+                            <Grid x:Name="HeatmapGrid" ColumnSpacing="4" RowSpacing="4" />
+                        </Viewbox>
+                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,32,0">
                             <TextBlock Text="无记录" Style="{StaticResource YomoriCaptionStyle}" />
                             <StackPanel x:Name="HeatSwatches" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center" />
                             <TextBlock Text="90 分钟+" Style="{StaticResource YomoriCaptionStyle}" />
                         </StackPanel>
-                    </StackPanel>
+                        <Border Grid.Row="2" Tag="heatmap" Style="{StaticResource StatsResizeHandleStyle}"
+                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
+                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
+                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整热力图卡片大小">
+                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        </Border>
+                    </Grid>
                 </Border>
 
                 <Border x:Name="DetailCard" Tag="detail" Grid.Row="1" Grid.Column="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}">
-                    <StackPanel Spacing="8">
+                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
+                    <Grid RowSpacing="8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -202,7 +244,7 @@
                                 <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                             </Border>
                         </Grid>
-                        <ListView x:Name="RunList" SelectionMode="None" MaxHeight="310" HorizontalContentAlignment="Stretch"
+                        <ListView x:Name="RunList" Grid.Row="1" SelectionMode="None" MaxHeight="310" HorizontalContentAlignment="Stretch"
                                   ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                             <ListView.ItemContainerStyle>
                                 <Style TargetType="ListViewItem">
@@ -236,8 +278,24 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
-                    </StackPanel>
+                        <Border Grid.Row="2" Tag="detail" Style="{StaticResource StatsResizeHandleStyle}"
+                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
+                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
+                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整执行明细卡片大小">
+                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        </Border>
+                    </Grid>
                 </Border>
+                <Canvas Grid.RowSpan="3" Grid.ColumnSpan="2" Canvas.ZIndex="20" IsHitTestVisible="False">
+                    <Border x:Name="CardResizePreview" Visibility="Collapsed" CornerRadius="12" BorderThickness="2"
+                            BorderBrush="{ThemeResource YomoriUiAccentBrush}" Padding="0,0,8,8">
+                        <Border Style="{StaticResource YomoriCardStyle}" Padding="8,3" CornerRadius="6"
+                                HorizontalAlignment="Right" VerticalAlignment="Bottom">
+                            <TextBlock x:Name="CardResizePreviewSize" Style="{StaticResource YomoriCaptionStyle}" />
+                        </Border>
+                    </Border>
+                </Canvas>
             </Grid>
         </StackPanel>
     </ScrollViewer>
