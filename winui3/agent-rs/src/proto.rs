@@ -121,6 +121,8 @@ pub enum Frame {
         notify_on_task_done: bool,
         #[serde(rename = "notifyOnAllDone", default)]
         notify_on_all_done: bool,
+        #[serde(rename = "includeStatsRuns", default, skip_serializing_if = "std::ops::Not::not")]
+        include_stats_runs: bool,
     },
     Ack {
         #[serde(default)]
@@ -198,6 +200,8 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         records: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<Value>,
     },
     Shot {
         #[serde(default)]

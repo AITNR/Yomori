@@ -146,6 +146,7 @@ pub struct RunnerConfig {
     pub shutdown_delay_seconds: i32,
     pub enable_timeout_screenshot: bool,
     pub pre_wait_done_for_order: i32,
+    pub include_stats_runs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,7 +593,7 @@ impl Runner {
     }
 
     fn publish_stats(&self) {
-        let records = self.stats.publish();
+        let (records, runs) = self.stats.publish();
         if records.is_empty() {
             return;
         }
@@ -600,6 +601,7 @@ impl Runner {
         let _ = self.tx.send(Frame::Stats {
             id: self.config.command_id.clone(),
             records,
+            runs: if self.config.include_stats_runs { runs } else { Vec::new() },
         });
     }
 

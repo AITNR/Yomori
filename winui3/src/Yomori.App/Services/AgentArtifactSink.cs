@@ -37,6 +37,12 @@ public static class AgentArtifactSink
 
         try
         {
+            if (frame.Runs is { Count: > 0 } && !string.IsNullOrWhiteSpace(frame.Id))
+            {
+                try { RuntimeStatsTimeline.SaveBridgeRun(bridgeDir, frame.Id, frame.Runs); }
+                catch (Exception ex) { log?.Invoke($"耗时执行明细写入失败：{ex.Message}"); }
+            }
+
             var history = new Dictionary<string, RuntimeHistoryItem>(StringComparer.Ordinal);
             foreach (var record in frame.Records)
             {

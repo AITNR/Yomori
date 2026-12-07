@@ -66,6 +66,7 @@ impl HistoryItem {
 
 struct RawRecord {
     name: String,
+    time: String,
     elapsed_seconds: i64,
     status: String,
     wait_mode: String,
@@ -96,6 +97,7 @@ impl StatsRecorder {
         if let Ok(mut list) = self.records.lock() {
             list.push(RawRecord {
                 name: name.trim().to_string(),
+                time: time::now_date_time(),
                 elapsed_seconds: elapsed_seconds.max(0),
                 status: status.to_string(),
                 wait_mode: wait_mode.to_string(),
@@ -107,27 +109,32 @@ impl StatsRecorder {
     ///
     /// 取走本轮记录（drain）：同一个 recorder 被第二轮复用时不至于把上一轮再算一遍。
     /// 落盘失败只影响"下次的平均值不含这一轮"，绝不能让它把任务结果带成异常。
-    pub fn publish(&self) -> Vec<Value> {
+    pub fn publish(&self) -> (Vec<Value>, Vec<Value>) {
         let records = {
             let mut list = match self.records.lock() {
                 Ok(list) => list,
-                Err(_) => return Vec::new(),
+                Err(_) => return (Vec::new(), Vec::new()),
             };
             std::mem::take(&mut *list)
         };
 
         let mut history = self.load();
-        let when = time::now_date_time();
+        let mut runs = Vec::with_capacity(records.len());
         for record in &records {
             let key = if record.name.is_empty() { "未命名".to_string() } else { record.name.clone() };
-            let item = history.entry(key).or_default();
-            item.absorb(record.elapsed_seconds, &when);
-            let _ = &record.status; // status / wait_mode 只进会话明细，历史里没有这两栏
-            let _ = &record.wait_mode;
+            let item = history.entry(key.clone()).or_default();
+            item.absorb(record.elapsed_seconds, &record.time);
+            runs.push(serde_json::json!({
+                "TaskName": key,
+                "Time": record.time,
+                "ElapsedSeconds": record.elapsed_seconds,
+                "Status": record.status,
+                "WaitMode": record.wait_mode,
+            }));
         }
 
         self.save(&history);
-        history.iter().map(|(name, item)| item.to_value(name)).collect()
+        (history.iter().map(|(name, item)| item.to_value(name)).collect(), runs)
     }
 
     fn load(&self) -> BTreeMap<String, HistoryItem> {
@@ -262,7 +269,8 @@ mod tests {
         let recorder = Arc::new(StatsRecorder { dir: dir.clone(), records: Mutex::new(Vec::new()) });
         recorder.add("脚本甲", 60, "正常结束，退出码：0", "direct_process");
         recorder.add("脚本甲", 120, "正常结束，退出码：0", "direct_process");
-        let first = recorder.publish();
+        let (first, first_runs) = recorder.publish();
+        assert_eq!(first_runs.len(), 2);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["Name"], "脚本甲");
         assert_eq!(first[0]["Count"], 2);
@@ -270,7 +278,8 @@ mod tests {
 
         // 第二轮：历史要接上，不能从 1 重新数。
         recorder.add("脚本甲", 30, "正常结束，退出码：0", "direct_process");
-        let second = recorder.publish();
+        let (second, second_runs) = recorder.publish();
+        assert_eq!(second_runs.len(), 1);
         assert_eq!(second[0]["Count"], 3, "跨轮累计丢了：{second:?}");
         assert_eq!(second[0]["TotalSeconds"], 210);
 

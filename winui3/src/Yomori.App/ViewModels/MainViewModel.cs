@@ -63,21 +63,6 @@ public sealed class LogLineView
                     : "Info";
 }
 
-public sealed class StatRow
-{
-    /// <summary>这条统计是从哪来的：本机 / 某个会话通道的显示名。</summary>
-    public string Source { get; set; } = string.Empty;
-
-    /// <summary>来源徽章：本机=Success，其余通道=Accent（来源维度，不参与状态三编码）。</summary>
-    public bool IsLocalSource => string.Equals(Source, StatsSourcePlanner.LocalLabel, StringComparison.Ordinal);
-
-    public string Name { get; set; } = string.Empty;
-    public int Count { get; set; }
-    public string AverageText { get; set; } = "00:00";
-    public string LastText { get; set; } = "00:00";
-    public string LastTime { get; set; } = string.Empty;
-}
-
 /// <summary>
 /// 全局视图模型：配置、任务队列、运行状态、日志、统计。
 /// 所有来自执行器线程的回调都会先切回 UI 线程再更新绑定属性。
@@ -247,7 +232,6 @@ public sealed class MainViewModel : ObservableObject
         // 中断 MainViewModel 构造并导致后续 XAML 绑定空指针崩溃。
         LogLines = new ObservableCollection<string>();
         FilteredLogLines = new ObservableCollection<LogLineView>();
-        StatRows = new ObservableCollection<StatRow>();
 
         // 通知中心：每次启动都从空列表开始（历史通知只对当时那一刻有意义，
         // 见 NotificationCenter.ResetOnStartup 的说明）。挂变更回调之后
@@ -976,7 +960,9 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private readonly Queue<string> _logBacklog = new();
 
-    public ObservableCollection<StatRow> StatRows { get; }
+    internal IReadOnlyList<RuntimeStatsRun> StatsRuns { get; private set; } = Array.Empty<RuntimeStatsRun>();
+    internal DateTime StatsThrough { get; private set; } = DateTime.Today;
+    internal event Action? StatsUpdated;
 
     /// <summary>
     /// 本次会话里是不是**真的**藏起过诊断行（<c>[embed]</c> / <c>[memory]</c>）。
@@ -993,53 +979,6 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public Visibility DiagnosticLogHintVisibility =>
         !Config.DeveloperMode && _hasHiddenDiagnosticLine ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>统计页的空状态提示（有数据就收起来）。表格全空时界面一片空白，容易被当成模块坏了。</summary>
-    public Visibility StatsEmptyVisibility =>
-        StatRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>统计页 KPI：总运行次数（各行次数之和）。只读计算，不进配置。</summary>
-    public int StatsTotalCount => StatRows.Sum(row => row.Count);
-
-    /// <summary>统计页 KPI：按次数加权的平均耗时（不是各行简单平均）。</summary>
-    public string StatsAverageText
-    {
-        get
-        {
-            var total = StatRows.Sum(row => row.Count);
-            if (total <= 0)
-            {
-                return "00:00";
-            }
-
-            var seconds = StatRows.Sum(row => row.Count * (long)ParseDurationSeconds(row.AverageText));
-            return FormatHelper.FormatSeconds(seconds / total);
-        }
-    }
-
-    /// <summary>统计页 KPI：最近完成时间（各行 LastTime 取最大）。</summary>
-    public string StatsLastTime => StatRows
-        .Select(row => row.LastTime)
-        .Where(text => !string.IsNullOrWhiteSpace(text))
-        .OrderByDescending(text => text, StringComparer.Ordinal)
-        .FirstOrDefault() ?? "—";
-
-    private static long ParseDurationSeconds(string text)
-    {
-        var parts = (text ?? string.Empty).Split(':', StringSplitOptions.RemoveEmptyEntries);
-        long seconds = 0;
-        foreach (var part in parts)
-        {
-            if (!long.TryParse(part, out var value))
-            {
-                return 0;
-            }
-
-            seconds = seconds * 60 + value;
-        }
-
-        return seconds;
-    }
 
     public event EventHandler<int>? ShutdownPromptRequested;
     public event EventHandler<string>? StopNoticeRequested;
@@ -3514,80 +3453,29 @@ public sealed class MainViewModel : ObservableObject
 
     // ---------------- 统计 ----------------
 
-    /// <summary>
-    /// 汇总各路耗时统计：主控端自己跑的（runtime_stats）以及各会话通道里代理跑完发布的（桥里的 stats.json）。
-    ///
-    /// 以前只读主控端那份目录 —— 可任务大多交给会话通道执行，统计全落在目标账户那边，
-    /// 于是这一页永远空白（见 StatsSourcePlanner 的说明）。
-    /// </summary>
     public void RefreshStats()
     {
-        var seq = ++_statsRequestSeq;
-        _ = RefreshStatsAsync(seq);
+        var request = ++_statsRequestSeq;
+        _ = RefreshStatsAsync(request, DateTime.Today, Config.Rdp);
     }
 
-    private async Task RefreshStatsAsync(int seq)
+    private async Task RefreshStatsAsync(int request, DateTime today, RdpConfig rdp)
     {
         try
         {
-            // LoadHistory / Collect 都要读盘（本机 + 各通道落点），丢线程池。
-            var rows = await Task.Run(() =>
-            {
-                var list = new List<StatRow>();
-                AddStatRows(list, StatsSourcePlanner.LocalLabel, _statsManager.LoadHistory());
-
-                var sources = StatsSourcePlanner.Plan(Config.Rdp, RdpSessionService.PayloadSlotDirs());
-                foreach (var (label, history) in StatsSourcePlanner.Collect(sources))
-                {
-                    AddStatRows(list, label, history);
-                }
-
-                // 同一个脚本可能在不同通道 / 本机都跑过：先按脚本名排，再按来源排，
-                // 这样同名脚本的几行挨在一起，方便横向比各账户的耗时。
-                list.Sort((a, b) =>
-                {
-                    var byName = string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
-                    return byName != 0
-                        ? byName
-                        : string.Compare(a.Source, b.Source, StringComparison.CurrentCultureIgnoreCase);
-                });
-                return list;
-            });
-
+            var runs = await Task.Run(() => RuntimeStatsTimeline.Load(_statsManager.StatsDir,
+                StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs()), today));
             _dispatcher.TryEnqueue(() =>
             {
-                if (seq != _statsRequestSeq) return;
-                StatRows.Clear();
-                foreach (var row in rows)
-                {
-                    StatRows.Add(row);
-                }
-                OnPropertyChanged(nameof(StatsEmptyVisibility));
-                OnPropertyChanged(nameof(StatsTotalCount));
-                OnPropertyChanged(nameof(StatsAverageText));
-                OnPropertyChanged(nameof(StatsLastTime));
+                if (request != _statsRequestSeq) return;
+                StatsRuns = runs;
+                StatsThrough = today;
+                StatsUpdated?.Invoke();
             });
         }
         catch (Exception ex)
         {
             AppendLog($"读取统计失败：{ex.Message}");
-        }
-    }
-
-    private static void AddStatRows(
-        List<StatRow> rows, string source, IReadOnlyDictionary<string, RuntimeHistoryItem> history)
-    {
-        foreach (var item in history)
-        {
-            rows.Add(new StatRow
-            {
-                Source = source,
-                Name = item.Key,
-                Count = item.Value.Count,
-                AverageText = FormatHelper.FormatSeconds((long)item.Value.AverageSeconds),
-                LastText = FormatHelper.FormatSeconds(item.Value.LastSeconds),
-                LastTime = item.Value.LastTime,
-            });
         }
     }
 

@@ -127,6 +127,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             PreWaitDoneForOrder = command.PreWaitDoneForOrder,
             NotifyOnTaskDone = false,
             NotifyOnAllDone = false,
+            IncludeStatsRuns = true,
         };
         foreach (var task in command.Tasks)
         {

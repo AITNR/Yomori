@@ -18,7 +18,10 @@ public enum StatsSourceKind
 }
 
 /// <summary>一个统计来源：界面上的标签 + 去哪个目录读。<see cref="Path"/> 对 Bridge 是桥目录、对 AgentPayload 是账户统计目录。</summary>
-public sealed record StatsSource(string Label, StatsSourceKind Kind, string Path);
+public sealed record StatsSource(string Label, StatsSourceKind Kind, string Path)
+{
+    internal string? TimelineBridgePath { get; init; }
+}
 
 /// <summary>
 /// 主控端能看到哪些耗时统计。
@@ -159,7 +162,11 @@ public static class StatsSourcePlanner
         string bridgeDir,
         IReadOnlyList<string> payloadSlotDirs)
     {
-        sources.Add(new StatsSource(label, StatsSourceKind.Bridge, bridgeDir));
+        sources.Add(new StatsSource(label, StatsSourceKind.Bridge, bridgeDir)
+        {
+            // TCP 代理的执行明细由主控写入按账户分配的本机桥目录。
+            TimelineBridgePath = RdpChannelPaths.AgentBridgeDir(user),
+        });
 
         if (payloadSlotDirs.Count == 0 || !RdpTargets.IsLocal(host))
         {
