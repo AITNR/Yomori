@@ -723,15 +723,15 @@ index 8d9d708..ea0d0d9 100644
  
 +static void ycn_gdi_request_full_refresh(rdpGdi* gdi, const gdiGfxSurface* surface)
 +{
-+	if (!gdi || !gdi->context || !gdi->context->update || !gdi->context->update->RefreshRect ||
-+	    !surface)
-+		return;
++	/* Never send RefreshRect directly from the drdynvc/GFX worker thread:
++	 * concurrent TLS writes with ycn_rdp's event_loop trigger 0x0002000D.
++	 * ycn_rdp.c observes recoveryPending and session decode resume and
++	 * serializes RefreshRect / SuppressOutput(0->1) on event_loop. */
++	WINPR_UNUSED(gdi);
++	WINPR_UNUSED(surface);
 +
-+	const RECTANGLE_16 rect = { .left = 0,
-+		                        .top = 0,
-+		                        .right = (UINT16)MIN(UINT16_MAX, surface->width),
-+		                        .bottom = (UINT16)MIN(UINT16_MAX, surface->height) };
-+	gdi->context->update->RefreshRect(gdi->context, 1, &rect);
++	/* intentionally no-op on drdynvc worker thread */
++	return;
 +}
 +
 +/* A failed packet is never replayed: it may be a P frame whose reference was
