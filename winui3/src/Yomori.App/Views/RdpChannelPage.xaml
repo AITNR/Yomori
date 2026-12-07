@@ -147,10 +147,19 @@
                                 </Grid>
                             </Button>
 
+                            <Button x:Name="MstscaxPopOutButton"
+                                    Click="OnMstscaxPopOutClicked"
+                                    Width="34" Height="30" Padding="0" Visibility="Collapsed"
+                                    AutomationProperties.Name="弹出窗口"
+                                    ToolTipService.ToolTip="弹出到可移动、可缩放的独立窗口">
+                                <FontIcon Glyph="&#xE8A7;" FontSize="16" />
+                            </Button>
+
                             <!-- 全屏：E740 全屏 / E73F 退出全屏 -->
                             <Button x:Name="MstscaxFullScreenButton"
                                     Click="OnMstscaxFullScreenClicked"
                                     Width="34" Height="30" Padding="0"
+                                    AutomationProperties.Name="全屏"
                                     ToolTipService.ToolTip="全屏显示这一路画面（独立窗口，F11 退出）">
                                 <FontIcon x:Name="MstscaxFullScreenIcon"
                                           Glyph="&#xE740;"

@@ -628,9 +628,10 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 静音状态在这里补一次：以前这个方法只管锁定，静音图标一直停在初值，
         // 换了页面回来就跟配置对不上。
         ApplyMuteChrome(VM.IsSurfaceMuted(_channelId));
-        // 多画面里不给全屏（会盖掉别的路），也不给弹窗（mstscax 的弹窗=overlay 全屏）
-        FullScreenButton.IsEnabled = false;
-        PopOutButton.IsEnabled = false;
+        FullScreenButton.IsEnabled = connected && IsMstscaxCaptureMode;
+        PopOutButton.IsEnabled = connected && IsMstscaxCaptureMode;
+        PopOutButton.Visibility = IsMstscaxCaptureMode || !_compactChrome
+            ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyLockChrome(locked);
 

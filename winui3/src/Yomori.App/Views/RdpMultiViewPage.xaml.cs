@@ -37,7 +37,7 @@ namespace Yomori.Views;
 /// <item>列出的通道 = 配置里启用中的 + 本轮在跑的（见 <see cref="MainViewModel.SurfaceGridChannelIds"/>），
 ///       没连接的格子会给「连接到这条通道」，所以不跑任务时也能先看画面；</item>
 /// <item>每格可「弹出窗口」到独立窗口，画面里按 F11 同样是弹窗；</item>
-/// <item><b>本页不给全屏</b>：全屏会盖掉别的路 —— 要放大某一路请进它自己的通道页。</item>
+/// <item>页头的全屏按钮在独立窗口显示整组画面。</item>
 /// </list>
 /// </summary>
 public sealed partial class RdpMultiViewPage : Page
@@ -54,6 +54,14 @@ public sealed partial class RdpMultiViewPage : Page
     private readonly Dictionary<RdpSurfaceCell, int> _slotOf = new();
 
     private DispatcherQueueTimer? _refreshTimer;
+    private Window? _fullScreenWindow;
+    private Window? _fullScreenHost;
+    private Action? _exitFullScreen;
+    private readonly Dictionary<IntPtr, IntPtr> _nativeHostParents = new();
+
+    private IntPtr HostHwnd => _fullScreenHost is { } window
+        ? WinRT.Interop.WindowNative.GetWindowHandle(window)
+        : App.MainWindow?.NativeHandle ?? IntPtr.Zero;
 
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
@@ -145,8 +153,12 @@ public sealed partial class RdpMultiViewPage : Page
             // 同通道页：把画面诊断日志接进运行日志，否则多画面下看不出渲染路径
             cell.View.DiagnosticLog = App.ViewModel.AppendLog;
             cell.PopOutRequested += OnCellPopOut;
-            // F11 = 弹成独立窗口（多画面下没有全屏这一说）
-            cell.FullScreenRequested += OnCellPopOut;
+            cell.FullScreenRequested += (_, id) =>
+            {
+                if (_exitFullScreen is { } exit) exit();
+                else PopOutSurface(id);
+            };
+            cell.CaptureView.FullScreenToggleRequested += (_, _) => ToggleMultiViewFullScreen();
             cell.DisconnectRequested += OnCellDisconnect;
             cell.ConnectRequested += OnCellConnect;
             cell.MstscaxLockRequested += OnCellMstscaxLock;
@@ -167,6 +179,7 @@ public sealed partial class RdpMultiViewPage : Page
         LayoutButton.TabIndex = 1;
         ConnectAllButton.TabIndex = 2;
         ChannelManagerButton.TabIndex = 3;
+        MultiViewFullScreenButton.TabIndex = 4;
         VerticalSplitter.TabIndex = 100;
         HorizontalSplitter.TabIndex = 101;
         PrevPageButton.TabIndex = 110;
@@ -181,6 +194,12 @@ public sealed partial class RdpMultiViewPage : Page
             ApplyRatios();
         };
         UpdateSplitterVisibility();
+        KeyDown += (_, e) =>
+        {
+            if (e.Handled || e.Key != Windows.System.VirtualKey.F11) return;
+            e.Handled = true;
+            if (!e.KeyStatus.WasKeyDown) ToggleMultiViewFullScreen();
+        };
 
         // SurfaceRefreshRequested 改在 OnNavigatedTo 成对订阅：OnNavigatedFrom 会退订，
         // 只在构造函数订一次的话，切页回来后这条即时刷新就永久失效。
@@ -202,13 +221,18 @@ public sealed partial class RdpMultiViewPage : Page
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        _gridPage = 0;
+        ActivateSurfaces();
+    }
 
+    private void ActivateSurfaces()
+    {
+        if (_pageAlive) return;
         // 与 OnNavigatedFrom 成对：先退后订保证重复导航时也只订一次。
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
         VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
 
         _pageAlive = true;
-        _gridPage = 0;
         LayoutSurfaces();
 
         // 拖动窗口边框 / 拖分隔条时，XAML 每帧重排，但原生宿主（mstscax 是真实 HWND）
@@ -242,6 +266,14 @@ public sealed partial class RdpMultiViewPage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
+        CloseMultiViewFullScreen(restoreOrigin: false);
+        DeactivateSurfaces();
+        base.OnNavigatedFrom(e);
+    }
+
+    private void DeactivateSurfaces()
+    {
+        if (!_pageAlive) return;
         _pageAlive = false;
         _animateNextLayout = false;
         LayoutUpdated -= OnLayoutUpdatedForHosts;
@@ -249,16 +281,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         // 画面宿主是原生窗口，不随 XAML 页面消失 —— 离开前全部藏起来，
         // 否则会留在原屏幕位置，变成盖在下一个页面上的黑块。
-        if (App.MainWindow is { } hostWindow)
-        {
-            foreach (var cell in _cells)
-            {
-                if (cell.ChannelId.Length > 0)
-                {
-                    VM.SetMstscaxBounds(cell.ChannelId, hostWindow.NativeHandle, 0, 0, 0, 0, visible: false);
-                }
-            }
-        }
+        foreach (var cell in _cells) HideMstscaxHost(cell.ChannelId);
 
         foreach (var cell in _cells)
         {
@@ -304,8 +327,6 @@ public sealed partial class RdpMultiViewPage : Page
         // 页面退场：布局强制锁全部收回。逐格 SetLayoutInputLocked(false) 只覆盖当前页的
         // 可见格，字典里其它通道（别的页 / 已折叠）的 true 会留到下次进单画面页才发作。
         VM.ClearMstscaxLayoutLocks();
-
-        base.OnNavigatedFrom(e);
     }
 
     // ---------------- 画面网格 ----------------
@@ -827,7 +848,7 @@ public sealed partial class RdpMultiViewPage : Page
         {
             foreach (var cell in _cells)
             {
-                // 多画面不给全屏（会盖掉别的路），用「弹出窗口」代替
+                // 整组全屏入口在页头；格内保留单通道弹窗。
                 cell.ShowFullScreenButton = false;
             }
         }
@@ -961,7 +982,8 @@ public sealed partial class RdpMultiViewPage : Page
             cell.SetLayoutInputLocked(
                 CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
                 && displayIds.Count >= 2
-                && !isMainCell);
+                && !isMainCell
+                && !(VM.IsMstscaxCaptureMode && MstscaxCaptureWindow.HasWindow(id)));
 
             // OSD 的 Tab 序跟着槽位走（格子会换位置，控件下标不再等于槽位号）。
             cell.SetOsdTabIndices(10 + i * 10);
@@ -2013,8 +2035,8 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var window = App.MainWindow;
-        if (window is null)
+        var hwnd = HostHwnd;
+        if (!_pageAlive || hwnd == IntPtr.Zero)
         {
             return;
         }
@@ -2038,7 +2060,8 @@ public sealed partial class RdpMultiViewPage : Page
         var width = (int)Math.Round(target.ActualWidth * scale);
         var height = (int)Math.Round(target.ActualHeight * scale);
 
-        VM.SyncMstscaxBounds(channelId, window.NativeHandle, x, y, width, height, visible: true);
+        if (!AttachNativeHost(surface.HostHwnd, hwnd)) return;
+        VM.SyncMstscaxBounds(channelId, hwnd, x, y, width, height, visible: true);
         // 记下来，LayoutUpdated 那一侧据此判断「没变就别再调」
         _hostRectCache[channelId] = (x, y, width, height);
     }
@@ -2060,8 +2083,8 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        var window = App.MainWindow;
-        if (window is null)
+        var hwnd = HostHwnd;
+        if (hwnd == IntPtr.Zero)
         {
             return;
         }
@@ -2105,8 +2128,9 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
+            if (!AttachNativeHost(surface.HostHwnd, hwnd)) continue;
             _hostRectCache[channelId] = rect;
-            VM.SyncMstscaxBounds(channelId, window.NativeHandle,
+            VM.SyncMstscaxBounds(channelId, hwnd,
                 rect.X, rect.Y, rect.Width, rect.Height, visible: true);
         }
     }
@@ -2894,13 +2918,12 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>把某路的宿主藏起来（翻页 / 离开页面 / 切回 FreeRDP 后端时）。</summary>
     private void HideMstscaxHost(string channelId)
     {
-        var window = App.MainWindow;
-        if (window is null || channelId.Length == 0)
+        if (channelId.Length == 0)
         {
             return;
         }
 
-        VM.SetMstscaxBounds(channelId, window.NativeHandle, 0, 0, 0, 0, visible: false);
+        VM.SetMstscaxBounds(channelId, HostHwnd, 0, 0, 0, 0, visible: false);
     }
 
     /// <summary>
@@ -2932,7 +2955,15 @@ public sealed partial class RdpMultiViewPage : Page
     }
 
     /// <summary>「弹出窗口」：把这路画面交到一个普通独立窗口，用户自己并排摆放。</summary>
-    private void OnCellPopOut(object? sender, string channelId) => PopOutSurface(channelId);
+    private void OnCellPopOut(object? sender, string channelId)
+    {
+        if (VM.IsMstscaxCaptureMode && sender is RdpSurfaceCell cell)
+        {
+            MstscaxCaptureWindow.Show(channelId, cell.CaptureView, fullScreen: false, OnSurfaceRefreshRequested);
+            return;
+        }
+        PopOutSurface(channelId);
+    }
 
     private void PopOutSurface(string channelId)
     {

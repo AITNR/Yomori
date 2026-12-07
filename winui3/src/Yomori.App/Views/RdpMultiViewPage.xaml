@@ -4,8 +4,7 @@
      一眼看到**全部通道**的画面，这才是"多窗口"该在的位置。
 
      网格 2×2、每页最多 4 格（同时渲染 4 路是有意的上限），超过分页；
-     每格可「弹出窗口」到自己摆放的独立窗口；本页**不提供全屏** ——
-     全屏会盖掉别的路，要看一路放大请进该通道自己的页面（子菜单里那一条）。 -->
+     页头的「全屏」在独立窗口中显示整组画面。 -->
 <Page
     x:Class="Yomori.Views.RdpMultiViewPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -44,6 +43,8 @@
                     <Button x:Name="ConnectAllButton" Content="连接全部通道" Click="OnConnectAllClicked"
                             ToolTipService.ToolTip="给还没画面的通道各建一条内嵌连接（只看画面，不下发任务）" />
                     <Button x:Name="ChannelManagerButton" Content="通道管理…" Click="OnOpenChannelManagerClicked" />
+                    <Button x:Name="MultiViewFullScreenButton" Content="全屏" Click="OnMultiViewFullScreenClicked"
+                            ToolTipService.ToolTip="在独立窗口全屏显示整组画面" />
                 </StackPanel>
             </Grid>
         </Border>
