@@ -10,8 +10,8 @@ namespace Yomori.Services;
 internal sealed unsafe class DirectGpuPresentation : IDisposable
 {
     private static readonly Guid FactoryId = new("8FB37B58-1D74-4F64-A49C-1F97A80A2EC0");
-    internal static bool Requested { get; } = Array.Exists(Environment.GetCommandLineArgs(),
-        arg => arg == "--direct-gpu-present");
+    internal static bool Enabled { get; } = !Array.Exists(Environment.GetCommandLineArgs(),
+        arg => arg == "--direct-gpu-no-present");
 
     private sealed class Slot
     {

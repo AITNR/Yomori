@@ -37,8 +37,8 @@ public sealed class DirectGpuBridge : IDisposable
     private const long GraphicsStopSampleMs = 2000;
     private const int GraphicsStopWarmupFrames = 30;
     private const int GraphicsStopMinimumFrames = 20;
-    private static readonly bool StopRdpGraphicsRequested = Array.Exists(Environment.GetCommandLineArgs(),
-        arg => arg == "--direct-gpu-stop-rdp-graphics");
+    private static readonly bool StopRdpGraphicsEnabled = !Array.Exists(Environment.GetCommandLineArgs(),
+        arg => arg == "--direct-gpu-no-stop-rdp-graphics");
 
     private readonly string _channelSlug;
     private readonly string _targetUser;
@@ -56,7 +56,7 @@ public sealed class DirectGpuBridge : IDisposable
     private WeakReference<RdpD3DRenderer>? _boundRenderer;
     private int _gpuSharedGeneration;
     private bool _agentStarted;
-    private bool _useDirectPresentation = DirectGpuPresentation.Requested;
+    private bool _useDirectPresentation = DirectGpuPresentation.Enabled;
     private long _directStartupDeadline;
     private uint _boundWidth, _boundHeight;
     private string? _directSetupError;
@@ -121,7 +121,7 @@ public sealed class DirectGpuBridge : IDisposable
     public void SetTaskQueueActive(bool active)
     {
         Volatile.Write(ref _taskQueueActive, active);
-        if (active && StopRdpGraphicsRequested)
+        if (active && StopRdpGraphicsEnabled)
             ReleaseSuppressIfActive("任务队列已启动");
     }
 
@@ -734,7 +734,7 @@ public sealed class DirectGpuBridge : IDisposable
 
     private void CheckGraphicsStop(bool presented)
     {
-        if (!StopRdpGraphicsRequested) return;
+        if (!StopRdpGraphicsEnabled) return;
 
         var now = Environment.TickCount64;
         if (Volatile.Read(ref _graphicsStopActive))
