@@ -27,6 +27,7 @@
 #include <windows.h>
 
 #include <freerdp/freerdp.h>
+#include <freerdp/transport_io.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/gdi/gfx.h>
 #include "ycn_avc444_gpu.h"
@@ -252,6 +253,25 @@ typedef struct
 	ULONGLONG gfx_last_ack_tick;
 	volatile LONG gfx_hold_ack;
 	volatile LONG direct_suppressed;
+
+	/* RDP 性能诊断。CPU 周期为累计值，pump 包含收包与同步协议回调。 */
+	pTransportRWFkt perf_read_pdu;
+	BOOL perf_read_hook;
+	volatile LONG64 perf_read_cycles;
+	volatile LONG64 perf_ack_cycles;
+	volatile LONG64 perf_ack_calls;
+	volatile LONG64 perf_gfx_commands;
+	volatile LONG64 perf_gfx_bytes;
+	/* 事件线程在 g_lock 下发布以下字段，诊断读取同一份快照。 */
+	UINT64 perf_sample_ms;
+	UINT64 perf_pump_cycles;
+	UINT64 perf_sampled_read_cycles;
+	UINT64 perf_rx_packets;
+	UINT64 perf_rx_bytes;
+	UINT64 perf_clip_rx_bytes;
+	UINT64 perf_clip_ms;
+	int perf_clip_full;
+	int perf_clip_sent; /* -1 = 无发送回调，0 = 发送失败，1 = 已发送 */
 	int gfx_has_held_ack;
 	uint32_t gfx_held_ack_count;
 	uint32_t gfx_held_q_head;
@@ -362,6 +382,54 @@ static double ycn_ticks_to_ms(uint64_t ticks)
 	if (g_qpc_freq == 0)
 		return 0.0;
 	return (double)ticks * 1000.0 / (double)g_qpc_freq;
+}
+
+static ULONG64 ycn_thread_cycles(void)
+{
+	ULONG64 cycles = 0;
+	return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
+}
+
+static LONG64 ycn_thread_cycle_delta(ULONG64 start)
+{
+	const ULONG64 end = ycn_thread_cycles();
+	return (start && end >= start) ? (LONG64)(end - start) : 0;
+}
+
+static int ycn_perf_read_pdu(rdpTransport* transport, wStream* stream)
+{
+	YcnSession* s = freerdp_get_io_callback_context(transport_get_context(transport));
+	const ULONG64 start = ycn_thread_cycles();
+	const int result = s->perf_read_pdu(transport, stream);
+	InterlockedAdd64(&s->perf_read_cycles, ycn_thread_cycle_delta(start));
+	return result;
+}
+
+static BOOL ycn_perf_hook_transport(YcnSession* s, rdpContext* context)
+{
+	const rdpTransportIo* current = freerdp_get_io_callbacks(context);
+	if (!current || !current->ReadPdu || freerdp_get_io_callback_context(context))
+		return FALSE;
+
+	rdpTransportIo io = *current;
+	s->perf_read_pdu = io.ReadPdu;
+	io.ReadPdu = ycn_perf_read_pdu;
+	if (!freerdp_set_io_callback_context(context, s))
+		return FALSE;
+	if (freerdp_set_io_callbacks(context, &io))
+		return TRUE;
+	(void)freerdp_set_io_callback_context(context, NULL);
+	return FALSE;
+}
+
+static void ycn_perf_send_ack(YcnSession* s, RdpgfxClientContext* ctx,
+                             pcRdpgfxFrameAcknowledge send_ack,
+                             const RDPGFX_FRAME_ACKNOWLEDGE_PDU* ack)
+{
+	const ULONG64 start = ycn_thread_cycles();
+	(void)send_ack(ctx, ack);
+	InterlockedAdd64(&s->perf_ack_cycles, ycn_thread_cycle_delta(start));
+	InterlockedIncrement64(&s->perf_ack_calls);
 }
 
 static void set_global_error(const char* fmt, ...)
@@ -1398,6 +1466,8 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 
 	if (!s || !cmd)
 		return ERROR_INTERNAL_ERROR;
+	InterlockedIncrement64(&s->perf_gfx_commands);
+	InterlockedAdd64(&s->perf_gfx_bytes, cmd->length);
 	if (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0)
 		return CHANNEL_RC_OK;
 	EnterCriticalSection(&g_lock);
@@ -1766,7 +1836,7 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 
 		if (!hold && send_ack)
 		{
-			(void)send_ack(ctx, &ack);
+			ycn_perf_send_ack(s, ctx, send_ack, &ack);
 		}
 	}
 	return rc;
@@ -3485,6 +3555,12 @@ static DWORD WINAPI event_loop(LPVOID arg)
 	{
 		connected = TRUE;
 		fail_reason = YCN_DISCONNECT_REMOTE;
+		const BOOL read_hook = ycn_perf_hook_transport(s, instance->context);
+		UINT64 sample_ms = 0;
+		UINT64 pump_cycles = 0;
+		EnterCriticalSection(&g_lock);
+		s->perf_read_hook = read_hook;
+		LeaveCriticalSection(&g_lock);
 		/* 事件泵：官方句柄就绪驱动模式（同 wfreerdp/spike）。
 		 * **必须**等 transport 句柄就绪才调 check_event_handles——
 		 * 无数据时定时轮询 check 会污染 client 加密流：之后任何
@@ -3629,22 +3705,31 @@ static DWORD WINAPI event_loop(LPVOID arg)
 						s->gfx_sent_ack_count++;
 						s->gfx_last_ack_tick = GetTickCount64();
 						LeaveCriticalSection(&g_lock);
-						(void)orig_ack(gfx_ctx, &held_pdu);
+						ycn_perf_send_ack(s, gfx_ctx, orig_ack, &held_pdu);
 					}
 
 					ycn_gdi_set_session_paused(instance->context, suppress_allow ? FALSE : TRUE);
 
+					int clip_sent = -1;
 					if (update && update->SuppressOutput)
 					{
-						BOOL sent = update->SuppressOutput(
+						clip_sent = update->SuppressOutput(
 							instance->context,
 							1 /* ALLOW_DISPLAY_UPDATES */,
-							suppress_allow ? &full : &tiny);
+							suppress_allow ? &full : &tiny) ? 1 : 0;
 						WLog_INFO(TAG, "direct_gpu clip suppress: allow_full=%d sent=%d rect=%ux%u",
-						          suppress_allow, sent,
+						          suppress_allow, clip_sent,
 						          suppress_allow ? desktop_w : 1u,
 						          suppress_allow ? desktop_h : 1u);
 					}
+					UINT64 clip_rx_bytes = 0;
+					(void)freerdp_get_stats(instance->context->rdp, &clip_rx_bytes, NULL, NULL, NULL);
+					EnterCriticalSection(&g_lock);
+					s->perf_clip_rx_bytes = clip_rx_bytes;
+					s->perf_clip_ms = GetTickCount64();
+					s->perf_clip_full = suppress_allow;
+					s->perf_clip_sent = clip_sent;
+					LeaveCriticalSection(&g_lock);
 					if (suppress_allow)
 					{
 						if (update && update->RefreshRect)
@@ -3699,7 +3784,25 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					break;
 			}
 
-			if (!freerdp_check_event_handles(instance->context))
+			const ULONG64 pump_start = ycn_thread_cycles();
+			const BOOL pump_ok = freerdp_check_event_handles(instance->context);
+			pump_cycles += (UINT64)ycn_thread_cycle_delta(pump_start);
+			const UINT64 now_ms = GetTickCount64();
+			if (now_ms - sample_ms >= 1000)
+			{
+				UINT64 rx_bytes = 0;
+				UINT64 rx_packets = 0;
+				(void)freerdp_get_stats(instance->context->rdp, &rx_bytes, NULL, &rx_packets, NULL);
+				EnterCriticalSection(&g_lock);
+				s->perf_sample_ms = now_ms;
+				s->perf_rx_bytes = rx_bytes;
+				s->perf_rx_packets = rx_packets;
+				s->perf_pump_cycles = pump_cycles;
+				s->perf_sampled_read_cycles = (UINT64)InterlockedCompareExchange64(&s->perf_read_cycles, 0, 0);
+				LeaveCriticalSection(&g_lock);
+				sample_ms = now_ms;
+			}
+			if (!pump_ok)
 			{
 				UINT32 err = freerdp_get_last_error(instance->context);
 				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "transport: %s (0x%08X)",
@@ -3753,7 +3856,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				LeaveCriticalSection(&g_lock);
 				if (do_hb && hb_gfx && hb_send)
 				{
-					(void)hb_send(hb_gfx, &hb_pdu);
+					ycn_perf_send_ack(s, hb_gfx, hb_send, &hb_pdu);
 				}
 			}
 
@@ -5306,6 +5409,22 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 		            (unsigned)s->gfx_held_q_len,
 		            (unsigned)s->gfx_heartbeat_ack_count,
 		            s->dvc_names);
+		strncat_s(buf, buflen, perf, _TRUNCATE);
+		_snprintf_s(perf, sizeof(perf), _TRUNCATE,
+		            " rdp_perf=[sample_ms:%llu rx_packets:%llu rx_bytes:%llu pump_cycles:%llu "
+		            "read_hook:%d read_pdu_cycles:%llu ack_calls:%llu ack_cycles:%llu "
+		            "gfx_surface_cmds:%llu gfx_surface_bytes:%llu clip_ms:%llu clip_full:%d "
+		            "clip_sent:%d clip_rx_bytes:%llu]",
+		            (unsigned long long)s->perf_sample_ms, (unsigned long long)s->perf_rx_packets,
+		            (unsigned long long)s->perf_rx_bytes, (unsigned long long)s->perf_pump_cycles,
+		            (int)s->perf_read_hook,
+		            (unsigned long long)s->perf_sampled_read_cycles,
+		            (unsigned long long)InterlockedCompareExchange64(&s->perf_ack_calls, 0, 0),
+		            (unsigned long long)InterlockedCompareExchange64(&s->perf_ack_cycles, 0, 0),
+		            (unsigned long long)InterlockedCompareExchange64(&s->perf_gfx_commands, 0, 0),
+		            (unsigned long long)InterlockedCompareExchange64(&s->perf_gfx_bytes, 0, 0),
+		            (unsigned long long)s->perf_clip_ms, s->perf_clip_full,
+		            s->perf_clip_ms ? s->perf_clip_sent : -1, (unsigned long long)s->perf_clip_rx_bytes);
 		strncat_s(buf, buflen, perf, _TRUNCATE);
 	}
 	else

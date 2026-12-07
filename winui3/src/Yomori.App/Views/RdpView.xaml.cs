@@ -245,6 +245,7 @@ namespace Yomori.Views
         private IntPtr _avc444SwapChain;
         private int _presentedSeq;             // 已呈现到的序号（UI 线程写）
         private long _windowStartFrames;       // 统计窗口起点时的 FramesRendered（算呈现帧率用）
+        private long _directFramesInWindow;
         private readonly RdpFramePhaseStats _phaseStats = new(); // 5 秒窗口的分阶段计时/字节聚合
         private int _lastGfxState = -1;        // 上次打印过的 GFX 状态
         private uint _lastDvcCount;            // 上次打印过的通道数
@@ -454,6 +455,7 @@ namespace Yomori.Views
             _frameSeq = 0;
             _presentedSeq = 0;
             _windowStartFrames = 0;
+            _directFramesInWindow = 0;
             _lastGfxState = -1;
             _lastDvcCount = 0;
             PartFrame.Source = null;
@@ -505,6 +507,7 @@ namespace Yomori.Views
             _frameSeq = 0;
             _presentedSeq = 0;
             _windowStartFrames = 0;
+            _directFramesInWindow = 0;
             _lastGfxState = -1;
             _lastDvcCount = 0;
             PartFrame.Source = null;
@@ -1012,11 +1015,13 @@ namespace Yomori.Views
                             return;
                         }
                     }
-                    else if (gpuOutcome == DirectTickOutcome.NewFrame && gpuPresented)
+                    else if (gpuPresented && (gpuOutcome is DirectTickOutcome.NewFrame or DirectTickOutcome.NewDirectFrame))
                     {
                         LogRenderPathOnce("跨会话共享显存直传（WGC → DXGI Shared Texture → SwapChainPanel）");
                         _pendingFirstFrame = false;
                         FramesRendered++;
+                        if (gpuOutcome == DirectTickOutcome.NewDirectFrame)
+                            _directFramesInWindow++;
                         ClearEndingOverlay();
                         return;
                     }
@@ -1390,6 +1395,8 @@ namespace Yomori.Views
             System.Threading.Interlocked.Exchange(ref _maxArrivalGapMs, 0);
             _statsWindowStart = now;
 
+            var directFps = _directFramesInWindow * 1000.0 / elapsed;
+            _directFramesInWindow = 0;
             var presented = (long)FramesRendered - _windowStartFrames;
             _windowStartFrames = (long)FramesRendered;
 
@@ -1420,7 +1427,7 @@ namespace Yomori.Views
             DiagnosticLog?.Invoke(
                 $"[embed] 帧到达节奏：{arrivals} 次 / {elapsed / 1000.0:F0}s" +
                 $"（≈{arrivals * 1000.0 / elapsed:F1} 次/秒，最大间隔 {maxGap} ms）｜" +
-                $"呈现 ≈{presented * 1000.0 / elapsed:F1} 帧/秒｜{decodeStatus}｜{nativeDiag}");
+                $"呈现 ≈{presented * 1000.0 / elapsed:F1} 帧/秒｜GPU 直呈提交 ≈{directFps:F1} 帧/秒｜{decodeStatus}｜{nativeDiag}");
 
             // 分阶段聚合：只在 5 秒窗口边界取一次快照；热路径只累加 long，不逐帧打日志/分配。
             // 抓帧=TryCopyFrame（原生抓帧+整帧拷贝）；D3D=Map/Unmap+CopyResource+Present；

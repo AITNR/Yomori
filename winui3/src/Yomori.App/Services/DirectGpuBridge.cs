@@ -22,6 +22,8 @@ public enum DirectTickOutcome
     NewFrame,
     /// <summary>代理健康但桌面静止或本拍跳过，保留上一帧。</summary>
     KeepLastFrame,
+    /// <summary>Composition Swapchain 已提交新的共享显存帧。</summary>
+    NewDirectFrame,
 }
 
 public sealed class DirectGpuBridge : IDisposable
@@ -719,7 +721,7 @@ public sealed class DirectGpuBridge : IDisposable
             renderer.ReleaseDirtyFrameTexture();
             renderer.ReleaseStaging();
         }
-        return DirectTickOutcome.NewFrame;
+        return DirectTickOutcome.NewDirectFrame;
     }
 
     private void FallBackFromDirect(RdpD3DRenderer renderer, string reason)
