@@ -10,7 +10,7 @@
 //   4. 切页重建 SwapChain 时支持 `rebind_shared_texture` 原地换绑新纹理，并立刻从 VRAM 末帧缓存补绘 1 帧。
 
 use crate::desktop::now_ms;
-use crate::wgc_capture::{WgcCaptureStatus, WgcCapturer};
+use crate::wgc_capture::{presentation_adapter_luid, WgcCaptureStatus, WgcCapturer};
 #[cfg(test)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -397,6 +397,15 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                             if let Ok(mut tn) = tex_name_bg.lock() {
                                 *tn = new_name.clone();
                             }
+                            if presentation_adapter_luid(&new_name).is_some_and(|luid| {
+                                wgc.as_ref().is_some_and(|capturer| capturer.adapter_luid() != luid)
+                            }) {
+                                wgc = None;
+                                wgc_attempts = 0;
+                                wgc_retry_after = Instant::now();
+                                gpu_shared_bg.store(false, Ordering::Relaxed);
+                                ctrl.set_producer_flags(0);
+                            }
                             if let Some(capturer) = wgc.as_mut() {
                                 match capturer.attach_shared_texture(&new_name) {
                                     Ok(msg) => {
@@ -449,7 +458,7 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
 
             // 2. 初始化 WGC 并挂载跨会话显存纹理（绝不降级 DD/GDI；瞬态冷启报错自动重试 WGC）。
             if wgc.is_none() && !fatal_bg.load(Ordering::Relaxed) && Instant::now() >= wgc_retry_after {
-                match WgcCapturer::new(Arc::clone(&wake_bg)) {
+                match WgcCapturer::new(Arc::clone(&wake_bg), presentation_adapter_luid(&current_tex_name)) {
                     Ok(mut inst) => {
                         if let Ok(mut an) = adapter_name_bg.lock() {
                             *an = inst.adapter_name().to_string();
