@@ -22,10 +22,13 @@ public enum DirectTickOutcome
     NewFrame,
     /// <summary>代理健康但桌面静止或本拍跳过，保留上一帧。</summary>
     KeepLastFrame,
+    /// <summary>Composition Swapchain 已提交新的共享显存帧。</summary>
+    NewDirectFrame,
 }
 
 public sealed class DirectGpuBridge : IDisposable
 {
+    private const long InitialCaptureDelayMs = 20_000;
     private const int MinWarmupNonBlackSamples = 8;
     private const long NonBlackRecheckIntervalMs = 300;
     private const long WgcResetMinIntervalMs = 800;
@@ -48,10 +51,15 @@ public sealed class DirectGpuBridge : IDisposable
     private WeakReference<RdpD3DRenderer>? _boundRenderer;
     private int _gpuSharedGeneration;
     private bool _agentStarted;
+    private bool _useDirectPresentation = DirectGpuPresentation.Enabled;
+    private long _directStartupDeadline;
+    private uint _boundWidth, _boundHeight;
+    private string? _directSetupError;
     private bool _rpcInFlight;
     private bool _waitingAgentLogged;
     private bool _fatal;
     private bool _fatalStatusLogged;
+    private long? _initialCaptureNotBeforeTick;
     private long _nextAttemptTick;
     private long _lastNonBlackCheckTickMs;
     private long _lastWgcResetTickMs;
@@ -104,7 +112,8 @@ public sealed class DirectGpuBridge : IDisposable
     public void SetTaskQueueActive(bool active)
     {
         Volatile.Write(ref _taskQueueActive, active);
-        // 方案 B 不发 SuppressOutput(0)，仅靠扣住 RDPEGFX FrameAck 停帧，任务队列运行期同样不阻断 SendInput。
+        if (active)
+            ReleaseSuppressIfActive("任务队列已启动");
     }
 
     public void SetSuppressAllowed(bool allow, string reason)
@@ -112,23 +121,15 @@ public sealed class DirectGpuBridge : IDisposable
         var prev = Volatile.Read(ref _suppressAllowed);
         if (prev == allow) return;
         Volatile.Write(ref _suppressAllowed, allow);
-        if (!allow && Volatile.Read(ref _suppressed))
-        {
-            _client.SetSuppressOutput(false);
-            Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 已暂停流控停帧（{reason}）。");
-        }
+        if (!allow)
+            ReleaseSuppressIfActive(reason);
     }
 
     public void AcquireTempUnsuppress(string reason)
     {
         var c = Interlocked.Increment(ref _tempUnsuppressCount);
-        if (c == 1 && Volatile.Read(ref _suppressed))
-        {
-            _client.SetSuppressOutput(false);
-            Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 临时恢复 RDP 画面（{reason}）。");
-        }
+        if (c == 1)
+            ReleaseSuppressIfActive(reason);
     }
 
     public void ReleaseTempUnsuppress()
@@ -219,8 +220,7 @@ public sealed class DirectGpuBridge : IDisposable
 
     /// <summary>
     /// 在 UI 线程确保当前 RdpD3DRenderer 已绑定到跨会话共享显存纹理并启动/换绑副会话推流。
-    /// 因果门控：首次启动 WGC 必须等待 FreeRDP 收到首个 EndPaint（rdpFrameSeq >= 1），
-    /// 确保 Windows 已完成副会话 RDPUDD 虚拟显示器挂载与桌面切换，避免 WGC 绑死到断连前的黑屏拓扑。
+    /// 首次看到 FreeRDP 的画面后延迟启动 WGC，给副会话从锁屏切到桌面留出时间。
     /// </summary>
     internal void EnsureBoundOnUi(RdpD3DRenderer renderer, int rdpFrameSeq)
     {
@@ -241,9 +241,24 @@ public sealed class DirectGpuBridge : IDisposable
         string? sid;
         lock (_gate)
         {
-            if (!_agentStarted && rdpFrameSeq < 1)
+            if (!_agentStarted)
             {
-                return;
+                var now = Environment.TickCount64;
+                if (_initialCaptureNotBeforeTick is null)
+                {
+                    if (rdpFrameSeq < 1)
+                    {
+                        return;
+                    }
+
+                    _initialCaptureNotBeforeTick = now + InitialCaptureDelayMs;
+                    _log?.Invoke($"[direct-gpu] 已收到首个 RDP 画面，{InitialCaptureDelayMs / 1000} 秒后启动显存采集。");
+                }
+
+                if (now < _initialCaptureNotBeforeTick.Value || now < _nextAttemptTick)
+                {
+                    return;
+                }
             }
             ctrl = EnsureControlBlockLocked();
             if (ctrl is null) return;
@@ -251,12 +266,9 @@ public sealed class DirectGpuBridge : IDisposable
 
             var sameRenderer = _boundRenderer is not null
                 && _boundRenderer.TryGetTarget(out var prev)
-                && ReferenceEquals(prev, renderer);
+                && ReferenceEquals(prev, renderer)
+                && _boundWidth == renderer.RemoteWidth && _boundHeight == renderer.RemoteHeight;
             if (_agentStarted && sameRenderer)
-            {
-                return;
-            }
-            if (!_agentStarted && Environment.TickCount64 < _nextAttemptTick)
             {
                 return;
             }
@@ -265,13 +277,25 @@ public sealed class DirectGpuBridge : IDisposable
             needRebind = _agentStarted && !sameRenderer;
             _rpcInFlight = true;
             _boundRenderer = new WeakReference<RdpD3DRenderer>(renderer);
+            _boundWidth = renderer.RemoteWidth;
+            _boundHeight = renderer.RemoteHeight;
+            _warmupVerified = false;
+            _lastSeq = 0;
+            if (_useDirectPresentation)
+                _directStartupDeadline = Environment.TickCount64 + 20_000;
         }
 
         SyncConsumerControl();
 
         var gen = Interlocked.Increment(ref _gpuSharedGeneration);
-        var sharedName = $"{DirectGpuControlBlock.BuildGpuSharedName(_channelSlug, renderer.RemoteWidth, renderer.RemoteHeight, global: true)}_g{gen}";
-        if (!renderer.TryCreateSharedTexture(sharedName, sid, out var createErr))
+        var sharedName = $"{DirectGpuControlBlock.BuildGpuSharedName(_channelSlug, renderer.RemoteWidth, renderer.RemoteHeight, global: true)}_p{Environment.ProcessId}_g{gen}";
+        if (_useDirectPresentation && !renderer.TryCreateDirectPresentation(sharedName, sid, out var presentationError))
+        {
+            FallBackFromDirect(renderer, presentationError ?? "无法创建呈现缓冲");
+            lock (_gate) { _rpcInFlight = false; }
+            return;
+        }
+        if (!_useDirectPresentation && !renderer.TryCreateSharedTexture(sharedName, sid, out var createErr))
         {
             Volatile.Write(ref _fatal, true);
             lock (_gate) { _rpcInFlight = false; }
@@ -282,6 +306,10 @@ public sealed class DirectGpuBridge : IDisposable
         var ctrlName = ctrl.MappingName;
         var rendererAdapter = renderer.AdapterName;
         var rendererLuid = renderer.AdapterLuid;
+        var directPresentation = _useDirectPresentation;
+        var target = directPresentation ? FormattableString.Invariant($"present:{rendererLuid}:{sharedName}") : sharedName;
+        var width = (int)renderer.RemoteWidth;
+        var height = (int)renderer.RemoteHeight;
 
         _ = Task.Run(async () =>
         {
@@ -310,9 +338,9 @@ public sealed class DirectGpuBridge : IDisposable
                     var startCall = new McpCallFrame
                     {
                         Op = "gpu_direct_start",
-                        Text = $"{ctrlName}|{sharedName}",
-                        Width = (int)renderer.RemoteWidth,
-                        Height = (int)renderer.RemoteHeight,
+                        Text = $"{ctrlName}|{target}",
+                        Width = width,
+                        Height = height,
                         HoldMs = _targetFps,
                     };
                     var reply = await server.CallMcpAsync(startCall, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
@@ -336,6 +364,8 @@ public sealed class DirectGpuBridge : IDisposable
                             _nextAttemptTick = Environment.TickCount64 + 3000;
                             _rpcInFlight = false;
                         }
+                        if (directPresentation)
+                            Volatile.Write(ref _directSetupError, reply.Error ?? "Agent 启动失败");
                         _log?.Invoke($"[direct-gpu] 代理启动纯显存直传失败：{reply.Error}（将稍后重试；如确认当前机器无独显，请改用「FreeRDP 内嵌」或「mstscax」）。");
                     }
                 }
@@ -344,9 +374,9 @@ public sealed class DirectGpuBridge : IDisposable
                     var rebindCall = new McpCallFrame
                     {
                         Op = "gpu_direct_rebind",
-                        Text = sharedName,
-                        Width = (int)renderer.RemoteWidth,
-                        Height = (int)renderer.RemoteHeight,
+                        Text = target,
+                        Width = width,
+                        Height = height,
                     };
                     var reply = await server.CallMcpAsync(rebindCall, TimeSpan.FromSeconds(4), CancellationToken.None).ConfigureAwait(false);
                     if (reply.Ok)
@@ -357,7 +387,10 @@ public sealed class DirectGpuBridge : IDisposable
                     else
                     {
                         renderer.ReleaseSharedTexture();
-                        Volatile.Write(ref _fatal, true);
+                        if (directPresentation)
+                            Volatile.Write(ref _directSetupError, reply.Error ?? "Agent 换绑失败");
+                        else
+                            Volatile.Write(ref _fatal, true);
                         lock (_gate) { _rpcInFlight = false; }
                         ReleaseSuppressIfActive("显存纹理换绑失败");
                         _log?.Invoke($"[direct-gpu] 显存直传不可用：换绑跨会话共享纹理失败（{reply.Error}）。如本机无独显或跨显卡不兼容，请改用「FreeRDP 内嵌」或「mstscax」。");
@@ -371,6 +404,8 @@ public sealed class DirectGpuBridge : IDisposable
                 {
                     _boundRenderer = null;
                     _nextAttemptTick = Environment.TickCount64 + 3000;
+                    if (directPresentation)
+                        Volatile.Write(ref _directSetupError, ex.Message);
                     _rpcInFlight = false;
                 }
                 _log?.Invoke($"[direct-gpu] 显存直传握手异常：{ex.Message}");
@@ -396,6 +431,9 @@ public sealed class DirectGpuBridge : IDisposable
             if (root.TryGetProperty("fatal", out var fatalEl) && fatalEl.ValueKind == JsonValueKind.True)
             {
                 var err = root.TryGetProperty("lastError", out var errEl) ? errEl.GetString() : "未知显存直传错误";
+                if (root.TryGetProperty("sharedTexture", out var target) &&
+                    target.GetString()?.StartsWith("present:", StringComparison.Ordinal) == true)
+                    return; // UI tick handles transition back to the keyed-mutex path.
                 HandleFatalFromAgent(err ?? "未知显存直传错误");
             }
         }
@@ -413,12 +451,13 @@ public sealed class DirectGpuBridge : IDisposable
 
     private void ReleaseSuppressIfActive(string reason)
     {
-        if (Volatile.Read(ref _suppressed))
+        lock (_gate)
         {
+            if (!Volatile.Read(ref _suppressed)) return;
             _client.SetSuppressOutput(false);
             Volatile.Write(ref _suppressed, false);
-            _log?.Invoke($"[direct-gpu] 已解除 RDPEGFX 流控停帧（{reason}）。");
         }
+        _log?.Invoke($"[direct-gpu] 已恢复全屏 RDP 图形（{reason}）。");
     }
 
     /// <summary>
@@ -435,9 +474,22 @@ public sealed class DirectGpuBridge : IDisposable
             return DirectTickOutcome.UseRdp;
         }
 
+        var directError = Volatile.Read(ref _directSetupError);
+        if (_useDirectPresentation && directError is not null)
+        {
+            FallBackFromDirect(renderer, directError);
+            return DirectTickOutcome.UseRdp;
+        }
         EnsureBoundOnUi(renderer, rdpFrameSeq);
+        lock (_gate)
+        {
+            if (_rpcInFlight || !_agentStarted)
+                return DirectTickOutcome.UseRdp;
+        }
 
         var ctrl = _ctrl;
+        if (_useDirectPresentation && ctrl is not null)
+            return TickDirect(renderer, ctrl, out presented);
         if (ctrl is null || !ctrl.ProducerOnline)
         {
             return DirectTickOutcome.UseRdp;
@@ -604,33 +656,112 @@ public sealed class DirectGpuBridge : IDisposable
         });
     }
 
+    private DirectTickOutcome TickDirect(RdpD3DRenderer renderer, DirectGpuControlBlock ctrl, out bool presented)
+    {
+        presented = false;
+        if (ctrl.HasFatalError)
+        {
+            FallBackFromDirect(renderer, "Agent 无法挂载直呈缓冲，请查看代理状态日志");
+            return DirectTickOutcome.UseRdp;
+        }
+        if (!_warmupVerified && Environment.TickCount64 >= _directStartupDeadline)
+        {
+            FallBackFromDirect(renderer, "等待非黑直呈帧超时");
+            return DirectTickOutcome.UseRdp;
+        }
+        if (!ctrl.ProducerOnline || !ctrl.IsGpuSharedActive ||
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ctrl.HeartbeatMs > HeartbeatStaleMs)
+        {
+            ReleaseSuppressIfActive("直呈代理暂不可用");
+            renderer.RestoreRdpSurface();
+            return DirectTickOutcome.UseRdp;
+        }
+
+        DirectBgraSpanConsumer? warmup = null;
+        int nonBlack = -1;
+        if (!_warmupVerified)
+        {
+            var now = Environment.TickCount64;
+            if (now - _lastNonBlackCheckTickMs < NonBlackRecheckIntervalMs)
+                return DirectTickOutcome.UseRdp;
+            _lastNonBlackCheckTickMs = now;
+            warmup = (pixels, width, height, stride) =>
+            {
+                nonBlack = CountNonBlackSamples(pixels, width, height, stride);
+                return nonBlack >= MinWarmupNonBlackSamples;
+            };
+        }
+        if (!renderer.TryPresentDirect(warmup, out var error))
+        {
+            if (error is not null)
+            {
+                FallBackFromDirect(renderer, error);
+                return DirectTickOutcome.UseRdp;
+            }
+            if (nonBlack >= 0) TryTriggerStaleWgcReset(nonBlack, ctrl.PublishedSeq);
+            return _warmupVerified ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.UseRdp;
+        }
+
+        if (!_warmupVerified)
+        {
+            _warmupVerified = true;
+            _log?.Invoke($"[direct-gpu] Composition Swapchain 直呈已启用（非黑采样={nonBlack}/16，主控无 BackBuffer CopyResource）。");
+        }
+        presented = true;
+        _presentedCount++;
+        if (!Volatile.Read(ref _suppressed) && EffectiveSuppressAllowed && _client.SetSuppressOutput(true))
+        {
+            Volatile.Write(ref _suppressed, true);
+            renderer.ReleaseDirtyFrameTexture();
+            renderer.ReleaseStaging();
+        }
+        return DirectTickOutcome.NewDirectFrame;
+    }
+
+    private void FallBackFromDirect(RdpD3DRenderer renderer, string reason)
+    {
+        lock (_gate)
+        {
+            _useDirectPresentation = false;
+            _directSetupError = null;
+            _agentStarted = false;
+            _boundRenderer = null;
+            _nextAttemptTick = 0;
+            _warmupVerified = false;
+            _wgcResetCount = 0;
+        }
+        ReleaseSuppressIfActive("共享纹理直呈回退");
+        renderer.RestoreRdpSurface();
+        renderer.ReleaseSharedTexture();
+        _log?.Invoke($"[direct-gpu] 共享纹理直呈回退至原有显存路径：{reason}");
+    }
+
     private static int SampleSharedTextureNonBlack(RdpD3DRenderer renderer)
     {
         int count = 0;
         renderer.TryCaptureSharedTextureBgra((pixels, width, height, stride) =>
         {
-            if (width < 8 || height < 8 || stride < width * 4) return false;
-            const int cols = 4;
-            const int rows = 4;
-            for (int r = 0; r < rows; r++)
-            {
-                uint y = (height * (uint)(r + 1)) / (rows + 1);
-                long rowBase = (long)y * stride;
-                for (int c = 0; c < cols; c++)
-                {
-                    uint x = (width * (uint)(c + 1)) / (cols + 1);
-                    int off = (int)(rowBase + x * 4);
-                    if (off + 2 < pixels.Length)
-                    {
-                        if (pixels[off] > 8 || pixels[off + 1] > 8 || pixels[off + 2] > 8)
-                        {
-                            count++;
-                        }
-                    }
-                }
-            }
+            count = CountNonBlackSamples(pixels, width, height, stride);
             return count >= MinWarmupNonBlackSamples;
         }, releaseKey0OnReject: true);
+        return count;
+    }
+
+    private static int CountNonBlackSamples(ReadOnlySpan<byte> pixels, uint width, uint height, uint stride)
+    {
+        if (width < 8 || height < 8 || stride < width * 4) return 0;
+        int count = 0;
+        for (uint r = 1; r <= 4; r++)
+        {
+            long row = height * r / 5 * (long)stride;
+            for (uint c = 1; c <= 4; c++)
+            {
+                long offset = row + width * c / 5 * 4;
+                if (offset + 2 >= pixels.Length) continue;
+                int i = (int)offset;
+                if (pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8) count++;
+            }
+        }
         return count;
     }
 

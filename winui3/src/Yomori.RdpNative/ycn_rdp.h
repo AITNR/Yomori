@@ -183,11 +183,11 @@ YCN_API uint32_t ycn_rdp_decode_capabilities(void);
 /* 断开会话（语义 = mstsc「断开连接」：会话保留、进程存活）。幂等；未知 session 静默返回 */
 YCN_API void ycn_rdp_disconnect(int session);
 
-/* 暂停/恢复服务端图形帧流控（仅 use_gfx == 2 的 direct_gpu 轻量无 AVC 管线生效）：
- * allow=0 → 扣留 RDPGFX_FRAME_ACKNOWLEDGE_PDU 令服务端流控停帧（绝不发 SuppressOutput(0) 避免最小化），
- *           并由事件循环每 90 秒仅放行队头最老 1 帧维持 RDPUDD DWM 合成活跃；
- * allow=1 → 补发最新帧 ACK 并请求全屏 RefreshRect 恢复推流。 */
-YCN_API int ycn_rdp_suppress_output(int session, int allow);
+/* 显存直传的 RDP 图形输出方式。三种状态均及时发送 FrameAck。 */
+#define YCN_RDP_OUTPUT_CLIP 0
+#define YCN_RDP_OUTPUT_FULL 1
+#define YCN_RDP_OUTPUT_STOP 2
+YCN_API int ycn_rdp_suppress_output(int session, int mode);
 
 /* 窗口不可见时暂停解码：paused != 0 丢弃整帧（不解码、不合成、不通知上层），
  * 为 0 恢复并请求一次全帧刷新（暂停期间丢掉的 P 帧会让参考帧断裂）。

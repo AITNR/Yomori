@@ -110,6 +110,9 @@ namespace Yomori.Services
         private long _dirtyBoxCalls, _dirtyBoxBytes, _dirtyFullUploads, _dirtyTextureResets;
         private ID3D11Texture2D? _backBuffer;
         private Microsoft.UI.Xaml.Controls.SwapChainPanel? _panel;
+        private DirectGpuPresentation? _directPresentation;
+        private bool _directSurfaceBound;
+
         private IntPtr _panelPtr;                 // SwapChainPanel 原生指针（SetCompositionScale 用）
         private uint _remoteWidth;
         private uint _remoteHeight;
@@ -140,7 +143,7 @@ namespace Yomori.Services
                    + $"frame_alloc={System.Threading.Interlocked.Read(ref s_frameTextureAllocs)}";
         }
         [StructLayout(LayoutKind.Sequential)]
-        private struct Win32SecurityAttributes
+        internal struct Win32SecurityAttributes
         {
             public uint nLength;
             public IntPtr lpSecurityDescriptor;
@@ -306,6 +309,103 @@ namespace Yomori.Services
             }
         }
 
+        internal bool TryCreateDirectPresentation(string name, string? sid, out string? error)
+        {
+            lock (_gate)
+            {
+                try
+                {
+                    ReleaseSharedTextureLocked();
+                    if (!Initialized || _device is null || _panelPtr == IntPtr.Zero)
+                        throw new InvalidOperationException("SwapChainPanel 尚未就绪");
+                    var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
+                    Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
+                    Marshal.Release(native);
+                    _directPresentation = new DirectGpuPresentation(_device, _remoteWidth, _remoteHeight, name, sid);
+                    error = null;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        internal unsafe bool TryPresentDirect(DirectBgraSpanConsumer? warmup, out string? error)
+        {
+            lock (_gate)
+            {
+                error = null;
+                var presentation = _directPresentation;
+                if (presentation is null) return false;
+                try
+                {
+                    var texture = presentation.TakeReadyTexture();
+                    if (texture is null) return false;
+                    if (warmup is not null && !CaptureTextureBgraLocked(texture, warmup))
+                    {
+                        presentation.RejectReadyTexture();
+                        return false;
+                    }
+                    presentation.PresentReadyTexture();
+                    if (!_directSurfaceBound)
+                    {
+                        var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
+                        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
+                        try
+                        {
+                            var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
+                            Marshal.ThrowExceptionForHR(setHandle(native, presentation.Handle));
+                            _directSurfaceBound = true;
+                        }
+                        finally { Marshal.Release(native); }
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        internal bool RestoreRdpSurface()
+        {
+            lock (_gate)
+            {
+                if (!_directSurfaceBound) return false;
+                SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero);
+                _directSurfaceBound = false;
+                return true;
+            }
+        }
+
+        private unsafe bool CaptureTextureBgraLocked(ID3D11Texture2D texture, DirectBgraSpanConsumer consumer)
+        {
+            using var staging = _device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = _remoteWidth,
+                Height = _remoteHeight,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                CPUAccessFlags = CpuAccessFlags.Read,
+            });
+            _context!.CopyResource(staging, texture);
+            var mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+            try
+            {
+                var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, checked((int)(mapped.RowPitch * _remoteHeight)));
+                return consumer(span, _remoteWidth, _remoteHeight, mapped.RowPitch);
+            }
+            finally { _context.Unmap(staging, 0); }
+        }
+
         private void EnsureStagingLocked()
         {
             if (_staging is null && _device is not null && _remoteWidth > 0 && _remoteHeight > 0)
@@ -417,39 +517,7 @@ namespace Yomori.Services
                     return false;
                 }
 
-                // 直接调用 IDXGIResource1::CreateSharedHandle（vtable[13]）传入 SID 安全描述符与 Global\ 对象名。
-                var iidRes1 = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
-                var hrQi = Marshal.QueryInterface(tex.NativePointer, ref iidRes1, out var res1Ptr);
-                if (hrQi < 0 || res1Ptr == IntPtr.Zero)
-                {
-                    error = $"QI IDXGIResource1 失败：0x{hrQi:X8}";
-                    return false;
-                }
-                try
-                {
-                    var vtbl = *(IntPtr**)res1Ptr;
-                    var createSharedHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, char*, IntPtr*, int>)vtbl[13];
-                    var sa = new Win32SecurityAttributes
-                    {
-                        nLength = (uint)Marshal.SizeOf<Win32SecurityAttributes>(),
-                        lpSecurityDescriptor = sd,
-                        bInheritHandle = 0,
-                    };
-                    var saPtr = sd != IntPtr.Zero ? (IntPtr)(&sa) : IntPtr.Zero;
-                    fixed (char* namePtr = globalName)
-                    {
-                        var hrCreate = createSharedHandle(res1Ptr, saPtr, DxgiSharedResourceReadWrite, namePtr, &handle);
-                        if (hrCreate < 0 || handle == IntPtr.Zero)
-                        {
-                            error = $"IDXGIResource1::CreateSharedHandle({globalName}) 失败：0x{hrCreate:X8}";
-                            return false;
-                        }
-                    }
-                }
-                finally
-                {
-                    Marshal.Release(res1Ptr);
-                }
+                handle = CreateNamedTextureHandle(tex, globalName, sd);
 
                 _sharedTexture = tex;
                 _sharedMutex = mutex;
@@ -474,6 +542,29 @@ namespace Yomori.Services
             }
         }
 
+        internal static unsafe IntPtr CreateNamedTextureHandle(ID3D11Texture2D texture, string name, IntPtr descriptor)
+        {
+            var iid = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(texture.NativePointer, ref iid, out var resource));
+            try
+            {
+                var createHandle = (delegate* unmanaged[Stdcall]<IntPtr, Win32SecurityAttributes*, uint, char*, IntPtr*, int>)(*(IntPtr**)resource)[13];
+                var security = new Win32SecurityAttributes
+                {
+                    nLength = (uint)sizeof(Win32SecurityAttributes),
+                    lpSecurityDescriptor = descriptor,
+                };
+                IntPtr handle = IntPtr.Zero;
+                fixed (char* namePtr = name)
+                {
+                    Marshal.ThrowExceptionForHR(createHandle(resource, &security, DxgiSharedResourceReadWrite, namePtr, &handle));
+                }
+                if (handle == IntPtr.Zero) throw new InvalidOperationException("CreateSharedHandle returned a null handle");
+                return handle;
+            }
+            finally { Marshal.Release(resource); }
+        }
+
         /// <summary>释放跨会话共享纹理（断开连接或分辨率变更时调用，确保零显存残留）。</summary>
         public void ReleaseSharedTexture()
         {
@@ -485,6 +576,8 @@ namespace Yomori.Services
 
         private void ReleaseSharedTextureLocked()
         {
+            _directPresentation?.Dispose();
+            _directPresentation = null;
             _sharedMutex?.Dispose();
             _sharedMutex = null;
             _sharedTexture?.Dispose();
@@ -559,6 +652,15 @@ namespace Yomori.Services
         {
             lock (_gate)
             {
+                if (Initialized && _directPresentation?.CurrentTexture is { } current)
+                {
+                    try { return CaptureTextureBgraLocked(current, consumer); }
+                    catch (Exception ex)
+                    {
+                        LastError = "CaptureTextureBgra: " + ex.Message;
+                        return false;
+                    }
+                }
                 if (!Initialized || _device is null || _context is null || _sharedTexture is null || _sharedMutex is null)
                 {
                     return false;
@@ -806,6 +908,7 @@ namespace Yomori.Services
             }
             try
             {
+                RestoreRdpSurface();
                 _backBuffer?.Dispose();
                 _backBuffer = null;
                 ReleaseSharedTextureLocked();
@@ -1063,6 +1166,7 @@ namespace Yomori.Services
                 if (_dirtyAttached) { _frameTextureValid = false; }
                 if (Initialized) { System.Threading.Interlocked.Decrement(ref _liveRenderers); }
                 Initialized = false;
+                _directSurfaceBound = false;
                 try { SetPanelSwapChain(IntPtr.Zero); }
                 catch (Exception ex) { LastError = ex.Message; }
                 finally

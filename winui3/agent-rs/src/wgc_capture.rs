@@ -383,6 +383,91 @@ pub enum WgcCaptureStatus {
 }
 
 /// WGC（Windows.Graphics.Capture）GPU 桌面采集器，支持 RDP 会话内运行。
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn WaitForSingleObject(handle: isize, timeout: u32) -> u32;
+    fn SetEvent(handle: isize) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[derive(Default)]
+struct PresentationSlot {
+    texture: *mut c_void,
+    writable: isize,
+    ready: isize,
+}
+
+impl Drop for PresentationSlot {
+    fn drop(&mut self) {
+        unsafe {
+            com_release(self.texture);
+            if self.writable != 0 { CloseHandle(self.writable); }
+            if self.ready != 0 { CloseHandle(self.ready); }
+        }
+    }
+}
+
+struct PresentationSlots {
+    slots: [PresentationSlot; 2],
+    completion: *mut c_void,
+    next: usize,
+}
+
+impl Drop for PresentationSlots {
+    fn drop(&mut self) {
+        unsafe { com_release(self.completion); }
+    }
+}
+
+impl PresentationSlots {
+    fn publish(&mut self, context: *mut c_void, frame: *mut c_void, cache: *mut c_void) -> Result<bool, String> {
+        let mut selected = None;
+        for offset in 0..self.slots.len() {
+            let index = (self.next + offset) % self.slots.len();
+            match unsafe { WaitForSingleObject(self.slots[index].writable, 0) } as i32 {
+                S_OK => { selected = Some(index); break; }
+                WAIT_TIMEOUT_HR => {}
+                _ => return Err(format!("WaitForSingleObject(writable): {}", unsafe { GetLastError() })),
+            }
+        }
+        let Some(index) = selected else { return Ok(false) };
+        let slot = &self.slots[index];
+        self.next = (index + 1) % self.slots.len();
+        unsafe {
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(*com_vtbl(context).add(47));
+            let end: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(*com_vtbl(context).add(28));
+            let get_data: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> i32 =
+                std::mem::transmute(*com_vtbl(context).add(29));
+            let flush: unsafe extern "system" fn(*mut c_void) =
+                std::mem::transmute(*com_vtbl(context).add(111));
+            copy(context, slot.texture, frame);
+            if !cache.is_null() { copy(context, cache, frame); }
+            end(context, self.completion);
+            flush(context);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            loop {
+                let hr = get_data(context, self.completion, std::ptr::null_mut(), 0, 1);
+                if hr == S_OK { break; }
+                if hr < 0 {
+                    return Err(format!("D3D11 GetData: 0x{:08X}", hr as u32));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("GPU 共享纹理写入超时".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if SetEvent(slot.ready) == 0 {
+                return Err(format!("SetEvent(ready): {}", GetLastError()));
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub struct WgcCapturer {
     device: *mut c_void,
     context: *mut c_void,
@@ -395,6 +480,7 @@ pub struct WgcCapturer {
     pool_size: SizeInt32,
     adapter_name: String,
     adapter_luid: i64,
+    presentation_slots: Option<PresentationSlots>,
     shared_tex: *mut c_void,
     shared_mutex: *mut c_void,
     shared_w: u32,
@@ -431,8 +517,63 @@ unsafe fn query_adapter_info(dxgi_dev: *mut c_void) -> (String, i64) {
     (name, luid)
 }
 
+fn open_presentation_event(name: &str, access: u32) -> Result<isize, String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { OpenEventW(access, 0, wide.as_ptr()) };
+    if handle == 0 {
+        return Err(format!("OpenEventW({name}): {}", unsafe { GetLastError() }));
+    }
+    Ok(handle)
+}
+
+unsafe fn texture_desc(texture: *mut c_void) -> D3d11Texture2dDesc {
+    let mut desc = D3d11Texture2dDesc::default();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) =
+        std::mem::transmute(*com_vtbl(texture).add(10));
+    get_desc(texture, &mut desc);
+    desc
+}
+
+pub fn presentation_adapter_luid(target: &str) -> Option<i64> {
+    let (luid, _) = target.strip_prefix("present:")?.split_once(':')?;
+    luid.parse().ok()
+}
+
+#[link(name = "dxgi")]
+unsafe extern "system" {
+    fn CreateDXGIFactory1(iid: *const Guid, result: *mut *mut c_void) -> i32;
+}
+
+fn open_adapter(luid: i64) -> Result<*mut c_void, String> {
+    const FACTORY4: Guid = Guid {
+        d1: 0x1bc6ea02, d2: 0xef36, d3: 0x464f,
+        d4: [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+    };
+    const ADAPTER: Guid = Guid {
+        d1: 0x2411e7e1, d2: 0x12ac, d3: 0x4ccf,
+        d4: [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+    };
+    let mut factory = std::ptr::null_mut();
+    let mut adapter = std::ptr::null_mut();
+    unsafe {
+        let hr = CreateDXGIFactory1(&FACTORY4, &mut factory);
+        if hr < 0 {
+            return Err(format!("CreateDXGIFactory1: 0x{:08X}", hr as u32));
+        }
+        let by_luid: unsafe extern "system" fn(*mut c_void, DxgiLuid, *const Guid, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*com_vtbl(factory).add(26));
+        let id = DxgiLuid { low_part: luid as u32, high_part: (luid >> 32) as i32 };
+        let hr = by_luid(factory, id, &ADAPTER, &mut adapter);
+        com_release(factory);
+        if hr < 0 || adapter.is_null() {
+            return Err(format!("EnumAdapterByLuid({luid:016X}): 0x{:08X}", hr as u32));
+        }
+    }
+    Ok(adapter)
+}
+
 impl WgcCapturer {
-    pub fn new(wake: Arc<(Mutex<u64>, Condvar)>) -> Result<Self, String> {
+    pub fn new(wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>) -> Result<Self, String> {
         let hr_ro = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         if hr_ro < 0 && hr_ro != RPC_E_CHANGED_MODE {
             return Err(format!("RoInitialize 失败：0x{:08X}", hr_ro as u32));
@@ -447,10 +588,14 @@ impl WgcCapturer {
         let mut device: *mut c_void = std::ptr::null_mut();
         let mut context: *mut c_void = std::ptr::null_mut();
         let mut fl: u32 = 0;
+        let adapter = match preferred_luid {
+            Some(luid) => open_adapter(luid)?,
+            None => std::ptr::null_mut(),
+        };
         let mut hr_d3d = unsafe {
             D3D11CreateDevice(
-                std::ptr::null_mut(),
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                if adapter.is_null() { D3D_DRIVER_TYPE_HARDWARE } else { 0 },
                 0,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 std::ptr::null(),
@@ -461,7 +606,8 @@ impl WgcCapturer {
                 &mut context,
             )
         };
-        if hr_d3d < 0 || device.is_null() || context.is_null() {
+        unsafe { com_release(adapter) };
+        if preferred_luid.is_none() && (hr_d3d < 0 || device.is_null() || context.is_null()) {
             hr_d3d = unsafe {
                 D3D11CreateDevice(
                     std::ptr::null_mut(),
@@ -707,6 +853,7 @@ impl WgcCapturer {
             pool_size: size,
             adapter_name,
             adapter_luid,
+            presentation_slots: None,
             shared_tex: std::ptr::null_mut(),
             shared_mutex: std::ptr::null_mut(),
             shared_w: 0,
@@ -730,10 +877,11 @@ impl WgcCapturer {
     }
 
     pub fn is_gpu_shared_attached(&self) -> bool {
-        !self.shared_tex.is_null() && !self.shared_mutex.is_null()
+        self.presentation_slots.is_some() || (!self.shared_tex.is_null() && !self.shared_mutex.is_null())
     }
 
     pub fn detach_shared_texture(&mut self) {
+        self.presentation_slots = None;
         unsafe {
             com_release(self.shared_mutex);
             com_release(self.shared_tex);
@@ -749,10 +897,66 @@ impl WgcCapturer {
     /// 尝试打开主控创建的跨会话命名 NT 共享纹理（Global\YomoriGpu_*），用于 GPU 零 CPU 拷贝直传。
     pub fn attach_shared_texture(&mut self, global_name: &str) -> Result<String, String> {
         self.detach_shared_texture();
+        if let Some(name) = global_name.strip_prefix("present:") {
+            let (_, name) = name.split_once(':').ok_or("缺少直呈纹理名")?;
+            return self.attach_presentation_slots(name);
+        }
         let trimmed = global_name.trim();
         if trimmed.is_empty() {
             return Err("共享纹理名为空".to_string());
         }
+        let tex = self.open_shared_texture(trimmed)?;
+        let mutex = match unsafe { com_qi(tex, &IID_IDXGIKEYEDMUTEX) } {
+            Ok(m) => m,
+            Err(hr) => {
+                unsafe { com_release(tex) };
+                return Err(format!("QI IDXGIKeyedMutex 失败：0x{:08X}", hr as u32));
+            }
+        };
+        let desc = unsafe { texture_desc(tex) };
+        self.shared_tex = tex;
+        self.shared_mutex = mutex;
+        self.shared_w = desc.width;
+        self.shared_h = desc.height;
+        self.shared_format = desc.format;
+        self.shared_has_frame = false;
+        Ok(format!(
+            "已挂载跨会话显存纹理 {trimmed} ({}x{}，adapter={}，luid=0x{:016X})",
+            desc.width, desc.height, self.adapter_name, self.adapter_luid as u64
+        ))
+    }
+
+    fn attach_presentation_slots(&mut self, name: &str) -> Result<String, String> {
+        let mut buffers = PresentationSlots {
+            slots: Default::default(),
+            completion: std::ptr::null_mut(),
+            next: 0,
+        };
+        unsafe {
+            let create: unsafe extern "system" fn(*mut c_void, *const u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(self.device).add(24));
+            // D3D11_QUERY_EVENT with no miscellaneous flags.
+            let hr = create(self.device, [0, 0].as_ptr(), &mut buffers.completion);
+            if hr < 0 { return Err(format!("D3D11 CreateQuery: 0x{:08X}", hr as u32)); }
+        }
+        for (i, slot) in buffers.slots.iter_mut().enumerate() {
+            slot.texture = self.open_shared_texture(&format!("{name}_{i}"))?;
+            slot.writable = open_presentation_event(&format!("{name}_write{i}"), 0x0010_0000)?;
+            slot.ready = open_presentation_event(&format!("{name}_ready{i}"), 0x0002)?;
+        }
+        let desc = unsafe { texture_desc(buffers.slots[0].texture) };
+        let other = unsafe { texture_desc(buffers.slots[1].texture) };
+        if (desc.width, desc.height, desc.format) != (other.width, other.height, other.format) {
+            return Err("直呈共享纹理规格不一致".to_string());
+        }
+        self.shared_w = desc.width;
+        self.shared_h = desc.height;
+        self.shared_format = desc.format;
+        self.presentation_slots = Some(buffers);
+        Ok(format!("已挂载直呈双缓冲 {name} ({}x{})", desc.width, desc.height))
+    }
+
+    fn open_shared_texture(&self, trimmed: &str) -> Result<*mut c_void, String> {
         let dev1 = unsafe { com_qi(self.device, &IID_ID3D11DEVICE1) }
             .map_err(|hr| format!("QI ID3D11Device1 失败：0x{:08X}", hr as u32))?;
         let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
@@ -781,31 +985,7 @@ impl WgcCapturer {
             ));
         }
 
-        let mutex = match unsafe { com_qi(tex, &IID_IDXGIKEYEDMUTEX) } {
-            Ok(m) => m,
-            Err(hr) => {
-                unsafe { com_release(tex) };
-                return Err(format!("QI IDXGIKeyedMutex 失败：0x{:08X}", hr as u32));
-            }
-        };
-
-        let mut desc = D3d11Texture2dDesc::default();
-        unsafe {
-            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) =
-                std::mem::transmute(*com_vtbl(tex).add(10));
-            get_desc(tex, &mut desc);
-        }
-
-        self.shared_tex = tex;
-        self.shared_mutex = mutex;
-        self.shared_w = desc.width;
-        self.shared_h = desc.height;
-        self.shared_format = desc.format;
-        self.shared_has_frame = false;
-        Ok(format!(
-            "已挂载跨会话显存纹理 {trimmed} ({}x{}，adapter={}，luid=0x{:016X})",
-            desc.width, desc.height, self.adapter_name, self.adapter_luid as u64
-        ))
+        Ok(tex)
     }
 
     fn ensure_last_gpu_tex(&mut self, src_desc: &D3d11Texture2dDesc) -> bool {
@@ -857,6 +1037,9 @@ impl WgcCapturer {
             || self.last_gpu_h != self.shared_h
         {
             return false;
+        }
+        if let Some(slots) = &mut self.presentation_slots {
+            return slots.publish(self.context, self.last_gpu_tex, std::ptr::null_mut()).unwrap_or(false);
         }
         let hr_acq = unsafe {
             let acq: unsafe extern "system" fn(*mut c_void, u64, u32) -> i32 =
@@ -978,6 +1161,23 @@ impl WgcCapturer {
                     "WGC 帧分辨率({}x{})与共享显存纹理({}x{})不一致",
                     desc.width, desc.height, self.shared_w, self.shared_h
                 ));
+            }
+
+            if self.presentation_slots.is_some() {
+                let cache = if self.ensure_last_gpu_tex(&desc) { self.last_gpu_tex } else { std::ptr::null_mut() };
+                let result = self.presentation_slots.as_mut().unwrap().publish(self.context, tex, cache);
+                unsafe { com_release(tex) };
+                return match result {
+                    Ok(true) => {
+                        self.has_last_gpu_frame = !cache.is_null();
+                        Ok(1)
+                    }
+                    Ok(false) => {
+                        skipped_busy = true;
+                        Ok(0)
+                    }
+                    Err(err) => Err(err),
+                };
             }
 
             let hr_acq = unsafe {
