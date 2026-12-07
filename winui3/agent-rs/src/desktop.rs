@@ -458,7 +458,7 @@ fn sleep_abortable(duration: Duration, abort: &AtomicBool) -> bool {
     abort.load(Ordering::Relaxed)
 }
 
-fn ensure_dpi_aware() {
+pub fn ensure_dpi_aware() {
     DPI_INIT.call_once(|| unsafe {
         if SetProcessDpiAwarenessContext(-4) == 0 { let _ = SetProcessDPIAware(); }
     });
