@@ -26,6 +26,7 @@ public enum DirectTickOutcome
 
 public sealed class DirectGpuBridge : IDisposable
 {
+    private const long InitialCaptureDelayMs = 20_000;
     private const int MinWarmupNonBlackSamples = 8;
     private const long NonBlackRecheckIntervalMs = 300;
     private const long WgcResetMinIntervalMs = 800;
@@ -52,6 +53,7 @@ public sealed class DirectGpuBridge : IDisposable
     private bool _waitingAgentLogged;
     private bool _fatal;
     private bool _fatalStatusLogged;
+    private long? _initialCaptureNotBeforeTick;
     private long _nextAttemptTick;
     private long _lastNonBlackCheckTickMs;
     private long _lastWgcResetTickMs;
@@ -219,8 +221,7 @@ public sealed class DirectGpuBridge : IDisposable
 
     /// <summary>
     /// 在 UI 线程确保当前 RdpD3DRenderer 已绑定到跨会话共享显存纹理并启动/换绑副会话推流。
-    /// 因果门控：首次启动 WGC 必须等待 FreeRDP 收到首个 EndPaint（rdpFrameSeq >= 1），
-    /// 确保 Windows 已完成副会话 RDPUDD 虚拟显示器挂载与桌面切换，避免 WGC 绑死到断连前的黑屏拓扑。
+    /// 首次看到 FreeRDP 的画面后延迟启动 WGC，给副会话从锁屏切到桌面留出时间。
     /// </summary>
     internal void EnsureBoundOnUi(RdpD3DRenderer renderer, int rdpFrameSeq)
     {
@@ -241,9 +242,24 @@ public sealed class DirectGpuBridge : IDisposable
         string? sid;
         lock (_gate)
         {
-            if (!_agentStarted && rdpFrameSeq < 1)
+            if (!_agentStarted)
             {
-                return;
+                var now = Environment.TickCount64;
+                if (_initialCaptureNotBeforeTick is null)
+                {
+                    if (rdpFrameSeq < 1)
+                    {
+                        return;
+                    }
+
+                    _initialCaptureNotBeforeTick = now + InitialCaptureDelayMs;
+                    _log?.Invoke($"[direct-gpu] 已收到首个 RDP 画面，{InitialCaptureDelayMs / 1000} 秒后启动显存采集。");
+                }
+
+                if (now < _initialCaptureNotBeforeTick.Value || now < _nextAttemptTick)
+                {
+                    return;
+                }
             }
             ctrl = EnsureControlBlockLocked();
             if (ctrl is null) return;
@@ -253,10 +269,6 @@ public sealed class DirectGpuBridge : IDisposable
                 && _boundRenderer.TryGetTarget(out var prev)
                 && ReferenceEquals(prev, renderer);
             if (_agentStarted && sameRenderer)
-            {
-                return;
-            }
-            if (!_agentStarted && Environment.TickCount64 < _nextAttemptTick)
             {
                 return;
             }
