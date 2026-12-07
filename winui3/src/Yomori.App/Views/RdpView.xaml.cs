@@ -1020,6 +1020,12 @@ namespace Yomori.Views
                 if (_renderer is { Initialized: true } activeRenderer)
                 {
                     var rdpFrameSeq = System.Threading.Volatile.Read(ref _frameSeq);
+                    // 无头连接后晚切进预览页时，RdpView 局部 _frameSeq 为 0，但原生缓存里已有首帧（静止桌面不会再触发新 FrameArrived）；
+                    // 此时直接放行给 DirectGpuBridge 启动 1.5s 温重连接管，避免干等下次屏幕重绘。
+                    if (rdpFrameSeq == 0 && (FramesRendered > 0 || client.TryGetFrameInfo(out _, out _, out _)))
+                    {
+                        rdpFrameSeq = 1;
+                    }
                     var gpuOutcome = gpuBridge.Tick(activeRenderer, rdpFrameSeq, out var gpuPresented, forceLatest: _pendingFirstFrame);
                     if (gpuOutcome == DirectTickOutcome.KeepLastFrame)
                     {
