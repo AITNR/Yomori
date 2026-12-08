@@ -236,9 +236,48 @@ unsafe extern "system" {
     fn CreateDirect3D11DeviceFromDXGIDevice(dxgi_device: *mut c_void, graphics_device: *mut *mut c_void) -> i32;
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
+}
+
+/// 查询当前主显示器句柄与物理分辨率（调用前开启 Per-Monitor V2 DPI 感知）。
+pub fn query_primary_monitor_info() -> Option<(isize, u32, u32)> {
+    crate::desktop::ensure_dpi_aware();
+    let hmon = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if hmon == 0 {
+        return None;
+    }
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
+    if ok == 0 {
+        return Some((hmon, 0, 0));
+    }
+    let w = (info.rc_monitor.right - info.rc_monitor.left).max(0) as u32;
+    let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0) as u32;
+    Some((hmon, w, h))
 }
 
 unsafe fn com_vtbl(obj: *mut c_void) -> *const usize {
@@ -469,6 +508,7 @@ impl PresentationSlots {
 }
 
 pub struct WgcCapturer {
+    hmon: isize,
     device: *mut c_void,
     context: *mut c_void,
     winrt_device: *mut c_void,
@@ -842,6 +882,7 @@ impl WgcCapturer {
         }
 
         Ok(Self {
+            hmon,
             device,
             context,
             winrt_device,
@@ -866,6 +907,10 @@ impl WgcCapturer {
             last_gpu_format: 0,
             has_last_gpu_frame: false,
         })
+    }
+
+    pub fn bound_monitor(&self) -> isize {
+        self.hmon
     }
 
     pub fn adapter_name(&self) -> &str {
