@@ -480,6 +480,7 @@ public sealed class ScriptRunner
     public event EventHandler<TaskCompletedInfo>? TaskCompleted;
     public event EventHandler<int>? ElapsedChanged;
     public event EventHandler<string>? TaskLaunchSucceeded;
+    internal event EventHandler<string>? TaskScreenshotSaved;
     public event EventHandler<string>? TaskError;
     public event EventHandler<int>? ShutdownPrompt;
     public event EventHandler<bool>? Finished;
@@ -2743,6 +2744,7 @@ public sealed class ScriptRunner
         }
 
         Log($"{label}现场截图已保存：{path}");
+        InvokeSafely(TaskScreenshotSaved, path, nameof(TaskScreenshotSaved));
         return path;
     }
 

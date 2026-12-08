@@ -18,13 +18,13 @@ internal static class RuntimeStatsScreenshots
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     internal static void Attach(IReadOnlyList<RuntimeStatsRun> runs,
-        IReadOnlyDictionary<string, List<RuntimeStatsRun>> archives, string directory, bool bridge)
+        IReadOnlyDictionary<string, List<RuntimeStatsRun>> archives, string directory, bool bridge,
+        string source, DateTime first, DateTime end, List<RuntimeStatsPendingError> pendingErrors)
     {
-        if (runs.Count == 0) return;
-
         var byTask = runs.ToLookup(run => SafeTaskName(run.Record.TaskName, bridge), StringComparer.OrdinalIgnoreCase);
         var errors = new Dictionary<RuntimeStatsRun, List<RuntimeStatsError>>(ReferenceEqualityComparer.Instance);
         var timeouts = new Dictionary<RuntimeStatsRun, RuntimeStatsError>(ReferenceEqualityComparer.Instance);
+        var pendingTimeouts = new Dictionary<string, RuntimeStatsPendingError>(StringComparer.OrdinalIgnoreCase);
         var commandArchives = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
@@ -33,15 +33,17 @@ internal static class RuntimeStatsScreenshots
                 var match = (bridge ? BridgeName : LocalName).Match(Path.GetFileNameWithoutExtension(file.Name));
                 if (!match.Success) continue;
 
-                IEnumerable<RuntimeStatsRun> candidates = byTask[match.Groups["task"].Value];
+                var taskName = match.Groups["task"].Value;
+                IEnumerable<RuntimeStatsRun> candidates = byTask[taskName];
                 if (bridge)
                 {
                     var command = match.Groups["command"].Value;
                     if (!commandArchives.TryGetValue(command, out var archive))
                         commandArchives[command] = archive = RuntimeStatsTimeline.ArchiveId(command);
-                    if (!archives.TryGetValue(archive, out var archiveRuns)) continue;
-                    var archived = archiveRuns.ToHashSet(ReferenceEqualityComparer.Instance);
-                    candidates = candidates.Where(run => archived.Contains(run));
+                    candidates = archives.TryGetValue(archive, out var archiveRuns)
+                        ? archiveRuns.Where(run => string.Equals(SafeTaskName(run.Record.TaskName, true), taskName,
+                            StringComparison.OrdinalIgnoreCase))
+                        : Array.Empty<RuntimeStatsRun>();
                 }
 
                 var time = file.LastWriteTime;
@@ -74,9 +76,23 @@ internal static class RuntimeStatsScreenshots
                     .OrderBy(item => (time - item.CompletedAt).TotalSeconds >= 1)
                     .ThenBy(item => item.CompletedAt)
                     .FirstOrDefault();
-                if (run is null) continue;
-
                 var error = new RuntimeStatsError(time, timeout ? "执行超时" : "日志报错", file.FullName);
+                if (run is null)
+                {
+                    if (time < first || time >= end) continue;
+
+                    var pending = new RuntimeStatsPendingError(source, taskName, error);
+                    if (bridge && timeout)
+                    {
+                        // 同一个命令的同名超时截图共用一组文件名，优先保留处理前的现场。
+                        var key = file.Name[..^(stage.Length + ".png".Length)];
+                        if (stage.Equals("before_kill", StringComparison.OrdinalIgnoreCase) || !pendingTimeouts.ContainsKey(key))
+                            pendingTimeouts[key] = pending;
+                    }
+                    else pendingErrors.Add(pending);
+                    continue;
+                }
+
                 if (timeout)
                 {
                     // 强退前后是同一次超时，优先展示仍在运行时的现场。
@@ -92,6 +108,7 @@ internal static class RuntimeStatsScreenshots
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
 
+        pendingErrors.AddRange(pendingTimeouts.Values);
         foreach (var run in runs)
         {
             errors.TryGetValue(run, out var points);

@@ -246,6 +246,37 @@
                         </Grid>
                         <ListView x:Name="RunList" Grid.Row="1" SelectionMode="None" MaxHeight="310" HorizontalContentAlignment="Stretch"
                                   ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListView.Header>
+                                <StackPanel x:Name="PendingErrorSection" Visibility="Collapsed" Padding="0,4,0,8" Spacing="4">
+                                    <TextBlock Text="待关联的错误截图" Style="{StaticResource YomoriCaptionStyle}" />
+                                    <ItemsControl x:Name="PendingErrorList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="services:RuntimeStatsPendingError">
+                                                <Grid MinHeight="26" ColumnSpacing="6">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="24" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Button Width="24" Height="26" Background="Transparent"
+                                                            Style="{StaticResource StatsDateButtonStyle}" Tag="{x:Bind Error}"
+                                                            Click="OnTimelineErrorClick" AutomationProperties.Name="{x:Bind Error.PreviewLabel}"
+                                                            ToolTipService.ToolTip="{x:Bind Error.PreviewLabel}">
+                                                        <Grid>
+                                                            <Ellipse Width="10" Height="10" Fill="{ThemeResource YomoriWarningBrush}" />
+                                                        </Grid>
+                                                    </Button>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind Error.TimeText}" VerticalAlignment="Center"
+                                                               Style="{StaticResource YomoriCaptionStyle}" />
+                                                    <TextBlock Grid.Column="2" Text="{x:Bind Description}" VerticalAlignment="Center"
+                                                               TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Description}"
+                                                               Style="{StaticResource YomoriCaptionStyle}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </ListView.Header>
                             <ListView.ItemContainerStyle>
                                 <Style TargetType="ListViewItem">
                                     <Setter Property="Padding" Value="0" />

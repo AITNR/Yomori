@@ -178,6 +178,7 @@ public sealed partial class MainViewModel : ObservableObject
         DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
+        _agentSessions.TimelineArtifactsChanged += RefreshOpenStatsPage;
 
         // 把「代理此刻在线吗」接到会话层（P7）。TCP 迁移后代理不再写 status.json，
         // 静态的 RdpSessionService 只能读桥文件，必然把在线代理判成离线。
@@ -961,6 +962,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Queue<string> _logBacklog = new();
 
     internal IReadOnlyList<RuntimeStatsRun> StatsRuns { get; private set; } = Array.Empty<RuntimeStatsRun>();
+    internal IReadOnlyList<RuntimeStatsPendingError> StatsPendingErrors { get; private set; } = Array.Empty<RuntimeStatsPendingError>();
     internal DateTime StatsThrough { get; private set; } = DateTime.Today;
     internal event Action? StatsUpdated;
 
@@ -2917,6 +2919,7 @@ public sealed partial class MainViewModel : ObservableObject
         _runner.TaskCompleted += OnRunnerTaskCompleted;
         _runner.ElapsedChanged += OnRunnerElapsed;
         _runner.TaskLaunchSucceeded += OnRunnerTaskLaunchSucceeded;
+        _runner.TaskScreenshotSaved += (_, _) => RefreshOpenStatsPage();
         _runner.TaskError += OnRunnerTaskError;
         _runner.ShutdownPrompt += OnRunnerShutdownPrompt;
         _runner.Finished += OnRunnerFinished;
@@ -3458,6 +3461,11 @@ public sealed partial class MainViewModel : ObservableObject
 
     // ---------------- 统计 ----------------
 
+    private void RefreshOpenStatsPage() => Post(() =>
+    {
+        if (StatsUpdated is not null) RefreshStats();
+    });
+
     public void RefreshStats()
     {
         var request = ++_statsRequestSeq;
@@ -3468,10 +3476,10 @@ public sealed partial class MainViewModel : ObservableObject
     {
         try
         {
-            var (runs, average) = await Task.Run(() =>
+            var (timeline, average) = await Task.Run(() =>
             {
                 var sources = StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs());
-                var timelineRuns = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today);
+                var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today);
                 var history = _statsManager.LoadHistory().Values
                     .Concat(StatsSourcePlanner.Collect(sources).SelectMany(source => source.History.Values))
                     .ToArray();
@@ -3479,12 +3487,13 @@ public sealed partial class MainViewModel : ObservableObject
                 var averageText = count > 0
                     ? FormatHelper.FormatSeconds(history.Sum(item => item.TotalSeconds) / count)
                     : "00:00";
-                return (timelineRuns, averageText);
+                return (loadedTimeline, averageText);
             });
             _dispatcher.TryEnqueue(() =>
             {
                 if (request != _statsRequestSeq) return;
-                StatsRuns = runs;
+                StatsRuns = timeline.Runs;
+                StatsPendingErrors = timeline.PendingErrors;
                 StatsThrough = today;
                 StatsAverageText = average;
                 OnPropertyChanged(nameof(StatsAverageText));

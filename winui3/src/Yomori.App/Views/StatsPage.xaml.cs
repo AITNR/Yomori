@@ -44,6 +44,8 @@ public sealed partial class StatsPage : Page
     private readonly Dictionary<DateTime, Button> _heatButtons = new();
     private readonly UISettings _uiSettings = new();
     private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
+    private ILookup<DateTime, RuntimeStatsPendingError> _pendingErrorsByDay =
+        Array.Empty<RuntimeStatsPendingError>().ToLookup(item => item.Error.Time.Date);
     private DateTime _selectedDate = DateTime.Today;
     private Border? _dragHandle;
     private Border? _draggedCard;
@@ -106,7 +108,8 @@ public sealed partial class StatsPage : Page
         if (_selectedDate < first || _selectedDate > VM.StatsThrough) _selectedDate = VM.StatsThrough;
 
         var selected = SourcePicker.SelectedItem as string;
-        var sources = VM.StatsRuns.Select(run => run.Source).Distinct(StringComparer.Ordinal)
+        var sources = VM.StatsRuns.Select(run => run.Source).Concat(VM.StatsPendingErrors.Select(item => item.Source))
+            .Distinct(StringComparer.Ordinal)
             .OrderBy(source => source, StringComparer.CurrentCulture).Prepend(AllSources).ToArray();
         _updatingSources = true;
         SourcePicker.ItemsSource = sources;
@@ -205,6 +208,9 @@ public sealed partial class StatsPage : Page
         var source = SourcePicker.SelectedItem as string;
         var runs = VM.StatsRuns.Where(run => source is null || SourcePicker.SelectedIndex == 0 || run.Source == source).ToArray();
         _runsByDay = runs.ToLookup(run => run.CompletedAt.Date);
+        _pendingErrorsByDay = VM.StatsPendingErrors
+            .Where(item => source is null || SourcePicker.SelectedIndex == 0 || item.Source == source)
+            .ToLookup(item => item.Error.Time.Date);
         var total = runs.Sum(run => run.Seconds);
         CountText.Text = $"{runs.Length:N0} 次";
         AverageText.Text = runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length);
@@ -432,8 +438,11 @@ public sealed partial class StatsPage : Page
         DetailTitle.Text = $"{_selectedDate:MM/dd} 周{Weekdays[((int)_selectedDate.DayOfWeek + 6) % 7]} · 执行明细";
         DetailSummary.Text = DescribeDate(_selectedDate);
         var records = _runsByDay[_selectedDate].ToArray();
+        var pendingErrors = _pendingErrorsByDay[_selectedDate].ToArray();
+        PendingErrorList.ItemsSource = pendingErrors;
+        PendingErrorSection.Visibility = pendingErrors.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         RunList.ItemsSource = records;
-        RunList.Visibility = records.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        RunList.Visibility = records.Length == 0 && pendingErrors.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void OnBoardSizeChanged(object sender, SizeChangedEventArgs e)

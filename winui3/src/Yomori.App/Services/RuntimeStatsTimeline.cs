@@ -28,6 +28,11 @@ public sealed record RuntimeStatsError(DateTime Time, string Label, string? Scre
     public string PreviewLabel => ScreenshotPath is null ? $"{TimeText} · {Label}（无截图）" : $"{TimeText} · {Label} · 查看截图";
 }
 
+public sealed record RuntimeStatsPendingError(string Source, string TaskName, RuntimeStatsError Error)
+{
+    public string Description => $"{TaskName} · {Source} · {Error.Label}";
+}
+
 internal static class RuntimeStatsTimeline
 {
     public const int TrendDays = 60;
@@ -54,13 +59,14 @@ internal static class RuntimeStatsTimeline
         }
     }
 
-    public static IReadOnlyList<RuntimeStatsRun> Load(
+    public static (IReadOnlyList<RuntimeStatsRun> Runs, IReadOnlyList<RuntimeStatsPendingError> PendingErrors) Load(
         string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today)
     {
         var first = today.Date.AddDays(1 - TrendDays);
         var end = today.Date.AddDays(1);
+        var pendingErrors = new List<RuntimeStatsPendingError>();
         var runs = ReadDirectory(localDirectory, "session_*.json", StatsSourcePlanner.LocalLabel, first, end,
-            Path.Combine(AppPaths.LogDir, AgentArtifactSink.ShotDirName));
+            Path.Combine(AppPaths.LogDir, AgentArtifactSink.ShotDirName), pendingErrors);
         foreach (var group in sources.GroupBy(source => source.Label))
         {
             foreach (var source in group)
@@ -69,18 +75,19 @@ internal static class RuntimeStatsTimeline
                 var bridgePath = source.TimelineBridgePath ?? source.Path;
                 var directory = bridge ? Path.Combine(bridgePath, BridgeRunsDirectory) : source.Path;
                 var channelRuns = ReadDirectory(directory, bridge ? "run-*.json" : "session_*.json",
-                    source.Label, first, end, Path.Combine(bridgePath, AgentArtifactSink.ShotDirName), bridge);
+                    source.Label, first, end, Path.Combine(bridgePath, AgentArtifactSink.ShotDirName), pendingErrors, bridge);
                 if (channelRuns.Count == 0) continue;
                 runs.AddRange(channelRuns);
                 break;
             }
         }
-        return runs.OrderByDescending(run => run.CompletedAt).ToArray();
+        return (runs.OrderByDescending(run => run.CompletedAt).ToArray(),
+            pendingErrors.OrderByDescending(item => item.Error.Time).ToArray());
     }
 
     private static List<RuntimeStatsRun> ReadDirectory(
         string directory, string pattern, string label, DateTime first, DateTime end, string screenshotDirectory,
-        bool bridge = false)
+        List<RuntimeStatsPendingError> pendingErrors, bool bridge = false)
     {
         var runs = new List<RuntimeStatsRun>();
         var runsByArchive = new Dictionary<string, List<RuntimeStatsRun>>(StringComparer.OrdinalIgnoreCase);
@@ -89,8 +96,8 @@ internal static class RuntimeStatsTimeline
         {
             files = Directory.GetFiles(directory, pattern);
         }
-        catch (IOException) { return runs; }
-        catch (UnauthorizedAccessException) { return runs; }
+        catch (IOException) { files = Array.Empty<string>(); }
+        catch (UnauthorizedAccessException) { files = Array.Empty<string>(); }
 
         foreach (var path in files)
         {
@@ -119,7 +126,7 @@ internal static class RuntimeStatsTimeline
             catch (UnauthorizedAccessException) { }
             catch (JsonException) { }
         }
-        RuntimeStatsScreenshots.Attach(runs, runsByArchive, screenshotDirectory, bridge);
+        RuntimeStatsScreenshots.Attach(runs, runsByArchive, screenshotDirectory, bridge, label, first, end, pendingErrors);
         return runs;
     }
 
