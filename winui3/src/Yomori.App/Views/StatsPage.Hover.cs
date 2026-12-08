@@ -234,7 +234,10 @@ public sealed partial class StatsPage
             SetHover(true);
         };
         button.PointerExited += (_, _) => SetHover(false);
-        if (item.Error.ScreenshotPath is { } path) AttachErrorThumbnail(button, item, path);
+        if (item.Error.ScreenshotPath is { } path)
+            AttachErrorThumbnail(button, item, path);
+        else
+            ToolTipService.SetToolTip(button, $"{item.Task} · {item.Error.PreviewLabel}");
     }
 
     private static void AttachErrorThumbnail(Button button, TimelineEvent item, string path)

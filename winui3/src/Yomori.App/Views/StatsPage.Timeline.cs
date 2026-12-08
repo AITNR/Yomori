@@ -283,7 +283,7 @@ public sealed partial class StatsPage
                 };
                 AddErrorHover(button, dot, yellow, item);
                 if (selected) _selectedErrorMarker = button;
-                SetTimelineButtonLabel(button, $"{item.Task} · {item.Error.PreviewLabel}");
+                AutomationProperties.SetName(button, $"{item.Task} · {item.Error.PreviewLabel}");
                 button.Click += async (_, _) => await SelectTimelineEventAsync(item, true);
                 PlaceTimelineElement(TimelineLanes, button, x - MarkerSize / 2, markerY);
                 AnimateTimelinePosition(motion, button, PreviousX(time) - x);
