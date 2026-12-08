@@ -218,6 +218,10 @@ public sealed partial class MstscaxCaptureView : UserControl
         });
     }
 
+    // 多画面格子显示连接占位时隐藏状态文字，保留状态面板对捕获和 FPS 的原有控制。
+    internal void SetStatusTextVisible(bool visible)
+        => StatusText.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
     private void ShowStatus(string text)
     {
         StatusText.Text = text;

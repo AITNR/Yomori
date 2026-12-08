@@ -609,6 +609,11 @@ public sealed partial class RdpSurfaceCell : UserControl
     public void ApplyMstscaxChrome(bool connected, bool locked, string stateText, bool allowNativeFullScreen = false)
     {
         Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
+        if (IsMstscaxCaptureMode)
+        {
+            MstscaxCaptureSurface.SetStatusTextVisible(connected);
+        }
+
         StateText.Text = ComposeStateText(stateText);
 
         // 未连上时必须刷占位文案 —— 不刷就一直是上一次写的旧文案
