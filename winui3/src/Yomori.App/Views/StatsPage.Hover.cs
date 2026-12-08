@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -248,7 +250,13 @@ public sealed partial class StatsPage
         content.Children.Add(new TextBlock { Text = $"{item.Task} · {item.Error.TimeText} · {item.Error.Label}", TextWrapping = TextWrapping.Wrap });
         content.Children.Add(image);
         content.Children.Add(status);
-        var tooltip = new ToolTip { Content = content, Placement = Microsoft.UI.Xaml.Controls.Primitives.PlacementMode.Bottom };
+        var tooltip = new ToolTip
+        {
+            Content = content,
+            Placement = Microsoft.UI.Xaml.Controls.Primitives.PlacementMode.Bottom,
+            PlacementTarget = button,
+            IsHitTestVisible = false,
+        };
         var request = 0;
         tooltip.Opened += async (_, _) =>
         {
@@ -279,7 +287,53 @@ public sealed partial class StatsPage
             image.Visibility = Visibility.Collapsed;
         }
         tooltip.Closed += (_, _) => ResetPreview();
-        button.Unloaded += (_, _) => ResetPreview();
-        ToolTipService.SetToolTip(button, tooltip);
+
+        var pendingOpen = 0;
+        async Task OpenPreviewAsync()
+        {
+            var version = ++pendingOpen;
+            await Task.Delay(GetErrorThumbnailHoverDelay());
+            if (version != pendingOpen || button.XamlRoot is not { } root) return;
+            tooltip.XamlRoot = root;
+            tooltip.IsOpen = true;
+        }
+
+        void ClosePreview()
+        {
+            pendingOpen++;
+            tooltip.IsOpen = false;
+        }
+
+        button.PointerEntered += async (_, args) =>
+        {
+            if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+                await OpenPreviewAsync();
+        };
+        button.PointerExited += (_, _) => ClosePreview();
+        button.PointerCanceled += (_, _) => ClosePreview();
+        button.GotFocus += async (_, _) =>
+        {
+            if (button.FocusState == FocusState.Keyboard)
+                await OpenPreviewAsync();
+        };
+        button.LostFocus += (_, _) => ClosePreview();
+        button.Click += (_, _) => ClosePreview();
+        button.Unloaded += (_, _) => ClosePreview();
     }
+
+    private static TimeSpan GetErrorThumbnailHoverDelay()
+    {
+        const uint getMouseHoverTime = 0x0066;
+        const uint defaultMouseHoverTime = 400;
+        var hoverTime = SystemParametersInfo(getMouseHoverTime, 0, out var milliseconds, 0)
+            ? milliseconds
+            : defaultMouseHoverTime;
+
+        // WinUI opens ordinary mouse tooltips after twice the system hover time.
+        return TimeSpan.FromMilliseconds(hoverTime * (2.0 / 3));
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SystemParametersInfo(uint action, uint parameter, out uint value, uint flags);
 }

@@ -129,7 +129,7 @@ internal static class RuntimeStatsScreenshots
 
     private static bool IsTimeout(RuntimeStatsRun run) => run.Status.StartsWith("超时", StringComparison.Ordinal);
 
-    private static string SafeTaskName(string? name, bool bridge)
+    internal static string SafeTaskName(string? name, bool bridge)
     {
         if (bridge) return AgentArtifactSink.Safe(name, "task");
 

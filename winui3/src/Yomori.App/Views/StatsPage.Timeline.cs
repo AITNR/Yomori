@@ -365,7 +365,7 @@ public sealed partial class StatsPage
         if (_selectedErrorMarker?.Content is Grid marker)
             RevealStatsElement(marker, TimelineMotionMs, opacity: 0.55, scale: 1.17);
         if (!openScreenshot) return;
-        await ShowTimelineErrorAsync(item.Error);
+        await ShowTimelineErrorAsync(item);
         if (_active && _focusedEvent?.Error == item.Error)
             _selectedErrorMarker?.Focus(FocusState.Programmatic);
     }

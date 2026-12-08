@@ -144,14 +144,16 @@ public sealed partial class StatsPage : Page
         UpdateSelectedDate();
     }
 
-    private async System.Threading.Tasks.Task ShowTimelineErrorAsync(RuntimeStatsError error)
+    private async System.Threading.Tasks.Task ShowTimelineErrorAsync(TimelineEvent item)
     {
         if (_showingErrorScreenshot || XamlRoot is not { } root) return;
 
         _showingErrorScreenshot = true;
         try
         {
-            FrameworkElement content = new TextBlock { Text = "这次异常没有保存截图。", TextWrapping = TextWrapping.Wrap };
+            var error = item.Error;
+            var logs = LoadTimelineErrorLogAsync(item);
+            FrameworkElement screenshot = new TextBlock { Text = "这次异常没有保存截图。", TextWrapping = TextWrapping.Wrap };
             if (error.ScreenshotPath is { } path)
             {
                 try
@@ -160,23 +162,57 @@ public sealed partial class StatsPage : Page
                     using var stream = await file.OpenReadAsync();
                     var bitmap = new BitmapImage();
                     await bitmap.SetSourceAsync(stream);
-                    content = new Image
+                    screenshot = new Image
                     {
                         Source = bitmap,
-                        Width = Math.Max(160, root.Size.Width - 120),
-                        MaxHeight = Math.Max(120, root.Size.Height - 170),
                         Stretch = Stretch.Uniform,
                     };
-                    AutomationProperties.SetName(content, error.PreviewLabel);
+                    AutomationProperties.SetName(screenshot, error.PreviewLabel);
                 }
                 catch (Exception ex)
                 {
                     VM.AppendLog($"无法打开错误截图：{ex.Message}");
-                    content = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
+                    screenshot = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
                 }
             }
 
+            var logText = await logs;
             if (!_active || !ReferenceEquals(XamlRoot, root)) return;
+
+            var content = new Grid
+            {
+                Width = Math.Min(1200, Math.Max(1, root.Size.Width - 96)),
+                Height = Math.Min(720, Math.Max(1, root.Size.Height - 176)),
+                ColumnSpacing = 16,
+                RowSpacing = 8,
+            };
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var imageHeading = new TextBlock { Text = "错误截图", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+            var logHeading = new TextBlock { Text = "异常附近的脚本日志", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+            Grid.SetColumn(logHeading, 1);
+            Grid.SetRow(screenshot, 1);
+            var logView = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock
+                {
+                    Text = logText,
+                    IsTextSelectionEnabled = true,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontFamily = new FontFamily("Consolas"),
+                },
+            };
+            Grid.SetRow(logView, 1);
+            Grid.SetColumn(logView, 1);
+            content.Children.Add(imageHeading);
+            content.Children.Add(logHeading);
+            content.Children.Add(screenshot);
+            content.Children.Add(logView);
+
             var dialog = new ContentDialog
             {
                 Title = $"{error.TimeText} · {error.Label}",
@@ -186,8 +222,8 @@ public sealed partial class StatsPage : Page
                 DefaultButton = ContentDialogButton.Close,
             };
             dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
-            if (content is Image)
-                dialog.Opened += (_, _) => RevealStatsElement(content, TimelineMotionMs, opacity: 0.3, scale: 0.96);
+            if (screenshot is Image)
+                dialog.Opened += (_, _) => RevealStatsElement(screenshot, TimelineMotionMs, opacity: 0.3, scale: 0.96);
             await DialogHelper.ShowAsync(dialog);
         }
         finally
