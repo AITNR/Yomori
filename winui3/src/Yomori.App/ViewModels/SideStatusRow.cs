@@ -7,11 +7,11 @@ namespace Yomori.ViewModels;
 /// <summary>
 /// 右侧执行状态栏里的一行「执行项目」—— 一条会话通道，或未分配通道的「本地执行」组。
 ///
-/// <para>**为什么固定建好 8 行复用，而不是每秒重建集合**：状态栏以 1Hz 轮询刷新
+/// <para>**为什么固定建好行并复用，而不是每秒重建集合**：状态栏以 1Hz 轮询刷新
 /// （通道会话的属性不可观察，只能轮询）。若每拍 <c>Clear()</c> + <c>Add()</c>，
 /// ItemsControl 会整体重建每个项的容器，列表在视觉上每秒闪一下 ——
 /// 主页的「会话通道」概览就是那种写法，但它只在主页可见时才跑。
-/// 通道数上限本来就是 8，一次建满、之后只改属性最省事也最稳。</para>
+/// 按通道上限和本地执行组一次建好，之后只更新各行属性。</para>
 ///
 /// <para>字段全部是「显示用字符串」，不做任何计算 —— 取值与汇总都在
 /// <c>MainWindow.RefreshSideStatus</c> 里一次算完，这里只负责扛住变更通知。</para>
@@ -19,6 +19,7 @@ namespace Yomori.ViewModels;
 public sealed class SideStatusRow : ObservableObject
 {
     private string _name = string.Empty;
+    private string _taskName = string.Empty;
     private string _progressText = string.Empty;
     private string _shortText = string.Empty;
     private string _stateText = string.Empty;
@@ -31,6 +32,13 @@ public sealed class SideStatusRow : ObservableObject
     {
         get => _name;
         set => SetProperty(ref _name, value);
+    }
+
+    /// <summary>该通道当前执行的脚本名。</summary>
+    public string TaskName
+    {
+        get => _taskName;
+        private set => SetProperty(ref _taskName, value);
     }
 
     /// <summary>该通道的完成数 / 总数，例如 <c>3 / 7</c>。</summary>
@@ -93,7 +101,7 @@ public sealed class SideStatusRow : ObservableObject
         set => SetProperty(ref _activeDot, value);
     }
 
-    /// <summary>行本身的可视性 —— 实际通道数少于 8 时，多出来的行整行收起。</summary>
+    /// <summary>该行是否对应本轮的执行项目。</summary>
     public Visibility Visible
     {
         get => _visible;
@@ -101,9 +109,10 @@ public sealed class SideStatusRow : ObservableObject
     }
 
     /// <summary>把某一行的显示内容整体刷一遍（值没变时 SetProperty 不会发通知）。</summary>
-    public void Show(string name, int progress, int total, string stateText, bool active)
+    public void Show(string name, string taskName, int progress, int total, string stateText, bool active)
     {
         Name = name;
+        TaskName = taskName;
 
         // 总数是 0（还没下发 / 刚复位）时给 0 而不是 NaN —— ProgressBar 拿到 NaN 会把值拦在旧值上
         ProgressRatio = total > 0 ? Math.Clamp((double)progress / total, 0d, 1d) : 0d;

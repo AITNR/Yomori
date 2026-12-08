@@ -515,7 +515,6 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
 
@@ -650,23 +649,13 @@
                                     </Border>
                                 </StackPanel>
 
-                                <!-- 当前任务 -->
-                                <StackPanel Grid.Row="2" Margin="14,0,14,10" Spacing="3">
-                                    <TextBlock Text="当前任务" Style="{StaticResource StatusLabelStyle}" />
-                                    <TextBlock x:Name="SideCurrentTask"
-                                               Text="—"
-                                               FontSize="13"
-                                               TextWrapping="NoWrap"
-                                               TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
-
                                 <!-- 执行项目（本轮各条通道 / 本地执行组），每条各带自己的进度 -->
-                                <TextBlock Grid.Row="3"
+                                <TextBlock Grid.Row="2"
                                            Text="执行项目"
                                            Style="{StaticResource StatusLabelStyle}"
                                            Margin="14,0,14,4" />
 
-                                <Grid Grid.Row="4">
+                                <Grid Grid.Row="3">
                                     <TextBlock x:Name="SideEmptyHint"
                                                Text="暂无运行中的队列"
                                                FontSize="12"
@@ -689,6 +678,7 @@
                                                             <Grid ColumnSpacing="6">
                                                                 <Grid.ColumnDefinitions>
                                                                     <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="Auto" MaxWidth="72" />
                                                                     <ColumnDefinition Width="*" />
                                                                 </Grid.ColumnDefinitions>
 
@@ -701,6 +691,15 @@
                                                                 <TextBlock Grid.Column="1"
                                                                            Text="{Binding Name}"
                                                                            FontSize="12"
+                                                                           TextTrimming="CharacterEllipsis"
+                                                                           ToolTipService.ToolTip="{Binding Name}" />
+
+                                                                <TextBlock Grid.Column="2"
+                                                                           Text="{Binding TaskName}"
+                                                                           FontSize="12"
+                                                                           TextAlignment="Right"
+                                                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                                                           ToolTipService.ToolTip="{Binding TaskName}"
                                                                            TextTrimming="CharacterEllipsis" />
                                                             </Grid>
 

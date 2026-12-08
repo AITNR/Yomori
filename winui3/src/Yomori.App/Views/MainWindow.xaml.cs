@@ -1367,10 +1367,9 @@ public sealed partial class MainWindow : Window
     private const double SideStatusCollapsedWidth = 0;
 
     /// <summary>
-    /// 状态栏能显示的执行项目上限。通道配置本身的硬上限就是 8 条
-    /// （见 <c>RdpConfig</c> 的校验），所以行对象按这个数一次建满、之后复用。
+    /// 状态栏覆盖并发通道上限，再为本地执行组预留一行。
     /// </summary>
-    private const int SideStatusMaxRows = 8;
+    private const int SideStatusMaxRows = RdpNativeLimits.MaxSessions + 1;
 
     /// <summary>状态栏的轮询计时器。只在主窗口生命周期内跑。</summary>
     private DispatcherQueueTimer? _sideStatusTimer;
@@ -2218,7 +2217,8 @@ public sealed partial class MainWindow : Window
                      .Append('|').Append(session.Progress).Append('/').Append(session.Total)
                      .Append('|').Append(session.StatusText)
                      .Append('|').Append(session.IsStale ? '1' : '0')
-                     .Append('|').Append(session.IsActive ? '1' : '0');
+                     .Append('|').Append(session.IsActive ? '1' : '0')
+                     .Append('|').Append(GetSideStatusTaskName(session));
         }
 
         var key = signature.ToString();
@@ -2230,19 +2230,16 @@ public sealed partial class MainWindow : Window
         _sideStatusSignature = key;
 
         SideStatusValue.Text = statusText;
-        SideCurrentTask.Text = taskText;
-        SideCurrentTask.FontWeight = vm.IsRunFocus ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
         SideProgressText.Text = $"{CompactProgress(progressText)} · {ratio * 100:0}%";
         SideElapsedText.Text = elapsedText;
         if (!vm.IsRunning && vm.Sessions.Count == 0)
         {
-            SideCurrentTask.Text = "—";
             SideProgressText.Text = "0 / 0 项";
             SideElapsedText.Text = "--:--:--";
         }
         ApplyRunFocusLayout(vm.IsRunFocus);
 
-        // 窄窗底部 96px 粘性条与展开态共用同一批状态值。
+        // 窄窗底部状态条显示当前选中通道的任务。
         BottomStatusText.Text = statusText;
         BottomCurrentTask.Text = taskText;
         BottomPercentText.Text = $"{ratio * 100:0}%";
@@ -2308,11 +2305,21 @@ public sealed partial class MainWindow : Window
             var session = sessions[i];
             row.Show(
                 session.DisplayName,
+                GetSideStatusTaskName(session),
                 session.Progress,
                 session.Total,
                 session.IsStale ? $"{session.StatusText}（失联）" : session.StatusText,
                 session.IsActive);
         }
+    }
+
+    private static string GetSideStatusTaskName(RdpChannelSession session)
+    {
+        var taskName = session.TaskDisplay;
+        return (session.Phase is "running" or "paused") && !session.IsStale && !session.CompletionReported
+            && taskName is not ("-" or "－")
+            ? taskName
+            : string.Empty;
     }
 
     /// <summary>
