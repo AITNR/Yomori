@@ -23,6 +23,23 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+static LOG_ERROR_SHOT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn starts_error_group(previous: &mut Option<Instant>, now: Instant) -> bool {
+    previous.replace(now).is_none_or(|last| now.duration_since(last) > Duration::from_secs(5))
+}
+
+#[cfg(test)]
+#[test]
+fn screenshot_error_group_uses_adjacent_errors() {
+    let start = Instant::now();
+    let mut previous = None;
+    let candidates = [0, 5, 10, 16].map(|second| {
+        starts_error_group(&mut previous, start + Duration::from_secs(second))
+    });
+    assert_eq!(candidates, [true, false, false, true]);
+}
+
 /// 任务运行期间回传脉搏事件的间隔（秒）。没有它，主控只能看到一个静止的"运行中"。
 const PULSE_INTERVAL_SECONDS: i32 = 60;
 
@@ -145,6 +162,7 @@ pub struct RunnerConfig {
     pub shutdown_after_done: bool,
     pub shutdown_delay_seconds: i32,
     pub enable_timeout_screenshot: bool,
+    pub enable_log_error_screenshot: bool,
     pub pre_wait_done_for_order: i32,
     pub include_stats_runs: bool,
 }
@@ -220,6 +238,10 @@ struct TailEntry {
     started: Instant,
     /// 已经提示过"没有匹配的日志文件"了吗（只提示一次，不刷屏）。
     warned: bool,
+    screenshot_pid: Option<u32>,
+    awaiting_process: bool,
+    screenshot_worker: Option<std::thread::JoinHandle<()>>,
+    last_log_error: Option<Instant>,
 }
 
 pub struct Runner {
@@ -295,6 +317,7 @@ impl Runner {
             follow_tail: task.external_log_follow_tail,
             recursive: task.external_log_recursive,
             keywords: task.external_log_keywords.clone(),
+            detect_new_errors: self.config.enable_log_error_screenshot,
         };
 
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
@@ -308,6 +331,10 @@ impl Runner {
                 tail: LogTail::new(config),
                 started: Instant::now(),
                 warned: false,
+                screenshot_pid: None,
+                awaiting_process: self.config.enable_log_error_screenshot && !task.is_wait(),
+                screenshot_worker: None,
+                last_log_error: None,
             });
         }
 
@@ -320,25 +347,40 @@ impl Runner {
         let Some(token) = token else {
             return;
         };
-        if let Ok(mut tails) = self.tails.lock() {
-            if let Some(position) = tails.iter().position(|entry| entry.token == token) {
-                let entry = tails.remove(position);
-                self.log(&format!("实时日志：停止跟踪 {}（任务「{}」）。", entry.tail.current_file().unwrap_or("(未知文件)"), entry.task));
+        let entry = self.tails.lock().ok().and_then(|mut tails| {
+            let position = tails.iter().position(|entry| entry.token == token)?;
+            Some(tails.remove(position))
+        });
+        let Some(mut entry) = entry else { return; };
+        for _ in 0..64 {
+            for line in entry.tail.drain() {
+                self.send_external_log_line(&entry.task, line);
             }
+            if !entry.tail.has_unread_data() { break; }
         }
+        if let Some(worker) = entry.screenshot_worker { let _ = worker.join(); }
+        self.log(&format!("实时日志：停止跟踪 {}（任务「{}」）。", entry.tail.current_file().unwrap_or("(未知文件)"), entry.task));
     }
 
     /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
-    fn pump_logs(&self) {
+    fn pump_logs(self: &Arc<Self>) {
         let mut batch: Vec<(String, crate::logtail::Line)> = Vec::new();
         let mut warnings: Vec<(String, String)> = Vec::new();
+        let mut screenshots = Vec::new();
         {
             let mut tails = match self.tails.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
             for entry in tails.iter_mut() {
+                if entry.awaiting_process { continue; }
                 for line in entry.tail.poll() {
+                    if let (true, Some(pid)) = (line.new_error, entry.screenshot_pid) {
+                        let now = Instant::now();
+                        if starts_error_group(&mut entry.last_log_error, now) {
+                            screenshots.push((entry.token, pid, entry.task.clone(), now));
+                        }
+                    }
                     // 与 C# 的 ExternalLogFilter.ShouldArchive 同一条闸门：TRACE/DEBUG 默认不上屏
                     // （它们既占带宽又淹没人看的部分），排障时用 YOMORI_EXTERNAL_LOG_VERBOSE=1 打开。
                     if !should_archive(line.level, archive_verbose()) {
@@ -370,6 +412,10 @@ impl Runner {
             }
         }
 
+        for (token, pid, name, requested_at) in screenshots {
+            self.request_log_error_shot(token, pid, name, requested_at);
+        }
+
         if batch.is_empty() && warnings.is_empty() {
             return;
         }
@@ -380,11 +426,56 @@ impl Runner {
         }
 
         for (task_name, line) in batch {
-            // message 必须是**原始行**：主控侧的 AgentLogProjector 会拿它再解析一次
-            // （级别前缀、关键字、逐脚本适配器都在那一步做）。这里预先加工会让两边口径分叉。
-            let abnormal = line.level == Level::Error;
-            self.send_log_frame(&task_name, &line.text, line.level.as_str(), abnormal);
+            self.send_external_log_line(&task_name, line);
         }
+    }
+
+    fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line) {
+        if line.text.is_empty() || !should_archive(line.level, archive_verbose()) { return; }
+        // 主控用原始行做投影，收尾与实时抽水走同一归档规则。
+        self.send_log_frame(task_name, &line.text, line.level.as_str(), line.level == Level::Error);
+    }
+
+    fn request_log_error_shot(self: &Arc<Self>, token: u64, pid: u32, name: String, requested_at: Instant) {
+        let Ok(mut tails) = self.tails.lock() else { return; };
+        let Some(entry) = tails.iter_mut().find(|entry| entry.token == token) else { return; };
+        if entry.screenshot_pid != Some(pid) ||
+            entry.screenshot_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return;
+        }
+        let runner = Arc::clone(self);
+        match std::thread::Builder::new().name("log-error-shot".into()).spawn(move || {
+            let Ok(mut last) = LOG_ERROR_SHOT.try_lock() else { return; };
+            let now = Instant::now();
+            if now.duration_since(requested_at) >= Duration::from_secs(2) ||
+                last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(2)) ||
+                runner.stop.is_stopped() || !runner.is_log_shot_process_alive(pid) ||
+                !runner.tails.lock().is_ok_and(|tails| tails.iter().any(|entry|
+                    entry.token == token && entry.screenshot_pid == Some(pid))) {
+                return;
+            }
+            *last = Some(Instant::now());
+            let capture_id = format!("{token}_{:x}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            runner.capture_task_shot(&name, "log_error", &capture_id);
+        }) {
+            Ok(worker) => entry.screenshot_worker = Some(worker),
+            Err(error) => self.log(&format!("日志报错截图工作器启动失败：{error}")),
+        }
+    }
+
+    fn set_log_shot_process(&self, token: Option<u64>, pid: Option<u32>) {
+        if let (Some(token), Ok(mut tails)) = (token, self.tails.lock()) {
+            if let Some(entry) = tails.iter_mut().find(|entry| entry.token == token) {
+                entry.screenshot_pid = pid;
+                entry.awaiting_process = false;
+            }
+        }
+    }
+
+    fn is_log_shot_process_alive(&self, pid: u32) -> bool {
+        self.state.lock().is_ok_and(|mut state| state.tracked.iter_mut()
+            .find(|item| item.pid == pid).is_some_and(|item| item.owner.poll().is_none()))
     }
 
     /// 发一帧 `log`。序号在 `state` 上递增，跨轮不清（主控按 seq 去重 / 排序）。
@@ -650,7 +741,7 @@ impl Runner {
             self.raise_elapsed(0);
 
             let token = self.start_log_tail(task);
-            let outcome = self.run_one_task(task, index as i32 + 1, total);
+            let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
             index += 1;
 
@@ -720,19 +811,20 @@ impl Runner {
 
     // ---------------- 单任务 ----------------
 
-    fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32) -> RunOutcome {
+    fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>) -> RunOutcome {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
         let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
         let cancel = AtomicBool::new(false);
         let outcome = std::thread::scope(|scope| {
             let mut worker = None;
-            let outcome = self.run_one_task_core(task, index, total, &mut || {
+            let outcome = self.run_one_task_core(task, index, total, log_token, &mut || {
                 if task.subtasks.iter().any(|step| step.enabled) {
                     let start = self.stop.active_time();
                     let cancel = &cancel;
                     worker = Some(scope.spawn(move || self.run_subtasks(task, start, cancel)));
                 }
             });
+            self.set_log_shot_process(log_token, None);
             if outcome != RunOutcome::Continue { cancel.store(true, Ordering::Release); }
             if let Some(worker) = worker {
                 let _ = worker.join();
@@ -807,7 +899,8 @@ impl Runner {
         });
     }
 
-    fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, started: &mut dyn FnMut()) -> RunOutcome {
+    fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>,
+                         started: &mut dyn FnMut()) -> RunOutcome {
         if task.is_wait() {
             started();
             return self.run_wait_task(task, index, total);
@@ -907,6 +1000,9 @@ impl Runner {
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
+        if self.config.enable_log_error_screenshot {
+            self.set_log_shot_process(log_token, Some(pid));
+        }
 
         self.log(&format!("任务「{name}」已启动，PID：{pid}"));
         if !process_names.is_empty() {
@@ -931,6 +1027,7 @@ impl Runner {
         }
 
         if fire_and_continue {
+            self.set_log_shot_process(log_token, None);
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
             self.untrack(pid);
             self.stats.add(&name, 0, "启动后不等待", &task.wait_mode);
@@ -1032,6 +1129,7 @@ impl Runner {
             }
 
             if timeout_seconds > 0 && elapsed >= timeout_seconds {
+                self.set_log_shot_process(log_token, None);
                 self.raise_status("超时处理中");
                 let mut timeout_message = format!(
                     "任务「{name}」已超时，最大运行时间：{} 分钟，超时处理方式：{}。",
@@ -1254,15 +1352,20 @@ impl Runner {
     ///
     /// 任何一步失败都只写日志：截图是锦上添花，绝不能因为它把任务结果带成异常。
     fn capture_timeout_shot(&self, task_name: &str, stage: &str) -> Option<String> {
-        let shot = match shot::capture_png(&self.shot_dir, &self.config.agent_user, task_name, stage) {
+        self.capture_task_shot(task_name, stage, "")
+    }
+
+    fn capture_task_shot(&self, task_name: &str, stage: &str, capture_id: &str) -> Option<String> {
+        let label = if stage == "log_error" { "日志报错" } else { "超时" };
+        let shot = match shot::capture_png(&self.shot_dir, &self.config.agent_user, task_name, stage, capture_id) {
             Ok(shot) => shot,
             Err(error) => {
-                self.log(&format!("超时截图失败：{error}"));
+                self.log(&format!("{label}截图失败：{error}"));
                 return None;
             }
         };
 
-        self.log(&format!("超时现场截图已保存：{}", shot.path.display()));
+        self.log(&format!("{label}现场截图已保存：{}", shot.path.display()));
         let file_name = shot
             .path
             .file_name()
@@ -1273,12 +1376,13 @@ impl Runner {
             id: self.config.command_id.clone(),
             task_name: task_name.to_string(),
             stage: stage.to_string(),
+            capture_id: capture_id.to_string(),
             mime: "image/png".to_string(),
             width: shot.width,
             height: shot.height,
             data: shot.base64(),
         }) {
-            self.log(&format!("超时截图回传失败（不影响任务结果）：{error}"));
+            self.log(&format!("{label}截图回传失败：{error}"));
         }
 
         Some(file_name)

@@ -20,6 +20,10 @@ public sealed class ExternalLogTail : IDisposable
     {
         public long Offset;
         public long Creation;
+        public long ErrorBaseline;
+        public long PendingStart;
+        public long ProgressStart;
+        public long DiscardedBytes;
         public byte[] Anchor = Array.Empty<byte>();
         public readonly List<byte> Pending = new();
         public readonly List<byte> DiscardProbe = new();
@@ -44,6 +48,8 @@ public sealed class ExternalLogTail : IDisposable
     private readonly bool _recursive;
     private readonly string _encodingMode;
     private readonly Dictionary<string, Cursor> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly long _errorWatchStart;
+    public bool SawNewError { get; private set; }
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxReadBytesPerPoll = 256 * 1024;
     private const int MaxOutputLinesPerPoll = 200;
@@ -90,8 +96,9 @@ public sealed class ExternalLogTail : IDisposable
     /// </param>
     public ExternalLogTail(string path, string? pattern, string? encodingName, bool followTail,
         string? baseDirectory = null, bool recursive = false, string? view = null,
-        ExternalLogAdapterHint? adapterHint = null)
+        ExternalLogAdapterHint? adapterHint = null, bool detectNewErrors = false)
     {
+        _errorWatchStart = detectNewErrors ? DateTime.UtcNow.Ticks : 0;
         var expanded = Environment.ExpandEnvironmentVariables((path ?? string.Empty).Trim());
         _rootPath = expanded.Length == 0 ? string.Empty : Path.GetFullPath(expanded,
             Path.GetFullPath(baseDirectory ?? Environment.CurrentDirectory));
@@ -114,6 +121,7 @@ public sealed class ExternalLogTail : IDisposable
                 cursor.Offset = followTail ? stream.Length : 0;
                 cursor.Anchor = ReadAnchor(stream, cursor.Offset);
                 DetectExistingBom(stream, cursor);
+                SetErrorBaseline(cursor, stream);
                 _files[file] = cursor;
             }
         }
@@ -212,6 +220,7 @@ public sealed class ExternalLogTail : IDisposable
     {
         lock (_sync)
         {
+            SawNewError = false;
             var result = new List<ExternalLogLine>();
             if (_disposed) { return result; }
             var effective = EffectiveKeywords(keywords);
@@ -256,6 +265,7 @@ public sealed class ExternalLogTail : IDisposable
                 }
             }
             catch (Exception ex) { SetError(ex); }
+            if (final) { SawNewError = false; }
             return result;
         }
     }
@@ -363,6 +373,10 @@ public sealed class ExternalLogTail : IDisposable
         if (!_files.TryGetValue(path, out var cursor))
         {
             cursor = new Cursor { Creation = creation };
+            if (_errorWatchStart != 0 && creation <= _errorWatchStart)
+            {
+                SetErrorBaseline(cursor, stream);
+            }
             _files[path] = cursor;
         }
         else if (creation != cursor.Creation || stream.Length < cursor.Offset ||
@@ -395,6 +409,22 @@ public sealed class ExternalLogTail : IDisposable
         if (final && cursor.Offset >= end && result.Count < MaxOutputLinesPerPoll)
         {
             FlushFinal(cursor, result, keywords);
+        }
+    }
+
+    private void SetErrorBaseline(Cursor cursor, FileStream stream)
+    {
+        cursor.PendingStart = cursor.Offset;
+        if (_errorWatchStart == 0) { return; }
+        cursor.ErrorBaseline = stream.Length;
+        if (cursor.Offset == 0) { return; }
+        var width = GetEncodingWidth(cursor);
+        var anchor = cursor.Anchor;
+        // 跟尾位置若在旧半行中间，随后读到的第一段仍属于历史。
+        if (cursor.Offset != FindBom(anchor, out _) && (anchor.Length < width ||
+            !IsLineFeed(anchor, anchor.Length - width, width, IsBigEndian(cursor))))
+        {
+            cursor.ErrorBaseline++;
         }
     }
 
@@ -453,7 +483,11 @@ public sealed class ExternalLogTail : IDisposable
             var bomLength = FindBom(bytes, out var encoding);
             cursor.BomEncoding = encoding;
             cursor.HeaderChecked = true;
-            if (bomLength > 0) { cursor.Pending.RemoveRange(0, bomLength); }
+            if (bomLength > 0)
+            {
+                cursor.Pending.RemoveRange(0, bomLength);
+                cursor.PendingStart += bomLength;
+            }
         }
         var width = GetEncodingWidth(cursor);
         var bigEndian = IsBigEndian(cursor);
@@ -491,6 +525,7 @@ public sealed class ExternalLogTail : IDisposable
 
                 // 孤立的 \r：进度刷新，整段覆盖进 Progress，不直接产出
                 cursor.Progress.Clear();
+                cursor.ProgressStart = cursor.PendingStart + start;
                 if (i > start) { cursor.Progress.AddRange(cursor.Pending.GetRange(start, i - start)); }
                 start = next;
                 i = start;
@@ -500,7 +535,11 @@ public sealed class ExternalLogTail : IDisposable
             i += width;
         }
 
-        if (start > 0) { cursor.Pending.RemoveRange(0, start); }
+        if (start > 0)
+        {
+            cursor.Pending.RemoveRange(0, start);
+            cursor.PendingStart += start;
+        }
 
         // 达到批次行数上限时保留完整尾行给下一轮 Drain，不能把它们合并成一行。
         if (final && result.Count < MaxOutputLinesPerPoll)
@@ -532,7 +571,8 @@ public sealed class ExternalLogTail : IDisposable
         if (count > 0)
         {
             cursor.Progress.Clear();
-            AddLine(cursor, cursor.Pending.GetRange(start, count).ToArray(), result, keywords);
+            AddLine(cursor, cursor.Pending.GetRange(start, count).ToArray(), result, keywords,
+                lineStart: cursor.PendingStart + start);
             return;
         }
 
@@ -546,7 +586,7 @@ public sealed class ExternalLogTail : IDisposable
     private void FlushProgress(Cursor cursor, List<ExternalLogLine> result, IReadOnlyList<string>? keywords)
     {
         if (cursor.Progress.Count == 0 || result.Count >= MaxOutputLinesPerPoll) { return; }
-        AddLine(cursor, cursor.Progress.ToArray(), result, keywords);
+        AddLine(cursor, cursor.Progress.ToArray(), result, keywords, lineStart: cursor.ProgressStart);
         cursor.Progress.Clear();
     }
 
@@ -554,6 +594,7 @@ public sealed class ExternalLogTail : IDisposable
         IReadOnlyList<string>? keywords)
     {
         var width = GetEncodingWidth(cursor);
+        cursor.DiscardedBytes++;
         cursor.DiscardProbe.Add(value);
         if (cursor.DiscardProbe.Count < width) { return; }
 
@@ -562,6 +603,8 @@ public sealed class ExternalLogTail : IDisposable
             IsCarriageReturn(cursor.DiscardProbe, 0, width, bigEndian))
         {
             AddLine(cursor, cursor.Pending.ToArray(), result, keywords, wasTruncated: true);
+            cursor.PendingStart += cursor.Pending.Count + cursor.DiscardedBytes;
+            cursor.DiscardedBytes = 0;
             cursor.Pending.Clear();
             cursor.DiscardingOversizeLine = false;
         }
@@ -584,7 +627,7 @@ public sealed class ExternalLogTail : IDisposable
     }
 
     private void AddLine(Cursor cursor, byte[] bytes, List<ExternalLogLine> result, IReadOnlyList<string>? keywords,
-        bool wasTruncated = false)
+        bool wasTruncated = false, long? lineStart = null)
     {
         string text;
         if (cursor.BomEncoding is not null) { text = cursor.BomEncoding.GetString(bytes); }
@@ -597,6 +640,11 @@ public sealed class ExternalLogTail : IDisposable
         }
 
         var raw = text.TrimEnd('\r');
+        if (_errorWatchStart != 0 && !SawNewError &&
+            (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline && ExternalLogFilter.IsScreenshotError(raw))
+        {
+            SawNewError = true;
+        }
         var line = ExternalLogFilter.Parse(raw, keywords, wasTruncated);
         if (line.Text.Length == 0) { return; }
 

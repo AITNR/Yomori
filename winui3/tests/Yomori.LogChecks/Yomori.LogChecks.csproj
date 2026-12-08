@@ -18,8 +18,10 @@
     <Compile Include="..\..\src\Yomori.App\Helpers\KeywordHelper.cs" Link="Production\Helpers\KeywordHelper.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\Helpers\FormatHelper.cs" />
 
+    <Compile Include="..\..\src\Yomori.App\Models\AgentVersionInfo.cs" Link="Production\Models\AgentVersionInfo.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\ExternalLogAdapter.cs" Link="Production\Models\ExternalLogAdapter.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs" Link="Production\Models\ExternalLogGrammar.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LogLabelMap.cs" Link="Production\Models\LogLabelMap.cs" />
@@ -31,6 +33,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\RdpBridge.cs" Link="Production\Services\RdpBridge.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpChannelSession.cs" Link="Production\Services\RdpChannelSession.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsManager.cs" Link="Production\Services\RuntimeStatsManager.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ExternalLogPipeline.cs" Link="Production\Services\ExternalLogPipeline.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogTail.cs" Link="Production\Services\ExternalLogTail.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogFilter.cs" Link="Production\Services\ExternalLogFilter.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LogLabelStore.cs" Link="Production\Services\LogLabelStore.cs" />

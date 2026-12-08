@@ -123,6 +123,9 @@ public sealed class CommandFrame : AgentFrame
     [JsonPropertyName("enableTimeoutScreenshot")]
     public bool EnableTimeoutScreenshot { get; set; } = true;
 
+    [JsonPropertyName("enableLogErrorScreenshot")]
+    public bool EnableLogErrorScreenshot { get; set; }
+
     [JsonPropertyName("preWaitDoneForOrder")]
     public int PreWaitDoneForOrder { get; set; }
 
@@ -303,6 +306,9 @@ public sealed class ShotFrame : AgentFrame
     [JsonPropertyName("stage")]
     public string Stage { get; set; } = "";
 
+    [JsonPropertyName("captureId")]
+    public string CaptureId { get; set; } = "";
+
     [JsonPropertyName("mime")]
     public string Mime { get; set; } = "image/png";
 
@@ -434,6 +440,7 @@ public static class AgentProtocol
                 fields["shutdownAfterDone"] = f.ShutdownAfterDone;
                 fields["shutdownDelaySeconds"] = f.ShutdownDelaySeconds;
                 fields["enableTimeoutScreenshot"] = f.EnableTimeoutScreenshot;
+                if (f.EnableLogErrorScreenshot) fields["enableLogErrorScreenshot"] = true;
                 fields["preWaitDoneForOrder"] = f.PreWaitDoneForOrder;
                 fields["notifyOnTaskDone"] = f.NotifyOnTaskDone;
                 fields["notifyOnAllDone"] = f.NotifyOnAllDone;
@@ -481,6 +488,7 @@ public static class AgentProtocol
             case ShotFrame f:
                 fields["taskName"] = f.TaskName;
                 fields["stage"] = f.Stage;
+                if (!string.IsNullOrEmpty(f.CaptureId)) fields["captureId"] = f.CaptureId;
                 fields["mime"] = f.Mime;
                 fields["width"] = f.Width;
                 fields["height"] = f.Height;

@@ -124,6 +124,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             ShutdownAfterDone = command.ShutdownAfterDone,
             ShutdownDelaySeconds = command.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = command.EnableTimeoutScreenshot,
+            EnableLogErrorScreenshot = command.EnableLogErrorScreenshot,
             PreWaitDoneForOrder = command.PreWaitDoneForOrder,
             NotifyOnTaskDone = false,
             NotifyOnAllDone = false,

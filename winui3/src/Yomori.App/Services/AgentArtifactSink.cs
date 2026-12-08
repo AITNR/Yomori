@@ -83,31 +83,34 @@ public static class AgentArtifactSink
             return null;
         }
 
+        var isLogError = frame.Stage == "log_error";
+        var label = isLogError ? "日志报错截图" : "超时截图";
         try
         {
             var bytes = Convert.FromBase64String(frame.Data);
             // 协议上限放在这里再判一次：代理可能不是我们的实现，主控不能相信它守规矩。
             if (bytes.Length == 0 || bytes.Length > AgentProtocol.MaxShotLineBytes)
             {
-                log?.Invoke($"超时截图丢弃：解码后 {bytes.Length} 字节，超出上限。");
+                log?.Invoke($"{label}丢弃：解码后 {bytes.Length} 字节，超出上限。");
                 return null;
             }
 
             var directory = Path.Combine(bridgeDir, ShotDirName);
             Directory.CreateDirectory(directory);
 
-            var fileName = $"{Safe(frame.Id, "shot")}_{Safe(frame.TaskName, "task")}" +
+            var captureSuffix = isLogError ? "_" + Safe(frame.CaptureId, Guid.NewGuid().ToString("N")[..12]) : "";
+            var fileName = $"{Safe(frame.Id, "shot")}_{Safe(frame.TaskName, "task")}{captureSuffix}" +
                            $"_{Safe(frame.Stage, "stage")}.png";
             var path = Path.Combine(directory, fileName);
             File.WriteAllBytes(path, bytes);
 
             // 顺手记一条时间入文件头：截图本身没有时间戳，出问题时要能对上日志。
-            log?.Invoke($"超时截图已保存：{path}（{frame.Width}x{frame.Height}）");
+            log?.Invoke($"{label}已保存：{path}（{frame.Width}x{frame.Height}）");
             return path;
         }
         catch (Exception ex)
         {
-            log?.Invoke($"超时截图保存失败（不影响任务结果）：{ex.GetType().Name}: {ex.Message}");
+            log?.Invoke($"{label}保存失败：{ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }

@@ -2066,6 +2066,7 @@ public sealed partial class MainViewModel : ObservableObject
             export.AutoExitAfterDone = Config.AutoExitAfterDone;
             export.AutoStartTasks = Config.AutoStartTasks;
             export.EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot;
+            export.EnableLogErrorScreenshot = Config.EnableLogErrorScreenshot;
             export.DeveloperMode = Config.DeveloperMode;
             export.ShowEmbeddedRdpFps = Config.ShowEmbeddedRdpFps;
             export.Window = Config.Window;
@@ -2906,7 +2907,8 @@ public sealed partial class MainViewModel : ObservableObject
             Config.ShutdownDelaySeconds,
             _logger,
             _statsManager,
-            Config.EnableTimeoutScreenshot);
+            Config.EnableTimeoutScreenshot,
+            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot);
 
         _runner.Logged += OnRunnerLogged;
         _runner.StatusChanged += OnRunnerStatus;
@@ -8452,12 +8454,22 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
+        if (logErrorScreenshot && (gateway is not AgentSessionGateway agentGateway ||
+            agentGateway.Server.Implementation != "rust" ||
+            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.1")))
+        {
+            AppendLog($"[通道：{tag}] 日志报错截图需要 Rust 会话代理 3.2.1 或更新版本，请重新部署代理后重新登录目标账户。");
+            logErrorScreenshot = false;
+        }
+
         var command = new RdpCommand
         {
             Tasks = commandTasks,
             ShutdownAfterDone = Config.ShutdownAfterDone,
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,
+            EnableLogErrorScreenshot = logErrorScreenshot,
             PreWaitDoneForOrder = preWaitOrder,
             // 通知一律由主控端发（见下面的 ApplyChannelTick / ReportSessionCompletion）。
             // 这两个键现在只用来让"目标账户里仍部署着的旧版代理"闭嘴 —— 它的通知在主控端

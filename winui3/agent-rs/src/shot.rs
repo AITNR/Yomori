@@ -109,7 +109,7 @@ impl Shot {
 }
 
 /// 一次截图。`stage` 只进文件名与 `shot.stage`（`before_kill` / `after_kill`）。
-pub fn capture_png(dir: &Path, account: &str, task_name: &str, stage: &str)
+pub fn capture_png(dir: &Path, account: &str, task_name: &str, stage: &str, capture_id: &str)
     -> Result<Shot, String>
 {
     ensure_gdiplus()?;
@@ -153,7 +153,7 @@ pub fn capture_png(dir: &Path, account: &str, task_name: &str, stage: &str)
                 "BitBlt 抓屏失败（{}）；若本会话已断开或无桌面，抓屏必然失败",
                 last_error_text()))
         } else {
-            encode(bitmap, dir, account, task_name, stage, width, height)
+            encode(bitmap, dir, account, task_name, stage, capture_id, width, height)
         };
 
         DeleteObject(bitmap);
@@ -163,18 +163,20 @@ pub fn capture_png(dir: &Path, account: &str, task_name: &str, stage: &str)
     }
 }
 
-unsafe fn encode(hbitmap: isize, dir: &Path, account: &str, task_name: &str, stage: &str,
+unsafe fn encode(hbitmap: isize, dir: &Path, account: &str, task_name: &str, stage: &str, capture_id: &str,
                  width: i32, height: i32) -> Result<Shot, String>
 {
     if let Err(error) = fs::create_dir_all(dir) {
         return Err(format!("创建截图目录失败：{error}"));
     }
 
+    let kind = if capture_id.is_empty() { "timeout".to_string() } else { safe_component(capture_id, "shot") };
     let file_name = format!(
-        "{}_{}_{}_timeout_{}.png",
+        "{}_{}_{}_{}_{}.png",
         safe_component(account, "agent"),
         time::now_hhmmss().replace(':', ""),
         safe_component(task_name, "task"),
+        kind,
         safe_component(stage, "shot"));
     let path = dir.join(&file_name);
 
@@ -258,7 +260,7 @@ mod tests {
     fn capture_produces_a_png_header() {
         let dir = std::env::temp_dir().join(format!("yomori-shot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let shot = match capture_png(&dir, "tester", "冒烟 截图", "before_kill") {
+        let shot = match capture_png(&dir, "tester", "冒烟 截图", "before_kill", "") {
             Ok(shot) => shot,
             Err(error) => {
                 eprintln!("跳过真抓屏（本机没有可用桌面）：{error}");

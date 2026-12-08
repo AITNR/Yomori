@@ -1240,6 +1240,9 @@ public sealed class RdpCommand
     public int ShutdownDelaySeconds { get; set; } = 60;
     public bool EnableTimeoutScreenshot { get; set; } = true;
 
+    [JsonPropertyName("enable_log_error_screenshot")]
+    public bool EnableLogErrorScreenshot { get; set; }
+
     /// <summary>
     /// 已在**主控端**完成「连接前等待」的那条任务的序号（<see cref="TaskConfig.Order"/>）。
     /// 0 = 没有。

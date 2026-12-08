@@ -34,6 +34,7 @@ public sealed class AppConfig : ObservableObject
     private bool _autoStartTasks;
     private bool _windowsStartup;
     private bool _enableTimeoutScreenshot = true;
+    private bool _enableLogErrorScreenshot;
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
     private bool _showEmbeddedRdpFps;
@@ -137,6 +138,13 @@ public sealed class AppConfig : ObservableObject
     {
         get => _enableTimeoutScreenshot;
         set => SetProperty(ref _enableTimeoutScreenshot, value);
+    }
+
+    [JsonPropertyName("enable_log_error_screenshot")]
+    public bool EnableLogErrorScreenshot
+    {
+        get => _enableLogErrorScreenshot;
+        set => SetProperty(ref _enableLogErrorScreenshot, value);
     }
 
     /// <summary>
@@ -475,6 +483,7 @@ public sealed class AppConfig : ObservableObject
         AutoStartTasks = AutoStartTasks,
         WindowsStartup = WindowsStartup,
         EnableTimeoutScreenshot = EnableTimeoutScreenshot,
+        EnableLogErrorScreenshot = EnableLogErrorScreenshot,
         TrimWorkingSetOnIdle = TrimWorkingSetOnIdle,
         DeveloperMode = DeveloperMode,
         ShowEmbeddedRdpFps = ShowEmbeddedRdpFps,

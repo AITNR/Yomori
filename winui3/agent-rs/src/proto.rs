@@ -115,6 +115,8 @@ pub enum Frame {
         shutdown_delay_seconds: i32,
         #[serde(rename = "enableTimeoutScreenshot", default)]
         enable_timeout_screenshot: bool,
+        #[serde(rename = "enableLogErrorScreenshot", default, skip_serializing_if = "std::ops::Not::not")]
+        enable_log_error_screenshot: bool,
         #[serde(rename = "preWaitDoneForOrder", default)]
         pre_wait_done_for_order: i32,
         #[serde(rename = "notifyOnTaskDone", default)]
@@ -212,6 +214,8 @@ pub enum Frame {
         /// 走帧回传时必须单独给一个字段，否则主控收到两张同名图只能靠顺序猜。
         #[serde(default)]
         stage: String,
+        #[serde(rename = "captureId", default, skip_serializing_if = "String::is_empty")]
+        capture_id: String,
         #[serde(default = "default_mime")]
         mime: String,
         #[serde(default)]

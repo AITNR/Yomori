@@ -86,6 +86,11 @@ internal sealed class ExternalLogTailState
     public CancellationTokenSource Stop { get; }
     public Task? Worker { get; set; }
     public string ReportedError { get; set; } = string.Empty;
+    public volatile IMonitoredProcess? ScreenshotProcess;
+    public volatile bool AwaitingScreenshotProcess;
+    public Task? ScreenshotWorker { get; set; }
+    public long? LastLogErrorAt { get; set; }
+    public string ScreenshotId { get; } = Guid.NewGuid().ToString("N")[..12];
 }
 
 /// <summary>
@@ -124,6 +129,9 @@ public sealed class ScriptRunner
     private readonly bool _shutdownAfterDone;
     private readonly int _shutdownDelaySeconds;
     private readonly bool _enableTimeoutScreenshot;
+    private readonly bool _enableLogErrorScreenshot;
+    private static int _logErrorShotBusy;
+    private static long? _lastLogErrorShotAt;
     private readonly FileLogger _logger;
     private readonly RuntimeStatsManager _stats;
 
@@ -212,12 +220,14 @@ public sealed class ScriptRunner
         RuntimeStatsManager stats,
         bool enableTimeoutScreenshot,
         int preWaitDoneForOrder = 0,
-        bool runsInRemoteSession = false)
+        bool runsInRemoteSession = false,
+        bool enableLogErrorScreenshot = false)
     {
         _tasks = new List<TaskConfig>(tasks);
         _shutdownAfterDone = shutdownAfterDone;
         _shutdownDelaySeconds = Math.Max(0, shutdownDelaySeconds);
         _enableTimeoutScreenshot = enableTimeoutScreenshot;
+        _enableLogErrorScreenshot = enableLogErrorScreenshot;
         _logger = logger;
         _stats = stats;
         _preWaitDoneForOrder = preWaitDoneForOrder;
@@ -238,16 +248,16 @@ public sealed class ScriptRunner
     // ---------------- 外部脚本实时日志 ----------------
 
     /// <summary>进程启动前建立 baseline；每个任务始终由独立 worker 读取。</summary>
-    private void StartExternalLogTail(TaskConfig task, string scriptDirectory)
+    private ExternalLogTailState? StartExternalLogTail(TaskConfig task, string scriptDirectory)
     {
-        if (!task.ExternalLogActive) { return; }
+        if (!task.ExternalLogActive) { return null; }
         StopExternalLogTail(task);
         try
         {
             lock (_sync)
             {
                 // WaitFirst 并发任务可能仍在启动，队列收尾后禁止再注册 worker。
-                if (_externalLogTailsClosed) { return; }
+                if (_externalLogTailsClosed) { return null; }
                 var hint = new ExternalLogAdapterHint
                 {
                     PresetId = task.LaunchPresetId,
@@ -257,8 +267,11 @@ public sealed class ScriptRunner
                 };
                 var tail = new ExternalLogTail(task.ExternalLogPath, task.ExternalLogPattern,
                     task.ExternalLogEncoding, task.ExternalLogFollowTail, scriptDirectory,
-                    task.ExternalLogRecursive, task.ExternalLogView, hint);
-                var state = new ExternalLogTailState(task, tail);
+                    task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot);
+                var state = new ExternalLogTailState(task, tail)
+                {
+                    AwaitingScreenshotProcess = _enableLogErrorScreenshot
+                };
                 _externalLogTails[task] = state;
                 var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 state.Worker = Task.Run(async () =>
@@ -267,11 +280,13 @@ public sealed class ScriptRunner
                     await ExternalLogTailLoopAsync(state).ConfigureAwait(false);
                 });
                 start.SetResult(true);
+                return state;
             }
         }
         catch (Exception ex)
         {
             EmitExternalLogDiagnostic(task, $"日志采集无法启动：{ex.Message}");
+            return null;
         }
     }
 
@@ -307,10 +322,12 @@ public sealed class ScriptRunner
         ExternalLogTailState? state;
         lock (_sync) { _externalLogTails.Remove(task, out state); }
         if (state is null) { return; }
+        state.ScreenshotProcess = null;
         state.Stop.Cancel();
         try
         {
             state.Worker?.GetAwaiter().GetResult();
+            state.ScreenshotWorker?.GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -328,7 +345,7 @@ public sealed class ScriptRunner
             await Task.Yield();
             while (!state.Stop.IsCancellationRequested)
             {
-                ReadExternalLog(state, final: false);
+                if (!state.AwaitingScreenshotProcess) { ReadExternalLog(state, final: false); }
                 try
                 {
                     await Task.Delay(ExternalLogDefaults.PollIntervalMs, state.Stop.Token).ConfigureAwait(false);
@@ -379,6 +396,7 @@ public sealed class ScriptRunner
             state.ReportedError = error;
             EmitExternalLogDiagnostic(state.Task, error.Length == 0 ? "日志采集已恢复。" : error);
         }
+        if (!final && state.Tail.SawNewError) { RequestLogErrorScreenshot(state); }
         foreach (var line in lines) { EmitExternalLogLine(state.Task, line); }
 
         // 心跳 / 日志中断 / 适配器积压：没有新行的时候才更需要它（否则长任务在面板上看起来像卡死）。
@@ -386,6 +404,42 @@ public sealed class ScriptRunner
         foreach (var tick in state.Tail.Tick()) { EmitExternalLogLine(state.Task, tick); }
 
         return lines.Count;
+    }
+
+    private void RequestLogErrorScreenshot(ExternalLogTailState state)
+    {
+        var now = Environment.TickCount64;
+        if (state.ScreenshotProcess is null || _stopRequested) { return; }
+        if (!ExternalLogFilter.StartsScreenshotErrorGroup(state.LastLogErrorAt, now))
+        {
+            state.LastLogErrorAt = now;
+            return;
+        }
+        state.LastLogErrorAt = now;
+        if (Interlocked.CompareExchange(ref _logErrorShotBusy, 1, 0) != 0) { return; }
+
+        state.ScreenshotWorker = Task.Run(() =>
+        {
+            try
+            {
+                var started = Environment.TickCount64;
+                if (_lastLogErrorShotAt is { } shotAt && started - shotAt < 2000) { return; }
+                if (started - now >= 2000) { return; }
+                lock (_sync)
+                {
+                    var process = state.ScreenshotProcess;
+                    if (_stopRequested || process is null || !_currentProcesses.Contains(process) ||
+                        process.Poll() is not null) { return; }
+                }
+                _lastLogErrorShotAt = started;
+                CaptureTaskScreenshot(state.Task.DisplayName, "log_error", state.ScreenshotId);
+            }
+            catch (Exception ex)
+            {
+                Log($"日志报错截图失败：{ex.Message}");
+            }
+            finally { Volatile.Write(ref _logErrorShotBusy, 0); }
+        });
     }
 
     private void EmitExternalLogDiagnostic(TaskConfig task, string message) =>
@@ -1147,7 +1201,7 @@ public sealed class ScriptRunner
 
         var workingDirectory = Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
 
-        StartExternalLogTail(task, workingDirectory);
+        var logTail = StartExternalLogTail(task, workingDirectory);
 
         IMonitoredProcess process;
         try
@@ -1167,6 +1221,11 @@ public sealed class ScriptRunner
         started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
+        if (logTail is not null)
+        {
+            if (_enableLogErrorScreenshot) { logTail.ScreenshotProcess = process; }
+            logTail.AwaitingScreenshotProcess = false;
+        }
 
         Log($"任务「{name}」已启动，PID：{process.Pid}");
 
@@ -1200,6 +1259,7 @@ public sealed class ScriptRunner
 
         if (task.WaitMode == WaitModes.FireAndContinue)
         {
+            if (logTail is not null) { logTail.ScreenshotProcess = null; }
             Log($"任务「{name}」已按“启动后不等待”处理，继续后续任务。");
             UntrackProcess(process);
             _stats.AddRecord(name, 0, "启动后不等待", task.WaitMode);
@@ -1227,6 +1287,7 @@ public sealed class ScriptRunner
         // 已移除：阈值随超时配置浮动，正常结束的短脚本很容易被误判成故障。
         RunOutcome FinishWithLog(string status, bool abnormal = false)
         {
+            if (logTail is not null) { logTail.ScreenshotProcess = null; }
             var elapsedDone = (int)stopwatch.Elapsed.TotalSeconds;
             RaiseElapsed(elapsedDone);
             Log(FileLogger.BuildSessionMarker(name, "END"));
@@ -1332,6 +1393,7 @@ public sealed class ScriptRunner
 
             if (timeoutSeconds > 0 && elapsed >= timeoutSeconds)
             {
+                if (logTail is not null) { logTail.ScreenshotProcess = null; }
                 RaiseStatus("超时处理中");
                 var timeoutMessage =
                     $"任务「{name}」已超时，最大运行时间：{task.TimeoutMinutes} 分钟，" +
@@ -2656,7 +2718,9 @@ public sealed class ScriptRunner
         }
     }
 
-    private string? CaptureTimeoutScreenshot(string taskName, string stage)
+    private string? CaptureTimeoutScreenshot(string taskName, string stage) => CaptureTaskScreenshot(taskName, stage);
+
+    private string? CaptureTaskScreenshot(string taskName, string stage, string? instance = null)
     {
         var directory = Path.Combine(_logger.LogDir, "screenshots");
         var safeName = Regex.Replace(taskName, @"[^0-9A-Za-z_\-一-鿿]+", "_").Trim('_');
@@ -2666,17 +2730,19 @@ public sealed class ScriptRunner
         }
 
         var safeStage = Regex.Replace(stage, @"[^0-9A-Za-z_\-]+", "_").Trim('_');
-        var fileName =
-            $"{_logger.SessionLabel}_{DateTime.Now:HHmmss}_{safeName}_timeout_{safeStage}.png";
+        var label = instance is null ? "超时" : "日志报错";
+        var fileName = instance is null
+            ? $"{_logger.SessionLabel}_{DateTime.Now:HHmmss}_{safeName}_timeout_{safeStage}.png"
+            : $"{_logger.SessionLabel}_{DateTime.Now:HHmmssfff}_{safeName}_{instance}_{safeStage}.png";
 
         var path = ScreenshotService.CaptureFullScreen(directory, fileName);
         if (path is null)
         {
-            Log("超时截图失败：未能完成全屏抓图。");
+            Log($"{label}截图失败：未能完成全屏抓图。");
             return null;
         }
 
-        Log($"超时现场截图已保存：{path}");
+        Log($"{label}现场截图已保存：{path}");
         return path;
     }
 
