@@ -738,6 +738,17 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         if (IsCapturePresentation)
         {
+            // 纹理全屏由 WinUI 呈现，隐身的 ActiveX 控件本身仍处于窗口模式。
+            // 建连前允许远端使用 Win 键，并让控件在窗口模式下也允许重定向系统快捷键。
+            var keyboardSettings = MstscaxInterop.TryGet(_ocx, _ocxType, "AdvancedSettings2", log) ?? advanced;
+            MstscaxInterop.TrySet(keyboardSettings, keyboardSettings.GetType(), "EnableWindowsKey", 1, log);
+            var securedSettings = MstscaxInterop.TryGet(_ocx, _ocxType, "SecuredSettings2", log);
+            if (securedSettings is not null)
+            {
+                const int redirectShortcutsToRemote = 1;
+                MstscaxInterop.TrySet(securedSettings, securedSettings.GetType(), "KeyboardHookMode", redirectShortcutsToRemote, log);
+            }
+
             // 远端程序移动光标时，Windows RDP 控件默认也会移动本机光标。
             // 忽略纹理模式服务器生成的光标更新，避免隐身宿主抢走桌面鼠标。
             MstscaxInterop.TrySetExtendedProperty(_ocx, "IgnoreServerGeneratedMouseMoves", true, log);
