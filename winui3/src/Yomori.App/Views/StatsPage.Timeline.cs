@@ -46,6 +46,7 @@ public sealed partial class StatsPage
         var previousStart = _rangeStart;
         var previousEnd = _rangeEnd;
         var dateChanged = _timelineDay != _selectedDate;
+        var dateDirection = _timelineDay == default ? 0 : Math.Sign(_selectedDate.CompareTo(_timelineDay));
         var wasFitted = _viewSpan >= previousEnd - previousStart;
         _timelineDay = _selectedDate;
         var tomorrow = _timelineDay.AddDays(1);
@@ -74,12 +75,13 @@ public sealed partial class StatsPage
         TimelineDate.Date = new DateTimeOffset(_timelineDay);
         _syncingTimelineControls = false;
         SetTimelineView(dateChanged || wasFitted ? _rangeStart : _viewStart,
-            dateChanged || wasFitted ? _rangeEnd - _rangeStart : _viewSpan);
+            dateChanged || wasFitted ? _rangeEnd - _rangeStart : _viewSpan, animate: dateDirection != 0);
         if (dateChanged) TimelineLaneScroll.ChangeView(null, 0, null, true);
         if (dateChanged || animateChange)
         {
-            RevealStatsElement(TimelinePlotSurface, TimelineMotionMs, opacity: 0.55);
+            RevealStatsElement(TimelinePlotSurface, 220, offset: dateDirection * 10, opacity: 0.15);
             RevealStatsElement(TimelineInspector, TimelineMotionMs, offset: 3);
+            RevealStatsElement(TimelineOverview, TimelineMotionMs, opacity: 0.3);
         }
     }
 
@@ -104,7 +106,6 @@ public sealed partial class StatsPage
         _viewSpan = Math.Clamp(span, 30, _rangeEnd - _rangeStart);
         _viewStart = Math.Clamp(start, _rangeStart, _rangeEnd - _viewSpan);
         StopViewportMotion();
-        StopStatsMotion(TimelinePlotSurface);
         var useMotion = animate && StatsMotionEnabled && previous != new TimelineViewport(_viewStart, _viewSpan);
         var motion = useMotion ? new Storyboard() : null;
         var travel = _rangeEnd - _rangeStart - _viewSpan;
@@ -255,7 +256,7 @@ public sealed partial class StatsPage
                 };
                 var label = $"{run.TaskName} · {run.StartedAt:MM/dd HH:mm:ss} → {run.CompletedAt:MM/dd HH:mm:ss} · {run.DurationText} · {run.Status}";
                 SetTimelineButtonLabel(button, label);
-                AddRunHover(button, fill, selected ? ink : edge);
+                AddRunHover(button, run, fill, selected ? ink : edge);
                 button.Click += (_, _) => SelectTimelineRun(run);
                 PlaceTimelineElement(TimelineLanes, button, X(start), laneTop + 8 + row * 30);
                 AnimateTimelinePosition(motion, button, PreviousX(start) - X(start), Math.Max(8, PreviousX(end) - PreviousX(start)) / runWidth);
@@ -280,7 +281,7 @@ public sealed partial class StatsPage
                     Background = yellow, BorderBrush = dark ? Rgb(49, 33, 6) : Rgb(124, 77, 6), BorderThickness = new Thickness(1),
                     HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
                 };
-                AddErrorHover(button, dot, yellow);
+                AddErrorHover(button, dot, yellow, item);
                 if (selected) _selectedErrorMarker = button;
                 SetTimelineButtonLabel(button, $"{item.Task} · {item.Error.PreviewLabel}");
                 button.Click += async (_, _) => await SelectTimelineEventAsync(item, true);
@@ -436,6 +437,7 @@ public sealed partial class StatsPage
     private void ZoomTimeline(double factor, double anchor)
     {
         var span = Math.Clamp(_viewSpan * factor, 30, _rangeEnd - _rangeStart);
+        if (span == _viewSpan) return;
         SetTimelineView(_viewStart + (_viewSpan - span) * anchor, span, animate: true);
     }
 
@@ -515,12 +517,16 @@ public sealed partial class StatsPage
 
     private void OnTimelinePointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        if (!HasTimelineData || !e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Control)) return;
+        if (!_active || !HasTimelineData || _panPointer is not null) return;
         var point = e.GetCurrentPoint(TimelineLanes);
+        var delta = point.Properties.MouseWheelDelta;
+        if (delta == 0) return;
         var width = TimelineLanes.ActualWidth;
         var left = TimelineGutter(width) + MarkerSize / 2;
-        var anchor = Math.Clamp((point.Position.X - left) / Math.Max(1, width - left - MarkerSize / 2 - 2), 0, 1);
-        ZoomTimeline(point.Properties.MouseWheelDelta > 0 ? 0.75 : 4.0 / 3, anchor);
+        var right = width - MarkerSize / 2 - 2;
+        if (right <= left || point.Position.X < left || point.Position.X > right) return;
         e.Handled = true;
+        var anchor = (point.Position.X - left) / (right - left);
+        ZoomTimeline(Math.Pow(0.75, delta / 120.0), anchor);
     }
 }

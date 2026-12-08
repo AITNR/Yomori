@@ -5,7 +5,9 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage;
 using Windows.UI;
@@ -29,6 +31,8 @@ public sealed partial class StatsPage : Page
 
     private readonly List<(Border Line, TextBlock Label)> _trendTicks = new();
     private readonly Dictionary<DateTime, Button> _trendButtons = new();
+    private readonly Border _trendSelection = new() { IsHitTestVisible = false, CornerRadius = new CornerRadius(4) };
+    private DateTime _trendSelectedDate;
     private double _trendMaxSeconds;
     private DispatcherQueueTimer? _refreshStatusTimer;
     private bool _active;
@@ -39,6 +43,11 @@ public sealed partial class StatsPage : Page
     public StatsPage()
     {
         InitializeComponent();
+        var wheelHandler = new PointerEventHandler(OnTimelinePointerWheelChanged);
+        TimelineLanes.AddHandler(UIElement.PointerWheelChangedEvent, wheelHandler, true);
+        TimelineLanes.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnTimelinePointerMoved), true);
+        TimelineAxis.Background = Rgb(0, 0, 0, 0);
+        TimelineAxis.AddHandler(UIElement.PointerWheelChangedEvent, wheelHandler, true);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -249,6 +258,9 @@ public sealed partial class StatsPage : Page
         TrendPlot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(35) });
         var days = Enumerable.Range(0, RuntimeStatsTimeline.TrendDays).Select(offset => first.AddDays(offset)).ToArray();
         foreach (var _ in days) TrendPlot.ColumnDefinitions.Add(new ColumnDefinition());
+        StopStatsMotion(_trendSelection);
+        _trendSelection.RenderTransform = null;
+        TrendPlot.Children.Add(_trendSelection);
         _trendMaxSeconds = Math.Max(3600, Math.Ceiling(days.Max(SecondsOn) / 3600.0) * 3600);
         var gridBrush = ActualTheme == ElementTheme.Dark ? Rgb(67, 75, 91) : Rgb(218, 225, 237);
         var textBrush = ActualTheme == ElementTheme.Dark ? Rgb(166, 176, 194) : Rgb(82, 96, 117);
@@ -340,10 +352,32 @@ public sealed partial class StatsPage : Page
         foreach (var (date, button) in _trendButtons)
         {
             var selected = date == _selectedDate;
-            button.Background = selected ? tint : transparent;
+            button.Background = transparent;
             ((Border)button.Content).Background = selected ? accent : _runsByDay.Contains(date) ? barBrush : empty;
         }
         TrendSelectedText.Text = DescribeDate(_selectedDate);
+        _trendSelection.Background = tint;
+        if (!_trendButtons.TryGetValue(_selectedDate, out var selectedButton))
+        {
+            _trendSelection.Visibility = Visibility.Collapsed;
+            return;
+        }
+        _trendSelection.Visibility = Visibility.Visible;
+        var column = Grid.GetColumn(selectedButton);
+        Grid.SetColumn(_trendSelection, column);
+        if (_trendSelectedDate == _selectedDate) return;
+
+        var runningOffset = (_trendSelection.RenderTransform as CompositeTransform)?.TranslateX ?? 0;
+        StopStatsMotion(_trendSelection);
+        if (StatsMotionEnabled && _trendButtons.TryGetValue(_trendSelectedDate, out var previous) && selectedButton.ActualWidth > 0)
+        {
+            var shift = (Grid.GetColumn(previous) - column) * selectedButton.ActualWidth + runningOffset;
+            var motion = new Storyboard();
+            AnimateTimelinePosition(motion, _trendSelection, shift);
+            StartStatsMotion(_trendSelection, motion);
+            RevealStatsElement(TrendSelectedText, TimelineMotionMs, offset: 3, opacity: 0.35);
+        }
+        _trendSelectedDate = _selectedDate;
     }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);

@@ -157,10 +157,10 @@
                             <Canvas x:Name="TimelineAxis" Height="34" />
                             <ScrollViewer x:Name="TimelineLaneScroll" Grid.Row="1" MaxHeight="410" HorizontalContentAlignment="Stretch" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
                                 <Canvas x:Name="TimelineLanes" Background="Transparent" SizeChanged="OnTimelineLanesSizeChanged"
-                                        PointerPressed="OnTimelinePointerPressed" PointerMoved="OnTimelinePointerMoved"
+                                        PointerPressed="OnTimelinePointerPressed"
                                         PointerReleased="OnTimelinePointerReleased" PointerCanceled="OnTimelinePointerReleased"
                                         PointerExited="OnTimelinePointerExited"
-                                        PointerCaptureLost="OnTimelinePointerCaptureLost" PointerWheelChanged="OnTimelinePointerWheelChanged" />
+                                        PointerCaptureLost="OnTimelinePointerCaptureLost" />
                             </ScrollViewer>
                         </Grid>
                         <Border x:Name="TimelineInspector" Grid.Row="1" Padding="12" CornerRadius="8"
