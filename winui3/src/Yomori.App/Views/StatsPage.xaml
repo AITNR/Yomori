@@ -3,7 +3,6 @@
     x:Class="Yomori.Views.StatsPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:services="using:Yomori.Services"
     xmlns:yc="using:Yomori.Views.Controls"
     Loaded="OnLoaded" Unloaded="OnUnloaded" ActualThemeChanged="OnThemeChanged">
     <Page.Resources>
@@ -12,21 +11,6 @@
             <Setter Property="FontSize" Value="23" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Foreground" Value="{ThemeResource YomoriTextPrimaryBrush}" />
-        </Style>
-        <Style x:Key="StatsDragHandleStyle" TargetType="Border">
-            <Setter Property="Width" Value="32" />
-            <Setter Property="Height" Value="28" />
-            <Setter Property="CornerRadius" Value="8" />
-            <Setter Property="Background" Value="{ThemeResource YomoriSubtleDividerBrush}" />
-            <Setter Property="ManipulationMode" Value="None" />
-        </Style>
-        <Style x:Key="StatsResizeHandleStyle" TargetType="Border">
-            <Setter Property="Width" Value="24" />
-            <Setter Property="Height" Value="20" />
-            <Setter Property="HorizontalAlignment" Value="Right" />
-            <Setter Property="CornerRadius" Value="5" />
-            <Setter Property="Background" Value="{ThemeResource YomoriSubtleDividerBrush}" />
-            <Setter Property="ManipulationMode" Value="None" />
         </Style>
         <Style x:Key="StatsDateButtonStyle" TargetType="Button">
             <Setter Property="MinWidth" Value="0" />
@@ -48,7 +32,7 @@
             </Setter>
         </Style>
     </Page.Resources>
-    <ScrollViewer x:Name="StatsScrollViewer" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Padding="22,8,22,18" Spacing="14">
             <Grid>
             <Grid.ColumnDefinitions>
@@ -59,7 +43,7 @@
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="统计" Style="{StaticResource YomoriPageTitleStyle}" VerticalAlignment="Center" />
                 <yc:HelpTip Title="耗时统计说明"
-                            Body="按完成日期汇总任务耗时。远程通道在一轮执行结束后同步明细。拖动卡片标题旁的手柄可调整顺序。" />
+                            Body="趋势按完成日期汇总耗时。时间线按通道显示脚本起止和异常，点击黄点查看错误截图。" />
             </StackPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -121,262 +105,100 @@
                 </Border>
             </Grid>
 
-            <Grid x:Name="CardBoard" ColumnSpacing="12" RowSpacing="12" SizeChanged="OnBoardSizeChanged">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="4*" />
-                    <ColumnDefinition Width="6*" />
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-
-                <Border x:Name="TrendCard" Tag="trend" Grid.ColumnSpan="2" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
-                    <Grid RowSpacing="8">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <TextBlock Text="近 60 天耗时趋势" Style="{StaticResource YomoriColumnTitleStyle}" />
-                                <TextBlock Text="每日累计耗时" Style="{StaticResource YomoriCaptionStyle}" />
-                            </StackPanel>
-                            <Border Grid.Column="1" Tag="trend" Style="{StaticResource StatsDragHandleStyle}"
-                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
-                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
-                                    ToolTipService.ToolTip="拖动排序：耗时趋势" AutomationProperties.Name="拖动排序：耗时趋势">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                            </Border>
-                        </Grid>
-                        <Grid x:Name="TrendPlot" Grid.Row="1" Height="104" SizeChanged="OnTrendPlotSizeChanged" />
-                        <Grid Grid.Row="2" Margin="35,0,0,0">
-                            <TextBlock x:Name="TrendFirst" HorizontalAlignment="Left" Style="{StaticResource YomoriCaptionStyle}" />
-                            <TextBlock x:Name="TrendMiddle" HorizontalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
-                            <TextBlock x:Name="TrendLast" HorizontalAlignment="Right" Style="{StaticResource YomoriCaptionStyle}" />
-                        </Grid>
-                        <TextBlock x:Name="TrendSelectedText" Grid.Row="3" Margin="0,0,32,0"
-                                   HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap"
-                                   Style="{StaticResource YomoriCaptionStyle}" />
-                        <Border Grid.Row="3" Tag="trend" Style="{StaticResource StatsResizeHandleStyle}"
-                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
-                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
-                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整耗时趋势卡片大小">
-                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                        </Border>
+            <Border Style="{StaticResource YomoriCardStyle}" Padding="16">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="执行时间线" Style="{StaticResource YomoriColumnTitleStyle}" VerticalAlignment="Center" />
+                        <CalendarDatePicker x:Name="TimelineDate" Grid.Column="1" PlaceholderText="选择日期" DateChanged="OnTimelineDateChanged" />
                     </Grid>
-                </Border>
-
-                <Border x:Name="HeatmapCard" Tag="heatmap" Grid.Row="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
-                    <Grid RowSpacing="8">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <TextBlock Text="近 30 天热力图" Style="{StaticResource YomoriColumnTitleStyle}" />
-                                <TextBlock x:Name="HeatmapPeriod" Style="{StaticResource YomoriCaptionStyle}" />
-                            </StackPanel>
-                            <Border Grid.Column="1" Tag="heatmap" Style="{StaticResource StatsDragHandleStyle}"
-                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
-                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
-                                    ToolTipService.ToolTip="拖动排序：热力图" AutomationProperties.Name="拖动排序：热力图">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                            </Border>
-                        </Grid>
-                        <Viewbox x:Name="HeatmapView" Grid.Row="1" Stretch="Uniform" StretchDirection="DownOnly"
-                                 HorizontalAlignment="Left" VerticalAlignment="Top">
-                            <Grid x:Name="HeatmapGrid" ColumnSpacing="4" RowSpacing="4" />
-                        </Viewbox>
-                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,32,0">
-                            <TextBlock Text="无记录" Style="{StaticResource YomoriCaptionStyle}" />
-                            <StackPanel x:Name="HeatSwatches" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center" />
-                            <TextBlock Text="90 分钟+" Style="{StaticResource YomoriCaptionStyle}" />
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <Button x:Name="TimelineZoomOut" Content="−" Click="OnTimelineZoomOut" AutomationProperties.Name="缩小时间线" />
+                            <Button x:Name="TimelineZoomIn" Content="＋" Click="OnTimelineZoomIn" AutomationProperties.Name="放大时间线" />
+                            <Button x:Name="TimelineFit" Content="全览" Click="OnTimelineFit" />
                         </StackPanel>
-                        <Border Grid.Row="2" Tag="heatmap" Style="{StaticResource StatsResizeHandleStyle}"
-                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
-                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
-                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整热力图卡片大小">
-                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                        </Border>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                            <Button x:Name="TimelinePreviousError" Content="‹" Click="OnTimelinePreviousError" AutomationProperties.Name="上一个异常" />
+                            <TextBlock x:Name="TimelineErrorCount" Style="{StaticResource YomoriCaptionStyle}" VerticalAlignment="Center" />
+                            <Button x:Name="TimelineNextError" Content="›" Click="OnTimelineNextError" AutomationProperties.Name="下一个异常" />
+                        </StackPanel>
                     </Grid>
-                </Border>
-
-                <Border x:Name="DetailCard" Tag="detail" Grid.Row="1" Grid.Column="1" Padding="14" VerticalAlignment="Top"
-                        Style="{StaticResource YomoriCardStyle}" SizeChanged="OnStatsCardSizeChanged">
-                    <Grid RowSpacing="8">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="16" />
+                            <RowDefinition Height="24" />
+                        </Grid.RowDefinitions>
+                        <Canvas x:Name="TimelineOverview" IsHitTestVisible="False" SizeChanged="OnTimelineOverviewSizeChanged" />
+                        <Slider x:Name="TimelinePan" Grid.Row="1" VerticalAlignment="Center" Minimum="0" Maximum="1000" StepFrequency="1"
+                                IsThumbToolTipEnabled="False" ValueChanged="OnTimelinePanChanged" AutomationProperties.Name="平移时间线" />
+                    </Grid>
+                    <Grid x:Name="TimelineWorkspace" RowSpacing="12" SizeChanged="OnTimelineWorkspaceSizeChanged">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <TextBlock x:Name="DetailTitle" Style="{StaticResource YomoriColumnTitleStyle}" TextWrapping="Wrap" />
-                                <TextBlock x:Name="DetailSummary" Style="{StaticResource YomoriCaptionStyle}"
-                                           AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
-                            </StackPanel>
-                            <Border Grid.Column="1" Tag="detail" Style="{StaticResource StatsDragHandleStyle}"
-                                    PointerPressed="OnCardHandlePressed" PointerMoved="OnCardHandleMoved" PointerReleased="OnCardHandleReleased"
-                                    PointerCanceled="OnCardHandleCanceled" PointerCaptureLost="OnCardHandleCanceled"
-                                    ToolTipService.ToolTip="拖动排序：执行明细" AutomationProperties.Name="拖动排序：执行明细">
-                                <TextBlock Text="⠿" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-                            </Border>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition x:Name="TimelineInspectorColumn" Width="0" />
+                        </Grid.ColumnDefinitions>
+                        <Grid MinHeight="100" Background="{ThemeResource YomoriSubtleDividerBrush}">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Canvas x:Name="TimelineAxis" Height="34" />
+                            <ScrollViewer x:Name="TimelineLaneScroll" Grid.Row="1" MaxHeight="410" HorizontalContentAlignment="Stretch" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                                <Canvas x:Name="TimelineLanes" Background="Transparent" SizeChanged="OnTimelineLanesSizeChanged"
+                                        PointerPressed="OnTimelinePointerPressed" PointerMoved="OnTimelinePointerMoved"
+                                        PointerReleased="OnTimelinePointerReleased" PointerCanceled="OnTimelinePointerReleased"
+                                        PointerCaptureLost="OnTimelinePointerCaptureLost" PointerWheelChanged="OnTimelinePointerWheelChanged" />
+                            </ScrollViewer>
                         </Grid>
-                        <ListView x:Name="RunList" Grid.Row="1" SelectionMode="None" MaxHeight="310" HorizontalContentAlignment="Stretch"
-                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListView.Header>
-                                <StackPanel x:Name="PendingErrorSection" Visibility="Collapsed" Padding="0,4,0,8" Spacing="4">
-                                    <TextBlock Text="待关联的错误截图" Style="{StaticResource YomoriCaptionStyle}" />
-                                    <ItemsControl x:Name="PendingErrorList">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="services:RuntimeStatsPendingError">
-                                                <Grid MinHeight="26" ColumnSpacing="6">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="24" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Button Width="24" Height="26" Background="Transparent"
-                                                            Style="{StaticResource StatsDateButtonStyle}" Tag="{x:Bind Error}"
-                                                            Click="OnTimelineErrorClick" AutomationProperties.Name="{x:Bind Error.PreviewLabel}"
-                                                            ToolTipService.ToolTip="{x:Bind Error.PreviewLabel}">
-                                                        <Grid>
-                                                            <Ellipse Width="10" Height="10" Fill="{ThemeResource YomoriWarningBrush}" />
-                                                        </Grid>
-                                                    </Button>
-                                                    <TextBlock Grid.Column="1" Text="{x:Bind Error.TimeText}" VerticalAlignment="Center"
-                                                               Style="{StaticResource YomoriCaptionStyle}" />
-                                                    <TextBlock Grid.Column="2" Text="{x:Bind Description}" VerticalAlignment="Center"
-                                                               TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Description}"
-                                                               Style="{StaticResource YomoriCaptionStyle}" />
-                                                </Grid>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </StackPanel>
-                            </ListView.Header>
-                            <ListView.ItemContainerStyle>
-                                <Style TargetType="ListViewItem">
-                                    <Setter Property="Padding" Value="0" />
-                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                </Style>
-                            </ListView.ItemContainerStyle>
-                            <ListView.ItemTemplate>
-                                <DataTemplate x:DataType="services:RuntimeStatsRun">
-                                    <Grid Padding="0,8" ColumnSpacing="8" RowSpacing="4" BorderThickness="0,1,0,0"
-                                          BorderBrush="{ThemeResource YomoriSubtleDividerBrush}">
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                        </Grid.RowDefinitions>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="2*" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel>
-                                            <TextBlock Text="{x:Bind TaskName}" TextTrimming="CharacterEllipsis"
-                                                       ToolTipService.ToolTip="{x:Bind TaskName}" FontWeight="SemiBold" />
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="{x:Bind Source}" Foreground="{ThemeResource YomoriUiAccentBrush}"
-                                                       TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Source}" />
-                                            <TextBlock Text="{x:Bind Status}" Style="{StaticResource YomoriCaptionStyle}"
-                                                       TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Status}" />
-                                        </StackPanel>
-                                        <TextBlock Grid.Column="2" Text="{x:Bind DurationText}" VerticalAlignment="Center"
-                                                   FontFamily="Cascadia Mono, Consolas, monospace" />
-                                        <Grid Grid.Row="1" Grid.ColumnSpan="3">
-                                            <Border Width="1" HorizontalAlignment="Left" Margin="11,12,0,12"
-                                                    Background="{ThemeResource YomoriSubtleDividerBrush}" IsHitTestVisible="False" />
-                                            <StackPanel>
-                                                <StackPanel Orientation="Horizontal" Height="24" Spacing="6">
-                                                    <Grid Width="24">
-                                                        <Ellipse Width="7" Height="7" Fill="{ThemeResource YomoriUiAccentBrush}" />
-                                                    </Grid>
-                                                    <TextBlock Text="{x:Bind StartedText}" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
-                                                    <TextBlock Text="开始" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
-                                                </StackPanel>
-                                                <ItemsControl ItemsSource="{x:Bind Errors}">
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate x:DataType="services:RuntimeStatsError">
-                                                            <Grid MinHeight="26" ColumnSpacing="6">
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="24" />
-                                                                    <ColumnDefinition Width="Auto" />
-                                                                    <ColumnDefinition Width="*" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <Button Width="24" Height="26" Background="Transparent"
-                                                                        Style="{StaticResource StatsDateButtonStyle}" Tag="{Binding}"
-                                                                        Click="OnTimelineErrorClick" AutomationProperties.Name="{x:Bind PreviewLabel}"
-                                                                        ToolTipService.ToolTip="{x:Bind PreviewLabel}">
-                                                                    <Grid>
-                                                                        <Ellipse Width="10" Height="10" Fill="{ThemeResource YomoriWarningBrush}" />
-                                                                    </Grid>
-                                                                </Button>
-                                                                <TextBlock Grid.Column="1" Text="{x:Bind TimeText}" VerticalAlignment="Center"
-                                                                           Style="{StaticResource YomoriCaptionStyle}" />
-                                                                <TextBlock Grid.Column="2" Text="{x:Bind Label}" TextTrimming="CharacterEllipsis"
-                                                                           ToolTipService.ToolTip="{x:Bind Label}" VerticalAlignment="Center"
-                                                                           Style="{StaticResource YomoriCaptionStyle}" />
-                                                            </Grid>
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
-                                                <StackPanel Orientation="Horizontal" Height="24" Spacing="6">
-                                                    <Grid Width="24">
-                                                        <Ellipse Width="7" Height="7" Fill="{ThemeResource YomoriUiAccentBrush}" />
-                                                    </Grid>
-                                                    <TextBlock Text="{x:Bind CompletedText}" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
-                                                    <TextBlock Text="结束" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
-                                                </StackPanel>
-                                            </StackPanel>
-                                        </Grid>
-                                    </Grid>
-                                </DataTemplate>
-                            </ListView.ItemTemplate>
-                        </ListView>
-                        <Border Grid.Row="2" Tag="detail" Style="{StaticResource StatsResizeHandleStyle}"
-                                PointerPressed="OnCardResizePressed" PointerMoved="OnCardResizeMoved" PointerReleased="OnCardResizeReleased"
-                                PointerCanceled="OnCardResizeCanceled" PointerCaptureLost="OnCardResizeCanceled"
-                                ToolTipService.ToolTip="拖动调整大小" AutomationProperties.Name="调整执行明细卡片大小">
-                            <Path Data="M 1,9 L 9,1 M 5,9 L 9,5" Stroke="{ThemeResource YomoriUiAccentBrush}"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        <Border x:Name="TimelineInspector" Grid.Row="1" Padding="12" CornerRadius="8"
+                                BorderThickness="1" BorderBrush="{ThemeResource YomoriSubtleDividerBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock x:Name="TimelineSelectionTitle" Text="脚本与异常" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="TimelineSelectionText" Style="{StaticResource YomoriCaptionStyle}" TextWrapping="Wrap" />
+                                <ScrollViewer MaxHeight="265" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="TimelineEvents" Spacing="4" />
+                                </ScrollViewer>
+                            </StackPanel>
                         </Border>
                     </Grid>
-                </Border>
-                <Canvas Grid.RowSpan="3" Grid.ColumnSpan="2" Canvas.ZIndex="20" IsHitTestVisible="False">
-                    <Border x:Name="CardResizePreview" Visibility="Collapsed" CornerRadius="12" BorderThickness="2"
-                            BorderBrush="{ThemeResource YomoriUiAccentBrush}" Padding="0,0,8,8">
-                        <Border Style="{StaticResource YomoriCardStyle}" Padding="8,3" CornerRadius="6"
-                                HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                            <TextBlock x:Name="CardResizePreviewSize" Style="{StaticResource YomoriCaptionStyle}" />
-                        </Border>
-                    </Border>
-                </Canvas>
-            </Grid>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource YomoriCardStyle}" Padding="16">
+                <Grid RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="近 60 天耗时趋势" Style="{StaticResource YomoriColumnTitleStyle}" />
+                        <TextBlock Text="每日累计耗时" Style="{StaticResource YomoriCaptionStyle}" />
+                    </StackPanel>
+                    <Grid x:Name="TrendPlot" Grid.Row="1" Height="104" SizeChanged="OnTrendPlotSizeChanged" />
+                    <Grid Grid.Row="2" Margin="35,0,0,0">
+                        <TextBlock x:Name="TrendFirst" HorizontalAlignment="Left" Style="{StaticResource YomoriCaptionStyle}" />
+                        <TextBlock x:Name="TrendMiddle" HorizontalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
+                        <TextBlock x:Name="TrendLast" HorizontalAlignment="Right" Style="{StaticResource YomoriCaptionStyle}" />
+                    </Grid>
+                    <TextBlock x:Name="TrendSelectedText" Grid.Row="3" Margin="0,0,32,0"
+                               HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap"
+                               Style="{StaticResource YomoriCaptionStyle}" />
+                </Grid>
+            </Border>
         </StackPanel>
     </ScrollViewer>
 </Page>
