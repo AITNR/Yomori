@@ -47,6 +47,9 @@ public sealed partial class StatsPage : Page
         _active = true;
         VM.StatsUpdated += OnStatsUpdated;
         OnStatsUpdated();
+        RevealStatsElement(StatsMetrics, 180, offset: 5, opacity: 0);
+        RevealStatsElement(StatsTimelineCard, 180, offset: 5, opacity: 0, delay: 20);
+        RevealStatsElement(StatsTrendCard, 180, offset: 5, opacity: 0, delay: 40);
         VM.RefreshStats();
     }
 
@@ -55,6 +58,8 @@ public sealed partial class StatsPage : Page
         EndTimelinePan();
         VM.StatsUpdated -= OnStatsUpdated;
         _active = false;
+        StopAllStatsMotion();
+        _statsRefreshDeferred = false;
         _manualRefresh = false;
         _refreshStatusTimer?.Stop();
         RefreshStatusText.Visibility = Visibility.Collapsed;
@@ -63,11 +68,19 @@ public sealed partial class StatsPage : Page
     private void OnRefresh(object sender, RoutedEventArgs e)
     {
         _manualRefresh = true;
+        SpinStatsRefreshIcon();
         VM.RefreshStats();
     }
 
     private void OnStatsUpdated()
     {
+        if (!_active) return;
+        if (_panPointer is not null)
+        {
+            _statsRefreshDeferred = true;
+            return;
+        }
+
         var first = VM.StatsThrough.AddDays(1 - RuntimeStatsTimeline.TrendDays);
         if (_selectedDate < first || _selectedDate > VM.StatsThrough) _selectedDate = VM.StatsThrough;
 
@@ -85,6 +98,7 @@ public sealed partial class StatsPage : Page
         _manualRefresh = false;
         RefreshStatusText.Text = $"更新于 {DateTime.Now:HH:mm:ss}";
         RefreshStatusText.Visibility = Visibility.Visible;
+        RevealStatsElement(RefreshStatusText, HoverMotionMs, opacity: 0);
         _refreshStatusTimer?.Stop();
         _refreshStatusTimer = DispatcherQueue.CreateTimer();
         _refreshStatusTimer.Interval = TimeSpan.FromSeconds(2);
@@ -95,7 +109,7 @@ public sealed partial class StatsPage : Page
 
     private void OnSourceChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_active && !_updatingSources) RenderHistory();
+        if (_active && !_updatingSources) RenderHistory(animateTimeline: true);
     }
 
     private void OnThemeChanged(FrameworkElement sender, object args)
@@ -163,6 +177,8 @@ public sealed partial class StatsPage : Page
                 DefaultButton = ContentDialogButton.Close,
             };
             dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
+            if (content is Image)
+                dialog.Opened += (_, _) => RevealStatsElement(content, TimelineMotionMs, opacity: 0.3, scale: 0.96);
             await DialogHelper.ShowAsync(dialog);
         }
         finally
@@ -171,7 +187,7 @@ public sealed partial class StatsPage : Page
         }
     }
 
-    private void RenderHistory()
+    private void RenderHistory(bool animateTimeline = false)
     {
         var source = SourcePicker.SelectedItem as string;
         var runs = VM.StatsRuns.Where(run => source is null || SourcePicker.SelectedIndex == 0 || run.Source == source).ToArray();
@@ -181,15 +197,15 @@ public sealed partial class StatsPage : Page
             .Where(item => source is null || SourcePicker.SelectedIndex == 0 || item.Source == source)
             .ToLookup(item => item.Error.Time.Date);
         var total = runs.Sum(run => run.Seconds);
-        CountText.Text = $"{runs.Length:N0} 次";
-        AverageText.Text = runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length);
-        TotalText.Text = FormatHelper.FormatSeconds(total);
+        UpdateMetric(CountText, $"{runs.Length:N0} 次");
+        UpdateMetric(AverageText, runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length));
+        UpdateMetric(TotalText, FormatHelper.FormatSeconds(total));
 
         var today = VM.StatsThrough;
         var first = today.AddDays(1 - RuntimeStatsTimeline.TrendDays);
         PeriodText.Text = $"近 60 天 · {first:yyyy/MM/dd} – {today:MM/dd}";
         RenderTrend(first);
-        UpdateSelectedDate();
+        UpdateSelectedDate(animateTimeline);
     }
 
     private long SecondsOn(DateTime date) => _runsByDay[date].Sum(run => run.Seconds);
@@ -218,6 +234,14 @@ public sealed partial class StatsPage : Page
 
     private void RenderTrend(DateTime first)
     {
+        var previousHeights = new Dictionary<DateTime, double>();
+        foreach (var (date, button) in _trendButtons)
+        {
+            var bar = (Border)button.Content;
+            var scale = bar.RenderTransform is ScaleTransform transform ? transform.ScaleY : 1;
+            if (double.IsFinite(bar.Height)) previousHeights[date] = bar.Height * scale;
+            StopStatsMotion(bar);
+        }
         TrendPlot.Children.Clear();
         TrendPlot.ColumnDefinitions.Clear();
         _trendButtons.Clear();
@@ -271,6 +295,8 @@ public sealed partial class StatsPage : Page
         TrendMiddle.Text = $"{days[days.Length / 2]:MM/dd}";
         TrendLast.Text = $"{days[^1]:MM/dd}";
         UpdateTrendGeometry(TrendPlot.ActualHeight > 0 ? TrendPlot.ActualHeight : PlotHeight);
+        foreach (var (date, button) in _trendButtons)
+            if (previousHeights.TryGetValue(date, out var height)) AnimateTrendBar((Border)button.Content, height);
     }
 
     private void OnTrendPlotSizeChanged(object sender, SizeChangedEventArgs e)
@@ -295,10 +321,10 @@ public sealed partial class StatsPage : Page
         }
     }
 
-    private void UpdateSelectedDate()
+    private void UpdateSelectedDate(bool animateTimeline = false)
     {
         UpdateTrendSelection();
-        RenderTimeline();
+        RenderTimeline(animateTimeline);
     }
     private static SolidColorBrush Rgb(byte red, byte green, byte blue, byte alpha = 255) =>
         new(Color.FromArgb(alpha, red, green, blue));

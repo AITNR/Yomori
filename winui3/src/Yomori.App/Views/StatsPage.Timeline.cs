@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Yomori.Services;
 
 namespace Yomori.Views;
@@ -18,6 +19,7 @@ public sealed partial class StatsPage
     private static readonly int[] TickSteps = { 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200 };
 
     private sealed record TimelineEvent(string Source, string Task, RuntimeStatsRun? Run, RuntimeStatsError Error);
+    private readonly record struct TimelineViewport(double Start, double Span);
 
     private RuntimeStatsRun[] _dayRuns = Array.Empty<RuntimeStatsRun>();
     private TimelineEvent[] _dayEvents = Array.Empty<TimelineEvent>();
@@ -32,12 +34,14 @@ public sealed partial class StatsPage
     private Pointer? _panPointer;
     private double _panX;
     private double _panStart;
+    private bool _statsRefreshDeferred;
+    private Button? _selectedErrorMarker;
 
     private bool HasTimelineData => _dayRuns.Length != 0 || _dayEvents.Length != 0;
     private double TimelineGutter(double width) => Math.Min(126, width * 0.29);
     private double SecondsAt(DateTime time) => (time - _timelineDay).TotalSeconds;
 
-    private void RenderTimeline()
+    private void RenderTimeline(bool animateChange)
     {
         var previousStart = _rangeStart;
         var previousEnd = _rangeEnd;
@@ -72,6 +76,11 @@ public sealed partial class StatsPage
         SetTimelineView(dateChanged || wasFitted ? _rangeStart : _viewStart,
             dateChanged || wasFitted ? _rangeEnd - _rangeStart : _viewSpan);
         if (dateChanged) TimelineLaneScroll.ChangeView(null, 0, null, true);
+        if (dateChanged || animateChange)
+        {
+            RevealStatsElement(TimelinePlotSurface, TimelineMotionMs, opacity: 0.55);
+            RevealStatsElement(TimelineInspector, TimelineMotionMs, offset: 3);
+        }
     }
 
     private void SetTimelineRange()
@@ -89,10 +98,15 @@ public sealed partial class StatsPage
         _rangeEnd = Math.Clamp(Math.Ceiling((end + 60) / 900) * 900, _rangeStart + 900, DaySeconds);
     }
 
-    private void SetTimelineView(double start, double span, bool followSelection = false)
+    private void SetTimelineView(double start, double span, bool followSelection = false, bool animate = false)
     {
+        var previous = new TimelineViewport(_viewStart, _viewSpan);
         _viewSpan = Math.Clamp(span, 30, _rangeEnd - _rangeStart);
         _viewStart = Math.Clamp(start, _rangeStart, _rangeEnd - _viewSpan);
+        StopViewportMotion();
+        StopStatsMotion(TimelinePlotSurface);
+        var useMotion = animate && StatsMotionEnabled && previous != new TimelineViewport(_viewStart, _viewSpan);
+        var motion = useMotion ? new Storyboard() : null;
         var travel = _rangeEnd - _rangeStart - _viewSpan;
         _syncingTimelineControls = true;
         TimelinePan.IsEnabled = HasTimelineData && travel > 0;
@@ -100,11 +114,20 @@ public sealed partial class StatsPage
         TimelineZoomIn.IsEnabled = HasTimelineData && _viewSpan > 30;
         TimelineZoomOut.IsEnabled = TimelineFit.IsEnabled = HasTimelineData && travel > 0;
         _syncingTimelineControls = false;
-        DrawTimelineOverview();
-        DrawTimelineBoard(followSelection);
+        DrawTimelineOverview(previous, motion);
+        DrawTimelineBoard(followSelection, previous, motion);
+        if (motion is { Children.Count: > 0 })
+        {
+            _viewportMotion = motion;
+            motion.Completed += (_, _) =>
+            {
+                if (ReferenceEquals(_viewportMotion, motion)) _viewportMotion = null;
+            };
+            motion.Begin();
+        }
     }
 
-    private void DrawTimelineOverview()
+    private void DrawTimelineOverview(TimelineViewport previous = default, Storyboard? motion = null)
     {
         var width = TimelineOverview.ActualWidth;
         if (width < 2) return;
@@ -132,11 +155,15 @@ public sealed partial class StatsPage
             Background = dark ? Rgb(96, 156, 255, 42) : Rgb(37, 99, 235, 31), IsHitTestVisible = false,
         };
         PlaceTimelineElement(TimelineOverview, window, left, 0);
+        AnimateTimelinePosition(motion, window, X(previous.Start) - left,
+            (X(previous.Start + previous.Span) - X(previous.Start)) / window.Width);
     }
 
-    private void DrawTimelineBoard(bool followSelection = false)
+    private void DrawTimelineBoard(bool followSelection = false, TimelineViewport previous = default, Storyboard? motion = null)
     {
         var width = TimelineLanes.ActualWidth;
+        ResetTimelineHover();
+        _selectedErrorMarker = null;
         TimelineLanes.Children.Clear();
         TimelineAxis.Children.Clear();
         if (width < 120) return;
@@ -149,16 +176,21 @@ public sealed partial class StatsPage
         var scale = (right - left) / _viewSpan;
         var viewEnd = _viewStart + _viewSpan;
         double X(double seconds) => left + (Math.Clamp(seconds, _viewStart, viewEnd) - _viewStart) * scale;
+        double PreviousX(double seconds) => motion is null ? X(seconds) :
+            left + Math.Clamp((seconds - previous.Start) / previous.Span, 0, 1) * (right - left);
         var step = TickSteps.FirstOrDefault(candidate => candidate * scale >= 66, TickSteps[^1]);
-        var ticks = new List<double>();
+        var ticks = new List<(double X, double Shift)>();
         PlaceTimelineElement(TimelineAxis, TimelineText("通道", text, gutter - 12), 8, 8);
         for (var tick = Math.Ceiling(_viewStart / step) * step; tick <= viewEnd; tick += step)
         {
             var x = X(tick);
             var labelWidth = step < 60 ? 60 : 43;
             var label = tick == DaySeconds ? "24:00" : _timelineDay.AddSeconds(tick).ToString(step < 60 ? "HH:mm:ss" : "HH:mm");
-            PlaceTimelineElement(TimelineAxis, TimelineText(label, text, labelWidth), Math.Clamp(x - labelWidth / 2.0, gutter, width - labelWidth), 8);
-            ticks.Add(x);
+            var labelX = Math.Clamp(x - labelWidth / 2.0, gutter, width - labelWidth);
+            var tickLabel = TimelineText(label, text, labelWidth);
+            PlaceTimelineElement(TimelineAxis, tickLabel, labelX, 8);
+            AnimateTimelinePosition(motion, tickLabel, Math.Clamp(PreviousX(tick) - labelWidth / 2.0, gutter, width - labelWidth) - labelX);
+            ticks.Add((x, PreviousX(tick) - x));
         }
 
         if (!HasTimelineData)
@@ -195,9 +227,11 @@ public sealed partial class StatsPage
             var errorTop = laneTop + 8 + runTracks.Count * 30;
             var laneHeight = Math.Max(48, errorTop - laneTop + errorTracks.Count * MarkerSize + 8);
             var surface = dark ? Rgb(30, 40, 57, 170) : Rgb(249, 251, 255, 220);
+            _timelineHoverLanes.Add((laneTop, laneHeight));
             AddTimelineRect(TimelineLanes, 0, laneTop, width, laneHeight, surface);
             AddTimelineRect(TimelineLanes, 0, laneTop, width, 1, divider);
-            foreach (var x in ticks) AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, divider);
+            foreach (var (x, shift) in ticks)
+                AnimateTimelinePosition(motion, AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, divider), shift);
             AddTimelineRect(TimelineLanes, gutter, laneTop, 1, laneHeight, divider);
             var channel = TimelineText(source, text, gutter - 13);
             ToolTipService.SetToolTip(channel, source);
@@ -219,10 +253,12 @@ public sealed partial class StatsPage
                     Margin = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center,
                     Foreground = ink, FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis, IsHitTestVisible = false,
                 };
-                var label = $"{run.TaskName} · {run.StartedAt:MM/dd HH:mm:ss} → {run.CompletedAt:MM/dd HH:mm:ss} · {run.Status}";
+                var label = $"{run.TaskName} · {run.StartedAt:MM/dd HH:mm:ss} → {run.CompletedAt:MM/dd HH:mm:ss} · {run.DurationText} · {run.Status}";
                 SetTimelineButtonLabel(button, label);
+                AddRunHover(button, fill, selected ? ink : edge);
                 button.Click += (_, _) => SelectTimelineRun(run);
                 PlaceTimelineElement(TimelineLanes, button, X(start), laneTop + 8 + row * 30);
+                AnimateTimelinePosition(motion, button, PreviousX(start) - X(start), Math.Max(8, PreviousX(end) - PreviousX(start)) / runWidth);
             }
 
             foreach (var (item, time, row) in errorPositions)
@@ -234,29 +270,33 @@ public sealed partial class StatsPage
                 var yellow = Rgb(245, 177, 29);
                 if (selected)
                 {
-                    AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, yellow);
+                    AnimateTimelinePosition(motion, AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, yellow), PreviousX(time) - x);
                     focusY = markerY;
                 }
                 var button = TimelineButton(MarkerSize, MarkerSize, selected ? Rgb(245, 177, 29, 65) : Rgb(0, 0, 0, 0), null, MarkerSize / 2);
-                button.Content = new Border
+                var dot = new Border
                 {
                     Width = selected ? 12 : 9, Height = selected ? 12 : 9, CornerRadius = new CornerRadius(8),
                     Background = yellow, BorderBrush = dark ? Rgb(49, 33, 6) : Rgb(124, 77, 6), BorderThickness = new Thickness(1),
                     HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
                 };
+                AddErrorHover(button, dot, yellow);
+                if (selected) _selectedErrorMarker = button;
                 SetTimelineButtonLabel(button, $"{item.Task} · {item.Error.PreviewLabel}");
                 button.Click += async (_, _) => await SelectTimelineEventAsync(item, true);
                 PlaceTimelineElement(TimelineLanes, button, x - MarkerSize / 2, markerY);
+                AnimateTimelinePosition(motion, button, PreviousX(time) - x);
             }
             y += laneHeight;
         }
         TimelineLanes.Height = y;
+        CreateTimelineHoverGuide();
         if (followSelection && focusY is { } markerTop && TimelineLaneScroll.ViewportHeight > 0)
         {
             var offset = TimelineLaneScroll.VerticalOffset;
             var viewport = TimelineLaneScroll.ViewportHeight;
             if (markerTop < offset || markerTop + MarkerSize > offset + viewport)
-                TimelineLaneScroll.ChangeView(null, Math.Clamp(markerTop - 28, 0, Math.Max(0, y - viewport)), null, true);
+                TimelineLaneScroll.ChangeView(null, Math.Clamp(markerTop - 28, 0, Math.Max(0, y - viewport)), null, !StatsMotionEnabled);
         }
     }
 
@@ -289,8 +329,12 @@ public sealed partial class StatsPage
         ToolTipService.SetToolTip(button, label);
     }
 
-    private static void AddTimelineRect(Canvas layer, double x, double y, double width, double height, Brush brush) =>
-        PlaceTimelineElement(layer, new Border { Width = width, Height = height, Background = brush, IsHitTestVisible = false }, x, y);
+    private static Border AddTimelineRect(Canvas layer, double x, double y, double width, double height, Brush brush)
+    {
+        var border = new Border { Width = width, Height = height, Background = brush, IsHitTestVisible = false };
+        PlaceTimelineElement(layer, border, x, y);
+        return border;
+    }
 
     private static void PlaceTimelineElement(Canvas layer, UIElement element, double x, double y)
     {
@@ -304,6 +348,8 @@ public sealed partial class StatsPage
         _focusedRun = run;
         _focusedEvent = null;
         UpdateTimelineInspector();
+        RevealStatsElement(TimelineInspector, TimelineMotionMs, offset: 3);
+        StopViewportMotion();
         DrawTimelineBoard();
     }
 
@@ -312,9 +358,15 @@ public sealed partial class StatsPage
         _focusedEvent = item;
         _focusedRun = item.Run;
         UpdateTimelineInspector();
+        RevealStatsElement(TimelineInspector, TimelineMotionMs, offset: 3);
         var position = SecondsAt(item.Error.Time);
-        SetTimelineView(position - _viewSpan / 2, _viewSpan, followSelection: true);
-        if (openScreenshot) await ShowTimelineErrorAsync(item.Error);
+        SetTimelineView(position - _viewSpan / 2, _viewSpan, followSelection: true, animate: true);
+        if (_selectedErrorMarker?.Content is Grid marker)
+            RevealStatsElement(marker, TimelineMotionMs, opacity: 0.55, scale: 1.17);
+        if (!openScreenshot) return;
+        await ShowTimelineErrorAsync(item.Error);
+        if (_active && _focusedEvent?.Error == item.Error)
+            _selectedErrorMarker?.Focus(FocusState.Programmatic);
     }
 
     private void UpdateTimelineInspector()
@@ -367,21 +419,29 @@ public sealed partial class StatsPage
         Grid.SetRow(TimelineInspector, wide ? 0 : 1);
     }
 
-    private void OnTimelineOverviewSizeChanged(object sender, SizeChangedEventArgs e) => DrawTimelineOverview();
+    private void OnTimelineOverviewSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        StopViewportMotion();
+        DrawTimelineOverview();
+    }
     private void OnTimelineLanesSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (e.NewSize.Width != e.PreviousSize.Width) DrawTimelineBoard();
+        if (e.NewSize.Width != e.PreviousSize.Width)
+        {
+            StopViewportMotion();
+            DrawTimelineBoard();
+        }
     }
 
     private void ZoomTimeline(double factor, double anchor)
     {
         var span = Math.Clamp(_viewSpan * factor, 30, _rangeEnd - _rangeStart);
-        SetTimelineView(_viewStart + (_viewSpan - span) * anchor, span);
+        SetTimelineView(_viewStart + (_viewSpan - span) * anchor, span, animate: true);
     }
 
     private void OnTimelineZoomIn(object sender, RoutedEventArgs e) => ZoomTimeline(0.5, 0.5);
     private void OnTimelineZoomOut(object sender, RoutedEventArgs e) => ZoomTimeline(2, 0.5);
-    private void OnTimelineFit(object sender, RoutedEventArgs e) => SetTimelineView(_rangeStart, _rangeEnd - _rangeStart);
+    private void OnTimelineFit(object sender, RoutedEventArgs e) => SetTimelineView(_rangeStart, _rangeEnd - _rangeStart, animate: true);
     private void OnTimelinePanChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_active && !_syncingTimelineControls)
@@ -402,6 +462,8 @@ public sealed partial class StatsPage
         if (!TimelinePan.IsEnabled || _panPointer is not null || !ReferenceEquals(e.OriginalSource, TimelineLanes)) return;
         var point = e.GetCurrentPoint(TimelineLanes);
         if (!point.Properties.IsLeftButtonPressed || !TimelineLanes.CapturePointer(e.Pointer)) return;
+        StopViewportMotion();
+        HideTimelineHoverGuide(immediate: true);
         _panPointer = e.Pointer;
         _panX = point.Position.X;
         _panStart = _viewStart;
@@ -410,7 +472,12 @@ public sealed partial class StatsPage
 
     private void OnTimelinePointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (_panPointer?.PointerId != e.Pointer.PointerId) return;
+        if (_panPointer is null)
+        {
+            UpdateTimelineHoverGuide(e);
+            return;
+        }
+        if (_panPointer.PointerId != e.Pointer.PointerId) return;
         var width = TimelineLanes.ActualWidth;
         var delta = e.GetCurrentPoint(TimelineLanes).Position.X - _panX;
         SetTimelineView(_panStart - delta * _viewSpan / Math.Max(1, width - TimelineGutter(width) - MarkerSize - 2), _viewSpan);
@@ -421,12 +488,15 @@ public sealed partial class StatsPage
     {
         if (_panPointer?.PointerId != e.Pointer.PointerId) return;
         EndTimelinePan();
+        ApplyDeferredStatsRefresh();
         e.Handled = true;
     }
 
     private void OnTimelinePointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
-        if (_panPointer?.PointerId == e.Pointer.PointerId) _panPointer = null;
+        if (_panPointer?.PointerId != e.Pointer.PointerId) return;
+        _panPointer = null;
+        ApplyDeferredStatsRefresh();
     }
 
     private void EndTimelinePan()
@@ -434,6 +504,13 @@ public sealed partial class StatsPage
         var pointer = _panPointer;
         _panPointer = null;
         if (pointer is not null) TimelineLanes.ReleasePointerCapture(pointer);
+    }
+
+    private void ApplyDeferredStatsRefresh()
+    {
+        if (!_statsRefreshDeferred) return;
+        _statsRefreshDeferred = false;
+        OnStatsUpdated();
     }
 
     private void OnTimelinePointerWheelChanged(object sender, PointerRoutedEventArgs e)

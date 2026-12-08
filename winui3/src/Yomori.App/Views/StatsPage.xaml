@@ -52,7 +52,7 @@
                            Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                 <Button Click="OnRefresh" Height="32" Padding="14,0" CornerRadius="16" Style="{StaticResource AccentButtonStyle}">
                     <StackPanel Orientation="Horizontal" Spacing="6">
-                        <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                        <FontIcon x:Name="RefreshIcon" Glyph="&#xE72C;" FontSize="12" />
                         <TextBlock Text="刷新" FontWeight="SemiBold" />
                     </StackPanel>
                 </Button>
@@ -79,7 +79,7 @@
                 <Button Grid.Column="2" Content="今天" Click="OnToday" Height="32" />
             </Grid>
 
-            <Grid ColumnSpacing="12">
+            <Grid x:Name="StatsMetrics" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="*" />
@@ -105,7 +105,7 @@
                 </Border>
             </Grid>
 
-            <Border Style="{StaticResource YomoriCardStyle}" Padding="16">
+            <Border x:Name="StatsTimelineCard" Style="{StaticResource YomoriCardStyle}" Padding="16">
                 <StackPanel Spacing="12">
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
@@ -149,7 +149,7 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition x:Name="TimelineInspectorColumn" Width="0" />
                         </Grid.ColumnDefinitions>
-                        <Grid MinHeight="100" Background="{ThemeResource YomoriSubtleDividerBrush}">
+                        <Grid x:Name="TimelinePlotSurface" MinHeight="100" Background="{ThemeResource YomoriSubtleDividerBrush}">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
@@ -159,6 +159,7 @@
                                 <Canvas x:Name="TimelineLanes" Background="Transparent" SizeChanged="OnTimelineLanesSizeChanged"
                                         PointerPressed="OnTimelinePointerPressed" PointerMoved="OnTimelinePointerMoved"
                                         PointerReleased="OnTimelinePointerReleased" PointerCanceled="OnTimelinePointerReleased"
+                                        PointerExited="OnTimelinePointerExited"
                                         PointerCaptureLost="OnTimelinePointerCaptureLost" PointerWheelChanged="OnTimelinePointerWheelChanged" />
                             </ScrollViewer>
                         </Grid>
@@ -176,7 +177,7 @@
                 </StackPanel>
             </Border>
 
-            <Border Style="{StaticResource YomoriCardStyle}" Padding="16">
+            <Border x:Name="StatsTrendCard" Style="{StaticResource YomoriCardStyle}" Padding="16">
                 <Grid RowSpacing="8">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
