@@ -1016,6 +1016,7 @@ impl Runner {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
                 self.log(&format!("任务「{name}」在启动确认阶段被停止请求打断，交给统一收尾清理。"));
+                self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
                 return RunOutcome::StopRequested;
             }
 
@@ -1048,6 +1049,7 @@ impl Runner {
         loop {
             if self.stop.wait_while_paused() {
                 self.log(&format!("任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。"));
+                self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
                 self.cleanup_for_stop();
                 return RunOutcome::StopRequested;
             }
@@ -1312,8 +1314,7 @@ impl Runner {
         // 分片等待：既让停止能立刻打断，也让耗时每秒刷一次。
         while self.stop.elapsed(started).as_secs() < seconds as u64 {
             if self.stop.wait_while_paused() {
-                self.log("[等待] 等待被停止请求打断。");
-                return RunOutcome::StopRequested;
+                break;
             }
             self.raise_elapsed(self.stop.elapsed(started).as_secs() as i32);
             self.stop.wait(Duration::from_millis(POLL_MILLIS));
@@ -1321,6 +1322,7 @@ impl Runner {
 
         if self.stop.is_stopped() {
             self.log("[等待] 等待被停止请求打断。");
+            self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", "");
             return RunOutcome::StopRequested;
         }
 

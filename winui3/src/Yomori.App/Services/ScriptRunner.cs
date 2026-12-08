@@ -693,6 +693,7 @@ public sealed class ScriptRunner
                 RaiseStatus("已停止");
                 Log("任务队列已停止。");
                 SaveAbnormalReport();
+                SaveStatsQuietly("本次运行");
                 RaiseFinished(true);
                 return;
             }
@@ -1093,6 +1094,7 @@ public sealed class ScriptRunner
         if (_stopRequested)
         {
             Log("[等待] 等待被停止请求打断。");
+            _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, "已停止", string.Empty);
             return RunOutcome.StopRequested;
         }
 
@@ -1245,6 +1247,7 @@ public sealed class ScriptRunner
             if (_stopRequested)
             {
                 Log($"任务「{name}」在启动确认阶段被停止请求打断，交给统一收尾清理。");
+                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, "已停止", task.WaitMode);
                 return RunOutcome.StopRequested;
             }
 
@@ -1309,6 +1312,7 @@ public sealed class ScriptRunner
             if (_stopRequested)
             {
                 Log($"任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。");
+                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, "已停止", task.WaitMode);
 
                 // 收尾范围取全部任务配置：界面上只有一个停止按钮，它必须能停干净。
                 var scope = new List<TaskConfig>(_tasks);
