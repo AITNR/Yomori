@@ -51,6 +51,9 @@ namespace Yomori.Views
         /// 只停呈现能省下的不到两成。不可见时整帧丢弃（见 SuspendAllForHiddenWindow）。</para>
         /// </summary>
         private static volatile bool s_windowOccluded;
+        private static int s_independentViews;
+        private bool _independentWindow;
+        private bool IsWindowOccluded => s_windowOccluded && !_independentWindow;
         private static int s_nextPreviewConsumerId;
         private readonly int _previewConsumerId = System.Threading.Interlocked.Increment(ref s_nextPreviewConsumerId);
         private static event Action? s_windowOcclusionChanged;
@@ -62,7 +65,7 @@ namespace Yomori.Views
         public static void SuspendAllForHiddenWindow()
         {
             s_windowOccluded = true;
-            SetDecodePaused(true);
+            SetDecodePaused(s_independentViews == 0);
             s_windowOcclusionChanged?.Invoke();
         }
 
@@ -72,6 +75,15 @@ namespace Yomori.Views
             s_windowOccluded = false;
             SetDecodePaused(false);
             s_windowOcclusionChanged?.Invoke();
+        }
+
+        internal void SetIndependentWindow(bool value)
+        {
+            if (_independentWindow == value) return;
+            _independentWindow = value;
+            s_independentViews += value ? 1 : -1;
+            if (s_windowOccluded) SetDecodePaused(s_independentViews == 0);
+            SyncDirectPreviewConsumer();
         }
 
         /// <summary>
@@ -530,6 +542,7 @@ namespace Yomori.Views
         public void ResumeRendering()
         {
             _renderSuspended = false;
+            if (_client is not null) MarkPendingFirstFrame();
             SyncDirectPreviewConsumer();
         }
 
@@ -538,7 +551,7 @@ namespace Yomori.Views
         private void SyncDirectPreviewConsumer()
         {
             if (_client?.DirectBridge is not DirectGpuBridge bridge) return;
-            var active = !s_windowOccluded && !_renderSuspended;
+            var active = !IsWindowOccluded && !_renderSuspended;
             var fpsCap = _layoutLocked ? 30 : 60;
             bridge.UpdatePreviewConsumer(_previewConsumerId, active, fpsCap);
         }
@@ -727,7 +740,7 @@ namespace Yomori.Views
         public event EventHandler<bool>? InputLockChanged;
 
         /// <summary>锁定前把可能卡住的按键 / 鼠标按钮释放掉，避免远端一直按着。</summary>
-        private void ReleaseStuckButtons()
+        internal void ReleaseStuckButtons()
         {
             var client = _client;
             if (client is null)
@@ -949,7 +962,7 @@ namespace Yomori.Views
         {
             // 闸门翻转只记一行诊断：这次故障最难查的就是「静默黑屏」——
             // 帧与解码都在跑、日志里却没有任何线索（2026-11-08）。
-            var occluded = s_windowOccluded;
+            var occluded = IsWindowOccluded;
             if (occluded != _occlusionLogged)
             {
                 _occlusionLogged = occluded;

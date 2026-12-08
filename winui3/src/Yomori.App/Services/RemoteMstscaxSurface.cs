@@ -406,8 +406,6 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
     {
-        if (!_capture) return false;
-
         return Send(new MstscaxHostIpc.Command
         {
             Kind = "key",

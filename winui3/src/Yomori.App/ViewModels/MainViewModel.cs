@@ -63,28 +63,13 @@ public sealed class LogLineView
                     : "Info";
 }
 
-public sealed class StatRow
-{
-    /// <summary>这条统计是从哪来的：本机 / 某个会话通道的显示名。</summary>
-    public string Source { get; set; } = string.Empty;
-
-    /// <summary>来源徽章：本机=Success，其余通道=Accent（来源维度，不参与状态三编码）。</summary>
-    public bool IsLocalSource => string.Equals(Source, StatsSourcePlanner.LocalLabel, StringComparison.Ordinal);
-
-    public string Name { get; set; } = string.Empty;
-    public int Count { get; set; }
-    public string AverageText { get; set; } = "00:00";
-    public string LastText { get; set; } = "00:00";
-    public string LastTime { get; set; } = string.Empty;
-}
-
 /// <summary>
 /// 全局视图模型：配置、任务队列、运行状态、日志、统计。
 /// 所有来自执行器线程的回调都会先切回 UI 线程再更新绑定属性。
 /// </summary>
 public enum ChannelRunAction { Start, Starting, Pause, Resume, Stopping }
 
-public sealed class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject
 {
     private const int MaxLogLines = 4000;
 
@@ -193,6 +178,7 @@ public sealed class MainViewModel : ObservableObject
         DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
+        _agentSessions.TimelineArtifactsChanged += RefreshOpenStatsPage;
 
         // 把「代理此刻在线吗」接到会话层（P7）。TCP 迁移后代理不再写 status.json，
         // 静态的 RdpSessionService 只能读桥文件，必然把在线代理判成离线。
@@ -247,7 +233,6 @@ public sealed class MainViewModel : ObservableObject
         // 中断 MainViewModel 构造并导致后续 XAML 绑定空指针崩溃。
         LogLines = new ObservableCollection<string>();
         FilteredLogLines = new ObservableCollection<LogLineView>();
-        StatRows = new ObservableCollection<StatRow>();
 
         // 通知中心：每次启动都从空列表开始（历史通知只对当时那一刻有意义，
         // 见 NotificationCenter.ResetOnStartup 的说明）。挂变更回调之后
@@ -976,7 +961,13 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     private readonly Queue<string> _logBacklog = new();
 
-    public ObservableCollection<StatRow> StatRows { get; }
+    internal IReadOnlyList<RuntimeStatsRun> StatsRuns { get; private set; } = Array.Empty<RuntimeStatsRun>();
+    internal IReadOnlyList<RuntimeStatsPendingError> StatsPendingErrors { get; private set; } = Array.Empty<RuntimeStatsPendingError>();
+    internal DateTime StatsThrough { get; private set; } = DateTime.Today;
+    internal event Action? StatsUpdated;
+
+    /// <summary>首页展示的累计平均耗时，按任务执行次数加权。</summary>
+    public string StatsAverageText { get; private set; } = "00:00";
 
     /// <summary>
     /// 本次会话里是不是**真的**藏起过诊断行（<c>[embed]</c> / <c>[memory]</c>）。
@@ -993,53 +984,6 @@ public sealed class MainViewModel : ObservableObject
     /// </summary>
     public Visibility DiagnosticLogHintVisibility =>
         !Config.DeveloperMode && _hasHiddenDiagnosticLine ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>统计页的空状态提示（有数据就收起来）。表格全空时界面一片空白，容易被当成模块坏了。</summary>
-    public Visibility StatsEmptyVisibility =>
-        StatRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>统计页 KPI：总运行次数（各行次数之和）。只读计算，不进配置。</summary>
-    public int StatsTotalCount => StatRows.Sum(row => row.Count);
-
-    /// <summary>统计页 KPI：按次数加权的平均耗时（不是各行简单平均）。</summary>
-    public string StatsAverageText
-    {
-        get
-        {
-            var total = StatRows.Sum(row => row.Count);
-            if (total <= 0)
-            {
-                return "00:00";
-            }
-
-            var seconds = StatRows.Sum(row => row.Count * (long)ParseDurationSeconds(row.AverageText));
-            return FormatHelper.FormatSeconds(seconds / total);
-        }
-    }
-
-    /// <summary>统计页 KPI：最近完成时间（各行 LastTime 取最大）。</summary>
-    public string StatsLastTime => StatRows
-        .Select(row => row.LastTime)
-        .Where(text => !string.IsNullOrWhiteSpace(text))
-        .OrderByDescending(text => text, StringComparer.Ordinal)
-        .FirstOrDefault() ?? "—";
-
-    private static long ParseDurationSeconds(string text)
-    {
-        var parts = (text ?? string.Empty).Split(':', StringSplitOptions.RemoveEmptyEntries);
-        long seconds = 0;
-        foreach (var part in parts)
-        {
-            if (!long.TryParse(part, out var value))
-            {
-                return 0;
-            }
-
-            seconds = seconds * 60 + value;
-        }
-
-        return seconds;
-    }
 
     public event EventHandler<int>? ShutdownPromptRequested;
     public event EventHandler<string>? StopNoticeRequested;
@@ -2124,6 +2068,7 @@ public sealed class MainViewModel : ObservableObject
             export.AutoExitAfterDone = Config.AutoExitAfterDone;
             export.AutoStartTasks = Config.AutoStartTasks;
             export.EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot;
+            export.EnableLogErrorScreenshot = Config.EnableLogErrorScreenshot;
             export.DeveloperMode = Config.DeveloperMode;
             export.ShowEmbeddedRdpFps = Config.ShowEmbeddedRdpFps;
             export.Window = Config.Window;
@@ -2964,7 +2909,8 @@ public sealed class MainViewModel : ObservableObject
             Config.ShutdownDelaySeconds,
             _logger,
             _statsManager,
-            Config.EnableTimeoutScreenshot);
+            Config.EnableTimeoutScreenshot,
+            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot);
 
         _runner.Logged += OnRunnerLogged;
         _runner.StatusChanged += OnRunnerStatus;
@@ -2973,6 +2919,7 @@ public sealed class MainViewModel : ObservableObject
         _runner.TaskCompleted += OnRunnerTaskCompleted;
         _runner.ElapsedChanged += OnRunnerElapsed;
         _runner.TaskLaunchSucceeded += OnRunnerTaskLaunchSucceeded;
+        _runner.TaskScreenshotSaved += (_, _) => RefreshOpenStatsPage();
         _runner.TaskError += OnRunnerTaskError;
         _runner.ShutdownPrompt += OnRunnerShutdownPrompt;
         _runner.Finished += OnRunnerFinished;
@@ -3514,80 +3461,48 @@ public sealed class MainViewModel : ObservableObject
 
     // ---------------- 统计 ----------------
 
-    /// <summary>
-    /// 汇总各路耗时统计：主控端自己跑的（runtime_stats）以及各会话通道里代理跑完发布的（桥里的 stats.json）。
-    ///
-    /// 以前只读主控端那份目录 —— 可任务大多交给会话通道执行，统计全落在目标账户那边，
-    /// 于是这一页永远空白（见 StatsSourcePlanner 的说明）。
-    /// </summary>
+    private void RefreshOpenStatsPage() => Post(() =>
+    {
+        if (StatsUpdated is not null) RefreshStats();
+    });
+
     public void RefreshStats()
     {
-        var seq = ++_statsRequestSeq;
-        _ = RefreshStatsAsync(seq);
+        var request = ++_statsRequestSeq;
+        _ = RefreshStatsAsync(request, DateTime.Today, Config.Rdp);
     }
 
-    private async Task RefreshStatsAsync(int seq)
+    private async Task RefreshStatsAsync(int request, DateTime today, RdpConfig rdp)
     {
         try
         {
-            // LoadHistory / Collect 都要读盘（本机 + 各通道落点），丢线程池。
-            var rows = await Task.Run(() =>
+            var (timeline, average) = await Task.Run(() =>
             {
-                var list = new List<StatRow>();
-                AddStatRows(list, StatsSourcePlanner.LocalLabel, _statsManager.LoadHistory());
-
-                var sources = StatsSourcePlanner.Plan(Config.Rdp, RdpSessionService.PayloadSlotDirs());
-                foreach (var (label, history) in StatsSourcePlanner.Collect(sources))
-                {
-                    AddStatRows(list, label, history);
-                }
-
-                // 同一个脚本可能在不同通道 / 本机都跑过：先按脚本名排，再按来源排，
-                // 这样同名脚本的几行挨在一起，方便横向比各账户的耗时。
-                list.Sort((a, b) =>
-                {
-                    var byName = string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
-                    return byName != 0
-                        ? byName
-                        : string.Compare(a.Source, b.Source, StringComparison.CurrentCultureIgnoreCase);
-                });
-                return list;
+                var sources = StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs());
+                var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today);
+                var history = _statsManager.LoadHistory().Values
+                    .Concat(StatsSourcePlanner.Collect(sources).SelectMany(source => source.History.Values))
+                    .ToArray();
+                var count = history.Sum(item => (long)item.Count);
+                var averageText = count > 0
+                    ? FormatHelper.FormatSeconds(history.Sum(item => item.TotalSeconds) / count)
+                    : "00:00";
+                return (loadedTimeline, averageText);
             });
-
             _dispatcher.TryEnqueue(() =>
             {
-                if (seq != _statsRequestSeq) return;
-                StatRows.Clear();
-                foreach (var row in rows)
-                {
-                    StatRows.Add(row);
-                }
-                OnPropertyChanged(nameof(StatsEmptyVisibility));
-                OnPropertyChanged(nameof(StatsTotalCount));
+                if (request != _statsRequestSeq) return;
+                StatsRuns = timeline.Runs;
+                StatsPendingErrors = timeline.PendingErrors;
+                StatsThrough = today;
+                StatsAverageText = average;
                 OnPropertyChanged(nameof(StatsAverageText));
-                OnPropertyChanged(nameof(StatsLastTime));
+                StatsUpdated?.Invoke();
             });
         }
         catch (Exception ex)
         {
             AppendLog($"读取统计失败：{ex.Message}");
-        }
-    }
-
-    private static void AddStatRows(
-        List<StatRow> rows, string source, IReadOnlyDictionary<string, RuntimeHistoryItem> history)
-    {
-        foreach (var item in history)
-        {
-            rows.Add(new StatRow
-            {
-                Source = source,
-                Name = item.Key,
-                Count = item.Value.Count,
-                AverageText = FormatHelper.FormatSeconds((long)item.Value.AverageSeconds),
-                LastText = FormatHelper.FormatSeconds(item.Value.LastSeconds),
-                LastTime = item.Value.LastTime,
-            });
         }
     }
 
@@ -5423,7 +5338,7 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client)> _channelMstsc
+    private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client, long ConnectStartedAt)> _channelMstsc
         = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, IMstscaxSurface> _channelMstscax
         = new(StringComparer.OrdinalIgnoreCase);
@@ -5482,6 +5397,7 @@ public sealed class MainViewModel : ObservableObject
                 DisposeCaptureSession(channelId);
                 try { existing.Dispose(); } catch { }
                 _channelMstscax.TryRemove(channelId, out _);
+                _mstscaxTargets.TryRemove(channelId, out _);
             }
             else if (existing.State == MstscaxSurfaceState.Failed)
             {
@@ -5489,6 +5405,7 @@ public sealed class MainViewModel : ObservableObject
                 // 捕获会话钉在旧宿主句柄上，必须一起丢掉，否则重建后仍抓一个已销毁的窗口。
                 DisposeCaptureSession(channelId);
                 _channelMstscax.TryRemove(channelId, out _);
+                _mstscaxTargets.TryRemove(channelId, out _);
                 try { existing.Dispose(); } catch { }
             }
             else
@@ -5568,7 +5485,7 @@ public sealed class MainViewModel : ObservableObject
         int x, int y, int width, int height, bool visible)
     {
         // 纹理模式的宿主是固定位置的隐身顶层窗口：不跟随布局，也不能被隐藏。
-        if (IsMstscaxCaptureMode) return;
+        if (IsMstscaxCaptureMode || _mstscaxFullScreenInput.ContainsKey(channelId)) return;
 
         if (!_channelMstscax.TryGetValue(channelId, out var surface))
         {
@@ -5698,8 +5615,11 @@ public sealed class MainViewModel : ObservableObject
                 return false;
             }
 
+            _mstscaxTargets[channelId] = new(RdpTargets.Normalize(channel.Host), channel.User.Trim(), surface,
+                DateTime.UtcNow.ToFileTimeUtc());
             if (!surface.Connect(AppendLog))
             {
+                _mstscaxTargets.TryRemove(channelId, out _);
                 message = surface.LastError;
                 return false;
             }
@@ -5707,10 +5627,7 @@ public sealed class MainViewModel : ObservableObject
             // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
             // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
             // 一并算上布局强制锁（这一格此刻可能是缩略画面）。
-            if (channel.InputLocked || IsMstscaxLayoutLocked(channelId))
-            {
-                surface.SetInputEnabled(false, AppendLog);
-            }
+            ApplyMstscaxInputGate(channelId);
 
             AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
         }
@@ -5773,6 +5690,7 @@ public sealed class MainViewModel : ObservableObject
         lock (GetChannelMstscaxLock(channelId))
         {
             _channelMstscax.TryRemove(channelId, out surface);
+            _mstscaxTargets.TryRemove(channelId, out _);
         }
 
         surface?.Dispose();
@@ -5962,8 +5880,21 @@ public sealed class MainViewModel : ObservableObject
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = manual || IsMstscaxLayoutLocked(key);
+        var locked = !_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
+    }
+
+    private readonly ConcurrentDictionary<string, byte> _mstscaxFullScreenInput =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool SetMstscaxFullScreenInput(string channelId, bool enabled)
+    {
+        if (enabled) _mstscaxFullScreenInput.TryAdd(channelId, 0);
+        else _mstscaxFullScreenInput.TryRemove(channelId, out _);
+
+        if (ApplyMstscaxInputGate(channelId) is not null) return true;
+        if (enabled) _mstscaxFullScreenInput.TryRemove(channelId, out _);
+        return false;
     }
 
     /// <summary>按通道记的「布局强制锁」意图（缩略画面 = true）。纯内存，不落盘。</summary>
@@ -6061,6 +5992,7 @@ public sealed class MainViewModel : ObservableObject
             {
                 return;
             }
+            _mstscaxTargets.TryRemove(key, out _);
         }
 
         AppendLog($"[mstscax] 断开通道「{SurfaceDisplayName(key)}」的画面会话。");
@@ -6073,9 +6005,10 @@ public sealed class MainViewModel : ObservableObject
     private bool StartChannelMstsc(RdpChannel channel, string host, out string message)
     {
         _channelMstsc.Remove(channel.Id);
+        var connectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         var started = RdpSessionService.Connect(host, out message, out var client,
             channel.DesktopWidth, channel.DesktopHeight, channel.Id, channel.User);
-        RegisterChannelMstsc(channel, host, client);
+        RegisterChannelMstsc(channel, host, client, connectStartedAt);
         return started;
     }
 
@@ -6083,19 +6016,20 @@ public sealed class MainViewModel : ObservableObject
     {
         var channel = ChannelFromSettings();
         _channelMstsc.Remove(channel.Id);
+        var connectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         var started = RdpSessionService.Connect(host, out message, out var client,
             width, height, channel.Id, channel.User);
-        RegisterChannelMstsc(channel, host, client);
+        RegisterChannelMstsc(channel, host, client, connectStartedAt);
         return started;
     }
 
-    private bool RegisterChannelMstsc(RdpChannel channel, string host, MstscClientIdentity? client)
+    private bool RegisterChannelMstsc(RdpChannel channel, string host, MstscClientIdentity? client, long connectStartedAt = 0)
     {
         if (client is { } identity)
         {
             foreach (var id in _channelMstsc.Where(pair => pair.Value.Client == identity).Select(pair => pair.Key).ToArray())
                 _channelMstsc.Remove(id);
-            _channelMstsc[channel.Id] = (RdpTargets.Normalize(host), channel.User, identity);
+            _channelMstsc[channel.Id] = (RdpTargets.Normalize(host), channel.User, identity, connectStartedAt);
             return true;
         }
         return false;
@@ -6259,6 +6193,7 @@ public sealed class MainViewModel : ObservableObject
         public RdpEmbeddedClient? Client { get; set; }
         public Task Teardown { get; set; } = Task.CompletedTask;
         public int ConnectGeneration { get; set; }
+        public long ConnectStartedAt { get; set; }
 
         // 上次连接用的参数 —— 自动重连必须按原样重来：
         // 换了账户会登错人，换了分辨率会让会话尺寸跳变。
@@ -6529,6 +6464,12 @@ public sealed class MainViewModel : ObservableObject
                 AddIfNew(key);
             }
 
+            IEnumerable<string> nativeKeys = UsesMstscaxMode ? _mstscaxTargets.Keys : _channelMstsc.Keys;
+            foreach (var key in nativeKeys)
+            {
+                if (GetConnectedSurfaceTarget(key) is not null) AddIfNew(key);
+            }
+
             return ids;
         }
     }
@@ -6704,6 +6645,7 @@ public sealed class MainViewModel : ObservableObject
         }
         conn.LastHost = normalized;
         conn.User = (targetUser ?? string.Empty).Trim();
+        conn.ConnectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         conn.Width = width;
         conn.Height = height;
         conn.UserDisconnect = false; // 主动连接：解除自动重连抑制
@@ -8521,12 +8463,22 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
+        if (logErrorScreenshot && (gateway is not AgentSessionGateway agentGateway ||
+            agentGateway.Server.Implementation != "rust" ||
+            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.1")))
+        {
+            AppendLog($"[通道：{tag}] 日志报错截图需要 Rust 会话代理 3.2.1 或更新版本，请重新部署代理后重新登录目标账户。");
+            logErrorScreenshot = false;
+        }
+
         var command = new RdpCommand
         {
             Tasks = commandTasks,
             ShutdownAfterDone = Config.ShutdownAfterDone,
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,
+            EnableLogErrorScreenshot = logErrorScreenshot,
             PreWaitDoneForOrder = preWaitOrder,
             // 通知一律由主控端发（见下面的 ApplyChannelTick / ReportSessionCompletion）。
             // 这两个键现在只用来让"目标账户里仍部署着的旧版代理"闭嘴 —— 它的通知在主控端

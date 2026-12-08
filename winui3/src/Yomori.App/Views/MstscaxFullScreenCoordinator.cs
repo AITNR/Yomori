@@ -1,26 +1,15 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Yomori.Models;
 using Microsoft.UI.Windowing;
 using Yomori.Services;
 
 namespace Yomori.Views;
 
 /// <summary>
-/// mstscax 画面的「全屏」编排。
-///
-/// <para><b>为什么不能像 FreeRDP 那样开第二个窗口：</b>mstscax 的宿主必须是主窗口的
-/// <c>WS_CHILD</c> —— 一旦离开主窗口，OLE 就地激活就失败（<c>DoVerb</c> 返
-/// <c>E_UNEXPECTED</c>），控件状态永远停在「连接中」。所以全屏只能是
-/// **主窗口切 FullScreen presenter**，画面宿主随页面布局一起铺满。</para>
-///
-/// <para><b>纪律：</b></para>
-/// <list type="bullet">
-/// <item>全局只允许一个全屏者（<see cref="s_active"/>）：切到另一条通道再点全屏时先收掉前一个；</item>
-/// <item>全屏期间不落盘窗口几何（<see cref="MainWindow.SuppressPlacementPersist"/>），
-///       否则全屏尺寸会被当成正常窗口尺寸写进 config.json，下次启动窗口比屏幕还大；</item>
-/// <item>F11 用 <c>WH_KEYBOARD_LL</c> 接 —— 焦点在原生控件窗口上，XAML 收不到这个键；</item>
-/// <item>页面离开前必须 <see cref="Exit"/>：主窗口不能带着全屏状态被销毁。</item>
-/// </list>
+/// 在独立全屏窗口中托管原生 mstscax 子窗口，并接管前台键盘输入。
 /// </summary>
 internal sealed class MstscaxFullScreenCoordinator : IDisposable
 {
@@ -34,6 +23,12 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
 
     private LowLevelKeyboardHook? _kbdHook;
     private MstscaxOverlayWindow? _overlay;
+    private IMstscaxSurface? _surface;
+    private readonly Dictionary<int, int> _pressedKeys = new();
+    private bool _exitQueued;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     /// <param name="log">写运行日志。</param>
     /// <param name="onStateChanged">全屏状态变化（true = 已进入），页面据此收起 / 恢复周围布局。</param>
@@ -71,7 +66,7 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     /// <param name="hostHwnd">mstscax 的宿主窗口（会被搬进全屏窗口）。</param>
     /// <param name="remoteWidth">远端桌面宽（通道配置的分辨率）。</param>
     /// <param name="remoteHeight">远端桌面高。</param>
-    public bool Enter(IntPtr hostHwnd, int remoteWidth, int remoteHeight)
+    public bool Enter(IntPtr hostHwnd, int remoteWidth, int remoteHeight, IMstscaxSurface? surface = null)
     {
         if (IsFullScreen)
         {
@@ -105,6 +100,9 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         }
 
         _overlay = overlay;
+        _surface = surface;
+        overlay.Deactivated += ReleaseKeys;
+        overlay.CloseRequested += QueueExit;
         _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log);
         _kbdHook.Install();
 
@@ -118,19 +116,19 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     /// <summary>退出全屏：宿主还回主窗口，销毁全屏窗口。主窗口本身没被改过，不用恢复。</summary>
     public void Exit()
     {
-        if (!IsFullScreen)
-        {
-            return;
-        }
+        if (!IsFullScreen) return;
+        IsFullScreen = false;
+        _exitQueued = false;
 
         // 钩子纪律：先摘钩子，再动窗口
         _kbdHook?.Remove();
         _kbdHook = null;
+        ReleaseKeys();
+        _surface = null;
 
         _overlay?.Dispose();
         _overlay = null;
 
-        IsFullScreen = false;
         if (ReferenceEquals(s_active, this))
         {
             s_active = null;
@@ -141,23 +139,40 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         _log("mstscax 画面退出全屏，已交回内嵌显示");
     }
 
-    /// <summary>
-    /// LL 钩子回调（UI 线程）。只吃 F11 —— 其余按键全部放行给原生控件，
-    /// 画面自己就在接收输入，这里不需要转投。
-    /// </summary>
     private bool Intercept(ulong virtualKey, ushort scanCode, bool extended, bool isDown)
     {
-        if (!IsFullScreen || virtualKey != VkF11)
+        if (!IsFullScreen || _overlay is not { } overlay || GetForegroundWindow() != overlay.Hwnd) return false;
+        if (virtualKey == VkF11)
         {
-            return false;
+            if (isDown) QueueExit();
+            return true;
         }
 
-        if (isDown)
-        {
-            Exit();
-        }
+        if (_surface is not { State: MstscaxSurfaceState.Connected, InputEnabled: true } surface) return false;
+        var (code, isExtended) = RdpInputMapper.MapKey(scanCode, extended, virtualKey);
+        if (code == 0) return false;
+        var scan = isExtended ? code | 0xE000 : code;
+        if (!isDown && !_pressedKeys.ContainsKey(scan)) return false;
+        if (!surface.SendKey((int)virtualKey, scan, isDown, 0, _log)) return false;
+        if (isDown) _pressedKeys[scan] = (int)virtualKey;
+        else _pressedKeys.Remove(scan);
 
         return true;
+    }
+
+    private void QueueExit()
+    {
+        if (_exitQueued || _overlay is not { } overlay || App.MainWindow is not { } main) return;
+        _exitQueued = main.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(overlay, _overlay)) Exit();
+        });
+    }
+
+    private void ReleaseKeys()
+    {
+        foreach (var (scan, vk) in _pressedKeys) _surface?.SendKey(vk, scan, false, 0, null);
+        _pressedKeys.Clear();
     }
 
     public void Dispose() => Exit();

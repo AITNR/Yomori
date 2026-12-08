@@ -23,6 +23,8 @@ public sealed class AgentSessionManager : IDisposable
 
     public AgentSessionManager(Action<string> log) => _log = log;
 
+    internal event Action? TimelineArtifactsChanged;
+
     /// <summary>启动时给所有配置完整的通道开户；失败的写日志但不影响界面启动。</summary>
     public void StartListeners(IEnumerable<RdpChannel> channels)
     {
@@ -100,8 +102,16 @@ public sealed class AgentSessionManager : IDisposable
                 $"127.0.0.1:{port}",
                 port,
                 // 统计与截图由主控落盘（决策 10）：代理只管发，落哪儿是主控的事。
-                stats => AgentArtifactSink.SaveStats(bridgeDir, stats, _log),
-                shot => AgentArtifactSink.SaveShot(bridgeDir, shot, _log),
+                stats =>
+                {
+                    AgentArtifactSink.SaveStats(bridgeDir, stats, _log);
+                    if (stats.Runs is { Count: > 0 }) TimelineArtifactsChanged?.Invoke();
+                },
+                shot =>
+                {
+                    if (AgentArtifactSink.SaveShot(bridgeDir, shot, _log) is not null)
+                        TimelineArtifactsChanged?.Invoke();
+                },
                 logProjector);
             _gateways[slug] = gateway;
             return gateway;

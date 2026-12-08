@@ -75,6 +75,8 @@ public sealed partial class MstscaxCaptureView : UserControl
     /// <summary>本视图当前展示的通道（空串 = 未占用）。</summary>
     public string ChannelId => _channelId;
 
+    public event EventHandler? FullScreenToggleRequested;
+
     private static MainViewModel VM => App.ViewModel;
 
     /// <summary>
@@ -86,6 +88,13 @@ public sealed partial class MstscaxCaptureView : UserControl
         if (string.IsNullOrEmpty(channelId))
         {
             Detach();
+            return;
+        }
+
+        if (!MstscaxCaptureWindow.OwnsView(channelId, this))
+        {
+            Detach();
+            ShowStatus("画面正在独立窗口中显示。");
             return;
         }
 
@@ -209,6 +218,10 @@ public sealed partial class MstscaxCaptureView : UserControl
         });
     }
 
+    // 多画面格子显示连接占位时隐藏状态文字，保留状态面板对捕获和 FPS 的原有控制。
+    internal void SetStatusTextVisible(bool visible)
+        => StatusText.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
     private void ShowStatus(string text)
     {
         StatusText.Text = text;
@@ -266,7 +279,7 @@ public sealed partial class MstscaxCaptureView : UserControl
         if (_attached && ReferenceEquals(_session?.BoundPanel, CapturePanel)) HideStatus();
     }
 
-    private void ReleaseRemoteInput()
+    internal void ReleaseRemoteInput()
     {
         var session = _session;
         foreach (var button in _pressedButtons)
@@ -303,10 +316,26 @@ public sealed partial class MstscaxCaptureView : UserControl
         return true;
     }
 
-    private bool InputAllowed => _attached && _session is { IsRunning: true } &&
+    internal bool FullScreenInput { get; set; }
+
+    internal bool InputAllowed => _attached && _session is { IsRunning: true } &&
         ReferenceEquals(_session.BoundPanel, CapturePanel) &&
-        !VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId) &&
+        (FullScreenInput || (!VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId))) &&
         !MstscaxVisibilityGate.IsSuspended;
+
+    internal bool ForwardFullScreenKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
+    {
+        if (!InputAllowed || _session is not { } session) return false;
+        var (mappedScan, mappedExtended) = Yomori.Models.RdpInputMapper.MapKey(scanCode, extended, virtualKey);
+        if (mappedScan == 0) return false;
+        var scan = mappedExtended ? mappedScan | 0xE000 : mappedScan;
+        var vk = (int)virtualKey;
+        if (!down && !_pressedKeys.ContainsKey(scan)) return false;
+        if (!session.SendKey(vk, scan, down, modifiers: 0, down ? VM.AppendLog : null)) return false;
+        if (down) _pressedKeys[scan] = vk;
+        else _pressedKeys.Remove(scan);
+        return true;
+    }
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
     {
@@ -383,6 +412,13 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.F11 && FullScreenToggleRequested is { } toggle)
+        {
+            e.Handled = true;
+            if (!e.KeyStatus.WasKeyDown) toggle(this, EventArgs.Empty);
+            return;
+        }
+
         if (!InputAllowed || _session is null || !TryMapKey(e.Key, out var vk)) return;
         var scan = GetScanCode(e);
         var keyId = scan == 0 ? -vk : scan;

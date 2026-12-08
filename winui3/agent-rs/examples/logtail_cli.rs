@@ -52,6 +52,7 @@ fn main() {
         follow_tail: config["followTail"].as_bool().unwrap_or(false),
         recursive: config["recursive"].as_bool().unwrap_or(false),
         keywords,
+        detect_new_errors: false,
     });
 
     let mut polls: Vec<Value> = Vec::new();

@@ -29,6 +29,7 @@ var tests = new (string Name, Action Run)[]
     ("RdpBridge live-log NDJSON protocol", TestRdpBridgeLiveLogs),
     ("RdpChannelSession isolation and bounded collections", TestRdpChannelSession),
     ("ExternalLogFilter normalization and classification", TestExternalLogFilter),
+    ("External log error screenshot classification and incremental boundary", TestExternalLogErrorScreenshot),
     ("ExternalLogTail incremental, rotation, partial lines and encoding", TestExternalLogTail),
     ("ExternalLogTail large backlog drains in order across polls", TestExternalLogTailLargeBacklog),
     ("ExternalLogTail multi-pattern, recursion and carriage-return progress",
@@ -338,6 +339,55 @@ static void TestExternalLogFilter()
     var bodyOnlyError = ExternalLogFilter.Parse("normal message: error-like text", Array.Empty<string>());
     Equal(ExternalLogLevel.Unknown, bodyOnlyError.Level, "body text does not become a level");
     Assert(ExternalLogFilter.NormalizeLine("a\n\r  b") == "a b", "line breaks and whitespace are normalized");
+}
+
+static void TestExternalLogErrorScreenshot()
+{
+    foreach (var line in new[] { "2026-12-08 09:12:05 [ERR] 连接失败", "09:12:05 | fatal | 网络初始化失败",
+        "Traceback (most recent call last):", "System.IO.IOException: disk full", "\u001b[31m[ERROR]\u001b[0m 失败" })
+    {
+        Assert(ExternalLogFilter.IsScreenshotError(line), $"screenshot error: {line}");
+    }
+    foreach (var line in new[] { "[INFO] 正在读取 ERROR 模块", "[WARN] ValueError: 使用默认值继续",
+        "识别失败，正在重试", "正在清理 [ERR] 日志" })
+    {
+        Assert(!ExternalLogFilter.IsScreenshotError(line), $"skip screenshot: {line}");
+    }
+    long? previous = null;
+    foreach (var second in new[] { 0, 5, 10, 16 })
+    {
+        var now = second * 1000L;
+        Equal(second is 0 or 16, ExternalLogFilter.StartsScreenshotErrorGroup(previous, now), "adjacent error grouping");
+        previous = now;
+    }
+
+    var path = Path.GetTempFileName();
+    try
+    {
+        foreach (var followTail in new[] { false, true })
+        {
+            File.WriteAllText(path, "[ERROR] 历史错误\n历史半行");
+            using var tail = new ExternalLogTail(path, null, ExternalLogEncodings.Utf8, followTail,
+                detectNewErrors: true);
+            File.AppendAllText(path, "[ERROR] 历史续行\n");
+            var lines = tail.Poll(null);
+            if (!followTail) { Assert(lines.Any(line => line.Text.Contains("历史错误")), "history remains visible"); }
+            Assert(!tail.SawNewError, "old bytes and old half-line do not request a screenshot");
+            File.AppendAllText(path, "[ERROR] 本轮半行");
+            tail.Poll(null);
+            Assert(!tail.SawNewError, "incomplete new line is held");
+            File.AppendAllText(path, "\n");
+            tail.Poll(null);
+            Assert(tail.SawNewError, "new completed error requests a screenshot");
+            File.WriteAllText(path, "[ERR] 轮转\n");
+            tail.Poll(null);
+            Assert(tail.SawNewError, "rotation starts a new error baseline");
+            File.AppendAllText(path, "[ERROR] 收尾");
+            Assert(tail.Drain(null).Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
+            Assert(!tail.SawNewError, "final drain does not request a screenshot");
+        }
+    }
+    finally { File.Delete(path); }
 }
 
 static void TestExternalLogTail()

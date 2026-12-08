@@ -124,9 +124,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             ShutdownAfterDone = command.ShutdownAfterDone,
             ShutdownDelaySeconds = command.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = command.EnableTimeoutScreenshot,
+            EnableLogErrorScreenshot = command.EnableLogErrorScreenshot,
             PreWaitDoneForOrder = command.PreWaitDoneForOrder,
             NotifyOnTaskDone = false,
             NotifyOnAllDone = false,
+            IncludeStatsRuns = true,
         };
         foreach (var task in command.Tasks)
         {

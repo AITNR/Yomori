@@ -262,6 +262,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         Cell0.PopOutRequested += OnCellPopOut;
         Cell0.FullScreenRequested += OnCellFullScreen;
+        MstscaxCaptureSurface.FullScreenToggleRequested += (_, _) => ShowMstscaxCaptureWindow(fullScreen: true);
         Cell0.DisconnectRequested += OnCellDisconnect;
         Cell0.ConnectRequested += OnCellConnect;
 
@@ -687,12 +688,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         var fullScreen = _mstscaxFullScreen?.IsFullScreen == true;
         var capture = VM.IsMstscaxCaptureMode;
         MstscaxFullScreenIcon.Glyph = fullScreen ? "\uE73F" : "\uE740";
-        ToolTipService.SetToolTip(MstscaxFullScreenButton, capture
-            ? "纹理模式不支持弹独立全屏窗口：把主窗口最大化即可，画面会等比铺满"
-            : fullScreen
-                ? "退出全屏，回到内嵌显示（也可以按 F11）"
-                : "全屏显示这一路画面（独立窗口，F11 退出）");
-        MstscaxFullScreenButton.IsEnabled = !capture && (fullScreen || state is MstscaxSurfaceState.Connected);
+        ToolTipService.SetToolTip(MstscaxFullScreenButton, fullScreen
+            ? "退出全屏，回到内嵌显示（也可以按 F11）"
+            : "全屏显示这一路画面（独立窗口，F11 退出）");
+        MstscaxFullScreenButton.IsEnabled = fullScreen || state is MstscaxSurfaceState.Connected;
+        MstscaxPopOutButton.Visibility = capture ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxPopOutButton.IsEnabled = capture && state is MstscaxSurfaceState.Connected;
 
         // 状态文字 = 画面（RDP）状态 + 目标机会话代理状态
         var rdpText = state switch
@@ -728,6 +729,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void OnMstscaxFullScreenClicked(object sender, RoutedEventArgs e)
     {
+        if (VM.IsMstscaxCaptureMode)
+        {
+            ShowMstscaxCaptureWindow(fullScreen: true);
+            return;
+        }
+
         if (_mstscaxFullScreen?.IsFullScreen == true)
         {
             _mstscaxFullScreen.Exit();
@@ -751,6 +758,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         // 远端分辨率用通道配置的值（不是屏幕尺寸），全屏窗口按这个比例等比放大
         _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight);
     }
+
+    private void OnMstscaxPopOutClicked(object sender, RoutedEventArgs e)
+        => ShowMstscaxCaptureWindow(fullScreen: false);
+
+    private void ShowMstscaxCaptureWindow(bool fullScreen)
+        => MstscaxCaptureWindow.Show(_channelId, MstscaxCaptureSurface, fullScreen, OnSurfaceRefreshRequested);
 
     private void OnMstscaxMuteClicked(object sender, RoutedEventArgs e)
     {

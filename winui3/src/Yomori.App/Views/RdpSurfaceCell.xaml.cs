@@ -88,7 +88,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         _compactChrome = compact;
         var chrome = compact ? Visibility.Collapsed : Visibility.Visible;
         PopOutButton.Visibility = chrome;
-        LockButton.Visibility = chrome;
+        LockButton.Visibility = ShowFullScreenButton ? Visibility.Visible : chrome;
 
         // 紧凑态会改变状态文字的写法（缩略格只留连接状态，丢掉了「· 代理离线」）。
         // 重排时 SetLayoutInputLocked 先跑、IsPromoteTarget 后跑，不在这里补一笔，
@@ -606,9 +606,14 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// mstscax 模式下刷新顶条：状态文字、按钮可用性、锁定强调色。
     /// FreeRDP 那套 <see cref="UpdateChrome"/> 依赖 <c>RdpEmbeddedClient</c>，这里不能用。
     /// </summary>
-    public void ApplyMstscaxChrome(bool connected, bool locked, string stateText)
+    public void ApplyMstscaxChrome(bool connected, bool locked, string stateText, bool allowNativeFullScreen = false)
     {
         Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
+        if (IsMstscaxCaptureMode)
+        {
+            MstscaxCaptureSurface.SetStatusTextVisible(connected);
+        }
+
         StateText.Text = ComposeStateText(stateText);
 
         // 未连上时必须刷占位文案 —— 不刷就一直是上一次写的旧文案
@@ -628,9 +633,10 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 静音状态在这里补一次：以前这个方法只管锁定，静音图标一直停在初值，
         // 换了页面回来就跟配置对不上。
         ApplyMuteChrome(VM.IsSurfaceMuted(_channelId));
-        // 多画面里不给全屏（会盖掉别的路），也不给弹窗（mstscax 的弹窗=overlay 全屏）
-        FullScreenButton.IsEnabled = false;
-        PopOutButton.IsEnabled = false;
+        FullScreenButton.IsEnabled = connected && (IsMstscaxCaptureMode || allowNativeFullScreen);
+        PopOutButton.IsEnabled = connected && IsMstscaxCaptureMode;
+        PopOutButton.Visibility = IsMstscaxCaptureMode || !_compactChrome
+            ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyLockChrome(locked);
 
@@ -702,11 +708,14 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>占位里的「连接到这条通道」被点击。</summary>
     public event EventHandler<string>? ConnectRequested;
 
-    /// <summary>本格是否显示「全屏」按钮（只有单画面模式才给 —— 多画面下用「弹出窗口」）。</summary>
+    /// <summary>本格是否在画面工具栏显示「全屏」按钮。</summary>
     public bool ShowFullScreenButton
     {
+        get => FullScreenButton.Visibility == Visibility.Visible;
         set => FullScreenButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    internal void EnableExternalFullScreen(bool enabled) => FullScreenButton.IsEnabled = enabled;
 
     /// <summary>全屏状态变化（切图标 + tooltip）。</summary>
     public void SetFullScreenActive(bool active)

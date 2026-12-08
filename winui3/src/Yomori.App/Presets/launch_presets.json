@@ -320,11 +320,11 @@
         {
           "id": "main",
           "name": "完整运行",
-          "args": "main -e",
+          "args": "main --non-interactive --after-finish None",
           "primary": true,
           "timeoutMinutes": 240,
           "summary": "按设置只跑已启用且已刷新的内容（日常 + 周常 + 体力）",
-          "precondition": "游戏须 1920×1080 窗口或全屏；-e 只在正常完成时退出，失败会停在界面",
+          "precondition": "游戏须 1920×1080 窗口或全屏",
           "monitor": {
             "kind": "process",
             "keywords": [
@@ -335,7 +335,7 @@
         {
           "id": "routine",
           "name": "日常",
-          "args": "routine -e",
+          "args": "routine --non-interactive --after-finish None",
           "timeoutMinutes": 180,
           "summary": "忽略刷新状态，跑一遍日常组",
           "monitor": {
@@ -348,7 +348,7 @@
         {
           "id": "daily",
           "name": "每日实训",
-          "args": "daily -e",
+          "args": "daily --non-interactive --after-finish None",
           "timeoutMinutes": 90,
           "summary": "只做每日实训",
           "monitor": {
@@ -361,7 +361,7 @@
         {
           "id": "power",
           "name": "清体力",
-          "args": "power -e",
+          "args": "power --non-interactive --after-finish None",
           "timeoutMinutes": 90,
           "summary": "按副本设置自动消耗开拓力",
           "monitor": {
@@ -374,7 +374,7 @@
         {
           "id": "currencywars",
           "name": "货币战争",
-          "args": "currencywars -e",
+          "args": "currencywars --non-interactive --after-finish None",
           "timeoutMinutes": 120,
           "summary": "跑一次货币战争",
           "monitor": {
@@ -387,7 +387,7 @@
         {
           "id": "fight",
           "name": "锄大地",
-          "args": "fight -e",
+          "args": "fight --non-interactive --after-finish None",
           "timeoutMinutes": 180,
           "summary": "调用 Fhoe-Rail 跑图（耗时不定）",
           "precondition": "需先开好锚点、清掉会干扰传送的任务",
@@ -401,7 +401,7 @@
         {
           "id": "universe",
           "name": "模拟宇宙",
-          "args": "universe -e",
+          "args": "universe --non-interactive --after-finish None",
           "timeoutMinutes": 240,
           "summary": "调用 Auto_Simulated_Universe（该项目已停止维护）",
           "monitor": {
@@ -414,7 +414,7 @@
         {
           "id": "help",
           "name": "列出所有可用任务名",
-          "args": "-l",
+          "args": "--list",
           "timeoutMinutes": 1,
           "summary": "打印当前版本支持的任务名清单"
         }
@@ -422,7 +422,7 @@
       "manualHint": "其它任务名：forgottenhall 混沌回忆 / purefiction 虚构叙事 / apocalyptic 末日幻影 / redemption 兑换码 / game 仅启动游戏",
       "log": {
         "dirs": [
-          "logs"
+          "userdata\\logs"
         ],
         "pattern": "20??-??-??.log",
         "encoding": "auto",

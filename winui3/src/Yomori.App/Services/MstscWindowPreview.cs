@@ -55,6 +55,23 @@ internal sealed class MstscWindowPreview : IDisposable
         SetForegroundWindow(window);
     }
 
+    internal static bool EnterFullScreen(nint window)
+    {
+        if (window == 0) return false;
+        if (IsIconic(window)) NativeMethods.ShowWindow(window, 9); // SW_RESTORE
+        if (!SetForegroundWindow(window) || GetForegroundWindow() != window) return false;
+
+        // Windows Remote Desktop handles Ctrl+Alt+Break in the existing connection.
+        if ((GetWindowLongW(window, -16) & 0x00C00000) == 0) return true; // already borderless
+        NativeMethods.keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        NativeMethods.keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        NativeMethods.keybd_event(0x03, 0, 0, UIntPtr.Zero);
+        NativeMethods.keybd_event(0x03, 0, 2, UIntPtr.Zero);
+        NativeMethods.keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        NativeMethods.keybd_event(0x11, 0, 2, UIntPtr.Zero);
+        return true;
+    }
+
     internal bool Update(nint destination, nint source, double x, double y, double width, double height)
     {
         if (!CanDisplay(destination) || !CanDisplay(source) || !IsWindowEnabled(source)
@@ -122,4 +139,6 @@ internal sealed class MstscWindowPreview : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint hwnd, StringBuilder name, int count);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(nint hwnd, int command);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern int GetWindowLongW(nint hwnd, int index);
 }

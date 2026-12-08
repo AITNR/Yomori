@@ -202,6 +202,20 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip Title="日志报错时截图" Body="任务启用外部实时日志后，检测到本轮新写入的错误时尝试保存桌面截图。同一组连续报错只拍一次。" />
+                                    </StackPanel>
+                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="空闲自动回收内存" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                         <yc:HelpTip Title="工作集内存整理" Body="连接建立并进入空闲后释放一次性冷页，降低任务管理器中的常驻物理内存占用。" />
                                     </StackPanel>

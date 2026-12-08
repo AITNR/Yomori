@@ -1116,10 +1116,10 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         return _captureInputHwnd != IntPtr.Zero ? _captureInputHwnd : _controlHwnd;
     }
 
-    /// <summary>通过 ActiveX 的 SendKeys 接口转发物理键（纹理模式专用）。</summary>
+    /// <summary>通过 ActiveX 的 SendKeys 接口转发物理键。</summary>
     public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
     {
-        if (!IsCapturePresentation || _state != MstscaxSurfaceState.Connected || _ocx is null ||
+        if (_state != MstscaxSurfaceState.Connected || _ocx is null ||
             virtualKey is <= 0 or > 255 || (!InputEnabled && down)) return false;
 
         // IPC 的扫描码用 0xE0 前缀携带物理扩展键标志。缺少扫描码时用 MAPVK_VK_TO_VSC_EX。

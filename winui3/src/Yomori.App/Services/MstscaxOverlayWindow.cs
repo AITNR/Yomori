@@ -64,6 +64,9 @@ internal sealed class MstscaxOverlayWindow : IDisposable
 
     public IntPtr Hwnd => _hwnd;
 
+    public event Action? Deactivated;
+    public event Action? CloseRequested;
+
     public bool IsVisible => _hwnd != IntPtr.Zero;
 
     /// <summary>宿主当前被搬进 overlay 的目标尺寸（等比后的物理像素）。</summary>
@@ -146,13 +149,17 @@ internal sealed class MstscaxOverlayWindow : IDisposable
         _hostHwnd = hostHwnd;
         _originalParent = GetParent(hostHwnd);
         _originalStyle = GetWindowLongPtrW(hostHwnd, GwlStyle).ToInt64();
+        if (_originalParent == IntPtr.Zero || SetParent(hostHwnd, _hwnd) == IntPtr.Zero)
+        {
+            _log($"[overlay] 无法迁移画面宿主，错误 {Marshal.GetLastWin32Error()}。");
+            return false;
+        }
         _hostReparented = true;
 
         // reparent 到 overlay：窗口样式必须同时改成 WS_CHILD，否则不参与父窗口的布局与裁剪
-        SetParent(hostHwnd, _hwnd);
         SetWindowLongPtrW(hostHwnd, GwlStyle, (IntPtr)((_originalStyle & ~(long)WsPopup) | WsChild | WsVisible));
-        SetWindowPos(hostHwnd, IntPtr.Zero, targetX, targetY, targetWidth, targetHeight,
-            SwpNoZOrder | SwpNoActivate | SwpFrameChanged | SwpShowWindow);
+        if (!SetWindowPos(hostHwnd, IntPtr.Zero, targetX, targetY, targetWidth, targetHeight,
+                SwpNoZOrder | SwpNoActivate | SwpFrameChanged | SwpShowWindow)) return false;
 
         TargetWidth = targetWidth;
         TargetHeight = targetHeight;
@@ -238,23 +245,26 @@ internal sealed class MstscaxOverlayWindow : IDisposable
         return true;
     }
 
-    private IntPtr OnMessage(int msg, IntPtr wParam, IntPtr lParam)
+    private IntPtr OnMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
+        const int WmActivate = 0x0006;
         const int WmDestroy = 0x0002;
         const int WmClose = 0x0010;
 
         if (msg == WmClose)
         {
-            // Alt+F4 之类的关闭请求不销毁窗口：全屏层由我们的退出逻辑统一收
+            CloseRequested?.Invoke();
             return IntPtr.Zero;
         }
+
+        if (msg == WmActivate && (wParam.ToInt64() & 0xffff) == 0) Deactivated?.Invoke();
 
         if (msg == WmDestroy)
         {
             _hwnd = IntPtr.Zero;
         }
 
-        return DefWindowProcW(_hwnd, msg, wParam, lParam);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     public void Dispose()
@@ -314,7 +324,7 @@ internal sealed class MstscaxOverlayWindow : IDisposable
             var self = GetWindowLongPtrW(hwnd, GwlpUserData);
             if (self != IntPtr.Zero && GCHandle.FromIntPtr(self).Target is MstscaxOverlayWindow instance)
             {
-                return instance.OnMessage(msg, wParam, lParam);
+                return instance.OnMessage(hwnd, msg, wParam, lParam);
             }
         }
         catch
@@ -348,7 +358,7 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetParent(IntPtr child, IntPtr newParent);
 
     [DllImport("user32.dll")]

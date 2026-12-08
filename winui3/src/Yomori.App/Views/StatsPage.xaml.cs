@@ -1,8 +1,15 @@
-// -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Storage;
+using Windows.UI;
+using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
@@ -11,40 +18,309 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage : Page
 {
-    /// <summary>刷新反馈 2s 自动收起（字段持有防 GC）。</summary>
+    public MainViewModel VM => App.ViewModel;
+
+    private RuntimeStatsRun[] _filteredRuns = Array.Empty<RuntimeStatsRun>();
+    private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
+    private ILookup<DateTime, RuntimeStatsPendingError> _pendingErrorsByDay = Array.Empty<RuntimeStatsPendingError>().ToLookup(item => item.Error.Time.Date);
+    private DateTime _selectedDate = DateTime.Today;
+    private const string AllSources = "全部";
+    private const double PlotHeight = 104;
+
+    private readonly List<(Border Line, TextBlock Label)> _trendTicks = new();
+    private readonly Dictionary<DateTime, Button> _trendButtons = new();
+    private double _trendMaxSeconds;
     private DispatcherQueueTimer? _refreshStatusTimer;
+    private bool _active;
+    private bool _updatingSources;
+    private bool _manualRefresh;
+    private bool _showingErrorScreenshot;
 
     public StatsPage()
     {
         InitializeComponent();
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_active) return;
+        _active = true;
+        VM.StatsUpdated += OnStatsUpdated;
+        OnStatsUpdated();
         VM.RefreshStats();
     }
 
-    public MainViewModel VM => App.ViewModel;
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        EndTimelinePan();
+        VM.StatsUpdated -= OnStatsUpdated;
+        _active = false;
+        _manualRefresh = false;
+        _refreshStatusTimer?.Stop();
+        RefreshStatusText.Visibility = Visibility.Collapsed;
+    }
 
     private void OnRefresh(object sender, RoutedEventArgs e)
     {
+        _manualRefresh = true;
         VM.RefreshStats();
-        _refreshStatusTimer?.Stop();
+    }
+
+    private void OnStatsUpdated()
+    {
+        var first = VM.StatsThrough.AddDays(1 - RuntimeStatsTimeline.TrendDays);
+        if (_selectedDate < first || _selectedDate > VM.StatsThrough) _selectedDate = VM.StatsThrough;
+
+        var selected = SourcePicker.SelectedItem as string;
+        var sources = VM.StatsRuns.Select(run => run.Source).Concat(VM.StatsPendingErrors.Select(item => item.Source))
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(source => source, StringComparer.CurrentCulture).Prepend(AllSources).ToArray();
+        _updatingSources = true;
+        SourcePicker.ItemsSource = sources;
+        SourcePicker.SelectedIndex = Math.Max(0, Array.IndexOf(sources, selected));
+        _updatingSources = false;
+        RenderHistory();
+
+        if (!_manualRefresh) return;
+        _manualRefresh = false;
         RefreshStatusText.Text = $"更新于 {DateTime.Now:HH:mm:ss}";
         RefreshStatusText.Visibility = Visibility.Visible;
+        _refreshStatusTimer?.Stop();
         _refreshStatusTimer = DispatcherQueue.CreateTimer();
         _refreshStatusTimer.Interval = TimeSpan.FromSeconds(2);
         _refreshStatusTimer.IsRepeating = false;
-        _refreshStatusTimer.Tick += (timer, _) =>
-        {
-            timer.Stop();
-            RefreshStatusText.Visibility = Visibility.Collapsed;
-        };
+        _refreshStatusTimer.Tick += (_, _) => RefreshStatusText.Visibility = Visibility.Collapsed;
         _refreshStatusTimer.Start();
+    }
+
+    private void OnSourceChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_active && !_updatingSources) RenderHistory();
+    }
+
+    private void OnThemeChanged(FrameworkElement sender, object args)
+    {
+        if (_active) RenderHistory();
+    }
+
+    private void OnToday(object sender, RoutedEventArgs e)
+    {
+        _selectedDate = DateTime.Today;
+        if (_selectedDate != VM.StatsThrough)
+        {
+            VM.RefreshStats();
+            return;
+        }
+        UpdateSelectedDate();
+    }
+
+    private void OnDateClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: DateTime date }) return;
+        _selectedDate = date;
+        UpdateSelectedDate();
+    }
+
+    private async System.Threading.Tasks.Task ShowTimelineErrorAsync(RuntimeStatsError error)
+    {
+        if (_showingErrorScreenshot || XamlRoot is not { } root) return;
+
+        _showingErrorScreenshot = true;
+        try
+        {
+            FrameworkElement content = new TextBlock { Text = "这次异常没有保存截图。", TextWrapping = TextWrapping.Wrap };
+            if (error.ScreenshotPath is { } path)
+            {
+                try
+                {
+                    var file = await StorageFile.GetFileFromPathAsync(path);
+                    using var stream = await file.OpenReadAsync();
+                    var bitmap = new BitmapImage();
+                    await bitmap.SetSourceAsync(stream);
+                    content = new Image
+                    {
+                        Source = bitmap,
+                        Width = Math.Max(160, root.Size.Width - 120),
+                        MaxHeight = Math.Max(120, root.Size.Height - 170),
+                        Stretch = Stretch.Uniform,
+                    };
+                    AutomationProperties.SetName(content, error.PreviewLabel);
+                }
+                catch (Exception ex)
+                {
+                    VM.AppendLog($"无法打开错误截图：{ex.Message}");
+                    content = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
+                }
+            }
+
+            if (!_active || !ReferenceEquals(XamlRoot, root)) return;
+            var dialog = new ContentDialog
+            {
+                Title = $"{error.TimeText} · {error.Label}",
+                Content = content,
+                XamlRoot = root,
+                CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
+            await DialogHelper.ShowAsync(dialog);
+        }
+        finally
+        {
+            _showingErrorScreenshot = false;
+        }
+    }
+
+    private void RenderHistory()
+    {
+        var source = SourcePicker.SelectedItem as string;
+        var runs = VM.StatsRuns.Where(run => source is null || SourcePicker.SelectedIndex == 0 || run.Source == source).ToArray();
+        _filteredRuns = runs;
+        _runsByDay = runs.ToLookup(run => run.CompletedAt.Date);
+        _pendingErrorsByDay = VM.StatsPendingErrors
+            .Where(item => source is null || SourcePicker.SelectedIndex == 0 || item.Source == source)
+            .ToLookup(item => item.Error.Time.Date);
+        var total = runs.Sum(run => run.Seconds);
+        CountText.Text = $"{runs.Length:N0} 次";
+        AverageText.Text = runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length);
+        TotalText.Text = FormatHelper.FormatSeconds(total);
+
+        var today = VM.StatsThrough;
+        var first = today.AddDays(1 - RuntimeStatsTimeline.TrendDays);
+        PeriodText.Text = $"近 60 天 · {first:yyyy/MM/dd} – {today:MM/dd}";
+        RenderTrend(first);
+        UpdateSelectedDate();
+    }
+
+    private long SecondsOn(DateTime date) => _runsByDay[date].Sum(run => run.Seconds);
+
+    private string DescribeDate(DateTime date)
+    {
+        var count = _runsByDay[date].Count();
+        return count == 0 ? $"{date:MM/dd} · 暂无执行记录"
+            : $"{date:MM/dd} · {count} 次 · 累计 {FormatHelper.FormatSeconds(SecondsOn(date))}";
+    }
+
+    private Button CreateDateButton(DateTime date)
+    {
+        var label = DescribeDate(date);
+        var button = new Button
+        {
+            Tag = date,
+            Style = (Style)Resources["StatsDateButtonStyle"],
+            CornerRadius = new CornerRadius(4),
+        };
+        button.Click += OnDateClick;
+        AutomationProperties.SetName(button, $"{date:yyyy} 年 {label}");
+        ToolTipService.SetToolTip(button, label);
+        return button;
+    }
+
+    private void RenderTrend(DateTime first)
+    {
+        TrendPlot.Children.Clear();
+        TrendPlot.ColumnDefinitions.Clear();
+        _trendButtons.Clear();
+        _trendTicks.Clear();
+        TrendPlot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(35) });
+        var days = Enumerable.Range(0, RuntimeStatsTimeline.TrendDays).Select(offset => first.AddDays(offset)).ToArray();
+        foreach (var _ in days) TrendPlot.ColumnDefinitions.Add(new ColumnDefinition());
+        _trendMaxSeconds = Math.Max(3600, Math.Ceiling(days.Max(SecondsOn) / 3600.0) * 3600);
+        var gridBrush = ActualTheme == ElementTheme.Dark ? Rgb(67, 75, 91) : Rgb(218, 225, 237);
+        var textBrush = ActualTheme == ElementTheme.Dark ? Rgb(166, 176, 194) : Rgb(82, 96, 117);
+        for (var tick = 0; tick < 3; tick++)
+        {
+            var line = new Border
+            {
+                Background = gridBrush,
+                Height = 1,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false,
+            };
+            Grid.SetColumn(line, 1);
+            Grid.SetColumnSpan(line, days.Length);
+            TrendPlot.Children.Add(line);
+            var label = new TextBlock
+            {
+                Text = $"{(_trendMaxSeconds / 3600) * (2 - tick) / 2:0.#}h",
+                FontSize = 10,
+                Foreground = textBrush,
+                VerticalAlignment = VerticalAlignment.Top,
+                TextAlignment = TextAlignment.Right,
+            };
+            TrendPlot.Children.Add(label);
+            _trendTicks.Add((line, label));
+        }
+
+        for (var index = 0; index < days.Length; index++)
+        {
+            var date = days[index];
+            var button = CreateDateButton(date);
+            button.Content = new Border
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0.5, 0, 0.5, 0),
+                CornerRadius = new CornerRadius(2, 2, 0, 0),
+                IsHitTestVisible = false,
+            };
+            Grid.SetColumn(button, index + 1);
+            TrendPlot.Children.Add(button);
+            _trendButtons.Add(date, button);
+        }
+        TrendFirst.Text = $"{days[0]:MM/dd}";
+        TrendMiddle.Text = $"{days[days.Length / 2]:MM/dd}";
+        TrendLast.Text = $"{days[^1]:MM/dd}";
+        UpdateTrendGeometry(TrendPlot.ActualHeight > 0 ? TrendPlot.ActualHeight : PlotHeight);
+    }
+
+    private void OnTrendPlotSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Height != e.PreviousSize.Height) UpdateTrendGeometry(e.NewSize.Height);
+    }
+
+    private void UpdateTrendGeometry(double height)
+    {
+        if (height < 1) return;
+
+        for (var tick = 0; tick < _trendTicks.Count; tick++)
+        {
+            var (line, label) = _trendTicks[tick];
+            var top = tick * (height - 1) / 2;
+            line.Margin = new Thickness(0, top, 0, 0);
+            label.Margin = new Thickness(0, Math.Clamp(top - 7, 0, Math.Max(0, height - 15)), 4, 0);
+        }
+        foreach (var (date, button) in _trendButtons)
+        {
+            ((Border)button.Content).Height = Math.Clamp(height * SecondsOn(date) / _trendMaxSeconds, 1, height);
+        }
+    }
+
+    private void UpdateSelectedDate()
+    {
+        UpdateTrendSelection();
+        RenderTimeline();
+    }
+    private static SolidColorBrush Rgb(byte red, byte green, byte blue, byte alpha = 255) =>
+        new(Color.FromArgb(alpha, red, green, blue));
+
+    private void UpdateTrendSelection()
+    {
+        var dark = ActualTheme == ElementTheme.Dark;
+        var accent = dark ? Rgb(79, 140, 255) : Rgb(37, 99, 235);
+        var tint = dark ? Rgb(79, 140, 255, 52) : Rgb(37, 99, 235, 36);
+        var transparent = Rgb(0, 0, 0, 0);
+        var barBrush = dark ? Rgb(64, 113, 209) : Rgb(130, 170, 241);
+        var empty = dark ? Rgb(67, 75, 91) : Rgb(218, 225, 237);
+        foreach (var (date, button) in _trendButtons)
+        {
+            var selected = date == _selectedDate;
+            button.Background = selected ? tint : transparent;
+            ((Border)button.Content).Background = selected ? accent : _runsByDay.Contains(date) ? barBrush : empty;
+        }
+        TrendSelectedText.Text = DescribeDate(_selectedDate);
     }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 
-    /// <summary>
-    /// 打开桥目录根：会话通道的统计快照（stats.json）就落在各账户子目录里，
-    /// 本机那份 runtime_stats 是空的时，排障要来这里看。
-    /// </summary>
-    private void OnOpenBridgeFolder(object sender, RoutedEventArgs e) =>
-        VM.OpenDirectory(RdpChannelPaths.BridgeRoot());
+    private void OnOpenBridgeFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(RdpChannelPaths.BridgeRoot());
 }

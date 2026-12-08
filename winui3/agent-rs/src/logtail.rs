@@ -62,6 +62,7 @@ pub struct Line {
     pub text: String,
     pub level: Level,
     pub keyword_hit: bool,
+    pub new_error: bool,
 }
 
 pub struct TailConfig {
@@ -73,6 +74,7 @@ pub struct TailConfig {
     pub follow_tail: bool,
     pub recursive: bool,
     pub keywords: Vec<String>,
+    pub detect_new_errors: bool,
 }
 
 impl Default for TailConfig {
@@ -84,6 +86,7 @@ impl Default for TailConfig {
             follow_tail: DEFAULT_FOLLOW_TAIL,
             recursive: false,
             keywords: Vec::new(),
+            detect_new_errors: false,
         }
     }
 }
@@ -91,6 +94,10 @@ impl Default for TailConfig {
 struct Cursor {
     offset: u64,
     creation: u64,
+    error_baseline: u64,
+    pending_start: u64,
+    progress_start: u64,
+    discarded_bytes: u64,
     anchor: Vec<u8>,
     pending: Vec<u8>,
     discard_probe: Vec<u8>,
@@ -106,6 +113,10 @@ impl Cursor {
         Self {
             offset: 0,
             creation,
+            error_baseline: 0,
+            pending_start: 0,
+            progress_start: 0,
+            discarded_bytes: 0,
             anchor: Vec::new(),
             pending: Vec::new(),
             discard_probe: Vec::new(),
@@ -134,6 +145,7 @@ impl Cursor {
 struct Ctx<'a> {
     encoding: EncodingMode,
     keywords: &'a [String],
+    error_watch_start: Option<u64>,
 }
 
 pub struct LogTail {
@@ -147,6 +159,7 @@ pub struct LogTail {
     note: String,
     last_error: String,
     current_file: Option<String>,
+    error_watch_start: Option<u64>,
 }
 
 impl LogTail {
@@ -162,6 +175,11 @@ impl LogTail {
             note: String::new(),
             last_error: String::new(),
             current_file: None,
+            error_watch_start: config.detect_new_errors.then(|| {
+                let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                116_444_736_000_000_000 + (elapsed.as_nanos() / 100) as u64
+            }),
         };
 
         // 构造时建立 baseline：跟尾模式从当前文件末尾开始，只关心本次运行新写的行。
@@ -173,8 +191,18 @@ impl LogTail {
                 };
                 let mut cursor = Cursor::new(meta.creation);
                 cursor.offset = if config.follow_tail { meta.length } else { 0 };
+                cursor.pending_start = cursor.offset;
                 cursor.anchor = read_anchor(&file, cursor.offset);
                 detect_existing_bom(&file, &mut cursor);
+                if tail.error_watch_start.is_some() {
+                    cursor.error_baseline = meta.length;
+                    let width = cursor.width();
+                    let anchor = &cursor.anchor;
+                    if cursor.offset > 0 && cursor.offset != find_bom(anchor).0 as u64 &&
+                        (anchor.len() < width || !is_line_feed(anchor, anchor.len() - width, width, cursor.big_endian())) {
+                        cursor.error_baseline += 1;
+                    }
+                }
                 tail.files.push((file, cursor));
             }
         }
@@ -287,7 +315,8 @@ impl LogTail {
         order.retain(|path| seen.insert(path.to_ascii_lowercase()));
 
         let mut files = std::mem::take(&mut self.files);
-        let ctx = Ctx { encoding: self.encoding, keywords: &self.keywords };
+        let ctx = Ctx { encoding: self.encoding, keywords: &self.keywords,
+            error_watch_start: if final_pass { None } else { self.error_watch_start } };
         let mut bytes_remaining = MAX_READ_BYTES_PER_POLL;
 
         for path in order {
@@ -382,7 +411,11 @@ fn read_file(
     let index = match files.iter().position(|(tracked, _)| tracked.eq_ignore_ascii_case(path)) {
         Some(index) => index,
         None => {
-            files.push((path.to_string(), Cursor::new(meta.creation)));
+            let mut cursor = Cursor::new(meta.creation);
+            if ctx.error_watch_start.is_some_and(|start| meta.creation <= start) {
+                cursor.error_baseline = meta.length;
+            }
+            files.push((path.to_string(), cursor));
             files.len() - 1
         }
     };
@@ -489,6 +522,7 @@ fn extract_lines(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>, fina
         cursor.header_checked = true;
         if bom_length > 0 {
             cursor.pending.drain(0..bom_length);
+            cursor.pending_start += bom_length as u64;
         }
     }
 
@@ -528,6 +562,7 @@ fn extract_lines(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>, fina
 
             // 孤立的 \r：进度刷新，整段覆盖进 Progress，不直接产出。
             cursor.progress.clear();
+            cursor.progress_start = cursor.pending_start + start as u64;
             if i > start {
                 cursor.progress.extend_from_slice(&cursor.pending[start..i]);
             }
@@ -541,6 +576,7 @@ fn extract_lines(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>, fina
 
     if start > 0 {
         cursor.pending.drain(0..start);
+        cursor.pending_start += start as u64;
     }
 
     // 达到批次行数上限时保留完整尾行给下一轮，不能把它们合并成一行。
@@ -549,7 +585,7 @@ fn extract_lines(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>, fina
             // 收尾时还有半行：它同样覆盖了之前那一段进度，直接发它。
             cursor.progress.clear();
             let bytes = cursor.pending.clone();
-            add_line(cursor, &bytes, result, ctx, false);
+            add_line(cursor, &bytes, result, ctx, false, cursor.pending_start);
             cursor.pending.clear();
         } else {
             flush_progress(cursor, result, ctx);
@@ -565,7 +601,7 @@ fn emit_segment(cursor: &mut Cursor, start: usize, count: usize, result: &mut Ve
     if count > 0 {
         cursor.progress.clear();
         let bytes = cursor.pending[start..start + count].to_vec();
-        add_line(cursor, &bytes, result, ctx, false);
+        add_line(cursor, &bytes, result, ctx, false, cursor.pending_start + start as u64);
         return;
     }
 
@@ -579,12 +615,13 @@ fn flush_progress(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>) {
         return;
     }
     let bytes = cursor.progress.clone();
-    add_line(cursor, &bytes, result, ctx, false);
+    add_line(cursor, &bytes, result, ctx, false, cursor.progress_start);
     cursor.progress.clear();
 }
 
 fn consume_discarded_byte(cursor: &mut Cursor, value: u8, result: &mut Vec<Line>, ctx: Ctx<'_>) {
     let width = cursor.width();
+    cursor.discarded_bytes += 1;
     cursor.discard_probe.push(value);
     if cursor.discard_probe.len() < width {
         return;
@@ -595,7 +632,9 @@ fn consume_discarded_byte(cursor: &mut Cursor, value: u8, result: &mut Vec<Line>
         || is_carriage_return(&cursor.discard_probe, 0, width, big_endian)
     {
         let bytes = cursor.pending.clone();
-        add_line(cursor, &bytes, result, ctx, true);
+        add_line(cursor, &bytes, result, ctx, true, cursor.pending_start);
+        cursor.pending_start += bytes.len() as u64 + cursor.discarded_bytes;
+        cursor.discarded_bytes = 0;
         cursor.pending.clear();
         cursor.discarding_oversize = false;
     }
@@ -606,7 +645,7 @@ fn consume_discarded_byte(cursor: &mut Cursor, value: u8, result: &mut Vec<Line>
 fn flush_final(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>) {
     if cursor.discarding_oversize {
         let bytes = cursor.pending.clone();
-        add_line(cursor, &bytes, result, ctx, true);
+        add_line(cursor, &bytes, result, ctx, true, cursor.pending_start);
         cursor.pending.clear();
         cursor.discard_probe.clear();
         cursor.discarding_oversize = false;
@@ -616,7 +655,8 @@ fn flush_final(cursor: &mut Cursor, result: &mut Vec<Line>, ctx: Ctx<'_>) {
     extract_lines(cursor, result, ctx, true);
 }
 
-fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>, was_truncated: bool) {
+fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>,
+    was_truncated: bool, line_start: u64) {
     let decoded = decode(bytes, cursor.bom, ctx.encoding);
     let raw = decoded.trim_end_matches('\r');
     let mut text = text::normalize_line(raw);
@@ -629,7 +669,9 @@ fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>,
 
     let level = text::classify(&text);
     let keyword_hit = text::matches_keyword(&text, ctx.keywords);
-    result.push(Line { text, level, keyword_hit });
+    let new_error = ctx.error_watch_start.is_some() && line_start >= cursor.error_baseline
+        && text::is_screenshot_error(raw);
+    result.push(Line { text, level, keyword_hit, new_error });
 }
 
 // ---------------- 编码 ----------------
@@ -837,6 +879,41 @@ mod tests {
             follow_tail: false,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn screenshot_error_baseline_excludes_history_partial_lines_and_final_drain() {
+        use std::io::Write;
+        let dir = temp_dir("yomori-tail-screenshot-errors");
+        let path = dir.join("run.log");
+        let append = |value: &str| {
+            std::fs::OpenOptions::new().append(true).open(&path).unwrap()
+                .write_all(value.as_bytes()).unwrap();
+        };
+        for follow_tail in [false, true] {
+            std::fs::write(&path, "[ERROR] 历史错误\n历史半行").unwrap();
+            let mut tail = LogTail::new(TailConfig {
+                root: path.to_string_lossy().to_string(),
+                follow_tail,
+                detect_new_errors: true,
+                ..Default::default()
+            });
+            append("[ERROR] 历史续行\n");
+            let lines = tail.poll();
+            assert!(follow_tail || lines.iter().any(|line| line.text.contains("历史错误")));
+            assert!(lines.iter().all(|line| !line.new_error));
+            append("[ERROR] 本轮半行");
+            assert!(tail.poll().iter().all(|line| !line.new_error));
+            append("\n");
+            assert_eq!(tail.poll().iter().filter(|line| line.new_error).count(), 1);
+            std::fs::write(&path, "[ERR] 轮转\n").unwrap();
+            assert_eq!(tail.poll().iter().filter(|line| line.new_error).count(), 1);
+            append("[ERROR] 收尾");
+            let lines = tail.drain();
+            assert!(lines.iter().any(|line| line.text.contains("收尾")));
+            assert!(lines.iter().all(|line| !line.new_error));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
