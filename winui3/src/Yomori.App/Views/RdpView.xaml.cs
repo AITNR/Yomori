@@ -1012,7 +1012,11 @@ namespace Yomori.Views
             // 预热期未通过或未就绪时返回 UseRdp，自然回落下方原生 RDP 帧渲染，消除首次连接黑屏。
             if (client.DirectBridge is DirectGpuBridge gpuBridge)
             {
-                if (_renderer is null && !_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && gpuBridge.Width > 0 && gpuBridge.Height > 0)
+                if (RdpD3DRenderer.ShouldUseSoftware)
+                {
+                    gpuBridge.NotifySoftwareRenderBlocked();
+                }
+                else if (_renderer is null && !_d3dFailed && gpuBridge.Width > 0 && gpuBridge.Height > 0)
                 {
                     EnsureRendererOnUi(gpuBridge.Width, gpuBridge.Height);
                 }

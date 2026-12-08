@@ -217,6 +217,16 @@ public sealed class DirectGpuBridge : IDisposable
         }
     }
 
+    internal void NotifySoftwareRenderBlocked()
+    {
+        if (_disposed != 0 || Volatile.Read(ref _fatal))
+        {
+            return;
+        }
+        Volatile.Write(ref _fatal, true);
+        _log?.Invoke("[direct-gpu] 显存直传不可用：当前处于软渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存。请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（自动）。");
+    }
+
     /// <summary>
     /// 在 UI 线程确保当前 RdpD3DRenderer 已绑定到跨会话共享显存纹理并启动/换绑副会话推流。
     /// 首次看到 FreeRDP 的画面后延迟启动 WGC，给副会话从锁屏切到桌面留出时间。
@@ -229,8 +239,7 @@ public sealed class DirectGpuBridge : IDisposable
         }
         if (RdpD3DRenderer.ShouldUseSoftware)
         {
-            Volatile.Write(ref _fatal, true);
-            _log?.Invoke("[direct-gpu] 显存直传不可用：当前处于软渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存。请在设置中切回 D3D11 硬件渲染，或改用「内嵌内存直传」。");
+            NotifySoftwareRenderBlocked();
             return;
         }
 
