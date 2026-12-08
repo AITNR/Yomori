@@ -254,8 +254,12 @@
                             </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="services:RuntimeStatsRun">
-                                    <Grid Padding="0,6" ColumnSpacing="8" BorderThickness="0,1,0,0"
+                                    <Grid Padding="0,8" ColumnSpacing="8" RowSpacing="4" BorderThickness="0,1,0,0"
                                           BorderBrush="{ThemeResource YomoriSubtleDividerBrush}">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="2*" />
                                             <ColumnDefinition Width="*" />
@@ -264,7 +268,6 @@
                                         <StackPanel>
                                             <TextBlock Text="{x:Bind TaskName}" TextTrimming="CharacterEllipsis"
                                                        ToolTipService.ToolTip="{x:Bind TaskName}" FontWeight="SemiBold" />
-                                            <TextBlock Text="{x:Bind CompletedText}" Style="{StaticResource YomoriCaptionStyle}" />
                                         </StackPanel>
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                             <TextBlock Text="{x:Bind Source}" Foreground="{ThemeResource YomoriUiAccentBrush}"
@@ -274,6 +277,52 @@
                                         </StackPanel>
                                         <TextBlock Grid.Column="2" Text="{x:Bind DurationText}" VerticalAlignment="Center"
                                                    FontFamily="Cascadia Mono, Consolas, monospace" />
+                                        <Grid Grid.Row="1" Grid.ColumnSpan="3">
+                                            <Border Width="1" HorizontalAlignment="Left" Margin="11,12,0,12"
+                                                    Background="{ThemeResource YomoriSubtleDividerBrush}" IsHitTestVisible="False" />
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal" Height="24" Spacing="6">
+                                                    <Grid Width="24">
+                                                        <Ellipse Width="7" Height="7" Fill="{ThemeResource YomoriUiAccentBrush}" />
+                                                    </Grid>
+                                                    <TextBlock Text="{x:Bind StartedText}" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
+                                                    <TextBlock Text="开始" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
+                                                </StackPanel>
+                                                <ItemsControl ItemsSource="{x:Bind Errors}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="services:RuntimeStatsError">
+                                                            <Grid MinHeight="26" ColumnSpacing="6">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="24" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <Button Width="24" Height="26" Background="Transparent"
+                                                                        Style="{StaticResource StatsDateButtonStyle}" Tag="{Binding}"
+                                                                        Click="OnTimelineErrorClick" AutomationProperties.Name="{x:Bind PreviewLabel}"
+                                                                        ToolTipService.ToolTip="{x:Bind PreviewLabel}">
+                                                                    <Grid>
+                                                                        <Ellipse Width="10" Height="10" Fill="{ThemeResource YomoriWarningBrush}" />
+                                                                    </Grid>
+                                                                </Button>
+                                                                <TextBlock Grid.Column="1" Text="{x:Bind TimeText}" VerticalAlignment="Center"
+                                                                           Style="{StaticResource YomoriCaptionStyle}" />
+                                                                <TextBlock Grid.Column="2" Text="{x:Bind Label}" TextTrimming="CharacterEllipsis"
+                                                                           ToolTipService.ToolTip="{x:Bind Label}" VerticalAlignment="Center"
+                                                                           Style="{StaticResource YomoriCaptionStyle}" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                                <StackPanel Orientation="Horizontal" Height="24" Spacing="6">
+                                                    <Grid Width="24">
+                                                        <Ellipse Width="7" Height="7" Fill="{ThemeResource YomoriUiAccentBrush}" />
+                                                    </Grid>
+                                                    <TextBlock Text="{x:Bind CompletedText}" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
+                                                    <TextBlock Text="结束" VerticalAlignment="Center" Style="{StaticResource YomoriCaptionStyle}" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Grid>
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>

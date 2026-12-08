@@ -10,7 +10,9 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
+using Windows.Storage;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 using Yomori.Helpers;
@@ -57,6 +59,7 @@ public sealed partial class StatsPage : Page
     private bool _active;
     private bool _updatingSources;
     private bool _manualRefresh;
+    private bool _showingErrorScreenshot;
 
     public StatsPage()
     {
@@ -145,6 +148,56 @@ public sealed partial class StatsPage : Page
         if (sender is not Button { Tag: DateTime date }) return;
         _selectedDate = date;
         UpdateSelectedDate();
+    }
+
+    private async void OnTimelineErrorClick(object sender, RoutedEventArgs e)
+    {
+        if (_showingErrorScreenshot || sender is not Button { Tag: RuntimeStatsError error } || XamlRoot is not { } root) return;
+
+        _showingErrorScreenshot = true;
+        try
+        {
+            FrameworkElement content = new TextBlock { Text = "这次异常没有保存截图。", TextWrapping = TextWrapping.Wrap };
+            if (error.ScreenshotPath is { } path)
+            {
+                try
+                {
+                    var file = await StorageFile.GetFileFromPathAsync(path);
+                    using var stream = await file.OpenReadAsync();
+                    var bitmap = new BitmapImage();
+                    await bitmap.SetSourceAsync(stream);
+                    content = new Image
+                    {
+                        Source = bitmap,
+                        Width = Math.Max(160, root.Size.Width - 120),
+                        MaxHeight = Math.Max(120, root.Size.Height - 170),
+                        Stretch = Stretch.Uniform,
+                    };
+                    AutomationProperties.SetName(content, error.PreviewLabel);
+                }
+                catch (Exception ex)
+                {
+                    VM.AppendLog($"无法打开错误截图：{ex.Message}");
+                    content = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
+                }
+            }
+
+            if (!_active || !ReferenceEquals(XamlRoot, root)) return;
+            var dialog = new ContentDialog
+            {
+                Title = $"{error.TimeText} · {error.Label}",
+                Content = content,
+                XamlRoot = root,
+                CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
+            await DialogHelper.ShowAsync(dialog);
+        }
+        finally
+        {
+            _showingErrorScreenshot = false;
+        }
     }
 
     private void RenderHistory()

@@ -141,7 +141,7 @@ public static class AgentArtifactSink
     }
 
     /// <summary>文件名安全化：只留字母数字、`_`、`-`，中文保留（NTFS 完全支持）。</summary>
-    private static string Safe(string? text, string fallback)
+    internal static string Safe(string? text, string fallback)
     {
         if (string.IsNullOrWhiteSpace(text))
         {

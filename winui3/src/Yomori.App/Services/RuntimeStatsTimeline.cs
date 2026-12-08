@@ -12,11 +12,20 @@ namespace Yomori.Services;
 
 public sealed record RuntimeStatsRun(string Source, DateTime CompletedAt, RuntimeRecord Record)
 {
+    internal DateTime StartedAt => CompletedAt.AddSeconds(-Math.Min(Seconds, CompletedAt.Ticks / TimeSpan.TicksPerSecond));
+    public IReadOnlyList<RuntimeStatsError> Errors { get; internal set; } = Array.Empty<RuntimeStatsError>();
+    public string StartedText => StartedAt.ToString(StartedAt.Date == CompletedAt.Date ? "HH:mm:ss" : "MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
     public string CompletedText => CompletedAt.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
     public string TaskName => string.IsNullOrWhiteSpace(Record.TaskName) ? "未命名" : Record.TaskName;
     public long Seconds => Math.Max(0, Record.ElapsedSeconds);
     public string DurationText => FormatHelper.FormatSeconds(Seconds);
     public string Status => string.IsNullOrWhiteSpace(Record.Status) ? "—" : Record.Status;
+}
+
+public sealed record RuntimeStatsError(DateTime Time, string Label, string? ScreenshotPath)
+{
+    public string TimeText => Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+    public string PreviewLabel => ScreenshotPath is null ? $"{TimeText} · {Label}（无截图）" : $"{TimeText} · {Label} · 查看截图";
 }
 
 internal static class RuntimeStatsTimeline
@@ -30,7 +39,7 @@ internal static class RuntimeStatsTimeline
     {
         var directory = Path.Combine(bridgeDirectory, BridgeRunsDirectory);
         Directory.CreateDirectory(directory);
-        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(commandId)));
+        var id = ArchiveId(commandId);
         var path = Path.Combine(directory, $"run-{id}.json");
         var temporary = path + $".{Guid.NewGuid():N}.tmp";
         try
@@ -50,15 +59,17 @@ internal static class RuntimeStatsTimeline
     {
         var first = today.Date.AddDays(1 - TrendDays);
         var end = today.Date.AddDays(1);
-        var runs = ReadDirectory(localDirectory, "session_*.json", StatsSourcePlanner.LocalLabel, first, end);
+        var runs = ReadDirectory(localDirectory, "session_*.json", StatsSourcePlanner.LocalLabel, first, end,
+            Path.Combine(AppPaths.LogDir, AgentArtifactSink.ShotDirName));
         foreach (var group in sources.GroupBy(source => source.Label))
         {
             foreach (var source in group)
             {
                 var bridge = source.Kind == StatsSourceKind.Bridge;
-                var directory = bridge ? Path.Combine(source.TimelineBridgePath ?? source.Path, BridgeRunsDirectory) : source.Path;
+                var bridgePath = source.TimelineBridgePath ?? source.Path;
+                var directory = bridge ? Path.Combine(bridgePath, BridgeRunsDirectory) : source.Path;
                 var channelRuns = ReadDirectory(directory, bridge ? "run-*.json" : "session_*.json",
-                    source.Label, first, end);
+                    source.Label, first, end, Path.Combine(bridgePath, AgentArtifactSink.ShotDirName), bridge);
                 if (channelRuns.Count == 0) continue;
                 runs.AddRange(channelRuns);
                 break;
@@ -68,9 +79,11 @@ internal static class RuntimeStatsTimeline
     }
 
     private static List<RuntimeStatsRun> ReadDirectory(
-        string directory, string pattern, string label, DateTime first, DateTime end)
+        string directory, string pattern, string label, DateTime first, DateTime end, string screenshotDirectory,
+        bool bridge = false)
     {
         var runs = new List<RuntimeStatsRun>();
+        var runsByArchive = new Dictionary<string, List<RuntimeStatsRun>>(StringComparer.OrdinalIgnoreCase);
         string[] files;
         try
         {
@@ -91,13 +104,25 @@ internal static class RuntimeStatsTimeline
                     if (record is null || !DateTime.TryParseExact(record.Time, CompletionTimeFormat,
                         CultureInfo.InvariantCulture, DateTimeStyles.None, out var completed) ||
                         completed < first || completed >= end) continue;
-                    runs.Add(new RuntimeStatsRun(label, completed, record));
+                    var run = new RuntimeStatsRun(label, completed, record);
+                    runs.Add(run);
+                    if (bridge)
+                    {
+                        var archive = Path.GetFileNameWithoutExtension(path)[4..];
+                        if (!runsByArchive.TryGetValue(archive, out var archiveRuns))
+                            runsByArchive[archive] = archiveRuns = new List<RuntimeStatsRun>();
+                        archiveRuns.Add(run);
+                    }
                 }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             catch (JsonException) { }
         }
+        RuntimeStatsScreenshots.Attach(runs, runsByArchive, screenshotDirectory, bridge);
         return runs;
     }
+
+    internal static string ArchiveId(string commandId) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(commandId)));
 }
