@@ -162,6 +162,17 @@
                                         PointerExited="OnTimelinePointerExited"
                                         PointerCaptureLost="OnTimelinePointerCaptureLost" />
                             </ScrollViewer>
+                            <Popup x:Name="TimelineErrorPreview" DesiredPlacement="Bottom" IsHitTestVisible="False">
+                                <Border Background="{ThemeResource SystemControlBackgroundChromeMediumLowBrush}"
+                                        BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1"
+                                        CornerRadius="8" Padding="10" IsHitTestVisible="False">
+                                    <StackPanel Width="236" Spacing="6">
+                                        <TextBlock x:Name="TimelineErrorPreviewTitle" TextWrapping="Wrap" />
+                                        <Image x:Name="TimelineErrorPreviewImage" Height="132" Stretch="Uniform" Visibility="Collapsed" />
+                                        <TextBlock x:Name="TimelineErrorPreviewStatus" FontSize="11" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </Popup>
                         </Grid>
                         <Border x:Name="TimelineInspector" Grid.Row="1" Padding="12" CornerRadius="8"
                                 BorderThickness="1" BorderBrush="{ThemeResource YomoriSubtleDividerBrush}">

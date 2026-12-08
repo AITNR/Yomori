@@ -16,6 +16,7 @@ public sealed partial class StatsPage
 {
     private const double DaySeconds = 86400;
     private const double MarkerSize = 24;
+    private const double MinimumTimelineSpan = 30;
     private static readonly int[] TickSteps = { 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200 };
 
     private sealed record TimelineEvent(string Source, string Task, RuntimeStatsRun? Run, RuntimeStatsError Error);
@@ -75,7 +76,8 @@ public sealed partial class StatsPage
         TimelineDate.Date = new DateTimeOffset(_timelineDay);
         _syncingTimelineControls = false;
         SetTimelineView(dateChanged || wasFitted ? _rangeStart : _viewStart,
-            dateChanged || wasFitted ? _rangeEnd - _rangeStart : _viewSpan, animate: dateDirection != 0);
+            dateChanged || wasFitted ? _rangeEnd - _rangeStart : _viewSpan, animate: dateDirection != 0,
+            expandedGroup: dateChanged || animateChange ? null : _expandedErrorGroup);
         if (dateChanged) TimelineLaneScroll.ChangeView(null, 0, null, true);
         if (dateChanged || animateChange)
         {
@@ -100,11 +102,13 @@ public sealed partial class StatsPage
         _rangeEnd = Math.Clamp(Math.Ceiling((end + 60) / 900) * 900, _rangeStart + 900, DaySeconds);
     }
 
-    private void SetTimelineView(double start, double span, bool followSelection = false, bool animate = false)
+    private void SetTimelineView(double start, double span, bool followSelection = false, bool animate = false,
+        TimelineEvent? expandedGroup = null)
     {
         var previous = new TimelineViewport(_viewStart, _viewSpan);
-        _viewSpan = Math.Clamp(span, 30, _rangeEnd - _rangeStart);
+        _viewSpan = Math.Clamp(span, MinimumTimelineSpan, _rangeEnd - _rangeStart);
         _viewStart = Math.Clamp(start, _rangeStart, _rangeEnd - _viewSpan);
+        _expandedErrorGroup = expandedGroup;
         StopViewportMotion();
         var useMotion = animate && StatsMotionEnabled && previous != new TimelineViewport(_viewStart, _viewSpan);
         var motion = useMotion ? new Storyboard() : null;
@@ -112,7 +116,7 @@ public sealed partial class StatsPage
         _syncingTimelineControls = true;
         TimelinePan.IsEnabled = HasTimelineData && travel > 0;
         TimelinePan.Value = travel > 0 ? TimelinePan.Maximum * (_viewStart - _rangeStart) / travel : 0;
-        TimelineZoomIn.IsEnabled = HasTimelineData && _viewSpan > 30;
+        TimelineZoomIn.IsEnabled = HasTimelineData && _viewSpan > MinimumTimelineSpan;
         TimelineZoomOut.IsEnabled = TimelineFit.IsEnabled = HasTimelineData && travel > 0;
         _syncingTimelineControls = false;
         DrawTimelineOverview(previous, motion);
@@ -212,7 +216,6 @@ public sealed partial class StatsPage
         {
             var laneTop = y;
             var runTracks = new List<double>();
-            var errorTracks = new List<double>();
             var runPositions = runs[source].Select(run =>
             {
                 var start = Math.Max(0, SecondsAt(run.StartedAt));
@@ -220,13 +223,14 @@ public sealed partial class StatsPage
                 return (Run: run, Start: start, End: end,
                     Row: ReserveTimelineTrack(runTracks, start, Math.Max(end, start + 8 / fullScale) + 4 / fullScale));
             }).ToArray();
-            var errorPositions = errors[source].Select(item =>
-            {
-                var time = SecondsAt(item.Error.Time);
-                return (Item: item, Time: time, Row: ReserveTimelineTrack(errorTracks, time, time + (MarkerSize + 2) / fullScale));
-            }).ToArray();
+            var visibleErrors = errors[source].Where(item =>
+                SecondsAt(item.Error.Time) >= _viewStart && SecondsAt(item.Error.Time) <= viewEnd).ToArray();
+            var expanded = _expandedErrorGroup?.Source == source ||
+                (_viewSpan == MinimumTimelineSpan && HasErrorMarkerCollisions(visibleErrors, scale));
+            var scrollErrors = expanded && (visibleErrors.Length - 1) * ErrorMarkerSpacing > right - left;
             var errorTop = laneTop + 8 + runTracks.Count * 30;
-            var laneHeight = Math.Max(48, errorTop - laneTop + errorTracks.Count * MarkerSize + 8);
+            var errorHeight = errors.Contains(source) ? MarkerSize : 0;
+            var laneHeight = Math.Max(48, errorTop - laneTop + errorHeight + (scrollErrors ? ErrorScrollBarHeight : 0) + 8);
             var surface = dark ? Rgb(30, 40, 57, 170) : Rgb(249, 251, 255, 220);
             _timelineHoverLanes.Add((laneTop, laneHeight));
             AddTimelineRect(TimelineLanes, 0, laneTop, width, laneHeight, surface);
@@ -262,32 +266,18 @@ public sealed partial class StatsPage
                 AnimateTimelinePosition(motion, button, PreviousX(start) - X(start), Math.Max(8, PreviousX(end) - PreviousX(start)) / runWidth);
             }
 
-            foreach (var (item, time, row) in errorPositions)
+            if (_focusedEvent is { } focused && focused.Source == source)
             {
-                if (time < _viewStart || time > viewEnd) continue;
-                var selected = ReferenceEquals(item, _focusedEvent);
-                var markerY = errorTop + row * MarkerSize;
-                var x = X(time);
-                var yellow = Rgb(245, 177, 29);
-                if (selected)
+                var time = SecondsAt(focused.Error.Time);
+                if (time >= _viewStart && time <= viewEnd)
                 {
-                    AnimateTimelinePosition(motion, AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, yellow), PreviousX(time) - x);
-                    focusY = markerY;
+                    var x = X(time);
+                    var line = AddTimelineRect(TimelineLanes, x, laneTop, 1, laneHeight, Rgb(245, 177, 29));
+                    AnimateTimelinePosition(motion, line, PreviousX(time) - x);
+                    focusY = errorTop;
                 }
-                var button = TimelineButton(MarkerSize, MarkerSize, selected ? Rgb(245, 177, 29, 65) : Rgb(0, 0, 0, 0), null, MarkerSize / 2);
-                var dot = new Border
-                {
-                    Width = selected ? 12 : 9, Height = selected ? 12 : 9, CornerRadius = new CornerRadius(8),
-                    Background = yellow, BorderBrush = dark ? Rgb(49, 33, 6) : Rgb(124, 77, 6), BorderThickness = new Thickness(1),
-                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
-                };
-                AddErrorHover(button, dot, yellow, item);
-                if (selected) _selectedErrorMarker = button;
-                AutomationProperties.SetName(button, $"{item.Task} · {item.Error.PreviewLabel}");
-                button.Click += async (_, _) => await SelectTimelineEventAsync(item, true);
-                PlaceTimelineElement(TimelineLanes, button, x - MarkerSize / 2, markerY);
-                AnimateTimelinePosition(motion, button, PreviousX(time) - x);
             }
+            DrawTimelineErrorMarkers(visibleErrors, errorTop, left, right, X, PreviousX, motion, expanded, scrollErrors);
             y += laneHeight;
         }
         TimelineLanes.Height = y;
@@ -361,7 +351,10 @@ public sealed partial class StatsPage
         UpdateTimelineInspector();
         RevealStatsElement(TimelineInspector, TimelineMotionMs, offset: 3);
         var position = SecondsAt(item.Error.Time);
-        SetTimelineView(position - _viewSpan / 2, _viewSpan, followSelection: true, animate: true);
+        var keepExpanded = (_expandedErrorGroup?.Source == item.Source || _viewSpan == MinimumTimelineSpan) &&
+            position >= _viewStart && position <= _viewStart + _viewSpan;
+        SetTimelineView(keepExpanded ? _viewStart : position - _viewSpan / 2, _viewSpan,
+            followSelection: true, animate: true, expandedGroup: keepExpanded ? _expandedErrorGroup : null);
         if (_selectedErrorMarker?.Content is Grid marker)
             RevealStatsElement(marker, TimelineMotionMs, opacity: 0.55, scale: 1.17);
         if (!openScreenshot) return;
@@ -436,7 +429,7 @@ public sealed partial class StatsPage
 
     private void ZoomTimeline(double factor, double anchor)
     {
-        var span = Math.Clamp(_viewSpan * factor, 30, _rangeEnd - _rangeStart);
+        var span = Math.Clamp(_viewSpan * factor, MinimumTimelineSpan, _rangeEnd - _rangeStart);
         if (span == _viewSpan) return;
         SetTimelineView(_viewStart + (_viewSpan - span) * anchor, span, animate: true);
     }

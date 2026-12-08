@@ -23,9 +23,12 @@ public sealed partial class StatsPage
     private Border? _timelineHoverStart;
     private Border? _timelineHoverEnd;
     private bool _timelineHoverVisible;
+    private Button? _errorPreviewOwner;
+    private int _errorPreviewRequest;
 
     private void ResetTimelineHover()
     {
+        CloseErrorPreview();
         if (_timelineHoverGuide is { } guide) StopStatsMotion(guide);
         _timelineHoverGuide = null;
         _timelineHoverLane = null;
@@ -230,95 +233,78 @@ public sealed partial class StatsPage
             FadeTimelineHover(ring, hovered ? 1 : 0);
         }
 
-        button.PointerEntered += (_, _) =>
+        button.AddHandler(UIElement.PointerEnteredEvent, new PointerEventHandler(async (_, args) =>
         {
             HideTimelineHoverGuide();
             SetHover(true);
-        };
-        button.PointerExited += (_, _) => SetHover(false);
-        if (item.Error.ScreenshotPath is { } path)
-            AttachErrorThumbnail(button, item, path);
-        else
-            ToolTipService.SetToolTip(button, $"{item.Task} · {item.Error.PreviewLabel}");
-    }
-
-    private static void AttachErrorThumbnail(Button button, TimelineEvent item, string path)
-    {
-        var image = new Image { Width = 236, MaxHeight = 132, Stretch = Stretch.Uniform, Visibility = Visibility.Collapsed };
-        var status = new TextBlock { FontSize = 11, TextWrapping = TextWrapping.Wrap };
-        var content = new StackPanel { Spacing = 6, Width = 236 };
-        content.Children.Add(new TextBlock { Text = $"{item.Task} · {item.Error.TimeText} · {item.Error.Label}", TextWrapping = TextWrapping.Wrap });
-        content.Children.Add(image);
-        content.Children.Add(status);
-        var tooltip = new ToolTip
-        {
-            Content = content,
-            Placement = Microsoft.UI.Xaml.Controls.Primitives.PlacementMode.Bottom,
-            PlacementTarget = button,
-            IsHitTestVisible = false,
-        };
-        var request = 0;
-        tooltip.Opened += async (_, _) =>
-        {
-            var version = ++request;
-            status.Text = "正在加载截图…";
-            try
-            {
-                var file = await StorageFile.GetFileFromPathAsync(path);
-                if (version != request) return;
-                using var stream = await file.OpenReadAsync();
-                if (version != request) return;
-                var thumbnail = new BitmapImage { DecodePixelWidth = 480 };
-                await thumbnail.SetSourceAsync(stream);
-                if (version != request) return;
-                image.Source = thumbnail;
-                image.Visibility = Visibility.Visible;
-                status.Text = "点击黄点查看原图";
-            }
-            catch (Exception)
-            {
-                if (version == request) status.Text = "无法读取截图";
-            }
-        };
-        void ResetPreview()
-        {
-            request++;
-            image.Source = null;
-            image.Visibility = Visibility.Collapsed;
-        }
-        tooltip.Closed += (_, _) => ResetPreview();
-
-        var pendingOpen = 0;
-        async Task OpenPreviewAsync()
-        {
-            var version = ++pendingOpen;
-            await Task.Delay(GetErrorThumbnailHoverDelay());
-            if (version != pendingOpen || button.XamlRoot is not { } root) return;
-            tooltip.XamlRoot = root;
-            tooltip.IsOpen = true;
-        }
-
-        void ClosePreview()
-        {
-            pendingOpen++;
-            tooltip.IsOpen = false;
-        }
-
-        button.PointerEntered += async (_, args) =>
-        {
             if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
-                await OpenPreviewAsync();
-        };
-        button.PointerExited += (_, _) => ClosePreview();
-        button.PointerCanceled += (_, _) => ClosePreview();
+                await ShowErrorPreviewAsync(button, item);
+        }), true);
+        button.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler((_, _) =>
+        {
+            SetHover(false);
+            CloseErrorPreview(button);
+        }), true);
+        if (item.Error.ScreenshotPath is null)
+        {
+            ToolTipService.SetToolTip(button, $"{item.Task} · {item.Error.PreviewLabel}");
+            return;
+        }
+
+        button.PointerCanceled += (_, _) => CloseErrorPreview(button);
+        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => CloseErrorPreview(button)), true);
         button.GotFocus += async (_, _) =>
         {
-            if (button.FocusState == FocusState.Keyboard)
-                await OpenPreviewAsync();
+            if (button.FocusState == FocusState.Keyboard) await ShowErrorPreviewAsync(button, item);
         };
-        button.LostFocus += (_, _) => ClosePreview();
-        button.Click += (_, _) => ClosePreview();
-        button.Unloaded += (_, _) => ClosePreview();
+        button.LostFocus += (_, _) => CloseErrorPreview(button);
+        button.Unloaded += (_, _) => CloseErrorPreview(button);
+    }
+
+    private async Task ShowErrorPreviewAsync(Button button, TimelineEvent item)
+    {
+        if (!_active || _showingErrorScreenshot || item.Error.ScreenshotPath is not { } path ||
+            ReferenceEquals(_errorPreviewOwner, button)) return;
+        CloseErrorPreview();
+        _errorPreviewOwner = button;
+        var request = ++_errorPreviewRequest;
+        try
+        {
+            await Task.Delay(GetErrorThumbnailHoverDelay());
+            if (request != _errorPreviewRequest || button.XamlRoot is null) return;
+            TimelineErrorPreviewTitle.Text = $"{item.Task} · {item.Error.TimeText} · {item.Error.Label}";
+            TimelineErrorPreviewStatus.Text = "正在加载截图…";
+            TimelineErrorPreview.PlacementTarget = button;
+            TimelineErrorPreview.IsOpen = true;
+
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            if (request != _errorPreviewRequest) return;
+            using var stream = await file.OpenReadAsync();
+            if (request != _errorPreviewRequest) return;
+            var thumbnail = new BitmapImage { DecodePixelWidth = 480 };
+            await thumbnail.SetSourceAsync(stream);
+            if (request != _errorPreviewRequest) return;
+            TimelineErrorPreviewImage.Source = thumbnail;
+            TimelineErrorPreviewImage.Visibility = Visibility.Visible;
+            TimelineErrorPreviewStatus.Text = "点击黄点查看原图";
+        }
+        catch (Exception ex)
+        {
+            if (request != _errorPreviewRequest) return;
+            TimelineErrorPreviewStatus.Text = "无法读取截图";
+            VM.AppendLog($"无法显示错误截图预览：{ex.Message}");
+        }
+    }
+
+    private void CloseErrorPreview(Button? owner = null)
+    {
+        if (_errorPreviewOwner is null || (owner is not null && !ReferenceEquals(_errorPreviewOwner, owner))) return;
+        _errorPreviewOwner = null;
+        _errorPreviewRequest++;
+        TimelineErrorPreview.IsOpen = false;
+        TimelineErrorPreview.PlacementTarget = null;
+        TimelineErrorPreviewImage.Source = null;
+        TimelineErrorPreviewImage.Visibility = Visibility.Collapsed;
     }
 
     private static TimeSpan GetErrorThumbnailHoverDelay()

@@ -64,6 +64,7 @@ public sealed partial class StatsPage : Page
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        CloseErrorPreview();
         EndTimelinePan();
         VM.StatsUpdated -= OnStatsUpdated;
         _active = false;
