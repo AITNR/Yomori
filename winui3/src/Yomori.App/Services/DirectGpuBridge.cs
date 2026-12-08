@@ -28,11 +28,12 @@ public enum DirectTickOutcome
 
 public sealed class DirectGpuBridge : IDisposable
 {
-    private const long InitialCaptureDelayMs = 20_000;
+    private const long ColdCaptureDelayMs = 20_000;
+    private const long WarmCaptureDelayMs = 1_500;
     private const int MinWarmupNonBlackSamples = 8;
     private const long NonBlackRecheckIntervalMs = 300;
     private const long WgcResetMinIntervalMs = 800;
-    private const int MaxStaleWgcResets = 4;
+    private const int MaxStaleWgcResets = 6;
     private const long HeartbeatStaleMs = 5000;
 
     private readonly string _channelSlug;
@@ -106,14 +107,12 @@ public sealed class DirectGpuBridge : IDisposable
 
     private bool EffectiveSuppressAllowed =>
         Volatile.Read(ref _suppressAllowed)
-        && !Volatile.Read(ref _taskQueueActive)
         && Volatile.Read(ref _tempUnsuppressCount) == 0;
 
     public void SetTaskQueueActive(bool active)
     {
+        // CLIP 模式保持 allowDisplayUpdates=1，不会阻断 SendInput/WGC；任务队列期间保持零解码静默。
         Volatile.Write(ref _taskQueueActive, active);
-        if (active)
-            ReleaseSuppressIfActive("任务队列已启动");
     }
 
     public void SetSuppressAllowed(bool allow, string reason)
@@ -251,8 +250,13 @@ public sealed class DirectGpuBridge : IDisposable
                         return;
                     }
 
-                    _initialCaptureNotBeforeTick = now + InitialCaptureDelayMs;
-                    _log?.Invoke($"[direct-gpu] 已收到首个 RDP 画面，{InitialCaptureDelayMs / 1000} 秒后启动显存采集。");
+                    // 区分温重连（副会话代理已在线，桌面多半已就绪）与冷登录（代理未上线，保留 20s 锁屏/DWM 缓冲）：
+                    // 代理端仍有交互桌面/LockApp/分辨率门控兜底，避免温重连盲等 20s，也不破坏冷登录稳定性。
+                    var serverSnapshot = _serverProvider();
+                    var agentOnline = serverSnapshot is { IsOnline: true, SupportsMcpDesktop: true };
+                    var delayMs = agentOnline ? WarmCaptureDelayMs : ColdCaptureDelayMs;
+                    _initialCaptureNotBeforeTick = now + delayMs;
+                    _log?.Invoke($"[direct-gpu] 已收到首个 RDP 画面（{(agentOnline ? "代理在线/温重连" : "代理未上线/冷登录")}），{delayMs / 1000.0:F1} 秒后启动显存采集。");
                 }
 
                 if (now < _initialCaptureNotBeforeTick.Value || now < _nextAttemptTick)
@@ -492,6 +496,12 @@ public sealed class DirectGpuBridge : IDisposable
             return TickDirect(renderer, ctrl, out presented);
         if (ctrl is null || !ctrl.ProducerOnline)
         {
+            if (_warmupVerified || Volatile.Read(ref _suppressed))
+            {
+                _warmupVerified = false;
+                Volatile.Write(ref _lastSeq, 0);
+                ReleaseSuppressIfActive("显存代理离线");
+            }
             return DirectTickOutcome.UseRdp;
         }
 
@@ -522,6 +532,12 @@ public sealed class DirectGpuBridge : IDisposable
 
         if (!ctrl.IsGpuSharedActive)
         {
+            if (_warmupVerified || Volatile.Read(ref _suppressed))
+            {
+                _warmupVerified = false;
+                Volatile.Write(ref _lastSeq, 0);
+                ReleaseSuppressIfActive("副会话切换桌面或重建采集");
+            }
             return DirectTickOutcome.UseRdp;
         }
 
@@ -672,6 +688,7 @@ public sealed class DirectGpuBridge : IDisposable
         if (!ctrl.ProducerOnline || !ctrl.IsGpuSharedActive ||
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ctrl.HeartbeatMs > HeartbeatStaleMs)
         {
+            _warmupVerified = false;
             ReleaseSuppressIfActive("直呈代理暂不可用");
             renderer.RestoreRdpSurface();
             return DirectTickOutcome.UseRdp;
