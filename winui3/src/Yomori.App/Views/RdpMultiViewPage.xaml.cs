@@ -36,8 +36,7 @@ namespace Yomori.Views;
 /// <item>网格 2×2、每页最多 4 格（4 路同时渲染是有意的上限），>4 分页；</item>
 /// <item>列出的通道 = 配置里启用中的 + 本轮在跑的（见 <see cref="MainViewModel.SurfaceGridChannelIds"/>），
 ///       没连接的格子会给「连接到这条通道」，所以不跑任务时也能先看画面；</item>
-/// <item>每格可「弹出窗口」到独立窗口，画面里按 F11 同样是弹窗；</item>
-/// <item>页头的全屏按钮在独立窗口显示整组画面。</item>
+/// <item>每格可以独立全屏，页头可注销已连接的会话。</item>
 /// </list>
 /// </summary>
 public sealed partial class RdpMultiViewPage : Page
@@ -54,14 +53,7 @@ public sealed partial class RdpMultiViewPage : Page
     private readonly Dictionary<RdpSurfaceCell, int> _slotOf = new();
 
     private DispatcherQueueTimer? _refreshTimer;
-    private Window? _fullScreenWindow;
-    private Window? _fullScreenHost;
-    private Action? _exitFullScreen;
-    private readonly Dictionary<IntPtr, IntPtr> _nativeHostParents = new();
-
-    private IntPtr HostHwnd => _fullScreenHost is { } window
-        ? WinRT.Interop.WindowNative.GetWindowHandle(window)
-        : App.MainWindow?.NativeHandle ?? IntPtr.Zero;
+    private IntPtr HostHwnd => App.MainWindow?.NativeHandle ?? IntPtr.Zero;
 
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
@@ -152,13 +144,12 @@ public sealed partial class RdpMultiViewPage : Page
         {
             // 同通道页：把画面诊断日志接进运行日志，否则多画面下看不出渲染路径
             cell.View.DiagnosticLog = App.ViewModel.AppendLog;
+            cell.ShowFullScreenButton = true;
+            _embeddedFullScreens.Add(cell, new RdpFullScreenCoordinator(cell.View, VM.AppendLog, listenForHostToggle: false));
             cell.PopOutRequested += OnCellPopOut;
-            cell.FullScreenRequested += (_, id) =>
-            {
-                if (_exitFullScreen is { } exit) exit();
-                else PopOutSurface(id);
-            };
-            cell.CaptureView.FullScreenToggleRequested += (_, _) => ToggleMultiViewFullScreen();
+            cell.FullScreenRequested += OnCellFullScreen;
+            cell.CaptureView.FullScreenToggleRequested += (_, _) =>
+                MstscaxCaptureWindow.Show(cell.ChannelId, cell.CaptureView, fullScreen: true, OnSurfaceRefreshRequested);
             cell.DisconnectRequested += OnCellDisconnect;
             cell.ConnectRequested += OnCellConnect;
             cell.MstscaxLockRequested += OnCellMstscaxLock;
@@ -179,7 +170,7 @@ public sealed partial class RdpMultiViewPage : Page
         LayoutButton.TabIndex = 1;
         ConnectAllButton.TabIndex = 2;
         ChannelManagerButton.TabIndex = 3;
-        MultiViewFullScreenButton.TabIndex = 4;
+        LogoffButton.TabIndex = 4;
         VerticalSplitter.TabIndex = 100;
         HorizontalSplitter.TabIndex = 101;
         PrevPageButton.TabIndex = 110;
@@ -194,12 +185,6 @@ public sealed partial class RdpMultiViewPage : Page
             ApplyRatios();
         };
         UpdateSplitterVisibility();
-        KeyDown += (_, e) =>
-        {
-            if (e.Handled || e.Key != Windows.System.VirtualKey.F11) return;
-            e.Handled = true;
-            if (!e.KeyStatus.WasKeyDown) ToggleMultiViewFullScreen();
-        };
 
         // SurfaceRefreshRequested 改在 OnNavigatedTo 成对订阅：OnNavigatedFrom 会退订，
         // 只在构造函数订一次的话，切页回来后这条即时刷新就永久失效。
@@ -266,7 +251,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        CloseMultiViewFullScreen(restoreOrigin: false);
+        CloseCellFullScreens();
         DeactivateSurfaces();
         base.OnNavigatedFrom(e);
     }
@@ -824,6 +809,10 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         var ids = VM.SurfaceGridChannelIds;
+        if (_nativeFullScreenChannel is { } fullScreenChannel &&
+            (!VM.IsMstscaxMode || VM.MstscaxState(fullScreenChannel) != MstscaxSurfaceState.Connected))
+            _nativeFullScreen?.Exit();
+        RefreshLogoffButton(ids);
 
         var pageCount = Math.Max(1, (ids.Count + GridPageSize - 1) / GridPageSize);
         _gridPage = Math.Clamp(_gridPage, 0, pageCount - 1);
@@ -842,15 +831,6 @@ public sealed partial class RdpMultiViewPage : Page
         if (layoutChanged)
         {
             RefreshLayoutPicker();
-        }
-
-        if (layoutChanged)
-        {
-            foreach (var cell in _cells)
-            {
-                // 整组全屏入口在页头；格内保留单通道弹窗。
-                cell.ShowFullScreenButton = false;
-            }
         }
 
         // 格子跟着通道走 —— 这是换主动画能看见位移的前提。
@@ -983,7 +963,7 @@ public sealed partial class RdpMultiViewPage : Page
                 CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
                 && displayIds.Count >= 2
                 && !isMainCell
-                && !(VM.IsMstscaxCaptureMode && MstscaxCaptureWindow.HasWindow(id)));
+                && !(VM.IsMstscaxCaptureMode && MstscaxCaptureWindow.HasOrdinaryWindow(id)));
 
             // OSD 的 Tab 序跟着槽位走（格子会换位置，控件下标不再等于槽位号）。
             cell.SetOsdTabIndices(10 + i * 10);
@@ -1023,7 +1003,7 @@ public sealed partial class RdpMultiViewPage : Page
                 cell.ApplyMstscaxChrome(
                     VM.MstscaxState(id) is MstscaxSurfaceState.Connected,
                     VM.IsMstscaxInputLocked(id),
-                    DescribeChannelState(id));
+                    DescribeChannelState(id), allowNativeFullScreen: true);
                 continue;
             }
 
@@ -1038,6 +1018,7 @@ public sealed partial class RdpMultiViewPage : Page
             // 画面已被独立窗口占用的通道：本格让位（两个渲染器不能挂同一个 client）
             cell.SetClient(VM.IsSurfacePoppedOut(id) ? null : VM.GetSurfaceClient(id));
             cell.UpdateChrome();
+            if (!VM.IsEmbeddedMode) cell.EnableExternalFullScreen(VM.GetMultiViewMstscWindow(id) != 0);
         }
 
         // 分页条：不止一页时出现
@@ -1062,8 +1043,8 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         MultiViewHintText.Text = VM.IsEmbeddedMode || VM.UsesMstscaxMode
-            ? "这里并列显示全部通道的画面；每格右上角可把它弹成独立窗口，想单独放大请看左侧菜单里它自己的那一项。"
-            : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里；要在这里并排看画面，请到「设置 → 执行与通知」把连接方式改成「内嵌」。";
+            ? "点击画面顶部的全屏按钮，可单独全屏显示该通道，按 F11 返回。"
+            : "画面在 Windows 远程桌面窗口中显示，可从对应通道切换全屏。";
 
         // 只在翻页那一拍播入场动画；1Hz 的常规重排不播，否则每秒闪一次。
         if (_animateNextLayout)
@@ -1995,6 +1976,8 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>「断开」：只释放该通道的内嵌连接，目标会话与代理照常保留。</summary>
     private void OnCellDisconnect(object? sender, string channelId)
     {
+        if (string.Equals(_nativeFullScreenChannel, channelId, StringComparison.OrdinalIgnoreCase))
+            _nativeFullScreen?.Exit();
         if (VM.UsesMstscaxMode)
         {
             // mstscax：断开 = 销毁这一路的宿主与控件（远端会话保留）
@@ -2060,7 +2043,6 @@ public sealed partial class RdpMultiViewPage : Page
         var width = (int)Math.Round(target.ActualWidth * scale);
         var height = (int)Math.Round(target.ActualHeight * scale);
 
-        if (!AttachNativeHost(surface.HostHwnd, hwnd)) return;
         VM.SyncMstscaxBounds(channelId, hwnd, x, y, width, height, visible: true);
         // 记下来，LayoutUpdated 那一侧据此判断「没变就别再调」
         _hostRectCache[channelId] = (x, y, width, height);
@@ -2128,7 +2110,6 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            if (!AttachNativeHost(surface.HostHwnd, hwnd)) continue;
             _hostRectCache[channelId] = rect;
             VM.SyncMstscaxBounds(channelId, hwnd,
                 rect.X, rect.Y, rect.Width, rect.Height, visible: true);

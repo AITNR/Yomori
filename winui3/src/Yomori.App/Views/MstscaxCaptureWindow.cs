@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -17,11 +18,29 @@ internal sealed class MstscaxCaptureWindow : Window
     private readonly MstscaxCaptureView _view = new();
     private readonly Button _fullScreenButton = new();
     private readonly bool _returnToPageOnExit;
+    private readonly LowLevelKeyboardHook _keyboard;
+    private bool _exitQueued;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     private MstscaxCaptureWindow(string channelId, bool fullScreen)
     {
         _channelId = channelId;
         _returnToPageOnExit = fullScreen;
+        _keyboard = new LowLevelKeyboardHook(InterceptKey, App.ViewModel.AppendLog);
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                _keyboard.Remove();
+                _view.ReleaseRemoteInput();
+            }
+            else if (IsFullScreen)
+            {
+                _keyboard.Install();
+            }
+        };
         Title = $"Yomori · {App.ViewModel.ChannelDisplayName(channelId)}";
 
         var root = new Grid();
@@ -41,8 +60,22 @@ internal sealed class MstscaxCaptureWindow : Window
 
         Content = root;
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1024, 640));
-        if (fullScreen) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         UpdateButton();
+    }
+
+    private bool InterceptKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
+    {
+        if (!IsFullScreen || GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this)) return false;
+        if (virtualKey != 0x7A) return _view.ForwardFullScreenKey(virtualKey, scanCode, extended, down);
+        if (down && !_exitQueued)
+        {
+            _exitQueued = DispatcherQueue.TryEnqueue(() =>
+            {
+                _exitQueued = false;
+                if (IsFullScreen) SetFullScreen(false);
+            });
+        }
+        return true;
     }
 
     private bool IsFullScreen => AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
@@ -61,13 +94,44 @@ internal sealed class MstscaxCaptureWindow : Window
             return;
         }
 
-        AppWindow.SetPresenter(fullScreen ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Default);
+        if (fullScreen)
+        {
+            if (!App.ViewModel.SetMstscaxFullScreenInput(_channelId, true)) return;
+            _view.FullScreenInput = true;
+            try
+            {
+                AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            }
+            catch
+            {
+                StopFullScreenInput();
+                throw;
+            }
+            if (GetForegroundWindow() == WinRT.Interop.WindowNative.GetWindowHandle(this)) _keyboard.Install();
+        }
+        else
+        {
+            StopFullScreenInput();
+            AppWindow.SetPresenter(AppWindowPresenterKind.Default);
+        }
         UpdateButton();
+    }
+
+    private void StopFullScreenInput()
+    {
+        _keyboard.Remove();
+        if (!_view.FullScreenInput) return;
+        _view.ReleaseRemoteInput();
+        _view.FullScreenInput = false;
+        App.ViewModel.SetMstscaxFullScreenInput(_channelId, false);
     }
 
     private void UpdateButton() => _fullScreenButton.Content = IsFullScreen ? "退出全屏 (F11)" : "全屏 (F11)";
 
     internal static bool HasWindow(string channelId) => OpenWindows.ContainsKey(channelId);
+
+    internal static bool HasOrdinaryWindow(string channelId)
+        => OpenWindows.TryGetValue(channelId, out var window) && !window.IsFullScreen;
 
     internal static bool OwnsView(string channelId, MstscaxCaptureView view)
         => !OpenWindows.TryGetValue(channelId, out var window) || ReferenceEquals(window._view, view);
@@ -91,14 +155,25 @@ internal sealed class MstscaxCaptureWindow : Window
             window.Closed += (_, _) =>
             {
                 vm.SurfaceRefreshRequested -= window.Refresh;
+                window.StopFullScreenInput();
                 window._view.Detach();
                 OpenWindows.Remove(channelId);
                 refreshOrigin();
             };
             vm.SurfaceRefreshRequested += window.Refresh;
             source.Detach();
-            vm.SetMstscaxLayoutLocked(channelId, false);
             window._view.Attach(channelId);
+            if (fullScreen)
+            {
+                if (App.MainWindow is { } origin) window.AppWindow.Move(origin.AppWindow.Position);
+                window.SetFullScreen(true);
+                if (!window.IsFullScreen)
+                {
+                    window.Close();
+                    vm.AppendLog($"[通道：{vm.ChannelDisplayName(channelId)}] 无法启用全屏输入。");
+                    return;
+                }
+            }
             window.Activate();
             refreshOrigin();
         }

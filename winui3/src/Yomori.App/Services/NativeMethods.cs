@@ -293,8 +293,17 @@ internal static class NativeMethods
     public const int WtsUserName = 5;
     public const int WtsDomainName = 7;
     public const int WtsConnectState = 8;
+    public const int WtsClientName = 10;
+    public const int WtsClientProtocolType = 16;
+    public const int WtsSessionInformation = 24;
 
     public static readonly IntPtr WtsCurrentServerHandle = IntPtr.Zero;
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr WTSOpenServerW(string serverName);
+
+    [DllImport("wtsapi32.dll")]
+    public static extern void WTSCloseServer(IntPtr server);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct WtsSessionInfo
@@ -304,6 +313,22 @@ internal static class NativeMethods
         public IntPtr WinStationName;
 
         public uint State;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public unsafe struct WtsInfo
+    {
+        public uint State;
+        public uint SessionId;
+        public fixed uint TrafficCounters[6];
+        public fixed char WinStationName[32];
+        public fixed char Domain[17];
+        public fixed char UserName[21];
+        public long ConnectTime;
+        public long DisconnectTime;
+        public long LastInputTime;
+        public long LogonTime;
+        public long CurrentTime;
     }
 
     [DllImport("wtsapi32.dll", SetLastError = true)]

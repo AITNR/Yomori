@@ -186,15 +186,19 @@ public static class RdpSessionService
 
     // ---------------- 会话查询（WTS API） ----------------
 
-    public static List<RdpSessionInfo> EnumerateSessions()
+    public static List<RdpSessionInfo> EnumerateSessions() => EnumerateSessions(NativeMethods.WtsCurrentServerHandle, out _);
+
+    private static List<RdpSessionInfo> EnumerateSessions(IntPtr server, out int error, bool connectedRdpOnly = false)
     {
         var result = new List<RdpSessionInfo>();
-        var server = NativeMethods.WtsCurrentServerHandle;
+        error = 0;
 
-        if (!NativeMethods.WTSEnumerateSessionsW(server, 0, 1, out var pInfo, out var count) || pInfo == IntPtr.Zero)
+        if (!NativeMethods.WTSEnumerateSessionsW(server, 0, 1, out var pInfo, out var count))
         {
+            error = Marshal.GetLastWin32Error();
             return result;
         }
+        if (pInfo == IntPtr.Zero) return result;
 
         try
         {
@@ -202,11 +206,13 @@ public static class RdpSessionService
             for (var i = 0; i < (int)count; i++)
             {
                 var raw = Marshal.PtrToStructure<NativeMethods.WtsSessionInfo>(pInfo + (i * size));
+                if (connectedRdpOnly && ((SessionConnectState)raw.State != SessionConnectState.Active ||
+                    !IsRdpSession(server, raw.SessionId))) continue;
                 result.Add(new RdpSessionInfo
                 {
                     Id = raw.SessionId,
-                    UserName = QuerySessionString(raw.SessionId, NativeMethods.WtsUserName),
-                    Domain = QuerySessionString(raw.SessionId, NativeMethods.WtsDomainName),
+                    UserName = QuerySessionString(server, raw.SessionId, NativeMethods.WtsUserName),
+                    Domain = QuerySessionString(server, raw.SessionId, NativeMethods.WtsDomainName),
                     WinStationName = Marshal.PtrToStringUni(raw.WinStationName) ?? string.Empty,
                     State = (SessionConnectState)raw.State,
                 });
@@ -330,10 +336,10 @@ public static class RdpSessionService
         return IsSessionActive(userName);
     }
 
-    private static string QuerySessionString(uint sessionId, int infoClass)
+    private static string QuerySessionString(IntPtr server, uint sessionId, int infoClass)
     {
         if (!NativeMethods.WTSQuerySessionInformationW(
-                NativeMethods.WtsCurrentServerHandle, sessionId, infoClass, out var buffer, out _)
+                server, sessionId, infoClass, out var buffer, out _)
             || buffer == IntPtr.Zero)
         {
             return string.Empty;
@@ -850,6 +856,7 @@ public static class RdpSessionService
         // 而全屏下远程桌面尺寸由客户端显示器决定 ——
         // desktopwidth / desktopheight 直接被忽略，画面永远铺满整个屏幕。
         builder.AppendLine("screen mode id:i:1");
+        builder.AppendLine("keyboardhook:i:2");
         if (!string.IsNullOrWhiteSpace(user))
         {
             builder.AppendLine("username:s:" + user);
@@ -939,6 +946,76 @@ public static class RdpSessionService
 
         message = $"注销会话 {sessionId} 失败（可能需要管理员权限）。";
         return false;
+    }
+
+    private static bool IsRdpSession(IntPtr server, uint sessionId)
+    {
+        if (!NativeMethods.WTSQuerySessionInformationW(server, sessionId, NativeMethods.WtsClientProtocolType,
+                out var buffer, out var size) || buffer == IntPtr.Zero) return false;
+        try { return size >= sizeof(ushort) && Marshal.ReadInt16(buffer) == 2; }
+        finally { NativeMethods.WTSFreeMemory(buffer); }
+    }
+
+    private static (long Connected, long LoggedOn)? ReadRdpSessionIdentity(IntPtr server, uint id)
+    {
+        if (!NativeMethods.WTSQuerySessionInformationW(server, id, NativeMethods.WtsSessionInformation,
+                out var buffer, out var size) || buffer == IntPtr.Zero) return null;
+        try
+        {
+            if (size < Marshal.SizeOf<NativeMethods.WtsInfo>()) return null;
+            var info = Marshal.PtrToStructure<NativeMethods.WtsInfo>(buffer);
+            return info.SessionId == id && info.State == (uint)SessionConnectState.Active &&
+                info.ConnectTime > 0 && info.LogonTime > 0
+                ? (info.ConnectTime, info.LogonTime) : null;
+        }
+        finally { NativeMethods.WTSFreeMemory(buffer); }
+    }
+
+    internal static (bool Success, string Message) LogoffConnectedAccount(
+        string host, string user, long connectStartedAt, long selectedAt)
+    {
+        if (string.IsNullOrWhiteSpace(user)) return (false, "当前连接的账户未知，无法注销。");
+        if (connectStartedAt <= 0) return (false, "无法确认现有窗口对应的 Windows 会话，请从通道重新连接后再试。");
+        var local = RdpTargets.IsLocal(host);
+        var (address, _) = SplitHostPort(host);
+        var server = local ? NativeMethods.WtsCurrentServerHandle : NativeMethods.WTSOpenServerW(address);
+        if (!local && (server == IntPtr.Zero || server == new IntPtr(-1)))
+            return (false, $"无法访问 {address} 的 Windows 会话，错误 {Marshal.GetLastWin32Error()}。");
+
+        try
+        {
+            var separator = user.LastIndexOf('\\');
+            var account = user[(separator + 1)..];
+            var domain = separator < 0 ? string.Empty : user[..separator];
+            if (domain == ".") domain = local ? Environment.MachineName : address.Split('.')[0];
+            using var process = Process.GetCurrentProcess();
+            var sessions = EnumerateSessions(server, out var error, connectedRdpOnly: true);
+            if (error != 0) return (false, $"无法查询 {host} 的 Windows 会话，错误 {error}。");
+
+            // 同机名及同账号可能有多个会话，先完整检查，再核对这次连接的时间和会话身份。
+            var matches = sessions.Where(session =>
+                (!local || session.Id != (uint)process.SessionId) &&
+                string.Equals(session.UserName, account, StringComparison.OrdinalIgnoreCase) &&
+                (domain.Length == 0 || string.Equals(session.Domain, domain, StringComparison.OrdinalIgnoreCase)) &&
+                string.Equals(QuerySessionString(server, session.Id, NativeMethods.WtsClientName),
+                    Environment.MachineName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length != 1)
+                return (false, $"在 {host} 无法唯一定位本机发起的 {user} 活动 RDP 会话，注销未执行。");
+
+            var sessionId = matches[0].Id;
+            var identity = ReadRdpSessionIdentity(server, sessionId);
+            var latestConnect = Math.Min(selectedAt, connectStartedAt + TimeSpan.FromMinutes(2).Ticks);
+            if (identity is not { } stamp || stamp.Connected < connectStartedAt || stamp.Connected > latestConnect ||
+                ReadRdpSessionIdentity(server, sessionId) != identity)
+                return (false, $"在 {host} 无法确认 {user} 当前画面对应的连接，注销未执行。");
+
+            if (NativeMethods.WTSLogoffSession(server, sessionId, true)) return (true, $"已注销会话 {sessionId}。");
+            return (false, $"注销会话 {sessionId} 失败，Windows 错误 {Marshal.GetLastWin32Error()}。");
+        }
+        finally
+        {
+            if (!local) NativeMethods.WTSCloseServer(server);
+        }
     }
 
     // ---------------- Agent 部署 ----------------

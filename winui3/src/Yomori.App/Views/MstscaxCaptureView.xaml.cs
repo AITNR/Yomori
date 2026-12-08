@@ -275,7 +275,7 @@ public sealed partial class MstscaxCaptureView : UserControl
         if (_attached && ReferenceEquals(_session?.BoundPanel, CapturePanel)) HideStatus();
     }
 
-    private void ReleaseRemoteInput()
+    internal void ReleaseRemoteInput()
     {
         var session = _session;
         foreach (var button in _pressedButtons)
@@ -312,10 +312,26 @@ public sealed partial class MstscaxCaptureView : UserControl
         return true;
     }
 
-    private bool InputAllowed => _attached && _session is { IsRunning: true } &&
+    internal bool FullScreenInput { get; set; }
+
+    internal bool InputAllowed => _attached && _session is { IsRunning: true } &&
         ReferenceEquals(_session.BoundPanel, CapturePanel) &&
-        !VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId) &&
+        (FullScreenInput || (!VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId))) &&
         !MstscaxVisibilityGate.IsSuspended;
+
+    internal bool ForwardFullScreenKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
+    {
+        if (!InputAllowed || _session is not { } session) return false;
+        var (mappedScan, mappedExtended) = Yomori.Models.RdpInputMapper.MapKey(scanCode, extended, virtualKey);
+        if (mappedScan == 0) return false;
+        var scan = mappedExtended ? mappedScan | 0xE000 : mappedScan;
+        var vk = (int)virtualKey;
+        if (!down && !_pressedKeys.ContainsKey(scan)) return false;
+        if (!session.SendKey(vk, scan, down, modifiers: 0, down ? VM.AppendLog : null)) return false;
+        if (down) _pressedKeys[scan] = vk;
+        else _pressedKeys.Remove(scan);
+        return true;
+    }
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
     {

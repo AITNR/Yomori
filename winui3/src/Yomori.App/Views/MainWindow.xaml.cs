@@ -871,7 +871,7 @@ public sealed partial class MainWindow : Window
         if (_exiting || _systemShuttingDown)
         {
             if (ContentFrame.Content is RdpMultiViewPage multiView)
-                multiView.CloseMultiViewFullScreen(restoreOrigin: false);
+                multiView.CloseCellFullScreens();
             // 系统关机/注销不会再走 RequestExit，自动保存的去抖窗口里的改动只能在这里落盘
             TryFlushAutoSave();
             return;
@@ -1249,7 +1249,7 @@ public sealed partial class MainWindow : Window
         try
         {
             if (ContentFrame.Content is RdpMultiViewPage multiView)
-                multiView.CloseMultiViewFullScreen(restoreOrigin: false);
+                multiView.CloseCellFullScreens();
             Close();
         }
         catch

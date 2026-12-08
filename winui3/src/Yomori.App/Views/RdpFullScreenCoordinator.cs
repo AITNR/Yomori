@@ -1,5 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
+using Microsoft.UI.Xaml;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -38,8 +40,8 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
     private RdpFullScreenWindow? _fullWindow;
     private bool _detached;
 
-    /// <summary>上一次钩子回调时全屏窗口是否在前台（用于检测"重新聚焦"这一次跳变）。</summary>
-    private bool _wasForeground;
+    private readonly HashSet<(ushort ScanCode, bool Extended)> _pressedKeys = new();
+    private bool _exitQueued;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -47,12 +49,13 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
     /// <param name="host">页面内的画面控件（全屏期間它挂起渲染，退出后恢复）。</param>
     /// <param name="log">写运行日志（进主控端日志区）。</param>
     /// <param name="onStateChanged">全屏状态变化回调：true = 已进入。用于切按钮文案。</param>
-    public RdpFullScreenCoordinator(RdpView host, Action<string> log, Action<bool>? onStateChanged = null)
+    public RdpFullScreenCoordinator(RdpView host, Action<string> log, Action<bool>? onStateChanged = null,
+        bool listenForHostToggle = true)
     {
         _host = host;
         _log = log;
         _onStateChanged = onStateChanged;
-        _host.FullScreenToggleRequested += OnHostToggleRequested;
+        if (listenForHostToggle) _host.FullScreenToggleRequested += OnHostToggleRequested;
     }
 
     /// <summary>当前是否处于全屏（全屏窗口还活着）。</summary>
@@ -106,45 +109,59 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         _fullWindow = window;
         s_active = this;
         window.View.FullScreenToggleRequested += OnFullScreenViewToggleRequested;
+        void OnDisconnected(object? sender, (int Session, int Reason, string Detail) args)
+        {
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(_fullWindow, window)) Exit();
+            });
+        }
+        client.Disconnected += OnDisconnected;
+        _host.ReleaseStuckButtons();
+        _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log);
+        window.Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                _kbdHook.Remove();
+                ReleaseInput(window.View);
+            }
+            else if (ReferenceEquals(_fullWindow, window) && IsFullScreen)
+            {
+                client.SyncKeyboardState();
+                _kbdHook.Install();
+            }
+        };
 
         // Alt+F4 / 系统关闭：与 Exit() 走同一条复位路径（免得出现"窗口没了但钩子还在"）
         window.Closed += (_, _) =>
         {
+            client.Disconnected -= OnDisconnected;
             window.View.FullScreenToggleRequested -= OnFullScreenViewToggleRequested;
+            _kbdHook?.Remove();
+            ReleaseInput(window.View);
 
             // 全屏窗自己的渲染器先摘下来，再归还原宿主渲染
             window.View.DetachClient();
 
-            var wasFullScreen = IsFullScreen;
             _fullWindow = null;
             IsFullScreen = false;
-            _wasForeground = false;
+            _exitQueued = false;
 
             if (ReferenceEquals(s_active, this))
             {
                 s_active = null;
             }
 
-            if (wasFullScreen)
-            {
-                _kbdHook?.Remove();
-                _log("内嵌画面退出全屏（窗口被关闭），键盘接管已停用");
-            }
-
             _host.ResumeRendering();
             _onStateChanged?.Invoke(false);
+            _log("内嵌画面退出全屏，键盘接管已停用");
         };
-
-        window.Activate();
 
         // 宿主挂起，避免全屏期间双路渲染（CPU 翻倍）
         _host.SuspendRendering();
-
-        _wasForeground = false;   // 首拍由钩子自己判断当前是不是前台
-        _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log);
-        _kbdHook.Install();
-
         IsFullScreen = true;
+        window.Activate();
         _onStateChanged?.Invoke(true);
         _log("内嵌画面进入全屏，键盘接管已启用（F11 退出）");
     }
@@ -158,28 +175,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
 
         // 钩子纪律：先摘钩子，再关窗。反过来的话关窗那几毫秒里本地键盘会失灵
         _kbdHook?.Remove();
-        IsFullScreen = false;
-        _wasForeground = false;
-
-        // 摘钩子后 keyup 就再也到不了远端了 —— 用户按着 Ctrl/Shift 退出全屏的话，
-        // 远端会一直认为那个键还在按着。关窗前补一轮抬起。
-        if (_fullWindow?.View is { } exitingView)
-        {
-            ReleaseModifiers(exitingView);
-        }
-
-        var window = _fullWindow;
-        _fullWindow = null;
-        window?.Close();   // Closed 回调里完成 DetachClient + Resume + 状态复位
-
-        if (ReferenceEquals(s_active, this))
-        {
-            s_active = null;
-        }
-
-        // 兜底：万一 Closed 没触发，至少把宿主画面还回来（幂等，重复调用无害）
-        _host.ResumeRendering();
-        _onStateChanged?.Invoke(false);
+        _fullWindow?.Close();
     }
 
     private void OnHostToggleRequested(object? sender, EventArgs e) => Toggle();
@@ -205,38 +201,17 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             return false;
         }
 
-        // 🔑 只有全屏窗口真的是**前台窗口**时才接管键盘。
-        //
-        // 钩子是全局的（WH_KEYBOARD_LL 覆盖整个桌面），原先只看 IsFullScreen —— 于是用户在全屏状态下
-        // 点了主窗口 / 别的程序之后，键盘输入仍然全部被转投远端、本地一个字都打不进去，
-        // 表现为"整机键盘失灵"。失焦就放行，让按键回到它该去的地方。
-        //
-        // 失焦期间按下的键会在远端漏掉 up，所以重新聚焦时补一次修饰键释放（见 ReleaseModifiers）。
-        if (GetForegroundWindow() != window.Handle)
-        {
-            // 只在「刚失焦」这一次跳变上补释放，不要每个键都补（否则每次按键都白发一轮 up）
-            if (_wasForeground)
-            {
-                _wasForeground = false;
-                ReleaseModifiers(view);
-            }
-
-            return false;
-        }
-
-        if (!_wasForeground)
-        {
-            _wasForeground = true;
-            // 重新拿到焦点：把焦点切换期间可能卡在远端的修饰键放掉
-            ReleaseModifiers(view);
-        }
+        if (GetForegroundWindow() != window.Handle) return false;
 
         // F11（0x7A）：退出全屏。down 触发一次，up 只拦不放
         if (virtualKey == 0x7A)
         {
-            if (isDown)
+            if (isDown && !_exitQueued)
             {
-                _ = window.DispatcherQueue.TryEnqueue(Exit);
+                _exitQueued = window.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (ReferenceEquals(_fullWindow, window)) Exit();
+                });
             }
 
             return true;
@@ -249,26 +224,18 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             return false;   // 未知键放行，避免本地彻底失灵
         }
 
-        return view.SendKey(isDown, ext, sc);
+        if (!isDown && !_pressedKeys.Contains((sc, ext))) return false;
+        if (!view.SendKey(isDown, ext, sc)) return false;
+        if (isDown) _pressedKeys.Add((sc, ext));
+        else _pressedKeys.Remove((sc, ext));
+        return true;
     }
 
-    /// <summary>
-    /// 把可能卡在远端的修饰键补一个抬起。
-    ///
-    /// 场景：全屏里按住 Ctrl/Shift 时窗口失去焦点（或退出全屏）→ 这些键的 keyup 被放行到本地、
-    /// 永远到不了远端 → 远端一直认为 Ctrl 按着，之后所有点击都变成 Ctrl+点击。
-    /// 多发一个 up 是无害的（远端对未按下的键收到 up 直接忽略）。
-    /// </summary>
-    private void ReleaseModifiers(RdpView view)
+    private void ReleaseInput(RdpView view)
     {
-        TrySendUp(view, 0x2A, false);  // Left Shift
-        TrySendUp(view, 0x36, false);  // Right Shift
-        TrySendUp(view, 0x1D, false);  // Left Ctrl
-        TrySendUp(view, 0x1D, true);   // Right Ctrl
-        TrySendUp(view, 0x38, false);  // Left Alt
-        TrySendUp(view, 0x38, true);   // Right Alt
-        TrySendUp(view, 0x5B, true);   // Left Win
-        TrySendUp(view, 0x5C, true);   // Right Win
+        foreach (var (scanCode, extended) in _pressedKeys) TrySendUp(view, scanCode, extended);
+        _pressedKeys.Clear();
+        view.ReleaseStuckButtons();
     }
 
     private static void TrySendUp(RdpView view, ushort scanCode, bool extended)

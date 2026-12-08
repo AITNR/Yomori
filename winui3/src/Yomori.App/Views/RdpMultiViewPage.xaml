@@ -43,8 +43,11 @@
                     <Button x:Name="ConnectAllButton" Content="连接全部通道" Click="OnConnectAllClicked"
                             ToolTipService.ToolTip="给还没画面的通道各建一条内嵌连接（只看画面，不下发任务）" />
                     <Button x:Name="ChannelManagerButton" Content="通道管理…" Click="OnOpenChannelManagerClicked" />
-                    <Button x:Name="MultiViewFullScreenButton" Content="全屏" Click="OnMultiViewFullScreenClicked"
-                            ToolTipService.ToolTip="在独立窗口全屏显示整组画面" />
+                    <SplitButton x:Name="LogoffButton" Content="注销" Click="OnLogoffClicked" IsEnabled="False">
+                        <SplitButton.Flyout>
+                            <MenuFlyout Opening="OnLogoffMenuOpening" />
+                        </SplitButton.Flyout>
+                    </SplitButton>
                 </StackPanel>
             </Grid>
         </Border>

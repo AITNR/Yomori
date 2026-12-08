@@ -28,6 +28,8 @@ namespace Yomori.Views
             // 必须在窗口已实现（有 HWND）之后取；WinUI 的 Window 只有一个顶层 HWND，
             // 画面内容走合成器，不会产生子 HWND，所以直接比这一个句柄就够了。
             Handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            View.SetIndependentWindow(true);
+            Closed += (_, _) => View.SetIndependentWindow(false);
         }
     }
 }

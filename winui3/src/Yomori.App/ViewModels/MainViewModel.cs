@@ -69,7 +69,7 @@ public sealed class LogLineView
 /// </summary>
 public enum ChannelRunAction { Start, Starting, Pause, Resume, Stopping }
 
-public sealed class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject
 {
     private const int MaxLogLines = 4000;
 
@@ -5327,7 +5327,7 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client)> _channelMstsc
+    private readonly Dictionary<string, (string Host, string User, MstscClientIdentity Client, long ConnectStartedAt)> _channelMstsc
         = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, IMstscaxSurface> _channelMstscax
         = new(StringComparer.OrdinalIgnoreCase);
@@ -5386,6 +5386,7 @@ public sealed class MainViewModel : ObservableObject
                 DisposeCaptureSession(channelId);
                 try { existing.Dispose(); } catch { }
                 _channelMstscax.TryRemove(channelId, out _);
+                _mstscaxTargets.TryRemove(channelId, out _);
             }
             else if (existing.State == MstscaxSurfaceState.Failed)
             {
@@ -5393,6 +5394,7 @@ public sealed class MainViewModel : ObservableObject
                 // 捕获会话钉在旧宿主句柄上，必须一起丢掉，否则重建后仍抓一个已销毁的窗口。
                 DisposeCaptureSession(channelId);
                 _channelMstscax.TryRemove(channelId, out _);
+                _mstscaxTargets.TryRemove(channelId, out _);
                 try { existing.Dispose(); } catch { }
             }
             else
@@ -5472,7 +5474,7 @@ public sealed class MainViewModel : ObservableObject
         int x, int y, int width, int height, bool visible)
     {
         // 纹理模式的宿主是固定位置的隐身顶层窗口：不跟随布局，也不能被隐藏。
-        if (IsMstscaxCaptureMode) return;
+        if (IsMstscaxCaptureMode || _mstscaxFullScreenInput.ContainsKey(channelId)) return;
 
         if (!_channelMstscax.TryGetValue(channelId, out var surface))
         {
@@ -5602,8 +5604,11 @@ public sealed class MainViewModel : ObservableObject
                 return false;
             }
 
+            _mstscaxTargets[channelId] = new(RdpTargets.Normalize(channel.Host), channel.User.Trim(), surface,
+                DateTime.UtcNow.ToFileTimeUtc());
             if (!surface.Connect(AppendLog))
             {
+                _mstscaxTargets.TryRemove(channelId, out _);
                 message = surface.LastError;
                 return false;
             }
@@ -5611,10 +5616,7 @@ public sealed class MainViewModel : ObservableObject
             // 这条通道上次是「锁定输入」状态 → 连上就恢复锁定。
             // 用户预期的是「锁定跨重连保留」，不能因为掉线重连把锁悄悄解开。
             // 一并算上布局强制锁（这一格此刻可能是缩略画面）。
-            if (channel.InputLocked || IsMstscaxLayoutLocked(channelId))
-            {
-                surface.SetInputEnabled(false, AppendLog);
-            }
+            ApplyMstscaxInputGate(channelId);
 
             AppendLog($"[mstscax] 已为通道「{channel.DisplayName}」发起 ActiveX 连接 {address}:{(port > 0 ? port : 3389)} / {userName}。");
         }
@@ -5677,6 +5679,7 @@ public sealed class MainViewModel : ObservableObject
         lock (GetChannelMstscaxLock(channelId))
         {
             _channelMstscax.TryRemove(channelId, out surface);
+            _mstscaxTargets.TryRemove(channelId, out _);
         }
 
         surface?.Dispose();
@@ -5866,8 +5869,21 @@ public sealed class MainViewModel : ObservableObject
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = manual || IsMstscaxLayoutLocked(key);
+        var locked = !_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
+    }
+
+    private readonly ConcurrentDictionary<string, byte> _mstscaxFullScreenInput =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool SetMstscaxFullScreenInput(string channelId, bool enabled)
+    {
+        if (enabled) _mstscaxFullScreenInput.TryAdd(channelId, 0);
+        else _mstscaxFullScreenInput.TryRemove(channelId, out _);
+
+        if (ApplyMstscaxInputGate(channelId) is not null) return true;
+        if (enabled) _mstscaxFullScreenInput.TryRemove(channelId, out _);
+        return false;
     }
 
     /// <summary>按通道记的「布局强制锁」意图（缩略画面 = true）。纯内存，不落盘。</summary>
@@ -5965,6 +5981,7 @@ public sealed class MainViewModel : ObservableObject
             {
                 return;
             }
+            _mstscaxTargets.TryRemove(key, out _);
         }
 
         AppendLog($"[mstscax] 断开通道「{SurfaceDisplayName(key)}」的画面会话。");
@@ -5977,9 +5994,10 @@ public sealed class MainViewModel : ObservableObject
     private bool StartChannelMstsc(RdpChannel channel, string host, out string message)
     {
         _channelMstsc.Remove(channel.Id);
+        var connectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         var started = RdpSessionService.Connect(host, out message, out var client,
             channel.DesktopWidth, channel.DesktopHeight, channel.Id, channel.User);
-        RegisterChannelMstsc(channel, host, client);
+        RegisterChannelMstsc(channel, host, client, connectStartedAt);
         return started;
     }
 
@@ -5987,19 +6005,20 @@ public sealed class MainViewModel : ObservableObject
     {
         var channel = ChannelFromSettings();
         _channelMstsc.Remove(channel.Id);
+        var connectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         var started = RdpSessionService.Connect(host, out message, out var client,
             width, height, channel.Id, channel.User);
-        RegisterChannelMstsc(channel, host, client);
+        RegisterChannelMstsc(channel, host, client, connectStartedAt);
         return started;
     }
 
-    private bool RegisterChannelMstsc(RdpChannel channel, string host, MstscClientIdentity? client)
+    private bool RegisterChannelMstsc(RdpChannel channel, string host, MstscClientIdentity? client, long connectStartedAt = 0)
     {
         if (client is { } identity)
         {
             foreach (var id in _channelMstsc.Where(pair => pair.Value.Client == identity).Select(pair => pair.Key).ToArray())
                 _channelMstsc.Remove(id);
-            _channelMstsc[channel.Id] = (RdpTargets.Normalize(host), channel.User, identity);
+            _channelMstsc[channel.Id] = (RdpTargets.Normalize(host), channel.User, identity, connectStartedAt);
             return true;
         }
         return false;
@@ -6163,6 +6182,7 @@ public sealed class MainViewModel : ObservableObject
         public RdpEmbeddedClient? Client { get; set; }
         public Task Teardown { get; set; } = Task.CompletedTask;
         public int ConnectGeneration { get; set; }
+        public long ConnectStartedAt { get; set; }
 
         // 上次连接用的参数 —— 自动重连必须按原样重来：
         // 换了账户会登错人，换了分辨率会让会话尺寸跳变。
@@ -6433,6 +6453,12 @@ public sealed class MainViewModel : ObservableObject
                 AddIfNew(key);
             }
 
+            IEnumerable<string> nativeKeys = UsesMstscaxMode ? _mstscaxTargets.Keys : _channelMstsc.Keys;
+            foreach (var key in nativeKeys)
+            {
+                if (GetConnectedSurfaceTarget(key) is not null) AddIfNew(key);
+            }
+
             return ids;
         }
     }
@@ -6608,6 +6634,7 @@ public sealed class MainViewModel : ObservableObject
         }
         conn.LastHost = normalized;
         conn.User = (targetUser ?? string.Empty).Trim();
+        conn.ConnectStartedAt = DateTime.UtcNow.ToFileTimeUtc();
         conn.Width = width;
         conn.Height = height;
         conn.UserDisconnect = false; // 主动连接：解除自动重连抑制
