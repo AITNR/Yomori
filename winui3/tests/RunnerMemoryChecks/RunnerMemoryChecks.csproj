@@ -15,6 +15,7 @@
     <Compile Include="ScriptVersionChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\LauncherProfile.cs" Link="Production\Models\LauncherProfile.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\OneDragonInstallation.cs" Link="Production\Services\OneDragonInstallation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LaunchPresetStore.cs" Link="Production\Services\LaunchPresetStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptInstalledVersion.cs" Link="Production\Services\ScriptInstalledVersion.cs" />
