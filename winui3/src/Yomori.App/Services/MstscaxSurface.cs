@@ -738,6 +738,12 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         if (IsCapturePresentation)
         {
+            // 纹理画面由 WinUI 接收键盘焦点，隐藏的 ActiveX 控件需要在后台接受转发的输入。
+            if (MstscaxInterop.TrySet(advanced, advType, "allowBackgroundInput", 1, log))
+            {
+                Log(log, "[mstscax] 纹理模式已启用 ActiveX 后台输入");
+            }
+
             // 纹理全屏由 WinUI 呈现，隐身的 ActiveX 控件本身仍处于窗口模式。
             // 建连前允许远端使用 Win 键，并让控件在窗口模式下也允许重定向系统快捷键。
             var keyboardSettings = MstscaxInterop.TryGet(_ocx, _ocxType, "AdvancedSettings2", log) ?? advanced;
