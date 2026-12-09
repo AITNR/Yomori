@@ -12,267 +12,113 @@ _✨ 二游脚本统合管理器 ✨_
 [![C](https://img.shields.io/badge/C-A8B9CC?logo=c&logoColor=%23000000)](https://github.com/AITNR/Yomori/tree/main/winui3/src/Yomori.RdpNative)
 [![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=%23FFFFFF)](https://github.com/AITNR/Yomori/tree/main/winui3/tools)
 [![license](https://img.shields.io/github/license/AITNR/Yomori)](https://github.com/AITNR/Yomori/blob/main/LICENSE)
-[![platform](https://img.shields.io/badge/platform-Windows-blueviolet)](https://github.com/AITNR/Yomori#6-运行环境)
+[![platform](https://img.shields.io/badge/platform-Windows-blueviolet)](#安装与运行)
 [![release](https://img.shields.io/github/v/release/AITNR/Yomori?label=release)](https://github.com/AITNR/Yomori/releases)
 [![downloads](https://img.shields.io/github/downloads/AITNR/Yomori/latest/total)](https://github.com/AITNR/Yomori/releases/latest)
 [![stars](https://img.shields.io/github/stars/AITNR/Yomori?style=flat)](https://github.com/AITNR/Yomori/stargazers)
 [![commit activity](https://img.shields.io/github/commit-activity/m/AITNR/Yomori)](https://github.com/AITNR/Yomori/commits/main)
 [![QQ 群](https://img.shields.io/badge/QQ%20%E7%BE%A4-1070749681-12B7F5)](https://qm.qq.com/q/Zm2aC5L10u)
 
-**会话隔离 · 多路并行 · FreeRDP 原生内嵌**
+**会话隔离 · 多路并行 · 远程桌面内嵌**
 
-[下载最新版](https://github.com/AITNR/Yomori/releases/latest) | [使用手册](winui3/USER_GUIDE.md) | [构建说明](winui3/README.md)
+[Mirror 酱下载](https://mirrorchyan.com/zh/projects?rid=Yomori&source=maaend-release) | [下载最新版](https://github.com/AITNR/Yomori/releases/latest) | [快速上手](#快速上手) | [构建说明](winui3/README.md)
 
 </div>
 
-> **仓库迁移提示：** 本项目原位于 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old)，现已迁移至本仓库（`AITNR/Yomori`）。本仓库是项目唯一活跃仓库；旧仓库仅作历史存档，不再维护、不再接受 Issue 与 Pull Request。
+Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、任务队列、远程桌面和执行记录集中到同一个 WinUI 3 应用里。可以在当前桌面运行任务，也可以把任务分配给其他 Windows 账户或电脑。每条会话通道使用独立的桌面和输入焦点，多个通道可以并行执行。
 
-Windows 桌面应用，使用 C# 与 WinUI 3（Windows App SDK）开发。最新正式发行版为 **v2.5.0**；主线持续迭代，未发布变更见 [变更记录](winui3/CHANGELOG.md)。
+本文适用于 **v2.6.0**。完整变更见 [v2.6.0 发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)。
 
-用途：统一管理多个 Windows 账户下的每日自动化任务 —— 配置执行环境、按通道编排任务、监控执行状态，
-并在任务结束后按配置完成收尾（保持会话 / 断开 / 注销 / 关机）。
+![画面页：主画面与侧栏缩略画面](docs/images/screenshot-multiview.png)
 
-![多画面：主画面与缩略画面并行监控](docs/images/screenshot-multiview.png)
+## 安装与运行
 
----
+正式发布包面向 **Windows 10 / 11 x64**，最低系统版本为 Windows 10 1809（build 17763）。v2.6.0 的安装版和绿色版均自带 .NET 8 与 Windows App SDK 运行时。启动主程序时，Windows 会请求管理员权限。
 
-## 1. 背景与设计目标
-
-常见的游戏自动化工具（如 BetterGI、MaaEnd）通过模拟点击与键鼠注入实现操作，依赖桌面前台窗口与单一鼠标焦点。
-这带来两个固有约束：
-
-- **同一桌面内无法并行执行。** 两个实例同时运行时会相互干扰，实际只能串行排队。
-- **执行期间桌面处于被占用状态。** 鼠标与窗口焦点受自动化程序控制，操作者无法同时进行其他工作。
-
-多账户场景还伴随另外三项成本：账户切换耗时（注销、登录、等待桌面加载）、执行状态不可见、结束后无人收尾。
-
-本程序不以"多开进程"作为解决方案 —— 进程隔离无法解决焦点争用。其基础是**会话隔离**：每个账户运行在独立的
-Windows 会话中，每个会话拥有各自的桌面、鼠标与输入焦点。因此多个通道可以真正并行，各通道的输入事件也不会落到
-其他会话的窗口上。
-
-并行数量仍受目标系统的会话数限制，见第 2 节。
-
----
-
-## 2. 前置条件：多会话支持
-
-通道功能依赖目标机器允许**同时存在多个交互式会话**。该条件不满足时，第二条通道会顶替第一条的桌面，通道功能无法正常使用。
-
-本机多会话的解锁能力由 **RDP Wrapper** 提供。程序已将解锁流程整合到设置页：进入「设置」页面点击「解锁 RDP」按钮，程序会下载 RDP Wrapper 并自动完成安装与配置，无需再按照外部文档逐步操作。若一次没有成功，可以多尝试几次——失败多与网络有关（下载源不可达、连接超时或下载中断）。
-
-RDP Wrapper 项目地址：<https://github.com/stascorp/rdpwrap>
-
-| 目标 | 是否需额外配置 |
+| 发布包 | 使用方式 |
 |---|---|
-| 另一台机器（跨机器通道） | 不需要。各机器使用各自的会话，天然并行 |
-| 本机其他账户 | 在「设置」页点击「解锁 RDP」，由程序下载并自动执行 RDP Wrapper |
-| Windows Server | 不需要。配置远程桌面会话主机即可支持多会话 |
+| 安装版 | 运行安装程序。安装器会更新 Rust 会话代理，为本机通道配置登录自启。[下载安装版](https://github.com/AITNR/Yomori/releases/download/v2.6.0/Yomori-2.6.0-setup.exe) |
+| 绿色版 | 完整解压到独立目录，再运行 `Yomori.exe`。使用本机会话通道时，按预检提示部署代理。[下载绿色版](https://github.com/AITNR/Yomori/releases/download/v2.6.0/Yomori-winui3-2.6.0-x64.zip) |
 
-解锁针对 Windows 的系统 RDP 限制，仍可能受系统版本、系统更新或安全软件影响。点击「解锁 RDP」后，切换至目标账户登录一次并同时连接两条通道；两个画面均正常刷新表示多会话已生效。
-若仅有一个画面正常、另一个将当前桌面顶回锁屏，或解锁过程报错，请先确认网络可用（必要时关闭代理或放行防火墙），再重试点击「解锁 RDP」。
+已有 Mirror 酱 CDK？[通过 Mirror 酱下载](https://mirrorchyan.com/zh/projects?rid=Yomori&source=maaend-release)。
 
----
+从旧版升级后，若目标账户仍在登录，可注销该账户并重新连接，让新版 Rust 代理接管任务。连接通道或开始执行时，Yomori 会检查代理部署及登录自启状态，并在需要时提供修复入口。
 
-## 3. 功能界面
+新配置从空任务列表开始，默认使用 **mstscax 纹理模式**、**正式版**更新渠道和**系统网络代理**。UU 远控会话修正、FreeRDP 的 AVC444 低色度加速和脚本的 Mirror 酱下载默认关闭。升级会读取已有配置。
 
-### 3.1 通道管理：配置执行环境
+## 快速上手
 
-![通道管理界面](docs/images/screenshot-channels.png)
+1. **选择执行环境。** 在左侧「通道」点击「新建」，选择已有 Windows 账户，或同时创建本机账户和通道。跨机器通道需要填写目标主机与账户，并在「高级选项」配置两端可读写的指令桥目录。填写密码后点击「保存凭据」。仅在当前桌面执行时，可直接在「任务」页启用「本地执行」。
+2. **添加任务。** 在左侧「任务」选择执行通道，通过「添加 → 添加脚本…」打开脚本目录。选择脚本后关联已安装目录，或在支持的卡片上下载。目录中找不到的脚本可以手动添加。
+3. **执行和查看进度。** 使用主窗口的「开始」执行已启用的队列，也可单独启动某条通道。去「画面」查看远程桌面，在「运行态势」查看各通道当前执行的脚本和进度。通道如提示代理异常，可在「设置 → 环境预检」部署代理或重检。
 
-一条**会话通道**由以下要素构成：目标机器、目标账户、该账户的凭据、一条专用指令通道、一路画面连接。
+## 通道与任务编排
 
-配置通道的目的在于建立一套独立的桌面环境。独立账户对应独立会话，独立会话对应独立的鼠标焦点与前台窗口；
-多个通道即多套桌面，可同时运行。
+![通道页：目标主机、账户与凭据](docs/images/screenshot-channels.png)
 
-配置流程共三步（通道功能恒为开启，没有总开关）：
+- **会话通道。** 一条通道对应目标主机上的一个 Windows 账户。Rust 代理随目标账户登录启动，在该会话中运行任务并回传事件与进度。本机通道可选已有账户，也可新建账户并选择是否在 Windows 登录界面显示。
+- **独立控制。** 各通道并行，同一通道按队列顺序执行。每条通道可以独立开始、暂停、继续和停止。脚本任务支持并发组、超时处理及按进程或窗口判断完成。
+- **凭据与收尾。** 运行配置中的账户密码保存在 Windows 凭据管理器，日常使用的 `config.json` 不含明文密码。导出配置时若勾选「一并导出密码」，导出文件会包含明文密码。队列收尾可按配置保持会话、断开、注销或关机。
 
-1. 新建通道，填写通道名称、**目标主机**（本机其他账户填 `127.0.0.1`，另一台机器填 IP，可带端口）、**目标账户**；
-2. 在密码框中输入该账户密码，点击「**保存凭据**」。密码仅存入 Windows 凭据管理器，不写入 `config.json`；
-3. 安装程序时会自动部署会话代理，正常使用无需手动部署；完成配置后点击「重新预检」，直至无阻塞项。
+![任务页：按通道管理任务队列和脚本详情](docs/images/screenshot-tasks.png)
 
-> **会话代理的部署原因**：Windows 上跨会话启动进程只能由目标会话一侧发起。安装时程序会将自身复制到
-> `C:\ProgramData\Yomori\agent\`（所有账户可读），并在公共启动目录创建快捷方式，目标账户下次登录时代理被拉起并常驻，
-> 等待指令。安装完成后如目标账户已经登录，建议注销目标账户并重新连接一次，使代理进入该会话。
+「任务」页可拖拽调整队列和子任务，折叠面板，并撤销最近 20 步编排操作。脚本以外还可添加等待任务。子任务支持截图标注点击、模板图片定位和控件录制回放，截图标注可预览点击落点。
 
-预检区域显示以下检查结果：账户是否存在、远程桌面是否开启、代理是否在线。目标账户至少成功登录过一次，代理才能被拉起。
+### 脚本目录与更新
 
-### 3.2 任务编排：按通道配置队列
+脚本卡片会显示启动参数、日志和下载的适配情况。BetterGI、MaaEnd 和 MAA_bbb 等脚本提供实时日志适配，具体能力以对应卡片为准。待配置的任务会在执行时跳过。
 
-![任务编排界面](docs/images/screenshot-tasks.png)
+关联脚本目录后，可在任务详情查看识别到的版本和来源。支持更新的压缩包可直接更新到原目录，保留任务引用的启动路径。支持 Mirror 酱的脚本可手动开启该下载选项。
 
-页面分三栏，依次管理执行通道、该通道的任务队列和选中任务的参数：
+## 远程画面
 
-| 栏 | 内容 |
+「画面」页提供主画面加侧栏和网格布局。可拖动分隔条、交换画面位置并保留布局。网格每页最多显示 4 路，各路可独立全屏，mstscax 纹理画面还可弹为独立窗口。工具栏可注销单个通道或全部通道。
+
+远程桌面支持 **mstscax 纹理**、**mstscax 控件内嵌**、**FreeRDP 内嵌**和 **mstsc 独立窗口**。内嵌画面支持键鼠操作。FreeRDP 可在连接与设备支持时使用硬件解码及 AVC444 GPU 直显，并提供可选的跨会话显存直传。内嵌画面帧率可在「设置 → 开发者」开启。
+
+## 统计、日志和诊断
+
+- **统计**包含近 60 天耗时趋势、近 30 天执行热力图和按日明细。卡片可拖拽排序和调整大小。执行时间线支持缩放与筛查，同一时段的错误会聚合，悬停可查看关联日志和截图。手动停止的任务也会写入执行历史。
+- **日志**可查看主控、通道及已适配脚本的运行信息。排障时可从设置导出本地诊断包。
+- **开发者设置**可启用仅监听本机回环地址的 MCP 服务，选择只读观察或授权控制。
+- **完成通知**可分别开启单个任务和单条通道的完成提醒。
+
+窗口支持云母或亚克力背景。收进系统托盘后任务继续运行，可通过托盘图标恢复窗口。`F8` 可停止执行，`Ctrl+Alt+F8` 可紧急停止。
+
+## 应用更新
+
+在「设置 → 关于」选择正式版或测试版渠道并检查更新。应用优先通过对应的 Mirror 酱渠道查询版本。配置 CDK 后可优先通过 Mirror 酱下载安装包并校验。镜像不可用时，应用按「网络代理」设置回退到 GitHub。
+
+## 使用限制
+
+- 一次最多并行 **8 条会话通道**，超过上限的通道会列入跳过结果。同一主机上能同时运行多少个账户，取决于目标系统可用的交互式会话数。两条通道连接同一主机和账户时会共用会话。
+- 目标电脑需要能接收 RDP 连接，目标账户需要设置登录密码。会话代理在目标账户登录后启动。
+- 退出主程序会终止其本地任务。已经由会话代理接管的任务可在目标会话继续运行。
+
+## 文档与源码
+
+| 文档 | 内容 |
 |---|---|
-| 左：执行通道 | 「本地执行（当前会话）」及各条通道 |
-| 中：该通道的任务 | 序号即执行顺序，支持上移、下移、添加、删除 |
-| 右：任务详情 | 启动命令与参数、工作目录、最大运行时间、超时处理方式、完成判定 |
+| [v2.6.0 更新日志](winui3/CHANGELOG.md#v260-更新日志) | 本版功能、默认值与升级变更 |
+| [旧版会话手册](winui3/USER_GUIDE.md) | 通道字段和指令桥配置参考 |
+| [技术与构建说明](winui3/README.md) | 构建依赖、发布包及内部实现 |
+| [协议与设计文档](winui3/docs/) | 会话代理协议、RDP 与任务编排设计 |
 
-「本地执行」固定为第一项，也是新建任务的默认归属，以避免任务在未选定通道时被下发到其他账户。
+主程序位于 `winui3/src/Yomori.App/`，Rust 会话代理位于 `winui3/agent-rs/`，FreeRDP 原生桥接位于 `winui3/src/Yomori.RdpNative/`。构建和打包由 GitHub Actions 执行，入口见 [构建工作流](.github/workflows/build.yml) 和 [正式发布工作流](.github/workflows/release.yml)。
 
-**并行规则：通道之间并行，通道内部串行。** 多条通道各自执行任务队列，互不等待；同一条通道内的任务按顺序依次执行。
-一次最多并行 8 条通道，超出部分会被截断，并明确列出未执行的通道。任务类型包括等待、脚本和系统收尾；图像定位点击可作为任务中的 GUI 子任务。
+主控端的 `config.json`、`logs/` 和 `runtime_stats/` 默认位于程序目录。仓库提供 [示例配置](config.example.json)。项目的早期 Python / PySide6 实现可查阅 [迁移记录](winui3/docs/migration-from-python.md)。
 
-### 3.3 多画面：执行监控
+## 反馈与交流
 
-即本文开头的截图。多画面页提供自动、均等网格、主画面与缩略栏、左右 / 上下分栏及自由布局；布局和比例可保存，主画面可从右侧缩略栏切换。
-远程桌面连接方式可选择系统 `mstscax` 控件内嵌、`mstscax` 纹理、FreeRDP 内嵌或系统 `mstsc` 独立窗口。内嵌画面可直接操作鼠标与键盘；FreeRDP 模式支持硬件解码及 D3D11 渲染。
+缺陷或功能建议可提交 Issue。请附上 Yomori 版本、复现步骤和必要的脱敏日志。[提交 Issue](https://github.com/AITNR/Yomori/issues)
 
-- 每页最多 4 路；通道数超过四条时提供翻页；
-- 每格可弹为独立窗口并移至其他显示器；
-- 单条通道另有独立页面：画面占满，下方附该通道的事件列表。
+使用与配置讨论见 [QQ 群 1070749681](https://qm.qq.com/q/Zm2aC5L10u)。项目已从 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old) 迁移到本仓库，旧仓库保留作历史存档。
 
-窗口右侧为状态面板，显示当前状态、进度与耗时，可收起为窄条或整列关闭。
+## 许可证
 
----
+本项目采用 [GNU General Public License v3.0](LICENSE)。Copyright (c) 2026 YukinoChan。分发程序时须提供对应源码与许可证全文。分发修改版时须按 GPL-3.0 发布并提供对应源码。
 
-## 4. 快速上手
-
-| 步骤 | 位置 | 操作 |
-|---|---|---|
-| 1 | 设置 | 点击「解锁 RDP」（由程序下载并执行 RDP Wrapper；跨机器通道可跳过） |
-| 2 | 会话通道 → 通道管理… | 配置通道、保存凭据、完成预检（安装时自动部署会话代理） |
-| 3 | 任务编排 | 选择通道、添加任务、填写启动命令与超时设置 |
-| 4 | 顶栏「开始执行」 | 通过多画面监控执行，结束后按配置收尾 |
-
-收尾行为可配置：任务全部结束后自动关机（带可取消倒计时）、异常报告、开机自启。
-点击窗口关闭按钮不会直接结束程序，默认询问「收进状态栏」或「退出」；收进状态栏时任务与画面继续运行，
-可通过托盘图标恢复主界面。
-
-对于 UU 远程，目前已修复远程控制落到错误被控会话的问题，能够优先连接目标会话。该能力仍属实验性功能，
-若遇到会话选择异常，请重新连接并再次尝试。
-
----
-
-## 5. 功能概览
-
-| 能力 | 说明 |
-|---|---|
-| 任务编排 | 按通道组织等待、脚本（exe / bat / py 等）与收尾任务；支持并发组（全部完成 / 任一完成即继续）、超时处理、按窗口标题或进程名判定完成，以及图像定位点击子任务 |
-| 会话通道 | 任务分发至不同账户或不同机器并行执行；每个通道为独立 Windows 会话，互不争用焦点；通道间并行、通道内串行，上限 8 条 |
-| 远程画面 | `mstscax` / FreeRDP 内嵌或 `mstsc` 独立窗口；多画面布局、主画面切换、FreeRDP 硬件解码与分辨率设置 |
-| 运行反馈 | 状态面板、运行日志、按来源区分的脚本耗时统计 |
-| 凭据存储 | 密码仅保存于 Windows 凭据管理器；导出配置时剥离密码字段 |
-| 系统会话解锁 | 设置页「解锁 RDP」一键下载并安装 RDP Wrapper，解除客户端版单会话限制；提供还原注册表与卸载回退 |
-| UU 远程修复 | 实验性开关，修正 UU 远程连到被控会话而非主控桌面的问题，不修改 UU 自身文件 |
-| 主控会话保护 | 本机通道连上后可自动切回主控会话；单账户单会话策略生效时，连接前给出提示 |
-| 本机 MCP 服务 | 可选开启仅监听本机回环地址的 Streamable HTTP 服务；支持只读观察或授权控制 |
-| 收尾 | 自动关机（可取消）、异常报告、开机自启 |
-| 其他 | 单实例运行、托盘常驻、`F8` 停止执行、`Ctrl+Alt+F8` 紧急停止、跟随系统主题、高 DPI 多显示器支持 |
-
-界面采用原生 Fluent 设计：Mica 背景、自定义标题栏、浅色 / 深色跟随系统、高 DPI 下不模糊。
-
----
-
-## 6. 运行环境
-
-| 项目 | 要求 |
-|---|---|
-| 操作系统 | Windows 10 1809（build 17763）及以上，推荐 Windows 11；x64 |
-| 运行时 | 绿色版需 .NET 8 桌面运行时；自包含版无需安装 |
-| 权限 | 主控端建议以管理员权限运行（部署代理需要）；被控端代理以普通权限运行 |
-| 远程桌面 | 目标账户**必须设置登录密码**；目标机需能接受 RDP 连接 |
-
-## 7. 构建
-
-```bash
-cd winui3
-dotnet restore
-dotnet build -c Release -p:Platform=x64
-```
-
-产物为 `unpackaged` 模式，双击即可运行，无需 MSIX 安装或侧载：
-
-```text
-winui3/src/Yomori.App/bin/x64/Release/Yomori.exe
-```
-
-两点注意事项：
-
-- **内嵌画面依赖原生层 `ycn_rdp.dll`**（FreeRDP 桥接层）。该文件为构建产物，未纳入版本库，全新克隆后需自行编译一次，
-  步骤见 [winui3/README.md](winui3/README.md) 第三节。
-- **程序运行期间不要直接执行 `dotnet build`**：exe 被占用会导致资源包 `Yomori.pri` 未更新，启动后切换页面可能崩溃。
-  须先完全退出程序再构建。
-
----
-
-## 8. 文档
-
-| 内容 | 位置 |
-|---|---|
-| 完整技术说明：环境、构建、目录结构、实现原理 | [winui3/README.md](winui3/README.md) |
-| 使用手册：界面说明、逐字段配置、故障排查 | [winui3/USER_GUIDE.md](winui3/USER_GUIDE.md) |
-| 变更记录 | [winui3/CHANGELOG.md](winui3/CHANGELOG.md) |
-| 设计文档与计划书 | [winui3/docs/](winui3/docs/) |
-| Python / PySide6 版本移植记录 | [winui3/docs/migration-from-python.md](winui3/docs/migration-from-python.md) |
-| 已知限制与后续计划 | [winui3/docs/known-limits-and-roadmap.md](winui3/docs/known-limits-and-roadmap.md) |
-
----
-
-## 9. 已知限制
-
-- **本机多账户的并行数量取决于 Windows 版本与授权。** 多数客户端版同时仅允许一个交互式会话，连接后当前桌面会被锁定。
-  建议在无人值守场景使用；需要同时操作本机时，请使用跨机器通道，或按第 2 节启用多会话支持。
-- **目标账户必须设置密码**，空密码账户无法通过 RDP 登录。
-- **安装后如目标账户已经登录，建议注销并重新连接一次**，使自动部署的代理进入该会话；否则可能表现为"连接成功但任务不执行"。
-- **一条通道对应一个账户**，两条通道共用同一账户会争用同一会话。
-- **一次最多 8 条通道并行**，超出部分会被截断并说明原因。
-- **断线告警最长约 90 秒**：心跳判定保留 90 秒启动宽限期，以避免将正常登录过程误报为失联。
-- **收进状态栏不等于任务隔离**：仍为同一进程，仅窗口不可见。退出程序时本地任务会被清理，远程通道的任务在被控机上继续运行。
-
----
-
-## 10. 仓库结构
-
-```text
-winui3/       C# / WinUI 3 主工程（Yomori.sln、src/、docs/、tools/）
-assets/       应用图标（icon.ico）与 logo 源图 —— 同时作为程序定位根目录的标记，请勿删除
-config.json   运行时配置（任务、会话通道、窗口几何）
-docs/         文档截图
-```
-
-数据目录（`config.json` / `logs/` / `runtime_stats/`）均位于程序根目录下。程序通过「同级目录存在 `config.json` 或 `assets/`」
-向上回溯定位根目录，因此 `assets/` 需随程序一同分发。
-
----
-
-## 11. 旧版本与仓库迁移
-
-仓库早期包含一套 Python + PySide6 实现（v1.0 RC1），已于 2026-09-28 移除；当前 `winui3/` 为唯一主线。
-如需旧代码，可从移除前的 Git 历史中获取。
-
-项目原仓库为 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old)，现已迁移至本仓库（`AITNR/Yomori`）。
-旧仓库仅作历史存档，不再维护，也不再接收 Issue 与 Pull Request；源码、文档、发布与问题跟踪均以本仓库为准。
-
----
-
-## 12. 反馈与交流
-
-缺陷与功能建议可在 [Issues](https://github.com/AITNR/Yomori/issues) 提交，附上版本号、复现步骤与日志
-（`logs/` 目录，必要时脱敏）能显著缩短定位时间。
-
-使用问题、安装配置讨论与版本通知发布在 QQ 群，点击群号可直接加入：
-
-**QQ 群：[1070749681](https://qm.qq.com/q/Zm2aC5L10u)**
-
----
-
-## 13. 许可证
-
-本程序以 [GNU General Public License v3.0](LICENSE) 发布。Copyright (c) 2026 YukinoChan。
-
-GPL-3.0 要求在分发目标代码时一并提供对应源码，并随附许可证全文。源码即本仓库
-（<https://github.com/AITNR/Yomori>），与各次发布的版本一致；发布包与安装目录内也带有
-许可证全文（`LICENSE.txt`）。
-
-分发修改后的版本时，整份作品仍须以 GPL-3.0 发布并提供源码 —— 这是该许可证的义务，
-不因改动多少而豁免。
-
-程序在分发时包含下列第三方组件：FreeRDP、WinPR（FreeRDP 的 Windows 平台抽象层）、OpenSSL（以上均为 Apache License 2.0），以及 zlib、cJSON（zlib License / MIT）；托管层为 .NET 8 运行时、Windows App SDK 与若干 NuGet 包（均为 MIT）。上述许可均与 GPL-3.0 兼容，各自的原始条款不被本项目的许可取代。
-
-各组件的完整版权与许可条款见安装目录或发布包内的 `THIRD-PARTY-NOTICES.txt`，也可在程序内「设置 → 关于 → 开源许可」查看清单。
-
-组件清单维护于 `winui3/third_party/components.json`，是程序界面与打包脚本共用的唯一数据源；`THIRD-PARTY-NOTICES.txt` 由 `winui3/tools/gen_third_party_notices.py` 在打包时依据该清单与构建所用 vcpkg 的许可证原文生成，不随仓库静态维护。
+发布包包含 FFmpeg、FreeRDP、WinPR、OpenSSL、zlib、cJSON、.NET 与 Windows App SDK 等组件。完整版权声明与许可证见安装目录或发布包中的 `THIRD-PARTY-NOTICES.txt`，也可通过「设置 → 关于 → 开源许可」查看。[第三方组件清单](winui3/third_party/components.json)
 
 ---
 
