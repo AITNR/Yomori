@@ -1133,7 +1133,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         return _captureInputHwnd != IntPtr.Zero ? _captureInputHwnd : _controlHwnd;
     }
 
-    /// <summary>转发物理键。纹理模式中 SendKeys 失败时改向控件的输入子窗口投递。</summary>
+    /// <summary>转发物理键。纹理模式向控件的输入子窗口投递。</summary>
     public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
     {
         if (_state != MstscaxSurfaceState.Connected || _ocx is null ||
@@ -1146,21 +1146,25 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         if ((scan & 0xFF00) == 0xE000) keyData |= 1u << 24;
         if (!down) keyData |= 3u << 30;
         var keyParam = unchecked((int)keyData);
-        var firstFailure = !_captureKeyFailureLogged && log is not null;
-        if (MstscaxInterop.TrySendKey(_ocx, keyParam, down, firstFailure ? log : null)) return true;
-        if (firstFailure) _captureKeyFailureLogged = true;
-        if (!IsCapturePresentation) return false;
-
-        // 隐藏控件可能拒绝 SendKeys；鼠标也经同一个输入子窗口交给控件。
-        var target = ResolveCaptureInputWindow();
-        var message = down ? CaptureNative.WmKeyDown : CaptureNative.WmKeyUp;
-        var queued = target != IntPtr.Zero &&
-            NativeMethods.PostMessageW(target, message, (IntPtr)virtualKey, (IntPtr)keyParam);
-        if (firstFailure)
+        if (IsCapturePresentation)
         {
-            Log(log, $"[mstscax] 纹理模式键盘消息投递{(queued ? "已入队" : "失败")} target=0x{target:X}");
+            // 隐藏控件的 SendKeys 已在连接期间返回 E_FAIL。纹理模式只走输入子窗口，
+            // 确保每次按下和抬起都使用同一种转发方式。
+            var target = ResolveCaptureInputWindow();
+            var message = down ? CaptureNative.WmKeyDown : CaptureNative.WmKeyUp;
+            var queued = target != IntPtr.Zero &&
+                NativeMethods.PostMessageW(target, message, (IntPtr)virtualKey, (IntPtr)keyParam);
+            if (!queued && !_captureKeyFailureLogged && log is not null)
+            {
+                _captureKeyFailureLogged = true;
+                Log(log, $"[mstscax] 纹理模式键盘消息投递失败 target=0x{target:X}");
+            }
+            return queued;
         }
-        return queued;
+
+        var ok = MstscaxInterop.TrySendKey(_ocx, keyParam, down, _captureKeyFailureLogged ? null : log);
+        if (!ok && log is not null) _captureKeyFailureLogged = true;
+        return ok;
     }
 
     /// <summary>把一段文本按 <c>WM_CHAR</c> 送进控件（IME / 粘贴路径）。同样待真机验证。</summary>
