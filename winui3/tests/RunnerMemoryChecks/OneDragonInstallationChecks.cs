@@ -56,6 +56,10 @@ internal static class OneDragonInstallationChecks
             Check(SelectPackage(project, limited, sourceLauncher) is { IsArchive: false }, "Used source installer fallback");
             using var wrongFamily = Release("WithRuntime-Full.zip");
             Check(SelectPackage(project, wrongFamily, sourceLauncher) is null, "Refused a runtime package for an existing source launcher");
+            using var sourceOnly = Release("Full.zip");
+            Check(SelectPackage(project, sourceOnly, runtime) is null, "Refused a source package for an existing runtime launcher");
+            Check(SelectPackage(project, sourceOnly, sourceLauncher)?.Name.EndsWith("-Full.zip") == true,
+                "Retained the legacy source full package");
 
             await CheckOverlayAsync(project, runtimePackage!, runtime, temp.FullName, wrapped: false);
             await CheckOverlayAsync(project, sourcePackage!, sourceLauncher, temp.FullName, wrapped: true);

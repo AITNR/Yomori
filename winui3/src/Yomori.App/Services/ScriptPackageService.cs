@@ -103,27 +103,30 @@ internal static class ScriptPackageService
         if (version.Length == 0) return null;
         if (GetSource(project) is not { } source) return new Release(version, null);
 
-        var patterns = source.AssetPatterns.AsEnumerable();
+        bool? requiresOneDragonRuntime = null;
         if (project.Id == OneDragonInstallation.ProjectId && installedEntry is not null)
         {
             var fileName = Path.GetFileName(installedEntry);
             if (string.Equals(fileName, OneDragonInstallation.RuntimeLauncher, StringComparison.OrdinalIgnoreCase))
-                patterns = patterns.Where(pattern => pattern.Contains("-WithRuntime", StringComparison.Ordinal));
+                requiresOneDragonRuntime = true;
             else if (string.Equals(fileName, OneDragonInstallation.SourceLauncher, StringComparison.OrdinalIgnoreCase))
-                patterns = patterns.Where(pattern => !pattern.Contains("-WithRuntime", StringComparison.Ordinal));
+                requiresOneDragonRuntime = false;
             else
                 return new Release(version, null);
         }
 
-        foreach (var pattern in patterns)
+        foreach (var pattern in source.AssetPatterns)
         {
             foreach (var asset in release.GetProperty("assets").EnumerateArray())
             {
                 var name = asset.GetProperty("name").GetString();
                 var url = asset.GetProperty("browser_download_url").GetString();
+                // v*-Full.zip 也能匹配 -WithRuntime-Full.zip，必须检查资产名本身。
                 if (!string.IsNullOrEmpty(name) && Path.GetFileName(name) == name
                     && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
                     && !name.EndsWith('.') && !name.EndsWith(' ')
+                    && (requiresOneDragonRuntime is null ||
+                        name.Contains("-WithRuntime", StringComparison.OrdinalIgnoreCase) == requiresOneDragonRuntime)
                     && System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true)
                     && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == "https" && uri.Host == "github.com"
                     && uri.AbsolutePath.StartsWith($"/{source.Repository}/releases/download/", StringComparison.OrdinalIgnoreCase)
