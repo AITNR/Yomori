@@ -1550,7 +1550,6 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         public const string ContainerClass = "STATIC";
 
         public const int DwmwaCloak = 13;
-        public const int DwmwaCloaked = 14;
 
         public const uint WmKeyDown = 0x0100;
         public const uint WmKeyUp = 0x0101;
@@ -1573,9 +1572,6 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
 
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int index);
@@ -1623,7 +1619,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             }
 
             var read = 0;
-            var readHr = DwmGetWindowAttribute(hwnd, DwmwaCloaked, out read, sizeof(int));
+            var readHr = NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DwmwaCloaked, out read, sizeof(int));
             if (readHr != 0)
             {
                 detail = $"DwmSetWindowAttribute 成功，但回读 DWMWA_CLOAKED 失败 hr=0x{readHr:X8}";
@@ -1636,7 +1632,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         /// <summary>只回读 <c>DWMWA_CLOAKED</c>（用于显示之后再确认一次隐身状态）。</summary>
         public static bool TryReadCloaked(IntPtr hwnd, out int value)
-            => DwmGetWindowAttribute(hwnd, DwmwaCloaked, out value, sizeof(int)) == 0;
+            => NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DwmwaCloaked, out value, sizeof(int)) == 0;
 
         public static int MakeLParam(int low, int high) => (high << 16) | (low & 0xFFFF);
 

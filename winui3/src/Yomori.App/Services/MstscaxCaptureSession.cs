@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.UI.Dispatching;
@@ -34,6 +35,9 @@ namespace Yomori.Services;
 public sealed class MstscaxCaptureSession : IDisposable
 {
     private const string ChannelTag = "[mstscax-capture]";
+
+    // 捕获重试会重建会话。同一宿主的相同错误只记一次，换宿主或恢复捕获后重新记录。
+    private static readonly ConditionalWeakTable<IMstscaxSurface, string> LastCaptureItemFailure = new();
 
     private readonly string _channelId;
     private readonly IMstscaxSurface _surface;
@@ -137,9 +141,11 @@ public sealed class MstscaxCaptureSession : IDisposable
                 return false;
             }
 
-            var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItemInterop
-            var raw = CreateItemForWindow(_sourceHwnd, iid);
-            if (raw == IntPtr.Zero) { return Fault("CreateForWindow 返回空（窗口可能已销毁或不可捕获）。"); }
+            var (raw, stage, hr) = CreateItemForWindow(_sourceHwnd);
+            if (raw == IntPtr.Zero)
+            {
+                return ReportCaptureItemFailure(stage, hr);
+            }
             try
             {
                 _item = GraphicsCaptureItem.FromAbi(raw);
@@ -179,6 +185,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             catch (Exception ex) { Log($"关闭光标捕获失败（可忽略）：{ex.GetType().Name}"); }
 
             _session.StartCapture();
+            LastCaptureItemFailure.Remove(_surface);
             Log($"已开始捕获 0x{_sourceHwnd.ToInt64():X} {_size.Width}x{_size.Height}");
             return true;
         }
@@ -463,27 +470,28 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// <para>不走 <c>As&lt;T&gt;</c>：它是非 WinRT 的 [ComImport] 接口，直接按 vtable 调更可控，
     /// 也不用猜投影层对未知 IID 的包装方式。</para>
     /// </summary>
-    private static unsafe IntPtr CreateItemForWindow(IntPtr hwnd, Guid itemIid)
+    private static unsafe (IntPtr Item, string Stage, int HResult) CreateItemForWindow(IntPtr hwnd)
     {
         // GraphicsCaptureItem 是「激活工厂」而不是实例：用 RoGetActivationFactory 拿它的静态工厂。
         var className = "Windows.Graphics.Capture.GraphicsCaptureItem";
         var hr = NativeMethods.WindowsCreateString(className, className.Length, out var hstring);
-        if (hr != 0) { return IntPtr.Zero; }
+        if (hr != 0 || hstring == IntPtr.Zero) { return (IntPtr.Zero, "WindowsCreateString", hr); }
 
         try
         {
             var interopIid = new Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"); // IGraphicsCaptureItemInterop
             hr = NativeMethods.RoGetActivationFactory(hstring, ref interopIid, out var factory);
-            if (hr != 0 || factory == IntPtr.Zero) { return IntPtr.Zero; }
+            if (hr != 0 || factory == IntPtr.Zero) { return (IntPtr.Zero, "RoGetActivationFactory", hr); }
 
             try
             {
                 var vtable = *(IntPtr**)factory;
                 // IUnknown 之后：CreateForWindow、CreateForMonitor
                 var createForWindow = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[3];
+                var itemIid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItem
                 IntPtr item = IntPtr.Zero;
-                var result = createForWindow(factory, hwnd, &itemIid, &item);
-                return result == 0 ? item : IntPtr.Zero;
+                hr = createForWindow(factory, hwnd, &itemIid, &item);
+                return (hr == 0 ? item : IntPtr.Zero, "CreateForWindow", hr);
             }
             finally
             {
@@ -494,6 +502,29 @@ public sealed class MstscaxCaptureSession : IDisposable
         {
             NativeMethods.WindowsDeleteString(hstring);
         }
+    }
+
+    private bool ReportCaptureItemFailure(string stage, int hr)
+    {
+        var hwnd = _sourceHwnd;
+        var exists = NativeMethods.IsWindow(hwnd);
+        NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
+        var visible = NativeMethods.IsWindowVisible(hwnd);
+        var minimized = NativeMethods.IsIconic(hwnd);
+        var size = NativeMethods.GetWindowRect(hwnd, out var rect)
+            ? $"{rect.Right - rect.Left}x{rect.Bottom - rect.Top}"
+            : $"unavailable(win32={Marshal.GetLastWin32Error()})";
+        var cloakHr = NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DwmwaCloaked, out var cloaked, sizeof(int));
+        var cloak = cloakHr == 0 ? $"{cloaked}" : $"unavailable(hr=0x{cloakHr:X8})";
+        var detail = $"WGC {stage} 未取得捕获对象（HRESULT=0x{hr:X8}） hwnd=0x{hwnd.ToInt64():X} " +
+                     $"pid={pid} isWindow={exists} visible={visible} minimized={minimized} size={size} cloaked={cloak}";
+        if (!LastCaptureItemFailure.TryGetValue(_surface, out var previous) || previous != detail)
+        {
+            LastCaptureItemFailure.AddOrUpdate(_surface, detail);
+            Log($"!! {detail}");
+        }
+
+        return Fault("无法创建窗口捕获对象（原因见运行日志）。", writeLog: false);
     }
 
     private void OnItemClosed(GraphicsCaptureItem sender, object args)
@@ -508,10 +539,10 @@ public sealed class MstscaxCaptureSession : IDisposable
         });
     }
 
-    private bool Fault(string reason)
+    private bool Fault(string reason, bool writeLog = true)
     {
         _lastFault = reason;
-        Log($"!! {reason}");
+        if (writeLog) Log($"!! {reason}");
         try { Faulted?.Invoke(reason); } catch { }
         return false;
     }

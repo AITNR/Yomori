@@ -193,6 +193,11 @@ internal static class NativeMethods
     [DllImport("dwmapi.dll")]
     public static extern int DwmFlush();
 
+    public const int DwmwaCloaked = 14;
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetFocus();
 
