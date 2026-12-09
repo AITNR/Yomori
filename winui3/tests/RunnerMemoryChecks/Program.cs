@@ -21,6 +21,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
+    ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
 };
 
 var failures = new List<string>();

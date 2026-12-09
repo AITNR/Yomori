@@ -40,6 +40,10 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || Path.GetDirectoryName(path) is not { } directory)
             return null;
 
+        var oneDragon = project.Id == OneDragonInstallation.ProjectId;
+        if (oneDragon && OneDragonInstallation.GetSourceRoot(path) is { } sourceRoot)
+            directory = sourceRoot;
+
         var roots = new List<string> { directory };
         // 移到安装根目录仅用于已知的入口子目录，例如 maafw\MaaPiCli.exe。
         if (IsEntrySubdirectory(Path.GetFileName(directory)) && Path.GetDirectoryName(directory) is { Length: > 0 } parent)
@@ -53,7 +57,7 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
             {
                 // 三月七的内置更新器读取这个文件，历史目录名可能仍是首次解压时的版本。
                 "m7a" => ReadTextVersion(root, "assets/config/version.txt"),
-                "zzz" => ReadPythonVersion(root, "src/one_dragon/version.py"),
+                OneDragonInstallation.ProjectId => ReadPythonVersion(root, "src/one_dragon/version.py"),
                 "sra" => ReadPythonVersion(root, "SRACore/util/const.py"),
                 "baah" => ReadPythonVersion(root, "modules/configs/myversion.py"),
                 _ when okProject => ReadOkVersion(root, appName!),
@@ -75,7 +79,8 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
         }
 
         // 项目发布版本和通用前端版本可能不同，程序属性仅用于使用独立主程序的项目。
-        if ((!maaProject || project.Id == "baah") && !okProject && ReadExecutable(project, path) is { } executable)
+        // 一条龙分别显示启动器版本与代码版本，EXE 属性不能代替代码版本。
+        if (!oneDragon && (!maaProject || project.Id == "baah") && !okProject && ReadExecutable(project, path) is { } executable)
             return executable;
 
         foreach (var root in roots)
@@ -204,7 +209,8 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
         var match = FolderVersion.Match(name);
         if (!match.Success || match.NextMatch().Success) return null;
         var prefix = FolderPlatform.Replace(name[..match.Index].TrimEnd(' ', '-', '_'), "");
-        if (!MatchesName(project, prefix)) return null;
+        if (!MatchesName(project, prefix)
+            && !(project.Id == OneDragonInstallation.ProjectId && Key(prefix) == "zenlesszonezeroonedragon")) return null;
         var version = match.Groups["version"].Value;
         return Normalize(version) is null ? null : new(version, "目录名，仅供参考", CanCompare: false);
     }

@@ -8,6 +8,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -5645,6 +5646,59 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>通道 → WGC 捕获会话。只有纹理模式会往里放东西。</summary>
     private readonly ConcurrentDictionary<string, MstscaxCaptureSession> _channelCapture
         = new(StringComparer.OrdinalIgnoreCase);
+
+    // 同一个宿主可能被通道页、多画面页和独立窗口依次展示，只询问一次。
+    private readonly ConditionalWeakTable<IMstscaxSurface, object> _shownFreeRdpFallback = new();
+    private bool _freeRdpFallbackDialogOpen;
+
+    internal async Task OfferFreeRdpFallbackAsync(string channelId, MstscaxCaptureSession failedSession)
+    {
+        if (_freeRdpFallbackDialogOpen || !IsMstscaxCaptureMode ||
+            GetMstscaxSurface(channelId) is not { State: MstscaxSurfaceState.Connected } surface ||
+            !failedSession.IsForSurface(surface) || _shownFreeRdpFallback.TryGetValue(surface, out _)) return;
+
+        var channel = RdpSettings.Channels.FirstOrDefault(channel =>
+            string.Equals(channel.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel is null) return;
+
+        _shownFreeRdpFallback.Add(surface, new object());
+        _freeRdpFallbackDialogOpen = true;
+        try
+        {
+            var result = await DialogHelper.ShowMessageAsync(
+                "纹理画面连续启动失败",
+                $"通道「{channel.DisplayName}」的 mstscax 纹理画面多次启动失败。建议使用 FreeRDP 内嵌。" +
+                "确认后将修改全局连接方式，并重新连接此通道。",
+                closeText: "取消", primaryText: "切换并重连");
+
+            await RunOnUiThreadAsync(() =>
+            {
+                if (result != ContentDialogResult.Primary || !IsMstscaxCaptureMode ||
+                    !ReferenceEquals(GetMstscaxSurface(channelId), surface) ||
+                    !RdpSettings.Channels.Contains(channel)) return;
+
+                RdpSettings.ClientMode = ClientModes.Embedded;
+                if (!SaveConfigNow(announce: true))
+                {
+                    RdpSettings.ClientMode = ClientModes.MstscaxCapture;
+                    return;
+                }
+                _autoSaver.Clear();
+
+                AppendSurfaceLog(channelId, "已切换为 FreeRDP 内嵌，正在重新连接此通道。");
+                CloseMstscaxChannel(channelId);
+                ConnectChannelSurfaceCore(channel);
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendSurfaceLog(channelId, $"处理 FreeRDP 切换提示失败：{ex.Message}");
+        }
+        finally
+        {
+            _freeRdpFallbackDialogOpen = false;
+        }
+    }
 
     /// <summary>
     /// 取（必要时创建）某通道的捕获会话。

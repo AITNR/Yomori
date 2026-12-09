@@ -11,9 +11,15 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\OneDragonInstallation.cs" Link="Production\Services\OneDragonInstallation.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LaunchPresetStore.cs" Link="Production\Services\LaunchPresetStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptInstalledVersion.cs" Link="Production\Services\ScriptInstalledVersion.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageService.cs" Link="Production\Services\ScriptPackageService.cs" />
+    <EmbeddedResource Include="..\..\src\Yomori.App\Presets\launch_presets.json" LogicalName="Yomori.Presets.launch_presets.json" />
     <None Include="..\..\src\Yomori.App\Presets\launch_presets.json" Link="launch_presets.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Production\Tools\GuiLocatorMath.cs" />
     <Compile Include="TestStubs.cs" />

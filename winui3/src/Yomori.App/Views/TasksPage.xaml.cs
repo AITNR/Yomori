@@ -3860,7 +3860,8 @@ public sealed partial class TasksPage : Page
         var directory = plan.Directory;
         try
         {
-            var exeDirectory = Path.GetDirectoryName((task.ScriptPath ?? string.Empty).Trim());
+            var scriptPath = (task.ScriptPath ?? string.Empty).Trim();
+            var exeDirectory = OneDragonInstallation.GetSourceRoot(scriptPath) ?? Path.GetDirectoryName(scriptPath);
             if (!string.IsNullOrEmpty(exeDirectory)
                 && directory.StartsWith(exeDirectory, StringComparison.OrdinalIgnoreCase))
             {

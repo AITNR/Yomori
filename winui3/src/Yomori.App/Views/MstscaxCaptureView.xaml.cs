@@ -40,7 +40,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     /// <summary>本轮连续自动重绑次数（成功后清零）。防止源窗口已销毁时每秒重试刷屏。</summary>
     private int _bindAttempts;
 
-    private const int MaxBindAttempts = 5;
+    private const int MaxBindAttempts = 2;
 
     public MstscaxCaptureView()
     {
@@ -140,6 +140,12 @@ public sealed partial class MstscaxCaptureView : UserControl
             return;
         }
 
+        if (_bindAttempts >= MaxBindAttempts)
+        {
+            ShowStatus("纹理画面连续启动失败。请重新连接，或在设置中改用 FreeRDP 内嵌。");
+            return;
+        }
+
         var session = VM.GetOrCreateCaptureSession(channelId);
         if (session is null)
         {
@@ -152,13 +158,6 @@ public sealed partial class MstscaxCaptureView : UserControl
         _session = session;
         session.Faulted += OnSessionFaulted;
         session.FramePresented += OnFramePresented;
-
-        if (_bindAttempts >= MaxBindAttempts)
-        {
-            // 已经连续失败多次：别再自动重试，改成明确的人工入口（重新连接会重建宿主）。
-            ShowStatus("纹理画面连续启动失败。请点上面的「连接本通道」重新建立连接；原因见运行日志。");
-            return;
-        }
 
         _bindAttempts++;
 
@@ -173,6 +172,10 @@ public sealed partial class MstscaxCaptureView : UserControl
             ShowStatus(session.LastError.Length > 0
                 ? $"纹理画面不可用：{session.LastError}"
                 : "纹理画面启动失败（原因见运行日志）。");
+            if (_bindAttempts == MaxBindAttempts)
+            {
+                DispatcherQueue.TryEnqueue(() => _ = VM.OfferFreeRdpFallbackAsync(channelId, session));
+            }
         }
     }
 

@@ -135,6 +135,26 @@ public static class CommandLine
         return string.IsNullOrWhiteSpace(configured) ? "python" : configured;
     }
 
+    internal static (string FileName, string Arguments) BuildOneDragonSourceCommand(string sourceRoot, bool useArgs, string args)
+    {
+        if (!OneDragonInstallation.IsSourceCheckout(sourceRoot))
+            throw new InvalidOperationException("一条龙源码目录缺少 pyproject.toml、uv.lock 或运行入口，请重新选择目录。");
+
+        var extra = new List<string>();
+        if (useArgs)
+        {
+            foreach (var arg in Split(args))
+            {
+                // -o 是 EXE 的模式开关，源码模块直接运行一条龙。
+                if (arg is not ("-o" or "--onedragon")) extra.Add(arg);
+            }
+        }
+
+        // 上游使用 src 布局。只给本次 Python 进程添加搜索路径，保留项目根目录作为工作目录。
+        const string runModule = "import runpy, sys; sys.path.insert(0, 'src'); runpy.run_module('zzz_od.application.zzz_application_launcher', run_name='__main__')";
+        return ("uv.exe", QuoteJoin(new[] { "run", "--frozen", "--no-sync", "python", "-c", runModule }, extra));
+    }
+
     private static string QuoteJoin(IReadOnlyList<string> head, IReadOnlyList<string> tail)
     {
         var parts = new List<string>();

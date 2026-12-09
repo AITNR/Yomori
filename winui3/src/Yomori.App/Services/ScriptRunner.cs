@@ -896,7 +896,7 @@ public sealed class ScriptRunner
         // 本程序自己
         "yomori.exe", "yomori.agent.exe", "msedgewebview2.exe",
         // 运行时与脚本宿主：自动化工具必然带它们，但不是"这次任务专用的"
-        "cmd.exe", "powershell.exe", "pwsh.exe", "python.exe", "pythonw.exe",
+        "cmd.exe", "powershell.exe", "pwsh.exe", "python.exe", "pythonw.exe", "uv.exe",
         "node.exe", "java.exe", "javaw.exe", "dotnet.exe",
         // 系统服务（真机日志里这三个被当成候选报出来过）
         "rtkauduservice64.exe", "searchprotocolhost.exe", "searchfilterhost.exe",
@@ -1187,11 +1187,15 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
+        var sourceRoot = task.ScriptProjectId == OneDragonInstallation.ProjectId
+            ? OneDragonInstallation.GetSourceRoot(scriptPath) : null;
         string fileName;
         string arguments;
         try
         {
-            (fileName, arguments) = CommandLine.BuildTaskCommand(scriptPath, task.UseArgs, task.Args);
+            (fileName, arguments) = sourceRoot is null
+                ? CommandLine.BuildTaskCommand(scriptPath, task.UseArgs, task.Args)
+                : CommandLine.BuildOneDragonSourceCommand(sourceRoot, task.UseArgs, task.Args);
         }
         catch (Exception ex)
         {
@@ -1202,7 +1206,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        var workingDirectory = Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
+        var workingDirectory = sourceRoot ?? Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
 
         var logTail = StartExternalLogTail(task, workingDirectory);
 
@@ -1214,7 +1218,10 @@ public sealed class ScriptRunner
         catch (Exception ex)
         {
             StopExternalLogTail(task);
-            var message = $"任务「{name}」启动失败，已跳过：{ex.Message}";
+            var detail = sourceRoot is not null && ex is System.ComponentModel.Win32Exception { NativeErrorCode: 2 }
+                ? "找不到 uv.exe。请安装 uv，确保它在 PATH 中，然后在一条龙源码目录执行 uv sync。"
+                : ex.Message;
+            var message = $"任务「{name}」启动失败，已跳过：{detail}";
             Log(message);
             MarkTaskError(message, name);
             RaiseTaskCompleted(name, index, total, 0, "启动失败，已跳过", abnormal: true);

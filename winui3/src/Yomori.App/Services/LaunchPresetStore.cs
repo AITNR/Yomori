@@ -221,7 +221,7 @@ public static class LaunchPresetStore
 
         try
         {
-            var dir = Path.GetDirectoryName(path);
+            var dir = OneDragonInstallation.GetSourceRoot(path) ?? Path.GetDirectoryName(path);
             return dir is null ? string.Empty : Path.GetFullPath(dir);
         }
         catch (Exception)

@@ -10,13 +10,14 @@ internal static class MirrorChyanUpdate
 {
     private const string CredentialTarget = "Yomori/MirrorChyan/CDK";
     private const string LatestUrl = "https://mirrorchyan.com/api/resources";
-    private const string WindowsX64 = "&os=win&arch=x64";
+    internal const string WindowsX64 = "&os=win&arch=x64";
+    internal const string WindowsArm64 = "&os=win&arch=arm64";
     private const string DevVersionSeparator = "-dev.";
     public const string Website = "https://mirrorchyan.com/?source=yomori_settings";
 
     internal sealed record Release(string Version, string Tag, string Notes, string? Url, string? Sha256);
 
-    internal sealed record ScriptRelease(string Version, bool WindowsPackage, string? Url, string? Sha256);
+    internal sealed record ScriptRelease(string Version, string Platform, string? Url, string? Sha256);
 
     public static string? ReadCdk() => RdpCredentialStore.ReadSecret(CredentialTarget);
 
@@ -109,25 +110,25 @@ internal static class MirrorChyanUpdate
 
     public static async Task<(ScriptRelease? Release, string? Error)> QueryScriptAsync(
         string resourceId, UpdateNetworkSettings network, string? cdk, CancellationToken cancellationToken,
-        bool? windowsPackage = null)
+        string? platform = null)
     {
-        var windows = windowsPackage ?? true;
+        var selectedPlatform = platform ?? WindowsX64;
         var (data, error, code) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk,
-            windows ? WindowsX64 : "", cancellationToken).ConfigureAwait(false);
+            selectedPlatform, cancellationToken).ConfigureAwait(false);
         // 有些项目把完整 Windows 包注册为不区分平台的资源。
-        if (windowsPackage is null && code == 8001)
+        if (platform is null && code == 8001)
         {
-            windows = false;
+            selectedPlatform = "";
             (data, error, _) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk, "", cancellationToken)
                 .ConfigureAwait(false);
         }
         if (data is not { } release) return (null, error);
         var version = ReadString(release, "version_name")?.Trim();
         if (string.IsNullOrEmpty(version)) return (null, "Mirror 酱未返回版本信息。");
-        if (string.IsNullOrEmpty(cdk)) return (new ScriptRelease(version, windows, null, null), null);
+        if (string.IsNullOrEmpty(cdk)) return (new ScriptRelease(version, selectedPlatform, null, null), null);
 
         return ReadFullPackage(release) is { } package
-            ? (new ScriptRelease(version, windows, package.Url, package.Sha256), null)
+            ? (new ScriptRelease(version, selectedPlatform, package.Url, package.Sha256), null)
             : (null, "Mirror 酱未返回可校验的完整脚本包。");
     }
 

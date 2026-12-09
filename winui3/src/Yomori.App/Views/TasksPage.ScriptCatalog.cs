@@ -232,6 +232,12 @@ public sealed partial class TasksPage
 
         var remote = ScriptRunsOnRemoteHost(task);
         ScriptDirectoryText.Text = task.HasScriptPath ? task.ScriptPath : "待配置 · 选择脚本目录或下载后即可配置运行";
+        var sourceCheckout = project.Id == OneDragonInstallation.ProjectId
+            && OneDragonInstallation.GetSourceRoot(task.ScriptPath) is not null;
+        if (sourceCheckout && VM.RdpSettings.Enabled && task.ChannelId.Length > 0)
+            ScriptDirectoryText.Text = "源码运行需移到本地执行，或为此通道更换 EXE 启动目录。";
+        ToolTipService.SetToolTip(ScriptDirectoryText, sourceCheckout
+            ? "源码运行需要安装 uv，并在源码根目录执行 uv sync。" : null);
         ScriptFolderButton.Content = remote ? "填写远端路径" : task.HasScriptPath ? "更换目录" : "选择目录";
         var transferringTask = ReferenceEquals(task, _scriptTransferTask);
         var canManage = VM.CanEdit && _scriptTransfer is null && _scriptFolderTask is null;
@@ -306,7 +312,9 @@ public sealed partial class TasksPage
                 var directory = await DialogHelper.PickFolderAsync();
                 await DialogHelper.ToUiThreadAsync(window);
                 if (directory is null || !CanSetScriptPath(task, channelId)) return;
-                var entries = await Task.Run(() => ScriptPackageService.FindEntries(project, directory, includeSubdirectories: true));
+                var includeSource = !VM.RdpSettings.Enabled || channelId.Length == 0;
+                var entries = await Task.Run(() => ScriptPackageService.FindEntries(project, directory,
+                    includeSubdirectories: true, includeOneDragonSource: includeSource));
                 await DialogHelper.ToUiThreadAsync(window);
                 if (!CanSetScriptPath(task, channelId)) return;
                 path = await ChooseScriptEntryAsync(project, entries, directory);
@@ -317,6 +325,12 @@ public sealed partial class TasksPage
                 && remote == ScriptRunsOnRemoteHost(task))
             {
                 if (!remote && !File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
+                if (project.Id == OneDragonInstallation.ProjectId && OneDragonInstallation.GetSourceRoot(path) is not null
+                    && VM.RdpSettings.Enabled && channelId.Length > 0)
+                {
+                    await DialogHelper.ShowMessageAsync("请选择 EXE 启动器", "一条龙源码运行可在本地执行组绑定。");
+                    return;
+                }
                 SetCatalogScriptPath(task, project, path);
             }
         }
@@ -344,7 +358,21 @@ public sealed partial class TasksPage
         if (entries.Count == 1) return entries[0];
 
         var list = new ListView { SelectionMode = ListViewSelectionMode.Single, MaxHeight = 220 };
-        foreach (var entry in entries) list.Items.Add(new ListViewItem { Tag = entry, Content = Path.GetRelativePath(directory, entry) });
+        foreach (var entry in entries)
+        {
+            var relative = Path.GetRelativePath(directory, entry);
+            if (project.Id == OneDragonInstallation.ProjectId)
+            {
+                var label = Path.GetFileName(entry) switch
+                {
+                    OneDragonInstallation.RuntimeLauncher => "集成启动器",
+                    OneDragonInstallation.SourceLauncher => "源码启动器",
+                    _ => "源码运行（需先执行 uv sync）",
+                };
+                relative = $"{label} · {relative}";
+            }
+            list.Items.Add(new ListViewItem { Tag = entry, Content = relative });
+        }
         list.SelectedIndex = 0;
         var result = await DialogHelper.ShowAsync(new ContentDialog
         {
@@ -447,18 +475,38 @@ public sealed partial class TasksPage
                 };
             }
 
+            var installedEntry = update ? ScriptPackageService.InstalledEntryPath(originalPath) : null;
+            var oneDragon = project.Id == OneDragonInstallation.ProjectId;
+            var sourceCheckout = oneDragon && OneDragonInstallation.GetSourceRoot(installedEntry) is not null;
+            var installedLauncher = Path.GetFileName(installedEntry);
+            string? mirrorPlatform = null;
+            if (oneDragon)
+            {
+                // Mirror 酱用不同的架构标记区分两种安装包。
+                mirrorPlatform = installedLauncher switch
+                {
+                    null => MirrorChyanUpdate.WindowsX64,
+                    _ when string.Equals(installedLauncher, OneDragonInstallation.RuntimeLauncher, StringComparison.OrdinalIgnoreCase)
+                        => MirrorChyanUpdate.WindowsX64,
+                    _ when string.Equals(installedLauncher, OneDragonInstallation.SourceLauncher, StringComparison.OrdinalIgnoreCase)
+                        => MirrorChyanUpdate.WindowsArm64,
+                    _ => null,
+                };
+                tryMirror &= mirrorPlatform is not null;
+            }
+
             MirrorChyanUpdate.ScriptRelease? mirror = null;
             string? mirrorError = null;
             if (tryMirror)
             {
                 ReportScriptTransfer("正在查询 Mirror 酱版本…");
-                (mirror, mirrorError) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk: null, token);
+                (mirror, mirrorError) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network,
+                    cdk: null, token, mirrorPlatform);
                 await DialogHelper.ToUiThreadAsync(window);
                 token.ThrowIfCancellationRequested();
                 if (!CanContinue()) return;
             }
 
-            var installedEntry = update ? ScriptPackageService.InstalledEntryPath(originalPath) : null;
             var folder = installedEntry is null ? null : Path.GetDirectoryName(installedEntry);
             var currentVersion = installed is { CanCompare: true } ? ScriptInstalledVersion.Normalize(installed.Value) : null;
             ScriptPackageService.Package? package;
@@ -479,7 +527,7 @@ public sealed partial class TasksPage
                         VM.AppendLog($"[脚本] {project.Name} · {mirrorError} 正在查询上游。");
                     }
                     ReportScriptTransfer("正在查询上游版本…");
-                    var latest = await ScriptPackageService.GetLatestAsync(project, network, token);
+                    var latest = await ScriptPackageService.GetLatestAsync(project, network, token, installedEntry);
                     await DialogHelper.ToUiThreadAsync(window);
                     token.ThrowIfCancellationRequested();
                     if (!CanContinue()) return;
@@ -508,7 +556,10 @@ public sealed partial class TasksPage
 
                 if (!viaMirror && package is null)
                 {
-                    var published = availableVersion is null ? "上游暂无匹配的发布包。" : $"上游版本 · {availableVersion}\n暂无匹配的发布包。";
+                    var versionLine = availableVersion is null ? "" : $"上游版本 · {availableVersion}\n";
+                    var published = versionLine + (sourceCheckout
+                        ? "请在源码目录通过 Git 更新，并执行 uv sync。"
+                        : "上游暂无匹配的发布包。");
                     var mirrorNote = mirror is null ? mirrorError : $"Mirror 酱版本 · {mirror.Version}\n{mirrorError}";
                     await OfferScriptDownloadPageAsync((mirror is not null ? mirrorPage : null) ?? page,
                         $"{installedText}\n{mirrorNote}\n{published}".TrimStart(), update ? "检查更新" : "无法自动获取脚本");
@@ -541,7 +592,7 @@ public sealed partial class TasksPage
                 {
                     ReportScriptTransfer("正在获取 Mirror 酱下载地址…");
                     var (delivery, error) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk,
-                        token, mirror.WindowsPackage);
+                        token, mirror.Platform);
                     await DialogHelper.ToUiThreadAsync(window);
                     token.ThrowIfCancellationRequested();
                     if (!CanContinue()) return;
@@ -619,6 +670,9 @@ public sealed partial class TasksPage
 
             if (installedEntry is not null)
             {
+                if (oneDragon && !entries.Any(entry => string.Equals(Path.GetFileName(entry), installedLauncher,
+                        StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException($"下载包里没有现有启动器 {installedLauncher}，请从发布页选择对应的安装包。");
                 ReportScriptTransfer("正在覆盖原目录…");
                 await Task.Run(() => ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installedEntry, stage, token), token);
                 await DialogHelper.ToUiThreadAsync(window);
@@ -629,6 +683,22 @@ public sealed partial class TasksPage
             }
 
             if (entries.Count == 0) throw new IOException("发布包中没有找到适配的启动入口。");
+            if (oneDragon && entries.All(entry => string.Equals(Path.GetFileName(entry), OneDragonInstallation.SourceLauncher,
+                    StringComparison.OrdinalIgnoreCase)))
+            {
+                var bundle = Path.GetDirectoryName(entries[0])!;
+                if (!File.Exists(Path.Combine(bundle, OneDragonInstallation.Installer)))
+                    throw new IOException("源码启动器包缺少安装器，请从发布页下载完整安装包。");
+                var destination = AvailableDownloadPath(folder, Path.GetFileNameWithoutExtension(package.Name));
+                var installFolder = Path.Combine(destination, Path.GetRelativePath(extracted, bundle));
+                Directory.Move(extracted, destination);
+                var action = await ShowScriptPackageDialogAsync("一条龙安装包已解压",
+                    $"请运行 {OneDragonInstallation.Installer}。安装完成后，在任务中选择实际安装目录。\n{installFolder}",
+                    closeText: "关闭", primaryText: "打开保存目录");
+                await DialogHelper.ToUiThreadAsync(window);
+                if (action == ContentDialogResult.Primary) VM.OpenDirectory(installFolder);
+                return;
+            }
             var path = await ChooseScriptEntryAsync(project, entries, extracted);
             await DialogHelper.ToUiThreadAsync(window);
             if (path is not null && CanContinue() && !token.IsCancellationRequested)

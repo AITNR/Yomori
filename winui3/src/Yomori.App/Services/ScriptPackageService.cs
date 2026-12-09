@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -34,8 +35,10 @@ internal static class ScriptPackageService
         ["oketheria"] = new("ok-oldking/ok-etheria", "ok-er-win32.zip", "ok-er-win32-Release-setup.exe"),
         ["m7a"] = new("moesnow/March7thAssistant", "March7thAssistant_full.zip", "March7thAssistant_full.7z"),
         ["bgi"] = new("babalae/better-genshin-impact", "BetterGI_*.zip", "BetterGI_v*.7z"),
-        ["zzz"] = new("OneDragon-Anything/ZenlessZoneZero-OneDragon", "ZenlessZoneZero-OneDragon-v*-WithRuntime-Full.zip",
-            "ZenlessZoneZero-OneDragon-v*-Full-Environment.zip", "ZenlessZoneZero-OneDragon-v*-Full.zip"),
+        [OneDragonInstallation.ProjectId] = new("OneDragon-Anything/ZenlessZoneZero-OneDragon",
+            "ZenlessZoneZero-OneDragon-v*-WithRuntime-Full.zip", "ZenlessZoneZero-OneDragon-v*-WithRuntime.zip",
+            "ZenlessZoneZero-OneDragon-v*-Full-Environment.zip", "ZenlessZoneZero-OneDragon-v*-Full.zip",
+            "ZenlessZoneZero-OneDragon-v*-Installer.exe"),
         ["maa"] = new("MaaAssistantArknights/MaaAssistantArknights", "MAA-v*-win-x64.zip", "MAA-v*-win-x64.7z"),
         ["maaend"] = new("MaaEnd/MaaEnd", "MaaEnd-win-x86_64-v*.zip"),
         ["m9a"] = new("MAA1999/M9A", "M9A-win-x86_64-v*-MFAA.zip"),
@@ -62,6 +65,9 @@ internal static class ScriptPackageService
 
     public static string DownloadPage(LaunchProject project, bool allowMirrorPage)
     {
+        if (project.Id == OneDragonInstallation.ProjectId)
+            return "https://cnb.cool/OneDragon-Anything/ZenlessZoneZero-OneDragon/-/releases";
+
         if (allowMirrorPage && project.Id.Equals("okgi", StringComparison.OrdinalIgnoreCase))
         {
             return "https://mirrorchyan.com/zh/projects?rid=okgi";
@@ -77,7 +83,7 @@ internal static class ScriptPackageService
     }
 
     public static async Task<Release?> GetLatestAsync(
-        LaunchProject project, UpdateNetworkSettings network, CancellationToken cancellationToken)
+        LaunchProject project, UpdateNetworkSettings network, CancellationToken cancellationToken, string? installedEntry = null)
     {
         var repository = ReleaseRepository(project);
         if (repository is null) return null;
@@ -88,12 +94,28 @@ internal static class ScriptPackageService
             return null;
         }
 
-        var release = json.RootElement;
+        return ReadRelease(project, json.RootElement, installedEntry);
+    }
+
+    internal static Release? ReadRelease(LaunchProject project, JsonElement release, string? installedEntry)
+    {
         var version = release.GetProperty("tag_name").GetString() ?? string.Empty;
         if (version.Length == 0) return null;
         if (GetSource(project) is not { } source) return new Release(version, null);
 
-        foreach (var pattern in source.AssetPatterns)
+        var patterns = source.AssetPatterns.AsEnumerable();
+        if (project.Id == OneDragonInstallation.ProjectId && installedEntry is not null)
+        {
+            var fileName = Path.GetFileName(installedEntry);
+            if (string.Equals(fileName, OneDragonInstallation.RuntimeLauncher, StringComparison.OrdinalIgnoreCase))
+                patterns = patterns.Where(pattern => pattern.Contains("-WithRuntime", StringComparison.Ordinal));
+            else if (string.Equals(fileName, OneDragonInstallation.SourceLauncher, StringComparison.OrdinalIgnoreCase))
+                patterns = patterns.Where(pattern => !pattern.Contains("-WithRuntime", StringComparison.Ordinal));
+            else
+                return new Release(version, null);
+        }
+
+        foreach (var pattern in patterns)
         {
             foreach (var asset in release.GetProperty("assets").EnumerateArray())
             {
@@ -134,8 +156,12 @@ internal static class ScriptPackageService
         return $"{project.Id}-{suffix}{extension}";
     }
 
-    public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories)
+    public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories,
+        bool includeOneDragonSource = false)
     {
+        if (project.Id == OneDragonInstallation.ProjectId)
+            return OneDragonInstallation.FindEntries(directory, includeSubdirectories, includeOneDragonSource);
+
         var frontend = LaunchPresetResolver.FindFrontend(LaunchPresetStore.Library, project.Frontend);
         var names = project.Entries.Concat(frontend?.Entries ?? Enumerable.Empty<string>()).ToList();
         // 三月七启动器用于打开配置界面，CLI 由 Assistant.exe 接收。
