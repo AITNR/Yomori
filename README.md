@@ -114,6 +114,17 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 
 使用与配置讨论见 [QQ 群 1070749681](https://qm.qq.com/q/Zm2aC5L10u)。项目已从 [AITNR/Yomori-old](https://github.com/AITNR/Yomori-old) 迁移到本仓库，旧仓库保留作历史存档。
 
+## 贡献者与致谢
+
+| 贡献者 | 贡献 |
+|---|---|
+| [AITNR](https://github.com/AITNR) | 项目开发、维护与版本发布 |
+| [Tonkic](https://github.com/Tonkic) | 界面与任务编排、RDP 显存直传、会话代理与本机 MCP 服务 |
+| [MirrorChyanDesu](https://github.com/MirrorChyanDesu) | 接入 Mirror 酱分发 |
+| [yukikino001-ship-it](https://github.com/yukikino001-ship-it) | 提交早期 v1.0 版本 |
+
+特别感谢 [Tonkic](https://github.com/Tonkic) 提供 GPT，支持 Yomori 的开发。
+
 ## Star 趋势
 
 [![Yomori 的 GitHub Star 数量随时间变化](https://api.star-history.com/svg?repos=AITNR/Yomori&type=Date)](https://www.star-history.com/#AITNR/Yomori&Date)
