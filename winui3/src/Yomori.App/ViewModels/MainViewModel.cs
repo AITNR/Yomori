@@ -964,7 +964,6 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Queue<string> _logBacklog = new();
 
     internal IReadOnlyList<RuntimeStatsRun> StatsRuns { get; private set; } = Array.Empty<RuntimeStatsRun>();
-    internal IReadOnlyList<RuntimeStatsPendingError> StatsPendingErrors { get; private set; } = Array.Empty<RuntimeStatsPendingError>();
     internal DateTime StatsThrough { get; private set; } = DateTime.Today;
     internal event Action? StatsUpdated;
 
@@ -3513,8 +3512,7 @@ public sealed partial class MainViewModel : ObservableObject
             _dispatcher.TryEnqueue(() =>
             {
                 if (request != _statsRequestSeq) return;
-                StatsRuns = timeline.Runs;
-                StatsPendingErrors = timeline.PendingErrors;
+                StatsRuns = timeline;
                 StatsThrough = today;
                 StatsAverageText = average;
                 OnPropertyChanged(nameof(StatsAverageText));
@@ -8547,9 +8545,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
         if (logErrorScreenshot && (gateway is not AgentSessionGateway agentGateway ||
             agentGateway.Server.Implementation != "rust" ||
-            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.1")))
+            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.4")))
         {
-            AppendLog($"[通道：{tag}] 日志报错截图需要 Rust 会话代理 3.2.1 或更新版本，请重新部署代理后重新登录目标账户。");
+            AppendLog($"[通道：{tag}] 分析报错截图需要 Rust 会话代理 3.2.4 或更新版本，请重新部署代理后重新登录目标账户。");
             logErrorScreenshot = false;
         }
 
@@ -8914,8 +8912,8 @@ public sealed partial class MainViewModel : ObservableObject
                 ServiceStopRequest(session, DateTimeOffset.Now);
                 var offset = session.LiveLogByteOffset;
                 // TCP 下代理不再写归档文件：收到 log 帧后由主控按通道落盘（协议 3.11）。
-                var archivePath = ExternalLogStore.TodayFilePath(
-                    RdpChannelPaths.Slug(session.Channel?.User), DateTime.Now);
+                var channel = RdpChannelPaths.Slug(session.Channel?.User);
+                var captureLogErrors = Config.EnableLogErrorScreenshot;
                 var snapshot = await Task.Run(() =>
                 {
                     var ok = session.Gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
@@ -8947,9 +8945,16 @@ public sealed partial class MainViewModel : ObservableObject
                         };
                         if (!ExternalLogFilter.ShouldArchive(level)) continue;
                         var text = log.ArchiveMessage ?? log.Message ?? string.Empty;
-                        if (text.Length == 0) continue;
-                        ExternalLogStore.Append(archivePath,
-                            $"[{log.Time}] [{log.TaskName}] {text}");
+                        if (text.Length == 0 && log.AnalysisErrors.Count == 0) continue;
+                        var time = TaskLogFindings.LogTime(DateTime.Now,
+                            log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
+                        var archivePath = ExternalLogStore.TodayFilePath(channel, time);
+                        var captureId = log.AnalysisErrors.Count != 0 && captureLogErrors && log.CaptureTail != 0
+                            ? Guid.NewGuid().ToString("N")[..12] : string.Empty;
+                        var findings = TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName, captureId, commandId);
+                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}", log.AnalysisComplete, findings);
+                        if (captureId.Length > 0 && session.Gateway is AgentSessionGateway gateway)
+                            gateway.Server.SendLogErrorCapture(commandId, log.TaskName, captureId, log.CaptureTail);
                     }
 
                     return (Status: status, Logs: logs, Ok: ok);
@@ -8993,7 +8998,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnExternalLogLine(RdpChannelSession? session, TaskExternalLogLine item)
     {
-        if (session is null || (item.Line.Text.Length == 0 && item.Line.NodeText.Length == 0)) return;
+        if (session is null || (item.Line.ArchiveText.Length == 0 && item.Line.AnalysisErrors.Count == 0)) return;
         var archivePath = ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, DateTime.Now);
 
         if (!ExternalLogFilter.ShouldArchive(item.Line.Level))
@@ -9013,7 +9018,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 归档写节点档；上屏用当前视图文本（为空说明这一行只在节点档里存在）。
         var text = ExternalLogText(item.Line.ArchiveText, item.Line.Level);
-        ExternalLogStore.Append(archivePath, $"[{FormatHelper.NowTimeText()}] [{item.TaskName}] {text}");
+        var sourceTime = item.Line.AnalysisErrors.FirstOrDefault()?.SourceTime;
+        var time = TaskLogFindings.LogTime(DateTime.Now, string.IsNullOrEmpty(sourceTime) ? item.Line.SourceTime : sourceTime);
+        var findings = TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName, item.Line.ErrorCaptureId, item.RunId);
+        TaskLogFindings.Append(ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, time),
+            $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", item.Line.AnalysisComplete, findings);
         if (item.Line.Text.Length == 0) return;
         _localLiveLogs.Enqueue((session, item));
         // The display queue is bounded independently from the archive.

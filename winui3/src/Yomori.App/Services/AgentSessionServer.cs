@@ -368,6 +368,15 @@ public sealed class AgentSessionServer : IDisposable
         return true;
     }
 
+    internal void SendLogErrorCapture(string id, string task, string captureId, ulong tailToken)
+    {
+        if (_session is not { IsFresh: true } session || tailToken == 0 || session.Implementation != "rust" ||
+            !AgentVersionInfo.IsAtLeast(session.Version, "3.2.4")) return;
+        try { session.Send(new CaptureLogErrorFrame { Id = id, TaskName = task, CaptureId = captureId, TailToken = tailToken }); }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+    }
+
     public bool SupportsMcpDesktop =>
         _session is { IsFresh: true } s
         && string.Equals(s.Implementation, "rust", StringComparison.OrdinalIgnoreCase)

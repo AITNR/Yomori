@@ -29,7 +29,7 @@ var tests = new (string Name, Action Run)[]
     ("RdpBridge live-log NDJSON protocol", TestRdpBridgeLiveLogs),
     ("RdpChannelSession isolation and bounded collections", TestRdpChannelSession),
     ("ExternalLogFilter normalization and classification", TestExternalLogFilter),
-    ("External log error screenshot classification and incremental boundary", TestExternalLogErrorScreenshot),
+    ("External log screenshot timing and incremental boundary", TestExternalLogErrorScreenshot),
     ("ExternalLogTail incremental, rotation, partial lines and encoding", TestExternalLogTail),
     ("ExternalLogTail large backlog drains in order across polls", TestExternalLogTailLargeBacklog),
     ("ExternalLogTail multi-pattern, recursion and carriage-return progress",
@@ -343,16 +343,6 @@ static void TestExternalLogFilter()
 
 static void TestExternalLogErrorScreenshot()
 {
-    foreach (var line in new[] { "2026-12-08 09:12:05 [ERR] 连接失败", "09:12:05 | fatal | 网络初始化失败",
-        "Traceback (most recent call last):", "System.IO.IOException: disk full", "\u001b[31m[ERROR]\u001b[0m 失败" })
-    {
-        Assert(ExternalLogFilter.IsScreenshotError(line), $"screenshot error: {line}");
-    }
-    foreach (var line in new[] { "[INFO] 正在读取 ERROR 模块", "[WARN] ValueError: 使用默认值继续",
-        "识别失败，正在重试", "正在清理 [ERR] 日志" })
-    {
-        Assert(!ExternalLogFilter.IsScreenshotError(line), $"skip screenshot: {line}");
-    }
     long? previous = null;
     foreach (var second in new[] { 0, 5, 10, 16 })
     {
@@ -368,23 +358,22 @@ static void TestExternalLogErrorScreenshot()
         {
             File.WriteAllText(path, "[ERROR] 历史错误\n历史半行");
             using var tail = new ExternalLogTail(path, null, ExternalLogEncodings.Utf8, followTail,
-                detectNewErrors: true);
+                trackCaptureBaseline: true);
             File.AppendAllText(path, "[ERROR] 历史续行\n");
             var lines = tail.Poll(null);
             if (!followTail) { Assert(lines.Any(line => line.Text.Contains("历史错误")), "history remains visible"); }
-            Assert(!tail.SawNewError, "old bytes and old half-line do not request a screenshot");
-            File.AppendAllText(path, "[ERROR] 本轮半行");
-            tail.Poll(null);
-            Assert(!tail.SawNewError, "incomplete new line is held");
+            Assert(lines.All(line => !line.CanCaptureError), "old bytes and old half-line are ineligible");
+            File.AppendAllText(path, "[INFO] 本轮半行");
+            Assert(tail.Poll(null).All(line => !line.CanCaptureError), "incomplete new line is held");
             File.AppendAllText(path, "\n");
-            tail.Poll(null);
-            Assert(tail.SawNewError, "new completed error requests a screenshot");
+            Assert(tail.Poll(null).Any(line => line.CanCaptureError && line.AnalysisErrors.Count == 0),
+                "new complete row is eligible independently of log level, but carries no error before analysis");
             File.WriteAllText(path, "[ERR] 轮转\n");
-            tail.Poll(null);
-            Assert(tail.SawNewError, "rotation starts a new error baseline");
+            Assert(tail.Poll(null).Any(line => line.CanCaptureError), "rotation starts a fresh baseline");
             File.AppendAllText(path, "[ERROR] 收尾");
-            Assert(tail.Drain(null).Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
-            Assert(!tail.SawNewError, "final drain does not request a screenshot");
+            var final = tail.Drain(null);
+            Assert(final.Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
+            Assert(final.All(line => !line.CanCaptureError), "final drain is ineligible");
         }
     }
     finally { File.Delete(path); }

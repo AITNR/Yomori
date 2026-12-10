@@ -103,6 +103,23 @@ static async Task TestTaskLogPanel()
     if (result.Kind != ExternalLogKind.Notice || !result.Text.Contains("提前结束") || !result.Text.Contains("开拓力不足"))
         throw new InvalidOperationException("Task stop was converted into a completion");
 
+    var failures = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(4));
+    var error = await failures.Prepare(new ExternalLogLine
+    {
+        Text = "[20:58:51] 无法领取本轮奖励，已提交重领请求", Level = ExternalLogLevel.Info,
+    }, "奖励领取");
+    Assert(error.AnalysisErrors.Count == 1 && error.AnalysisErrors[0].SourceTime == "20:58:51",
+        "An analyzed in-run task error keeps its own timestamp even at INFO level");
+    var technical = new ExternalLogLine
+    {
+        Text = "✗ ScreenDCScreencap.cpp: GetWindowRect failed", Level = ExternalLogLevel.Error,
+        Kind = ExternalLogKind.TaskFail,
+    };
+    Assert((await failures.Prepare(technical, "奖励领取")).AnalysisErrors.Count == 0,
+        "An adapter's technical error flag is not analysis evidence");
+    var warning = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(5));
+    Assert((await warning.Prepare(new ExternalLogLine { Text = "暂未连上，正在重试" }, null)).AnalysisErrors.Count == 0,
+        "Warning classification does not emit a finding");
     var fallback = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(null));
     if (!ReferenceEquals(progress, await fallback.Prepare(progress, "测试")))
         throw new InvalidOperationException("Unavailable inference lost the original row");

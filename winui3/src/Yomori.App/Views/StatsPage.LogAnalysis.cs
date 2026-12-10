@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Yomori.Services;
+
+namespace Yomori.Views;
+
+public sealed partial class StatsPage
+{
+    private TimelineEvent[] _analysisEvents = Array.Empty<TimelineEvent>();
+    private DateTime _analysisDay;
+    private DateTime _analysisRetryAt;
+    private CancellationTokenSource? _analysisCancellation;
+    private DispatcherQueueTimer? _analysisTimer;
+    private bool _readingFindings;
+    private bool _replayingArchives;
+
+    private void StartTimelineAnalysis()
+    {
+        TaskLogFindings.NewFinding += OnLiveFinding;
+        _analysisTimer = DispatcherQueue.CreateTimer();
+        _analysisTimer.Interval = TimeSpan.FromSeconds(5);
+        _analysisTimer.Tick += (_, _) => RefreshTimelineFindings();
+        _analysisTimer.Start();
+    }
+
+    private void StopTimelineAnalysis()
+    {
+        TaskLogFindings.NewFinding -= OnLiveFinding;
+        _analysisTimer?.Stop();
+        _analysisTimer = null;
+        _analysisCancellation?.Cancel();
+        _analysisCancellation?.Dispose();
+        _analysisCancellation = null;
+    }
+
+    private void OnLiveFinding(DateTime day) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (_selectedDate == day) RefreshTimelineFindings();
+    });
+
+    private void RefreshTimelineFindings()
+    {
+        if (!_active) return;
+        if (_analysisDay != _selectedDate || _analysisCancellation is null)
+        {
+            _analysisCancellation?.Cancel();
+            _analysisCancellation?.Dispose();
+            _analysisCancellation = new CancellationTokenSource();
+            _analysisDay = _selectedDate;
+            _analysisEvents = Array.Empty<TimelineEvent>();
+            _analysisRetryAt = default;
+            _readingFindings = _replayingArchives = false;
+            SetAnalysisStatus("正在读取日志分析结果…");
+        }
+        if (_readingFindings) return;
+
+        var cancellation = _analysisCancellation.Token;
+        var sources = TimelineArchiveSources();
+        var day = _analysisDay;
+        var runs = VM.StatsRuns;
+        _readingFindings = true;
+        _ = ReadFindingsAsync();
+
+        async Task ReadFindingsAsync()
+        {
+            TaskLogArchiveReplay.Archive[] archives;
+            TimelineEvent[] events;
+            try
+            {
+                (archives, events) = await Task.Run(() =>
+                {
+                    var snapshot = TaskLogArchiveReplay.Load(day, sources, cancellation);
+                    return (snapshot, BuildAnalysisEvents(snapshot, runs, cancellation));
+                }, cancellation);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+            catch (Exception)
+            {
+                if (!cancellation.IsCancellationRequested) SetAnalysisStatus("无法读取日志分析结果。");
+                return;
+            }
+            finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }
+            if (cancellation.IsCancellationRequested) return;
+
+            if (!_analysisEvents.SequenceEqual(events))
+            {
+                _analysisEvents = events;
+                if (_panPointer is null) RenderTimeline(animateChange: false);
+                else _statsRefreshDeferred = true;
+            }
+            var pending = archives.Any(archive => archive.Pending);
+            if (_replayingArchives) return;
+            if (!TaskLogModel.Enabled)
+            {
+                SetAnalysisStatus(pending ? "日志模型已关闭，部分归档尚未分析。" : null);
+                return;
+            }
+            if (archives.Length == 0 || !pending)
+            {
+                SetAnalysisStatus(archives.Length == 0 ? "当天没有可分析的外部日志归档。" : null);
+                return;
+            }
+            if (DateTime.UtcNow < _analysisRetryAt) return;
+
+            _replayingArchives = true;
+            SetAnalysisStatus("正在分析当天的日志…");
+            var complete = false;
+            try
+            {
+                complete = await Task.Run(() => TaskLogArchiveReplay.ReplayAsync(archives, sources, runs, cancellation), cancellation);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception) { }
+            finally { if (!cancellation.IsCancellationRequested) _replayingArchives = false; }
+            if (cancellation.IsCancellationRequested) return;
+            if (!complete)
+            {
+                _analysisRetryAt = DateTime.UtcNow.AddSeconds(30);
+                SetAnalysisStatus("日志分析尚未完成。模型可用后会继续处理。");
+            }
+            RefreshTimelineFindings();
+        }
+    }
+
+    private void SetAnalysisStatus(string? status)
+    {
+        TimelineAnalysisStatus.Text = status ?? string.Empty;
+        TimelineAnalysisStatus.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private TaskLogArchiveReplay.Source[] TimelineArchiveSources()
+    {
+        var local = ExternalLogStore.LocalChannelTag;
+        var channels = VM.Config.Rdp.Channels;
+        string TaskChannel(Yomori.Models.TaskConfig task) => !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
+            ? local : ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(channels.FirstOrDefault(channel => channel.Id == task.ChannelId)?.User));
+        var scripts = VM.Config.Tasks.Where(task => !string.IsNullOrWhiteSpace(task.ScriptPath))
+            .ToLookup(TaskChannel, StringComparer.OrdinalIgnoreCase);
+        var sources = StatsSourcePlanner.Plan(VM.Config.Rdp, null).Where(source => source.Kind == StatsSourceKind.Bridge)
+            .Select(source => (Channel: ExternalLogStore.SanitizeTag(Path.GetFileName(source.TimelineBridgePath)),
+                source.Label, Directory: source.TimelineBridgePath ?? source.Path))
+            .Prepend((local, StatsSourcePlanner.LocalLabel, AppPaths.LogDir));
+        return sources.DistinctBy(source => source.Channel, StringComparer.OrdinalIgnoreCase)
+            .Select(source => new TaskLogArchiveReplay.Source(source.Channel, source.Label,
+                Path.Combine(source.Directory, AgentArtifactSink.ShotDirName), scripts[source.Channel]
+                    .GroupBy(task => task.DisplayName, StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Select(task => task.ScriptPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
+                    .ToDictionary(group => group.Key, group => group.First().ScriptPath, StringComparer.OrdinalIgnoreCase)))
+            .ToArray();
+    }
+
+    private static TimelineEvent[] BuildAnalysisEvents(TaskLogArchiveReplay.Archive[] archives,
+        IReadOnlyList<RuntimeStatsRun> runs, CancellationToken cancellation)
+    {
+        var events = new List<TimelineEvent>();
+        foreach (var channel in archives.GroupBy(archive => archive.Channel, StringComparer.OrdinalIgnoreCase))
+        {
+            var seen = new HashSet<(DateTime Time, string Task, string Error, int Occurrence)>();
+            var points = new List<(TaskLogArchiveReplay.Archive Archive, RuntimeStatsScreenshots.Context Point)>();
+            foreach (var archive in channel)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var recorded = archive.Live.Where(row => row.Complete).Select(row => row.Offset).ToHashSet();
+                var findings = archive.Live.SelectMany(row => row.Errors)
+                    .Concat(archive.Scan.Errors.Where(finding => !recorded.Contains(finding.Offset)))
+                    .DistinctBy(finding => (finding.Offset, finding.Index))
+                    .Where(finding => finding.Time.Date == archive.Day && !string.IsNullOrWhiteSpace(finding.Error));
+                // Multiple roots can contain the same archive. Count occurrences within each copy
+                // so two identical error lines in one run still get two markers.
+                foreach (var group in findings.GroupBy(finding => (finding.Time, finding.Task, finding.Error)))
+                {
+                    var occurrence = 0;
+                    foreach (var finding in group.OrderBy(finding => finding.Offset).ThenBy(finding => finding.Index))
+                    {
+                        if (!seen.Add((finding.Time, finding.Task, finding.Error, occurrence++))) continue;
+                        var run = TaskLogArchiveReplay.FindRun(runs, archive.Channel, finding);
+                        points.Add((archive, new RuntimeStatsScreenshots.Context(finding, run)));
+                    }
+                }
+            }
+            var primary = channel.First();
+            var attachments = RuntimeStatsScreenshots.Attach(points.Select(item => item.Point).ToArray(), primary.Shots,
+                primary.Channel != ExternalLogStore.LocalChannelTag);
+            for (var index = 0; index < points.Count; index++)
+            {
+                var (archive, point) = points[index];
+                var finding = point.Finding;
+                events.Add(new TimelineEvent(archive.Source, finding.Task, point.Run,
+                    new RuntimeStatsError(finding.Time, finding.Error, attachments[index])
+                    {
+                        AnalysisId = $"{archive.Path}|{archive.Creation}|{finding.Offset:D20}|{finding.Index:D4}",
+                        Channel = archive.Channel,
+                        ArchivePath = archive.Path,
+                    }));
+            }
+        }
+        return events.ToArray();
+    }
+}

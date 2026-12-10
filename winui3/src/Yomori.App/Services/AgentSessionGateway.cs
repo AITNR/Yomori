@@ -145,8 +145,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 _logProjector.ConfigureTasks(command.Tasks);
                 _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
                     .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
-                _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive &&
-                    task.ExternalLogView == ExternalLogViews.Panel);
+                _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
             }
         }
 
@@ -288,6 +287,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     TaskName = frame.TaskName,
                     Message = frame.Message,
                     ArchiveMessage = frame.ArchiveMessage,
+                    AnalysisErrors = frame.AnalysisErrors,
+                    AnalysisComplete = frame.AnalysisComplete,
+                    CaptureTail = frame.CaptureTail,
                     Level = frame.Level,
                     IsAbnormal = frame.IsAbnormal,
                     Compact = frame.Compact,

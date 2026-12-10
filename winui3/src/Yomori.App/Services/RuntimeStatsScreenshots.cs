@@ -1,8 +1,4 @@
-using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
@@ -10,124 +6,80 @@ namespace Yomori.Services;
 internal static class RuntimeStatsScreenshots
 {
     private static readonly Regex LocalName = new(
-        @"^\d{4}-\d{2}-\d{2}(?:\(\d+\))?_(?<time>\d{6}(?:\d{3})?)_(?<task>.+?)(?:_[0-9a-f]{12}_log_error|_timeout_(?<stage>before_kill|after_kill))$",
+        @"^\d{4}-\d{2}-\d{2}(?:\(\d+\))?_(?<time>\d{6}(?:\d{3})?)_(?<task>.+)_(?<id>[0-9a-f]{12})_log_error$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static readonly Regex BridgeName = new(
-        @"^(?<command>[0-9a-f]{12})_(?<task>.+?)(?:_(?:\d+_(?<capture>[0-9a-f]+)|[0-9a-f]{12})_log_error|_(?<stage>before_kill|after_kill))$",
+        @"^(?<command>[0-9a-f]{12})_(?<task>.+?)_(?<id>\d+_(?<nanos>[0-9a-f]+)|[0-9a-f]{12})_log_error$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    internal static void Attach(IReadOnlyList<RuntimeStatsRun> runs,
-        IReadOnlyDictionary<string, List<RuntimeStatsRun>> archives, string directory, bool bridge,
-        string source, DateTime first, DateTime end, List<RuntimeStatsPendingError> pendingErrors)
+    internal sealed record Context(TaskLogFindings.Finding Finding, RuntimeStatsRun? Run);
+    private sealed record Shot(string Path, string Id, string Task, DateTime Time, string ArchiveId);
+
+    internal static string?[] Attach(IReadOnlyList<Context> points, string directory, bool bridge)
     {
-        var byTask = runs.ToLookup(run => SafeTaskName(run.Record.TaskName, bridge), StringComparer.OrdinalIgnoreCase);
-        var errors = new Dictionary<RuntimeStatsRun, List<RuntimeStatsError>>(ReferenceEqualityComparer.Instance);
-        var timeouts = new Dictionary<RuntimeStatsRun, RuntimeStatsError>(ReferenceEqualityComparer.Instance);
-        var pendingTimeouts = new Dictionary<string, RuntimeStatsPendingError>(StringComparer.OrdinalIgnoreCase);
-        var commandArchives = new Dictionary<string, string>(StringComparer.Ordinal);
+        var output = new string?[points.Count];
+        if (points.Count == 0) return output;
+        var shots = Read(directory, bridge);
+        var byId = shots.ToLookup(shot => shot.Id, StringComparer.OrdinalIgnoreCase);
+        var byTask = shots.ToLookup(shot => shot.Task, StringComparer.OrdinalIgnoreCase);
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var indexed = points.Select((point, index) => (Point: point, Index: index)).ToArray();
+        foreach (var (point, index) in indexed.Where(item => item.Point.Finding.CaptureId.Length > 0))
+        {
+            var matches = byId[point.Finding.CaptureId].Where(shot =>
+                    string.Equals(shot.Task, SafeTaskName(point.Finding.Task, bridge), StringComparison.OrdinalIgnoreCase) &&
+                    (!bridge || shot.ArchiveId == RuntimeStatsTimeline.ArchiveId(point.Finding.RunId)))
+                .Take(2).ToArray();
+            if (matches.Length == 1 && used.Add(matches[0].Path)) output[index] = matches[0].Path;
+        }
+
+        var candidates = indexed.Where(item => item.Point.Finding.CaptureId.Length == 0 && item.Point.Run is not null)
+            .Select(item => (item.Index, Shots: byTask[SafeTaskName(item.Point.Finding.Task, bridge)]
+                .Where(shot => !used.Contains(shot.Path) && FitsRun(shot, item.Point, bridge)).ToArray())).ToArray();
+        var claims = candidates.SelectMany(item => item.Shots).ToLookup(shot => shot.Path, StringComparer.OrdinalIgnoreCase);
+        foreach (var (index, matches) in candidates)
+            if (matches.Length == 1 && claims[matches[0].Path].Count() == 1) output[index] = matches[0].Path;
+        return output;
+    }
+
+    private static bool FitsRun(Shot shot, Context point, bool bridge) => point.Run is { } run &&
+        (!bridge || shot.ArchiveId == run.ArchiveId) && shot.Time >= run.StartedAt &&
+        shot.Time < run.CompletedAt.AddSeconds(1) && (shot.Time - point.Finding.Time).Duration() <= TimeSpan.FromSeconds(3);
+
+    private static List<Shot> Read(string directory, bool bridge)
+    {
+        var shots = new List<Shot>();
         try
         {
-            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.png"))
+            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*_log_error.png"))
             {
                 var match = (bridge ? BridgeName : LocalName).Match(Path.GetFileNameWithoutExtension(file.Name));
                 if (!match.Success) continue;
-
-                var taskName = match.Groups["task"].Value;
-                IEnumerable<RuntimeStatsRun> candidates = byTask[taskName];
+                var time = file.LastWriteTime;
+                var archive = string.Empty;
                 if (bridge)
                 {
-                    var command = match.Groups["command"].Value;
-                    if (!commandArchives.TryGetValue(command, out var archive))
-                        commandArchives[command] = archive = RuntimeStatsTimeline.ArchiveId(command);
-                    candidates = archives.TryGetValue(archive, out var archiveRuns)
-                        ? archiveRuns.Where(run => string.Equals(SafeTaskName(run.Record.TaskName, true), taskName,
-                            StringComparison.OrdinalIgnoreCase))
-                        : Array.Empty<RuntimeStatsRun>();
+                    archive = RuntimeStatsTimeline.ArchiveId(match.Groups["command"].Value);
+                    if (long.TryParse(match.Groups["nanos"].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture,
+                        out var nanos) && nanos > 0)
+                        time = DateTimeOffset.FromUnixTimeMilliseconds(nanos / 1_000_000).LocalDateTime;
                 }
-
-                var time = file.LastWriteTime;
-                var preciseCapture = false;
-                if (bridge && long.TryParse(match.Groups["capture"].Value, NumberStyles.HexNumber,
-                    CultureInfo.InvariantCulture, out var captureNanos) && captureNanos > 0)
-                {
-                    // 代理把真实抓图时刻编码在 captureId 中，避免网络延迟影响归属。
-                    time = DateTimeOffset.FromUnixTimeMilliseconds(captureNanos / 1_000_000).LocalDateTime;
-                    preciseCapture = true;
-                }
-                else if (!bridge)
+                else
                 {
                     var stamp = match.Groups["time"].Value;
                     if (!DateTime.TryParseExact(stamp, stamp.Length == 9 ? "HHmmssfff" : "HHmmss",
                         CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out var clock)) continue;
-                    var capture = time.Date + clock.TimeOfDay;
-                    // 会话日志名用的是启动当天的日期。截图写入时间可跨午夜。
-                    if (capture - time > TimeSpan.FromHours(12)) capture = capture.AddDays(-1);
-                    else if (time - capture > TimeSpan.FromHours(12)) capture = capture.AddDays(1);
-                    time = capture;
+                    time = TaskLogFindings.LogTime(time, clock.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
+                    time = time.AddMilliseconds(clock.Millisecond);
                 }
-
-                var stage = match.Groups["stage"].Value;
-                var timeout = stage.Length > 0;
-                // 统计端点只精确到秒。桥目录旧文件的时间还包括传输和写入延迟。
-                var endTolerance = timeout ? 5 : bridge && !preciseCapture ? 3 : 1;
-                var run = candidates.Where(item => time >= item.StartedAt &&
-                        (time - item.CompletedAt).TotalSeconds < endTolerance && (!timeout || IsTimeout(item)))
-                    .OrderBy(item => (time - item.CompletedAt).TotalSeconds >= 1)
-                    .ThenBy(item => item.CompletedAt)
-                    .FirstOrDefault();
-                var error = new RuntimeStatsError(time, timeout ? "执行超时" : "日志报错", file.FullName);
-                if (run is null)
-                {
-                    if (time < first || time >= end) continue;
-
-                    var pending = new RuntimeStatsPendingError(source, taskName, error);
-                    if (bridge && timeout)
-                    {
-                        // 同一个命令的同名超时截图共用一组文件名，优先保留处理前的现场。
-                        var key = file.Name[..^(stage.Length + ".png".Length)];
-                        if (stage.Equals("before_kill", StringComparison.OrdinalIgnoreCase) || !pendingTimeouts.ContainsKey(key))
-                            pendingTimeouts[key] = pending;
-                    }
-                    else pendingErrors.Add(pending);
-                    continue;
-                }
-
-                if (timeout)
-                {
-                    // 强退前后是同一次超时，优先展示仍在运行时的现场。
-                    if (stage == "before_kill" || !timeouts.ContainsKey(run)) timeouts[run] = error;
-                }
-                else
-                {
-                    if (!errors.TryGetValue(run, out var list)) errors[run] = list = new List<RuntimeStatsError>();
-                    list.Add(error);
-                }
+                shots.Add(new Shot(file.FullName, match.Groups["id"].Value, match.Groups["task"].Value, time, archive));
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-
-        pendingErrors.AddRange(pendingTimeouts.Values);
-        foreach (var run in runs)
-        {
-            errors.TryGetValue(run, out var points);
-            if (IsTimeout(run))
-            {
-                points ??= new List<RuntimeStatsError>();
-                points.Add(timeouts.GetValueOrDefault(run) ?? new RuntimeStatsError(run.CompletedAt, "执行超时", null));
-            }
-            else if (run.Status.Contains("失败", StringComparison.Ordinal) ||
-                     run.Status.Contains("异常", StringComparison.Ordinal))
-            {
-                points ??= new List<RuntimeStatsError>();
-                points.Add(new RuntimeStatsError(run.CompletedAt, run.Status, null));
-            }
-            if (points is not null) run.Errors = points.OrderBy(point => point.Time).ToArray();
-        }
+        return shots;
     }
-
-    private static bool IsTimeout(RuntimeStatsRun run) => run.Status.StartsWith("超时", StringComparison.Ordinal);
 
     internal static string SafeTaskName(string? name, bool bridge)
     {

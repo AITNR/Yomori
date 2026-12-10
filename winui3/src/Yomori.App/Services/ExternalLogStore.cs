@@ -246,23 +246,8 @@ public static class ExternalLogStore
     /// 追加一行。UTF-8 无 BOM；文件不存在就建；**失败一律吞掉** ——
     /// 日志落盘绝不能影响任务执行。
     /// </summary>
-    public static void Append(string filePath, string line)
-    {
-        try
-        {
-            var dir = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            File.AppendAllText(filePath, line + Environment.NewLine, new UTF8Encoding(false));
-        }
-        catch
-        {
-            // 目录不可写 / 文件被占用 / 盘满 —— 都静默，主流程不受影响
-        }
-    }
+    public static void Append(string filePath, string line) =>
+        TaskLogFindings.Append(filePath, line, false, Array.Empty<TaskLogFindings.Finding>());
 
     /// <summary>
     /// 统计外部日志的占用情况。
@@ -338,7 +323,7 @@ public static class ExternalLogStore
                     try
                     {
                         var size = file.Length;
-                        file.Delete();
+                        freed += TaskLogFindings.DeleteArchive(file.FullName);
                         deleted++;
                         freed += size;
                     }
@@ -374,7 +359,7 @@ public static class ExternalLogStore
                 try
                 {
                     var size = file.Length;
-                    file.Delete();
+                    freed += TaskLogFindings.DeleteArchive(file.FullName);
                     deleted++;
                     freed += size;
                 }

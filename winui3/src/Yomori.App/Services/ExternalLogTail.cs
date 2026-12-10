@@ -49,7 +49,6 @@ public sealed class ExternalLogTail : IDisposable
     private readonly string _encodingMode;
     private readonly Dictionary<string, Cursor> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly long _errorWatchStart;
-    public bool SawNewError { get; private set; }
     internal string? ModelTaskName { get; init; }
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxReadBytesPerPoll = 256 * 1024;
@@ -99,9 +98,9 @@ public sealed class ExternalLogTail : IDisposable
     /// </param>
     public ExternalLogTail(string path, string? pattern, string? encodingName, bool followTail,
         string? baseDirectory = null, bool recursive = false, string? view = null,
-        ExternalLogAdapterHint? adapterHint = null, bool detectNewErrors = false, bool analyzePanel = false)
+        ExternalLogAdapterHint? adapterHint = null, bool trackCaptureBaseline = false, bool analyzePanel = false)
     {
-        _errorWatchStart = detectNewErrors ? DateTime.UtcNow.Ticks : 0;
+        _errorWatchStart = trackCaptureBaseline ? DateTime.UtcNow.Ticks : 0;
         var expanded = Environment.ExpandEnvironmentVariables((path ?? string.Empty).Trim());
         _rootPath = expanded.Length == 0 ? string.Empty : Path.GetFullPath(expanded,
             Path.GetFullPath(baseDirectory ?? Environment.CurrentDirectory));
@@ -113,7 +112,7 @@ public sealed class ExternalLogTail : IDisposable
         // 族判定在"打开文件之前"做一次：MaaFW 归档的头几十行往往是外壳启动日志
         // （`[INFO][mxu_lib::commands::…]`），只在逐行流里判会把这些行当"不认识"原样放出来。
         _pipeline = new ExternalLogPipeline(
-            _view, ProbeMaafw(), ExternalLogAdapterRegistry.Select(adapterHint));
+            _view, ProbeMaafw(), ExternalLogAdapterRegistry.Select(adapterHint), analyzePanel, adapterHint);
         BeginLoadLabels(baseDirectory);
         try
         {
@@ -129,7 +128,7 @@ public sealed class ExternalLogTail : IDisposable
             }
         }
         catch (Exception ex) { SetError(ex); }
-        if (analyzePanel && _view == ExternalLogViews.Panel) _modelUsage = TaskLogModel.Acquire();
+        if (analyzePanel) _modelUsage = TaskLogModel.Acquire();
     }
 
     /// <summary>
@@ -224,7 +223,6 @@ public sealed class ExternalLogTail : IDisposable
     {
         lock (_sync)
         {
-            SawNewError = false;
             var result = new List<ExternalLogLine>();
             var queued = 0;
             if (_disposed) { return result; }
@@ -275,7 +273,7 @@ public sealed class ExternalLogTail : IDisposable
                 }
             }
             catch (Exception ex) { SetError(ex); }
-            if (final) { SawNewError = false; }
+            if (final) foreach (var line in result) line.CanCaptureError = false;
             // If a file read failed after yielding lines, return those lines in order.
             for (; queued < result.Count; queued++) _panelQueue.Add(false, result[queued], Task.FromResult(result[queued]));
             result.Clear();
@@ -654,16 +652,14 @@ public sealed class ExternalLogTail : IDisposable
         }
 
         var raw = text.TrimEnd('\r');
-        if (_errorWatchStart != 0 && !SawNewError &&
-            (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline && ExternalLogFilter.IsScreenshotError(raw))
-        {
-            SawNewError = true;
-        }
         var line = ExternalLogFilter.Parse(raw, keywords, wasTruncated);
         if (line.Text.Length == 0) { return; }
 
         // 投影与适配在 ExternalLogPipeline 里（P7 抽出，主控侧共用同一份）。
+        var first = result.Count;
         _pipeline.Append(line, raw, keywords, result);
+        for (var index = first; index < result.Count; index++)
+            result[index].CanCaptureError = _errorWatchStart != 0 && (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline;
     }
 
     /// <summary>

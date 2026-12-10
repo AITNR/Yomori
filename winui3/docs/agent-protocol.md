@@ -128,7 +128,8 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | `ack` | 代理 → 主控 | `type`、`id`、`ok` |
 | `stop` | 主控 → 代理 | `type`、`id`、`emergency` |
 | `status` | 代理 → 主控 | `type`、`id`、`agentUser`、`agentVersion`、`phase`、`statusText`、`currentTask`、`progress`、`total`、`elapsedSeconds`、`updatedAt`、`machine`、`events[]`、`liveLogProtocol`、`liveLogError`、`candidateProcesses[]` |
-| `log` | 代理 → 主控 | `type`、`id`、`seq`、`time`、`taskName`、`message`、`level`、`isAbnormal`、`compact`、`kind` |
+| `log` | 代理 → 主控 | `type`、`id`、`seq`、`time`、`taskName`、`message`、`level`、`isAbnormal`、`compact`、`kind`、`captureTail`（可选） |
+| `capture_log_error` | 主控 → 代理 | `type`、`id`、`taskName`、`captureId`、`tailToken` |
 | `stats` | 代理 → 主控 | `type`、`id`、`records[]` |
 | `shot` | 代理 → 主控 | `type`、`id`、`taskName`、`stage`（`before_kill` / `after_kill`）、`mime`（`image/png`）、`width`、`height`、`data`（base64） |
 | `ping` / `pong` | 双向 | `type`、`id`、`t` |
@@ -139,6 +140,8 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 ### 5.3 嵌套结构
 
 `command.tasks[]` 元素为现有 `TaskConfig` 模型，共 40 个键，全部为 snake_case。完整键名见 `tests/fixtures/agent/command-minimal.ndjson`。任务类型由 `task_kind` 决定（`script` / `wait` / `finish`）。
+
+启用日志报错截图时，Rust 代理 3.2.4 起在本轮新增、且关联着活动任务进程的日志上附带 `captureTail`。主控分析确认任务错误后，可用原指令 ID、任务名和该值（`tailToken`）请求截图。代理核对任务仍在执行，沿用已有截图限频，成功后用 `shot` 帧回传 `stage: "log_error"` 及同一个 `captureId`。主控通过该标识把截图附到对应异常点。
 
 `status.events[]` 元素字段：`seq`、`kind`、`time`、`taskName`、`message`、`index`、`total`、`elapsedSeconds`、`isAbnormal`。`kind` 取值包含 `task_started`、`task_done`、`finished`、`ext_log`。
 

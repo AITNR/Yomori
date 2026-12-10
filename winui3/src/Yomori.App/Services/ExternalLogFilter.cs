@@ -66,36 +66,19 @@ public static class ExternalLogFilter
     /// <summary>ANSI 转义序列（颜色码 / 光标控制），日志里常见但显示出来是一坨乱码。</summary>
     private static readonly Regex AnsiEscape = new(@"\x1B\[[0-9;?]*[a-zA-Z]", RegexOptions.Compiled);
 
-    private static readonly Regex ScreenshotTimePrefix = new(
-        @"^\[?(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T])?[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]{1,6})?\]?(?=\s|\[|\|)\s*",
+    private static readonly Regex LogTimePrefix = new(
+        @"^\[?(?:(?<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ T])?(?<time>[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.,][0-9]{1,6})?\]?(?=\s|\[|\||$)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private static readonly Regex ScreenshotLevelPrefix = new(
-        @"^(?:\[ *(?<level>[A-Za-z]+) *\]|\| *(?<level>[A-Za-z]+) *\||(?<level>[A-Za-z]+)(?=[: \t]))",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    internal static string SourceTimestamp(string text)
+    {
+        var match = LogTimePrefix.Match(text);
+        return !match.Success ? string.Empty : match.Groups["date"] is { Success: true } date
+            ? $"{date.Value} {match.Groups["time"].Value}" : match.Groups["time"].Value;
+    }
 
-    private static readonly Regex ScreenshotExceptionPrefix = new(
-        @"^(?:[A-Za-z_][A-Za-z_0-9]*\.)*(?:[A-Za-z_][A-Za-z_0-9]*)?(?:Error|Exception):",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    /// <summary>识别可触发截图的日志头，独立于显示级别和用户关键字。</summary>
     internal static bool StartsScreenshotErrorGroup(long? previous, long now) =>
         previous is null || now - previous.Value > 5000;
-
-    public static bool IsScreenshotError(string raw)
-    {
-        var text = AnsiEscape.Replace(raw, string.Empty).TrimStart();
-        text = text[ScreenshotTimePrefix.Match(text).Length..];
-        var level = ScreenshotLevelPrefix.Match(text).Groups["level"].Value.ToUpperInvariant();
-        return level switch
-        {
-            "ERROR" or "ERR" or "CRITICAL" or "FATAL" or "FTL" => true,
-            "INFO" or "INF" or "INFORMATION" or "WARN" or "WRN" or "WARNING" or
-                "DEBUG" or "DBG" or "TRACE" or "TRC" or "VERBOSE" => false,
-            _ => text.StartsWith("Traceback (most recent call last):", StringComparison.Ordinal)
-                || ScreenshotExceptionPrefix.IsMatch(text),
-        };
-    }
 
     /// <summary>连续空白（不含换行）压缩成单个空格。</summary>
     private static readonly Regex WhitespaceRun = new(@"[\t ]{2,}", RegexOptions.Compiled);

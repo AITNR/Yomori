@@ -1305,6 +1305,9 @@ public static class RdpLiveLogProtocol
 public sealed class RdpLiveLog
 {
     public string? ArchiveMessage { get; set; }
+    internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
+    internal bool AnalysisComplete { get; set; }
+    internal ulong CaptureTail { get; set; }
     public string CommandId { get; set; } = string.Empty;
     public long Seq { get; set; }
     public string Time { get; set; } = DateTime.Now.ToString("HH:mm:ss");

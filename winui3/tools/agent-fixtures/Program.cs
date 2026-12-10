@@ -47,6 +47,7 @@ internal static class Program
         WriteCommands(outDir);
         WriteStatuses(outDir);
         WriteLogs(outDir);
+        WriteLogErrorCapture(outDir);
         WriteStats(outDir);
         WriteShot(outDir);
 
@@ -364,6 +365,28 @@ internal static class Program
             msg["kind"] = log.Kind;
             AppendLine(dir, "log-sample.ndjson", msg);
         }
+    }
+
+    private static void WriteLogErrorCapture(string dir)
+    {
+        const string file = "log-error-capture.ndjson";
+        var log = Envelope("log", CommandId);
+        log["seq"] = 41;
+        log["time"] = FixedClock;
+        log["taskName"] = "daily";
+        log["message"] = "reward could not be claimed";
+        log["level"] = "info";
+        log["isAbnormal"] = false;
+        log["compact"] = false;
+        log["kind"] = "";
+        log["captureTail"] = 7;
+        WriteLine(dir, file, log);
+
+        var request = Envelope("capture_log_error", CommandId);
+        request["taskName"] = "daily";
+        request["captureId"] = "e43f1a2b3c4d";
+        request["tailToken"] = 7;
+        AppendLine(dir, file, request);
     }
 
     // ---------------------------------------------------------------- stats

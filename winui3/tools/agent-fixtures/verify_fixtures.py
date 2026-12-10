@@ -26,7 +26,7 @@ DEFAULT_DIR = ROOT / "tests" / "fixtures" / "agent"
 
 ALLOWED_TYPES = {
     "challenge", "auth", "hello", "hello_ok", "hello_reject",
-    "command", "ack", "status", "log", "stop", "stats", "shot",
+    "command", "ack", "status", "log", "stop", "stats", "shot", "capture_log_error",
     "ping", "pong", "bye",
 }
 ALLOWED_PHASES = {"idle", "running", "done", "stopped", "error"}
@@ -106,6 +106,18 @@ def verify_ndjson(fixtures):
             if msg.get("type") == "status":
                 check(msg.get("phase") in ALLOWED_PHASES, f"{path.name}:{idx}: phase 非法")
                 check(len(msg.get("events", [])) <= 500, f"{path.name}:{idx}: events 超过 500")
+
+            if "captureTail" in msg:
+                token = msg["captureTail"]
+                check(msg.get("type") == "log" and type(token) is int and 0 < token < 2**64,
+                      f"{path.name}:{idx}: captureTail 非法")
+
+            if msg.get("type") == "capture_log_error":
+                token = msg.get("tailToken")
+                capture_id = msg.get("captureId", "")
+                check(type(token) is int and 0 < token < 2**64, f"{path.name}:{idx}: tailToken 非法")
+                check(len(capture_id) == 12 and all(ch in "0123456789abcdefABCDEF" for ch in capture_id),
+                      f"{path.name}:{idx}: captureId 非法")
 
             if msg.get("type") == "shot":
                 data = base64.b64decode(msg["data"])

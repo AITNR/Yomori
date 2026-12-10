@@ -73,9 +73,17 @@ public static class ExternalLogEncodings
     }
 }
 
+internal sealed record AnalyzedTaskError(string Text, string SourceTime);
+
 /// <summary>从外部日志文件里读出来的一行。</summary>
 public sealed class ExternalLogLine
 {
+    internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; init; } = Array.Empty<AnalyzedTaskError>();
+    internal IReadOnlyList<ExternalLogLine>? AnalysisInputs { get; set; }
+    internal bool AnalysisComplete { get; set; }
+    internal string ErrorCaptureId { get; set; } = string.Empty;
+    internal bool CanCaptureError { get; set; }
+
     /// <summary>行正文（已规整：去转义、压空白、截断）。面板档/节点档按视图取用。</summary>
     public string Text { get; init; } = string.Empty;
 

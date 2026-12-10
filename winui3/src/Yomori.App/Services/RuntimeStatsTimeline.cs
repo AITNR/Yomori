@@ -13,7 +13,8 @@ namespace Yomori.Services;
 public sealed record RuntimeStatsRun(string Source, DateTime CompletedAt, RuntimeRecord Record)
 {
     internal DateTime StartedAt => CompletedAt.AddSeconds(-Math.Min(Seconds, CompletedAt.Ticks / TimeSpan.TicksPerSecond));
-    public IReadOnlyList<RuntimeStatsError> Errors { get; internal set; } = Array.Empty<RuntimeStatsError>();
+    internal string Channel { get; init; } = ExternalLogStore.LocalChannelTag;
+    internal string ArchiveId { get; init; } = string.Empty;
     public string StartedText => StartedAt.ToString(StartedAt.Date == CompletedAt.Date ? "HH:mm:ss" : "MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
     public string CompletedText => CompletedAt.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
     public string TaskName => string.IsNullOrWhiteSpace(Record.TaskName) ? "未命名" : Record.TaskName;
@@ -24,13 +25,11 @@ public sealed record RuntimeStatsRun(string Source, DateTime CompletedAt, Runtim
 
 public sealed record RuntimeStatsError(DateTime Time, string Label, string? ScreenshotPath)
 {
+    internal string AnalysisId { get; init; } = string.Empty;
+    internal string Channel { get; init; } = string.Empty;
+    internal string ArchivePath { get; init; } = string.Empty;
     public string TimeText => Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
     public string PreviewLabel => ScreenshotPath is null ? $"{TimeText} · {Label}（无截图）" : $"{TimeText} · {Label} · 查看截图";
-}
-
-public sealed record RuntimeStatsPendingError(string Source, string TaskName, RuntimeStatsError Error)
-{
-    public string Description => $"{TaskName} · {Source} · {Error.Label}";
 }
 
 internal static class RuntimeStatsTimeline
@@ -59,15 +58,13 @@ internal static class RuntimeStatsTimeline
         }
     }
 
-    public static (IReadOnlyList<RuntimeStatsRun> Runs, IReadOnlyList<RuntimeStatsPendingError> PendingErrors) Load(
-        string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today)
+    public static IReadOnlyList<RuntimeStatsRun> Load(string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today)
     {
         var first = today.Date.AddDays(1 - TrendDays);
         var end = today.Date.AddDays(1);
-        var pendingErrors = new List<RuntimeStatsPendingError>();
         var runs = ReadDirectory(localDirectory, "session_*.json", StatsSourcePlanner.LocalLabel, first, end,
-            Path.Combine(AppPaths.LogDir, AgentArtifactSink.ShotDirName), pendingErrors);
-        foreach (var group in sources.GroupBy(source => source.Label))
+            ExternalLogStore.LocalChannelTag, bridge: false);
+        foreach (var group in sources.GroupBy(source => (source.Label, source.TimelineBridgePath)))
         {
             foreach (var source in group)
             {
@@ -75,22 +72,19 @@ internal static class RuntimeStatsTimeline
                 var bridgePath = source.TimelineBridgePath ?? source.Path;
                 var directory = bridge ? Path.Combine(bridgePath, BridgeRunsDirectory) : source.Path;
                 var channelRuns = ReadDirectory(directory, bridge ? "run-*.json" : "session_*.json",
-                    source.Label, first, end, Path.Combine(bridgePath, AgentArtifactSink.ShotDirName), pendingErrors, bridge);
+                    source.Label, first, end, ExternalLogStore.SanitizeTag(Path.GetFileName(bridgePath)), bridge);
                 if (channelRuns.Count == 0) continue;
                 runs.AddRange(channelRuns);
                 break;
             }
         }
-        return (runs.OrderByDescending(run => run.CompletedAt).ToArray(),
-            pendingErrors.OrderByDescending(item => item.Error.Time).ToArray());
+        return runs.OrderByDescending(run => run.CompletedAt).ToArray();
     }
 
     private static List<RuntimeStatsRun> ReadDirectory(
-        string directory, string pattern, string label, DateTime first, DateTime end, string screenshotDirectory,
-        List<RuntimeStatsPendingError> pendingErrors, bool bridge = false)
+        string directory, string pattern, string label, DateTime first, DateTime end, string channel, bool bridge)
     {
         var runs = new List<RuntimeStatsRun>();
-        var runsByArchive = new Dictionary<string, List<RuntimeStatsRun>>(StringComparer.OrdinalIgnoreCase);
         string[] files;
         try
         {
@@ -111,22 +105,17 @@ internal static class RuntimeStatsTimeline
                     if (record is null || !DateTime.TryParseExact(record.Time, CompletionTimeFormat,
                         CultureInfo.InvariantCulture, DateTimeStyles.None, out var completed) ||
                         completed < first || completed >= end) continue;
-                    var run = new RuntimeStatsRun(label, completed, record);
-                    runs.Add(run);
-                    if (bridge)
+                    runs.Add(new RuntimeStatsRun(label, completed, record)
                     {
-                        var archive = Path.GetFileNameWithoutExtension(path)[4..];
-                        if (!runsByArchive.TryGetValue(archive, out var archiveRuns))
-                            runsByArchive[archive] = archiveRuns = new List<RuntimeStatsRun>();
-                        archiveRuns.Add(run);
-                    }
+                        Channel = channel,
+                        ArchiveId = bridge ? Path.GetFileNameWithoutExtension(path)[4..] : record.SessionId ?? string.Empty,
+                    });
                 }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             catch (JsonException) { }
         }
-        RuntimeStatsScreenshots.Attach(runs, runsByArchive, screenshotDirectory, bridge, label, first, end, pendingErrors);
         return runs;
     }
 

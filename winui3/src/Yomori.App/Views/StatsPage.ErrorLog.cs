@@ -84,6 +84,7 @@ public sealed partial class StatsPage
 
     private string? GetTimelineLogChannel(TimelineEvent item)
     {
+        if (item.Error.Channel.Length > 0) return item.Error.Channel;
         if (item.Source == StatsSourcePlanner.LocalLabel)
             return ExternalLogStore.LocalChannelTag;
 
@@ -104,6 +105,11 @@ public sealed partial class StatsPage
     {
         var from = item.Error.Time.AddMinutes(-2);
         var to = item.Error.Time.AddSeconds(30);
+        if (item.Run is { } run)
+        {
+            if (run.StartedAt.AddSeconds(-1) > from) from = run.StartedAt.AddSeconds(-1);
+            if (run.CompletedAt.AddSeconds(1) < to) to = run.CompletedAt.AddSeconds(1);
+        }
         var roots = ExternalLogStore.ViewRoots().Select(root => root.Path).ToArray();
         var matches = new List<TimelineLogLine>();
         var readFailed = false;
@@ -112,11 +118,15 @@ public sealed partial class StatsPage
         {
             var relativePath = Path.GetRelativePath(
                 ExternalLogStore.RootDir, ExternalLogStore.TodayFilePath(channel, day));
-            foreach (var root in roots)
+            var candidates = roots.Select(root => Path.Combine(root, relativePath)).ToArray();
+            if (day == item.Error.Time.Date && item.Error.ArchivePath.Length > 0)
+                candidates = candidates.Prepend(item.Error.ArchivePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var path in candidates)
             {
+                var previousCount = matches.Count;
                 try
                 {
-                    using var stream = new FileStream(Path.Combine(root, relativePath),
+                    using var stream = new FileStream(path,
                         FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     using var reader = new StreamReader(stream);
                     while (reader.ReadLine() is { } line)
@@ -136,17 +146,10 @@ public sealed partial class StatsPage
                             continue;
 
                         var task = line[12..endOfTask];
-                        var matchesTask = string.Equals(task, item.Task, StringComparison.OrdinalIgnoreCase);
-                        if (!matchesTask && item.Run is null)
-                        {
-                            var bridge = item.Source != StatsSourcePlanner.LocalLabel;
-                            matchesTask = string.Equals(RuntimeStatsScreenshots.SafeTaskName(task, bridge),
-                                item.Task, StringComparison.OrdinalIgnoreCase);
-                        }
-
-                        if (matchesTask)
+                        if (string.Equals(task, item.Task, StringComparison.OrdinalIgnoreCase))
                             matches.Add(new TimelineLogLine(timestamp, line, line[(endOfTask + 2)..]));
                     }
+                    if (matches.Count > previousCount) break;
                 }
                 catch (FileNotFoundException) { }
                 catch (DirectoryNotFoundException) { }
@@ -194,11 +197,7 @@ public sealed partial class StatsPage
         {
             cancellation.ThrowIfCancellationRequested();
             if (!ReferenceEquals(usage.ActiveSession, session)) return null;
-            var message = entry.Message;
-            var level = message.StartsWith("[错误] ", StringComparison.Ordinal) ? ExternalLogLevel.Error
-                : message.StartsWith("[警告] ", StringComparison.Ordinal) ? ExternalLogLevel.Warn
-                : ExternalLogLevel.Unknown;
-            if (level != ExternalLogLevel.Unknown) message = message[5..];
+            var parsed = TaskLogFindings.ParseMessage(entry.Message, out var message);
             // An archive excerpt often starts in the middle of a task. Read the
             // author's focus and named steps without depending on a start callback.
             if (TaskLogPanel.DescribeMaafwScreenshotLine(message, labels) is { } evidence)
@@ -210,10 +209,7 @@ public sealed partial class StatsPage
                 }
                 continue;
             }
-            var parsed = ExternalLogFilter.Parse(message, null, wasTruncated: false);
             if (parsed.Text.Length == 0) continue;
-            if (level != ExternalLogLevel.Unknown && parsed.Level == ExternalLogLevel.Unknown)
-                parsed = new ExternalLogLine { Text = parsed.Text, Level = level };
 
             projected.Clear();
             pipeline.Append(parsed, message, null, projected);

@@ -386,7 +386,7 @@ impl Runner {
             follow_tail: task.external_log_follow_tail,
             recursive: task.external_log_recursive,
             keywords: task.external_log_keywords.clone(),
-            detect_new_errors: self.config.enable_log_error_screenshot,
+            track_capture_baseline: self.config.enable_log_error_screenshot,
         };
 
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
@@ -423,7 +423,7 @@ impl Runner {
         let Some(mut entry) = entry else { return; };
         for _ in 0..64 {
             for line in entry.tail.drain() {
-                self.send_external_log_line(&entry.task, line);
+                self.send_external_log_line(&entry.task, line, 0);
             }
             if !entry.tail.has_unread_data() { break; }
         }
@@ -433,9 +433,8 @@ impl Runner {
 
     /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
     fn pump_logs(self: &Arc<Self>) {
-        let mut batch: Vec<(String, crate::logtail::Line)> = Vec::new();
+        let mut batch: Vec<(String, crate::logtail::Line, u64)> = Vec::new();
         let mut warnings: Vec<(String, String)> = Vec::new();
-        let mut screenshots = Vec::new();
         {
             let mut tails = match self.tails.lock() {
                 Ok(guard) => guard,
@@ -444,12 +443,6 @@ impl Runner {
             for entry in tails.iter_mut() {
                 if entry.awaiting_process { continue; }
                 for line in entry.tail.poll() {
-                    if let (true, Some(pid)) = (line.new_error, entry.screenshot_pid) {
-                        let now = Instant::now();
-                        if starts_error_group(&mut entry.last_log_error, now) {
-                            screenshots.push((entry.token, pid, entry.task.clone(), now));
-                        }
-                    }
                     // 与 C# 的 ExternalLogFilter.ShouldArchive 同一条闸门：TRACE/DEBUG 默认不上屏
                     // （它们既占带宽又淹没人看的部分），排障时用 YOMORI_EXTERNAL_LOG_VERBOSE=1 打开。
                     if !should_archive(line.level, archive_verbose()) {
@@ -458,7 +451,8 @@ impl Runner {
                     if line.text.is_empty() {
                         continue;
                     }
-                    batch.push((entry.task.clone(), line));
+                    let capture_tail = if line.fresh && entry.screenshot_pid.is_some() { entry.token } else { 0 };
+                    batch.push((entry.task.clone(), line, capture_tail));
                 }
 
                 // 一直匹配不到文件时必须说一句。否则面板只会显示"正在接收日志"，
@@ -481,34 +475,34 @@ impl Runner {
             }
         }
 
-        for (token, pid, name, requested_at) in screenshots {
-            self.request_log_error_shot(token, pid, name, requested_at);
-        }
-
         if batch.is_empty() && warnings.is_empty() {
             return;
         }
 
         for (task_name, message) in warnings {
             self.log(&format!("{message}（任务「{task_name}」）"));
-            self.send_log_frame(&task_name, &message, "warn", false);
+            self.send_log_frame(&task_name, &message, "warn", false, 0);
         }
 
-        for (task_name, line) in batch {
-            self.send_external_log_line(&task_name, line);
+        for (task_name, line, capture_tail) in batch {
+            self.send_external_log_line(&task_name, line, capture_tail);
         }
     }
 
-    fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line) {
+    fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line, capture_tail: u64) {
         if line.text.is_empty() || !should_archive(line.level, archive_verbose()) { return; }
         // 主控用原始行做投影，收尾与实时抽水走同一归档规则。
-        self.send_log_frame(task_name, &line.text, line.level.as_str(), line.level == Level::Error);
+        self.send_log_frame(task_name, &line.text, line.level.as_str(), line.level == Level::Error, capture_tail);
     }
 
-    fn request_log_error_shot(self: &Arc<Self>, token: u64, pid: u32, name: String, requested_at: Instant) {
+    pub fn request_log_error_shot(self: &Arc<Self>, id: &str, token: u64, name: String, capture_id: String) {
+        if id != self.config.command_id || !self.config.enable_log_error_screenshot || self.stop.is_stopped() ||
+            capture_id.len() != 12 || !capture_id.bytes().all(|byte| byte.is_ascii_hexdigit()) { return; }
         let Ok(mut tails) = self.tails.lock() else { return; };
-        let Some(entry) = tails.iter_mut().find(|entry| entry.token == token) else { return; };
-        if entry.screenshot_pid != Some(pid) ||
+        let Some(entry) = tails.iter_mut().find(|entry| entry.token == token && entry.task == name) else { return; };
+        let Some(pid) = entry.screenshot_pid else { return; };
+        let requested_at = Instant::now();
+        if !starts_error_group(&mut entry.last_log_error, requested_at) ||
             entry.screenshot_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
             return;
         }
@@ -524,8 +518,6 @@ impl Runner {
                 return;
             }
             *last = Some(Instant::now());
-            let capture_id = format!("{token}_{:x}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
             runner.capture_task_shot(&name, "log_error", &capture_id);
         }) {
             Ok(worker) => entry.screenshot_worker = Some(worker),
@@ -548,7 +540,7 @@ impl Runner {
     }
 
     /// 发一帧 `log`。序号在 `state` 上递增，跨轮不清（主控按 seq 去重 / 排序）。
-    fn send_log_frame(&self, task_name: &str, message: &str, level: &str, abnormal: bool) {
+    fn send_log_frame(&self, task_name: &str, message: &str, level: &str, abnormal: bool, capture_tail: u64) {
         let seq = {
             let mut state = match self.state.lock() {
                 Ok(guard) => guard,
@@ -568,6 +560,7 @@ impl Runner {
             is_abnormal: abnormal,
             compact: false,
             kind: String::new(),
+            capture_tail,
         });
     }
 

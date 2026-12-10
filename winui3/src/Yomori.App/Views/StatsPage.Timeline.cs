@@ -53,17 +53,13 @@ public sealed partial class StatsPage
         var tomorrow = _timelineDay.AddDays(1);
         _dayRuns = _filteredRuns.Where(run => run.StartedAt < tomorrow && run.CompletedAt >= _timelineDay)
             .OrderBy(run => run.StartedAt).ThenBy(run => run.CompletedAt).ToArray();
-        var screenshotPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        _dayEvents = _filteredRuns.SelectMany(run => run.Errors.Where(error => error.Time.Date == _timelineDay)
-                .Select(error => new TimelineEvent(run.Source, run.TaskName, run, error)))
-            .Concat(_pendingErrorsByDay[_timelineDay].Select(item => new TimelineEvent(item.Source, item.TaskName, null, item.Error)))
-            .Where(item => item.Error.ScreenshotPath is not { } path || screenshotPaths.Add(path))
+        var source = SourcePicker.SelectedIndex > 0 ? SourcePicker.SelectedItem as string : null;
+        _dayEvents = _analysisEvents.Where(item => item.Error.Time.Date == _timelineDay && (source is null || item.Source == source))
             .OrderBy(item => item.Error.Time).ThenBy(item => item.Source).ThenBy(item => item.Task)
-            .ThenBy(item => item.Error.ScreenshotPath, StringComparer.OrdinalIgnoreCase).ToArray();
+            .ThenBy(item => item.Error.AnalysisId, StringComparer.OrdinalIgnoreCase).ToArray();
 
         _focusedEvent = dateChanged || _focusedEvent is not { } oldEvent ? null : _dayEvents.FirstOrDefault(item =>
-            item.Source == oldEvent.Source && item.Error == oldEvent.Error &&
-            (item.Error.ScreenshotPath is not null || item.Task == oldEvent.Task));
+            item.Error.AnalysisId == oldEvent.Error.AnalysisId);
         _focusedRun = _focusedEvent?.Run ?? (dateChanged || _focusedRun is not { } oldRun ? null : _dayRuns.FirstOrDefault(run =>
             run.Source == oldRun.Source && run.TaskName == oldRun.TaskName && run.StartedAt == oldRun.StartedAt &&
             run.CompletedAt == oldRun.CompletedAt && run.Status == oldRun.Status));
@@ -201,7 +197,7 @@ public sealed partial class StatsPage
         if (!HasTimelineData)
         {
             TimelineLanes.Height = 64;
-            PlaceTimelineElement(TimelineLanes, TimelineText("当天暂无脚本执行或错误截图", text, width - 24), 12, 18);
+            PlaceTimelineElement(TimelineLanes, TimelineText("当天暂无脚本执行或已分析的异常", text, width - 24), 12, 18);
             return;
         }
 
@@ -375,7 +371,7 @@ public sealed partial class StatsPage
         if (run is null && item is null)
         {
             TimelineSelectionTitle.Text = "脚本与异常";
-            TimelineSelectionText.Text = HasTimelineData ? "选择脚本查看起止时间，点击黄色标记查看错误截图。" : "选择有记录的日期查看执行情况。";
+            TimelineSelectionText.Text = HasTimelineData ? "选择脚本查看起止时间，点击黄色标记查看异常详情。" : "选择有记录的日期查看执行情况。";
             return;
         }
 

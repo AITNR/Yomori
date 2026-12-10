@@ -26,7 +26,6 @@ public sealed partial class StatsPage : Page
 
     private RuntimeStatsRun[] _filteredRuns = Array.Empty<RuntimeStatsRun>();
     private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
-    private ILookup<DateTime, RuntimeStatsPendingError> _pendingErrorsByDay = Array.Empty<RuntimeStatsPendingError>().ToLookup(item => item.Error.Time.Date);
     private DateTime _selectedDate = DateTime.Today;
     private const string AllSources = "全部";
     private const double PlotHeight = 104;
@@ -57,6 +56,7 @@ public sealed partial class StatsPage : Page
         if (_active) return;
         _active = true;
         VM.StatsUpdated += OnStatsUpdated;
+        StartTimelineAnalysis();
         OnStatsUpdated();
         RevealStatsElement(StatsMetrics, 180, offset: 5, opacity: 0);
         RevealStatsElement(StatsTimelineCard, 180, offset: 5, opacity: 0, delay: 20);
@@ -70,6 +70,7 @@ public sealed partial class StatsPage : Page
         EndTimelinePan();
         VM.StatsUpdated -= OnStatsUpdated;
         _active = false;
+        StopTimelineAnalysis();
         StopAllStatsMotion();
         _statsRefreshDeferred = false;
         _manualRefresh = false;
@@ -80,6 +81,7 @@ public sealed partial class StatsPage : Page
     private void OnRefresh(object sender, RoutedEventArgs e)
     {
         _manualRefresh = true;
+        _analysisRetryAt = default;
         SpinStatsRefreshIcon();
         VM.RefreshStats();
     }
@@ -97,7 +99,9 @@ public sealed partial class StatsPage : Page
         if (_selectedDate < first || _selectedDate > VM.StatsThrough) _selectedDate = VM.StatsThrough;
 
         var selected = SourcePicker.SelectedItem as string;
-        var sources = VM.StatsRuns.Select(run => run.Source).Concat(VM.StatsPendingErrors.Select(item => item.Source))
+        var sources = VM.StatsRuns.Select(run => run.Source)
+            .Concat(StatsSourcePlanner.Plan(VM.Config.Rdp, null).Select(source => source.Label))
+            .Append(StatsSourcePlanner.LocalLabel)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(source => source, StringComparer.CurrentCulture).Prepend(AllSources).ToArray();
         _updatingSources = true;
@@ -187,9 +191,12 @@ public sealed partial class StatsPage : Page
             var cancellation = projectionLifetime.Token;
             Task? projectionTask = null;
             var needsAnalysis = analysis is { Projection: null } && TaskLogModel.Installed;
-            string? projectedLog = needsAnalysis ? "正在使用 GPU 模型整理日志…" :
-                analysis?.Projection is { Length: > 0 } cached ? cached : null;
-            var showOriginal = projectedLog is null;
+            var findingText = $"[{error.TimeText}] ✘ {error.Label}";
+            string WithFinding(string? projection) => string.IsNullOrWhiteSpace(projection) ? findingText
+                : projection.Contains(findingText, StringComparison.Ordinal) ? projection
+                : findingText + Environment.NewLine + projection;
+            var projectedLog = WithFinding(needsAnalysis ? "正在使用 GPU 模型整理日志…" : analysis?.Projection);
+            var showOriginal = false;
 
             var content = new Grid
             {
@@ -235,10 +242,9 @@ public sealed partial class StatsPage : Page
             void RefreshLogView(bool resetScroll = false)
             {
                 logHeading.Text = showOriginal ? "异常附近的原始日志" : "异常附近的脚本日志";
-                var text = showOriginal ? log.Original : projectedLog ?? log.Original;
+                var text = showOriginal ? log.Original : projectedLog;
                 if (logBody.Text != text) logBody.Text = text;
-                logMode.Content = showOriginal && projectedLog is not null ? "整理后日志" : "原始日志";
-                logMode.IsEnabled = projectedLog is not null;
+                logMode.Content = showOriginal ? "整理后日志" : "原始日志";
                 if (resetScroll) logView.ChangeView(null, 0, null, true);
             }
             logMode.Click += (_, _) =>
@@ -282,16 +288,15 @@ public sealed partial class StatsPage : Page
             {
                 try
                 {
-                    projectedLog = await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, cachePath, cancellation), cancellation);
+                    projectedLog = WithFinding(await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, cachePath, cancellation), cancellation));
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
                     VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
-                    projectedLog = null;
+                    projectedLog = findingText;
                 }
                 if (cancellation.IsCancellationRequested) return;
-                if (projectedLog is null) showOriginal = true;
                 RefreshLogView();
             }
         }
@@ -307,9 +312,6 @@ public sealed partial class StatsPage : Page
         var runs = VM.StatsRuns.Where(run => source is null || SourcePicker.SelectedIndex == 0 || run.Source == source).ToArray();
         _filteredRuns = runs;
         _runsByDay = runs.ToLookup(run => run.CompletedAt.Date);
-        _pendingErrorsByDay = VM.StatsPendingErrors
-            .Where(item => source is null || SourcePicker.SelectedIndex == 0 || item.Source == source)
-            .ToLookup(item => item.Error.Time.Date);
         var total = runs.Sum(run => run.Seconds);
         UpdateMetric(CountText, $"{runs.Length:N0} 次");
         UpdateMetric(AverageText, runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length));
@@ -441,6 +443,7 @@ public sealed partial class StatsPage : Page
     private void UpdateSelectedDate(bool animateTimeline = false)
     {
         UpdateTrendSelection();
+        RefreshTimelineFindings();
         RenderTimeline(animateTimeline);
     }
     private static SolidColorBrush Rgb(byte red, byte green, byte blue, byte alpha = 255) =>

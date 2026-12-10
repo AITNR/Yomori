@@ -47,6 +47,8 @@ pub struct CandidateProcess {
     pub pid: i32,
 }
 
+fn is_zero(value: &u64) -> bool { *value == 0 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
@@ -183,6 +185,8 @@ pub enum Frame {
         compact: bool,
         #[serde(default)]
         kind: String,
+        #[serde(rename = "captureTail", default, skip_serializing_if = "is_zero")]
+        capture_tail: u64,
     },
     Stop {
         #[serde(default)]
@@ -196,6 +200,15 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         paused: bool,
+    },
+    CaptureLogError {
+        id: String,
+        #[serde(rename = "taskName")]
+        task_name: String,
+        #[serde(rename = "captureId")]
+        capture_id: String,
+        #[serde(rename = "tailToken")]
+        tail_token: u64,
     },
     Stats {
         #[serde(default)]
@@ -330,6 +343,7 @@ impl Frame {
             | Frame::Log { id, .. }
             | Frame::Stop { id, .. }
             | Frame::SetPaused { id, .. }
+            | Frame::CaptureLogError { id, .. }
             | Frame::Stats { id, .. }
             | Frame::Shot { id, .. }
             | Frame::Ping { id, .. }

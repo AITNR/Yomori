@@ -49,6 +49,7 @@ struct Shared {
     log: Arc<AgentLog>,
     last_command: Mutex<(String, String)>,
     stop: Mutex<Option<(String, Arc<StopFlag>)>>,
+    runner: Mutex<Option<std::sync::Weak<Runner>>>,
     busy: AtomicBool,
     /// 统计跨轮累计，所以要活到进程退出，不能每轮新建。
     stats: Arc<StatsRecorder>,
@@ -71,6 +72,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         log: Arc::clone(&log),
         last_command: Mutex::new((String::new(), String::new())),
         stop: Mutex::new(None),
+        runner: Mutex::new(None),
         busy: AtomicBool::new(false),
         last_status: Arc::new(Mutex::new(None)),
     });
@@ -375,6 +377,12 @@ fn read_loop<R: std::io::Read>(
                     flag.set_paused(paused);
                 }
             }
+            Frame::CaptureLogError { id, task_name, capture_id, tail_token } => {
+                let runner = shared.runner.lock().ok().and_then(|slot| slot.as_ref()?.upgrade());
+                if let Some(runner) = runner {
+                    runner.request_log_error_shot(&id, tail_token, task_name, capture_id);
+                }
+            }
             Frame::Pong { .. } => {}
             Frame::McpCall {
                 id, op, x, y, end_x, end_y, width, height, max_width,
@@ -474,6 +482,7 @@ fn start_command(
         shared.shot_dir.clone(),
         Arc::clone(&shared.last_status),
     );
+    if let Ok(mut slot) = shared.runner.lock() { *slot = Some(Arc::downgrade(&runner)); }
 
     shared.log.line(&format!("收到指令 {id}，共 {} 个任务。", specs.len()));
     let queued = tx.send(Frame::Ack { id: id.clone(), ok: true }).is_ok();
@@ -501,6 +510,7 @@ fn start_command(
         if let Ok(mut slot) = shared_for_task.stop.lock() {
             *slot = None;
         }
+        if let Ok(mut slot) = shared_for_task.runner.lock() { *slot = None; }
         shared_for_task.busy.store(false, Ordering::SeqCst);
     });
 }

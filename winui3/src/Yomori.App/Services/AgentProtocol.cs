@@ -157,6 +157,16 @@ public sealed class SetPausedFrame : AgentFrame
     public bool Paused { get; set; }
 }
 
+internal sealed class CaptureLogErrorFrame : AgentFrame
+{
+    [JsonPropertyName("taskName")]
+    public string TaskName { get; init; } = string.Empty;
+    [JsonPropertyName("captureId")]
+    public string CaptureId { get; init; } = string.Empty;
+    [JsonPropertyName("tailToken")]
+    public ulong TailToken { get; init; }
+}
+
 public sealed class StatusFrame : AgentFrame
 {
     [JsonPropertyName("agentUser")]
@@ -204,6 +214,13 @@ public sealed class StatusFrame : AgentFrame
 
 public sealed class LogFrame : AgentFrame
 {
+    [JsonIgnore]
+    internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
+    internal bool AnalysisComplete { get; set; }
+
+    [JsonPropertyName("captureTail")]
+    public ulong CaptureTail { get; set; }
+
     [JsonIgnore]
     public string? ArchiveMessage { get; set; }
 
@@ -458,6 +475,11 @@ public static class AgentProtocol
             case SetPausedFrame f:
                 fields["paused"] = f.Paused;
                 break;
+            case CaptureLogErrorFrame f:
+                fields["taskName"] = f.TaskName;
+                fields["captureId"] = f.CaptureId;
+                fields["tailToken"] = f.TailToken;
+                break;
             case StatusFrame f:
                 fields["agentUser"] = f.AgentUser;
                 fields["agentVersion"] = f.AgentVersion;
@@ -483,6 +505,7 @@ public static class AgentProtocol
                 fields["isAbnormal"] = f.IsAbnormal;
                 fields["compact"] = f.Compact;
                 fields["kind"] = f.Kind;
+                if (f.CaptureTail != 0) fields["captureTail"] = f.CaptureTail;
                 break;
             case StatsFrame f:
                 fields["records"] = f.Records;
@@ -551,6 +574,7 @@ public static class AgentProtocol
         LogFrame => AgentMessageTypes.Log,
         StopFrame => AgentMessageTypes.Stop,
         SetPausedFrame => AgentMessageTypes.SetPaused,
+        CaptureLogErrorFrame => "capture_log_error",
         StatsFrame => AgentMessageTypes.Stats,
         ShotFrame => AgentMessageTypes.Shot,
         PingFrame => string.IsNullOrEmpty(frame.Type) ? AgentMessageTypes.Ping : frame.Type,
@@ -578,6 +602,7 @@ public static class AgentProtocol
             AgentMessageTypes.Log => JsonSerializer.Deserialize<LogFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stop => JsonSerializer.Deserialize<StopFrame>(line, ReadOptions)!,
             AgentMessageTypes.SetPaused => JsonSerializer.Deserialize<SetPausedFrame>(line, ReadOptions)!,
+            "capture_log_error" => JsonSerializer.Deserialize<CaptureLogErrorFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stats => JsonSerializer.Deserialize<StatsFrame>(line, ReadOptions)!,
             AgentMessageTypes.Shot => JsonSerializer.Deserialize<ShotFrame>(line, ReadOptions)!,
             AgentMessageTypes.Ping or AgentMessageTypes.Pong => JsonSerializer.Deserialize<PingFrame>(line, ReadOptions)!,

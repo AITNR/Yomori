@@ -62,14 +62,16 @@ public sealed class AbnormalReport
 /// <summary>带任务归属的外部日志行，供代理写入独立 live-log 文件。</summary>
 public sealed class TaskExternalLogLine
 {
-    public TaskExternalLogLine(string taskName, ExternalLogLine line)
+    public TaskExternalLogLine(string taskName, ExternalLogLine line, string runId = "")
     {
         TaskName = taskName;
         Line = line;
+        RunId = runId;
     }
 
     public string TaskName { get; }
     public ExternalLogLine Line { get; }
+    internal string RunId { get; }
 }
 
 internal sealed class ExternalLogTailState
@@ -90,7 +92,6 @@ internal sealed class ExternalLogTailState
     public volatile bool AwaitingScreenshotProcess;
     public Task? ScreenshotWorker { get; set; }
     public long? LastLogErrorAt { get; set; }
-    public string ScreenshotId { get; } = Guid.NewGuid().ToString("N")[..12];
 }
 
 /// <summary>
@@ -399,17 +400,23 @@ public sealed class ScriptRunner
             state.ReportedError = error;
             EmitExternalLogDiagnostic(state.Task, error.Length == 0 ? "日志采集已恢复。" : error);
         }
-        if (!final && state.Tail.SawNewError) { RequestLogErrorScreenshot(state); }
-        foreach (var line in lines) { EmitExternalLogLine(state.Task, line); }
+        foreach (var line in lines) Emit(line);
 
         // 心跳 / 日志中断 / 适配器积压：没有新行的时候才更需要它（否则长任务在面板上看起来像卡死）。
         // Tick 一次可能吐出多条（适配器内部的合并组收尾、节流窗口到期），逐条照样发。
-        foreach (var tick in state.Tail.Tick()) { EmitExternalLogLine(state.Task, tick); }
+        foreach (var tick in state.Tail.Tick()) Emit(tick);
 
         return lines.Count;
+
+        void Emit(ExternalLogLine line)
+        {
+            if (!final && _enableLogErrorScreenshot && line.CanCaptureError && line.AnalysisErrors.Count != 0)
+                RequestLogErrorScreenshot(state, line);
+            EmitExternalLogLine(state.Task, line);
+        }
     }
 
-    private void RequestLogErrorScreenshot(ExternalLogTailState state)
+    private void RequestLogErrorScreenshot(ExternalLogTailState state, ExternalLogLine line)
     {
         var now = Environment.TickCount64;
         if (state.ScreenshotProcess is null || _stopRequested) { return; }
@@ -421,6 +428,8 @@ public sealed class ScriptRunner
         state.LastLogErrorAt = now;
         if (Interlocked.CompareExchange(ref _logErrorShotBusy, 1, 0) != 0) { return; }
 
+        var captureId = Guid.NewGuid().ToString("N")[..12];
+        line.ErrorCaptureId = captureId;
         state.ScreenshotWorker = Task.Run(() =>
         {
             try
@@ -435,7 +444,7 @@ public sealed class ScriptRunner
                         process.Poll() is not null) { return; }
                 }
                 _lastLogErrorShotAt = started;
-                CaptureTaskScreenshot(state.Task.DisplayName, "log_error", state.ScreenshotId);
+                CaptureTaskScreenshot(state.Task.DisplayName, "log_error", captureId);
             }
             catch (Exception ex)
             {
@@ -455,7 +464,7 @@ public sealed class ScriptRunner
     private void EmitExternalLogLine(TaskConfig task, ExternalLogLine line, bool diagnostic = false)
     {
         // 诊断只走带任务归属的实时日志通道，不经 Logged/status.json.Events。
-        InvokeSafely(TaskExternalLogLineRead, new TaskExternalLogLine(task.DisplayName, line), nameof(TaskExternalLogLineRead));
+        InvokeSafely(TaskExternalLogLineRead, new TaskExternalLogLine(task.DisplayName, line, _stats.SessionId), nameof(TaskExternalLogLineRead));
         if (!diagnostic) { InvokeSafely(ExternalLogLineRead, line, nameof(ExternalLogLineRead)); }
     }
 

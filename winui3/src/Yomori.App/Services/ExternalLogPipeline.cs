@@ -29,6 +29,7 @@ public sealed class ExternalLogPipeline
 
     private readonly ExternalLogProjector _projector;
     private readonly string _view;
+    private readonly ExternalLogPipeline? _analysisPipeline;
     private TaskLogModel.Session? _modelSession;
     private TaskLogPanel? _modelPanel;
     private readonly IExternalLogAdapter? _initialAdapter;
@@ -51,19 +52,25 @@ public sealed class ExternalLogPipeline
     /// <param name="view">显示视图（panel / node / raw）。raw 视图直接跳过投影。</param>
     /// <param name="maafw">是否 MaaFramework 内核日志；<c>null</c> = 还不知道（交给逐行判定）。</param>
     /// <param name="adapter">显式线索命中的适配器；<c>null</c> 时靠内容探针。</param>
-    public ExternalLogPipeline(string? view, bool? maafw, IExternalLogAdapter? adapter)
+    public ExternalLogPipeline(string? view, bool? maafw, IExternalLogAdapter? adapter,
+        bool analyzeOtherViews = false, ExternalLogAdapterHint? hint = null)
     {
         _view = ExternalLogViews.Normalize(view);
         _adapter = adapter;
         _initialAdapter = adapter;
         _adapterProbeDone = adapter is not null;
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
+        if (analyzeOtherViews && _view != ExternalLogViews.Panel)
+            _analysisPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, maafw, ExternalLogAdapterRegistry.Select(hint));
     }
 
     internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName,
         TaskLogModel.Session? session, string? sourceFile = null)
     {
-        if (_view != ExternalLogViews.Panel) return Task.FromResult(line);
+        if (_view != ExternalLogViews.Panel)
+            return _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
+                ? AnalyzeOtherViewAsync(line, inputs, taskName, session, sourceFile)
+                : Task.FromResult(line);
 
         if (_modelSession != session)
         {
@@ -75,9 +82,26 @@ public sealed class ExternalLogPipeline
         return _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
     }
 
+    private async Task<ExternalLogLine> AnalyzeOtherViewAsync(ExternalLogLine line, IReadOnlyList<ExternalLogLine> inputs,
+        string? taskName, TaskLogModel.Session session, string? sourceFile)
+    {
+        // Start in order, so the panel sees the same context even when GPU responses finish later.
+        var analyzed = await Task.WhenAll(inputs.Select(input =>
+            _analysisPipeline!.ClassifyPanel(input, taskName, session, sourceFile))).ConfigureAwait(false);
+        return new ExternalLogLine
+        {
+            Text = line.Text, NodeText = line.NodeText, Raw = line.Raw, Level = line.Level,
+            Kind = line.Kind, KeywordHit = line.KeywordHit, SourceTime = line.SourceTime, Compact = line.Compact,
+            AnalysisErrors = analyzed.SelectMany(item => item.AnalysisErrors).ToArray(),
+            AnalysisComplete = analyzed.All(item => item.AnalysisComplete),
+            CanCaptureError = line.CanCaptureError,
+        };
+    }
+
     internal void Reset()
     {
         _modelPanel?.Reset();
+        _analysisPipeline?.Reset();
         _projector.Reset();
         _adapter?.Reset();
         _adapter = _initialAdapter;
@@ -121,6 +145,20 @@ public sealed class ExternalLogPipeline
     /// （适配器跨行合成时会把前面攒的行一起放出来）。</para>
     /// </summary>
     public void Append(
+        ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
+    {
+        var first = result.Count;
+        AppendCore(line, raw, keywords, result);
+        if (_analysisPipeline is null) return;
+
+        var inputs = new List<ExternalLogLine>();
+        _analysisPipeline.AppendCore(line, raw, keywords, inputs);
+        if (inputs.Count == 0) return;
+        if (result.Count == first) result.Add(new ExternalLogLine { NodeText = line.Text, Raw = raw, Level = line.Level });
+        result[first].AnalysisInputs = inputs;
+    }
+
+    private void AppendCore(
         ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
     {
         // 原文视图不投影：用户要看原文时再套一层"重写"就自相矛盾了。
@@ -256,6 +294,17 @@ public sealed class ExternalLogPipeline
     /// </summary>
     public IReadOnlyList<ExternalLogLine> Tick()
     {
+        var lines = TickCore();
+        if (_analysisPipeline?.TickCore() is { Count: > 0 } inputs)
+        {
+            if (lines.Count == 0) lines.Add(new ExternalLogLine { NodeText = inputs[0].ArchiveText });
+            lines[0].AnalysisInputs = inputs;
+        }
+        return lines;
+    }
+
+    private List<ExternalLogLine> TickCore()
+    {
         var result = new List<ExternalLogLine>();
         var now = Environment.TickCount64;
 
@@ -303,6 +352,7 @@ public sealed class ExternalLogPipeline
     {
         Volatile.Write(ref _labels, labels);
         _projector.SetLabels(labels);
+        _analysisPipeline?.SetLabels(labels);
         (_adapter as IExternalLogLabelAware)?.SetLabels(labels);
     }
 }

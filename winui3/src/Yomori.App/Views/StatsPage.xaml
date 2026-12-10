@@ -115,6 +115,7 @@
                         <TextBlock Text="执行时间线" Style="{StaticResource YomoriColumnTitleStyle}" VerticalAlignment="Center" />
                         <CalendarDatePicker x:Name="TimelineDate" Grid.Column="1" PlaceholderText="选择日期" DateChanged="OnTimelineDateChanged" />
                     </Grid>
+                    <TextBlock x:Name="TimelineAnalysisStatus" Style="{StaticResource YomoriCaptionStyle}" TextWrapping="Wrap" Visibility="Collapsed" />
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />

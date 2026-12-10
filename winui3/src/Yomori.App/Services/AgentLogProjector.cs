@@ -60,7 +60,8 @@ public sealed class AgentLogProjector
                 PresetId = task.LaunchPresetId, LogPath = task.ExternalLogPath,
                 LogPattern = task.ExternalLogPattern,
             };
-            var pipeline = new ExternalLogPipeline(task.ExternalLogView, null, ExternalLogAdapterRegistry.Select(hint));
+            var pipeline = new ExternalLogPipeline(task.ExternalLogView, null, ExternalLogAdapterRegistry.Select(hint),
+                analyzeOtherViews: true, hint: hint);
             if (!_taskPipelines.TryAdd(task.DisplayName, (pipeline, task.ExternalLogKeywords?.ToArray()))) continue;
             _ = Task.Run(() =>
             {
@@ -167,6 +168,9 @@ public sealed class AgentLogProjector
             TaskName = template?.TaskName ?? string.Empty,
             Message = line.Text ?? string.Empty,
             ArchiveMessage = line.ArchiveText,
+            AnalysisErrors = line.AnalysisErrors,
+            AnalysisComplete = line.AnalysisComplete,
+            CaptureTail = template?.CaptureTail ?? 0,
             Level = line.Level.ToString().ToLowerInvariant(),
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。

@@ -62,7 +62,7 @@ pub struct Line {
     pub text: String,
     pub level: Level,
     pub keyword_hit: bool,
-    pub new_error: bool,
+    pub fresh: bool,
 }
 
 pub struct TailConfig {
@@ -74,7 +74,7 @@ pub struct TailConfig {
     pub follow_tail: bool,
     pub recursive: bool,
     pub keywords: Vec<String>,
-    pub detect_new_errors: bool,
+    pub track_capture_baseline: bool,
 }
 
 impl Default for TailConfig {
@@ -86,7 +86,7 @@ impl Default for TailConfig {
             follow_tail: DEFAULT_FOLLOW_TAIL,
             recursive: false,
             keywords: Vec::new(),
-            detect_new_errors: false,
+            track_capture_baseline: false,
         }
     }
 }
@@ -175,7 +175,7 @@ impl LogTail {
             note: String::new(),
             last_error: String::new(),
             current_file: None,
-            error_watch_start: config.detect_new_errors.then(|| {
+            error_watch_start: config.track_capture_baseline.then(|| {
                 let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 116_444_736_000_000_000 + (elapsed.as_nanos() / 100) as u64
@@ -669,9 +669,8 @@ fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>,
 
     let level = text::classify(&text);
     let keyword_hit = text::matches_keyword(&text, ctx.keywords);
-    let new_error = ctx.error_watch_start.is_some() && line_start >= cursor.error_baseline
-        && text::is_screenshot_error(raw);
-    result.push(Line { text, level, keyword_hit, new_error });
+    let fresh = ctx.error_watch_start.is_some() && line_start >= cursor.error_baseline;
+    result.push(Line { text, level, keyword_hit, fresh });
 }
 
 // ---------------- 编码 ----------------
@@ -882,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_error_baseline_excludes_history_partial_lines_and_final_drain() {
+    fn screenshot_capture_baseline_excludes_history_partial_lines_and_final_drain() {
         use std::io::Write;
         let dir = temp_dir("yomori-tail-screenshot-errors");
         let path = dir.join("run.log");
@@ -895,23 +894,23 @@ mod tests {
             let mut tail = LogTail::new(TailConfig {
                 root: path.to_string_lossy().to_string(),
                 follow_tail,
-                detect_new_errors: true,
+                track_capture_baseline: true,
                 ..Default::default()
             });
             append("[ERROR] 历史续行\n");
             let lines = tail.poll();
             assert!(follow_tail || lines.iter().any(|line| line.text.contains("历史错误")));
-            assert!(lines.iter().all(|line| !line.new_error));
+            assert!(lines.iter().all(|line| !line.fresh));
             append("[ERROR] 本轮半行");
-            assert!(tail.poll().iter().all(|line| !line.new_error));
+            assert!(tail.poll().iter().all(|line| !line.fresh));
             append("\n");
-            assert_eq!(tail.poll().iter().filter(|line| line.new_error).count(), 1);
+            assert_eq!(tail.poll().iter().filter(|line| line.fresh).count(), 1);
             std::fs::write(&path, "[ERR] 轮转\n").unwrap();
-            assert_eq!(tail.poll().iter().filter(|line| line.new_error).count(), 1);
+            assert_eq!(tail.poll().iter().filter(|line| line.fresh).count(), 1);
             append("[ERROR] 收尾");
             let lines = tail.drain();
             assert!(lines.iter().any(|line| line.text.contains("收尾")));
-            assert!(lines.iter().all(|line| !line.new_error));
+            assert!(lines.iter().all(|line| !line.fresh));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -177,7 +177,10 @@ public static class StatsSourcePlanner
         {
             foreach (var dir in EnumerateAccountStatsDirs(slot, user))
             {
-                sources.Add(new StatsSource(label, StatsSourceKind.AgentPayload, dir));
+                sources.Add(new StatsSource(label, StatsSourceKind.AgentPayload, dir)
+                {
+                    TimelineBridgePath = RdpChannelPaths.AgentBridgeDir(user),
+                });
             }
         }
     }

@@ -15,6 +15,7 @@ internal sealed class TaskLogPanel
     private static readonly Regex Human = new(@"[\p{IsCJKUnifiedIdeographs}]|[A-Za-z]{2,}\s+[A-Za-z]{2,}");
     private static readonly Regex EarlyEnd = new(@"(?<reason>[^,，。:：]{1,35}(?:不足|未解锁|已用尽|为\s*0))[,，。 ]+.{0,30}(?:结束|跳过)(?:本次|本轮|当前|本)?(?:任务|副本项)");
     private static readonly Regex Conditional = new(@"如果|假设|上次|历史|预计|否则|以免|^若");
+    private static readonly Regex StepFailure = new(@"^(?:挑战失败|配置队伍失败)(?=$|[ :：,，。！!])");
     private static readonly Regex Recovery = new(@"恢复执行|补充.{0,12}后继续执行|^进入战斗$|^已结算\s*\d+\s*次|任务已成功完成");
     private static readonly Regex UnconfirmedEnd = new(@"^(?:任务结束|脚本执行结束|配置组.{0,120}执行结束)", RegexOptions.Compiled);
     private static readonly Regex BetterStart = new(@"^开始执行\s*(?<kind>JS\s*脚本|地图追踪任务)\s*[:：]\s*(?<name>.+)$");
@@ -45,15 +46,15 @@ internal sealed class TaskLogPanel
 
     public Task<ExternalLogLine> Prepare(ExternalLogLine line, string? taskName, string? sourceFile = null)
     {
-        if (line.Text.Length == 0 || line.KeywordHit || line.Kind is ExternalLogKind.Heartbeat or ExternalLogKind.Gap ||
+        if (line.Text.Length == 0 || line.Kind is ExternalLogKind.Heartbeat or ExternalLogKind.Gap ||
             line.Level is ExternalLogLevel.Trace or ExternalLogLevel.Debug)
-            return Task.FromResult(line);
+            return Task.FromResult(WithAnalysis(line, line.Text));
 
         var text = Markup.Replace(line.Text, string.Empty).Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
         if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
         var archive = line.ArchiveText;
-        if (text.Length == 0 || Technical.IsMatch(text) || Secret.IsMatch(text))
-            return Task.FromResult(Create(line, archive, string.Empty, line.Kind));
+        if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) || Secret.IsMatch(text))
+            return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
         if (line.Kind == ExternalLogKind.TaskStart)
         {
@@ -76,10 +77,10 @@ internal sealed class TaskLogPanel
             return Task.FromResult(Create(line, archive, "▶ " + text, line.Kind));
         }
 
-        if (line.Kind == ExternalLogKind.TaskFail && ScopeFailure.IsMatch(text))
+        if (ScopeFailure.IsMatch(text) && !Conditional.IsMatch(text))
         {
             Reset();
-            return Task.FromResult(Create(line, archive, "✘ " + text, ExternalLogKind.TaskFail));
+            return Task.FromResult(Create(line, archive, "✘ " + text, ExternalLogKind.TaskFail, text));
         }
 
         if (!Conditional.IsMatch(text))
@@ -89,8 +90,11 @@ internal sealed class TaskLogPanel
                     @"为\s*0$", "不足");
             else if (Recovery.IsMatch(text))
                 _stopReason = _failure = string.Empty;
-            if (text.Contains("挑战失败", StringComparison.Ordinal) || text.Contains("配置队伍失败", StringComparison.Ordinal))
+            if (StepFailure.IsMatch(text))
+            {
                 _failure = text;
+                return Task.FromResult(Create(line, archive, "✘ " + text, ExternalLogKind.TaskFail, text));
+            }
         }
 
         if (line.Kind == ExternalLogKind.TaskDone)
@@ -109,7 +113,7 @@ internal sealed class TaskLogPanel
 
         var modelText = Address.Replace(text, "<path>").Normalize(NormalizationForm.FormKC);
         if (!Human.IsMatch(modelText))
-            return Task.FromResult(Create(line, archive, string.Empty, line.Kind));
+            return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
         var context = _context.ToArray();
         if (_context.Count == 0 || _context.Last() != modelText)
@@ -198,7 +202,7 @@ internal sealed class TaskLogPanel
             return success switch
             {
                 true => Create(line, archive, "✔ 任务完成：" + name, ExternalLogKind.TaskDone),
-                false => Create(line, archive, "✘ 任务失败：" + name, ExternalLogKind.TaskFail),
+                false => Create(line, archive, "✘ 任务失败：" + name, ExternalLogKind.TaskFail, "任务失败：" + name),
                 null => fallback,
             };
         }
@@ -218,17 +222,32 @@ internal sealed class TaskLogPanel
             1 when ScopeStart.IsMatch(text) => Create(original, archive, "▶ " + text, ExternalLogKind.TaskStart),
             2 => Create(original, archive, text, ExternalLogKind.Notice),
             3 when ScopeSuccess.IsMatch(text) => Create(original, archive, "✔ " + text, ExternalLogKind.TaskDone),
-            4 when ScopeFailure.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail),
+            4 when !Conditional.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail, text),
             5 => Create(original, archive, "⚠ " + text, ExternalLogKind.Warn),
+            _ when original.KeywordHit => WithAnalysis(original, original.Text),
             _ when keepFocus => Create(original, archive, text, ExternalLogKind.Notice),
             _ => Create(original, archive, string.Empty, original.Kind),
         };
     }
 
-    private static ExternalLogLine Create(ExternalLogLine original, string archive, string text, ExternalLogKind kind) => new()
+    private static ExternalLogLine WithAnalysis(ExternalLogLine original, string text) => new()
+    {
+        Text = text, NodeText = original.NodeText, Raw = original.Raw, Level = original.Level,
+        Kind = original.Kind, KeywordHit = original.KeywordHit, SourceTime = original.SourceTime,
+        Compact = original.Compact, AnalysisComplete = true, CanCaptureError = original.CanCaptureError,
+    };
+
+    private static ExternalLogLine Create(ExternalLogLine original, string archive, string text, ExternalLogKind kind,
+        string? error = null) => new()
     {
         Text = text, NodeText = archive, Raw = original.Raw, Level = original.Level,
         Kind = kind, KeywordHit = original.KeywordHit, SourceTime = original.SourceTime, Compact = true,
+        AnalysisComplete = true,
+        AnalysisErrors = error is null ? Array.Empty<AnalyzedTaskError>() :
+            new[] { new AnalyzedTaskError(Address.Replace(error, "<path>"),
+                ExternalLogFilter.SourceTimestamp(original.Raw.Length > 0 ? original.Raw : original.Text) is { Length: > 0 } source
+                    ? source : original.SourceTime) },
+        CanCaptureError = original.CanCaptureError,
     };
 }
 

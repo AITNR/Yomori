@@ -203,7 +203,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="日志报错时截图" Body="任务启用外部实时日志后，检测到本轮新写入的错误时尝试保存桌面截图。同一组连续报错只拍一次。" />
+                                        <yc:HelpTip Title="日志报错时截图" Body="日志分析确认本轮新出现的任务错误后尝试保存桌面截图。同一组连续报错只拍一次。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
