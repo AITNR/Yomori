@@ -69,7 +69,8 @@ public sealed class AgentSessionManager : IDisposable
             var derived = AgentKeyStore.DeriveKey(password, slug);
             if (!string.Equals(AgentKeyStore.ReadKey(keyPath), derived, StringComparison.Ordinal))
             {
-                if (!AgentKeyStore.WriteKey(keyPath, password, slug, channel.User, out var error))
+                if (!AgentKeyStore.WriteKey(
+                    keyPath, password, slug, channel.User, RdpTargets.IsLocal(channel.Host), out var error))
                 {
                     _log($"通道「{channel.DisplayName}」写入 agent.key 失败：{error}");
                     return null;
@@ -134,7 +135,8 @@ public sealed class AgentSessionManager : IDisposable
             return true;
         }
 
-        if (!AgentKeyStore.WriteKey(keyPath, password, slug, channel.User, out var error))
+        if (!AgentKeyStore.WriteKey(
+            keyPath, password, slug, channel.User, RdpTargets.IsLocal(channel.Host), out var error))
         {
             _log($"通道「{channel.DisplayName}」更新代理密钥失败：{error}");
             return false;

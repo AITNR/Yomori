@@ -50,7 +50,8 @@ public static class AgentKeyStore
     /// <summary>
     /// 原子写入密钥并设置 ACL。失败时返回结果与原因，不抛异常 —— 部署流程要能把原因显示到界面。
     /// </summary>
-    public static bool WriteKey(string path, string password, string slug, string targetAccount, out string error)
+    public static bool WriteKey(
+        string path, string password, string slug, string targetAccount, bool isLocal, out string error)
     {
         error = "";
         if (string.IsNullOrEmpty(password))
@@ -61,6 +62,13 @@ public static class AgentKeyStore
 
         try
         {
+            // 裸用户名可能和计算机名相同，显式指定本机才能解析到本地账户。
+            var accountName = targetAccount.Trim();
+            var account = isLocal && !accountName.Contains('\\') && !accountName.Contains('@')
+                ? new NTAccount(Environment.MachineName, accountName)
+                : new NTAccount(accountName);
+            var targetSid = (SecurityIdentifier)account.Translate(typeof(SecurityIdentifier));
+
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -69,13 +77,13 @@ public static class AgentKeyStore
             if (File.Exists(tmp)) File.Delete(tmp);
             File.WriteAllText(tmp, key, new UTF8Encoding(false));
 
-            if (!ApplyAcl(tmp, targetAccount, out error))
+            if (!ApplyAcl(tmp, targetSid, out error))
             {
                 TryDelete(tmp);
                 return false;
             }
 
-            if (!VerifyAcl(tmp, targetAccount, out error))
+            if (!VerifyAcl(tmp, targetSid, out error))
             {
                 TryDelete(tmp);
                 return false;
@@ -90,6 +98,11 @@ public static class AgentKeyStore
 
             return true;
         }
+        catch (IdentityNotMappedException)
+        {
+            error = $"无法解析通道账户「{targetAccount}」的 SID";
+            return false;
+        }
         catch (Exception ex)
         {
             error = $"写入 agent.key 失败：{ex.GetType().Name}: {ex.Message}";
@@ -97,18 +110,11 @@ public static class AgentKeyStore
         }
     }
 
-    private static bool ApplyAcl(string path, string targetAccount, out string error)
+    private static bool ApplyAcl(string path, SecurityIdentifier targetSid, out string error)
     {
         error = "";
         try
         {
-            var target = new NTAccount(targetAccount).Translate(typeof(SecurityIdentifier)) as SecurityIdentifier;
-            if (target is null)
-            {
-                error = $"无法解析通道账户 {targetAccount} 的 SID";
-                return false;
-            }
-
             var security = new FileSecurity();
             // 切断继承且不复制父目录 ACE。父目录 BUILTIN\Users 有 Write，
             // 继承过来就等于把 key 暴露给所有本地用户。
@@ -118,7 +124,7 @@ public static class AgentKeyStore
                 FileSystemRights.FullControl,
                 AccessControlType.Allow));
             security.AddAccessRule(new FileSystemAccessRule(
-                target,
+                targetSid,
                 FileSystemRights.Read,
                 AccessControlType.Allow));
 
@@ -132,15 +138,13 @@ public static class AgentKeyStore
         }
     }
 
-    private static bool VerifyAcl(string path, string targetAccount, out string error)
+    private static bool VerifyAcl(string path, SecurityIdentifier targetSid, out string error)
     {
         error = "";
         try
         {
             var security = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
             var rules = security.GetAccessRules(true, false, typeof(SecurityIdentifier));
-            var target = new NTAccount(targetAccount).Translate(typeof(SecurityIdentifier)) as SecurityIdentifier;
-
             var admins = new SecurityIdentifier(AdministratorsSid);
             var users = new SecurityIdentifier(UsersSid);
 
@@ -152,12 +156,12 @@ public static class AgentKeyStore
             {
                 if (rule.AccessControlType != AccessControlType.Allow) continue;
                 if (rule.IdentityReference.Equals(admins)) hasAdmins = true;
-                if (target is not null && rule.IdentityReference.Equals(target)) hasTarget = true;
+                if (rule.IdentityReference.Equals(targetSid)) hasTarget = true;
                 if (rule.IdentityReference.Equals(users)) usersAllowed = true;
             }
 
             if (!hasAdmins) { error = "agent.key 缺少 Administrators 完全控制"; return false; }
-            if (!hasTarget) { error = $"agent.key 缺少 {targetAccount} 的读取权限"; return false; }
+            if (!hasTarget) { error = $"agent.key 缺少目标账户 {targetSid.Value} 的读取权限"; return false; }
             if (usersAllowed) { error = "agent.key 意外授予 BUILTIN\\Users 权限"; return false; }
 
             return true;
