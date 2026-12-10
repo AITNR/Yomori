@@ -352,7 +352,7 @@ public static class Program
 
             Log("UI 线程无响应（假死）：连续 " + failures + " 次探测失败"
                 + "（每次 " + ProbeTimeoutMs + "ms），pid=" + target.Pid
-                + "。这是<b>假死</b>，不是崩溃：进程仍活着但消息泵停摆。"
+                + "。这是假死，不是崩溃：进程仍活着但消息泵停摆。"
                 + " 进程内看门狗在这种场景下会一起被冻住，所以由本进程（外部）记录。");
 
             WriteThreadSnapshot(target.Pid);
