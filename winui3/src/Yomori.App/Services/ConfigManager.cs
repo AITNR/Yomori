@@ -86,10 +86,6 @@ public sealed class ConfigManager
         },
         Window = new WindowConfig
         {
-            X = 66,
-            Y = 635,
-            Width = 2567,
-            Height = 1205,
             ChannelEventsWidth = 311,
         },
     };

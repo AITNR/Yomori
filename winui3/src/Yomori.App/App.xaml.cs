@@ -36,9 +36,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         ViewModel = new ViewModels.MainViewModel();
-        MainWindow = new MainWindow();
+        // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。
+        var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
+        var needsInitialization = wizardState.IsPending();
+        MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
-        // 首次启动向导会在延后的检查里把主窗口 Hide 掉，用户只看到向导。
         MainWindow.Activate();
         NotificationService.Initialize(MainWindow.DispatcherQueue);
 
@@ -93,36 +95,20 @@ public partial class App : Application
                 "系统通知注册失败：" + Environment.NewLine + NotificationService.DisabledDetail);
         }
 
-        // 首次启动初始化向导（计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
-        // 判据用独立 init-wizard.json（不用 config.json 是否存在：部署路径可能提前生成它，
-        // 且强退后 config.json 已落盘会让向导不再弹，与「不可跳过」冲突）。
-        // 延后一拍：等主窗口与首页布局完成再显示弹窗。
-        MainWindow.DispatcherQueue.TryEnqueue(
-            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
-            {
-                var state = new InitWizardState(
-                    System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
-                if (!state.IsPending())
+        if (needsInitialization)
+        {
+            // 等主窗口与首页布局完成，再显示首次启动向导。
+            MainWindow.DispatcherQueue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
                 {
-                    // 非首次：主窗口已经 Activate，无需额外动作
-                    return;
-                }
-
-                ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化弹窗。");
-                // 主窗口照常显示：ContentDialog 自带遮罩压暗背景（计划书 §2.4）
-                var dialog = new Views.InitWizardDialog();
-                dialog.Completed += () =>
-                {
-                    // 向导完成：回主窗口并落在首页
-                    MainWindow!.Activate();
-                    ViewModel.Navigate("home");
-                };
-                dialog.Start(ViewModel.Config);
-                // 所有 ContentDialog 必须走 DialogHelper.ShowAsync（闸门 + 补 XamlRoot + 吞异常）
-                await Helpers.DialogHelper.ShowAsync(dialog);
-                // 关弹窗 = 退出程序（dialog 内部 Closing 已 Exit），正常完成时这里只是兜底
-                MainWindow!.Activate();
-            });
+                    ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化弹窗。");
+                    var dialog = new Views.InitWizardDialog();
+                    dialog.Completed += () => ViewModel.Navigate("home");
+                    dialog.Start(ViewModel.Config);
+                    // 提前退出会在 Closing 中关闭主窗口，向导返回后无需激活窗口。
+                    await Helpers.DialogHelper.ShowAsync(dialog);
+                });
+        }
     }
 
     /// <summary>

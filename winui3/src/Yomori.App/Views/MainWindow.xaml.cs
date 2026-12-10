@@ -94,7 +94,7 @@ public sealed partial class MainWindow : Window
     /// <summary>窗口是否收在状态栏里（供外部判断，例如单实例激活时决定要不要 Show）。</summary>
     public bool IsHiddenToTray => _hiddenToTray;
 
-    public MainWindow()
+    public MainWindow(bool needsInitialization)
     {
         InitializeComponent();
 
@@ -107,7 +107,7 @@ public sealed partial class MainWindow : Window
 
         // 记忆上次窗口大小：先把上次记下的位置/尺寸恢复到当前显示器工作区内，
         // 之后再监听变化持续记录（恢复过程本身不触发写盘，注册顺序即是这个意思）。
-        RestoreWindowPlacement();
+        RestoreWindowPlacement(requireFullyVisible: needsInitialization);
 
         _placementSaveTimer = DispatcherQueue.CreateTimer();
         _placementSaveTimer.Interval = TimeSpan.FromMilliseconds(PlacementSaveDebounceMs);
@@ -674,7 +674,7 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// 按 config.json 里记录的几何恢复窗口；首次运行（没记录过）则用默认尺寸并在主屏居中。
     /// </summary>
-    private void RestoreWindowPlacement()
+    private void RestoreWindowPlacement(bool requireFullyVisible)
     {
         var saved = VM.Config.Window;
 
@@ -687,17 +687,18 @@ public sealed partial class MainWindow : Window
                 DisplayAreaFallback.Nearest);
         }
 
-        area ??= DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+        var work = GetScreenWorkArea(area);
+        if (work.Width <= 0 || work.Height <= 0)
+        {
+            work = GetScreenWorkArea(DisplayArea.Primary);
+        }
 
-        var work = area?.WorkArea ?? default;
-        var placement = WindowPlacement.Resolve(
-            saved.X,
-            saved.Y,
-            saved.Width,
-            saved.Height,
-            new WindowPlacement.Bounds(work.X, work.Y, work.Width, work.Height));
-
-        AppWindow.MoveAndResize(new RectInt32(placement.X, placement.Y, placement.Width, placement.Height));
+        if (work.Width > 0 && work.Height > 0)
+        {
+            var placement = WindowPlacement.Resolve(
+                saved.X, saved.Y, saved.Width, saved.Height, work, requireFullyVisible);
+            AppWindow.MoveAndResize(new RectInt32(placement.X, placement.Y, placement.Width, placement.Height));
+        }
 
         if (AppWindow.Presenter is not OverlappedPresenter presenter)
         {
@@ -720,6 +721,19 @@ public sealed partial class MainWindow : Window
         {
             presenter.Maximize();
         }
+    }
+
+    private static WindowPlacement.Bounds GetScreenWorkArea(DisplayArea? area)
+    {
+        if (area is null)
+        {
+            return default;
+        }
+
+        var work = area.WorkArea;
+        var outer = area.OuterBounds;
+        // WorkArea 的原点相对显示器，窗口位置使用虚拟桌面的屏幕坐标。
+        return new WindowPlacement.Bounds(outer.X + work.X, outer.Y + work.Y, work.Width, work.Height);
     }
 
     /// <summary>
@@ -1137,7 +1151,7 @@ public sealed partial class MainWindow : Window
                 new PointInt32(position.X, position.Y),
                 DisplayAreaFallback.Primary);
 
-            var work = area?.WorkArea ?? default;
+            var work = GetScreenWorkArea(area);
             if (work.Width <= 0 || work.Height <= 0)
             {
                 return;
@@ -1148,7 +1162,7 @@ public sealed partial class MainWindow : Window
                 position.Y,
                 size.Width,
                 size.Height,
-                new WindowPlacement.Bounds(work.X, work.Y, work.Width, work.Height));
+                work);
 
             if (placement.X != position.X || placement.Y != position.Y ||
                 placement.Width != size.Width || placement.Height != size.Height)

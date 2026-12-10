@@ -41,6 +41,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\ExportOptions.cs" Link="Production\Models\ExportOptions.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\AppConfig.cs;..\..\src\Yomori.App\Models\WindowBackdrops.cs;..\..\src\Yomori.App\Models\TaskScopePlanner.cs;..\..\src\Yomori.App\Models\ChannelScope.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ConfigManager.cs" Link="Production\Services\ConfigManager.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\WindowPlacement.cs" Link="Production\Services\WindowPlacement.cs" />
 
     <Compile Include="..\..\src\Yomori.App\Services\AppPaths.cs" Link="Production\Services\AppPaths.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CommandLine.cs" Link="Production\Services\CommandLine.cs" />

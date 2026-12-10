@@ -17,6 +17,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
+    ("First-run wizard fits inside the display work area", TestWizardWindowPlacement),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
@@ -497,8 +498,9 @@ static Task TestDefaultConfig()
     Equal(UpdateChannels.Stable, config.UpdateChannel, "installed update channel");
     Equal(UpdateProxyModes.System, config.UpdateProxyMode, "installed proxy mode");
     Equal(string.Empty, config.UpdateProxyUrl, "custom proxy endpoint is unset");
-    Equal((66, 635, 2567, 1205, 311), (config.Window.X ?? 0, config.Window.Y ?? 0,
-        config.Window.Width, config.Window.Height, config.Window.ChannelEventsWidth), "installed window layout");
+    var defaultWindow = ((int?)null, (int?)null, 0, 0, 311);
+    Equal(defaultWindow, (config.Window.X, config.Window.Y, config.Window.Width,
+        config.Window.Height, config.Window.ChannelEventsWidth), "fresh config leaves window geometry unset");
     Assert(config.Rdp.AutoReturnToControllerSession, "return to the controller session by default");
     Assert(!config.Rdp.UuSessionFixEnabled, "UU session fix is off by default");
     Assert(!config.UseTaskLogModel && !config.UseTaskLogModelForErrors, "model features opt in on new installs");
@@ -508,6 +510,8 @@ static Task TestDefaultConfig()
     Assert(!config.LocalExecutionEnabled && !config.AutoStartTasks, "local execution remains disabled like the source");
     Assert(config.Tasks.Count == 0, "no local tasks are seeded into a fresh config");
     var reloaded = manager.Load();
+    Equal(defaultWindow, (reloaded.Window.X, reloaded.Window.Y, reloaded.Window.Width,
+        reloaded.Window.Height, reloaded.Window.ChannelEventsWidth), "window geometry stays unset after reload");
     Assert(reloaded.Tasks.Count == 0 && reloaded.Rdp.Channels.Count == 0,
         "round-trip keeps the task list empty without creating a legacy channel");
     return Task.CompletedTask;
@@ -522,6 +526,7 @@ static Task TestExistingConfig()
           "backdrop": "mica",
           "update_channel": "stable",
           "local_execution_enabled": true,
+          "window": { "x": 66, "y": 635, "width": 2567, "height": 1205 },
           "rdp": { "channels": [{ "id": "fixture", "user": "fixture-user", "agent_port": 23201 }] },
           "tasks": [{ "name": "existing test task", "channel_id": "fixture" }]
         }
@@ -530,6 +535,8 @@ static Task TestExistingConfig()
     var manager = new ConfigManager(path);
     var config = manager.Load();
     Assert(File.ReadAllText(path) == saved, "existing config is not rewritten");
+    Equal(((int?)66, (int?)635, 2567, 1205),
+        (config.Window.X, config.Window.Y, config.Window.Width, config.Window.Height), "existing window geometry is preserved");
     Assert(config.Backdrop == WindowBackdrops.Mica && config.UpdateChannel == UpdateChannels.Stable
         && config.LocalExecutionEnabled && config.UpdateProxyMode == UpdateProxyModes.System, "existing and legacy field defaults are preserved");
     Assert(config.Rdp.Channels.Single().User == "fixture-user"
@@ -543,6 +550,32 @@ static Task TestExistingConfig()
     manager.Save(config);
     var reloaded = manager.Load();
     Assert(reloaded.UseTaskLogModel && reloaded.UseTaskLogModelForErrors, "new opt-ins survive restart");
+    return Task.CompletedTask;
+}
+
+static Task TestWizardWindowPlacement()
+{
+    var primary = new WindowPlacement.Bounds(0, 0, 1920, 1032);
+    Equal(new WindowPlacement.Placement(300, 86, 1320, 860),
+        WindowPlacement.Resolve(null, null, 0, 0, primary, requireFullyVisible: true),
+        "fresh window is centered above the taskbar");
+    Equal(new WindowPlacement.Placement(0, 0, 1920, 1032),
+        WindowPlacement.Resolve(66, 635, 2567, 1205, primary, requireFullyVisible: true),
+        "unfinished wizard recovers the window left below the screen by the old preset");
+    Equal(new WindowPlacement.Placement(66, 635, 1920, 1032),
+        WindowPlacement.Resolve(66, 635, 2567, 1205, primary),
+        "normal startup retains a saved position with a visible title bar");
+
+    var secondary = new WindowPlacement.Bounds(-1880, 32, 1880, 1048);
+    Equal(new WindowPlacement.Placement(-1600, 126, 1320, 860),
+        WindowPlacement.Resolve(null, null, 0, 0, secondary, requireFullyVisible: true),
+        "centering includes the secondary screen origin and work area offset");
+    Equal(new WindowPlacement.Placement(-1100, 300, 1100, 780),
+        WindowPlacement.Resolve(-1100, 300, 1100, 780, secondary, requireFullyVisible: true),
+        "preserve a saved window that fits exactly at the work area edges");
+    Equal(new WindowPlacement.Placement(-1490, 166, 1100, 780),
+        WindowPlacement.Resolve(-1099, 300, 1100, 780, secondary, requireFullyVisible: true),
+        "recenter a saved window that crosses the right edge of the work area");
     return Task.CompletedTask;
 }
 

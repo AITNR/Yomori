@@ -41,10 +41,11 @@ public static class WindowPlacement
     ///  1. 工作区未知 → 原样返回记录值（缺失部分用默认值），交给系统决定；
     ///  2. 尺寸缺失/非法 → 用默认尺寸；尺寸超界 → 钳到 [最小值, 工作区]，
     ///     工作区比最小值还小时以工作区为准（小屏上不该出现比屏幕还大的窗口）；
-    ///  3. 位置缺失，或标题栏落在工作区外（换了显示器 / 拔掉外接屏 / 改了缩放）
-    ///     → 在工作区里居中，这是唯一不会把窗口弄丢的做法。
+    ///  3. 位置缺失或标题栏越界时，在工作区内居中。
+    ///     首次初始化期间要求整个窗口都在工作区内，以便操作模态向导的底部按钮。
     /// </summary>
-    public static Placement Resolve(int? x, int? y, int width, int height, Bounds workArea)
+    public static Placement Resolve(
+        int? x, int? y, int width, int height, Bounds workArea, bool requireFullyVisible = false)
     {
         if (workArea.Width <= 0 || workArea.Height <= 0)
         {
@@ -78,11 +79,10 @@ public static class WindowPlacement
         var posX = x.Value;
         var posY = y.Value;
 
-        // 至少留一条标题栏在工作区里，用户才拖得动、关得掉
-        var minX = workArea.X - resolvedWidth + MinVisibleTitleStrip;
-        var maxX = workArea.X + workArea.Width - MinVisibleTitleStrip;
+        var minX = requireFullyVisible ? workArea.X : workArea.X - resolvedWidth + MinVisibleTitleStrip;
+        var maxX = workArea.X + workArea.Width - (requireFullyVisible ? resolvedWidth : MinVisibleTitleStrip);
         var minY = workArea.Y;
-        var maxY = workArea.Y + workArea.Height - MinVisibleTitleStrip;
+        var maxY = workArea.Y + workArea.Height - (requireFullyVisible ? resolvedHeight : MinVisibleTitleStrip);
 
         if (posX < minX || posX > maxX || posY < minY || posY > maxY)
         {
