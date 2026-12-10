@@ -207,6 +207,7 @@ struct TrackedProcess {
 
 struct ScriptGameTracker<'a> {
     before: &'a HashSet<u32>,
+    known_names: HashSet<String>,
     launch_time: u64,
     root: Option<(u32, u32)>,
     next_scan: Instant,
@@ -214,8 +215,10 @@ struct ScriptGameTracker<'a> {
 }
 
 impl<'a> ScriptGameTracker<'a> {
-    fn new(before: &'a HashSet<u32>) -> Self {
-        Self { before, launch_time: 0, root: None, next_scan: Instant::now(), tracked: HashMap::new() }
+    fn new(before: &'a HashSet<u32>, process_keywords: &[String]) -> Self {
+        let known_names = process_keywords.iter().map(|name| proc::bare_image_name(name).to_lowercase())
+            .filter(|name| !name.is_empty() && !is_blocked_candidate(name)).collect();
+        Self { before, known_names, launch_time: 0, root: None, next_scan: Instant::now(), tracked: HashMap::new() }
     }
 
     fn mark_launch(&mut self) {
@@ -242,6 +245,15 @@ impl<'a> ScriptGameTracker<'a> {
             if item.pid != root && self.tracked.get(&item.parent_pid).is_some_and(|(_, depth, _)| *depth == 1) {
                 self.track(item, session, 2, observed_at);
             }
+        }
+        const LAUNCH_WINDOW_FILETIME_TICKS: u64 = 30 * 10_000_000;
+        if self.known_names.is_empty() || observed_at.saturating_sub(self.launch_time) > LAUNCH_WINDOW_FILETIME_TICKS {
+            return;
+        }
+        for item in &snapshot {
+            let name = proc::bare_image_name(&item.name).to_lowercase();
+            // Match a configured image exactly when a short-lived launcher broke the parent chain.
+            if item.pid != root && self.known_names.contains(&name) { self.track(item, session, 2, observed_at); }
         }
     }
 
@@ -872,9 +884,9 @@ impl Runner {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
         let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
         let cancel = AtomicBool::new(false);
-        let close_games = task.close_game_on_script_exit && task.wait_mode == wait_mode::DIRECT_PROCESS;
+        let close_games = task.uses_script_exit_cleanup();
         let mut game_tracker = (close_games && task.game_process.trim().is_empty())
-            .then(|| ScriptGameTracker::new(&before));
+            .then(|| ScriptGameTracker::new(&before, &task.process_keywords));
         let mut script_exited = false;
         let outcome = std::thread::scope(|scope| {
             let mut worker = None;
@@ -1184,7 +1196,7 @@ impl Runner {
                 }
                 monitor::MonitorKind::Direct => {
                     if let Some(code) = exit_code {
-                        if task.close_game_on_script_exit {
+                        if task.uses_script_exit_cleanup() {
                             *script_exited = self.state.lock().unwrap().tracked.iter()
                                 .any(|item| item.pid == pid && item.owner.has_exited());
                             if !*script_exited {
@@ -1594,7 +1606,7 @@ impl Runner {
             found = true;
         }
         if !found {
-            let reason = if game_tracker.is_some() { "未找到可确认属于本次脚本的子进程或孙进程。" }
+            let reason = if game_tracker.is_some() { "未找到本次启动的匹配进程。" }
                          else { "当前会话没有匹配的游戏进程。" };
             self.log(&format!("{scope}：{reason}"));
         }

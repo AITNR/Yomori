@@ -903,7 +903,7 @@
                                     <ToggleSwitch Header="脚本退出后关闭游戏"
                                                   IsOn="{Binding CloseGameOnScriptExit, Mode=TwoWay}"
                                                   OnContent="开启" OffContent="关闭" />
-                                    <TextBlock Text="选择「等启动的进程退出即完成」。游戏进程留空时，自动追踪脚本的子进程和孙进程。脚本退出后，强制结束当前会话中匹配的进程。"
+                                    <TextBlock Text="选择「等启动的进程退出即完成」。游戏进程留空时，追踪脚本的子进程和孙进程，也识别启动 30 秒内与目标进程关键词完整匹配的新进程。脚本退出后，强制结束当前会话中匹配的进程。"
                                                FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
                                 </StackPanel>
                             </StackPanel>

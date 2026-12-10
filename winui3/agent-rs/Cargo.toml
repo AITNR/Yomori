@@ -1,6 +1,6 @@
 [package]
 name = "yomori-agent"
-version = "3.2.2"
+version = "3.2.3"
 edition = "2021"
 description = "Yomori session agent (Rust implementation)"
 

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -145,7 +147,7 @@ public sealed partial class StatsPage : Page
         UpdateSelectedDate();
     }
 
-    private async System.Threading.Tasks.Task ShowTimelineErrorAsync(TimelineEvent item)
+    private async Task ShowTimelineErrorAsync(TimelineEvent item)
     {
         if (_showingErrorScreenshot || XamlRoot is not { } root) return;
 
@@ -177,8 +179,14 @@ public sealed partial class StatsPage : Page
                 }
             }
 
-            var logText = await logs;
+            var log = await logs;
             if (!_active || !ReferenceEquals(XamlRoot, root)) return;
+
+            var session = log.Lines.Count > 0 ? TaskLogModel.Current : null;
+            using var projectionLifetime = new CancellationTokenSource();
+            var cancellation = projectionLifetime.Token;
+            string? projectedLog = session is null ? null : "正在使用 GPU 模型整理日志…";
+            var showOriginal = session is null;
 
             var content = new Grid
             {
@@ -192,25 +200,55 @@ public sealed partial class StatsPage : Page
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var imageHeading = new TextBlock { Text = "错误截图", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-            var logHeading = new TextBlock { Text = "异常附近的脚本日志", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-            Grid.SetColumn(logHeading, 1);
+            var imageHeading = new TextBlock
+            {
+                Text = "错误截图", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
+            };
+            var logHeading = new TextBlock
+            {
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var logHeader = new Grid { ColumnSpacing = 8 };
+            logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var logMode = new Button { Content = "原始日志", IsEnabled = session is not null };
+            Grid.SetColumn(logMode, 1);
+            logHeader.Children.Add(logHeading);
+            logHeader.Children.Add(logMode);
+            Grid.SetColumn(logHeader, 1);
             Grid.SetRow(screenshot, 1);
+            var logBody = new TextBlock
+            {
+                IsTextSelectionEnabled = true,
+                TextWrapping = TextWrapping.Wrap,
+                FontFamily = new FontFamily("Consolas"),
+            };
             var logView = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Content = new TextBlock
-                {
-                    Text = logText,
-                    IsTextSelectionEnabled = true,
-                    TextWrapping = TextWrapping.Wrap,
-                    FontFamily = new FontFamily("Consolas"),
-                },
+                Content = logBody,
             };
+            void RefreshLogView(bool resetScroll = false)
+            {
+                logHeading.Text = showOriginal ? "异常附近的原始日志" : "异常附近的脚本日志";
+                var text = showOriginal ? log.Original : projectedLog ?? log.Original;
+                if (logBody.Text != text) logBody.Text = text;
+                logMode.Content = showOriginal && projectedLog is not null ? "整理后日志" : "原始日志";
+                logMode.IsEnabled = projectedLog is not null;
+                if (resetScroll) logView.ChangeView(null, 0, null, true);
+            }
+            logMode.Click += (_, _) =>
+            {
+                showOriginal = !showOriginal;
+                RefreshLogView(resetScroll: true);
+            };
+            RefreshLogView();
+
             Grid.SetRow(logView, 1);
             Grid.SetColumn(logView, 1);
             content.Children.Add(imageHeading);
-            content.Children.Add(logHeading);
+            content.Children.Add(logHeader);
             content.Children.Add(screenshot);
             content.Children.Add(logView);
 
@@ -225,6 +263,26 @@ public sealed partial class StatsPage : Page
             dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
             if (screenshot is Image)
                 dialog.Opened += (_, _) => RevealStatsElement(screenshot, TimelineMotionMs, opacity: 0.3, scale: 0.96);
+            if (session is not null)
+            {
+                dialog.Opened += async (_, _) =>
+                {
+                    try
+                    {
+                        projectedLog = await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, session, cancellation), cancellation);
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                    catch (Exception ex)
+                    {
+                        VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
+                        projectedLog = null;
+                    }
+                    if (cancellation.IsCancellationRequested) return;
+                    if (projectedLog is null) showOriginal = true;
+                    RefreshLogView();
+                };
+                dialog.Closed += (_, _) => projectionLifetime.Cancel();
+            }
             await DialogHelper.ShowAsync(dialog);
         }
         finally

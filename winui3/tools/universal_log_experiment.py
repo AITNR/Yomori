@@ -29,6 +29,21 @@ from bettergi_log_experiment import private_bytes
 LABELS = ("other", "start", "progress", "complete", "failure")
 FEATURES = 65_536
 MAX_TOKENS = 112
+MAX_HISTORY = 8
+ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+LOG_CLOCK = r"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,6})?"
+LOG_DATE = r"(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}-[A-Za-z]{3}-\d{2,4})"
+LOG_LEVEL = r"(?:TRACE|TRC|DEBUG|DBG|INFO|INF|WARN(?:ING)?|WRN|ERROR|ERR|CRITICAL|FATAL|FTL)"
+LOG_VERSION = r"v?\d+(?:\.\d+){2,3}(?:-[A-Za-z][\w.-]*)?"
+LOG_HEADER = re.compile(
+    rf"^(?:{LOG_VERSION}\s+[-|]\s+)?"
+    rf"(?:\[(?:{LOG_VERSION}\s+)?(?:{LOG_DATE}[ T])?{LOG_CLOCK}\]|(?:{LOG_DATE}[ T])?{LOG_CLOCK})\s*"
+    rf"(?:\[\s*{LOG_LEVEL}\s*\]|[-|]\s*{LOG_LEVEL}\s*[-|:]|{LOG_LEVEL}(?=[:\s])\s*:?)\s*",
+    re.IGNORECASE,
+)
+LOGGER_FIELDS = re.compile(r"^(?:\[[A-Za-z][\w.-]*=[^\]\r\n]{1,128}\]\s*){2,}")
+EVENT_FIELDS = re.compile(r"\[(?:msg|message|event|state|status|outcome|result|details)=", re.IGNORECASE)
+STACK_FRAME = re.compile(r"^(?:at\s+(?:[\w`+<>]+\.)+[\w`+<>]+\(.*\)|File [\"'].+[\"'], line \d+(?:, in \S+)?)")
 PATH = re.compile(r"[A-Za-z]:\\[^\r\n\"<>|?*：！？，。；:]*")
 URL = re.compile(r"https?://[^\s\"<>，。；]+", re.IGNORECASE)
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.IGNORECASE)
@@ -67,7 +82,14 @@ CUE_LIMITS = {"concept": 14, "extended": 19}
 
 
 def clean(text):
-    text = unicodedata.normalize("NFKC", text)
+    text = unicodedata.normalize("NFKC", ANSI_ESCAPE.sub("", text)).lstrip()
+    text = LOG_HEADER.sub("", text, count=1) or text
+    if match := LOGGER_FIELDS.match(text):
+        body = text[match.end():].removeprefix(">>> ")
+        if body and not EVENT_FIELDS.search(match[0]):
+            text = body
+    if STACK_FRAME.match(text):
+        return "<stack frame>"
     text = EMAIL.sub("<email>", URL.sub("<url>", PATH.sub("<path>", text)))
     return SPACE.sub(" ", text).strip()[:420]
 
@@ -89,6 +111,22 @@ def dense_cues(row):
 
 
 @dataclass(frozen=True, slots=True)
+class RunContext:
+    position: str
+    task: str = ""
+
+
+def read_run_context(raw):
+    if raw is None:
+        return None
+    if (not isinstance(raw, dict) or set(raw) - {"position", "task"}
+            or raw.get("position") not in ("opening", "ongoing")
+            or not isinstance(raw.get("task", ""), str)):
+        raise ValueError("Run context requires an observed position and optional configured task name")
+    return RunContext(raw["position"], clean(raw.get("task", ""))[:64])
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     text: str
     context: tuple[str, ...]
@@ -96,10 +134,22 @@ class Message:
     source: str
     family: str
     snapshot: str
+    run_context: RunContext | None = None
 
     @property
     def signature(self):
         return template(self.text), tuple(map(template, self.context))
+
+
+def model_input(row, separator, history_lines, use_run_context):
+    parts = [row.text, *reversed(row.context[-history_lines:])]
+    if use_run_context and row.run_context:
+        run = row.run_context
+        metadata = f"run position: {run.position}"
+        if run.task:
+            metadata += f" | configured task: {run.task}"
+        parts.insert(1, metadata)
+    return f" {separator} ".join(parts)
 
 
 def read_rows(path, kind):
@@ -107,17 +157,19 @@ def read_rows(path, kind):
     for line_number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         obj = json.loads(line)
         context = obj["context"]
-        if not isinstance(context, list) or len(context) > 2 or not all(isinstance(text, str) for text in context):
+        if not isinstance(context, list) or len(context) > MAX_HISTORY or not all(isinstance(text, str) for text in context):
             raise ValueError(f"Invalid context in {path.name}:{line_number}")
         text = clean(obj["text"])
         if not text:
             raise ValueError(f"Empty message in {path.name}:{line_number}")
         if kind == "real":
             source, family, snapshot = (obj[name] for name in ("source", "family", "snapshot"))
+        elif kind == "blind":
+            source, family, snapshot = obj.get("source", path.stem), obj.get("family", kind), obj.get("snapshot", "")
         else:
-            source = obj.get("source", path.stem) if kind == "blind" else path.stem
-            family, snapshot = kind, ""
-        rows.append(Message(text, tuple(clean(text) for text in context), LABELS.index(obj["label"]), source, family, snapshot))
+            source, family, snapshot = path.stem, kind, ""
+        rows.append(Message(text, tuple(clean(text) for text in context), LABELS.index(obj["label"]), source, family,
+                            snapshot, read_run_context(obj.get("run_context"))))
     if not rows:
         raise ValueError(f"Empty dataset: {path}")
     return rows
@@ -164,13 +216,25 @@ def feature_ids(row, approach="character"):
 
 
 class Encoder:
-    def __init__(self, model, tokenizer, merged=False):
+    def __init__(self, model, tokenizer, merged=False, max_tokens=MAX_TOKENS, separator="[SEP]", history_lines=2,
+                 use_run_context=False):
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         self.tokenizer = Tokenizer.from_str(tokenizer)
-        self.tokenizer.enable_truncation(max_length=MAX_TOKENS)
-        self.tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+        if type(max_tokens) is not int or not 8 <= max_tokens <= 512:
+            raise ValueError("Unsupported log model token limit")
+        if not isinstance(separator, str) or self.tokenizer.token_to_id(separator) is None:
+            raise ValueError("Unsupported log model context separator")
+        if type(history_lines) is not int or not 1 <= history_lines <= MAX_HISTORY:
+            raise ValueError("Unsupported log model history length")
+        self.tokenizer.enable_truncation(max_length=max_tokens)
+        self.tokenizer.no_padding()
+        self.separator = separator
+        self.history_lines = history_lines
+        if type(use_run_context) is not bool:
+            raise ValueError("Invalid run context model setting")
+        self.use_run_context = use_run_context
         options = ort.SessionOptions()
         options.intra_op_num_threads = 4
         options.inter_op_num_threads = 1
@@ -183,7 +247,7 @@ class Encoder:
         # Dynamic activation quantization can otherwise change a message's
         # prediction depending on which unrelated messages share its batch.
         for row in rows:
-            token = self.tokenizer.encode(" [SEP] ".join((row.text, *reversed(row.context))))
+            token = self.tokenizer.encode(model_input(row, self.separator, self.history_lines, self.use_run_context))
             input_arrays = {
                 "input_ids": np.asarray([token.ids], dtype=np.int64),
                 "attention_mask": np.asarray([token.attention_mask], dtype=np.int64),
@@ -350,7 +414,12 @@ class Model:
             self.thresholds = np.array(manifest["thresholds"], dtype=np.float32)
             self.approach = manifest["approach"]
             if self.approach in {"semantic", "hybrid"}:
-                self.encoder = Encoder(package.read("classifier.onnx"), package.read("tokenizer.json").decode(), merged=True)
+                self.encoder = Encoder(
+                    package.read("classifier.onnx"), package.read("tokenizer.json").decode(),
+                    merged=True, max_tokens=manifest.get("max_tokens", MAX_TOKENS),
+                    separator=manifest.get("context_separator", "[SEP]"), history_lines=manifest.get("history_lines", 2),
+                    use_run_context=manifest.get("run_context", False),
+                )
             elif self.approach in {"character", "concept", "extended", "scoped"}:
                 with np.load(BytesIO(package.read("weights.npz")), allow_pickle=False) as weights:
                     self.weights, self.bias = weights["weights"], weights["bias"]
@@ -534,8 +603,12 @@ def predict(args):
     if not text:
         raise ValueError("Expected a nonempty log message")
     model = Model(args.model)
-    context = tuple(clean(message) for message in args.context[-2:])
-    message = Message(text, context, 0, "", "", "")
+    history_lines = model.encoder.history_lines if model.approach in {"semantic", "hybrid"} else 2
+    context = tuple(clean(message) for message in args.context[-history_lines:])
+    run = read_run_context({"position": args.run_position, "task": args.run_task or ""}) if args.run_position else None
+    if args.run_task and not run:
+        raise ValueError("A configured task requires --run-position")
+    message = Message(text, context, 0, "", "", "", run)
     probabilities = softmax(model.scores([message]))[0]
     top = int(probabilities.argmax())
     score = float(probabilities[top])
@@ -555,11 +628,15 @@ def evaluate(args):
         sources = {row.source for row in rows} & {row.source for row in training}
         if sources:
             raise ValueError(f"Held-out scripts found in training inputs: {sorted(sources)}")
+        held_out_snapshots = {row.snapshot for row in rows if row.snapshot}
+        if held_out_snapshots & {row.snapshot for row in training}:
+            raise ValueError("Held-out snapshots found in training inputs")
         if {row.signature for row in rows} & {row.signature for row in training}:
             raise ValueError("Held-out records found in training inputs")
     expected = np.array([row.label for row in rows])
     probabilities = softmax(model.scores(rows))
     sources = np.array([row.source for row in rows])
+    families = np.array([row.family for row in rows])
     aggregate = metrics(expected, probabilities, model.thresholds)
     report = {
         "model_sha256": hashlib.sha256(args.model.read_bytes()).hexdigest(),
@@ -568,6 +645,9 @@ def evaluate(args):
         "by_source": {source: metrics(expected[sources == source], probabilities[sources == source], model.thresholds)
                       for source in sorted(set(sources))},
     }
+    if set(families) != {"blind"}:
+        report["by_family"] = {family: metrics(expected[families == family], probabilities[families == family],
+                                               model.thresholds) for family in sorted(set(families))}
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({key: val for key, val in aggregate.items() if key != "classes"}))
 
@@ -593,7 +673,9 @@ def main():
     classify = subparsers.add_parser("predict")
     classify.add_argument("--model", type=Path, required=True)
     classify.add_argument("--text", required=True)
-    classify.add_argument("--context", nargs="*", default=(), help="Up to two preceding messages, oldest first")
+    classify.add_argument("--context", nargs="*", default=(), help="Preceding messages, oldest first")
+    classify.add_argument("--run-position", choices=("opening", "ongoing"))
+    classify.add_argument("--run-task", help="Task name known before the process starts")
     classify.set_defaults(run=predict)
     replay = subparsers.add_parser("evaluate")
     replay.add_argument("--model", type=Path, required=True)

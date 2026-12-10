@@ -28,6 +28,10 @@ pub struct MonitorSpec {
 }
 
 impl MonitorSpec {
+    fn direct() -> Self {
+        Self { kind: MonitorKind::Direct, label: "直接启动进程", keywords: Vec::new(), source: "direct_process" }
+    }
+
     pub fn is_direct(&self) -> bool { self.kind == MonitorKind::Direct }
 
     pub fn describe(&self) -> String {
@@ -76,6 +80,8 @@ impl MonitorSpec {
 
 /// 目标类型由关键词字段推导，**不是**配置里直接写的。
 pub fn build(task: &TaskSpec) -> MonitorSpec {
+    if task.uses_script_exit_cleanup() { return MonitorSpec::direct(); }
+
     let window_keywords = task.window_keywords.clone();
     let process_keywords = task.process_keywords.clone();
     let legacy = task.wait_process_name.trim().to_string();
@@ -126,12 +132,7 @@ pub fn build(task: &TaskSpec) -> MonitorSpec {
         };
     }
 
-    MonitorSpec {
-        kind: MonitorKind::Direct,
-        label: "直接启动进程",
-        keywords: Vec::new(),
-        source: "direct_process",
-    }
+    MonitorSpec::direct()
 }
 
 // ---------------- 窗口 ----------------
@@ -402,6 +403,17 @@ mod tests {
         let spec = build(&task);
         assert_eq!(spec.kind, MonitorKind::Process);
         assert_eq!(spec.source, "process_keywords");
+    }
+
+    #[test]
+    fn script_exit_cleanup_waits_for_script_even_with_preset_keywords() {
+        let mut task = spec(r#"{"wait_mode":"direct_process","close_game_on_script_exit":true,
+                                "window_keywords":["星穹铁道"],"process_keywords":["StarRail"]}"#);
+        assert_eq!(build(&task).kind, MonitorKind::Direct);
+        task.close_game_on_script_exit = false;
+        assert_eq!(build(&task).kind, MonitorKind::Window);
+        task.window_keywords.clear();
+        assert_eq!(build(&task).kind, MonitorKind::Process);
     }
 
     #[test]

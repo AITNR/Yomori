@@ -765,9 +765,9 @@ public sealed class ScriptRunner
         // 放在 wrapper 里而不是 Core 里，是因为 Core 有多条 return 路径（正常完成 /
         // 停止 / 超时 / 失败），只有 finally 能一次盖全。
         var beforePids = CapturePidSnapshot();
-        var closeGames = task.CloseGameOnScriptExit && task.WaitMode == WaitModes.DirectProcess;
+        var closeGames = task.UsesScriptExitCleanup;
         using var gameTracker = closeGames && KeywordHelper.Normalize(task.GameProcess).Count == 0
-            ? new ScriptGameTracker(beforePids) : null;
+            ? new ScriptGameTracker(beforePids, task.ProcessKeywords) : null;
         Task? subtasks = null;
         var scriptExited = false;
         using var subtaskStop = CancellationTokenSource.CreateLinkedTokenSource(_stopCancellation.Token);
@@ -1604,8 +1604,11 @@ public sealed class ScriptRunner
 
     // ---------------- 进程清理 ----------------
 
-    private sealed class ScriptGameTracker(HashSet<int> before) : IDisposable
+    private sealed class ScriptGameTracker(HashSet<int> before, List<string> processKeywords) : IDisposable
     {
+        private static readonly TimeSpan NamedProcessLaunchWindow = TimeSpan.FromSeconds(30);
+        private readonly HashSet<string> _knownNames = new(
+            processKeywords.Select(ProcessHelper.BareImageName).Where(name => name.Length > 0), StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<int, (Process Process, ProcessSnapshotEntry Item, int Depth)> _tracked = new();
         private int _rootPid;
         private uint _session;
@@ -1637,6 +1640,14 @@ public sealed class ScriptRunner
                 if (_tracked.TryGetValue(item.ParentPid, out var parent) && parent.Depth == 1)
                     Track(item, 2, observedAt);
             }
+            if (_knownNames.Count == 0 || observedAt - _launchTime > NamedProcessLaunchWindow) return;
+            foreach (var item in snapshot)
+            {
+                // A known image can be reached through a launcher that exited between snapshots.
+                // Use the exact configured name and keep it at depth two so it cannot extend the tree.
+                if (_knownNames.Contains(ProcessHelper.BareImageName(item.Name)) && CanClose(item))
+                    Track(item, 2, observedAt);
+            }
         }
 
         private void Track(ProcessSnapshotEntry item, int depth, DateTime observedAt)
@@ -1661,10 +1672,12 @@ public sealed class ScriptRunner
         }
 
         public IEnumerable<ProcessSnapshotEntry> Targets() => _tracked.Values
-            .Where(entry => !CandidateProcessBlocklist.Contains(entry.Item.Name) &&
-                !CandidateProcessBlocklist.Contains(ProcessHelper.BareImageName(entry.Item.Name)))
+            .Where(entry => CanClose(entry.Item))
             .OrderByDescending(entry => entry.Depth)
             .Select(entry => entry.Item);
+
+        private static bool CanClose(ProcessSnapshotEntry item) => !CandidateProcessBlocklist.Contains(item.Name) &&
+            !CandidateProcessBlocklist.Contains(ProcessHelper.BareImageName(item.Name));
 
         public void Dispose()
         {
@@ -1726,7 +1739,7 @@ public sealed class ScriptRunner
 
         if (!found) Log(gameTracker is null
             ? $"{scope}：当前会话没有匹配的游戏进程。"
-            : $"{scope}：未找到可确认属于本次脚本的子进程或孙进程。");
+            : $"{scope}：未找到本次启动的匹配进程。");
     }
 
     private void CleanupProcessesForTasks(
@@ -2535,6 +2548,8 @@ public sealed class ScriptRunner
 
     public static MonitorSpec BuildMonitorSpec(TaskConfig task)
     {
+        if (task.UsesScriptExitCleanup) return new MonitorSpec();
+
         var windowKeywords = KeywordHelper.Normalize(task.WindowKeywords);
         var processKeywords = KeywordHelper.Normalize(task.ProcessKeywords);
         var legacyKeyword = (task.WaitProcessName ?? string.Empty).Trim();

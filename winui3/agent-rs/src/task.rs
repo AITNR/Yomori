@@ -333,6 +333,10 @@ impl TaskSpec {
     pub fn is_wait(&self) -> bool { task_kind::normalize(&self.task_kind) == task_kind::WAIT }
     pub fn is_script(&self) -> bool { task_kind::normalize(&self.task_kind) == task_kind::SCRIPT }
 
+    pub fn uses_script_exit_cleanup(&self) -> bool {
+        self.close_game_on_script_exit && wait_mode::normalize(&self.wait_mode) == wait_mode::DIRECT_PROCESS
+    }
+
     /// 显示名：空名字按类型回落。**返回原值（不 Trim）** —— 与 `TaskConfig.DisplayName` 一致。
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() {

@@ -23,6 +23,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
+    ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
 };
 
 var failures = new List<string>();
@@ -48,6 +49,24 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static Task TestScriptExitCleanupMonitor()
+{
+    var task = new TaskConfig
+    {
+        WaitMode = WaitModes.DirectProcess,
+        CloseGameOnScriptExit = true,
+        ProcessKeywords = new() { "StarRail" },
+        WindowKeywords = new() { "星穹铁道" },
+    };
+
+    Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Direct, "Cleanup must wait for the script handle.");
+    task.CloseGameOnScriptExit = false;
+    Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Window, "The window monitor retains priority without cleanup.");
+    task.WindowKeywords = new();
+    Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Process, "The process monitor retains priority without cleanup.");
+    return Task.CompletedTask;
+}
 
 static async Task TestTaskLogPanel()
 {

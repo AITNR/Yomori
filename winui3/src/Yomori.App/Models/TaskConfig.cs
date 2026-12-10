@@ -520,6 +520,9 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set => SetProperty(ref _closeGameOnScriptExit, value);
     }
 
+    [JsonIgnore]
+    public bool UsesScriptExitCleanup => CloseGameOnScriptExit && WaitMode == WaitModes.DirectProcess;
+
     /// <summary>
     /// 这条启动参数是从哪个预设填来的（形如 <c>m7a:daily</c>）。
     /// 只用于界面显示来源与将来做"预设已更新"提示，<b>不参与执行</b>。
