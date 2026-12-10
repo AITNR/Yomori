@@ -29,6 +29,9 @@ public sealed class ExternalLogPipeline
 
     private readonly ExternalLogProjector _projector;
     private readonly string _view;
+    private readonly TaskLogPanel? _modelPanel;
+    private readonly IExternalLogAdapter? _initialAdapter;
+    private LogLabelMap _labels = LogLabelMap.Empty;
 
     /// <summary>
     /// 逐脚本深度适配器；为 <c>null</c> 时整条链路与改造前逐行等价。
@@ -51,8 +54,23 @@ public sealed class ExternalLogPipeline
     {
         _view = ExternalLogViews.Normalize(view);
         _adapter = adapter;
+        _initialAdapter = adapter;
         _adapterProbeDone = adapter is not null;
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
+        if (_view == ExternalLogViews.Panel && TaskLogModel.Installed) _modelPanel = new TaskLogPanel();
+    }
+
+    internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName, string? sourceFile = null) =>
+        _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
+
+    internal void Reset()
+    {
+        _modelPanel?.Reset();
+        _projector.Reset();
+        _adapter?.Reset();
+        _adapter = _initialAdapter;
+        _adapterProbeDone = _adapter is not null;
+        _adapterProbeLines.Clear();
     }
 
     /// <summary>当前绑定的适配器（<c>null</c> = 走粗略链路）。</summary>
@@ -107,6 +125,7 @@ public sealed class ExternalLogPipeline
         {
             _adapterProbeLines.Add(raw);
             _adapter = ExternalLogAdapterRegistry.DetectByContent(_adapterProbeLines);
+            (_adapter as IExternalLogLabelAware)?.SetLabels(Volatile.Read(ref _labels));
             if (_adapter is not null || _adapterProbeLines.Count >= AdapterProbeLimit)
             {
                 _adapterProbeDone = true;
@@ -270,6 +289,7 @@ public sealed class ExternalLogPipeline
     /// </summary>
     public void SetLabels(LogLabelMap labels)
     {
+        Volatile.Write(ref _labels, labels);
         _projector.SetLabels(labels);
         (_adapter as IExternalLogLabelAware)?.SetLabels(labels);
     }

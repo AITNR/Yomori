@@ -50,6 +50,7 @@ public sealed class ExternalLogTail : IDisposable
     private readonly Dictionary<string, Cursor> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly long _errorWatchStart;
     public bool SawNewError { get; private set; }
+    internal string? ModelTaskName { get; init; }
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxReadBytesPerPoll = 256 * 1024;
     private const int MaxOutputLinesPerPoll = 200;
@@ -71,6 +72,7 @@ public sealed class ExternalLogTail : IDisposable
     /// 两份实现迟早分叉（协议缺口 #5）。这里只保留"读文件 → 解出整行"的部分。</para>
     /// </summary>
     private readonly ExternalLogPipeline _pipeline;
+    private readonly TaskLogQueue<bool> _panelQueue = new();
 
     private readonly string _view;
 
@@ -222,6 +224,7 @@ public sealed class ExternalLogTail : IDisposable
         {
             SawNewError = false;
             var result = new List<ExternalLogLine>();
+            var queued = 0;
             if (_disposed) { return result; }
             var effective = EffectiveKeywords(keywords);
             try
@@ -253,6 +256,11 @@ public sealed class ExternalLogTail : IDisposable
                         if (File.Exists(file))
                         {
                             ReadFile(file, result, effective, final, ref bytesRemaining);
+                            for (; queued < result.Count; queued++)
+                            {
+                                var line = result[queued];
+                                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, file));
+                            }
                         }
 
                         // 重命名后不再匹配的旧文件最多再收一拍；删除文件则直接淘汰。
@@ -266,6 +274,10 @@ public sealed class ExternalLogTail : IDisposable
             }
             catch (Exception ex) { SetError(ex); }
             if (final) { SawNewError = false; }
+            // If a file read failed after yielding lines, return those lines in order.
+            for (; queued < result.Count; queued++) _panelQueue.Add(false, result[queued], Task.FromResult(result[queued]));
+            result.Clear();
+            _panelQueue.Drain((_, line) => result.Add(line), final);
             return result;
         }
     }
@@ -663,8 +675,14 @@ public sealed class ExternalLogTail : IDisposable
     /// </summary>
     public IReadOnlyList<ExternalLogLine> Tick()
     {
-        if (_disposed) { return Array.Empty<ExternalLogLine>(); }
-        return _pipeline.Tick();
+        lock (_sync)
+        {
+            if (_disposed) return Array.Empty<ExternalLogLine>();
+            foreach (var line in _pipeline.Tick()) _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName));
+            var lines = new List<ExternalLogLine>();
+            _panelQueue.Drain((_, line) => lines.Add(line));
+            return lines;
+        }
     }
 
     /// <summary>投影器的会话状态（顶部状态条：当前任务 / 已进节点数 / 失败数）。</summary>

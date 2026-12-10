@@ -22,6 +22,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
+    ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
 };
 
 var failures = new List<string>();
@@ -47,6 +48,40 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static async Task TestTaskLogPanel()
+{
+    var inference = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var panel = new TaskLogPanel((_, _, _) => inference.Task);
+    var queue = new TaskLogQueue<int>();
+    var progress = new ExternalLogLine { Text = "已结算 24 次", NodeText = "original" };
+    var diagnostic = new ExternalLogLine { Text = "ScreenDCScreencap.cpp: 截图失败" };
+    var rows = new List<(int Id, ExternalLogLine Line)>();
+    var pending = panel.Prepare(progress, "测试");
+    queue.Add(1, progress, pending);
+    queue.Add(2, diagnostic, panel.Prepare(diagnostic, "测试"));
+    queue.Drain((id, line) => rows.Add((id,line)));
+    if (rows.Count != 0) throw new InvalidOperationException("Log rows overtook pending inference");
+    inference.SetResult(2);
+    await pending;
+    queue.Drain((id, line) => rows.Add((id,line)));
+    if (rows.Count != 2 || rows[0].Id != 1 || rows[0].Line.ArchiveText != "original" ||
+        rows[1].Id != 2 || rows[1].Line.Text.Length != 0 || rows[1].Line.ArchiveText != diagnostic.Text)
+        throw new InvalidOperationException("Ordered panel and archive diverged");
+
+    var start = new ExternalLogLine { Kind = ExternalLogKind.TaskStart, Text = "▶ 任务开始：清体力" };
+    var stop = new ExternalLogLine { Text = "开拓力不足，结束本副本项" };
+    var done = new ExternalLogLine { Kind = ExternalLogKind.TaskDone, Text = "✔ 完成" };
+    await panel.Prepare(start, null);
+    await panel.Prepare(stop, null);
+    var result = await panel.Prepare(done, null);
+    if (result.Kind != ExternalLogKind.Notice || !result.Text.Contains("提前结束") || !result.Text.Contains("开拓力不足"))
+        throw new InvalidOperationException("Task stop was converted into a completion");
+
+    var fallback = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(null));
+    if (!ReferenceEquals(progress, await fallback.Prepare(progress, "测试")))
+        throw new InvalidOperationException("Unavailable inference lost the original row");
+}
 
 /// <summary>
 /// 客户端模式的归一化与路由：

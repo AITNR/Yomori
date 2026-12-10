@@ -204,6 +204,9 @@ public sealed class StatusFrame : AgentFrame
 
 public sealed class LogFrame : AgentFrame
 {
+    [JsonIgnore]
+    public string? ArchiveMessage { get; set; }
+
     [JsonPropertyName("seq")]
     public long Seq { get; set; }
 

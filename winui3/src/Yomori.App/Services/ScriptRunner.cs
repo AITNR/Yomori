@@ -267,7 +267,10 @@ public sealed class ScriptRunner
                 };
                 var tail = new ExternalLogTail(task.ExternalLogPath, task.ExternalLogPattern,
                     task.ExternalLogEncoding, task.ExternalLogFollowTail, scriptDirectory,
-                    task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot);
+                    task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot)
+                {
+                    ModelTaskName = task.DisplayName,
+                };
                 var state = new ExternalLogTailState(task, tail)
                 {
                     AwaitingScreenshotProcess = _enableLogErrorScreenshot

@@ -36,8 +36,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private readonly Queue<ShotFrame> _shots = new();
     private long _lastLogSeq;
 
-    /// <summary>本会话收到过的最大 seq。心跳帧要接着它往后编，否则按 seq 去重会把它丢掉。</summary>
+    /// <summary>主控投影序号独立递增，代理序号只用于接收去重。</summary>
     private long _maxLogSeq;
+    private long _rawLogSeq;
 
     /// <summary>
     /// 主控侧日志投影器（P7）。<c>null</c> = 不投影（保持代理原样，用于排障对照）。
@@ -135,19 +136,15 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             frame.Tasks.Add(task.Clone());
         }
 
-        // 关键字是任务级的，每轮重设（上一轮的不该留在投影器里）。
-        if (_logProjector is not null)
+        lock (_gate)
         {
-            var keywords = new List<string>();
-            foreach (var task in command.Tasks)
+            ResetStatus(command.Id);
+            if (_logProjector is not null)
             {
-                foreach (var keyword in task.ExternalLogKeywords ?? new List<string>())
-                {
-                    if (!string.IsNullOrWhiteSpace(keyword)) keywords.Add(keyword);
-                }
+                _logProjector.ConfigureTasks(command.Tasks);
+                _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
+                    .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
             }
-
-            _logProjector.SetKeywords(keywords);
         }
 
         if (!_server.SendCommand(frame, out var error))
@@ -181,11 +178,14 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     {
         lock (_gate)
         {
+            if (string.Equals(_currentId, commandId, StringComparison.Ordinal)) return;
             _currentId = commandId ?? string.Empty;
             _latestStatus = null;
             _logs.Clear();
             _lastLogSeq = 0;
             _maxLogSeq = 0;
+            _rawLogSeq = 0;
+            _logProjector?.Reset();
         }
         LastError = string.Empty;
     }
@@ -242,10 +242,13 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     }
                 }
 
-                foreach (var tick in _logProjector.Tick(template, _maxLogSeq + 1))
+                var terminal = _latestStatus?.Id == _currentId &&
+                    (_latestStatus.Phase is "done" or "stopped" or "error" ||
+                     _latestStatus.Events.Any(e => e.Kind == RdpEventKinds.Finished));
+                var source = template ?? new LogFrame { Id = _currentId };
+                foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, terminal))
                 {
-                    _logs.Enqueue(tick);
-                    if (tick.Seq > _maxLogSeq) _maxLogSeq = tick.Seq;
+                    EnqueueProjected(tick);
                 }
             }
 
@@ -262,6 +265,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     Time = frame.Time,
                     TaskName = frame.TaskName,
                     Message = frame.Message,
+                    ArchiveMessage = frame.ArchiveMessage,
                     Level = frame.Level,
                     IsAbnormal = frame.IsAbnormal,
                     Compact = frame.Compact,
@@ -339,17 +343,18 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 switch (frame)
                 {
                     case StatusFrame status:
-                        _latestStatus = status;
+                        if (string.Equals(status.Id, _currentId, StringComparison.Ordinal)) _latestStatus = status;
                         break;
                     case LogFrame log:
+                        if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
+                        _rawLogSeq = log.Seq;
                         // 投影在锁外做会破坏顺序（多帧并发投影时 seq 会交叉），
                         // 而且投影本身很轻（纯字符串处理，无 IO、无等待）——
                         // 唯一的重活是适配器首次加载标签表，那件事在投影器构造时
                         // 已经丢到后台线程去了。
                         foreach (var projected in _logProjector?.Project(log) ?? new[] { log })
                         {
-                            _logs.Enqueue(projected);
-                            if (projected.Seq > _maxLogSeq) _maxLogSeq = projected.Seq;
+                            EnqueueProjected(projected);
                         }
 
                         while (_logs.Count > 4000) _logs.Dequeue();
@@ -384,5 +389,12 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         try { _cts.Cancel(); } catch { /* 忽略 */ }
         try { _pumpTask?.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
         _cts.Dispose();
+    }
+
+    private void EnqueueProjected(LogFrame frame)
+    {
+        frame.Seq = ++_maxLogSeq;
+        _logs.Enqueue(frame);
+        while (_logs.Count > 4000) _logs.Dequeue();
     }
 }

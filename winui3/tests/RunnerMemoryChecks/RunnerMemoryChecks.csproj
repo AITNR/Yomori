@@ -49,6 +49,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs;..\..\src\Yomori.App\Models\*LogAdapter.cs;..\..\src\Yomori.App\Models\ExternalLogProjector.cs;..\..\src\Yomori.App\Models\LogLabelMap.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogPipeline.cs;..\..\src\Yomori.App\Services\LogLabelStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs;..\..\src\Yomori.App\Services\TaskLogPanel.cs;..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\Services\FileLogger.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MonitoredProcess.cs" Link="Production\Services\MonitoredProcess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />

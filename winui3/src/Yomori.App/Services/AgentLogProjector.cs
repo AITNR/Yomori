@@ -23,6 +23,9 @@ namespace Yomori.Services;
 public sealed class AgentLogProjector
 {
     private readonly ExternalLogPipeline _pipeline;
+    private readonly Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> _taskPipelines = new(StringComparer.Ordinal);
+    private readonly TaskLogQueue<LogFrame> _pending = new();
+    private readonly HashSet<string> _activeTasks = new(StringComparer.Ordinal);
     private int _labelsLoading;
 
     /// <param name="view">显示视图；默认面板档。</param>
@@ -44,6 +47,41 @@ public sealed class AgentLogProjector
 
     private IReadOnlyList<string>? _keywords;
 
+    internal void ConfigureTasks(IEnumerable<TaskConfig> tasks)
+    {
+        Reset();
+        _taskPipelines.Clear();
+        foreach (var task in tasks)
+        {
+            var hint = new ExternalLogAdapterHint
+            {
+                PresetId = task.LaunchPresetId, LogPath = task.ExternalLogPath,
+                LogPattern = task.ExternalLogPattern,
+            };
+            var pipeline = new ExternalLogPipeline(task.ExternalLogView, null, ExternalLogAdapterRegistry.Select(hint));
+            if (!_taskPipelines.TryAdd(task.DisplayName, (pipeline, task.ExternalLogKeywords?.ToArray()))) continue;
+            _ = Task.Run(() =>
+            {
+                try { pipeline.SetLabels(LogLabelStore.Get(ScriptDirectory(task.ScriptPath))); }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Task log labels unavailable: {0}", ex.GetType().Name); }
+            });
+        }
+    }
+
+    private static string? ScriptDirectory(string path)
+    {
+        try { return Path.IsPathFullyQualified(path) ? Path.GetDirectoryName(path) : null; }
+        catch (ArgumentException) { return null; }
+    }
+
+    internal void Reset()
+    {
+        _pending.Clear();
+        _pipeline.Reset();
+        _activeTasks.Clear();
+        foreach (var entry in _taskPipelines.Values) entry.Pipeline.Reset();
+    }
+
     /// <summary>
     /// 换一批关键字。<b>每轮指令都要重设</b> —— 关键字是任务级的，
     /// 上一轮的关键字留在投影器里会让这一轮的「关键字命中」标记张冠李戴。
@@ -59,9 +97,7 @@ public sealed class AgentLogProjector
     /// <para>· 0 帧 = 这一行被降噪吞掉（或只对节点档有意义而当前是面板档）；</para>
     /// <para>· 多帧 = 适配器跨行合成（BetterGI 的三行一组、MaaEnd 的合并组收尾）。</para>
     ///
-    /// <para>返回的帧保留原帧的 <c>id</c> / <c>seq</c> / <c>time</c> / <c>taskName</c>，
-    /// 只替换 <c>message</c> / <c>compact</c> / <c>kind</c> / <c>level</c> ——
-    /// 排序与去重靠 <c>seq</c>，重编号会让会话层的 Seq 游标错乱。</para>
+    /// <para>保留指令归属与任务名。网关在 GPU 结果按顺序交付后为面板分配序号。</para>
     /// </summary>
     public IReadOnlyList<LogFrame> Project(LogFrame frame)
     {
@@ -72,19 +108,24 @@ public sealed class AgentLogProjector
             return result;
         }
 
-        var parsed = ExternalLogFilter.Parse(raw, Keywords, wasTruncated: false);
+        var configured = _taskPipelines.TryGetValue(frame.TaskName, out var entry);
+        var pipeline = configured ? entry.Pipeline : _pipeline;
+        var keywords = pipeline.EffectiveKeywords(configured ? entry.Keywords : Keywords);
+        var parsed = ExternalLogFilter.Parse(raw, keywords, wasTruncated: false);
         if (parsed.Text.Length == 0)
         {
             return result;
         }
 
+        _activeTasks.Add(configured ? frame.TaskName : string.Empty);
         var lines = new List<ExternalLogLine>();
-        _pipeline.Append(parsed, raw, Keywords, lines);
+        pipeline.Append(parsed, raw, keywords, lines);
 
         foreach (var line in lines)
         {
-            result.Add(Shape(frame, line, raw));
+            _pending.Add(frame, line, pipeline.ClassifyPanel(line, frame.TaskName));
         }
+        _pending.Drain((source, line) => result.Add(Shape(source, line)));
 
         return result;
     }
@@ -95,36 +136,35 @@ public sealed class AgentLogProjector
     /// </summary>
     /// <param name="template">取 <c>id</c> / <c>taskName</c> 的样本帧；<c>null</c> 时用空值。</param>
     /// <param name="nextSeq">心跳帧的 seq（必须比已有的都大，否则面板按 seq 去重会把它丢掉）。</param>
-    public IReadOnlyList<LogFrame> Tick(LogFrame? template, long nextSeq)
+    public IReadOnlyList<LogFrame> Tick(LogFrame? template, long nextSeq, bool final = false)
     {
         var result = new List<LogFrame>();
-        var ticks = _pipeline.Tick();
-        if (ticks.Count == 0)
+        foreach (var name in _activeTasks)
         {
-            return result;
+            var pipeline = _taskPipelines.TryGetValue(name, out var entry) ? entry.Pipeline : _pipeline;
+            foreach (var line in pipeline.Tick())
+            {
+                var source = new LogFrame { Id = template?.Id ?? string.Empty, TaskName = name.Length == 0 ? template?.TaskName ?? string.Empty : name,
+                    Time = DateTimeOffset.Now.ToString("HH:mm:ss"), Seq = nextSeq++ };
+                _pending.Add(source, line, pipeline.ClassifyPanel(line, name));
+            }
         }
-
-        foreach (var line in ticks)
-        {
-            var frame = Shape(template, line, raw: line.NodeText ?? string.Empty);
-            frame.Seq = nextSeq++;
-            frame.Time = DateTimeOffset.Now.ToString("HH:mm:ss");
-            result.Add(frame);
-        }
+        _pending.Drain((source, line) => result.Add(Shape(source, line)), final);
 
         return result;
     }
 
     /// <summary>把投影结果套回协议帧。</summary>
-    private static LogFrame Shape(LogFrame? template, ExternalLogLine line, string raw)
+    private static LogFrame Shape(LogFrame? template, ExternalLogLine line)
     {
         return new LogFrame
         {
             Id = template?.Id ?? string.Empty,
             Seq = template?.Seq ?? 0,
-            Time = template?.Time ?? string.Empty,
+            Time = line.SourceTime.Length > 0 ? line.SourceTime : template?.Time ?? string.Empty,
             TaskName = template?.TaskName ?? string.Empty,
             Message = line.Text ?? string.Empty,
+            ArchiveMessage = line.ArchiveText,
             Level = line.Level.ToString().ToLowerInvariant(),
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。

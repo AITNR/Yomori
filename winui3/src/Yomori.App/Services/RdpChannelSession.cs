@@ -385,6 +385,7 @@ public sealed class RdpChannelSession
             _lastLiveLogSeq = log.Seq;
         }
 
+        if (string.IsNullOrWhiteSpace(log.Message)) return false;
         ExternalLogs.Add(log);
         while (ExternalLogs.Count > _externalLogLineLimit)
         {
@@ -411,7 +412,7 @@ public sealed class RdpChannelSession
         if (!string.Equals(commandId, _liveLogCommandId, StringComparison.Ordinal)) return;
         _liveLogByteOffset = byteOffset;
         // Only the visible tail enters ObservableCollection; the complete stream stays on disk.
-        foreach (var log in logs.TakeLast(_externalLogLineLimit)) AddLiveLog(log);
+        foreach (var log in logs.Where(log => !string.IsNullOrWhiteSpace(log.Message)).TakeLast(_externalLogLineLimit)) AddLiveLog(log);
     }
 
     public List<RdpLiveLog> ConsumeLiveLogs()

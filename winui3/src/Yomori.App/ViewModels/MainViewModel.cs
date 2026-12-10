@@ -8911,7 +8911,8 @@ public sealed partial class MainViewModel : ObservableObject
                             _ => ExternalLogLevel.Unknown,
                         };
                         if (!ExternalLogFilter.ShouldArchive(level)) continue;
-                        var text = string.IsNullOrEmpty(log.Message) ? string.Empty : log.Message;
+                        var text = log.ArchiveMessage ?? log.Message ?? string.Empty;
+                        if (text.Length == 0) continue;
                         ExternalLogStore.Append(archivePath,
                             $"[{log.Time}] [{log.TaskName}] {text}");
                     }

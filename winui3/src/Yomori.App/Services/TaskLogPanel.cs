@@ -1,0 +1,212 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Globalization;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+internal sealed class TaskLogPanel
+{
+    private static readonly Regex Markup = new(@"\[/?color(?::[^\]\r\n]*)?\]|<[^>\r\n]{1,300}>", RegexOptions.IgnoreCase);
+    private static readonly Regex Technical = new(@"Traceback|\b(?:OCR|ONNX)\b|\.(?:cpp|hpp|dll|exe)\b|截图|截屏|窗口句柄|堆栈|点按元素战技|匹配到战斗脚本|正在检查画面|^当前界面|^Fetching:", RegexOptions.IgnoreCase);
+    private static readonly Regex Address = new(@"(?:https?|wss?)://\S+|[A-Za-z]:[\\/]\S+|(?:\d{1,3}\.){3}\d{1,3}", RegexOptions.IgnoreCase);
+    private static readonly Regex Secret = new(@"密码|账号|用户名|口令|令牌|凭据|\b(?:password|token|secret|cookie|authorization)\b", RegexOptions.IgnoreCase);
+    private static readonly Regex Human = new(@"[\p{IsCJKUnifiedIdeographs}]|[A-Za-z]{2,}\s+[A-Za-z]{2,}");
+    private static readonly Regex EarlyEnd = new(@"(?<reason>[^,，。:：]{1,35}(?:不足|未解锁|已用尽|为\s*0))[,，。 ]+.{0,30}(?:结束|跳过)(?:本次|本轮|当前|本)?(?:任务|副本项)");
+    private static readonly Regex Conditional = new(@"如果|假设|上次|历史|预计|否则|以免|^若");
+    private static readonly Regex Recovery = new(@"恢复执行|补充.{0,12}后继续执行|^进入战斗$|^已结算\s*\d+\s*次|任务已成功完成");
+    private static readonly Regex UnconfirmedEnd = new(@"^(?:任务结束|脚本执行结束|配置组.{0,120}执行结束)", RegexOptions.Compiled);
+    private static readonly Regex BetterStart = new(@"^开始执行\s*(?<kind>JS\s*脚本|地图追踪任务)\s*[:：]\s*(?<name>.+)$");
+    private static readonly Regex BetterEnd = new(@"^脚本执行结束\s*[:：]\s*(?<name>.+?)（[^（）]+）$");
+    private static readonly Regex ScopeStart = new(@"^(?:任务开始|任务启动|开始执行|Starting (?:task|job|workflow)|Task started)\s*[:：]\s*", RegexOptions.IgnoreCase);
+    private static readonly Regex ScopeSuccess = new(@"^(?:任务(?:已)?完成|(?:Task|Job|Workflow) completed)(?=$|[ :：,，。])", RegexOptions.IgnoreCase);
+    private static readonly Regex ScopeFailure = new(@"^(?:任务(?:已)?失败|(?:Task|Job|Workflow) failed)(?=$|[ :：,，。])", RegexOptions.IgnoreCase);
+    private static readonly Regex TimePrefix = new(@"^\[?\d{2,4}(?:-\d\d-\d\d[ T])?:?\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?\]?\s*(?:\|\s*)?(?:\[?(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]?\s*(?:\|\s*)?)?", RegexOptions.IgnoreCase);
+    private static readonly Regex LevelPrefix = new(@"^\[(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]\s*", RegexOptions.IgnoreCase);
+    private readonly Queue<string> _context = new();
+    private readonly Func<string, string, string[], Task<int?>> _classify;
+    private string _task = string.Empty;
+    private string _stopReason = string.Empty;
+    private string _failure = string.Empty;
+    private string _betterName = string.Empty;
+    private string _betterKind = string.Empty;
+    private string _betterStartTime = string.Empty;
+
+    public TaskLogPanel() : this(TaskLogModel.ClassifyAsync) { }
+
+    internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify) => _classify = classify;
+
+    public void Reset()
+    {
+        _context.Clear();
+        _task = _stopReason = _failure = string.Empty;
+        _betterName = _betterKind = _betterStartTime = string.Empty;
+    }
+
+    public Task<ExternalLogLine> Prepare(ExternalLogLine line, string? taskName, string? sourceFile = null)
+    {
+        if (line.Text.Length == 0 || line.KeywordHit || line.Kind is ExternalLogKind.Heartbeat or ExternalLogKind.Gap ||
+            line.Level is ExternalLogLevel.Trace or ExternalLogLevel.Debug)
+            return Task.FromResult(line);
+
+        var text = Markup.Replace(line.Text, string.Empty).Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
+        if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
+        var archive = line.ArchiveText;
+        if (text.Length == 0 || Technical.IsMatch(text) || Secret.IsMatch(text))
+            return Task.FromResult(Create(line, archive, string.Empty, line.Kind));
+
+        if (line.Kind == ExternalLogKind.TaskStart)
+        {
+            if (text.StartsWith("一条龙任务执行", StringComparison.Ordinal))
+                return Task.FromResult(Create(line, archive, text, ExternalLogKind.Notice));
+            if (text == "停止运行")
+            {
+                Reset();
+                return Task.FromResult(Create(line, archive, "■ 停止运行", ExternalLogKind.Notice));
+            }
+            Reset();
+            _task = ScopeStart.Replace(text, string.Empty);
+            if (BetterStart.Match(text) is { Success: true } start)
+            {
+                _betterName = start.Groups["name"].Value;
+                _betterKind = start.Groups["kind"].Value.StartsWith("JS", StringComparison.Ordinal) ? "Javascript" : "Pathing";
+                _betterStartTime = line.SourceTime;
+                _task = _betterName;
+            }
+            return Task.FromResult(Create(line, archive, "▶ " + text, line.Kind));
+        }
+
+        if (line.Kind == ExternalLogKind.TaskFail && ScopeFailure.IsMatch(text))
+        {
+            Reset();
+            return Task.FromResult(Create(line, archive, "✘ " + text, ExternalLogKind.TaskFail));
+        }
+
+        if (!Conditional.IsMatch(text))
+        {
+            if (EarlyEnd.Match(text) is { Success: true } early)
+                _stopReason = Regex.Replace(early.Groups["reason"].Value.Replace("挑战卷", "挑战券", StringComparison.Ordinal),
+                    @"为\s*0$", "不足");
+            else if (Recovery.IsMatch(text))
+                _stopReason = _failure = string.Empty;
+            if (text.Contains("挑战失败", StringComparison.Ordinal) || text.Contains("配置队伍失败", StringComparison.Ordinal))
+                _failure = text;
+        }
+
+        if (line.Kind == ExternalLogKind.TaskDone)
+        {
+            var result = _failure.Length > 0 ? Create(line, archive, $"✘ 任务失败：{CurrentTask(taskName)} · {_failure}", ExternalLogKind.TaskFail)
+                : _stopReason.Length > 0 ? Create(line, archive, $"■ 任务提前结束：{CurrentTask(taskName)} · {_stopReason}", ExternalLogKind.Notice)
+                : UnconfirmedEnd.IsMatch(text) ? Create(line, archive, "■ " + text, ExternalLogKind.Notice)
+                : Create(line, archive, "✔ " + text, ExternalLogKind.TaskDone);
+            var verified = sourceFile is not null && _stopReason.Length == 0 && _failure.Length == 0 && _betterName.Length > 0 &&
+                BetterEnd.Match(text).Groups["name"].Value == _betterName
+                ? ConfirmBetterEndAsync(line, archive, result, sourceFile, _betterName, _betterKind, _betterStartTime)
+                : Task.FromResult(result);
+            Reset();
+            return verified;
+        }
+
+        var modelText = Address.Replace(text, "<path>").Normalize(NormalizationForm.FormKC);
+        if (!Human.IsMatch(modelText))
+            return Task.FromResult(Create(line, archive, string.Empty, line.Kind));
+
+        var context = _context.ToArray();
+        if (_context.Count == 0 || _context.Last() != modelText)
+        {
+            if (_context.Count == 4) _context.Dequeue();
+            _context.Enqueue(modelText);
+        }
+        var name = CurrentTask(taskName);
+        if (Secret.IsMatch(name)) name = string.Empty;
+        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context);
+    }
+
+    private string CurrentTask(string? name) => _task.Length > 0 ? _task : name ?? string.Empty;
+
+    private static Task<ExternalLogLine> ConfirmBetterEndAsync(ExternalLogLine line, string archive, ExternalLogLine fallback,
+        string sourceFile, string name, string kind, string startTime) => Task.Run(() =>
+    {
+        var stem = Path.GetFileNameWithoutExtension(sourceFile);
+        const string prefix = "better-genshin-impact";
+        if (!stem.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !DateOnly.TryParseExact(stem[prefix.Length..], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
+            !TimeOnly.TryParseExact(startTime, "HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start) ||
+            !TimeOnly.TryParseExact(line.SourceTime, "HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end)) return fallback;
+        try
+        {
+            var path = Path.Combine(Path.GetDirectoryName(sourceFile)!, "ExecutionRecords", stem[prefix.Length..] + ".json");
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length > 4 * 1024 * 1024) return fallback;
+            using var records = JsonDocument.Parse(file);
+            if (!records.RootElement.TryGetProperty("execution_records", out var items)) return fallback;
+            bool? success = null;
+            foreach (var entry in items.EnumerateArray())
+            {
+                if (!entry.TryGetProperty("project_name", out var project) || project.GetString() != name ||
+                    !entry.TryGetProperty("type", out var type) || type.GetString() != kind ||
+                    !entry.TryGetProperty("start_time", out var from) || !from.TryGetDateTimeOffset(out var began) ||
+                    !entry.TryGetProperty("end_time", out var to) || !to.TryGetDateTimeOffset(out var finished) || finished < began ||
+                    DateOnly.FromDateTime(began.DateTime) != date || DateOnly.FromDateTime(finished.DateTime) != date ||
+                    Math.Abs((TimeOnly.FromDateTime(began.DateTime) - start).TotalSeconds) >= 1.1 ||
+                    Math.Abs((TimeOnly.FromDateTime(finished.DateTime) - end).TotalSeconds) >= 1.2 ||
+                    !entry.TryGetProperty("is_successful", out var result) || result.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) continue;
+                if (success.HasValue) return fallback;
+                success = result.GetBoolean();
+            }
+            return success switch
+            {
+                true => Create(line, archive, "✔ 任务完成：" + name, ExternalLogKind.TaskDone),
+                false => Create(line, archive, "✘ 任务失败：" + name, ExternalLogKind.TaskFail),
+                null => fallback,
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return fallback;
+        }
+    });
+
+    private async Task<ExternalLogLine> ResolveAsync(ExternalLogLine original, string archive, string text,
+        string name, string modelText, string[] context)
+    {
+        var label = await _classify(name, modelText, context).ConfigureAwait(false);
+        return label switch
+        {
+            null => original,
+            1 when ScopeStart.IsMatch(text) => Create(original, archive, "▶ " + text, ExternalLogKind.TaskStart),
+            2 => Create(original, archive, text, ExternalLogKind.Notice),
+            3 when ScopeSuccess.IsMatch(text) => Create(original, archive, "✔ " + text, ExternalLogKind.TaskDone),
+            4 when ScopeFailure.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail),
+            5 => Create(original, archive, "⚠ " + text, ExternalLogKind.Warn),
+            _ => Create(original, archive, string.Empty, original.Kind),
+        };
+    }
+
+    private static ExternalLogLine Create(ExternalLogLine original, string archive, string text, ExternalLogKind kind) => new()
+    {
+        Text = text, NodeText = archive, Raw = original.Raw, Level = original.Level,
+        Kind = kind, KeywordHit = original.KeywordHit, SourceTime = original.SourceTime, Compact = true,
+    };
+}
+
+/// <summary>Keep the original ordering when GPU requests complete asynchronously.</summary>
+internal sealed class TaskLogQueue<T>
+{
+    private readonly Queue<(T Value, ExternalLogLine Original, Task<ExternalLogLine> Output)> _pending = new();
+
+    public void Add(T value, ExternalLogLine original, Task<ExternalLogLine> output) => _pending.Enqueue((value, original, output));
+
+    public void Drain(Action<T, ExternalLogLine> emit, bool final = false)
+    {
+        while (_pending.TryPeek(out var item))
+        {
+            if (!item.Output.IsCompleted && !final && _pending.Count <= 256) break;
+            _pending.Dequeue();
+            emit(item.Value, item.Output.IsCompletedSuccessfully ? item.Output.Result : item.Original);
+        }
+    }
+
+    public void Clear() => _pending.Clear();
+}
