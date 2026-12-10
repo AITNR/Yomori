@@ -175,7 +175,7 @@ public sealed partial class MainViewModel : ObservableObject
             () => Config.TrimWorkingSetOnIdle,
             () => IsRunning);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
-        _logger = new FileLogger(AppPaths.LogDir);
+        _logger = new FileLogger(AppPaths.LogDir, DiagnosticRun.BindLog);
         DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);

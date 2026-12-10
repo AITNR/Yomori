@@ -10,5 +10,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticRun.cs" Link="Production\DiagnosticRun.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CrashDumpSignal.cs" Link="Production\CrashDumpSignal.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBuild.cs" Link="Production\DiagnosticBuild.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\FileLogger.cs" />
+    <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\FormatHelper.cs" />
   </ItemGroup>
 </Project>

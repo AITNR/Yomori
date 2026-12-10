@@ -128,9 +128,14 @@ internal static class DiagnosticBundle
 
         foreach (var (run, label) in new[] { (previous, "上一次主控"), (current, "当前主控") })
         {
-            if (run?.LogFile is not { } name) { sources.Add(label + "业务日志：未绑定进程实例"); continue; }
-            Capture(label + "业务日志", Path.Combine(logDir, name), (lines, written) =>
-                ReadMain(lines, label, run, written, run.EndedUtc ?? (run == previous ? current?.StartedUtc ?? now : now), earliest, points));
+            var logFiles = run?.AllLogFiles();
+            if (logFiles is null || logFiles.Count == 0) { sources.Add(label + "业务日志：未绑定进程实例"); continue; }
+            foreach (var name in logFiles)
+            {
+                var sourceLabel = logFiles.Count == 1 ? label + "业务日志" : $"{label}业务日志（{name}）";
+                Capture(sourceLabel, Path.Combine(logDir, name), (lines, written) =>
+                    ReadMain(lines, label, run!, written, run!.EndedUtc ?? (run == previous ? current?.StartedUtc ?? now : now), earliest, points));
+            }
         }
 
         foreach (var file in new[] { "crash.log.1", "crash.log" })

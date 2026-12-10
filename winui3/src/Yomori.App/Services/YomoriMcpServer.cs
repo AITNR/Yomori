@@ -267,7 +267,7 @@ public sealed class YomoriMcpServer : IDisposable
         {
             protocolVersion = negotiated,
             capabilities = new { tools = new { listChanged = false } },
-            serverInfo = new { name = "yomori", version = "2.6.0" },
+            serverInfo = new { name = "yomori", version = UpdateService.CurrentVersion },
             instructions = ServerInstructions,
         };
     }

@@ -24,6 +24,7 @@ var checks = new (string Name, Action Run)[]
     ("Test-build dump default follows prerelease version", DiagnosticChecks.BuildDefault),
     ("Managed/native crash, hang, disconnect and unknown exit", DiagnosticChecks.Classification),
     ("Run marker lifecycle, user/session isolation and corrupt markers", DiagnosticChecks.Marker),
+    ("FileLogger atomic allocation, midnight rotation and bind-before-write", DiagnosticChecks.FileLoggerRotation),
     ("Forced termination preserves an unknown exit across restart", DiagnosticChecks.Termination),
     ("Local event timestamps around midnight", DiagnosticChecks.Midnight),
     ("Live Windows event query", DiagnosticChecks.LiveSystemQuery),
@@ -242,7 +243,7 @@ internal static class DiagnosticChecks
 
     internal static void Marker()
     {
-        InSandbox((logs, _) =>
+        InSandbox((logs, data) =>
         {
             var firstScope = DiagnosticRun.ScopeKey("test-account-one", 1);
             var otherScope = DiagnosticRun.ScopeKey("test-account-two", 1);
@@ -266,12 +267,33 @@ internal static class DiagnosticChecks
             DiagnosticRun.BindLog(Path.Combine(logs, "unrelated.json"));
             Equal(null, DiagnosticRun.Current.Snapshot.LogFile);
             DiagnosticRun.BindLog(Path.Combine(logs, "2026-12-02(3).log"));
+            DiagnosticRun.BindLog(Path.Combine(logs, "2026-12-03.log"));
+            DiagnosticRun.BindLog(Path.Combine(logs, "..\\evil.log"));
+            Equal(2, DiagnosticRun.Current.Snapshot.AllLogFiles().Count);
             DiagnosticRun.Finish();
             DiagnosticRun.Start(logs);
             Has(DiagnosticRun.ReadPrevious(logs, out var previous), "可用");
             Equal(first.Id, previous!.Id);
             Equal("2026-12-02(3).log", previous.LogFile);
+            Equal(2, previous.AllLogFiles().Count);
+            Equal("2026-12-03.log", previous.AllLogFiles()[1]);
             Equal("normal", previous.Exit);
+
+            // 验证跨午夜轮转后的两份日志均被诊断包采集并保持运行归属。
+            var day1 = Path.Combine(logs, "2026-12-02(3).log");
+            var day2 = Path.Combine(logs, "2026-12-03.log");
+            var day1Time = Now.AddHours(-2);
+            var day2Time = Now.AddHours(-1);
+            File.WriteAllText(day1, $"[{day1Time:O}] [diag-v1] rdp_connected a1b2c3d4 0 0 12 42\n");
+            File.WriteAllText(day2, $"[{day2Time:O}] [diag-v1] rdp_closed a1b2c3d4 1 0 0 42\n");
+            File.SetLastWriteTimeUtc(day1, day1Time.UtcDateTime);
+            File.SetLastWriteTimeUtc(day2, day2Time.UtcDateTime);
+            var rotatedRun = new RunStamp(Guid.NewGuid(), 42, Now.AddHours(-3), null, "2.6.2-test", "2026-12-02(3).log", null, new[] { "2026-12-03.log" });
+            var (rotatedSummary, rotatedTimeline) = Export(logs, data, rotatedRun, NoEvents);
+            Has(rotatedSummary, "2026-12-02(3).log");
+            Has(rotatedSummary, "2026-12-03.log");
+            Has(rotatedTimeline, "RDP 连接建立");
+            Has(rotatedTimeline, "RDP 连接断开");
             DiagnosticRun.Finish(startupFailure: true);
             DiagnosticRun.Start(logs);
             Has(DiagnosticRun.ReadPrevious(logs, out previous), "可用");
@@ -287,6 +309,68 @@ internal static class DiagnosticChecks
             Has(DiagnosticRun.Current!.MarkerStatus, "损坏");
             Equal("无记录（首次运行或来自旧版本）", DiagnosticRun.ReadPrevious(logs, out previous));
             Equal(null, previous);
+        });
+    }
+
+    internal static void FileLoggerRotation()
+    {
+        InSandbox((logs, data) =>
+        {
+            // 1) 并发多实例同日启动：FileMode.CreateNew 原子占用保证绝不共享同一文件。
+            var parallelPaths = new string[8];
+            Parallel.For(0, parallelPaths.Length, i =>
+            {
+                var logger = new FileLogger(logs, () => "2026-12-01");
+                parallelPaths[i] = logger.LogPath;
+            });
+            Equal(parallelPaths.Length, parallelPaths.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+
+            // 2) 真实 FileLogger 跨午夜轮转：先绑定 DiagnosticRun、后写新文件首行，且多实例跨日不撞名。
+            var currentDay = "2026-12-02";
+            var rotatedCallbacks = 0;
+            var emptyAtBindTime = false;
+            DiagnosticRun.Start(logs);
+            var primary = new FileLogger(logs, () => currentDay, path =>
+            {
+                rotatedCallbacks++;
+                emptyAtBindTime = File.Exists(path) && new FileInfo(path).Length == 0;
+                DiagnosticRun.BindLog(path);
+            });
+            var peer = new FileLogger(logs, () => currentDay);
+            if (string.Equals(primary.LogPath, peer.LogPath, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("same-day FileLogger instances collided on the same file");
+            DiagnosticRun.BindLog(primary.LogPath);
+
+            var pid = DiagnosticRun.Current!.Snapshot.Pid;
+            var day1Time = Now.AddHours(-2);
+            var day2Time = Now.AddHours(-1);
+            var day1Path = primary.LogPath;
+            primary.WriteLine($"[{day1Time:O}] [diag-v1] rdp_connected a1b2c3d4 0 0 12 {pid}");
+
+            currentDay = "2026-12-03";
+            Parallel.Invoke(
+                () => primary.WriteLine($"[{day2Time:O}] [diag-v1] rdp_closed a1b2c3d4 1 0 0 {pid}"),
+                () => peer.WriteLine($"[{day2Time:O}] [diag-v1] rdp_closed b2c3d4e5 1 0 0 {pid + 1}"));
+
+            Equal(1, rotatedCallbacks);
+            if (!emptyAtBindTime) throw new Exception("rotated log was written before DiagnosticRun.BindLog ran");
+            if (string.Equals(primary.LogPath, peer.LogPath, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("concurrent midnight rotation collided across loggers");
+
+            var day2Path = primary.LogPath;
+            Equal(2, DiagnosticRun.Current.Snapshot.AllLogFiles().Count);
+            Equal(Path.GetFileName(day1Path), DiagnosticRun.Current.Snapshot.AllLogFiles()[0]);
+            Equal(Path.GetFileName(day2Path), DiagnosticRun.Current.Snapshot.AllLogFiles()[1]);
+
+            File.SetLastWriteTimeUtc(day1Path, day1Time.UtcDateTime);
+            File.SetLastWriteTimeUtc(day2Path, day2Time.UtcDateTime);
+            var snapshot = DiagnosticRun.Current.Snapshot with { StartedUtc = Now.AddHours(-3) };
+            var (summary, timeline) = Export(logs, data, snapshot, NoEvents);
+            Has(summary, Path.GetFileName(day1Path));
+            Has(summary, Path.GetFileName(day2Path));
+            Has(timeline, "RDP 连接建立");
+            Has(timeline, "RDP 连接断开");
+            DiagnosticRun.Finish();
         });
     }
 
