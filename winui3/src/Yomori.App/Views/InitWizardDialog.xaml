@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 首次启动初始化向导（2026-12-03，计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
 
-     程序内弹窗（ContentDialog），首次启动弹出，不可跳过（无「跳过 / 取消」按钮）。
+     程序内弹窗（ContentDialog），首次启动弹出，不可跳过。
      5 个步骤页按 Visibility 切换：欢迎 → 杀软提醒 → 检测/解锁 → 补充 INI → 完成。
      首次启动关闭弹窗 = 退出程序（不写 completed），下次启动仍弹；重看模式关弹窗回设置页。
 
@@ -34,7 +34,7 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- 标题栏：只显示进度，不提供关闭以外的操作 -->
+        <!-- 标题栏：显示当前步骤和进度 -->
         <Border Grid.Row="0" Padding="24,20,24,8">
             <StackPanel Spacing="4" HorizontalAlignment="Center">
                 <TextBlock x:Name="TitleText" Text="欢迎使用 Yomori"
@@ -188,24 +188,28 @@
                         <TextBlock x:Name="FailureReasons" Text=""
                                    TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     </Border>
-                    <TextBlock Text="关闭窗口将退出程序，下次启动会重新初始化。"
-                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <Button x:Name="RetryButton" Content="重试初始化" Click="OnRetryClick" />
                 </StackPanel>
 
             </Grid>
         </ScrollViewer>
 
-        <!-- 底部：主操作 + 关闭键说明 -->
+        <!-- 底部：退出说明和操作按钮 -->
         <Border Grid.Row="2" Padding="24,12,24,20"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="0,1,0,0">
             <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
                 <TextBlock x:Name="CloseHintText"
-                           Text="关闭窗口将退出程序，下次启动会重新初始化。"
+                           Text="退出后，下次启动会重新初始化。"
                            TextWrapping="Wrap" FontSize="11" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                            VerticalAlignment="Center" Margin="0,0,12,0" />
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="ExitButton" Content="退出 Yomori" MinWidth="100"
+                            Click="OnExitClick" />
                     <!-- 仅「重新观看引导」模式显示：每一步都能跳过，进了下一步；最后一步跳过关窗 -->
                     <Button x:Name="SkipButton" Content="跳过" MinWidth="90"
                             Visibility="Collapsed" Click="OnSkipClick" />

@@ -61,18 +61,21 @@ public sealed partial class InitWizardDialog : ContentDialog
             // 图标缺失不应阻止向导
         }
 
-        // ContentDialog 的 Closing 拦 Esc / 关闭键：
-        // 首次启动 = 退出程序（不写 completed，下次仍弹）；点「完成」与重看模式放行。
+        // 退出按钮和 Esc 都走 Closing；首次启动退出程序，重看模式返回设置页。
         Closing += (_, args) =>
         {
-            if (_completing || _replay)
+            if (_completing)
             {
                 return;
             }
 
-            // 留住弹窗避免一闪而过，然后退出整个进程
-            args.Cancel = true;
-            Application.Current.Exit();
+            _controller?.Cancel();
+            if (!_replay)
+            {
+                // 留住弹窗避免一闪而过，然后退出整个进程
+                args.Cancel = true;
+                Application.Current.Exit();
+            }
         };
     }
 
@@ -85,6 +88,8 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         _config = config;
         _replay = replay;
+        ExitButton.Content = replay ? "关闭引导" : "退出 Yomori";
+        CloseHintText.Visibility = replay ? Visibility.Collapsed : Visibility.Visible;
         ApplyBackdropPreference();
         // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
         var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
@@ -188,10 +193,6 @@ public sealed partial class InitWizardDialog : ContentDialog
             ? Visibility.Visible
             : Visibility.Collapsed;
         FinishButton.Visibility = step == InitWizardPlan.DoneId ? Visibility.Visible : Visibility.Collapsed;
-        CloseHintText.Visibility = step == InitWizardPlan.DoneId ? Visibility.Collapsed : Visibility.Visible;
-        CloseHintText.Text = _replay
-            ? "关闭窗口将返回设置页。"
-            : "关闭窗口将退出程序，下次启动会重新初始化。";
 
         if (step == InitWizardPlan.WelcomeId)
         {
@@ -223,10 +224,6 @@ public sealed partial class InitWizardDialog : ContentDialog
         NextButton.Visibility = Visibility.Collapsed;
         FinishButton.Visibility = Visibility.Collapsed;  // 失败页不给「完成」（用户确认）
         SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
-        CloseHintText.Visibility = Visibility.Visible;
-        CloseHintText.Text = _replay
-            ? "关闭窗口将返回设置页。"
-            : "关闭窗口将退出程序，下次启动会重新初始化。";
     }
 
     /// <summary>
@@ -323,9 +320,11 @@ public sealed partial class InitWizardDialog : ContentDialog
         _ = _controller!.RunAsync(_config!);
     }
 
+    private void OnExitClick(object sender, RoutedEventArgs e) => Hide();
+
     private void OnFinishClick(object sender, RoutedEventArgs e) => Complete();
 
-    /// <summary>写 completed 标记并关窗（首次启动唯一出口）。重看模式不写状态、不触发 Completed。</summary>
+    /// <summary>首次启动时写 completed 标记、关窗并触发 Completed。重看模式只关窗。</summary>
     private void Complete()
     {
         if (_completing)
