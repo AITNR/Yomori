@@ -223,6 +223,12 @@ static Task TestAutoStartTaskParsingAndScoping()
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "ERROR: Access is denied."), "access denied must fail closed as Error");
     Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, ""), "empty error text must fail closed as Error");
+
+    // 按需拉起计划任务缺失判定：兼容中/繁/英与 HRESULT，拒绝访问等权限错误不得误判为缺失。
+    Assert(AgentAutoStartTask.IsMissingTaskError("错误: 系统找不到指定的文件。"), "ZH-CN missing task error recognized");
+    Assert(AgentAutoStartTask.IsMissingTaskError("ERROR: The system cannot find the file specified."), "EN missing task error recognized");
+    Assert(AgentAutoStartTask.IsMissingTaskError("0x80070002"), "HRESULT 0x80070002 missing task error recognized");
+    Assert(!AgentAutoStartTask.IsMissingTaskError("ERROR: Access is denied."), "access denied must not be classified as missing task");
     return Task.CompletedTask;
 }
 

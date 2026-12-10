@@ -1042,6 +1042,68 @@ end_paint_unlock:
 	return TRUE;
 }
 
+/* FreeRDP GDI 桌面尺寸变更回调（gdi_ResetGraphics 与传统桌面缩放共用）。
+ * FreeRDP 3 的 gdi_init 不会自动填充 update->DesktopResize；若保持 NULL，
+ * 服务端下发首个 RDPGFX_RESET_GRAPHICS_PDU 时 gdi_ResetGraphics 会直接解引用空函数指针
+ * 触发 0xC0000005 并导致 context->mux 泄漏。 */
+static BOOL ycn_desktop_resize(rdpContext* context)
+{
+	YcnSession* s = NULL;
+	rdpGdi* gdi;
+	rdpSettings* settings;
+	UINT32 new_w;
+	UINT32 new_h;
+	BOOL size_changed = FALSE;
+	int session_id = 0;
+	void* user = NULL;
+	void (*cb_resize)(void*, int, uint32_t, uint32_t) = NULL;
+	int i;
+
+	if (!context || !context->gdi || !context->settings)
+		return FALSE;
+
+	gdi = context->gdi;
+	settings = context->settings;
+	new_w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+	new_h = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+	if (new_w == 0 || new_h == 0)
+		return FALSE;
+
+	size_changed = ((UINT32)gdi->width != new_w || (UINT32)gdi->height != new_h);
+	if (!gdi_resize(gdi, new_w, new_h))
+		return FALSE;
+
+	EnterCriticalSection(&g_lock);
+	for (i = 0; i < YCN_MAX_SESSIONS; i++)
+	{
+		if (g_sessions[i].used && g_sessions[i].instance &&
+		    g_sessions[i].instance->context == context)
+		{
+			s = &g_sessions[i];
+			break;
+		}
+	}
+	if (s)
+	{
+		s->width = new_w;
+		s->height = new_h;
+		if (size_changed)
+		{
+			s->frame_valid = FALSE;
+			s->frame_snapshot_complete = FALSE;
+		}
+		ycn_dirty_force_full_locked(s);
+		session_id = s->id;
+		user = s->user;
+		cb_resize = s->cb.on_desktop_resize;
+	}
+	LeaveCriticalSection(&g_lock);
+
+	if (cb_resize)
+		cb_resize(user, session_id, new_w, new_h);
+	return TRUE;
+}
+
 /* ---------------- FreeRDP 回调 ---------------- */
 
 /* GFX 动态通道连上：把 RdpgfxClientContext 接到 GDI 图形管线（M6）。
@@ -3311,8 +3373,7 @@ static BOOL ycn_load_channels(freerdp* instance)
 	}
 
 	/* 关掉 disp（Microsoft::Windows::RDS::DisplayControl，动态分辨率）：
-	 * 我们固定 1920×1080，不需要它；多一条通道只会多几次 ResetGraphics 协商，
-	 * 而 gdi_ResetGraphics 在本机这份 freerdp 上是要靠 SEH 兜 AV 的（见钩子注释）。 */
+	 * 通道分辨率在建连参数中指定，无需动态协商额外通道。 */
 	freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, FALSE);
 
@@ -3493,9 +3554,11 @@ static BOOL ycn_post_connect(freerdp* instance)
 	                              (s->gfx_options & YCN_GFX_OPTION_LOW_CHROMA_AVC444) ? TRUE
 	                                                                                 : FALSE);
 
-	/* 挂 EndPaint 铩：gdi 实现在 gdi_init 时已注册，存原实现先调再拷帧（per-session） */
+	/* 挂 EndPaint 与 DesktopResize 回调：gdi_init 只注册 EndPaint，不注册 DesktopResize；
+	 * gdi_ResetGraphics 强依赖 update->DesktopResize，必须在此补齐。 */
 	s->orig_end_paint = instance->context->update->EndPaint;
 	instance->context->update->EndPaint = ycn_end_paint;
+	instance->context->update->DesktopResize = ycn_desktop_resize;
 
 	s->connected_at = GetTickCount64();
 	s->refresh_requested = 0;

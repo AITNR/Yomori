@@ -27,9 +27,16 @@ public enum DirectTickOutcome
     Fatal,
 }
 
+public readonly record struct DirectGpuAgentWakeResult(
+    bool Ok,
+    bool TaskMissing,
+    string TaskName,
+    string? Error);
+
 public sealed class DirectGpuBridge : IDisposable
 {
     private const long StartupTimeoutMs = 25_000;
+    private const long AgentWakeDelayMs = 1_500;
     private const int MinWarmupNonBlackSamples = 8;
     private const long NonBlackRecheckIntervalMs = 300;
     private const long WgcResetMinIntervalMs = 800;
@@ -43,6 +50,7 @@ public sealed class DirectGpuBridge : IDisposable
     private readonly int _targetFps;
     private readonly RdpEmbeddedClient _client;
     private readonly Func<AgentSessionServer?> _serverProvider;
+    private readonly Func<DirectGpuAgentWakeResult>? _wakeAgent;
     private readonly Action<string>? _log;
     private readonly object _gate = new();
     private readonly Dictionary<int, (bool Active, int FpsCap)> _previewConsumers = new();
@@ -53,6 +61,9 @@ public sealed class DirectGpuBridge : IDisposable
     private int _gpuSharedGeneration;
     private bool _agentStarted;
     private long _startupDeadline;
+    private long _waitAgentSinceTick;
+    private bool _agentWakeAttempted;
+    private bool _agentWakeInFlight;
     private uint _boundWidth, _boundHeight;
     private bool _rpcInFlight;
     private bool _waitingAgentLogged;
@@ -81,7 +92,8 @@ public sealed class DirectGpuBridge : IDisposable
         RdpEmbeddedClient client,
         Func<AgentSessionServer?> serverProvider,
         Action<string>? log = null,
-        int targetFps = 60)
+        int targetFps = 60,
+        Func<DirectGpuAgentWakeResult>? wakeAgent = null)
     {
         _channelSlug = channelSlug;
         _targetUser = targetUser;
@@ -91,6 +103,7 @@ public sealed class DirectGpuBridge : IDisposable
         _serverProvider = serverProvider;
         _log = log;
         _targetFps = Math.Clamp(targetFps, 5, 60);
+        _wakeAgent = wakeAgent;
     }
 
     public bool IsSuppressed => Volatile.Read(ref _suppressed);
@@ -198,6 +211,63 @@ public sealed class DirectGpuBridge : IDisposable
         FailFatal(null, "当前处于软件渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存。请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（自动）。");
     }
 
+    private void TriggerAgentWakeAsync()
+    {
+        var wake = _wakeAgent;
+        if (wake is null || _disposed != 0)
+        {
+            lock (_gate) { _agentWakeInFlight = false; }
+            return;
+        }
+
+        _log?.Invoke("[direct-gpu] 副会话已连接但代理尚未上线，尝试通过计划任务立即拉起副会话代理…");
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var result = wake();
+                if (_disposed != 0) return;
+
+                if (result.Ok)
+                {
+                    _log?.Invoke($"[direct-gpu] 已触发计划任务 {result.TaskName} 拉起副会话代理，等待代理连入…");
+                    lock (_gate)
+                    {
+                        _statusMessage = "显存直传初始化中：已拉起副会话代理，等待代理连入…";
+                        _nextAttemptTick = Environment.TickCount64 + 250;
+                    }
+                    return;
+                }
+
+                if (result.TaskMissing)
+                {
+                    FailFatal(null, $"副会话代理未运行且未找到计划任务 {result.TaskName}，请先点击「部署会话代理」后再重新连接。");
+                    return;
+                }
+
+                var detail = string.IsNullOrWhiteSpace(result.Error) ? "未知错误" : result.Error;
+                _log?.Invoke($"[direct-gpu] 通过计划任务 {result.TaskName} 拉起副会话代理失败：{detail}（继续等待至超时）");
+                lock (_gate)
+                {
+                    _statusMessage = $"显存直传初始化中：拉起计划任务失败（{detail}），继续等待代理上线…";
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_disposed != 0) return;
+                _log?.Invoke($"[direct-gpu] 拉起副会话代理计划任务异常：{ex.Message}（继续等待至超时）");
+                lock (_gate)
+                {
+                    _statusMessage = $"显存直传初始化中：拉起计划任务异常（{ex.Message}），继续等待代理上线…";
+                }
+            }
+            finally
+            {
+                lock (_gate) { _agentWakeInFlight = false; }
+            }
+        });
+    }
+
     private void FailFatal(RdpD3DRenderer? renderer, string reason)
     {
         var shouldLog = false;
@@ -299,7 +369,9 @@ public sealed class DirectGpuBridge : IDisposable
                 return;
             }
 
-            // 未上线时先不创建共享缓冲，仅轮询等待直到启动期限
+            // 未上线时先不创建共享缓冲，仅轮询等待直到启动期限；
+            // 若远端会话已建立超过 AgentWakeDelayMs 代理仍未连入（例如覆盖升级停掉旧代理或先登录后部署），
+            // 主动通过已注册的计划任务拉起一次代理，避免用户被迫注销副会话或在白屏上干等 25 秒。
             var serverNow = _serverProvider();
             if (serverNow is not { IsOnline: true, SupportsMcpDesktop: true })
             {
@@ -308,8 +380,32 @@ public sealed class DirectGpuBridge : IDisposable
                     _waitingAgentLogged = true;
                     _log?.Invoke("[direct-gpu] 等待副会话代理上线以启动共享显存直传…");
                 }
-                _statusMessage = "显存直传初始化中：等待副会话代理上线…";
-                _nextAttemptTick = now + 500;
+                if (_waitAgentSinceTick == 0)
+                {
+                    _waitAgentSinceTick = now;
+                }
+
+                var shouldTriggerWake = false;
+                if (_wakeAgent is not null
+                    && !_agentWakeAttempted
+                    && !_agentWakeInFlight
+                    && now - _waitAgentSinceTick >= AgentWakeDelayMs)
+                {
+                    _agentWakeAttempted = true;
+                    _agentWakeInFlight = true;
+                    shouldTriggerWake = true;
+                    _statusMessage = "显存直传初始化中：副会话代理未上线，正在通过计划任务拉起…";
+                }
+                else if (!_agentWakeInFlight && !_agentWakeAttempted)
+                {
+                    _statusMessage = "显存直传初始化中：等待副会话代理上线…";
+                }
+
+                _nextAttemptTick = now + 300;
+                if (shouldTriggerWake)
+                {
+                    TriggerAgentWakeAsync();
+                }
                 return;
             }
 

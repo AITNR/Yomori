@@ -389,6 +389,38 @@ public static class AgentAutoStartTask
         return result.Ok;
     }
 
+    /// <summary>
+    /// 按通道名立即触发已注册的登录自启计划任务（<c>schtasks /run</c>）。
+    ///
+    /// <para>任务 XML 使用 <c>LogonType=InteractiveToken</c>、<c>AllowStartOnDemand=true</c> 与
+    /// <c>MultipleInstancesPolicy=IgnoreNew</c>：当目标账户已有已登录会话（例如升级覆盖安装杀掉旧代理后，
+    /// 或先登录后再点部署），调用此方法可直接把代理拉进既有副会话，无需注销重登；若代理已在运行，
+    /// 任务计划与代理端单实例互斥锁会安全去重。</para>
+    /// </summary>
+    public static bool TryRun(string? user, string? channelId, out string error)
+    {
+        error = string.Empty;
+        var name = TaskName(user, channelId);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            error = "任务名为空";
+            return false;
+        }
+
+        var result = ProcessHelper.RunCommand("schtasks", $"/run /tn \"\\{name}\"", 10000);
+        if (result.Ok)
+        {
+            return true;
+        }
+
+        error = string.IsNullOrWhiteSpace(result.Detail)
+            ? $"schtasks /run 失败（退出码 {result.ExitCode}）"
+            : $"schtasks /run 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        return false;
+    }
+
+    internal static bool IsMissingTaskError(string? detail) => IsTaskNotFoundDetail(detail);
+
     internal enum TaskXmlQueryStatus
     {
         Found,

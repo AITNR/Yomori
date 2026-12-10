@@ -130,6 +130,7 @@ internal static class RdpHostMain
     private static readonly ConcurrentQueue<MstscaxHostIpc.Command> s_pending = new();
     private static uint s_mainThreadId;
     private static bool s_ipcOnline;
+    private static bool s_ownMutedApplied;
     private static MstscaxSurfaceState s_lastState = MstscaxSurfaceState.Idle;
 
     // ---- 跟随定位状态（主控客户区相对矩形 → 实时屏幕坐标）----
@@ -361,6 +362,20 @@ internal static class RdpHostMain
 
         Log("消息循环结束，开始释放。");
         surface.Dispose();
+        if (s_ownMutedApplied)
+        {
+            // 宿主与主控共用 Yomori.exe 路径；控件销毁后音频流已关闭，此时复位默认会话静音位，
+            // 避免 Windows 将 Mute=true 持久化进注册表并污染后续主控 FreeRDP / direct_gpu 会话。
+            if (ProcessAudioMute.SetOwnMute(false, out var restoreError))
+            {
+                s_ownMutedApplied = false;
+                Log("[audio] 退出前已复原默认音频会话静音位，避免污染主控进程音量合成器。");
+            }
+            else
+            {
+                Log($"[audio] 退出前复原默认音频会话静音位失败：{restoreError}");
+            }
+        }
         Log("=== rdp-host 退出 ===");
         return 0;
     }
@@ -859,6 +874,7 @@ internal static class RdpHostMain
                     // 静这一路不会影响另一路（进程内形态做不到这点）。
                     if (ProcessAudioMute.SetOwnMute(cmd.Value, out var muteError))
                     {
+                        s_ownMutedApplied = cmd.Value;
                         Log($"[cmd] 本通道音频已{(cmd.Value ? "静音" : "取消静音")}");
                     }
                     else

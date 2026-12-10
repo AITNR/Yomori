@@ -15,7 +15,12 @@
             BorderThickness="1"
             CornerRadius="6">
         <Grid>
+            <!-- FreeRDP / direct_gpu 画面区：与下方 MstscaxAnchor / MstscaxCaptureSurface 统一
+                 给顶条留出 44px（Margin="1,44,1,1"），避免半透明 TopBar 盖住远端画面顶部并拦住鼠标；
+                 MinHeight="0" 防止多画面缩略格较矮时把画面撑出底边。 -->
             <views:RdpView x:Name="SurfaceView"
+                           Margin="1,44,1,1"
+                           MinHeight="0"
                            HorizontalAlignment="Stretch"
                            VerticalAlignment="Stretch" />
 
@@ -95,7 +100,9 @@
                   Height="44"
                   VerticalAlignment="Top"
                   Padding="8,6"
-                  Background="{ThemeResource LayerFillColorDefaultBrush}">
+                  Background="{ThemeResource LayerFillColorDefaultBrush}"
+                  BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                  BorderThickness="0,0,0,1">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
@@ -295,6 +302,7 @@
 
             <!-- 无画面时的占位（按钮点一下就连） -->
             <StackPanel x:Name="Placeholder"
+                        Margin="1,44,1,1"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Center"
                         Spacing="10"

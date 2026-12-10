@@ -224,7 +224,9 @@ public sealed partial class RdpSurfaceCell : UserControl
     public RdpSurfaceCell()
     {
         InitializeComponent();
-        SurfaceView.FpsOverlayTopInset = TopBar.Height;
+        // SurfaceView 已通过 Margin="1,44,1,1" 避让 TopBar，不再与顶条重叠，
+        // FPS 浮层无需额外下推 TopBar.Height。
+        SurfaceView.FpsOverlayTopInset = 0;
 
         // 画面上的 F11 全屏请求 —— 带上本格通道 id，页面才知道该全屏哪一路
         SurfaceView.FullScreenToggleRequested += (_, _) => FullScreenRequested?.Invoke(this, _channelId);

@@ -121,6 +121,7 @@ namespace Yomori.Services
         private Microsoft.UI.Xaml.Controls.SwapChainPanel? _panel;
         private DirectGpuPresentation? _directPresentation;
         private bool _directSurfaceBound;
+        private IntPtr _boundDirectSurfaceHandle;
 
         private IntPtr _panelPtr;                 // SwapChainPanel 原生指针（SetCompositionScale 用）
         private uint _remoteWidth;
@@ -320,18 +321,32 @@ namespace Yomori.Services
             }
         }
 
-        internal bool TryCreateDirectPresentation(string name, string? sid, out string? error)
+        internal unsafe bool TryCreateDirectPresentation(string name, string? sid, out string? error)
         {
             lock (_gate)
             {
                 try
                 {
-                    ReleaseSharedTextureLocked();
                     if (!Initialized || _device is null || _panelPtr == IntPtr.Zero)
                         throw new InvalidOperationException("SwapChainPanel 尚未就绪");
                     var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
                     Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
-                    Marshal.Release(native);
+                    try
+                    {
+                        // 换绑新 DirectGpuPresentation（例如全屏 F11 退出回到原宿主渲染器）前，
+                        // 先在 UI 线程把旧 DCompositionSurfaceHandle 从 SwapChainPanel 摘下再 CloseHandle：
+                        // 1) 重置 _directSurfaceBound，确保 TryPresentDirect 会把新句柄重新挂回面板；
+                        // 2) 防止 Windows 立即复用相同句柄数值时被 SwapChainPanel 判为“未变化”而继续冻在旧帧。
+                        if (_directSurfaceBound)
+                        {
+                            var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
+                            Marshal.ThrowExceptionForHR(setHandle(native, IntPtr.Zero));
+                            _directSurfaceBound = false;
+                            _boundDirectSurfaceHandle = IntPtr.Zero;
+                        }
+                    }
+                    finally { Marshal.Release(native); }
+                    ReleaseSharedTextureLocked();
                     _directPresentation = new DirectGpuPresentation(_device, _remoteWidth, _remoteHeight, name, sid);
                     error = null;
                     return true;
@@ -361,7 +376,7 @@ namespace Yomori.Services
                         return false;
                     }
                     presentation.PresentReadyTexture();
-                    if (!_directSurfaceBound)
+                    if (!_directSurfaceBound || _boundDirectSurfaceHandle != presentation.Handle)
                     {
                         var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
                         Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
@@ -370,6 +385,7 @@ namespace Yomori.Services
                             var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
                             Marshal.ThrowExceptionForHR(setHandle(native, presentation.Handle));
                             _directSurfaceBound = true;
+                            _boundDirectSurfaceHandle = presentation.Handle;
                         }
                         finally { Marshal.Release(native); }
                     }
@@ -390,6 +406,7 @@ namespace Yomori.Services
                 if (!_directSurfaceBound) return false;
                 SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero);
                 _directSurfaceBound = false;
+                _boundDirectSurfaceHandle = IntPtr.Zero;
                 return true;
             }
         }
@@ -589,6 +606,8 @@ namespace Yomori.Services
         {
             _directPresentation?.Dispose();
             _directPresentation = null;
+            _directSurfaceBound = false;
+            _boundDirectSurfaceHandle = IntPtr.Zero;
             _sharedMutex?.Dispose();
             _sharedMutex = null;
             _sharedTexture?.Dispose();
@@ -1258,6 +1277,7 @@ namespace Yomori.Services
                 if (Initialized) { System.Threading.Interlocked.Decrement(ref _liveRenderers); }
                 Initialized = false;
                 _directSurfaceBound = false;
+                _boundDirectSurfaceHandle = IntPtr.Zero;
                 try { SetPanelSwapChain(IntPtr.Zero); }
                 catch (Exception ex) { LastError = ex.Message; }
                 finally

@@ -1691,12 +1691,13 @@ public static class RdpSessionService
             return false;
         }
 
-        var notes = new StringBuilder("代理实现：Rust");
+        var notes = new StringBuilder("代理实现：Rust；");
 
         // 登录自启：**一次部署把所有通道的任务都建好**（2026-12-01 用户要求）。
         // 一条任务只承载一个代理进程，而每条通道各有自己的 agent_port，所以"多通道"
         // 必然是"多条任务"。以前这里只给当前选中的那一条通道注册，切到另一条通道后
         // 它永远没有自启，界面还会一直报"未开启登录自启"。
+        var hadOtherInstance = IsOtherInstanceRunning();
         var autoStart = RegisterAutoStartForAllChannels(exe, targetUser, gateTargets);
 
         if (gateTargets is not null && autoStart.Registered.Count == 0)
@@ -1740,6 +1741,16 @@ public static class RdpSessionService
             CleanupAllStartupShortcuts();
             notes.Append($"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
                 + string.Join("、", autoStart.Registered));
+            var wake = StartRegisteredTasksForLoggedInSessions(autoStart.RegisteredTargets);
+            if (wake.Started.Count > 0)
+            {
+                notes.Append($"；已为当前已登录会话立即拉起代理 {wake.Started.Count} 条：")
+                    .Append(string.Join("、", wake.Started));
+            }
+            if (wake.Failures.Count > 0)
+            {
+                notes.Append("；已登录会话拉起代理失败：").Append(string.Join("；", wake.Failures));
+            }
             if (autoStart.Failures.Count > 0)
             {
                 notes.Append("；部分通道未注册：").Append(string.Join("；", autoStart.Failures));
@@ -1751,7 +1762,7 @@ public static class RdpSessionService
             notes.Append("；").Append(payloadNote);
         }
 
-        if (IsOtherInstanceRunning())
+        if (hadOtherInstance)
         {
             notes.Append("；检测到还有其他Yomori进程在跑（多半是目标账户里那个常驻代理），"
                 + "要让它换成新程序，需注销目标账户后重新连接");
@@ -1800,6 +1811,16 @@ public static class RdpSessionService
             CleanupAllStartupShortcuts();
             message = $"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
                 + string.Join("、", autoStart.Registered);
+            var wake = StartRegisteredTasksForLoggedInSessions(autoStart.RegisteredTargets);
+            if (wake.Started.Count > 0)
+            {
+                message += $"；已为当前已登录会话立即拉起代理 {wake.Started.Count} 条："
+                    + string.Join("、", wake.Started);
+            }
+            if (wake.Failures.Count > 0)
+            {
+                message += "；已登录会话拉起代理失败：" + string.Join("；", wake.Failures);
+            }
             if (autoStart.Failures.Count > 0)
             {
                 message += "；部分通道未注册：" + string.Join("；", autoStart.Failures);
@@ -1840,7 +1861,11 @@ public static class RdpSessionService
         if (exe is null) return "找不到已部署的会话代理，请重新检查后再修复。";
 
         var result = RegisterAutoStartForAllChannels(exe, null, targets);
-        if (result.Registered.Count > 0) CleanupAllStartupShortcuts();
+        if (result.Registered.Count > 0)
+        {
+            CleanupAllStartupShortcuts();
+            _ = StartRegisteredTasksForLoggedInSessions(result.RegisteredTargets);
+        }
         return result.Failures.Count > 0
             ? string.Join("；", result.Failures)
             : $"已注册 {result.Registered.Count} 条登录自启计划。";
@@ -1897,11 +1922,12 @@ public static class RdpSessionService
     /// （与「五步终止不信返回值」同一条纪律）。</para>
     /// </summary>
     /// <returns>registered 是给人看的「任务名 → 端口」，failures 是每条失败的原因。</returns>
-    internal static (List<string> Registered, List<string> Failures) RegisterAutoStartForAllChannels(
+    internal static (List<string> Registered, List<string> Failures, List<AgentAutoStartTask.AutoStartTarget> RegisteredTargets) RegisterAutoStartForAllChannels(
         string exe, string? fallbackUser, List<AgentAutoStartTask.AutoStartTarget>? installTargets = null)
     {
         var registered = new List<string>();
         var failures = new List<string>();
+        var registeredTargets = new List<AgentAutoStartTask.AutoStartTarget>();
 
         var targets = installTargets ?? ConfiguredAutoStartTargets();
         if (installTargets is null && targets.Count == 0)
@@ -1919,7 +1945,7 @@ public static class RdpSessionService
         if (targets.Count == 0)
         {
             failures.Add("配置里没有可用的通道端口，未注册登录自启任务");
-            return (registered, failures);
+            return (registered, failures, registeredTargets);
         }
 
         var workDir = Path.GetDirectoryName(exe) ?? AgentProgramDir;
@@ -1960,6 +1986,7 @@ public static class RdpSessionService
             }
 
             registered.Add($"{AgentAutoStartTask.TaskName(target.User, target.ChannelId)} → {target.AgentPort}");
+            registeredTargets.Add(target);
             if (!string.IsNullOrWhiteSpace(target.ChannelId)) migratedUsers.Add(target.User);
         }
 
@@ -1982,7 +2009,7 @@ public static class RdpSessionService
         if (installTargets is not null || failures.Count > 0)
         {
             InvalidateAgentAutoStartCache();
-            return (registered, failures);
+            return (registered, failures, registeredTargets);
         }
 
         // 仅清理 XML 明确带有当前配置 [owner:<tag>] 归属标记的废弃任务；
@@ -2007,7 +2034,65 @@ public static class RdpSessionService
         }
 
         InvalidateAgentAutoStartCache();
-        return (registered, failures);
+        return (registered, failures, registeredTargets);
+    }
+
+    /// <summary>
+    /// 为当前已经处于登录态（Active / Connected / Disconnected）的本机目标账户立即触发对应的
+    /// <c>YomoriAgent_*</c> 计划任务，让代理直接拉进既有副会话，无需注销重登。
+    /// 未登录的账户不会被触发，仍由 <c>LogonTrigger</c> 在下次登录时自动启动。
+    /// </summary>
+    internal static (List<string> Started, List<string> Failures) StartRegisteredTasksForLoggedInSessions(
+        IEnumerable<AgentAutoStartTask.AutoStartTarget> targets)
+    {
+        var started = new List<string>();
+        var failures = new List<string>();
+
+        var loggedInUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var session in EnumerateSessions())
+        {
+            if (session.Id == 0 || string.IsNullOrWhiteSpace(session.UserName))
+            {
+                continue;
+            }
+
+            if (session.State is SessionConnectState.Active
+                or SessionConnectState.Connected
+                or SessionConnectState.Disconnected)
+            {
+                var bare = BareName(session.UserName);
+                if (bare.Length > 0)
+                {
+                    loggedInUsers.Add(bare);
+                }
+            }
+        }
+
+        if (loggedInUsers.Count == 0)
+        {
+            return (started, failures);
+        }
+
+        foreach (var target in targets)
+        {
+            var bare = BareName(target.User);
+            if (bare.Length == 0 || !loggedInUsers.Contains(bare))
+            {
+                continue;
+            }
+
+            var taskName = AgentAutoStartTask.TaskName(target.User, target.ChannelId);
+            if (AgentAutoStartTask.TryRun(target.User, target.ChannelId, out var runError))
+            {
+                started.Add(taskName);
+            }
+            else
+            {
+                failures.Add($"{target.User}（{target.AgentPort}）：{runError}");
+            }
+        }
+
+        return (started, failures);
     }
 
     /// <summary>
@@ -2332,10 +2417,19 @@ public static class RdpSessionService
             return AgentAutoDeploy.ExitChannelRequired;
         }
 
-        var (registered, failures) = RegisterAutoStartForAllChannels(exe, null, targets);
+        var (registered, failures, registeredTargets) = RegisterAutoStartForAllChannels(exe, null, targets);
         if (registered.Count > 0)
         {
             message += $"\n已注册登录自启任务 {registered.Count} 条：{string.Join("、", registered)}。目标账户登录时启动。";
+            var wake = StartRegisteredTasksForLoggedInSessions(registeredTargets);
+            if (wake.Started.Count > 0)
+            {
+                message += $"\n已为当前已登录会话立即拉起代理 {wake.Started.Count} 条：{string.Join("、", wake.Started)}。";
+            }
+            if (wake.Failures.Count > 0)
+            {
+                message += "\n已登录会话拉起代理失败：" + string.Join("；", wake.Failures);
+            }
         }
         if (failures.Count > 0)
         {

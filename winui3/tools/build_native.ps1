@@ -295,9 +295,23 @@ function Write-ManifestSnapshot {
   if (-not (Test-Path -LiteralPath (Join-Path $ManifestRoot 'vcpkg.json'))) {
     throw "manifest 快照缺少 vcpkg.json：$ManifestRoot"
   }
-  if (-not (Test-Path -LiteralPath (Join-Path $ManifestRoot 'ports\freerdp\portfile.cmake'))) {
-    throw "manifest 快照缺少 overlay port：$ManifestRoot\ports\freerdp"
+  $overlayDir = Join-Path $ManifestRoot 'ports\freerdp'
+  if (-not (Test-Path -LiteralPath (Join-Path $overlayDir 'portfile.cmake'))) {
+    throw "manifest 快照缺少 overlay port：$overlayDir"
   }
+  # vcpkg 计算二进制缓存 ABI 哈希时只扫描 port 目录内的文件，不包含上级 ../../patches/*.patch；
+  # 将补丁清单与 SHA-256 写入 overlay port 目录，确保补丁变动后绝不误命旧二进制缓存，同时保留 ffmpeg 等重依赖的秒级缓存。
+  $stampLines = New-Object System.Collections.Generic.List[string]
+  if (Test-Path -LiteralPath $PatchDir) {
+    foreach ($pf in (Get-ChildItem -LiteralPath $PatchDir -Filter '*.patch' -File | Sort-Object Name)) {
+      $stampLines.Add(("{0}  {1}" -f (Get-Sha256 $pf.FullName), $pf.Name))
+    }
+  }
+  [System.IO.File]::WriteAllText(
+    (Join-Path $overlayDir 'ycn-patches.sha256'),
+    ([string]::Join("`n", $stampLines) + "`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+  )
 }
 
 function Install-Deps {
@@ -388,6 +402,13 @@ function Find-CMake {
   if ($cmd) { return $cmd.Source }
 
   $candidates = New-Object System.Collections.Generic.List[string]
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+  if (Test-Path -LiteralPath $vswhere) {
+    $vsLatest = (& $vswhere -latest -products * -property installationPath) | Select-Object -First 1
+    if ($vsLatest) {
+      $candidates.Add((Join-Path $vsLatest 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
+    }
+  }
   foreach ($vsRoot in @(
     (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools'),
     (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\2022\BuildTools'),

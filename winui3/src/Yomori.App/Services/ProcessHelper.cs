@@ -1004,9 +1004,22 @@ public static class ProcessHelper
         }
     }
 
-    /// <summary>取控制台命令的文本编码（中文系统 = CP936）；取不到就退回 UTF-8。</summary>
+    /// <summary>取当前系统控制台命令的 OEM 文本编码（如简体中文 CP936、繁体 CP950）；取不到再退回 CP936 / UTF-8。</summary>
     private static Encoding ConsoleTextEncoding()
     {
+        var oemCp = System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage;
+        if (oemCp > 0)
+        {
+            try
+            {
+                return Encoding.GetEncoding(oemCp);
+            }
+            catch
+            {
+                // 未注册 CodePagesEncodingProvider 时继续尝试 936 / UTF-8
+            }
+        }
+
         try
         {
             return Encoding.GetEncoding(936);

@@ -5504,25 +5504,25 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// 把配置里记录的「静音」状态施加到该通道。
+    /// 把配置里记录的「静音」状态显式同步到该通道宿主（含取消静音）。
     ///
-    /// <para>宿主刚连上时音频会话往往还没建立（远端还没出声），所以等两秒再补一次；
-    /// 失败只记日志，不打扰用户 —— 他随时可以自己点静音按钮。</para>
+    /// <para>所有宿主与主控共用 <c>Yomori.exe</c> 路径，Windows 会按路径持久化默认会话的静音位：
+    /// 即使本通道未静音，也必须显式下发 <c>false</c>，防止继承另一条静音通道写入的历史静音状态。
+    /// 宿主刚连上时音频会话往往还没建立，所以两秒后再按最新配置补一次。</para>
     /// </summary>
     private void ApplyPendingMute(string channelId)
     {
-        if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
-
+        var desiredMuted = SurfaceChannelPreference(channelId)?.LocalMuted == true;
         var surface = GetMstscaxSurface(channelId);
         if (surface is null) return;
 
-        if (surface.SetLocalMuted(true, AppendLog)) return;
+        if (surface.SetLocalMuted(desiredMuted, AppendLog)) return;
 
         _ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ =>
             _dispatcher.TryEnqueue(() =>
             {
-                if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
-                GetMstscaxSurface(channelId)?.SetLocalMuted(true, AppendLog);
+                var latestMuted = SurfaceChannelPreference(channelId)?.LocalMuted == true;
+                GetMstscaxSurface(channelId)?.SetLocalMuted(latestMuted, AppendLog);
             }));
     }
     public void SyncMstscaxBounds(string channelId, IntPtr parentHwnd,
@@ -6471,11 +6471,34 @@ public sealed partial class MainViewModel : ObservableObject
         PersistSurfaceToggle(key, channel => channel.LocalMuted = muted);
         // 原生侧按本会话静音（rdpsnd 音量置 0）：不用断线重连，立即生效
         conn.Client.SetMuted(muted);
+        if (!muted && RdpSettings.AudioEnabled)
+        {
+            EnsureControllerAudioUnmutedIfNeeded(key);
+        }
         AppendSurfaceLog(key, muted
             ? "已静音：这条通道的远端声音不在本机播放（远端照常出声）。"
             : "已取消静音：恢复在本机播放这条通道的远端声音。");
         SurfaceRefreshRequested?.Invoke();
         return muted;
+    }
+
+    /// <summary>
+    /// 清除此前 mstscax 宿主进程（同为 Yomori.exe）可能遗留在 Windows 音量合成器里的进程级静音位。
+    /// FreeRDP / direct_gpu 的单路静音由原生 rdpsnd 按会话丢弃 PCM 实现，主控自身音频会话应保持开启。
+    /// </summary>
+    private void EnsureControllerAudioUnmutedIfNeeded(string key)
+    {
+        if (ProcessAudioMute.ClearOwnMuteIfMuted(out var wasMuted, out var err))
+        {
+            if (wasMuted)
+            {
+                AppendSurfaceLog(key, "检测到 Windows 音量合成器存在主控进程静音残留（常见于曾静音过 mstscax 宿主），已自动恢复主控音频输出。");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(err))
+        {
+            AppendSurfaceLog(key, $"检查主控音频会话静音状态失败：{err}");
+        }
     }
 
     /// <summary>按通道 id 找运行时快照或配置里的通道（找不到返回 null）。</summary>
@@ -6786,6 +6809,20 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 _agentSessions.GetOrCreate(targetChannel);
             }
+            Func<DirectGpuAgentWakeResult>? wakeAgent = targetChannel is not null && RdpTargets.IsLocal(targetChannel.Host)
+                ? () =>
+                {
+                    var taskName = AgentAutoStartTask.TaskName(targetChannel.User, targetChannel.Id);
+                    if (AgentAutoStartTask.TryRun(targetChannel.User, targetChannel.Id, out var wakeError))
+                    {
+                        return new DirectGpuAgentWakeResult(true, false, taskName, null);
+                    }
+                    // 同时结合本地化文案与 schtasks /query 退出码，确保非中英文 Windows 系统也能准确识别任务缺失。
+                    var taskMissing = AgentAutoStartTask.IsMissingTaskError(wakeError)
+                        || !AgentAutoStartTask.TryQuery(targetChannel.User, targetChannel.Id);
+                    return new DirectGpuAgentWakeResult(false, taskMissing, taskName, wakeError);
+                }
+                : null;
             var slug = string.IsNullOrWhiteSpace(key) ? user : key;
             var gpuBridge = new DirectGpuBridge(
                 slug,
@@ -6794,7 +6831,8 @@ public sealed partial class MainViewModel : ObservableObject
                 (uint)Math.Max(height, 480),
                 client,
                 () => targetChannel is null ? null : _agentSessions.TryGetServer(targetChannel),
-                msg => AppendSurfaceLog(key, msg));
+                msg => AppendSurfaceLog(key, msg),
+                wakeAgent: wakeAgent);
             gpuBridge.SetTaskQueueActive(IsRunning);
             client.DirectBridge = gpuBridge;
         }
@@ -6821,6 +6859,10 @@ public sealed partial class MainViewModel : ObservableObject
         if (conn.LocalMuted)
         {
             client.SetMuted(true);
+        }
+        else if (RdpSettings.AudioEnabled)
+        {
+            EnsureControllerAudioUnmutedIfNeeded(key);
         }
         EmbedClientChanged?.Invoke();
 
