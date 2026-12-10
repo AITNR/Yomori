@@ -1,0 +1,23 @@
+{
+  "version": "v27-b12977",
+  "url": "https://github.com/AITNR/Yomori/releases/download/task-log-model-v27-b12977/yomori-task-log-model-v27-b12977.zip",
+  "sha256": "0361fe6b32bb8057b73428b6a267a36619ba726dfef0ae66a6725d32b7fb1e58",
+  "files": {
+    "LICENSE-LLVM-OpenMP": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4",
+    "LICENSE-MiniMind3.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "LICENSE-llama.cpp.txt": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+    "NOTICE.txt": "8242bad7a8a7b0c11f43aa025852015ed10c5910dbd86b31692e6a881927acd8",
+    "ggml-base.dll": "1197154fccbceb288ef002e27b5901b034c9c3cb2ce488e125ba26599aae6636",
+    "ggml-cpu-x64.dll": "781d113b75a4c09ae71fbca659fd34122b4eb350ca5df6cc257f007f80c3a9ee",
+    "ggml-vulkan.dll": "398af643eab9cb68af95963c3f35852cd36f1a2f78ab6f05f9f0055029ded7cd",
+    "ggml.dll": "8d9e6adfdc1487c62e729402cf6f4647f2a6adf323f7fd96aaf77ff3a2b2112e",
+    "libomp.dll": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40",
+    "llama-common.dll": "8180d5945d2c9aae9ec5b4bedede7611dce94dfcc90d9685e5f4057c3fc562c2",
+    "llama-server-impl.dll": "fd7c81480923c46db32404818229bf215fb0d98f3e074f9fa7c767d49d896cb4",
+    "llama-server.exe": "7398415776427543d9c123a8473f20890f310d72cf6cc7500cf54266c6558ff6",
+    "llama.dll": "cb05b45b711db2a108badc576c64f27252e4ad8d570c5f83487c6728f3a18a8d",
+    "model-q4_0.gguf": "7a8ea3d828f05e2daef297d77cbd3aec5e476db52e877a86725e123f70567aa2",
+    "mtmd.dll": "49594a8cffb786df783f0a563cadc372ce015c12bdfd649567c9b39744cd1473",
+    "tokenizer.json": "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668"
+  }
+}

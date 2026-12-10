@@ -844,7 +844,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="整理任务执行时的面板日志和历史统计里待整理的异常日志。按需加载，需要模型组件和支持 Vulkan 的显卡。"
+                                        <TextBlock Text="整理任务面板和历史异常日志。随应用安装，按需加载，需要支持 Vulkan 的显卡。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                         <TextBlock x:Name="TaskLogModelStatus" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
                                                    Foreground="{ThemeResource YomoriUiAccentBrush}" />

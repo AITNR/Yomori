@@ -1478,7 +1478,7 @@ public sealed partial class MainViewModel : ObservableObject
     internal string? SetTaskLogModelEnabled(bool enabled)
     {
         if (enabled && !TaskLogModel.Installed)
-            return "未找到模型组件。请将模型包中的 task-log-model 文件夹放到 Yomori 的 assets 目录。";
+            return "未找到 GPU 日志模型组件。请重新运行同版本安装包，或重新解压绿色包。";
 
         var previous = Config.UseTaskLogModel;
         Config.UseTaskLogModel = enabled;

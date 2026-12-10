@@ -115,6 +115,8 @@ OutputDir={#OutDir}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\{#MyAppExe}
 SetupLogging=yes
+; Restart Manager 根据安装文件路径检查占用，包含主控目录里的 Vulkan 运行时。
+CloseApplications=yes
 
 ; ⚠️ 别写 VersionInfoVersion：CI 传的版本可能是 2.0.0-dev.42 这种带后缀的，
 ;    Inno 只接受纯点分数字，写了会编译失败。
@@ -137,6 +139,7 @@ Type: filesandordirs; Name: "{app}\agent"
 
 [Files]
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。
+; assets\task-log-model 随主控递归落盘，文件由安装器登记卸载。
 ; UU 修复载荷单列，按内容决定是否更新。
 Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll"; Flags: recursesubdirs createallsubdirs ignoreversion
 

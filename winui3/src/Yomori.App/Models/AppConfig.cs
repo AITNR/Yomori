@@ -38,7 +38,7 @@ public sealed class AppConfig : ObservableObject
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
     private bool _showEmbeddedRdpFps;
-    private bool _useTaskLogModel;
+    private bool _useTaskLogModel = true;
     private bool _mcpEnabled;
     private bool _mcpAllowControl = true;
     private int _mcpPort = 23100;

@@ -22,7 +22,7 @@
 
     # 框架依赖（体积小，需要目标机器装 .NET 8 运行时）
     python winui3/tools/package_release.py --build-dir <build 输出> \
-        --assets assets --out dist --name Yomori-winui3-2.1.0-x64
+        --assets assets --task-log-model <模型载荷ZIP> --out dist --name Yomori-winui3-2.1.0-x64 ...
 
     # 自包含（解压即用）
     python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> ...
@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -41,6 +42,40 @@ import zipfile
 from pathlib import Path
 
 GUI_REPLAY_FILES = ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs")
+TASK_LOG_MODEL_DIR = Path("assets/task-log-model")
+MAX_TASK_LOG_MODEL_BYTES = 200_000_000
+
+
+def _sha256(stream) -> str:
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _stage_task_log_model(archive_path: Path, destination: Path) -> dict[str, str]:
+    manifest = json.loads(Path(__file__).with_name("task_log_model_manifest.json").read_text(encoding="utf-8"))
+    files = manifest["files"]
+    expected = {f"task-log-model/{name}" for name in files}
+    with archive_path.open("rb") as source:
+        if _sha256(source) != manifest["sha256"]:
+            raise ValueError("GPU 日志模型 ZIP 的 SHA-256 不匹配")
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            entries = archive.infolist()
+            if len(entries) != len(expected) or {entry.filename for entry in entries} != expected:
+                raise ValueError("GPU 日志模型 ZIP 的文件清单不匹配")
+            total = sum(entry.file_size for entry in entries)
+            if total > MAX_TASK_LOG_MODEL_BYTES:
+                raise ValueError(f"GPU 日志模型解包体积超出 200 MB：{total} 字节")
+
+            destination.mkdir(parents=True, exist_ok=False)
+            for name in files:
+                # Copy only the exact files pinned in the manifest.
+                with archive.open(f"task-log-model/{name}") as entry, (destination / name).open("xb") as output:
+                    shutil.copyfileobj(entry, output)
+    print(f"已内置 GPU 日志模型 {manifest['version']}（{total:,} 字节）")
+    return files
 
 
 def _force_utf8_stdio() -> None:
@@ -261,6 +296,7 @@ def _verify(
     *,
     require_dotnet_runtime: bool,
     rust_agent_included: bool = False,
+    task_log_model: dict[str, str],
 ) -> None:
     """关键文件自检：缺任何一个都算打包失败。"""
     problems: list[str] = []
@@ -293,6 +329,14 @@ def _verify(
         need_glob(f"{_component}-*.dll", f"FFmpeg {_component}（FreeRDP 解码依赖）")
     need("ycn_rdp.capabilities.json", "原生层能力信息（与固定依赖/补丁绑定）")
     need("assets/icon.ico", "应用图标（也是程序根目录的定位标记）")
+    for name, expected_digest in task_log_model.items():
+        model_file = app_dir / TASK_LOG_MODEL_DIR / name
+        if not model_file.is_file():
+            problems.append(f"{TASK_LOG_MODEL_DIR / name}（GPU 日志模型组件）")
+            continue
+        with model_file.open("rb") as source:
+            if _sha256(source) != expected_digest:
+                problems.append(f"{TASK_LOG_MODEL_DIR / name}（SHA-256 不匹配）")
 
     # Rust 会话代理随包分发，载荷目录为 agent-rust。
     #   · 缺 exe → 部署 rust 时直接失败（DeployAgent 刻意不回退，避免"以为切了其实没切"）；
@@ -551,6 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-dir", required=True, help="dotnet build 的输出目录")
     parser.add_argument("--publish-dir", help="dotnet publish 的输出目录（自包含时给）")
     parser.add_argument("--assets", required=True, help="仓库根的 assets 目录")
+    parser.add_argument("--task-log-model", type=Path, required=True, help="固定版本的 GPU 日志模型载荷 ZIP")
     parser.add_argument(
         "--agent-rust-dir",
         required=True,
@@ -694,6 +739,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
+    try:
+        task_log_model = _stage_task_log_model(args.task_log_model, app_dir / TASK_LOG_MODEL_DIR)
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as ex:
+        raise SystemExit(f"无法打包 GPU 日志模型：{ex}") from ex
 
     import datetime
 
@@ -714,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         app_dir,
         require_dotnet_runtime=publish_dir is not None,
         rust_agent_included=agent_rust_dir is not None,
+        task_log_model=task_log_model,
     )
     _verify_native_runtime(
         app_dir,
