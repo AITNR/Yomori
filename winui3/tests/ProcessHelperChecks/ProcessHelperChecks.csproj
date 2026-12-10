@@ -4,11 +4,13 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AgentAutoStartTask.cs" Link="Production\Services\AgentAutoStartTask.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\Services\NativeMethods.cs" />
   </ItemGroup>

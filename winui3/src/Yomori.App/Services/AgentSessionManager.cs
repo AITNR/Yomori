@@ -1,7 +1,8 @@
 // -*- coding: utf-8 -*-
 // 主控侧 TCP 会话的生命周期管理（P0.5d）。
 //
-// 一个账户一条监听：端口存在通道配置里（agent_port），密钥从该通道已保存的 RDP 密码派生，
+// 每路通道端点 (slug, port) 一条监听：端口存在通道配置里（agent_port），与按通道注册的
+// 登录自启任务和代理单实例互斥锁保持同一身份规则；密钥从该通道已保存的 RDP 密码派生，
 // 写到代理账户也能读的 %ProgramData%\Yomori\rdp\<slug>\agent.key。
 // 监听必须在用户点「开始执行」之前就开好 —— 代理由目标账户登录时拉起，
 // 主控晚于代理启动是常态，靠客户端重连兜底。
@@ -20,6 +21,20 @@ public sealed class AgentSessionManager : IDisposable
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<string, AgentSessionGateway> _gateways =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _channelEndpoints =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static string EndpointKey(string slug, int port) => $"{slug}:{port}";
+
+    private static string? TryEndpointKey(RdpChannel? channel)
+    {
+        if (channel is null || channel.AgentPort is < RdpConfig.AgentPortStart or > RdpConfig.AgentPortEnd)
+        {
+            return null;
+        }
+
+        return EndpointKey(RdpChannelPaths.Slug(channel.User), channel.AgentPort);
+    }
 
     public AgentSessionManager(Action<string> log) => _log = log;
 
@@ -48,14 +63,14 @@ public sealed class AgentSessionManager : IDisposable
             return null;
         }
 
+        var key = EndpointKey(slug, port);
+
         lock (_gate)
         {
-            if (_gateways.TryGetValue(slug, out var existing))
+            if (_gateways.TryGetValue(key, out var existing))
             {
-                if (existing.Port == port) return existing;
-                _log($"通道「{channel.DisplayName}」端口从 {existing.Port} 改为 {port}，重建监听。");
-                Close(existing);
-                _gateways.TryRemove(slug, out _);
+                TrackChannelEndpointLocked(channel, key);
+                return existing;
             }
 
             var password = RdpSessionService.ResolvePassword(channel.Host, channel.User);
@@ -114,9 +129,42 @@ public sealed class AgentSessionManager : IDisposable
                         TimelineArtifactsChanged?.Invoke();
                 },
                 logProjector);
-            _gateways[slug] = gateway;
+            _gateways[key] = gateway;
+            TrackChannelEndpointLocked(channel, key);
             return gateway;
         }
+    }
+
+    private void TrackChannelEndpointLocked(RdpChannel channel, string newKey)
+    {
+        if (string.IsNullOrWhiteSpace(channel.Id))
+        {
+            return;
+        }
+
+        if (_channelEndpoints.TryGetValue(channel.Id, out var prevKey)
+            && !string.Equals(prevKey, newKey, StringComparison.OrdinalIgnoreCase))
+        {
+            _channelEndpoints[channel.Id] = newKey;
+            var stillReferenced = false;
+            foreach (var mapped in _channelEndpoints.Values)
+            {
+                if (string.Equals(mapped, prevKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    stillReferenced = true;
+                    break;
+                }
+            }
+
+            if (!stillReferenced && _gateways.TryRemove(prevKey, out var stale))
+            {
+                _log($"通道「{channel.DisplayName}」端口已改为 {channel.AgentPort}，关闭旧监听 {stale.Port}。");
+                Close(stale);
+            }
+            return;
+        }
+
+        _channelEndpoints[channel.Id] = newKey;
     }
 
     /// <summary>
@@ -128,10 +176,15 @@ public sealed class AgentSessionManager : IDisposable
         if (channel is null || string.IsNullOrEmpty(password)) return false;
 
         var slug = RdpChannelPaths.Slug(channel.User);
+        var key = TryEndpointKey(channel);
         var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(slug), "agent.key");
         var derived = AgentKeyStore.DeriveKey(password, slug);
         if (string.Equals(AgentKeyStore.ReadKey(keyPath), derived, StringComparison.Ordinal))
         {
+            if (channel.IsConfigured && key is not null && !_gateways.ContainsKey(key))
+            {
+                GetOrCreate(channel);
+            }
             return true;
         }
 
@@ -143,14 +196,18 @@ public sealed class AgentSessionManager : IDisposable
         }
 
         _log($"通道「{channel.DisplayName}」的代理密钥已随密码更新，代理下次重连生效。");
+        if (channel.IsConfigured && key is not null && !_gateways.ContainsKey(key))
+        {
+            GetOrCreate(channel);
+        }
         return true;
     }
 
     /// <summary>该通道当前是否在线（没建过监听就是离线）。</summary>
     public bool IsOnline(RdpChannel channel)
     {
-        var slug = RdpChannelPaths.Slug(channel?.User);
-        return _gateways.TryGetValue(slug, out var gateway) && gateway.IsOnline;
+        var key = TryEndpointKey(channel);
+        return key is not null && _gateways.TryGetValue(key, out var gateway) && gateway.IsOnline;
     }
 
     /// <summary>
@@ -161,8 +218,33 @@ public sealed class AgentSessionManager : IDisposable
     /// </summary>
     public string LastPhaseOf(string? user)
     {
-        var slug = RdpChannelPaths.Slug(user);
-        return _gateways.TryGetValue(slug, out var gateway) ? gateway.LastStatusPhase : string.Empty;
+        var prefix = RdpChannelPaths.Slug(user) + ":";
+        var fallback = string.Empty;
+        foreach (var pair in _gateways)
+        {
+            if (!pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var phase = pair.Value.LastStatusPhase;
+            if (string.IsNullOrEmpty(phase))
+            {
+                continue;
+            }
+
+            if (pair.Value.IsOnline)
+            {
+                return phase;
+            }
+
+            if (fallback.Length == 0)
+            {
+                fallback = phase;
+            }
+        }
+
+        return fallback;
     }
 
     /// <summary>
@@ -173,10 +255,8 @@ public sealed class AgentSessionManager : IDisposable
     /// </summary>
     public AgentSessionServer? TryGetServer(RdpChannel? channel)
     {
-        if (channel is null) return null;
-
-        var slug = RdpChannelPaths.Slug(channel.User);
-        return _gateways.TryGetValue(slug, out var gateway) ? gateway.Server : null;
+        var key = TryEndpointKey(channel);
+        return key is not null && _gateways.TryGetValue(key, out var gateway) ? gateway.Server : null;
     }
 
     private static void Close(AgentSessionGateway gateway)
@@ -187,10 +267,14 @@ public sealed class AgentSessionManager : IDisposable
 
     public void Dispose()
     {
-        foreach (var gateway in _gateways.Values)
+        lock (_gate)
         {
-            Close(gateway);
+            foreach (var gateway in _gateways.Values)
+            {
+                Close(gateway);
+            }
+            _gateways.Clear();
+            _channelEndpoints.Clear();
         }
-        _gateways.Clear();
     }
 }

@@ -6762,7 +6762,14 @@ public sealed partial class MainViewModel : ObservableObject
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
         if (useDirectGpu)
         {
-            var targetChannel = Channels.FirstOrDefault(c => string.Equals(c.Id, key, StringComparison.OrdinalIgnoreCase));
+            var targetChannel = Channels.FirstOrDefault(c => string.Equals(c.Id, key, StringComparison.OrdinalIgnoreCase))
+                ?? (string.Equals(key, SettingsChannelId, StringComparison.OrdinalIgnoreCase) ? ChannelFromSettings() : null);
+            // 显存直传依赖副会话代理连入主控 TCP 端口；若启动时该通道尚未建监听（新建通道 / 晚保存密码），
+            // 在建立显存直传时立即拉起监听，避免代理持续 10061 与主控无限干等。
+            if (targetChannel is not null)
+            {
+                _agentSessions.GetOrCreate(targetChannel);
+            }
             var slug = string.IsNullOrWhiteSpace(key) ? user : key;
             var gpuBridge = new DirectGpuBridge(
                 slug,
@@ -8402,7 +8409,11 @@ public sealed partial class MainViewModel : ObservableObject
     private bool EnsureAgentSupportsTypedTasks(IRdpChannelGateway gateway, RdpChannelSession session, string tag)
     {
         const string minimum = "2.1.0";
-        var reported = gateway.TryReadStatus()?.AgentVersion;
+        // TCP 通道优先读取当前活跃连接的握手版本（避免 TryReadStatus() 在新任务下发前为空，或命中旧连接残留缓存）；
+        // 仅传统文件桥回退读取 status.AgentVersion。
+        var reported = gateway is AgentSessionGateway tcpGateway
+            ? tcpGateway.Server.AgentVersion
+            : gateway.TryReadStatus()?.AgentVersion;
 
         if (string.IsNullOrWhiteSpace(reported))
         {
@@ -8444,14 +8455,6 @@ public sealed partial class MainViewModel : ObservableObject
             .OrderBy(t => TaskTypeResolver.IsFinish(t) ? 1 : 0)
             .ThenBy(t => t.Order)
             .ToList();
-
-        // 旧代理不认 task_kind —— 等待/收尾任务在它眼里就是"脚本路径为空"，会被逐个标异常跳过。
-        // 只要这批含这两类任务，就要求目标会话里的代理 ≥ 2.1.0，否则整批不下发。
-        if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
-            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
-        {
-            return;
-        }
 
         // 连接前等待：只有本通道首条启用任务是「等待任务 + 连接前」时才发生。
         // 必须放在写指令之前 —— 代理一拿到指令就会开跑，只有这里才配叫"连接前"。
@@ -8541,6 +8544,14 @@ public sealed partial class MainViewModel : ObservableObject
         if (session.StopBeforeCommand)
         {
             FinishScopeStartup(session, "已停止");
+            return;
+        }
+
+        // 代理已确认在线后再核验其真实握手版本：避免冷启动时因尚未连接而被当作“未知”放行，
+        // 也避免使用重连前的旧状态缓存。
+        if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
+            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
+        {
             return;
         }
 

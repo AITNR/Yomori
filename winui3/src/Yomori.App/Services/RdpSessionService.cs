@@ -1923,6 +1923,7 @@ public static class RdpSessionService
         }
 
         var workDir = Path.GetDirectoryName(exe) ?? AgentProgramDir;
+        var ownerTag = AgentAutoStartTask.OwnerTagForConfigPath(AppPaths.ConfigPath);
         var elevateChecked = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         var migratedUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1950,7 +1951,7 @@ public static class RdpSessionService
 
             var arguments = RdpTargets.BuildAgentConnectArguments(AgentConnectHost, target.AgentPort);
             var ok = AgentAutoStartTask.TryRegister(
-                         target.User, exe, arguments, workDir, target.ChannelId, out var error)
+                         target.User, exe, arguments, workDir, target.ChannelId, ownerTag, out var error)
                      && AgentAutoStartTask.TryQuery(target.User, target.ChannelId);
             if (!ok)
             {
@@ -1962,12 +1963,18 @@ public static class RdpSessionService
             if (!string.IsNullOrWhiteSpace(target.ChannelId)) migratedUsers.Add(target.User);
         }
 
-        // 只有替代项全部就绪才迁移无后缀任务；没有后缀的新任务不可刚注册就删掉。
+        // 只有替代项全部就绪且无后缀旧任务明确归属当前配置时才迁移删除；
+        // 归属不明或属于另一份配置的无后缀任务不静默删除。
         if (failures.Count == 0)
         {
             foreach (var user in migratedUsers)
             {
-                AgentAutoStartTask.TryDelete(user, out _);
+                var legacyName = AgentAutoStartTask.TaskName(user);
+                if (AgentAutoStartTask.TryQueryXml(legacyName, out var legacyXml)
+                    && AgentAutoStartTask.IsOwnedByConfig(legacyXml, ownerTag))
+                {
+                    AgentAutoStartTask.DeleteByName(legacyName);
+                }
             }
         }
 
@@ -1978,13 +1985,22 @@ public static class RdpSessionService
             return (registered, failures);
         }
 
-        // 配置里已经删掉的通道：它的任务不会再被任何地方引用，留着就是"看不见的第二个代理"。
+        // 仅清理 XML 明确带有当前配置 [owner:<tag>] 归属标记的废弃任务；
+        // 另一份 Yomori 配置（即便共用同一 Windows 账户）、相近账户名（如 Gamer vs Gamer_Alt）
+        // 以及归属不明的旧版任务一律保留，避免跨配置误删。
+        InvalidateAgentAutoStartCache();
         var keep = new HashSet<string>(
             targets.Select(t => AgentAutoStartTask.TaskName(t.User, t.ChannelId)),
             StringComparer.OrdinalIgnoreCase);
         foreach (var name in AgentAutoStartTask.EnumerateTaskNames())
         {
-            if (!keep.Contains(name))
+            if (keep.Contains(name))
+            {
+                continue;
+            }
+
+            if (AgentAutoStartTask.TryQueryXml(name, out var taskXml)
+                && AgentAutoStartTask.IsOwnedByConfig(taskXml, ownerTag))
             {
                 AgentAutoStartTask.DeleteByName(name);
             }
@@ -2542,7 +2558,7 @@ public static class RdpSessionService
 
         var fixedNames = new[]
         {
-            "agent.key", "status.json", "command.json", "stop.json", "stats.json",
+            "agent.key", "agent.key.tmp", "status.json", "command.json", "stop.json", "stats.json",
         };
 
         foreach (var directory in SafeEnumerateDirectories(root))
