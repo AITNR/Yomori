@@ -14,7 +14,7 @@ public sealed partial class StatsPage
 {
     private sealed record TimelineLogLine(DateTime Time, string Original, string Message);
 
-    private sealed record TimelineErrorLog(string Original, IReadOnlyList<TimelineLogLine> Lines)
+    private sealed record TimelineErrorLog(string Original, IReadOnlyList<TimelineLogLine> Lines, string? ScriptPath = null)
     {
         public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
     }
@@ -25,7 +25,16 @@ public sealed partial class StatsPage
         if (channel is null)
             return Task.FromResult(TimelineErrorLog.Unavailable("无法确定这次异常对应的日志通道。"));
 
-        return Task.Run(() => ReadTimelineErrorLog(item, channel));
+        var paths = VM.Config.Tasks.Where(task =>
+                string.Equals(task.DisplayName, item.Task, StringComparison.OrdinalIgnoreCase) &&
+                (channel == ExternalLogStore.LocalChannelTag
+                    ? !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
+                    : VM.Config.Rdp.Channels.Any(configured => configured.Id == task.ChannelId &&
+                        string.Equals(Path.GetFileName(RdpChannelPaths.AgentBridgeDir(configured.User)),
+                            channel, StringComparison.OrdinalIgnoreCase))))
+            .Select(task => task.ScriptPath).Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = paths.Length == 1 ? paths[0] : null });
     }
 
     private string? GetTimelineLogChannel(TimelineEvent item)
@@ -120,8 +129,11 @@ public sealed partial class StatsPage
             !ReferenceEquals(TaskLogModel.Current, session)) return null;
 
         var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
+        var labels = LogLabelStore.Get(log.ScriptPath);
+        pipeline.SetLabels(labels);
         var output = new List<string>(log.Lines.Count);
         var projected = new List<ExternalLogLine>();
+        var evidenceTimes = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         foreach (var entry in log.Lines)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -131,6 +143,17 @@ public sealed partial class StatsPage
                 : message.StartsWith("[警告] ", StringComparison.Ordinal) ? ExternalLogLevel.Warn
                 : ExternalLogLevel.Unknown;
             if (level != ExternalLogLevel.Unknown) message = message[5..];
+            // An archive excerpt often starts in the middle of a task. Read the
+            // author's focus and named steps without depending on a start callback.
+            if (TaskLogPanel.DescribeMaafwScreenshotLine(message, labels) is { } evidence)
+            {
+                if (!evidenceTimes.TryGetValue(evidence, out var previous) || entry.Time - previous >= TimeSpan.FromSeconds(5))
+                {
+                    evidenceTimes[evidence] = entry.Time;
+                    output.Add($"[{entry.Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}] {evidence}");
+                }
+                continue;
+            }
             var parsed = ExternalLogFilter.Parse(message, null, wasTruncated: false);
             if (parsed.Text.Length == 0) continue;
             if (level != ExternalLogLevel.Unknown && parsed.Level == ExternalLogLevel.Unknown)
@@ -142,7 +165,8 @@ public sealed partial class StatsPage
         }
         await AppendAsync(pipeline.Tick(), log.Lines[^1].Time).ConfigureAwait(false);
 
-        return output.Count == 0 ? "整理后的日志没有可显示的内容。" : string.Join(Environment.NewLine, output);
+        // The dialog already switches to the original excerpt when formatting is unavailable.
+        return output.Count == 0 ? null : string.Join(Environment.NewLine, output);
 
         async Task AppendAsync(IEnumerable<ExternalLogLine> lines, DateTime timestamp)
         {

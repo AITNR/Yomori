@@ -24,6 +24,7 @@ internal sealed class TaskLogPanel
     private static readonly Regex ScopeFailure = new(@"^(?:任务(?:已)?失败|(?:Task|Job|Workflow) failed)(?=$|[ :：,，。])", RegexOptions.IgnoreCase);
     private static readonly Regex TimePrefix = new(@"^\[?\d{2,4}(?:-\d\d-\d\d[ T])?:?\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?\]?\s*(?:\|\s*)?(?:\[?(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]?\s*(?:\|\s*)?)?", RegexOptions.IgnoreCase);
     private static readonly Regex LevelPrefix = new(@"^\[(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]\s*", RegexOptions.IgnoreCase);
+    private static readonly Regex Chinese = new(@"\p{IsCJKUnifiedIdeographs}");
     private readonly Queue<string> _context = new();
     private readonly Func<string, string, string[], Task<int?>> _classify;
     private string _task = string.Empty;
@@ -118,7 +119,48 @@ internal sealed class TaskLogPanel
         }
         var name = CurrentTask(taskName);
         if (Secret.IsMatch(name)) name = string.Empty;
-        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context);
+        // A MaaFramework focus message is authored by the task. Keep it when the
+        // model abstains, after the same diagnostics and privacy filters above.
+        var keepFocus = line.Kind == ExternalLogKind.Notice && line.Compact &&
+            MaaEndGrammar.KernelLine.IsMatch(line.Raw) && ExternalLogGrammar.EventName.IsMatch(line.Raw);
+        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context, keepFocus);
+    }
+
+    internal static string? DescribeMaafwScreenshotLine(string message, LogLabelMap labels)
+    {
+        var kernel = MaaEndGrammar.KernelLine.Match(message);
+        if (!kernel.Success || kernel.Groups["lvl"].Value is "DBG" or "TRC") return null;
+
+        var body = kernel.Groups["rest"].Value;
+        if (kernel.Groups["lvl"].Value == "ERR" &&
+            body.StartsWith("failed to get target rect for wait_freezes", StringComparison.Ordinal))
+            return "⚠ 等待界面稳定时，未能定位目标区域";
+
+        var callback = ExternalLogGrammar.EventName.Match(body);
+        if (!callback.Success) return null;
+
+        var kind = callback.Groups[1].Value;
+        if (kind.StartsWith("Tasker.Task.", StringComparison.Ordinal)) return null;
+        var details = MaafwDetails.Parse(body);
+        var focus = details.FocusFor(kind);
+        if (focus.Length == 0 && kind is ("Node.PipelineNode.Starting" or "Node.PipelineNode.Failed"))
+            focus = details.SingleFocus();
+        var readable = CleanScreenshotText(focus, labels);
+        if (readable is not null) return readable;
+
+        if (kind is not ("Node.PipelineNode.Starting" or "Node.PipelineNode.Failed")) return null;
+        var description = labels.ResolveNode(details.Node);
+        if (description.Length == 0 && Chinese.IsMatch(details.Node)) description = details.Node;
+        readable = CleanScreenshotText(description, labels);
+        return readable is null ? null : (kind == "Node.PipelineNode.Failed" ? "⚠ 步骤失败：" : "▸ ") + readable;
+    }
+
+    private static string? CleanScreenshotText(string text, LogLabelMap labels)
+    {
+        if (text.StartsWith('$')) text = labels.ResolveI18n(text);
+        text = Markup.Replace(LogTextSanitizer.Clean(text, labels), string.Empty).Trim();
+        return Human.IsMatch(text) && !Secret.IsMatch(text) && !Technical.IsMatch(text)
+            ? Address.Replace(text, "<path>") : null;
     }
 
     private string CurrentTask(string? name) => _task.Length > 0 ? _task : name ?? string.Empty;
@@ -167,7 +209,7 @@ internal sealed class TaskLogPanel
     });
 
     private async Task<ExternalLogLine> ResolveAsync(ExternalLogLine original, string archive, string text,
-        string name, string modelText, string[] context)
+        string name, string modelText, string[] context, bool keepFocus)
     {
         var label = await _classify(name, modelText, context).ConfigureAwait(false);
         return label switch
@@ -178,6 +220,7 @@ internal sealed class TaskLogPanel
             3 when ScopeSuccess.IsMatch(text) => Create(original, archive, "✔ " + text, ExternalLogKind.TaskDone),
             4 when ScopeFailure.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail),
             5 => Create(original, archive, "⚠ " + text, ExternalLogKind.Warn),
+            _ when keepFocus => Create(original, archive, text, ExternalLogKind.Notice),
             _ => Create(original, archive, string.Empty, original.Kind),
         };
     }

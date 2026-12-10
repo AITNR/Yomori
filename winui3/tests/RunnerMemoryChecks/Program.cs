@@ -23,6 +23,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
+    ("MaaFramework screenshot excerpts preserve readable task context", TestTaskLogScreenshotContext),
     ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
 };
 
@@ -100,6 +101,39 @@ static async Task TestTaskLogPanel()
     var fallback = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(null));
     if (!ReferenceEquals(progress, await fallback.Prepare(progress, "测试")))
         throw new InvalidOperationException("Unavailable inference lost the original row");
+}
+
+static async Task TestTaskLogScreenshotContext()
+{
+    const string node = "[2026-12-10 15:54:49.279][INF][Px1][Tx2][EventDispatcher.hpp] " +
+        "!!!OnEventNotify!!! [msg=Node.PipelineNode.Starting] [details=";
+    // The archive can end mid-JSON or carry a focus keyed to another callback.
+    var focus = node + "{\"focus\":{\"Node.Recognition.Succeeded\":\"$task.trade.sold_out\"},\"name\":\"TradeSelect\u2026";
+    var labels = LogLabelMap.Build("{}", null,
+        new[] { "{\"task.trade.sold_out\":\"<span>当前货品已售罄，继续尝试下一货品</span>\"}" },
+        new[] { "{\"TradeSelect\":{\"desc\":\"按优先级选择下一件货品\"}}" });
+    Assert(TaskLogPanel.DescribeMaafwScreenshotLine(focus, labels) == "当前货品已售罄，继续尝试下一货品",
+        "A readable focus was lost from an archived excerpt without a task start");
+    Assert(TaskLogPanel.DescribeMaafwScreenshotLine(node + "{\"name\":\"TradeSelect\",\"focus\":null}]", labels) ==
+        "▸ 按优先级选择下一件货品", "A known step without focus was lost");
+    Assert(TaskLogPanel.DescribeMaafwScreenshotLine(node + "{\"name\":\"UnmappedNode\"}]", labels) is null,
+        "An internal node identifier leaked into the screenshot excerpt");
+
+    const string error = "[2026-12-10 15:54:43.502][ERR][Px1][Tx2][ActionHelper.cpp] " +
+        "failed to get target rect for wait_freezes [noti_ctx.name=TradeSelect]";
+    Assert(TaskLogPanel.DescribeMaafwScreenshotLine(error, labels) == "⚠ 等待界面稳定时，未能定位目标区域",
+        "The screenshot trigger was lost or misrepresented as a task failure");
+    Assert(TaskLogPanel.DescribeMaafwScreenshotLine(error.Replace("[ERR]", "[DBG]"), labels) is null,
+        "A debug line should not be displayed as an error");
+
+    var panel = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(0));
+    var notice = new ExternalLogLine
+    {
+        Kind = ExternalLogKind.Notice, Compact = true, Raw = focus,
+        Text = "<span>当前货品已售罄，继续尝试下一货品</span>",
+    };
+    var output = await panel.Prepare(notice, "MaaEnd");
+    Assert(output.Text == "当前货品已售罄，继续尝试下一货品", "The GPU model vetoed the project's task message");
 }
 
 /// <summary>
