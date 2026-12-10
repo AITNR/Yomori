@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Yomori.Models;
 using Yomori.Services;
 
 namespace Yomori.Views;
@@ -138,14 +139,14 @@ public sealed partial class StatsPage
     {
         var local = ExternalLogStore.LocalChannelTag;
         var channels = VM.Config.Rdp.Channels;
-        string TaskChannel(Yomori.Models.TaskConfig task) => !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
+        string TaskChannel(TaskConfig task) => !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
             ? local : ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(channels.FirstOrDefault(channel => channel.Id == task.ChannelId)?.User));
         var scripts = VM.Config.Tasks.Where(task => !string.IsNullOrWhiteSpace(task.ScriptPath))
             .ToLookup(TaskChannel, StringComparer.OrdinalIgnoreCase);
         var sources = StatsSourcePlanner.Plan(VM.Config.Rdp, null).Where(source => source.Kind == StatsSourceKind.Bridge)
             .Select(source => (Channel: ExternalLogStore.SanitizeTag(Path.GetFileName(source.TimelineBridgePath)),
-                source.Label, Directory: source.TimelineBridgePath ?? source.Path))
-            .Prepend((local, StatsSourcePlanner.LocalLabel, AppPaths.LogDir));
+                Label: source.Label, Directory: source.TimelineBridgePath ?? source.Path))
+            .Prepend((Channel: local, Label: StatsSourcePlanner.LocalLabel, Directory: AppPaths.LogDir));
         return sources.DistinctBy(source => source.Channel, StringComparer.OrdinalIgnoreCase)
             .Select(source => new TaskLogArchiveReplay.Source(source.Channel, source.Label,
                 Path.Combine(source.Directory, AgentArtifactSink.ShotDirName), scripts[source.Channel]
