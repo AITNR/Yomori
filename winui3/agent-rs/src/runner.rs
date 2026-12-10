@@ -16,7 +16,8 @@ use crate::stats::StatsRecorder;
 use crate::task::{self, finish_mode, timeout_action, wait_mode, TaskSpec};
 use crate::text::{archive_verbose, should_archive, Level};
 use crate::time;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -202,6 +203,62 @@ struct TrackedProcess {
     /// 归属任务名。P5 的统计与清理报告要按任务归组，这里先登记着。
     #[allow(dead_code)]
     task: String,
+}
+
+struct ScriptGameTracker<'a> {
+    before: &'a HashSet<u32>,
+    launch_time: u64,
+    root: Option<(u32, u32)>,
+    next_scan: Instant,
+    tracked: HashMap<u32, (SnapshotEntry, u8, OwnedHandle)>,
+}
+
+impl<'a> ScriptGameTracker<'a> {
+    fn new(before: &'a HashSet<u32>) -> Self {
+        Self { before, launch_time: 0, root: None, next_scan: Instant::now(), tracked: HashMap::new() }
+    }
+
+    fn mark_launch(&mut self) {
+        self.launch_time = proc::file_time_now();
+    }
+
+    fn begin(&mut self, pid: u32) {
+        if self.before.is_empty() { return; }
+        self.root = crate::wts::current_session_id().map(|session| (pid, session));
+        self.observe(true);
+    }
+
+    fn observe(&mut self, force: bool) {
+        let Some((root, session)) = self.root else { return; };
+        let now = Instant::now();
+        if !force && now < self.next_scan { return; }
+        self.next_scan = now + Duration::from_millis(500);
+        let observed_at = proc::file_time_now();
+        let snapshot = proc::snapshot_processes();
+        for item in &snapshot {
+            if item.parent_pid == root { self.track(item, session, 1, observed_at); }
+        }
+        for item in &snapshot {
+            if item.pid != root && self.tracked.get(&item.parent_pid).is_some_and(|(_, depth, _)| *depth == 1) {
+                self.track(item, session, 2, observed_at);
+            }
+        }
+    }
+
+    fn track(&mut self, item: &SnapshotEntry, session: u32, depth: u8, observed_at: u64) {
+        if self.before.contains(&item.pid) || self.tracked.contains_key(&item.pid) { return; }
+        if let Some(handle) = proc::pin_process(item, session, self.launch_time, observed_at) {
+            self.tracked.insert(item.pid, (item.clone(), depth, handle));
+        }
+    }
+
+    fn targets(&self) -> Vec<SnapshotEntry> {
+        let mut targets: Vec<_> = self.tracked.values()
+            .filter(|(item, _, _)| !is_blocked_candidate(&proc::bare_image_name(&item.name).to_lowercase()))
+            .collect();
+        targets.sort_by_key(|(_, depth, _)| std::cmp::Reverse(*depth));
+        targets.into_iter().map(|(item, _, _)| item.clone()).collect()
+    }
 }
 
 #[derive(Default)]
@@ -815,6 +872,10 @@ impl Runner {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
         let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
         let cancel = AtomicBool::new(false);
+        let close_games = task.close_game_on_script_exit && task.wait_mode == wait_mode::DIRECT_PROCESS;
+        let mut game_tracker = (close_games && task.game_process.trim().is_empty())
+            .then(|| ScriptGameTracker::new(&before));
+        let mut script_exited = false;
         let outcome = std::thread::scope(|scope| {
             let mut worker = None;
             let outcome = self.run_one_task_core(task, index, total, log_token, &mut || {
@@ -823,7 +884,7 @@ impl Runner {
                     let cancel = &cancel;
                     worker = Some(scope.spawn(move || self.run_subtasks(task, start, cancel)));
                 }
-            });
+            }, game_tracker.as_mut(), &mut script_exited);
             self.set_log_shot_process(log_token, None);
             if outcome != RunOutcome::Continue { cancel.store(true, Ordering::Release); }
             if let Some(worker) = worker {
@@ -834,6 +895,9 @@ impl Runner {
             outcome
         });
         self.record_candidates(task, &before);
+        if script_exited && close_games && !self.stop.is_stopped() {
+            self.close_games_after_script_exit(task, game_tracker.as_ref());
+        }
         if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
@@ -900,7 +964,8 @@ impl Runner {
     }
 
     fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>,
-                         started: &mut dyn FnMut()) -> RunOutcome {
+                         started: &mut dyn FnMut(), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
+                         script_exited: &mut bool) -> RunOutcome {
         if task.is_wait() {
             started();
             return self.run_wait_task(task, index, total);
@@ -975,6 +1040,7 @@ impl Runner {
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        if let Some(tracker) = game_tracker.as_deref_mut() { tracker.mark_launch(); }
         let owner = match proc::start_process(&file_name, &arguments, &working_directory) {
             Ok(owner) => owner,
             Err(error) => {
@@ -995,8 +1061,9 @@ impl Runner {
             }
         };
 
-        started();
         let pid = owner.pid();
+        if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
+        started();
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
@@ -1011,7 +1078,7 @@ impl Runner {
 
         let started = self.stop.active_time();
 
-        if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec) {
+        if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut()) {
             if self.stop.is_stopped() {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
@@ -1055,6 +1122,7 @@ impl Runner {
             }
 
             let exit_code = self.poll_tracked(pid);
+            if let Some(tracker) = game_tracker.as_deref_mut() { tracker.observe(exit_code.is_some()); }
             let elapsed = self.stop.elapsed(started);
             let now = elapsed.as_secs_f64();
 
@@ -1116,6 +1184,13 @@ impl Runner {
                 }
                 monitor::MonitorKind::Direct => {
                     if let Some(code) = exit_code {
+                        if task.close_game_on_script_exit {
+                            *script_exited = self.state.lock().unwrap().tracked.iter()
+                                .any(|item| item.pid == pid && item.owner.has_exited());
+                            if !*script_exited {
+                                self.log(&format!("任务「{name}」：无法确认脚本进程已退出，跳过关闭游戏。"));
+                            }
+                        }
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
                         return self.finish_task_with_log(
                             task, pid, &name, index, total, started,
@@ -1200,11 +1275,14 @@ impl Runner {
         name: &str,
         started: Instant,
         monitor_spec: &MonitorSpec,
+        mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
     ) -> bool {
         while self.stop.elapsed(started).as_secs_f64() < LAUNCH_CONFIRM_SECONDS {
             if self.stop.wait_while_paused() {
                 return false;
             }
+
+            if let Some(tracker) = game_tracker.as_deref_mut() { tracker.observe(false); }
 
             if let Some(exit_code) = self.poll_tracked(pid) {
                 self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(exit_code), self.stop.elapsed(started).as_millis() as u64);
@@ -1485,6 +1563,41 @@ impl Runner {
     /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名 → 配置登记的清理名单。
     fn cleanup_for_stop(&self) {
         self.cleanup_for_tasks("停止执行");
+    }
+
+    fn close_games_after_script_exit(&self, task: &TaskSpec, game_tracker: Option<&ScriptGameTracker<'_>>) {
+        let names: HashSet<String> = task::split_text(&task.game_process).iter()
+            .filter_map(|item| std::path::Path::new(item).file_name().and_then(std::ffi::OsStr::to_str))
+            .map(|name| proc::bare_image_name(name).to_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let scope = format!("任务「{}」退出后关闭游戏", task.display_name());
+        if game_tracker.is_none() && names.is_empty() {
+            self.log(&format!("{scope}：未登记游戏进程，已跳过。"));
+            return;
+        }
+        let Some(session) = crate::wts::current_session_id() else {
+            self.log(&format!("{scope}：无法确认当前会话，已跳过。"));
+            return;
+        };
+
+        let mut found = false;
+        let targets = game_tracker.map(ScriptGameTracker::targets).unwrap_or_else(proc::snapshot_processes);
+        for item in targets {
+            if self.stop.is_stopped() { return; }
+            if game_tracker.is_none() && !names.contains(&proc::bare_image_name(&item.name).to_lowercase()) { continue; }
+            match proc::terminate_game(&item, session) {
+                Ok(false) => continue,
+                Ok(true) => self.log(&format!("{scope}：已结束 {}。", item.display())),
+                Err(error) => self.log(&format!("{scope}：未能确认 {} 已结束：{error}", item.display())),
+            }
+            found = true;
+        }
+        if !found {
+            let reason = if game_tracker.is_some() { "未找到可确认属于本次脚本的子进程或孙进程。" }
+                         else { "当前会话没有匹配的游戏进程。" };
+            self.log(&format!("{scope}：{reason}"));
+        }
     }
 
     /// 按"全部任务"的清理名单收尾（对应 C# `CleanupProcessesForTasks`）。
@@ -2190,7 +2303,7 @@ fn is_blocked_candidate(bare_lower: &str) -> bool {
         // 本程序自己
         "yomori", "yomori.agent", "msedgewebview2",
         // 运行时与脚本宿主
-        "cmd", "powershell", "pwsh", "python", "pythonw",
+        "cmd", "powershell", "pwsh", "python", "pythonw", "uv",
         "node", "java", "javaw", "dotnet",
         // 系统服务
         "rtkauduservice64", "searchprotocolhost", "searchfilterhost",

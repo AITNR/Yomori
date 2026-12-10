@@ -8549,6 +8549,13 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
+        if (commandTasks.Any(t => t.CloseGameOnScriptExit && t.WaitMode == WaitModes.DirectProcess) &&
+            (gateway is not AgentSessionGateway gameExitGateway || gameExitGateway.Server.Implementation != "rust" ||
+             !AgentVersionInfo.IsAtLeast(gameExitGateway.Server.AgentVersion, "3.2.2")))
+        {
+            AppendLog($"[通道：{tag}] 脚本退出后关闭游戏需要 Rust 会话代理 3.2.2 或更新版本，请重新部署代理后重新登录目标账户。");
+            foreach (var task in commandTasks) task.CloseGameOnScriptExit = false;
+        }
         if (logErrorScreenshot && (gateway is not AgentSessionGateway agentGateway ||
             agentGateway.Server.Implementation != "rust" ||
             !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.1")))

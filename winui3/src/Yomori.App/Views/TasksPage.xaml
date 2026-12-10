@@ -899,6 +899,13 @@
                                         <ToolTip Content="旧版兼容字段：按进程名 / 窗口标题 / 命令行关键词判断；仅在上选“等目标进程 / 目标窗口 / 命令行匹配进程”时生效。" />
                                     </ToolTipService.ToolTip>
                                 </TextBox>
+                                <StackPanel Spacing="4">
+                                    <ToggleSwitch Header="脚本退出后关闭游戏"
+                                                  IsOn="{Binding CloseGameOnScriptExit, Mode=TwoWay}"
+                                                  OnContent="开启" OffContent="关闭" />
+                                    <TextBlock Text="选择「等启动的进程退出即完成」。游戏进程留空时，自动追踪脚本的子进程和孙进程。脚本退出后，强制结束当前会话中匹配的进程。"
+                                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
                             </StackPanel>
                         </Expander>
 

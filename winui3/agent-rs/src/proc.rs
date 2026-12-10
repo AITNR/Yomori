@@ -8,6 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 const TH32CS_SNAPPROCESS: u32 = 0x00000002;
 const INVALID_HANDLE: isize = -1;
 const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x00100000;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x00000040;
 const SW_SHOWNORMAL: i32 = 1;
@@ -110,6 +113,41 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(handle: isize, exit_code: *mut u32) -> i32;
     fn GetProcessId(handle: isize) -> u32;
+    fn QueryFullProcessImageNameW(handle: isize, flags: u32, path: *mut u16, size: *mut u32) -> i32;
+    fn GetSystemTimePreciseAsFileTime(time: *mut u64);
+    fn GetProcessTimes(handle: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+
+pub fn file_time_now() -> u64 {
+    let mut now = 0;
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    now
+}
+
+/// Keep the identity of a process from the snapshot alive, including its PID after exit.
+pub fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64) -> Option<OwnedHandle> {
+    if crate::wts::process_session_id(item.pid) != Some(session) { return None; }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, item.pid);
+        if handle == 0 { return None; }
+        let owned = OwnedHandle::from_raw_handle(handle as _);
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 ||
+            !(launch_time..=observed_at).contains(&created) ||
+            crate::wts::process_session_id(item.pid) != Some(session) || !matches_image(handle, &item.name)? {
+            return None;
+        }
+        Some(owned)
+    }
+}
+
+fn matches_image(handle: isize, expected: &str) -> Option<bool> {
+    let mut path = [0u16; 32768];
+    let mut size = path.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) } == 0 { return None; }
+    let image = String::from_utf16_lossy(&path[..size as usize]);
+    let name = Path::new(&image).file_name().and_then(OsStr::to_str)?;
+    Some(name.to_lowercase() == expected.to_lowercase())
 }
 
 pub fn snapshot_processes() -> Vec<SnapshotEntry> {
@@ -218,6 +256,41 @@ pub fn is_same_process_alive(pid: u32, image_name: Option<&str>) -> bool {
 }
 
 // ---------------- 终止 ----------------
+
+/// End only the matching process in this session, leaving its children alone.
+pub fn terminate_game(item: &SnapshotEntry, session: u32) -> Result<bool, String> {
+    if item.pid == std::process::id() || crate::wts::process_session_id(item.pid) != Some(session) {
+        return Ok(false);
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, item.pid);
+        if handle == 0 {
+            let error = std::io::Error::last_os_error();
+            if !is_same_process_alive(item.pid, Some(&item.name)) { return Ok(false); }
+            return Err(error.to_string());
+        }
+
+        let result = (|| {
+            let matches = matches_image(handle, &item.name)
+                .ok_or_else(|| std::io::Error::last_os_error().to_string())?;
+            if !matches ||
+                crate::wts::process_session_id(item.pid) != Some(session) {
+                return Ok(false);
+            }
+            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 { return Ok(false); }
+            if TerminateProcess(handle, 1) == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            if WaitForSingleObject(handle, 2000) != WAIT_OBJECT_0 {
+                return Err("已请求结束，尚未确认退出".to_string());
+            }
+            Ok(true)
+        })();
+        CloseHandle(handle);
+        result
+    }
+}
 
 fn alive_targets(targets: &[SnapshotEntry]) -> Vec<SnapshotEntry> {
     targets.iter()
@@ -408,6 +481,14 @@ impl Drop for ProcessOwner {
 }
 
 impl ProcessOwner {
+    pub fn has_exited(&self) -> bool {
+        let handle = match self {
+            ProcessOwner::Child(child) => child.as_raw_handle() as isize,
+            ProcessOwner::Elevated { handle, .. } => *handle,
+        };
+        unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+    }
+
     pub fn pid(&self) -> u32 {
         match self {
             ProcessOwner::Child(child) => child.id(),

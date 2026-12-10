@@ -765,7 +765,11 @@ public sealed class ScriptRunner
         // 放在 wrapper 里而不是 Core 里，是因为 Core 有多条 return 路径（正常完成 /
         // 停止 / 超时 / 失败），只有 finally 能一次盖全。
         var beforePids = CapturePidSnapshot();
+        var closeGames = task.CloseGameOnScriptExit && task.WaitMode == WaitModes.DirectProcess;
+        using var gameTracker = closeGames && KeywordHelper.Normalize(task.GameProcess).Count == 0
+            ? new ScriptGameTracker(beforePids) : null;
         Task? subtasks = null;
+        var scriptExited = false;
         using var subtaskStop = CancellationTokenSource.CreateLinkedTokenSource(_stopCancellation.Token);
         RunOutcome outcome = RunOutcome.StopAll;
         try
@@ -775,7 +779,7 @@ public sealed class ScriptRunner
                 if (!task.HasEnabledSubtasks) return;
                 var clock = Stopwatch.StartNew();
                 subtasks = Task.Run(() => RunSubtasksAsync(task, clock, subtaskStop.Token));
-            });
+            }, gameTracker, out scriptExited);
         }
         finally
         {
@@ -795,6 +799,10 @@ public sealed class ScriptRunner
             {
                 QueueAllTrackedProcessesForDisposeIfFinished();
             }
+        }
+        if (scriptExited && closeGames && !_stopRequested)
+        {
+            CloseGamesAfterScriptExit(task, gameTracker);
         }
         return _stopRequested ? RunOutcome.StopRequested : outcome;
     }
@@ -1135,8 +1143,11 @@ public sealed class ScriptRunner
         return RunOutcome.Continue;
     }
 
-    private RunOutcome RunOneTaskCore(TaskConfig task, int index, int total, Action started)
-    {        // 先按任务类型分流：等待与收尾都不起进程，只有脚本任务走下面那条完整链路。
+    private RunOutcome RunOneTaskCore(TaskConfig task, int index, int total, Action started,
+        ScriptGameTracker? gameTracker, out bool scriptExited)
+    {
+        scriptExited = false;
+        // 先按任务类型分流：等待与收尾都不起进程，只有脚本任务走下面那条完整链路。
         // 判据放在最前面，是为了不让"脚本路径为空"的分支误伤这两类任务。
         if (TaskKinds.IsWait(task.TaskKind))
         {
@@ -1214,6 +1225,7 @@ public sealed class ScriptRunner
         var logTail = StartExternalLogTail(task, workingDirectory);
 
         IMonitoredProcess process;
+        gameTracker?.MarkLaunch();
         try
         {
             process = ProcessLauncher.Start(fileName, arguments, workingDirectory);
@@ -1231,6 +1243,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
+        gameTracker?.Begin(process.Pid);
         started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
@@ -1249,7 +1262,7 @@ public sealed class ScriptRunner
         }
 
         var stopwatch = Stopwatch.StartNew();
-        if (!ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec))
+        if (!ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker))
         {
             // 停止请求把启动确认 / 接力确认打断了 —— 进程很可能还活着（是我们主动放弃等待，
             // 不是它退出了），所以既不解除登记、也不记"启动失败或提前退出"这条异常：
@@ -1334,6 +1347,7 @@ public sealed class ScriptRunner
             }
 
             var exitCode = PollTrackedProcess(process);
+            gameTracker?.Observe(force: exitCode.HasValue);
             var now = stopwatch.Elapsed.TotalSeconds;
 
             // 执行期间持续登记后代（每 DescendantSweepSeconds 一次）。
@@ -1396,6 +1410,7 @@ public sealed class ScriptRunner
             }
             else if (exitCode is not null)
             {
+                scriptExited = true;
                 return FinishWithLog($"正常结束，退出码：{exitCode}");
             }
 
@@ -1457,7 +1472,8 @@ public sealed class ScriptRunner
         IMonitoredProcess process,
         string name,
         Stopwatch stopwatch,
-        MonitorSpec monitorSpec)
+        MonitorSpec monitorSpec,
+        ScriptGameTracker? gameTracker)
     {
         while (stopwatch.Elapsed.TotalSeconds < LaunchConfirmSeconds)
         {
@@ -1468,6 +1484,7 @@ public sealed class ScriptRunner
             }
 
             var exitCode = PollTrackedProcess(process);
+            gameTracker?.Observe();
             if (exitCode is not null)
             {
                 var (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
@@ -1586,6 +1603,131 @@ public sealed class ScriptRunner
     }
 
     // ---------------- 进程清理 ----------------
+
+    private sealed class ScriptGameTracker(HashSet<int> before) : IDisposable
+    {
+        private readonly Dictionary<int, (Process Process, ProcessSnapshotEntry Item, int Depth)> _tracked = new();
+        private int _rootPid;
+        private uint _session;
+        private DateTime _launchTime;
+        private long _nextScan;
+
+        public void MarkLaunch() => _launchTime = DateTime.UtcNow;
+
+        public void Begin(int pid)
+        {
+            if (before.Count == 0 || !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out _session)) return;
+            _rootPid = pid;
+            Observe(force: true);
+        }
+
+        public void Observe(bool force = false)
+        {
+            var now = Environment.TickCount64;
+            if (_rootPid <= 0 || (!force && now < _nextScan)) return;
+            _nextScan = now + 500;
+            var observedAt = DateTime.UtcNow;
+            var snapshot = ProcessHelper.SnapshotProcesses();
+            foreach (var item in snapshot)
+            {
+                if (item.ParentPid == _rootPid) Track(item, 1, observedAt);
+            }
+            foreach (var item in snapshot)
+            {
+                if (_tracked.TryGetValue(item.ParentPid, out var parent) && parent.Depth == 1)
+                    Track(item, 2, observedAt);
+            }
+        }
+
+        private void Track(ProcessSnapshotEntry item, int depth, DateTime observedAt)
+        {
+            if (item.Pid == _rootPid || before.Contains(item.Pid) || _tracked.ContainsKey(item.Pid) ||
+                !NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var session) || session != _session) return;
+
+            Process? process = null;
+            try
+            {
+                process = Process.GetProcessById(item.Pid);
+                // An open handle prevents Windows from recycling the PID, even after a launcher exits.
+                _ = process.SafeHandle;
+                var created = process.StartTime.ToUniversalTime();
+                if (created < _launchTime || created > observedAt || process.SessionId != _session ||
+                    !string.Equals(process.ProcessName, ProcessHelper.BareImageName(item.Name), StringComparison.OrdinalIgnoreCase)) return;
+                _tracked.Add(item.Pid, (process, item, depth));
+                process = null;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            finally { process?.Dispose(); }
+        }
+
+        public IEnumerable<ProcessSnapshotEntry> Targets() => _tracked.Values
+            .Where(entry => !CandidateProcessBlocklist.Contains(entry.Item.Name) &&
+                !CandidateProcessBlocklist.Contains(ProcessHelper.BareImageName(entry.Item.Name)))
+            .OrderByDescending(entry => entry.Depth)
+            .Select(entry => entry.Item);
+
+        public void Dispose()
+        {
+            foreach (var item in _tracked.Values) item.Process.Dispose();
+        }
+    }
+
+    private void CloseGamesAfterScriptExit(TaskConfig task, ScriptGameTracker? gameTracker)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in KeywordHelper.Normalize(task.GameProcess))
+        {
+            var name = ProcessHelper.BareImageName(Path.GetFileName(item));
+            if (name.Length > 0) names.Add(name);
+        }
+
+        var scope = $"任务「{task.DisplayName}」退出后关闭游戏";
+        if (gameTracker is null && names.Count == 0)
+        {
+            Log($"{scope}：未登记游戏进程，已跳过。");
+            return;
+        }
+        if (!NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out var sessionId))
+        {
+            Log($"{scope}：无法确认当前会话，已跳过。");
+            return;
+        }
+
+        var found = false;
+        foreach (var item in gameTracker?.Targets() ?? ProcessHelper.SnapshotProcesses())
+        {
+            if (_stopRequested) return;
+            var name = ProcessHelper.BareImageName(item.Name);
+            if (item.Pid == Environment.ProcessId || (gameTracker is null && !names.Contains(name)) ||
+                !NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var itemSession) || itemSession != sessionId)
+            {
+                continue;
+            }
+
+            found = true;
+            try
+            {
+                using var game = Process.GetProcessById(item.Pid);
+                // Keep the handle open across identity checks and termination.
+                _ = game.SafeHandle;
+                if (game.HasExited || game.SessionId != sessionId ||
+                    !string.Equals(game.ProcessName, name, StringComparison.OrdinalIgnoreCase)) continue;
+                game.Kill();
+                Log(game.WaitForExit(2000)
+                    ? $"{scope}：已结束 {item.Name}（PID {item.Pid}）。"
+                    : $"{scope}：已请求结束 {item.Name}（PID {item.Pid}），尚未确认退出。");
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                if (ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
+                    Log($"{scope}：未能结束 {item.Name}（PID {item.Pid}）：{ex.Message}");
+            }
+        }
+
+        if (!found) Log(gameTracker is null
+            ? $"{scope}：当前会话没有匹配的游戏进程。"
+            : $"{scope}：未找到可确认属于本次脚本的子进程或孙进程。");
+    }
 
     private void CleanupProcessesForTasks(
         List<TaskConfig> tasks,

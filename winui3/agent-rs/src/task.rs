@@ -255,6 +255,8 @@ pub struct TaskSpec {
     pub main_process: String,
     #[serde(default)]
     pub game_process: String,
+    #[serde(default)]
+    pub close_game_on_script_exit: bool,
 
     // 外部日志（P3 的 logtail 用它；字段全有默认值，老配置缺键 = 功能关闭）
     #[serde(default)]

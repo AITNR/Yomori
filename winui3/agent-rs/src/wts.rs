@@ -27,11 +27,15 @@ unsafe extern "system" {
 /// 当前进程所在会话号。失败返回 `None` —— 调用方要写明"找不到会话，跳过"，
 /// 不能拿 0 或 -1 去调 WTS（0 是"服务会话"，那会去断别人的台）。
 pub fn current_session_id() -> Option<u32> {
+    process_session_id(current_process_id())
+}
+
+pub fn process_session_id(pid: u32) -> Option<u32> {
     unsafe {
         let mut session_id: u32 = 0;
         // 非管理员查 SYSTEM 进程时这个函数会返回 FALSE 且**不写 out 参数**，
         // 所以必须判返回值，不能只看 session_id 是不是 0。
-        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) == 0 {
+        if ProcessIdToSessionId(pid, &mut session_id) == 0 {
             return None;
         }
         Some(session_id)
