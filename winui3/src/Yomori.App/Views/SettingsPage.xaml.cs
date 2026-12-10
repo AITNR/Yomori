@@ -1930,6 +1930,10 @@ public sealed partial class SettingsPage : Page
         }
 
         VM.RdpSettings.ClientMode = item.Key;
+        if (!ClientModes.UsesMstscax(item.Key))
+        {
+            VM.CloseIdleMstscaxChannels();
+        }
         SyncDecodeCardVisibility();
         VM.SaveConfig();
         VM.AppendLog($"[设置] 连接方式已切换为「{ClientModes.Label(item.Key)}」（对之后建立的连接生效）。");

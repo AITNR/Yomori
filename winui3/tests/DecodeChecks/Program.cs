@@ -16,6 +16,7 @@ var tests = new (string Name, Action Run)[]
     ("frame phase stats aggregate windows and stay allocation-free", TestFramePhaseStats),
     ("mapped frame copy status preserves safe fallback semantics", TestMappedFrameCopyStatus),
     ("dirty frame ABI layout and constants", TestDirtyFrameAbi),
+    ("dirty copy resize recovery classification", TestDirtyResizeRecovery),
 };
 
 var failures = new List<string>();
@@ -139,6 +140,30 @@ static void TestDirtyFrameAbi()
     Equal(0u, RdpNativeInterop.DirtyKindEmpty, "dirty empty kind");
     Equal(1u, RdpNativeInterop.DirtyKindBoxes, "dirty boxes kind");
     Equal(2u, RdpNativeInterop.DirtyKindFull, "dirty full kind");
+}
+
+static void TestDirtyResizeRecovery()
+{
+    var grown = new RdpNativeInterop.YcnDirtyFrameInfo
+    {
+        ApiVersion = 1,
+        Token = 42,
+        Width = 2560,
+        Height = 1440,
+        Stride = 2560 * 4,
+    };
+    Assert(RdpEmbeddedClient.ShouldResizeDirtyTarget(-2, in grown, 42, 1920, 1080), "-2 with larger dims should resize instead of permanent fallback");
+    Assert(RdpEmbeddedClient.ShouldResizeDirtyTarget(-1, in grown, 42, 1920, 1080), "-1 (stride too narrow) with larger dims should resize instead of permanent fallback");
+    Assert(!RdpEmbeddedClient.ShouldResizeDirtyTarget(-2, in grown, 99, 1920, 1080), "mismatched token must not trigger resize");
+    Assert(!RdpEmbeddedClient.ShouldResizeDirtyTarget(-1, in grown, 42, 2560, 1440), "same dimensions on -1 must fall back rather than resize-loop");
+    Assert(!RdpEmbeddedClient.ShouldResizeDirtyTarget(-8, in grown, 42, 1920, 1080), "-8 is transient NoFrame, not resize");
+
+    // 复制与 ACK 之间收到原生刷新/尺寸重置时返回 -22 (YCN_ERR_DIRTY_STALE_SEQ)，必须视为可恢复。
+    Equal(RdpEmbeddedClient.RdpDirtyAckOutcome.Ok, RdpEmbeddedClient.ClassifyDirtyAckResult(0), "ack 0 is Ok");
+    Equal(RdpEmbeddedClient.RdpDirtyAckOutcome.StaleSequence, RdpEmbeddedClient.ClassifyDirtyAckResult(RdpNativeInterop.ErrDirtyStaleSeq), "-22 stale seq is recoverable");
+    Equal(RdpEmbeddedClient.RdpDirtyAckOutcome.Fatal, RdpEmbeddedClient.ClassifyDirtyAckResult(RdpNativeInterop.ErrDirtyNotAttached), "-20 not attached is fatal");
+    Equal(RdpEmbeddedClient.RdpDirtyAckOutcome.Fatal, RdpEmbeddedClient.ClassifyDirtyAckResult(RdpNativeInterop.ErrDirtyStaleToken), "-21 stale token is fatal");
+    Equal(RdpEmbeddedClient.RdpDirtyAckOutcome.Fatal, RdpEmbeddedClient.ClassifyDirtyAckResult(-1), "-1 generic error is fatal");
 }
 static void TestMappedFrameCopyStatus()
 {

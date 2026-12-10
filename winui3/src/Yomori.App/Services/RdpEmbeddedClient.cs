@@ -525,20 +525,42 @@ namespace Yomori.Services
             return rc;
         }
 
-        internal bool AckDirtyFrame(ulong token, ulong sequence)
+        internal enum RdpDirtyAckOutcome
         {
-            if (token == 0) { _dirtyStats.RecordAck(false); return false; }
-            if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return false; }
+            Ok,
+            StaleSequence,
+            Fatal,
+        }
+
+        /// <summary>
+        /// 分类原生 <c>ycn_rdp_dirty_ack</c> 返回码：
+        /// <list type="bullet">
+        /// <item><c>0</c>：确认成功；</item>
+        /// <item><c>-22 (YCN_ERR_DIRTY_STALE_SEQ)</c>：复制与 ACK 之间发生原生刷新/尺寸重置，令牌仍有效，等待下一份 FULL 快照即可恢复；</item>
+        /// <item>其余错误码（如 <c>-20</c> 未附着、<c>-21</c> 令牌过期）：不可恢复，应降级全帧。</item>
+        /// </list>
+        /// </summary>
+        internal static RdpDirtyAckOutcome ClassifyDirtyAckResult(int rc) => rc switch
+        {
+            0 => RdpDirtyAckOutcome.Ok,
+            RdpNativeInterop.ErrDirtyStaleSeq => RdpDirtyAckOutcome.StaleSequence,
+            _ => RdpDirtyAckOutcome.Fatal,
+        };
+
+        internal int AckDirtyFrame(ulong token, ulong sequence)
+        {
+            if (token == 0) { _dirtyStats.RecordAck(false); return -1; }
+            if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return -1; }
             try
             {
-                var ok = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence) == 0;
-                _dirtyStats.RecordAck(ok);
-                return ok;
+                var rc = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence);
+                _dirtyStats.RecordAck(rc == 0);
+                return rc;
             }
             catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException)
             {
                 _dirtyStats.RecordAck(false);
-                return false;
+                return -1;
             }
         }
         internal bool SupportsMappedFrameCopy => RdpNativeInterop.SupportsMappedFrameCopy;
@@ -606,6 +628,25 @@ namespace Yomori.Services
             -4 or -8 => RdpMappedFrameCopyResult.NoFrame,
             _ => RdpMappedFrameCopyResult.Error,
         };
+
+        /// <summary>
+        /// 判定脏矩形复制返回码是否属于可恢复的远端分辨率放大：
+        /// 原生 <c>ycn_rdp_copy_pending_dirty</c> 在检查行距（-1）与容量（-2）之前已将新尺寸写入
+        /// <paramref name="info"/>，当尺寸确实变化且 token 匹配时应先重建交换链与 staging，
+        /// 下拍继续走脏矩形路径而非永久降级全帧。
+        /// </summary>
+        internal static bool ShouldResizeDirtyTarget(
+            int rc,
+            in RdpNativeInterop.YcnDirtyFrameInfo info,
+            ulong expectedToken,
+            uint currentWidth,
+            uint currentHeight) =>
+            rc is -2 or -1
+            && info.ApiVersion == 1
+            && info.Token == expectedToken
+            && info.Width > 0
+            && info.Height > 0
+            && (info.Width != currentWidth || info.Height != currentHeight);
 
         /// <summary>
         /// GFX 图形管线状态（诊断）：

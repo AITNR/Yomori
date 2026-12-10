@@ -5083,6 +5083,13 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        if (!UsesMstscaxMode && _channelMstscax.ContainsKey(channelId))
+        {
+            // 已切换到非 mstscax 连接方式：先彻底收掉该通道残留的 mstscax-host 子进程，
+            // 避免旧宿主被新会话顶掉后仍长期驻留后台。
+            CloseMstscaxChannel(channelId);
+        }
+
         if (!IsEmbeddedMode && !UsesMstscaxMode)
         {
             // 用 Now 版：单会话策略已经在外面问过了，别再弹第二次。
@@ -6083,6 +6090,19 @@ public sealed partial class MainViewModel : ObservableObject
         DisposeCaptureSession(key);
         surface.CloseSession(AppendLog);
         RequestSurfaceRefresh();
+    }
+
+    /// <summary>回收所有已断开或失效的 mstscax 宿主进程（切换离开 mstscax 模式时调用，不打断仍在线的通道）。</summary>
+    public void CloseIdleMstscaxChannels()
+    {
+        foreach (var pair in _channelMstscax.ToArray())
+        {
+            var state = pair.Value.State;
+            if (state is MstscaxSurfaceState.Idle or MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
+            {
+                CloseMstscaxChannel(pair.Key);
+            }
+        }
     }
 
 

@@ -1071,8 +1071,8 @@ namespace Yomori.Views
                     if (_renderer is { Initialized: true } dirtyRenderer && dirtyRenderer.AttachDirtyClient(client))
                     {
                         var dirtyStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                        var dirtyOk = dirtyRenderer.TryPresentDirty(client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks);
-                        if (dirtyOk)
+                        var dirtyResult = dirtyRenderer.TryPresentDirty(client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks);
+                        if (dirtyResult == RdpDirtyPresentResult.Presented)
                         {
                             _phaseStats.RecordGrab(dirtyCopyTicks, dw, dh, ds);
                             _phaseStats.RecordD3D(dirtyPresentTicks, dw, dh, ds, uploaded: true);
@@ -1082,9 +1082,14 @@ namespace Yomori.Views
                             ClearEndingOverlay();
                             return;
                         }
+                        if (dirtyResult == RdpDirtyPresentResult.NoFrame)
+                        {
+                            MarkFrameUnavailable();
+                            return;
+                        }
 
                         DiagnosticLog?.Invoke($"[embed] dirty D3D path unavailable, falling back to full frame: {dirtyRenderer.LastError}");
-                        dirtyRenderer.DetachDirtyClient(client);
+                        dirtyRenderer.DetachDirtyClient(client, disableRetry: true);
                     }
                 }
                 var directCopy = !_d3dFailed

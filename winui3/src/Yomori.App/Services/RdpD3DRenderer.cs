@@ -45,6 +45,15 @@ namespace Yomori.Services
         FatalFailure,
     }
 
+    internal enum RdpDirtyPresentResult
+    {
+        Presented,
+        /// <summary>瞬态无帧（-4/-8）或刚完成分辨率重建：跳过本拍并保持脏矩形路径附着。</summary>
+        NoFrame,
+        /// <summary>脏矩形路径不可用：解绑脏矩形路径并回退整帧 D3D 上传（不关闭 D3D）。</summary>
+        Fallback,
+    }
+
     internal sealed class RdpD3DRenderer : IDisposable
     {
         /// <summary>
@@ -814,29 +823,29 @@ namespace Yomori.Services
             }
         }
 
-        internal void DetachDirtyClient(RdpEmbeddedClient client)
+        internal void DetachDirtyClient(RdpEmbeddedClient client, bool disableRetry = false)
         {
             lock (_gate)
             {
                 if (_dirtyAttached) client.DetachDirtyRenderer(_dirtyToken);
                 _dirtyAttached = false;
-                _dirtyAttachAttempted = false;
+                _dirtyAttachAttempted = disableRetry;
                 _dirtyToken = 0;
             }
         }
 
-        internal bool TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        internal RdpDirtyPresentResult TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
         {
             lock (_gate) return TryPresentDirtyLocked(client, out width, out height, out stride, out copyTicks, out presentTicks);
         }
 
-        private bool TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        private RdpDirtyPresentResult TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
         {
             width = height = stride = 0; copyTicks = presentTicks = 0;
-            if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null) return false;
+            if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null) return RdpDirtyPresentResult.Fallback;
             EnsureStagingLocked();
             EnsureFrameTextureLocked();
-            if (_frameTexture is null || _staging is null) return false;
+            if (_frameTexture is null || _staging is null) return RdpDirtyPresentResult.Fallback;
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             var mapped = false;
             try
@@ -848,11 +857,23 @@ namespace Yomori.Services
                 var dirtyRects = _dirtyRects ??= new RdpNativeInterop.YcnDirtyRect[2048];
                 var rc = client.CopyPendingDirty(_dirtyToken, map.DataPointer, (uint)capacity64, (uint)map.RowPitch, out var info, dirtyRects);
                 copyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
-                if (rc != 0) { LastError = $"dirty copy failed: {rc}"; _frameTextureValid = false; return false; }
+                // 原生 -4/-8 属于连接初期尚未出帧或会话未就绪：只跳过本拍，不拆绑脏矩形路径、不刷降级日志。
+                if (rc is -4 or -8) return RdpDirtyPresentResult.NoFrame;
+                // 原生 -2 (容量不足) / -1 (行距不足) 在远端分辨率放大时发生，且原生层已填好 out_info 新尺寸：
+                // 先重建交换链与 staging，返回 NoFrame 让下一拍按新缓冲继续走脏矩形路径，避免永久降级全帧。
+                if (RdpEmbeddedClient.ShouldResizeDirtyTarget(rc, in info, _dirtyToken, _remoteWidth, _remoteHeight))
+                {
+                    _context.Unmap(_staging, 0);
+                    mapped = false;
+                    if (!ResizeRemoteLocked(info.Width, info.Height)) throw new InvalidOperationException("dirty resize failed");
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.NoFrame;
+                }
+                if (rc != 0) { LastError = $"dirty copy failed: {rc}"; _frameTextureValid = false; return RdpDirtyPresentResult.Fallback; }
                 width = info.Width; height = info.Height; stride = info.Stride;
-                if (info.ApiVersion != 1 || info.Token != _dirtyToken || info.RectCount > dirtyRects.Length || width == 0 || height == 0) { LastError = "invalid dirty frame info"; _frameTextureValid = false; return false; }
-                if (width != _remoteWidth || height != _remoteHeight) { _context.Unmap(_staging, 0); mapped = false; if (!ResizeRemoteLocked(width,height)) throw new InvalidOperationException("dirty resize failed"); _frameTextureValid=false; return false; }
-                if (info.Kind == RdpNativeInterop.DirtyKindEmpty) { _context.Unmap(_staging,0); mapped=false; return true; }
+                if (info.ApiVersion != 1 || info.Token != _dirtyToken || info.RectCount > dirtyRects.Length || width == 0 || height == 0) { LastError = "invalid dirty frame info"; _frameTextureValid = false; return RdpDirtyPresentResult.Fallback; }
+                if (width != _remoteWidth || height != _remoteHeight) { _context.Unmap(_staging, 0); mapped = false; if (!ResizeRemoteLocked(width,height)) throw new InvalidOperationException("dirty resize failed"); _frameTextureValid=false; return RdpDirtyPresentResult.NoFrame; }
+                if (info.Kind == RdpNativeInterop.DirtyKindEmpty) { _context.Unmap(_staging,0); mapped=false; return RdpDirtyPresentResult.Presented; }
                 _context.Unmap(_staging,0); mapped=false;
                 if (info.Kind == RdpNativeInterop.DirtyKindFull)
                 {
@@ -864,7 +885,7 @@ namespace Yomori.Services
                 else if (!_frameTextureValid)
                 {
                     LastError = "dirty D3D texture invalid without FULL snapshot";
-                    return false;
+                    return RdpDirtyPresentResult.Fallback;
                 }
                 else if (info.Kind == RdpNativeInterop.DirtyKindBoxes)
                 {
@@ -878,14 +899,30 @@ namespace Yomori.Services
 
                     }
                 }
-                else { LastError="unknown dirty frame kind"; _frameTextureValid=false; return false; }
+                else { LastError="unknown dirty frame kind"; _frameTextureValid=false; return RdpDirtyPresentResult.Fallback; }
                 _context.CopyResource(_backBuffer,_frameTexture);
                 var presentResult = _swapChain!.Present(0, 0);
-                if (presentResult.Failure) { LastError = $"dirty Present failed: {presentResult.Code}"; _frameTextureValid = false; return false; }
-                if (client.AckDirtyFrame(_dirtyToken,info.Seq)) { presentTicks=System.Diagnostics.Stopwatch.GetTimestamp()-start; return true; }
-                LastError="dirty frame ack rejected"; _frameTextureValid=false; return false;
+                if (presentResult.Failure) { LastError = $"dirty Present failed: {presentResult.Code}"; _frameTextureValid = false; return RdpDirtyPresentResult.Fallback; }
+                var ackRc = client.AckDirtyFrame(_dirtyToken, info.Seq);
+                var ackOutcome = RdpEmbeddedClient.ClassifyDirtyAckResult(ackRc);
+                if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.Ok)
+                {
+                    presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                    return RdpDirtyPresentResult.Presented;
+                }
+                if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.StaleSequence)
+                {
+                    // 复制与 ACK 之间发生原生刷新/尺寸重置时，令牌仍有效但未确认批次已被原生丢弃并切为 FULL。
+                    // 本帧已成功 Present，将持久纹理标为失效并等待下一拍 FULL 快照，不永久降级全帧。
+                    _frameTextureValid = false;
+                    presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                    return RdpDirtyPresentResult.Presented;
+                }
+                LastError = $"dirty frame ack rejected: {ackRc}";
+                _frameTextureValid = false;
+                return RdpDirtyPresentResult.Fallback;
             }
-            catch(Exception ex) { LastError="dirty D3D failure: "+ex.Message; _frameTextureValid=false; return false; }
+            catch(Exception ex) { LastError="dirty D3D failure: "+ex.Message; _frameTextureValid=false; return RdpDirtyPresentResult.Fallback; }
             finally { if(mapped) { try{_context.Unmap(_staging,0);}catch(Exception ex){LastError="Unmap: "+ex.Message;} } }
         }
 

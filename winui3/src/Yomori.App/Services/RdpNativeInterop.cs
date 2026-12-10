@@ -196,6 +196,9 @@ namespace Yomori.Services
         internal const uint DirtyKindEmpty = 0;
         internal const uint DirtyKindBoxes = 1;
         internal const uint DirtyKindFull = 2;
+        internal const int ErrDirtyNotAttached = -20;
+        internal const int ErrDirtyStaleToken = -21;
+        internal const int ErrDirtyStaleSeq = -22;
         private const uint DirtyApiVersion = 1;
         private static readonly object s_dirtyProbeGate = new();
         private static bool s_dirtyProbeDone;
