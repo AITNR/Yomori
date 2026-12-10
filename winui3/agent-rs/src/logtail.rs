@@ -63,6 +63,7 @@ pub struct Line {
     pub level: Level,
     pub keyword_hit: bool,
     pub fresh: bool,
+    pub raw_error: bool,
 }
 
 pub struct TailConfig {
@@ -670,7 +671,8 @@ fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>,
     let level = text::classify(&text);
     let keyword_hit = text::matches_keyword(&text, ctx.keywords);
     let fresh = ctx.error_watch_start.is_some() && line_start >= cursor.error_baseline;
-    result.push(Line { text, level, keyword_hit, fresh });
+    let raw_error = fresh && text::is_screenshot_error(raw);
+    result.push(Line { text, level, keyword_hit, fresh, raw_error });
 }
 
 // ---------------- 编码 ----------------
@@ -900,17 +902,17 @@ mod tests {
             append("[ERROR] 历史续行\n");
             let lines = tail.poll();
             assert!(follow_tail || lines.iter().any(|line| line.text.contains("历史错误")));
-            assert!(lines.iter().all(|line| !line.fresh));
+            assert!(lines.iter().all(|line| !line.fresh && !line.raw_error));
             append("[ERROR] 本轮半行");
             assert!(tail.poll().iter().all(|line| !line.fresh));
             append("\n");
-            assert_eq!(tail.poll().iter().filter(|line| line.fresh).count(), 1);
+            assert_eq!(tail.poll().iter().filter(|line| line.fresh && line.raw_error).count(), 1);
             std::fs::write(&path, "[ERR] 轮转\n").unwrap();
-            assert_eq!(tail.poll().iter().filter(|line| line.fresh).count(), 1);
+            assert_eq!(tail.poll().iter().filter(|line| line.fresh && line.raw_error).count(), 1);
             append("[ERROR] 收尾");
             let lines = tail.drain();
             assert!(lines.iter().any(|line| line.text.contains("收尾")));
-            assert!(lines.iter().all(|line| !line.fresh));
+            assert!(lines.iter().all(|line| !line.fresh && !line.raw_error));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

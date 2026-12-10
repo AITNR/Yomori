@@ -6,23 +6,24 @@ namespace Yomori.Services;
 internal static class RuntimeStatsScreenshots
 {
     private static readonly Regex LocalName = new(
-        @"^\d{4}-\d{2}-\d{2}(?:\(\d+\))?_(?<time>\d{6}(?:\d{3})?)_(?<task>.+)_(?<id>[0-9a-f]{12})_log_error$",
+        @"^\d{4}-\d{2}-\d{2}(?:\(\d+\))?_(?<time>\d{6}(?:\d{3})?)_(?<task>.+?)(?:_(?<id>[0-9a-f]{12})_(?<origin>model_|raw_)?log_error|_timeout_(?<stage>before_kill|after_kill))$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static readonly Regex BridgeName = new(
-        @"^(?<command>[0-9a-f]{12})_(?<task>.+?)_(?<id>\d+_(?<nanos>[0-9a-f]+)|[0-9a-f]{12})_log_error$",
+        @"^(?<command>[0-9a-f]{12})_(?<task>.+?)(?:_(?<id>\d+_(?<nanos>[0-9a-f]+)|[0-9a-f]{12})_log_error|_(?<stage>before_kill|after_kill))$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     internal sealed record Context(TaskLogFindings.Finding Finding, RuntimeStatsRun? Run);
-    private sealed record Shot(string Path, string Id, string Task, DateTime Time, string ArchiveId);
+    internal sealed record LegacyPoint(string Task, RuntimeStatsRun? Run, RuntimeStatsError Error);
+    internal sealed record Shot(string Path, string Id, string Task, DateTime Time, string ArchiveId, string Stage, bool Model, bool Raw);
 
-    internal static string?[] Attach(IReadOnlyList<Context> points, string directory, bool bridge)
+    internal static string?[] Attach(IReadOnlyList<Context> points, IReadOnlyList<Shot> shots, bool bridge)
     {
         var output = new string?[points.Count];
         if (points.Count == 0) return output;
-        var shots = Read(directory, bridge);
-        var byId = shots.ToLookup(shot => shot.Id, StringComparer.OrdinalIgnoreCase);
-        var byTask = shots.ToLookup(shot => shot.Task, StringComparer.OrdinalIgnoreCase);
+        var logShots = shots.Where(shot => shot.Stage.Length == 0);
+        var byId = logShots.ToLookup(shot => shot.Id, StringComparer.OrdinalIgnoreCase);
+        var byTask = logShots.Where(shot => !shot.Model && !shot.Raw).ToLookup(shot => shot.Task, StringComparer.OrdinalIgnoreCase);
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var indexed = points.Select((point, index) => (Point: point, Index: index)).ToArray();
         foreach (var (point, index) in indexed.Where(item => item.Point.Finding.CaptureId.Length > 0))
@@ -47,12 +48,70 @@ internal static class RuntimeStatsScreenshots
         (!bridge || shot.ArchiveId == run.ArchiveId) && shot.Time >= run.StartedAt &&
         shot.Time < run.CompletedAt.AddSeconds(1) && (shot.Time - point.Finding.Time).Duration() <= TimeSpan.FromSeconds(3);
 
-    private static List<Shot> Read(string directory, bool bridge)
+    internal static IEnumerable<LegacyPoint> LegacyPoints(IReadOnlyList<Shot> shots, IEnumerable<RuntimeStatsRun> sourceRuns,
+        string channel, DateTime day)
+    {
+        var bridge = channel != ExternalLogStore.LocalChannelTag;
+        var end = day.AddDays(1);
+        var runs = sourceRuns.Where(run => run.Channel.Equals(channel, StringComparison.OrdinalIgnoreCase) &&
+            run.StartedAt < end && run.CompletedAt.AddSeconds(5) >= day).ToArray();
+        var byTask = runs.ToLookup(run => SafeTaskName(run.TaskName, bridge), StringComparer.OrdinalIgnoreCase);
+        var timeouts = new Dictionary<RuntimeStatsRun, Shot>(ReferenceEqualityComparer.Instance);
+        var pendingTimeouts = new Dictionary<string, Shot>(StringComparer.OrdinalIgnoreCase);
+        foreach (var shot in shots)
+        {
+            if (shot.Model || shot.Time < day.AddSeconds(-5) || shot.Time >= end.AddSeconds(5)) continue;
+            var timeout = shot.Stage.Length > 0;
+            var candidates = byTask[shot.Task].Where(run => (!bridge || run.ArchiveId == shot.ArchiveId) &&
+                shot.Time >= run.StartedAt && shot.Time < run.CompletedAt.AddSeconds(timeout ? 5 : 1) &&
+                (!timeout || IsTimeout(run))).Take(2).ToArray();
+            var run = candidates.Length == 1 ? candidates[0] : null;
+            if (!timeout)
+            {
+                if (shot.Time.Date != day) continue;
+                yield return new LegacyPoint(run?.TaskName ?? shot.Task, run,
+                    CreateError(shot.Time, "日志报错", shot.Path, "shot:" + shot.Path));
+                continue;
+            }
+            if (run is not null)
+            {
+                if (shot.Stage == "before_kill" || !timeouts.ContainsKey(run)) timeouts[run] = shot;
+            }
+            else
+            {
+                if (shot.Time.Date != day) continue;
+                var key = shot.Path[..^(shot.Stage.Length + ".png".Length)];
+                if (shot.Stage == "before_kill" || !pendingTimeouts.ContainsKey(key)) pendingTimeouts[key] = shot;
+            }
+        }
+        foreach (var shot in pendingTimeouts.Values)
+            yield return new LegacyPoint(shot.Task, null, CreateError(shot.Time, "执行超时", shot.Path, "shot:" + shot.Path));
+
+        foreach (var run in runs)
+        {
+            var timeout = IsTimeout(run);
+            var shot = timeout ? timeouts.GetValueOrDefault(run) : null;
+            if ((shot?.Time ?? run.CompletedAt).Date != day) continue;
+            if (!timeout && !run.Status.Contains("失败", StringComparison.Ordinal) &&
+                !run.Status.Contains("异常", StringComparison.Ordinal)) continue;
+            yield return new LegacyPoint(run.TaskName, run, CreateError(shot?.Time ?? run.CompletedAt,
+                timeout ? "执行超时" : run.Status, shot?.Path, $"run:{channel}|{run.ArchiveId}|{run.TaskName}|{run.CompletedAt.Ticks}"));
+        }
+
+        RuntimeStatsError CreateError(DateTime time, string label, string? path, string id) => new(time, label, path)
+        {
+            Channel = channel, AnalysisId = id,
+        };
+    }
+
+    private static bool IsTimeout(RuntimeStatsRun run) => run.Status.StartsWith("超时", StringComparison.Ordinal);
+
+    internal static List<Shot> Read(string directory, bool bridge)
     {
         var shots = new List<Shot>();
         try
         {
-            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*_log_error.png"))
+            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.png"))
             {
                 var match = (bridge ? BridgeName : LocalName).Match(Path.GetFileNameWithoutExtension(file.Name));
                 if (!match.Success) continue;
@@ -73,7 +132,11 @@ internal static class RuntimeStatsScreenshots
                     time = TaskLogFindings.LogTime(time, clock.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
                     time = time.AddMilliseconds(clock.Millisecond);
                 }
-                shots.Add(new Shot(file.FullName, match.Groups["id"].Value, match.Groups["task"].Value, time, archive));
+                var id = match.Groups["id"].Value;
+                var origin = match.Groups["origin"].Value;
+                var model = origin == "model_" || bridge && id.Length == 12 && !match.Groups["nanos"].Success;
+                var raw = origin == "raw_" || match.Groups["nanos"].Success;
+                shots.Add(new Shot(file.FullName, id, match.Groups["task"].Value, time, archive, match.Groups["stage"].Value, model, raw));
             }
         }
         catch (IOException) { }

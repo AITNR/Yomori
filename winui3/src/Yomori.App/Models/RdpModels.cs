@@ -1317,6 +1317,7 @@ public sealed class RdpLiveLog
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
     internal bool AnalysisComplete { get; set; }
     internal ulong CaptureTail { get; set; }
+    internal string RawCaptureId { get; set; } = string.Empty;
     public string CommandId { get; set; } = string.Empty;
     public long Seq { get; set; }
     public string Time { get; set; } = DateTime.Now.ToString("HH:mm:ss");

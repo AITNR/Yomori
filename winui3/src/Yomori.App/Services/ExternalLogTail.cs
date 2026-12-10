@@ -49,6 +49,7 @@ public sealed class ExternalLogTail : IDisposable
     private readonly string _encodingMode;
     private readonly Dictionary<string, Cursor> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly long _errorWatchStart;
+    internal string RawErrorCaptureId { get; private set; } = string.Empty;
     internal string? ModelTaskName { get; init; }
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxReadBytesPerPoll = 256 * 1024;
@@ -223,6 +224,7 @@ public sealed class ExternalLogTail : IDisposable
     {
         lock (_sync)
         {
+            RawErrorCaptureId = string.Empty;
             var result = new List<ExternalLogLine>();
             var queued = 0;
             if (_disposed) { return result; }
@@ -273,7 +275,11 @@ public sealed class ExternalLogTail : IDisposable
                 }
             }
             catch (Exception ex) { SetError(ex); }
-            if (final) foreach (var line in result) line.CanCaptureError = false;
+            if (final)
+            {
+                RawErrorCaptureId = string.Empty;
+                foreach (var line in result) line.CanCaptureError = false;
+            }
             // If a file read failed after yielding lines, return those lines in order.
             for (; queued < result.Count; queued++) _panelQueue.Add(false, result[queued], Task.FromResult(result[queued]));
             result.Clear();
@@ -652,6 +658,10 @@ public sealed class ExternalLogTail : IDisposable
         }
 
         var raw = text.TrimEnd('\r');
+        var fresh = _errorWatchStart != 0 && (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline;
+        var captureId = fresh && RawErrorCaptureId.Length == 0 && ExternalLogFilter.IsScreenshotError(raw)
+            ? Guid.NewGuid().ToString("N")[..12] : string.Empty;
+        if (captureId.Length > 0) RawErrorCaptureId = captureId;
         var line = ExternalLogFilter.Parse(raw, keywords, wasTruncated);
         if (line.Text.Length == 0) { return; }
 
@@ -659,7 +669,10 @@ public sealed class ExternalLogTail : IDisposable
         var first = result.Count;
         _pipeline.Append(line, raw, keywords, result);
         for (var index = first; index < result.Count; index++)
-            result[index].CanCaptureError = _errorWatchStart != 0 && (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline;
+        {
+            result[index].CanCaptureError = fresh;
+            result[index].ErrorCaptureId = captureId;
+        }
     }
 
     /// <summary>

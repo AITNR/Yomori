@@ -171,6 +171,7 @@ public sealed class AgentLogProjector
             AnalysisErrors = line.AnalysisErrors,
             AnalysisComplete = line.AnalysisComplete,
             CaptureTail = template?.CaptureTail ?? 0,
+            RawCaptureId = template?.RawCaptureId ?? string.Empty,
             Level = line.Level.ToString().ToLowerInvariant(),
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。

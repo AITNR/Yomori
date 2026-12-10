@@ -239,9 +239,8 @@ cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
 # 3) 打包 + 自检（缺 .pri / XBF / FreeRDP 运行库 / 代理载荷 / 第三方许可声明会直接报错退出）
 #    这一步还会生成 THIRD-PARTY-NOTICES.txt：原生组件的许可证原文取自 vcpkg
 #    （默认 <仓库>/../_tools/vcpkg，CI 里用 --vcpkg-inst 指到 .vcpkg/installed/x64-windows）
-#    CI 按 winui3/tools/task_log_model_manifest.json 获取并验证模型载荷。
 python winui3/tools/package_release.py --build-dir ci-build --publish-dir ci-publish \
-  --agent-rust-dir winui3/agent-rs/target/release --task-log-model ci-assets/task-log-model.zip \
+  --agent-rust-dir winui3/agent-rs/target/release \
   --assets assets --out dist --name Yomori-winui3-2.1.0-x64 --version 2.1.0
 
 # 4) 编安装程序 —— 先把编译器目录复制一份，改掉模板清单再编（Program Files 里的别动）

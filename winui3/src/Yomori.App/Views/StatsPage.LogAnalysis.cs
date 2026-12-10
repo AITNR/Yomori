@@ -13,6 +13,8 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage
 {
+    private TimelineEvent[] _legacyEvents = Array.Empty<TimelineEvent>();
+    private bool _modelFindingsEnabled;
     private TimelineEvent[] _analysisEvents = Array.Empty<TimelineEvent>();
     private DateTime _analysisDay;
     private DateTime _analysisRetryAt;
@@ -26,7 +28,10 @@ public sealed partial class StatsPage
         TaskLogFindings.NewFinding += OnLiveFinding;
         _analysisTimer = DispatcherQueue.CreateTimer();
         _analysisTimer.Interval = TimeSpan.FromSeconds(5);
-        _analysisTimer.Tick += (_, _) => RefreshTimelineFindings();
+        _analysisTimer.Tick += (_, _) =>
+        {
+            if (TaskLogModel.ErrorsEnabled || _modelFindingsEnabled) RefreshTimelineFindings();
+        };
         _analysisTimer.Start();
     }
 
@@ -48,16 +53,18 @@ public sealed partial class StatsPage
     private void RefreshTimelineFindings()
     {
         if (!_active) return;
-        if (_analysisDay != _selectedDate || _analysisCancellation is null)
+        var analyze = TaskLogModel.ErrorsEnabled;
+        if (_analysisDay != _selectedDate || _analysisCancellation is null || _modelFindingsEnabled != analyze)
         {
             _analysisCancellation?.Cancel();
             _analysisCancellation?.Dispose();
             _analysisCancellation = new CancellationTokenSource();
             _analysisDay = _selectedDate;
+            _modelFindingsEnabled = analyze;
             _analysisEvents = Array.Empty<TimelineEvent>();
             _analysisRetryAt = default;
             _readingFindings = _replayingArchives = false;
-            SetAnalysisStatus("正在读取日志分析结果…");
+            SetAnalysisStatus(analyze ? "正在读取日志分析结果…" : null);
         }
         if (_readingFindings) return;
 
@@ -72,36 +79,43 @@ public sealed partial class StatsPage
         {
             TaskLogArchiveReplay.Archive[] archives;
             TimelineEvent[] events;
+            TimelineEvent[] legacy;
             try
             {
-                (archives, events) = await Task.Run(() =>
+                (archives, events, legacy) = await Task.Run(() =>
                 {
-                    var snapshot = TaskLogArchiveReplay.Load(day, sources, cancellation);
-                    return (snapshot, BuildAnalysisEvents(snapshot, runs, cancellation));
+                    var snapshot = TaskLogArchiveReplay.Load(day, sources, cancellation, analyze);
+                    var shots = sources.ToDictionary(source => source.Channel, source => ReadTimelineShots(source, snapshot),
+                        StringComparer.OrdinalIgnoreCase);
+                    var historical = sources.SelectMany(source => RuntimeStatsScreenshots.LegacyPoints(shots[source.Channel],
+                        runs, source.Channel, day).Select(point => new TimelineEvent(source.Label, point.Task, point.Run, point.Error))).ToArray();
+                    return (snapshot, analyze ? BuildAnalysisEvents(snapshot, runs, shots, cancellation) : Array.Empty<TimelineEvent>(), historical);
                 }, cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
             catch (Exception)
             {
-                if (!cancellation.IsCancellationRequested) SetAnalysisStatus("无法读取日志分析结果。");
+                if (!cancellation.IsCancellationRequested) SetAnalysisStatus("无法读取异常记录。");
                 return;
             }
             finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }
             if (cancellation.IsCancellationRequested) return;
+            if (!ReferenceEquals(runs, VM.StatsRuns))
+            {
+                RefreshTimelineFindings();
+                return;
+            }
 
-            if (!_analysisEvents.SequenceEqual(events))
+            if (!_analysisEvents.SequenceEqual(events) || !_legacyEvents.SequenceEqual(legacy))
             {
                 _analysisEvents = events;
+                _legacyEvents = legacy;
                 if (_panPointer is null) RenderTimeline(animateChange: false);
                 else _statsRefreshDeferred = true;
             }
+            if (!analyze || !TaskLogModel.ErrorsEnabled) return;
             var pending = archives.Any(archive => archive.Pending);
             if (_replayingArchives) return;
-            if (!TaskLogModel.Enabled)
-            {
-                SetAnalysisStatus(pending ? "日志模型已关闭，部分归档尚未分析。" : null);
-                return;
-            }
             if (archives.Length == 0 || !pending)
             {
                 SetAnalysisStatus(archives.Length == 0 ? "当天没有可分析的外部日志归档。" : null);
@@ -156,8 +170,25 @@ public sealed partial class StatsPage
             .ToArray();
     }
 
+    private static List<RuntimeStatsScreenshots.Shot> ReadTimelineShots(TaskLogArchiveReplay.Source source,
+        IReadOnlyList<TaskLogArchiveReplay.Archive> archives)
+    {
+        var bridge = source.Channel != ExternalLogStore.LocalChannelTag;
+        var shots = RuntimeStatsScreenshots.Read(source.Shots, bridge);
+        if (bridge) return shots;
+
+        // The first model-only build used the same local filename as the old raw trigger.
+        var modelIds = archives.Where(archive => archive.Channel == source.Channel)
+            .SelectMany(archive => archive.Live.SelectMany(row => row.Errors))
+            .Select(finding => finding.CaptureId).Where(id => id.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < shots.Count; index++)
+            if (!shots[index].Raw && modelIds.Contains(shots[index].Id)) shots[index] = shots[index] with { Model = true };
+        return shots;
+    }
+
     private static TimelineEvent[] BuildAnalysisEvents(TaskLogArchiveReplay.Archive[] archives,
-        IReadOnlyList<RuntimeStatsRun> runs, CancellationToken cancellation)
+        IReadOnlyList<RuntimeStatsRun> runs, IReadOnlyDictionary<string, List<RuntimeStatsScreenshots.Shot>> shots,
+        CancellationToken cancellation)
     {
         var events = new List<TimelineEvent>();
         foreach (var channel in archives.GroupBy(archive => archive.Channel, StringComparer.OrdinalIgnoreCase))
@@ -186,7 +217,7 @@ public sealed partial class StatsPage
                 }
             }
             var primary = channel.First();
-            var attachments = RuntimeStatsScreenshots.Attach(points.Select(item => item.Point).ToArray(), primary.Shots,
+            var attachments = RuntimeStatsScreenshots.Attach(points.Select(item => item.Point).ToArray(), shots[primary.Channel],
                 primary.Channel != ExternalLogStore.LocalChannelTag);
             for (var index = 0; index < points.Count; index++)
             {

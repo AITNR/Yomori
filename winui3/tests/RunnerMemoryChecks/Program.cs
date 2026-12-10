@@ -501,7 +501,7 @@ static Task TestDefaultConfig()
         config.Window.Width, config.Window.Height, config.Window.ChannelEventsWidth), "installed window layout");
     Assert(config.Rdp.AutoReturnToControllerSession, "return to the controller session by default");
     Assert(!config.Rdp.UuSessionFixEnabled, "UU session fix is off by default");
-    Assert(config.UseTaskLogModel, "GPU log model is enabled by default");
+    Assert(!config.UseTaskLogModel && !config.UseTaskLogModelForErrors, "model features opt in on new installs");
     Assert(config.Rdp.Channels.Count == 0 && string.IsNullOrEmpty(config.Rdp.TargetUser)
         && string.IsNullOrEmpty(config.Rdp.BridgePath) && !config.Rdp.CredentialSaved
         && string.IsNullOrEmpty(config.Rdp.ExportPassword), "no channel accounts or credentials in the preset");
@@ -535,10 +535,14 @@ static Task TestExistingConfig()
     Assert(config.Rdp.Channels.Single().User == "fixture-user"
         && config.Tasks.Any(task => task.Name == "existing test task" && task.ChannelId == "fixture")
         && config.Tasks.All(task => task.Name != "新任务12"), "existing account and task assignments are kept without seed tasks");
-    Assert(config.UseTaskLogModel, "an old config without the setting uses the enabled default");
-    config.UseTaskLogModel = false;
+    Assert(!config.UseTaskLogModel && !config.UseTaskLogModelForErrors, "missing model options default off");
+    File.WriteAllText(path, "{\"use_task_log_model\":true}");
+    Assert(!manager.Load().UseTaskLogModel, "the pre-import version's enabled default is ignored");
+    config.UseTaskLogModel = true;
+    config.UseTaskLogModelForErrors = true;
     manager.Save(config);
-    Assert(!manager.Load().UseTaskLogModel, "an explicitly disabled GPU log model remains disabled");
+    var reloaded = manager.Load();
+    Assert(reloaded.UseTaskLogModel && reloaded.UseTaskLogModelForErrors, "new opt-ins survive restart");
     return Task.CompletedTask;
 }
 

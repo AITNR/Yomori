@@ -1,2 +1,3 @@
 {"type":"log","id":"a1b2c3d4e5f6","seq":41,"time":"22:00:00","taskName":"daily","message":"reward could not be claimed","level":"info","isAbnormal":false,"compact":false,"kind":"","captureTail":7}
 {"type":"capture_log_error","id":"a1b2c3d4e5f6","taskName":"daily","captureId":"e43f1a2b3c4d","tailToken":7}
+{"type":"log","id":"a1b2c3d4e5f6","seq":42,"time":"22:00:00","taskName":"daily","message":"[ERR] reward failed","level":"error","isAbnormal":true,"compact":false,"kind":"","rawCaptureId":"7_18c6ef7c5a80f000"}

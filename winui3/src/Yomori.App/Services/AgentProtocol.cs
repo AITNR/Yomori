@@ -221,6 +221,9 @@ public sealed class LogFrame : AgentFrame
     [JsonPropertyName("captureTail")]
     public ulong CaptureTail { get; set; }
 
+    [JsonPropertyName("rawCaptureId")]
+    public string RawCaptureId { get; set; } = string.Empty;
+
     [JsonIgnore]
     public string? ArchiveMessage { get; set; }
 
@@ -506,6 +509,7 @@ public static class AgentProtocol
                 fields["compact"] = f.Compact;
                 fields["kind"] = f.Kind;
                 if (f.CaptureTail != 0) fields["captureTail"] = f.CaptureTail;
+                if (!string.IsNullOrEmpty(f.RawCaptureId)) fields["rawCaptureId"] = f.RawCaptureId;
                 break;
             case StatsFrame f:
                 fields["records"] = f.Records;

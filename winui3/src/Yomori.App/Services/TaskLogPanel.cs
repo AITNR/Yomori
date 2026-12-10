@@ -235,6 +235,7 @@ internal sealed class TaskLogPanel
         Text = text, NodeText = original.NodeText, Raw = original.Raw, Level = original.Level,
         Kind = original.Kind, KeywordHit = original.KeywordHit, SourceTime = original.SourceTime,
         Compact = original.Compact, AnalysisComplete = true, CanCaptureError = original.CanCaptureError,
+        ErrorCaptureId = original.ErrorCaptureId,
     };
 
     private static ExternalLogLine Create(ExternalLogLine original, string archive, string text, ExternalLogKind kind,
@@ -247,7 +248,7 @@ internal sealed class TaskLogPanel
             new[] { new AnalyzedTaskError(Address.Replace(error, "<path>"),
                 ExternalLogFilter.SourceTimestamp(original.Raw.Length > 0 ? original.Raw : original.Text) is { Length: > 0 } source
                     ? source : original.SourceTime) },
-        CanCaptureError = original.CanCaptureError,
+        CanCaptureError = original.CanCaptureError, ErrorCaptureId = original.ErrorCaptureId,
     };
 }
 

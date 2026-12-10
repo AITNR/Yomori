@@ -139,7 +139,6 @@ Type: filesandordirs; Name: "{app}\agent"
 
 [Files]
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。
-; assets\task-log-model 随主控递归落盘，文件由安装器登记卸载。
 ; UU 修复载荷单列，按内容决定是否更新。
 Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll"; Flags: recursesubdirs createallsubdirs ignoreversion
 

@@ -409,6 +409,7 @@ public sealed partial class SettingsPage : Page
         RefreshVersionText();
         RefreshMirrorChyanCdkState();
         RefreshExternalLogSection();
+        RefreshTaskLogModelSettings();
 
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
         // XAML 里第一项带 IsSelected="True"，构造期间那次回调要挡掉。
@@ -1068,24 +1069,58 @@ public sealed partial class SettingsPage : Page
 
     // ---------------- 外部脚本日志：占用 / 清理 ----------------
 
-    private void OnTaskLogModelToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing || sender is not ToggleSwitch { IsEnabled: true } toggle || VM.Config.UseTaskLogModel == toggle.IsOn)
-            return;
+    private bool _importingTaskLogModel;
+    private bool _syncingTaskLogModel;
 
-        var enabled = toggle.IsOn;
-        toggle.IsEnabled = false;
+    private void RefreshTaskLogModelSettings(string? status = null)
+    {
+        _syncingTaskLogModel = true;
         try
         {
-            var error = VM.SetTaskLogModelEnabled(enabled);
-            TaskLogModelStatus.Text = error ?? string.Empty;
-            TaskLogModelStatus.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
-            if (error is not null) VM.AppendLog(error);
+            var installed = TaskLogModel.Installed;
+            TaskLogModelToggle.IsOn = installed && TaskLogModel.Enabled;
+            TaskLogModelErrorToggle.IsOn = installed && TaskLogModel.ErrorsEnabled;
+            TaskLogModelToggle.IsEnabled = installed && !_importingTaskLogModel;
+            TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
+            ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
+            TaskLogModelStatus.Text = status ?? (installed ? $"已导入 {TaskLogModelPackage.Version}" : "请先导入 GPU 日志模型 ZIP。");
+        }
+        finally { _syncingTaskLogModel = false; }
+    }
+
+    private void OnTaskLogModelToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _syncingTaskLogModel || sender is not ToggleSwitch { IsEnabled: true } toggle) return;
+        var error = ReferenceEquals(toggle, TaskLogModelToggle)
+            ? VM.SetTaskLogModelEnabled(toggle.IsOn) : VM.SetTaskLogModelErrorsEnabled(toggle.IsOn);
+        if (error is not null) VM.AppendLog(error);
+        RefreshTaskLogModelSettings(error);
+    }
+
+    private async void OnImportTaskLogModel(object sender, RoutedEventArgs e)
+    {
+        if (_importingTaskLogModel) return;
+        _importingTaskLogModel = true;
+        RefreshTaskLogModelSettings("请选择 GPU 日志模型 ZIP。");
+        string? status = null;
+        try
+        {
+            var path = await DialogHelper.PickOpenFileAsync(("Yomori GPU 日志模型", ".zip"));
+            if (string.IsNullOrEmpty(path)) return;
+            RefreshTaskLogModelSettings("正在校验并导入 GPU 日志模型…");
+            await TaskLogModelPackage.ImportAsync(path);
+            status = $"已导入 {TaskLogModelPackage.Version}。可在下方开启模型功能。";
+            VM.AppendLog($"已导入 GPU 日志模型 {TaskLogModelPackage.Version}。");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            status = $"模型导入失败：{ex.Message}";
+            VM.AppendLog(status);
         }
         finally
         {
-            toggle.IsOn = VM.Config.UseTaskLogModel;
-            toggle.IsEnabled = true;
+            _importingTaskLogModel = false;
+            RefreshTaskLogModelSettings(status);
         }
     }
 

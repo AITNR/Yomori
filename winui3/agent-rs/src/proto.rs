@@ -187,6 +187,8 @@ pub enum Frame {
         kind: String,
         #[serde(rename = "captureTail", default, skip_serializing_if = "is_zero")]
         capture_tail: u64,
+        #[serde(rename = "rawCaptureId", default, skip_serializing_if = "String::is_empty")]
+        raw_capture_id: String,
     },
     Stop {
         #[serde(default)]

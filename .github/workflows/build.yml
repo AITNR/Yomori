@@ -357,27 +357,7 @@ jobs:
           }
           Get-ChildItem $targets | Select-Object FullName, Length
 
-      - name: 缓存 GPU 日志模型载荷
-        uses: actions/cache@v4
-        with:
-          path: ci-assets/task-log-model.zip
-          key: task-log-model-${{ hashFiles('winui3/tools/task_log_model_manifest.json') }}
-
-      - name: 获取并校验 GPU 日志模型载荷
-        shell: pwsh
-        run: |
-          $manifest = Get-Content 'winui3/tools/task_log_model_manifest.json' -Raw | ConvertFrom-Json
-          $archive = 'ci-assets/task-log-model.zip'
-          if (-not (Test-Path -LiteralPath $archive -PathType Leaf) -or
-              (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $manifest.sha256) {
-            New-Item -ItemType Directory -Path 'ci-assets' -Force | Out-Null
-            Invoke-WebRequest -Uri $manifest.url -OutFile $archive -TimeoutSec 180
-          }
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $manifest.sha256) {
-            throw "GPU 日志模型 $($manifest.version) 载荷校验失败"
-          }
-
-      - name: 打包主控、会话代理和 GPU 日志模型
+      - name: 打包主控和会话代理
         id: pack
         shell: pwsh
         env:
@@ -390,7 +370,6 @@ jobs:
             'winui3/tools/package_release.py',
             '--build-dir', 'ci-build',
             '--assets', 'assets',
-            '--task-log-model', 'ci-assets/task-log-model.zip',
             # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
             '--agent-rust-dir', 'winui3/agent-rs/target/release',
             '--out', 'dist',
@@ -561,49 +540,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '安装包清单不是 requireAdministrator —— 模板补丁没生效' }
           Write-Host '✅ 安装包清单：requireAdministrator'
 
-      - name: 验证安装器自动部署 GPU 日志模型
+      - name: 验证安装包不随附 GPU 日志模型并保留旧配置
         shell: pwsh
         timeout-minutes: 10
         run: |
-          $manifest = Get-Content 'winui3/tools/task_log_model_manifest.json' -Raw | ConvertFrom-Json
           $setup = Join-Path $env:GITHUB_WORKSPACE 'dist/${{ steps.setup.outputs.setup_name }}'
           $app = Join-Path $env:RUNNER_TEMP 'yomori-task-log-model-install'
           $model = Join-Path $app 'assets/task-log-model'
           $config = Join-Path $app 'config.json'
 
-          function Install-AndVerifyModel([string]$case) {
+          function Install-AndVerify([string]$case) {
             $log = Join-Path $env:RUNNER_TEMP "yomori-model-$case.log"
             $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/NOCLOSEAPPLICATIONS',
                            "/DIR=`"$app`"", "/LOG=`"$log`"")
             $result = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
             if ($result.ExitCode -ne 0) {
               Get-Content -LiteralPath $log -Tail 25 -ErrorAction SilentlyContinue
-              throw "模型安装验证 $case 失败（exit $($result.ExitCode)）"
+              throw "安装验证 $case 失败（exit $($result.ExitCode)）"
             }
-            foreach ($file in $manifest.files.PSObject.Properties) {
-              $installed = Join-Path $model $file.Name
-              if (-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
-                  (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $file.Value) {
-                throw "模型安装验证 $case 缺少或未更新 $($file.Name)"
-              }
-            }
+            if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
           }
 
-          Install-AndVerifyModel 'fresh'
-          Set-Content -LiteralPath $config -Value '{"use_task_log_model":false}'
+          Install-AndVerify 'fresh'
+          Set-Content -LiteralPath $config -Value '{"use_task_log_model":true}'
           $configHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
-          Set-Content -LiteralPath (Join-Path $model 'model-q4_0.gguf') -Value 'obsolete payload'
-          Install-AndVerifyModel 'overwrite'
+          Install-AndVerify 'overwrite'
           if ((Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash -ne $configHash) {
             throw '覆盖安装修改了用户配置'
           }
-
-          $uninstaller = Get-ChildItem -LiteralPath $app -Filter 'unins*.exe' -File | Select-Object -First 1
-          if (-not $uninstaller) { throw '找不到卸载程序' }
-          $result = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' `
-            -WindowStyle Hidden -Wait -PassThru
-          if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $model)) { throw '卸载未清理随包部署的模型组件' }
-          if ((Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash -ne $configHash) { throw '卸载修改了用户配置' }
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4

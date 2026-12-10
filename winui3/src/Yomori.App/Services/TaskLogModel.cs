@@ -13,26 +13,45 @@ internal static class TaskLogModel
 {
     internal const string ModelHash = "7a8ea3d828f05e2daef297d77cbd3aec5e476db52e877a86725e123f70567aa2";
     internal const string TokenizerHash = "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668";
-    private static readonly string DirectoryPath = Path.Combine(AppContext.BaseDirectory, "assets", "task-log-model");
+    private static readonly string DirectoryPath = TaskLogModelPackage.DirectoryPath;
     private static readonly string ServerPath = Path.Combine(DirectoryPath, "llama-server.exe");
     private static readonly string ModelPath = Path.Combine(DirectoryPath, "model-q4_0.gguf");
     private static readonly string TokenizerPath = Path.Combine(DirectoryPath, "tokenizer.json");
     private static readonly object SessionLock = new();
     private static bool _enabled;
+    private static bool _errorsEnabled;
+    private static bool _importing;
     private static int _users;
     private static Session? _current;
     private static Task _stopping = Task.CompletedTask;
 
-    public static bool Installed => File.Exists(ServerPath) && File.Exists(ModelPath) && File.Exists(TokenizerPath);
-    public static bool Enabled => Volatile.Read(ref _enabled);
+    public static bool Installed => TaskLogModelPackage.Installed;
+    public static bool Enabled => Volatile.Read(ref _enabled) && !Volatile.Read(ref _importing);
+    internal static bool ErrorsEnabled => Enabled && Volatile.Read(ref _errorsEnabled);
 
-    public static void SetEnabled(bool enabled)
+    public static void SetEnabled(bool enabled, bool errorsEnabled = false)
     {
         lock (SessionLock)
         {
-            Volatile.Write(ref _enabled, enabled);
-            if (!enabled) StopSession();
+            Volatile.Write(ref _enabled, enabled && Installed);
+            Volatile.Write(ref _errorsEnabled, errorsEnabled);
+            if (!_enabled) StopSession();
         }
+    }
+
+    internal static Task SuspendForImportAsync()
+    {
+        lock (SessionLock)
+        {
+            Volatile.Write(ref _importing, true);
+            StopSession();
+            return _stopping;
+        }
+    }
+
+    internal static void ResumeAfterImport()
+    {
+        lock (SessionLock) Volatile.Write(ref _importing, false);
     }
 
     /// <summary>Keep one shared session available while a log stream or history analysis needs it.</summary>
@@ -62,7 +81,7 @@ internal static class TaskLogModel
             {
                 lock (SessionLock)
                 {
-                    if (_disposed || !_enabled) return null;
+                    if (_disposed || !Enabled) return null;
                     if (_current is null && Installed) _current = new Session(_stopping);
                     return _current;
                 }
@@ -168,20 +187,9 @@ internal static class TaskLogModel
         Runtime? runtime = null;
         try
         {
-            using (var model = File.OpenRead(ModelPath))
-            {
-                if (!Convert.ToHexString(SHA256.HashData(model)).Equals(ModelHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Task log model hash differs from V27");
-            }
-            stop.ThrowIfCancellationRequested();
-            TaskLogTokenizer tokenizer;
-            using (var vocabulary = File.OpenRead(TokenizerPath))
-            {
-                if (!Convert.ToHexString(SHA256.HashData(vocabulary)).Equals(TokenizerHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Task log tokenizer hash differs from V27");
-                vocabulary.Position = 0;
-                tokenizer = new TaskLogTokenizer(vocabulary);
-            }
+            TaskLogModelPackage.VerifyInstalled(stop);
+            using var vocabulary = File.OpenRead(TokenizerPath);
+            var tokenizer = new TaskLogTokenizer(vocabulary);
 
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();

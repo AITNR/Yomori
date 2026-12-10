@@ -112,6 +112,13 @@ def verify_ndjson(fixtures):
                 check(msg.get("type") == "log" and type(token) is int and 0 < token < 2**64,
                       f"{path.name}:{idx}: captureTail 非法")
 
+            if "rawCaptureId" in msg:
+                parts = str(msg["rawCaptureId"]).split("_")
+                check(msg.get("type") == "log" and "captureTail" not in msg and len(parts) == 2
+                      and parts[0].isdigit() and bool(parts[1])
+                      and all(ch in "0123456789abcdef" for ch in parts[1]),
+                      f"{path.name}:{idx}: rawCaptureId 非法")
+
             if msg.get("type") == "capture_log_error":
                 token = msg.get("tailToken")
                 capture_id = msg.get("captureId", "")

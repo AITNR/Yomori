@@ -362,18 +362,24 @@ static void TestExternalLogErrorScreenshot()
             File.AppendAllText(path, "[ERROR] 历史续行\n");
             var lines = tail.Poll(null);
             if (!followTail) { Assert(lines.Any(line => line.Text.Contains("历史错误")), "history remains visible"); }
-            Assert(lines.All(line => !line.CanCaptureError), "old bytes and old half-line are ineligible");
+            Assert(tail.RawErrorCaptureId.Length == 0 && lines.All(line => !line.CanCaptureError),
+                "old bytes and old half-line are ineligible");
             File.AppendAllText(path, "[INFO] 本轮半行");
             Assert(tail.Poll(null).All(line => !line.CanCaptureError), "incomplete new line is held");
             File.AppendAllText(path, "\n");
             Assert(tail.Poll(null).Any(line => line.CanCaptureError && line.AnalysisErrors.Count == 0),
                 "new complete row is eligible independently of log level, but carries no error before analysis");
+            File.AppendAllText(path, "[INFO] talk about ERROR\n");
+            tail.Poll(null);
+            Equal(string.Empty, tail.RawErrorCaptureId, "a severity word in ordinary text is not an error header");
             File.WriteAllText(path, "[ERR] 轮转\n");
-            Assert(tail.Poll(null).Any(line => line.CanCaptureError), "rotation starts a fresh baseline");
+            var rotated = tail.Poll(null);
+            Assert(tail.RawErrorCaptureId.Length == 12 && rotated.Any(line => line.CanCaptureError &&
+                line.ErrorCaptureId == tail.RawErrorCaptureId), "the rotated raw error keeps its screenshot identifier");
             File.AppendAllText(path, "[ERROR] 收尾");
             var final = tail.Drain(null);
             Assert(final.Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
-            Assert(final.All(line => !line.CanCaptureError), "final drain is ineligible");
+            Assert(tail.RawErrorCaptureId.Length == 0 && final.All(line => !line.CanCaptureError), "final drain is ineligible");
         }
     }
     finally { File.Delete(path); }

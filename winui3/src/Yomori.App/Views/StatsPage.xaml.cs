@@ -196,7 +196,8 @@ public sealed partial class StatsPage : Page
                 : projection.Contains(findingText, StringComparison.Ordinal) ? projection
                 : findingText + Environment.NewLine + projection;
             var projectedLog = WithFinding(needsAnalysis ? "正在使用 GPU 模型整理日志…" : analysis?.Projection);
-            var showOriginal = false;
+            var canSwitchLog = needsAnalysis || analysis?.Projection is { Length: > 0 };
+            var showOriginal = !canSwitchLog;
 
             var content = new Grid
             {
@@ -222,7 +223,7 @@ public sealed partial class StatsPage : Page
             var logHeader = new Grid { ColumnSpacing = 8 };
             logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var logMode = new Button { Content = "原始日志" };
+            var logMode = new Button { Content = "原始日志", Visibility = canSwitchLog ? Visibility.Visible : Visibility.Collapsed };
             Grid.SetColumn(logMode, 1);
             logHeader.Children.Add(logHeading);
             logHeader.Children.Add(logMode);

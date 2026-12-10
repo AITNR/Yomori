@@ -118,4 +118,7 @@
        所以裁剪统一放在 tools/package_release.py 的 _prune_unused()：它是发布包与安装目录的
        唯一出口，bin 目录里留着那些文件无害。清单依据：grep 全源码零引用
        Windows.AI / OnnxRuntime / DirectML / Widgets。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\tools\task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
+  </ItemGroup>
 </Project>

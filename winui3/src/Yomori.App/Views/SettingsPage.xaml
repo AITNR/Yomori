@@ -203,7 +203,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="日志报错时截图" Body="日志分析确认本轮新出现的任务错误后尝试保存桌面截图。同一组连续报错只拍一次。" />
+                                        <yc:HelpTip Title="日志报错时截图" Body="原始日志命中错误时尝试截图。开启模型辅助识别异常后，模型确认的任务错误也能触发截图。同一组连续报错只拍一次。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
@@ -840,18 +840,35 @@
                         <TextBlock Text="外部日志与诊断" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                             <StackPanel>
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}" ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="TaskLogModelStatus" Style="{StaticResource YomoriBodyStyle}" TextWrapping="Wrap"
+                                               VerticalAlignment="Center" />
+                                    <Button x:Name="ImportTaskLogModelButton" Grid.Column="1" Content="导入 GPU 日志模型"
+                                            Click="OnImportTaskLogModel" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="整理任务面板和历史异常日志。随应用安装，按需加载，需要支持 Vulkan 的显卡。"
+                                        <TextBlock Text="整理任务面板和历史异常日志。需要支持 Vulkan 的显卡。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <TextBlock x:Name="TaskLogModelStatus" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
-                                                   Foreground="{ThemeResource YomoriUiAccentBrush}" />
                                     </StackPanel>
-                                    <ToggleSwitch Grid.Column="1" AutomationProperties.Name="GPU 日志模型"
-                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.UseTaskLogModel, Mode=OneWay}"
+                                    <ToggleSwitch x:Name="TaskLogModelToggle" Grid.Column="1" AutomationProperties.Name="GPU 日志模型"
+                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
+                                                  Toggled="OnTaskLogModelToggled" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+                                        <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" />
+                                        <TextBlock Text="为耗时统计补充模型确认的任务错误，并按日志报错截图设置尝试抓图。"
+                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"
+                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
                                                   Toggled="OnTaskLogModelToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />

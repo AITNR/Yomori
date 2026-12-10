@@ -400,6 +400,8 @@ public sealed class ScriptRunner
             state.ReportedError = error;
             EmitExternalLogDiagnostic(state.Task, error.Length == 0 ? "日志采集已恢复。" : error);
         }
+        if (!final && state.Tail.RawErrorCaptureId is { Length: > 0 } rawCaptureId)
+            RequestLogErrorScreenshot(state, rawCaptureId, fromModel: false);
         foreach (var line in lines) Emit(line);
 
         // 心跳 / 日志中断 / 适配器积压：没有新行的时候才更需要它（否则长任务在面板上看起来像卡死）。
@@ -410,26 +412,28 @@ public sealed class ScriptRunner
 
         void Emit(ExternalLogLine line)
         {
-            if (!final && _enableLogErrorScreenshot && line.CanCaptureError && line.AnalysisErrors.Count != 0)
-                RequestLogErrorScreenshot(state, line);
+            if (!final && _enableLogErrorScreenshot && TaskLogModel.ErrorsEnabled && line.CanCaptureError &&
+                line.AnalysisErrors.Count != 0 && line.ErrorCaptureId.Length == 0)
+            {
+                var id = Guid.NewGuid().ToString("N")[..12];
+                if (RequestLogErrorScreenshot(state, id, fromModel: true)) line.ErrorCaptureId = id;
+            }
             EmitExternalLogLine(state.Task, line);
         }
     }
 
-    private void RequestLogErrorScreenshot(ExternalLogTailState state, ExternalLogLine line)
+    private bool RequestLogErrorScreenshot(ExternalLogTailState state, string captureId, bool fromModel)
     {
         var now = Environment.TickCount64;
-        if (state.ScreenshotProcess is null || _stopRequested) { return; }
+        if (state.ScreenshotProcess is null || _stopRequested) { return false; }
         if (!ExternalLogFilter.StartsScreenshotErrorGroup(state.LastLogErrorAt, now))
         {
             state.LastLogErrorAt = now;
-            return;
+            return false;
         }
         state.LastLogErrorAt = now;
-        if (Interlocked.CompareExchange(ref _logErrorShotBusy, 1, 0) != 0) { return; }
+        if (Interlocked.CompareExchange(ref _logErrorShotBusy, 1, 0) != 0) { return false; }
 
-        var captureId = Guid.NewGuid().ToString("N")[..12];
-        line.ErrorCaptureId = captureId;
         state.ScreenshotWorker = Task.Run(() =>
         {
             try
@@ -444,7 +448,7 @@ public sealed class ScriptRunner
                         process.Poll() is not null) { return; }
                 }
                 _lastLogErrorShotAt = started;
-                CaptureTaskScreenshot(state.Task.DisplayName, "log_error", captureId);
+                CaptureTaskScreenshot(state.Task.DisplayName, fromModel ? "model_log_error" : "raw_log_error", captureId);
             }
             catch (Exception ex)
             {
@@ -452,6 +456,7 @@ public sealed class ScriptRunner
             }
             finally { Volatile.Write(ref _logErrorShotBusy, 0); }
         });
+        return true;
     }
 
     private void EmitExternalLogDiagnostic(TaskConfig task, string message) =>

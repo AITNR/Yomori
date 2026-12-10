@@ -387,6 +387,14 @@ internal static class Program
         request["captureId"] = "e43f1a2b3c4d";
         request["tailToken"] = 7;
         AppendLine(dir, file, request);
+
+        log.Remove("captureTail");
+        log["seq"] = 42;
+        log["message"] = "[ERR] reward failed";
+        log["level"] = "error";
+        log["isAbnormal"] = true;
+        log["rawCaptureId"] = "7_18c6ef7c5a80f000";
+        AppendLine(dir, file, log);
     }
 
     // ---------------------------------------------------------------- stats

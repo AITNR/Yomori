@@ -30,6 +30,7 @@ public sealed class ExternalLogPipeline
     private readonly ExternalLogProjector _projector;
     private readonly string _view;
     private readonly ExternalLogPipeline? _analysisPipeline;
+    private bool _otherViewAnalysisActive;
     private TaskLogModel.Session? _modelSession;
     private TaskLogPanel? _modelPanel;
     private readonly IExternalLogAdapter? _initialAdapter;
@@ -68,7 +69,7 @@ public sealed class ExternalLogPipeline
         TaskLogModel.Session? session, string? sourceFile = null)
     {
         if (_view != ExternalLogViews.Panel)
-            return _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
+            return TaskLogModel.ErrorsEnabled && _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
                 ? AnalyzeOtherViewAsync(line, inputs, taskName, session, sourceFile)
                 : Task.FromResult(line);
 
@@ -94,7 +95,7 @@ public sealed class ExternalLogPipeline
             Kind = line.Kind, KeywordHit = line.KeywordHit, SourceTime = line.SourceTime, Compact = line.Compact,
             AnalysisErrors = analyzed.SelectMany(item => item.AnalysisErrors).ToArray(),
             AnalysisComplete = analyzed.All(item => item.AnalysisComplete),
-            CanCaptureError = line.CanCaptureError,
+            CanCaptureError = line.CanCaptureError, ErrorCaptureId = line.ErrorCaptureId,
         };
     }
 
@@ -102,6 +103,7 @@ public sealed class ExternalLogPipeline
     {
         _modelPanel?.Reset();
         _analysisPipeline?.Reset();
+        _otherViewAnalysisActive = false;
         _projector.Reset();
         _adapter?.Reset();
         _adapter = _initialAdapter;
@@ -150,7 +152,14 @@ public sealed class ExternalLogPipeline
         var first = result.Count;
         AppendCore(line, raw, keywords, result);
         if (_analysisPipeline is null) return;
+        if (!TaskLogModel.ErrorsEnabled)
+        {
+            if (_otherViewAnalysisActive) _analysisPipeline.Reset();
+            _otherViewAnalysisActive = false;
+            return;
+        }
 
+        _otherViewAnalysisActive = true;
         var inputs = new List<ExternalLogLine>();
         _analysisPipeline.AppendCore(line, raw, keywords, inputs);
         if (inputs.Count == 0) return;
@@ -295,7 +304,7 @@ public sealed class ExternalLogPipeline
     public IReadOnlyList<ExternalLogLine> Tick()
     {
         var lines = TickCore();
-        if (_analysisPipeline?.TickCore() is { Count: > 0 } inputs)
+        if (_otherViewAnalysisActive && TaskLogModel.ErrorsEnabled && _analysisPipeline?.TickCore() is { Count: > 0 } inputs)
         {
             if (lines.Count == 0) lines.Add(new ExternalLogLine { NodeText = inputs[0].ArchiveText });
             lines[0].AnalysisInputs = inputs;

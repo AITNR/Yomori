@@ -81,6 +81,64 @@ pub fn normalize_line(raw: &str) -> String {
     truncate(text)
 }
 
+pub fn is_screenshot_error(raw: &str) -> bool {
+    let clean = strip_ansi(raw);
+    let text = clean.trim_start();
+    let text = strip_log_timestamp(text);
+    let level = if let Some(rest) = text.strip_prefix('[') {
+        rest.split_once(']').map(|(level, _)| level.trim_matches(' '))
+    } else if let Some(rest) = text.strip_prefix('|') {
+        rest.split_once('|').map(|(level, _)| level.trim_matches(' '))
+    } else {
+        text.find([':', ' ', '\t']).map(|end| &text[..end])
+    };
+    match level.map(str::to_ascii_uppercase).as_deref() {
+        Some("ERROR" | "ERR" | "CRITICAL" | "FATAL" | "FTL") => true,
+        Some("INFO" | "INF" | "INFORMATION" | "WARN" | "WRN" | "WARNING" |
+            "DEBUG" | "DBG" | "TRACE" | "TRC" | "VERBOSE") => false,
+        _ => text.starts_with("Traceback (most recent call last):") ||
+            text.split_once(':').is_some_and(|(name, _)| {
+                (name.ends_with("Error") || name.ends_with("Exception")) &&
+                    name.split('.').all(|part| {
+                        let mut bytes = part.bytes();
+                        bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') &&
+                            bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+            }),
+    }
+}
+
+fn strip_log_timestamp(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = usize::from(bytes.first() == Some(&b'['));
+    if let Some(date) = bytes.get(start..start + 11) {
+        if date.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            10 => matches!(*b, b' ' | b'T'),
+            _ => b.is_ascii_digit(),
+        }) {
+            start += 11;
+        }
+    }
+    let Some(clock) = bytes.get(start..start + 8) else { return text; };
+    if !clock.iter().enumerate().all(|(i, b)| {
+        if matches!(i, 2 | 5) { *b == b':' } else { b.is_ascii_digit() }
+    }) { return text; }
+
+    let mut end = start + 8;
+    if matches!(bytes.get(end), Some(b'.' | b',')) {
+        end += 1;
+        let digits = bytes[end..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=6).contains(&digits) { return text; }
+        end += digits;
+    }
+    if bytes.get(end) == Some(&b']') { end += 1; }
+    match text[end..].chars().next() {
+        Some(c) if c.is_whitespace() || matches!(c, '[' | '|') => text[end..].trim_start(),
+        _ => text,
+    }
+}
+
 fn strip_ansi(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut result = String::with_capacity(text.len());

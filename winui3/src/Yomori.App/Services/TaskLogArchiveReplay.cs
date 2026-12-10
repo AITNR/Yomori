@@ -6,7 +6,7 @@ namespace Yomori.Services;
 
 internal static class TaskLogArchiveReplay
 {
-    internal sealed record Archive(string Path, string Channel, string Source, string Shots, DateTime Day,
+    internal sealed record Archive(string Path, string Channel, string Source, DateTime Day,
         long Creation, long Length, TaskLogFindings.Scan Scan, TaskLogFindings.LiveRow[] Live)
     {
         internal bool Pending => Scan.Offset < Length;
@@ -17,7 +17,7 @@ internal static class TaskLogArchiveReplay
     private const int CheckpointRows = 128;
     private const int ContextRows = 16;
 
-    internal static Archive[] Load(DateTime day, IReadOnlyList<Source> sources, CancellationToken cancellation)
+    internal static Archive[] Load(DateTime day, IReadOnlyList<Source> sources, CancellationToken cancellation, bool analyze)
     {
         var roots = ExternalLogStore.ViewRoots();
         var archives = new List<Archive>();
@@ -33,10 +33,12 @@ internal static class TaskLogArchiveReplay
                     var file = new FileInfo(path);
                     var length = file.Length;
                     var creation = file.CreationTimeUtc.Ticks;
-                    var scan = TaskLogFindings.ReadScan(path, creation, length);
+                    var scan = analyze ? TaskLogFindings.ReadScan(path, creation, length)
+                        : new TaskLogFindings.Scan(creation, 0, Array.Empty<TaskLogFindings.ArchiveLine>(),
+                            Array.Empty<TaskLogFindings.Finding>(), string.Empty);
                     var live = TaskLogFindings.ReadLive(path, creation, length,
-                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation).ToArray();
-                    archives.Add(new Archive(path, source.Channel, source.Label, source.Shots, day, creation, length, scan, live));
+                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation, errorsOnly: !analyze).ToArray();
+                    archives.Add(new Archive(path, source.Channel, source.Label, day, creation, length, scan, live));
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
@@ -70,6 +72,7 @@ internal static class TaskLogArchiveReplay
         foreach (var archive in archives.Where(item => item.Pending))
         {
             cancellation.ThrowIfCancellationRequested();
+            if (!TaskLogModel.ErrorsEnabled) return false;
             var scripts = sources.First(source => source.Channel == archive.Channel).Scripts;
             try
             {
@@ -98,6 +101,7 @@ internal static class TaskLogArchiveReplay
         var panel = new TaskLogPanel(async (name, text, history) =>
         {
             if (skipInference) return 0;
+            if (!TaskLogModel.ErrorsEnabled) return null;
             // Submit at most one history row at a time to the shared GPU queue.
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
             if (ready != true) return null;
@@ -121,6 +125,7 @@ internal static class TaskLogArchiveReplay
             for (var position = offset; position < archive.Length;)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (!TaskLogModel.ErrorsEnabled) return false;
                 var value = stream.ReadByte();
                 if (value < 0) return false;
                 position++;

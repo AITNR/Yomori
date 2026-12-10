@@ -223,7 +223,7 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.Load();
-        TaskLogModel.SetEnabled(Config.UseTaskLogModel);
+        TaskLogModel.SetEnabled(Config.UseTaskLogModel, Config.UseTaskLogModelForErrors);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
         Config.PropertyChanged += OnConfigPropertyChanged;
@@ -1475,22 +1475,34 @@ public sealed partial class MainViewModel : ObservableObject
         return saved;
     }
 
-    internal string? SetTaskLogModelEnabled(bool enabled)
+    internal string? SetTaskLogModelEnabled(bool enabled) => SaveTaskLogModelSettings(enabled,
+        enabled && Config.UseTaskLogModelForErrors);
+
+    internal string? SetTaskLogModelErrorsEnabled(bool enabled) => SaveTaskLogModelSettings(Config.UseTaskLogModel, enabled);
+
+    private string? SaveTaskLogModelSettings(bool enabled, bool errorsEnabled)
     {
         if (enabled && !TaskLogModel.Installed)
-            return "未找到 GPU 日志模型组件。请重新运行同版本安装包，或重新解压绿色包。";
+            return "请先导入 GPU 日志模型。";
+        if (errorsEnabled && !enabled)
+            return "请先开启 GPU 日志模型。";
 
         var previous = Config.UseTaskLogModel;
+        var previousErrors = Config.UseTaskLogModelForErrors;
         Config.UseTaskLogModel = enabled;
+        Config.UseTaskLogModelForErrors = errorsEnabled;
         if (!SaveConfigNow(announce: false))
         {
             Config.UseTaskLogModel = previous;
+            Config.UseTaskLogModelForErrors = previousErrors;
             return "无法保存设置，已恢复原来的开关状态。";
         }
 
         _autoSaver.Clear();
-        TaskLogModel.SetEnabled(enabled);
-        AppendLog(enabled ? "已开启 GPU 日志模型。" : "已关闭 GPU 日志模型。");
+        TaskLogModel.SetEnabled(enabled, errorsEnabled);
+        if (previous != enabled) AppendLog(enabled ? "已开启 GPU 日志模型。" : "已关闭 GPU 日志模型。");
+        if (previousErrors != errorsEnabled) AppendLog(errorsEnabled ? "已开启模型辅助识别异常。" : "已关闭模型辅助识别异常。");
+        RefreshOpenStatsPage();
         return null;
     }
 
@@ -8557,10 +8569,17 @@ public sealed partial class MainViewModel : ObservableObject
         }
         if (logErrorScreenshot && (gateway is not AgentSessionGateway agentGateway ||
             agentGateway.Server.Implementation != "rust" ||
-            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.4")))
+            !AgentVersionInfo.IsAtLeast(agentGateway.Server.AgentVersion, "3.2.1")))
         {
-            AppendLog($"[通道：{tag}] 分析报错截图需要 Rust 会话代理 3.2.4 或更新版本，请重新部署代理后重新登录目标账户。");
+            AppendLog($"[通道：{tag}] 日志报错截图需要 Rust 会话代理 3.2.1 或更新版本，请重新部署代理后重新登录目标账户。");
             logErrorScreenshot = false;
+        }
+
+        if (logErrorScreenshot && gateway is AgentSessionGateway shotGateway &&
+            !AgentVersionInfo.IsAtLeast(shotGateway.Server.AgentVersion, "3.2.5") &&
+            AgentVersionInfo.IsAtLeast(shotGateway.Server.AgentVersion, "3.2.4"))
+        {
+            AppendLog($"[通道：{tag}] 请更新 Rust 会话代理并重新登录，恢复原有日志报错截图。");
         }
 
         var command = new RdpCommand
@@ -8961,10 +8980,13 @@ public sealed partial class MainViewModel : ObservableObject
                         var time = TaskLogFindings.LogTime(DateTime.Now,
                             log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
                         var archivePath = ExternalLogStore.TodayFilePath(channel, time);
-                        var captureId = log.AnalysisErrors.Count != 0 && captureLogErrors && log.CaptureTail != 0
+                        var modelErrors = TaskLogModel.ErrorsEnabled;
+                        var captureId = modelErrors && log.AnalysisErrors.Count != 0 && captureLogErrors && log.CaptureTail != 0 && string.IsNullOrEmpty(log.RawCaptureId)
                             ? Guid.NewGuid().ToString("N")[..12] : string.Empty;
-                        var findings = TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName, captureId, commandId);
-                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}", log.AnalysisComplete, findings);
+                        var findings = modelErrors ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
+                            captureId.Length > 0 ? captureId : log.RawCaptureId ?? string.Empty, commandId)
+                            : Array.Empty<TaskLogFindings.Finding>();
+                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}", modelErrors && log.AnalysisComplete, findings);
                         if (captureId.Length > 0 && session.Gateway is AgentSessionGateway gateway)
                             gateway.Server.SendLogErrorCapture(commandId, log.TaskName, captureId, log.CaptureTail);
                     }
@@ -9032,9 +9054,11 @@ public sealed partial class MainViewModel : ObservableObject
         var text = ExternalLogText(item.Line.ArchiveText, item.Line.Level);
         var sourceTime = item.Line.AnalysisErrors.FirstOrDefault()?.SourceTime;
         var time = TaskLogFindings.LogTime(DateTime.Now, string.IsNullOrEmpty(sourceTime) ? item.Line.SourceTime : sourceTime);
-        var findings = TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName, item.Line.ErrorCaptureId, item.RunId);
+        var modelErrors = TaskLogModel.ErrorsEnabled;
+        var findings = modelErrors ? TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName,
+            item.Line.ErrorCaptureId, item.RunId) : Array.Empty<TaskLogFindings.Finding>();
         TaskLogFindings.Append(ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, time),
-            $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", item.Line.AnalysisComplete, findings);
+            $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", modelErrors && item.Line.AnalysisComplete, findings);
         if (item.Line.Text.Length == 0) return;
         _localLiveLogs.Enqueue((session, item));
         // The display queue is bounded independently from the archive.

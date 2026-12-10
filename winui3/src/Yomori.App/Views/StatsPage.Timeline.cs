@@ -54,7 +54,10 @@ public sealed partial class StatsPage
         _dayRuns = _filteredRuns.Where(run => run.StartedAt < tomorrow && run.CompletedAt >= _timelineDay)
             .OrderBy(run => run.StartedAt).ThenBy(run => run.CompletedAt).ToArray();
         var source = SourcePicker.SelectedIndex > 0 ? SourcePicker.SelectedItem as string : null;
-        _dayEvents = _analysisEvents.Where(item => item.Error.Time.Date == _timelineDay && (source is null || item.Source == source))
+        var events = TaskLogModel.ErrorsEnabled ? _analysisEvents.Concat(_legacyEvents) : _legacyEvents;
+        var attached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _dayEvents = events.Where(item => item.Error.Time.Date == _timelineDay && (source is null || item.Source == source))
+            .Where(item => item.Error.ScreenshotPath is not { } path || attached.Add(path))
             .OrderBy(item => item.Error.Time).ThenBy(item => item.Source).ThenBy(item => item.Task)
             .ThenBy(item => item.Error.AnalysisId, StringComparer.OrdinalIgnoreCase).ToArray();
 
@@ -197,7 +200,7 @@ public sealed partial class StatsPage
         if (!HasTimelineData)
         {
             TimelineLanes.Height = 64;
-            PlaceTimelineElement(TimelineLanes, TimelineText("当天暂无脚本执行或已分析的异常", text, width - 24), 12, 18);
+            PlaceTimelineElement(TimelineLanes, TimelineText("当天暂无脚本执行或异常记录", text, width - 24), 12, 18);
             return;
         }
 

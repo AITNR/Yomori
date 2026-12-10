@@ -153,7 +153,7 @@ internal static class TaskLogFindings
     internal static string RowSignature(string row) => Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(row)));
 
     internal static IEnumerable<LiveRow> ReadLive(string path, long creation, long length,
-        IReadOnlySet<long> historicalErrors, CancellationToken cancellation)
+        IReadOnlySet<long> historicalErrors, CancellationToken cancellation, bool errorsOnly = false)
     {
         using var ledger = OpenArchive(LivePath(path, creation));
         using var archive = OpenArchive(path);
@@ -172,6 +172,7 @@ internal static class TaskLogFindings
             catch (JsonException) { continue; }
             if (entry is not { Offset: >= 0, Errors: not null } || entry.End <= entry.Offset || entry.End > length)
                 continue;
+            if (errorsOnly && entry.Errors.Length == 0) continue;
             if ((entry.Errors.Length > 0 || historicalErrors.Contains(entry.Offset)) && !MatchesArchiveRow(archive, entry))
                 continue;
             yield return entry;
