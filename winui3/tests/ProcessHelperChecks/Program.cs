@@ -6,6 +6,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Concurrent lookup coalescing", TestConcurrentCoalescing),
     ("Query failure caching", TestFailureCaching),
     ("Bounded capacity eviction", TestCapacityEviction),
+    ("AgentAutoStartTask CSV parsing and user scoping", TestAutoStartTaskParsingAndScoping),
 };
 
 var failures = new List<string>();
@@ -139,6 +140,89 @@ static Task TestCapacityEviction()
 
     cache.Lookup("a");
     Equal(4, queries, "the evicted entry must be queried again");
+    return Task.CompletedTask;
+}
+
+static Task TestAutoStartTaskParsingAndScoping()
+{
+    var csv = string.Join("\r\n", new[]
+    {
+        "\"\\YomoriAgent_Gamer_20a1dbbf\",\"N/A\",\"Ready\"",
+        "\"\\YomoriAgent_Gamer_87a9a100\",\"N/A\",\"Ready\"",
+        "\"\\YomoriAgent_Gamer\",\"N/A\",\"Ready\"",
+        "\"\\YomoriAgent_Gamer2_1acafc0f\",\"N/A\",\"Ready\"",
+        "\"\\Microsoft\\Windows\\YomoriAgent_Fake\",\"N/A\",\"Ready\"",
+        "\"\\OtherTask\",\"N/A\",\"Ready\"",
+        "\"\\yomoriagent_gamer_20a1dbbf\",\"N/A\",\"Ready\"",
+    });
+
+    var parsed = AgentAutoStartTask.ParseRootTaskNames(csv);
+    Equal(4, parsed.Length, "parses root YomoriAgent_ tasks with leading backslash, ignores subfolders and deduplicates");
+    Assert(parsed.Contains("YomoriAgent_Gamer_20a1dbbf"), "strips leading backslash from channel task");
+    Assert(parsed.Contains("YomoriAgent_Gamer"), "keeps legacy unsuffixed root task");
+    Assert(!parsed.Any(n => n.Contains("Fake", StringComparison.OrdinalIgnoreCase)), "excludes subfolder tasks");
+
+    var ownerA = AgentAutoStartTask.OwnerTagForConfigPath(@"C:\Program Files\Yomori\config.json");
+    var ownerB = AgentAutoStartTask.OwnerTagForConfigPath(@"D:\YomoriTest\config.json");
+    Assert(ownerA.Length == 12 && ownerB.Length == 12 && ownerA != ownerB, "distinct config paths produce distinct owner tags");
+
+    var xmlA = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23201", @"C:\ProgramData\Yomori\agent", "87a9a100", ownerA);
+    var xmlB = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23202", @"C:\ProgramData\Yomori\agent", "bbbb2222", ownerB);
+    var xmlAlt = AgentAutoStartTask.BuildXml(
+        "Gamer_Alt", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23203", @"C:\ProgramData\Yomori\agent", "cccc3333", ownerB);
+    var xmlLegacy = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23201", @"C:\ProgramData\Yomori\agent", "20a1dbbf");
+
+    Assert(AgentAutoStartTask.IsOwnedByConfig(xmlA, ownerA), "config A owns its own Gamer task");
+    Assert(!AgentAutoStartTask.IsOwnedByConfig(xmlB, ownerA), "config A must not prune config B task sharing the same Gamer account");
+    Assert(!AgentAutoStartTask.IsOwnedByConfig(xmlAlt, ownerA), "config A must not prune Gamer_Alt task from another config");
+    Assert(!AgentAutoStartTask.IsOwnedByConfig(xmlLegacy, ownerA), "legacy task without owner tag must be preserved");
+    Assert(AgentAutoStartTask.TryReadOwnerTag(xmlLegacy) is null, "legacy XML has no owner tag");
+
+    var logon = AgentAutoStartTask.ReadLogonTask(xmlA, 23201, "127.0.0.1");
+    Assert(logon.Enabled && logon.Command == @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe", "owner-tagged XML remains readable by ReadLogonTask");
+
+    // 同名异主保护：两份配置共用 Gamer + default 通道时拒绝覆盖，升级前无标记任务允许原位更新。
+    var defaultOwnedByA = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23201", @"C:\ProgramData\Yomori\agent", "default", ownerA);
+    Assert(!AgentAutoStartTask.HasConflictingOwner(defaultOwnedByA, ownerA, out _), "same owner can update its own task");
+    Assert(AgentAutoStartTask.HasConflictingOwner(defaultOwnedByA, ownerB, out var conflictOwner) && conflictOwner == ownerA,
+        "different config must detect conflicting owner on same-named default task");
+    Assert(!AgentAutoStartTask.HasConflictingOwner(xmlLegacy, ownerB, out _), "untagged legacy task allows in-place upgrade");
+
+    // 无后缀旧任务迁移保护：仅当明确归属当前配置时允许迁移删除。
+    var unsuffixedOwnedByA = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23201", @"C:\ProgramData\Yomori\agent", null, ownerA);
+    var unsuffixedLegacy = AgentAutoStartTask.BuildXml(
+        "Gamer", @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe",
+        "--agent --connect:127.0.0.1:23201", @"C:\ProgramData\Yomori\agent", null);
+    Assert(AgentAutoStartTask.IsOwnedByConfig(unsuffixedOwnedByA, ownerA), "owned unsuffixed task can be migrated by its owner");
+    Assert(!AgentAutoStartTask.IsOwnedByConfig(unsuffixedOwnedByA, ownerB), "other config must not migrate owner A unsuffixed task");
+    Assert(!AgentAutoStartTask.IsOwnedByConfig(unsuffixedLegacy, ownerA), "untagged unsuffixed legacy task must not be silently deleted");
+
+    // XML 查询三态分类：确认不存在才允许新建；超时/拒绝访问/空输出一律判 Error 阻止盲目覆盖。
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Found,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(true, 0, defaultOwnedByA), "non-empty exit-0 query is Found");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(true, 0, "   "), "empty exit-0 query must fail closed as Error");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "ERROR: The system cannot find the file specified."), "EN file-not-found is NotFound");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "错误: 系统找不到指定的文件。"), "ZH-CN file-not-found is NotFound");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(false, -1, "schtasks 超时（>15000ms）"), "timeout must fail closed as Error");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "ERROR: Access is denied."), "access denied must fail closed as Error");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, ""), "empty error text must fail closed as Error");
     return Task.CompletedTask;
 }
 
