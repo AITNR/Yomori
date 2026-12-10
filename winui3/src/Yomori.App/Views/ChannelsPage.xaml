@@ -125,6 +125,7 @@
                                    Foreground="{ThemeResource YomoriSuccessBrush}" FontSize="12" FontWeight="SemiBold"
                                    Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                         <Button Click="OnSaveChannelEdits" Height="34" Padding="18,0" CornerRadius="17"
+                                IsEnabled="{x:Bind VM.HasSelectedChannel, Mode=OneWay}"
                                 Style="{StaticResource AccentButtonStyle}">
                             <TextBlock Text="保存" FontWeight="SemiBold" />
                         </Button>
@@ -193,10 +194,27 @@
                                         <TextBlock Text="画面分辨率" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                         <yc:HelpTip Title="推荐分辨率" Body="建议保持 1920 × 1080，以确保游戏助手图像识别模板 1:1 匹配。" />
                                     </StackPanel>
-                                    <ComboBox Grid.Column="1" Width="250"
-                                              ItemsSource="{x:Bind VM.ResolutionItems}"
+                                    <ComboBox x:Name="ChannelResolutionBox" Grid.Column="1" Width="250"
+                                              AutomationProperties.Name="画面分辨率"
+                                              ItemsSource="{x:Bind VM.ChannelResolutionItems}"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
-                                              SelectedValue="{x:Bind VM.ChannelResolutionKey, Mode=TwoWay}" />
+                                              SelectionChanged="OnChannelResolutionChanged" />
+                                </Grid>
+                                <Grid x:Name="CustomResolutionEditor" Padding="18,0,18,12" Visibility="Collapsed">
+                                    <StackPanel Width="250" HorizontalAlignment="Right" Spacing="6">
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="CustomResolutionWidthBox" Header="宽度（像素）" InputScope="Number" />
+                                            <TextBox x:Name="CustomResolutionHeightBox" Grid.Column="1" Header="高度（像素）" InputScope="Number" />
+                                        </Grid>
+                                        <TextBlock x:Name="CustomResolutionError" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriDangerSemanticBrush}" AutomationProperties.LiveSetting="Polite" />
+                                        <TextBlock Text="保存后，下次连接时生效。" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
+                                    </StackPanel>
                                 </Grid>
                             </StackPanel>
                         </Border>

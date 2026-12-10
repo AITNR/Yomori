@@ -1465,13 +1465,14 @@ public sealed partial class MainViewModel : ObservableObject
     /// 立即落盘（会写运行日志）。留给"确实需要当场写完"的位置：
     /// 开始执行、导入配置、通道增删、设置页里那些拨了就该立刻生效的开关。
     /// </summary>
-    public void SaveConfig()
+    public bool SaveConfig()
     {
-        SaveConfigNow(announce: true);
+        var saved = SaveConfigNow(announce: true);
 
         // 刚把完整配置写下去了：作废排队中的那次自动保存，
         // 否则 600 毫秒后会把同一个文件原样再写一遍。
         _autoSaver.Clear();
+        return saved;
     }
 
     internal string? SetTaskLogModelEnabled(bool enabled)
@@ -4132,30 +4133,37 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>该通道的分辨率档位（按通道存，不再共用一个全局档位）。</summary>
-    public string ChannelResolutionKey
+    public string ChannelResolutionKey => RdpResolutions.ToValue(
+        _selectedChannel?.DesktopWidth ?? 0, _selectedChannel?.DesktopHeight ?? 0, allowCustom: true);
+
+    internal void SaveChannelResolutionPreset(RdpChannel channel, string key)
     {
-        get => _selectedChannel is null
-            ? RdpResolutions.ToValue(0, 0)
-            : RdpResolutions.ToValue(_selectedChannel.DesktopWidth, _selectedChannel.DesktopHeight);
-        set
+        if (!ReferenceEquals(channel, _selectedChannel) || !Config.Rdp.Channels.Contains(channel)
+            || key == ChannelResolutionKey || !RdpResolutions.Items.Any(item => item.Key == key))
         {
-            if (_selectedChannel is null || string.IsNullOrWhiteSpace(value))
-            {
-                return;
-            }
-
-            if (string.Equals(ChannelResolutionKey, value, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            var (width, height) = RdpResolutions.Parse(value);
-            _selectedChannel.DesktopWidth = width;
-            _selectedChannel.DesktopHeight = height;
-            OnPropertyChanged(nameof(ChannelResolutionKey));
-            OnPropertyChanged(nameof(ChannelResolutionLabel));
-            SaveConfig();
+            return;
         }
+
+        TrySaveChannelResolution(channel, RdpResolutions.Parse(key));
+    }
+
+    private bool TrySaveChannelResolution(RdpChannel channel, (int Width, int Height) resolution)
+    {
+        var previousWidth = channel.DesktopWidth;
+        var previousHeight = channel.DesktopHeight;
+        channel.DesktopWidth = resolution.Width;
+        channel.DesktopHeight = resolution.Height;
+
+        if (!SaveConfig())
+        {
+            channel.DesktopWidth = previousWidth;
+            channel.DesktopHeight = previousHeight;
+            return false;
+        }
+
+        OnPropertyChanged(nameof(ChannelResolutionKey));
+        OnPropertyChanged(nameof(ChannelResolutionLabel));
+        return true;
     }
 
     public string ChannelResolutionLabel => _selectedChannel is null
@@ -4944,34 +4952,38 @@ public sealed partial class MainViewModel : ObservableObject
     /// 只靠一个「保存」按钮的话，用户填完直接切页面就丢了。
     /// 刻意不刷新预检（那要跑 tasklist / powershell / reg，失焦太频繁了扛不住）。
     /// </summary>
-    public void PersistChannelEdits()
+    public void PersistChannelEdits() => PersistChannelEdits(_selectedChannel, null);
+
+    private bool PersistChannelEdits(RdpChannel? channel, (int Width, int Height)? resolution)
     {
-        if (_selectedChannel is not null)
+        if (channel is not null)
         {
-            _selectedChannel.Sanitize(Config.Rdp.Channels.IndexOf(_selectedChannel) + 1);
+            channel.Sanitize(Config.Rdp.Channels.IndexOf(channel) + 1);
         }
 
-        SaveConfig();
+        var saved = channel is not null && resolution is { } size
+            ? TrySaveChannelResolution(channel, size)
+            : SaveConfig();
         RefreshChannelScopes();
         OnPropertyChanged(nameof(Channels));
+        return saved;
     }
 
     /// <summary>完整保存：轻量落盘 + 重跑该通道预检 + 记一条日志（对应界面上的「保存通道设置」按钮）。</summary>
-    public void SaveChannelEdits()
+    internal bool SaveChannelEdits(RdpChannel channel, (int Width, int Height)? resolution)
     {
-        PersistChannelEdits();
-        RefreshChannelReadiness();
+        if (!ReferenceEquals(channel, _selectedChannel) || !Config.Rdp.Channels.Contains(channel)
+            || !PersistChannelEdits(channel, resolution))
+        {
+            return false;
+        }
 
-        var name = _selectedChannel?.DisplayName ?? "（未选择）";
-        AppendLog($"[会话通道] 通道配置已保存（当前：{name}）。");
+        RefreshChannelReadiness();
+        AppendLog($"[会话通道] 通道配置已保存（当前：{channel.DisplayName}）。");
+        return true;
     }
 
-    /// <summary>
-    /// 下拉框用的分辨率档位。「会话处理」那组选项也不在这里 ——
-    /// 收尾已迁到任务级，选项由 <see cref="PostTaskActionItems"/> 提供给任务的收尾行；
-    /// 通道页那个下拉框已经删掉了（见《任务类型与收尾计划书》§6.6）。
-    /// </summary>
-    public IReadOnlyList<KeyValuePair<string, string>> ResolutionItems => RdpResolutions.Items;
+    public IReadOnlyList<KeyValuePair<string, string>> ChannelResolutionItems => RdpResolutions.ChannelItems;
 
     /// <summary>下拉框用的分辨率档位；选中「自适应」时写 0 回配置。</summary>
     public string RdpResolutionKey

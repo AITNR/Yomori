@@ -201,6 +201,7 @@ public static class RdpDecodePolicy
 public static class RdpResolutions
 {
     public const int Auto = 0;
+    public const string CustomKey = "custom";
 
     public const int MinWidth = 640;
     public const int MaxWidth = 4096;
@@ -228,6 +229,9 @@ public static class RdpResolutions
             new("2560x1440", "2560 × 1440"),
         };
 
+    public static readonly IReadOnlyList<KeyValuePair<string, string>> ChannelItems =
+        Items.Append(new KeyValuePair<string, string>(CustomKey, "自定义")).ToArray();
+
     /// <summary>把 "1280x720" 之类的选择值拆成宽高；"auto" 或无法识别的一律返回 (0,0)。</summary>
     public static (int Width, int Height) Parse(string? value)
     {
@@ -249,7 +253,7 @@ public static class RdpResolutions
     }
 
     /// <summary>把宽高还原成下拉框的选择值。</summary>
-    public static string ToValue(int width, int height)
+    public static string ToValue(int width, int height, bool allowCustom = false)
     {
         if (width <= 0 || height <= 0)
         {
@@ -257,7 +261,12 @@ public static class RdpResolutions
         }
 
         var key = $"{width}x{height}";
-        return Items.Any(i => i.Key == key) ? key : "auto";
+        if (Items.Any(i => i.Key == key))
+        {
+            return key;
+        }
+
+        return allowCustom ? CustomKey : "auto";
     }
 
     /// <summary>给配置里存的宽高做范围收敛（0 表示自适应，保持不变）。</summary>

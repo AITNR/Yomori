@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
@@ -36,11 +37,16 @@ public sealed partial class ChannelsPage : Page
     /// <summary>「已保存 HH:MM」状态定时收起（字段持有防 GC）。</summary>
     private DispatcherQueueTimer? _saveStatusTimer;
 
+    private RdpChannel? _resolutionChannel;
+    private bool _syncingChannelResolution;
+
     public ChannelsPage()
     {
         InitializeComponent();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+        CustomResolutionWidthBox.TextChanged += OnCustomResolutionTextChanged;
+        CustomResolutionHeightBox.TextChanged += OnCustomResolutionTextChanged;
 
         _selfCheckEmbed = Program.EmbedVmArgs is not null;
 
@@ -70,6 +76,7 @@ public sealed partial class ChannelsPage : Page
         // 全局预检（RefreshRdpReadiness）与执行 / 通知设置已迁到设置页。
         // 这里只刷「每通道预检」—— 编辑卡里的凭据 / 授权状态也由它带出来。
         VM.RefreshChannelReadiness();
+        SyncChannelResolution();
         SyncChannelChrome();
 
         // 目标账户下拉的数据源：只读扫描本机账户（放后台，回来后自己切回 UI 线程）
@@ -133,6 +140,11 @@ public sealed partial class ChannelsPage : Page
         switch (e.PropertyName)
         {
             case nameof(MainViewModel.SelectedChannel):
+                if (!ReferenceEquals(_resolutionChannel, VM.SelectedChannel))
+                {
+                    SyncChannelResolution();
+                }
+
                 SyncChannelChrome();
                 // 换了通道 = 换了主机：本机账户列表要不要给，得按新通道重算一遍
                 ApplyLocalUserItems();
@@ -661,9 +673,104 @@ public sealed partial class ChannelsPage : Page
 
     private void OnSaveChannelEdits(object sender, RoutedEventArgs e)
     {
-        VM.SaveChannelEdits();
+        _saveStatusTimer?.Stop();
+        SaveStatusText.Visibility = Visibility.Collapsed;
+
+        if (_resolutionChannel is not { } channel || !ReferenceEquals(channel, VM.SelectedChannel))
+        {
+            return;
+        }
+
+        (int Width, int Height)? resolution = null;
+        if (CustomResolutionEditor.Visibility == Visibility.Visible)
+        {
+            if (!TryReadResolutionDimension(CustomResolutionWidthBox, "宽度", RdpResolutions.MinWidth, RdpResolutions.MaxWidth, out var width)
+                || !TryReadResolutionDimension(CustomResolutionHeightBox, "高度", RdpResolutions.MinHeight, RdpResolutions.MaxHeight, out var height))
+            {
+                return;
+            }
+
+            resolution = (width, height);
+        }
+
+        if (!VM.SaveChannelEdits(channel, resolution))
+        {
+            return;
+        }
+
+        SyncChannelResolution();
         SyncChannelChrome();
         ShowSaveStatus();
+    }
+
+    private void SyncChannelResolution()
+    {
+        _resolutionChannel = VM.SelectedChannel;
+        _syncingChannelResolution = true;
+        try
+        {
+            ChannelResolutionBox.IsEnabled = _resolutionChannel is not null;
+            ChannelResolutionBox.SelectedValue = _resolutionChannel is null ? null : VM.ChannelResolutionKey;
+            UpdateCustomResolutionEditor();
+        }
+        finally
+        {
+            _syncingChannelResolution = false;
+        }
+    }
+
+    private void OnChannelResolutionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingChannelResolution || _resolutionChannel is not { } channel
+            || !ReferenceEquals(channel, VM.SelectedChannel) || ChannelResolutionBox.SelectedValue is not string key)
+        {
+            return;
+        }
+
+        if (key == RdpResolutions.CustomKey)
+        {
+            UpdateCustomResolutionEditor();
+            return;
+        }
+
+        VM.SaveChannelResolutionPreset(channel, key);
+        SyncChannelResolution();
+    }
+
+    private void UpdateCustomResolutionEditor()
+    {
+        CustomResolutionError.Visibility = Visibility.Collapsed;
+        if (_resolutionChannel is not { } channel || ChannelResolutionBox.SelectedValue is not RdpResolutions.CustomKey)
+        {
+            CustomResolutionEditor.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var (width, height) = channel.DesktopWidth > 0 && channel.DesktopHeight > 0
+            ? (channel.DesktopWidth, channel.DesktopHeight)
+            : (RdpResolutions.DefaultWidth, RdpResolutions.DefaultHeight);
+        CustomResolutionWidthBox.Text = width.ToString(CultureInfo.InvariantCulture);
+        CustomResolutionHeightBox.Text = height.ToString(CultureInfo.InvariantCulture);
+        CustomResolutionEditor.Visibility = Visibility.Visible;
+    }
+
+    private void OnCustomResolutionTextChanged(object sender, TextChangedEventArgs e)
+    {
+        CustomResolutionError.Visibility = Visibility.Collapsed;
+    }
+
+    private bool TryReadResolutionDimension(TextBox input, string label, int min, int max, out int value)
+    {
+        if (int.TryParse(input.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out value)
+            && value >= min && value <= max)
+        {
+            return true;
+        }
+
+        CustomResolutionError.Text = $"{label}须为 {min}–{max} 之间的整数。";
+        CustomResolutionError.Visibility = Visibility.Visible;
+        input.Focus(FocusState.Programmatic);
+        return false;
     }
 
     private void ShowSaveStatus()
