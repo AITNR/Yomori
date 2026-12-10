@@ -1,7 +1,8 @@
 // RdpView：内嵌远程桌面画面控件。
 //
 // M4 生产渲染：D3D11 SwapChainPanel（交换链 = 远端分辨率；缩放/居中由 CompositionScale
-// + 布局完成，GPU 组合器采样）。D3D 初始化失败自动回退 M2 SoftwareBitmap 路线。
+// + 布局完成，GPU 组合器采样）。D3D 初始化或呈现失败时在覆盖层显式报错，不静默回退软渲染；
+// 仅在用户显式选择软件渲染（render_backend=software / --embed-nod3d）时走 SoftwareBitmap。
 // D3D 采用**惰性初始化**：第一帧到达时按真实帧尺寸创建（Connect/AttachClient 两用）。
 //
 // 输入：指针/键盘事件经 RdpInputMapper 转发；全屏接管见 ChannelsPage 的 LL 钩子。
@@ -28,8 +29,9 @@ namespace Yomori.Views
         /// </summary>
         private Microsoft.UI.Dispatching.DispatcherQueue? _dispatcher;
         private RdpD3DRenderer? _renderer;
-        private bool _d3dFailed;               // D3D 初始化失败后本实例不再重试（回退软渲染）
-        private bool _mappedCopyUnsupportedLogged; // 直填导出实调用缺失只提示一次（诊断用）
+        private bool _d3dFailed;               // D3D 初始化/呈现失败后本实例停用并在界面显式报错（不静默回退软渲染）
+        private bool _avc444Failed;            // AVC444 GPU 直显失败后本实例显式报错（不静默降级 GDI）
+        private string? _lastDirectOverlay;    // DirectGpu 进度/错误覆盖层去重（避免 120Hz 重复写 XAML）
         private bool _initQueued;              // 惰性初始化已排队（防高频帧重复排队泄漏渲染器）
         private bool _renderSuspended;         // 全屏时页面内渲染器挂起，避免双路渲染
         private bool _occlusionLogged;         // 遮挡闸门变化诊断只记一次（不逐拍刷屏）
@@ -93,17 +95,11 @@ namespace Yomori.Views
         /// 变量转达。开关是**进程级**的，所以前提必须是「整个窗口都不可见」——这正是
         /// Suspend/Resume 的语义。</para>
         ///
-        /// <para>旧版本 dll 没有这个导出；调用失败只意味着"照旧解码"，不影响可见性逻辑，
-        /// 因此静默吞掉查找/加载异常，避免升级错配时把整个页面拖崩。</para>
+        /// <para>若 ycn_rdp.dll 缺少该导出，直接抛出异常暴露版本错配，不再静默吞掉。</para>
         /// </summary>
         private static void SetDecodePaused(bool paused)
         {
-            try
-            {
-                RdpNativeInterop.ycn_rdp_set_decode_paused(paused ? 1 : 0);
-            }
-            catch (DllNotFoundException) { }
-            catch (EntryPointNotFoundException) { }
+            RdpNativeInterop.ycn_rdp_set_decode_paused(paused ? 1 : 0);
         }
 
         /// <summary>
@@ -452,6 +448,8 @@ namespace Yomori.Views
             _renderer = null;
             _initQueued = false;
             _d3dFailed = false;
+            _avc444Failed = false;
+            _lastDirectOverlay = null;
             _renderPathLogged = false;
             _statsWindowStart = 0;
             System.Threading.Interlocked.Exchange(ref _frameArrivals, 0);
@@ -504,6 +502,8 @@ namespace Yomori.Views
             _renderer = null;
             _initQueued = false;
             _d3dFailed = false;
+            _avc444Failed = false;
+            _lastDirectOverlay = null;
             _renderPathLogged = false;
             _statsWindowStart = 0;
             System.Threading.Interlocked.Exchange(ref _frameArrivals, 0);
@@ -604,14 +604,15 @@ namespace Yomori.Views
             }
             else
             {
-                DiagnosticLog?.Invoke($"[embed] D3D 初始化失败（{_renderer.LastError}），回退 SoftwareBitmap");
+                var err = _renderer.LastError ?? "未知错误";
+                DiagnosticLog?.Invoke($"[embed] D3D11 初始化失败（{err}；未静默回退 SoftwareBitmap）");
                 _renderer.Dispose();
                 _renderer = null;
                 _d3dFailed = true;
-                CreateSoftRenderState();
-                PartFrame.Visibility = Visibility.Visible;
+                PartFrame.Visibility = Visibility.Collapsed;
                 PartPanel.Visibility = Visibility.Collapsed;
                 PartViewbox.Visibility = Visibility.Collapsed;
+                ShowOverlay($"D3D11 渲染器初始化失败：{err}\n未静默回退软渲染；如需软件渲染请在设置中手动切换。", progress: false);
             }
 
             // 面板 DIP 尺寸 = 帧尺寸；Viewbox(Uniform) 负责缩放与居中
@@ -804,7 +805,14 @@ namespace Yomori.Views
 
                 _remoteWidth = e.Width;
                 _remoteHeight = e.Height;
-                ShowOverlay($"已连接 {e.Width}×{e.Height}", progress: false, hide: true);
+                if (client.DirectBridge is DirectGpuBridge)
+                {
+                    _lastDirectOverlay = null;
+                }
+                else
+                {
+                    ShowOverlay($"已连接 {e.Width}×{e.Height}", progress: false, hide: true);
+                }
             });
         }
 
@@ -872,7 +880,7 @@ namespace Yomori.Views
             // 原生线程**只读不写**。原代码在这里直接赋值，等于两个线程同时写同一组字段，
             // 而 Present 要拿它跟帧尺寸比对后决定是否重建交换链 —— 读到撕裂值就会误判。
 
-            // 惰性初始化 D3D（用事件参数里的尺寸，无需 memcpy）；失败后本实例固定走软渲染。
+            // 惰性初始化 D3D（用事件参数里的尺寸，无需 memcpy）；失败后在本实例覆盖层显式报错。
             // 注意：panel 尺寸直接用帧尺寸 —— VM 路径下 Connected 事件可能在挂钩前
             // 已错过（_remoteWidth 为 0），不能依赖它（M5 黑屏根因）
             if (_renderer is null && !_initQueued && !_d3dFailed && !client.Avc444DirectRequested
@@ -1008,37 +1016,81 @@ namespace Yomori.Views
 
             UpdateFpsOverlay(now, client);
 
-            // 跨会话共享显存直传（direct_gpu）：WGC → DXGI 命名共享纹理 → SwapChainPanel 零拷贝呈现；
-            // 预热期未通过或未就绪时返回 UseRdp，自然回落下方原生 RDP 帧渲染，消除首次连接黑屏。
+            // 跨会话共享显存直传（direct_gpu）：严格纯 GPU Composition Swapchain 直呈，
+            // 启动中显示明确状态，失败/超时直接在覆盖层报错，绝不静默回退到底层 RDP 渲染。
             if (client.DirectBridge is DirectGpuBridge gpuBridge)
             {
-                if (_renderer is null && !_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && gpuBridge.Width > 0 && gpuBridge.Height > 0)
+                if (client.State is RdpClientState.Disconnected or RdpClientState.Failed)
+                {
+                    return;
+                }
+                if (RdpD3DRenderer.ShouldUseSoftware)
+                {
+                    gpuBridge.NotifySoftwareRenderBlocked();
+                    const string msg = "显存直传不支持软件渲染，请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（未静默回退 RDP）。";
+                    if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
+                    {
+                        _lastDirectOverlay = msg;
+                        ShowOverlay(msg, progress: false);
+                    }
+                    return;
+                }
+
+                if (_renderer is null && !_d3dFailed && gpuBridge.Width > 0 && gpuBridge.Height > 0)
                 {
                     EnsureRendererOnUi(gpuBridge.Width, gpuBridge.Height);
                 }
 
-                if (_renderer is { Initialized: true } activeRenderer)
+                if (_d3dFailed || _renderer is not { Initialized: true } activeRenderer)
                 {
-                    var rdpFrameSeq = System.Threading.Volatile.Read(ref _frameSeq);
-                    var gpuOutcome = gpuBridge.Tick(activeRenderer, rdpFrameSeq, out var gpuPresented, forceLatest: _pendingFirstFrame);
-                    if (gpuOutcome == DirectTickOutcome.KeepLastFrame)
-                    {
-                        if (!_pendingFirstFrame)
-                        {
-                            return;
-                        }
-                    }
-                    else if (gpuPresented && (gpuOutcome is DirectTickOutcome.NewFrame or DirectTickOutcome.NewDirectFrame))
-                    {
-                        LogRenderPathOnce("跨会话共享显存直传（WGC → DXGI Shared Texture → SwapChainPanel）");
-                        _pendingFirstFrame = false;
-                        FramesRendered++;
-                        if (gpuOutcome == DirectTickOutcome.NewDirectFrame)
-                            _directFramesInWindow++;
-                        ClearEndingOverlay();
-                        return;
-                    }
+                    return;
                 }
+
+                var gpuOutcome = gpuBridge.Tick(activeRenderer, out var gpuPresented);
+                if (gpuOutcome == DirectTickOutcome.Fatal)
+                {
+                    var msg = $"显存直传失败：{gpuBridge.FatalError ?? "未知错误"}\n（已禁用静默回退 RDP）";
+                    if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
+                    {
+                        _lastDirectOverlay = msg;
+                        ShowOverlay(msg, progress: false);
+                    }
+                    return;
+                }
+                if (gpuOutcome == DirectTickOutcome.Starting)
+                {
+                    var msg = gpuBridge.StatusMessage;
+                    if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
+                    {
+                        _lastDirectOverlay = msg;
+                        ShowOverlay(msg, progress: true);
+                    }
+                    return;
+                }
+                if (gpuOutcome == DirectTickOutcome.KeepLastFrame)
+                {
+                    return;
+                }
+                if (gpuPresented && gpuOutcome == DirectTickOutcome.NewDirectFrame)
+                {
+                    if (_lastDirectOverlay is not null)
+                    {
+                        _lastDirectOverlay = null;
+                        ShowOverlay(string.Empty, progress: false, hide: true);
+                    }
+                    LogRenderPathOnce("跨会话共享显存直传（WGC → Composition Swapchain）");
+                    _pendingFirstFrame = false;
+                    FramesRendered++;
+                    _directFramesInWindow++;
+                    ClearEndingOverlay();
+                    return;
+                }
+                return;
+            }
+
+            if (_d3dFailed || _avc444Failed)
+            {
+                return;
             }
 
             var seq = System.Threading.Volatile.Read(ref _frameSeq);
@@ -1061,18 +1113,36 @@ namespace Yomori.Views
                     return;
                 }
 
-                if (!_d3dFailed && !RdpD3DRenderer.ShouldUseSoftware && client.SupportsDirtyFrameCopy)
+                if (!RdpD3DRenderer.ShouldUseSoftware)
                 {
+                    if (!client.SupportsDirtyFrameCopy)
+                    {
+                        _d3dFailed = true;
+                        DiagnosticLog?.Invoke("[embed] 原生桥接缺少 D3D 脏矩形导出（未静默回退托管整帧拷贝）");
+                        ShowOverlay("原生桥接 ycn_rdp.dll 缺少 D3D 脏矩形导出（版本不匹配，未静默降级）。", progress: false);
+                        return;
+                    }
+
                     if (_renderer is not { Initialized: true })
                     {
                         if (!client.TryGetFrameInfo(out var initW, out var initH, out _)) { MarkFrameUnavailable(); return; }
-                        EnsureRendererOnUi(initW, initH);
+                        if (!EnsureRendererOnUi(initW, initH)) { return; }
                     }
-                    if (_renderer is { Initialized: true } dirtyRenderer && dirtyRenderer.AttachDirtyClient(client))
+
+                    if (_renderer is { Initialized: true } dirtyRenderer)
                     {
+                        if (!dirtyRenderer.AttachDirtyClient(client))
+                        {
+                            _d3dFailed = true;
+                            DiagnosticLog?.Invoke("[embed] 挂接 D3D 脏矩形客户端失败（未静默回退）");
+                            ShowOverlay("挂接 D3D 脏矩形渲染客户端失败（未静默降级）。", progress: false);
+                            return;
+                        }
+
                         var dirtyStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                        var dirtyOk = dirtyRenderer.TryPresentDirty(client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks);
-                        if (dirtyOk)
+                        var dirtyResult = dirtyRenderer.TryPresentDirty(
+                            client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks);
+                        if (dirtyResult == RdpDirtyPresentResult.Presented)
                         {
                             _phaseStats.RecordGrab(dirtyCopyTicks, dw, dh, ds);
                             _phaseStats.RecordD3D(dirtyPresentTicks, dw, dh, ds, uploaded: true);
@@ -1082,83 +1152,33 @@ namespace Yomori.Views
                             ClearEndingOverlay();
                             return;
                         }
+                        if (dirtyResult == RdpDirtyPresentResult.NoFrame)
+                        {
+                            MarkFrameUnavailable();
+                            return;
+                        }
 
-                        DiagnosticLog?.Invoke($"[embed] dirty D3D path unavailable, falling back to full frame: {dirtyRenderer.LastError}");
+                        _phaseStats.RecordD3D(
+                            System.Diagnostics.Stopwatch.GetTimestamp() - dirtyStart,
+                            dw, dh, ds, uploaded: false);
+                        var err = dirtyRenderer.LastError ?? "未知错误";
+                        DiagnosticLog?.Invoke($"[embed] D3D 脏矩形渲染失败（未静默回退整帧拷贝或软渲染）：{err}");
                         dirtyRenderer.DetachDirtyClient(client);
+                        dirtyRenderer.Dispose();
+                        _renderer = null;
+                        _d3dFailed = true;
+                        ShowOverlay($"D3D11 渲染失败：{err}\n未静默回退软渲染。", progress: false);
+                        return;
                     }
-                }
-                var directCopy = !_d3dFailed
-                    && !Yomori.Services.RdpD3DRenderer.ShouldUseSoftware
-                    && client.SupportsMappedFrameCopy;
-                if (directCopy)
-                {
-                    if (_renderer is not { Initialized: true })
-                    {
-                        // 首次接管静止桌面：只取元数据建交换链，不复制像素。
-                        if (!client.TryGetFrameInfo(out var initW, out var initH, out _))
-                        {
-                            MarkFrameUnavailable();
-                            return;
-                        }
-                        EnsureRendererOnUi(initW, initH);
-                    }
-
-                    if (_renderer is { Initialized: true } directRenderer)
-                    {
-                        var directStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                        var result = directRenderer.TryPresentFromClient(
-                            client, out var w, out var h, out var stride, out var copyTicks, out var presentTicks);
-                        if (result == RdpD3DPresentResult.Presented)
-                        {
-                            _phaseStats.RecordGrab(copyTicks, w, h, stride);
-                            _phaseStats.RecordD3D(presentTicks, w, h, stride, uploaded: true);
-                            _presentedSeq = seq;
-                            _pendingFirstFrame = false;
-                            FramesRendered++;
-                            ClearEndingOverlay();
-                            return;
-                        }
-                        if (result == RdpD3DPresentResult.NoFrame)
-                        {
-                            // -4/-8 或分辨率竞态只丢本拍，绝不推进序号或关闭 D3D。
-                            MarkFrameUnavailable();
-                            return;
-                        }
-                        if (result == RdpD3DPresentResult.Unsupported)
-                        {
-                            // 探测说支持、实调用却缺导出：本拍直接转托管拷贝；探测缓存已降级。
-                            if (!_mappedCopyUnsupportedLogged)
-                            {
-                                _mappedCopyUnsupportedLogged = true;
-                                DiagnosticLog?.Invoke("[embed] 直填导出不可用，转托管帧拷贝");
-                            }
-                        }
-                        else
-                        {
-                            _phaseStats.RecordD3D(
-                                System.Diagnostics.Stopwatch.GetTimestamp() - directStart,
-                                w, h, stride, uploaded: false);
-                            DiagnosticLog?.Invoke($"[embed] D3D 直填失败：{directRenderer.LastError}");
-                            _d3dFailed = true;
-                            directRenderer.Dispose();
-                            _renderer = null;
-                            CreateSoftRenderState();
-                            PartFrame.Visibility = Visibility.Visible;
-                            PartPanel.Visibility = Visibility.Collapsed;
-                            PartViewbox.Visibility = Visibility.Collapsed;
-                        }
-                    }
+                    return;
                 }
 
-                // 软渲染同一时刻只允许一个 SetBitmapAsync 在飞。上一拍还没回来时不要白拷整帧；
-                // 它完成后会推进 _presentedSeq，届时若还有新序号，下一拍自然会再抓。
-                if ((_d3dFailed || RdpD3DRenderer.ShouldUseSoftware)
-                    && _softRenderState is { IsRendering: true })
+                // 以下仅在用户显式选择软件渲染（render_backend=software / --embed-nod3d）时执行。
+                if (_softRenderState is { IsRendering: true })
                 {
                     return;
                 }
 
-                // 旧 DLL、软件后端，以及直填初始化失败后的回退：保留原有托管帧路径。
                 var grabStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 var copied = client.TryCopyFrame(out var mw, out var mh, out var mstride, out var pixels);
                 var grabTicks = System.Diagnostics.Stopwatch.GetTimestamp() - grabStart;
@@ -1170,52 +1190,10 @@ namespace Yomori.Views
 
                 _phaseStats.RecordGrab(grabTicks, mw, mh, mstride);
 
-                // 渲染器是挂到「本实例的面板」上的，切页回来时新实例还没有渲染器；
-                // 上面既然已经抓到帧（拿得到真实尺寸），就地建好，不必再等下一帧触发。
-                if (_renderer is null && !_d3dFailed && !Yomori.Services.RdpD3DRenderer.ShouldUseSoftware)
+                if (_softRenderState is { IsRetired: false } state && state.TryBeginRender())
                 {
-                    EnsureRendererOnUi(mw, mh);
-                }
-
-                if (_renderer is { Initialized: true } renderer)
-                {
-                    var presentStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                    var presented = renderer.Present(pixels, mw, mh, mstride);
-                    var presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - presentStart;
-                    // 失败也要进 avg/max（bytes=0），否则慢失败会被成功路径采样掩盖。
-                    _phaseStats.RecordD3D(presentTicks, mw, mh, mstride, presented);
-                    if (presented)
-                    {
-                        _presentedSeq = seq;
-                        _pendingFirstFrame = false;
-                        FramesRendered++;
-                        ClearEndingOverlay();
-                    }
-                    else
-                    {
-                        DiagnosticLog?.Invoke($"[embed] Present 失败：{renderer.LastError}");
-                        _d3dFailed = true; // 本帧起回退软渲染（renderer 失效不再重试）
-                        renderer.Dispose();
-                        _renderer = null;
-                        CreateSoftRenderState();
-                        PartFrame.Visibility = Visibility.Visible;
-                        PartPanel.Visibility = Visibility.Collapsed;
-                        PartViewbox.Visibility = Visibility.Collapsed;
-                        MarkFrameUnavailable();
-                    }
-                }
-                else if (_softRenderState is { IsRetired: false } state && state.TryBeginRender())
-                {
-                    // 软渲染回退路线：同一套节拍（否则回退后撕裂原样回来）。
-                    // pixels 是本拍已经抓到的完整帧，直接同步 CopyFromBuffer；
-                    // 旧实现会在 RenderFrameAsync 里再 TryCopyFrame 一次，等于每帧白拷一份。
-                    LogRenderPathOnce("SoftwareBitmap（软渲染回退，无 D3D）");
-                    if (BeginSoftRender(state, _renderGeneration, seq, pixels, mw, mh, mstride))
-                    {
-                        // 同步提交已受理；只有 SetBitmapAsync 真正成功后才在
-                        // AwaitSoftRenderAsync 里推进 _presentedSeq / 清除首帧标记。
-                    }
-                    else
+                    LogRenderPathOnce("SoftwareBitmap（显式软件渲染）");
+                    if (!BeginSoftRender(state, _renderGeneration, seq, pixels, mw, mh, mstride))
                     {
                         MarkFrameUnavailable();
                     }
@@ -1232,6 +1210,7 @@ namespace Yomori.Views
             if (RdpD3DRenderer.ShouldUseSoftware)
             {
                 client.DisableAvc444Direct();
+                return false;
             }
 
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1240,12 +1219,12 @@ namespace Yomori.Views
             {
                 var wasDirect = _avc444SwapChain != IntPtr.Zero;
                 ReleaseAvc444Presenter();
-                if (wasDirect && (_d3dFailed || RdpD3DRenderer.ShouldUseSoftware))
+                if (wasDirect)
                 {
-                    CreateSoftRenderState();
-                    PartFrame.Visibility = Visibility.Visible;
-                    PartPanel.Visibility = Visibility.Collapsed;
-                    PartViewbox.Visibility = Visibility.Collapsed;
+                    _avc444Failed = true;
+                    DiagnosticLog?.Invoke("[embed] AVC444 GPU 直显已中断（未静默降级 GDI）");
+                    ShowOverlay("AVC444 GPU 直显已中断（未静默降级 GDI）。", progress: false);
+                    return true;
                 }
                 return false;
             }
@@ -1255,7 +1234,10 @@ namespace Yomori.Views
             }
             if (result < 0)
             {
-                DiagnosticLog?.Invoke("[embed] AVC444 直显呈现失败，正在切回 GDI");
+                _avc444Failed = true;
+                ReleaseAvc444Presenter();
+                DiagnosticLog?.Invoke($"[embed] AVC444 GPU 直显呈现失败（rc={result}，未静默切回 GDI）");
+                ShowOverlay($"AVC444 GPU 直显呈现失败（rc={result}，未静默降级 GDI）。", progress: false);
                 return true;
             }
 
@@ -1271,8 +1253,10 @@ namespace Yomori.Views
                 }
                 catch (Exception ex)
                 {
-                    DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链绑定失败（0x{ex.HResult:X8}）");
+                    _avc444Failed = true;
+                    DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链绑定失败（0x{ex.HResult:X8}，未静默降级 GDI）");
                     client.DisableAvc444Direct();
+                    ShowOverlay($"AVC444 GPU 直显交换链绑定失败（0x{ex.HResult:X8}）。", progress: false);
                     return true;
                 }
 

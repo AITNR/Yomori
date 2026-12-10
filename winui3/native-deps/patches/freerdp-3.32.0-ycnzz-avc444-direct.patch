@@ -16,10 +16,10 @@ index f9cf2c5..21964da 100644
  
  	WINPR_ATTR_NODISCARD
 diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
-index 280ea6e..1202d17 100644
+index 813db75..fba6d0d 100644
 --- a/libfreerdp/codec/h264.c
 +++ b/libfreerdp/codec/h264.c
-@@ -760,6 +760,37 @@ fail:
+@@ -798,6 +798,47 @@ fail:
  	return FALSE;
  }
  
@@ -42,24 +42,45 @@ index 280ea6e..1202d17 100644
 +	return ycnDirectFrameCallback != nullptr;
 +}
 +
-+BOOL ycn_avc444_direct_submit(H264_CONTEXT* h264, void* texture, UINT32 slice,
-+                              UINT32 width, UINT32 height)
++int ycn_avc444_direct_submit(H264_CONTEXT* h264, void* texture, UINT32 slice,
++                             UINT32 width, UINT32 height)
 +{
 +	if (!h264->ycnDirectDecode || !ycnDirectFrameCallback)
-+		return FALSE;
-+	/* Let the CPU path advance the wait counter if there is no displayable frame. */
-+	if (h264->ycnWaitKeyframe && (h264->ycnDirectChroma || !h264->ycnFrameIsKeyframe))
-+		return FALSE;
++		return 0;
++	if (h264->ycnDirectChroma && h264->ycnWaitKeyframeSkippedMain)
++	{
++		h264->ycnFrameSkipped = TRUE;
++		return 3;
++	}
++	if (ycn_h264_skip_non_keyframe(h264, !h264->ycnDirectChroma))
++	{
++		if (!h264->ycnDirectChroma)
++			h264->ycnWaitKeyframeSkippedMain = TRUE;
++		return 3;
++	}
 +	return ycnDirectFrameCallback(ycnDirectFrameUser, texture, slice, width, height,
-+	                              h264->ycnDirectChroma);
++	                              h264->ycnDirectChroma)
++	           ? 2
++	           : 0;
 +}
 +
  WINPR_ATTR_NODISCARD
  static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
                                   BYTE* pDstData, UINT32 DstFormat, UINT32 nDstStep,
-@@ -772,11 +803,31 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+@@ -810,14 +851,55 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
  	BYTE** ppYUVDstData = h264->pYUV444Data;
  	const UINT32* piStride = h264->iStride;
+ 
+-	if (ycn_h264_skip_before_decode(h264, pSrcData, SrcSize, type == AVC444_LUMA))
++	if ((type != AVC444_LUMA && h264->ycnWaitKeyframeSkippedMain) ||
++	    ycn_h264_skip_before_decode(h264, pSrcData, SrcSize, type == AVC444_LUMA))
++	{
++		if (type == AVC444_LUMA)
++			h264->ycnWaitKeyframeSkippedMain = TRUE;
++		h264->ycnFrameSkipped = TRUE;
++		h264->ycnDirectDecoded |= ycn_avc444_direct_requested();
+ 		return TRUE;
++	}
  
 -	if (log_decompress(h264, pSrcData, SrcSize, rects, nrRects) < 0)
 +	h264->ycnDirectDecode = TRUE;
@@ -72,60 +93,75 @@ index 280ea6e..1202d17 100644
 +			*ycnDirectAttempted = TRUE;
  		return FALSE;
 +	}
-+	if (status == 0 || ycn_h264_skip_non_keyframe(h264, type == AVC444_LUMA))
++	if (status == 0 || status == 3)
 +	{
 +		h264->ycnDirectDecoded |= ycn_avc444_direct_requested();
 +		return TRUE;
++	}
++	if (status != 2)
++	{
++		if ((type != AVC444_LUMA && h264->ycnWaitKeyframeSkippedMain) ||
++		    ycn_h264_skip_non_keyframe(h264, type == AVC444_LUMA))
++		{
++			if (type == AVC444_LUMA)
++				h264->ycnWaitKeyframeSkippedMain = TRUE;
++			h264->ycnFrameSkipped = TRUE;
++			h264->ycnDirectDecoded |= ycn_avc444_direct_requested();
++			return TRUE;
++		}
 +	}
  
 -	if (ycn_h264_skip_non_keyframe(h264, type == AVC444_LUMA))
 +	if (ycnDirectAttempted)
 +		*ycnDirectAttempted = TRUE;
-+	/* When a surface is GPU-owned, its CPU YUV state is stale. The bridge will
-+	 * restore the last complete presentation before continuing on the CPU. */
-+	if (status == 2 || ycnDirectBypassCpu || h264->ycnDirectDecoded)
++	if (status == 2)
 +	{
 +		h264->ycnDirectDecoded = TRUE;
  		return TRUE;
 +	}
++	/* Direct GPU display was requested, yet the D3D11VA direct submission did not succeed.
++	 * Fail explicitly instead of silently falling back to CPU YUV conversion. */
++	if (ycn_avc444_direct_requested() || ycnDirectBypassCpu || h264->ycnDirectDecoded)
++		return FALSE;
  
  	pYUVData[0] = h264->pYUVData[0];
  	pYUVData[1] = h264->pYUVData[1];
-@@ -858,6 +909,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
- 	if (!h264 || !regionRects || !pSrcData || !pDstData || h264->Compressor)
+@@ -902,6 +984,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
  		return -1001;
  
+ 	h264->ycnFrameSkipped = FALSE;
 +	h264->ycnDirectDecoded = FALSE;
-+
++	h264->ycnWaitKeyframeSkippedMain = FALSE;
+ 
  	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
  	{
- 		ycn_h264_diag_frame_failure(h264, -1013, "avc444-region-main");
 diff --git a/libfreerdp/codec/h264.h b/libfreerdp/codec/h264.h
-index 9c340fd..a0cda6e 100644
+index a961f75..cc17866 100644
 --- a/libfreerdp/codec/h264.h
 +++ b/libfreerdp/codec/h264.h
-@@ -78,6 +78,9 @@ extern "C"
- 		UINT32 ycnWaitKeyframe;
+@@ -79,6 +79,10 @@ extern "C"
  		UINT32 ycnWaitKeyframeFrames;
  		UINT32 ycnFrameIsKeyframe;
+ 		BOOL ycnFrameSkipped;
 +		BOOL ycnDirectDecode;
 +		BOOL ycnDirectChroma;
 +		BOOL ycnDirectDecoded;
++		BOOL ycnWaitKeyframeSkippedMain;
  		/* Yomori AVC444 low chroma mode: decode the main stream only and
  		 * convert YUV420 straight to the destination surface. */
  		UINT32 ycnAvc444LowChroma;
-@@ -118,6 +121,9 @@ extern "C"
+@@ -119,6 +123,9 @@ extern "C"
  	FREERDP_LOCAL BOOL avc420_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width,
  	                                        UINT32 height);
  
 +	FREERDP_LOCAL BOOL ycn_avc444_direct_requested(void);
-+	FREERDP_LOCAL BOOL ycn_avc444_direct_submit(H264_CONTEXT* h264, void* texture, UINT32 slice,
++	FREERDP_LOCAL int ycn_avc444_direct_submit(H264_CONTEXT* h264, void* texture, UINT32 slice,
 +	                                           UINT32 width, UINT32 height);
  	FREERDP_LOCAL void ycn_h264_diag_begin_frame(H264_CONTEXT* h264);
  	/* 置位后，在拿到主码流第一个 I 帧之前不把解码结果写进表面。 */
  	FREERDP_LOCAL void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait);
 diff --git a/libfreerdp/codec/h264_ffmpeg.c b/libfreerdp/codec/h264_ffmpeg.c
-index 6c684f8..1ff7cf0 100644
+index 35c869c..c9cb017 100644
 --- a/libfreerdp/codec/h264_ffmpeg.c
 +++ b/libfreerdp/codec/h264_ffmpeg.c
 @@ -35,6 +35,9 @@
@@ -160,15 +196,15 @@ index 6c684f8..1ff7cf0 100644
 +		AVHWDeviceContext* device = (AVHWDeviceContext*)sys->hwctx->data;
 +		AVD3D11VADeviceContext* d3d = (AVD3D11VADeviceContext*)device->hwctx;
 +		d3d->lock(d3d->lock_ctx);
-+		const BOOL consumed = ycn_avc444_direct_submit(h264, frame->data[0],
++		const int directStatus = ycn_avc444_direct_submit(h264, frame->data[0],
 +		    (UINT32)(UINT_PTR)frame->data[1], (UINT32)frame->width, (UINT32)frame->height);
 +		d3d->unlock(d3d->lock_ctx);
-+		if (consumed)
++		if (directStatus >= 2)
 +		{
 +			h264->YUVWidth = (UINT32)frame->width;
 +			h264->YUVHeight = (UINT32)frame->height;
 +			ycn_h264_diag_mark_frame(h264, TRUE, "d3d11va");
-+			rc = 2;
++			rc = directStatus;
 +			goto fail;
 +		}
 +	}
@@ -194,30 +230,12 @@ index 6c684f8..1ff7cf0 100644
  			WLog_Print(h264->log, WLOG_DEBUG,
  			           "Trying to initialize hardware backed decoder of type %s",
 diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
-index eacf709..361940e 100644
+index b9eb038..f6f544f 100644
 --- a/libfreerdp/gdi/gfx.c
 +++ b/libfreerdp/gdi/gfx.c
-@@ -22,6 +22,7 @@
- #include <freerdp/config.h>
- 
- #include "../core/update.h"
-+#include "../codec/h264.h"
- 
- #include <winpr/assert.h>
- #include <winpr/cast.h>
-@@ -35,9 +36,6 @@
- #include <freerdp/utils/gfx.h>
- #include <math.h>
- 
--/* libfreerdp/codec/h264.c 中的恢复闸门（同 DLL 内部符号，无需导出）。 */
--void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait);
--
- #define TAG FREERDP_TAG("gdi")
- 
- /* Yomori AVC444 low chroma mode: per-rdpContext opt-in. Defined at the end of
-@@ -1024,6 +1022,10 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
- 		return ERROR_INTERNAL_ERROR;
- 	}
+@@ -1045,6 +1045,10 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+ 	if (surface->h264->ycnFrameSkipped)
+ 		return CHANNEL_RC_OK;
  
 +	/* The consumer owns these pixels. Do not blit stale CPU data for them. */
 +	if (surface->h264->ycnDirectDecoded)

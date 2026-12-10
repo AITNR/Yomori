@@ -297,7 +297,7 @@ namespace Yomori.Services
                     out var decodeApiVersion, out var decodeCapabilities);
 
                 // AVC444 GPU 直显默认开启，但必须确认 native 能力、硬件解码策略和 GFX 管线。
-                // 显存直传由 WGC 管理呈现，FreeRDP 预热与回退复用现有解码器和 RDP 渲染器。
+                // 显存直传（direct_gpu）由 WGC + Composition Swapchain 独占呈现，不静默回退 RDP 渲染。
                 var wantDirect = !info.DirectGpuGfx && useVersionedEntry && s_enableAvc444Direct && info.UseGfx
                     && requestedPolicy == YcnDecodePolicies.AutoHardwarePreferred
                     && (decodeCapabilities & (uint)YcnDecodeCapabilities.Avc444Direct) != 0;
@@ -323,30 +323,16 @@ namespace Yomori.Services
 
                 if (useVersionedEntry)
                 {
-                    try
-                    {
-                        session = gfxOptions != YcnGfxOptions.None
-                            ? RdpNativeInterop.ycn_rdp_connect_ex2(
-                                ref p, ref cb, IntPtr.Zero, requestedPolicy, gfxOptions)
-                            : RdpNativeInterop.ycn_rdp_connect_ex(
-                                ref p, ref cb, IntPtr.Zero, requestedPolicy);
-                    }
-                    catch (EntryPointNotFoundException)
-                    {
-                        // 极端情况下探测通过但调用时导出消失/被替换：完整退回旧入口，
-                        // 不把失败当成连接失败，也不给旧结构追加任何字段。
-                        lock (_gate)
-                        {
-                            _usedVersionedDecodeEntry = false;
-                            _lowChromaAvc444Active = false;
-                            Avc444DirectRequested = false;
-                        }
-                        session = RdpNativeInterop.ycn_rdp_connect(ref p, ref cb, IntPtr.Zero);
-                    }
+                    session = gfxOptions != YcnGfxOptions.None
+                        ? RdpNativeInterop.ycn_rdp_connect_ex2(
+                            ref p, ref cb, IntPtr.Zero, requestedPolicy, gfxOptions)
+                        : RdpNativeInterop.ycn_rdp_connect_ex(
+                            ref p, ref cb, IntPtr.Zero, requestedPolicy);
                 }
                 else
                 {
-                    session = RdpNativeInterop.ycn_rdp_connect(ref p, ref cb, IntPtr.Zero);
+                    throw new InvalidOperationException(
+                        $"原生桥接 ycn_rdp.dll 不满足版本化解码 ABI（api={decodeApiVersion}, caps=0x{decodeCapabilities:X}）；拒绝静默降级旧入口。");
                 }
             }
             catch
@@ -455,24 +441,15 @@ namespace Yomori.Services
         {
             if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return false; }
             if (token == 0) { _dirtyStats.RecordAttach(false); return false; }
-            try
-            {
-                var ok = RdpNativeInterop.ycn_rdp_dirty_attach(_session, token) == 0;
-                _dirtyStats.RecordAttach(ok);
-                return ok;
-            }
-            catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException)
-            {
-                _dirtyStats.RecordAttach(false);
-                return false;
-            }
+            var ok = RdpNativeInterop.ycn_rdp_dirty_attach(_session, token) == 0;
+            _dirtyStats.RecordAttach(ok);
+            return ok;
         }
 
         internal void DetachDirtyRenderer(ulong token)
         {
             if (token == 0 || !SupportsDirtyFrameCopy) return;
-            try { RdpNativeInterop.ycn_rdp_dirty_detach(_session, token); }
-            catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException) { }
+            RdpNativeInterop.ycn_rdp_dirty_detach(_session, token);
         }
 
         /// <summary>dirty 路径累计计数（5 秒日志用；watchdog 走完整帧 API，不会计入）。</summary>
@@ -494,17 +471,9 @@ namespace Yomori.Services
             int rc;
             fixed (RdpNativeInterop.YcnDirtyRect* rectPtr = rects)
             {
-                try
-                {
-                    rc = RdpNativeInterop.ycn_rdp_dirty_copy_pending(
-                        _session, token, (byte*)destination, destinationSize,
-                        destinationStride, out info, rectPtr, (uint)rects.Length);
-                }
-                catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException)
-                {
-                    _dirtyStats.RecordUnsupported();
-                    return -1;
-                }
+                rc = RdpNativeInterop.ycn_rdp_dirty_copy_pending(
+                    _session, token, (byte*)destination, destinationSize,
+                    destinationStride, out info, rectPtr, (uint)rects.Length);
             }
 
             long bytes = 0;
@@ -525,21 +494,35 @@ namespace Yomori.Services
             return rc;
         }
 
-        internal bool AckDirtyFrame(ulong token, ulong sequence)
+        internal enum RdpDirtyAckOutcome
         {
-            if (token == 0) { _dirtyStats.RecordAck(false); return false; }
-            if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return false; }
-            try
-            {
-                var ok = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence) == 0;
-                _dirtyStats.RecordAck(ok);
-                return ok;
-            }
-            catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException)
-            {
-                _dirtyStats.RecordAck(false);
-                return false;
-            }
+            Ok,
+            StaleSequence,
+            Fatal,
+        }
+
+        /// <summary>
+        /// 分类原生 <c>ycn_rdp_dirty_ack</c> 返回码：
+        /// <list type="bullet">
+        /// <item><c>0</c>：确认成功；</item>
+        /// <item><c>-22 (YCN_ERR_DIRTY_STALE_SEQ)</c>：复制与 ACK 之间发生原生刷新/尺寸重置，令牌仍有效，等待下一份 FULL 快照即可恢复；</item>
+        /// <item>其余错误码（如 <c>-20</c> 未附着、<c>-21</c> 令牌过期）：不可恢复，显式报错。</item>
+        /// </list>
+        /// </summary>
+        internal static RdpDirtyAckOutcome ClassifyDirtyAckResult(int rc) => rc switch
+        {
+            0 => RdpDirtyAckOutcome.Ok,
+            RdpNativeInterop.ErrDirtyStaleSeq => RdpDirtyAckOutcome.StaleSequence,
+            _ => RdpDirtyAckOutcome.Fatal,
+        };
+
+        internal int AckDirtyFrame(ulong token, ulong sequence)
+        {
+            if (token == 0) { _dirtyStats.RecordAck(false); return -1; }
+            if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return -1; }
+            var rc = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence);
+            _dirtyStats.RecordAck(rc == 0);
+            return rc;
         }
         internal bool SupportsMappedFrameCopy => RdpNativeInterop.SupportsMappedFrameCopy;
 
@@ -577,24 +560,14 @@ namespace Yomori.Services
             int rc;
             unsafe
             {
-                try
-                {
-                    rc = RdpNativeInterop.ycn_rdp_copy_frame_strided(
-                        _session,
-                        (byte*)destination,
-                        destinationSize,
-                        destinationStride,
-                        out width,
-                        out height,
-                        out stride);
-                }
-                catch (Exception ex) when (ex is EntryPointNotFoundException
-                                           || ex is DllNotFoundException
-                                           || ex is BadImageFormatException)
-                {
-                    RdpNativeInterop.MarkMappedFrameCopyUnsupported();
-                    return RdpMappedFrameCopyResult.Unsupported;
-                }
+                rc = RdpNativeInterop.ycn_rdp_copy_frame_strided(
+                    _session,
+                    (byte*)destination,
+                    destinationSize,
+                    destinationStride,
+                    out width,
+                    out height,
+                    out stride);
             }
             return ClassifyMappedFrameCopyResult(rc);
         }
@@ -606,6 +579,25 @@ namespace Yomori.Services
             -4 or -8 => RdpMappedFrameCopyResult.NoFrame,
             _ => RdpMappedFrameCopyResult.Error,
         };
+
+        /// <summary>
+        /// 判定脏矩形复制返回码是否属于可恢复的远端分辨率放大：
+        /// 原生 <c>ycn_rdp_copy_pending_dirty</c> 在检查行距（-1）与容量（-2）之前已将新尺寸写入
+        /// <paramref name="info"/>，当尺寸确实变化且 token 匹配时应先重建交换链与 staging，
+        /// 下拍继续走脏矩形路径而非报致命错。
+        /// </summary>
+        internal static bool ShouldResizeDirtyTarget(
+            int rc,
+            in RdpNativeInterop.YcnDirtyFrameInfo info,
+            ulong expectedToken,
+            uint currentWidth,
+            uint currentHeight) =>
+            rc is -2 or -1
+            && info.ApiVersion == 1
+            && info.Token == expectedToken
+            && info.Width > 0
+            && info.Height > 0
+            && (info.Width != currentWidth || info.Height != currentHeight);
 
         /// <summary>
         /// GFX 图形管线状态（诊断）：
@@ -834,12 +826,7 @@ namespace Yomori.Services
                 return;
             }
 
-            try
-            {
-                RdpNativeInterop.ycn_rdp_set_session_decode_paused(session, paused ? 1 : 0);
-            }
-            catch (DllNotFoundException) { }
-            catch (EntryPointNotFoundException) { }
+            RdpNativeInterop.ycn_rdp_set_session_decode_paused(session, paused ? 1 : 0);
         }
 
         /// <summary>
@@ -853,14 +840,9 @@ namespace Yomori.Services
         {
             var session = System.Threading.Volatile.Read(ref _session);
             if (session == 0) return false;
-            try
-            {
-                // CLIP keeps remote desktop updates available to WGC while the native client skips decode.
-                int mode = suppress ? 0 : 1;
-                return RdpNativeInterop.ycn_rdp_suppress_output(session, mode) == 0;
-            }
-            catch (DllNotFoundException) { return false; }
-            catch (EntryPointNotFoundException) { return false; }
+            // CLIP keeps remote desktop updates available to WGC while the native client skips decode.
+            int mode = suppress ? 0 : 1;
+            return RdpNativeInterop.ycn_rdp_suppress_output(session, mode) == 0;
         }
 
         public void Dispose()

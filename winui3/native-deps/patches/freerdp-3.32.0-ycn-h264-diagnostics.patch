@@ -101,7 +101,7 @@ index 14b2b33..88ad5c6 100644
  }
  #endif
 diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
-index da7f7dc..07eae72 100644
+index da7f7dc..2bebefd 100644
 --- a/libfreerdp/codec/h264.c
 +++ b/libfreerdp/codec/h264.c
 @@ -145,6 +145,104 @@ static BOOL areRectsValid(wLog* log, UINT32 width, UINT32 height, const RECTANGL
@@ -298,29 +298,7 @@ index da7f7dc..07eae72 100644
  	return status;
  }
  
-@@ -781,6 +911,21 @@ static BOOL h264_context_init(H264_CONTEXT* h264)
- 			h264->subsystem = subsystem;
- 			return TRUE;
- 		}
-+		/* Decoder initialization can fail after device creation (for example
-+		 * avcodec_open2). Retry once with hardware disabled before rejecting
-+		 * this surface. The failed Init owns and frees its partial state. */
-+		if (!h264->Compressor && h264->ycnDecodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW)
-+		{
-+			h264->ycnDecodePolicy = YCN_H264_DECODE_POLICY_SOFTWARE;
-+			h264->hwAccel = 0;
-+			ycn_h264_diag_set_fallback(h264, YCN_H264_FALLBACK_HW_INIT_FAILED,
-+			                           "ffmpeg-software");
-+			if (subsystem->Init(h264))
-+			{
-+				h264->subsystem = subsystem;
-+				return TRUE;
-+			}
-+		}
- 	}
- 
- 	return FALSE;
-@@ -802,18 +947,27 @@ BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height)
+@@ -802,18 +932,27 @@ BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height)
  	return yuv_context_reset(h264->yuv, width, height);
  }
  
@@ -350,7 +328,7 @@ index da7f7dc..07eae72 100644
  	if (Compressor)
  	{
  		/* Default compressor settings, may be changed by caller */
-@@ -823,6 +977,9 @@ H264_CONTEXT* h264_context_new(BOOL Compressor)
+@@ -823,6 +962,9 @@ H264_CONTEXT* h264_context_new(BOOL Compressor)
  
  	if (!h264_context_init(h264))
  		goto fail;
@@ -360,7 +338,7 @@ index da7f7dc..07eae72 100644
  
  	h264->yuv = yuv_context_new(Compressor, 0);
  	if (!h264->yuv)
-@@ -838,6 +995,18 @@ fail:
+@@ -838,6 +980,18 @@ fail:
  	return nullptr;
  }
  
@@ -379,7 +357,7 @@ index da7f7dc..07eae72 100644
  void h264_context_free(H264_CONTEXT* h264)
  {
  	if (h264)
-@@ -911,7 +1080,16 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
+@@ -911,7 +1065,16 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
  			h264->UsageType = value;
  			return TRUE;
  		case H264_CONTEXT_OPTION_HW_ACCEL:
@@ -397,7 +375,7 @@ index da7f7dc..07eae72 100644
  			return TRUE;
  		default:
  			WLog_Print(h264->log, WLOG_WARN, "Unknown H264_CONTEXT_OPTION[0x%08" PRIx32 "]",
-@@ -937,9 +1115,91 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
+@@ -937,9 +1100,91 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
  			return h264->UsageType;
  		case H264_CONTEXT_OPTION_HW_ACCEL:
  			return h264->hwAccel;
@@ -538,7 +516,7 @@ index af1c4fd..874d14f 100644
  	extern const H264_CONTEXT_SUBSYSTEM g_Subsystem_mediacodec;
  #endif
 diff --git a/libfreerdp/codec/h264_ffmpeg.c b/libfreerdp/codec/h264_ffmpeg.c
-index 563305f..b4934d0 100644
+index 563305f..3fc37a7 100644
 --- a/libfreerdp/codec/h264_ffmpeg.c
 +++ b/libfreerdp/codec/h264_ffmpeg.c
 @@ -638,6 +638,7 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
@@ -648,13 +626,20 @@ index 563305f..b4934d0 100644
  	h264->pSystemData = (void*)sys;
  
  #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 10, 100)
-@@ -1370,12 +1411,15 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
- 					           "Could not initialize hardware decoder for %s, falling back to "
- 					           "software: %s",
+@@ -1367,15 +1408,20 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+ 				if (ret < 0)
+ 				{
+ 					WLog_Print(h264->log, WLOG_ERROR,
+-					           "Could not initialize hardware decoder for %s, falling back to "
+-					           "software: %s",
++					           "Could not initialize hardware decoder for %s: %s",
  					           get_hwctx_device(sys), av_err2str(ret));
 +					ycn_h264_diag_set_fallback(h264, YCN_H264_FALLBACK_HW_INIT_FAILED,
-+					                           "ffmpeg-software");
++					                           "hw-init-failed");
++					ycn_h264_diag_set_error(h264, ret, "hwdevice_create");
  					sys->hwctx = nullptr;
++					if (h264->ycnDecodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW)
++						goto EXCEPTION;
  					goto fail_hwdevice_create;
  				}
  			}
@@ -664,7 +649,29 @@ index 563305f..b4934d0 100644
  
  			sys->codecDecoderContext->get_format = libavcodec_get_format;
  			sys->hw_pix_fmt = get_hwctx_image_format(sys, h264->log);
-@@ -1392,6 +1436,7 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+@@ -1387,11 +1433,29 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+ 
+ 	fail_hwdevice_create:;
+ 	}
++	else if (h264->ycnDecodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW)
++	{
++		WLog_Print(h264->log, WLOG_ERROR,
++		           "Hardware H.264 decoder unavailable for AUTO_HW policy (no silent software fallback)");
++		ycn_h264_diag_set_fallback(h264, YCN_H264_FALLBACK_HW_UNAVAILABLE, "hw-unavailable");
++		ycn_h264_diag_set_error(h264, -1, "hw_unavailable");
++		goto EXCEPTION;
++	}
++#else
++	if (h264->ycnDecodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW)
++	{
++		WLog_Print(h264->log, WLOG_ERROR,
++		           "Hardware H.264 decoder not compiled for AUTO_HW policy (no silent software fallback)");
++		ycn_h264_diag_set_fallback(h264, YCN_H264_FALLBACK_HW_UNAVAILABLE, "hw-not-compiled");
++		ycn_h264_diag_set_error(h264, -1, "hw_not_compiled");
++		goto EXCEPTION;
++	}
+ #endif
+ 
  		if (avcodec_open2(sys->codecDecoderContext, sys->codecDecoder, nullptr) < 0)
  		{
  			WLog_Print(h264->log, WLOG_ERROR, "Failed to open libav codec");
@@ -672,7 +679,7 @@ index 563305f..b4934d0 100644
  			goto EXCEPTION;
  		}
  
-@@ -1400,6 +1445,7 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
+@@ -1400,6 +1464,7 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
  		if (!sys->codecParser)
  		{
  			WLog_Print(h264->log, WLOG_ERROR, "Failed to initialize libav parser");
@@ -681,7 +688,7 @@ index 563305f..b4934d0 100644
  		}
  	}
 diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
-index 8d9d708..ea0d0d9 100644
+index 8d9d708..8d30c42 100644
 --- a/libfreerdp/gdi/gfx.c
 +++ b/libfreerdp/gdi/gfx.c
 @@ -25,6 +25,7 @@
@@ -717,46 +724,23 @@ index 8d9d708..ea0d0d9 100644
  static BOOL is_rect_valid(const RECTANGLE_16* rect, size_t width, size_t height)
  {
  	if (!rect)
-@@ -671,6 +690,38 @@ fail:
+@@ -671,6 +690,15 @@ fail:
  	return status;
  }
  
-+static void ycn_gdi_request_full_refresh(rdpGdi* gdi, const gdiGfxSurface* surface)
++/* Never send RefreshRect directly from the drdynvc/GFX worker thread:
++ * concurrent TLS writes with ycn_rdp's event_loop trigger 0x0002000D.
++ * ycn_rdp.c serializes RefreshRect / SuppressOutput(0->1) on event_loop. */
++WINPR_ATTR_UNUSED static void ycn_gdi_request_full_refresh(rdpGdi* gdi, const gdiGfxSurface* surface)
 +{
-+	if (!gdi || !gdi->context || !gdi->context->update || !gdi->context->update->RefreshRect ||
-+	    !surface)
-+		return;
-+
-+	const RECTANGLE_16 rect = { .left = 0,
-+		                        .top = 0,
-+		                        .right = (UINT16)MIN(UINT16_MAX, surface->width),
-+		                        .bottom = (UINT16)MIN(UINT16_MAX, surface->height) };
-+	gdi->context->update->RefreshRect(gdi->context, 1, &rect);
-+}
-+
-+/* A failed packet is never replayed: it may be a P frame whose reference was
-+ * lost while rebuilding the decoder. Drop it, request a full refresh, and wait
-+ * for a keyframe. Subsequent failures while recovery is pending are counted
-+ * but do not rebuild again. */
-+static BOOL ycn_gdi_handle_h264_failure(rdpGdi* gdi, gdiGfxSurface* surface)
-+{
-+	if (!gdi || !surface || !surface->h264)
-+		return FALSE;
-+
-+	const BOOL recovered = ycn_h264_context_recover_software(surface->h264);
-+	YCN_H264_DIAGNOSTICS diagnostics = WINPR_C_ARRAY_INIT;
-+	diagnostics.size = sizeof(diagnostics);
-+	diagnostics.version = YCN_H264_DIAGNOSTICS_VERSION;
-+	const BOOL haveDiagnostics = ycn_h264_get_diagnostics(surface->h264, &diagnostics);
-+	if (recovered)
-+		ycn_gdi_request_full_refresh(gdi, surface);
-+	return recovered || (haveDiagnostics && diagnostics.recoveryPending);
++	WINPR_UNUSED(gdi);
++	WINPR_UNUSED(surface);
 +}
 +
  /**
   * Function description
   *
-@@ -701,7 +752,8 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+@@ -701,17 +729,24 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
  
  	if (!surface->h264)
  	{
@@ -766,8 +750,12 @@ index 8d9d708..ea0d0d9 100644
  
  		if (!surface->h264)
  		{
-@@ -709,9 +761,13 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
- 			return ERROR_NOT_ENOUGH_MEMORY;
+-			WLog_ERR(TAG, "unable to create h264 context");
+-			return ERROR_NOT_ENOUGH_MEMORY;
++			WLog_ERR(TAG, "unable to create h264 context (policy=%" PRIu32 ", no silent software fallback)",
++			         decodePolicy);
++			return (decodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW) ? ERROR_NOT_SUPPORTED
++			                                                        : ERROR_NOT_ENOUGH_MEMORY;
  		}
  
 -		if (!h264_context_set_option(
@@ -783,20 +771,18 @@ index 8d9d708..ea0d0d9 100644
  			return ERROR_INTERNAL_ERROR;
  
  		if (!h264_context_reset(surface->h264, surface->width, surface->height))
-@@ -736,8 +792,10 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+@@ -736,8 +771,8 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
  
  	if (rc < 0)
  	{
 -		WLog_WARN(TAG, "avc420_decompress failure: %" PRId32 ", ignoring update.", rc);
 -		return CHANNEL_RC_OK;
-+		WLog_WARN(TAG, "avc420_decompress failure: %" PRId32 ", dropping packet.", rc);
-+		if (ycn_gdi_handle_h264_failure(gdi, surface))
-+			return CHANNEL_RC_OK; /* packet dropped; diagnostics retain the failure */
++		WLog_ERR(TAG, "avc420_decompress failure: %" PRId32 " (no silent software fallback).", rc);
 +		return ERROR_INTERNAL_ERROR;
  	}
  
  	for (UINT32 i = 0; i < meta->numRegionRects; i++)
-@@ -795,7 +853,8 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+@@ -795,18 +830,26 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
  
  	if (!surface->h264)
  	{
@@ -806,8 +792,12 @@ index 8d9d708..ea0d0d9 100644
  
  		if (!surface->h264)
  		{
-@@ -803,10 +862,15 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
- 			return ERROR_NOT_ENOUGH_MEMORY;
+-			WLog_ERR(TAG, "unable to create h264 context");
+-			return ERROR_NOT_ENOUGH_MEMORY;
++			WLog_ERR(TAG, "unable to create h264 context (policy=%" PRIu32 ", no silent software fallback)",
++			         decodePolicy);
++			return (decodePolicy == YCN_H264_DECODE_POLICY_AUTO_HW) ? ERROR_NOT_SUPPORTED
++			                                                        : ERROR_NOT_ENOUGH_MEMORY;
  		}
  
 -		if (!h264_context_set_option(
@@ -825,20 +815,18 @@ index 8d9d708..ea0d0d9 100644
  		if (!h264_context_reset(surface->h264, surface->width, surface->height))
  			return ERROR_INTERNAL_ERROR;
  	}
-@@ -833,8 +897,10 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+@@ -833,8 +876,8 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
  
  	if (rc < 0)
  	{
 -		WLog_WARN(TAG, "avc444_decompress failure: %" PRId32 ", ignoring update.", rc);
 -		return CHANNEL_RC_OK;
-+		WLog_WARN(TAG, "avc444_decompress failure: %" PRId32 ", dropping packet.", rc);
-+		if (ycn_gdi_handle_h264_failure(gdi, surface))
-+			return CHANNEL_RC_OK; /* packet dropped; diagnostics retain the failure */
++		WLog_ERR(TAG, "avc444_decompress failure: %" PRId32 " (no silent software fallback).", rc);
 +		return ERROR_INTERNAL_ERROR;
  	}
  
  	for (UINT32 i = 0; i < meta1->numRegionRects; i++)
-@@ -2092,3 +2158,18 @@ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
+@@ -2092,3 +2135,18 @@ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
  	PROFILER_PRINT_FOOTER
  	PROFILER_FREE(gfx->SurfaceProfiler)
  }
