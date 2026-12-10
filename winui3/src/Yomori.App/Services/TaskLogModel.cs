@@ -17,44 +17,90 @@ internal static class TaskLogModel
     private static readonly string ServerPath = Path.Combine(DirectoryPath, "llama-server.exe");
     private static readonly string ModelPath = Path.Combine(DirectoryPath, "model-q4_0.gguf");
     private static readonly string TokenizerPath = Path.Combine(DirectoryPath, "tokenizer.json");
-    private static readonly Lazy<Task<Runtime?>> Server = new(() => Task.Run(StartAsync));
-    private static readonly SemaphoreSlim Slots = new(1);
-    private static int _queued;
+    private static readonly object SessionLock = new();
+    private static Session? _current;
+    private static Task _stopping = Task.CompletedTask;
 
     public static bool Installed => File.Exists(ServerPath) && File.Exists(ModelPath) && File.Exists(TokenizerPath);
+    public static Session? Current => Volatile.Read(ref _current);
 
-    /// <summary>Null is a runtime miss, 0 is a deliberate model classification.</summary>
-    public static async Task<int?> ClassifyAsync(string name, string text, string[] history)
+    public static void SetEnabled(bool enabled)
     {
-        if (Interlocked.Increment(ref _queued) > 64)
+        lock (SessionLock)
         {
-            Interlocked.Decrement(ref _queued);
-            return null;
-        }
-
-        try
-        {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var runtime = await Server.Value.WaitAsync(deadline.Token).ConfigureAwait(false);
-            if (runtime is null) return null;
-            await Slots.WaitAsync(deadline.Token).ConfigureAwait(false);
-            try
+            if (enabled && _current is null && Installed)
             {
-                return await Task.Run(() => runtime.ScoreAsync(name, text, history, deadline.Token), deadline.Token)
-                    .ConfigureAwait(false);
+                Volatile.Write(ref _current, new Session(_stopping));
             }
-            finally { Slots.Release(); }
+            else if (!enabled && _current is { } session)
+            {
+                Volatile.Write(ref _current, null);
+                _stopping = session.StopAsync();
+            }
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or
-                                   InvalidOperationException or OperationCanceledException or FormatException or KeyNotFoundException)
-        {
-            return null;
-        }
-        finally { Interlocked.Decrement(ref _queued); }
     }
 
-    private static async Task<Runtime?> StartAsync()
+    internal sealed class Session
     {
+        private readonly Lazy<Task<Runtime?>> _server;
+        private readonly SemaphoreSlim _slots = new(1);
+        private readonly CancellationTokenSource _stop = new();
+        private int _queued;
+
+        public Session(Task previousStop)
+        {
+            _server = new(() => Task.Run(async () =>
+            {
+                await previousStop.ConfigureAwait(false);
+                return await StartAsync(_stop.Token).ConfigureAwait(false);
+            }));
+        }
+
+        public async Task<bool> CheckReadyAsync() => await _server.Value.ConfigureAwait(false) is not null;
+
+        public async Task StopAsync()
+        {
+            _stop.Cancel();
+            var runtime = await _server.Value.ConfigureAwait(false);
+            runtime?.Dispose();
+        }
+
+        /// <summary>Null is a runtime miss, 0 is a deliberate model classification.</summary>
+        public async Task<int?> ClassifyAsync(string name, string text, string[] history)
+        {
+            if (_stop.IsCancellationRequested) return null;
+            if (Interlocked.Increment(ref _queued) > 64)
+            {
+                Interlocked.Decrement(ref _queued);
+                return null;
+            }
+
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                var runtime = await _server.Value.WaitAsync(deadline.Token).ConfigureAwait(false);
+                if (runtime is null) return null;
+                await _slots.WaitAsync(deadline.Token).ConfigureAwait(false);
+                try
+                {
+                    return await Task.Run(() => runtime.ScoreAsync(name, text, history, deadline.Token), deadline.Token)
+                        .ConfigureAwait(false);
+                }
+                finally { _slots.Release(); }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or
+                                       InvalidOperationException or OperationCanceledException or FormatException or KeyNotFoundException)
+            {
+                return null;
+            }
+            finally { Interlocked.Decrement(ref _queued); }
+        }
+    }
+
+    private static async Task<Runtime?> StartAsync(CancellationToken stop)
+    {
+        if (stop.IsCancellationRequested) return null;
         Runtime? runtime = null;
         try
         {
@@ -102,11 +148,13 @@ internal static class TaskLogModel
             }
             process.OutputDataReceived += (_, e) => Observe(e.Data);
             process.ErrorDataReceived += (_, e) => Observe(e.Data);
+            stop.ThrowIfCancellationRequested();
             if (!process.Start()) throw new InvalidOperationException("Could not start Vulkan runtime");
             runtime = new Runtime(process, port, key, tokenizer);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var startup = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            startup.CancelAfter(TimeSpan.FromSeconds(15));
             while (!process.HasExited)
             {
                 try
@@ -115,7 +163,6 @@ internal static class TaskLogModel
                     if (response.IsSuccessStatusCode)
                     {
                         await gpu.Task.WaitAsync(startup.Token).ConfigureAwait(false);
-                        AppDomain.CurrentDomain.ProcessExit += (_, _) => runtime.Dispose();
                         return runtime;
                     }
                 }
@@ -123,6 +170,7 @@ internal static class TaskLogModel
                 await Task.Delay(100, startup.Token).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Trace.TraceWarning("Task log model unavailable: {0}", ex.GetType().Name);
@@ -142,6 +190,7 @@ internal static class TaskLogModel
         private readonly Process _process;
         private readonly TaskLogTokenizer _tokenizer;
         private readonly Dictionary<string, int[]> _tokens = new(StringComparer.Ordinal);
+        private int _disposed;
 
         public HttpClient Client { get; }
 
@@ -154,6 +203,7 @@ internal static class TaskLogModel
                 BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
             };
             Client.DefaultRequestHeaders.Authorization = new("Bearer", key);
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
 
         public async Task<int?> ScoreAsync(string name, string text, string[] history, CancellationToken token)
@@ -225,8 +275,12 @@ internal static class TaskLogModel
             return await JsonDocument.ParseAsync(stream, cancellationToken: token).ConfigureAwait(false);
         }
 
+        private void OnProcessExit(object? sender, EventArgs e) => Dispose();
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
             Client.Dispose();
             try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) { }

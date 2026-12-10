@@ -33,8 +33,6 @@ internal sealed class TaskLogPanel
     private string _betterKind = string.Empty;
     private string _betterStartTime = string.Empty;
 
-    public TaskLogPanel() : this(TaskLogModel.ClassifyAsync) { }
-
     internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify) => _classify = classify;
 
     public void Reset()

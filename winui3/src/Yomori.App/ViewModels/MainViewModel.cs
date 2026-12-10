@@ -223,6 +223,7 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.Load();
+        TaskLogModel.SetEnabled(Config.UseTaskLogModel);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
         Config.PropertyChanged += OnConfigPropertyChanged;
@@ -1472,6 +1473,36 @@ public sealed partial class MainViewModel : ObservableObject
         // 刚把完整配置写下去了：作废排队中的那次自动保存，
         // 否则 600 毫秒后会把同一个文件原样再写一遍。
         _autoSaver.Clear();
+    }
+
+    internal async Task<string?> SetTaskLogModelEnabledAsync(bool enabled)
+    {
+        if (enabled)
+        {
+            if (!TaskLogModel.Installed)
+                return "未找到模型组件。请将模型包中的 task-log-model 文件夹放到 Yomori 的 assets 目录。";
+
+            TaskLogModel.SetEnabled(true);
+            if (TaskLogModel.Current is not { } session || !await session.CheckReadyAsync())
+            {
+                TaskLogModel.SetEnabled(false);
+                return "GPU 日志模型启动失败。请检查 Vulkan 驱动和模型文件。";
+            }
+        }
+
+        var previous = Config.UseTaskLogModel;
+        Config.UseTaskLogModel = enabled;
+        if (!SaveConfigNow(announce: false))
+        {
+            Config.UseTaskLogModel = previous;
+            TaskLogModel.SetEnabled(previous);
+            return "无法保存设置，已恢复原来的开关状态。";
+        }
+
+        _autoSaver.Clear();
+        if (!enabled) TaskLogModel.SetEnabled(false);
+        AppendLog(enabled ? "已开启 GPU 日志模型。" : "已关闭 GPU 日志模型。");
+        return null;
     }
 
     /// <summary>

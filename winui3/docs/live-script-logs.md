@@ -42,9 +42,9 @@
 
 ### GPU 任务日志模型
 
-主控在应用目录的 `assets/task-log-model` 下发现 MiniMind3 V27 权重和 Vulkan 运行时后，会在「面板」视图自动启用模型。本机任务和代理回传的所有脚本日志共用一份 GPU 模型。已识别的日志格式提供任务边界和中文名称，其它格式直接按正文和前文分类。模型结果只用于实时日志显示。
+安装模型组件后，在「设置 → 数据与日志 → GPU 日志模型」中开启开关。默认关闭。开关适用于本机和代理回传的所有脚本，重启后会恢复已保存的设置。`面板` 视图共用一份 GPU 模型，关闭时恢复原有日志显示并停止模型进程。已识别的日志格式提供任务边界和中文名称，其它格式直接按正文和前文分类。模型结果只用于实时日志显示。
 
-试用需要支持 Vulkan 的 Windows x64 GPU、已验证的 V27 `model-q4_0.gguf` 和 llama.cpp b12977 的 Windows x64 Vulkan 目录。关闭 Yomori，在 PowerShell 7 执行安装脚本，然后重新打开新版主控。
+模型组件需要支持 Vulkan 的 Windows x64 GPU、已验证的 V27 `model-q4_0.gguf` 和 llama.cpp b12977 的 Windows x64 Vulkan 目录。关闭 Yomori，在 PowerShell 7 执行安装脚本，然后重新打开新版主控。设置页开启时会验证 GPU 模型能否启动。
 
 ```powershell
 ./winui3/tools/Install-TaskLogModel.ps1 -AppDirectory <Yomori目录> -Model <V27模型文件> -VulkanDirectory <Vulkan运行时目录>

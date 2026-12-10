@@ -29,7 +29,8 @@ public sealed class ExternalLogPipeline
 
     private readonly ExternalLogProjector _projector;
     private readonly string _view;
-    private readonly TaskLogPanel? _modelPanel;
+    private TaskLogModel.Session? _modelSession;
+    private TaskLogPanel? _modelPanel;
     private readonly IExternalLogAdapter? _initialAdapter;
     private LogLabelMap _labels = LogLabelMap.Empty;
 
@@ -57,11 +58,21 @@ public sealed class ExternalLogPipeline
         _initialAdapter = adapter;
         _adapterProbeDone = adapter is not null;
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
-        if (_view == ExternalLogViews.Panel && TaskLogModel.Installed) _modelPanel = new TaskLogPanel();
     }
 
-    internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName, string? sourceFile = null) =>
-        _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
+    internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName, string? sourceFile = null)
+    {
+        if (_view != ExternalLogViews.Panel) return Task.FromResult(line);
+
+        var session = TaskLogModel.Current;
+        if (_modelSession != session)
+        {
+            _modelSession = session;
+            _modelPanel = session is null ? null : new TaskLogPanel(session.ClassifyAsync);
+        }
+
+        return _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
+    }
 
     internal void Reset()
     {

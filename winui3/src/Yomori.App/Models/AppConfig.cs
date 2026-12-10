@@ -38,6 +38,7 @@ public sealed class AppConfig : ObservableObject
     private bool _trimWorkingSetOnIdle = true;
     private bool _developerMode;
     private bool _showEmbeddedRdpFps;
+    private bool _useTaskLogModel;
     private bool _mcpEnabled;
     private bool _mcpAllowControl = true;
     private int _mcpPort = 23100;
@@ -220,6 +221,14 @@ public sealed class AppConfig : ObservableObject
         get => _externalLogKeepFiles;
         set => SetProperty(ref _externalLogKeepFiles, Math.Max(1, value));
     }
+
+    [JsonPropertyName("use_task_log_model")]
+    public bool UseTaskLogModel
+    {
+        get => _useTaskLogModel;
+        set => SetProperty(ref _useTaskLogModel, value);
+    }
+
     [JsonPropertyName("update_channel")]
     public string UpdateChannel
     {
@@ -496,6 +505,7 @@ public sealed class AppConfig : ObservableObject
         UpdateProxyMode = UpdateProxyMode,
         UpdateProxyUrl = UpdateProxyUrl,
         ExternalLogKeepFiles = ExternalLogKeepFiles,
+        UseTaskLogModel = UseTaskLogModel,
         EventLineLimit = EventLineLimit,
         Rdp = (RdpConfig)Rdp.Clone(),
         Window = (WindowConfig)Window.Clone(),

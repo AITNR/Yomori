@@ -1068,6 +1068,33 @@ public sealed partial class SettingsPage : Page
 
     // ---------------- 外部脚本日志：占用 / 清理 ----------------
 
+    private async void OnTaskLogModelToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || sender is not ToggleSwitch { IsEnabled: true } toggle || VM.Config.UseTaskLogModel == toggle.IsOn)
+            return;
+
+        var enabled = toggle.IsOn;
+        toggle.IsEnabled = false;
+        if (enabled)
+        {
+            TaskLogModelStatus.Text = "正在检查 GPU 日志模型…";
+            TaskLogModelStatus.Visibility = Visibility.Visible;
+        }
+
+        try
+        {
+            var error = await VM.SetTaskLogModelEnabledAsync(enabled);
+            TaskLogModelStatus.Text = error ?? string.Empty;
+            TaskLogModelStatus.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
+            if (error is not null) VM.AppendLog(error);
+        }
+        finally
+        {
+            toggle.IsOn = VM.Config.UseTaskLogModel;
+            toggle.IsEnabled = true;
+        }
+    }
+
     /// <summary>
     /// 刷新「最多保留」输入框与占用概览。
     ///
