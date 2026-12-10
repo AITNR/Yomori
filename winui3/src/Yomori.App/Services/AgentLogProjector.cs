@@ -28,6 +28,8 @@ public sealed class AgentLogProjector
     private readonly HashSet<string> _activeTasks = new(StringComparer.Ordinal);
     private int _labelsLoading;
 
+    internal TaskLogModel.Usage? ModelUsage { get; set; }
+
     /// <param name="view">显示视图；默认面板档。</param>
     /// <param name="baseDirectory">项目资源目录（取中文任务名用）；<c>null</c> = 默认。</param>
     /// <param name="keywords">
@@ -123,7 +125,7 @@ public sealed class AgentLogProjector
 
         foreach (var line in lines)
         {
-            _pending.Add(frame, line, pipeline.ClassifyPanel(line, frame.TaskName));
+            _pending.Add(frame, line, pipeline.ClassifyPanel(line, frame.TaskName, ModelUsage?.ActiveSession));
         }
         _pending.Drain((source, line) => result.Add(Shape(source, line)));
 
@@ -146,7 +148,7 @@ public sealed class AgentLogProjector
             {
                 var source = new LogFrame { Id = template?.Id ?? string.Empty, TaskName = name.Length == 0 ? template?.TaskName ?? string.Empty : name,
                     Time = DateTimeOffset.Now.ToString("HH:mm:ss"), Seq = nextSeq++ };
-                _pending.Add(source, line, pipeline.ClassifyPanel(line, name));
+                _pending.Add(source, line, pipeline.ClassifyPanel(line, name, ModelUsage?.ActiveSession));
             }
         }
         _pending.Drain((source, line) => result.Add(Shape(source, line)), final);

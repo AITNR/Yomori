@@ -23,6 +23,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
+    ("GPU log model shutdown preserves startup ordering without loading an unused session", TestTaskLogModelShutdown),
     ("MaaFramework screenshot excerpts preserve readable task context", TestTaskLogScreenshotContext),
     ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
 };
@@ -56,11 +57,15 @@ static Task TestScriptExitCleanupMonitor()
     var task = new TaskConfig
     {
         WaitMode = WaitModes.DirectProcess,
-        CloseGameOnScriptExit = true,
         ProcessKeywords = new() { "StarRail" },
         WindowKeywords = new() { "星穹铁道" },
     };
 
+    Assert(task.CloseGameOnScriptExit, "New tasks default to script-exit cleanup.");
+    var missing = System.Text.Json.JsonSerializer.Deserialize<TaskConfig>("{}");
+    Assert(missing?.CloseGameOnScriptExit == true, "Tasks without a saved choice use the current default.");
+    var savedOff = System.Text.Json.JsonSerializer.Deserialize<TaskConfig>("""{"close_game_on_script_exit":false}""");
+    Assert(savedOff?.CloseGameOnScriptExit == false, "An explicit opt-out remains disabled.");
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Direct, "Cleanup must wait for the script handle.");
     task.CloseGameOnScriptExit = false;
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Window, "The window monitor retains priority without cleanup.");
@@ -101,6 +106,22 @@ static async Task TestTaskLogPanel()
     var fallback = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(null));
     if (!ReferenceEquals(progress, await fallback.Prepare(progress, "测试")))
         throw new InvalidOperationException("Unavailable inference lost the original row");
+}
+
+static async Task TestTaskLogModelShutdown()
+{
+    var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var unused = new TaskLogModel.Session(previousStop.Task);
+    Assert(ReferenceEquals(previousStop.Task, unused.StopAsync()), "Stopping an unused session should not enqueue startup.");
+
+    var starting = new TaskLogModel.Session(previousStop.Task);
+    var ready = starting.CheckReadyAsync(CancellationToken.None);
+    var stopped = starting.StopAsync();
+    Assert(!stopped.IsCompleted, "A new session must still wait for its predecessor to stop.");
+    previousStop.SetResult();
+    await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!await ready, "A canceled startup must not start the runtime after the predecessor exits.");
+    Assert(!await starting.CheckReadyAsync(CancellationToken.None), "A stopped session must not start again.");
 }
 
 static async Task TestTaskLogScreenshotContext()

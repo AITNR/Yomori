@@ -110,7 +110,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _launcherProcess = string.Empty;
     private string _mainProcess = string.Empty;
     private string _gameProcess = string.Empty;
-    private bool _closeGameOnScriptExit;
+    private bool _closeGameOnScriptExit = true;
     private int _scopeOrder;
 
     // ---------- 启动方式来源（仅用于展示与追溯，**不参与执行**） ----------

@@ -28,6 +28,9 @@ public interface IRdpChannelGateway
     /// <summary>复位本通道的状态累加器，并记下本轮指令归属。</summary>
     void ResetStatus(string commandId);
 
+    /// <summary>Release model use after the command's final log drain or a failed handoff.</summary>
+    void EndLogAnalysis(string commandId) { }
+
     RdpStatus? TryReadStatus();
 
     /// <summary>

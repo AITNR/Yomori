@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -17,6 +19,49 @@ public sealed partial class StatsPage
     private sealed record TimelineErrorLog(string Original, IReadOnlyList<TimelineLogLine> Lines, string? ScriptPath = null)
     {
         public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
+    }
+
+    private sealed record TimelineLogAnalysis(string CachePath, string? Projection);
+
+    private static TimelineLogAnalysis? ReadTimelineLogAnalysis(TimelineErrorLog log, string taskName)
+    {
+        if (log.Lines.Count == 0 || !TaskLogModel.Enabled) return null;
+
+        // The excerpt can grow while late log lines are still arriving.
+        var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Version = 1, TaskLogModel.ModelHash, TaskLogModel.TokenizerHash, taskName, log.ScriptPath, log.Original,
+        }));
+        var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
+        string? projection = null;
+        try { projection = File.ReadAllText(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return new TimelineLogAnalysis(path, projection);
+    }
+
+    private static void SaveTimelineLogAnalysis(string path, string projection)
+    {
+        const int maxCachedExcerpts = 64;
+        var directory = Path.GetDirectoryName(path)!;
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(temporary, projection);
+            File.Move(temporary, path, overwrite: true);
+            foreach (var old in new DirectoryInfo(directory).EnumerateFiles("*.txt")
+                         .OrderByDescending(file => file.LastWriteTimeUtc).Skip(maxCachedExcerpts))
+                old.Delete();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private Task<TimelineErrorLog> LoadTimelineErrorLogAsync(TimelineEvent item)
@@ -123,12 +168,23 @@ public sealed partial class StatsPage
     }
 
     private static async Task<string?> FormatTimelineErrorLogAsync(TimelineErrorLog log, string taskName,
-        TaskLogModel.Session session, CancellationToken cancellation)
+        string cachePath, CancellationToken cancellation)
     {
-        if (!await session.CheckReadyAsync().WaitAsync(cancellation).ConfigureAwait(false) ||
-            !ReferenceEquals(TaskLogModel.Current, session)) return null;
+        cancellation.ThrowIfCancellationRequested();
+        using var usage = TaskLogModel.Acquire();
+        if (usage.ActiveSession is not { } session) return null;
 
         var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
+        bool? ready = null;
+        var completed = true;
+        var panel = new TaskLogPanel(async (name, text, history) =>
+        {
+            ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
+            if (ready != true) return null;
+            var label = await session.ClassifyAsync(name, text, history, cancellation).ConfigureAwait(false);
+            if (label is null) completed = false;
+            return label;
+        });
         var labels = LogLabelStore.Get(log.ScriptPath);
         pipeline.SetLabels(labels);
         var output = new List<string>(log.Lines.Count);
@@ -137,7 +193,7 @@ public sealed partial class StatsPage
         foreach (var entry in log.Lines)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(TaskLogModel.Current, session)) return null;
+            if (!ReferenceEquals(usage.ActiveSession, session)) return null;
             var message = entry.Message;
             var level = message.StartsWith("[错误] ", StringComparison.Ordinal) ? ExternalLogLevel.Error
                 : message.StartsWith("[警告] ", StringComparison.Ordinal) ? ExternalLogLevel.Warn
@@ -162,18 +218,24 @@ public sealed partial class StatsPage
             projected.Clear();
             pipeline.Append(parsed, message, null, projected);
             await AppendAsync(projected, entry.Time).ConfigureAwait(false);
+            if (ready is false) return null;
         }
         await AppendAsync(pipeline.Tick(), log.Lines[^1].Time).ConfigureAwait(false);
+        cancellation.ThrowIfCancellationRequested();
+        if (ready is false || !ReferenceEquals(usage.ActiveSession, session)) return null;
+
+        var projection = string.Join(Environment.NewLine, output);
+        if (completed) SaveTimelineLogAnalysis(cachePath, projection);
 
         // The dialog already switches to the original excerpt when formatting is unavailable.
-        return output.Count == 0 ? null : string.Join(Environment.NewLine, output);
+        return projection.Length == 0 ? null : projection;
 
         async Task AppendAsync(IEnumerable<ExternalLogLine> lines, DateTime timestamp)
         {
             foreach (var line in lines)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var shaped = await pipeline.ClassifyPanel(line, taskName).WaitAsync(cancellation).ConfigureAwait(false);
+                var shaped = await panel.Prepare(line, taskName).ConfigureAwait(false);
                 if (shaped.Text.Length == 0) continue;
                 var time = shaped.SourceTime.Length > 0 ? shaped.SourceTime
                     : timestamp.ToString("HH:mm:ss", CultureInfo.InvariantCulture);

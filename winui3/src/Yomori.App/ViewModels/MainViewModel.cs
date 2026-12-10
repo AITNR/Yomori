@@ -1475,32 +1475,21 @@ public sealed partial class MainViewModel : ObservableObject
         _autoSaver.Clear();
     }
 
-    internal async Task<string?> SetTaskLogModelEnabledAsync(bool enabled)
+    internal string? SetTaskLogModelEnabled(bool enabled)
     {
-        if (enabled)
-        {
-            if (!TaskLogModel.Installed)
-                return "未找到模型组件。请将模型包中的 task-log-model 文件夹放到 Yomori 的 assets 目录。";
-
-            TaskLogModel.SetEnabled(true);
-            if (TaskLogModel.Current is not { } session || !await session.CheckReadyAsync())
-            {
-                TaskLogModel.SetEnabled(false);
-                return "GPU 日志模型启动失败。请检查 Vulkan 驱动和模型文件。";
-            }
-        }
+        if (enabled && !TaskLogModel.Installed)
+            return "未找到模型组件。请将模型包中的 task-log-model 文件夹放到 Yomori 的 assets 目录。";
 
         var previous = Config.UseTaskLogModel;
         Config.UseTaskLogModel = enabled;
         if (!SaveConfigNow(announce: false))
         {
             Config.UseTaskLogModel = previous;
-            TaskLogModel.SetEnabled(previous);
             return "无法保存设置，已恢复原来的开关状态。";
         }
 
         _autoSaver.Clear();
-        if (!enabled) TaskLogModel.SetEnabled(false);
+        TaskLogModel.SetEnabled(enabled);
         AppendLog(enabled ? "已开启 GPU 日志模型。" : "已关闭 GPU 日志模型。");
         return null;
     }
@@ -8580,31 +8569,39 @@ public sealed partial class MainViewModel : ObservableObject
         };
 
         gateway.EnsureDirectory();
-        if (!gateway.WriteCommand(command))
+        var trackingCommand = false;
+        try
         {
-            AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
-            _ = DialogHelper.ShowMessageAsync("下发失败",
-                $"通道「{tag}」无法把指令送到代理（{gateway.CommandPath}）。\n\n" +
-                "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");
+            if (!gateway.WriteCommand(command))
+            {
+                AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
+                _ = DialogHelper.ShowMessageAsync("下发失败",
+                    $"通道「{tag}」无法把指令送到代理（{gateway.CommandPath}）。\n\n" +
+                    "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");
 
-            // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
-            session.MarkCompletionReported();
-            FinishRunPart();
-            return;
+                // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
+                session.MarkCompletionReported();
+                FinishRunPart();
+                return;
+            }
+
+            // 等代理回 ack：被明确拒收（上一轮还没跑完）就不能把界面切到"运行中"。
+            if (!await ConfirmCommandAcceptedAsync(gateway, tag, command.Id))
+            {
+                session.MarkCompletionReported();
+                FinishRunPart();
+                return;
+            }
+
+            // 复位状态累加器并记下本指令的归属与下发时刻，供轮询校验状态和启动宽限期。
+            gateway.ResetStatus(command.Id);
+            session.Begin(command.Id, tasks.Count, DateTimeOffset.Now);
+            trackingCommand = true;
         }
-
-        // 等代理回 ack：被明确拒收（上一轮还没跑完）就不能把界面切到"运行中"。
-        if (!await ConfirmCommandAcceptedAsync(gateway, tag, command.Id))
+        finally
         {
-            session.MarkCompletionReported();
-            FinishRunPart();
-            return;
+            if (!trackingCommand) gateway.EndLogAnalysis(command.Id);
         }
-
-        // 复位状态累加器并记下本指令的归属与下发时刻 ——
-        // 之后每次轮询都用它校验 status 是不是本指令发的，并从此刻起算启动宽限期。
-        gateway.ResetStatus(command.Id);
-        session.Begin(command.Id, tasks.Count, DateTimeOffset.Now);
         if (session.StopBeforeCommand)
         {
             session.StopBeforeCommand = false;

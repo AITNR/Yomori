@@ -458,6 +458,7 @@ public sealed class RdpChannelSession
     public void MarkCompletionReported()
     {
         _completionReported = true;
+        if (CommandId is { } commandId) _gateway.EndLogAnalysis(commandId);
         CommandId = null;
         ResetStopTracking();
     }

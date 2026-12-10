@@ -180,13 +180,16 @@ public sealed partial class StatsPage : Page
             }
 
             var log = await logs;
+            var analysis = await Task.Run(() => ReadTimelineLogAnalysis(log, item.Task));
             if (!_active || !ReferenceEquals(XamlRoot, root)) return;
 
-            var session = log.Lines.Count > 0 ? TaskLogModel.Current : null;
             using var projectionLifetime = new CancellationTokenSource();
             var cancellation = projectionLifetime.Token;
-            string? projectedLog = session is null ? null : "正在使用 GPU 模型整理日志…";
-            var showOriginal = session is null;
+            Task? projectionTask = null;
+            var needsAnalysis = analysis is { Projection: null } && TaskLogModel.Installed;
+            string? projectedLog = needsAnalysis ? "正在使用 GPU 模型整理日志…" :
+                analysis?.Projection is { Length: > 0 } cached ? cached : null;
+            var showOriginal = projectedLog is null;
 
             var content = new Grid
             {
@@ -212,7 +215,7 @@ public sealed partial class StatsPage : Page
             var logHeader = new Grid { ColumnSpacing = 8 };
             logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var logMode = new Button { Content = "原始日志", IsEnabled = session is not null };
+            var logMode = new Button { Content = "原始日志" };
             Grid.SetColumn(logMode, 1);
             logHeader.Children.Add(logHeading);
             logHeader.Children.Add(logMode);
@@ -263,27 +266,34 @@ public sealed partial class StatsPage : Page
             dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
             if (screenshot is Image)
                 dialog.Opened += (_, _) => RevealStatsElement(screenshot, TimelineMotionMs, opacity: 0.3, scale: 0.96);
-            if (session is not null)
+            if (needsAnalysis && analysis is not null)
             {
-                dialog.Opened += async (_, _) =>
-                {
-                    try
-                    {
-                        projectedLog = await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, session, cancellation), cancellation);
-                    }
-                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
-                    catch (Exception ex)
-                    {
-                        VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
-                        projectedLog = null;
-                    }
-                    if (cancellation.IsCancellationRequested) return;
-                    if (projectedLog is null) showOriginal = true;
-                    RefreshLogView();
-                };
+                dialog.Opened += (_, _) => projectionTask = ProjectAsync(analysis.CachePath);
                 dialog.Closed += (_, _) => projectionLifetime.Cancel();
             }
-            await DialogHelper.ShowAsync(dialog);
+            try { await DialogHelper.ShowAsync(dialog); }
+            finally
+            {
+                projectionLifetime.Cancel();
+                if (projectionTask is not null) await projectionTask;
+            }
+
+            async Task ProjectAsync(string cachePath)
+            {
+                try
+                {
+                    projectedLog = await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, cachePath, cancellation), cancellation);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
+                    projectedLog = null;
+                }
+                if (cancellation.IsCancellationRequested) return;
+                if (projectedLog is null) showOriginal = true;
+                RefreshLogView();
+            }
         }
         finally
         {

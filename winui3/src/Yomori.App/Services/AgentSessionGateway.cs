@@ -47,6 +47,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// 不能每帧新建 —— 新建的话适配器永远停在"前 32 行探针期"，也永远不会补心跳。</para>
     /// </summary>
     private readonly AgentLogProjector? _logProjector;
+    private bool _analyzeLogs;
 
     private Task? _pumpTask;
     private readonly Action<StatsFrame>? _statsSink;
@@ -144,6 +145,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 _logProjector.ConfigureTasks(command.Tasks);
                 _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
                     .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
+                _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive &&
+                    task.ExternalLogView == ExternalLogViews.Panel);
             }
         }
 
@@ -179,6 +182,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             if (string.Equals(_currentId, commandId, StringComparison.Ordinal)) return;
+            EndLogAnalysis(_currentId);
             _currentId = commandId ?? string.Empty;
             _latestStatus = null;
             _logs.Clear();
@@ -188,6 +192,22 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             _logProjector?.Reset();
         }
         LastError = string.Empty;
+    }
+
+    public void EndLogAnalysis(string commandId)
+    {
+        lock (_gate)
+        {
+            if (!string.Equals(commandId, _currentId, StringComparison.Ordinal) || _logProjector is null) return;
+            _analyzeLogs = false;
+            ReleaseLogModel(_logProjector);
+        }
+    }
+
+    private static void ReleaseLogModel(AgentLogProjector projector)
+    {
+        projector.ModelUsage?.Dispose();
+        projector.ModelUsage = null;
     }
 
     public RdpStatus? TryReadStatus()
@@ -250,6 +270,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 {
                     EnqueueProjected(tick);
                 }
+                // The remote run may continue during a disconnect. Resume only when new logs arrive.
+                if (!_server.IsOnline) ReleaseLogModel(_logProjector);
             }
 
             var seq = byteOffset;
@@ -348,6 +370,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     case LogFrame log:
                         if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
                         _rawLogSeq = log.Seq;
+                        if (_analyzeLogs && _logProjector is not null)
+                            _logProjector.ModelUsage ??= TaskLogModel.Acquire();
                         // 投影在锁外做会破坏顺序（多帧并发投影时 seq 会交叉），
                         // 而且投影本身很轻（纯字符串处理，无 IO、无等待）——
                         // 唯一的重活是适配器首次加载标签表，那件事在投影器构造时
@@ -388,6 +412,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     {
         try { _cts.Cancel(); } catch { /* 忽略 */ }
         try { _pumpTask?.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
+        EndLogAnalysis(_currentId);
         _cts.Dispose();
     }
 

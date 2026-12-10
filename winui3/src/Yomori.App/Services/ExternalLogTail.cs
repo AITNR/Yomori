@@ -75,6 +75,7 @@ public sealed class ExternalLogTail : IDisposable
     private readonly TaskLogQueue<bool> _panelQueue = new();
 
     private readonly string _view;
+    private readonly TaskLogModel.Usage? _modelUsage;
 
     private int _labelsLoading;
     private string? _currentFile;
@@ -98,7 +99,7 @@ public sealed class ExternalLogTail : IDisposable
     /// </param>
     public ExternalLogTail(string path, string? pattern, string? encodingName, bool followTail,
         string? baseDirectory = null, bool recursive = false, string? view = null,
-        ExternalLogAdapterHint? adapterHint = null, bool detectNewErrors = false)
+        ExternalLogAdapterHint? adapterHint = null, bool detectNewErrors = false, bool analyzePanel = false)
     {
         _errorWatchStart = detectNewErrors ? DateTime.UtcNow.Ticks : 0;
         var expanded = Environment.ExpandEnvironmentVariables((path ?? string.Empty).Trim());
@@ -128,6 +129,7 @@ public sealed class ExternalLogTail : IDisposable
             }
         }
         catch (Exception ex) { SetError(ex); }
+        if (analyzePanel && _view == ExternalLogViews.Panel) _modelUsage = TaskLogModel.Acquire();
     }
 
     /// <summary>
@@ -259,7 +261,7 @@ public sealed class ExternalLogTail : IDisposable
                             for (; queued < result.Count; queued++)
                             {
                                 var line = result[queued];
-                                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, file));
+                                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession, file));
                             }
                         }
 
@@ -678,7 +680,8 @@ public sealed class ExternalLogTail : IDisposable
         lock (_sync)
         {
             if (_disposed) return Array.Empty<ExternalLogLine>();
-            foreach (var line in _pipeline.Tick()) _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName));
+            foreach (var line in _pipeline.Tick())
+                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession));
             var lines = new List<ExternalLogLine>();
             _panelQueue.Drain((_, line) => lines.Add(line));
             return lines;
@@ -800,6 +803,7 @@ public sealed class ExternalLogTail : IDisposable
         {
             _disposed = true;
             _files.Clear(); // FileStream 只在每拍读取期间持有，均由 using 释放。
+            _modelUsage?.Dispose();
         }
     }
 }

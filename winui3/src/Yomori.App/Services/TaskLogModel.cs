@@ -18,57 +18,121 @@ internal static class TaskLogModel
     private static readonly string ModelPath = Path.Combine(DirectoryPath, "model-q4_0.gguf");
     private static readonly string TokenizerPath = Path.Combine(DirectoryPath, "tokenizer.json");
     private static readonly object SessionLock = new();
+    private static bool _enabled;
+    private static int _users;
     private static Session? _current;
     private static Task _stopping = Task.CompletedTask;
 
     public static bool Installed => File.Exists(ServerPath) && File.Exists(ModelPath) && File.Exists(TokenizerPath);
-    public static Session? Current => Volatile.Read(ref _current);
+    public static bool Enabled => Volatile.Read(ref _enabled);
 
     public static void SetEnabled(bool enabled)
     {
         lock (SessionLock)
         {
-            if (enabled && _current is null && Installed)
+            Volatile.Write(ref _enabled, enabled);
+            if (!enabled) StopSession();
+        }
+    }
+
+    /// <summary>Keep one shared session available while a log stream or history analysis needs it.</summary>
+    public static Usage Acquire()
+    {
+        lock (SessionLock)
+        {
+            _users++;
+            return new Usage();
+        }
+    }
+
+    private static void StopSession()
+    {
+        if (_current is not { } session) return;
+        _current = null;
+        _stopping = session.StopAsync();
+    }
+
+    internal sealed class Usage : IDisposable
+    {
+        private bool _disposed;
+
+        public Session? ActiveSession
+        {
+            get
             {
-                Volatile.Write(ref _current, new Session(_stopping));
+                lock (SessionLock)
+                {
+                    if (_disposed || !_enabled) return null;
+                    if (_current is null && Installed) _current = new Session(_stopping);
+                    return _current;
+                }
             }
-            else if (!enabled && _current is { } session)
+        }
+
+        public void Dispose()
+        {
+            lock (SessionLock)
             {
-                Volatile.Write(ref _current, null);
-                _stopping = session.StopAsync();
+                if (_disposed) return;
+                _disposed = true;
+                if (--_users == 0) StopSession();
             }
         }
     }
 
     internal sealed class Session
     {
-        private readonly Lazy<Task<Runtime?>> _server;
+        private readonly object _gate = new();
         private readonly SemaphoreSlim _slots = new(1);
         private readonly CancellationTokenSource _stop = new();
+        private Task? _previousStop;
+        private Task<Runtime?>? _server;
         private int _queued;
 
-        public Session(Task previousStop)
+        public Session(Task previousStop) => _previousStop = previousStop;
+
+        private Task<Runtime?> GetServerAsync()
         {
-            _server = new(() => Task.Run(async () =>
+            lock (_gate)
             {
-                await previousStop.ConfigureAwait(false);
-                return await StartAsync(_stop.Token).ConfigureAwait(false);
-            }));
+                if (_stop.IsCancellationRequested) return Task.FromResult<Runtime?>(null);
+                if (_server is not null) return _server;
+
+                var previousStop = _previousStop!;
+                _previousStop = null;
+                return _server = Task.Run(async () =>
+                {
+                    await previousStop.ConfigureAwait(false);
+                    return await StartAsync(_stop.Token).ConfigureAwait(false);
+                });
+            }
         }
 
-        public async Task<bool> CheckReadyAsync() => await _server.Value.ConfigureAwait(false) is not null;
+        public async Task<bool> CheckReadyAsync(CancellationToken cancellation) =>
+            await GetServerAsync().WaitAsync(cancellation).ConfigureAwait(false) is not null;
 
-        public async Task StopAsync()
+        public Task StopAsync()
         {
-            _stop.Cancel();
-            var runtime = await _server.Value.ConfigureAwait(false);
-            runtime?.Dispose();
+            lock (_gate)
+            {
+                _stop.Cancel();
+                var server = _server;
+                var previousStop = _previousStop;
+                // A projector can hold this session after its stream ends. Drop the runtime and tokenizer.
+                _server = null;
+                _previousStop = null;
+                return server is null ? previousStop ?? Task.CompletedTask : Task.Run(async () =>
+                {
+                    var runtime = await server.ConfigureAwait(false);
+                    runtime?.Dispose();
+                });
+            }
         }
 
         /// <summary>Null is a runtime miss, 0 is a deliberate model classification.</summary>
-        public async Task<int?> ClassifyAsync(string name, string text, string[] history)
+        public async Task<int?> ClassifyAsync(string name, string text, string[] history, CancellationToken cancellation = default)
         {
-            if (_stop.IsCancellationRequested) return null;
+            if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
             if (Interlocked.Increment(ref _queued) > 64)
             {
                 Interlocked.Decrement(ref _queued);
@@ -77,9 +141,9 @@ internal static class TaskLogModel
 
             try
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellation);
                 deadline.CancelAfter(TimeSpan.FromSeconds(2));
-                var runtime = await _server.Value.WaitAsync(deadline.Token).ConfigureAwait(false);
+                var runtime = await GetServerAsync().WaitAsync(deadline.Token).ConfigureAwait(false);
                 if (runtime is null) return null;
                 await _slots.WaitAsync(deadline.Token).ConfigureAwait(false);
                 try
@@ -109,6 +173,7 @@ internal static class TaskLogModel
                 if (!Convert.ToHexString(SHA256.HashData(model)).Equals(ModelHash, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Task log model hash differs from V27");
             }
+            stop.ThrowIfCancellationRequested();
             TaskLogTokenizer tokenizer;
             using (var vocabulary = File.OpenRead(TokenizerPath))
             {
@@ -282,7 +347,14 @@ internal static class TaskLogModel
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
             Client.Dispose();
-            try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+            try
+            {
+                if (!_process.HasExited)
+                {
+                    _process.Kill(entireProcessTree: true);
+                    _process.WaitForExit(2000);
+                }
+            }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             _process.Dispose();

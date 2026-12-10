@@ -1068,22 +1068,16 @@ public sealed partial class SettingsPage : Page
 
     // ---------------- 外部脚本日志：占用 / 清理 ----------------
 
-    private async void OnTaskLogModelToggled(object sender, RoutedEventArgs e)
+    private void OnTaskLogModelToggled(object sender, RoutedEventArgs e)
     {
         if (_syncing || sender is not ToggleSwitch { IsEnabled: true } toggle || VM.Config.UseTaskLogModel == toggle.IsOn)
             return;
 
         var enabled = toggle.IsOn;
         toggle.IsEnabled = false;
-        if (enabled)
-        {
-            TaskLogModelStatus.Text = "正在检查 GPU 日志模型…";
-            TaskLogModelStatus.Visibility = Visibility.Visible;
-        }
-
         try
         {
-            var error = await VM.SetTaskLogModelEnabledAsync(enabled);
+            var error = VM.SetTaskLogModelEnabled(enabled);
             TaskLogModelStatus.Text = error ?? string.Empty;
             TaskLogModelStatus.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
             if (error is not null) VM.AppendLog(error);

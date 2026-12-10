@@ -60,15 +60,16 @@ public sealed class ExternalLogPipeline
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
     }
 
-    internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName, string? sourceFile = null)
+    internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName,
+        TaskLogModel.Session? session, string? sourceFile = null)
     {
         if (_view != ExternalLogViews.Panel) return Task.FromResult(line);
 
-        var session = TaskLogModel.Current;
         if (_modelSession != session)
         {
             _modelSession = session;
-            _modelPanel = session is null ? null : new TaskLogPanel(session.ClassifyAsync);
+            _modelPanel = session is null ? null : new TaskLogPanel((name, text, history) =>
+                session.ClassifyAsync(name, text, history));
         }
 
         return _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
