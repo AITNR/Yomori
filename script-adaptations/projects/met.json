@@ -1,0 +1,22 @@
+{
+  "mirrorChyanRid": "MET",
+  "name": "MET 悠久之树小助手",
+  "game": "悠久之树",
+  "entries": ["MET.exe"],
+  "source": "https://github.com/Shaw-W/MET/blob/v1.2.1/docs/USAGE.md",
+  "checkedOn": "2026-12-11",
+  "frontend": "mxu",
+  "download": {
+    "repository": "Shaw-W/MET",
+    "assetPatterns": ["MET-win-x86_64-*.zip"]
+  },
+  "manualHint": "先配置 Windows 游戏窗口或 ADB 模拟器，并在 MXU 内选定要自动执行的实例。",
+  "log": {
+    "dirs": ["debug"],
+    "pattern": "maafw.log",
+    "encoding": "auto",
+    "followTail": true,
+    "source": "https://github.com/Shaw-W/MET/blob/v1.2.1/docs/FAQ.md",
+    "confidence": "source"
+  }
+}

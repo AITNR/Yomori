@@ -1,0 +1,30 @@
+{
+  "mirrorChyanRid": "AALC",
+  "name": "AALC",
+  "game": "边狱公司",
+  "entries": ["AALC.exe"],
+  "source": "https://github.com/KIYI671/AhabAssistantLimbusCompany/tree/V1.6.2",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "KIYI671/AhabAssistantLimbusCompany",
+    "assetPatterns": ["AALC_V*.7z"]
+  },
+  "commands": [
+    {
+      "id": "start-exit",
+      "name": "运行已配置任务，完成后退出 AALC",
+      "args": "start --exit 5",
+      "primary": true,
+      "precondition": "先在 AALC 内配置并保存任务，运行前关闭已有 AALC 实例。",
+      "monitor": { "kind": "direct" }
+    }
+  ],
+  "log": {
+    "dirs": ["logs"],
+    "pattern": "debugLog.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "source": "https://github.com/KIYI671/AhabAssistantLimbusCompany/blob/V1.6.2/module/logger/my_log.py",
+    "confidence": "source"
+  }
+}

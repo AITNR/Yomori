@@ -1,0 +1,14 @@
+{
+  "mirrorChyanRid": "MaaNTE",
+  "name": "MaaNTE",
+  "game": "异环",
+  "entries": ["MaaNTE.exe"],
+  "source": "https://docs.maante.org/",
+  "checkedOn": "2026-12-11",
+  "frontend": "mxu",
+  "download": {
+    "repository": "Maa-NTE/MaaNTE",
+    "assetPatterns": ["MaaNTE-win-x86_64-*-MXU.zip"]
+  },
+  "manualHint": "选择 MXU 版 MaaNTE.exe，在脚本内配置游戏窗口并选定自动执行实例。"
+}

@@ -1,0 +1,13 @@
+{
+  "mirrorChyanRid": "Better-HSR-Currency-Wars",
+  "name": "Better HSR-Currency Wars",
+  "game": "崩坏：星穹铁道",
+  "entries": ["Better HSR-Currency Wars.exe"],
+  "source": "https://github.com/439awsl-hue/Better-HSR-Currency-Wars/tree/V14.4",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "439awsl-hue/Better-HSR-Currency-Wars",
+    "assetPatterns": ["Better-HSRCW-*-Portable.zip", "Better-HSRCW-*-Setup.exe"]
+  },
+  "manualHint": "绑定发行包根目录的 Better HSR-Currency Wars.exe，在项目界面选择货币战争流程并开始。"
+}

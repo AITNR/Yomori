@@ -1,0 +1,8 @@
+{
+  "name": "LALC",
+  "game": "边狱公司",
+  "entries": ["LALC.exe"],
+  "source": "https://github.com/HSLix/LixAssistantLimbusCompany/releases",
+  "checkedOn": "2026-12-11",
+  "manualHint": "从上游选择与现有安装一致的 Windows x64 版本。常规工作流可用 without-agent 完整包。先在 LALC 导入工作流，再在主页运行；运行记录可在项目界面查看和导出。"
+}

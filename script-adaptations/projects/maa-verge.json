@@ -1,0 +1,13 @@
+{
+  "mirrorChyanRid": "maa-verge",
+  "name": "Maa Verge",
+  "game": "明日方舟",
+  "entries": ["Maa Verge.exe"],
+  "source": "https://github.com/maa-verge/maa-verge/tree/v0.1.5",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "maa-verge/maa-verge",
+    "assetPatterns": ["Maa-Verge_*_x64-full.zip", "Maa-Verge_*_x64-setup.exe"]
+  },
+  "manualHint": "首次启动先导入或下载 MaaCore 和游戏资源，再连接模拟器并执行任务。实时日志在 Maa Verge 的设备日志中查看，可在设置里导出。"
+}

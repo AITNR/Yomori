@@ -1,0 +1,37 @@
+{
+  "name": "NIKKEAutoScript",
+  "game": "胜利女神：NIKKE",
+  "entries": ["nkas.exe"],
+  "source": "https://github.com/megumiss/NIKKEAutoScript/releases",
+  "checkedOn": "2026-12-11",
+  "manualHint": "从上游选择适合地区的完整包，解压到英文路径并绑定 nkas.exe。先在助手里配置受支持的 PC 客户端并启动任务。已有安装请用助手自己的更新功能保留配置。",
+  "log": {
+    "dirs": ["log"],
+    "pattern": "????-??-??_*.txt",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "按日期和脚本配置名写入，跟踪时可把文件模式缩小到所用配置。",
+    "source": "https://github.com/megumiss/NIKKEAutoScript/blob/v1.2.0/module/logger.py",
+    "confidence": "source"
+  },
+  "logRules": [
+    {
+      "file": "????-??-??_*.txt",
+      "regex": "^[0-9-]+ [0-9:.]+ \\| INFO \\| Scheduler: Start task `(?<task>[^`]+)`$",
+      "text": "▶ ${task}",
+      "kind": "TaskStart"
+    },
+    {
+      "file": "????-??-??_*.txt",
+      "regex": "^[0-9-]+ [0-9:.]+ \\| INFO \\| Scheduler: End task `(?<task>[^`]+)`$",
+      "text": "任务结束 · ${task}",
+      "kind": "Notice"
+    },
+    {
+      "file": "????-??-??_*.txt",
+      "regex": "^[0-9-]+ [0-9:.]+ \\| CRITICAL \\| Task `(?<task>[^`]+)` failed 3 or more times\\.$",
+      "text": "✗ 多次执行失败 · ${task}",
+      "kind": "TaskFail"
+    }
+  ]
+}

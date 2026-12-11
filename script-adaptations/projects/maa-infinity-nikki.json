@@ -1,0 +1,19 @@
+{
+  "mirrorChyanRid": "MaaNikki",
+  "name": "MaaNikki（无限暖暖）",
+  "game": "无限暖暖",
+  "entries": ["MaaNikki.exe"],
+  "source": "https://github.com/architect9331/MaaNikki/blob/v0.9.49/docs/manual.md",
+  "checkedOn": "2026-12-11",
+  "frontend": "mxu",
+  "manualHint": "在「设置 → 通用」选定自动执行实例并保存任务。无 Mirror 酱下载时，从上游 Releases 选择 Windows x64 完整压缩包。",
+  "log": {
+    "dirs": ["debug/logs"],
+    "pattern": "*.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "采集程序目录下的客户端日志。",
+    "source": "https://github.com/architect9331/MaaNikki/blob/v0.9.49/client/src-tauri/src/lib.rs",
+    "confidence": "source"
+  }
+}

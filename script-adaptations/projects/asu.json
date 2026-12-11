@@ -1,0 +1,16 @@
+{
+  "name": "ASU 模拟宇宙自动化",
+  "game": "崩坏：星穹铁道",
+  "entries": ["gui.exe"],
+  "source": "https://github.com/CHNZYX/Auto_Simulated_Universe/releases",
+  "checkedOn": "2026-12-11",
+  "manualHint": "按机器配置从上游选择 CPU 或常规发行包，解压后绑定 gui.exe。打开 GUI 后选择并启动所需玩法。",
+  "log": {
+    "dirs": ["logs"],
+    "pattern": "log.txt",
+    "encoding": "utf8",
+    "followTail": true,
+    "source": "https://github.com/CHNZYX/Auto_Simulated_Universe/blob/v8.044/utils/log.py",
+    "confidence": "source"
+  }
+}

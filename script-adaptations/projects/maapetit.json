@@ -1,0 +1,19 @@
+{
+  "mirrorChyanRid": "MaaPetit",
+  "name": "MaaPetit",
+  "game": "星布谷地",
+  "entries": ["MaaPetit.exe"],
+  "source": "https://github.com/architect9331/MaaPetit/blob/v0.2.6-beta.1/docs/zh-cn/manual/quick-start.md",
+  "checkedOn": "2026-12-11",
+  "frontend": "mxu",
+  "manualHint": "在「设置 → 通用」选定自动执行的配置页签。无 Mirror 酱下载时，从上游 Releases 选择 Windows x64 完整压缩包。",
+  "log": {
+    "dirs": ["debug/logs"],
+    "pattern": "*.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "采集程序目录下的客户端日志。",
+    "source": "https://github.com/architect9331/MaaPetit/blob/v0.2.6-beta.1/client/src-tauri/src/lib.rs",
+    "confidence": "source"
+  }
+}

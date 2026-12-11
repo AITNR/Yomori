@@ -1,0 +1,22 @@
+{
+  "mirrorChyanRid": "MaaNOP",
+  "name": "MaaNOP",
+  "game": "火影忍者 Online",
+  "entries": ["Bunshin.exe"],
+  "source": "https://github.com/ArcherSore/MaaNOP/tree/v3.5.0",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "ArcherSore/MaaNOP",
+    "assetPatterns": ["MaaNOP-win-x86_64-*.zip"]
+  },
+  "manualHint": "绑定完整包里的 Bunshin.exe，按上游说明准备桌面分身、登录游戏并选择任务。需要 .NET 10 桌面运行时。",
+  "log": {
+    "dirs": ["logs"],
+    "pattern": "Bunshin-*.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "读取 Bunshin 在程序目录写入的日志。安装位置不可写时，请在 Bunshin 中查看实际目录。",
+    "source": "https://github.com/ArcherSore/NarutoAutoGUI/blob/v1.13.9/src/Gui/Infrastructure/AppLogger.cs",
+    "confidence": "source"
+  }
+}

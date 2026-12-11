@@ -1,0 +1,22 @@
+{
+  "mirrorChyanRid": "MAA-PRTS",
+  "name": "MAA-PRTS",
+  "game": "明日方舟",
+  "entries": ["MAA-PRTS.exe"],
+  "source": "https://github.com/OriginiumLab/MAA-PRTS/tree/v2.9.7",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "OriginiumLab/MAA-PRTS",
+    "assetPatterns": ["MAA-PRTS-v*-win-x64.zip"]
+  },
+  "manualHint": "在 MAA-PRTS 内绑定已有的 MAA 目录、配置账号及模拟器，再选择自动跑图或定时任务。已有上游 CLI 生成的方案时，可手填 --cli apply \"plan.json\" 启动作战。",
+  "log": {
+    "dirs": ["debug"],
+    "pattern": "app.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "主程序运行日志。具体跑图的分任务记录由上游写入 debug/tasks。",
+    "source": "https://github.com/OriginiumLab/MAA-PRTS/blob/v2.9.7/docs/backend.md",
+    "confidence": "source"
+  }
+}

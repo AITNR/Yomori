@@ -1,0 +1,21 @@
+{
+  "mirrorChyanRid": "MAA_Punish",
+  "name": "MAA_Punish",
+  "game": "战双帕弥什",
+  "entries": ["FOS.exe"],
+  "source": "https://github.com/overflow65537/MAA_Punish/tree/v3.14.1",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "overflow65537/MAA_Punish",
+    "assetPatterns": ["MPA-win-x86_64-*.zip"]
+  },
+  "manualHint": "解压 Windows x64 完整包并选择 FOS.exe。桌面端按上游要求以管理员身份启动，首次在界面配置控制器和任务。",
+  "log": {
+    "dirs": ["debug"],
+    "pattern": "maafw.log;maa.log",
+    "encoding": "auto",
+    "followTail": true,
+    "source": "https://github.com/overflow65537/MAA_Punish/blob/v3.14.1/README.md",
+    "confidence": "source"
+  }
+}

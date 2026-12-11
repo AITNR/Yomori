@@ -1,0 +1,9 @@
+{
+  "name": "MAK 雪松小助手（MXU）",
+  "game": "雪松",
+  "entries": ["MAK.exe"],
+  "source": "https://github.com/Hollow-YK/MaaAssistantKedrgame/releases",
+  "checkedOn": "2026-12-11",
+  "frontend": "mxu",
+  "manualHint": "从上游 Releases 选择 Windows x64 MXU 预览包并绑定其中的 MAK.exe。完成连接配置后，在 MXU 中选定自启动实例。"
+}

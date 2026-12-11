@@ -1,0 +1,21 @@
+{
+  "mirrorChyanRid": "OnmyojiDesktopAssistant",
+  "name": "OnmyojiDesktopAssistant（阴阳师桌面助手）",
+  "game": "阴阳师",
+  "entries": ["OnmyojiDesktopAssistant.exe"],
+  "source": "https://github.com/AquamarineCyan/OnmyojiDesktopAssistant/tree/v2.2.2",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "AquamarineCyan/OnmyojiDesktopAssistant",
+    "assetPatterns": ["OnmyojiDesktopAssistant-*.zip"]
+  },
+  "manualHint": "完整解压到英文路径。首次在助手内识别阴阳师桌面客户端并配置要执行的任务。",
+  "log": {
+    "dirs": ["log"],
+    "pattern": "OnmyojiDesktopAssistant_????????.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "source": "https://github.com/AquamarineCyan/OnmyojiDesktopAssistant/blob/v2.2.2/src/utils/log.py",
+    "confidence": "source"
+  }
+}

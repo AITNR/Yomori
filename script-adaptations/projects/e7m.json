@@ -1,0 +1,14 @@
+{
+  "mirrorChyanRid": "E7M",
+  "name": "E7M",
+  "game": "第七史诗",
+  "entries": ["MFAAvalonia.exe"],
+  "source": "https://github.com/Kirep-06/E7M/blob/v1.2.5/docs/tutorial-windows.md",
+  "checkedOn": "2026-12-11",
+  "frontend": "mfaa",
+  "download": {
+    "repository": "Kirep-06/E7M",
+    "assetPatterns": ["E7M-Portable-Windows_x64-*.zip"]
+  },
+  "manualHint": "选择 E7M 便携包里的 MFAAvalonia.exe，先在界面连接支持 ADB 的安卓模拟器并保存任务。"
+}

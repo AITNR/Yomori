@@ -1,0 +1,13 @@
+{
+  "mirrorChyanRid": "baas-tauri",
+  "name": "BAAS Tauri",
+  "game": "蔚蓝档案",
+  "entries": ["baas-tauri.exe"],
+  "source": "https://github.com/Kiramei/baas-tauri/tree/0.0.13",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "pur1fying/blue_archive_auto_script",
+    "assetPatterns": ["BAAS.Tauri_*_win_x64-setup.exe"]
+  },
+  "manualHint": "请选择 BAAS Tauri 的 baas-tauri.exe。先在 BAAS 中完成模拟器连接和配置，再从 BAAS 运行任务。"
+}

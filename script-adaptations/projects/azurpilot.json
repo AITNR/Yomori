@@ -1,0 +1,22 @@
+{
+  "mirrorChyanRid": "AzurPilotLauncher",
+  "name": "AzurPilot",
+  "game": "碧蓝航线",
+  "entries": ["AzurPilot.exe"],
+  "source": "https://github.com/wess09/AzurPilotLauncher/tree/3.1.4",
+  "checkedOn": "2026-12-11",
+  "download": {
+    "repository": "wess09/AzurPilotLauncher",
+    "assetPatterns": ["AzurPilot_Setup_*_x64.exe"]
+  },
+  "manualHint": "首次打开 AzurPilot 完成运行环境部署，在 WebUI 配置并启动实例。可在启动器设置中启用启动时运行服务。",
+  "log": {
+    "dirs": ["log"],
+    "pattern": "????-??-??_*.txt",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "按日期和完整实例名写入。多实例同时运行时，可将文件模式收窄到所用实例。",
+    "source": "https://github.com/wess09/AzurPilot/blob/c7c865ce669ab04d0aec06677093984e1cc1f7d8/module/logger.py",
+    "confidence": "source"
+  }
+}
