@@ -3,6 +3,7 @@
   "game": "蓝色星原：旅谣",
   "entries": ["ok-ap.exe", "ok-ap.cmd"],
   "source": "https://github.com/longer-sausage/ok-ap/releases",
+  "mirrorChyanRid": "OK-AzurPromilia",
   "checkedOn": "2026-12-11",
   "commands": [
     {
@@ -14,7 +15,7 @@
       "precondition": "确认一次性任务列表中第 1 项正是要运行的任务，并保存任务设置。"
     }
   ],
-  "manualHint": "按地区选择 Windows China 或 Global。安装版绑定 ok-ap.exe，便携版完整解压后绑定 ok-ap.cmd。-t 的数字对应一次性任务列表，版本升级后请复核序号。",
+  "manualHint": "Mirror 酱提供国服安装版。国际服安装版及两种区服的便携版请从上游发布页选择。安装版绑定 ok-ap.exe，便携版完整解压后绑定 ok-ap.cmd。-t 的数字对应一次性任务列表，版本升级后请复核序号。",
   "log": {
     "dirs": ["logs", "data/apps/ok-ap/working/logs"],
     "pattern": "ok-script.log",

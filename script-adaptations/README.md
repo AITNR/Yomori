@@ -26,6 +26,7 @@
 | 新增启动方式 | `commands`，每项填写 `id`、`name` 和 `args`。参数直接传给已选的脚本入口 |
 | 日志目录或文件改名 | `log.dirs` 填脚本目录内的相对路径，`log.pattern` 填文件名或通配模式，例如 `better-genshin-impact*.log` |
 | 修正下载包匹配 | `download.repository` 填 `owner/repo`，`download.assetPatterns` 填发布资产名模式 |
+| 添加 Mirror 酱下载 | `mirrorChyanRid` 填 Mirror 酱项目链接中的 `rid`。在 `manualHint` 标明镜像提供的区服和包型，在 PR 说明附上上游发布依据 |
 | 调整面板短句 | `logRules` 填 `file`、`contains`、`text`，可选 `kind` 控制呈现。需要提取日志里的名字时，可用 `regex` 替代 `contains`，用 `${名称}` 引用命名捕获 |
 
 简单的面板规则示例。
