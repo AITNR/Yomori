@@ -26,6 +26,10 @@ internal sealed class TaskLogPanel
     private static readonly Regex TimePrefix = new(@"^\[?\d{2,4}(?:-\d\d-\d\d[ T])?:?\d\d:\d\d(?::\d\d)?(?:[.,]\d+)?\]?\s*(?:\|\s*)?(?:\[?(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]?\s*(?:\|\s*)?)?", RegexOptions.IgnoreCase);
     private static readonly Regex LevelPrefix = new(@"^\[(?:INF|INFO|WRN|WARN|WARNING|ERR|ERROR)\]\s*", RegexOptions.IgnoreCase);
     private static readonly Regex Chinese = new(@"\p{IsCJKUnifiedIdeographs}");
+    private static readonly Regex OkRecord = new(@"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d{3}\s+(?:INFO|WARNING|ERROR|CRITICAL)\s+(?<thread>\S+)\s+(?<sender>[\w.()-]+):\s*(?<message>.*)$", RegexOptions.Compiled);
+    private static readonly Regex OkFile = new(@"^ok-script(?:\.\d{4}-\d\d-\d\d)?\.log$", RegexOptions.IgnoreCase);
+    private static readonly Regex OkStepFailure = new(@"^任务失败标记\s*\|\s*(?<step>[^:：]+)\s*[:：]\s*(?:异常\s*[:：]\s*)?(?<reason>.+)$");
+    private static readonly Regex OkDiagnostic = new(@"^(?:info_set\b|left_click\b|right_click\b|middle_click\b|send_key\b|Page\s|UI goto\b)", RegexOptions.IgnoreCase);
     private readonly Queue<string> _context = new();
     private readonly Func<string, string, string[], Task<int?>> _classify;
     private string _task = string.Empty;
@@ -34,6 +38,9 @@ internal sealed class TaskLogPanel
     private string _betterName = string.Empty;
     private string _betterKind = string.Empty;
     private string _betterStartTime = string.Empty;
+    private string _okTask = string.Empty;
+    private string _okFailure = string.Empty;
+    private bool _okStream;
 
     internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify) => _classify = classify;
 
@@ -42,6 +49,8 @@ internal sealed class TaskLogPanel
         _context.Clear();
         _task = _stopReason = _failure = string.Empty;
         _betterName = _betterKind = _betterStartTime = string.Empty;
+        _okTask = _okFailure = string.Empty;
+        _okStream = false;
     }
 
     public Task<ExternalLogLine> Prepare(ExternalLogLine line, string? taskName, string? sourceFile = null)
@@ -50,9 +59,18 @@ internal sealed class TaskLogPanel
             line.Level is ExternalLogLevel.Trace or ExternalLogLevel.Debug)
             return Task.FromResult(WithAnalysis(line, line.Text));
 
-        var text = Markup.Replace(line.Text, string.Empty).Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
-        if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
         var archive = line.ArchiveText;
+        var ok = OkRecord.Match(line.Raw.Length > 0 ? line.Raw : line.Text);
+        var isOk = !line.Compact && ok.Success && (_okStream || OkFile.IsMatch(Path.GetFileName(sourceFile) ?? string.Empty) ||
+            ok.Groups["sender"].Value == "ok" && ok.Groups["message"].Value.StartsWith("ok-script", StringComparison.Ordinal) ||
+            ok.Groups["thread"].Value == "TaskExecutor" && ok.Groups["sender"].Value == "TaskExecutor" &&
+                ok.Groups["message"].Value.StartsWith("get queued onetime_task ", StringComparison.Ordinal));
+        if (isOk && ProjectOkRecord(line, archive, ok) is { } projected)
+            return Task.FromResult(projected);
+
+        var text = Markup.Replace(isOk ? ok.Groups["message"].Value : line.Text, string.Empty)
+            .Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
+        if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
         if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) || Secret.IsMatch(text))
             return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
@@ -77,13 +95,13 @@ internal sealed class TaskLogPanel
             return Task.FromResult(Create(line, archive, "▶ " + text, line.Kind));
         }
 
-        if (ScopeFailure.IsMatch(text) && !Conditional.IsMatch(text))
+        if (!isOk && ScopeFailure.IsMatch(text) && !Conditional.IsMatch(text))
         {
             Reset();
             return Task.FromResult(Create(line, archive, "✘ " + text, ExternalLogKind.TaskFail, text));
         }
 
-        if (!Conditional.IsMatch(text))
+        if (!isOk && !Conditional.IsMatch(text))
         {
             if (EarlyEnd.Match(text) is { Success: true } early)
                 _stopReason = Regex.Replace(early.Groups["reason"].Value.Replace("挑战卷", "挑战券", StringComparison.Ordinal),
@@ -127,8 +145,84 @@ internal sealed class TaskLogPanel
         // model abstains, after the same diagnostics and privacy filters above.
         var keepFocus = line.Kind == ExternalLogKind.Notice && line.Compact &&
             MaaEndGrammar.KernelLine.IsMatch(line.Raw) && ExternalLogGrammar.EventName.IsMatch(line.Raw);
-        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context, keepFocus);
+        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context, keepFocus, isOk);
     }
+
+    private ExternalLogLine? ProjectOkRecord(ExternalLogLine line, string archive, Match record)
+    {
+        var thread = record.Groups["thread"].Value;
+        var sender = record.Groups["sender"].Value;
+        var message = record.Groups["message"].Value.Trim();
+        _okStream = true;
+        const string pickup = "get queued onetime_task ";
+        if (thread == "TaskExecutor" && sender == "TaskExecutor" && message.StartsWith(pickup, StringComparison.Ordinal))
+        {
+            var name = CleanOkText(message[pickup.Length..]);
+            if (name.Length == 0) return SuppressOkDiagnostic(line, archive);
+            Reset();
+            _okStream = true;
+            _task = _okTask = name;
+            return Create(line, archive, "▶ 任务开始：" + name, ExternalLogKind.TaskStart);
+        }
+
+        if (sender == "MainWindow" && message.StartsWith("Window closed", StringComparison.Ordinal))
+        {
+            Reset();
+            _okStream = true;
+        }
+        if (thread != "TaskExecutor" || sender is "ui_mixin" or "task_login_patch" || OkDiagnostic.IsMatch(message))
+            return SuppressOkDiagnostic(line, archive);
+
+        if (_okTask.Length == 0) return SuppressOkDiagnostic(line, archive);
+
+        if (sender == "TaskExecutor")
+        {
+            var terminal = _okTask + " exception stopped";
+            if (!message.Equals(terminal, StringComparison.Ordinal) && !message.StartsWith(terminal + " ", StringComparison.Ordinal))
+                return SuppressOkDiagnostic(line, archive);
+
+            var failure = "任务失败：" + _okTask + (_okFailure.Length == 0 ? string.Empty : " · " + _okFailure);
+            Reset();
+            _okStream = true;
+            return Create(line, archive, "✘ " + failure, ExternalLogKind.TaskFail, failure);
+        }
+
+        if (sender != "DailyTask") return null;
+        if (message.TrimEnd('!', '！', '。') == "日常完成" && _okTask == "一键日常")
+        {
+            var reason = _okFailure;
+            Reset();
+            _okStream = true;
+            return reason.Length == 0
+                ? Create(line, archive, "✔ 任务完成：一键日常", ExternalLogKind.TaskDone)
+                : Create(line, archive, "■ 任务结束：一键日常 · " + reason, ExternalLogKind.Notice);
+        }
+
+        if (OkStepFailure.Match(message) is { Success: true } failed)
+        {
+            var step = CleanOkText(failed.Groups["step"].Value);
+            var reason = CleanOkText(failed.Groups["reason"].Value);
+            if (reason.Equals("Loop time out.", StringComparison.OrdinalIgnoreCase)) reason = "等待超时";
+            if (step.Length == 0 || reason.Length == 0) return SuppressOkDiagnostic(line, archive);
+            _okFailure = step + "：" + reason;
+            return Create(line, archive, "⚠ " + _okFailure, ExternalLogKind.Warn);
+        }
+
+        if (message.StartsWith("开始任务:", StringComparison.Ordinal) || message.StartsWith("开始任务：", StringComparison.Ordinal))
+        {
+            var step = CleanOkText(message[5..]);
+            return step.Length == 0 ? SuppressOkDiagnostic(line, archive) : Create(line, archive, "开始执行" + step, ExternalLogKind.Notice);
+        }
+
+        return message.StartsWith("开始执行日常任务", StringComparison.Ordinal) || message.StartsWith("开始第 1/1 轮任务执行", StringComparison.Ordinal)
+            ? SuppressOkDiagnostic(line, archive) : null;
+    }
+
+    private static string CleanOkText(string text) => Secret.IsMatch(text) ? string.Empty :
+        Address.Replace(Markup.Replace(text, string.Empty), "<path>").Trim();
+
+    private static ExternalLogLine SuppressOkDiagnostic(ExternalLogLine line, string archive) =>
+        line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind);
 
     internal static string? DescribeMaafwScreenshotLine(string message, LogLabelMap labels)
     {
@@ -213,16 +307,16 @@ internal sealed class TaskLogPanel
     });
 
     private async Task<ExternalLogLine> ResolveAsync(ExternalLogLine original, string archive, string text,
-        string name, string modelText, string[] context, bool keepFocus)
+        string name, string modelText, string[] context, bool keepFocus, bool isOk)
     {
         var label = await _classify(name, modelText, context).ConfigureAwait(false);
         return label switch
         {
             null => original,
-            1 when ScopeStart.IsMatch(text) => Create(original, archive, "▶ " + text, ExternalLogKind.TaskStart),
+            1 when !isOk && ScopeStart.IsMatch(text) => Create(original, archive, "▶ " + text, ExternalLogKind.TaskStart),
             2 => Create(original, archive, text, ExternalLogKind.Notice),
-            3 when ScopeSuccess.IsMatch(text) => Create(original, archive, "✔ " + text, ExternalLogKind.TaskDone),
-            4 when !Conditional.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail, text),
+            3 when !isOk && ScopeSuccess.IsMatch(text) => Create(original, archive, "✔ " + text, ExternalLogKind.TaskDone),
+            4 when !isOk && !Conditional.IsMatch(text) => Create(original, archive, "✘ " + text, ExternalLogKind.TaskFail, text),
             5 => Create(original, archive, "⚠ " + text, ExternalLogKind.Warn),
             _ when original.KeywordHit => WithAnalysis(original, original.Text),
             _ when keepFocus => Create(original, archive, text, ExternalLogKind.Notice),

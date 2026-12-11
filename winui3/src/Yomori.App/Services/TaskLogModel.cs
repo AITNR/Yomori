@@ -11,7 +11,7 @@ namespace Yomori.Services;
 /// <summary>One on-demand Vulkan runtime shared by all task log streams.</summary>
 internal static class TaskLogModel
 {
-    internal const string ModelHash = "7a8ea3d828f05e2daef297d77cbd3aec5e476db52e877a86725e123f70567aa2";
+    internal const string ModelHash = "a64a728ae00cf9a1eb4e7069228c6520908731ef421735c8b290bd3153045e4e";
     internal const string TokenizerHash = "71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668";
     private static readonly string DirectoryPath = TaskLogModelPackage.DirectoryPath;
     private static readonly string ServerPath = Path.Combine(DirectoryPath, "llama-server.exe");

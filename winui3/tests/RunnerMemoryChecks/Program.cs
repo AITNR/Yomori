@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.Json;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -185,10 +186,41 @@ static async Task TestTaskLogPanel()
     var fallback = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(null));
     if (!ReferenceEquals(progress, await fallback.Prepare(progress, "测试")))
         throw new InvalidOperationException("Unavailable inference lost the original row");
+
+    var ok = new TaskLogPanel((_, _, _) => Task.FromResult<int?>(4));
+    const string okFile = "ok-script.log";
+    static ExternalLogLine OkLine(string body) => new() { Text = "2026-01-01 20:58:51,120 " + body };
+    var queued = OkLine("INFO ok.core.start_controller TaskExecutor:queued onetime_task 每日补给");
+    var closed = OkLine("INFO MainThread MainWindow:Window closed exit_event.is not set False");
+    Assert((await ok.Prepare(queued, null, okFile)).Text.Length == 0 &&
+           (await ok.Prepare(closed, null, okFile)).AnalysisErrors.Count == 0,
+        "OK-script startup and window diagnostics cannot become task events");
+    var picked = await ok.Prepare(OkLine("INFO TaskExecutor TaskExecutor:get queued onetime_task 每日补给"), null, okFile);
+    Assert(picked.Kind == ExternalLogKind.TaskStart && picked.Text == "▶ 任务开始：每日补给",
+        "OK-script pickup marks the real task start");
+    var step = await ok.Prepare(OkLine("INFO TaskExecutor DailyTask:开始任务: 领取物资"), null, okFile);
+    Assert(step.Kind == ExternalLogKind.Notice && step.Text == "开始执行领取物资",
+        "An OK-script step does not replace the current task");
+    var click = OkLine("INFO TaskExecutor SupplyTask:left_click submit (100, 200)");
+    Assert((await ok.Prepare(click, null, okFile)).Text.Length == 0,
+        "An OK-script UI click is omitted from the panel");
+    var fail = await ok.Prepare(OkLine("ERROR TaskExecutor TaskExecutor:每日补给 exception stopped Traceback"), null, okFile);
+    Assert(fail.Text == "✘ 任务失败：每日补给" && fail.AnalysisErrors.Count == 1,
+        "The executor's explicit terminal error retains task scope without the traceback");
+    Assert((await ok.Prepare(OkLine("ERROR TaskExecutor TaskExecutor:每日补给 exception stopped Traceback"), null, okFile)).Text.Length == 0,
+        "A repeated terminal error cannot close a second task");
 }
 
 static async Task TestTaskLogModelShutdown()
 {
+    using var manifestStream = typeof(TaskLogModel).Assembly.GetManifestResourceStream("Yomori.TaskLogModelManifest.json")
+        ?? throw new InvalidOperationException("GPU model manifest is missing");
+    using var manifest = JsonDocument.Parse(manifestStream);
+    var files = manifest.RootElement.GetProperty("files");
+    Assert(files.GetProperty("model-q4_0.gguf").GetString() == TaskLogModel.ModelHash &&
+           files.GetProperty("tokenizer.json").GetString() == TaskLogModel.TokenizerHash,
+        "The model import and history cache identify the same weights and tokenizer");
+
     var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var unused = new TaskLogModel.Session(previousStop.Task);
     Assert(ReferenceEquals(previousStop.Task, unused.StopAsync()), "Stopping an unused session should not enqueue startup.");

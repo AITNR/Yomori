@@ -13,15 +13,16 @@ $weights = (Resolve-Path -LiteralPath $Model).Path
 if (!(Test-Path -LiteralPath (Join-Path $app 'Yomori.exe') -PathType Leaf)) {
     throw 'AppDirectory 必须指向包含 Yomori.exe 的目录。'
 }
-$expected = '7a8ea3d828f05e2daef297d77cbd3aec5e476db52e877a86725e123f70567aa2'
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'task_log_model_manifest.json') -Raw | ConvertFrom-Json
+$expected = $manifest.files.'model-q4_0.gguf'
 if ((Get-FileHash -LiteralPath $weights -Algorithm SHA256).Hash -ne $expected) {
-    throw '模型与已验证的 MiniMind3 V27 权重不匹配。'
+    throw "模型与已验证的 MiniMind3 $($manifest.version) 权重不匹配。"
 }
 if (!$Tokenizer) { $Tokenizer = Join-Path (Split-Path $weights) 'tokenizer/tokenizer.json' }
 $tokenizerPath = (Resolve-Path -LiteralPath $Tokenizer).Path
-$expectedTokenizer = '71f32c68cf63a15355a8fc171b7594b3d41870fe0ddb54fc6aefa55f73a4a668'
+$expectedTokenizer = $manifest.files.'tokenizer.json'
 if ((Get-FileHash -LiteralPath $tokenizerPath -Algorithm SHA256).Hash -ne $expectedTokenizer) {
-    throw '分词器与已验证的 MiniMind3 V27 不匹配。'
+    throw "分词器与已验证的 MiniMind3 $($manifest.version) 不匹配。"
 }
 
 $required = 'llama-server.exe','llama-server-impl.dll','llama-common.dll','llama.dll','mtmd.dll',
