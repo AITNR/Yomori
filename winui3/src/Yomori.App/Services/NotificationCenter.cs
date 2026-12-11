@@ -16,9 +16,8 @@ namespace Yomori.Services;
 /// <summary>
 /// 通知中心：主窗口右上角铃铛里的那串消息。
 ///
-/// <para>存在 <c>&lt;程序目录&gt;\notifications.json</c>（最多 <see cref="MaxItems"/> 条，
-/// 已读状态一起存）。为什么落盘：用户可能关掉程序才想起来"刚才好像提示有更新"，
-/// 而启动时检查更新的结果如果只在内存里，关一次就没了 —— 那就等于每次都得盯着看。</para>
+/// <para>本次运行最多保留 <see cref="MaxItems"/> 条。快照写入程序目录的
+/// <c>notifications.json</c>，启动由 <see cref="ResetOnStartup"/> 清理。</para>
 ///
 /// <para>⚠️ 线程纪律：本类**不做线程调度**，Add / MarkRead / Load 等访问
 /// <see cref="Items"/> 的操作必须在 UI 线程调用（<see cref="Items"/> 是直接绑到界面的
@@ -188,15 +187,18 @@ public sealed class NotificationCenter
         string actionKind = AppNotificationActions.None,
         string actionTarget = "")
     {
-        var item = new AppNotification
+        return Insert(new AppNotification
         {
             Title = title ?? string.Empty,
             Body = body ?? string.Empty,
             Kind = kind,
             ActionKind = actionKind,
             ActionTarget = actionTarget ?? string.Empty,
-        };
+        });
+    }
 
+    private AppNotification Insert(AppNotification item)
+    {
         Items.Insert(0, item);
         Trim();
         QueueSave();
@@ -205,14 +207,39 @@ public sealed class NotificationCenter
         return item;
     }
 
+    /// <summary>同一渠道和版本共用一条消息，刷新正文时保留阅读和下载状态。</summary>
+    public AppNotification UpsertUpdate(string body, UpdateNotificationDetails update)
+    {
+        var existing = Items.FirstOrDefault(item => item.Update is { } details
+            && string.Equals(details.Channel, update.Channel, StringComparison.Ordinal)
+            && string.Equals(details.Version, update.Version, StringComparison.Ordinal));
+
+        if (existing is null)
+        {
+            return Insert(new AppNotification
+            {
+                Title = $"发现新版本 {update.Version}",
+                Body = body,
+                Kind = AppNotificationKinds.Update,
+                Update = update,
+            });
+        }
+
+        if (existing.Update != update || existing.Body != body)
+        {
+            existing.Update = update;
+            existing.Body = body;
+            QueueSave();
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        return existing;
+    }
+
     /// <summary>
     /// 同标题的不重复堆叠，而是**就地换成新的一条**（已读状态保留）。
     ///
-    /// 专门给启动时检查更新用：每次启动都会查一次，而"发现新版本 2.3.0"这条
-    /// 在用户升级之前会一直成立 —— 不去重的话，一天开十次就攒十条一样的。
-    ///
-    /// 换而不是跳过：同一条更新提醒的动作可能变（例如从"去网页下载"改成"直接下载"），
-    /// 跳过就会让用户点着车上留下来的旧条目、又跳回浏览器。
+    /// 供可以按标题合并的通用通知使用。版本更新使用 <see cref="UpsertUpdate"/>。
     /// </summary>
     /// <returns>新加的那条；已有同标题时返回 null（但列表里那条已经被换掉了）。</returns>
     public AppNotification? AddIfNew(
@@ -244,12 +271,22 @@ public sealed class NotificationCenter
     /// <summary>把某条标成已读（已读的不重复通知界面）。</summary>
     public void MarkRead(AppNotification? item)
     {
-        if (item is null || item.IsRead)
+        SetRead(item, true);
+    }
+
+    public void MarkUnread(AppNotification item)
+    {
+        SetRead(item, false);
+    }
+
+    private void SetRead(AppNotification? item, bool isRead)
+    {
+        if (item is null || item.IsRead == isRead || !Items.Contains(item))
         {
             return;
         }
 
-        item.IsRead = true;
+        item.IsRead = isRead;
         QueueSave();
         Changed?.Invoke(this, EventArgs.Empty);
     }
@@ -512,6 +549,7 @@ public sealed class NotificationCenter
         IsRead = item.IsRead,
         ActionKind = item.ActionKind,
         ActionTarget = item.ActionTarget,
+        Update = item.Update,
     };
 
     /// <summary>Load / Reset 使在途快照失效；下一次 QueueSave 会使用新的代次。</summary>

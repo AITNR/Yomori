@@ -28,6 +28,7 @@ using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
 using Yomori.Views;
+using Yomori.Views.Controls;
 using Yomori.Views.Converters;
 
 namespace Yomori;
@@ -1402,16 +1403,13 @@ public sealed partial class MainWindow : Window
     /// <summary>摇动动画。<b>必须是字段</b>：Storyboard 只存局部变量时可能播到一半被回收。</summary>
     private Storyboard? _bellShake;
 
-    /// <summary>
-    /// 铃铛初始化：列表数据源、摇动动画、2 秒心跳。
-    ///
-    /// ⚠️ ItemsSource 用代码赋值而不是 x:Bind —— Window 上的 x:Bind 求值早于
-    /// 这边的集合准备，绑了会拿到空列表（右侧状态栏的 SideRowList 也是同样的原因手赋值）。
-    /// </summary>
+    private const string NotificationsTag = "notifications";
+    private const int RecentNotificationCount = 5;
+    private bool _notifyFlyoutOpen;
+
+    /// <summary>初始化最近通知、摇动动画与未读提醒。</summary>
     private void InitializeNotificationBell()
     {
-        NotifyList.ItemsSource = VM.Notifications.Items;
-
         _bellShake = BuildBellShake();
 
         _bellTimer = DispatcherQueue.CreateTimer();
@@ -1419,7 +1417,7 @@ public sealed partial class MainWindow : Window
         _bellTimer.IsRepeating = true;
         _bellTimer.Tick += (_, _) =>
         {
-            if (VM.HasUnreadNotifications)
+            if (VM.HasUnreadNotifications && !_notifyFlyoutOpen && _currentTag != NotificationsTag)
             {
                 PlayBellShake();
             }
@@ -1480,6 +1478,11 @@ public sealed partial class MainWindow : Window
     private void UpdateNotifyChrome()
     {
         var unread = VM.HasUnreadNotifications;
+        var recent = VM.Notifications.Items.Take(RecentNotificationCount).ToList();
+        if (!NotifyList.Items.Cast<AppNotification>().SequenceEqual(recent))
+        {
+            NotifyList.ItemsSource = recent;
+        }
 
         NotifyDot.Visibility = unread ? Visibility.Visible : Visibility.Collapsed;
         NotifyEmptyHint.Visibility = VM.Notifications.Items.Count == 0
@@ -1490,32 +1493,36 @@ public sealed partial class MainWindow : Window
             ? $"通知（{VM.Notifications.UnreadCount} 条未读）"
             : "通知");
 
-        if (!unread)
+        if (!unread || _notifyFlyoutOpen || _currentTag == NotificationsTag)
         {
             _bellShake?.Stop();
             NotifyRotate.Angle = 0;
         }
     }
 
-    private void OnNotificationClicked(object sender, ItemClickEventArgs e)
+    private async void OnNotificationClicked(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is AppNotification item)
         {
-            VM.OpenNotification(item);
-            UpdateNotifyChrome();
+            var queue = DispatcherQueue;
+            NotifyFlyout.Hide();
+            await NotificationDetailsView.ShowDialogAsync(RootGrid.XamlRoot, item);
+            queue.TryEnqueue(() => NotifyButton.Focus(FocusState.Programmatic));
         }
     }
 
-    /// <summary>
-    /// 面板一打开就把未读清掉。
-    ///
-    /// 用户已经把它拉下来看了，再挂着红点、继续每 2 秒摇铃铛，就是"信息已经送达却还在催"。
-    /// （这是实际反馈：看到了通知，铃铛还显示未读。）
-    /// </summary>
     private void OnNotifyFlyoutOpened(object? sender, object e)
     {
-        VM.MarkAllNotificationsRead();
+        _notifyFlyoutOpen = true;
         UpdateNotifyChrome();
+    }
+
+    private void OnNotifyFlyoutClosed(object? sender, object e) => _notifyFlyoutOpen = false;
+
+    private void OnOpenNotificationsPage(object sender, RoutedEventArgs e)
+    {
+        NotifyFlyout.Hide();
+        NavigateTo(NotificationsTag);
     }
 
     /// <summary>删除单条通知。点的是"这一条"，所以不弹确认 —— 删错了再等下一次启动检查即可。</summary>
@@ -1530,33 +1537,14 @@ public sealed partial class MainWindow : Window
         }
 
         VM.Notifications.Remove(item);
-        UpdateNotifyChrome();
     }
 
-    private void OnMarkAllNotificationsRead(object sender, RoutedEventArgs e)
-    {
-        VM.MarkAllNotificationsRead();
-        UpdateNotifyChrome();
-    }
+    private void OnMarkAllNotificationsRead(object sender, RoutedEventArgs e) => VM.Notifications.MarkAllRead();
 
     private async void OnClearNotifications(object sender, RoutedEventArgs e)
     {
-        if (VM.Notifications.Items.Count == 0)
-        {
-            return;
-        }
-
-        var confirm = await Helpers.DialogHelper.ShowMessageAsync(
-            "清空通知",
-            "确定清空全部通知吗？这条操作不可撤销。",
-            closeText: "取消",
-            primaryText: "清空");
-
-        if (confirm == ContentDialogResult.Primary)
-        {
-            VM.Notifications.Clear();
-            UpdateNotifyChrome();
-        }
+        NotifyFlyout.Hide();
+        await VM.ConfirmClearNotificationsAsync();
     }
 
     /// <summary>切换过程中"旧内容淡出"的时长（短于宽度过渡，先看不见再变窄，避免文字被挤成一团）。</summary>
@@ -2918,6 +2906,10 @@ public sealed partial class MainWindow : Window
                 break;
             case "logs":
                 ContentFrame.Navigate(typeof(Views.LogsPage));
+                break;
+            case NotificationsTag:
+                ContentFrame.Navigate(typeof(Views.NotificationsPage));
+                UpdateNotifyChrome();
                 break;
             case MultiViewTag:
                 ContentFrame.Navigate(typeof(Views.RdpMultiViewPage));

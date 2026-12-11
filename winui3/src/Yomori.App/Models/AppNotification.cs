@@ -43,6 +43,15 @@ public static class AppNotificationActions
     public const string Install = "install";
 }
 
+public sealed record UpdateNotificationDetails(
+    [property: JsonPropertyName("current_version")] string CurrentVersion,
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("channel")] string Channel,
+    [property: JsonPropertyName("published_at")] DateTimeOffset? PublishedAt,
+    [property: JsonPropertyName("notes")] string Notes,
+    [property: JsonPropertyName("page_url")] string PageUrl,
+    [property: JsonPropertyName("download_url")] string DownloadUrl);
+
 /// <summary>
 /// 通知中心里的一条消息。
 ///
@@ -65,6 +74,9 @@ public sealed class AppNotification : ObservableObject
     private bool _isRead;
     private string _body = string.Empty;
     private double _progress = NoProgress;
+    private UpdateNotificationDetails? _update;
+    private string _downloadStatus = string.Empty;
+    private string _downloadedFile = string.Empty;
 
     [JsonPropertyName("id")]
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
@@ -73,14 +85,50 @@ public sealed class AppNotification : ObservableObject
     public string Title { get; set; } = string.Empty;
 
     /// <summary>
-    /// 正文。**必须是可通知的属性**：下载过程中这行字会带着百分比刷新，
-    /// 界面上的 <c>x:Bind</c> 也因此必须写 <c>Mode=OneWay</c>（默认 OneTime 不会跟着变）。
+    /// 普通通知的正文、版本更新的短摘要。完整发布说明见 <see cref="Update"/>。
     /// </summary>
     [JsonPropertyName("body")]
     public string Body
     {
         get => _body;
-        set => SetProperty(ref _body, value ?? string.Empty);
+        set
+        {
+            if (SetProperty(ref _body, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(Preview));
+            }
+        }
+    }
+
+    [JsonPropertyName("update")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UpdateNotificationDetails? Update
+    {
+        get => _update;
+        set => SetProperty(ref _update, value);
+    }
+
+    [JsonIgnore]
+    public string DownloadStatus
+    {
+        get => _downloadStatus;
+        set
+        {
+            if (SetProperty(ref _downloadStatus, value))
+            {
+                OnPropertyChanged(nameof(Preview));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string Preview => DownloadStatus.Length > 0 ? DownloadStatus : Body;
+
+    [JsonIgnore]
+    public string DownloadedFile
+    {
+        get => _downloadedFile;
+        set => SetProperty(ref _downloadedFile, value);
     }
 
     /// <summary>
@@ -130,8 +178,26 @@ public sealed class AppNotification : ObservableObject
     public bool IsRead
     {
         get => _isRead;
-        set => SetProperty(ref _isRead, value);
+        set
+        {
+            if (SetProperty(ref _isRead, value))
+            {
+                OnPropertyChanged(nameof(UnreadOpacity));
+            }
+        }
     }
+
+    [JsonIgnore]
+    public double UnreadOpacity => IsRead ? 0d : 1d;
+
+    [JsonIgnore]
+    public string KindText => Kind switch
+    {
+        AppNotificationKinds.Update => "版本更新",
+        AppNotificationKinds.Download => "下载",
+        AppNotificationKinds.Warning => "警告",
+        _ => "消息",
+    };
 
     /// <summary>取值见 <see cref="AppNotificationActions"/>。</summary>
     [JsonPropertyName("action_kind")]
@@ -144,7 +210,7 @@ public sealed class AppNotification : ObservableObject
     /// <summary>这条有没有可点的动作。</summary>
     [JsonIgnore]
     public bool HasAction =>
-        ActionTarget.Length > 0
+        !string.IsNullOrWhiteSpace(ActionTarget)
         && ActionKind is AppNotificationActions.OpenUrl
             or AppNotificationActions.OpenPath
             or AppNotificationActions.Download

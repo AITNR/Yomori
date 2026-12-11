@@ -27,6 +27,7 @@ public sealed partial class SettingsPage : Page
 
     /// <summary>上一次「检查更新」的结果，用来决定「前往下载」按钮指哪儿。</summary>
     private GitHubRelease? _latestRelease;
+    private AppNotification? _latestUpdateNotification;
 
     /// <summary>最近一次 RDP 解锁只读检测的结果；「查看诊断」按它出文本，不再重新跑一遍检测。</summary>
     private RdpUnlockSnapshot? _rdpSnapshot;
@@ -1687,7 +1688,10 @@ public sealed partial class SettingsPage : Page
             RunOnUi(queue, () =>
             {
                 SetUpdateBusy(false);
-                ShowUpdateResult(result);
+                if (string.Equals(channel, UpdateChannels.Normalize(VM.Config.UpdateChannel), StringComparison.Ordinal))
+                {
+                    ShowUpdateResult(result, channel);
+                }
             });
         }
         catch (Exception ex)
@@ -1697,7 +1701,11 @@ public sealed partial class SettingsPage : Page
             RunOnUi(queue, () =>
             {
                 SetUpdateBusy(false);
-                _latestRelease = null;
+                if (!string.Equals(channel, UpdateChannels.Normalize(VM.Config.UpdateChannel), StringComparison.Ordinal))
+                {
+                    return;
+                }
+
                 UpdateResultText.Text = $"检查更新时出错：{detail}";
                 UpdateResultBar.Title = "检查更新失败";
                 UpdateResultBar.Severity = InfoBarSeverity.Error;
@@ -1732,7 +1740,7 @@ public sealed partial class SettingsPage : Page
     }
 
     /// <summary>把检查结果画进 InfoBar，并把「前往下载」指向这一份发布。</summary>
-    private void ShowUpdateResult(UpdateCheckResult result)
+    private void ShowUpdateResult(UpdateCheckResult result, string channel)
     {
         _latestRelease = result.Latest;
         VM.AppendLog(result.LogLine);
@@ -1764,23 +1772,20 @@ public sealed partial class SettingsPage : Page
             _ => "检查更新失败",
         };
 
-        // 「前往下载」只在这份发布真有下载页时才露出来
-        UpdateDownloadButton.Visibility = result.Latest is { } latest && latest.PageUrl.Length > 0
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        UpdateInstallerButton.Visibility = result is { Status: UpdateCheckStatus.UpdateAvailable,
-            Latest.SetupUrl.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
-
-        UpdateResultBar.IsOpen = true;
-
-        // 手动检查命中新版本时，铃铛里也要有和启动检查**同一套**通知：
-        // InfoBar 一离开设置页就没了，而「有新版本可装」这件事得能一直看到、能直接点开下。
-        // 共用 VM.NotifyUpdateAvailable 而不是在这里另写一份文案，两边才不会慢慢走散。
         if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Latest is { } found)
         {
-            VM.NotifyUpdateAvailable(found);
+            _latestUpdateNotification = VM.PublishUpdateNotification(found, channel);
             VM.AppendLog($"[更新检查] 已在通知中心挂上「发现新版本 {found.Version}」。");
         }
+
+        UpdateDetailsButton.Visibility = _latestUpdateNotification is null ? Visibility.Collapsed : Visibility.Visible;
+        UpdateInstallerButton.Visibility = _latestUpdateNotification is not null && result.Latest is { SetupUrl.Length: > 0 }
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        UpdateDownloadButton.Visibility = result.Latest is { PageUrl.Length: > 0 }
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        UpdateResultBar.IsOpen = true;
     }
 
     /// <summary>
@@ -1817,16 +1822,41 @@ public sealed partial class SettingsPage : Page
     private void HideUpdateResult()
     {
         _latestRelease = null;
+        _latestUpdateNotification = null;
         UpdateResultBar.IsOpen = false;
+        UpdateDetailsButton.Visibility = Visibility.Collapsed;
         UpdateInstallerButton.Visibility = Visibility.Collapsed;
         UpdateDownloadButton.Visibility = Visibility.Collapsed;
     }
 
+    private AppNotification? GetUpdateNotification()
+    {
+        if (_latestRelease is not { } release || _latestUpdateNotification?.Update is not { } update)
+        {
+            return null;
+        }
+
+        if (!VM.Notifications.Items.Contains(_latestUpdateNotification))
+        {
+            _latestUpdateNotification = VM.PublishUpdateNotification(release, update.Channel);
+        }
+
+        return _latestUpdateNotification;
+    }
+
+    private async void OnOpenUpdateDetails(object sender, RoutedEventArgs e)
+    {
+        if (GetUpdateNotification() is { } item)
+        {
+            await Controls.NotificationDetailsView.ShowDialogAsync(XamlRoot, item);
+        }
+    }
+
     private void OnDownloadUpdateInstaller(object sender, RoutedEventArgs e)
     {
-        if (_latestRelease is { } release)
+        if (GetUpdateNotification() is { } item)
         {
-            _ = VM.DownloadUpdateInstallerAsync(release);
+            _ = VM.DownloadUpdateFromSettingsAsync(item);
         }
     }
 

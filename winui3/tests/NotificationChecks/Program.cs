@@ -15,6 +15,7 @@ var tests = new (string Name, Action Run)[]
 {
     ("rapid mutations coalesce into one background write", TestRapidMutationsCoalesce),
     ("explicit flush, 50-item bound, clear and reset semantics", TestExplicitFlushAndLifecycle),
+    ("full release notes survive refresh and persistence", TestUpdateDetails),
     ("corrupt file remains tolerant and next flush repairs it", TestCorruptFileTolerance),
     ("process exit flushes a still-pending snapshot", TestProcessExitFlush),
 };
@@ -145,6 +146,45 @@ static void TestCorruptFileTolerance()
         TimeSpan.FromSeconds(2),
         "next explicit flush replaces corrupt content");
     center.ResetOnStartup();
+}
+
+static void TestUpdateDetails()
+{
+    using var temp = new TempDirectory();
+    var path = Path.Combine(temp.Path, "notifications.json");
+    var center = new NotificationCenter(path, TimeSpan.FromMinutes(1));
+    var oldItem = center.Add("旧通知", "兼容旧正文", AppNotificationKinds.Info);
+    var notes = "### 更新内容\n" + string.Join("\n", Enumerable.Range(1, 30)
+        .Select(number => $"- 第 {number} 条更新说明及详细内容"));
+    Assert(notes.Length > 320, "the fixture exceeds the preview budget");
+
+    var details = new UpdateNotificationDetails("2.0.0", "2.1.0", "stable", null, notes,
+        "https://example.org/releases/2.1.0", "https://example.org/yomori-setup.exe");
+    var item = center.UpsertUpdate("列表摘要", details);
+    center.MarkRead(item);
+    item.Progress = 33;
+    item.DownloadStatus = "正在下载 33%";
+
+    var refreshed = details with { Notes = notes + "\n最后一条补充说明" };
+    Assert(ReferenceEquals(item, center.UpsertUpdate("更新后的摘要", refreshed)), "refresh keeps the live row");
+    Assert(item.IsRead && item.Progress == 33, "refresh keeps read state and in-flight progress");
+    Equal("正在下载 33%", item.Preview, "the preview shows download status while retaining the notes");
+    center.UpsertUpdate("测试版摘要", details with { Channel = "beta" });
+    Equal(3, center.Items.Count, "the same version in a different channel uses a separate row");
+
+    center.MarkUnread(item);
+    Assert(!item.IsRead, "completion can bring an already read notice to attention again");
+    center.MarkRead(item);
+    center.Flush();
+
+    var reopened = new NotificationCenter(path, TimeSpan.FromMinutes(1));
+    reopened.Load();
+    var saved = reopened.Items.Single(row => row.Id == item.Id);
+    Equal(refreshed.Notes, saved.Update!.Notes, "saved details contain the entire release body");
+    Equal("更新后的摘要", saved.Body, "saved list summary stays separate");
+    Assert(saved.IsRead && !saved.HasProgress, "only the durable state is loaded");
+    var legacy = reopened.Items.Single(row => row.Id == oldItem.Id);
+    Assert(legacy.Update is null && legacy.Body == oldItem.Body, "older rows still have a readable body");
 }
 
 static void TestProcessExitFlush()

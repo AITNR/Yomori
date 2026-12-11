@@ -255,6 +255,12 @@ jobs:
           dotnet run --project winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '本地诊断包专项回归失败' }
 
+      - name: 验证通知历史与更新日志
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/NotificationChecks/NotificationChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '通知专项回归失败' }
+
       - name: 编译（Release / x64）
         shell: pwsh
         run: |

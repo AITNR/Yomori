@@ -306,24 +306,19 @@ public static class UpdateNotes
         && (line[0] is '#' or '|' or '>' or '<' or '=' || IsHorizontalRule(line));
 
     /// <summary>
-    /// 造一条「发现新版本」通知的正文：版本对比 + 更新内容 + 下一步该做什么。
-    ///
-    /// <para>三段都要有：只有版本号用户不知道改了什么，只有更新内容用户不知道相对哪一版；
-    /// 没有第三段，用户会以为点开只是去网页看看。</para>
+    /// 生成「发现新版本」的列表摘要。完整发布说明由详情控件显示。
     /// </summary>
     /// <param name="fromVersion">当前版本。</param>
     /// <param name="toVersion">远端版本。</param>
     /// <param name="channelLabel">通道名（正式版 / 测试版）。</param>
     /// <param name="publishedAt">发布日期；未知时传 null。</param>
     /// <param name="releaseNotes">发布说明原文。</param>
-    /// <param name="canDownload">这份发布有没有可下载的安装包（决定第三段怎么说）。</param>
     public static string BuildBody(
         string fromVersion,
         string toVersion,
         string channelLabel,
         DateTimeOffset? publishedAt,
         string? releaseNotes,
-        bool canDownload,
         int maxLines = DefaultMaxLines,
         int maxChars = DefaultMaxChars)
     {
@@ -338,21 +333,14 @@ public static class UpdateNotes
                 .Append(published.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
         }
 
-        text.Append('\n');
-
         var notes = Summarize(releaseNotes, maxLines, maxChars);
         if (notes.Count > 0)
         {
-            text.Append("更新内容：\n");
             foreach (var note in notes)
             {
-                text.Append("· ").Append(note).Append('\n');
+                text.Append("\n· ").Append(note);
             }
         }
-
-        text.Append(canDownload
-            ? "点这条直接下载安装包，下完会再问你要不要装。"
-            : "这份发布里没有可下载的安装包，点这条去发布页看看。");
 
         return text.ToString();
     }

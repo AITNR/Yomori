@@ -273,14 +273,16 @@
                         Background="{ThemeResource YomoriGlassChipBrush}"
                         BorderBrush="{ThemeResource YomoriGlassBorderBrush}"
                         BorderThickness="1"
+                        AutomationProperties.Name="最近通知"
                         ToolTipService.ToolTip="通知">
                     <Button.Flyout>
                         <Flyout x:Name="NotifyFlyout" Placement="BottomEdgeAlignedRight"
-                                Opened="OnNotifyFlyoutOpened">
+                                Opened="OnNotifyFlyoutOpened" Closed="OnNotifyFlyoutClosed">
                             <Grid Width="360" RowSpacing="8">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
                                 <Grid Grid.Row="0" ColumnSpacing="4">
@@ -289,7 +291,7 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="通知"
+                                    <TextBlock Grid.Column="0" Text="最近通知"
                                                FontWeight="SemiBold" VerticalAlignment="Center" />
                                     <HyperlinkButton Grid.Column="1" Content="全部已读"
                                                      Click="OnMarkAllNotificationsRead" />
@@ -300,6 +302,7 @@
                                 <ListView x:Name="NotifyList" Grid.Row="1"
                                           SelectionMode="None"
                                           IsItemClickEnabled="True"
+                                          ItemContainerStyle="{StaticResource YomoriNotificationListItemStyle}"
                                           MaxHeight="340" MinHeight="64"
                                           ItemClick="OnNotificationClicked">
                                     <ListView.ItemTemplate>
@@ -308,27 +311,17 @@
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
-                                                    <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
-                                                <StackPanel Grid.Column="0" Spacing="2">
-                                                    <TextBlock Text="{x:Bind Title}" TextWrapping="Wrap" />
-                                                    <TextBlock Text="{x:Bind Body, Mode=OneWay}" TextWrapping="Wrap"
-                                                               FontSize="12" Opacity="0.7" />
-                                                    <ProgressBar Value="{x:Bind Progress, Mode=OneWay}"
-                                                                 Maximum="100"
-                                                                 Height="3" Margin="0,2,0,0"
-                                                                 Opacity="{x:Bind ProgressOpacity, Mode=OneWay}" />
-                                                </StackPanel>
-                                                <TextBlock Grid.Column="1" Text="{x:Bind TimeText}"
-                                                           FontSize="11" Opacity="0.55"
-                                                           VerticalAlignment="Top" />
-                                                <Button Grid.Column="2"
+                                                <ContentPresenter Content="{x:Bind}"
+                                                                  ContentTemplate="{StaticResource YomoriNotificationPreviewTemplate}" />
+                                                <Button Grid.Column="1"
                                                         Click="OnDeleteNotificationClicked"
                                                         Tag="{x:Bind}"
                                                         Width="26" Height="26" Padding="0"
                                                         Background="Transparent"
                                                         BorderThickness="0"
                                                         VerticalAlignment="Center"
+                                                        AutomationProperties.Name="删除通知"
                                                         ToolTipService.ToolTip="删除">
                                                     <FontIcon Glyph="&#xE711;" FontSize="11" />
                                                 </Button>
@@ -342,6 +335,8 @@
                                            Opacity="0.55" FontSize="12"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center" />
+                                <Button Grid.Row="2" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                                        Content="查看全部通知" Click="OnOpenNotificationsPage" />
                             </Grid>
                         </Flyout>
                     </Button.Flyout>
@@ -419,6 +414,11 @@
                 <NavigationViewItem Tag="logs" Content="日志" ToolTipService.ToolTip="运行诊断日志">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE756;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Tag="notifications" Content="通知中心" ToolTipService.ToolTip="通知中心">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xEA8F;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
