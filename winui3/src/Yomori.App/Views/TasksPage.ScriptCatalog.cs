@@ -27,7 +27,7 @@ public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, S
 
 public sealed partial class TasksPage
 {
-    private static readonly HashSet<string> InstallingScriptTasks = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<TaskConfig> InstallingScriptTasks = new(ReferenceEqualityComparer.Instance);
     private bool _scriptCatalogOpen;
     private TaskConfig? _scriptFolderTask;
     private CancellationTokenSource? _scriptTransfer;
@@ -557,7 +557,7 @@ public sealed partial class TasksPage
         var library = LaunchPresetStore.Library;
         if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task, library) is not { } project
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
-        if (InstallingScriptTasks.Contains(task.Id))
+        if (InstallingScriptTasks.Contains(task))
         {
             await ShowScriptPackageDialogAsync("正在安装脚本", "请先完成或关闭此任务的安装向导。");
             return;
@@ -943,8 +943,7 @@ public sealed partial class TasksPage
         await DialogHelper.ToUiThreadAsync(window);
         if (!canContinue()) return;
 
-        var taskId = task.Id;
-        if (!InstallingScriptTasks.Add(taskId))
+        if (!InstallingScriptTasks.Add(task))
         {
             await ShowScriptPackageDialogAsync("正在安装脚本", "请先完成或关闭此任务的安装向导。");
             return;
@@ -968,7 +967,7 @@ public sealed partial class TasksPage
         {
             await DialogHelper.ToUiThreadAsync(window);
             _scriptInstallerRunning = false;
-            InstallingScriptTasks.Remove(taskId);
+            InstallingScriptTasks.Remove(task);
         }
 
         VM.AppendLog($"[脚本] {project.Name} · 安装向导已退出，退出码 {result}。");
