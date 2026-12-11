@@ -191,7 +191,8 @@ public sealed partial class NotificationDetailsView : UserControl
         ActionButton.Visibility = caption.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         ActionButton.IsEnabled = !inProgress;
         ReleasePageButton.Visibility = _item?.Update is { PageUrl.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
-        DownloadProgress.Value = inProgress ? _item!.Progress : 0;
+        DownloadProgress.Value = _item?.ProgressValue ?? 0;
+        DownloadProgress.IsIndeterminate = _item?.IsProgressIndeterminate == true;
         DownloadProgress.Visibility = inProgress ? Visibility.Visible : Visibility.Collapsed;
         StatusText.Text = _item?.DownloadStatus ?? string.Empty;
         StatusText.Visibility = StatusText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;

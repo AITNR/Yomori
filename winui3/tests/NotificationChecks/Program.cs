@@ -16,6 +16,7 @@ var tests = new (string Name, Action Run)[]
     ("rapid mutations coalesce into one background write", TestRapidMutationsCoalesce),
     ("explicit flush, 50-item bound, clear and reset semantics", TestExplicitFlushAndLifecycle),
     ("full release notes survive refresh and persistence", TestUpdateDetails),
+    ("download progress starts indeterminate, shows a percentage, and clears", TestDownloadProgress),
     ("corrupt file remains tolerant and next flush repairs it", TestCorruptFileTolerance),
     ("process exit flushes a still-pending snapshot", TestProcessExitFlush),
 };
@@ -146,6 +147,31 @@ static void TestCorruptFileTolerance()
         TimeSpan.FromSeconds(2),
         "next explicit flush replaces corrupt content");
     center.ResetOnStartup();
+}
+
+static void TestDownloadProgress()
+{
+    var item = new AppNotification();
+    var changes = new HashSet<string?>();
+    item.PropertyChanged += (_, args) => changes.Add(args.PropertyName);
+
+    Assert(!item.HasProgress && item.ProgressOpacity == 0, "progress starts hidden");
+    item.Progress = AppNotification.IndeterminateProgress;
+    Assert(item.HasProgress && item.IsProgressIndeterminate && item.ProgressOpacity == 1,
+        "waiting for a percentage still shows an active bar");
+    Assert(item.ProgressValue == 0 && changes.Contains(nameof(AppNotification.HasProgress))
+        && changes.Contains(nameof(AppNotification.IsProgressIndeterminate)), "views receive the initial state");
+
+    changes.Clear();
+    item.Progress = 37;
+    Assert(item.HasProgress && !item.IsProgressIndeterminate && item.ProgressValue == 37,
+        "the bar displays a real percentage when available");
+    Assert(changes.Contains(nameof(AppNotification.ProgressValue)), "list bindings receive the percentage");
+
+    item.Progress = AppNotification.IndeterminateProgress;
+    Assert(item.IsProgressIndeterminate && item.ProgressValue == 0, "switching download sources clears the old percentage");
+    item.Progress = AppNotification.NoProgress;
+    Assert(!item.HasProgress && !item.IsProgressIndeterminate && item.ProgressOpacity == 0, "completion hides the progress bar");
 }
 
 static void TestUpdateDetails()

@@ -472,7 +472,6 @@ public sealed partial class MainViewModel : ObservableObject
 
         var fileName = UpdateService.FileNameFromUrl(url);
         var target = Path.Combine(UpdateDownloadDir, fileName);
-        using var progressLifetime = new CancellationTokenSource();
         var ok = false;
         string message;
 
@@ -481,19 +480,17 @@ public sealed partial class MainViewModel : ObservableObject
             await RunOnUiThreadAsync(() =>
             {
                 item.DownloadStatus = "正在连接…";
-                item.Progress = 0;
+                item.Progress = AppNotification.IndeterminateProgress;
             }).ConfigureAwait(false);
 
             AppendLog($"[更新检查] 开始下载 {fileName}（代理：{UpdateProxyModes.Label(network.ProxyMode)}）。");
-            var progress = CreateDownloadProgress(item, progressLifetime.Token);
-            (ok, message) = await DownloadFromUpdateSourceAsync(url, fileName, target, network, progress)
+            (ok, message) = await DownloadFromUpdateSourceAsync(url, fileName, target, network, item)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             message = ex.Message;
         }
-        progressLifetime.Cancel();
         AppendLog($"[更新检查] {message}");
 
         void CompleteDownload()
@@ -518,8 +515,30 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     private async Task<(bool Ok, string Message)> DownloadFromUpdateSourceAsync(
-        string githubUrl, string fileName, string targetPath, UpdateNetworkSettings network, IProgress<double> progress)
+        string githubUrl, string fileName, string targetPath, UpdateNetworkSettings network, AppNotification item)
     {
+        async Task<(bool Ok, string Message)> DownloadAttemptAsync(
+            string url, string status, CancellationToken cancellationToken = default, string? sha256 = null)
+        {
+            await RunOnUiThreadAsync(() =>
+            {
+                item.DownloadStatus = status;
+                item.Progress = AppNotification.IndeterminateProgress;
+            }).ConfigureAwait(false);
+
+            using var progressLifetime = new CancellationTokenSource();
+            try
+            {
+                var progress = CreateDownloadProgress(item, progressLifetime.Token);
+                return await UpdateService.DownloadAsync(url, targetPath, network, progress, cancellationToken,
+                    expectedSha256: sha256).ConfigureAwait(false);
+            }
+            finally
+            {
+                progressLifetime.Cancel();
+            }
+        }
+
         if (MirrorChyanUpdate.MatchInstaller(githubUrl, fileName) is { } installer
             && MirrorChyanUpdate.ReadCdk() is { Length: > 0 } cdk)
         {
@@ -527,8 +546,8 @@ public sealed partial class MainViewModel : ObservableObject
             if (mirror is { Url: { } url, Sha256: { } sha256 } && mirror.Version == installer.Version)
             {
                 using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-                var result = await UpdateService.DownloadAsync(
-                    url, targetPath, network, progress, budget.Token, expectedSha256: sha256).ConfigureAwait(false);
+                var result = await DownloadAttemptAsync(url, "正在连接 Mirror 酱…", budget.Token, sha256)
+                    .ConfigureAwait(false);
                 if (result.Ok)
                 {
                     return (true, $"已通过 Mirror 酱下载并校验 {fileName}");
@@ -541,10 +560,9 @@ public sealed partial class MainViewModel : ObservableObject
             var warning = error + " 已改用 GitHub 下载。";
             AppendLog($"[更新检查] {warning}");
             Post(() => Notifications.Add("Mirror 酱下载回退", warning, AppNotificationKinds.Warning));
-            progress.Report(0);
         }
 
-        return await UpdateService.DownloadAsync(githubUrl, targetPath, network, progress).ConfigureAwait(false);
+        return await DownloadAttemptAsync(githubUrl, "正在连接 GitHub…").ConfigureAwait(false);
     }
 
     /// <summary>
@@ -554,7 +572,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 一个 90MB 的安装包是一千多次回调。每次都往 UI 线程排队，会把消息泵塞满、
     /// 界面反而更卡（而且人眼也读不出 37.4% 和 37.6% 的差别）。</para>
     ///
-    /// <para>为什么回 UI 线程：<c>Progress</c> / <c>Body</c> 都绑在 ListView 上，
+    /// <para>为什么回 UI 线程：<c>Progress</c> / <c>DownloadStatus</c> 都绑定到界面，
     /// 后台线程直接赋值就是跨线程改绑定（<c>0x8001010E</c>）。</para>
     ///
     /// <para>进度只进不退：<see cref="Progress{T}"/> 的回调是排队的，

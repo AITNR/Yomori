@@ -317,12 +317,17 @@ public sealed partial class SettingsPage : Page
             VM.PropertyChanged -= OnReadinessPropertyChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
+            if (_latestUpdateNotification is { } update)
+            {
+                update.PropertyChanged -= OnUpdateNotificationChanged;
+            }
         };
         Loaded += async (_, _) =>
         {
             _unloaded = false;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
             ScriptAdaptationUpdates.Changed += OnScriptAdaptationChanged;
+            SetUpdateNotification(_latestUpdateNotification);
             RefreshScriptAdaptationStatus();
             // 测试版构建在 OnLaunched 里自动拉起采集；等它结束再同步开关，显示才不会骗人。
             if (DiagnosticWatchdog.StartupTask is { } startup)
@@ -1815,7 +1820,7 @@ public sealed partial class SettingsPage : Page
 
         if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Latest is { } found)
         {
-            _latestUpdateNotification = VM.PublishUpdateNotification(found, channel);
+            SetUpdateNotification(VM.PublishUpdateNotification(found, channel));
             VM.AppendLog($"[更新检查] 已在通知中心挂上「发现新版本 {found.Version}」。");
         }
 
@@ -1863,7 +1868,7 @@ public sealed partial class SettingsPage : Page
     private void HideUpdateResult()
     {
         _latestRelease = null;
-        _latestUpdateNotification = null;
+        SetUpdateNotification(null);
         UpdateResultBar.IsOpen = false;
         UpdateDetailsButton.Visibility = Visibility.Collapsed;
         UpdateInstallerButton.Visibility = Visibility.Collapsed;
@@ -1879,10 +1884,51 @@ public sealed partial class SettingsPage : Page
 
         if (!VM.Notifications.Items.Contains(_latestUpdateNotification))
         {
-            _latestUpdateNotification = VM.PublishUpdateNotification(release, update.Channel);
+            SetUpdateNotification(VM.PublishUpdateNotification(release, update.Channel));
         }
 
         return _latestUpdateNotification;
+    }
+
+    private void SetUpdateNotification(AppNotification? item)
+    {
+        if (_latestUpdateNotification is { } previous)
+        {
+            previous.PropertyChanged -= OnUpdateNotificationChanged;
+        }
+
+        _latestUpdateNotification = item;
+        if (!_unloaded && item is not null)
+        {
+            item.PropertyChanged += OnUpdateNotificationChanged;
+        }
+
+        RefreshUpdateDownloadProgress();
+    }
+
+    private void OnUpdateNotificationChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName is nameof(AppNotification.Progress) or nameof(AppNotification.DownloadStatus))
+        {
+            RefreshUpdateDownloadProgress();
+        }
+    }
+
+    private void RefreshUpdateDownloadProgress()
+    {
+        if (_unloaded)
+        {
+            return;
+        }
+
+        var item = _latestUpdateNotification;
+        var downloading = item?.HasProgress == true;
+        UpdateInstallerButton.IsEnabled = !downloading;
+        UpdatePackageProgress.Value = item?.ProgressValue ?? 0;
+        UpdatePackageProgress.IsIndeterminate = item?.IsProgressIndeterminate == true;
+        UpdatePackageProgress.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePackageStatus.Text = item?.DownloadStatus ?? string.Empty;
+        UpdatePackageStatus.Visibility = UpdatePackageStatus.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void OnOpenUpdateDetails(object sender, RoutedEventArgs e)

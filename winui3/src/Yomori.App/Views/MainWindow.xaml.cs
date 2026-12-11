@@ -1479,7 +1479,8 @@ public sealed partial class MainWindow : Window
     private void UpdateNotifyChrome()
     {
         var unread = VM.HasUnreadNotifications;
-        var recent = VM.Notifications.Items.Take(RecentNotificationCount).ToList();
+        var recent = VM.Notifications.Items.OrderByDescending(item => item.HasProgress)
+            .Take(RecentNotificationCount).ToList();
         if (!NotifyList.Items.Cast<AppNotification>().SequenceEqual(recent))
         {
             NotifyList.ItemsSource = recent;

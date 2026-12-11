@@ -740,6 +740,10 @@
                                     <Button x:Name="UpdateInstallerButton" Content="下载安装包" Click="OnDownloadUpdateInstaller" Visibility="Collapsed" />
                                     <Button x:Name="UpdateDownloadButton" Content="GitHub 发布页" Click="OnOpenUpdatePage" Visibility="Collapsed" />
                                 </StackPanel>
+                                <ProgressBar x:Name="UpdatePackageProgress" Maximum="100" Visibility="Collapsed"
+                                             AutomationProperties.Name="安装包下载进度" />
+                                <TextBlock x:Name="UpdatePackageStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             </StackPanel>
                         </InfoBar.Content>
                     </InfoBar>

@@ -63,13 +63,11 @@ public sealed record UpdateNotificationDetails(
 /// </summary>
 public sealed class AppNotification : ObservableObject
 {
-    /// <summary>
-    /// 「这条没有进度可显示」的哨兵值。
-    ///
-    /// <para>用 -1 而不是 0：0 是「刚开始下、还一个字节没到」，两者在界面上要区分开
-    /// （前者不画进度条，后者画一条 0% 的）。</para>
-    /// </summary>
+    /// <summary>当前没有下载任务。</summary>
     public const double NoProgress = -1;
+
+    /// <summary>下载已开始，当前还没有可用的百分比。</summary>
+    public const double IndeterminateProgress = -2;
 
     private bool _isRead;
     private string _body = string.Empty;
@@ -132,7 +130,7 @@ public sealed class AppNotification : ObservableObject
     }
 
     /// <summary>
-    /// 下载进度（0~100），<see cref="NoProgress"/> 表示这条没有进度条。
+    /// 下载进度（0~100）或当前的下载阶段。
     ///
     /// <para>⚠️ 只能在 UI 线程上改：它是绑到界面的属性，后台线程直接赋值就是
     /// 跨线程改绑定（<c>0x8001010E</c> 那条），调用方要自己 Post 回 UI 线程。</para>
@@ -144,28 +142,28 @@ public sealed class AppNotification : ObservableObject
         get => _progress;
         set
         {
-            var clamped = value < 0 ? NoProgress : Math.Min(100d, value);
+            var clamped = value == IndeterminateProgress ? value : value < 0 ? NoProgress : Math.Min(value, 100d);
             if (SetProperty(ref _progress, clamped))
             {
+                OnPropertyChanged(nameof(ProgressValue));
+                OnPropertyChanged(nameof(IsProgressIndeterminate));
                 OnPropertyChanged(nameof(HasProgress));
                 OnPropertyChanged(nameof(ProgressOpacity));
             }
         }
     }
 
-    /// <summary>这条有没有进度可显示（真值判断；界面上绑的是 <see cref="ProgressOpacity"/>）。</summary>
     [JsonIgnore]
-    public bool HasProgress => _progress >= 0;
+    public bool HasProgress => _progress != NoProgress;
 
-    /// <summary>
-    /// 进度条的 <c>Opacity</c>（1 显示 / 0 隐藏）。
-    ///
-    /// <para>为什么用不透明度而不是 <c>Visibility</c>：<c>Visibility</c> 是
-    /// <c>Microsoft.UI.Xaml</c> 的类型，Models 层不许出现（见 MEMORY 的「Models 层纪律」）；
-    /// 用 double 就不用引入 <c>BoolToVisibility</c> 转换器，模板里一行绑定即可。</para>
-    /// </summary>
     [JsonIgnore]
-    public double ProgressOpacity => _progress >= 0 ? 1d : 0d;
+    public bool IsProgressIndeterminate => _progress == IndeterminateProgress;
+
+    [JsonIgnore]
+    public double ProgressValue => Math.Max(0, _progress);
+
+    [JsonIgnore]
+    public double ProgressOpacity => HasProgress ? 1d : 0d;
 
     /// <summary>取值见 <see cref="AppNotificationKinds"/>。</summary>
     [JsonPropertyName("kind")]

@@ -28,7 +28,10 @@
                     <TextBlock Text="{Binding TimeText}" FontSize="11"
                                Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                 </StackPanel>
-                <ProgressBar Maximum="100" Value="{Binding Progress}" Opacity="{Binding ProgressOpacity}" />
+                <ProgressBar Maximum="100" Value="{Binding ProgressValue, Mode=OneWay}"
+                             IsIndeterminate="{Binding IsProgressIndeterminate, Mode=OneWay}"
+                             Opacity="{Binding ProgressOpacity, Mode=OneWay}"
+                             AutomationProperties.Name="下载进度" />
             </StackPanel>
         </Grid>
     </DataTemplate>
