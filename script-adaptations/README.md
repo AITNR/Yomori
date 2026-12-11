@@ -27,6 +27,7 @@
 | 日志目录或文件改名 | `log.dirs` 填脚本目录内的相对路径，`log.pattern` 填文件名或通配模式，例如 `better-genshin-impact*.log` |
 | 修正下载包匹配 | `download.repository` 填 `owner/repo`，`download.assetPatterns` 填发布资产名模式 |
 | 添加 Mirror 酱下载 | `mirrorChyanRid` 填 Mirror 酱项目链接中的 `rid`。在 `manualHint` 标明镜像提供的区服和包型，在 PR 说明附上上游发布依据 |
+| 启用安装到所选目录 | `installer.engine` 填 `nsis` 或 `inno`，在 `entries` 登记安装后的 EXE。GitHub 安装包使用已匹配的 EXE 资产。确认 Mirror 酱提供同类安装包后可填写 `installer.mirror: true` |
 | 调整面板短句 | `logRules` 填 `file`、`contains`、`text`，可选 `kind` 控制呈现。需要提取日志里的名字时，可用 `regex` 替代 `contains`，用 `${名称}` 引用命名捕获 |
 
 简单的面板规则示例。
@@ -66,6 +67,8 @@ openssl pkey -in adaptation-signing.pem -pubout -outform DER | openssl base64 -A
 ```
 
 从 `main` 手动运行「发布脚本适配包」。成功后检查工作流记录的适配版本、SHA 和回读结果，客户端可以在「设置 → 版本更新」手动检查。修复已发布的错误配置时，先把适配源文件恢复为所需内容，再发布一个更高版本。
+
+发布含 `installer` 字段的适配包前，先交付支持该字段的客户端，将工作流的 `min_app_version` 设为首个兼容的客户端版本。
 
 工作流把项目配置和图标分别签名，发布 `script-adaptations.json` 和 `script-adaptation-icons.json`。支持图标更新的客户端同时检查两份文件，图标可随适配更新即时显示。旧版客户端继续读取项目配置。
 

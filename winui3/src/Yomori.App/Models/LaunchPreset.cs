@@ -202,6 +202,9 @@ public sealed class LaunchProject
     [JsonPropertyName("download")]
     public LaunchDownload? Download { get; set; }
 
+    [JsonPropertyName("installer")]
+    public LaunchInstaller? Installer { get; set; }
+
     [JsonPropertyName("logRules")]
     public List<LogDisplayRule> LogRules { get; set; } = new();
 
@@ -248,6 +251,15 @@ public sealed class LaunchDownload
 
     [JsonPropertyName("assetPatterns")]
     public List<string> AssetPatterns { get; set; } = new();
+}
+
+public sealed class LaunchInstaller
+{
+    [JsonPropertyName("engine")]
+    public string Engine { get; set; } = string.Empty;
+
+    [JsonPropertyName("mirror")]
+    public bool Mirror { get; set; }
 }
 
 /// <summary>一条「启动方式」= 一组参数 + 它对用户意味着什么。</summary>

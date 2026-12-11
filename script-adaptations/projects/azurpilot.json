@@ -9,6 +9,7 @@
     "repository": "wess09/AzurPilotLauncher",
     "assetPatterns": ["AzurPilot_Setup_*_x64.exe"]
   },
+  "installer": { "engine": "inno" },
   "manualHint": "首次打开 AzurPilot 完成运行环境部署，在 WebUI 配置并启动实例。可在启动器设置中启用启动时运行服务。",
   "log": {
     "dirs": ["log"],

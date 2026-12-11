@@ -78,6 +78,7 @@ internal static class ScriptAdaptationChecks
         var snapshot = Read(package, key).Library;
         Same("Downloaded revision", LaunchPresetStore.Baseline.Rev + 1, snapshot.Rev);
         CheckMarch7thMain(key, document, snapshot);
+        CheckInstallerPreset(key, document);
         Reject(() => Read(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(package).Replace("TaskStart", "TaskDone")), key));
 
         document["schema"] = 2;
@@ -129,6 +130,30 @@ internal static class ScriptAdaptationChecks
         }
 
         return Task.CompletedTask;
+    }
+
+    private static void CheckInstallerPreset(ECDsa key, JsonObject document)
+    {
+        var candidate = document.DeepClone().AsObject();
+        var project = JsonNode.Parse("""
+            {"id":"installer-fixture","name":"Installer Fixture","game":"Fixture","source":"https://example.org/project",
+             "entries":["program.exe"],"mirrorChyanRid":"fixture","installer":{"engine":"nsis","mirror":true}}
+            """)!.AsObject();
+        candidate["projects"]!.AsArray().Add(project);
+        var library = Read(Sign(key, candidate.ToJsonString()), key).Library;
+        var installer = library.Projects.Single(item => item.Id == "installer-fixture").Installer;
+        Same("Signed installer engine", "nsis", installer?.Engine);
+        Same("Signed installer Mirror opt-in", true, installer?.Mirror == true);
+
+        var settings = project["installer"]!.AsObject();
+        settings["engine"] = "unknown";
+        Reject(() => Read(Sign(key, candidate.ToJsonString()), key));
+        settings["engine"] = "nsis";
+        settings["args"] = "/S";
+        Reject(() => Read(Sign(key, candidate.ToJsonString()), key));
+        settings.Remove("args");
+        project.Remove("mirrorChyanRid");
+        Reject(() => Read(Sign(key, candidate.ToJsonString()), key));
     }
 
     private static void CheckMarch7thMain(ECDsa key, JsonObject document, LaunchPresetLibrary snapshot)
@@ -230,7 +255,7 @@ internal static class ScriptAdaptationChecks
     private static void Reject(Action read)
     {
         try { read(); }
-        catch (InvalidDataException) { return; }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException) { return; }
         throw new InvalidOperationException("Accepted invalid adaptation package.");
     }
 

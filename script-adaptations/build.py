@@ -201,7 +201,7 @@ def collect(rev, min_app_version):
         key = identifier(path.stem, item)
         require(key == path.stem and key not in projects, item, "项目文件名使用唯一的小写 ID")
         project = read(path)
-        fields(project, f"{COMMON} game frontend mirrorChyanRid download logRules", item)
+        fields(project, f"{COMMON} game frontend mirrorChyanRid download installer logRules", item)
         common(project, item)
         text(project.get("game"), f"{item}.game", limit=120)
         require(bool(project.get("entries")), f"{item}.entries", "至少填写一个入口文件名")
@@ -223,6 +223,19 @@ def collect(rev, min_app_version):
                 leaf(pattern, f"{item}.download.assetPatterns", glob=True)
                 require(pattern.lower().endswith((".zip", ".7z", ".exe")), f"{item}.download.assetPatterns",
                         "请选择 .zip、.7z 或 .exe 资产")
+        if "installer" in project:
+            installer = project["installer"]
+            location = f"{item}.installer"
+            fields(installer, "engine mirror", location)
+            require(installer.get("engine") in ("nsis", "inno"), f"{location}.engine", "填写 nsis 或 inno")
+            optional_bools(installer, "mirror", location)
+            mirror = installer.get("mirror", False)
+            require(not mirror or bool(project.get("mirrorChyanRid")), location, "镜像安装器需要 Mirror 酱资源 ID")
+            patterns = project.get("download", {}).get("assetPatterns", [])
+            require(mirror or any(pattern.lower().endswith(".exe") for pattern in patterns), location,
+                    "需要已登记的 EXE 下载来源")
+            require(any(entry.lower().endswith(".exe") for entry in project["entries"]), location,
+                    "需要登记安装完成后的 EXE 入口")
         rules(project, item)
         projects[key] = {"id": key, **project}
 

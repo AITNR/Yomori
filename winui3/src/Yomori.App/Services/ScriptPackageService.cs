@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +24,9 @@ internal static class ScriptPackageService
 
     internal static bool IsSupportedEntry(string path) => Path.GetExtension(path).ToLowerInvariant() is
         ".exe" or ".cmd" or ".bat" or ".py";
+
+    internal static bool IsExecutable(string path) =>
+        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
 
     public static LaunchDownload? GetSource(LaunchProject project) =>
         project.Download is { AssetPatterns.Count: > 0 } source ? source : null;
@@ -131,15 +135,89 @@ internal static class ScriptPackageService
         return $"{project.Id}-{suffix}{extension}";
     }
 
+    internal static bool NeedsManualInstallerUpdate(LaunchProject project) =>
+        project.Id == "okap" && project.Installer is not null;
+
+    internal static string? GetInstallerEngine(LaunchProject project, Package package, bool viaMirror,
+        string installerPath, string? installedEntry)
+    {
+        if (project.Installer is not { Engine: "nsis" or "inno" } installer || !IsExecutable(package.Name)) return null;
+        if (installedEntry is not null && (NeedsManualInstallerUpdate(project) || !IsExecutable(installedEntry)
+            || !project.Entries.Contains(Path.GetFileName(installedEntry), StringComparer.OrdinalIgnoreCase)
+            || !File.Exists(installedEntry))) return null;
+
+        var sourceMatches = viaMirror
+            ? installer.Mirror && project.MirrorChyanRid.Length > 0
+            : GetSource(project)?.AssetPatterns.Exists(pattern => IsExecutable(pattern)
+                && System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, package.Name, ignoreCase: true)) == true;
+        return sourceMatches && IsWindowsExecutable(installerPath) ? installer.Engine : null;
+    }
+
+    private static bool IsWindowsExecutable(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            using var image = new PEReader(stream);
+            return image.PEHeaders is { PEHeader: not null, IsExe: true, IsDll: false };
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static string BuildInstallerArguments(string engine, string directory)
+    {
+        if (!Path.IsPathFullyQualified(directory)) throw new ArgumentException("安装目录需要完整路径。", nameof(directory));
+        var target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        return engine switch
+        {
+            // NSIS 从 /D= 读到命令行末尾，要求这个参数最后出现且不加引号。
+            "nsis" => $"/D={target}",
+            "inno" => $"/DIR=\"{target}\"",
+            _ => throw new ArgumentException("安装器类型无效。", nameof(engine)),
+        };
+    }
+
+    internal static void EnsureInstallerDestination(LaunchProject project, string directory)
+    {
+        if (!Directory.Exists(directory)) throw new DirectoryNotFoundException($"找不到安装目录：{directory}");
+        if (project.Id != "okap") return;
+
+        // PyAppify Setup 会结束目标目录里的进程，包括子目录中的程序。
+        var target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        var appFolder = Path.GetFullPath(AppContext.BaseDirectory);
+        if (target == Path.GetPathRoot(target) || appFolder.Equals(target, StringComparison.OrdinalIgnoreCase)
+            || appFolder.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("ok-ap 安装器会关闭目标目录内运行的程序，请为 ok-ap 选择独立的安装目录。");
+    }
+
+    internal static int RunInstaller(LaunchProject project, string path, string engine, string directory)
+    {
+        var arguments = BuildInstallerArguments(engine, directory);
+        EnsureInstallerDestination(project, directory);
+        if (!IsWindowsExecutable(path)) throw new IOException("安装包无法读取或格式无效，请重新下载。");
+
+        using var process = ProcessLauncher.Start(path, arguments, directory);
+        if (!process.Wait(int.MaxValue) || process.Poll() is not { } exitCode)
+            throw new IOException("无法确认安装器的退出结果。");
+        return exitCode;
+    }
+
     public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories,
-        bool includeOneDragonSource = false, LaunchPresetLibrary? library = null)
+        bool includeOneDragonSource = false, LaunchPresetLibrary? library = null, bool executablesOnly = false)
     {
         if (project.Id == OneDragonInstallation.ProjectId)
-            return OneDragonInstallation.FindEntries(directory, includeSubdirectories, includeOneDragonSource);
+        {
+            var entries = OneDragonInstallation.FindEntries(directory, includeSubdirectories, includeOneDragonSource);
+            return executablesOnly ? entries.Where(IsExecutable).ToList() : entries;
+        }
 
         var frontend = LaunchPresetResolver.FindFrontend(library ?? LaunchPresetStore.Library, project.Frontend);
         var names = project.Entries.Concat(frontend?.Entries ?? Enumerable.Empty<string>())
-            .Where(IsSupportedEntry).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            .Where(name => executablesOnly ? IsExecutable(name) : IsSupportedEntry(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         // 三月七启动器用于打开配置界面，CLI 由 Assistant.exe 接收。
         if (project.Id == "m7a")
         {
@@ -148,7 +226,8 @@ internal static class ScriptPackageService
 
         var direct = names.Select(name => Path.Combine(directory, name))
             .Where(path => File.Exists(path) && !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)).ToList();
-        if (direct.Count > 0 || !includeSubdirectories || names.Count == 0)
+        // 安装前后需要比较所有已登记的 EXE。根目录优先只用于常规入口选择。
+        if ((direct.Count > 0 && !executablesOnly) || !includeSubdirectories || names.Count == 0)
         {
             return direct;
         }
