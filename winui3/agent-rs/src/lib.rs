@@ -11,6 +11,7 @@ pub mod runner;
 pub mod secret;
 pub mod session;
 pub mod shot;
+pub mod single_instance;
 pub mod stats;
 pub mod task;
 pub mod text;

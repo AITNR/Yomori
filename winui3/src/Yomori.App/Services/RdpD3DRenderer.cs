@@ -15,7 +15,7 @@
 //     **整窗假死**（进程活着、Responding=False、UI 线程卡在 Wait=LpcReply、CPU 零增长），
 //     用户实测为**偶发**（竞态特征）。修法是把尺寸与 D3D 写点全部收口到 UI 线程，
 //     并在类内用 _gate 串行化作纵深防御；回归防线见 _smoke/RenderThreadAffinityCheck.cs。
-//   - 失败回退 M2 SoftwareBitmap 路线。
+//   - 初始化或呈现失败时记录 LastError 并由 RdpView 覆盖层显式报错，不静默回退软渲染。
 using System;
 using System.Runtime.InteropServices;
 using Vortice.Direct3D;
@@ -39,9 +39,18 @@ namespace Yomori.Services
         Presented,
         /// <summary>这一拍没有可用的完整帧（会话未就绪 / 尺寸竞态）：只丢本拍。</summary>
         NoFrame,
-        /// <summary>DLL 实际没有直填导出：本拍改走托管拷贝，D3D 本身仍然可用。</summary>
+        /// <summary>DLL 实际没有直填导出。</summary>
         Unsupported,
-        /// <summary>D3D 资源或呈现真失败：调用方关闭 D3D 并回退软渲染。</summary>
+        /// <summary>D3D 资源或呈现真失败：调用方显式报错（不静默回退软渲染）。</summary>
+        FatalFailure,
+    }
+
+    internal enum RdpDirtyPresentResult
+    {
+        Presented,
+        /// <summary>当前无新帧、会话未就绪（-4/-8）或刚完成分辨率调整，等待下一拍。</summary>
+        NoFrame,
+        /// <summary>脏矩形拷贝、ACK 或 D3D 呈现发生真实错误：调用方显式报错。</summary>
         FatalFailure,
     }
 
@@ -112,6 +121,7 @@ namespace Yomori.Services
         private Microsoft.UI.Xaml.Controls.SwapChainPanel? _panel;
         private DirectGpuPresentation? _directPresentation;
         private bool _directSurfaceBound;
+        private IntPtr _boundDirectSurfaceHandle;
 
         private IntPtr _panelPtr;                 // SwapChainPanel 原生指针（SetCompositionScale 用）
         private uint _remoteWidth;
@@ -187,6 +197,7 @@ namespace Yomori.Services
                 if (preferredAdapterLuid is long wantedLuid && wantedLuid != 0)
                 {
                     using var enumFactory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+                    var foundAdapter = false;
                     for (uint idx = 0; enumFactory.EnumAdapters1(idx, out var cand).Success; idx++)
                     {
                         using (cand)
@@ -195,16 +206,26 @@ namespace Yomori.Services
                             var candLuid = ((long)ad.Luid.HighPart << 32) | (uint)ad.Luid.LowPart;
                             if (candLuid == wantedLuid)
                             {
+                                foundAdapter = true;
                                 var rcMatch = D3D11.D3D11CreateDevice(
                                     cand,
                                     DriverType.Unknown,
                                     DeviceCreationFlags.BgraSupport,
                                     new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
                                     out device);
-                                if (rcMatch.Failure) device = null;
+                                if (rcMatch.Failure || device is null)
+                                {
+                                    LastError = $"D3D11CreateDevice(luid=0x{wantedLuid:X16}) failed: 0x{rcMatch.Code:X8}";
+                                    return false;
+                                }
                                 break;
                             }
                         }
+                    }
+                    if (!foundAdapter)
+                    {
+                        LastError = $"未找到目标 GPU 适配器（luid=0x{wantedLuid:X16}）";
+                        return false;
                     }
                 }
 
@@ -218,17 +239,8 @@ namespace Yomori.Services
                         out device);
                     if (rc.Failure || device is null)
                     {
-                        rc = D3D11.D3D11CreateDevice(
-                            null,
-                            DriverType.Warp,
-                            DeviceCreationFlags.BgraSupport,
-                            new[] { FeatureLevel.Level_11_0 },
-                            out device);
-                        if (rc.Failure || device is null)
-                        {
-                            LastError = "D3D11CreateDevice failed (HW+WARP)";
-                            return false;
-                        }
+                        LastError = $"D3D11CreateDevice(Hardware) failed: 0x{rc.Code:X8}（未静默回退 WARP 软光栅）";
+                        return false;
                     }
                 }
 
@@ -309,18 +321,32 @@ namespace Yomori.Services
             }
         }
 
-        internal bool TryCreateDirectPresentation(string name, string? sid, out string? error)
+        internal unsafe bool TryCreateDirectPresentation(string name, string? sid, out string? error)
         {
             lock (_gate)
             {
                 try
                 {
-                    ReleaseSharedTextureLocked();
                     if (!Initialized || _device is null || _panelPtr == IntPtr.Zero)
                         throw new InvalidOperationException("SwapChainPanel 尚未就绪");
                     var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
                     Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
-                    Marshal.Release(native);
+                    try
+                    {
+                        // 换绑新 DirectGpuPresentation（例如全屏 F11 退出回到原宿主渲染器）前，
+                        // 先在 UI 线程把旧 DCompositionSurfaceHandle 从 SwapChainPanel 摘下再 CloseHandle：
+                        // 1) 重置 _directSurfaceBound，确保 TryPresentDirect 会把新句柄重新挂回面板；
+                        // 2) 防止 Windows 立即复用相同句柄数值时被 SwapChainPanel 判为“未变化”而继续冻在旧帧。
+                        if (_directSurfaceBound)
+                        {
+                            var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
+                            Marshal.ThrowExceptionForHR(setHandle(native, IntPtr.Zero));
+                            _directSurfaceBound = false;
+                            _boundDirectSurfaceHandle = IntPtr.Zero;
+                        }
+                    }
+                    finally { Marshal.Release(native); }
+                    ReleaseSharedTextureLocked();
                     _directPresentation = new DirectGpuPresentation(_device, _remoteWidth, _remoteHeight, name, sid);
                     error = null;
                     return true;
@@ -350,7 +376,7 @@ namespace Yomori.Services
                         return false;
                     }
                     presentation.PresentReadyTexture();
-                    if (!_directSurfaceBound)
+                    if (!_directSurfaceBound || _boundDirectSurfaceHandle != presentation.Handle)
                     {
                         var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
                         Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
@@ -359,6 +385,7 @@ namespace Yomori.Services
                             var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
                             Marshal.ThrowExceptionForHR(setHandle(native, presentation.Handle));
                             _directSurfaceBound = true;
+                            _boundDirectSurfaceHandle = presentation.Handle;
                         }
                         finally { Marshal.Release(native); }
                     }
@@ -379,6 +406,7 @@ namespace Yomori.Services
                 if (!_directSurfaceBound) return false;
                 SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero);
                 _directSurfaceBound = false;
+                _boundDirectSurfaceHandle = IntPtr.Zero;
                 return true;
             }
         }
@@ -578,6 +606,8 @@ namespace Yomori.Services
         {
             _directPresentation?.Dispose();
             _directPresentation = null;
+            _directSurfaceBound = false;
+            _boundDirectSurfaceHandle = IntPtr.Zero;
             _sharedMutex?.Dispose();
             _sharedMutex = null;
             _sharedTexture?.Dispose();
@@ -814,29 +844,37 @@ namespace Yomori.Services
             }
         }
 
-        internal void DetachDirtyClient(RdpEmbeddedClient client)
+        internal void DetachDirtyClient(RdpEmbeddedClient client, bool disableRetry = false)
         {
             lock (_gate)
             {
                 if (_dirtyAttached) client.DetachDirtyRenderer(_dirtyToken);
                 _dirtyAttached = false;
-                _dirtyAttachAttempted = false;
+                _dirtyAttachAttempted = disableRetry;
                 _dirtyToken = 0;
             }
         }
 
-        internal bool TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        internal RdpDirtyPresentResult TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
         {
             lock (_gate) return TryPresentDirtyLocked(client, out width, out height, out stride, out copyTicks, out presentTicks);
         }
 
-        private bool TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        private RdpDirtyPresentResult TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
         {
             width = height = stride = 0; copyTicks = presentTicks = 0;
-            if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null) return false;
+            if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null)
+            {
+                LastError = "dirty renderer not attached or initialized";
+                return RdpDirtyPresentResult.FatalFailure;
+            }
             EnsureStagingLocked();
             EnsureFrameTextureLocked();
-            if (_frameTexture is null || _staging is null) return false;
+            if (_frameTexture is null || _staging is null)
+            {
+                LastError = "dirty staging/frame texture unavailable";
+                return RdpDirtyPresentResult.FatalFailure;
+            }
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             var mapped = false;
             try
@@ -848,45 +886,117 @@ namespace Yomori.Services
                 var dirtyRects = _dirtyRects ??= new RdpNativeInterop.YcnDirtyRect[2048];
                 var rc = client.CopyPendingDirty(_dirtyToken, map.DataPointer, (uint)capacity64, (uint)map.RowPitch, out var info, dirtyRects);
                 copyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
-                if (rc != 0) { LastError = $"dirty copy failed: {rc}"; _frameTextureValid = false; return false; }
+                if (rc is -4 or -8)
+                {
+                    // -4 = 会话未找到 / -8 = 连接尚无首帧（正常等待态，不报错、不刷日志）
+                    return RdpDirtyPresentResult.NoFrame;
+                }
+                if (RdpEmbeddedClient.ShouldResizeDirtyTarget(rc, in info, _dirtyToken, _remoteWidth, _remoteHeight))
+                {
+                    _context.Unmap(_staging, 0); mapped = false;
+                    if (!ResizeRemoteLocked(info.Width, info.Height))
+                    {
+                        LastError = $"dirty resize failed ({info.Width}x{info.Height}): {LastError}";
+                        return RdpDirtyPresentResult.FatalFailure;
+                    }
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.NoFrame;
+                }
+                if (rc != 0)
+                {
+                    LastError = $"dirty copy failed: {rc}";
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.FatalFailure;
+                }
                 width = info.Width; height = info.Height; stride = info.Stride;
-                if (info.ApiVersion != 1 || info.Token != _dirtyToken || info.RectCount > dirtyRects.Length || width == 0 || height == 0) { LastError = "invalid dirty frame info"; _frameTextureValid = false; return false; }
-                if (width != _remoteWidth || height != _remoteHeight) { _context.Unmap(_staging, 0); mapped = false; if (!ResizeRemoteLocked(width,height)) throw new InvalidOperationException("dirty resize failed"); _frameTextureValid=false; return false; }
-                if (info.Kind == RdpNativeInterop.DirtyKindEmpty) { _context.Unmap(_staging,0); mapped=false; return true; }
-                _context.Unmap(_staging,0); mapped=false;
+                if (info.ApiVersion != 1 || info.Token != _dirtyToken || info.RectCount > dirtyRects.Length || width == 0 || height == 0)
+                {
+                    LastError = "invalid dirty frame info";
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.FatalFailure;
+                }
+                if (width != _remoteWidth || height != _remoteHeight)
+                {
+                    _context.Unmap(_staging, 0); mapped = false;
+                    if (!ResizeRemoteLocked(width, height)) throw new InvalidOperationException("dirty resize failed");
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.NoFrame;
+                }
+                if (info.Kind == RdpNativeInterop.DirtyKindEmpty)
+                {
+                    _context.Unmap(_staging, 0); mapped = false;
+                    return RdpDirtyPresentResult.NoFrame;
+                }
+                _context.Unmap(_staging, 0); mapped = false;
                 if (info.Kind == RdpNativeInterop.DirtyKindFull)
                 {
                     _context.CopyResource(_frameTexture, _staging);
                     _frameTextureValid = true;
                     _dirtyFullUploads++;
-
                 }
                 else if (!_frameTextureValid)
                 {
                     LastError = "dirty D3D texture invalid without FULL snapshot";
-                    return false;
+                    return RdpDirtyPresentResult.FatalFailure;
                 }
                 else if (info.Kind == RdpNativeInterop.DirtyKindBoxes)
                 {
-                    for (uint i=0;i<info.RectCount;i++)
+                    for (uint i = 0; i < info.RectCount; i++)
                     {
-                        var b=dirtyRects[i];
-                        var box=new Vortice.Mathematics.Box(b.X,b.Y,0,b.X+(int)b.W,b.Y+(int)b.H,1);
-                        _context.CopySubresourceRegion(_frameTexture,0,(uint)b.X,(uint)b.Y,0,_staging,0,box);
+                        var b = dirtyRects[i];
+                        var box = new Vortice.Mathematics.Box(b.X, b.Y, 0, b.X + (int)b.W, b.Y + (int)b.H, 1);
+                        _context.CopySubresourceRegion(_frameTexture, 0, (uint)b.X, (uint)b.Y, 0, _staging, 0, box);
                         _dirtyBoxCalls++;
                         _dirtyBoxBytes += (long)b.W * b.H * 4;
-
                     }
                 }
-                else { LastError="unknown dirty frame kind"; _frameTextureValid=false; return false; }
-                _context.CopyResource(_backBuffer,_frameTexture);
+                else
+                {
+                    LastError = "unknown dirty frame kind";
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.FatalFailure;
+                }
+                _context.CopyResource(_backBuffer, _frameTexture);
                 var presentResult = _swapChain!.Present(0, 0);
-                if (presentResult.Failure) { LastError = $"dirty Present failed: {presentResult.Code}"; _frameTextureValid = false; return false; }
-                if (client.AckDirtyFrame(_dirtyToken,info.Seq)) { presentTicks=System.Diagnostics.Stopwatch.GetTimestamp()-start; return true; }
-                LastError="dirty frame ack rejected"; _frameTextureValid=false; return false;
+                if (presentResult.Failure)
+                {
+                    LastError = $"dirty Present failed: 0x{presentResult.Code:X8}";
+                    _frameTextureValid = false;
+                    return RdpDirtyPresentResult.FatalFailure;
+                }
+                var ackRc = client.AckDirtyFrame(_dirtyToken, info.Seq);
+                var ackOutcome = RdpEmbeddedClient.ClassifyDirtyAckResult(ackRc);
+                if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.Ok)
+                {
+                    presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                    return RdpDirtyPresentResult.Presented;
+                }
+                if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.StaleSequence)
+                {
+                    // 复制与 ACK 之间发生原生刷新/尺寸重置时，令牌仍有效但未确认批次已被原生丢弃并切为 FULL。
+                    // 本帧已成功 Present，将持久纹理标为失效并等待下一拍 FULL 快照。
+                    _frameTextureValid = false;
+                    presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                    return RdpDirtyPresentResult.Presented;
+                }
+                LastError = $"dirty frame ack rejected: {ackRc}";
+                _frameTextureValid = false;
+                return RdpDirtyPresentResult.FatalFailure;
             }
-            catch(Exception ex) { LastError="dirty D3D failure: "+ex.Message; _frameTextureValid=false; return false; }
-            finally { if(mapped) { try{_context.Unmap(_staging,0);}catch(Exception ex){LastError="Unmap: "+ex.Message;} } }
+            catch (Exception ex)
+            {
+                LastError = "dirty D3D failure: " + ex.Message;
+                _frameTextureValid = false;
+                return RdpDirtyPresentResult.FatalFailure;
+            }
+            finally
+            {
+                if (mapped)
+                {
+                    try { _context.Unmap(_staging, 0); }
+                    catch (Exception ex) { LastError = "Unmap: " + ex.Message; }
+                }
+            }
         }
 
         /// <summary>远端分辨率变化：重建交换链、staging 与持久帧纹理（同尺寸原则）。
@@ -1167,6 +1277,7 @@ namespace Yomori.Services
                 if (Initialized) { System.Threading.Interlocked.Decrement(ref _liveRenderers); }
                 Initialized = false;
                 _directSurfaceBound = false;
+                _boundDirectSurfaceHandle = IntPtr.Zero;
                 try { SetPanelSwapChain(IntPtr.Zero); }
                 catch (Exception ex) { LastError = ex.Message; }
                 finally

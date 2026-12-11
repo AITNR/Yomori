@@ -21,6 +21,7 @@ use yomori_agent::integrity;
 use yomori_agent::log::{write_crash, write_startup_error, AgentLog};
 use yomori_agent::session::{run, SessionConfig};
 use yomori_agent::secret;
+use yomori_agent::single_instance;
 use std::env;
 
 fn main() {
@@ -54,6 +55,23 @@ fn main() {
     let user = env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
     let slug = secret::slug(&user);
     let log = AgentLog::new(&user);
+
+    // 同会话按账户+端口单实例互斥：防止指向同一端口的重复代理并发写日志、抢连主控，
+    // 同时避免旧端口残留实例误拦连接正确端口的新代理。
+    let _instance_guard = match single_instance::try_acquire_for_endpoint(&slug, port) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            log.line(&format!(
+                "检测到同会话已有代理实例在运行（{}），本次重复启动自动退出。",
+                single_instance::mutex_name_for_endpoint(&slug, port)
+            ));
+            return;
+        }
+        Err(code) => {
+            log.line(&format!("创建单实例互斥锁失败（Win32 错误 {code}），继续启动。"));
+            None
+        }
+    };
 
     // 完整性级别：默认真探测，环境变量只作冒烟注入用（见 integrity.rs 的说明）。
     let integrity = env::var("YOMORI_AGENT_INTEGRITY")

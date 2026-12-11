@@ -31,6 +31,48 @@ internal static class ProcessAudioMute
     /// <para>在宿主进程内调用它，正好对应「一路通道一个进程、一份音频会话」的模型。</para>
     /// </summary>
     public static bool SetOwnMute(bool muted, out string error)
+        => WithOwnSimpleAudioVolume(
+            volume =>
+            {
+                var hrMute = volume.SetMute(muted, IntPtr.Zero);
+                return hrMute < 0 ? $"SetMute 失败 0x{hrMute:X8}" : null;
+            },
+            out error);
+
+    /// <summary>
+    /// 若本进程默认 WASAPI 音频会话处于系统静音状态，则恢复为未静音。
+    ///
+    /// <para><b>为什么需要：</b><c>Yomori.exe --rdp-host</c> 与主控共用同一个可执行文件路径，
+    /// 宿主通过默认会话（空 GUID）静音时，Windows 会把 <c>Mute=true</c> 按 exe 路径持久化到音量合成器
+    /// 注册表。切到 <c>embedded</c> / <c>direct_gpu</c> 后，主控内嵌 FreeRDP 改由原生 <c>rdpsnd</c>
+    /// 按单路会话清零 PCM 实现静音，必须清除残留的进程级系统静音，否则所有通道都会整机无声。</para>
+    /// </summary>
+    public static bool ClearOwnMuteIfMuted(out bool wasMuted, out string error)
+    {
+        var detectedMuted = false;
+        var ok = WithOwnSimpleAudioVolume(
+            volume =>
+            {
+                var hrGet = volume.GetMute(out detectedMuted);
+                if (hrGet < 0)
+                {
+                    return $"GetMute 失败 0x{hrGet:X8}";
+                }
+
+                if (!detectedMuted)
+                {
+                    return null;
+                }
+
+                var hrSet = volume.SetMute(false, IntPtr.Zero);
+                return hrSet < 0 ? $"SetMute(false) 失败 0x{hrSet:X8}" : null;
+            },
+            out error);
+        wasMuted = ok && detectedMuted;
+        return ok;
+    }
+
+    private static bool WithOwnSimpleAudioVolume(Func<ISimpleAudioVolume, string?> action, out string error)
     {
         error = string.Empty;
 
@@ -75,10 +117,9 @@ internal static class ProcessAudioMute
                 return false;
             }
 
-            var hrMute = volume.SetMute(muted, IntPtr.Zero);
-            if (hrMute < 0)
+            if (action(volume) is { Length: > 0 } actionError)
             {
-                error = $"SetMute 失败 0x{hrMute:X8}";
+                error = actionError;
                 return false;
             }
 

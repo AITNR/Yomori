@@ -1,3 +1,5 @@
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index d1e3743..a227e1c 100644
 --- a/libfreerdp/gdi/gfx.c
 +++ b/libfreerdp/gdi/gfx.c
 @@ -26,6 +26,7 @@
@@ -18,10 +20,10 @@
  #define TAG FREERDP_TAG("gdi")
  
  /* Yomori AVC444 low chroma mode: per-rdpContext opt-in. Defined at the end of
-@@ -826,6 +830,92 @@
- #endif
- }
- 
+@@ -710,6 +714,113 @@ WINPR_ATTR_UNUSED static void ycn_gdi_request_full_refresh(rdpGdi* gdi, const gd
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
 +/* Yomori: 不可见就整帧丢弃。
 + *
 + * 两种触发, 都在解码之前生效:
@@ -108,10 +110,80 @@
 +	}
 +}
 +
++static void ycn_pause_release(const rdpContext* ctx)
++{
++	size_t i;
++
++	if (!ctx)
++		return;
++
++	AcquireSRWLockExclusive(&g_ycn_pause_lock);
++	for (i = 0; i < YCN_PAUSE_SLOTS; i++)
++	{
++		if (g_ycn_pause[i].ctx == ctx)
++		{
++			g_ycn_pause[i].ctx = nullptr;
++			InterlockedExchange(&g_ycn_pause[i].paused, 0);
++			InterlockedExchange(&g_ycn_pause[i].needs_refresh, 0);
++			break;
++		}
++	}
++	ReleaseSRWLockExclusive(&g_ycn_pause_lock);
++}
++
+ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+                                       const RDPGFX_SURFACE_COMMAND* cmd)
+ {
+@@ -719,10 +830,20 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 	gdiGfxSurface* surface = nullptr;
+ 	RDPGFX_H264_METABLOCK* meta = nullptr;
+ 	RDPGFX_AVC420_BITMAP_STREAM* bs = nullptr;
++	YCN_PAUSE_ENTRY* pauseEntry = nullptr;
++	BOOL resumeNeedsKeyframe = FALSE;
+ 	WINPR_ASSERT(gdi);
+ 	WINPR_ASSERT(context);
+ 	WINPR_ASSERT(cmd);
+ 
++	pauseEntry = ycn_pause_entry(gdi->context);
++	if (ycn_pause_should_drop(pauseEntry))
++	{
++		if (pauseEntry)
++			InterlockedExchange(&pauseEntry->needs_refresh, 1);
++		return CHANNEL_RC_OK;
++	}
++
+ 	WINPR_ASSERT(context->GetSurfaceData);
+ 	surface =
+ 	    (gdiGfxSurface*)context->GetSurfaceData(context, (UINT16)MIN(UINT16_MAX, cmd->surfaceId));
+@@ -733,6 +854,9 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		return ERROR_NOT_FOUND;
+ 	}
+ 
++	if (pauseEntry && (InterlockedExchange(&pauseEntry->needs_refresh, 0) != 0))
++		resumeNeedsKeyframe = TRUE;
++
+ 	if (!surface->h264)
+ 	{
+ 		const UINT32 decodePolicy = ycn_gdi_thread_h264_policy();
+@@ -762,6 +886,9 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 	if (!surface->h264)
+ 		return ERROR_NOT_SUPPORTED;
+ 
++	if (resumeNeedsKeyframe)
++		ycn_h264_set_wait_keyframe(surface->h264, TRUE);
++
+ 	if (!is_within_surface(surface, cmd))
+ 		return ERROR_INVALID_DATA;
+ 
+@@ -803,6 +930,7 @@ fail:
+ #endif
+ }
+ 
++
  /**
   * Function description
   *
-@@ -843,10 +933,21 @@
+@@ -820,10 +948,21 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
  	RDPGFX_H264_METABLOCK* meta1 = nullptr;
  	RDPGFX_AVC420_BITMAP_STREAM* avc2 = nullptr;
  	RDPGFX_H264_METABLOCK* meta2 = nullptr;
@@ -133,20 +205,17 @@
  	WINPR_ASSERT(context->GetSurfaceData);
  	surface =
  	    (gdiGfxSurface*)context->GetSurfaceData(context, (UINT16)MIN(UINT16_MAX, cmd->surfaceId));
-@@ -857,6 +958,12 @@
+@@ -834,6 +973,9 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
  		return ERROR_NOT_FOUND;
  	}
  
 +	if (pauseEntry && (InterlockedExchange(&pauseEntry->needs_refresh, 0) != 0))
-+	{
-+		ycn_gdi_request_full_refresh(gdi, surface);
 +		resumeNeedsKeyframe = TRUE;
-+	}
 +
  	if (!surface->h264)
  	{
  		const UINT32 decodePolicy = ycn_gdi_thread_h264_policy();
-@@ -884,6 +991,11 @@
+@@ -863,6 +1005,11 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
  	if (!surface->h264)
  		return ERROR_NOT_SUPPORTED;
  
@@ -158,3 +227,12 @@
  	if (!is_within_surface(surface, cmd))
  		return ERROR_INVALID_DATA;
  
+@@ -2152,6 +2299,8 @@ void gdi_graphics_pipeline_uninit(rdpGdi* gdi, RdpgfxClientContext* gfx)
+ 	if (!gfx)
+ 		return;
+ 
++	if (gdi && gdi->context)
++		ycn_pause_release(gdi->context);
+ 	gfx->custom = nullptr;
+ 	freerdp_client_codecs_free(gfx->codecs);
+ 	gfx->codecs = nullptr;

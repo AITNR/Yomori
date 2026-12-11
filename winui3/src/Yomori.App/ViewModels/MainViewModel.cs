@@ -175,7 +175,7 @@ public sealed partial class MainViewModel : ObservableObject
             () => Config.TrimWorkingSetOnIdle,
             () => IsRunning);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
-        _logger = new FileLogger(AppPaths.LogDir);
+        _logger = new FileLogger(AppPaths.LogDir, DiagnosticRun.BindLog);
         DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
@@ -5095,6 +5095,13 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        if (!UsesMstscaxMode && _channelMstscax.ContainsKey(channelId))
+        {
+            // 已切换到非 mstscax 连接方式：先彻底收掉该通道残留的 mstscax-host 子进程，
+            // 避免旧宿主被新会话顶掉后仍长期驻留后台。
+            CloseMstscaxChannel(channelId);
+        }
+
         if (!IsEmbeddedMode && !UsesMstscaxMode)
         {
             // 用 Now 版：单会话策略已经在外面问过了，别再弹第二次。
@@ -5497,25 +5504,25 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// 把配置里记录的「静音」状态施加到该通道。
+    /// 把配置里记录的「静音」状态显式同步到该通道宿主（含取消静音）。
     ///
-    /// <para>宿主刚连上时音频会话往往还没建立（远端还没出声），所以等两秒再补一次；
-    /// 失败只记日志，不打扰用户 —— 他随时可以自己点静音按钮。</para>
+    /// <para>所有宿主与主控共用 <c>Yomori.exe</c> 路径，Windows 会按路径持久化默认会话的静音位：
+    /// 即使本通道未静音，也必须显式下发 <c>false</c>，防止继承另一条静音通道写入的历史静音状态。
+    /// 宿主刚连上时音频会话往往还没建立，所以两秒后再按最新配置补一次。</para>
     /// </summary>
     private void ApplyPendingMute(string channelId)
     {
-        if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
-
+        var desiredMuted = SurfaceChannelPreference(channelId)?.LocalMuted == true;
         var surface = GetMstscaxSurface(channelId);
         if (surface is null) return;
 
-        if (surface.SetLocalMuted(true, AppendLog)) return;
+        if (surface.SetLocalMuted(desiredMuted, AppendLog)) return;
 
         _ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ =>
             _dispatcher.TryEnqueue(() =>
             {
-                if (SurfaceChannelPreference(channelId)?.LocalMuted != true) return;
-                GetMstscaxSurface(channelId)?.SetLocalMuted(true, AppendLog);
+                var latestMuted = SurfaceChannelPreference(channelId)?.LocalMuted == true;
+                GetMstscaxSurface(channelId)?.SetLocalMuted(latestMuted, AppendLog);
             }));
     }
     public void SyncMstscaxBounds(string channelId, IntPtr parentHwnd,
@@ -6097,6 +6104,19 @@ public sealed partial class MainViewModel : ObservableObject
         RequestSurfaceRefresh();
     }
 
+    /// <summary>回收所有已断开或失效的 mstscax 宿主进程（切换离开 mstscax 模式时调用，不打断仍在线的通道）。</summary>
+    public void CloseIdleMstscaxChannels()
+    {
+        foreach (var pair in _channelMstscax.ToArray())
+        {
+            var state = pair.Value.State;
+            if (state is MstscaxSurfaceState.Idle or MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
+            {
+                CloseMstscaxChannel(pair.Key);
+            }
+        }
+    }
+
 
     private bool StartChannelMstsc(RdpChannel channel, string host, out string message)
     {
@@ -6298,10 +6318,7 @@ public sealed partial class MainViewModel : ObservableObject
         public int Width { get; set; }
         public int Height { get; set; }
 
-        public int RetryCount { get; set; }          // 黑屏自愈重试次数
-        public int AutoReconnects { get; set; }      // 意外掉线自动重连次数
-        public bool UserDisconnect { get; set; }     // 用户/流程主动断开（抑制自动重连）
-        public DispatcherQueueTimer? Watchdog { get; set; }
+        public bool UserDisconnect { get; set; }     // 用户/流程主动断开（取消待落地建连）
 
         /// <summary>
         /// 收尾释放画面的延迟定时器。
@@ -6342,7 +6359,6 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 事件处理器引用（闭包捕获本对象）——解绑时必须用同一批委托实例
         public EventHandler<(int Session, uint Width, uint Height)>? OnConnected;
-        public EventHandler<RdpFrameEventArgs>? OnFrameArrived;
         public EventHandler<(int Session, int Reason, string Detail)>? OnDisconnected;
     }
 
@@ -6455,11 +6471,34 @@ public sealed partial class MainViewModel : ObservableObject
         PersistSurfaceToggle(key, channel => channel.LocalMuted = muted);
         // 原生侧按本会话静音（rdpsnd 音量置 0）：不用断线重连，立即生效
         conn.Client.SetMuted(muted);
+        if (!muted && RdpSettings.AudioEnabled)
+        {
+            EnsureControllerAudioUnmutedIfNeeded(key);
+        }
         AppendSurfaceLog(key, muted
             ? "已静音：这条通道的远端声音不在本机播放（远端照常出声）。"
             : "已取消静音：恢复在本机播放这条通道的远端声音。");
         SurfaceRefreshRequested?.Invoke();
         return muted;
+    }
+
+    /// <summary>
+    /// 清除此前 mstscax 宿主进程（同为 Yomori.exe）可能遗留在 Windows 音量合成器里的进程级静音位。
+    /// FreeRDP / direct_gpu 的单路静音由原生 rdpsnd 按会话丢弃 PCM 实现，主控自身音频会话应保持开启。
+    /// </summary>
+    private void EnsureControllerAudioUnmutedIfNeeded(string key)
+    {
+        if (ProcessAudioMute.ClearOwnMuteIfMuted(out var wasMuted, out var err))
+        {
+            if (wasMuted)
+            {
+                AppendSurfaceLog(key, "检测到 Windows 音量合成器存在主控进程静音残留（常见于曾静音过 mstscax 宿主），已自动恢复主控音频输出。");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(err))
+        {
+            AppendSurfaceLog(key, $"检查主控音频会话静音状态失败：{err}");
+        }
     }
 
     /// <summary>按通道 id 找运行时快照或配置里的通道（找不到返回 null）。</summary>
@@ -6762,7 +6801,28 @@ public sealed partial class MainViewModel : ObservableObject
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
         if (useDirectGpu)
         {
-            var targetChannel = Channels.FirstOrDefault(c => string.Equals(c.Id, key, StringComparison.OrdinalIgnoreCase));
+            var targetChannel = Channels.FirstOrDefault(c => string.Equals(c.Id, key, StringComparison.OrdinalIgnoreCase))
+                ?? (string.Equals(key, SettingsChannelId, StringComparison.OrdinalIgnoreCase) ? ChannelFromSettings() : null);
+            // 显存直传依赖副会话代理连入主控 TCP 端口；若启动时该通道尚未建监听（新建通道 / 晚保存密码），
+            // 在建立显存直传时立即拉起监听，避免代理持续 10061 与主控无限干等。
+            if (targetChannel is not null)
+            {
+                _agentSessions.GetOrCreate(targetChannel);
+            }
+            Func<DirectGpuAgentWakeResult>? wakeAgent = targetChannel is not null && RdpTargets.IsLocal(targetChannel.Host)
+                ? () =>
+                {
+                    var taskName = AgentAutoStartTask.TaskName(targetChannel.User, targetChannel.Id);
+                    if (AgentAutoStartTask.TryRun(targetChannel.User, targetChannel.Id, out var wakeError))
+                    {
+                        return new DirectGpuAgentWakeResult(true, false, taskName, null);
+                    }
+                    // 同时结合本地化文案与 schtasks /query 退出码，确保非中英文 Windows 系统也能准确识别任务缺失。
+                    var taskMissing = AgentAutoStartTask.IsMissingTaskError(wakeError)
+                        || !AgentAutoStartTask.TryQuery(targetChannel.User, targetChannel.Id);
+                    return new DirectGpuAgentWakeResult(false, taskMissing, taskName, wakeError);
+                }
+                : null;
             var slug = string.IsNullOrWhiteSpace(key) ? user : key;
             var gpuBridge = new DirectGpuBridge(
                 slug,
@@ -6771,7 +6831,8 @@ public sealed partial class MainViewModel : ObservableObject
                 (uint)Math.Max(height, 480),
                 client,
                 () => targetChannel is null ? null : _agentSessions.TryGetServer(targetChannel),
-                msg => AppendSurfaceLog(key, msg));
+                msg => AppendSurfaceLog(key, msg),
+                wakeAgent: wakeAgent);
             gpuBridge.SetTaskQueueActive(IsRunning);
             client.DirectBridge = gpuBridge;
         }
@@ -6783,14 +6844,12 @@ public sealed partial class MainViewModel : ObservableObject
             WriteRdpTrace(key, "rdp_connected", 0, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
             OnEmbedConnected(conn, e);
         };
-        conn.OnFrameArrived = (_, e) => OnEmbedFrameArrived(conn, e);
         conn.OnDisconnected = (_, e) =>
         {
             WriteRdpTrace(key, "rdp_closed", e.Reason, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
             Post(() => { if (ReferenceEquals(conn.Client, client)) OnEmbedDisconnected(conn, e); });
         };
         client.Connected += conn.OnConnected;
-        client.FrameArrived += conn.OnFrameArrived;
         client.Disconnected += conn.OnDisconnected;
         conn.Client = client;
         _embedActiveKey = key;
@@ -6801,66 +6860,54 @@ public sealed partial class MainViewModel : ObservableObject
         {
             client.SetMuted(true);
         }
+        else if (RdpSettings.AudioEnabled)
+        {
+            EnsureControllerAudioUnmutedIfNeeded(key);
+        }
         EmbedClientChanged?.Invoke();
 
         var (address, port) = RdpSessionService.SplitHostPort(normalized);
-        var started = client.Connect(new RdpConnectInfo
+        bool started;
+        try
         {
-            Host = address,
-            Port = (ushort)(port > 0 ? port : 3389),
-            Username = user,
-            Domain = domain,
-            Password = password,
-            DesktopWidth = (uint)((width > 0 ? width : 1280) + 2 * conn.RetryCount),
-            DesktopHeight = (uint)(height > 0 ? height : 720),
-            AllowSelfsigned = true,
-            EnableAudio = RdpSettings.AudioEnabled,
-            UseGfx = useDirectGpu ? true : RdpSettings.GfxEnabled,
-            DirectGpuGfx = useDirectGpu,
-            LowChromaAvc444 = useDirectGpu ? false : RdpSettings.LowChromaAvc444,
-            DecodeBackend = RdpSettings.DecodeBackend,
-            RenderBackend = RdpSettings.RenderBackend,
-        });
+            started = client.Connect(new RdpConnectInfo
+            {
+                Host = address,
+                Port = (ushort)(port > 0 ? port : 3389),
+                Username = user,
+                Domain = domain,
+                Password = password,
+                DesktopWidth = (uint)(width > 0 ? width : 1280),
+                DesktopHeight = (uint)(height > 0 ? height : 720),
+                AllowSelfsigned = true,
+                EnableAudio = RdpSettings.AudioEnabled,
+                UseGfx = useDirectGpu ? true : RdpSettings.GfxEnabled,
+                DirectGpuGfx = useDirectGpu,
+                LowChromaAvc444 = useDirectGpu ? false : RdpSettings.LowChromaAvc444,
+                DecodeBackend = RdpSettings.DecodeBackend,
+                RenderBackend = RdpSettings.RenderBackend,
+            });
+        }
+        catch (Exception ex)
+        {
+            var errDetail = $"连接发起失败：{ex.Message}";
+            AppendSurfaceLog(key, errDetail);
+            Post(() => RdpStatusText = errDetail);
+            DisposeSurface(key, errDetail);
+            message = $"内嵌{errDetail}";
+            return false;
+        }
         if (!started)
         {
             AppendSurfaceLog(key, "连接发起失败（详见上方错误）。");
-            DisposeSurface(key);
+            DisposeSurface(key, "连接发起失败");
             message = "内嵌连接发起失败，详见运行日志。";
             return false;
         }
 
-        var modeTag = useDirectGpu ? "direct_gpu（跨会话共享显存零拷贝 + 零拥塞零解码）" : "embedded";
-        AppendSurfaceLog(key, conn.RetryCount > 0
-            ? $"黑屏自愈重试 #{conn.RetryCount}：请求 {normalized} @ {(width > 0 ? width : 1280) + 2 * conn.RetryCount}×{(height > 0 ? height : 720)}（宽 +{2 * conn.RetryCount} 强制会话刷新）"
-            : $"正在连接 {normalized}（client_mode={modeTag}，音频={(RdpSettings.AudioEnabled ? "开" : "关")}）…");
-        StartEmbedWatchdog(conn);
+        var modeTag = useDirectGpu ? "direct_gpu（纯显存直传，无静默回退）" : "embedded";
+        AppendSurfaceLog(key, $"正在连接 {normalized}（client_mode={modeTag}，音频={(RdpSettings.AudioEnabled ? "开" : "关")}）…");
         return true;
-    }
-
-    /// <summary>
-    /// 按上次的参数重连内嵌画面（黑屏自愈重试与意外掉线自动重连共用）。
-    /// 必须带上原来那组主机 / 账户 / 分辨率 —— 换成默认值会登错账户，或让会话尺寸跳变。
-    /// </summary>
-    private void ReconnectEmbedded(EmbedConnection conn) => _ = ReconnectEmbeddedAsync(conn);
-
-    private async Task ReconnectEmbeddedAsync(EmbedConnection conn)
-    {
-        var channel = conn.Key.Length == 0 || conn.Key == SettingsChannelId ? ChannelFromSettings() : Config.Rdp.Channels.FirstOrDefault(
-            candidate => string.Equals(candidate.Id, conn.Key, StringComparison.OrdinalIgnoreCase));
-        if (channel is null || !string.Equals(RdpTargets.Normalize(channel.Host), conn.LastHost, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(channel.User.Trim(), conn.User, StringComparison.OrdinalIgnoreCase)) return;
-
-        var generation = conn.ConnectGeneration;
-        if (!await EnsureChannelAgentsAsync(new[] { channel })) return;
-        await RunOnUiThreadAsync(() =>
-        {
-            if (conn.ConnectGeneration == generation && !conn.UserDisconnect
-                && string.Equals(RdpTargets.Normalize(channel.Host), conn.LastHost, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(channel.User.Trim(), conn.User, StringComparison.OrdinalIgnoreCase))
-            {
-                _ = TryStartEmbeddedConnect(conn.Key, conn.LastHost, conn.User, conn.Width, conn.Height, out _);
-            }
-        });
     }
 
     /// <summary>内嵌画面的日志：通道内嵌带通道前缀，设置页入口则只有 [内嵌]。</summary>
@@ -6903,178 +6950,11 @@ public sealed partial class MainViewModel : ObservableObject
         return created;
     }
 
-    private void OnEmbedFrameArrived(EmbedConnection conn, RdpFrameEventArgs e)
-    {
-        // 第一帧到达 = 画面在流；停掉本通道的黑屏看门狗（原生线程 → 编组）
-        if (conn.Watchdog is not null)
-        {
-            Post(() => StopEmbedWatchdog(conn));
-        }
-    }
-
-    /// <summary>
-    /// 黑屏看门狗：连接后每 6 秒采样一帧亮度。全黑（&lt;20）→ 宽 +2 自动重连（最多 3 次）；
-    /// 有内容 → 复位。会话重连服务器不重绘时的唯一自愈手段（M5 实测）。
-    ///
-    /// 🔑 <b>采样在后台线程做，判定在 UI 线程做</b>（2026-10-12 改）。
-    ///
-    /// 原来整段 Tick 都跑在 UI 线程上，其中 <c>TryCopyFrame</c> 是<b>阻塞式原生调用</b>：
-    /// <c>ycn_rdp_copy_frame</c> 在原生 <c>g_lock</c> 里对 1920×1080×4 ≈ 8.3MB 做整帧 memcpy，
-    /// 而 RDP 线程的 <c>ycn_end_paint</c> 持同一把锁写新帧 —— UI 线程会在这把锁上等，
-    /// 表现为 CPU 零增长的静默假死（用户侧就是「突然卡死，什么都没留下」）。
-    ///
-    /// 拆成两段后：
-    ///   · 抓帧 + 亮度采样 → <c>Task.Run</c>（工作线程，等锁不再冻界面）；
-    ///   · 停表 / 重连 / 写日志 → 回 UI 线程（要碰 XAML 与 <c>AppendLog</c> 队列）。
-    ///
-    /// 注意 <c>TryCopyFrame</c> 返回的 <c>pixels</c> 是 client 内部的<b>复用缓冲</b>，
-    /// 所以亮度采样必须在同一个 <c>Task.Run</c> 里同步做完，不能把数组带出去再用。
-    /// </summary>
-    private void StartEmbedWatchdog(EmbedConnection conn)
-    {
-        conn.Watchdog?.Stop();
-        var timer = _dispatcher.CreateTimer();
-        timer.Interval = TimeSpan.FromSeconds(6);
-        var ticks = 0;
-        var sampling = 0;
-        timer.Tick += (_, _) =>
-        {
-            ticks++;
-
-            var client = conn.Client;
-            if (client is null)
-            {
-                timer.Stop();
-                conn.Watchdog = null;
-                return;
-            }
-
-            if (client.State != RdpClientState.Connected)
-            {
-                return; // 仍在连接中，下一拍再看
-            }
-
-            // 没人看画面时解码被暂停（切走页面 / 摘掉画面），此时抓到的只会是上一帧旧快照，
-            // 拿它判黑屏会误触发自动重连。跳过这一拍，恢复后再判。
-            if (client.DecodePaused)
-            {
-                return;
-            }
-
-            // At most one outstanding sample per connection, even if native grab stalls.
-            if (System.Threading.Interlocked.CompareExchange(ref sampling, 1, 0) != 0) { return; }
-            _ = Task.Run(() =>
-            {
-                // client 可能在这一拍里被换掉 / 断开：拿不到帧就当作「还没有帧」
-                if (client.State != RdpClientState.Connected)
-                {
-                    return (Direct: false, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
-                }
-
-                if (client.Avc444DirectActive || client.DirectBridge is DirectGpuBridge { IsGpuActive: true, IsSuppressed: true })
-                {
-                    return (Direct: true, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
-                }
-
-                if (!client.TryCopyFrame(out var w, out var h, out var st, out var px))
-                {
-                    return (Direct: false, Copied: false, Width: 0u, Height: 0u, Brightness: 0, Ticks: ticks);
-                }
-
-                long sum = 0;
-                var samples = 0;
-                // px 是可复用的抓帧缓冲，长度可能大于本帧字节数 —— 按 stride*height 界定有效区间
-                var validBytes = checked((int)(st * h));
-                for (var i = 0; i + 2 < validBytes; i += 4096 * 4)
-                {
-                    sum += px[i] + px[i + 1] + px[i + 2];
-                    samples += 3;
-                }
-
-                var brightness = samples > 0 ? sum / samples : 0;
-                return (Direct: false, Copied: true, Width: w, Height: h, Brightness: brightness, Ticks: ticks);
-            }).ContinueWith(t =>
-            {
-                System.Threading.Interlocked.Exchange(ref sampling, 0);
-                if (!ReferenceEquals(conn.Client, client) || !ReferenceEquals(conn.Watchdog, timer))
-                {
-                    _ = t.Exception; // Observe an obsolete sample failure without affecting the new connection.
-                    return;
-                }
-                // 采样本身炸了（极端情况）：不当成黑屏，等下一拍
-                if (t.IsFaulted)
-                {
-                    AppendSurfaceLog(conn.Key, "画面采样失败：" + Flatten(t.Exception?.GetBaseException().Message ?? "未知错误"));
-                    timer.Stop();
-                    conn.Watchdog = null;
-                    return;
-                }
-
-                if (t.Result.Direct)
-                {
-                    timer.Stop();
-                    conn.Watchdog = null;
-                    conn.RetryCount = 0;
-                    return;
-                }
-
-                if (!t.Result.Copied)
-                {
-                    if (t.Result.Ticks <= 10)
-                    {
-                        return; // 还没有任何帧：下一拍再看（最多等 60 秒）
-                    }
-
-                    AppendSurfaceLog(conn.Key, "60 秒未收到任何画面帧；请断开后重连，或改用 mstsc 连接方式。");
-                    timer.Stop();
-                    conn.Watchdog = null;
-                    return;
-                }
-
-                var w = t.Result.Width;
-                var h = t.Result.Height;
-                var brightness = t.Result.Brightness;
-
-                if (brightness > 20)
-                {
-                    // 画面有内容：自愈完成
-                    timer.Stop();
-                    conn.Watchdog = null;
-                    conn.RetryCount = 0;
-                    AppendSurfaceLog(conn.Key, string.Format("画面正常（{0}×{1}）。点击画面可获得焦点并直接操作。", w, h));
-                    return;
-                }
-
-                if (conn.RetryCount >= 3)
-                {
-                    AppendSurfaceLog(conn.Key, "多次重试仍黑屏；请点「断开画面」后重新连接，或在连接方式里改回 mstsc。");
-                    timer.Stop();
-                    conn.Watchdog = null;
-                    return;
-                }
-
-                conn.RetryCount++;
-                AppendSurfaceLog(conn.Key, string.Format("检测到静止黑屏（亮度 {0}），自动重连第 {1}/3 次…", brightness, conn.RetryCount));
-                ReconnectEmbedded(conn);
-            }, TaskScheduler.FromCurrentSynchronizationContext());
-        };
-        timer.Start();
-        conn.Watchdog = timer;
-    }
-
-    private void StopEmbedWatchdog(EmbedConnection conn)
-    {
-        conn.Watchdog?.Stop();
-        conn.Watchdog = null;
-        conn.RetryCount = 0;
-    }
-
     private void OnEmbedConnected(EmbedConnection conn, (int Session, uint Width, uint Height) e)
     {
         // 原生事件循环线程回调：AppendLog 自带编组；UI 属性必须 Post 到 UI 线程
         // （直接设 RdpStatusText 会触发 x:Bind 跨线程 set_Text → RPC_E_WRONG_THREAD 崩溃）
         AppendSurfaceLog(conn.Key, $"连接建立：桌面 {e.Width}×{e.Height}，画面已嵌入窗口。");
-        conn.AutoReconnects = 0; // 连接成功：清零自动重连计数
 
         // 回收工作集必须挂在「真正连上」这里，不能只挂在「连接通道」按钮上：
         // 任务批次会自动连接通道（2026-11-04 实测：整批自动连接一次都没触发回收，
@@ -7093,8 +6973,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 收益为零，却多一次跨线程入队。
         Post(() =>
         {
-            if (RdpStatusText.Contains("内嵌连接中", StringComparison.Ordinal) ||
-                RdpStatusText.Contains("自动重连", StringComparison.Ordinal))
+            if (RdpStatusText.Contains("内嵌连接中", StringComparison.Ordinal))
             {
                 RdpStatusText = "内嵌画面已连接";
             }
@@ -7103,50 +6982,13 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnEmbedDisconnected(EmbedConnection conn, (int Session, int Reason, string Detail) e)
     {
-        // 可能在原生线程触发：AppendLog 线程安全；状态更新走 Post
-        AppendSurfaceLog(conn.Key, $"连接断开：{e.Detail}（目标会话保留，可重新连接）。");
-        Post(() => RdpStatusText = "内嵌连接已断开（目标会话保留）");
-
-        // M6 自动重连：仅服务器/网络侧意外断开（环回解锁/网络闪断）。
-        // LOCAL = 本端主动（用户断开/看门狗自愈链/窗口关闭）不重连；
-        // ERROR = 协议错误，重连多半还错，避免风暴不重连。
-        if (e.Reason == 2 && !conn.UserDisconnect && conn.RetryCount == 0)
-        {
-            ScheduleEmbedAutoReconnect(conn);
-        }
-        DisposeSurface(conn.Key);
-    }
-
-    /// <summary>
-    /// 意外掉线自动重连（M6）：指数退避 1/2/4/8/16 秒，最多 5 次。
-    /// 覆盖 §5.5 环回解锁场景（锁屏结束后内嵌画面自动恢复）。
-    /// </summary>
-    private void ScheduleEmbedAutoReconnect(EmbedConnection conn)
-    {
-        if (conn.AutoReconnects >= 5)
-        {
-            AppendSurfaceLog(conn.Key, "自动重连已达上限（5 次）；请手动重连或改用 mstsc 连接方式。");
-            return;
-        }
-        conn.AutoReconnects++;
-        var delay = Math.Min(1 << (conn.AutoReconnects - 1), 16);
-        AppendSurfaceLog(conn.Key, $"{delay} 秒后自动重连（第 {conn.AutoReconnects}/5 次）…");
-        Post(() =>
-        {
-            var timer = _dispatcher.CreateTimer();
-            timer.Interval = TimeSpan.FromSeconds(delay);
-            timer.Tick += (_, _) =>
-            {
-                timer.Stop();
-                // 等待期间已手动连接/断开则放弃
-                if (conn.Client is not null || conn.UserDisconnect)
-                {
-                    return;
-                }
-                ReconnectEmbedded(conn);
-            };
-            timer.Start();
-        });
+        // 断开即直接把精确原因暴露到状态栏、画面占位与日志，不再后台静默重连。
+        var detailText = string.IsNullOrWhiteSpace(e.Detail)
+            ? $"连接已断开（reason={e.Reason}）"
+            : $"连接断开：{e.Detail}";
+        AppendSurfaceLog(conn.Key, $"{detailText}（目标会话保留；未自动后台重连）。");
+        Post(() => RdpStatusText = detailText);
+        DisposeSurface(conn.Key, detailText);
     }
 
     /// <summary>
@@ -7184,11 +7026,6 @@ public sealed partial class MainViewModel : ObservableObject
             client.Connected -= conn.OnConnected;
         }
 
-        if (conn.OnFrameArrived is not null)
-        {
-            client.FrameArrived -= conn.OnFrameArrived;
-        }
-
         if (conn.OnDisconnected is not null)
         {
             client.Disconnected -= conn.OnDisconnected;
@@ -7204,9 +7041,6 @@ public sealed partial class MainViewModel : ObservableObject
             // A five-second native wait timeout is not permission to start another session.
             await client.Completion.ConfigureAwait(false);
         });
-
-        conn.Watchdog?.Stop();
-        conn.Watchdog = null;
 
         if (string.Equals(_embedActiveKey, key, StringComparison.OrdinalIgnoreCase) && !HasAnySurface)
         {
@@ -8402,7 +8236,11 @@ public sealed partial class MainViewModel : ObservableObject
     private bool EnsureAgentSupportsTypedTasks(IRdpChannelGateway gateway, RdpChannelSession session, string tag)
     {
         const string minimum = "2.1.0";
-        var reported = gateway.TryReadStatus()?.AgentVersion;
+        // TCP 通道优先读取当前活跃连接的握手版本（避免 TryReadStatus() 在新任务下发前为空，或命中旧连接残留缓存）；
+        // 仅传统文件桥回退读取 status.AgentVersion。
+        var reported = gateway is AgentSessionGateway tcpGateway
+            ? tcpGateway.Server.AgentVersion
+            : gateway.TryReadStatus()?.AgentVersion;
 
         if (string.IsNullOrWhiteSpace(reported))
         {
@@ -8444,14 +8282,6 @@ public sealed partial class MainViewModel : ObservableObject
             .OrderBy(t => TaskTypeResolver.IsFinish(t) ? 1 : 0)
             .ThenBy(t => t.Order)
             .ToList();
-
-        // 旧代理不认 task_kind —— 等待/收尾任务在它眼里就是"脚本路径为空"，会被逐个标异常跳过。
-        // 只要这批含这两类任务，就要求目标会话里的代理 ≥ 2.1.0，否则整批不下发。
-        if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
-            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
-        {
-            return;
-        }
 
         // 连接前等待：只有本通道首条启用任务是「等待任务 + 连接前」时才发生。
         // 必须放在写指令之前 —— 代理一拿到指令就会开跑，只有这里才配叫"连接前"。
@@ -8541,6 +8371,14 @@ public sealed partial class MainViewModel : ObservableObject
         if (session.StopBeforeCommand)
         {
             FinishScopeStartup(session, "已停止");
+            return;
+        }
+
+        // 代理已确认在线后再核验其真实握手版本：避免冷启动时因尚未连接而被当作“未知”放行，
+        // 也避免使用重连前的旧状态缓存。
+        if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
+            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
+        {
             return;
         }
 

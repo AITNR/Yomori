@@ -19,7 +19,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace Yomori.Services;
@@ -91,6 +93,95 @@ public static class AgentAutoStartTask
         return suffix.Length == 0 ? TaskPrefix + name : $"{TaskPrefix}{name}_{suffix}";
     }
 
+    private static readonly Regex OwnerTagPattern =
+        new(@"\[owner:([a-f0-9]{8,32})\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 为当前 <c>config.json</c> 路径生成稳定短归属标签，写入任务 XML 的 <c>&lt;Description&gt;</c>。
+    /// 清理废弃任务时只删除明确带有当前配置归属标签的任务，避免误删同机另一套 Yomori 安装
+    /// （即便共用同一 Windows 账户）或归属不明的旧版任务。
+    /// </summary>
+    internal static string OwnerTagForConfigPath(string? configPath)
+    {
+        if (string.IsNullOrWhiteSpace(configPath))
+        {
+            return string.Empty;
+        }
+
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(configPath).Trim().ToLowerInvariant();
+        }
+        catch
+        {
+            normalized = configPath.Trim().ToLowerInvariant();
+        }
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return Convert.ToHexString(hash, 0, 6).ToLowerInvariant();
+    }
+
+    internal static string? TryReadOwnerTag(string? xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            return null;
+        }
+
+        try
+        {
+            var root = XDocument.Parse(xml.TrimStart('\uFEFF')).Root;
+            if (root is null)
+            {
+                return null;
+            }
+
+            var ns = root.Name.Namespace;
+            var description = root.Element(ns + "RegistrationInfo")?.Element(ns + "Description")?.Value;
+            if (string.IsNullOrWhiteSpace(description))
+            {
+                return null;
+            }
+
+            var match = OwnerTagPattern.Match(description);
+            return match.Success ? match.Groups[1].Value.ToLowerInvariant() : null;
+        }
+        catch (System.Xml.XmlException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>仅当任务 XML 明确记录了与 <paramref name="expectedOwnerTag"/> 一致的归属标记时返回 true。</summary>
+    internal static bool IsOwnedByConfig(string? xml, string? expectedOwnerTag)
+    {
+        if (string.IsNullOrWhiteSpace(expectedOwnerTag))
+        {
+            return false;
+        }
+
+        var actual = TryReadOwnerTag(xml);
+        return !string.IsNullOrWhiteSpace(actual)
+            && string.Equals(actual, expectedOwnerTag.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 判断已存在的同名任务是否明确归属于另一份 Yomori 配置。
+    /// 无归属标记（升级前旧任务）或归属标记一致返回 false，允许原位更新；
+    /// 明确携带不同 <c>[owner:&lt;tag&gt;]</c> 时返回 true，阻止跨配置覆盖。
+    /// </summary>
+    internal static bool HasConflictingOwner(string? existingXml, string? expectedOwnerTag, out string? existingOwner)
+    {
+        existingOwner = TryReadOwnerTag(existingXml);
+        if (string.IsNullOrWhiteSpace(existingOwner) || string.IsNullOrWhiteSpace(expectedOwnerTag))
+        {
+            return false;
+        }
+
+        return !string.Equals(existingOwner, expectedOwnerTag.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>通道 id 只留 `[A-Za-z0-9_-]`，最长 16；非法/空时返回空串（= 不带后缀）。</summary>
     private static string SanitizeChannelId(string? channelId)
     {
@@ -137,13 +228,18 @@ public static class AgentAutoStartTask
     /// <param name="arguments">启动参数，通常是 `--agent --connect:127.0.0.1:&lt;port&gt;`。</param>
     /// <param name="workDir">工作目录。不设时进程的工作目录是 System32，代理里的相对路径全错。</param>
     /// <param name="channelId">通道 id；给了就写成「每通道一条任务」的形状。</param>
-    public static string BuildXml(string? user, string exe, string arguments, string workDir, string? channelId = null)
+    public static string BuildXml(
+        string? user, string exe, string arguments, string workDir, string? channelId = null, string? ownerTag = null)
     {
         var account = Escape(QualifiedUser(user));
         var name = Escape(TaskName(user, channelId));
         var command = Escape(exe);
         var args = Escape(arguments);
         var directory = Escape(workDir);
+        var sanitizedOwner = SanitizeOwnerTag(ownerTag);
+        var description = sanitizedOwner.Length == 0
+            ? "Yomori 会话执行代理（登录自启，最高权限）"
+            : $"Yomori 会话执行代理（登录自启，最高权限） [owner:{sanitizedOwner}]";
 
         // 每个非默认值都对应一个坑，改动前先看计划书 §3.2：
         //   ExecutionTimeLimit=PT0S —— 默认 72 小时，到点任务计划会直接杀掉常驻代理；
@@ -155,7 +251,7 @@ public static class AgentAutoStartTask
             <?xml version="1.0" encoding="UTF-16"?>
             <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
               <RegistrationInfo>
-                <Description>Yomori 会话执行代理（登录自启，最高权限）</Description>
+                <Description>{description}</Description>
                 <URI>\{name}</URI>
               </RegistrationInfo>
               <Triggers>
@@ -209,6 +305,11 @@ public static class AgentAutoStartTask
     /// <summary>同上，按通道注册（任务名带通道后缀）。</summary>
     public static bool TryRegister(
         string? user, string exe, string arguments, string workDir, string? channelId, out string error)
+        => TryRegister(user, exe, arguments, workDir, channelId, null, out error);
+
+    /// <summary>同上，按通道注册并写入当前配置的归属标记。</summary>
+    internal static bool TryRegister(
+        string? user, string exe, string arguments, string workDir, string? channelId, string? ownerTag, out string error)
     {
         error = string.Empty;
 
@@ -219,6 +320,23 @@ public static class AgentAutoStartTask
         }
 
         var name = TaskName(user, channelId);
+        if (!string.IsNullOrWhiteSpace(ownerTag))
+        {
+            var queryStatus = QueryTaskXml(name, out var existingXml, out var queryError);
+            if (queryStatus == TaskXmlQueryStatus.Error)
+            {
+                error = $"无法确认同名自启任务 {name} 的归属（已中止注册以避免误覆盖）：{queryError}";
+                return false;
+            }
+
+            if (queryStatus == TaskXmlQueryStatus.Found
+                && HasConflictingOwner(existingXml, ownerTag, out var existingOwner))
+            {
+                error = $"同名自启任务 {name} 归属于另一份 Yomori 配置（owner={existingOwner}），拒绝覆盖";
+                return false;
+            }
+        }
+
         var tempDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori", "tmp");
         string? xmlPath = null;
@@ -228,7 +346,7 @@ public static class AgentAutoStartTask
             Directory.CreateDirectory(tempDir);
             xmlPath = Path.Combine(tempDir, name + ".xml");
             // Encoding.Unicode = 带 BOM 的 UTF-16 LE，这是 schtasks 唯一稳定接受的形态
-            File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir, channelId), Encoding.Unicode);
+            File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir, channelId, ownerTag), Encoding.Unicode);
 
             var result = ProcessHelper.RunCommand(
                 "schtasks", $"/create /tn \"{name}\" /xml \"{xmlPath}\" /f", 20000);
@@ -270,6 +388,115 @@ public static class AgentAutoStartTask
         var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000);
         return result.Ok;
     }
+
+    /// <summary>
+    /// 按通道名立即触发已注册的登录自启计划任务（<c>schtasks /run</c>）。
+    ///
+    /// <para>任务 XML 使用 <c>LogonType=InteractiveToken</c>、<c>AllowStartOnDemand=true</c> 与
+    /// <c>MultipleInstancesPolicy=IgnoreNew</c>：当目标账户已有已登录会话（例如升级覆盖安装杀掉旧代理后，
+    /// 或先登录后再点部署），调用此方法可直接把代理拉进既有副会话，无需注销重登；若代理已在运行，
+    /// 任务计划与代理端单实例互斥锁会安全去重。</para>
+    /// </summary>
+    public static bool TryRun(string? user, string? channelId, out string error)
+    {
+        error = string.Empty;
+        var name = TaskName(user, channelId);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            error = "任务名为空";
+            return false;
+        }
+
+        var result = ProcessHelper.RunCommand("schtasks", $"/run /tn \"\\{name}\"", 10000);
+        if (result.Ok)
+        {
+            return true;
+        }
+
+        error = string.IsNullOrWhiteSpace(result.Detail)
+            ? $"schtasks /run 失败（退出码 {result.ExitCode}）"
+            : $"schtasks /run 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        return false;
+    }
+
+    internal static bool IsMissingTaskError(string? detail) => IsTaskNotFoundDetail(detail);
+
+    internal enum TaskXmlQueryStatus
+    {
+        Found,
+        NotFound,
+        Error,
+    }
+
+    internal static TaskXmlQueryStatus ClassifyTaskXmlQuery(bool ok, int exitCode, string? detail)
+    {
+        if (ok)
+        {
+            return string.IsNullOrWhiteSpace(detail) ? TaskXmlQueryStatus.Error : TaskXmlQueryStatus.Found;
+        }
+
+        if (exitCode == 1 && IsTaskNotFoundDetail(detail))
+        {
+            return TaskXmlQueryStatus.NotFound;
+        }
+
+        return TaskXmlQueryStatus.Error;
+    }
+
+    private static bool IsTaskNotFoundDetail(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            return false;
+        }
+
+        return detail.Contains("cannot find the file", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("cannot find the path", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("找不到指定的文件", StringComparison.Ordinal)
+            || detail.Contains("找不到指定的路径", StringComparison.Ordinal)
+            || detail.Contains("找不到指定的檔案", StringComparison.Ordinal)
+            || detail.Contains("找不到指定的路徑", StringComparison.Ordinal)
+            || detail.Contains("不存在", StringComparison.Ordinal)
+            || detail.Contains("0x80070002", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("0x80070003", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 按完整任务名查询 XML 定义，严格区分「已找到」「确认不存在」「查询失败/超时」三态：
+    /// 必须传 <c>preserveOutput: true</c> 避免 <see cref="ProcessHelper.RunCommand"/> 在 300 字符处截断 XML。
+    /// </summary>
+    internal static TaskXmlQueryStatus QueryTaskXml(string taskName, out string xml, out string error)
+    {
+        xml = string.Empty;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(taskName))
+        {
+            error = "任务名为空";
+            return TaskXmlQueryStatus.Error;
+        }
+
+        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{taskName}\" /xml", 15000, preserveOutput: true);
+        var status = ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
+        if (status == TaskXmlQueryStatus.Found)
+        {
+            xml = result.Detail;
+            return status;
+        }
+
+        if (status == TaskXmlQueryStatus.Error)
+        {
+            error = string.IsNullOrWhiteSpace(result.Detail)
+                ? $"schtasks /query /xml 返回异常（退出码 {result.ExitCode}，输出为空）"
+                : $"schtasks /query /xml 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        }
+
+        return status;
+    }
+
+    /// <summary>按完整任务名读取 XML 定义（仅在明确查到非空 XML 时返回 true）。</summary>
+    internal static bool TryQueryXml(string taskName, out string xml)
+        => QueryTaskXml(taskName, out xml, out _) == TaskXmlQueryStatus.Found;
 
     internal static (bool Enabled, string? Command) ReadLogonTask(string xml, int agentPort, string? connectHost)
     {
@@ -391,14 +618,32 @@ public static class AgentAutoStartTask
 
     private static string[] QueryTaskNames()
     {
-        var result = ProcessHelper.RunCommand("schtasks", "/query /fo csv /nh", 20000);
+        var result = ProcessHelper.RunCommand("schtasks", "/query /fo csv /nh", 20000, preserveOutput: true);
         if (!result.Ok || string.IsNullOrWhiteSpace(result.Detail))
         {
             return Array.Empty<string>();
         }
 
+        return ParseRootTaskNames(result.Detail);
+    }
+
+    /// <summary>
+    /// 解析 <c>schtasks /query /fo csv /nh</c> 输出，提取根目录下所有 <see cref="TaskPrefix"/> 任务名。
+    ///
+    /// <para>Windows <c>schtasks</c> 在 CSV 第一列对根目录任务固定带一个前导反斜杠（例如
+    /// <c>"\YomoriAgent_Gamer_20a1dbbf"</c>），子目录任务则带多段路径（<c>"\Microsoft\Windows\..."</c>）。
+    /// 必须先剥离单个前导 <c>\</c> 并排除仍含 <c>\</c> 的子目录项，否则旧任务清理与卸载会永远枚举为空。</para>
+    /// </summary>
+    internal static string[] ParseRootTaskNames(string csvOutput)
+    {
+        if (string.IsNullOrWhiteSpace(csvOutput))
+        {
+            return Array.Empty<string>();
+        }
+
         var names = new List<string>();
-        foreach (var line in result.Detail.Split('\n'))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in csvOutput.Split('\n'))
         {
             var text = line.Trim().TrimStart('\uFEFF');
             if (text.Length < 2 || text[0] != '"')
@@ -412,9 +657,14 @@ public static class AgentAutoStartTask
                 continue;
             }
 
-            var name = text[1..end];
-            // 子目录里的任务（"\Microsoft\Windows\..."）不带我们的前缀，自然被滤掉
-            if (name.StartsWith(TaskPrefix, StringComparison.OrdinalIgnoreCase))
+            var raw = text[1..end];
+            var name = raw.StartsWith('\\') ? raw[1..] : raw;
+            if (name.Contains('\\'))
+            {
+                continue;
+            }
+
+            if (name.StartsWith(TaskPrefix, StringComparison.OrdinalIgnoreCase) && seen.Add(name))
             {
                 names.Add(name);
             }
@@ -479,6 +729,29 @@ public static class AgentAutoStartTask
         }
 
         return hash.ToString("x8");
+    }
+
+    private static string SanitizeOwnerTag(string? ownerTag)
+    {
+        if (string.IsNullOrWhiteSpace(ownerTag))
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(ownerTag.Length);
+        foreach (var ch in ownerTag.Trim())
+        {
+            if (ch is (>= 'a' and <= 'f') or (>= 'A' and <= 'F') or (>= '0' and <= '9'))
+            {
+                builder.Append(char.ToLowerInvariant(ch));
+                if (builder.Length >= 32)
+                {
+                    break;
+                }
+            }
+        }
+
+        return builder.Length >= 8 ? builder.ToString() : string.Empty;
     }
 
     private static string Escape(string? value) =>

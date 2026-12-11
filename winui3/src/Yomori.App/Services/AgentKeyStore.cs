@@ -60,6 +60,8 @@ public static class AgentKeyStore
             return false;
         }
 
+        string? tmp = null;
+        var moved = false;
         try
         {
             // 裸用户名可能和计算机名相同，显式指定本机才能解析到本地账户。
@@ -73,29 +75,27 @@ public static class AgentKeyStore
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
             var key = DeriveKey(password, slug);
-            var tmp = path + ".tmp";
+            tmp = path + ".tmp";
             if (File.Exists(tmp)) File.Delete(tmp);
             File.WriteAllText(tmp, key, new UTF8Encoding(false));
 
             if (!ApplyAcl(tmp, targetSid, out error))
             {
-                TryDelete(tmp);
                 return false;
             }
 
             if (!VerifyAcl(tmp, targetSid, out error))
             {
-                TryDelete(tmp);
                 return false;
             }
 
             if (!MoveFileEx(tmp, path, MoveFileReplaceExisting))
             {
                 error = $"替换 agent.key 失败：Win32 错误 {Marshal.GetLastWin32Error()}";
-                TryDelete(tmp);
                 return false;
             }
 
+            moved = true;
             return true;
         }
         catch (IdentityNotMappedException)
@@ -107,6 +107,13 @@ public static class AgentKeyStore
         {
             error = $"写入 agent.key 失败：{ex.GetType().Name}: {ex.Message}";
             return false;
+        }
+        finally
+        {
+            if (!moved && tmp is not null)
+            {
+                TryDelete(tmp);
+            }
         }
     }
 

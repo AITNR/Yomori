@@ -69,13 +69,34 @@ internal sealed class DiagnosticRun
         }
     }
 
+    private const int MaxBoundLogFiles = 16;
+
     internal static void BindLog(string path)
     {
-        if (Current is not { } run || !LogName.IsMatch(Path.GetFileName(path))) return;
+        var name = Path.GetFileName(path);
+        if (Current is not { } run || !LogName.IsMatch(name)) return;
         lock (run._gate)
         {
-            if (run._stamp.LogFile is not null) return;
-            run._stamp = run._stamp with { LogFile = Path.GetFileName(path) };
+            if (run._stamp.LogFile is null)
+            {
+                run._stamp = run._stamp with { LogFile = name };
+                run.Persist();
+                return;
+            }
+
+            var existing = run._stamp.AllLogFiles();
+            if (existing.Any(f => string.Equals(f, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            // 跨午夜按日轮转：保留 LogFile 为首个文件兼容旧解析，将追加轮转文件写入 LogFiles（保留最近 16 份以控大小）。
+            var extras = existing.Skip(1).Append(name).ToList();
+            if (extras.Count > MaxBoundLogFiles - 1)
+            {
+                extras.RemoveRange(0, extras.Count - (MaxBoundLogFiles - 1));
+            }
+            run._stamp = run._stamp with { LogFiles = extras };
             run.Persist();
         }
     }
@@ -106,7 +127,16 @@ internal sealed class DiagnosticRun
                 || value.EndedUtc < value.StartedUtc
                 || (value.Exit, value.EndedUtc.HasValue) is not ((null, false) or ("normal", true) or ("startup-failure", true)))
                 return "损坏或无法读取";
-            stamp = value with { LogFile = value.LogFile is { } name && LogName.IsMatch(name) ? name : null };
+            var validExtras = value.LogFiles?
+                .Where(f => !string.IsNullOrWhiteSpace(f) && LogName.IsMatch(f))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(MaxBoundLogFiles)
+                .ToArray();
+            stamp = value with
+            {
+                LogFile = value.LogFile is { } name && LogName.IsMatch(name) ? name : null,
+                LogFiles = validExtras is { Length: > 0 } ? validExtras : null,
+            };
             return "可用";
         }
         catch (FileNotFoundException) { return "无记录（首次运行或来自旧版本）"; }
@@ -137,4 +167,28 @@ internal sealed class DiagnosticRun
 }
 
 internal sealed record RunStamp(Guid Id, int Pid, DateTimeOffset StartedUtc, DateTimeOffset? EndedUtc,
-    string Version, string? LogFile, string? Exit);
+    string Version, string? LogFile, string? Exit, IReadOnlyList<string>? LogFiles = null)
+{
+    internal IReadOnlyList<string> AllLogFiles()
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(LogFile) && seen.Add(LogFile))
+        {
+            result.Add(LogFile);
+        }
+
+        if (LogFiles is not null)
+        {
+            foreach (var file in LogFiles)
+            {
+                if (!string.IsNullOrWhiteSpace(file) && seen.Add(file))
+                {
+                    result.Add(file);
+                }
+            }
+        }
+
+        return result;
+    }
+}

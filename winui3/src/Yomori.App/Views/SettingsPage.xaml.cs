@@ -1942,15 +1942,16 @@ public sealed partial class SettingsPage : Page
     }
 
     /// <summary>
-    /// 「画面与解码」卡片只在 FreeRDP 内嵌（client_mode=embedded）下有意义：
-    /// 解码后端、渲染后端、GFX、AVC444 低色度都是 FreeRDP 客户端的参数，
-    /// mstscax（系统控件）与独立 mstsc 窗口都不读这些配置，留着只会误导。
+    /// 「画面与解码」卡片在所有基于 FreeRDP + RdpView 的模式（embedded / direct_gpu）下均生效：
+    /// 解码后端、渲染后端、GFX、AVC444 低色度都会被 FreeRDP 客户端读取，
+    /// 其中 direct_gpu 依赖 D3D11 硬件渲染（若此前切过软渲染，必须能在这里改回自动）；
+    /// mstscax（系统控件）与独立 mstsc 窗口不读这些配置，隐藏以避免误导。
     /// 构造与 Loaded 各调一次 SyncClientModeSelection，用户切换时走 OnClientModeChanged，
     /// 三条路径都经这里，不会出现「配置已切、卡片还在」的状态。
     /// </summary>
     private void SyncDecodeCardVisibility()
     {
-        DecodeCard.Visibility = ClientModes.Normalize(VM.RdpSettings.ClientMode) == ClientModes.Embedded
+        DecodeCard.Visibility = ClientModes.UsesEmbeddedSurface(VM.RdpSettings.ClientMode)
             ? Microsoft.UI.Xaml.Visibility.Visible
             : Microsoft.UI.Xaml.Visibility.Collapsed;
     }
@@ -1965,9 +1966,25 @@ public sealed partial class SettingsPage : Page
         }
 
         VM.RdpSettings.ClientMode = item.Key;
+        var autoSwitchedRender = false;
+        if (item.Key == ClientModes.DirectGpu &&
+            RenderBackends.Normalize(VM.RdpSettings.RenderBackend) == RenderBackends.Software)
+        {
+            VM.RdpSettings.RenderBackend = RenderBackends.Auto;
+            SyncRenderBackendSelection();
+            autoSwitchedRender = true;
+        }
+        if (!ClientModes.UsesMstscax(item.Key))
+        {
+            VM.CloseIdleMstscaxChannels();
+        }
         SyncDecodeCardVisibility();
         VM.SaveConfig();
         VM.AppendLog($"[设置] 连接方式已切换为「{ClientModes.Label(item.Key)}」（对之后建立的连接生效）。");
+        if (autoSwitchedRender)
+        {
+            VM.AppendLog("[设置] 显存直传依赖 D3D11 硬件渲染，已自动将「画面渲染」切回 D3D11 硬件加速（自动）。");
+        }
     }
 
     private void SyncRenderBackendSelection()

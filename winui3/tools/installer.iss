@@ -139,8 +139,9 @@ Type: filesandordirs; Name: "{app}\agent"
 
 [Files]
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。
-; UU 修复载荷单列，按内容决定是否更新。
-Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll"; Flags: recursesubdirs createallsubdirs ignoreversion
+; UU 修复载荷单列，按内容决定是否更新；同时显式排除用户运行期文件（config.json / init-wizard.json / logs / runtime_stats），
+; 避免本地曾试跑 dist\app\Yomori.exe 后打包进安装包、覆盖用户既有配置。
+Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll,\config.json,\init-wizard.json,\logs\*,\runtime_stats\*"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 ; GUI 操作录制 / 回放脚本（2026-12-01）：装到公共目录，代理在目标会话里以脚本任务
 ; 调用它们。录的是控件身份（ControlType + Name + AutomationId + 同名序号）而不是

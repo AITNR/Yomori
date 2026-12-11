@@ -199,6 +199,26 @@ public sealed partial class RdpMultiViewPage : Page
             }
         });
 
+    private void OnEmbedClientChanged()
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            if (_pageAlive)
+            {
+                LayoutSurfaces();
+            }
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageAlive)
+            {
+                LayoutSurfaces();
+            }
+        });
+    }
+
     private static MainViewModel VM => App.ViewModel;
 
     // ---------------- 生命周期 ----------------
@@ -216,6 +236,8 @@ public sealed partial class RdpMultiViewPage : Page
         // 与 OnNavigatedFrom 成对：先退后订保证重复导航时也只订一次。
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
         VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+        VM.EmbedClientChanged += OnEmbedClientChanged;
 
         _pageAlive = true;
         LayoutSurfaces();
@@ -285,6 +307,7 @@ public sealed partial class RdpMultiViewPage : Page
         _refreshTimer?.Stop();
         _refreshTimer = null;
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
 
         // 只解挂、不断开：会话与画面流照旧，切回来继续用同一个 client
         foreach (var cell in _cells)

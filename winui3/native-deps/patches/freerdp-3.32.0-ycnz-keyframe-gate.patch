@@ -1,28 +1,8 @@
---- a/libfreerdp/codec/h264.h
-+++ b/libfreerdp/codec/h264.h
-@@ -74,6 +74,10 @@
- 		UINT32 ycnRecoveryAttempts;
- 		UINT32 ycnRecoveryPending;
- 		UINT32 ycnFrameWasHardware;
-+		/* Yomori: 恢复解码后等首个关键帧，期间只"喂"不"出"。 */
-+		UINT32 ycnWaitKeyframe;
-+		UINT32 ycnWaitKeyframeFrames;
-+		UINT32 ycnFrameIsKeyframe;
- 		/* Yomori AVC444 low chroma mode: decode the main stream only and
- 		 * convert YUV420 straight to the destination surface. */
- 		UINT32 ycnAvc444LowChroma;
-@@ -115,6 +119,8 @@
- 	                                        UINT32 height);
- 
- 	FREERDP_LOCAL void ycn_h264_diag_begin_frame(H264_CONTEXT* h264);
-+	/* 置位后，在拿到主码流第一个 I 帧之前不把解码结果写进表面。 */
-+	FREERDP_LOCAL void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait);
- 	FREERDP_LOCAL void ycn_h264_diag_mark_frame(H264_CONTEXT* h264, BOOL hardware,
- 	                                             const char* backendName);
- 	FREERDP_LOCAL void ycn_h264_diag_frame_success(H264_CONTEXT* h264);
+diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
+index 3b691d9..813db75 100644
 --- a/libfreerdp/codec/h264.c
 +++ b/libfreerdp/codec/h264.c
-@@ -171,7 +171,10 @@
+@@ -171,7 +171,10 @@ static UINT32 ycn_h264_backend_from_name(const char* name, BOOL hardware)
  void ycn_h264_diag_begin_frame(H264_CONTEXT* h264)
  {
  	if (h264)
@@ -33,22 +13,45 @@
  }
  
  void ycn_h264_diag_mark_frame(H264_CONTEXT* h264, BOOL hardware, const char* backendName)
-@@ -278,6 +281,51 @@
+@@ -278,6 +281,84 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
  	return status;
  }
  
-+/* Yomori: 恢复解码时先等关键帧。
++/* Yomori: 恢复解码时严格等待主码流 SPS/PPS/IDR 关键帧。
 + *
-+ * 暂停期间整帧被丢弃，解码器的 DPB 里就缺了这些参考帧。恢复后先到的 P 帧会解出
-+ * 成片错误块（实测是整屏彩色斜纹），而且它又成为后续帧的参考，画面会一直烂到
-+ * 下一个 IDR 才恢复。所以恢复后先只"喂"不"出"：码流照常送进解码器保持连续，
-+ * 但在拿到主码流的第一个 I 帧之前，不把结果写进表面 —— 表面因此停在暂停前最后
-+ * 一张好图上。
-+ *
-+ * 兜底：万一服务端迟迟不发 IDR（RefreshRect 不保证一定触发），丢掉
-+ * YCN_WAIT_KEYFRAME_MAX_FRAMES 帧后放行。宁可短暂有块，也不能永久定格。
++ * 暂停或首连丢帧期间，服务端可能已在途发送了多个 P 帧；如果在解码器尚无
++ * SPS/PPS 或 DPB 断裂时直接把这些 P 帧送进 FFmpeg，会立刻返回 -1 解码错误或
++ * 污染参考链。因此在调用 log_decompress 之前先扫描 Annex-B NAL 头：
++ *   - 等待关键帧期间，不含 IDR(5)/SPS(7)/PPS(8) 的在途 P 帧与辅助流直接跳过；
++ *   - 含 SPS/PPS/IDR 的包正常送入解码器，直到主码流真正解出 I 帧才解除闸门；
++ *   - 不设“超 N 帧静默放行花屏”兜底；若服务端超时不发 IDR，由 ycn_rdp.c 显式报错断开。
 + */
-+#define YCN_WAIT_KEYFRAME_MAX_FRAMES 90
++static BOOL ycn_h264_annexb_has_idr_or_param(const BYTE* data, UINT32 size)
++{
++	if (!data || size < 4)
++		return FALSE;
++
++	for (UINT32 i = 0; i + 3 < size; i++)
++	{
++		if (data[i] == 0x00 && data[i + 1] == 0x00)
++		{
++			UINT32 nalPos = 0;
++			if (data[i + 2] == 0x01)
++				nalPos = i + 3;
++			else if (data[i + 2] == 0x00 && i + 4 < size && data[i + 3] == 0x01)
++				nalPos = i + 4;
++
++			if (nalPos > 0 && nalPos < size)
++			{
++				const BYTE nalType = data[nalPos] & 0x1F;
++				if (nalType == 5 || nalType == 7 || nalType == 8)
++					return TRUE;
++				i = nalPos;
++			}
++		}
++	}
++	return FALSE;
++}
 +
 +void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait)
 +{
@@ -57,6 +60,21 @@
 +
 +	h264->ycnWaitKeyframe = wait ? 1u : 0u;
 +	h264->ycnWaitKeyframeFrames = 0;
++}
++
++static BOOL ycn_h264_skip_before_decode(H264_CONTEXT* h264, const BYTE* data, UINT32 size,
++                                        BOOL mainStream)
++{
++	if (!h264 || (h264->ycnWaitKeyframe == 0))
++		return FALSE;
++
++	if (!mainStream || !ycn_h264_annexb_has_idr_or_param(data, size))
++	{
++		h264->ycnWaitKeyframeFrames++;
++		h264->ycnFrameSkipped = TRUE;
++		return TRUE;
++	}
++	return FALSE;
 +}
 +
 +static BOOL ycn_h264_skip_non_keyframe(H264_CONTEXT* h264, BOOL mainStream)
@@ -72,20 +90,33 @@
 +		return FALSE;
 +	}
 +
-+	if (++h264->ycnWaitKeyframeFrames > YCN_WAIT_KEYFRAME_MAX_FRAMES)
-+	{
-+		h264->ycnWaitKeyframe = 0;
-+		h264->ycnWaitKeyframeFrames = 0;
-+		return FALSE;
-+	}
-+
++	h264->ycnWaitKeyframeFrames++;
++	h264->ycnFrameSkipped = TRUE;
 +	return TRUE;
 +}
 +
  INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, BYTE* pDstData,
                          DWORD DstFormat, UINT32 nDstStep, WINPR_ATTR_UNUSED UINT32 nDstWidth,
                          WINPR_ATTR_UNUSED UINT32 nDstHeight, const RECTANGLE_16* regionRects,
-@@ -306,6 +354,9 @@
+@@ -289,12 +370,17 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
+ 	if (!h264 || h264->Compressor)
+ 		return -1001;
+ 
++	h264->ycnFrameSkipped = FALSE;
++
+ 	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
+ 	{
+ 		ycn_h264_diag_frame_failure(h264, -1013, "region-input");
+ 		return -1013;
+ 	}
+ 
++	if (ycn_h264_skip_before_decode(h264, pSrcData, SrcSize, TRUE))
++		return 1;
++
+ 	status = log_decompress(h264, pSrcData, SrcSize, regionRects, numRegionRects);
+ 
+ 	if (status == 0)
+@@ -306,6 +392,9 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
  		return status;
  	}
  
@@ -95,7 +126,13 @@
  	pYUVData[0] = h264->pYUVData[0];
  	pYUVData[1] = h264->pYUVData[1];
  	pYUVData[2] = h264->pYUVData[2];
-@@ -724,6 +775,9 @@
+@@ -721,9 +810,15 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+ 	BYTE** ppYUVDstData = h264->pYUV444Data;
+ 	const UINT32* piStride = h264->iStride;
+ 
++	if (ycn_h264_skip_before_decode(h264, pSrcData, SrcSize, type == AVC444_LUMA))
++		return TRUE;
++
  	if (log_decompress(h264, pSrcData, SrcSize, rects, nrRects) < 0)
  		return FALSE;
  
@@ -105,7 +142,15 @@
  	pYUVData[0] = h264->pYUVData[0];
  	pYUVData[1] = h264->pYUVData[1];
  	pYUVData[2] = h264->pYUVData[2];
-@@ -778,6 +832,8 @@
+@@ -772,12 +867,16 @@ static BOOL ycn_avc444_low_chroma_rects(H264_CONTEXT* h264, const BYTE* pSrcData
+                                        const RECTANGLE_16* rects, UINT32 nrRects, BOOL decodeOnly)
+ {
+ 	const BYTE* pYUVData[3];
++	if (ycn_h264_skip_before_decode(h264, pSrcData, SrcSize, TRUE))
++		return TRUE;
+ 	const INT32 status = log_decompress(h264, pSrcData, SrcSize, rects, nrRects);
+ 
+ 	if (status < 0)
  		return FALSE;
  	if (status == 0)
  		return TRUE; /* no new frame produced, nothing to present */
@@ -114,9 +159,64 @@
  	if (decodeOnly)
  		return TRUE;
  
+@@ -802,6 +901,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+ 	if (!h264 || !regionRects || !pSrcData || !pDstData || h264->Compressor)
+ 		return -1001;
+ 
++	h264->ycnFrameSkipped = FALSE;
++
+ 	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
+ 	{
+ 		ycn_h264_diag_frame_failure(h264, -1013, "avc444-region-main");
+@@ -840,7 +941,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+ 		/* 与上游 avc444_decompress 的成功返回保持一致：成功是 0，只有负值才
+ 		 * 表示失败（gfx.c 只判 rc < 0）。这里返回正数会让按上游契约写的
+ 		 * 调用方/测试把成功当异常。 */
+-		ycn_h264_diag_frame_success(h264);
++		if (!h264->ycnFrameSkipped)
++			ycn_h264_diag_frame_success(h264);
+ 		return 0;
+ 	}
+ 
+@@ -917,7 +1019,7 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+ #endif
+ 	if (status < 0)
+ 		ycn_h264_diag_frame_failure(h264, status, "avc444-decode");
+-	else
++	else if (!h264->ycnFrameSkipped)
+ 		ycn_h264_diag_frame_success(h264);
+ 
+ 	return status;
+diff --git a/libfreerdp/codec/h264.h b/libfreerdp/codec/h264.h
+index 9d9a78e..a961f75 100644
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -74,6 +74,11 @@ extern "C"
+ 		UINT32 ycnRecoveryAttempts;
+ 		UINT32 ycnRecoveryPending;
+ 		UINT32 ycnFrameWasHardware;
++		/* Yomori: 恢复解码后严格等主码流首个 SPS/PPS/IDR 关键帧，不送残留 P 帧进解码器。 */
++		UINT32 ycnWaitKeyframe;
++		UINT32 ycnWaitKeyframeFrames;
++		UINT32 ycnFrameIsKeyframe;
++		BOOL ycnFrameSkipped;
+ 		/* Yomori AVC444 low chroma mode: decode the main stream only and
+ 		 * convert YUV420 straight to the destination surface. */
+ 		UINT32 ycnAvc444LowChroma;
+@@ -115,6 +120,8 @@ extern "C"
+ 	                                        UINT32 height);
+ 
+ 	FREERDP_LOCAL void ycn_h264_diag_begin_frame(H264_CONTEXT* h264);
++	/* 置位后，在拿到主码流第一个 I 帧之前不把解码结果写进表面。 */
++	FREERDP_LOCAL void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait);
+ 	FREERDP_LOCAL void ycn_h264_diag_mark_frame(H264_CONTEXT* h264, BOOL hardware,
+ 	                                             const char* backendName);
+ 	FREERDP_LOCAL void ycn_h264_diag_frame_success(H264_CONTEXT* h264);
+diff --git a/libfreerdp/codec/h264_ffmpeg.c b/libfreerdp/codec/h264_ffmpeg.c
+index 3fc37a7..35c869c 100644
 --- a/libfreerdp/codec/h264_ffmpeg.c
 +++ b/libfreerdp/codec/h264_ffmpeg.c
-@@ -704,6 +704,18 @@
+@@ -704,6 +704,18 @@ static int libavcodec_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
  		goto fail;
  	}
  
@@ -135,3 +235,45 @@
  #if defined(WITH_FFMPEG_HWACCEL)
  
  	if (sys->hwctx)
+diff --git a/libfreerdp/gdi/gfx.c b/libfreerdp/gdi/gfx.c
+index a227e1c..b9eb038 100644
+--- a/libfreerdp/gdi/gfx.c
++++ b/libfreerdp/gdi/gfx.c
+@@ -22,6 +22,7 @@
+ #include <freerdp/config.h>
+ 
+ #include "../core/update.h"
++#include "../codec/h264.h"
+ 
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
+@@ -35,9 +36,6 @@
+ #include <freerdp/utils/gfx.h>
+ #include <math.h>
+ 
+-/* libfreerdp/codec/h264.c 中的恢复闸门（同 DLL 内部符号，无需导出）。 */
+-void ycn_h264_set_wait_keyframe(H264_CONTEXT* h264, BOOL wait);
+-
+ #define TAG FREERDP_TAG("gdi")
+ 
+ /* Yomori AVC444 low chroma mode: per-rdpContext opt-in. Defined at the end of
+@@ -908,6 +906,9 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		return ERROR_INTERNAL_ERROR;
+ 	}
+ 
++	if (surface->h264->ycnFrameSkipped)
++		return CHANNEL_RC_OK;
++
+ 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
+ 	{
+ 		if (!region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion),
+@@ -1041,6 +1042,9 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
+ 		return ERROR_INTERNAL_ERROR;
+ 	}
+ 
++	if (surface->h264->ycnFrameSkipped)
++		return CHANNEL_RC_OK;
++
+ 	/* Yomori low chroma, op == 2: chroma-only update. The main stream was still
+ 	 * decoded to keep the reference chain intact, but no pixel changed, so no
+ 	 * region is marked dirty and nothing is copied to the output surface. */

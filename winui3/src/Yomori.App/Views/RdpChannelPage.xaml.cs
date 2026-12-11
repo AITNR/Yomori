@@ -279,9 +279,6 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 本页只有一格，全屏按钮常开
         Cell0.ShowFullScreenButton = true;
-
-        // 锁定 / 静音这类开关变了要立刻反映到顶部条，不能等下一拍 1Hz
-        VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
     }
 
     private void OnSurfaceRefreshRequested()
@@ -293,6 +290,26 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 RefreshSurface();
             }
         });
+
+    private void OnEmbedClientChanged()
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            if (_pageAlive)
+            {
+                RefreshSurface();
+            }
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageAlive)
+            {
+                RefreshSurface();
+            }
+        });
+    }
 
     /// <summary>当前铺在画面区的模糊帧；null 表示没有弹窗。</summary>
     private ImageSource? _dialogBlurSource;
@@ -416,6 +433,11 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
 
         _pageAlive = true;
+        // 与 OnNavigatedFrom 成对订阅，避免建连后等 1Hz 才挂画面导致首帧被误暂停丢弃。
+        VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
+        VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+        VM.EmbedClientChanged += OnEmbedClientChanged;
         SyncExternalLogs();
         RefreshSurface();
         if (VM.IsMstscaxMode)
@@ -486,6 +508,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         StopEventsWidthAnimation();
 
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
 
         // 只解绑订阅、不结束全屏：全屏窗口是独立窗口，切页不该把它关掉
         _fullScreen?.Detach();
