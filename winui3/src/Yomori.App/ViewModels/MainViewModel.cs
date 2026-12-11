@@ -268,7 +268,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>有没有未读（摇铃铛动画看这个）。</summary>
     public bool HasUnreadNotifications => Notifications.HasUnread;
 
-    /// <summary>只在详情中的操作按钮点击时执行动作。</summary>
+    /// <summary>执行用户在通知详情或设置页明确点击的动作。</summary>
     public Task ExecuteNotificationActionAsync(AppNotification item)
     {
         Notifications.MarkRead(item);
@@ -442,17 +442,6 @@ public sealed partial class MainViewModel : ObservableObject
             update.PublishedAt,
             update.Notes);
         return Notifications.UpsertUpdate(body, update);
-    }
-
-    public Task DownloadUpdateFromSettingsAsync(AppNotification item)
-    {
-        if (item.Update is not { DownloadUrl.Length: > 0 } update)
-        {
-            return Task.CompletedTask;
-        }
-
-        Notifications.MarkRead(item);
-        return DownloadNotificationPackageAsync(item, update.DownloadUrl, UpdateNetworkSettings.FromConfig(Config));
     }
 
     /// <summary>下载的进度和结果跟随原通知。同一时刻只允许一次下载。</summary>

@@ -737,7 +737,7 @@
                                 <TextBlock x:Name="UpdateResultText" TextWrapping="Wrap" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="UpdateDetailsButton" Content="查看完整更新日志" Click="OnOpenUpdateDetails" Visibility="Collapsed" />
-                                    <Button x:Name="UpdateInstallerButton" Content="下载安装包" Click="OnDownloadUpdateInstaller" Visibility="Collapsed" />
+                                    <Button x:Name="UpdateInstallerButton" Content="下载安装包" Click="OnUpdateInstallerClicked" Visibility="Collapsed" />
                                     <Button x:Name="UpdateDownloadButton" Content="GitHub 发布页" Click="OnOpenUpdatePage" Visibility="Collapsed" />
                                 </StackPanel>
                                 <ProgressBar x:Name="UpdatePackageProgress" Maximum="100" Visibility="Collapsed"

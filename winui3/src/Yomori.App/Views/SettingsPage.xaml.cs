@@ -1877,12 +1877,12 @@ public sealed partial class SettingsPage : Page
 
     private AppNotification? GetUpdateNotification()
     {
-        if (_latestRelease is not { } release || _latestUpdateNotification?.Update is not { } update)
+        if (_latestRelease is not { } release || _latestUpdateNotification is not { Update: { } update } item)
         {
             return null;
         }
 
-        if (!VM.Notifications.Items.Contains(_latestUpdateNotification))
+        if (!item.HasProgress && item.DownloadedFile.Length == 0 && !VM.Notifications.Items.Contains(item))
         {
             SetUpdateNotification(VM.PublishUpdateNotification(release, update.Channel));
         }
@@ -1908,7 +1908,8 @@ public sealed partial class SettingsPage : Page
 
     private void OnUpdateNotificationChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName is nameof(AppNotification.Progress) or nameof(AppNotification.DownloadStatus))
+        if (args.PropertyName is nameof(AppNotification.Progress) or nameof(AppNotification.DownloadStatus)
+            or nameof(AppNotification.DownloadedFile))
         {
             RefreshUpdateDownloadProgress();
         }
@@ -1923,6 +1924,13 @@ public sealed partial class SettingsPage : Page
 
         var item = _latestUpdateNotification;
         var downloading = item?.HasProgress == true;
+        UpdateInstallerButton.Content = item switch
+        {
+            { HasProgress: true } => "正在下载…",
+            { DownloadedFile.Length: > 0 } completed when MainViewModel.IsInstaller(completed.DownloadedFile) => "退出并更新",
+            { DownloadedFile.Length: > 0 } => "打开所在文件夹",
+            _ => "下载安装包",
+        };
         UpdateInstallerButton.IsEnabled = !downloading;
         UpdatePackageProgress.Value = item?.ProgressValue ?? 0;
         UpdatePackageProgress.IsIndeterminate = item?.IsProgressIndeterminate == true;
@@ -1939,11 +1947,11 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    private void OnDownloadUpdateInstaller(object sender, RoutedEventArgs e)
+    private void OnUpdateInstallerClicked(object sender, RoutedEventArgs e)
     {
-        if (GetUpdateNotification() is { } item)
+        if (GetUpdateNotification() is { HasProgress: false } item)
         {
-            _ = VM.DownloadUpdateFromSettingsAsync(item);
+            _ = VM.ExecuteNotificationActionAsync(item);
         }
     }
 
