@@ -1,0 +1,52 @@
+{
+  "name": "蔚蓝助手（AzurAssistant）",
+  "game": "蓝色星原：旅谣",
+  "entries": ["AzurAssistant.exe", "AzurAssistant-compat.exe"],
+  "source": "https://github.com/1848639272/AzurAssistant",
+  "checkedOn": "2026-12-11",
+  "mirrorChyanRid": "AzurAssistant",
+  "download": {
+    "repository": "1848639272/AzurAssistant",
+    "assetPatterns": ["AzurAssistant-*-win-x64-setup.exe"]
+  },
+  "commands": [
+    {
+      "id": "daily-exit",
+      "name": "运行默认一条龙，结束后退出",
+      "args": "--run-daily --exit-after-daily",
+      "primary": true,
+      "precondition": "先在助手内配置默认任务组，关闭同一 Windows 会话内已开的助手，并以管理员权限启动。",
+      "monitor": { "kind": "direct" }
+    }
+  ],
+  "manualHint": "指定已保存的任务组：--run-daily --task-group \"任务组名称\" --exit-after-daily。安装器若选择兼容入口，请绑定 AzurAssistant-compat.exe。",
+  "log": {
+    "dirs": ["logs"],
+    "pattern": "AzurAssistant-????-??-??.log",
+    "encoding": "utf8",
+    "followTail": true,
+    "summary": "正式安装包在程序同级 logs 按天写入。任务成败以日志的「最终结果」为准。",
+    "source": "https://github.com/1848639272/AzurAssistant/blob/v1.0.3.1796833194/AzurAssistant/Runtime/DailyLogStore.cs",
+    "confidence": "source"
+  },
+  "logRules": [
+    {
+      "file": "AzurAssistant-????-??-??.log",
+      "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[INFO\\] 自动运行：开始执行已保存的一条龙配置$",
+      "text": "▶ 开始运行一条龙",
+      "kind": "TaskStart"
+    },
+    {
+      "file": "AzurAssistant-????-??-??.log",
+      "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[INFO\\] 最终结果：成功；(?<result>.*)$",
+      "text": "✔ 一条龙成功 · ${result}",
+      "kind": "TaskDone"
+    },
+    {
+      "file": "AzurAssistant-????-??-??.log",
+      "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[ERROR\\] 最终结果：失败；(?<result>.*)$",
+      "text": "✗ 一条龙失败 · ${result}",
+      "kind": "TaskFail"
+    }
+  ]
+}
