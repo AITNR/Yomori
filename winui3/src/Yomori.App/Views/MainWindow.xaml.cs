@@ -1404,11 +1404,9 @@ public sealed partial class MainWindow : Window
     /// <summary>摇动动画。<b>必须是字段</b>：Storyboard 只存局部变量时可能播到一半被回收。</summary>
     private Storyboard? _bellShake;
 
-    private const string NotificationsTag = "notifications";
-    private const int RecentNotificationCount = 5;
     private bool _notifyFlyoutOpen;
 
-    /// <summary>初始化最近通知、摇动动画与未读提醒。</summary>
+    /// <summary>初始化通知列表、摇动动画与未读提醒。</summary>
     private void InitializeNotificationBell()
     {
         _bellShake = BuildBellShake();
@@ -1418,7 +1416,7 @@ public sealed partial class MainWindow : Window
         _bellTimer.IsRepeating = true;
         _bellTimer.Tick += (_, _) =>
         {
-            if (VM.HasUnreadNotifications && !_notifyFlyoutOpen && _currentTag != NotificationsTag)
+            if (VM.HasUnreadNotifications && !_notifyFlyoutOpen)
             {
                 PlayBellShake();
             }
@@ -1479,11 +1477,10 @@ public sealed partial class MainWindow : Window
     private void UpdateNotifyChrome()
     {
         var unread = VM.HasUnreadNotifications;
-        var recent = VM.Notifications.Items.OrderByDescending(item => item.HasProgress)
-            .Take(RecentNotificationCount).ToList();
-        if (!NotifyList.Items.Cast<AppNotification>().SequenceEqual(recent))
+        var items = VM.Notifications.Items.OrderByDescending(item => item.HasProgress).ToList();
+        if (!NotifyList.Items.Cast<AppNotification>().SequenceEqual(items))
         {
-            NotifyList.ItemsSource = recent;
+            NotifyList.ItemsSource = items;
         }
 
         NotifyDot.Visibility = unread ? Visibility.Visible : Visibility.Collapsed;
@@ -1495,7 +1492,7 @@ public sealed partial class MainWindow : Window
             ? $"通知（{VM.Notifications.UnreadCount} 条未读）"
             : "通知");
 
-        if (!unread || _notifyFlyoutOpen || _currentTag == NotificationsTag)
+        if (!unread || _notifyFlyoutOpen)
         {
             _bellShake?.Stop();
             NotifyRotate.Angle = 0;
@@ -1520,12 +1517,6 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnNotifyFlyoutClosed(object? sender, object e) => _notifyFlyoutOpen = false;
-
-    private void OnOpenNotificationsPage(object sender, RoutedEventArgs e)
-    {
-        NotifyFlyout.Hide();
-        NavigateTo(NotificationsTag);
-    }
 
     /// <summary>删除单条通知。点的是"这一条"，所以不弹确认 —— 删错了再等下一次启动检查即可。</summary>
     private void OnDeleteNotificationClicked(object sender, RoutedEventArgs e)
@@ -2908,10 +2899,6 @@ public sealed partial class MainWindow : Window
                 break;
             case "logs":
                 ContentFrame.Navigate(typeof(Views.LogsPage));
-                break;
-            case NotificationsTag:
-                ContentFrame.Navigate(typeof(Views.NotificationsPage));
-                UpdateNotifyChrome();
                 break;
             case MultiViewTag:
                 ContentFrame.Navigate(typeof(Views.RdpMultiViewPage));

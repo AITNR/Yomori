@@ -273,7 +273,7 @@
                         Background="{ThemeResource YomoriGlassChipBrush}"
                         BorderBrush="{ThemeResource YomoriGlassBorderBrush}"
                         BorderThickness="1"
-                        AutomationProperties.Name="最近通知"
+                        AutomationProperties.Name="通知"
                         ToolTipService.ToolTip="通知">
                     <Button.Flyout>
                         <Flyout x:Name="NotifyFlyout" Placement="BottomEdgeAlignedRight"
@@ -282,7 +282,6 @@
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
-                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
                                 <Grid Grid.Row="0" ColumnSpacing="4">
@@ -291,7 +290,7 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="最近通知"
+                                    <TextBlock Grid.Column="0" Text="通知"
                                                FontWeight="SemiBold" VerticalAlignment="Center" />
                                     <HyperlinkButton Grid.Column="1" Content="全部已读"
                                                      Click="OnMarkAllNotificationsRead" />
@@ -335,8 +334,6 @@
                                            Opacity="0.55" FontSize="12"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center" />
-                                <Button Grid.Row="2" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                                        Content="查看全部通知" Click="OnOpenNotificationsPage" />
                             </Grid>
                         </Flyout>
                     </Button.Flyout>
@@ -414,11 +411,6 @@
                 <NavigationViewItem Tag="logs" Content="日志" ToolTipService.ToolTip="运行诊断日志">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE756;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-                <NavigationViewItem Tag="notifications" Content="通知中心" ToolTipService.ToolTip="通知中心">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xEA8F;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 

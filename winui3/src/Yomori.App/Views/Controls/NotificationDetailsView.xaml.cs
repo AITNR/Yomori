@@ -23,7 +23,7 @@ public sealed partial class NotificationDetailsView : UserControl
 
     public NotificationDetailsView() => InitializeComponent();
 
-    internal void SetTracking(bool tracking)
+    private void SetTracking(bool tracking)
     {
         if (_tracking == tracking)
         {
@@ -47,7 +47,7 @@ public sealed partial class NotificationDetailsView : UserControl
         }
     }
 
-    public void ShowNotification(AppNotification? item)
+    private void ShowNotification(AppNotification? item)
     {
         if (ReferenceEquals(_item, item))
         {
