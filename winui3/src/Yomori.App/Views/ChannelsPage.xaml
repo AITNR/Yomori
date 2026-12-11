@@ -168,7 +168,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="系统账户" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip x:Name="AccountHelpTip" Title="目标账户选择" Body="本机通道直接从下拉列表选择已启用的本地账户；远程主机手动输入对方账户名。" />
+                                        <yc:HelpTip x:Name="AccountHelpTip" Title="目标账户选择" Body="本机通道从下拉列表选择账户，主控账户已隐藏。远程主机请手动输入对方的账户名。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                         <ComboBox x:Name="ChannelUserBox" Width="184" PlaceholderText="选择账户"

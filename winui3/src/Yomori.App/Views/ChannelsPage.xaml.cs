@@ -316,11 +316,15 @@ public sealed partial class ChannelsPage : Page
             return CreateMode.None;
         }
 
-        var available = _localUsers.Count == 0
-            ? "本机当前没有可用的 Windows 账户（已禁用、系统内置、以及服务 / 沙箱身份都不算）。"
-            : $"本机可用账户 {_localUsers.Count} 个："
+        var available = _localUserScanCode switch
+        {
+            null => "正在扫描本机账户…",
+            0 when _localUsers.Count == 0 => "本机没有可选的通道账户。",
+            0 => $"本机可用账户 {_localUsers.Count} 个："
               + string.Join("、", _localUsers.Take(6).Select(u => u.Name))
-              + (_localUsers.Count > 6 ? " 等" : "") + "。";
+              + (_localUsers.Count > 6 ? " 等" : "") + "。",
+            _ => _localUserSummary,
+        };
 
         var panel = new StackPanel { Spacing = 10, MinWidth = 380 };
         panel.Children.Add(new TextBlock
@@ -472,7 +476,7 @@ public sealed partial class ChannelsPage : Page
 
     // ---------------- 目标账户选择器 ----------------
 
-    /// <summary>扫描到的本机可用账户（已启用、非系统内置、非纯服务身份）。</summary>
+    /// <summary>适合用作通道目标的本机账户。</summary>
     private List<LocalUserEntry> _localUsers = new();
 
     /// <summary>扫描到的**全部**本机账户。只用于解释"为什么某个账户不在下拉里"，不进下拉。</summary>
@@ -480,6 +484,7 @@ public sealed partial class ChannelsPage : Page
 
     /// <summary>上一轮扫描的一句话概况，供提示行与运行日志使用。</summary>
     private string _localUserSummary = "尚未扫描本机账户。";
+    private int? _localUserScanCode;
 
     /// <summary>正在按模型回填下拉选中项：此时 SelectionChanged 不算用户操作。</summary>
     private bool _syncingUserBox;
@@ -489,19 +494,23 @@ public sealed partial class ChannelsPage : Page
 
     private async Task LoadLocalUsersAsync()
     {
+        LocalUserScan scan;
         try
         {
             // 十几次 netapi32 调用，放后台；回来必须显式切回 UI 线程再碰控件与绑定
-            var scan = await Task.Run(() => LocalUserDirectory.Scan(Environment.MachineName));
-
-            var enqueued = DispatcherQueue.TryEnqueue(() => ApplyLocalUserScan(scan));
-            _ = enqueued;
+            scan = await Task.Run(() => LocalUserDirectory.Scan(Environment.MachineName));
         }
         catch (Exception ex)
         {
             AppPaths.WriteStartupError(ex);
-            VM.AppendLog($"[会话通道] 扫描本机账户出错：{ex.GetType().Name}：{ex.Message}");
+            scan = new LocalUserScan
+            {
+                Code = -1,
+                Error = $"扫描本机账户出错：{ex.GetType().Name}：{ex.Message}",
+            };
         }
+
+        _ = DispatcherQueue.TryEnqueue(() => ApplyLocalUserScan(scan));
     }
 
     private void ApplyLocalUserScan(LocalUserScan scan)
@@ -514,6 +523,7 @@ public sealed partial class ChannelsPage : Page
 
         _localUsers = scan.Usable.ToList();
         _allLocalUsers = scan.All.ToList();
+        _localUserScanCode = scan.Code;
         _localUserSummary = scan.Error.Length > 0 ? scan.Error : scan.Summary;
 
         ApplyLocalUserItems();
@@ -626,16 +636,25 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-        if (_allLocalUsers.Count == 0)
+        if (_localUserScanCode is null)
         {
             ChannelUserHint.Text = "正在扫描本机账户…";
             return;
         }
 
+        if (_localUserScanCode != 0)
+        {
+            ChannelUserHint.Text = $"{_localUserSummary}。请点击刷新重试。";
+            return;
+        }
+
+        var selectionHint = _localUsers.Count == 0
+            ? "本机没有可选的通道账户，可通过「新建」创建 Windows 账户。"
+            : "请从下拉列表选择可用账户。";
         var name = (channel.User ?? string.Empty).Trim();
         if (name.Length == 0)
         {
-            ChannelUserHint.Text = $"还没选账户：从下拉里选一个。{_localUserSummary}";
+            ChannelUserHint.Text = selectionHint;
             return;
         }
 
@@ -644,12 +663,18 @@ public sealed partial class ChannelsPage : Page
         var entry = _allLocalUsers.FirstOrDefault(
             u => string.Equals(u.Name, name, StringComparison.OrdinalIgnoreCase));
 
+        if (entry?.IsCurrentUser == true)
+        {
+            ChannelUserHint.Text = $"当前通道使用的是主控账户「{name}」。{selectionHint}";
+            return;
+        }
+
         if (entry is null || !entry.Usable)
         {
             var why = entry is null
                 ? "本机没有这个账户（可能是域账户，或名字打错了）"
                 : $"它不在可选列表里：{entry.Detail}";
-            ChannelUserHint.Text = $"当前通道填的是「{name}」，但{why}。原值已保留 —— 从下拉里选一个会覆盖它。";
+            ChannelUserHint.Text = $"当前通道填的是「{name}」，但{why}。已保留原账户。{selectionHint}";
             return;
         }
 
@@ -850,6 +875,7 @@ public sealed partial class ChannelsPage : Page
         VM.PersistChannelEdits();
         VM.RefreshChannelReadiness();
         SyncChannelChrome();
+        ApplyLocalUserItems();
     }
 
     private void OnOpenChannelBridgeFolder(object sender, RoutedEventArgs e)

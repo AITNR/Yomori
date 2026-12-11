@@ -56,13 +56,13 @@ public sealed class LocalUserEntry
     /// 能当通道的目标账户用。
     /// </summary>
     /// <remarks>
-    /// 除了「已启用 + 非系统内置」，还要排除**纯服务 / 沙箱身份**：从未登录过、又没有任何远程登录权限
+    /// 候选账户须已启用，并排除系统内置账户、主控账户及**纯服务 / 沙箱身份**：从未登录过、又没有任何远程登录权限
     /// （既不是管理员也不在远程桌面组）的账户，本质是给某个程序当运行身份用的 —— 典型例子是
     /// Codex CLI 在 Windows 上建的 <c>CodexSandboxOffline</c> / <c>CodexSandboxOnline</c>
     /// （见《通道账户选择器》笔记）。它们选进通道也连不上远程桌面，列出来纯属噪音。
-    /// <para>反过来，只要「登录过」或「有远程登录权限」就保留：前者是人类账户，后者是能直接用的账户。</para>
+    /// <para>其余账户已登录过或有远程登录权限时可供选择。</para>
     /// </remarks>
-    public bool Usable => Enabled && !IsBuiltIn && (CanRemoteLogon || HasLoggedOn);
+    public bool Usable => Enabled && !IsBuiltIn && !IsCurrentUser && (CanRemoteLogon || HasLoggedOn);
 
     /// <summary>下拉列表里显示的状态行（一行说清这台机器上它是什么状态）。</summary>
     public string Detail
@@ -157,7 +157,7 @@ public sealed class LocalUserScan
 {
     public IReadOnlyList<LocalUserEntry> All { get; init; } = Array.Empty<LocalUserEntry>();
 
-    /// <summary>能当目标账户用的（已启用、非系统内置）。</summary>
+    /// <summary>符合通道账户选择条件的扫描结果。</summary>
     public IReadOnlyList<LocalUserEntry> Usable { get; init; } = Array.Empty<LocalUserEntry>();
 
     /// <summary>一句话概况，直接用于界面提示与运行日志。</summary>
@@ -312,13 +312,14 @@ public static class LocalUserDirectory
     }
 
     /// <summary>
-    /// 把被隐去的账户按原因归类说清楚（按「已禁用 → 系统内置 → 服务/沙箱身份」的优先级各算一次）。
+    /// 按「已禁用 → 系统内置 → 主控账户 → 服务/沙箱身份」的优先级为每个排除项计数。
     /// 只用于概况文案，不参与可用性判定。
     /// </summary>
     private static string DescribeExclusions(IReadOnlyList<LocalUserEntry> all)
     {
         var disabled = 0;
         var builtIn = 0;
+        var current = 0;
         var service = 0;
 
         foreach (var entry in all)
@@ -336,13 +337,17 @@ public static class LocalUserDirectory
             {
                 builtIn++;
             }
+            else if (entry.IsCurrentUser)
+            {
+                current++;
+            }
             else
             {
                 service++;
             }
         }
 
-        var parts = new List<string>(3);
+        var parts = new List<string>(4);
         if (disabled > 0)
         {
             parts.Add($"已禁用 {disabled}");
@@ -351,6 +356,11 @@ public static class LocalUserDirectory
         if (builtIn > 0)
         {
             parts.Add($"系统内置 {builtIn}");
+        }
+
+        if (current > 0)
+        {
+            parts.Add($"主控账户 {current}");
         }
 
         if (service > 0)
