@@ -21,7 +21,7 @@ _✨ 二游脚本统合管理器 ✨_
 
 **会话隔离 · 多路并行 · 远程桌面内嵌**
 
-[Mirror 酱下载](https://mirrorchyan.com/zh/projects?rid=Yomori&source=maaend-release) | [下载最新版](https://github.com/AITNR/Yomori/releases/latest) | [快速上手](#快速上手) | [构建说明](winui3/README.md)
+[官网](https://aitnr.github.io/Yomori/) | [Mirror 酱下载](https://mirrorchyan.com/zh/projects?rid=Yomori&source=maaend-release) | [下载最新版](https://github.com/AITNR/Yomori/releases/latest) | [快速上手](#快速上手) | [构建说明](winui3/README.md)
 
 </div>
 
