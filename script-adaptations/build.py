@@ -1,9 +1,12 @@
 """Validate individual script adaptations and assemble the client payload."""
 
 import argparse
+import base64
 import json
 import re
+import struct
 import sys
+import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -227,9 +230,63 @@ def collect(rev, min_app_version):
             "frontends": frontends, "projects": list(projects.values()), "logsByEntry": fallback}, frontend_ids
 
 
+def validate_icon(png, location):
+    require(45 <= len(png) <= 32 * 1024 and png[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+            location, "需要 32 KiB 以内的 PNG")
+    width, height, depth, channels, compression, filtering, interlace = struct.unpack_from(">IIBBBBB", png, 16)
+    require(32 <= width <= 128 and height == width and depth == 8 and channels in (2, 6)
+            and (compression, filtering, interlace) == (0, 0, 0), location,
+            "需要边长 32 至 128 的 8 位 RGB/RGBA 正方形 PNG，关闭隔行扫描")
+    compressed = bytearray()
+    offset = 8
+    while len(png) - offset >= 12:
+        length, kind = struct.unpack_from(">I4s", png, offset)
+        end = offset + 8 + length
+        require(end + 4 <= len(png), location, "PNG 数据截断")
+        checksum = struct.unpack_from(">I", png, end)[0]
+        require(zlib.crc32(png[offset + 4:end]) == checksum, location, "PNG 校验和无效")
+        if kind == b"IDAT":
+            compressed.extend(png[offset + 8:end])
+        offset = end + 4
+        if kind == b"IEND":
+            require(offset == len(png) and length == 0, location, "PNG 结束块无效")
+            stride = 1 + width * (4 if channels == 6 else 3)
+            decoder = zlib.decompressobj()
+            try:
+                pixels = decoder.decompress(compressed, stride * height + 1)
+            except zlib.error as error:
+                raise ValueError(f"{location}: PNG 像素无法解码") from error
+            require(decoder.eof and not decoder.unused_data and len(pixels) == stride * height
+                    and all(value <= 4 for value in pixels[::stride]), location, "PNG 像素数据无效")
+            return
+    raise ValueError(f"{location}: PNG 缺少结束块")
+
+
+def collect_icons(payload):
+    directory = ROOT / "icons"
+    index = directory / "SOURCES.md"
+    sources = index.read_text(encoding="utf-8")
+    expected = {project["id"] for project in payload["projects"]}
+    icons = {}
+    for path in sorted(directory.glob("*.png")):
+        require(path.stem in expected, path, "图标需要对应项目 JSON")
+        require(f"| `{path.stem}` |" in sources, path, "请在 icons/SOURCES.md 登记图标出处")
+        png = path.read_bytes()
+        validate_icon(png, path)
+        icons[path.stem] = base64.b64encode(png).decode("ascii")
+    return {"schema": 1, "rev": payload["rev"], "icons": icons}
+
+
+def serialize(payload):
+    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    require(len(data) < MAX_PACKAGE_BYTES - 1024, "payload", "适配包超过 1 MiB")
+    return data
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--icons-output", type=Path)
     parser.add_argument("--rev", type=int, default=3)
     parser.add_argument("--min-app-version", default="0.0.0")
     parser.add_argument("--show", nargs="*", default=[])
@@ -237,11 +294,15 @@ def main():
     require(0 < args.rev <= 2147483647, "rev", "超出版本号范围")
     require(re.fullmatch(r"\d+\.\d+\.\d+", args.min_app_version), "minAppVersion", "需要三段版本号")
     payload, frontends = collect(args.rev, args.min_app_version)
-    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    require(len(data) < MAX_PACKAGE_BYTES - 1024, "payload", "适配包超过 1 MiB")
+    data = serialize(payload)
+    icon_payload = collect_icons(payload)
+    icons = serialize(icon_payload)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(data)
+    if args.icons_output:
+        args.icons_output.parent.mkdir(parents=True, exist_ok=True)
+        args.icons_output.write_bytes(icons)
     for project in payload["projects"]:
         if project["id"] not in args.show and "*" not in args.show:
             continue
@@ -253,6 +314,7 @@ def main():
         print(f"  - 启动预设 {' / '.join(dict.fromkeys(modes)) or '手填'}")
         print(f"  - 日志 {' / '.join(effective.get('dirs', []))} · {effective.get('pattern', '—')}")
     print(f"校验通过 · {len(payload['projects'])} 个项目 · {len(payload['frontends'])} 个公共前端")
+    print(f"图标校验通过 · {len(icon_payload['icons'])} 张")
 
 
 if __name__ == "__main__":

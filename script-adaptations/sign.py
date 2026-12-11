@@ -11,13 +11,14 @@ from pathlib import Path
 
 
 CONTEXT = b"Yomori script adaptation payload v1\n"
+ICON_CONTEXT = b"Yomori script adaptation icons v1\n"
 
 
 def openssl(*args, data=None):
     return subprocess.run(["openssl", *args], input=data, stdout=subprocess.PIPE, check=True).stdout
 
 
-def sign(payload, private_key, expected_public_key):
+def sign(payload, private_key, expected_public_key, context=CONTEXT):
     with tempfile.TemporaryDirectory(prefix="yomori-adaptation-sign-") as directory:
         folder = Path(directory)
         private = folder / "private.pem"
@@ -27,7 +28,7 @@ def sign(payload, private_key, expected_public_key):
         if public != expected_public_key:
             raise ValueError("签名私钥与客户端公钥不匹配")
 
-        signed_bytes = CONTEXT + payload
+        signed_bytes = context + payload
         signature = openssl("dgst", "-sha256", "-sign", str(private), data=signed_bytes)
         public_file = folder / "public.pem"
         signature_file = folder / "signature.der"
@@ -45,6 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("payload", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--icons", action="store_true")
     args = parser.parse_args()
     payload = args.payload.read_bytes().strip(b" \t\r\n")
     if not isinstance(json.loads(payload), dict):
@@ -52,7 +54,7 @@ def main():
 
     key = os.environ["YOMORI_ADAPTATION_SIGNING_KEY"].encode("utf-8")
     public = base64.b64decode(os.environ["YOMORI_ADAPTATION_PUBLIC_KEY"].strip(), validate=True)
-    package = sign(payload, key, public)
+    package = sign(payload, key, public, ICON_CONTEXT if args.icons else CONTEXT)
     if len(package) > 1024 * 1024:
         raise ValueError("签名适配包超过 1 MiB")
     args.output.write_bytes(package)

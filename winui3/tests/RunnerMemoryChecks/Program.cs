@@ -3,9 +3,9 @@ using System.Reflection;
 using Yomori.Models;
 using Yomori.Services;
 
-if (args is ["--adaptations", var payload])
+if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
-    ScriptAdaptationChecks.ValidatePayload(payload);
+    ScriptAdaptationChecks.ValidatePayload(args[1], args.Length == 3 ? args[2] : null);
     return 0;
 }
 

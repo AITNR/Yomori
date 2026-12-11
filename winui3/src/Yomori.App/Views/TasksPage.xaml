@@ -81,7 +81,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <yc:ScriptProjectIcon Grid.RowSpan="2" Width="36" Height="36" VerticalAlignment="Center" Source="{x:Bind Icon}" />
+                    <yc:ScriptProjectIcon Grid.RowSpan="2" Width="36" Height="36" VerticalAlignment="Center" ProjectId="{x:Bind Project.Id}" />
                     <TextBlock Grid.Column="1" Text="{x:Bind Name}" VerticalAlignment="Center"
                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                     <ItemsControl Grid.Column="2" VerticalAlignment="Center" ItemsSource="{x:Bind Badges}">
@@ -450,7 +450,9 @@
                                             </Grid.ColumnDefinitions>
                                             <yc:ScriptProjectIcon Width="26" Height="26" VerticalAlignment="Center"
                                                                   Visibility="{x:Bind helpers:XamlHelpers.ToVisibility(IsScriptTask), Mode=OneWay}"
-                                                                  Source="{x:Bind yc:ScriptProjectIcons.ForQueue(ScriptProjectId, Name, ScriptPath), Mode=OneWay}" />
+                                                                  ProjectId="{x:Bind ScriptProjectId, Mode=OneWay}"
+                                                                  TaskName="{x:Bind Name, Mode=OneWay}"
+                                                                  ScriptPath="{x:Bind ScriptPath, Mode=OneWay}" />
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                                 <Grid ColumnSpacing="6">
                                                     <Grid.ColumnDefinitions>

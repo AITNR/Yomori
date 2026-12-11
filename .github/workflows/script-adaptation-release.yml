@@ -35,10 +35,11 @@ jobs:
           MIN_APP_VERSION: ${{ inputs.min_app_version }}
         run: |
           $payload = Join-Path $env:RUNNER_TEMP 'script-adaptation-payload.json'
+          $icons = Join-Path $env:RUNNER_TEMP 'script-adaptation-icons-payload.json'
           $revision = (Get-Content winui3/src/Yomori.App/Presets/launch_presets.json -Raw | ConvertFrom-Json).rev + 1
-          python script-adaptations/build.py --rev $revision --min-app-version $env:MIN_APP_VERSION --output $payload
+          python script-adaptations/build.py --rev $revision --min-app-version $env:MIN_APP_VERSION --output $payload --icons-output $icons
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   publish:
@@ -50,6 +51,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: script-adaptations-v1
       ASSET: script-adaptations.json
+      ICON_ASSET: script-adaptation-icons.json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,18 +74,24 @@ jobs:
           baseline="$(jq -er '.rev' winui3/src/Yomori.App/Presets/launch_presets.json)"
           previous="$baseline"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > "$dir/release.json"; then
-            if jq -e --arg name "$ASSET" '.assets | any(.name == $name)' "$dir/release.json" >/dev/null; then
-              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output "$dir/previous.json"
-              previous="$(jq -er '.payload.rev | select(type == "number" and floor == . and . > 0)' "$dir/previous.json")"
-            fi
+            for asset in "$ASSET" "$ICON_ASSET"; do
+              if jq -e --arg name "$asset" '.assets | any(.name == $name)' "$dir/release.json" >/dev/null; then
+                gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output "$dir/previous-$asset"
+                published="$(jq -er '.payload.rev | select(type == "number" and floor == . and . > 0 and . <= 2147483647)' "$dir/previous-$asset")"
+                if (( published > previous )); then previous="$published"; fi
+              fi
+            done
             echo 'exists=true' >> "$GITHUB_OUTPUT"
           fi
           rev=$((baseline + GITHUB_RUN_NUMBER))
           if (( rev <= previous )); then rev=$((previous + 1)); fi
-          python script-adaptations/build.py --rev "$rev" --min-app-version "$MIN_APP_VERSION" --output "$dir/payload.json"
+          python script-adaptations/build.py --rev "$rev" --min-app-version "$MIN_APP_VERSION" --output "$dir/payload.json" --icons-output "$dir/icons-payload.json"
           python script-adaptations/sign.py "$dir/payload.json" "$dir/$ASSET"
+          python script-adaptations/sign.py "$dir/icons-payload.json" "$dir/$ICON_ASSET" --icons
           hash="$(sha256sum "$dir/$ASSET" | cut -d ' ' -f 1)"
-          printf '{"rev":%s,"sha":"%s","runId":"%s","sha256":"%s"}\n' "$rev" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$hash" > "$dir/identity.json"
+          icon_hash="$(sha256sum "$dir/$ICON_ASSET" | cut -d ' ' -f 1)"
+          printf '{"rev":%s,"sha":"%s","runId":"%s","sha256":"%s","iconsSha256":"%s"}\n' \
+            "$rev" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$hash" "$icon_hash" > "$dir/identity.json"
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
@@ -91,6 +99,7 @@ jobs:
           name: script-adaptations-v${{ steps.bundle.outputs.rev }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/script-adaptations/script-adaptations.json
+            ${{ runner.temp }}/script-adaptations/script-adaptation-icons.json
             ${{ runner.temp }}/script-adaptations/identity.json
           if-no-files-found: error
 
@@ -104,15 +113,17 @@ jobs:
           printf '适配版本 %s\n\n提交 %s\n\n[运行记录](%s/%s/actions/runs/%s)\n' \
             "$REV" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$dir/notes.md"
           if [[ "$EXISTS" == true ]]; then
-            gh release upload "$TAG" "$dir/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" "$dir/$ICON_ASSET" "$dir/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "脚本适配数据 · v$REV" --notes-file "$dir/notes.md" --prerelease
           else
-            gh release create "$TAG" "$dir/$ASSET" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            gh release create "$TAG" "$dir/$ASSET" "$dir/$ICON_ASSET" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "脚本适配数据 · v$REV" --notes-file "$dir/notes.md" --prerelease
           fi
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --retry 3 --retry-all-errors --max-time 30 \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --output "$dir/readback.json"
-          cmp "$dir/$ASSET" "$dir/readback.json"
+          for asset in "$ASSET" "$ICON_ASSET"; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 3 --retry-all-errors --max-time 30 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              --output "$dir/readback-$asset"
+            cmp "$dir/$asset" "$dir/readback-$asset"
+          done
           cat "$dir/identity.json" >> "$GITHUB_STEP_SUMMARY"

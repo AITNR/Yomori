@@ -22,6 +22,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\ScriptInstalledVersion.cs" Link="Production\Services\ScriptInstalledVersion.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageService.cs" Link="Production\Services\ScriptPackageService.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptAdaptationPackage.cs" Link="Production\Services\ScriptAdaptationPackage.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptAdaptationIconPackage.cs" Link="Production\Services\ScriptAdaptationIconPackage.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LogDisplayRule.cs" Link="Production\Models\LogDisplayRule.cs" />
     <EmbeddedResource Include="..\..\src\Yomori.App\Presets\launch_presets.json" LogicalName="Yomori.Presets.launch_presets.json" />
     <None Include="..\..\src\Yomori.App\Presets\launch_presets.json" Link="launch_presets.json" CopyToOutputDirectory="PreserveNewest" />

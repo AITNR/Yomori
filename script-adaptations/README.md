@@ -43,6 +43,8 @@
 
 ## 我怎么验证
 
+要提供项目图标，在 `icons/` 上传与项目 ID 同名的 PNG，并在[来源表](icons/SOURCES.md)添加一行。使用边长 32 至 128 像素的正方形 RGB 或 RGBA 图像，8 位、非隔行扫描，单张最多 32 KiB。例如蔚蓝助手使用 `icons/azurassistant.png`。更新现有图标时沿用文件名。
+
 发起 PR，在说明中写明脚本版本、具体改动和验证依据。比如贴上官方文档链接，或说明实际日志位于 `debug/maafw.log`。修改面板规则时，在 `samples/` 添加几行脱敏日志和预期显示。把示例的 `exampleRule` 去掉即可测试同一 PR 里项目文件的规则。`expected` 为 `null` 时预期沿用原有显示。[MaaEnd 回放样例](samples/maaend-task-start.json)
 
 到 PR 的「校验脚本适配」检查结果里查看错误字段、推荐值和样例回放。维护者在合并后发布，版本号和签名由工作流生成。
@@ -57,5 +59,7 @@ openssl pkey -in adaptation-signing.pem -pubout -outform DER | openssl base64 -A
 ```
 
 从 `main` 手动运行「发布脚本适配包」。成功后检查工作流记录的适配版本、SHA 和回读结果，客户端可以在「设置 → 版本更新」手动检查。修复已发布的错误配置时，先把适配源文件恢复为所需内容，再发布一个更高版本。
+
+工作流把项目配置和图标分别签名，发布 `script-adaptations.json` 和 `script-adaptation-icons.json`。支持图标更新的客户端同时检查两份文件，图标可随适配更新即时显示。旧版客户端继续读取项目配置。
 
 准备更新客户端的离线基线时，用 `python script-adaptations/build.py --rev <适配版本> --output winui3/src/Yomori.App/Presets/launch_presets.json` 从对应的已发布数据重新生成。客户端版本构建和需要编译的验证在 GitHub Actions 中运行。

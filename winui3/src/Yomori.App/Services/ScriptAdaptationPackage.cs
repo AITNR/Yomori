@@ -25,7 +25,21 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
     {
         Require(bytes.Length is > 0 and <= MaxBytes, "适配包大小无效。");
         using var envelope = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 24 });
-        var root = envelope.RootElement;
+        var payload = VerifyPayload(envelope.RootElement, publicKey, SignatureContext);
+        ValidateJson(payload);
+        var library = payload.Deserialize<LaunchPresetLibrary>(Options) ?? throw new InvalidDataException("适配包没有项目数据。");
+        var version = new Version(appVersion.Major, appVersion.Minor, Math.Max(0, appVersion.Build));
+        Require(library.Schema == 1 && library.Rev > 0 && library.Rev >= baseline.Rev && Version.TryParse(library.MinAppVersion, out var minimum)
+            && minimum <= version, "适配包版本与当前程序不兼容。");
+        ValidateLibrary(library, baseline);
+        return new ScriptAdaptationPackage(library, HashPayload(payload));
+    }
+
+    internal static string HashPayload(JsonElement payload) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload.GetRawText())));
+
+    internal static JsonElement VerifyPayload(JsonElement root, byte[] publicKey, string context)
+    {
         Require(root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == 3,
             "适配包外层结构无效。");
         var keyId = Convert.ToHexString(SHA256.HashData(publicKey))[..16].ToLowerInvariant();
@@ -37,17 +51,11 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
         using var key = ECDsa.Create();
         key.ImportSubjectPublicKeyInfo(publicKey, out var consumed);
         Require(consumed == publicKey.Length && key.KeySize == 256, "适配公钥无效。");
-        var signed = Encoding.UTF8.GetBytes(SignatureContext + payload.GetRawText());
+        var signed = Encoding.UTF8.GetBytes(context + payload.GetRawText());
         Require(key.VerifyData(signed, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence),
             "适配包签名校验失败。");
 
-        ValidateJson(payload);
-        var library = payload.Deserialize<LaunchPresetLibrary>(Options) ?? throw new InvalidDataException("适配包没有项目数据。");
-        var version = new Version(appVersion.Major, appVersion.Minor, Math.Max(0, appVersion.Build));
-        Require(library.Schema == 1 && library.Rev > 0 && library.Rev >= baseline.Rev && Version.TryParse(library.MinAppVersion, out var minimum)
-            && minimum <= version, "适配包版本与当前程序不兼容。");
-        ValidateLibrary(library, baseline);
-        return new ScriptAdaptationPackage(library, Convert.ToHexString(SHA256.HashData(signed)));
+        return payload;
     }
 
     private static void ValidateJson(JsonElement element)

@@ -58,7 +58,7 @@ jobs:
               only_adaptations=true
               for path in "${files[@]}"; do
                 case "$path" in
-                  script-adaptations/projects/*.json|script-adaptations/frontends.json|script-adaptations/logs-by-entry.json|script-adaptations/samples/*.json|script-adaptations/*.md) ;;
+                  script-adaptations/projects/*.json|script-adaptations/frontends.json|script-adaptations/logs-by-entry.json|script-adaptations/samples/*.json|script-adaptations/icons/*.png|script-adaptations/icons/SOURCES.md|script-adaptations/*.md) ;;
                   *) only_adaptations=false ;;
                 esac
               done
@@ -71,12 +71,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: 校验配置和客户端日志规则
+      - name: 校验配置、客户端日志规则和图标
         shell: pwsh
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           $payload = Join-Path $env:RUNNER_TEMP 'script-adaptation-payload.json'
+          $icons = Join-Path $env:RUNNER_TEMP 'script-adaptation-icons-payload.json'
           $projects = @()
           if ($env:BASE -and $env:BASE -notmatch '^0+$') {
             $paths = @(git diff --name-only $env:BASE HEAD -- 'script-adaptations/')
@@ -87,9 +88,9 @@ jobs:
             }
           }
           $revision = (Get-Content winui3/src/Yomori.App/Presets/launch_presets.json -Raw | ConvertFrom-Json).rev + 1
-          python script-adaptations/build.py --rev $revision --output $payload --show @projects | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          python script-adaptations/build.py --rev $revision --output $payload --icons-output $icons --show @projects | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build:

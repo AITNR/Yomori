@@ -9,13 +9,57 @@ internal static class ScriptAdaptationChecks
 {
     private static readonly Version TestVersion = new(2, 6, 0);
 
-    internal static void ValidatePayload(string path)
+    internal static void ValidatePayload(string path, string? iconPath = null)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var payload = File.ReadAllText(path).Trim();
         var library = Read(Sign(key, payload), key, new Version(int.MaxValue, 0, 0)).Library;
         ReplaySamples(library);
         Console.WriteLine($"PASS client adaptation decoder: {library.Projects.Count} projects, revision {library.Rev}");
+        if (iconPath is not null) ValidateIcons(key, iconPath, library);
+    }
+
+    private static void ValidateIcons(ECDsa key, string path, LaunchPresetLibrary library)
+    {
+        const string context = ScriptAdaptationIconPackage.SignatureContext;
+        var publicKey = key.ExportSubjectPublicKeyInfo();
+        var payload = File.ReadAllText(path).Trim();
+        var signed = Sign(key, payload, context);
+        var package = ScriptAdaptationIconPackage.Read(signed, publicKey);
+        Same("Icon revision", library.Rev, package.Revision);
+        Reject(() => ScriptAdaptationIconPackage.Read(Sign(key, payload), publicKey));
+        Reject(() => Read(signed, key));
+        var unsignedChange = JsonNode.Parse(payload)!.AsObject();
+        unsignedChange["rev"] = package.Revision == 1 ? 2 : 1;
+        var tampered = Encoding.UTF8.GetString(signed).Replace(payload, unsignedChange.ToJsonString(), StringComparison.Ordinal);
+        Reject(() => ScriptAdaptationIconPackage.Read(Encoding.UTF8.GetBytes(tampered), publicKey));
+
+        foreach (var (id, png) in package.Icons)
+        {
+            Same("Icon belongs to project", true, library.Projects.Any(project => project.Id == id));
+            Same("Icon matches source", true, png.SequenceEqual(File.ReadAllBytes(Path.Combine("script-adaptations", "icons", id + ".png"))));
+        }
+        if (package.Icons.Values.FirstOrDefault() is { } sample)
+        {
+            var wrongSize = sample.ToArray();
+            wrongSize[19] = 1;
+            RejectImage("fixture", wrongSize);
+            RejectImage("fixture", sample[..^1]);
+            RejectImage("fixture", new byte[ScriptAdaptationIconPackage.MaxIconBytes + 1]);
+            RejectImage("../fixture", sample);
+        }
+        Console.WriteLine($"PASS client icon decoder: {package.Icons.Count} icons, revision {package.Revision}");
+
+        void RejectImage(string id, byte[] png)
+        {
+            var invalid = JsonSerializer.Serialize(new
+            {
+                schema = 1,
+                rev = package.Revision,
+                icons = new Dictionary<string, byte[]> { [id] = png },
+            });
+            Reject(() => ScriptAdaptationIconPackage.Read(Sign(key, invalid, context), publicKey));
+        }
     }
 
     internal static Task Run()
@@ -128,10 +172,10 @@ internal static class ScriptAdaptationChecks
     private static ScriptAdaptationPackage Read(byte[] bytes, ECDsa key, Version? appVersion = null) =>
         ScriptAdaptationPackage.Read(bytes, key.ExportSubjectPublicKeyInfo(), appVersion ?? TestVersion, LaunchPresetStore.Baseline);
 
-    private static byte[] Sign(ECDsa key, string payload)
+    private static byte[] Sign(ECDsa key, string payload, string context = ScriptAdaptationPackage.SignatureContext)
     {
         var id = Convert.ToHexString(SHA256.HashData(key.ExportSubjectPublicKeyInfo()))[..16].ToLowerInvariant();
-        var signature = key.SignData(Encoding.UTF8.GetBytes(ScriptAdaptationPackage.SignatureContext + payload),
+        var signature = key.SignData(Encoding.UTF8.GetBytes(context + payload),
             HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
         return Encoding.UTF8.GetBytes($$"""{"keyId":"{{id}}","signature":"{{Convert.ToBase64String(signature)}}","payload":{{payload}}}""");
     }

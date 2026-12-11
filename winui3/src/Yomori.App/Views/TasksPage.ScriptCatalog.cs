@@ -12,13 +12,12 @@ using Microsoft.UI.Xaml.Media;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
-using Yomori.Views.Controls;
 
 namespace Yomori.Views;
 
 public sealed record ScriptCatalogBadge(string Label, string Description, Brush Color);
 
-public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ScriptCatalogBadge[] Badges, ImageSource? Icon)
+public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ScriptCatalogBadge[] Badges)
 {
     public string Name => Project.Name;
     public string Compatibility { get; } = string.Join(" · ", Badges.Select(badge => badge.Description));
@@ -89,8 +88,7 @@ public sealed partial class TasksPage
         var catalog = library.Projects.OrderBy(project => project.Game)
             .ThenBy(project => project.Name)
             .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(library, project)}",
-                ScriptCompatibilityBadges(library, project, remote, success, warning, danger),
-                ScriptProjectIcons.ForProject(project.Id))).ToArray();
+                ScriptCompatibilityBadges(library, project, remote, success, warning, danger))).ToArray();
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
         var list = new GridView

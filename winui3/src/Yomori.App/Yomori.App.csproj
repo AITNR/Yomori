@@ -57,6 +57,8 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
+    <None Include="..\..\..\script-adaptations\icons\azurassistant.png" Link="Assets\ScriptIcons\azurassistant.png"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- 第三方组件清单（「设置 → 关于 → 开源许可」的数据源）。
