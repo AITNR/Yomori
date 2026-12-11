@@ -41,9 +41,15 @@
 
 `kind` 可用 `Notice`、`Node`、`TaskStart`、`TaskDone`、`TaskFail` 或 `Warn`，省略时用 `Notice`。规则按填写顺序试匹配，命中后只改那条日志的面板显示。正则采用 .NET 非回溯语法。远程通道按保存的单个日志文件模式确定匹配范围，建议让 `file` 与该项目的 `log.pattern` 一致。现有专用解析器负责多行合并和状态跟踪。
 
-## 我怎么验证
+## 我想提交或更换脚本图标
 
-要提供项目图标，在 `icons/` 上传与项目 ID 同名的 PNG，并在[来源表](icons/SOURCES.md)添加一行。使用边长 32 至 128 像素的正方形 RGB 或 RGBA 图像，8 位、非隔行扫描，单张最多 32 KiB。例如蔚蓝助手使用 `icons/azurassistant.png`。更新现有图标时沿用文件名。
+1. 在 [`projects/`](projects/) 找到项目 JSON。用它的文件名作为图标名，把 `.json` 改成 `.png`。例如 [`projects/azurassistant.json`](projects/azurassistant.json) 对应 [`icons/azurassistant.png`](icons/azurassistant.png)。新项目可以在同一个 PR 里提交 JSON 和图标。
+2. 把图标导出为正方形 PNG，边长 32 至 128 像素，文件不超过 32 KiB。使用每通道 8 位的 RGB 或 RGBA，关闭隔行扫描。如果需要透明背景，使用 RGBA。
+3. 在 GitHub 上 Fork 本仓库，在自己的分支里打开 [`script-adaptations/icons/`](icons/)，选择 **Add file → Upload files** 上传 PNG。更换已有图标时沿用原文件名。
+4. 在同一分支编辑 [`icons/SOURCES.md`](icons/SOURCES.md)，为项目新增或更新一行。上游提供图标时链接到原图文件。自己绘制时注明作者和授权方式。可参考[蔚蓝助手的来源记录](icons/SOURCES.md#社区脚本图标来源)。
+5. 向 `AITNR/Yomori` 的 `main` 发起 PR，把 PNG 和来源表一并提交。在 PR 里贴一张预览，并查看「校验脚本适配」的结果。仅提交图标时可以沿用现有项目 JSON。维护者合并并发布适配包后，支持图标热更新的客户端可在「设置 → 版本更新」检查脚本适配。
+
+## 我怎么验证
 
 发起 PR，在说明中写明脚本版本、具体改动和验证依据。比如贴上官方文档链接，或说明实际日志位于 `debug/maafw.log`。修改面板规则时，在 `samples/` 添加几行脱敏日志和预期显示。把示例的 `exampleRule` 去掉即可测试同一 PR 里项目文件的规则。`expected` 为 `null` 时预期沿用原有显示。[MaaEnd 回放样例](samples/maaend-task-start.json)
 
