@@ -101,15 +101,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Yomori WinUI 3 版 v$VER")
-
           if [ -n "$NOTES" ]; then
             printf '%s\n' "$NOTES" > notes.md
-            args+=(--notes-file notes.md)
           else
             # 让 GitHub 按 PR / 提交自动生成变更列表
-            args+=(--generate-notes)
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f "tag_name=v$VER" \
+              -f "target_commitish=$GITHUB_SHA" \
+              --jq '.body' > notes.md
           fi
+
+          cat >> notes.md <<'EOF'
+
+          - [Mirror 酱下载 Yomori](https://mirrorchyan.com/zh/projects?rid=Yomori&source=Yomori_github_release)
+          - [Mirror 酱使用指南](https://mirrorchyan.com/zh/get-start?source=Yomori_github_release)
+          EOF
+
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Yomori WinUI 3 版 v$VER" --notes-file notes.md)
 
           if [ "$DRAFT" = "true" ]; then
             args+=(--draft)

@@ -207,6 +207,9 @@ jobs:
 
           > 只想要最新版？看 \`test-build\` 标签（跟着 main 的最新提交滚动）。
           > 正式版请等 \`正式版发布\` 工作流手动发。
+
+          - [Mirror 酱下载 Yomori](https://mirrorchyan.com/zh/projects?rid=Yomori&source=Yomori_github_release)
+          - [Mirror 酱使用指南](https://mirrorchyan.com/zh/get-start?source=Yomori_github_release)
           EOF
 
           # 安装版可能没编出来（那时 $SETUP 为空）—— 空着别传，否则 gh 会把 dist/ 目录当资产
@@ -316,6 +319,9 @@ jobs:
           只用来抢先试新功能，别拿它跑重要的一轮任务。
 
           > 需要正式版请等 \`正式版发布\` 工作流手动发。
+
+          - [Mirror 酱下载 Yomori](https://mirrorchyan.com/zh/projects?rid=Yomori&source=Yomori_github_release)
+          - [Mirror 酱使用指南](https://mirrorchyan.com/zh/get-start?source=Yomori_github_release)
           EOF
 
           assets=("dist/$ZIP")
