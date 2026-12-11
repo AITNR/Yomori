@@ -185,17 +185,22 @@ public sealed partial class NotificationDetailsView : UserControl
 
     private void RefreshActions()
     {
-        var inProgress = _item?.HasProgress == true;
-        var caption = GetActionCaption(_item);
+        var item = _item;
+        var inProgress = item?.HasProgress == true;
+        var downloadComplete = !inProgress && item is { DownloadedFile.Length: > 0 };
+        var caption = GetActionCaption(item);
         ActionButton.Content = inProgress ? "正在下载…" : caption;
-        ActionButton.Visibility = caption.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ActionButton.Visibility = inProgress || caption.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         ActionButton.IsEnabled = !inProgress;
-        ReleasePageButton.Visibility = _item?.Update is { PageUrl.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
-        DownloadProgress.Value = _item?.ProgressValue ?? 0;
-        DownloadProgress.IsIndeterminate = _item?.IsProgressIndeterminate == true;
-        DownloadProgress.Visibility = inProgress ? Visibility.Visible : Visibility.Collapsed;
-        StatusText.Text = _item?.DownloadStatus ?? string.Empty;
+        ReleasePageButton.Visibility = item?.Update is { PageUrl.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+
+        DownloadProgress.Value = downloadComplete ? 100 : item?.ProgressValue ?? 0;
+        DownloadProgress.IsIndeterminate = item?.IsProgressIndeterminate == true;
+        ProgressTrack.Visibility = inProgress || downloadComplete ? Visibility.Visible : Visibility.Collapsed;
+        StatusText.Text = downloadComplete ? $"100% · {item!.DownloadStatus}" : item?.DownloadStatus ?? string.Empty;
         StatusText.Visibility = StatusText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        DownloadFeedback.Visibility = inProgress || downloadComplete || StatusText.Text.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
         ToolTipService.SetToolTip(StatusText, StatusText.Text.Length > 0 ? StatusText.Text : null);
     }
 

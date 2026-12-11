@@ -16,6 +16,19 @@
                        AutomationProperties.HeadingLevel="Level2" />
             <TextBlock x:Name="Metadata" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
                        TextWrapping="Wrap" />
+            <Border x:Name="DownloadFeedback" Visibility="Collapsed" Margin="0,5,0,0"
+                    Padding="12,10" CornerRadius="8" Background="{ThemeResource YomoriSurface2Brush}">
+                <StackPanel Spacing="8">
+                    <TextBlock x:Name="StatusText" TextWrapping="Wrap" MaxLines="2"
+                               TextTrimming="CharacterEllipsis" FontWeight="SemiBold"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <Border x:Name="ProgressTrack" Visibility="Collapsed" CornerRadius="3"
+                            Background="{ThemeResource YomoriSemanticBorderBrush}">
+                        <ProgressBar x:Name="DownloadProgress" Maximum="100" MinHeight="6"
+                                     AutomationProperties.Name="下载进度" />
+                    </Border>
+                </StackPanel>
+            </Border>
         </StackPanel>
 
         <ScrollViewer x:Name="BodyScroll" Grid.Row="1" Padding="0,2,12,8"
@@ -26,18 +39,11 @@
                        IsTextSelectionEnabled="True" />
         </ScrollViewer>
 
-        <StackPanel Grid.Row="2" Spacing="8">
-            <TextBlock x:Name="StatusText" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
-                       TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"
-                       AutomationProperties.LiveSetting="Polite" />
-            <ProgressBar x:Name="DownloadProgress" Maximum="100" Visibility="Collapsed"
-                         AutomationProperties.Name="下载进度" />
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="ActionButton" Style="{StaticResource AccentButtonStyle}"
-                        Click="OnActionClicked" Visibility="Collapsed" />
-                <Button x:Name="ReleasePageButton" Content="打开发布页"
-                        Click="OnReleasePageClicked" Visibility="Collapsed" />
-            </StackPanel>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
+            <Button x:Name="ActionButton" Style="{StaticResource AccentButtonStyle}"
+                    Click="OnActionClicked" Visibility="Collapsed" />
+            <Button x:Name="ReleasePageButton" Content="打开发布页"
+                    Click="OnReleasePageClicked" Visibility="Collapsed" />
         </StackPanel>
     </Grid>
 </UserControl>
