@@ -85,19 +85,42 @@ public sealed partial class TasksPage
         var warning = (Brush)theme["YomoriWarningBrush"];
         var danger = (Brush)theme["YomoriDangerSemanticBrush"];
         var library = LaunchPresetStore.Library;
-        var catalog = library.Projects.OrderBy(project => project.Game)
+        ScriptCatalogItem[] BuildCatalog(LaunchPresetLibrary snapshot) => snapshot.Projects.OrderBy(project => project.Game)
             .ThenBy(project => project.Name)
-            .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(library, project)}",
-                ScriptCompatibilityBadges(library, project, remote, success, warning, danger))).ToArray();
+            .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(snapshot, project)}",
+                ScriptCompatibilityBadges(snapshot, project, remote, success, warning, danger))).ToArray();
+
+        var catalog = BuildCatalog(library);
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
+        var updateAdaptation = new Button
+        {
+            Content = "更新适配",
+            IsEnabled = ScriptAdaptationUpdates.IsConfigured,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        AutomationProperties.SetName(updateAdaptation, "检查脚本适配更新");
+        var searchRow = new Grid { ColumnSpacing = 8 };
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition());
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        searchRow.Children.Add(search);
+        Grid.SetColumn(updateAdaptation, 1);
+        searchRow.Children.Add(updateAdaptation);
+        var adaptationStatus = new TextBlock
+        {
+            Foreground = (Brush)theme["YomoriTextSecondaryBrush"],
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var searchControls = new StackPanel { Spacing = 6 };
+        searchControls.Children.Add(searchRow);
+        searchControls.Children.Add(adaptationStatus);
         var list = new GridView
         {
             SelectionMode = ListViewSelectionMode.Single,
             ItemsPanel = (ItemsPanelTemplate)Resources["ScriptCatalogItemsPanel"],
             ItemContainerStyle = (Style)Resources["ScriptCatalogItemStyle"],
             ItemTemplate = (DataTemplate)Resources["ScriptCatalogItemTemplate"],
-            Height = Math.Clamp(XamlRoot.Size.Height - 220, 165, 364),
+            Height = Math.Clamp(XamlRoot.Size.Height - 252, 165, 364),
         };
         ScrollViewer.SetHorizontalScrollMode(list, ScrollMode.Disabled);
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
@@ -115,7 +138,7 @@ public sealed partial class TasksPage
         results.Children.Add(noResults);
         var dialogContentWidth = Math.Clamp(XamlRoot.Size.Width - 96, 240, 660);
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
-        content.Children.Add(search);
+        content.Children.Add(searchControls);
         content.Children.Add(results);
         var title = new TextBlock
         {
@@ -146,6 +169,9 @@ public sealed partial class TasksPage
         };
         AutomationProperties.SetName(dialog, title.Text);
         dialog.Resources["ContentDialogMaxWidth"] = 740d;
+        var queue = DispatcherQueue;
+        var dialogOpen = false;
+        var updateResult = updateAdaptation.IsEnabled ? string.Empty : "当前构建使用内置脚本适配。";
         var addManually = false;
         manualAdd.Click += (_, _) =>
         {
@@ -165,14 +191,60 @@ public sealed partial class TasksPage
         void Filter()
         {
             var words = search.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            var selected = list.SelectedItem as ScriptCatalogItem;
+            var selectedId = (list.SelectedItem as ScriptCatalogItem)?.Project.Id;
             var matches = catalog.Where(item => words.All(word =>
                 item.SearchText.Contains(word, StringComparison.OrdinalIgnoreCase))).ToArray();
             list.ItemsSource = matches;
-            if (selected is not null && matches.Contains(selected)) list.SelectedItem = selected;
+            list.SelectedItem = selectedId is null ? null : matches.FirstOrDefault(item =>
+                item.Project.Id.Equals(selectedId, StringComparison.OrdinalIgnoreCase));
             noResults.Visibility = matches.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             SizeColumns();
         }
+
+        void RefreshCatalog()
+        {
+            var current = LaunchPresetStore.Library;
+            if (!ReferenceEquals(library, current))
+            {
+                library = current;
+                catalog = BuildCatalog(current);
+                Filter();
+            }
+            adaptationStatus.Text = updateResult.Length == 0 ? $"脚本适配 v{library.Rev}"
+                : $"脚本适配 v{library.Rev} · {updateResult}";
+        }
+
+        void OnLibraryChanged() => queue.TryEnqueue(() =>
+        {
+            if (dialogOpen && _isPageLoaded) RefreshCatalog();
+        });
+
+        updateAdaptation.Click += async (_, _) =>
+        {
+            if (!dialogOpen || !updateAdaptation.IsEnabled) return;
+            updateAdaptation.IsEnabled = false;
+            updateResult = "正在检查脚本适配…";
+            RefreshCatalog();
+
+            string result;
+            try
+            {
+                result = await ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config));
+            }
+            catch (Exception ex)
+            {
+                result = $"检查脚本适配失败（{ex.GetType().Name}）。";
+            }
+
+            queue.TryEnqueue(() =>
+            {
+                VM.AppendLog($"[脚本适配] {result}");
+                if (!dialogOpen || !_isPageLoaded) return;
+                updateResult = result;
+                updateAdaptation.IsEnabled = true;
+                RefreshCatalog();
+            });
+        };
 
         list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem;
         list.Loaded += (_, _) => SizeColumns();
@@ -180,19 +252,25 @@ public sealed partial class TasksPage
         search.TextChanged += (_, _) => Filter();
         dialog.Opened += (_, _) =>
         {
+            dialogOpen = true;
+            RefreshCatalog();
             SizeColumns();
             search.Focus(FocusState.Programmatic);
         };
+        dialog.Closed += (_, _) => dialogOpen = false;
         Filter();
 
         _scriptCatalogOpen = true;
+        ScriptAdaptationUpdates.LibraryChanged += OnLibraryChanged;
         try
         {
             var result = await DialogHelper.ShowAsync(dialog);
             await DialogHelper.ToUiThreadAsync(window);
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
-            var project = result == ContentDialogResult.Primary ? (list.SelectedItem as ScriptCatalogItem)?.Project : null;
+            var selected = result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
+            var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
+                candidate.Id.Equals(selected.Project.Id, StringComparison.OrdinalIgnoreCase));
             if (project is null && !(addManually && result == ContentDialogResult.None)) return;
 
             if (VM.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
@@ -210,6 +288,8 @@ public sealed partial class TasksPage
         finally
         {
             await DialogHelper.ToUiThreadAsync(window);
+            dialogOpen = false;
+            ScriptAdaptationUpdates.LibraryChanged -= OnLibraryChanged;
             _scriptCatalogOpen = false;
         }
     }
