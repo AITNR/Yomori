@@ -386,8 +386,13 @@ public static class LaunchPresetResolver
             return null;
         }
 
-        var directory = string.Empty;
-        if (profile is not null && profile.ExeDirectory.Length > 0)
+        const string okApPortableLogs = "data/apps/ok-ap/working/logs";
+        var directory = useKnownLogLocation && presetId.Equals("okap", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(FileName(scriptPath), "ok-ap.cmd", StringComparison.OrdinalIgnoreCase)
+            && preset.Dirs.Exists(dir => dir.Replace('\\', '/').Equals(okApPortableLogs, StringComparison.OrdinalIgnoreCase))
+            && Path.GetDirectoryName(scriptPath) is { Length: > 0 } root
+            ? CombineUnder(root, okApPortableLogs) : string.Empty;
+        if (directory.Length == 0 && profile is not null && profile.ExeDirectory.Length > 0)
         {
             foreach (var candidate in preset.Dirs)
             {

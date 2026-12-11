@@ -28,6 +28,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
+    ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
+    ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
@@ -59,6 +61,58 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static Task TestCatalogEntryFormats()
+{
+    using var fixture = new RunnerFixture();
+    var project = new LaunchProject { Id = "fixture", Entries = new() { "gui.exe", "launch.cmd", "run.bat", "main.py" } };
+    var directory = Directory.CreateDirectory(Path.Combine(fixture.Path, "package", "release")).FullName;
+    var entries = new[] { "gui.exe", "launch.CMD", "run.bat", "main.py" };
+    foreach (var entry in entries.Append("helper.py"))
+        File.WriteAllText(Path.Combine(directory, entry), string.Empty);
+
+    var direct = ScriptPackageService.FindEntries(project, directory, includeSubdirectories: false);
+    var nested = ScriptPackageService.FindEntries(project, fixture.Path, includeSubdirectories: true);
+    var expected = entries.Select(entry => Path.Combine(directory, entry));
+    Assert(direct.SequenceEqual(expected, StringComparer.OrdinalIgnoreCase), "The package root returns all four configured files.");
+    Assert(nested.SequenceEqual(expected, StringComparer.OrdinalIgnoreCase), "A parent directory finds only the configured files.");
+
+    var rootEntry = Path.Combine(fixture.Path, "launch.cmd");
+    File.WriteAllText(rootEntry, string.Empty);
+    Assert(ScriptPackageService.FindEntries(project, fixture.Path, includeSubdirectories: true).SequenceEqual(new[] { rootEntry }),
+        "A configured entry at the selected root takes precedence over nested packages.");
+    return Task.CompletedTask;
+}
+
+static Task TestBatchLaunchRelay()
+{
+    using var fixture = new RunnerFixture();
+    var directory = Directory.CreateDirectory(Path.Combine(fixture.Path, "portable package")).FullName;
+    var workerFile = Path.Combine(directory, "worker.exe");
+    File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), workerFile);
+    var batchFile = Path.Combine(directory, "launch worker.cmd");
+    File.WriteAllText(batchFile, """
+        @echo off
+        if not "%~1"=="-i" exit /b 71
+        if not "%~2"=="daily run" exit /b 72
+        start "" /b "%~dp0worker.exe" -n 5 127.0.0.1 >nul
+        exit /b 0
+        """);
+
+    using var otherWorker = ProcessLauncher.Start(workerFile, "-n 5 127.0.0.1", directory);
+    var (file, arguments) = CommandLine.BuildTaskCommand(batchFile, true, "-i \"daily run\"");
+    Assert(NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out var session), "Read the test process session.");
+    var launchTime = DateTime.UtcNow.ToFileTimeUtc();
+    using var launcher = ProcessLauncher.Start(file, arguments, directory);
+    Assert(launcher.Wait(5000) && launcher.Poll() == 0, "The batch file received the arguments and exited successfully.");
+    using var worker = ProcessLauncher.FindStartedChild(launcher.Pid, workerFile, launchTime, session);
+    Assert(worker is not null && worker.Pid != otherWorker.Pid, "Match the detached child after its launcher exits.");
+    Assert(ProcessLauncher.FindStartedChild(launcher.Pid, Path.Combine(fixture.Path, "worker.exe"), launchTime, session) is null,
+        "Reject the same image name from another package path.");
+    Assert(worker!.Wait(10000) && worker.Poll() == 0, "The held worker handle reports the eventual exit code.");
+    Assert(otherWorker.Wait(5000), "The unrelated worker exits on its own.");
+    return Task.CompletedTask;
+}
 
 static Task TestScriptExitCleanupMonitor()
 {

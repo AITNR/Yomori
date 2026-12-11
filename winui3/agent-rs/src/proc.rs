@@ -126,28 +126,53 @@ pub fn file_time_now() -> u64 {
 
 /// Keep the identity of a process from the snapshot alive, including its PID after exit.
 pub fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64) -> Option<OwnedHandle> {
+    let owned = open_timed_process(item, session, launch_time, observed_at, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    matches_image(owned.as_raw_handle() as isize, &item.name)?.then_some(owned)
+}
+
+fn open_timed_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64, access: u32)
+    -> Option<OwnedHandle> {
     if crate::wts::process_session_id(item.pid) != Some(session) { return None; }
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, item.pid);
+        let handle = OpenProcess(access, 0, item.pid);
         if handle == 0 { return None; }
         let owned = OwnedHandle::from_raw_handle(handle as _);
         let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
         if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 ||
             !(launch_time..=observed_at).contains(&created) ||
-            crate::wts::process_session_id(item.pid) != Some(session) || !matches_image(handle, &item.name)? {
+            crate::wts::process_session_id(item.pid) != Some(session) {
             return None;
         }
         Some(owned)
     }
 }
 
-fn matches_image(handle: isize, expected: &str) -> Option<bool> {
+fn process_image(handle: isize) -> Option<String> {
     let mut path = [0u16; 32768];
     let mut size = path.len() as u32;
     if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) } == 0 { return None; }
-    let image = String::from_utf16_lossy(&path[..size as usize]);
+    Some(String::from_utf16_lossy(&path[..size as usize]))
+}
+
+fn matches_image(handle: isize, expected: &str) -> Option<bool> {
+    let image = process_image(handle)?;
     let name = Path::new(&image).file_name().and_then(OsStr::to_str)?;
     Some(name.to_lowercase() == expected.to_lowercase())
+}
+
+pub fn find_started_child(parent_pid: u32, image_path: &Path, launch_time: u64, session: u32) -> Option<ProcessOwner> {
+    let image_path = std::path::absolute(image_path).ok()?;
+    let name = image_path.file_name()?.to_str()?;
+    let expected = image_path.to_str()?.to_lowercase();
+    let snapshot = snapshot_processes();
+    let observed_at = file_time_now();
+    snapshot.iter().filter(|item| item.parent_pid == parent_pid && item.name.eq_ignore_ascii_case(name))
+        .find_map(|item| {
+            let handle = open_timed_process(item, session, launch_time, observed_at,
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)?;
+            let actual = process_image(handle.as_raw_handle() as isize)?;
+            (actual.to_lowercase() == expected).then_some(ProcessOwner::Opened { pid: item.pid, handle })
+        })
 }
 
 pub fn snapshot_processes() -> Vec<SnapshotEntry> {
@@ -425,7 +450,7 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn start_elevated(file: &str, arguments: &str, working_directory: &str) -> Result<ProcessOwner, StartError> {
+pub fn start_elevated(file: &str, arguments: &str, working_directory: &str) -> Result<ProcessOwner, StartError> {
     let verb = wide("runas");
     let file_wide = wide(file);
     let args_wide = wide(arguments);
@@ -462,29 +487,20 @@ fn start_elevated(file: &str, arguments: &str, working_directory: &str) -> Resul
             CloseHandle(info.h_process);
             return Err(StartError::Failed("提权启动后拿不到 PID".to_string()));
         }
-        Ok(ProcessOwner::Elevated { pid, handle: info.h_process })
+        Ok(ProcessOwner::Opened { pid, handle: OwnedHandle::from_raw_handle(info.h_process as _) })
     }
 }
 
 pub enum ProcessOwner {
     Child(Child),
-    /// ShellExecuteEx(runas) 返回的可等待句柄；Drop 必须 CloseHandle。
-    Elevated { pid: u32, handle: isize },
-}
-
-impl Drop for ProcessOwner {
-    fn drop(&mut self) {
-        if let ProcessOwner::Elevated { handle, .. } = self {
-            unsafe { CloseHandle(*handle); }
-        }
-    }
+    Opened { pid: u32, handle: OwnedHandle },
 }
 
 impl ProcessOwner {
     pub fn has_exited(&self) -> bool {
         let handle = match self {
             ProcessOwner::Child(child) => child.as_raw_handle() as isize,
-            ProcessOwner::Elevated { handle, .. } => *handle,
+            ProcessOwner::Opened { handle, .. } => handle.as_raw_handle() as isize,
         };
         unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
     }
@@ -492,7 +508,7 @@ impl ProcessOwner {
     pub fn pid(&self) -> u32 {
         match self {
             ProcessOwner::Child(child) => child.id(),
-            ProcessOwner::Elevated { pid, .. } => *pid,
+            ProcessOwner::Opened { pid, .. } => *pid,
         }
     }
 
@@ -504,10 +520,11 @@ impl ProcessOwner {
                 Ok(None) => None,
                 Err(_) => Some(-1),
             },
-            ProcessOwner::Elevated { handle, .. } => unsafe {
-                if WaitForSingleObject(*handle, 0) != WAIT_OBJECT_0 { return None; }
+            ProcessOwner::Opened { handle, .. } => unsafe {
+                let handle = handle.as_raw_handle() as isize;
+                if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 { return None; }
                 let mut code = 0u32;
-                if GetExitCodeProcess(*handle, &mut code) == 0 { Some(-1) } else { Some(code as i32) }
+                if GetExitCodeProcess(handle, &mut code) == 0 { Some(-1) } else { Some(code as i32) }
             },
         }
     }
@@ -529,7 +546,12 @@ impl ProcessOwner {
 /// 启动子进程。740（requireAdministrator）自动走 runas；用户取消要能看出来。
 pub fn start_process(file: &str, arguments: &str, working_directory: &str) -> Result<ProcessOwner, StartError> {
     let mut command = Command::new(file);
-    command.args(split_arguments(arguments));
+    if file.eq_ignore_ascii_case("cmd.exe") && arguments.starts_with("/d /s /c ") {
+        // cmd.exe parses the /c payload itself, so keep the outer quotes intact.
+        command.raw_arg(arguments);
+    } else {
+        command.args(split_arguments(arguments));
+    }
     if !working_directory.trim().is_empty() {
         command.current_dir(Path::new(working_directory));
     }

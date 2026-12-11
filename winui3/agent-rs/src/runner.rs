@@ -1062,8 +1062,30 @@ impl Runner {
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        let worker_path = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\python\pythonw.exe");
+        let track_ok_ap = monitor_spec.is_direct() && !fire_and_continue
+            && std::path::Path::new(&script_path).file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ok-ap.cmd"))
+            && (task.script_project_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case("okap")) || worker_path.is_file());
+        let worker_session = if track_ok_ap {
+            let main_script = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\working\main.py");
+            let session = crate::wts::current_session_id().filter(|_| worker_path.is_file() && main_script.is_file());
+            if session.is_none() {
+                let message = format!("任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。");
+                self.log(&message);
+                self.mark_task_error(&message);
+                self.raise_task_completed(&name, index, total, 0, &message, true);
+                return RunOutcome::Continue;
+            }
+            session
+        } else { None };
+
         if let Some(tracker) = game_tracker.as_deref_mut() { tracker.mark_launch(); }
-        let owner = match proc::start_process(&file_name, &arguments, &working_directory) {
+        let launched_at = if track_ok_ap { proc::file_time_now() } else { 0 };
+        let start = if track_ok_ap && crate::integrity::is_elevated() != Some(true) {
+            proc::start_elevated(&file_name, &arguments, &working_directory)
+        } else { proc::start_process(&file_name, &arguments, &working_directory) };
+        let owner = match start {
             Ok(owner) => owner,
             Err(error) => {
                 let message = match &error {
@@ -1083,8 +1105,10 @@ impl Runner {
             }
         };
 
-        let pid = owner.pid();
-        if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
+        let mut pid = owner.pid();
+        if !track_ok_ap {
+            if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
+        }
         started();
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
@@ -1100,7 +1124,35 @@ impl Runner {
 
         let started = self.stop.active_time();
 
-        if !self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut()) {
+        let confirmed = if let Some(session) = worker_session {
+            self.log(&format!("任务「{name}」正在等待 ok-ap 便携版启动工作进程。"));
+            let mut found = false;
+            while self.stop.elapsed(started).as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
+                if self.stop.is_stopped() { break; }
+                if let Some(worker) = proc::find_started_child(pid, &worker_path, launched_at, session) {
+                    let worker_pid = worker.pid();
+                    self.track(worker, worker_pid, process_names.clone(), &name);
+                    if self.config.enable_log_error_screenshot { self.set_log_shot_process(log_token, Some(worker_pid)); }
+                    self.untrack(pid);
+                    pid = worker_pid;
+                    if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
+                    self.log(&format!("任务「{name}」已接续跟踪 ok-ap 工作进程，PID：{pid}。"));
+                    found = true;
+                    break;
+                }
+                if self.stop.wait(Duration::from_millis(100)) { break; }
+            }
+            if !found && !self.stop.is_stopped() {
+                self.terminate_tracked_tree(pid, "ok-ap 启动失败");
+                let message = format!("任务「{name}」未检测到本次启动的 ok-ap 工作进程，请检查完整解压、管理员权限及本次启动日志。");
+                self.log(&message);
+                self.mark_task_error(&message);
+            }
+            found
+        } else {
+            self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut())
+        };
+        if !confirmed {
             if self.stop.is_stopped() {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
@@ -1214,6 +1266,11 @@ impl Runner {
                             }
                         }
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
+                        if track_ok_ap && code != 0 {
+                            let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
+                            self.mark_task_error(&message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                        }
                         return self.finish_task_with_log(
                             task, pid, &name, index, total, started,
                             &format!("正常结束，退出码：{code}"), false);
@@ -2078,7 +2135,7 @@ fn expand_path(text: &str) -> Option<String> {
 
 /// 脚本 → (可执行文件, 参数)。
 ///
-/// `.bat` / `.cmd` 必须经 `cmd /d /c`，`.py` 走 `python`：直接 CreateProcess 一个
+/// `.bat` / `.cmd` 必须经 `cmd /d /s /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
 fn start_subtask(step: &task::SubtaskSpec) -> Result<ProcessOwner, String> {
     if step.kind == "script" {
@@ -2132,9 +2189,10 @@ fn build_command(script_path: &str, use_args: bool, args: &str) -> Result<(Strin
 
     match extension.as_str() {
         "bat" | "cmd" => {
-            let mut parts = vec!["/d".to_string(), "/c".to_string(), script_path.to_string()];
-            parts.extend(extra);
-            Ok(("cmd.exe".to_string(), quote_join(&parts)))
+            let tail = quote_join(&extra);
+            let payload = if tail.is_empty() { format!("\"{script_path}\"") }
+                else { format!("\"{script_path}\" {tail}") };
+            Ok(("cmd.exe".to_string(), format!("/d /s /c \"{payload}\"")))
         }
         "py" => {
             let python = std::env::var("AUTO_DAILY_PYTHON").unwrap_or_else(|_| "python".to_string());
@@ -2400,14 +2458,14 @@ mod tests {
 
     #[test]
     fn build_command_routes_by_extension() {
-        // 无空格的参数不加引号 —— 与 C# `CommandLine.QuoteJoin` 同口径，只在必要时才包。
+        // /s 消费最外层引号，保留脚本路径和参数各自的引号。
         let (file, args) = build_command(r"C:\a\b.bat", true, "--x 1").unwrap();
         assert_eq!(file, "cmd.exe");
-        assert_eq!(args, r"/d /c C:\a\b.bat --x 1");
+        assert_eq!(args, r#"/d /s /c ""C:\a\b.bat" --x 1""#);
 
         // 带空格的路径必须包起来，否则 CreateProcess 会把它拆成两段
         let (_, args) = build_command(r"C:\a b\c.bat", false, "").unwrap();
-        assert_eq!(args, r#"/d /c "C:\a b\c.bat""#);
+        assert_eq!(args, r#"/d /s /c ""C:\a b\c.bat"""#);
 
         let (file, args) = build_command(r"C:\a\b.exe", true, "").unwrap();
         assert_eq!(file, r"C:\a\b.exe");

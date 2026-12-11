@@ -369,6 +369,7 @@ public sealed partial class TasksPage
         {
             RefreshScriptSummary(task);
             string? path;
+            var useEntryDefaults = true;
             if (remote)
             {
                 var box = new TextBox { Header = "目标机器上的脚本入口路径", Text = task.ScriptPath };
@@ -383,11 +384,15 @@ public sealed partial class TasksPage
                 await DialogHelper.ToUiThreadAsync(window);
                 if (result != ContentDialogResult.Primary) return;
                 path = box.Text.Trim().Trim('"');
-                if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                if (!Path.IsPathFullyQualified(path) || !ScriptPackageService.IsSupportedEntry(path))
                 {
-                    await DialogHelper.ShowMessageAsync("路径格式不正确", "请填写目标机器上可执行文件的完整路径。");
+                    await DialogHelper.ShowMessageAsync("路径格式不正确", "请填写目标机器上 .exe、.cmd、.bat 或 .py 文件的完整路径。");
                     return;
                 }
+                var entry = Path.GetFileName(path);
+                var frontend = LaunchPresetResolver.ForProject(library, project, path).Frontend;
+                useEntryDefaults = project.Entries.Contains(entry, StringComparer.OrdinalIgnoreCase)
+                    || frontend?.Entries.Contains(entry, StringComparer.OrdinalIgnoreCase) == true;
             }
             else
             {
@@ -399,7 +404,15 @@ public sealed partial class TasksPage
                     includeSubdirectories: true, includeOneDragonSource: includeSource, library: library));
                 await DialogHelper.ToUiThreadAsync(window);
                 if (!CanSetScriptPath(task, channelId)) return;
-                path = await ChooseScriptEntryAsync(project, entries, directory);
+                if (entries.Count == 0)
+                {
+                    useEntryDefaults = false;
+                    path = await PickUnlistedScriptEntryAsync(project, directory);
+                }
+                else
+                {
+                    path = await ChooseScriptEntryAsync(project, entries, directory);
+                }
             }
 
             await DialogHelper.ToUiThreadAsync(window);
@@ -413,7 +426,7 @@ public sealed partial class TasksPage
                     await DialogHelper.ShowMessageAsync("请选择 EXE 启动器", "一条龙源码运行可在本地执行组绑定。");
                     return;
                 }
-                SetCatalogScriptPath(task, library, project, path);
+                SetCatalogScriptPath(task, library, project, path, useEntryDefaults);
             }
         }
         catch (Exception ex)
@@ -427,6 +440,27 @@ public sealed partial class TasksPage
             _scriptFolderTask = null;
             if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
         }
+    }
+
+    private static async Task<string?> PickUnlistedScriptEntryAsync(LaunchProject project, string directory)
+    {
+        if (App.MainWindow is not { } window) return null;
+        var result = await DialogHelper.ShowAsync(new ContentDialog
+        {
+            Title = "未找到已登记的启动文件",
+            Content = new TextBlock
+            {
+                Text = $"可手动选择 {project.Name} 的 .exe、.cmd、.bat 或 .py 启动文件。\n{directory}",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "手动选择启动文件",
+            CloseButtonText = "取消",
+        });
+        await DialogHelper.ToUiThreadAsync(window);
+        if (result != ContentDialogResult.Primary) return null;
+        var path = await DialogHelper.PickOpenFileAsync(
+            ("脚本入口", ".exe"), ("脚本入口", ".cmd"), ("脚本入口", ".bat"), ("脚本入口", ".py"));
+        return path is not null && ScriptPackageService.IsSupportedEntry(path) ? path : null;
     }
 
     private static async Task<string?> ChooseScriptEntryAsync(LaunchProject project, IReadOnlyList<string> entries, string directory)
@@ -467,22 +501,26 @@ public sealed partial class TasksPage
         return result == ContentDialogResult.Primary ? (list.SelectedItem as ListViewItem)?.Tag as string : null;
     }
 
-    private void SetCatalogScriptPath(TaskConfig task, LaunchPresetLibrary library, LaunchProject project, string path)
+    private void SetCatalogScriptPath(TaskConfig task, LaunchPresetLibrary library, LaunchProject project, string path,
+        bool useEntryDefaults = true)
     {
         var profile = ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path, library);
         var resolution = LaunchPresetResolver.ForProject(library, project, path);
         var log = LaunchPresetResolver.ResolveLog(library, resolution, profile, path,
             useKnownLogLocation: true);
-        var options = LaunchPresetResolver.BuildChoices(resolution, profile, out _).Where(choice => choice.Verified).ToList();
         var oldPath = task.ScriptPath;
-        var useDefaults = oldPath.Length == 0 && !task.UseArgs && string.IsNullOrWhiteSpace(task.Args)
+        var useDefaults = useEntryDefaults && oldPath.Length == 0 && !task.UseArgs && string.IsNullOrWhiteSpace(task.Args)
                           && task.LaunchPresetId.Length == 0;
+        var primary = useDefaults
+            ? LaunchPresetResolver.Primary(LaunchPresetResolver.BuildChoices(resolution, profile, out _)
+                .Where(choice => choice.Verified).ToList())
+            : null;
         var previous = _suppressExternalLogEvents;
         _suppressExternalLogEvents = true;
         try
         {
             task.ScriptPath = path;
-            if (useDefaults && LaunchPresetResolver.Primary(options) is { } primary)
+            if (primary is not null)
             {
                 LaunchPresetResolver.Apply(primary, task, applyRecommended: true, log, library.Rev);
             }

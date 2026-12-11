@@ -1239,14 +1239,31 @@ public sealed class ScriptRunner
         }
 
         var workingDirectory = sourceRoot ?? Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
+        var workerPath = Path.Combine(workingDirectory, @"data\apps\ok-ap\python\pythonw.exe");
+        var trackOkAp = monitorSpec.Kind == MonitorKinds.Direct && task.WaitMode != WaitModes.FireAndContinue
+            && Path.GetFileName(scriptPath).Equals("ok-ap.cmd", StringComparison.OrdinalIgnoreCase)
+            && (!task.UseArgs || !CommandLine.LooksLikeFullCommand(task.Args))
+            && (string.Equals(task.ScriptProjectId, "okap", StringComparison.OrdinalIgnoreCase) || File.Exists(workerPath));
+        uint workerSession = 0;
+        if (trackOkAp && (!File.Exists(workerPath) ||
+            !File.Exists(Path.Combine(workingDirectory, @"data\apps\ok-ap\working\main.py")) ||
+            !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out workerSession)))
+        {
+            var message = $"任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。";
+            Log(message);
+            MarkTaskError(message, name);
+            RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
+            return RunOutcome.Continue;
+        }
 
         var logTail = StartExternalLogTail(task, workingDirectory);
 
         IMonitoredProcess process;
         gameTracker?.MarkLaunch();
+        var launchedAt = trackOkAp ? DateTime.UtcNow.ToFileTimeUtc() : 0;
         try
         {
-            process = ProcessLauncher.Start(fileName, arguments, workingDirectory);
+            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: trackOkAp);
         }
         catch (Exception ex)
         {
@@ -1261,7 +1278,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        gameTracker?.Begin(process.Pid);
+        if (!trackOkAp) gameTracker?.Begin(process.Pid);
         started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
@@ -1280,7 +1297,41 @@ public sealed class ScriptRunner
         }
 
         var stopwatch = Stopwatch.StartNew();
-        if (!ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker))
+        var confirmed = false;
+        if (trackOkAp)
+        {
+            Log($"任务「{name}」正在等待 ok-ap 便携版启动工作进程。");
+            while (stopwatch.Elapsed.TotalSeconds < LaunchRelayGraceSeconds)
+            {
+                if (_stopRequested) break;
+                var worker = ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, workerSession);
+                if (worker is not null)
+                {
+                    TrackProcess(worker, processNames, task);
+                    if (logTail is not null && _enableLogErrorScreenshot) logTail.ScreenshotProcess = worker;
+                    UntrackProcess(process);
+                    process = worker;
+                    gameTracker?.Begin(worker.Pid);
+                    Log($"任务「{name}」已接续跟踪 ok-ap 工作进程，PID：{worker.Pid}。");
+                    confirmed = true;
+                    break;
+                }
+                WaitPoll(100);
+            }
+            if (!confirmed && !_stopRequested)
+            {
+                TerminateTrackedProcess(process);
+                var message = $"任务「{name}」未检测到本次启动的 ok-ap 工作进程，请检查完整解压、管理员权限及本次启动日志。";
+                Log(message);
+                MarkTaskError(message, name);
+            }
+        }
+        else
+        {
+            confirmed = ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker);
+        }
+
+        if (!confirmed)
         {
             // 停止请求把启动确认 / 接力确认打断了 —— 进程很可能还活着（是我们主动放弃等待，
             // 不是它退出了），所以既不解除登记、也不记"启动失败或提前退出"这条异常：
@@ -1429,6 +1480,12 @@ public sealed class ScriptRunner
             else if (exitCode is not null)
             {
                 scriptExited = true;
+                if (trackOkAp && exitCode != 0)
+                {
+                    var message = $"ok-ap 工作进程异常退出，退出码：{exitCode}";
+                    MarkTaskError(message, name);
+                    return FinishWithLog(message, abnormal: true);
+                }
                 return FinishWithLog($"正常结束，退出码：{exitCode}");
             }
 

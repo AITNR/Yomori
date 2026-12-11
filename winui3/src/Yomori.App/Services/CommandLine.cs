@@ -92,7 +92,7 @@ public static class CommandLine
 
         if (suffix is ".bat" or ".cmd")
         {
-            return ("cmd.exe", QuoteJoin(new[] { "/d", "/c", exePath }, rest));
+            return ("cmd.exe", BuildBatchArguments(exePath, rest));
         }
 
         if (suffix == ".py")
@@ -121,12 +121,19 @@ public static class CommandLine
         {
             case ".bat":
             case ".cmd":
-                return ("cmd.exe", QuoteJoin(new[] { "/d", "/c", scriptPath }, extra));
+                return ("cmd.exe", BuildBatchArguments(scriptPath, extra));
             case ".py":
                 return (ResolvePython(), QuoteJoin(new[] { scriptPath }, extra));
             default:
                 return (scriptPath, QuoteJoin(Array.Empty<string>(), extra));
         }
+    }
+
+    private static string BuildBatchArguments(string path, IReadOnlyList<string> arguments)
+    {
+        // /s strips the outer pair. Keep the quotes around the script path and each argument.
+        var tail = QuoteJoin(Array.Empty<string>(), arguments);
+        return tail.Length == 0 ? $"/d /s /c \"\"{path}\"\"" : $"/d /s /c \"\"{path}\" {tail}\"";
     }
 
     public static string ResolvePython()

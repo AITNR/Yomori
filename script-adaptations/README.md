@@ -22,7 +22,7 @@
 
 | 场景 | 修改字段 |
 | --- | --- |
-| 启动文件改名 | `entries`，填写文件名 |
+| 启动文件改名或增加便携版入口 | `entries`，填写发行包里的实际文件名，支持 `.exe`、`.cmd`、`.bat`、`.py` |
 | 新增启动方式 | `commands`，每项填写 `id`、`name` 和 `args`。参数直接传给已选的脚本入口 |
 | 日志目录或文件改名 | `log.dirs` 填脚本目录内的相对路径，`log.pattern` 填文件名或通配模式，例如 `better-genshin-impact*.log` |
 | 修正下载包匹配 | `download.repository` 填 `owner/repo`，`download.assetPatterns` 填发布资产名模式 |

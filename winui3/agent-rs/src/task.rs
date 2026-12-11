@@ -224,6 +224,8 @@ pub struct TaskSpec {
     #[serde(default)]
     pub script_path: String,
     #[serde(default)]
+    pub script_project_id: Option<String>,
+    #[serde(default)]
     pub order: i32,
     #[serde(default)]
     pub timeout_minutes: i32,

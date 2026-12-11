@@ -21,6 +21,9 @@ internal static class ScriptPackageService
                               || Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsSupportedEntry(string path) => Path.GetExtension(path).ToLowerInvariant() is
+        ".exe" or ".cmd" or ".bat" or ".py";
+
     public static LaunchDownload? GetSource(LaunchProject project) =>
         project.Download is { AssetPatterns.Count: > 0 } source ? source : null;
 
@@ -135,16 +138,17 @@ internal static class ScriptPackageService
             return OneDragonInstallation.FindEntries(directory, includeSubdirectories, includeOneDragonSource);
 
         var frontend = LaunchPresetResolver.FindFrontend(library ?? LaunchPresetStore.Library, project.Frontend);
-        var names = project.Entries.Concat(frontend?.Entries ?? Enumerable.Empty<string>()).ToList();
+        var names = project.Entries.Concat(frontend?.Entries ?? Enumerable.Empty<string>())
+            .Where(IsSupportedEntry).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         // 三月七启动器用于打开配置界面，CLI 由 Assistant.exe 接收。
         if (project.Id == "m7a")
         {
             names.RemoveAll(name => name.Equals("March7th Launcher.exe", StringComparison.OrdinalIgnoreCase));
         }
 
-        var direct = names.Distinct(StringComparer.OrdinalIgnoreCase).Select(name => Path.Combine(directory, name))
+        var direct = names.Select(name => Path.Combine(directory, name))
             .Where(path => File.Exists(path) && !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)).ToList();
-        if (direct.Count > 0 || !includeSubdirectories)
+        if (direct.Count > 0 || !includeSubdirectories || names.Count == 0)
         {
             return direct;
         }
@@ -156,9 +160,11 @@ internal static class ScriptPackageService
             IgnoreInaccessible = true,
             AttributesToSkip = FileAttributes.ReparsePoint,
         };
-        var matches = Directory.EnumerateFiles(directory, "*.exe", enumeration)
+        var entryNames = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var matches = Directory.EnumerateFiles(directory, "*", enumeration)
+            .Where(path => entryNames.Contains(Path.GetFileName(path)))
             .ToLookup(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase);
-        return names.Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(name => matches[name]).ToList();
+        return names.SelectMany(name => matches[name]).ToList();
     }
 
     // 先在暂存目录解压并检查入口，再安装新脚本或覆盖已有版本。
