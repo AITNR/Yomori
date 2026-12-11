@@ -45,6 +45,9 @@ public sealed class LaunchResolution
 /// </summary>
 public static class LaunchPresetResolver
 {
+    internal const string LegacyMarch7thMainArgs = "main --non-interactive --after-finish None";
+    internal const string March7thMainExitArgs = "main --non-interactive --after-finish Exit";
+
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
 
     /// <summary>参数归一：折叠空白、去首尾。大小写不合并（返回值仍可用于忽略大小写的比较）。</summary>
@@ -262,7 +265,17 @@ public static class LaunchPresetResolver
                 continue;   // 依赖的文件不在（如 MaaPiCli 没配置过），这条必然失败
             }
 
-            var key = NormalizeArgs(command.Args);
+            var args = command.Args;
+            var summary = command.Summary;
+            // 旧在线适配包的版本可能高于内置基线，只修正它提供的这条候选。
+            if (projectId == "m7a" && command.Id == "main" && args.Trim() == LegacyMarch7thMainArgs)
+            {
+                args = March7thMainExitArgs;
+                const string exitSummary = "完成后退出游戏，Windows 会话继续运行。此参数覆盖三月七小助手的「任务完成后」设置。";
+                summary = string.IsNullOrWhiteSpace(summary) ? exitSummary : $"{summary}。{exitSummary}";
+            }
+
+            var key = NormalizeArgs(args);
             if (!seen.Add(key))
             {
                 continue;
@@ -273,11 +286,11 @@ public static class LaunchPresetResolver
                 ProjectId = projectId,
                 ProjectName = projectName,
                 CommandId = command.Id,
-                Args = command.Args,
-                Detail = string.IsNullOrWhiteSpace(command.Summary)
+                Args = args,
+                Detail = string.IsNullOrWhiteSpace(summary)
                     ? command.Name
-                    : $"{command.Name} · {command.Summary}",
-                Summary = command.Summary,
+                    : $"{command.Name} · {summary}",
+                Summary = summary,
                 Precondition = command.Precondition,
                 Primary = command.Primary,
                 Volatile = command.Volatile,

@@ -419,10 +419,10 @@
         {
           "id": "main",
           "name": "完整运行",
-          "args": "main --non-interactive --after-finish None",
+          "args": "main --non-interactive --after-finish Exit",
           "primary": true,
           "timeoutMinutes": 240,
-          "summary": "按设置只跑已启用且已刷新的内容（日常 + 周常 + 体力）",
+          "summary": "按设置只跑已启用且已刷新的内容（日常 + 周常 + 体力）。完成后退出游戏，Windows 会话继续运行。此参数覆盖三月七小助手的「任务完成后」设置。",
           "precondition": "游戏须 1920×1080 窗口或全屏",
           "monitor": {
             "kind": "process",

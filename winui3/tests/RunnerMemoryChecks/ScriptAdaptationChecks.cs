@@ -77,6 +77,7 @@ internal static class ScriptAdaptationChecks
         var package = Sign(key, payload);
         var snapshot = Read(package, key).Library;
         Same("Downloaded revision", LaunchPresetStore.Baseline.Rev + 1, snapshot.Rev);
+        CheckMarch7thMain(key, document, snapshot);
         Reject(() => Read(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(package).Replace("TaskStart", "TaskDone")), key));
 
         document["schema"] = 2;
@@ -128,6 +129,52 @@ internal static class ScriptAdaptationChecks
         }
 
         return Task.CompletedTask;
+    }
+
+    private static void CheckMarch7thMain(ECDsa key, JsonObject document, LaunchPresetLibrary snapshot)
+    {
+        const string oldArgs = "main --non-interactive --after-finish None";
+        const string exitArgs = "main --non-interactive --after-finish Exit";
+        const string customArgs = "main --non-interactive --after-finish Shutdown";
+        const string oldSummary = "按设置只跑已启用且已刷新的内容（日常 + 周常 + 体力）";
+
+        var oldPayload = document.DeepClone();
+        var oldProject = oldPayload["projects"]!.AsArray().Single(project => project!["id"]!.GetValue<string>() == "m7a")!;
+        var oldMain = oldProject["commands"]!.AsArray().Single(command => command!["id"]!.GetValue<string>() == "main")!;
+        oldMain["args"] = oldArgs;
+        oldMain["summary"] = oldSummary;
+        var cached = Read(Sign(key, oldPayload.ToJsonString()), key).Library;
+
+        var baselineMain = Choices(LaunchPresetStore.Baseline).Single(choice => choice.Key == "m7a:main");
+        var updatedMain = Choices(snapshot).Single(choice => choice.Key == "m7a:main");
+        var cachedChoices = Choices(cached);
+        var cachedMain = cachedChoices.Single(choice => choice.Key == "m7a:main");
+        Same("Built-in March7th defaults to game exit", exitArgs, baselineMain.Args);
+        Same("Updated March7th defaults to game exit", exitArgs, updatedMain.Args);
+        Same("Old cached March7th defaults to game exit", exitArgs, cachedMain.Args);
+        Same("Old cached March7th shows updated summary", baselineMain.Summary, cachedMain.Summary);
+        Same("March7th routine keeps its own action", "routine --non-interactive --after-finish None",
+            cachedChoices.Single(choice => choice.Key == "m7a:routine").Args);
+        Same("March7th main remains the primary choice", "m7a:main", LaunchPresetResolver.Primary(cachedChoices)?.Key);
+        Same("Cache contents still match the signed payload", oldArgs,
+            cached.Projects.Single(project => project.Id == "m7a").Commands.Single(command => command.Id == "main").Args);
+
+        var task = new TaskConfig { UseArgs = true, LaunchPresetId = "m7a:main", Args = oldArgs };
+        Same<LaunchChoice?>("Saved None is not matched by the new preset", null, LaunchPresetResolver.Match(cachedChoices, task.Args));
+        Same("Saved None is preserved before applying a choice", oldArgs, task.Args);
+        LaunchPresetResolver.Apply(cachedMain, task, applyRecommended: false, logPlan: null, rev: cached.Rev);
+        Same("Reapplying March7th main saves Exit", exitArgs, task.Args);
+
+        oldMain["args"] = customArgs;
+        var custom = Read(Sign(key, oldPayload.ToJsonString()), key).Library;
+        Same("Explicit package action is preserved", customArgs, Choices(custom).Single(choice => choice.Key == "m7a:main").Args);
+
+        static List<LaunchChoice> Choices(LaunchPresetLibrary library)
+        {
+            const string script = "March7th Assistant.exe";
+            var profile = new LauncherProfile();
+            return LaunchPresetResolver.BuildChoices(LaunchPresetResolver.Resolve(library, script, profile), profile, out _);
+        }
     }
 
     private static void ReplaySamples(LaunchPresetLibrary library)

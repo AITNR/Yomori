@@ -3940,6 +3940,11 @@ public sealed partial class TasksPage : Page
                 parts.Add("该参数未在项目文档中确认。");
             }
         }
+        else if (text == LaunchPresetResolver.LegacyMarch7thMainArgs
+            && _argsChoices.Any(choice => choice.Key == "m7a:main" && choice.Args == LaunchPresetResolver.March7thMainExitArgs))
+        {
+            parts.Add("None 会保留游戏。要在完成后退出游戏，请重新选择「完整运行」。Shutdown 会关机。");
+        }
         else if (text.Length == 0)
         {
             parts.Add("可留空：留空表示不带任何参数启动。");
