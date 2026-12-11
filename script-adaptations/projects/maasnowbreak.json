@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MAA_SnowBreak",
+  "name": "MAA_SnowBreak",
+  "game": "尘白禁区",
+  "entries": [
+    "MAA_SnowBreak.exe"
+  ],
+  "source": "https://github.com/overflow65537/MAA_SnowBreak/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfw",
+  "manualHint": "指定配置手写：--direct-run --config-id c_xxxx"
+}

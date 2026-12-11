@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MFABD2",
+  "name": "MaaBD2",
+  "game": "棕色尘埃2",
+  "entries": [
+    "MaaBD2.exe"
+  ],
+  "source": "https://github.com/sunyink/MFABD2/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

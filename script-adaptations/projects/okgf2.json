@@ -1,0 +1,19 @@
+{
+  "mirrorChyanRid": "okgf2",
+  "name": "少前2 ok-gf2",
+  "game": "少女前线2：追放",
+  "entries": [
+    "ok-gf2.exe"
+  ],
+  "source": "https://github.com/AliceJump/ok-gf2/tree/master/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "download": {
+    "repository": "AliceJump/ok-gf2",
+    "assetPatterns": [
+      "ok-gf2-win32-v*.zip",
+      "ok-gf2-win32-china-setup-*.exe"
+    ]
+  }
+}

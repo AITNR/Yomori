@@ -744,6 +744,19 @@
                         </InfoBar.Content>
                     </InfoBar>
 
+                    <Border Style="{StaticResource YomoriCardStyle}">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <StackPanel Spacing="3" VerticalAlignment="Center">
+                                <TextBlock x:Name="ScriptAdaptationVersionText" Style="{StaticResource YomoriBodyStyle}" />
+                                <TextBlock x:Name="ScriptAdaptationStatusText" FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            </StackPanel>
+                            <Button Grid.Column="1" x:Name="CheckScriptAdaptationButton" Content="检查脚本适配更新"
+                                    Click="OnCheckScriptAdaptation" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
                     <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel>
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">

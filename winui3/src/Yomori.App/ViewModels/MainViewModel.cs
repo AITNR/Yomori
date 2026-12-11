@@ -8854,7 +8854,7 @@ public sealed partial class MainViewModel : ObservableObject
             item.Line.ErrorCaptureId, item.RunId) : Array.Empty<TaskLogFindings.Finding>();
         TaskLogFindings.Append(ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, time),
             $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", modelErrors && item.Line.AnalysisComplete, findings);
-        if (item.Line.Text.Length == 0) return;
+        if (item.Line.PanelText.Length == 0) return;
         _localLiveLogs.Enqueue((session, item));
         // The display queue is bounded independently from the archive.
         while (_localLiveLogs.Count > 4000) _localLiveLogs.TryDequeue(out _);
@@ -8868,10 +8868,10 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var line = entry.Item.Line;
             // 深度适配行自带 ✗ / ⚠ 符号，再套一层 [警告] 就重复了（与远程通道同一口径）。
-            var text = line.Compact ? line.Text : ExternalLogText(line.Text, line.Level);
+            var text = line.PanelCompact ? line.PanelText : ExternalLogText(line.PanelText, line.Level);
             entry.Session.AddExternalLogLine(text, line.Level == ExternalLogLevel.Error,
                 line.Level.ToString().ToLowerInvariant(), entry.Item.TaskName,
-                line.Compact, line.Kind.ToString(), line.SourceTime);
+                line.PanelCompact, line.PanelKind.ToString(), line.SourceTime);
         }
         Interlocked.Exchange(ref _localLiveLogPostPending, 0);
         if (!_localLiveLogs.IsEmpty && Interlocked.Exchange(ref _localLiveLogPostPending, 1) == 0)

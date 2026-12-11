@@ -159,6 +159,8 @@ jobs:
     needs: native
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      YomoriAdaptationPublicKey: ${{ vars.YOMORI_ADAPTATION_PUBLIC_KEY }}
     outputs:
       version: ${{ steps.ver.outputs.version }}
       zip_name: ${{ steps.pack.outputs.zip_name }}

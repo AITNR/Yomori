@@ -3,6 +3,12 @@ using System.Reflection;
 using Yomori.Models;
 using Yomori.Services;
 
+if (args is ["--adaptations", var payload])
+{
+    ScriptAdaptationChecks.ValidatePayload(payload);
+    return 0;
+}
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
@@ -22,6 +28,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
+    ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
     ("GPU log model shutdown preserves startup ordering without loading an unused session", TestTaskLogModelShutdown),

@@ -1,0 +1,18 @@
+{
+  "mirrorChyanRid": "M9A",
+  "name": "M9A",
+  "game": "重返未来：1999",
+  "entries": [
+    "M9A.exe"
+  ],
+  "source": "https://1999.fan/zh_cn/manual/newbie.html",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+  "download": {
+    "repository": "MAA1999/M9A",
+    "assetPatterns": [
+      "M9A-win-x86_64-v*-MFAA.zip"
+    ]
+  }
+}

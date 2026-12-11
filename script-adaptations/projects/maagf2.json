@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaGF2Exilium",
+  "name": "MaaGF2Exilium",
+  "game": "少女前线2：追放",
+  "entries": [
+    "MaaGF2Exilium.exe"
+  ],
+  "source": "https://github.com/DarkLingYun/MaaGF2Exilium/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

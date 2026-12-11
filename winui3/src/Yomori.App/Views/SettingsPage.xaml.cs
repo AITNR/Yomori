@@ -316,10 +316,14 @@ public sealed partial class SettingsPage : Page
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
+            ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
         };
         Loaded += async (_, _) =>
         {
             _unloaded = false;
+            ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
+            ScriptAdaptationUpdates.Changed += OnScriptAdaptationChanged;
+            RefreshScriptAdaptationStatus();
             // 测试版构建在 OnLaunched 里自动拉起采集；等它结束再同步开关，显示才不会骗人。
             if (DiagnosticWatchdog.StartupTask is { } startup)
             {
@@ -1659,6 +1663,43 @@ public sealed partial class SettingsPage : Page
 
         UpdateProxySecretStore.Clear();
         return true;
+    }
+
+    private bool _checkingScriptAdaptation;
+
+    private void OnScriptAdaptationChanged() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!_unloaded) RefreshScriptAdaptationStatus();
+    });
+
+    private void RefreshScriptAdaptationStatus()
+    {
+        ScriptAdaptationVersionText.Text = $"脚本适配 v{LaunchPresetStore.Library.Rev}";
+        var configured = ScriptAdaptationUpdates.IsConfigured;
+        CheckScriptAdaptationButton.IsEnabled = configured && !_checkingScriptAdaptation;
+        ScriptAdaptationStatusText.Text = _checkingScriptAdaptation ? "正在检查…"
+            : ScriptAdaptationUpdates.LastResult is { Length: > 0 } result ? result
+            : configured ? "启动参数、日志建议和脚本目录可以独立更新。" : "当前构建使用内置脚本适配。";
+    }
+
+    private async void OnCheckScriptAdaptation(object sender, RoutedEventArgs e)
+    {
+        var queue = DispatcherQueue;
+        _checkingScriptAdaptation = true;
+        RefreshScriptAdaptationStatus();
+        try
+        {
+            var result = await ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config));
+            queue.TryEnqueue(() => VM.AppendLog($"[脚本适配] {result}"));
+        }
+        finally
+        {
+            queue.TryEnqueue(() =>
+            {
+                _checkingScriptAdaptation = false;
+                if (!_unloaded) RefreshScriptAdaptationStatus();
+            });
+        }
     }
 
     // 下载节点不再在设置页配置：改为解锁流程里的测速选节点弹窗（RdpNodePickerDialog）。

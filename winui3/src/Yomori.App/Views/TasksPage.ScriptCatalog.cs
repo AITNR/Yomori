@@ -35,32 +35,33 @@ public sealed partial class TasksPage
     private string _scriptTransferStatus = string.Empty;
     private double _scriptTransferPercent;
 
-    private static LaunchProject? FindScriptProject(TaskConfig? task) => task is { IsScriptTask: true, ScriptProjectId: { } id }
-        ? LaunchPresetStore.Library.Projects.FirstOrDefault(project => project.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
+    private static LaunchProject? FindScriptProject(TaskConfig? task, LaunchPresetLibrary? library = null) =>
+        task is { IsScriptTask: true, ScriptProjectId: { } id }
+        ? (library ?? LaunchPresetStore.Library).Projects.FirstOrDefault(project => project.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
         : null;
 
-    private static string FrameworkName(LaunchProject project) => project.Frontend switch
+    private static string FrameworkName(LaunchPresetLibrary library, LaunchProject project) => project.Frontend switch
     {
         "oks" => "ok-script",
         "mfaa" or "mxu" or "picli" or "mfw" => "MaaFramework · " +
-            LaunchPresetResolver.FindFrontend(LaunchPresetStore.Library, project.Frontend)?.Name,
+            LaunchPresetResolver.FindFrontend(library, project.Frontend)?.Name,
         _ when project.Id is "maaend" or "man" => "MaaFramework",
         _ => "独立项目",
     };
 
-    private static ScriptCatalogBadge[] ScriptCompatibilityBadges(LaunchProject project, bool remote,
+    private static ScriptCatalogBadge[] ScriptCompatibilityBadges(LaunchPresetLibrary library, LaunchProject project, bool remote,
         Brush success, Brush warning, Brush danger)
     {
-        var resolution = LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, scriptPath: null);
+        var resolution = LaunchPresetResolver.ForProject(library, project, scriptPath: null);
         var log = project.Log ?? resolution.Frontend?.Log;
         var hasLaunchPreset = project.Commands.Count > 0 || resolution.Frontend?.Commands.Count > 0;
         var hasAutoDownload = !remote && (project.MirrorChyanRid.Length > 0 || ScriptPackageService.GetSource(project) is not null);
         var logBadge = log switch
         {
             not { Enabled: true, Dirs.Count: > 0 } => new ScriptCatalogBadge("日志", "日志未适配", danger),
-            _ when project.Log is not null && LaunchLogConfidences.Normalize(log.Confidence) is
-                LaunchLogConfidences.Measured or LaunchLogConfidences.Source =>
+            _ when ExternalLogAdapterRegistry.Select(new ExternalLogAdapterHint { PresetId = project.Id + ":" }) is not null =>
                 new ScriptCatalogBadge("日志", "日志深度适配", success),
+            _ when project.LogRules.Count > 0 => new ScriptCatalogBadge("日志", "日志展示已适配", success),
             _ => new ScriptCatalogBadge("日志", "日志基础适配", warning),
         };
 
@@ -84,10 +85,11 @@ public sealed partial class TasksPage
         var success = (Brush)theme["YomoriSuccessBrush"];
         var warning = (Brush)theme["YomoriWarningBrush"];
         var danger = (Brush)theme["YomoriDangerSemanticBrush"];
-        var catalog = LaunchPresetStore.Library.Projects.OrderBy(project => project.Game)
+        var library = LaunchPresetStore.Library;
+        var catalog = library.Projects.OrderBy(project => project.Game)
             .ThenBy(project => project.Name)
-            .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(project)}",
-                ScriptCompatibilityBadges(project, remote, success, warning, danger),
+            .Select(project => new ScriptCatalogItem(project, $"{project.Game} · {FrameworkName(library, project)}",
+                ScriptCompatibilityBadges(library, project, remote, success, warning, danger),
                 ScriptProjectIcons.ForProject(project.Id))).ToArray();
         var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
         AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
@@ -216,15 +218,16 @@ public sealed partial class TasksPage
 
     private void RefreshScriptSummary(TaskConfig? task)
     {
-        var project = FindScriptProject(task);
+        var library = LaunchPresetStore.Library;
+        var project = FindScriptProject(task, library);
         ScriptSummaryCard.Visibility = project is not null ? Visibility.Visible : Visibility.Collapsed;
         LegacyScriptPathRow.Visibility = project is null ? Visibility.Visible : Visibility.Collapsed;
         if (project is null || task is null) return;
 
-        var resolution = LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, task.ScriptPath);
+        var resolution = LaunchPresetResolver.ForProject(library, project, task.ScriptPath);
         var log = project.Log ?? resolution.Frontend?.Log;
         ScriptProjectName.Text = project.Name;
-        ScriptProjectMeta.Text = $"{project.Game} · {FrameworkName(project)}";
+        ScriptProjectMeta.Text = $"{project.Game} · {FrameworkName(library, project)}";
         if (log is { Enabled: true } && log.Dirs.Count > 0)
         {
             ScriptProjectMeta.Text += $"\n推荐日志 · {log.Dirs[0]}\\{log.Pattern}";
@@ -275,9 +278,10 @@ public sealed partial class TasksPage
 
     private async void OnChooseScriptDirectory(object sender, RoutedEventArgs e)
     {
+        var library = LaunchPresetStore.Library;
         if (_scriptFolderTask is not null || _scriptTransfer is not null
             || App.MainWindow is not { } window || VM.SelectedTask is not { } task
-            || FindScriptProject(task) is not { } project || !VM.CanEdit) return;
+            || FindScriptProject(task, library) is not { } project || !VM.CanEdit) return;
 
         var channelId = task.ChannelId;
         var originalPath = task.ScriptPath;
@@ -314,7 +318,7 @@ public sealed partial class TasksPage
                 if (directory is null || !CanSetScriptPath(task, channelId)) return;
                 var includeSource = !VM.RdpSettings.Enabled || channelId.Length == 0;
                 var entries = await Task.Run(() => ScriptPackageService.FindEntries(project, directory,
-                    includeSubdirectories: true, includeOneDragonSource: includeSource));
+                    includeSubdirectories: true, includeOneDragonSource: includeSource, library: library));
                 await DialogHelper.ToUiThreadAsync(window);
                 if (!CanSetScriptPath(task, channelId)) return;
                 path = await ChooseScriptEntryAsync(project, entries, directory);
@@ -331,7 +335,7 @@ public sealed partial class TasksPage
                     await DialogHelper.ShowMessageAsync("请选择 EXE 启动器", "一条龙源码运行可在本地执行组绑定。");
                     return;
                 }
-                SetCatalogScriptPath(task, project, path);
+                SetCatalogScriptPath(task, library, project, path);
             }
         }
         catch (Exception ex)
@@ -385,11 +389,11 @@ public sealed partial class TasksPage
         return result == ContentDialogResult.Primary ? (list.SelectedItem as ListViewItem)?.Tag as string : null;
     }
 
-    private void SetCatalogScriptPath(TaskConfig task, LaunchProject project, string path)
+    private void SetCatalogScriptPath(TaskConfig task, LaunchPresetLibrary library, LaunchProject project, string path)
     {
-        var profile = ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path);
-        var resolution = LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, path);
-        var log = LaunchPresetResolver.ResolveLog(LaunchPresetStore.Library, resolution, profile, path,
+        var profile = ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path, library);
+        var resolution = LaunchPresetResolver.ForProject(library, project, path);
+        var log = LaunchPresetResolver.ResolveLog(library, resolution, profile, path,
             useKnownLogLocation: true);
         var options = LaunchPresetResolver.BuildChoices(resolution, profile, out _).Where(choice => choice.Verified).ToList();
         var oldPath = task.ScriptPath;
@@ -402,11 +406,11 @@ public sealed partial class TasksPage
             task.ScriptPath = path;
             if (useDefaults && LaunchPresetResolver.Primary(options) is { } primary)
             {
-                LaunchPresetResolver.Apply(primary, task, applyRecommended: true, log, LaunchPresetStore.Library.Rev);
+                LaunchPresetResolver.Apply(primary, task, applyRecommended: true, log, library.Rev);
             }
             else if (oldPath.Length == 0 || task.ExternalLogPresetId.Length > 0)
             {
-                LaunchPresetResolver.ApplyLog(task, log, LaunchPresetStore.Library.Rev, clearMissingDirectory: true);
+                LaunchPresetResolver.ApplyLog(task, log, library.Rev, clearMissingDirectory: true);
             }
         }
         finally
@@ -429,7 +433,8 @@ public sealed partial class TasksPage
 
     private async Task TransferScriptAsync()
     {
-        if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task) is not { } project
+        var library = LaunchPresetStore.Library;
+        if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task, library) is not { } project
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         var update = task.HasScriptPath;
@@ -663,7 +668,7 @@ public sealed partial class TasksPage
             ReportScriptTransfer("正在解压并检查脚本入口…");
             var extracted = Path.Combine(stage, "extracted");
             var entries = await ScriptPackageService.ExtractAsync(project, package, download, extracted, token,
-                writeVersionMarker: !update);
+                writeVersionMarker: !update, library: library);
             await DialogHelper.ToUiThreadAsync(window);
             token.ThrowIfCancellationRequested();
             if (!CanContinue()) return;
@@ -707,7 +712,7 @@ public sealed partial class TasksPage
                 var destination = AvailableDownloadPath(folder, Path.GetFileNameWithoutExtension(package.Name));
                 var relativeEntry = Path.GetRelativePath(extracted, path);
                 Directory.Move(extracted, destination);
-                SetCatalogScriptPath(task, project, Path.Combine(destination, relativeEntry));
+                SetCatalogScriptPath(task, library, project, Path.Combine(destination, relativeEntry));
             }
         }
         catch (OperationCanceledException)

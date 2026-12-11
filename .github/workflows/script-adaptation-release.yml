@@ -1,0 +1,118 @@
+name: 发布脚本适配包
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_app_version:
+        description: 最低客户端三段版本号
+        default: '0.0.0'
+        type: string
+
+concurrency:
+  group: script-adaptations-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'AITNR/Yomori' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 校验本次提交的适配数据
+        shell: pwsh
+        env:
+          MIN_APP_VERSION: ${{ inputs.min_app_version }}
+        run: |
+          $payload = Join-Path $env:RUNNER_TEMP 'script-adaptation-payload.json'
+          $revision = (Get-Content winui3/src/Yomori.App/Presets/launch_presets.json -Raw | ConvertFrom-Json).rev + 1
+          python script-adaptations/build.py --rev $revision --min-app-version $env:MIN_APP_VERSION --output $payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: script-adaptations-v1
+      ASSET: script-adaptations.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 分配版本并签名
+        id: bundle
+        env:
+          MIN_APP_VERSION: ${{ inputs.min_app_version }}
+          YOMORI_ADAPTATION_PUBLIC_KEY: ${{ vars.YOMORI_ADAPTATION_PUBLIC_KEY }}
+          YOMORI_ADAPTATION_SIGNING_KEY: ${{ secrets.YOMORI_ADAPTATION_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          : "${YOMORI_ADAPTATION_PUBLIC_KEY:?请配置适配包公钥仓库变量}"
+          : "${YOMORI_ADAPTATION_SIGNING_KEY:?请配置适配包私钥 Actions Secret}"
+          dir="$RUNNER_TEMP/script-adaptations"
+          mkdir -p "$dir"
+          baseline="$(jq -er '.rev' winui3/src/Yomori.App/Presets/launch_presets.json)"
+          previous="$baseline"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > "$dir/release.json"; then
+            if jq -e --arg name "$ASSET" '.assets | any(.name == $name)' "$dir/release.json" >/dev/null; then
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output "$dir/previous.json"
+              previous="$(jq -er '.payload.rev | select(type == "number" and floor == . and . > 0)' "$dir/previous.json")"
+            fi
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          fi
+          rev=$((baseline + GITHUB_RUN_NUMBER))
+          if (( rev <= previous )); then rev=$((previous + 1)); fi
+          python script-adaptations/build.py --rev "$rev" --min-app-version "$MIN_APP_VERSION" --output "$dir/payload.json"
+          python script-adaptations/sign.py "$dir/payload.json" "$dir/$ASSET"
+          hash="$(sha256sum "$dir/$ASSET" | cut -d ' ' -f 1)"
+          printf '{"rev":%s,"sha":"%s","runId":"%s","sha256":"%s"}\n' "$rev" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$hash" > "$dir/identity.json"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: script-adaptations-v${{ steps.bundle.outputs.rev }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/script-adaptations/script-adaptations.json
+            ${{ runner.temp }}/script-adaptations/identity.json
+          if-no-files-found: error
+
+      - name: 发布并核对固定地址
+        env:
+          EXISTS: ${{ steps.bundle.outputs.exists }}
+          REV: ${{ steps.bundle.outputs.rev }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/script-adaptations"
+          printf '适配版本 %s\n\n提交 %s\n\n[运行记录](%s/%s/actions/runs/%s)\n' \
+            "$REV" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$dir/notes.md"
+          if [[ "$EXISTS" == true ]]; then
+            gh release upload "$TAG" "$dir/$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "脚本适配数据 · v$REV" --notes-file "$dir/notes.md" --prerelease
+          else
+            gh release create "$TAG" "$dir/$ASSET" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "脚本适配数据 · v$REV" --notes-file "$dir/notes.md" --prerelease
+          fi
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --retry-all-errors --max-time 30 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --output "$dir/readback.json"
+          cmp "$dir/$ASSET" "$dir/readback.json"
+          cat "$dir/identity.json" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,37 @@
+{
+  "mirrorChyanRid": "MAA",
+  "name": "MAA",
+  "game": "明日方舟",
+  "entries": [
+    "MAA.exe"
+  ],
+  "source": "https://maa.plus/docs/zh-cn/manual/introduction/others.html",
+  "checkedOn": "2026-10-28",
+  "manualHint": "手写示例：--config 官服（只切配置，不自动执行；自动执行请用 MAA 自己的定时执行）",
+  "log": {
+    "dirs": [
+      "debug"
+    ],
+    "pattern": "asst.log",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": false,
+    "keywords": [
+      "TaskChainError",
+      "SubTaskError",
+      "任务出错"
+    ],
+    "enabled": true,
+    "summary": "MAA 用自己的 asst/gui 双日志，不写 maafw.log；想看界面操作与所选关卡，把模式改成 gui.log",
+    "source": "MaaAssistantArknights src/MaaCore/Utils/Logger.hpp、src/MaaWpfGui/Main/Bootstrapper.cs",
+    "checkedOn": "2026-10-29",
+    "confidence": "source"
+  },
+  "download": {
+    "repository": "MaaAssistantArknights/MaaAssistantArknights",
+    "assetPatterns": [
+      "MAA-v*-win-x64.zip",
+      "MAA-v*-win-x64.7z"
+    ]
+  }
+}

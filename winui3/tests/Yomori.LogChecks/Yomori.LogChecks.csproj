@@ -24,6 +24,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogAdapter.cs" Link="Production\Models\ExternalLogAdapter.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\*LogAdapter.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\LogDisplayRule.cs" Link="Production\Models\LogDisplayRule.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs" Link="Production\Models\ExternalLogGrammar.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LogLabelMap.cs" Link="Production\Models\LogLabelMap.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogProjector.cs" Link="Production\Models\ExternalLogProjector.cs" />

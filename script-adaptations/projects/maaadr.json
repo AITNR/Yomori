@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaADr",
+  "name": "MaaADr",
+  "game": "龙脉R",
+  "entries": [
+    "MaaADr.exe"
+  ],
+  "source": "https://github.com/Azureetude/MaaADr/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

@@ -1,0 +1,57 @@
+{
+  "mirrorChyanRid": "ZZZ-OneDragon",
+  "name": "绝区零 一条龙",
+  "game": "绝区零",
+  "entries": [
+    "OneDragon-Launcher.exe",
+    "OneDragon-RuntimeLauncher.exe"
+  ],
+  "source": "https://one-dragon.com/zzz/zh/home.html",
+  "checkedOn": "2026-10-28",
+  "commands": [
+    {
+      "id": "onedragon",
+      "name": "直接运行一条龙并关游戏",
+      "args": "-o -c",
+      "primary": true,
+      "timeoutMinutes": 180,
+      "summary": "跑完整条一条龙，结束后关闭游戏",
+      "precondition": "需要管理员权限；参数语义据千机链文档",
+      "monitor": {
+        "kind": "process",
+        "keywords": [
+          "ZenlessZoneZero"
+        ]
+      }
+    }
+  ],
+  "log": {
+    "dirs": [
+      ".log"
+    ],
+    "pattern": "log.txt",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": false,
+    "keywords": [
+      "ERROR",
+      "失败",
+      "完成"
+    ],
+    "enabled": true,
+    "summary": "隐藏目录（资源管理器需开「显示隐藏项目」）；任务轮次、点击区名、退出码都在这里，午夜轮转保留 3 份",
+    "source": "ZenlessZoneZero-OneDragon src/one_dragon/utils/log_utils.py:145",
+    "checkedOn": "2026-10-29",
+    "confidence": "source"
+  },
+  "download": {
+    "repository": "OneDragon-Anything/ZenlessZoneZero-OneDragon",
+    "assetPatterns": [
+      "ZenlessZoneZero-OneDragon-v*-WithRuntime-Full.zip",
+      "ZenlessZoneZero-OneDragon-v*-WithRuntime.zip",
+      "ZenlessZoneZero-OneDragon-v*-Full-Environment.zip",
+      "ZenlessZoneZero-OneDragon-v*-Full.zip",
+      "ZenlessZoneZero-OneDragon-v*-Installer.exe"
+    ]
+  }
+}

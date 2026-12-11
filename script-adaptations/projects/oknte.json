@@ -1,0 +1,18 @@
+{
+  "mirrorChyanRid": "ok-nte-zip",
+  "name": "异环 ok-nte",
+  "game": "异环",
+  "entries": [
+    "ok-nte.exe"
+  ],
+  "source": "https://ok-script.com/ok-nte/",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "download": {
+    "repository": "BnanZ0/ok-nte",
+    "assetPatterns": [
+      "ok-nte-win-x86_64-*-full.zip"
+    ]
+  }
+}

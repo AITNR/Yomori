@@ -1,0 +1,151 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Yomori.Models;
+using Yomori.Services;
+
+internal static class ScriptAdaptationChecks
+{
+    private static readonly Version TestVersion = new(2, 6, 0);
+
+    internal static void ValidatePayload(string path)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var payload = File.ReadAllText(path).Trim();
+        var library = Read(Sign(key, payload), key, new Version(int.MaxValue, 0, 0)).Library;
+        ReplaySamples(library);
+        Console.WriteLine($"PASS client adaptation decoder: {library.Projects.Count} projects, revision {library.Rev}");
+    }
+
+    internal static Task Run()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var source = Path.Combine(AppContext.BaseDirectory, "launch_presets.json");
+        var document = JsonNode.Parse(File.ReadAllText(source))!.AsObject();
+        document["rev"] = LaunchPresetStore.Baseline.Rev + 1;
+        var maaEnd = document["projects"]!.AsArray().Single(p => p!["id"]!.GetValue<string>() == "maaend")!.AsObject();
+        maaEnd["logRules"] = JsonNode.Parse("""
+            [{"file":"maafw.log","regex":"Tasker\\.Task\\.Starting.*\"entry\":\"(?<name>[A-Za-z]+)\"",
+              "text":"▶ ${name}","kind":"TaskStart"}]
+            """);
+        var payload = document.ToJsonString();
+        var package = Sign(key, payload);
+        var snapshot = Read(package, key).Library;
+        Same("Downloaded revision", LaunchPresetStore.Baseline.Rev + 1, snapshot.Rev);
+        Reject(() => Read(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(package).Replace("TaskStart", "TaskDone")), key));
+
+        document["schema"] = 2;
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+        document["schema"] = 1;
+        document["rev"] = LaunchPresetStore.Baseline.Rev - 1;
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+        document["rev"] = snapshot.Rev;
+        document["minAppVersion"] = "9.0.0";
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+        document["minAppVersion"] = "0.0.0";
+        maaEnd["entries"] = new JsonArray(JsonValue.Create("..\\MaaEnd.exe"));
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+        maaEnd["entries"] = new JsonArray(JsonValue.Create("MaaEnd.exe"));
+        maaEnd["commands"]!.AsArray()[0]!["args"] = "cmd.exe /c exit";
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+        maaEnd["commands"]!.AsArray()[0]!["args"] = "";
+        maaEnd["id"] = "m9a";
+        Reject(() => Read(Sign(key, document.ToJsonString()), key));
+
+        var baseline = LaunchPresetStore.Library;
+        var task = new TaskConfig { ScriptProjectId = "maaend", ExternalLogPattern = "maafw.log", LaunchPresetId = "maaend:direct" };
+        var previous = new ExternalLogPipeline(ExternalLogViews.Panel, null, new MaaEndLogAdapter(),
+            displayRules: LaunchPresetStore.FindLogRules(baseline, task));
+        LaunchPresetStore.Activate(snapshot);
+        try
+        {
+            var rules = LaunchPresetStore.FindLogRules(LaunchPresetStore.Library, task);
+            var updatedLocal = new ExternalLogPipeline(ExternalLogViews.Panel, null, new MaaEndLogAdapter(), displayRules: rules);
+            var updatedRemote = new ExternalLogPipeline(ExternalLogViews.Panel, null, new MaaEndLogAdapter(),
+                displayRules: rules, remoteLogPattern: "maafw.log");
+            var rawView = new ExternalLogPipeline(ExternalLogViews.Raw, null, new MaaEndLogAdapter(), displayRules: rules);
+            var original = Append(previous, "maafw.log");
+            var local = Append(updatedLocal, "maafw.log");
+            var remote = Append(updatedRemote, null);
+            Same("Original archive", original.ArchiveText, local.ArchiveText);
+            Same("Original kind for analysis", original.Kind, local.Kind);
+            Same("Original text for analysis", original.Text, local.Text);
+            Same("New text on local panel", "▶ VisitFriendsMain", local.PanelText);
+            Same("Same text in remote panel", local.PanelText, remote.PanelText);
+            Same("Raw mode ignores display rule", false, Append(rawView, "maafw.log").PanelCompact);
+            Same("Wrong file keeps default projection", false,
+                Append(new ExternalLogPipeline(ExternalLogViews.Panel, null, new MaaEndLogAdapter(), displayRules: rules), "other.log").DisplayOverride is not null);
+            Same("Running round retains captured rules", false, original.DisplayOverride is not null);
+        }
+        finally
+        {
+            LaunchPresetStore.Activate(baseline);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static void ReplaySamples(LaunchPresetLibrary library)
+    {
+        var directory = Path.Combine("script-adaptations", "samples");
+        if (!Directory.Exists(directory)) return;
+        foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
+        {
+            using var sample = JsonDocument.Parse(File.ReadAllBytes(file));
+            var root = sample.RootElement;
+            var projectId = root.GetProperty("project").GetString();
+            var project = library.Projects.Single(project => project.Id == projectId);
+            var rules = project.LogRules;
+            // A sample can illustrate a proposed rule without changing the catalog used by users.
+            if (root.TryGetProperty("exampleRule", out var example))
+            {
+                var rule = example.Deserialize<LogDisplayRule>() ?? throw new InvalidDataException(file);
+                rule.Compile();
+                rules = new List<LogDisplayRule> { rule };
+            }
+            foreach (var row in root.GetProperty("lines").EnumerateArray())
+            {
+                var raw = row.GetProperty("raw").GetString()!;
+                var name = row.GetProperty("file").GetString();
+                var displayed = rules.Select(rule => rule.Match(raw, name, null)).FirstOrDefault(match => match is not null);
+                Same(file, row.GetProperty("expected").GetString(), displayed?.Text);
+                Console.WriteLine($"- {projectId} · {name} → {displayed?.Text ?? "沿用原有显示"}");
+            }
+        }
+    }
+
+    private static ExternalLogLine Append(ExternalLogPipeline pipeline, string? fileName)
+    {
+        const string raw = "[2026-10-29 13:17:13.190][INF][Px82844][Tx54350][Utils/EventDispatcher.hpp][L65]" +
+            "[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.Starting] " +
+            "[details={\"entry\":\"VisitFriendsMain\"}]";
+        var lines = new List<ExternalLogLine>();
+        pipeline.Append(ExternalLogFilter.Parse(raw, null, false), raw, null, lines, fileName);
+        return lines.Single();
+    }
+
+    private static ScriptAdaptationPackage Read(byte[] bytes, ECDsa key, Version? appVersion = null) =>
+        ScriptAdaptationPackage.Read(bytes, key.ExportSubjectPublicKeyInfo(), appVersion ?? TestVersion, LaunchPresetStore.Baseline);
+
+    private static byte[] Sign(ECDsa key, string payload)
+    {
+        var id = Convert.ToHexString(SHA256.HashData(key.ExportSubjectPublicKeyInfo()))[..16].ToLowerInvariant();
+        var signature = key.SignData(Encoding.UTF8.GetBytes(ScriptAdaptationPackage.SignatureContext + payload),
+            HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        return Encoding.UTF8.GetBytes($$"""{"keyId":"{{id}}","signature":"{{Convert.ToBase64String(signature)}}","payload":{{payload}}}""");
+    }
+
+    private static void Reject(Action read)
+    {
+        try { read(); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("Accepted invalid adaptation package.");
+    }
+
+    private static void Same<T>(string label, T expected, T actual)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new InvalidOperationException($"{label}: expected {expected}, got {actual}");
+    }
+}

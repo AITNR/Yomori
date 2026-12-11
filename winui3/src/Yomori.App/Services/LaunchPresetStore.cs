@@ -1,62 +1,72 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
 using Yomori.Models;
 
 namespace Yomori.Services;
 
 /// <summary>
-/// 启动方式预设库：读嵌入资源 <c>launch_presets.json</c>，并按脚本路径生成目录画像。
-///
-/// <para>为什么嵌入而不是外部文件：与 <see cref="ThirdPartyNotices"/> 同理 ——
-/// 开发期 <see cref="AppPaths.BaseDir"/> 会回溯到仓库根，外部文件在开发机上读不到；
-/// 而预设是编译期常量级的信息，跟 exe 走才不会出现"程序换了、参数还是旧的"。</para>
-///
-/// <para>读盘只发生在这一层（<see cref="BuildProfile"/>），识别与合并全在
-/// <see cref="LaunchPresetResolver"/> 的纯函数里，方便冒烟直接断言。</para>
+/// 提供内嵌基线、当前适配版本及每个版本对应的目录画像缓存。
 /// </summary>
 public static class LaunchPresetStore
 {
     /// <summary>csproj 里给这份嵌入资源定死的名字（改一处必须两处一起改）。</summary>
     private const string ResourceName = "Yomori.Presets.launch_presets.json";
 
-    private static readonly Lazy<LaunchPresetLibrary> Cached = new(Load);
+    private static readonly Lazy<LaunchPresetLibrary> BuiltIn = new(Load);
+    private static LaunchPresetLibrary? _current;
 
     /// <summary>预设库（读失败时是一份空库，界面退化为"只能手填"，不抛异常）。</summary>
-    public static LaunchPresetLibrary Library => Cached.Value;
+    public static LaunchPresetLibrary Library => Volatile.Read(ref _current) ?? Baseline;
+    internal static LaunchPresetLibrary Baseline => BuiltIn.Value;
+
+    internal static void Activate(LaunchPresetLibrary library) => Volatile.Write(ref _current, library);
 
     /// <summary>识别结果 + 目录画像的会话内缓存：同一路径不重复读盘。</summary>
-    private static readonly Dictionary<string, (LaunchResolution Resolution, LauncherProfile Profile)> Cache =
-        new(StringComparer.OrdinalIgnoreCase);
+    private static ConditionalWeakTable<LaunchPresetLibrary,
+        ConcurrentDictionary<string, (LaunchResolution Resolution, LauncherProfile Profile)>> _caches = new();
 
     /// <summary>清缓存（测试用；正常运行不需要）。</summary>
-    public static void InvalidateCache() => Cache.Clear();
+    public static void InvalidateCache() => Interlocked.Exchange(ref _caches, new());
 
     /// <summary>
     /// 识别一个脚本：先查缓存，未命中则构建画像再交给纯判定层。
     /// 任何 IO 异常都在这里吃掉 —— 选个脚本不该因为目录不可读而报错。
     /// </summary>
-    public static (LaunchResolution Resolution, LauncherProfile Profile) Resolve(string? scriptPath)
+    public static (LaunchResolution Resolution, LauncherProfile Profile) Resolve(string? scriptPath,
+        LaunchPresetLibrary? library = null)
     {
+        var snapshot = library ?? Library;
         var path = (scriptPath ?? string.Empty).Trim().Trim('"');
         if (path.Length == 0)
         {
-            var empty = BuildProfile(string.Empty);
-            return (LaunchPresetResolver.Resolve(Library, path, empty), empty);
+            var empty = new LauncherProfile();
+            return (LaunchPresetResolver.Resolve(snapshot, path, empty), empty);
         }
 
-        if (Cache.TryGetValue(path, out var cached))
+        var cache = _caches.GetValue(snapshot, _ => new(StringComparer.OrdinalIgnoreCase));
+        return cache.GetOrAdd(path, key =>
         {
-            return cached;
-        }
+            var profile = BuildProfile(key, snapshot);
+            return (LaunchPresetResolver.Resolve(snapshot, key, profile), profile);
+        });
+    }
 
-        var profile = BuildProfile(path);
-        var resolution = LaunchPresetResolver.Resolve(Library, path, profile);
-        Cache[path] = (resolution, profile);
-        return (resolution, profile);
+    internal static IReadOnlyList<LogDisplayRule>? FindLogRules(LaunchPresetLibrary library, TaskConfig task)
+    {
+        var id = task.ScriptProjectId;
+        if (string.IsNullOrEmpty(id))
+        {
+            var separator = task.LaunchPresetId.IndexOf(':');
+            id = separator > 0 ? task.LaunchPresetId[..separator] : task.ExternalLogPresetId;
+        }
+        return library.Projects.Find(project => string.Equals(project.Id, id, StringComparison.OrdinalIgnoreCase))?.LogRules;
     }
 
     /// <summary>
@@ -64,8 +74,9 @@ public static class LaunchPresetStore
     /// 外加 <c>config/maa_pi_config.json</c> 与日志目录的存在性。
     /// 全部是毫秒级的小操作，且失败即降级，不抛。
     /// </summary>
-    public static LauncherProfile BuildProfile(string? scriptPath)
+    public static LauncherProfile BuildProfile(string? scriptPath, LaunchPresetLibrary? library = null)
     {
+        var snapshot = library ?? Library;
         var profile = new LauncherProfile();
         var directory = DirectoryOf(scriptPath);
         if (directory.Length == 0)
@@ -112,9 +123,18 @@ public static class LaunchPresetStore
                 }
             }
 
+            foreach (var required in snapshot.Projects.SelectMany(project => project.Commands)
+                .Concat(snapshot.Frontends.SelectMany(frontend => frontend.Commands))
+                .Select(command => command.RequiresFile).Where(name => name.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var full = Path.Combine(directory, required.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(full)) profile.PresentRelativeFiles.Add(LauncherProfile.NormalizeRelative(required));
+            }
+
             // 预设里出现过的所有相对目录一次探完，交给判定层按各自顺序挑 ——
             // 判定层不能读盘，否则 Models 就进不了冒烟工程。
-            foreach (var name in CandidateLogDirs(Library))
+            foreach (var name in CandidateLogDirs(snapshot))
             {
                 var full = Path.Combine(directory, name.Replace('/', Path.DirectorySeparatorChar));
                 if (Directory.Exists(full))
@@ -244,6 +264,12 @@ public static class LaunchPresetStore
             var json = reader.ReadToEnd();
             var library = JsonSerializer.Deserialize<LaunchPresetLibrary>(json,
                 new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (library is not null)
+            {
+                foreach (var project in library.Projects)
+                foreach (var rule in project.LogRules)
+                    rule.Compile();
+            }
             return library ?? new LaunchPresetLibrary();
         }
         catch (Exception)

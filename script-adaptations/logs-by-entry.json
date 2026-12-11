@@ -1,0 +1,48 @@
+[
+  {
+    "entries": [
+      "AUTO-MAS.exe"
+    ],
+    "log": {
+      "dirs": [
+        "debug"
+      ],
+      "pattern": "app.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "ERROR",
+        "失败"
+      ],
+      "enabled": true,
+      "summary": "后端日志（版本/工作目录/端口/子进程退出与耗时）。前端另有 frontend.log；启动链故障在 debug\\runtime（JSONL，未纳入）",
+      "source": "本机实测 C://Program Files\\AUTO-MAS\\debug\\app.log",
+      "checkedOn": "2026-10-29",
+      "confidence": "measured"
+    }
+  },
+  {
+    "entries": [
+      "LixAssistantLimbusCompany.exe"
+    ],
+    "log": {
+      "dirs": [
+        "logs"
+      ],
+      "pattern": "run.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": true,
+      "keywords": [
+        "ERROR",
+        "失败"
+      ],
+      "enabled": true,
+      "summary": "每次运行建一个 logs\\<时间戳>\\ 子目录（只保留最近 3 次），已开启「包含子目录」；同一目录下的 images\\ 是逐步截图，不在这里跟",
+      "source": "HSLix/LixAssistantLimbusCompany lalc_backend/utils/logger.py:29",
+      "checkedOn": "2026-10-29",
+      "confidence": "source"
+    }
+  }
+]

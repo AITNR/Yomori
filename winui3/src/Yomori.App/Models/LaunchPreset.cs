@@ -14,6 +14,12 @@ namespace Yomori.Models;
 /// </summary>
 public sealed class LaunchPresetLibrary
 {
+    [JsonPropertyName("schema")]
+    public int Schema { get; set; }
+
+    [JsonPropertyName("minAppVersion")]
+    public string MinAppVersion { get; set; } = "0.0.0";
+
     [JsonPropertyName("rev")]
     public int Rev { get; set; }
 
@@ -193,6 +199,12 @@ public sealed class LaunchProject
     [JsonPropertyName("mirrorChyanRid")]
     public string MirrorChyanRid { get; set; } = string.Empty;
 
+    [JsonPropertyName("download")]
+    public LaunchDownload? Download { get; set; }
+
+    [JsonPropertyName("logRules")]
+    public List<LogDisplayRule> LogRules { get; set; } = new();
+
     /// <summary>该项目的启动文件候选（不含路径），用于 L1 识别。</summary>
     [JsonPropertyName("entries")]
     public List<string> Entries { get; set; } = new();
@@ -227,6 +239,15 @@ public sealed class LaunchProject
     /// </summary>
     [JsonPropertyName("cleanup")]
     public LaunchCleanup? Cleanup { get; set; }
+}
+
+public sealed class LaunchDownload
+{
+    [JsonPropertyName("repository")]
+    public string Repository { get; set; } = string.Empty;
+
+    [JsonPropertyName("assetPatterns")]
+    public List<string> AssetPatterns { get; set; } = new();
 }
 
 /// <summary>一条「启动方式」= 一组参数 + 它对用户意味着什么。</summary>

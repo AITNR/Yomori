@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaJR",
+  "name": "MRA（战舰少女R）",
+  "game": "战舰少女R",
+  "entries": [
+    "MRA.exe"
+  ],
+  "source": "https://github.com/Saratoga-Official/MRA/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

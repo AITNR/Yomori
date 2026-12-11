@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MATR",
+  "name": "MATR",
+  "game": "刀剑乱舞",
+  "entries": [
+    "MATR.exe"
+  ],
+  "source": "https://github.com/NotZoruak/MATR",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

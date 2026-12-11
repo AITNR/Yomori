@@ -1,0 +1,29 @@
+{
+  "mirrorChyanRid": "MaaAutoNaruto",
+  "name": "火影忍者手游MAA",
+  "game": "火影忍者手游",
+  "entries": [
+    "MaaAutoNaruto_cli.exe"
+  ],
+  "source": "https://github.com/duorua/MaaAutoNaruto_cli",
+  "checkedOn": "2026-10-28",
+  "manualHint": "命令行版是独立仓库 MaaAutoNaruto_cli，参数未在文档中展开，请参考其 README",
+  "log": {
+    "dirs": [
+      "debug"
+    ],
+    "pattern": "maafw.log",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": false,
+    "keywords": [
+      "TaskChainError",
+      "SubTaskError"
+    ],
+    "enabled": true,
+    "summary": "MaaFramework 内核日志；4.x 内核为 maa.log，改一下模式即可",
+    "source": "MaaFramework docs/zh_cn/5.1-问题反馈.md",
+    "checkedOn": "2026-10-29",
+    "confidence": "framework"
+  }
+}

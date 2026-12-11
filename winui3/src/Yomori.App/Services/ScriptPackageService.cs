@@ -13,8 +13,6 @@ namespace Yomori.Services;
 
 internal static class ScriptPackageService
 {
-    internal sealed record Source(string Repository, params string[] AssetPatterns);
-
     internal sealed record Release(string Version, Package? Package);
 
     internal sealed record Package(string Version, string Name, string Url)
@@ -23,41 +21,12 @@ internal static class ScriptPackageService
                               || Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
     }
 
-    // 上游发布资产按项目配置，避免把增量包、其他平台或其他区服的包当作安装包。
-    private static readonly Dictionary<string, Source> Sources = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["okww"] = new("ok-oldking/ok-wuthering-waves", "ok-ww-win32-China-*.7z"),
-        ["okgf2"] = new("AliceJump/ok-gf2", "ok-gf2-win32-v*.zip", "ok-gf2-win32-china-setup-*.exe"),
-        ["oknte"] = new("BnanZ0/ok-nte", "ok-nte-win-x86_64-*-full.zip"),
-        ["okef"] = new("AliceJump/ok-end-field", "ok-ef-win32-China-setup-*.exe"),
-        ["okkes"] = new("baoxin1100/ok-kes", "ok-kes-win32-China-setup*.exe"),
-        ["okonmyoji"] = new("YunLiuZ/ok-Onmyoji", "ok-Onmyoji-win32-China-setup*.exe"),
-        ["oketheria"] = new("ok-oldking/ok-etheria", "ok-er-win32.zip", "ok-er-win32-Release-setup.exe"),
-        ["m7a"] = new("moesnow/March7thAssistant", "March7thAssistant_full.zip", "March7thAssistant_full.7z"),
-        ["bgi"] = new("babalae/better-genshin-impact", "BetterGI_*.zip", "BetterGI_v*.7z"),
-        [OneDragonInstallation.ProjectId] = new("OneDragon-Anything/ZenlessZoneZero-OneDragon",
-            "ZenlessZoneZero-OneDragon-v*-WithRuntime-Full.zip", "ZenlessZoneZero-OneDragon-v*-WithRuntime.zip",
-            "ZenlessZoneZero-OneDragon-v*-Full-Environment.zip", "ZenlessZoneZero-OneDragon-v*-Full.zip",
-            "ZenlessZoneZero-OneDragon-v*-Installer.exe"),
-        ["maa"] = new("MaaAssistantArknights/MaaAssistantArknights", "MAA-v*-win-x64.zip", "MAA-v*-win-x64.7z"),
-        ["maaend"] = new("MaaEnd/MaaEnd", "MaaEnd-win-x86_64-v*.zip"),
-        ["m9a"] = new("MAA1999/M9A", "M9A-win-x86_64-v*-MFAA.zip"),
-    };
-
-    public static Source? GetSource(LaunchProject project) => Sources.GetValueOrDefault(project.Id);
+    public static LaunchDownload? GetSource(LaunchProject project) =>
+        project.Download is { AssetPatterns.Count: > 0 } source ? source : null;
 
     public static string? ReleaseRepository(LaunchProject project)
     {
-        if (GetSource(project) is { } source) return source.Repository;
-        var repository = project.Id switch
-        {
-            "sra" => "Shasnow/StarRailAssistant",
-            "maayuan" => "syoius/MaaYuan",
-            "maagb" => "KhazixW2/MaaGumballs",
-            "maadudul" => "kqcoxn/MaaDuDuL",
-            _ => null,
-        };
-        if (repository is not null) return repository;
+        if (project.Download is { } source) return source.Repository;
         if (!Uri.TryCreate(project.Source, UriKind.Absolute, out var uri) || uri.Host != "github.com") return null;
         var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         return parts.Length >= 2 ? $"{parts[0]}/{parts[1]}" : null;
@@ -160,12 +129,12 @@ internal static class ScriptPackageService
     }
 
     public static IReadOnlyList<string> FindEntries(LaunchProject project, string directory, bool includeSubdirectories,
-        bool includeOneDragonSource = false)
+        bool includeOneDragonSource = false, LaunchPresetLibrary? library = null)
     {
         if (project.Id == OneDragonInstallation.ProjectId)
             return OneDragonInstallation.FindEntries(directory, includeSubdirectories, includeOneDragonSource);
 
-        var frontend = LaunchPresetResolver.FindFrontend(LaunchPresetStore.Library, project.Frontend);
+        var frontend = LaunchPresetResolver.FindFrontend(library ?? LaunchPresetStore.Library, project.Frontend);
         var names = project.Entries.Concat(frontend?.Entries ?? Enumerable.Empty<string>()).ToList();
         // 三月七启动器用于打开配置界面，CLI 由 Assistant.exe 接收。
         if (project.Id == "m7a")
@@ -195,7 +164,7 @@ internal static class ScriptPackageService
     // 先在暂存目录解压并检查入口，再安装新脚本或覆盖已有版本。
     public static async Task<IReadOnlyList<string>> ExtractAsync(
         LaunchProject project, Package package, string archive, string destination, CancellationToken cancellationToken,
-        bool writeVersionMarker = true)
+        bool writeVersionMarker = true, LaunchPresetLibrary? library = null)
     {
         if (package.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
@@ -242,7 +211,7 @@ internal static class ScriptPackageService
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var entries = FindEntries(project, destination, includeSubdirectories: true);
+        var entries = FindEntries(project, destination, includeSubdirectories: true, library: library);
         if (writeVersionMarker && entries.Count > 0)
         {
             await File.WriteAllLinesAsync(Path.Combine(destination, ScriptInstalledVersion.Marker), new[] { project.Id, package.Version }, cancellationToken)

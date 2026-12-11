@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MCCA",
+  "name": "MCCA",
+  "game": "交错战线",
+  "entries": [
+    "MCCA.exe"
+  ],
+  "source": "https://github.com/MaaXYZ/MCCA",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

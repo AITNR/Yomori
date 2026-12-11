@@ -51,6 +51,7 @@ public sealed class AgentLogProjector
 
     internal void ConfigureTasks(IEnumerable<TaskConfig> tasks)
     {
+        var library = LaunchPresetStore.Library;
         Reset();
         _taskPipelines.Clear();
         foreach (var task in tasks)
@@ -61,7 +62,8 @@ public sealed class AgentLogProjector
                 LogPattern = task.ExternalLogPattern,
             };
             var pipeline = new ExternalLogPipeline(task.ExternalLogView, null, ExternalLogAdapterRegistry.Select(hint),
-                analyzeOtherViews: true, hint: hint);
+                analyzeOtherViews: true, hint: hint, displayRules: LaunchPresetStore.FindLogRules(library, task),
+                remoteLogPattern: task.ExternalLogPattern);
             if (!_taskPipelines.TryAdd(task.DisplayName, (pipeline, task.ExternalLogKeywords?.ToArray()))) continue;
             _ = Task.Run(() =>
             {
@@ -166,7 +168,7 @@ public sealed class AgentLogProjector
             Seq = template?.Seq ?? 0,
             Time = line.SourceTime.Length > 0 ? line.SourceTime : template?.Time ?? string.Empty,
             TaskName = template?.TaskName ?? string.Empty,
-            Message = line.Text ?? string.Empty,
+            Message = line.PanelText,
             ArchiveMessage = line.ArchiveText,
             AnalysisErrors = line.AnalysisErrors,
             AnalysisComplete = line.AnalysisComplete,
@@ -176,11 +178,11 @@ public sealed class AgentLogProjector
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。
             IsAbnormal = line.Level is ExternalLogLevel.Error,
-            Compact = line.Compact,
+            Compact = line.PanelCompact,
             // 界面与归档都用枚举名（`Plain` / `TaskStart` / `Heartbeat`…）而不是小写字面量：
             // 主控侧 `RdpLiveLog.Kind` 一直是 `ExternalLogKind.ToString()`，
             // 换成小写会让两套日志在归档里出现两种写法。
-            Kind = line.Kind.ToString(),
+            Kind = line.PanelKind.ToString(),
         };
     }
 

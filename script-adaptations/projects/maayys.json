@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaYYs",
+  "name": "MaaYYs",
+  "game": "阴阳师",
+  "entries": [
+    "MaaYYs.exe"
+  ],
+  "source": "https://github.com/TanyaShue/MaaYYs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mxu",
+  "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
+}

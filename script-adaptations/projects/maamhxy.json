@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "Maa_MHXY_MG",
+  "name": "Maa_MHXY_MG",
+  "game": "梦幻西游手游",
+  "entries": [
+    "Maa_MHXY_MG.exe"
+  ],
+  "source": "https://github.com/gitlihang/Maa_MHXY_MG/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

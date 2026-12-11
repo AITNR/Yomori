@@ -238,6 +238,7 @@ public sealed partial class MainWindow : Window
 
         // 启动时按设置检查一次更新（后台跑，6 秒后开始；结论进铃铛）
         VM.BeginStartupUpdateCheck();
+        ScheduleScriptAdaptationChecks();
 
         // M5/M6 自检通道：自动导航到「通道管理」页（页面 Loaded 里自动连接、画面挂在本页）
         if (Program.EmbedVmArgs is not null)

@@ -1,0 +1,21 @@
+{
+  "project": "maaend",
+  "exampleRule": {
+    "file": "maafw.log",
+    "regex": "Tasker\\.Task\\.Starting.*\"entry\":\"(?<name>[A-Za-z]+)\"",
+    "text": "▶ ${name}",
+    "kind": "TaskStart"
+  },
+  "lines": [
+    {
+      "file": "maafw.log",
+      "raw": "[2026-10-29 13:17:13.190][INF][Px82844][Tx54350][Utils/EventDispatcher.hpp][L65][MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.Starting] [details={\"entry\":\"VisitFriendsMain\"}]",
+      "expected": "▶ VisitFriendsMain"
+    },
+    {
+      "file": "maafw.log",
+      "raw": "[2026-10-29 13:17:14.190][WRN][Px82844][Tx8661][OCRer.cpp][L139][MaaNS::VisionNS::OCRer::handle_cached] cache is empty [name=x]",
+      "expected": null
+    }
+  ]
+}

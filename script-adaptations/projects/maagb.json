@@ -1,0 +1,15 @@
+{
+  "mirrorChyanRid": "MaaGB",
+  "name": "MaaGumballs",
+  "game": "不思议迷宫",
+  "entries": [
+    "MaaGumballs.exe"
+  ],
+  "source": "https://maagb.xyz/docs/zh_cn/manual/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D.html",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+  "download": {
+    "repository": "KhazixW2/MaaGumballs"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "mirrorChyanRid": "ok-end-field",
+  "name": "终末地 ok-ef",
+  "game": "终末地",
+  "entries": [
+    "ok-ef.exe"
+  ],
+  "source": "https://ok-script.com/ok-end-field/",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "cleanup": {
+    "launcher": [],
+    "main": [],
+    "game": [
+      "Endfield.exe",
+      "PlatformProcess.exe",
+      "UnityCrashHandler64.exe"
+    ],
+    "confidence": "measured",
+    "summary": "同 maaend：ok-ef 的完成判定是 direct，ProcessKeywords 为空，游戏本体不在任何一层。",
+    "source": "本机 2026-10-29 实测",
+    "checkedOn": "2026-10-29"
+  },
+  "download": {
+    "repository": "AliceJump/ok-end-field",
+    "assetPatterns": [
+      "ok-ef-win32-China-setup-*.exe"
+    ]
+  }
+}

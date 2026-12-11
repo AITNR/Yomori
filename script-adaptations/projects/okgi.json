@@ -1,0 +1,24 @@
+{
+  "mirrorChyanRid": "okgi",
+  "name": "原神 ok-gi",
+  "game": "原神",
+  "entries": [
+    "ok-gi.exe"
+  ],
+  "source": "https://github.com/ok-oldking/ok-genshin-impact",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "cleanup": {
+    "launcher": [],
+    "main": [],
+    "game": [
+      "YuanShen.exe",
+      "GenshinImpact.exe"
+    ],
+    "confidence": "source",
+    "summary": "同游戏 bgi 的 monitor 已核验过这两个名字，okgi 只是没写；补上以便 direct 模式也能清理。",
+    "source": "沿用 bgi 的 monitor.keywords",
+    "checkedOn": "2026-10-29"
+  }
+}

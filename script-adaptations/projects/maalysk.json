@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaLYSK",
+  "name": "MaaLYSK",
+  "game": "恋与深空",
+  "entries": [
+    "MaaLYSK.exe"
+  ],
+  "source": "https://github.com/Witty36/MaaLYSK/blob/main/docs/index.md",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

@@ -30,6 +30,8 @@ public sealed class ExternalLogPipeline
     private readonly ExternalLogProjector _projector;
     private readonly string _view;
     private readonly ExternalLogPipeline? _analysisPipeline;
+    private readonly IReadOnlyList<LogDisplayRule>? _displayRules;
+    private readonly string? _remoteLogPattern;
     private bool _otherViewAnalysisActive;
     private TaskLogModel.Session? _modelSession;
     private TaskLogPanel? _modelPanel;
@@ -54,13 +56,16 @@ public sealed class ExternalLogPipeline
     /// <param name="maafw">是否 MaaFramework 内核日志；<c>null</c> = 还不知道（交给逐行判定）。</param>
     /// <param name="adapter">显式线索命中的适配器；<c>null</c> 时靠内容探针。</param>
     public ExternalLogPipeline(string? view, bool? maafw, IExternalLogAdapter? adapter,
-        bool analyzeOtherViews = false, ExternalLogAdapterHint? hint = null)
+        bool analyzeOtherViews = false, ExternalLogAdapterHint? hint = null,
+        IReadOnlyList<LogDisplayRule>? displayRules = null, string? remoteLogPattern = null)
     {
         _view = ExternalLogViews.Normalize(view);
         _adapter = adapter;
         _initialAdapter = adapter;
         _adapterProbeDone = adapter is not null;
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
+        _displayRules = _view == ExternalLogViews.Panel ? displayRules : null;
+        _remoteLogPattern = remoteLogPattern;
         if (analyzeOtherViews && _view != ExternalLogViews.Panel)
             _analysisPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, maafw, ExternalLogAdapterRegistry.Select(hint));
     }
@@ -147,10 +152,28 @@ public sealed class ExternalLogPipeline
     /// （适配器跨行合成时会把前面攒的行一起放出来）。</para>
     /// </summary>
     public void Append(
-        ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
+        ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result,
+        string? fileName = null)
     {
         var first = result.Count;
         AppendCore(line, raw, keywords, result);
+        if (_displayRules is { Count: > 0 } && result.Count == first + 1)
+        {
+            var projected = result[first];
+            // 多行输出、关键字告警和其他记录继续由原有投影处理。
+            if (!projected.KeywordHit && (projected.Raw.Length == 0 || projected.Raw == raw))
+            {
+                foreach (var rule in _displayRules)
+                {
+                    var display = rule.Match(raw, fileName, _remoteLogPattern);
+                    if (display is null) continue;
+                    if (projected.Level is not (ExternalLogLevel.Error or ExternalLogLevel.Warn)
+                        || display.Kind is ExternalLogKind.TaskFail or ExternalLogKind.Warn)
+                        projected.DisplayOverride = display;
+                    break;
+                }
+            }
+        }
         if (_analysisPipeline is null) return;
         if (!TaskLogModel.ErrorsEnabled)
         {

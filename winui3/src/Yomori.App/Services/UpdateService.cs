@@ -165,12 +165,12 @@ public static class UpdateService
     /// ⚠️ 超时是 <see cref="HttpClient"/> 级属性，不能按请求改 —— 所以它必须进缓存键，
     /// 否则「先按 20 秒建了 client，再要 180 秒」会拿回那个短的那个（表现为大文件总在 20 秒断流）。
     /// </param>
-    private static HttpClient GetClient(UpdateNetworkSettings network, TimeSpan? timeout = null)
+    private static HttpClient GetClient(UpdateNetworkSettings network, TimeSpan? timeout = null, bool allowAutoRedirect = true)
     {
         var mode = UpdateProxyModes.Normalize(network.ProxyMode);
         var proxyUrl = (network.ProxyUrl ?? string.Empty).Trim();
         var budget = timeout ?? DefaultHttpTimeout;
-        var key = mode + "|" + proxyUrl + "|" + budget.TotalSeconds.ToString("0") + "|"
+        var key = mode + "|" + proxyUrl + "|" + budget.TotalSeconds.ToString("0") + "|" + allowAutoRedirect + "|"
                   + Volatile.Read(ref _clientGeneration);
 
         lock (Clients)
@@ -180,15 +180,15 @@ public static class UpdateService
                 return cached;
             }
 
-            var created = CreateClient(mode, proxyUrl, budget);
+            var created = CreateClient(mode, proxyUrl, budget, allowAutoRedirect);
             Clients[key] = created;
             return created;
         }
     }
 
-    private static HttpClient CreateClient(string proxyMode, string proxyUrl, TimeSpan timeout)
+    private static HttpClient CreateClient(string proxyMode, string proxyUrl, TimeSpan timeout, bool allowAutoRedirect = true)
     {
-        var handler = new HttpClientHandler();
+        var handler = new HttpClientHandler { AllowAutoRedirect = allowAutoRedirect };
 
         switch (proxyMode)
         {
@@ -780,7 +780,7 @@ public static class UpdateService
         }
 
         var tag = GetString(element, "tag_name");
-        if (tag.Length == 0)
+        if (tag.Length == 0 || tag.Equals(ScriptAdaptationPackage.ReleaseTag, StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
@@ -1230,7 +1230,8 @@ public static class UpdateService
     /// 对外开放是为了让别的模块查 GitHub 时复用同一套代理语义（RDP 解锁要查上游工具发布），
     /// 而不是各自 new 一个 client、各自漏一个连接池。
     /// </summary>
-    public static HttpClient NetworkClient(UpdateNetworkSettings network) => GetClient(network);
+    public static HttpClient NetworkClient(UpdateNetworkSettings network, bool allowAutoRedirect = true) =>
+        GetClient(network, allowAutoRedirect: allowAutoRedirect);
 
     internal static async Task<JsonDocument?> GetLatestGitHubReleaseAsync(
         string repository, UpdateNetworkSettings network, CancellationToken cancellationToken)

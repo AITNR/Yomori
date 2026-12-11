@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "BAAH",
+  "name": "BAAH 爱丽丝助手",
+  "game": "碧蓝档案",
+  "entries": [
+    "BAAH.exe"
+  ],
+  "source": "https://github.com/BlueArchiveArisHelper/BAAH/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

@@ -265,7 +265,9 @@ internal sealed class TaskLogQueue<T>
         {
             if (!item.Output.IsCompleted && !final && _pending.Count <= 256) break;
             _pending.Dequeue();
-            emit(item.Value, item.Output.IsCompletedSuccessfully ? item.Output.Result : item.Original);
+            var output = item.Output.IsCompletedSuccessfully ? item.Output.Result : item.Original;
+            output.DisplayOverride = item.Original.DisplayOverride;
+            emit(item.Value, output);
         }
     }
 

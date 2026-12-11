@@ -1,0 +1,33 @@
+{
+  "mirrorChyanRid": "ok-Onmyoji",
+  "name": "ok-Onmyoji",
+  "game": "阴阳师",
+  "entries": [
+    "ok-Onmyoji.exe"
+  ],
+  "source": "https://github.com/YunLiuZ/ok-Onmyoji/tree/master/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "log": {
+    "dirs": [
+      "logs"
+    ],
+    "pattern": "ok-script*.log",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": true,
+    "keywords": [],
+    "enabled": true,
+    "summary": "多开时按实例分目录（logs\\<实例id>\\），已开启「包含子目录」；只跟最近写入的那一份，界面显示的是当前实例的进度",
+    "source": "YunLiuZ/ok-Onmyoji main.py:53-58",
+    "checkedOn": "2026-10-29",
+    "confidence": "source"
+  },
+  "download": {
+    "repository": "YunLiuZ/ok-Onmyoji",
+    "assetPatterns": [
+      "ok-Onmyoji-win32-China-setup*.exe"
+    ]
+  }
+}

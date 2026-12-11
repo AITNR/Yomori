@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MCC_Framework",
+  "name": "MCC_Framework",
+  "game": "交错战线（开发中）",
+  "entries": [
+    "MCC_Framework.exe"
+  ],
+  "source": "https://github.com/MAACrossCore/MCC_Framework/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

@@ -1,0 +1,18 @@
+{
+  "mirrorChyanRid": "ok-kes",
+  "name": "ok-kes",
+  "game": "卡厄思梦境",
+  "entries": [
+    "ok-kes.exe"
+  ],
+  "source": "https://ok-script.com/ok-kes/",
+  "checkedOn": "2026-10-28",
+  "frontend": "oks",
+  "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+  "download": {
+    "repository": "baoxin1100/ok-kes",
+    "assetPatterns": [
+      "ok-kes-win32-China-setup*.exe"
+    ]
+  }
+}

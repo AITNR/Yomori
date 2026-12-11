@@ -77,6 +77,8 @@ public sealed partial class TasksPage : Page
             VM.StopFallbackRequested += OnStopFallbackRequested;
             VM.ConfigSaved -= _onConfigSaved;
             VM.ConfigSaved += _onConfigSaved;
+            ScriptAdaptationUpdates.LibraryChanged -= OnScriptAdaptationLibraryChanged;
+            ScriptAdaptationUpdates.LibraryChanged += OnScriptAdaptationLibraryChanged;
 
             // 确保 x:Bind 的 ScopeList.ItemsSource / TaskList.ItemsSource 已绑定完成再对齐选中项，
             // 杜绝构造期 ItemsSource 为 null 导致切页返回后通道与任务选中态被重置。
@@ -103,6 +105,7 @@ public sealed partial class TasksPage : Page
             VM.StopNoticeRequested -= OnStopNoticeRequested;
             VM.StopFallbackRequested -= OnStopFallbackRequested;
             VM.ConfigSaved -= _onConfigSaved;
+            ScriptAdaptationUpdates.LibraryChanged -= OnScriptAdaptationLibraryChanged;
         };
     }
 
@@ -3204,6 +3207,7 @@ public sealed partial class TasksPage : Page
 
     /// <summary>当前脚本可选的启动参数（换脚本时整体替换 —— 候选集本来就随脚本变）。</summary>
     private List<LaunchChoice> _argsChoices = new();
+    private int _argsPresetRevision;
 
     /// <summary>识别依据（「已识别：M9A（依据 interface.json）」），没识别到就是兜底文案。</summary>
     private string _argsBasis = string.Empty;
@@ -3256,8 +3260,18 @@ public sealed partial class TasksPage : Page
     /// 那两个控件的候选列表开合由它们内部决定（AutoSuggestBox 在文本为空时会主动关掉列表，
     /// 点箭头也弹不出来）；这里只有几项，开合完全该由我们说了算。
     /// </summary>
+    private void OnScriptAdaptationLibraryChanged() => DispatcherQueue.TryEnqueue(RefreshScriptAdaptationLibrary);
+
+    private void RefreshScriptAdaptationLibrary()
+    {
+        if (!_isPageLoaded || _argsFlyout is not null || _argsPresetRevision == LaunchPresetStore.Library.Rev) return;
+        ReloadArgsForCurrentTask(autoFillPrimary: false);
+        RefreshScriptSummary(VM.SelectedTask);
+    }
+
     private void OnArgsDropClick(object sender, RoutedEventArgs e)
     {
+        RefreshScriptAdaptationLibrary();
         var task = VM.SelectedTask;
         if (task is null)
         {
@@ -3313,6 +3327,11 @@ public sealed partial class TasksPage : Page
         {
             Content = new ScrollViewer { Content = panel, MaxHeight = 420 },
         };
+        _argsFlyout.Closed += (_, _) =>
+        {
+            _argsFlyout = null;
+            RefreshScriptAdaptationLibrary();
+        };
         _argsFlyout.ShowAt(ArgsDropButton);
     }
 
@@ -3354,7 +3373,7 @@ public sealed partial class TasksPage : Page
         }
 
         LaunchPresetResolver.Apply(
-            choice, task, ApplyRecommendedCheck.IsChecked == true, _argsLogPlan, LaunchPresetStore.Library.Rev);
+            choice, task, ApplyRecommendedCheck.IsChecked == true, _argsLogPlan, _argsPresetRevision);
 
         RefreshArgsHint();
         RefreshProfileHints();
@@ -3372,13 +3391,15 @@ public sealed partial class TasksPage : Page
         _suppressArgsEvents = true;
         try
         {
+            var library = LaunchPresetStore.Library;
+            _argsPresetRevision = library.Rev;
             _argsChoices = new List<LaunchChoice>();
             _argsBasis = string.Empty;
             _argsManualHint = string.Empty;
             _argsLogPlan = null;
 
             var path = (task?.ScriptPath ?? string.Empty).Trim();
-            var project = FindScriptProject(task);
+            var project = FindScriptProject(task, library);
             ArgsBox.IsEnabled = task is not null && (path.Length > 0 || project is not null);
             ApplyRecommendedCheck.IsEnabled = task is not null;
             // 没有候选时把箭头也停掉 —— 按钮点了没反应比灰着更让人困惑
@@ -3387,14 +3408,14 @@ public sealed partial class TasksPage : Page
             if (task is not null && (path.Length > 0 || project is not null))
             {
                 var (resolution, profile) = project is not null
-                    ? (LaunchPresetResolver.ForProject(LaunchPresetStore.Library, project, path),
-                        ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path))
-                    : LaunchPresetStore.Resolve(path);
+                    ? (LaunchPresetResolver.ForProject(library, project, path),
+                        ScriptRunsOnRemoteHost(task) ? new LauncherProfile() : LaunchPresetStore.BuildProfile(path, library))
+                    : LaunchPresetStore.Resolve(path, library);
                 _argsChoices = LaunchPresetResolver.BuildChoices(resolution, profile, out var manualHint);
                 _argsBasis = resolution.Basis;
                 _argsManualHint = manualHint;
                 _argsLogPlan = LaunchPresetResolver.ResolveLog(
-                    LaunchPresetStore.Library, resolution, profile, path, useKnownLogLocation: project is not null);
+                    library, resolution, profile, path, useKnownLogLocation: project is not null);
                 ArgsDropButton.IsEnabled = _argsChoices.Count > 0;
 
                 // 只在参数为空时才预填主推项：绝不因为换了脚本就重写用户已经填好的参数。
@@ -3405,7 +3426,7 @@ public sealed partial class TasksPage : Page
                     if (primary is not null)
                     {
                         LaunchPresetResolver.Apply(primary, task, ApplyRecommendedCheck.IsChecked == true,
-                            _argsLogPlan, LaunchPresetStore.Library.Rev);
+                            _argsLogPlan, _argsPresetRevision);
                     }
                 }
             }
@@ -3456,7 +3477,7 @@ public sealed partial class TasksPage : Page
             }
 
             task.ExternalLogPresetId = _argsLogPlan.PresetId;
-            task.ExternalLogRev = LaunchPresetStore.Library.Rev;
+            task.ExternalLogRev = _argsPresetRevision;
             _syncing = true;
             try
             {

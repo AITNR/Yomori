@@ -1,0 +1,13 @@
+{
+  "mirrorChyanRid": "SLIMEIM_Maa",
+  "name": "SLIMEIM_Maa",
+  "game": "魔王与龙的建国谭",
+  "entries": [
+    "SLIMEIM_Maa.exe",
+    "MaaPiCli.exe"
+  ],
+  "source": "https://github.com/miaojiuqing/SLIMEIM_Maa/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

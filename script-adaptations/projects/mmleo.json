@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MMleo",
+  "name": "MMleo",
+  "game": "偶像梦幻祭2",
+  "entries": [
+    "MMleo.exe"
+  ],
+  "source": "https://github.com/fictionalflaw/MMleo/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

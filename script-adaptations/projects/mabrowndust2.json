@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "Maa-Assistant-Browndust2",
+  "name": "Maa-Assistant-Browndust2",
+  "game": "棕色尘埃2",
+  "entries": [
+    "MaaBd2.exe"
+  ],
+  "source": "https://github.com/alkaidjin/Maa-Assistant-Browndust2",
+  "checkedOn": "2026-10-28",
+  "frontend": "mxu",
+  "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
+}

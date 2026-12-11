@@ -248,6 +248,8 @@ public sealed class ScriptRunner
 
     // ---------------- 外部脚本实时日志 ----------------
 
+    private LaunchPresetLibrary? _logAdaptations;
+
     /// <summary>进程启动前建立 baseline；每个任务始终由独立 worker 读取。</summary>
     private ExternalLogTailState? StartExternalLogTail(TaskConfig task, string scriptDirectory)
     {
@@ -268,7 +270,8 @@ public sealed class ScriptRunner
                 };
                 var tail = new ExternalLogTail(task.ExternalLogPath, task.ExternalLogPattern,
                     task.ExternalLogEncoding, task.ExternalLogFollowTail, scriptDirectory,
-                    task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot, analyzePanel: true)
+                    task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot, analyzePanel: true,
+                    displayRules: _logAdaptations is { } library ? LaunchPresetStore.FindLogRules(library, task) : null)
                 {
                     ModelTaskName = task.DisplayName,
                 };
@@ -602,6 +605,7 @@ public sealed class ScriptRunner
 
     private void RunCore()
     {
+        _logAdaptations = LaunchPresetStore.Library;
         var stopped = false;
 
         // 候选进程按"本轮"重算：上一轮的候选留到新一轮开始前都还能被界面读到

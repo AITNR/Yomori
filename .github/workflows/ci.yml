@@ -34,8 +34,68 @@ permissions:
   contents: read
 
 jobs:
+  adaptations:
+    name: 校验脚本适配
+    runs-on: windows-latest
+    outputs:
+      data_only: ${{ steps.changes.outputs.data_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 检查本次改动范围
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          only_adaptations=false
+          if [[ -n "$BASE" ]] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            mapfile -d '' -t files < <(git diff --name-only --no-renames -z "$BASE" HEAD)
+            if (( ${#files[@]} > 0 )); then
+              only_adaptations=true
+              for path in "${files[@]}"; do
+                case "$path" in
+                  script-adaptations/projects/*.json|script-adaptations/frontends.json|script-adaptations/logs-by-entry.json|script-adaptations/samples/*.json|script-adaptations/*.md) ;;
+                  *) only_adaptations=false ;;
+                esac
+              done
+            fi
+          fi
+          echo "data_only=$only_adaptations" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 校验配置和客户端日志规则
+        shell: pwsh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $payload = Join-Path $env:RUNNER_TEMP 'script-adaptation-payload.json'
+          $projects = @()
+          if ($env:BASE -and $env:BASE -notmatch '^0+$') {
+            $paths = @(git diff --name-only $env:BASE HEAD -- 'script-adaptations/')
+            if ($paths -contains 'script-adaptations/frontends.json' -or $paths -contains 'script-adaptations/logs-by-entry.json') {
+              $projects = @('*')
+            } else {
+              $projects = @($paths | Where-Object { $_ -match '^script-adaptations/projects/[^/]+\.json$' } | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
+            }
+          }
+          $revision = (Get-Content winui3/src/Yomori.App/Presets/launch_presets.json -Raw | ConvertFrom-Json).rev + 1
+          python script-adaptations/build.py --rev $revision --output $payload --show @projects | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   build:
     name: 编译
+    needs: adaptations
+    if: needs.adaptations.outputs.data_only != 'true'
     uses: ./.github/workflows/build.yml
     with:
       self_contained: true # 测试版也做成解压即用（只比框架依赖大 30MB 左右）

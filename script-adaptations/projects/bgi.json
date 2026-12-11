@@ -1,0 +1,84 @@
+{
+  "mirrorChyanRid": "BGI",
+  "name": "BetterGI",
+  "game": "原神",
+  "entries": [
+    "BetterGI.exe"
+  ],
+  "source": "https://bettergi.com/feats/command/introduce.html",
+  "checkedOn": "2026-10-28",
+  "commands": [
+    {
+      "id": "oneDragon",
+      "name": "一条龙（用界面选定的配置）",
+      "args": "startOneDragon",
+      "primary": true,
+      "timeoutMinutes": 180,
+      "summary": "按「一条龙」页面上选定的配置执行",
+      "precondition": "需要管理员权限；非管理员启动时程序会自我提权重启",
+      "monitor": {
+        "kind": "process",
+        "keywords": [
+          "YuanShen",
+          "GenshinImpact"
+        ]
+      }
+    },
+    {
+      "id": "start",
+      "name": "走启动页的「启动」",
+      "args": "start",
+      "timeoutMinutes": 180,
+      "summary": "等同打开界面后点「启动」按钮",
+      "precondition": "需要管理员权限",
+      "monitor": {
+        "kind": "process",
+        "keywords": [
+          "YuanShen",
+          "GenshinImpact"
+        ]
+      }
+    },
+    {
+      "id": "groups",
+      "name": "按调度器配置组执行",
+      "args": "--startGroups",
+      "timeoutMinutes": 180,
+      "summary": "执行「全自动-调度器」里的配置组",
+      "precondition": "需要在参数后面补组名，多个组用空格分隔",
+      "monitor": {
+        "kind": "process",
+        "keywords": [
+          "YuanShen",
+          "GenshinImpact"
+        ]
+      }
+    }
+  ],
+  "manualHint": "多条配置组请手写：--startGroups 切换队伍 关闭游戏（组名照抄界面里的名字）",
+  "log": {
+    "dirs": [
+      "log"
+    ],
+    "pattern": "better-genshin-impact*.log",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": false,
+    "keywords": [
+      "任务出错",
+      "失败"
+    ],
+    "enabled": true,
+    "summary": "按天一个文件，行内带 进程:Session:线程 标签，多开可分辨；结构化执行记录在 log\\ExecutionRecords（非流式，未纳入）",
+    "source": "本机实测 C://Program Files\\BetterGI\\log\\better-genshin-impact20261028.log",
+    "checkedOn": "2026-10-29",
+    "confidence": "measured"
+  },
+  "download": {
+    "repository": "babalae/better-genshin-impact",
+    "assetPatterns": [
+      "BetterGI_*.zip",
+      "BetterGI_v*.7z"
+    ]
+  }
+}

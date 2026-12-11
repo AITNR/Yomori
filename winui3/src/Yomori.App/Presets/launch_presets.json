@@ -1,6 +1,7 @@
 {
+  "schema": 1,
   "rev": 3,
-  "updatedOn": "2026-10-29",
+  "minAppVersion": "0.0.0",
   "frontends": [
     {
       "id": "mfaa",
@@ -306,6 +307,104 @@
   ],
   "projects": [
     {
+      "id": "baah",
+      "mirrorChyanRid": "BAAH",
+      "name": "BAAH 爱丽丝助手",
+      "game": "碧蓝档案",
+      "entries": [
+        "BAAH.exe"
+      ],
+      "source": "https://github.com/BlueArchiveArisHelper/BAAH/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "bgi",
+      "mirrorChyanRid": "BGI",
+      "name": "BetterGI",
+      "game": "原神",
+      "entries": [
+        "BetterGI.exe"
+      ],
+      "source": "https://bettergi.com/feats/command/introduce.html",
+      "checkedOn": "2026-10-28",
+      "commands": [
+        {
+          "id": "oneDragon",
+          "name": "一条龙（用界面选定的配置）",
+          "args": "startOneDragon",
+          "primary": true,
+          "timeoutMinutes": 180,
+          "summary": "按「一条龙」页面上选定的配置执行",
+          "precondition": "需要管理员权限；非管理员启动时程序会自我提权重启",
+          "monitor": {
+            "kind": "process",
+            "keywords": [
+              "YuanShen",
+              "GenshinImpact"
+            ]
+          }
+        },
+        {
+          "id": "start",
+          "name": "走启动页的「启动」",
+          "args": "start",
+          "timeoutMinutes": 180,
+          "summary": "等同打开界面后点「启动」按钮",
+          "precondition": "需要管理员权限",
+          "monitor": {
+            "kind": "process",
+            "keywords": [
+              "YuanShen",
+              "GenshinImpact"
+            ]
+          }
+        },
+        {
+          "id": "groups",
+          "name": "按调度器配置组执行",
+          "args": "--startGroups",
+          "timeoutMinutes": 180,
+          "summary": "执行「全自动-调度器」里的配置组",
+          "precondition": "需要在参数后面补组名，多个组用空格分隔",
+          "monitor": {
+            "kind": "process",
+            "keywords": [
+              "YuanShen",
+              "GenshinImpact"
+            ]
+          }
+        }
+      ],
+      "manualHint": "多条配置组请手写：--startGroups 切换队伍 关闭游戏（组名照抄界面里的名字）",
+      "log": {
+        "dirs": [
+          "log"
+        ],
+        "pattern": "better-genshin-impact*.log",
+        "encoding": "auto",
+        "followTail": true,
+        "recursive": false,
+        "keywords": [
+          "任务出错",
+          "失败"
+        ],
+        "enabled": true,
+        "summary": "按天一个文件，行内带 进程:Session:线程 标签，多开可分辨；结构化执行记录在 log\\ExecutionRecords（非流式，未纳入）",
+        "source": "本机实测 C://Program Files\\BetterGI\\log\\better-genshin-impact20261028.log",
+        "checkedOn": "2026-10-29",
+        "confidence": "measured"
+      },
+      "download": {
+        "repository": "babalae/better-genshin-impact",
+        "assetPatterns": [
+          "BetterGI_*.zip",
+          "BetterGI_v*.7z"
+        ]
+      }
+    },
+    {
       "id": "m7a",
       "mirrorChyanRid": "March7thAssistant",
       "name": "三月七小助手",
@@ -438,173 +537,32 @@
         "source": "本机实测 C://Program Files\\March7thAssistant_v2.7.0\\logs\\2026-10-28.log",
         "checkedOn": "2026-10-29",
         "confidence": "measured"
-      }
-    },
-    {
-      "id": "bgi",
-      "mirrorChyanRid": "BGI",
-      "name": "BetterGI",
-      "game": "原神",
-      "entries": [
-        "BetterGI.exe"
-      ],
-      "source": "https://bettergi.com/feats/command/introduce.html",
-      "checkedOn": "2026-10-28",
-      "commands": [
-        {
-          "id": "oneDragon",
-          "name": "一条龙（用界面选定的配置）",
-          "args": "startOneDragon",
-          "primary": true,
-          "timeoutMinutes": 180,
-          "summary": "按「一条龙」页面上选定的配置执行",
-          "precondition": "需要管理员权限；非管理员启动时程序会自我提权重启",
-          "monitor": {
-            "kind": "process",
-            "keywords": [
-              "YuanShen",
-              "GenshinImpact"
-            ]
-          }
-        },
-        {
-          "id": "start",
-          "name": "走启动页的「启动」",
-          "args": "start",
-          "timeoutMinutes": 180,
-          "summary": "等同打开界面后点「启动」按钮",
-          "precondition": "需要管理员权限",
-          "monitor": {
-            "kind": "process",
-            "keywords": [
-              "YuanShen",
-              "GenshinImpact"
-            ]
-          }
-        },
-        {
-          "id": "groups",
-          "name": "按调度器配置组执行",
-          "args": "--startGroups",
-          "timeoutMinutes": 180,
-          "summary": "执行「全自动-调度器」里的配置组",
-          "precondition": "需要在参数后面补组名，多个组用空格分隔",
-          "monitor": {
-            "kind": "process",
-            "keywords": [
-              "YuanShen",
-              "GenshinImpact"
-            ]
-          }
-        }
-      ],
-      "manualHint": "多条配置组请手写：--startGroups 切换队伍 关闭游戏（组名照抄界面里的名字）",
-      "log": {
-        "dirs": [
-          "log"
-        ],
-        "pattern": "better-genshin-impact*.log",
-        "encoding": "auto",
-        "followTail": true,
-        "recursive": false,
-        "keywords": [
-          "任务出错",
-          "失败"
-        ],
-        "enabled": true,
-        "summary": "按天一个文件，行内带 进程:Session:线程 标签，多开可分辨；结构化执行记录在 log\\ExecutionRecords（非流式，未纳入）",
-        "source": "本机实测 C://Program Files\\BetterGI\\log\\better-genshin-impact20261028.log",
-        "checkedOn": "2026-10-29",
-        "confidence": "measured"
-      }
-    },
-    {
-      "id": "zzz",
-      "mirrorChyanRid": "ZZZ-OneDragon",
-      "name": "绝区零 一条龙",
-      "game": "绝区零",
-      "entries": [
-        "OneDragon-Launcher.exe",
-        "OneDragon-RuntimeLauncher.exe"
-      ],
-      "source": "https://one-dragon.com/zzz/zh/home.html",
-      "checkedOn": "2026-10-28",
-      "commands": [
-        {
-          "id": "onedragon",
-          "name": "直接运行一条龙并关游戏",
-          "args": "-o -c",
-          "primary": true,
-          "timeoutMinutes": 180,
-          "summary": "跑完整条一条龙，结束后关闭游戏",
-          "precondition": "需要管理员权限；参数语义据千机链文档",
-          "monitor": {
-            "kind": "process",
-            "keywords": [
-              "ZenlessZoneZero"
-            ]
-          }
-        }
-      ],
-      "log": {
-        "dirs": [
-          ".log"
-        ],
-        "pattern": "log.txt",
-        "encoding": "auto",
-        "followTail": true,
-        "recursive": false,
-        "keywords": [
-          "ERROR",
-          "失败",
-          "完成"
-        ],
-        "enabled": true,
-        "summary": "隐藏目录（资源管理器需开「显示隐藏项目」）；任务轮次、点击区名、退出码都在这里，午夜轮转保留 3 份",
-        "source": "ZenlessZoneZero-OneDragon src/one_dragon/utils/log_utils.py:145",
-        "checkedOn": "2026-10-29",
-        "confidence": "source"
-      }
-    },
-    {
-      "id": "sra",
-      "mirrorChyanRid": "StarRailAssistant",
-      "name": "SRA（StarRailAssistant）",
-      "game": "崩坏：星穹铁道",
-      "entries": [
-        "SRA.exe"
-      ],
-      "source": "https://starrailassistant.top/",
-      "checkedOn": "2026-10-28",
-      "manualHint": "先运行 SRA.exe 在界面里建好配置，再手写：-e run 配置名 + exit",
-      "log": {
-        "dirs": [
-          "log"
-        ],
-        "pattern": "SRA*.log",
-        "encoding": "auto",
-        "followTail": true,
-        "recursive": false,
-        "keywords": [
-          "ERROR",
-          "失败"
-        ],
-        "enabled": true,
-        "summary": "后端日志（TRACE 全量，按天保留 7 份）；WPF 前端另有一份在 %APPDATA%\\SRA\\logs，这里不取",
-        "source": "Shasnow/StarRailAssistant SRACore/util/logger.py:9",
-        "checkedOn": "2026-10-29",
-        "confidence": "source"
       },
-      "cleanup": {
-        "launcher": [],
-        "main": [],
-        "game": [
-          "StarRail.exe"
-        ],
-        "confidence": "source",
-        "summary": "同游戏 m7a 的 monitor 已核验过这个名字，sra 没有 monitor，需单独登记。",
-        "source": "沿用 m7a 的 monitor.keywords",
-        "checkedOn": "2026-10-29"
+      "download": {
+        "repository": "moesnow/March7thAssistant",
+        "assetPatterns": [
+          "March7thAssistant_full.zip",
+          "March7thAssistant_full.7z"
+        ]
+      }
+    },
+    {
+      "id": "m9a",
+      "mirrorChyanRid": "M9A",
+      "name": "M9A",
+      "game": "重返未来：1999",
+      "entries": [
+        "M9A.exe"
+      ],
+      "source": "https://1999.fan/zh_cn/manual/newbie.html",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+      "download": {
+        "repository": "MAA1999/M9A",
+        "assetPatterns": [
+          "M9A-win-x86_64-v*-MFAA.zip"
+        ]
       }
     },
     {
@@ -636,19 +594,54 @@
         "source": "MaaAssistantArknights src/MaaCore/Utils/Logger.hpp、src/MaaWpfGui/Main/Bootstrapper.cs",
         "checkedOn": "2026-10-29",
         "confidence": "source"
+      },
+      "download": {
+        "repository": "MaaAssistantArknights/MaaAssistantArknights",
+        "assetPatterns": [
+          "MAA-v*-win-x64.zip",
+          "MAA-v*-win-x64.7z"
+        ]
       }
     },
     {
-      "id": "man",
-      "mirrorChyanRid": "MaaAutoNaruto",
-      "name": "火影忍者手游MAA",
-      "game": "火影忍者手游",
+      "id": "maaadr",
+      "mirrorChyanRid": "MaaADr",
+      "name": "MaaADr",
+      "game": "龙脉R",
       "entries": [
-        "MaaAutoNaruto_cli.exe"
+        "MaaADr.exe"
       ],
-      "source": "https://github.com/duorua/MaaAutoNaruto_cli",
+      "source": "https://github.com/Azureetude/MaaADr/tree/main/docs",
       "checkedOn": "2026-10-28",
-      "manualHint": "命令行版是独立仓库 MaaAutoNaruto_cli，参数未在文档中展开，请参考其 README",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maaash",
+      "mirrorChyanRid": "MaaAshEchoes",
+      "name": "MaaAshEchoes",
+      "game": "白荆回廊",
+      "entries": [
+        "MaaAshEchoes.exe"
+      ],
+      "source": "https://github.com/moulai/MaaAshEchoes",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maabbb",
+      "mirrorChyanRid": "Maa_bbb",
+      "name": "识宝小助手",
+      "game": "崩坏3",
+      "entries": [
+        "mab.exe",
+        "Maa_bbb.exe"
+      ],
+      "source": "https://github.com/miaojiuqing/Maa_bbb",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfw",
+      "manualHint": "指定配置手写：--direct-run --config-id c_xxxx",
       "log": {
         "dirs": [
           "debug"
@@ -662,11 +655,64 @@
           "SubTaskError"
         ],
         "enabled": true,
-        "summary": "MaaFramework 内核日志；4.x 内核为 maa.log，改一下模式即可",
-        "source": "MaaFramework docs/zh_cn/5.1-问题反馈.md",
-        "checkedOn": "2026-10-29",
-        "confidence": "framework"
+        "summary": "命令行入口 mab.exe 只写 MaaFW 内核日志；gui.log 仅 MFW.exe 图形前端启动时才写（实测任务运行期间停在 10-23 不动）。要看 Python 侧任务流转，手动开 MFW.exe 跑一次并把模式改成 gui.log",
+        "source": "本机实测 D:\\Program Files\\bh\\MAA_bbb（修改完成_1023_0301）\\debug：运行期间只有 maafw.log 增长",
+        "checkedOn": "2026-11-10",
+        "confidence": "measured"
+      },
+      "cleanup": {
+        "launcher": [],
+        "main": [],
+        "game": [
+          "BH3.exe"
+        ],
+        "confidence": "measured",
+        "summary": "识宝小助手没有 monitor，游戏本体只能靠这一栏；BH3.exe 由 mab.exe 派生（日志实证）。",
+        "source": "2026-10-29 代理日志",
+        "checkedOn": "2026-10-29"
       }
+    },
+    {
+      "id": "maabd2",
+      "mirrorChyanRid": "MFABD2",
+      "name": "MaaBD2",
+      "game": "棕色尘埃2",
+      "entries": [
+        "MaaBD2.exe"
+      ],
+      "source": "https://github.com/sunyink/MFABD2/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maadudul",
+      "mirrorChyanRid": "MaaDuDuL",
+      "name": "MaaDuDuL",
+      "game": "嘟嘟脸恶作剧",
+      "entries": [
+        "MaaDuDuL.exe"
+      ],
+      "source": "https://mddl.codax.site/docs/",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+      "download": {
+        "repository": "kqcoxn/MaaDuDuL"
+      }
+    },
+    {
+      "id": "maadxcb3",
+      "mirrorChyanRid": "MaaDxcb3",
+      "name": "MaaDxcb3",
+      "game": "地下城堡3",
+      "entries": [
+        "MaaDxcb3.exe"
+      ],
+      "source": "https://github.com/Halo629/MaaDxcb3",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
       "id": "maaend",
@@ -741,59 +787,13 @@
         "summary": "MaaEnd 本身不拉起游戏，游戏由鹰角启动器 + UAC 静默提权拉起；这三个进程必须单独登记，否则停止时名单里只有 MaaEnd。不纳入 QtWebEngineProcess.exe（Qt 通用名，易误杀）。",
         "source": "本机 2026-10-29 实测",
         "checkedOn": "2026-10-29"
+      },
+      "download": {
+        "repository": "MaaEnd/MaaEnd",
+        "assetPatterns": [
+          "MaaEnd-win-x86_64-v*.zip"
+        ]
       }
-    },
-    {
-      "id": "m9a",
-      "mirrorChyanRid": "M9A",
-      "name": "M9A",
-      "game": "重返未来：1999",
-      "entries": [
-        "M9A.exe"
-      ],
-      "source": "https://1999.fan/zh_cn/manual/newbie.html",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maayuan",
-      "mirrorChyanRid": "MaaYuan",
-      "name": "MaaYuan",
-      "game": "代号鸢 / 如鸢",
-      "entries": [
-        "MaaYuan.exe"
-      ],
-      "source": "https://maayuan.com/Manual/Overview.html",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maayys",
-      "mirrorChyanRid": "MaaYYs",
-      "name": "MaaYYs",
-      "game": "阴阳师",
-      "entries": [
-        "MaaYYs.exe"
-      ],
-      "source": "https://github.com/TanyaShue/MaaYYs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mxu",
-      "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
-    },
-    {
-      "id": "maabd2",
-      "mirrorChyanRid": "MFABD2",
-      "name": "MaaBD2",
-      "game": "棕色尘埃2",
-      "entries": [
-        "MaaBD2.exe"
-      ],
-      "source": "https://github.com/sunyink/MFABD2/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
       "id": "maafgo",
@@ -809,112 +809,46 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "matr",
-      "mirrorChyanRid": "MATR",
-      "name": "MATR",
-      "game": "刀剑乱舞",
+      "id": "maagakumasu",
+      "mirrorChyanRid": "MaaGakumasu",
+      "name": "MaaGakumasu",
+      "game": "学园偶像大师",
       "entries": [
-        "MATR.exe"
+        "MaaGakumasu.exe"
       ],
-      "source": "https://github.com/NotZoruak/MATR",
+      "source": "https://github.com/SuperWaterGod/MaaGakumasu/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maabbb",
-      "mirrorChyanRid": "Maa_bbb",
-      "name": "识宝小助手",
-      "game": "崩坏3",
+      "id": "maagb",
+      "mirrorChyanRid": "MaaGB",
+      "name": "MaaGumballs",
+      "game": "不思议迷宫",
       "entries": [
-        "mab.exe",
-        "Maa_bbb.exe"
+        "MaaGumballs.exe"
       ],
-      "source": "https://github.com/miaojiuqing/Maa_bbb",
+      "source": "https://maagb.xyz/docs/zh_cn/manual/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D.html",
       "checkedOn": "2026-10-28",
-      "frontend": "mfw",
-      "manualHint": "指定配置手写：--direct-run --config-id c_xxxx",
-      "log": {
-        "dirs": [
-          "debug"
-        ],
-        "pattern": "maafw.log",
-        "encoding": "auto",
-        "followTail": true,
-        "recursive": false,
-        "keywords": [
-          "TaskChainError",
-          "SubTaskError"
-        ],
-        "enabled": true,
-        "summary": "命令行入口 mab.exe 只写 MaaFW 内核日志；gui.log 仅 MFW.exe 图形前端启动时才写（实测任务运行期间停在 10-23 不动）。要看 Python 侧任务流转，手动开 MFW.exe 跑一次并把模式改成 gui.log",
-        "source": "本机实测 D:\\Program Files\\bh\\MAA_bbb（修改完成_1023_0301）\\debug：运行期间只有 maafw.log 增长",
-        "checkedOn": "2026-11-10",
-        "confidence": "measured"
-      },
-      "cleanup": {
-        "launcher": [],
-        "main": [],
-        "game": [
-          "BH3.exe"
-        ],
-        "confidence": "measured",
-        "summary": "识宝小助手没有 monitor，游戏本体只能靠这一栏；BH3.exe 由 mab.exe 派生（日志实证）。",
-        "source": "2026-10-29 代理日志",
-        "checkedOn": "2026-10-29"
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+      "download": {
+        "repository": "KhazixW2/MaaGumballs"
       }
     },
     {
-      "id": "maapvz",
-      "mirrorChyanRid": "MaaPVZ",
-      "name": "MaaPVZ",
-      "game": "植物大战僵尸2",
+      "id": "maagc",
+      "mirrorChyanRid": "MAAGC",
+      "name": "MaaGC（诸神皇冠）",
+      "game": "诸神皇冠",
       "entries": [
-        "MaaPVZ.exe"
+        "maagc.exe"
       ],
-      "source": "https://github.com/Maa-Assistant-PVZ-The-best/MAAPVZ/tree/main/docs",
+      "source": "https://github.com/KhazixW2/MAAGC/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maaadr",
-      "mirrorChyanRid": "MaaADr",
-      "name": "MaaADr",
-      "game": "龙脉R",
-      "entries": [
-        "MaaADr.exe"
-      ],
-      "source": "https://github.com/Azureetude/MaaADr/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "ssah",
-      "mirrorChyanRid": "SSAH",
-      "name": "MaaStellaSora",
-      "game": "星塔旅人",
-      "entries": [
-        "MaaStellaSora.exe"
-      ],
-      "source": "https://github.com/MaaStellaSora/MaaStellaSora/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "mabrowndust2",
-      "mirrorChyanRid": "Maa-Assistant-Browndust2",
-      "name": "Maa-Assistant-Browndust2",
-      "game": "棕色尘埃2",
-      "entries": [
-        "MaaBd2.exe"
-      ],
-      "source": "https://github.com/alkaidjin/Maa-Assistant-Browndust2",
-      "checkedOn": "2026-10-28",
-      "frontend": "mxu",
-      "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
     },
     {
       "id": "maagf2",
@@ -930,14 +864,27 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maagb",
-      "mirrorChyanRid": "MaaGB",
-      "name": "MaaGumballs",
-      "game": "不思议迷宫",
+      "id": "maahbr",
+      "mirrorChyanRid": "Maa-HBR",
+      "name": "Maa-HBR",
+      "game": "炽焰天穹",
       "entries": [
-        "MaaGumballs.exe"
+        "Maa-HBR.exe"
       ],
-      "source": "https://maagb.xyz/docs/zh_cn/manual/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D.html",
+      "source": "https://github.com/KarylDAZE/Maa-HBR/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maakedr",
+      "mirrorChyanRid": "MaaKEDR",
+      "name": "MaaKEDR",
+      "game": "雪松",
+      "entries": [
+        "MaaKEDR.exe"
+      ],
+      "source": "https://github.com/APPLe-DF/MaaKEDR/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
@@ -969,14 +916,229 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maagakumasu",
-      "mirrorChyanRid": "MaaGakumasu",
-      "name": "MaaGakumasu",
-      "game": "学园偶像大师",
+      "id": "maamhxy",
+      "mirrorChyanRid": "Maa_MHXY_MG",
+      "name": "Maa_MHXY_MG",
+      "game": "梦幻西游手游",
       "entries": [
-        "MaaGakumasu.exe"
+        "Maa_MHXY_MG.exe"
       ],
-      "source": "https://github.com/SuperWaterGod/MaaGakumasu/tree/main/docs",
+      "source": "https://github.com/gitlihang/Maa_MHXY_MG/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maanikki",
+      "mirrorChyanRid": "MaaShiningNikki",
+      "name": "MaaShiningNikki",
+      "game": "闪耀暖暖",
+      "entries": [
+        "MaaShiningNikki.exe"
+      ],
+      "source": "https://github.com/7iko-07/MaaShiningNikki/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maapvz",
+      "mirrorChyanRid": "MaaPVZ",
+      "name": "MaaPVZ",
+      "game": "植物大战僵尸2",
+      "entries": [
+        "MaaPVZ.exe"
+      ],
+      "source": "https://github.com/Maa-Assistant-PVZ-The-best/MAAPVZ/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maaqnzl",
+      "mirrorChyanRid": "MaaQNZL",
+      "name": "MaaQNZL",
+      "game": "千年之旅",
+      "entries": [
+        "MaaQNZL.exe"
+      ],
+      "source": "https://github.com/chenxing-ye/MaaQNZL/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maaresonance",
+      "mirrorChyanRid": "MaaResonance",
+      "name": "MaaResonance",
+      "game": "雷索纳斯",
+      "entries": [
+        "MaaResonance.exe"
+      ],
+      "source": "https://github.com/DaiMao204/MaaResonance/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maash",
+      "mirrorChyanRid": "MaaSH",
+      "name": "MaaSH",
+      "game": "时空中的绘旅人",
+      "entries": [
+        "MaaSH.exe"
+      ],
+      "source": "https://github.com/LiliiPop/MaaSH/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maasnowbreak",
+      "mirrorChyanRid": "MAA_SnowBreak",
+      "name": "MAA_SnowBreak",
+      "game": "尘白禁区",
+      "entries": [
+        "MAA_SnowBreak.exe"
+      ],
+      "source": "https://github.com/overflow65537/MAA_SnowBreak/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfw",
+      "manualHint": "指定配置手写：--direct-run --config-id c_xxxx"
+    },
+    {
+      "id": "maasr",
+      "mirrorChyanRid": "MaaStarResonance",
+      "name": "MaaStarResonance",
+      "game": "星痕共鸣",
+      "entries": [
+        "MaaStarResonance.exe"
+      ],
+      "source": "https://github.com/AsterleedsGuild0/MaaStarResonance/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maatree",
+      "mirrorChyanRid": "MAATree",
+      "name": "MAATree",
+      "game": "悠久之树",
+      "entries": [
+        "MAATree.exe"
+      ],
+      "source": "https://github.com/caicai00001/MAATree/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maavc",
+      "mirrorChyanRid": "MaaVillageConquest",
+      "name": "MaaVillageConquest",
+      "game": "村长征战团",
+      "entries": [
+        "MaaVillageConquest.exe"
+      ],
+      "source": "https://github.com/kpAjun/MaaVillageConquest/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maawoa",
+      "mirrorChyanRid": "MaaWoA",
+      "name": "MaaWoA",
+      "game": "机场世界",
+      "entries": [
+        "MaaWoA.exe"
+      ],
+      "source": "https://github.com/huzesama/MaaWoA",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "maayuan",
+      "mirrorChyanRid": "MaaYuan",
+      "name": "MaaYuan",
+      "game": "代号鸢 / 如鸢",
+      "entries": [
+        "MaaYuan.exe"
+      ],
+      "source": "https://maayuan.com/Manual/Overview.html",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+      "download": {
+        "repository": "syoius/MaaYuan"
+      }
+    },
+    {
+      "id": "maayys",
+      "mirrorChyanRid": "MaaYYs",
+      "name": "MaaYYs",
+      "game": "阴阳师",
+      "entries": [
+        "MaaYYs.exe"
+      ],
+      "source": "https://github.com/TanyaShue/MaaYYs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mxu",
+      "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
+    },
+    {
+      "id": "mabrowndust2",
+      "mirrorChyanRid": "Maa-Assistant-Browndust2",
+      "name": "Maa-Assistant-Browndust2",
+      "game": "棕色尘埃2",
+      "entries": [
+        "MaaBd2.exe"
+      ],
+      "source": "https://github.com/alkaidjin/Maa-Assistant-Browndust2",
+      "checkedOn": "2026-10-28",
+      "frontend": "mxu",
+      "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
+    },
+    {
+      "id": "man",
+      "mirrorChyanRid": "MaaAutoNaruto",
+      "name": "火影忍者手游MAA",
+      "game": "火影忍者手游",
+      "entries": [
+        "MaaAutoNaruto_cli.exe"
+      ],
+      "source": "https://github.com/duorua/MaaAutoNaruto_cli",
+      "checkedOn": "2026-10-28",
+      "manualHint": "命令行版是独立仓库 MaaAutoNaruto_cli，参数未在文档中展开，请参考其 README",
+      "log": {
+        "dirs": [
+          "debug"
+        ],
+        "pattern": "maafw.log",
+        "encoding": "auto",
+        "followTail": true,
+        "recursive": false,
+        "keywords": [
+          "TaskChainError",
+          "SubTaskError"
+        ],
+        "enabled": true,
+        "summary": "MaaFramework 内核日志；4.x 内核为 maa.log，改一下模式即可",
+        "source": "MaaFramework docs/zh_cn/5.1-问题反馈.md",
+        "checkedOn": "2026-10-29",
+        "confidence": "framework"
+      }
+    },
+    {
+      "id": "matr",
+      "mirrorChyanRid": "MATR",
+      "name": "MATR",
+      "game": "刀剑乱舞",
+      "entries": [
+        "MATR.exe"
+      ],
+      "source": "https://github.com/NotZoruak/MATR",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
@@ -1008,93 +1170,14 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "mra",
-      "mirrorChyanRid": "MaaJR",
-      "name": "MRA（战舰少女R）",
-      "game": "战舰少女R",
+      "id": "mccframework",
+      "mirrorChyanRid": "MCC_Framework",
+      "name": "MCC_Framework",
+      "game": "交错战线（开发中）",
       "entries": [
-        "MRA.exe"
+        "MCC_Framework.exe"
       ],
-      "source": "https://github.com/Saratoga-Official/MRA/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maamhxy",
-      "mirrorChyanRid": "Maa_MHXY_MG",
-      "name": "Maa_MHXY_MG",
-      "game": "梦幻西游手游",
-      "entries": [
-        "Maa_MHXY_MG.exe"
-      ],
-      "source": "https://github.com/gitlihang/Maa_MHXY_MG/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maatree",
-      "mirrorChyanRid": "MAATree",
-      "name": "MAATree",
-      "game": "悠久之树",
-      "entries": [
-        "MAATree.exe"
-      ],
-      "source": "https://github.com/caicai00001/MAATree/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "slimeim",
-      "mirrorChyanRid": "SLIMEIM_Maa",
-      "name": "SLIMEIM_Maa",
-      "game": "魔王与龙的建国谭",
-      "entries": [
-        "SLIMEIM_Maa.exe",
-        "MaaPiCli.exe"
-      ],
-      "source": "https://github.com/miaojiuqing/SLIMEIM_Maa/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "mr3a",
-      "mirrorChyanRid": "MR3A",
-      "name": "MR3A",
-      "game": "忍者必须死3",
-      "entries": [
-        "MR3A.exe"
-      ],
-      "source": "https://github.com/originalsage/MR3A/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maadudul",
-      "mirrorChyanRid": "MaaDuDuL",
-      "name": "MaaDuDuL",
-      "game": "嘟嘟脸恶作剧",
-      "entries": [
-        "MaaDuDuL.exe"
-      ],
-      "source": "https://mddl.codax.site/docs/",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maahbr",
-      "mirrorChyanRid": "Maa-HBR",
-      "name": "Maa-HBR",
-      "game": "炽焰天穹",
-      "entries": [
-        "Maa-HBR.exe"
-      ],
-      "source": "https://github.com/KarylDAZE/Maa-HBR/tree/main/docs",
+      "source": "https://github.com/MAACrossCore/MCC_Framework/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
@@ -1113,196 +1196,40 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maasnowbreak",
-      "mirrorChyanRid": "MAA_SnowBreak",
-      "name": "MAA_SnowBreak",
-      "game": "尘白禁区",
+      "id": "mr3a",
+      "mirrorChyanRid": "MR3A",
+      "name": "MR3A",
+      "game": "忍者必须死3",
       "entries": [
-        "MAA_SnowBreak.exe"
+        "MR3A.exe"
       ],
-      "source": "https://github.com/overflow65537/MAA_SnowBreak/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfw",
-      "manualHint": "指定配置手写：--direct-run --config-id c_xxxx"
-    },
-    {
-      "id": "mccframework",
-      "mirrorChyanRid": "MCC_Framework",
-      "name": "MCC_Framework",
-      "game": "交错战线（开发中）",
-      "entries": [
-        "MCC_Framework.exe"
-      ],
-      "source": "https://github.com/MAACrossCore/MCC_Framework/tree/main/docs",
+      "source": "https://github.com/originalsage/MR3A/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maakedr",
-      "mirrorChyanRid": "MaaKEDR",
-      "name": "MaaKEDR",
-      "game": "雪松",
+      "id": "mra",
+      "mirrorChyanRid": "MaaJR",
+      "name": "MRA（战舰少女R）",
+      "game": "战舰少女R",
       "entries": [
-        "MaaKEDR.exe"
+        "MRA.exe"
       ],
-      "source": "https://github.com/APPLe-DF/MaaKEDR/tree/main/docs",
+      "source": "https://github.com/Saratoga-Official/MRA/tree/main/docs",
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
-      "id": "maaresonance",
-      "mirrorChyanRid": "MaaResonance",
-      "name": "MaaResonance",
-      "game": "雷索纳斯",
+      "id": "okef",
+      "mirrorChyanRid": "ok-end-field",
+      "name": "终末地 ok-ef",
+      "game": "终末地",
       "entries": [
-        "MaaResonance.exe"
+        "ok-ef.exe"
       ],
-      "source": "https://github.com/DaiMao204/MaaResonance/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maaash",
-      "mirrorChyanRid": "MaaAshEchoes",
-      "name": "MaaAshEchoes",
-      "game": "白荆回廊",
-      "entries": [
-        "MaaAshEchoes.exe"
-      ],
-      "source": "https://github.com/moulai/MaaAshEchoes",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maawoa",
-      "mirrorChyanRid": "MaaWoA",
-      "name": "MaaWoA",
-      "game": "机场世界",
-      "entries": [
-        "MaaWoA.exe"
-      ],
-      "source": "https://github.com/huzesama/MaaWoA",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maadxcb3",
-      "mirrorChyanRid": "MaaDxcb3",
-      "name": "MaaDxcb3",
-      "game": "地下城堡3",
-      "entries": [
-        "MaaDxcb3.exe"
-      ],
-      "source": "https://github.com/Halo629/MaaDxcb3",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maaqnzl",
-      "mirrorChyanRid": "MaaQNZL",
-      "name": "MaaQNZL",
-      "game": "千年之旅",
-      "entries": [
-        "MaaQNZL.exe"
-      ],
-      "source": "https://github.com/chenxing-ye/MaaQNZL/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maanikki",
-      "mirrorChyanRid": "MaaShiningNikki",
-      "name": "MaaShiningNikki",
-      "game": "闪耀暖暖",
-      "entries": [
-        "MaaShiningNikki.exe"
-      ],
-      "source": "https://github.com/7iko-07/MaaShiningNikki/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maasr",
-      "mirrorChyanRid": "MaaStarResonance",
-      "name": "MaaStarResonance",
-      "game": "星痕共鸣",
-      "entries": [
-        "MaaStarResonance.exe"
-      ],
-      "source": "https://github.com/AsterleedsGuild0/MaaStarResonance/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maavc",
-      "mirrorChyanRid": "MaaVillageConquest",
-      "name": "MaaVillageConquest",
-      "game": "村长征战团",
-      "entries": [
-        "MaaVillageConquest.exe"
-      ],
-      "source": "https://github.com/kpAjun/MaaVillageConquest/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maagc",
-      "mirrorChyanRid": "MAAGC",
-      "name": "MaaGC（诸神皇冠）",
-      "game": "诸神皇冠",
-      "entries": [
-        "maagc.exe"
-      ],
-      "source": "https://github.com/KhazixW2/MAAGC/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "maash",
-      "mirrorChyanRid": "MaaSH",
-      "name": "MaaSH",
-      "game": "时空中的绘旅人",
-      "entries": [
-        "MaaSH.exe"
-      ],
-      "source": "https://github.com/LiliiPop/MaaSH/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "baah",
-      "mirrorChyanRid": "BAAH",
-      "name": "BAAH 爱丽丝助手",
-      "game": "碧蓝档案",
-      "entries": [
-        "BAAH.exe"
-      ],
-      "source": "https://github.com/BlueArchiveArisHelper/BAAH/tree/main/docs",
-      "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
-    },
-    {
-      "id": "okww",
-      "mirrorChyanRid": "okww",
-      "name": "鸣潮 ok-ww",
-      "game": "鸣潮",
-      "entries": [
-        "ok-ww.exe"
-      ],
-      "source": "https://github.com/ok-oldking/ok-wuthering-waves",
+      "source": "https://ok-script.com/ok-end-field/",
       "checkedOn": "2026-10-28",
       "frontend": "oks",
       "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
@@ -1310,12 +1237,60 @@
         "launcher": [],
         "main": [],
         "game": [
-          "Client-Win64-Shipping.exe"
+          "Endfield.exe",
+          "PlatformProcess.exe",
+          "UnityCrashHandler64.exe"
         ],
         "confidence": "measured",
-        "summary": "鸣潮是 UE 项目，真实镜像名与显示名完全不同；monitor 是 direct，必须单独登记。",
-        "source": "本机实测 Wuthering Waves/Client/Binaries/Win64/",
+        "summary": "同 maaend：ok-ef 的完成判定是 direct，ProcessKeywords 为空，游戏本体不在任何一层。",
+        "source": "本机 2026-10-29 实测",
         "checkedOn": "2026-10-29"
+      },
+      "download": {
+        "repository": "AliceJump/ok-end-field",
+        "assetPatterns": [
+          "ok-ef-win32-China-setup-*.exe"
+        ]
+      }
+    },
+    {
+      "id": "oketheria",
+      "mirrorChyanRid": "ok-etheria",
+      "name": "ok-er（伊瑟）",
+      "game": "伊瑟",
+      "entries": [
+        "ok-etheria.exe"
+      ],
+      "source": "https://github.com/ok-oldking/ok-etheria",
+      "checkedOn": "2026-10-28",
+      "frontend": "oks",
+      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+      "download": {
+        "repository": "ok-oldking/ok-etheria",
+        "assetPatterns": [
+          "ok-er-win32.zip",
+          "ok-er-win32-Release-setup.exe"
+        ]
+      }
+    },
+    {
+      "id": "okgf2",
+      "mirrorChyanRid": "okgf2",
+      "name": "少前2 ok-gf2",
+      "game": "少女前线2：追放",
+      "entries": [
+        "ok-gf2.exe"
+      ],
+      "source": "https://github.com/AliceJump/ok-gf2/tree/master/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "oks",
+      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+      "download": {
+        "repository": "AliceJump/ok-gf2",
+        "assetPatterns": [
+          "ok-gf2-win32-v*.zip",
+          "ok-gf2-win32-china-setup-*.exe"
+        ]
       }
     },
     {
@@ -1344,17 +1319,23 @@
       }
     },
     {
-      "id": "okgf2",
-      "mirrorChyanRid": "okgf2",
-      "name": "少前2 ok-gf2",
-      "game": "少女前线2：追放",
+      "id": "okkes",
+      "mirrorChyanRid": "ok-kes",
+      "name": "ok-kes",
+      "game": "卡厄思梦境",
       "entries": [
-        "ok-gf2.exe"
+        "ok-kes.exe"
       ],
-      "source": "https://github.com/AliceJump/ok-gf2/tree/master/docs",
+      "source": "https://ok-script.com/ok-kes/",
       "checkedOn": "2026-10-28",
       "frontend": "oks",
-      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出"
+      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+      "download": {
+        "repository": "baoxin1100/ok-kes",
+        "assetPatterns": [
+          "ok-kes-win32-China-setup*.exe"
+        ]
+      }
     },
     {
       "id": "oknte",
@@ -1367,46 +1348,13 @@
       "source": "https://ok-script.com/ok-nte/",
       "checkedOn": "2026-10-28",
       "frontend": "oks",
-      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出"
-    },
-    {
-      "id": "okef",
-      "mirrorChyanRid": "ok-end-field",
-      "name": "终末地 ok-ef",
-      "game": "终末地",
-      "entries": [
-        "ok-ef.exe"
-      ],
-      "source": "https://ok-script.com/ok-end-field/",
-      "checkedOn": "2026-10-28",
-      "frontend": "oks",
       "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
-      "cleanup": {
-        "launcher": [],
-        "main": [],
-        "game": [
-          "Endfield.exe",
-          "PlatformProcess.exe",
-          "UnityCrashHandler64.exe"
-        ],
-        "confidence": "measured",
-        "summary": "同 maaend：ok-ef 的完成判定是 direct，ProcessKeywords 为空，游戏本体不在任何一层。",
-        "source": "本机 2026-10-29 实测",
-        "checkedOn": "2026-10-29"
+      "download": {
+        "repository": "BnanZ0/ok-nte",
+        "assetPatterns": [
+          "ok-nte-win-x86_64-*-full.zip"
+        ]
       }
-    },
-    {
-      "id": "okkes",
-      "mirrorChyanRid": "ok-kes",
-      "name": "ok-kes",
-      "game": "卡厄思梦境",
-      "entries": [
-        "ok-kes.exe"
-      ],
-      "source": "https://ok-script.com/ok-kes/",
-      "checkedOn": "2026-10-28",
-      "frontend": "oks",
-      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出"
     },
     {
       "id": "okonmyoji",
@@ -1434,20 +1382,172 @@
         "source": "YunLiuZ/ok-Onmyoji main.py:53-58",
         "checkedOn": "2026-10-29",
         "confidence": "source"
+      },
+      "download": {
+        "repository": "YunLiuZ/ok-Onmyoji",
+        "assetPatterns": [
+          "ok-Onmyoji-win32-China-setup*.exe"
+        ]
       }
     },
     {
-      "id": "oketheria",
-      "mirrorChyanRid": "ok-etheria",
-      "name": "ok-er（伊瑟）",
-      "game": "伊瑟",
+      "id": "okww",
+      "mirrorChyanRid": "okww",
+      "name": "鸣潮 ok-ww",
+      "game": "鸣潮",
       "entries": [
-        "ok-etheria.exe"
+        "ok-ww.exe"
       ],
-      "source": "https://github.com/ok-oldking/ok-etheria",
+      "source": "https://github.com/ok-oldking/ok-wuthering-waves",
       "checkedOn": "2026-10-28",
       "frontend": "oks",
-      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出"
+      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+      "cleanup": {
+        "launcher": [],
+        "main": [],
+        "game": [
+          "Client-Win64-Shipping.exe"
+        ],
+        "confidence": "measured",
+        "summary": "鸣潮是 UE 项目，真实镜像名与显示名完全不同；monitor 是 direct，必须单独登记。",
+        "source": "本机实测 Wuthering Waves/Client/Binaries/Win64/",
+        "checkedOn": "2026-10-29"
+      },
+      "download": {
+        "repository": "ok-oldking/ok-wuthering-waves",
+        "assetPatterns": [
+          "ok-ww-win32-China-*.7z"
+        ]
+      }
+    },
+    {
+      "id": "slimeim",
+      "mirrorChyanRid": "SLIMEIM_Maa",
+      "name": "SLIMEIM_Maa",
+      "game": "魔王与龙的建国谭",
+      "entries": [
+        "SLIMEIM_Maa.exe",
+        "MaaPiCli.exe"
+      ],
+      "source": "https://github.com/miaojiuqing/SLIMEIM_Maa/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "sra",
+      "mirrorChyanRid": "StarRailAssistant",
+      "name": "SRA（StarRailAssistant）",
+      "game": "崩坏：星穹铁道",
+      "entries": [
+        "SRA.exe"
+      ],
+      "source": "https://starrailassistant.top/",
+      "checkedOn": "2026-10-28",
+      "manualHint": "先运行 SRA.exe 在界面里建好配置，再手写：-e run 配置名 + exit",
+      "log": {
+        "dirs": [
+          "log"
+        ],
+        "pattern": "SRA*.log",
+        "encoding": "auto",
+        "followTail": true,
+        "recursive": false,
+        "keywords": [
+          "ERROR",
+          "失败"
+        ],
+        "enabled": true,
+        "summary": "后端日志（TRACE 全量，按天保留 7 份）；WPF 前端另有一份在 %APPDATA%\\SRA\\logs，这里不取",
+        "source": "Shasnow/StarRailAssistant SRACore/util/logger.py:9",
+        "checkedOn": "2026-10-29",
+        "confidence": "source"
+      },
+      "cleanup": {
+        "launcher": [],
+        "main": [],
+        "game": [
+          "StarRail.exe"
+        ],
+        "confidence": "source",
+        "summary": "同游戏 m7a 的 monitor 已核验过这个名字，sra 没有 monitor，需单独登记。",
+        "source": "沿用 m7a 的 monitor.keywords",
+        "checkedOn": "2026-10-29"
+      },
+      "download": {
+        "repository": "Shasnow/StarRailAssistant"
+      }
+    },
+    {
+      "id": "ssah",
+      "mirrorChyanRid": "SSAH",
+      "name": "MaaStellaSora",
+      "game": "星塔旅人",
+      "entries": [
+        "MaaStellaSora.exe"
+      ],
+      "source": "https://github.com/MaaStellaSora/MaaStellaSora/tree/main/docs",
+      "checkedOn": "2026-10-28",
+      "frontend": "mfaa",
+      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "zzz",
+      "mirrorChyanRid": "ZZZ-OneDragon",
+      "name": "绝区零 一条龙",
+      "game": "绝区零",
+      "entries": [
+        "OneDragon-Launcher.exe",
+        "OneDragon-RuntimeLauncher.exe"
+      ],
+      "source": "https://one-dragon.com/zzz/zh/home.html",
+      "checkedOn": "2026-10-28",
+      "commands": [
+        {
+          "id": "onedragon",
+          "name": "直接运行一条龙并关游戏",
+          "args": "-o -c",
+          "primary": true,
+          "timeoutMinutes": 180,
+          "summary": "跑完整条一条龙，结束后关闭游戏",
+          "precondition": "需要管理员权限；参数语义据千机链文档",
+          "monitor": {
+            "kind": "process",
+            "keywords": [
+              "ZenlessZoneZero"
+            ]
+          }
+        }
+      ],
+      "log": {
+        "dirs": [
+          ".log"
+        ],
+        "pattern": "log.txt",
+        "encoding": "auto",
+        "followTail": true,
+        "recursive": false,
+        "keywords": [
+          "ERROR",
+          "失败",
+          "完成"
+        ],
+        "enabled": true,
+        "summary": "隐藏目录（资源管理器需开「显示隐藏项目」）；任务轮次、点击区名、退出码都在这里，午夜轮转保留 3 份",
+        "source": "ZenlessZoneZero-OneDragon src/one_dragon/utils/log_utils.py:145",
+        "checkedOn": "2026-10-29",
+        "confidence": "source"
+      },
+      "download": {
+        "repository": "OneDragon-Anything/ZenlessZoneZero-OneDragon",
+        "assetPatterns": [
+          "ZenlessZoneZero-OneDragon-v*-WithRuntime-Full.zip",
+          "ZenlessZoneZero-OneDragon-v*-WithRuntime.zip",
+          "ZenlessZoneZero-OneDragon-v*-Full-Environment.zip",
+          "ZenlessZoneZero-OneDragon-v*-Full.zip",
+          "ZenlessZoneZero-OneDragon-v*-Installer.exe"
+        ]
+      }
     }
   ],
   "logsByEntry": [

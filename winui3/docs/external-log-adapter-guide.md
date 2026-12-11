@@ -2,6 +2,8 @@
 
 文档版本：2026-11-10
 适用范围：`repo/winui3/src/Yomori.App` 的外部脚本实时日志采集与通道页显示
+
+修改日志路径、匹配模式或单行面板展示规则时，可提交项目 JSON。[社区脚本适配指南](../../script-adaptations/README.md)
 首个适配脚本：March7th Launcher / March7th Assistant（`m7a`，提交 `2d65404`）
 第二个适配脚本：BetterGI 更好的原神（`bgi`，2026-11-10）
 第三个适配脚本：MaaEnd（`maaend`，2026-11-10，MaaFW 内核日志专属适配）

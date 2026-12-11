@@ -1,0 +1,15 @@
+{
+  "mirrorChyanRid": "MaaYuan",
+  "name": "MaaYuan",
+  "game": "代号鸢 / 如鸢",
+  "entries": [
+    "MaaYuan.exe"
+  ],
+  "source": "https://maayuan.com/Manual/Overview.html",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q",
+  "download": {
+    "repository": "syoius/MaaYuan"
+  }
+}

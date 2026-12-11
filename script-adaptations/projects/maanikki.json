@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaShiningNikki",
+  "name": "MaaShiningNikki",
+  "game": "闪耀暖暖",
+  "entries": [
+    "MaaShiningNikki.exe"
+  ],
+  "source": "https://github.com/7iko-07/MaaShiningNikki/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

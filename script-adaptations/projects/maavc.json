@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "MaaVillageConquest",
+  "name": "MaaVillageConquest",
+  "game": "村长征战团",
+  "entries": [
+    "MaaVillageConquest.exe"
+  ],
+  "source": "https://github.com/kpAjun/MaaVillageConquest/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

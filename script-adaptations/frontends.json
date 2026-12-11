@@ -1,0 +1,303 @@
+[
+  {
+    "id": "mfaa",
+    "name": "MFAAvalonia（通用 GUI）",
+    "entries": [
+      "MFAAvalonia.exe"
+    ],
+    "source": "https://github.com/MaaXYZ/MFAAvalonia",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "autostart",
+        "name": "自动执行（用界面里勾好的任务）",
+        "args": "--autostart",
+        "primary": true,
+        "timeoutMinutes": 120,
+        "summary": "执行该实例当前配置里已勾选的任务",
+        "precondition": "必须先在界面里勾选任务并保存；命令行无法替你勾选"
+      },
+      {
+        "id": "autostart-quit",
+        "name": "自动执行，完成后退出程序",
+        "args": "--autostart -q",
+        "timeoutMinutes": 120,
+        "summary": "同上，跑完自动关闭程序，适合一次性后台执行",
+        "precondition": "-q 只能与 --autostart 同用",
+        "monitor": {
+          "kind": "direct"
+        }
+      },
+      {
+        "id": "help",
+        "name": "查看帮助（不启动界面）",
+        "args": "-h",
+        "timeoutMinutes": 1,
+        "summary": "打印支持的命令行参数后退出"
+      }
+    ],
+    "manualHint": "多实例请手写：--autostart -i \"实例名\" -q；已在运行时加 -f 强制重跑",
+    "log": {
+      "dirs": [
+        "logs",
+        "debug"
+      ],
+      "pattern": "log-*.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "任务出错",
+        "ERROR",
+        "WARN"
+      ],
+      "enabled": true,
+      "summary": "先跟 GUI 日志（用户操作 / 配置切换 / 任务提交，最像人话，按天 14 份）；想看节点级识别与点击，把模式改成 maafw.log（4.x 内核为 maa.log）",
+      "source": "MFAAvalonia Helper/LoggerHelper.cs、Helper/AppPaths.cs",
+      "checkedOn": "2026-10-29",
+      "confidence": "source"
+    }
+  },
+  {
+    "id": "mxu",
+    "name": "MXU（新前端）",
+    "entries": [
+      "mxu.exe"
+    ],
+    "source": "https://github.com/MaaXYZ/MXU",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "autostart",
+        "name": "自动执行（进开机自启模式）",
+        "args": "--autostart",
+        "primary": true,
+        "timeoutMinutes": 120,
+        "summary": "进入开机自启动模式并触发自动执行",
+        "precondition": "设置里必须选定「自启动实例」，否则只开窗口不跑任务；也不能有另一份程序在运行（会直接退出）"
+      },
+      {
+        "id": "autostart-quit",
+        "name": "自动执行，完成后关闭程序",
+        "args": "--autostart -q",
+        "timeoutMinutes": 120,
+        "summary": "一次性后台执行，跑完退出",
+        "precondition": "设置里必须选定「自启动实例」，否则 -q 不会生效；也不能有另一份程序在运行",
+        "monitor": {
+          "kind": "direct"
+        }
+      }
+    ],
+    "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）",
+    "log": {
+      "dirs": [
+        "debug"
+      ],
+      "pattern": "maafw.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "TaskChainError",
+        "SubTaskError",
+        "ERROR"
+      ],
+      "enabled": true,
+      "summary": "内核日志（识别 / 点击 / 任务链）。排查前端自身问题再看 mxu-tauri.log（1MB × 8 份）",
+      "source": "MaaXYZ/MXU src-tauri/src/lib.rs:39、src-tauri/src/commands/utils.rs:220",
+      "checkedOn": "2026-10-29",
+      "confidence": "source"
+    }
+  },
+  {
+    "id": "picli",
+    "name": "MaaPiCli（框架官方命令行）",
+    "entries": [
+      "MaaPiCli.exe"
+    ],
+    "source": "https://github.com/MaaXYZ/MaaFramework/tree/main/source/MaaPiCli",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "direct",
+        "name": "按已保存配置直接运行",
+        "args": "-d",
+        "primary": true,
+        "timeoutMinutes": 120,
+        "summary": "跳过交互，按 config/maa_pi_config.json 直接跑任务",
+        "precondition": "必须先交互配置过一次（目录里要有 config/maa_pi_config.json）",
+        "requiresFile": "config/maa_pi_config.json"
+      },
+      {
+        "id": "interactive",
+        "name": "交互模式（不带参数）",
+        "args": "",
+        "timeoutMinutes": 120,
+        "summary": "进入菜单，依次选 ADB / 设备 / 资源 / 任务",
+        "precondition": "需要终端窗口交互，本程序会等到交互结束"
+      }
+    ],
+    "log": {
+      "dirs": [
+        "debug"
+      ],
+      "pattern": "maafw.log;maa.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "TaskChainError",
+        "SubTaskError"
+      ],
+      "enabled": true,
+      "summary": "框架自带命令行的内核日志；两代文件名一起跟（maafw.log 为 5.x，maa.log 为 4.x，不会同时存在）",
+      "source": "MaaFramework docs/zh_cn/5.1-问题反馈.md",
+      "checkedOn": "2026-10-29",
+      "confidence": "framework"
+    }
+  },
+  {
+    "id": "mfw",
+    "name": "MFW-PyQt6 / MFW",
+    "entries": [
+      "MFW.exe"
+    ],
+    "source": "https://github.com/overflow65537/MFW-PyQt6",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "direct",
+        "name": "直接运行任务",
+        "args": "--direct-run",
+        "primary": true,
+        "timeoutMinutes": 120,
+        "summary": "启动后直接运行当前配置的任务",
+        "precondition": "MFW 自己的开关要写在分隔符 -- 之前"
+      },
+      {
+        "id": "direct-restart",
+        "name": "强制重启后直接运行",
+        "args": "--direct-run --force-restart",
+        "timeoutMinutes": 120,
+        "summary": "先关掉同目录下其他实例再跑",
+        "precondition": "会终止同类实例"
+      },
+      {
+        "id": "direct-reuse",
+        "name": "复用已有实例并运行",
+        "args": "--direct-run --reuse-existing",
+        "timeoutMinutes": 120,
+        "summary": "优先复用已开着的实例；实例忙时跳过",
+        "precondition": "单独用 --reuse-existing 不会执行任务"
+      }
+    ],
+    "manualHint": "指定配置手写：--direct-run --config-id c_xxxx（ID = 配置文件名去掉 .json）",
+    "log": {
+      "dirs": [
+        "debug"
+      ],
+      "pattern": "gui.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "任务出错",
+        "ERROR"
+      ],
+      "enabled": true,
+      "summary": "Python 侧任务流转 / OCR / 异常栈（按天保留 3 份）；内核细节改 maafw.log，停止瞬间截图在 debug\\stop",
+      "source": "overflow65537/MFW-PyQt6 app/utils/logger.py:36 / 98",
+      "checkedOn": "2026-10-29",
+      "confidence": "source"
+    }
+  },
+  {
+    "id": "oks",
+    "name": "ok-script 系（ok-ww / ok-gf2 等）",
+    "entries": [],
+    "source": "https://github.com/ok-oldking/ok-wuthering-waves",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "task1-exit",
+        "name": "跑第 1 个任务，完成后退出",
+        "args": "-t 1 -e",
+        "primary": true,
+        "timeoutMinutes": 120,
+        "volatile": true,
+        "summary": "启动后自动执行第 1 个任务（通常是一条龙/日常），跑完退出",
+        "precondition": "序号对应界面任务列表顺序，随版本与任务增删变化",
+        "monitor": {
+          "kind": "direct"
+        }
+      },
+      {
+        "id": "task1",
+        "name": "跑第 1 个任务，不退出",
+        "args": "-t 1",
+        "timeoutMinutes": 120,
+        "volatile": true,
+        "summary": "跑完停在界面，便于查看结果"
+      }
+    ],
+    "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+    "log": {
+      "dirs": [
+        "logs"
+      ],
+      "pattern": "*.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [
+        "错误",
+        "ERROR",
+        "完成"
+      ],
+      "enabled": true,
+      "summary": "框架统一写 logs\\<name>.log（按天 7 份），别按项目名找文件；旧版本才叫 ok-ww.log",
+      "source": "ok-oldking/ok-script ok/util/logger.py:219 / 227",
+      "checkedOn": "2026-10-29",
+      "confidence": "source"
+    }
+  },
+  {
+    "id": "generic",
+    "name": "通用（无参数）",
+    "entries": [],
+    "source": "",
+    "checkedOn": "2026-10-28",
+    "commands": [
+      {
+        "id": "noargs",
+        "name": "不带参数启动",
+        "args": "",
+        "primary": true,
+        "timeoutMinutes": 60,
+        "summary": "直接启动脚本，不带任何参数",
+        "monitor": {
+          "kind": "direct"
+        }
+      }
+    ],
+    "log": {
+      "dirs": [
+        "debug",
+        "logs",
+        "log",
+        ".log",
+        "runtime/logs"
+      ],
+      "pattern": "*.log",
+      "encoding": "auto",
+      "followTail": true,
+      "recursive": false,
+      "keywords": [],
+      "enabled": true,
+      "summary": "未收录项目的通用探测：debug → logs → log → .log → runtime/logs。BAAS 的 runtime\\logs 里是 .html，需手改模式",
+      "source": "原有行为 + 《日志位置速查》通用规律",
+      "checkedOn": "2026-10-29",
+      "confidence": "guess"
+    }
+  }
+]

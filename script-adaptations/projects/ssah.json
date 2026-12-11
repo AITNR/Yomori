@@ -1,0 +1,12 @@
+{
+  "mirrorChyanRid": "SSAH",
+  "name": "MaaStellaSora",
+  "game": "星塔旅人",
+  "entries": [
+    "MaaStellaSora.exe"
+  ],
+  "source": "https://github.com/MaaStellaSora/MaaStellaSora/tree/main/docs",
+  "checkedOn": "2026-10-28",
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+}

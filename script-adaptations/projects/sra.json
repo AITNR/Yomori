@@ -1,0 +1,43 @@
+{
+  "mirrorChyanRid": "StarRailAssistant",
+  "name": "SRA（StarRailAssistant）",
+  "game": "崩坏：星穹铁道",
+  "entries": [
+    "SRA.exe"
+  ],
+  "source": "https://starrailassistant.top/",
+  "checkedOn": "2026-10-28",
+  "manualHint": "先运行 SRA.exe 在界面里建好配置，再手写：-e run 配置名 + exit",
+  "log": {
+    "dirs": [
+      "log"
+    ],
+    "pattern": "SRA*.log",
+    "encoding": "auto",
+    "followTail": true,
+    "recursive": false,
+    "keywords": [
+      "ERROR",
+      "失败"
+    ],
+    "enabled": true,
+    "summary": "后端日志（TRACE 全量，按天保留 7 份）；WPF 前端另有一份在 %APPDATA%\\SRA\\logs，这里不取",
+    "source": "Shasnow/StarRailAssistant SRACore/util/logger.py:9",
+    "checkedOn": "2026-10-29",
+    "confidence": "source"
+  },
+  "cleanup": {
+    "launcher": [],
+    "main": [],
+    "game": [
+      "StarRail.exe"
+    ],
+    "confidence": "source",
+    "summary": "同游戏 m7a 的 monitor 已核验过这个名字，sra 没有 monitor，需单独登记。",
+    "source": "沿用 m7a 的 monitor.keywords",
+    "checkedOn": "2026-10-29"
+  },
+  "download": {
+    "repository": "Shasnow/StarRailAssistant"
+  }
+}
