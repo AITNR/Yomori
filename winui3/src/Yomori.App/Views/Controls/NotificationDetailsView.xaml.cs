@@ -19,25 +19,32 @@ public sealed partial class NotificationDetailsView : UserControl
 {
     private AppNotification? _item;
     private string? _displayedBody;
+    private bool _tracking;
 
-    public NotificationDetailsView()
+    public NotificationDetailsView() => InitializeComponent();
+
+    internal void SetTracking(bool tracking)
     {
-        InitializeComponent();
-        Loaded += (_, _) =>
+        if (_tracking == tracking)
         {
-            if (_item is not null)
-            {
-                _item.PropertyChanged += OnItemChanged;
-                Refresh();
-            }
-        };
-        Unloaded += (_, _) =>
+            return;
+        }
+
+        _tracking = tracking;
+        if (_item is not { } item)
         {
-            if (_item is not null)
-            {
-                _item.PropertyChanged -= OnItemChanged;
-            }
-        };
+            return;
+        }
+
+        if (tracking)
+        {
+            item.PropertyChanged += OnItemChanged;
+            Refresh();
+        }
+        else
+        {
+            item.PropertyChanged -= OnItemChanged;
+        }
     }
 
     public void ShowNotification(AppNotification? item)
@@ -47,14 +54,14 @@ public sealed partial class NotificationDetailsView : UserControl
             return;
         }
 
-        if (IsLoaded && _item is not null)
+        if (_tracking && _item is not null)
         {
             _item.PropertyChanged -= OnItemChanged;
         }
 
         _item = item;
         _displayedBody = null;
-        if (IsLoaded && item is not null)
+        if (_tracking && item is not null)
         {
             item.PropertyChanged += OnItemChanged;
         }
@@ -94,11 +101,14 @@ public sealed partial class NotificationDetailsView : UserControl
         root.Changed += OnRootChanged;
         try
         {
+            // ContentDialog 托管内容的 Loaded 事件独立于弹窗的显示周期。
+            details.SetTracking(true);
             await DialogHelper.ShowAsync(dialog);
         }
         finally
         {
             await DialogHelper.ToUiThreadAsync(window);
+            details.SetTracking(false);
             root.Changed -= OnRootChanged;
         }
     }
@@ -222,9 +232,10 @@ public sealed partial class NotificationDetailsView : UserControl
 
     private void OnActionClicked(object sender, RoutedEventArgs e)
     {
-        if (_item is { } item)
+        if (_item is { HasProgress: false } item)
         {
             _ = App.ViewModel.ExecuteNotificationActionAsync(item);
+            RefreshActions();
         }
     }
 

@@ -21,10 +21,15 @@ public sealed partial class NotificationsPage : Page
         Loaded += (_, _) =>
         {
             App.ViewModel.Notifications.Changed += OnNotificationsChanged;
+            Details.SetTracking(true);
             RefreshList();
             ApplyLayout();
         };
-        Unloaded += (_, _) => App.ViewModel.Notifications.Changed -= OnNotificationsChanged;
+        Unloaded += (_, _) =>
+        {
+            Details.SetTracking(false);
+            App.ViewModel.Notifications.Changed -= OnNotificationsChanged;
+        };
     }
 
     private void OnNotificationsChanged(object? sender, EventArgs args) => RefreshList();
