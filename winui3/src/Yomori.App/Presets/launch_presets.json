@@ -232,7 +232,8 @@
           "summary": "启动后自动执行第 1 个任务（通常是一条龙/日常），跑完退出",
           "precondition": "序号对应界面任务列表顺序，随版本与任务增删变化",
           "monitor": {
-            "kind": "direct"
+            "kind": "window",
+            "windowProcessKeyword": "ok"
           }
         },
         {
@@ -241,7 +242,11 @@
           "args": "-t 1",
           "timeoutMinutes": 120,
           "volatile": true,
-          "summary": "跑完停在界面，便于查看结果"
+          "summary": "跑完停在界面，关闭脚本窗口后队列继续",
+          "monitor": {
+            "kind": "window",
+            "windowProcessKeyword": "ok"
+          }
         }
       ],
       "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",

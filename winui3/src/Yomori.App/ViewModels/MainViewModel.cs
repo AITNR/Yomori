@@ -8361,6 +8361,20 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        if (orderedEnabled.Any(t => t.IsScriptTask && t.UsesOkWindowMonitor) &&
+            (gateway is not AgentSessionGateway windowGateway || windowGateway.Server.Implementation != "rust" ||
+             !AgentVersionInfo.IsAtLeast(windowGateway.Server.AgentVersion, "3.2.7")))
+        {
+            const string message = "OK 系列的窗口完成判断需要 Rust 会话代理 3.2.7 或更新版本。请重新部署代理后重新登录目标账户。";
+            AppendLog($"[通道：{tag}] {message}");
+            _ = DialogHelper.ShowMessageAsync("请更新会话代理", $"通道「{tag}」{message}");
+            session.SetStatusText("代理版本过旧");
+            MirrorSessionIfActive(session);
+            session.MarkCompletionReported();
+            FinishRunPart();
+            return;
+        }
+
         var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
         if (commandTasks.Any(t => t.UsesScriptExitCleanup) &&
             (gateway is not AgentSessionGateway gameExitGateway || gameExitGateway.Server.Implementation != "rust" ||

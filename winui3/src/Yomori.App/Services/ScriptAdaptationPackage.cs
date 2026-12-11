@@ -155,7 +155,12 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
             Require(command.TimeoutMinutes is >= 0 and <= 1440, "启动预设超时时间无效。");
             if (command.RequiresFile.Length > 0) ValidateRelative(command.RequiresFile);
             if (command.Monitor is { } monitor)
+            {
                 Require(monitor.Kind is "direct" or "process" or "window", "启动预设的监控类型无效。");
+                Require(monitor.WindowProcessKeyword.Length == 0 ||
+                    (monitor.Kind == "window" && monitor.WindowProcessKeyword == "ok" && monitor.Keywords.Count == 0),
+                    "OK 脚本主窗口监控使用独立的进程关键词。");
+            }
         }
 
         if (log is not null) ValidateLog(log);

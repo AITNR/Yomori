@@ -1191,6 +1191,7 @@ public sealed class ScriptRunner
         }
 
         var monitorSpec = BuildMonitorSpec(task);
+        var monitorOkWindow = task.UsesOkWindowMonitor;
         if (task.WaitMode == WaitModes.FireAndContinue)
         {
             Log("等待模式：启动后不等待；此任务启动成功后会立即进入后续任务。");
@@ -1240,16 +1241,27 @@ public sealed class ScriptRunner
 
         var workingDirectory = sourceRoot ?? Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
         var workerPath = Path.Combine(workingDirectory, @"data\apps\ok-ap\python\pythonw.exe");
-        var trackOkAp = monitorSpec.Kind == MonitorKinds.Direct && task.WaitMode != WaitModes.FireAndContinue
+        var launchOkAp = (monitorSpec.Kind == MonitorKinds.Direct || monitorOkWindow)
+            && task.WaitMode != WaitModes.FireAndContinue
             && Path.GetFileName(scriptPath).Equals("ok-ap.cmd", StringComparison.OrdinalIgnoreCase)
             && (!task.UseArgs || !CommandLine.LooksLikeFullCommand(task.Args))
             && (string.Equals(task.ScriptProjectId, "okap", StringComparison.OrdinalIgnoreCase) || File.Exists(workerPath));
-        uint workerSession = 0;
-        if (trackOkAp && (!File.Exists(workerPath) ||
-            !File.Exists(Path.Combine(workingDirectory, @"data\apps\ok-ap\working\main.py")) ||
-            !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out workerSession)))
+        var trackOkAp = launchOkAp && !monitorOkWindow;
+        if (launchOkAp && (!File.Exists(workerPath) ||
+            !File.Exists(Path.Combine(workingDirectory, @"data\apps\ok-ap\working\main.py"))))
         {
             var message = $"任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。";
+            Log(message);
+            MarkTaskError(message, name);
+            RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
+            return RunOutcome.Continue;
+        }
+
+        uint workerSession = 0;
+        if ((launchOkAp || monitorOkWindow) &&
+            !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out workerSession))
+        {
+            var message = $"任务「{name}」无法确认 OK 脚本的执行会话，已跳过。";
             Log(message);
             MarkTaskError(message, name);
             RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
@@ -1260,10 +1272,10 @@ public sealed class ScriptRunner
 
         IMonitoredProcess process;
         gameTracker?.MarkLaunch();
-        var launchedAt = trackOkAp ? DateTime.UtcNow.ToFileTimeUtc() : 0;
+        var launchedAt = launchOkAp || monitorOkWindow ? DateTime.UtcNow.ToFileTimeUtc() : 0;
         try
         {
-            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: trackOkAp);
+            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp);
         }
         catch (Exception ex)
         {
@@ -1328,7 +1340,8 @@ public sealed class ScriptRunner
         }
         else
         {
-            confirmed = ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker);
+            // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
+            confirmed = monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker);
         }
 
         if (!confirmed)
@@ -1351,7 +1364,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
+        if (!monitorOkWindow) InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
 
         if (task.WaitMode == WaitModes.FireAndContinue)
         {
@@ -1371,7 +1384,7 @@ public sealed class ScriptRunner
         var lastEmitSecond = -1;
 
         var monitorSeen = false;
-        var monitorWaitLogged = false;
+        double? launcherExitedAt = null;
         double? monitorAbsentSince = null;
 
         // 后代扫描的节拍：轮询是 200～350ms，扫描取 2 秒（一次 Toolhelp32 快照，2-5ms）。
@@ -1431,7 +1444,33 @@ public sealed class ScriptRunner
 
             if (monitorKind is MonitorKinds.Window or MonitorKinds.Process or MonitorKinds.Cmdline)
             {
-                var (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
+                bool present;
+                string matchedKeyword;
+                if (monitorOkWindow)
+                {
+                    var window = ProcessHelper.FindOkScriptWindow(scriptPath, launchedAt, workerSession);
+                    var owner = window.Process;
+                    present = owner is not null;
+                    matchedKeyword = owner is not null ? $"{window.Title}，PID {owner.Pid}" : string.Empty;
+                    if (owner is not null)
+                    {
+                        if (exitCode.HasValue && owner.Pid != process.Pid)
+                        {
+                            TrackProcess(owner, processNames, task);
+                            UntrackProcess(process);
+                            process = owner;
+                            if (logTail is not null && _enableLogErrorScreenshot) logTail.ScreenshotProcess = owner;
+                        }
+                        else
+                        {
+                            owner.Dispose();
+                        }
+                    }
+                }
+                else
+                {
+                    (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
+                }
                 var label = monitorSpec.Label;
 
                 if (present)
@@ -1444,7 +1483,8 @@ public sealed class ScriptRunner
 
                         // 监控命中 = 目标真的起来了，此刻它的**真实镜像名**是可查的。
                         // 记下来，停止时按它清理和复查，不再依赖窗口标题（见 LearnMonitorImageNames）。
-                        LearnMonitorImageNames(task);
+                        if (monitorOkWindow) InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
+                        else LearnMonitorImageNames(task);
                     }
                 }
                 else if (monitorSeen)
@@ -1461,15 +1501,23 @@ public sealed class ScriptRunner
                 }
                 else if (exitCode is not null)
                 {
-                    if (!monitorWaitLogged)
+                    if (launcherExitedAt is null)
                     {
-                        monitorWaitLogged = true;
+                        launcherExitedAt = now;
                         Log($"直接启动进程已结束，仍在等待{label}出现：{string.Join(", ", monitorSpec.Keywords)}。");
                     }
 
-                    if (now >= MonitorDetectDeadlineSeconds)
+                    var detectionElapsed = monitorOkWindow ? now - launcherExitedAt.Value : now;
+                    if (detectionElapsed >= MonitorDetectDeadlineSeconds &&
+                        (!monitorOkWindow || timeoutSeconds <= 0 || now < timeoutSeconds))
                     {
                         var keywords = string.Join(", ", monitorSpec.Keywords);
+                        if (monitorOkWindow)
+                        {
+                            var failure = $"启动失败：直接进程退出后 {MonitorDetectDeadlineSeconds:0} 秒内未检测到本轮{label}「{keywords}」";
+                            MarkTaskError(failure, name);
+                            return FinishWithLog(failure, abnormal: true);
+                        }
                         var message = $"直接进程已结束，180 秒内未检测到{label}「{keywords}」，按提醒处理：可能是配置不匹配";
                         Log(message);
                         MarkTaskWarning(message, name);
@@ -2624,6 +2672,17 @@ public sealed class ScriptRunner
     public static MonitorSpec BuildMonitorSpec(TaskConfig task)
     {
         if (task.UsesScriptExitCleanup) return new MonitorSpec();
+
+        if (task.UsesOkWindowMonitor)
+        {
+            return new MonitorSpec
+            {
+                Kind = MonitorKinds.Window,
+                Label = "OK 脚本主窗口",
+                Keywords = new List<string> { "ok" },
+                Source = "window_process_keyword",
+            };
+        }
 
         var windowKeywords = KeywordHelper.Normalize(task.WindowKeywords);
         var processKeywords = KeywordHelper.Normalize(task.ProcessKeywords);

@@ -126,21 +126,21 @@ pub fn file_time_now() -> u64 {
 
 /// Keep the identity of a process from the snapshot alive, including its PID after exit.
 pub fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64) -> Option<OwnedHandle> {
-    let owned = open_timed_process(item, session, launch_time, observed_at, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let owned = open_timed_process(item.pid, session, launch_time, observed_at, PROCESS_QUERY_LIMITED_INFORMATION)?;
     matches_image(owned.as_raw_handle() as isize, &item.name)?.then_some(owned)
 }
 
-fn open_timed_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64, access: u32)
+fn open_timed_process(pid: u32, session: u32, launch_time: u64, observed_at: u64, access: u32)
     -> Option<OwnedHandle> {
-    if crate::wts::process_session_id(item.pid) != Some(session) { return None; }
+    if crate::wts::process_session_id(pid) != Some(session) { return None; }
     unsafe {
-        let handle = OpenProcess(access, 0, item.pid);
+        let handle = OpenProcess(access, 0, pid);
         if handle == 0 { return None; }
         let owned = OwnedHandle::from_raw_handle(handle as _);
         let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
         if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 ||
             !(launch_time..=observed_at).contains(&created) ||
-            crate::wts::process_session_id(item.pid) != Some(session) {
+            crate::wts::process_session_id(pid) != Some(session) {
             return None;
         }
         Some(owned)
@@ -167,12 +167,16 @@ pub fn find_started_child(parent_pid: u32, image_path: &Path, launch_time: u64, 
     let snapshot = snapshot_processes();
     let observed_at = file_time_now();
     snapshot.iter().filter(|item| item.parent_pid == parent_pid && item.name.eq_ignore_ascii_case(name))
-        .find_map(|item| {
-            let handle = open_timed_process(item, session, launch_time, observed_at,
-                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)?;
-            let actual = process_image(handle.as_raw_handle() as isize)?;
-            (actual.to_lowercase() == expected).then_some(ProcessOwner::Opened { pid: item.pid, handle })
-        })
+        .find_map(|item| open_started_process(item.pid, session, launch_time, observed_at,
+            |image| image.to_lowercase() == expected))
+}
+
+pub fn open_started_process(pid: u32, session: u32, launch_time: u64, observed_at: u64,
+    matches_image: impl FnOnce(&str) -> bool) -> Option<ProcessOwner> {
+    let handle = open_timed_process(pid, session, launch_time, observed_at,
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)?;
+    let image = process_image(handle.as_raw_handle() as isize)?;
+    matches_image(&image).then_some(ProcessOwner::Opened { pid, handle })
 }
 
 pub fn snapshot_processes() -> Vec<SnapshotEntry> {

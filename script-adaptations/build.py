@@ -127,9 +127,13 @@ def commands(value, location):
             relative(command["requiresFile"], f"{item}.requiresFile")
         if "monitor" in command:
             monitor = command["monitor"]
-            fields(monitor, "kind keywords", f"{item}.monitor")
+            fields(monitor, "kind keywords windowProcessKeyword", f"{item}.monitor")
             require(monitor.get("kind") in {"process", "window", "direct"}, f"{item}.monitor.kind", "未知监控类型")
             strings(monitor.get("keywords", []), f"{item}.monitor.keywords")
+            if "windowProcessKeyword" in monitor:
+                require(monitor["kind"] == "window" and monitor["windowProcessKeyword"] == "ok"
+                        and not monitor.get("keywords"), f"{item}.monitor.windowProcessKeyword",
+                        "OK 脚本主窗口监控使用独立的进程关键词")
         for placeholder in array(command.get("placeholders", []), f"{item}.placeholders", 16):
             fields(placeholder, "key label required", f"{item}.placeholders")
             text(placeholder.get("key"), f"{item}.placeholders.key")

@@ -8,6 +8,7 @@
 
 use crate::proc;
 use crate::task::{wait_mode, TaskSpec};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,15 @@ impl MonitorSpec {
 pub fn build(task: &TaskSpec) -> MonitorSpec {
     if task.uses_script_exit_cleanup() { return MonitorSpec::direct(); }
 
+    if task.uses_ok_window_monitor() {
+        return MonitorSpec {
+            kind: MonitorKind::Window,
+            label: "OK 脚本主窗口",
+            keywords: vec!["ok".to_string()],
+            source: "window_process_keyword",
+        };
+    }
+
     let window_keywords = task.window_keywords.clone();
     let process_keywords = task.process_keywords.clone();
     let legacy = task.wait_process_name.trim().to_string();
@@ -144,6 +154,81 @@ unsafe extern "system" {
     fn GetWindowTextLengthW(hwnd: isize) -> i32;
     fn GetWindowTextW(hwnd: isize, buffer: *mut u16, max_count: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn GetClassNameW(hwnd: isize, buffer: *mut u16, max_count: i32) -> i32;
+    fn GetWindow(hwnd: isize, command: u32) -> isize;
+}
+
+fn is_ok_window_process(script_path: &Path, image_path: &Path) -> bool {
+    let Some(name) = script_path.file_stem().and_then(|name| name.to_str()) else { return false; };
+    let Some(directory) = script_path.parent() else { return false; };
+    if !name.to_ascii_lowercase().starts_with("ok") { return false; }
+
+    let equal_path = |left: &Path, right: &Path| left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase();
+    if script_path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case("exe"))
+        && equal_path(script_path, image_path) {
+        return true;
+    }
+    if equal_path(&directory.join("ok.exe"), image_path) { return true; }
+
+    let Some(image_name) = image_path.file_name().and_then(|value| value.to_str()) else { return false; };
+    if !image_name.eq_ignore_ascii_case("pythonw.exe") && !image_name.eq_ignore_ascii_case("python.exe") { return false; }
+    let python_directory = directory.join("data").join("apps").join(name).join("python");
+    image_path.parent().is_some_and(|parent| equal_path(parent, &python_directory))
+}
+
+struct OkWindowSearch<'a> {
+    script_path: &'a Path,
+    session: u32,
+    launch_time: u64,
+    observed_at: u64,
+    result: Option<(proc::ProcessOwner, String)>,
+}
+
+pub fn find_ok_script_window(script_path: &str, launch_time: u64, session: u32) -> Option<(proc::ProcessOwner, String)> {
+    let script_path = std::path::absolute(script_path).ok()?;
+    let mut search = OkWindowSearch {
+        script_path: &script_path,
+        session,
+        launch_time,
+        observed_at: proc::file_time_now(),
+        result: None,
+    };
+    unsafe { EnumWindows(find_ok_window, &mut search as *mut OkWindowSearch<'_> as isize); }
+    search.result
+}
+
+extern "system" fn find_ok_window(hwnd: isize, lparam: isize) -> i32 {
+    const GW_OWNER: u32 = 4;
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 { return 1; }
+        // PyAppify 的更新界面与 ok-script 的 Qt 主窗口是独立的界面。
+        let mut class_name = [0u16; 128];
+        let copied = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
+        if copied <= 0 { return 1; }
+        let class_name = String::from_utf16_lossy(&class_name[..copied as usize]);
+        if !class_name.starts_with("Qt") || !class_name.contains("QWindow") { return 1; }
+
+        let Some(title) = window_title(hwnd).filter(|title| !title.trim().is_empty()) else { return 1; };
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 { return 1; }
+        let search = &mut *(lparam as *mut OkWindowSearch<'_>);
+        let owner = proc::open_started_process(pid, search.session, search.launch_time, search.observed_at,
+            |image| is_ok_window_process(search.script_path, Path::new(image)));
+        let Some(owner) = owner else { return 1; };
+        search.result = Some((owner, title));
+        0
+    }
+}
+
+fn window_title(hwnd: isize) -> Option<String> {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 { return None; }
+        let mut buffer = vec![0u16; (length + 1) as usize];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        (copied > 0).then(|| String::from_utf16_lossy(&buffer[..copied as usize]))
+    }
 }
 
 extern "system" fn collect_title(hwnd: isize, lparam: isize) -> i32 {
@@ -385,6 +470,24 @@ mod tests {
         let mut task: TaskSpec = serde_json::from_str(json).unwrap();
         task.sanitize(1);
         task
+    }
+
+    #[test]
+    fn ok_window_monitor_is_scoped_to_the_selected_package() {
+        let mut task = spec(r#"{"wait_mode":"window_title","window_process_keyword":"ok","window_keywords":["Other window"]}"#);
+        assert_eq!(build(&task).source, "window_process_keyword");
+        task.wait_mode = wait_mode::DIRECT_PROCESS.to_string();
+        assert!(!task.uses_ok_window_monitor());
+
+        let script = Path::new(r"C:\Scripts\ok-ww\ok-ww.exe");
+        assert!(is_ok_window_process(script, Path::new(r"c:\Scripts\ok-ww\OK-WW.exe")));
+        assert!(is_ok_window_process(script, Path::new(r"C:\Scripts\ok-ww\ok.exe")));
+        assert!(is_ok_window_process(script, Path::new(r"C:\Scripts\ok-ww\data\apps\ok-ww\python\pythonw.exe")));
+        assert!(is_ok_window_process(Path::new(r"C:\Scripts\ok-ap\ok-ap.cmd"),
+            Path::new(r"C:\Scripts\ok-ap\data\apps\ok-ap\python\pythonw.exe")));
+        assert!(!is_ok_window_process(script, Path::new(r"C:\Scripts\old\ok-ww.exe")));
+        assert!(!is_ok_window_process(script, Path::new(r"C:\Scripts\ok-ww\data\apps\ok-gi\python\pythonw.exe")));
+        assert!(!is_ok_window_process(script, Path::new(r"C:\Scripts\ok-ww\updater.exe")));
     }
 
     #[test]

@@ -99,6 +99,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _args = string.Empty;
     private string _waitMode = WaitModes.DirectProcess;
     private string _waitProcessName = string.Empty;
+    private string? _windowProcessKeyword;
     private int _confirmEnterDelaySeconds;
     private string _channelId = string.Empty;
     private string _channelDisplay = "本地执行";
@@ -427,6 +428,17 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         get => _waitProcessName;
         set => SetProperty(ref _waitProcessName, value);
     }
+
+    [JsonPropertyName("window_process_keyword")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WindowProcessKeyword
+    {
+        get => _windowProcessKeyword;
+        set => SetProperty(ref _windowProcessKeyword, string.Equals(value?.Trim(), "ok", StringComparison.OrdinalIgnoreCase) ? "ok" : null);
+    }
+
+    [JsonIgnore]
+    public bool UsesOkWindowMonitor => WaitMode == WaitModes.WindowTitle && WindowProcessKeyword == "ok";
 
     [JsonPropertyName("confirm_enter_delay_seconds")]
     public int ConfirmEnterDelaySeconds

@@ -326,6 +326,9 @@ public sealed class LaunchMonitor
 
     [JsonPropertyName("keywords")]
     public List<string> Keywords { get; set; } = new();
+
+    [JsonPropertyName("windowProcessKeyword")]
+    public string WindowProcessKeyword { get; set; } = string.Empty;
 }
 
 /// <summary>

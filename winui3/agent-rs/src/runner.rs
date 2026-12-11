@@ -1009,6 +1009,7 @@ impl Runner {
         }
 
         let monitor_spec = monitor::build(task);
+        let monitor_ok_window = task.uses_ok_window_monitor();
         let fire_and_continue = wait_mode::normalize(&task.wait_mode) == wait_mode::FIRE_AND_CONTINUE;
 
         if fire_and_continue {
@@ -1063,26 +1064,35 @@ impl Runner {
             .unwrap_or_default();
 
         let worker_path = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\python\pythonw.exe");
-        let track_ok_ap = monitor_spec.is_direct() && !fire_and_continue
+        let launch_ok_ap = (monitor_spec.is_direct() || monitor_ok_window) && !fire_and_continue
             && std::path::Path::new(&script_path).file_name().and_then(|name| name.to_str())
                 .is_some_and(|name| name.eq_ignore_ascii_case("ok-ap.cmd"))
             && (task.script_project_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case("okap")) || worker_path.is_file());
-        let worker_session = if track_ok_ap {
+        let track_ok_ap = launch_ok_ap && !monitor_ok_window;
+        if launch_ok_ap {
             let main_script = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\working\main.py");
-            let session = crate::wts::current_session_id().filter(|_| worker_path.is_file() && main_script.is_file());
-            if session.is_none() {
+            if !worker_path.is_file() || !main_script.is_file() {
                 let message = format!("任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。");
                 self.log(&message);
                 self.mark_task_error(&message);
                 self.raise_task_completed(&name, index, total, 0, &message, true);
                 return RunOutcome::Continue;
             }
-            session
+        }
+        let worker_session = if launch_ok_ap || monitor_ok_window {
+            let Some(session) = crate::wts::current_session_id() else {
+                let message = format!("任务「{name}」无法确认 OK 脚本的执行会话，已跳过。");
+                self.log(&message);
+                self.mark_task_error(&message);
+                self.raise_task_completed(&name, index, total, 0, &message, true);
+                return RunOutcome::Continue;
+            };
+            Some(session)
         } else { None };
 
         if let Some(tracker) = game_tracker.as_deref_mut() { tracker.mark_launch(); }
-        let launched_at = if track_ok_ap { proc::file_time_now() } else { 0 };
-        let start = if track_ok_ap && crate::integrity::is_elevated() != Some(true) {
+        let launched_at = if launch_ok_ap || monitor_ok_window { proc::file_time_now() } else { 0 };
+        let start = if launch_ok_ap && crate::integrity::is_elevated() != Some(true) {
             proc::start_elevated(&file_name, &arguments, &working_directory)
         } else { proc::start_process(&file_name, &arguments, &working_directory) };
         let owner = match start {
@@ -1124,7 +1134,7 @@ impl Runner {
 
         let started = self.stop.active_time();
 
-        let confirmed = if let Some(session) = worker_session {
+        let confirmed = if let Some(session) = worker_session.filter(|_| track_ok_ap) {
             self.log(&format!("任务「{name}」正在等待 ok-ap 便携版启动工作进程。"));
             let mut found = false;
             while self.stop.elapsed(started).as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
@@ -1150,7 +1160,8 @@ impl Runner {
             }
             found
         } else {
-            self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut())
+            // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
+            monitor_ok_window || self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut())
         };
         if !confirmed {
             if self.stop.is_stopped() {
@@ -1183,7 +1194,7 @@ impl Runner {
 
         let mut last_emit_second = -1;
         let mut monitor_seen = false;
-        let mut monitor_wait_logged = false;
+        let mut launcher_exited_at: Option<f64> = None;
         let mut monitor_absent_since: Option<f64> = None;
         let mut last_sweep = self.stop.elapsed(started);
 
@@ -1209,7 +1220,23 @@ impl Runner {
                 monitor::MonitorKind::Window
                 | monitor::MonitorKind::Process
                 | monitor::MonitorKind::Cmdline => {
-                    let hit = monitor_spec.present();
+                    let hit = if monitor_ok_window {
+                        worker_session.and_then(|session| monitor::find_ok_script_window(&script_path, launched_at, session))
+                            .map(|(owner, title)| {
+                                let window_pid = owner.pid();
+                                if exit_code.is_some() && window_pid != pid {
+                                    self.track(owner, window_pid, process_names.clone(), &name);
+                                    self.untrack(pid);
+                                    pid = window_pid;
+                                    if self.config.enable_log_error_screenshot {
+                                        self.set_log_shot_process(log_token, Some(window_pid));
+                                    }
+                                }
+                                format!("{title}，PID {window_pid}")
+                            })
+                    } else {
+                        monitor_spec.present()
+                    };
                     let label = monitor_spec.label;
 
                     match hit {
@@ -1218,7 +1245,7 @@ impl Runner {
                             if !monitor_seen {
                                 monitor_seen = true;
                                 self.log(&format!("检测到{label}「{keyword}」，现在开始等待它消失。"));
-                                self.learn_monitor_image_names(task);
+                                if !monitor_ok_window { self.learn_monitor_image_names(task); }
                             }
                         }
                         None if monitor_seen => {
@@ -1236,15 +1263,23 @@ impl Runner {
                         }
                         None => {
                             if exit_code.is_some() {
-                                if !monitor_wait_logged {
-                                    monitor_wait_logged = true;
+                                if launcher_exited_at.is_none() {
+                                    launcher_exited_at = Some(now);
                                     self.log(&format!(
                                         "直接启动进程已结束，仍在等待{label}出现：{}。",
                                         monitor_spec.keywords.join(", ")));
                                 }
 
-                                if now >= MONITOR_DETECT_DEADLINE_SECONDS {
+                                let detection_elapsed = if monitor_ok_window { now - launcher_exited_at.unwrap_or(now) } else { now };
+                                if detection_elapsed >= MONITOR_DETECT_DEADLINE_SECONDS &&
+                                    (!monitor_ok_window || timeout_seconds <= 0 || now < f64::from(timeout_seconds)) {
                                     let keywords = monitor_spec.keywords.join(", ");
+                                    if monitor_ok_window {
+                                        let message = format!("启动失败：直接进程退出后 {} 秒内未检测到本轮{label}「{keywords}」",
+                                            MONITOR_DETECT_DEADLINE_SECONDS as i32);
+                                        self.mark_task_error(&message);
+                                        return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                                    }
                                     let message = format!(
                                         "直接进程已结束，{} 秒内未检测到{label}「{keywords}」，按提醒处理：可能是配置不匹配",
                                         MONITOR_DETECT_DEADLINE_SECONDS as i32);

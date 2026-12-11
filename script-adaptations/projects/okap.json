@@ -13,7 +13,8 @@
       "args": "-t 1 -e",
       "primary": true,
       "volatile": true,
-      "precondition": "确认一次性任务列表中第 1 项正是要运行的任务，并保存任务设置。"
+      "precondition": "确认一次性任务列表中第 1 项正是要运行的任务，并保存任务设置。",
+      "monitor": { "kind": "window", "windowProcessKeyword": "ok" }
     }
   ],
   "manualHint": "Mirror 酱提供国服安装版。国际服安装版及两种区服的便携版请从上游发布页选择。安装版绑定 ok-ap.exe，便携版完整解压后绑定 ok-ap.cmd。-t 的数字对应一次性任务列表，版本升级后请复核序号。",

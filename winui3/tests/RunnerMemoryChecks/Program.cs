@@ -38,6 +38,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("GPU log model shutdown preserves startup ordering without loading an unused session", TestTaskLogModelShutdown),
     ("MaaFramework screenshot excerpts preserve readable task context", TestTaskLogScreenshotContext),
     ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
+    ("OK presets monitor the task's own script window", TestOkWindowMonitor),
 };
 
 var failures = new List<string>();
@@ -187,6 +188,43 @@ static Task TestScriptExitCleanupMonitor()
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Window, "The window monitor retains priority without cleanup.");
     task.WindowKeywords = new();
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Process, "The process monitor retains priority without cleanup.");
+    return Task.CompletedTask;
+}
+
+static Task TestOkWindowMonitor()
+{
+    var resolution = new LaunchResolution
+    {
+        Frontend = new LaunchFrontend
+        {
+            Id = "oks",
+            Commands = [new LaunchCommand { Id = "task1-exit", Args = "-t 1 -e", Monitor = new LaunchMonitor() }],
+        },
+    };
+    var choice = LaunchPresetResolver.BuildChoices(resolution, null, out _).Single();
+    var task = new TaskConfig();
+    LaunchPresetResolver.Apply(choice, task, true, null, 1);
+    Equal(WaitModes.WindowTitle, task.WaitMode, "Cached direct-exit presets should use the window mode");
+    Assert(task.UsesOkWindowMonitor && !task.UsesScriptExitCleanup, "The launcher exiting does not finish the task");
+    Assert(task.ProcessKeywords.Count == 0 && task.WindowKeywords.Count == 0 && task.WaitProcessName.Length == 0,
+        "The short OK keyword is not added to the process cleanup lists");
+    var restored = JsonSerializer.Deserialize<TaskConfig>(JsonSerializer.Serialize(task.Clone()))!;
+    Equal("window_process_keyword", ScriptRunner.BuildMonitorSpec(restored).Source, "The scope survives export and dispatch");
+    restored.WaitMode = WaitModes.DirectProcess;
+    Assert(!restored.UsesOkWindowMonitor && restored.UsesScriptExitCleanup, "Explicit direct mode still takes effect");
+    restored.CleanupTouched = true;
+    LaunchPresetResolver.Apply(choice, restored, true, null, 1);
+    Equal(WaitModes.DirectProcess, restored.WaitMode, "Reapplying a preset preserves manually adjusted completion settings");
+
+    const string script = @"C:\Scripts\ok-ww\ok-ww.exe";
+    Assert(ProcessHelper.IsOkWindowProcess(script, @"c:\scripts\ok-ww\OK-WW.exe"), "The bound exe is allowed");
+    Assert(ProcessHelper.IsOkWindowProcess(script, @"C:\Scripts\ok-ww\ok.exe"), "The OK worker in the bound directory is allowed");
+    Assert(ProcessHelper.IsOkWindowProcess(script, @"C:\Scripts\ok-ww\data\apps\ok-ww\python\pythonw.exe"), "The packaged worker is allowed");
+    Assert(ProcessHelper.IsOkWindowProcess(@"C:\Scripts\ok-ap\ok-ap.cmd", @"C:\Scripts\ok-ap\data\apps\ok-ap\python\pythonw.exe"),
+        "The portable CMD entry matches its packaged worker");
+    Assert(!ProcessHelper.IsOkWindowProcess(script, @"C:\Scripts\old\ok-ww.exe"), "A different installation cannot own the window");
+    Assert(!ProcessHelper.IsOkWindowProcess(script, @"C:\Scripts\ok-ww\data\apps\ok-gi\python\pythonw.exe"), "Another OK project cannot own the window");
+    Assert(!ProcessHelper.IsOkWindowProcess(script, @"C:\Scripts\ok-ww\updater.exe"), "The updater image cannot own the window");
     return Task.CompletedTask;
 }
 

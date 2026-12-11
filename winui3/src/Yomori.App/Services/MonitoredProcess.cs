@@ -298,34 +298,42 @@ public static class ProcessLauncher
 
     internal static IMonitoredProcess? FindStartedChild(int parentPid, string imagePath, long launchedAt, uint sessionId)
     {
-        const uint queryAndWait = 0x1000 | 0x00100000;
         var fileName = Path.GetFileName(imagePath);
         var snapshot = ProcessHelper.SnapshotProcesses();
         var observedAt = DateTime.UtcNow.ToFileTimeUtc();
         foreach (var item in snapshot)
         {
             if (item.ParentPid != parentPid || !string.Equals(item.Name, fileName, StringComparison.OrdinalIgnoreCase)) continue;
-            var handle = NativeMethods.OpenProcess(queryAndWait, 0, (uint)item.Pid);
-            if (handle == IntPtr.Zero) continue;
-            try
-            {
-                if (!NativeMethods.GetProcessTimes(handle, out var created, out _, out _, out _) ||
-                    created < launchedAt || created > observedAt ||
-                    !NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var session) || session != sessionId) continue;
-                var actualImage = new StringBuilder(32768);
-                var length = (uint)actualImage.Capacity;
-                if (!NativeMethods.QueryFullProcessImageNameW(handle, 0, actualImage, ref length) ||
-                    !string.Equals(actualImage.ToString(), imagePath, StringComparison.OrdinalIgnoreCase)) continue;
-                var child = new ElevatedProcessAdapter(handle, item.Pid);
-                handle = IntPtr.Zero;
-                return child;
-            }
-            finally
-            {
-                if (handle != IntPtr.Zero) NativeMethods.CloseHandle(handle);
-            }
+            var child = OpenStartedProcess((uint)item.Pid, launchedAt, observedAt, sessionId,
+                image => string.Equals(image, imagePath, StringComparison.OrdinalIgnoreCase));
+            if (child is not null) return child;
         }
         return null;
+    }
+
+    internal static IMonitoredProcess? OpenStartedProcess(uint pid, long launchedAt, long observedAt, uint sessionId,
+        Func<string, bool> matchesImage)
+    {
+        const uint queryAndWait = 0x1000 | 0x00100000;
+        var handle = NativeMethods.OpenProcess(queryAndWait, 0, pid);
+        if (handle == IntPtr.Zero) return null;
+        try
+        {
+            if (!NativeMethods.GetProcessTimes(handle, out var created, out _, out _, out _) ||
+                created < launchedAt || created > observedAt ||
+                !NativeMethods.ProcessIdToSessionId(pid, out var session) || session != sessionId) return null;
+            var actualImage = new StringBuilder(32768);
+            var length = (uint)actualImage.Capacity;
+            if (!NativeMethods.QueryFullProcessImageNameW(handle, 0, actualImage, ref length) ||
+                !matchesImage(actualImage.ToString())) return null;
+            var process = new ElevatedProcessAdapter(handle, (int)pid);
+            handle = IntPtr.Zero;
+            return process;
+        }
+        finally
+        {
+            if (handle != IntPtr.Zero) NativeMethods.CloseHandle(handle);
+        }
     }
 
     /// <summary>拆分后的完整命令行提权启动。</summary>

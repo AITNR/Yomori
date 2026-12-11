@@ -551,6 +551,55 @@ public static class ProcessHelper
         return false;
     }
 
+    internal static bool IsOkWindowProcess(string scriptPath, string imagePath)
+    {
+        var name = Path.GetFileNameWithoutExtension(scriptPath);
+        var directory = Path.GetDirectoryName(scriptPath);
+        if (directory is null || !name.StartsWith("ok", StringComparison.OrdinalIgnoreCase)) return false;
+
+        if (Path.GetExtension(scriptPath).Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(scriptPath, imagePath, StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(Path.Combine(directory, "ok.exe"), imagePath, StringComparison.OrdinalIgnoreCase)) return true;
+
+        var imageName = Path.GetFileName(imagePath);
+        if (!imageName.Equals("pythonw.exe", StringComparison.OrdinalIgnoreCase) &&
+            !imageName.Equals("python.exe", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var pythonDirectory = Path.Combine(directory, "data", "apps", name, "python");
+        return string.Equals(Path.GetDirectoryName(imagePath), pythonDirectory, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static (IMonitoredProcess? Process, string Title) FindOkScriptWindow(string scriptPath, long launchedAt, uint sessionId)
+    {
+        IMonitoredProcess? process = null;
+        var title = string.Empty;
+        var observedAt = DateTime.UtcNow.ToFileTimeUtc();
+        var windowClass = new StringBuilder(128);
+        NativeMethods.EnumWindows((hwnd, _) =>
+        {
+            if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.GetWindow(hwnd, NativeMethods.GwOwner) != IntPtr.Zero)
+                return true;
+
+            // PyAppify 的更新界面与 ok-script 的 Qt 主窗口是独立的界面。
+            if (NativeMethods.GetClassNameW(hwnd, windowClass, windowClass.Capacity) <= 0) return true;
+            var className = windowClass.ToString();
+            if (!className.StartsWith("Qt", StringComparison.Ordinal) || !className.Contains("QWindow", StringComparison.Ordinal))
+                return true;
+
+            var windowTitle = GetWindowTitle(hwnd);
+            if (string.IsNullOrWhiteSpace(windowTitle)) return true;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == 0) return true;
+
+            process = ProcessLauncher.OpenStartedProcess(pid, launchedAt, observedAt, sessionId,
+                image => IsOkWindowProcess(scriptPath, image));
+            if (process is null) return true;
+            title = windowTitle;
+            return false;
+        }, IntPtr.Zero);
+        return (process, title);
+    }
+
     /// <summary>
     /// 关键词 → 用于匹配**窗口标题 / 镜像名**的键（小写、已剥扩展名）。
     ///

@@ -240,6 +240,8 @@ pub struct TaskSpec {
     #[serde(default)]
     pub wait_process_name: String,
     #[serde(default)]
+    pub window_process_keyword: Option<String>,
+    #[serde(default)]
     pub confirm_enter_delay_seconds: i32,
     #[serde(default)]
     pub concurrent_group: String,
@@ -337,6 +339,11 @@ impl TaskSpec {
 
     pub fn uses_script_exit_cleanup(&self) -> bool {
         self.close_game_on_script_exit && wait_mode::normalize(&self.wait_mode) == wait_mode::DIRECT_PROCESS
+    }
+
+    pub fn uses_ok_window_monitor(&self) -> bool {
+        wait_mode::normalize(&self.wait_mode) == wait_mode::WINDOW_TITLE
+            && self.window_process_keyword.as_deref().is_some_and(|item| item.trim().eq_ignore_ascii_case("ok"))
     }
 
     /// 显示名：空名字按类型回落。**返回原值（不 Trim）** —— 与 `TaskConfig.DisplayName` 一致。

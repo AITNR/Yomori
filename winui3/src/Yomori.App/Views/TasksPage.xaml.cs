@@ -2993,7 +2993,7 @@ public sealed partial class TasksPage : Page
             TimeoutBox.Value = task.TimeoutMinutes;
             ConfirmEnterBox.Value = task.ConfirmEnterDelaySeconds;
             SelectByKey(TimeoutActionBox, task.TimeoutAction);
-            SelectByKey(WaitModeBox, task.WaitMode);
+            SyncWaitMode(task);
             SelectByTag(ExternalLogViewBox, ExternalLogViews.Normalize(task.ExternalLogView));
             SelectByTag(ExternalLogEncodingBox, ExternalLogEncodings.Normalize(task.ExternalLogEncoding));
             ApplyExpanderMemory(task);
@@ -3193,6 +3193,23 @@ public sealed partial class TasksPage : Page
         if (key is not null)
         {
             VM.SelectedTask.WaitMode = key;
+            SyncWaitMode(VM.SelectedTask);
+        }
+    }
+
+    private void SyncWaitMode(TaskConfig task)
+    {
+        var wasSyncing = _syncing;
+        _syncing = true;
+        try
+        {
+            SelectByKey(WaitModeBox, task.WaitMode);
+            WaitKeywordBox.Visibility = task.UsesOkWindowMonitor ? Visibility.Collapsed : Visibility.Visible;
+            OkWindowHint.Visibility = task.UsesOkWindowMonitor ? Visibility.Visible : Visibility.Collapsed;
+        }
+        finally
+        {
+            _syncing = wasSyncing;
         }
     }
 
@@ -3375,6 +3392,7 @@ public sealed partial class TasksPage : Page
         LaunchPresetResolver.Apply(
             choice, task, ApplyRecommendedCheck.IsChecked == true, _argsLogPlan, _argsPresetRevision);
 
+        SyncWaitMode(task);
         RefreshArgsHint();
         RefreshProfileHints();
     }
@@ -3427,6 +3445,7 @@ public sealed partial class TasksPage : Page
                     {
                         LaunchPresetResolver.Apply(primary, task, ApplyRecommendedCheck.IsChecked == true,
                             _argsLogPlan, _argsPresetRevision);
+                        SyncWaitMode(task);
                     }
                 }
             }
