@@ -44,6 +44,7 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ### 远程画面与显存直传
 
+- 所有显存直传通道的共享画面纹理均使用最高显存保留优先级。显存吃紧时，Windows 会优先尝试迁出较低优先级的资源。
 - 修复 FreeRDP 内嵌/显存直传首次连接概率失败需要重连才成功的问题：建连前同步挂接画面避免首帧关键帧（IDR）被误丢；补齐 `update->DesktopResize` 回调根治 `GFX ResetGraphics` 空指针 `0xC0000005` 异常与临界区泄漏；在解码前拦截缺少参考帧的在途 P 帧并修复间隔 120ms 的 `SuppressOutput(0→1) + RefreshRect` 关键帧恢复链路；优化 `direct_gpu` 无头/静默零解码开销。
 - 强化 Rust 会话代理 `DesktopReadyGate`：在锁屏切换、物理分辨率就绪与切桌场景下稳定门控并自愈重绑 WGC 采集。
 - 在显存直传模式下显示「内嵌解码」设置卡片，切入显存直传时若原为软件渲染则自动切回 D3D11 硬件加速；离开 `mstscax` 或非 `mstscax` 重连时及时回收残留 `mstscax-host` 子进程。

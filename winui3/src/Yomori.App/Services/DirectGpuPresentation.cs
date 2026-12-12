@@ -64,6 +64,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
                     Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
                     MiscFlags = ResourceOptionFlags.Shared | ResourceOptionFlags.SharedNTHandle,
                 });
+                slot.Texture.EvictionPriority = unchecked((uint)ResourcePriority.Maximum);
                 slot.Handle = RdpD3DRenderer.CreateNamedTextureHandle(slot.Texture, $"{name}_{i}", descriptor);
                 slot.Buffer = GetObject(_manager, 3, slot.Texture.NativePointer, "AddBufferFromResource");
                 slot.Available = GetObject(slot.Buffer, 3, "GetAvailableEvent");
