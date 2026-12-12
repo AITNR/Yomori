@@ -2570,7 +2570,7 @@ public sealed partial class SettingsPage : Page
         RdpProbeRows.Children.Clear();
         foreach (var item in snapshot.Items)
         {
-            RdpProbeRows.Children.Add(BuildProbeRow(item));
+            RdpProbeRows.Children.Add(BuildProbeRow(item, snapshot.WrapperState));
         }
 
         RdpProbeSummaryText.Text = RdpUnlockDiagnostics.FormatSummaryLine(snapshot);
@@ -2594,8 +2594,16 @@ public sealed partial class SettingsPage : Page
         RdpProbeDetailText.Text = string.Join("　·　", details);
     }
 
-    private static FrameworkElement BuildProbeRow(RdpProbeItem item)
+    private static FrameworkElement BuildProbeRow(RdpProbeItem item, RdpWrapperState wrapperState)
     {
+        var (statusText, displayLevel) = (item.Key, wrapperState, item.Level) switch
+        {
+            ("wrapper", RdpWrapperState.NotInstalled, _) => ("解锁状态 · 未启用", RdpProbeLevel.Unknown),
+            ("wrapper", RdpWrapperState.Installed, RdpProbeLevel.Pass) => ("解锁状态 · 组件已安装", item.Level),
+            ("wrapper", RdpWrapperState.Installed, RdpProbeLevel.Warn) => ("解锁状态 · 组件文件缺失", item.Level),
+            _ => ($"{item.Title}　{item.StateText}（{RdpProbeText.LevelLabel(item.Level)}）", item.Level),
+        };
+
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2605,7 +2613,7 @@ public sealed partial class SettingsPage : Page
             Width = 8,
             Height = 8,
             CornerRadius = new CornerRadius(4),
-            Background = LevelBrush(item.Level),
+            Background = LevelBrush(displayLevel),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(2, 7, 0, 0),
@@ -2616,7 +2624,7 @@ public sealed partial class SettingsPage : Page
 
         stack.Children.Add(new TextBlock
         {
-            Text = $"{item.Title}　{item.StateText}（{RdpProbeText.LevelLabel(item.Level)}）",
+            Text = statusText,
             FontSize = 13,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             TextWrapping = TextWrapping.Wrap,
