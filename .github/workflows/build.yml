@@ -297,7 +297,7 @@ jobs:
         run: |
           $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path 'ci-build/Yomori.dll').Path)
           $wrapper = $assembly.GetType('Yomori.Services.RdpBundledWrapper', $true)
-          $prepare = $wrapper.GetMethod('PrepareDirectory', [Reflection.BindingFlags]'NonPublic, Static')
+          $prepare = $wrapper.GetMethod('PrepareDirectory', [Reflection.BindingFlags]'NonPublic, Static').CreateDelegate([Action[string, bool]])
           $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('rdp-wrapper-acl-' + [guid]::NewGuid().ToString('N')))).FullName
           $existing = Join-Path $scratch 'existing'
           $fresh = Join-Path $scratch 'fresh'
@@ -330,15 +330,15 @@ jobs:
             $account = [Security.Principal.WindowsIdentity]::GetCurrent().User
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($account, 'FullControl', 'Allow'))
             Set-Acl -LiteralPath $existing -AclObject $acl
-            $prepare.Invoke($null, @($existing, $true))
+            $prepare.Invoke($existing, $true)
             Assert-DeploymentAcl $existing
-            $prepare.Invoke($null, @($existing, $true))
+            $prepare.Invoke($existing, $true)
             Assert-DeploymentAcl $existing
-            $prepare.Invoke($null, @($fresh, $false))
+            $prepare.Invoke($fresh, $false)
             Assert-DeploymentAcl $fresh
             New-Item -ItemType Junction -Path $junction -Target $existing | Out-Null
             try {
-              $prepare.Invoke($null, @($junction, $true))
+              $prepare.Invoke($junction, $true)
               throw '部署目录接受了重解析点'
             } catch {
               if ($_.Exception.InnerException -isnot [IO.IOException] -or $_.Exception.InnerException.Message -notlike '*不是普通目录*') { throw }
