@@ -115,15 +115,6 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
                 }
             }
 
-            if (project.Installer is { } installer)
-            {
-                Require(installer.Engine is "nsis" or "inno", "安装器类型无效。");
-                Require(!installer.Mirror || project.MirrorChyanRid.Length > 0, "镜像安装器需要 Mirror 酱资源 ID。");
-                Require(installer.Mirror || project.Download?.AssetPatterns.Exists(ScriptPackageService.IsExecutable) == true,
-                    "安装器需要已登记的 EXE 下载来源。");
-                Require(project.Entries.Exists(ScriptPackageService.IsExecutable), "安装器需要登记安装完成后的 EXE 入口。");
-            }
-
             Require(project.LogRules.Count <= 24, "项目日志展示规则过多。");
             foreach (var rule in project.LogRules)
             {

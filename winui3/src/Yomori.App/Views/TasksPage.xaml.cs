@@ -155,7 +155,7 @@ public sealed partial class TasksPage : Page
     {
         CommitAndFlushBeforeLeaving();
         _isPageLoaded = false;
-        if (!_scriptInstallerRunning) _scriptTransfer?.Cancel();
+        _scriptTransfer?.Cancel();
         _syncing = true;
         try
         {

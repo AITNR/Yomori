@@ -30,7 +30,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
-    ("Script installers honor the chosen directory and match eligible download sources", TestScriptInstallerSupport),
+    ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),
     ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
@@ -117,55 +117,32 @@ static Task TestBatchLaunchRelay()
     return Task.CompletedTask;
 }
 
-static Task TestScriptInstallerSupport()
+static Task TestSingleScriptInstaller()
 {
     using var fixture = new RunnerFixture();
-    var directory = Directory.CreateDirectory(Path.Combine(fixture.Path, "脚本 安装目录")).FullName;
-    Equal($"/D={directory}", ScriptPackageService.BuildInstallerArguments("nsis", directory + "\\"),
-        "NSIS keeps its unquoted directory argument intact");
-    Equal($"/DIR=\"{directory}\"", ScriptPackageService.BuildInstallerArguments("inno", directory),
-        "Inno Setup receives the quoted directory");
-
-    var installer = Path.Combine(fixture.Path, "sample-setup.exe");
-    var installedEntry = Path.Combine(directory, "script.exe");
-    var existingImage = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-    File.Copy(existingImage, installer);
-    File.Copy(existingImage, installedEntry);
-    var package = new ScriptPackageService.Package("1.0.0", "sample-setup.exe", "https://example.com/setup.exe");
-    var upstream = new LaunchProject
+    var project = new LaunchProject
     {
-        Entries = ["script.exe"],
+        Entries = ["program.exe"],
         Download = new LaunchDownload { AssetPatterns = ["sample-setup*.exe"] },
-        Installer = new LaunchInstaller { Engine = "inno" },
     };
-    Equal("inno", ScriptPackageService.GetInstallerEngine(upstream, package, false, installer, installedEntry),
-        "A matched installer can update the registered executable in place");
-    Assert(ScriptPackageService.GetInstallerEngine(upstream, package, true, installer, null) is null,
-        "GitHub installer evidence does not enable Mirror installation");
-    Assert(ScriptPackageService.GetInstallerEngine(upstream, package with { Name = "other-setup.exe" }, false, installer, null) is null,
-        "Unmatched upstream assets are kept as manual downloads");
-
-    var okAp = new LaunchProject
-    {
-        Id = "okap",
-        Entries = ["script.exe", "ok-ap.cmd"],
-        MirrorChyanRid = "OK-AzurPromilia",
-        Installer = new LaunchInstaller { Engine = "nsis", Mirror = true },
-    };
-    Equal("nsis", ScriptPackageService.GetInstallerEngine(okAp, package, true, installer, null),
-        "A verified Mirror installer is offered for a fresh installation");
-    Assert(ScriptPackageService.GetInstallerEngine(okAp, package, true, installer, installedEntry) is null,
-        "An existing ok-ap installation requires an explicit edition selection");
+    var wrapper = Directory.CreateDirectory(Path.Combine(fixture.Path, "脚本 安装包")).FullName;
+    var installer = Path.Combine(wrapper, "sample-setup.exe");
+    var portable = Path.Combine(wrapper, "program.exe");
+    var image = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+    Assert(ScriptPackageService.FindSingleInstaller(project, fixture.Path) is null, "An empty archive has no installer");
+    File.Copy(image, installer);
+    Equal(installer, ScriptPackageService.FindSingleInstaller(project, fixture.Path),
+        "The single registered installer is found inside a wrapper directory");
+    File.Copy(image, portable);
+    Assert(ScriptPackageService.FindSingleInstaller(project, fixture.Path) is null,
+        "An archive with multiple files follows normal extraction");
+    File.Delete(installer);
+    Assert(ScriptPackageService.FindSingleInstaller(project, fixture.Path) is null,
+        "A single portable executable remains a runnable entry");
+    File.Move(portable, installer);
     File.WriteAllText(installer, "MZ");
-    Assert(ScriptPackageService.GetInstallerEngine(okAp, package, true, installer, null) is null,
-        "A file with only an MZ prefix is not offered as an installer");
-
-    var nested = Directory.CreateDirectory(Path.Combine(directory, "nested")).FullName;
-    File.WriteAllText(Path.Combine(directory, "ok-ap.cmd"), "@echo off");
-    File.Copy(existingImage, Path.Combine(nested, "script.exe"));
-    var entries = ScriptPackageService.FindEntries(okAp, directory, includeSubdirectories: true, executablesOnly: true);
-    Assert(entries.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(new[] { installedEntry, Path.Combine(nested, "script.exe") }),
-        "Installation verification scans all registered EXE paths and skips the portable CMD");
+    Assert(ScriptPackageService.FindSingleInstaller(project, fixture.Path) is null,
+        "A truncated executable does not qualify as an installer");
     return Task.CompletedTask;
 }
 

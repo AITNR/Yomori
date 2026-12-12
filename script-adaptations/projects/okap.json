@@ -4,7 +4,6 @@
   "entries": ["ok-ap.exe", "ok-ap.cmd"],
   "source": "https://github.com/longer-sausage/ok-ap/releases",
   "mirrorChyanRid": "OK-AzurPromilia",
-  "installer": { "engine": "nsis", "mirror": true },
   "checkedOn": "2026-12-11",
   "commands": [
     {
