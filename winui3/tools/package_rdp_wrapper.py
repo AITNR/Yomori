@@ -51,7 +51,9 @@ def package(dll: Path, output: Path, app_sha: str, run_id: str) -> None:
         "app_sha": app_sha,
         "run_id": run_id,
         "architecture": "x64",
-        "ini_updated": "2018-10-10",
+        "ini_upstream": "sebaxakerhtc/rdpwrap.ini",
+        "ini_upstream_sha": "314105a95bd2458c05863952414b9ba0661a7dc1",
+        "ini_updated": "2026-11-16",
         "imports": imports,
         "sha256": hashes,
     }
