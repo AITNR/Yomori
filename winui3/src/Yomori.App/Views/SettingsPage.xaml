@@ -678,7 +678,12 @@
                                     </InfoBar.ActionButton>
                                 </InfoBar>
 
-                                <InfoBar x:Name="RdpResultBar" IsOpen="False" IsClosable="True" CornerRadius="10" />
+                                <InfoBar x:Name="RdpResultBar" IsOpen="False" IsClosable="True" CornerRadius="10">
+                                    <InfoBar.ActionButton>
+                                        <Button x:Name="RdpSupplementIniButton" Content="补充 INI 配置"
+                                                Click="OnRdpPickIni" Visibility="Collapsed" />
+                                    </InfoBar.ActionButton>
+                                </InfoBar>
 
                                 <StackPanel x:Name="RdpStepsPanel" Spacing="4" Visibility="Collapsed">
                                     <TextBlock x:Name="RdpStepsTitle" FontSize="12" FontWeight="SemiBold" />

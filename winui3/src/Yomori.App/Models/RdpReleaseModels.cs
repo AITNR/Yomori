@@ -299,6 +299,9 @@ public sealed class RdpUnlockRequest
     /// </remarks>
     public string ManualIniText { get; init; } = "";
 
+    /// <summary>用户确认手工配置时的本机状态，在操作锁内复核。</summary>
+    internal RdpUnlockSnapshot? ExpectedIniTarget { get; init; }
+
     /// <summary>是否允许在线获取 INI。手工提交的配置仍可应用。</summary>
     public bool UpdateIni { get; init; } = true;
 

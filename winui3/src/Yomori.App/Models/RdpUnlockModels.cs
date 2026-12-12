@@ -228,6 +228,11 @@ public sealed class RdpUnlockSnapshot
     public IReadOnlyList<RdpProbeItem> Items { get; init; } = Array.Empty<RdpProbeItem>();
     public IReadOnlyList<string> Errors { get; init; } = Array.Empty<string>();
 
+    internal bool MatchesIniTarget(RdpUnlockSnapshot snapshot) =>
+        WrapperState == snapshot.WrapperState
+        && TermsrvVersion == snapshot.TermsrvVersion
+        && string.Equals(ServiceDllPath, snapshot.ServiceDllPath, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>四项是否全部达成「通过」—— 注意这不等于账户一定能远程登录（计划书 1.3）。</summary>
     public bool AllPass =>
         WrapperState == RdpWrapperState.Installed

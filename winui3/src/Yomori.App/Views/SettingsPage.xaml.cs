@@ -32,14 +32,6 @@ public sealed partial class SettingsPage : Page
     /// <summary>最近一次 RDP 解锁只读检测的结果；「查看诊断」按它出文本，不再重新跑一遍检测。</summary>
     private RdpUnlockSnapshot? _rdpSnapshot;
 
-    /// <summary>用户手动指定的安装包路径；空串表示按官方发布下载。</summary>
-
-    /// <summary>
-    /// 用户在「指定 INI」里粘贴的补丁段文本。点「写入 INI」时已就地合并落盘；
-    /// 这里再留一份，是为了解锁流程里的安装器覆盖 rdpwrap.ini 之后能重新合并回来。
-    /// </summary>
-    private string _rdpManualIniText = "";
-
     /// <summary>上一次修改操作的完整报告（含逐步现场）。「查看诊断」优先把它带出来。</summary>
     private string _rdpLastReport = "";
 
@@ -2335,11 +2327,11 @@ public sealed partial class SettingsPage : Page
     /// 而这里改的是 TextBlock.Text / Children，跨线程就是 RPC_E_WRONG_THREAD + 掀进程。
     /// <para>检测器自己不抛异常，catch 只是兜底；兜底时也要把按钮恢复可点，那是用户唯一的重试入口。</para>
     /// </remarks>
-    private async Task RefreshRdpSectionAsync(bool announce)
+    private async Task<RdpUnlockSnapshot?> RefreshRdpSectionAsync(bool announce)
     {
         if (_rdpDetecting || _rdpBusy)
         {
-            return;
+            return null;
         }
 
         _rdpDetecting = true;
@@ -2358,6 +2350,11 @@ public sealed partial class SettingsPage : Page
                     return;
                 }
 
+                if (announce || _rdpSnapshot is null || !snapshot.MatchesIniTarget(_rdpSnapshot))
+                {
+                    RdpSupplementIniButton.Visibility = Visibility.Collapsed;
+                }
+
                 _rdpSnapshot = snapshot;
 
                 // 先放开 detecting 再刷按钮：UpdateRdpButtonStates 会读这个标志，
@@ -2373,6 +2370,7 @@ public sealed partial class SettingsPage : Page
                     SetRdpAction(line);
                 }
             });
+            return snapshot;
         }
         catch (Exception ex)
         {
@@ -2385,11 +2383,13 @@ public sealed partial class SettingsPage : Page
                 }
 
                 _rdpDetecting = false;
+                RdpSupplementIniButton.Visibility = Visibility.Collapsed;
                 SetRdpBusy(false);
                 RdpProbeSummaryText.Text = $"检测失败：{detail}";
                 VM.AppendLog($"[RDP 解锁] 检测异常：{detail}");
                 SetRdpAction($"检测失败：{detail}");
             });
+            return null;
         }
         finally
         {
@@ -2439,21 +2439,12 @@ public sealed partial class SettingsPage : Page
         RdpBackupButton.IsEnabled = !busy && hasAnyTransaction;
         RdpDiagnoseButton.IsEnabled = !busy && _rdpSnapshot is not null;
         RdpPickIniButton.IsEnabled = !busy;
+        RdpSupplementIniButton.IsEnabled = !busy;
 
         // 令牌按钮不跟着 RDP 忙闲走：令牌区已挪进「开发者」卡，和解锁流程没有关系。
     }
 
-    /// <summary>
-    /// 「指定 INI」：粘贴社区在 rdpwrap issues 里针对当前系统版本贴出的补丁段，
-    /// 程序按段名合并写入本机 rdpwrap.ini。
-    /// </summary>
-    /// <remarks>
-    /// <para>2026-11-07 从「选本地 .ini 文件」改成「粘贴配置文本」：社区适配新版本时给的是
-    /// 两三段补丁配置，不是完整 ini。整份替换会抹掉 <c>[Main]</c>/<c>Updated=</c>/<c>[PatchCodes]</c>，
-    /// 所以服务层按段名 upsert（见 <see cref="RdpIniMerge"/>）。</para>
-    /// <para>对话框走 <see cref="DialogHelper.ShowAsync"/> 单入口；写入复用
-    /// <see cref="RunRdpOperationAsync"/> 的后台线程 + 结果条框架，UI 线程不碰文件与服务停启。</para>
-    /// </remarks>
+    /// <summary>提交手工 INI 后直接启用组件或更新已安装的配置。</summary>
     private async void OnRdpPickIni(object sender, RoutedEventArgs e)
     {
         if (_rdpBusy || _rdpDetecting)
@@ -2461,8 +2452,80 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var queue = DispatcherQueue;
+        var previousTarget = ReferenceEquals(sender, RdpSupplementIniButton) ? _rdpSnapshot : null;
+        var snapshot = await RefreshRdpSectionAsync(announce: false);
+        if (snapshot is null || _unloaded)
+        {
+            return;
+        }
+
+        if (previousTarget is not null && !snapshot.MatchesIniTarget(previousTarget))
+        {
+            SetRdpAction("远程桌面服务配置或系统版本已变化。请按当前状态重新打开 INI 配置窗口。");
+            return;
+        }
+
+        if (snapshot.WrapperState is not (RdpWrapperState.NotInstalled or RdpWrapperState.Installed)
+            || snapshot.TermsrvVersion.Length == 0)
+        {
+            SetRdpAction(snapshot.WrapperState == RdpWrapperState.ThirdParty
+                ? "远程桌面服务已被第三方组件接管，无法应用 INI 配置。"
+                : "无法确认远程桌面服务配置或系统版本，请查看诊断。");
+            return;
+        }
+
+        var network = UpdateNetworkSettings.FromConfig(VM.Config);
+        var text = await RunOnUiAsync(queue, () => ShowRdpIniDialogAsync(snapshot));
+        if (string.IsNullOrWhiteSpace(text) || _unloaded || _rdpDetecting)
+        {
+            return;
+        }
+
+        var firstInstall = snapshot.WrapperState == RdpWrapperState.NotInstalled;
+        await RunRdpOperationAsync(firstInstall ? "解锁 RDP" : "应用 INI 配置", (progress, token) =>
+        {
+            var validation = RdpIniMerge.ValidateSubmitted(text, snapshot.TermsrvVersion);
+            if (!validation.Ok)
+            {
+                return Task.FromResult(new RdpOperationResult
+                {
+                    Summary = validation.Message,
+                    Final = snapshot,
+                    Steps = new[]
+                    {
+                        new RdpStepRecord
+                        {
+                            Key = "ini-required",
+                            Title = "校验配置文本",
+                            Outcome = RdpStepOutcome.Fail,
+                            Detail = validation.Message,
+                        },
+                    },
+                });
+            }
+
+            return firstInstall
+                ? RdpUnlockService.UnlockAsync(new RdpUnlockRequest
+                {
+                    ManualIniText = text,
+                    UpdateIni = false,
+                    ExpectedIniTarget = snapshot,
+                }, network, progress, token)
+                : RdpUnlockService.ApplyManualIniAsync(text, progress, token, snapshot);
+        });
+    }
+
+    private async Task<string?> ShowRdpIniDialogAsync(RdpUnlockSnapshot snapshot)
+    {
+        if (_unloaded || _rdpBusy || _rdpDetecting)
+        {
+            return null;
+        }
+
         const string issuesUrl = "https://github.com/stascorp/rdpwrap/issues";
-        var version = _rdpSnapshot?.TermsrvVersion ?? "";
+        var version = snapshot.TermsrvVersion;
+        var firstInstall = snapshot.WrapperState == RdpWrapperState.NotInstalled;
 
         var box = new TextBox
         {
@@ -2473,12 +2536,7 @@ public sealed partial class SettingsPage : Page
             MinHeight = 240,
             MaxHeight = 320,
             IsSpellCheckEnabled = false,
-            PlaceholderText = "[10.0.26100.9818]" + Environment.NewLine
-                + "SingleUserPatch.x64=1" + Environment.NewLine
-                + "SingleUserOffset.x64=AC5DB" + Environment.NewLine
-                + "..." + Environment.NewLine
-                + "[10.0.26100.9818-SLInit]" + Environment.NewLine
-                + "bInitialized.x64=135350",
+            PlaceholderText = $"在这里粘贴包含 [{version}] 段的 INI 配置",
         };
 
         var latest = new Button { Content = "获取最新", HorizontalAlignment = HorizontalAlignment.Left };
@@ -2506,16 +2564,16 @@ public sealed partial class SettingsPage : Page
         panel.Children.Add(latest);
         panel.Children.Add(new TextBlock
         {
-            Text = "社区还没适配本机系统版本时，在这里粘贴针对该版本的补丁段；程序按段名合并写入 rdpwrap.ini，不会覆盖其它段。",
+            Text = firstInstall
+                ? "应用后将启用随包 RDP Wrapper，并配置本机远程桌面。操作可能重启远程桌面服务并断开现有远程会话。"
+                : "应用后将合并 INI 配置。操作可能重启远程桌面服务并断开现有远程会话。",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Opacity = 0.7,
         });
         panel.Children.Add(new TextBlock
         {
-            Text = version.Length > 0
-                ? $"本机 termsrv.dll 版本：{version}（配置里必须有 [{version}] 段）"
-                : "本机 termsrv.dll 版本：读不到（此时只写入、不重启服务）",
+            Text = $"本机 termsrv.dll 版本为 {version}。请粘贴包含 [{version}] 段的配置。",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Opacity = 0.7,
@@ -2526,35 +2584,16 @@ public sealed partial class SettingsPage : Page
         {
             Title = "指定 INI 配置",
             Content = panel,
-            PrimaryButtonText = "写入 INI",
+            PrimaryButtonText = firstInstall ? "应用并解锁" : "应用 INI 配置",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
             IsPrimaryButtonEnabled = false,
         };
 
+        string? submittedText = null;
         box.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(box.Text);
-
-        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        var text = box.Text;
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return;
-        }
-
-        _rdpManualIniText = text;
-        if (_rdpSnapshot?.WrapperState == RdpWrapperState.NotInstalled)
-        {
-            SetRdpAction("已准备 INI 配置，点击「一键解锁」后应用。");
-            return;
-        }
-
-        // 只有「段名与本机版本一致」时服务层才重启 TermService；重启会断开当前远控会话。
-        await RunRdpOperationAsync("写入 INI 配置",
-            (progress, token) => RdpUnlockService.ApplyManualIniAsync(text, progress, token));
+        dialog.PrimaryButtonClick += (_, _) => submittedText = box.Text;
+        return await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary ? submittedText : null;
     }
 
     /// <summary>
@@ -2835,7 +2874,6 @@ public sealed partial class SettingsPage : Page
 
         var request = new RdpUnlockRequest
         {
-            ManualIniText = _rdpManualIniText,
             Acceleration = acceleration,
         };
 
@@ -3127,6 +3165,7 @@ public sealed partial class SettingsPage : Page
         {
             SetRdpBusy(true);
             RdpResultBar.IsOpen = false;
+            RdpSupplementIniButton.Visibility = Visibility.Collapsed;
         });
 
         var progress = new DispatcherProgress<RdpProgressInfo>(queue, info =>
@@ -3152,8 +3191,8 @@ public sealed partial class SettingsPage : Page
                 }
 
                 _rdpBusy = false;
-                SetRdpBusy(false);
                 RenderRdpOperationResult(title, result);
+                SetRdpBusy(false);
             });
         }
         catch (Exception ex)
@@ -3189,15 +3228,20 @@ public sealed partial class SettingsPage : Page
                 : InfoBarSeverity.Error;
         RdpResultBar.Title = result.Success ? title + "：完成" : title + "：没有全部成功";
         RdpResultBar.Message = result.Summary;
-        RdpResultBar.IsOpen = true;
-
         // 步骤：页面与运行日志都只记短行，完整明细留在「查看诊断」的报告里
         RdpStepsLines.Children.Clear();
+        var needsIni = false;
         foreach (var step in result.Steps)
         {
+            needsIni |= step.Key == "ini-required";
             RdpStepsLines.Children.Add(BuildStepLine(step));
             VM.AppendLog($"[RDP 解锁] {step.BriefLine()}");
         }
+
+        RdpSupplementIniButton.Visibility = !result.Success && needsIni && result.Final is { TermsrvVersion.Length: > 0 }
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        RdpResultBar.IsOpen = true;
 
         RdpStepsTitle.Text = result.Steps.Count > 0
             ? $"执行步骤（{result.Steps.Count} 步）· 明细见「查看诊断」"

@@ -61,13 +61,24 @@ public static class RdpUnlockService
     public static Task<RdpOperationResult> ApplyManualIniAsync(
         string submittedText,
         IProgress<RdpProgressInfo>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RdpUnlockSnapshot? expectedTarget = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var current = RdpReadOnlyDetector.Detect();
+        if (expectedTarget is not null && !current.MatchesIniTarget(expectedTarget))
+        {
+            return Task.FromResult(IniTargetChanged(current));
+        }
+
         if (RdpBundledWrapper.IsManagedPath(current.ServiceDllPath))
         {
-            return UnlockAsync(new RdpUnlockRequest { ManualIniText = submittedText, UpdateIni = false },
+            return UnlockAsync(new RdpUnlockRequest
+                {
+                    ManualIniText = submittedText,
+                    UpdateIni = false,
+                    ExpectedIniTarget = expectedTarget,
+                },
                 new UpdateNetworkSettings("system", ""), progress, cancellationToken);
         }
 
@@ -76,12 +87,22 @@ public static class RdpUnlockService
             return Task.FromResult(Fail(new List<RdpStepRecord>(), "请先启用随包 RDP Wrapper。", "", current));
         }
 
-        return Task.FromResult(ApplyManualIni(submittedText, progress));
+        if (!RdpOperationLock.TryAcquire(LockTimeout, out var lease, out var reason))
+        {
+            return Task.FromResult(RdpOperationResult.Fail("无法开始：" + reason));
+        }
+
+        using (lease)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(ApplyManualIni(submittedText, progress, expectedTarget ?? current));
+        }
     }
 
     private static RdpOperationResult ApplyManualIni(
         string submittedText,
-        IProgress<RdpProgressInfo>? progress)
+        IProgress<RdpProgressInfo>? progress,
+        RdpUnlockSnapshot expectedTarget)
     {
         const int total = 4;
         void Step(int n, string text) => progress?.Report(new RdpProgressInfo(n, total, text));
@@ -90,6 +111,11 @@ public static class RdpUnlockService
 
         Step(1, "读取本机状态");
         var before = RdpReadOnlyDetector.Detect();
+        if (!before.MatchesIniTarget(expectedTarget))
+        {
+            return IniTargetChanged(before);
+        }
+
         var version = before.TermsrvVersion;
         var iniPath = before.IniPath;
 
@@ -365,6 +391,11 @@ public static class RdpUnlockService
             // ---- 1. 只读预检 ----
             Report(progress, 1, "本机只读预检");
             var before = RdpReadOnlyDetector.Detect();
+            var expectedTarget = request.ExpectedIniTarget;
+            if (expectedTarget is not null && !before.MatchesIniTarget(expectedTarget))
+            {
+                return IniTargetChanged(before);
+            }
 
             // 半截事务：既不能当成功，也不能直接覆盖（计划书 5.2）。
             // 但"上次装成功了只是没退出"这种半截不能把用户卡死 —— 现状已是目标状态就自动结案。
@@ -384,7 +415,12 @@ public static class RdpUnlockService
             {
                 Add(steps, "stale", "收尾未完成事务", RdpStepOutcome.Warn, stale.Message);
                 before = RdpReadOnlyDetector.Detect();
+                if (expectedTarget is not null && !before.MatchesIniTarget(expectedTarget))
+                {
+                    return IniTargetChanged(before);
+                }
             }
+
             Add(steps, "precheck", "只读预检", before.AllPass ? RdpStepOutcome.Ok : RdpStepOutcome.Warn,
                 $"Wrapper={RdpProbeText.WrapperLabel(before.WrapperState)}，"
                 + $"Service={RdpProbeText.ServiceLabel(before.ServiceState)}，"
@@ -909,12 +945,15 @@ public static class RdpUnlockService
         if (!request.UpdateIni) return ("", $"本机和随包 INI 均缺少 [{version}] 配置。");
 
         var staging = Path.Combine(RdpTransactionStore.DirectoryFor(transaction.Id), "candidate.ini");
-        var (ok, message, _) = await DownloadIniAsync(transaction, staging, version, network, RdpAccelerationSettings.Disabled, token)
+        var (ok, message, notAdapted) = await DownloadIniAsync(transaction, staging, version, network, RdpAccelerationSettings.Disabled, token)
             .ConfigureAwait(false);
         var text = ok ? ReadText(staging) : "";
         TryDeleteFile(staging);
-        return Covers(text) ? (text, $"已同步 [{version}] 配置。{message}")
-            : ("", $"本机和随包 INI 均缺少 [{version}]，在线同步也未取得可用配置。{message}");
+        if (Covers(text)) return (text, $"已同步 [{version}] 配置。{message}");
+
+        return ok || notAdapted
+            ? ("", $"在线 INI 缺少适用于本机的 [{version}] 配置。请补充匹配版本的 INI。")
+            : ("", $"本机和随包 INI 均缺少 [{version}]，在线同步失败。{message}");
     }
 
     private static async Task<RdpOperationResult> RefreshBundledIniAsync(
@@ -1582,18 +1621,16 @@ public static class RdpUnlockService
                 // 先自己判一次再交给 WriteIni：反代塞了网页、或给了不含当前版本的旧 INI 时，
                 // 不能让脏内容进入原子替换流程。
                 if (!text.Contains("[Main]", StringComparison.Ordinal)
-                    || !text.Contains("Updated=", StringComparison.Ordinal)
-                    || !IniCovers(text, version))
+                    || !text.Contains("Updated=", StringComparison.Ordinal))
                 {
-                    // 内容本身是 INI（有 [Main] / Updated=），只是不含 [{version}] 段
-                    // —— 这是「没有适配」；反代塞回来的网页归网络/来源问题。
-                    if (text.Contains("[Main]", StringComparison.Ordinal)
-                        && text.Contains("Updated=", StringComparison.Ordinal))
-                    {
-                        notAdapted = true;
-                    }
+                    failures.Add($"[{candidate.Source}] 响应缺少 [Main] 或 Updated=，格式不符合 INI 要求");
+                    continue;
+                }
 
-                    failures.Add($"[{candidate.Source}] 内容不像可用的 rdpwrap.ini（缺 [Main] / Updated= / [{version}] 段），换下一源");
+                if (!IniCovers(text, version))
+                {
+                    notAdapted = true;
+                    failures.Add($"[{candidate.Source}] INI 缺少 [{version}] 配置段");
                     continue;
                 }
 
@@ -1627,7 +1664,7 @@ public static class RdpUnlockService
         }
 
         var reason = failures.Count > 0 ? string.Join("；", failures) : "没有可用的 INI 来源";
-        return (false, "在线下载 rdpwrap.ini 失败：" + reason, notAdapted);
+        return (false, notAdapted ? reason : "在线下载 rdpwrap.ini 失败：" + reason, notAdapted);
     }
 
     private static void TryDeleteFile(string path)
@@ -2007,6 +2044,12 @@ public static class RdpUnlockService
 
     private static void Report(IProgress<RdpProgressInfo>? progress, int step, string text) =>
         progress?.Report(new RdpProgressInfo(step, TotalSteps, text));
+
+    private static RdpOperationResult IniTargetChanged(RdpUnlockSnapshot snapshot) => new()
+    {
+        Summary = "远程桌面服务配置或系统版本已变化。请按当前状态重新打开 INI 配置窗口。",
+        Final = snapshot,
+    };
 
     private static RdpOperationResult Fail(
         List<RdpStepRecord> steps,
