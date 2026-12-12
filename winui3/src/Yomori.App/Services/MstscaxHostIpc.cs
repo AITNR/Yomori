@@ -115,7 +115,7 @@ internal static class MstscaxHostIpc
     /// <summary>宿主 → 主控的事件。</summary>
     internal sealed class Event
     {
-        /// <summary>ready / state / log / firstFrame / exited</summary>
+        /// <summary>ready / state / loginComplete / log / firstFrame / exited</summary>
         public string Kind { get; set; } = string.Empty;
 
         /// <summary>state 的取值：connecting / connected / disconnected / failed。</summary>

@@ -169,7 +169,7 @@
                 <StackPanel x:Name="PageDone" Spacing="14" Visibility="Collapsed">
                     <TextBlock Text="初始化完成"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="远程桌面解锁已就绪。"
+                    <TextBlock Text="远程桌面本机检查已通过。请连接目标账户验证能否登录。"
                                TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <TextBlock Text="你可以到「通道管理」添加通道，到「任务执行」编排任务。"
                                TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />

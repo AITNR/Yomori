@@ -879,6 +879,7 @@ public static class RdpUnlockService
 
             RdpBundledWrapper.VerifyLoadedDll(deployed);
             Add(steps, "verify", "检查服务加载", RdpStepOutcome.Ok, deployed);
+            RecordBundledDeployment(steps, transaction, final, package.DllSha256);
 
             transaction.InstalledByUs = true;
             SaveBundledTransaction(transaction);
@@ -970,7 +971,7 @@ public static class RdpUnlockService
             if (before.AllPass && request.ManualIniText.Length == 0)
             {
                 RdpBundledWrapper.VerifyLoadedDll(dll);
-                return BundledIniResult(before, "现有配置已覆盖当前 Windows 版本。", steps, "");
+                return BundledIniResult(before, "现有配置已覆盖当前 Windows 版本。请连接目标账户验证登录。", steps, "");
             }
 
             if (!request.RestartService)
@@ -1049,6 +1050,7 @@ public static class RdpUnlockService
             RdpBundledWrapper.VerifyLoadedDll(dll);
 
             Add(steps, "ini", "已应用 INI", RdpStepOutcome.Ok, ini.Message);
+            RecordBundledDeployment(steps, transaction, final, installation.BundledDllSha256);
             RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Completed);
             Report(progress, 10, "完成");
             return BundledIniResult(final, "已应用 INI 并恢复远程桌面监听。请重新连接验证。", steps, transaction.Id);
@@ -1073,6 +1075,16 @@ public static class RdpUnlockService
             Add(steps, "bundled-install", "更新随包 RDP Wrapper 配置", RdpStepOutcome.Fail, ex.Message);
             return Fail(steps, "配置更新未完成：", ex.Message, RdpReadOnlyDetector.Detect(), transaction?.Id ?? "", restored);
         }
+    }
+
+    private static void RecordBundledDeployment(List<RdpStepRecord> steps, RdpTransactionManifest transaction,
+        RdpUnlockSnapshot snapshot, string dllSha256)
+    {
+        var iniSha256 = RdpTransactionStore.Sha256File(snapshot.IniPath);
+        var detail = $"Yomori {UpdateService.CurrentVersion}，termsrv.dll {snapshot.TermsrvVersion}，"
+            + $"组件 SHA-256 {dllSha256}，落盘 INI SHA-256 {(iniSha256.Length > 0 ? iniSha256 : "无法读取")}。";
+        Add(steps, "deployment-files", "记录部署文件版本", iniSha256.Length > 0 ? RdpStepOutcome.Ok : RdpStepOutcome.Warn, detail);
+        RdpTransactionStore.AppendStep(transaction, detail);
     }
 
     private static RdpOperationResult BundledIniResult(RdpUnlockSnapshot final, string summary,

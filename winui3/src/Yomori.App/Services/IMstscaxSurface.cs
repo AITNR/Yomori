@@ -39,6 +39,8 @@ public interface IMstscaxSurface : IDisposable
 
     MstscaxSurfaceState State { get; }
 
+    bool IsLoginComplete { get; }
+
     string LastError { get; }
 
     /// <summary>本机输入是否仍能送进画面（false = 已锁定）。</summary>
@@ -51,6 +53,8 @@ public interface IMstscaxSurface : IDisposable
     int DesktopHeight { get; }
 
     event Action? Connected;
+
+    event Action? LoginCompleted;
 
     event Action<string>? Disconnected;
 

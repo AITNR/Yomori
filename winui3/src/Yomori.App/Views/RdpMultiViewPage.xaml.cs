@@ -2938,15 +2938,7 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private string DescribeChannelState(string channelId)
     {
-        var rdp = VM.MstscaxState(channelId) switch
-        {
-            MstscaxSurfaceState.Connected => "已连接",
-            MstscaxSurfaceState.Connecting => "连接中…",
-            MstscaxSurfaceState.Hosting => "待连接",
-            MstscaxSurfaceState.Disconnected => "已断开",
-            MstscaxSurfaceState.Failed => "连接失败",
-            _ => "未连接",
-        };
+        var rdp = VM.DescribeMstscaxConnection(channelId);
 
         var agent = VM.IsChannelAgentOnline(channelId) switch
         {

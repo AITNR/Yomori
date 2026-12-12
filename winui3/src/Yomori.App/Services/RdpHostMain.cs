@@ -348,10 +348,11 @@ internal static class RdpHostMain
             Log("控件上报 Connected");
             SendEvent("state", "connected");
         };
+        surface.LoginCompleted += () => SendEvent("loginComplete");
         surface.Disconnected += reason =>
         {
             Log($"控件上报 Disconnected：{reason}");
-            SendEvent("state", "disconnected", reason);
+            SendEvent("state", Wire(surface.State), reason);
         };
 
         // 接管主控下发的指令。连不上则退回独立调试模式（单独跑宿主排查画面问题时会用到）。

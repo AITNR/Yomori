@@ -2513,7 +2513,7 @@ public sealed partial class SettingsPage : Page
                     ExpectedIniTarget = snapshot,
                 }, network, progress, token)
                 : RdpUnlockService.ApplyManualIniAsync(text, progress, token, snapshot);
-        });
+        }, requiresLoginVerification: true);
     }
 
     private async Task<string?> ShowRdpIniDialogAsync(RdpUnlockSnapshot snapshot)
@@ -2878,7 +2878,8 @@ public sealed partial class SettingsPage : Page
         };
 
         await RunRdpOperationAsync("解锁 RDP",
-            (progress, token) => RdpUnlockService.UnlockAsync(request, network, progress, token));
+            (progress, token) => RdpUnlockService.UnlockAsync(request, network, progress, token),
+            requiresLoginVerification: true);
     }
 
     /// <summary>还原注册表：默认用最早那份基线，用户也可以从「历史备份」里挑。</summary>
@@ -3151,7 +3152,8 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async Task RunRdpOperationAsync(
         string title,
-        Func<IProgress<RdpProgressInfo>, CancellationToken, Task<RdpOperationResult>> operation)
+        Func<IProgress<RdpProgressInfo>, CancellationToken, Task<RdpOperationResult>> operation,
+        bool requiresLoginVerification = false)
     {
         if (_rdpBusy)
         {
@@ -3191,7 +3193,7 @@ public sealed partial class SettingsPage : Page
                 }
 
                 _rdpBusy = false;
-                RenderRdpOperationResult(title, result);
+                RenderRdpOperationResult(title, result, requiresLoginVerification);
                 SetRdpBusy(false);
             });
         }
@@ -3219,14 +3221,16 @@ public sealed partial class SettingsPage : Page
     }
 
     /// <summary>把一次操作的结果画出来：结果条 + 步骤列表 + 用流程内的最终检测刷新四项。</summary>
-    private void RenderRdpOperationResult(string title, RdpOperationResult result)
+    private void RenderRdpOperationResult(string title, RdpOperationResult result, bool requiresLoginVerification)
     {
+        var loginPending = result.Success && requiresLoginVerification;
+        var outcome = loginPending ? "操作完成，登录待验证" : result.Success ? "完成" : "没有全部成功";
         RdpResultBar.Severity = result.Success
             ? InfoBarSeverity.Success
             : HasWarningStep(result.Steps)
                 ? InfoBarSeverity.Warning
                 : InfoBarSeverity.Error;
-        RdpResultBar.Title = result.Success ? title + "：完成" : title + "：没有全部成功";
+        RdpResultBar.Title = $"{title}：{outcome}";
         RdpResultBar.Message = result.Summary;
         // 步骤：页面与运行日志都只记短行，完整明细留在「查看诊断」的报告里
         RdpStepsLines.Children.Clear();
@@ -3255,9 +3259,9 @@ public sealed partial class SettingsPage : Page
             RenderRdpSnapshot(result.Final);
         }
 
-        SetRdpAction($"{title} 结束：{(result.Success ? "成功" : "未全部成功")} —— {DateTime.Now:HH:mm:ss}");
+        SetRdpAction($"{title}：{outcome} —— {DateTime.Now:HH:mm:ss}");
 
-        VM.AppendLog($"[RDP 解锁] {title}：{(result.Success ? "完成" : "未全部成功")}");
+        VM.AppendLog($"[RDP 解锁] {title}：{outcome}");
 
         // 失败时把完整报告留一份，用户点「查看诊断」就能拿到逐步现场
         _rdpLastReport = result.FormatReport();

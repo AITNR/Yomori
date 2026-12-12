@@ -719,15 +719,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         MstscaxPopOutButton.IsEnabled = capture && state is MstscaxSurfaceState.Connected;
 
         // 状态文字 = 画面（RDP）状态 + 目标机会话代理状态
-        var rdpText = state switch
-        {
-            MstscaxSurfaceState.Connected => "已连接",
-            MstscaxSurfaceState.Connecting => "连接中…",
-            MstscaxSurfaceState.Hosting => "待连接",
-            MstscaxSurfaceState.Disconnected => "已断开",
-            MstscaxSurfaceState.Failed => "连接失败",
-            _ => "未连接",
-        };
+        var rdpText = VM.DescribeMstscaxConnection(_channelId);
 
         var agentText = VM.IsChannelAgentOnline(_channelId) switch
         {

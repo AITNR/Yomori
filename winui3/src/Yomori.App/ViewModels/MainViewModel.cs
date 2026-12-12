@@ -5052,10 +5052,6 @@ public sealed partial class MainViewModel : ObservableObject
                 AppendSurfaceLog(channel.Id, $"mstscax 连接失败：{mstscaxMessage}");
                 _ = DialogHelper.ShowMessageAsync("mstscax 连接失败", mstscaxMessage);
             }
-            else
-            {
-                AppendSurfaceLog(channel.Id, "mstscax ActiveX 已连接，可在通道页内直接操作远程桌面。");
-            }
             return;
         }
 
@@ -5453,6 +5449,14 @@ public sealed partial class MainViewModel : ObservableObject
         // 连接前无法施加，配置里的静音状态只能在这时候补。
         surface.Connected += () =>
             _dispatcher.TryEnqueue(() => ApplyPendingMute(channelId));
+
+        surface.LoginCompleted += () =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!ReferenceEquals(GetMstscaxSurface(channelId), surface)) return;
+                AppendLog($"[mstscax] 通道「{channelId}」已收到远程登录完成事件。");
+                SurfaceRefreshRequested?.Invoke();
+            });
 
         // 断开/失败要立刻通知界面：否则状态文本变了、宿主窗口还留在原地显示白底，
         // 要等下一次布局同步（1 秒）才会收起来。
@@ -5865,6 +5869,21 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>这条通道的 mstscax 会话状态；没有会话时返回 null。</summary>
     public MstscaxSurfaceState? MstscaxState(string? channelId)
         => _channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface) ? surface.State : null;
+
+    internal string DescribeMstscaxConnection(string? channelId)
+    {
+        var surface = GetMstscaxSurface(channelId ?? string.Empty);
+        return surface switch
+        {
+            { IsLoginComplete: true } => "已登录",
+            { State: MstscaxSurfaceState.Connected } => "登录待确认",
+            { State: MstscaxSurfaceState.Connecting } => "连接中…",
+            { State: MstscaxSurfaceState.Hosting } => "待连接",
+            { State: MstscaxSurfaceState.Disconnected } => "已断开",
+            { State: MstscaxSurfaceState.Failed } => "连接失败",
+            _ => "未连接",
+        };
+    }
 
     /// <summary>
     /// 某通道当前 TCP 会话中的代理是否在线。
@@ -8526,9 +8545,9 @@ public sealed partial class MainViewModel : ObservableObject
                 FinishRunPart();
                 return;
             }
-            AppendChannelLog(session, IsMstscaxCaptureMode
-                ? "mstscax 纹理模式已连接：画面以纹理显示在本通道页，可直接操作。"
-                : "mstscax ActiveX 远程桌面已嵌入本通道页，可直接操作。");
+            AppendChannelLog(session, GetMstscaxSurface(channel.Id)?.IsLoginComplete == true
+                ? "复用已登录的 mstscax 会话。"
+                : "等待 mstscax 远程登录完成。");
         }
         else if (!preConnected)
         {

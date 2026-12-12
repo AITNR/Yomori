@@ -46,6 +46,7 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     private IntPtr _controlHwnd;
     private IntPtr _captureHwnd;
     private MstscaxSurfaceState _state = MstscaxSurfaceState.Idle;
+    private bool _loginComplete;
     private (int X, int Y, int Cx, int Cy, bool Visible)? _lastBounds;
     private MstscaxConnectOptions? _options;
     private bool _disposed;
@@ -74,6 +75,11 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         get { lock (_stateLock) { return _state; } }
     }
 
+    public bool IsLoginComplete
+    {
+        get { lock (_stateLock) { return _state == MstscaxSurfaceState.Connected && _loginComplete; } }
+    }
+
     public string LastError { get; private set; } = string.Empty;
 
     public bool InputEnabled { get; private set; } = true;
@@ -83,6 +89,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     public int DesktopHeight => _options?.DesktopHeight ?? 0;
 
     public event Action? Connected;
+
+    public event Action? LoginCompleted;
 
     public event Action<string>? Disconnected;
 
@@ -203,13 +211,18 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
     public bool Connect(Action<string>? log)
     {
+        lock (_stateLock)
+        {
+            _state = MstscaxSurfaceState.Connecting;
+            _loginComplete = false;
+        }
+
         if (!Send(new MstscaxHostIpc.Command { Kind = "connect" }))
         {
             Fail("宿主连接已断开，无法发起连接。");
             return false;
         }
 
-        lock (_stateLock) { _state = MstscaxSurfaceState.Connecting; }
         return true;
     }
 
@@ -628,6 +641,15 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
                 {
                     case "state":
                         ApplyState(evt.Value, evt.Text);
+                        break;
+
+                    case "logincomplete":
+                        lock (_stateLock)
+                        {
+                            if (_state != MstscaxSurfaceState.Connected || _loginComplete) break;
+                            _loginComplete = true;
+                        }
+                        LoginCompleted?.Invoke();
                         break;
 
                     case "log":

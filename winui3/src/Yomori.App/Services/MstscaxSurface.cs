@@ -129,6 +129,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private bool _connectedRefreshPending;
     private DateTime _lastParentRefreshAttemptUtc;
     private Action? _connectedDispatchSink;
+    private Action? _loginCompleteDispatchSink;
+    private Action<int>? _disconnectedDispatchSink;
+    private bool _loginComplete;
     private Action<string>? _connectionLog;
 
     /// <summary>本实例的呈现形态（决定窗口样式、是否隐身、是否跟随布局）。</summary>
@@ -171,6 +174,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private static IntPtr s_hostBackgroundBrush;
 
     private static readonly Guid IidMsTscAxEvents = new("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
+    private const int DispIdLoginComplete = 3;
+    private const int DispIdDisconnected = 4;
 
     /// <summary>
     /// ATL ActiveX 原生宿主窗口（控件挂载与 <c>AtlAxGetControl</c> 的对象）。
@@ -183,6 +188,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
     public MstscaxSurfaceState State => _state;
 
+    public bool IsLoginComplete => _state == MstscaxSurfaceState.Connected && _loginComplete;
+
     public string LastError { get; private set; } = string.Empty;
 
     /// <summary>实际用到的 CLSID 的 ProgID（本机可能不是最高版本）。</summary>
@@ -190,6 +197,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
     /// <summary>由 <see cref="Poll"/> 在检测到状态跃迁时触发。</summary>
     public event Action? Connected;
+
+    public event Action? LoginCompleted;
 
     /// <summary>断开时触发，参数为原因描述。</summary>
     public event Action<string>? Disconnected;
@@ -825,9 +834,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private void SubscribeConnectionEvents(Action<string>? log)
     {
         if (_ocx is null) return;
+        _connectionLog = log;
         try
         {
-            _connectionLog = log;
             _connectedDispatchSink = OnConnectedDispatch;
             ComEventsHelper.Combine(_ocx, IidMsTscAxEvents, 2, _connectedDispatchSink);
             Log(log, "[mstscax] 已订阅 OnConnected 事件");
@@ -835,19 +844,59 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         catch (Exception ex)
         {
             _connectedDispatchSink = null;
-            _connectionLog = null;
             Log(log, $"[mstscax] OnConnected 事件订阅失败 0x{ex.HResult:X8}");
+        }
+
+        try
+        {
+            _loginCompleteDispatchSink = OnLoginCompleteDispatch;
+            ComEventsHelper.Combine(_ocx, IidMsTscAxEvents, DispIdLoginComplete, _loginCompleteDispatchSink);
+        }
+        catch (Exception ex)
+        {
+            _loginCompleteDispatchSink = null;
+            Log(log, $"[mstscax] OnLoginComplete 事件订阅失败 0x{ex.HResult:X8}");
+        }
+
+        try
+        {
+            _disconnectedDispatchSink = OnDisconnectedDispatch;
+            ComEventsHelper.Combine(_ocx, IidMsTscAxEvents, DispIdDisconnected, _disconnectedDispatchSink);
+        }
+        catch (Exception ex)
+        {
+            _disconnectedDispatchSink = null;
+            Log(log, $"[mstscax] OnDisconnected 事件订阅失败 0x{ex.HResult:X8}");
         }
     }
 
     private void OnConnectedDispatch()
     {
-        if (_disposed) return;
+        if (_disposed || _connectedEventRaised || _state != MstscaxSurfaceState.Connecting) return;
         _connectedEventRaised = true;
         _connectedRefreshPending = true;
         _state = MstscaxSurfaceState.Connected;
         Log(_connectionLog, "[mstscax] 收到 OnConnected 事件");
         Connected?.Invoke();
+    }
+
+    private void OnLoginCompleteDispatch()
+    {
+        if (_disposed || IsLoginComplete || _state is not (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected)) return;
+
+        // 登录事件本身也证明已建立连接，即使未收到 OnConnected。
+        if (_state == MstscaxSurfaceState.Connecting) OnConnectedDispatch();
+        _loginComplete = true;
+        LoginCompleted?.Invoke();
+    }
+
+    private void OnDisconnectedDispatch(int reason)
+    {
+        if (_disposed || _ocx is null) return;
+
+        // 握手重试也可能发出此事件，保留原因码供排查，终态由现有轮询确认。
+        Log(_connectionLog, $"[mstscax] 收到 OnDisconnected 事件（DisconnectReason={reason}，"
+            + $"ExtendedDisconnectReason={ReadExtendedDisconnectReason()}）");
     }
 
     /// <summary>
@@ -903,6 +952,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         if (_ocx is null || _ocxType is null) { Fail("控件未创建", log); return false; }
 
         _connectedEventRaised = false;
+        _loginComplete = false;
+        _state = MstscaxSurfaceState.Connecting;
         _connectedRefreshPending = false;
         _hasForcedFirstFrameRefresh = false;
         _activationPrewarmed = false;
@@ -915,7 +966,6 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             return false;
         }
 
-        _state = _connectedEventRaised ? MstscaxSurfaceState.Connected : MstscaxSurfaceState.Connecting;
         Log(log, _connectedEventRaised
             ? "[mstscax] Connect 调用期间已触发 OnConnected"
             : "[mstscax] 已发起连接，等待 Connected");
@@ -935,32 +985,32 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     {
         if (_disposed || _ocx is null || _ocxType is null) { return; }
 
+        ExtendedDisconnectReason = ReadExtendedDisconnectReason();
+        if (ExtendedDisconnectReason != 0)
+        {
+            ReportDisconnect($"ExtendedDisconnectReason={ExtendedDisconnectReason}", log);
+        }
+    }
+
+    private int ReadExtendedDisconnectReason()
+    {
+        if (_ocx is null || _ocxType is null) return 0;
+
         var reasonRaw = MstscaxInterop.TryGet(_ocx, _ocxType, "ExtendedDisconnectReason", null);
         var reason = reasonRaw is short s ? s : (reasonRaw is int i ? i : 0);
-        ExtendedDisconnectReason = reason;
+        return reason;
+    }
 
-        if (_state == MstscaxSurfaceState.Connecting && reason != 0)
-        {
-            _state = MstscaxSurfaceState.Failed;
-            LastError = $"连接失败（ExtendedDisconnectReason={reason}）";
-            Log(log, $"[mstscax] {LastError}");
-            Disconnected?.Invoke(LastError);
-            return;
-        }
+    private void ReportDisconnect(string reason, Action<string>? log)
+    {
+        if (_state is not (MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected)) return;
 
-        // 已连接状态下同样要看断开原因。
-        //
-        // 控件的 Connected 属性在这里帮不上忙 —— 它对不可达地址也返回 2（true），
-        // 远端用户注销、会话被踢、网络中断都不会让它变 false。
-        // 结果是界面一直显示「已连接」，画面停在控件失去会话后的白底。
-        // ExtendedDisconnectReason 是唯一能反映真实状态的信号：0 = 未断开。
-        if (_state == MstscaxSurfaceState.Connected && reason != 0)
-        {
-            _state = MstscaxSurfaceState.Disconnected;
-            LastError = $"会话已断开（ExtendedDisconnectReason={reason}）";
-            Log(log, $"[mstscax] {LastError}");
-            Disconnected?.Invoke(LastError);
-        }
+        var wasConnecting = _state == MstscaxSurfaceState.Connecting;
+        _state = wasConnecting ? MstscaxSurfaceState.Failed : MstscaxSurfaceState.Disconnected;
+        var action = wasConnecting ? "连接失败" : "会话已断开";
+        LastError = $"{action}（{reason}）";
+        Log(log, $"[mstscax] {LastError}");
+        Disconnected?.Invoke(LastError);
     }
 
     /// <summary>主动断开。保留宿主与控件，可以再次 <see cref="Connect"/>。</summary>
@@ -1655,8 +1705,18 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             {
                 try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, 2, _connectedDispatchSink); } catch { }
                 _connectedDispatchSink = null;
-                _connectionLog = null;
             }
+            if (_loginCompleteDispatchSink is not null)
+            {
+                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdLoginComplete, _loginCompleteDispatchSink); } catch { }
+                _loginCompleteDispatchSink = null;
+            }
+            if (_disconnectedDispatchSink is not null)
+            {
+                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdDisconnected, _disconnectedDispatchSink); } catch { }
+                _disconnectedDispatchSink = null;
+            }
+            _connectionLog = null;
             try { MstscaxInterop.TryCall(_ocx, _ocx.GetType(), "Disconnect", null, null); } catch { }
         }
 

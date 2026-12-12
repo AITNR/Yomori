@@ -238,18 +238,20 @@ public sealed partial class HomePage : Page
         {
             var embedClient = VM.GetSurfaceClient(ch.Id);
             var mstscaxState = VM.MstscaxState(ch.Id);
-            var connected = embedClient?.State == RdpClientState.Connected
-                            || mstscaxState == MstscaxSurfaceState.Connected;
+            var mstscaxLoggedIn = VM.GetMstscaxSurface(ch.Id)?.IsLoginComplete == true;
+            var connected = embedClient?.State == RdpClientState.Connected || mstscaxLoggedIn;
+            var loginPending = mstscaxState == MstscaxSurfaceState.Connected && !mstscaxLoggedIn;
             var connecting = embedClient?.State == RdpClientState.Connecting
                              || mstscaxState == MstscaxSurfaceState.Connecting;
 
             var dotBrush = (Brush)resources[connected
                 ? "YomoriSuccessBrush"
-                : connecting
+                : connecting || loginPending
                     ? "YomoriWarningBrush"
                     : ch.Enabled ? "YomoriUiAccentBrush" : "YomoriIdleDecorBrush"];
 
-            var stateWord = connected ? "已连接" : connecting ? "连接中" : ch.Enabled ? "已启用" : "已停用";
+            var stateWord = mstscaxLoggedIn ? "已登录" : connected ? "已连接"
+                : loginPending ? "登录待确认" : connecting ? "连接中" : ch.Enabled ? "已启用" : "已停用";
             var channelId = ch.Id;
 
             // 1. 左下角紧凑行
