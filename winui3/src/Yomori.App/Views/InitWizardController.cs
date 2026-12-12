@@ -1,6 +1,5 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,8 +44,8 @@ internal sealed class InitWizardController
     /// <summary>当前构建缺少 INI 配置，带当前快照。</summary>
     public event Action<RdpUnlockSnapshot>? NeedIni;
 
-    /// <summary>精简系统 / 重试耗尽 / 不可恢复失败，带原因列表。</summary>
-    public event Action<string, IReadOnlyList<string>>? Failed;
+    /// <summary>初始化失败时供向导显示的简要报告。</summary>
+    public event Action<InitWizardFailureReport>? Failed;
 
     /// <summary>提交的 INI 未通过校验或服务回读，返回原因。</summary>
     public event Action<string>? IniRejected;
@@ -67,10 +66,9 @@ internal sealed class InitWizardController
             var integrity = await Task.Run(() => RdpSystemIntegrity.Check(), token);
             if (integrity.IsStripped)
             {
-                FireFailed("系统 RDP 组件被精简，无法自动解锁",
-                    integrity.Reasons.Count > 0
-                        ? integrity.Reasons
-                        : new[] { "缺少远程桌面所需组件，请先修复系统后再运行初始化。" });
+                var missingComponents = string.Join(Environment.NewLine, integrity.Reasons);
+                FireFailed(new InitWizardFailureReport("检查系统远程桌面组件", "Windows 缺少远程桌面所需的系统组件。",
+                    "修复 Windows 的远程桌面组件后，再运行初始化。", missingComponents), missingComponents);
                 return;
             }
 
@@ -127,13 +125,13 @@ internal sealed class InitWizardController
 
                 if (IsNonRecoverable(result))
                 {
-                    FireFailed("初始化未完成：", DescribeFailures(result, snapshot));
+                    ReportUnlockFailure(result, snapshot);
                     return;
                 }
 
                 if (attempt == InitWizardPlan.MaxUnlockAttempts)
                 {
-                    FireFailed("初始化未完成：已重试 3 次仍未通过", DescribeFailures(result, snapshot));
+                    ReportUnlockFailure(result, snapshot, exhaustedRetries: attempt - 1);
                     return;
                 }
 
@@ -146,7 +144,7 @@ internal sealed class InitWizardController
         }
         catch (Exception ex)
         {
-            FireFailed("初始化过程中出现未预期错误", new[] { ex.GetType().Name + ": " + ex.Message });
+            FireFailed(InitWizardFailureReport.Unknown, ex.ToString());
         }
     }
 
@@ -232,36 +230,16 @@ internal sealed class InitWizardController
         return false;
     }
 
-    private static IReadOnlyList<string> DescribeFailures(
-        RdpOperationResult result, RdpUnlockSnapshot snapshot)
+    private void ReportUnlockFailure(RdpOperationResult result, RdpUnlockSnapshot snapshot, int exhaustedRetries = 0)
     {
-        var lines = new List<string>();
-        if (!string.IsNullOrWhiteSpace(result.Summary))
+        var diagnostic = result.FormatReport();
+        if (string.IsNullOrWhiteSpace(result.Detail))
         {
-            lines.Add(result.Summary);
+            diagnostic += RdpUnlockDiagnostics.FormatDetail(snapshot);
         }
 
-        foreach (var step in result.Steps.Where(s => s.Outcome == RdpStepOutcome.Fail))
-        {
-            lines.Add($"[{step.Title}] {step.Detail}");
-        }
-
-        foreach (var item in snapshot.Items.Where(i => i.Level != RdpProbeLevel.Pass))
-        {
-            lines.Add($"{item.Title}：{item.ValueText} —— {item.Advice}");
-        }
-
-        foreach (var error in snapshot.Errors)
-        {
-            lines.Add(error);
-        }
-
-        if (lines.Count == 0)
-        {
-            lines.Add("解锁流程未报告具体原因，请查看运行日志。");
-        }
-
-        return lines;
+        var report = InitWizardFailureReport.FromUnlockResult(result, snapshot) with { ExhaustedRetries = exhaustedRetries };
+        FireFailed(report, diagnostic);
     }
 
     private void ReportStatus(string text) => Fire(() => StatusChanged?.Invoke(text));
@@ -278,8 +256,11 @@ internal sealed class InitWizardController
         }
     }
 
-    private void FireFailed(string title, IReadOnlyList<string> reasons) =>
-        Fire(() => Failed?.Invoke(title, reasons));
+    private void FireFailed(InitWizardFailureReport report, string diagnostic)
+    {
+        App.ViewModel.AppendLog($"[初始化向导] {report.Location}失败。{report.Reason}{Environment.NewLine}{diagnostic.TrimEnd()}");
+        Fire(() => Failed?.Invoke(report));
+    }
 
     /// <summary>UI 线程安全的进度接收器（与 SettingsPage 里那套同构，避免 Progress&lt;T&gt; 掀进程）。</summary>
     private sealed class DispatcherProgress<T> : IProgress<T>

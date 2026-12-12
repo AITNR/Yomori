@@ -25,6 +25,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
     ("First-run wizard fits inside the display work area", TestWizardWindowPlacement),
+    ("First-run failures retain key RDP evidence and the actual failed step", TestWizardFailureReport),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
@@ -711,6 +712,54 @@ static Task TestExistingConfig()
     manager.Save(config);
     var reloaded = manager.Load();
     Assert(reloaded.UseTaskLogModel && reloaded.UseTaskLogModelForErrors, "new opt-ins survive restart");
+    return Task.CompletedTask;
+}
+
+static Task TestWizardFailureReport()
+{
+    var missingListener = new RdpUnlockSnapshot
+    {
+        IsElevated = true,
+        WrapperState = RdpWrapperState.Installed,
+        ServiceState = RdpServiceState.Running,
+        ListenerState = RdpListenerState.Absent,
+        IniState = RdpSupportState.FullySupported,
+        SupportState = RdpSupportState.RuntimeNotApplied,
+        TermsrvVersion = "10.0.19041.6456",
+        IniUpdated = "2026-11-16",
+    };
+    var verify = new RdpStepRecord { Key = "verify", Title = "内置检测", Outcome = RdpStepOutcome.Fail };
+    var report = InitWizardFailureReport.FromUnlockResult(
+        new RdpOperationResult { Final = missingListener, Steps = [verify] }, missingListener);
+    Assert(report.Location == "启动远程桌面监听" && report.Recommendation.StartsWith("重启电脑"),
+        "A missing listener with an installed component and matched INI should report one listener failure and recommend a reboot.");
+    Assert(new[] { "RDP Wrapper　已安装", "TermService　正在运行", "RDP-Tcp　无监听", "INI　已覆盖当前版本",
+            "10.0.19041.6456", "2026-11-16" }.All(report.KeyDetails.Contains),
+        "The report must preserve the four key readings and version information.");
+
+    var restartFailed = new RdpStepRecord { Key = "service", Title = "重启远程桌面服务", Outcome = RdpStepOutcome.Fail };
+    var rolledBack = InitWizardFailureReport.FromUnlockResult(
+        new RdpOperationResult { Final = missingListener, Steps = [restartFailed, verify] }, missingListener);
+    Assert(rolledBack.Location == restartFailed.Title && rolledBack.Recommendation.Contains("运行日志"),
+        "The failed restart must take precedence over listener readings after recovery.");
+
+    var unreadableListener = new RdpUnlockSnapshot
+    {
+        IsElevated = true,
+        WrapperState = RdpWrapperState.Installed,
+        ServiceState = RdpServiceState.Running,
+        ListenerState = RdpListenerState.Unknown,
+        IniState = RdpSupportState.FullySupported,
+    };
+    var unknown = InitWizardFailureReport.FromUnlockResult(
+        new RdpOperationResult { Final = unreadableListener, Steps = [verify] }, unreadableListener);
+    Assert(unknown.Location == "检查远程桌面监听" && unknown.KeyDetails.Contains("RDP-Tcp　未知"),
+        "An unreadable listener must remain unknown.");
+
+    var blocked = InitWizardFailureReport.FromUnlockResult(
+        new RdpOperationResult { Blocker = RdpOperationBlocker.PendingRecovery }, missingListener);
+    Assert(blocked.Reason.Contains("尚未收尾") && blocked.KeyDetails.Length == 0,
+        "A pending recovery should be reported without borrowing unrelated listener readings.");
     return Task.CompletedTask;
 }
 

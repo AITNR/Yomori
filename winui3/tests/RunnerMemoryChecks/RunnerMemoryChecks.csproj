@@ -38,6 +38,10 @@
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\MonitorSpec.cs" Link="Production\Models\MonitorSpec.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpModels.cs" Link="Production\Models\RdpModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpUnlockModels.cs" Link="Production\Models\RdpUnlockModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpReleaseModels.cs" Link="Production\Models\RdpReleaseModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpAccelerationSettings.cs" Link="Production\Models\RdpAccelerationSettings.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\InitWizardFailureReport.cs" Link="Production\Models\InitWizardFailureReport.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannel.cs" Link="Production\Models\RdpChannel.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannelPlanner.cs" Link="Production\Models\RdpChannelPlanner.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannelPaths.cs" Link="Production\Models\RdpChannelPaths.cs" />

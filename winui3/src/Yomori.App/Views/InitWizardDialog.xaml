@@ -177,14 +177,31 @@
 
                 <!-- ===== 原因页：精简 / 重试耗尽 / 不可恢复失败 ===== -->
                 <StackPanel x:Name="PageFailure" Spacing="12" Visibility="Collapsed">
-                    <TextBlock x:Name="FailureTitle" Text="初始化未完成"
+                    <TextBlock x:Name="FailureTitle" Text="初始化未完成" TextWrapping="Wrap"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock x:Name="FailureIntro" Text="远程桌面解锁未能完成，可以按下面的原因检查后重试。"
-                               TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <Border Padding="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" CornerRadius="4">
-                        <TextBlock x:Name="FailureReasons" Text=""
-                                   TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        <Grid RowSpacing="8" ColumnSpacing="12">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="失败位置" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="1" x:Name="FailureLocation" TextWrapping="Wrap" />
+                            <TextBlock Grid.Row="1" Text="失败原因" FontWeight="SemiBold" />
+                            <StackPanel Grid.Row="1" Grid.Column="1" Spacing="4">
+                                <TextBlock x:Name="FailureReason" TextWrapping="Wrap" />
+                                <TextBlock x:Name="FailureDetails" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="2" Text="建议操作" FontWeight="SemiBold" />
+                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="FailureRecommendation" TextWrapping="Wrap" />
+                        </Grid>
                     </Border>
                     <Button x:Name="RetryButton" Content="重试初始化" Click="OnRetryClick" />
                 </StackPanel>

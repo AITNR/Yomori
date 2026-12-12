@@ -113,7 +113,7 @@ public sealed partial class InitWizardDialog : ContentDialog
             IniErrorRow.Visibility = Visibility.Collapsed;
             ShowStep(InitWizardPlan.IniId);
         };
-        _controller.Failed += (title, reasons) => ShowFailure(title, reasons);
+        _controller.Failed += ShowFailure;
         _controller.IniRejected += message =>
         {
             IniErrorText.Text = message;
@@ -208,7 +208,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         ShowStep(InitWizardPlan.DoneId);
     }
 
-    private void ShowFailure(string title, System.Collections.Generic.IReadOnlyList<string> reasons)
+    private void ShowFailure(InitWizardFailureReport report)
     {
         PageWelcome.Visibility = Visibility.Collapsed;
         PageRdpConfirm.Visibility = Visibility.Collapsed;
@@ -217,8 +217,14 @@ public sealed partial class InitWizardDialog : ContentDialog
         PageDone.Visibility = Visibility.Collapsed;
         PageFailure.Visibility = Visibility.Visible;
         UpdateStepBar("failure");
-        FailureTitle.Text = string.IsNullOrEmpty(title) ? InitWizardPlan.FailureTitle : title;
-        FailureReasons.Text = string.Join(Environment.NewLine, reasons);
+        FailureTitle.Text = report.ExhaustedRetries > 0
+            ? $"{InitWizardPlan.FailureTitle} · 已重试 {report.ExhaustedRetries} 次"
+            : InitWizardPlan.FailureTitle;
+        FailureLocation.Text = report.Location;
+        FailureReason.Text = report.Reason;
+        FailureDetails.Text = report.KeyDetails;
+        FailureDetails.Visibility = string.IsNullOrWhiteSpace(report.KeyDetails) ? Visibility.Collapsed : Visibility.Visible;
+        FailureRecommendation.Text = report.Recommendation;
         SubtitleText.Text = "初始化未完成";
         NextButton.Visibility = Visibility.Collapsed;
         FinishButton.Visibility = Visibility.Collapsed;  // 失败页不给「完成」（用户确认）
