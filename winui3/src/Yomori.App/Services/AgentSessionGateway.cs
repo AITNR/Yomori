@@ -127,6 +127,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             ShutdownDelaySeconds = command.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = command.EnableTimeoutScreenshot,
             EnableLogErrorScreenshot = command.EnableLogErrorScreenshot,
+            EnableModelLogErrorScreenshot = command.EnableModelLogErrorScreenshot,
             PreWaitDoneForOrder = command.PreWaitDoneForOrder,
             NotifyOnTaskDone = false,
             NotifyOnAllDone = false,
@@ -142,7 +143,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             ResetStatus(command.Id);
             if (_logProjector is not null)
             {
-                _logProjector.ConfigureTasks(command.Tasks);
+                _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot);
                 _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
                     .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
                 _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);

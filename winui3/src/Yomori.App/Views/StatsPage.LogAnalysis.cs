@@ -13,9 +13,8 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage
 {
-    private TimelineEvent[] _legacyEvents = Array.Empty<TimelineEvent>();
     private bool _modelFindingsEnabled;
-    private TimelineEvent[] _analysisEvents = Array.Empty<TimelineEvent>();
+    private TimelineEvent[] _findings = Array.Empty<TimelineEvent>();
     private DateTime _analysisDay;
     private DateTime _analysisRetryAt;
     private CancellationTokenSource? _analysisCancellation;
@@ -54,17 +53,19 @@ public sealed partial class StatsPage
     {
         if (!_active) return;
         var analyze = TaskLogModel.ErrorsEnabled;
-        if (_analysisDay != _selectedDate || _analysisCancellation is null || _modelFindingsEnabled != analyze)
+        var modeChanged = _modelFindingsEnabled != analyze;
+        if (_analysisDay != _selectedDate || _analysisCancellation is null || modeChanged)
         {
             _analysisCancellation?.Cancel();
             _analysisCancellation?.Dispose();
             _analysisCancellation = new CancellationTokenSource();
             _analysisDay = _selectedDate;
             _modelFindingsEnabled = analyze;
-            _analysisEvents = Array.Empty<TimelineEvent>();
+            _findings = Array.Empty<TimelineEvent>();
             _analysisRetryAt = default;
             _readingFindings = _replayingArchives = false;
             SetAnalysisStatus(analyze ? "正在读取日志分析结果…" : null);
+            if (modeChanged && _panPointer is null && _timelineDay == _selectedDate) RenderTimeline(animateChange: false);
         }
         if (_readingFindings) return;
 
@@ -79,17 +80,17 @@ public sealed partial class StatsPage
         {
             TaskLogArchiveReplay.Archive[] archives;
             TimelineEvent[] events;
-            TimelineEvent[] legacy;
             try
             {
-                (archives, events, legacy) = await Task.Run(() =>
+                (archives, events) = await Task.Run(() =>
                 {
                     var snapshot = TaskLogArchiveReplay.Load(day, sources, cancellation, analyze);
                     var shots = sources.ToDictionary(source => source.Channel, source => ReadTimelineShots(source, snapshot),
                         StringComparer.OrdinalIgnoreCase);
-                    var historical = sources.SelectMany(source => RuntimeStatsScreenshots.LegacyPoints(shots[source.Channel],
-                        runs, source.Channel, day).Select(point => new TimelineEvent(source.Label, point.Task, point.Run, point.Error))).ToArray();
-                    return (snapshot, analyze ? BuildAnalysisEvents(snapshot, runs, shots, cancellation) : Array.Empty<TimelineEvent>(), historical);
+                    var findings = analyze ? BuildAnalysisEvents(snapshot, runs, shots, cancellation)
+                        : sources.SelectMany(source => RuntimeStatsScreenshots.LegacyPoints(shots[source.Channel], runs, source.Channel, day)
+                            .Select(point => new TimelineEvent(source.Label, point.Task, point.Run, point.Error))).ToArray();
+                    return (snapshot, findings);
                 }, cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
@@ -100,16 +101,15 @@ public sealed partial class StatsPage
             }
             finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }
             if (cancellation.IsCancellationRequested) return;
-            if (!ReferenceEquals(runs, VM.StatsRuns))
+            if (analyze != TaskLogModel.ErrorsEnabled || !ReferenceEquals(runs, VM.StatsRuns))
             {
                 RefreshTimelineFindings();
                 return;
             }
 
-            if (!_analysisEvents.SequenceEqual(events) || !_legacyEvents.SequenceEqual(legacy))
+            if (!_findings.SequenceEqual(events))
             {
-                _analysisEvents = events;
-                _legacyEvents = legacy;
+                _findings = events;
                 if (_panPointer is null) RenderTimeline(animateChange: false);
                 else _statsRefreshDeferred = true;
             }

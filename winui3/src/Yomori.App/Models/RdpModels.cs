@@ -1252,6 +1252,9 @@ public sealed class RdpCommand
     [JsonPropertyName("enable_log_error_screenshot")]
     public bool EnableLogErrorScreenshot { get; set; }
 
+    [JsonPropertyName("enable_model_log_error_screenshot")]
+    public bool EnableModelLogErrorScreenshot { get; set; }
+
     /// <summary>
     /// 已在**主控端**完成「连接前等待」的那条任务的序号（<see cref="TaskConfig.Order"/>）。
     /// 0 = 没有。

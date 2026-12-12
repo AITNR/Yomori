@@ -164,8 +164,15 @@ pub struct RunnerConfig {
     pub shutdown_delay_seconds: i32,
     pub enable_timeout_screenshot: bool,
     pub enable_log_error_screenshot: bool,
+    pub enable_model_log_error_screenshot: bool,
     pub pre_wait_done_for_order: i32,
     pub include_stats_runs: bool,
+}
+
+impl RunnerConfig {
+    fn log_error_screenshot_enabled(&self) -> bool {
+        self.enable_log_error_screenshot || self.enable_model_log_error_screenshot
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,7 +393,8 @@ impl Runner {
             follow_tail: task.external_log_follow_tail,
             recursive: task.external_log_recursive,
             keywords: task.external_log_keywords.clone(),
-            track_capture_baseline: self.config.enable_log_error_screenshot,
+            track_capture_baseline: self.config.log_error_screenshot_enabled(),
+            detect_raw_errors: self.config.enable_log_error_screenshot && !self.config.enable_model_log_error_screenshot,
         };
 
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
@@ -401,7 +409,7 @@ impl Runner {
                 started: Instant::now(),
                 warned: false,
                 screenshot_pid: None,
-                awaiting_process: self.config.enable_log_error_screenshot && !task.is_wait(),
+                awaiting_process: self.config.log_error_screenshot_enabled() && !task.is_wait(),
                 screenshot_worker: None,
                 last_log_error: None,
             });
@@ -508,7 +516,7 @@ impl Runner {
     }
 
     pub fn request_log_error_shot(self: &Arc<Self>, id: &str, token: u64, name: String, capture_id: String) {
-        if id != self.config.command_id || !self.config.enable_log_error_screenshot || self.stop.is_stopped() ||
+        if id != self.config.command_id || !self.config.log_error_screenshot_enabled() || self.stop.is_stopped() ||
             capture_id.len() != 12 || !capture_id.bytes().all(|byte| byte.is_ascii_hexdigit()) { return; }
         self.queue_log_error_shot(token, name, capture_id);
     }
@@ -1123,7 +1131,7 @@ impl Runner {
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
-        if self.config.enable_log_error_screenshot {
+        if self.config.log_error_screenshot_enabled() {
             self.set_log_shot_process(log_token, Some(pid));
         }
 
@@ -1142,7 +1150,7 @@ impl Runner {
                 if let Some(worker) = proc::find_started_child(pid, &worker_path, launched_at, session) {
                     let worker_pid = worker.pid();
                     self.track(worker, worker_pid, process_names.clone(), &name);
-                    if self.config.enable_log_error_screenshot { self.set_log_shot_process(log_token, Some(worker_pid)); }
+                    if self.config.log_error_screenshot_enabled() { self.set_log_shot_process(log_token, Some(worker_pid)); }
                     self.untrack(pid);
                     pid = worker_pid;
                     if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
@@ -1228,7 +1236,7 @@ impl Runner {
                                     self.track(owner, window_pid, process_names.clone(), &name);
                                     self.untrack(pid);
                                     pid = window_pid;
-                                    if self.config.enable_log_error_screenshot {
+                                    if self.config.log_error_screenshot_enabled() {
                                         self.set_log_shot_process(log_token, Some(window_pid));
                                     }
                                 }

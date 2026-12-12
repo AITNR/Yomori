@@ -53,6 +53,7 @@ fn main() {
         recursive: config["recursive"].as_bool().unwrap_or(false),
         keywords,
         track_capture_baseline: false,
+        detect_raw_errors: false,
     });
 
     let mut polls: Vec<Value> = Vec::new();

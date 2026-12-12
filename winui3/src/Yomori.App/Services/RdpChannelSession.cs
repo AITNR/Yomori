@@ -119,6 +119,8 @@ public sealed class RdpChannelSession
 
     public IRdpChannelGateway Gateway => _gateway;
 
+    internal bool CaptureModelErrors { get; private set; }
+
     /// <summary>是否是与远程会话打交道（本地执行组为 false）。</summary>
     public bool IsRemote => Channel is not null;
 
@@ -231,9 +233,10 @@ public sealed class RdpChannelSession
     /// 事件序号归零 + 桥里的 status 已被 <see cref="RdpBridge.ResetStatus"/> 换成全新一份，
     /// 所以上一轮的 Finished 不会给本轮制造假完成。
     /// </summary>
-    public void Begin(string commandId, int total, DateTimeOffset now)
+    public void Begin(string commandId, int total, DateTimeOffset now, bool captureModelErrors = false)
     {
         CommandId = commandId;
+        CaptureModelErrors = captureModelErrors;
         IssuedAt = now;
         Total = total;
         Progress = 0;

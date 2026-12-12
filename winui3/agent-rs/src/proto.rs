@@ -119,6 +119,8 @@ pub enum Frame {
         enable_timeout_screenshot: bool,
         #[serde(rename = "enableLogErrorScreenshot", default, skip_serializing_if = "std::ops::Not::not")]
         enable_log_error_screenshot: bool,
+        #[serde(rename = "enableModelLogErrorScreenshot", default, skip_serializing_if = "std::ops::Not::not")]
+        enable_model_log_error_screenshot: bool,
         #[serde(rename = "preWaitDoneForOrder", default)]
         pre_wait_done_for_order: i32,
         #[serde(rename = "notifyOnTaskDone", default)]

@@ -49,7 +49,7 @@ public sealed class AgentLogProjector
 
     private IReadOnlyList<string>? _keywords;
 
-    internal void ConfigureTasks(IEnumerable<TaskConfig> tasks)
+    internal void ConfigureTasks(IEnumerable<TaskConfig> tasks, bool captureModelErrors)
     {
         var library = LaunchPresetStore.Library;
         Reset();
@@ -63,7 +63,7 @@ public sealed class AgentLogProjector
             };
             var pipeline = new ExternalLogPipeline(task.ExternalLogView, null, ExternalLogAdapterRegistry.Select(hint),
                 analyzeOtherViews: true, hint: hint, displayRules: LaunchPresetStore.FindLogRules(library, task),
-                remoteLogPattern: task.ExternalLogPattern);
+                remoteLogPattern: task.ExternalLogPattern, captureModelErrors: captureModelErrors);
             if (!_taskPipelines.TryAdd(task.DisplayName, (pipeline, task.ExternalLogKeywords?.ToArray()))) continue;
             _ = Task.Run(() =>
             {

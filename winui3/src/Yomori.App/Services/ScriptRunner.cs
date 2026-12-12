@@ -72,6 +72,7 @@ public sealed class TaskExternalLogLine
     public string TaskName { get; }
     public ExternalLogLine Line { get; }
     internal string RunId { get; }
+    internal bool CaptureModelErrors { get; init; }
 }
 
 internal sealed class ExternalLogTailState
@@ -131,6 +132,7 @@ public sealed class ScriptRunner
     private readonly int _shutdownDelaySeconds;
     private readonly bool _enableTimeoutScreenshot;
     private readonly bool _enableLogErrorScreenshot;
+    private readonly bool _captureModelErrors;
     private static int _logErrorShotBusy;
     private static long? _lastLogErrorShotAt;
     private readonly FileLogger _logger;
@@ -222,13 +224,14 @@ public sealed class ScriptRunner
         bool enableTimeoutScreenshot,
         int preWaitDoneForOrder = 0,
         bool runsInRemoteSession = false,
-        bool enableLogErrorScreenshot = false)
+        bool enableLogErrorScreenshot = false, bool captureModelErrors = false)
     {
         _tasks = new List<TaskConfig>(tasks);
         _shutdownAfterDone = shutdownAfterDone;
         _shutdownDelaySeconds = Math.Max(0, shutdownDelaySeconds);
         _enableTimeoutScreenshot = enableTimeoutScreenshot;
         _enableLogErrorScreenshot = enableLogErrorScreenshot;
+        _captureModelErrors = enableLogErrorScreenshot && captureModelErrors;
         _logger = logger;
         _stats = stats;
         _preWaitDoneForOrder = preWaitDoneForOrder;
@@ -271,7 +274,8 @@ public sealed class ScriptRunner
                 var tail = new ExternalLogTail(task.ExternalLogPath, task.ExternalLogPattern,
                     task.ExternalLogEncoding, task.ExternalLogFollowTail, scriptDirectory,
                     task.ExternalLogRecursive, task.ExternalLogView, hint, _enableLogErrorScreenshot, analyzePanel: true,
-                    displayRules: _logAdaptations is { } library ? LaunchPresetStore.FindLogRules(library, task) : null)
+                    displayRules: _logAdaptations is { } library ? LaunchPresetStore.FindLogRules(library, task) : null,
+                    captureModelErrors: _captureModelErrors)
                 {
                     ModelTaskName = task.DisplayName,
                 };
@@ -415,7 +419,7 @@ public sealed class ScriptRunner
 
         void Emit(ExternalLogLine line)
         {
-            if (!final && _enableLogErrorScreenshot && TaskLogModel.ErrorsEnabled && line.CanCaptureError &&
+            if (!final && _captureModelErrors && line.CanCaptureError &&
                 line.AnalysisErrors.Count != 0 && line.ErrorCaptureId.Length == 0)
             {
                 var id = Guid.NewGuid().ToString("N")[..12];
@@ -472,7 +476,10 @@ public sealed class ScriptRunner
     private void EmitExternalLogLine(TaskConfig task, ExternalLogLine line, bool diagnostic = false)
     {
         // 诊断只走带任务归属的实时日志通道，不经 Logged/status.json.Events。
-        InvokeSafely(TaskExternalLogLineRead, new TaskExternalLogLine(task.DisplayName, line, _stats.SessionId), nameof(TaskExternalLogLineRead));
+        InvokeSafely(TaskExternalLogLineRead, new TaskExternalLogLine(task.DisplayName, line, _stats.SessionId)
+        {
+            CaptureModelErrors = _captureModelErrors,
+        }, nameof(TaskExternalLogLineRead));
         if (!diagnostic) { InvokeSafely(ExternalLogLineRead, line, nameof(ExternalLogLineRead)); }
     }
 

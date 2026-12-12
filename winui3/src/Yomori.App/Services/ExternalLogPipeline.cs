@@ -33,6 +33,8 @@ public sealed class ExternalLogPipeline
     private readonly IReadOnlyList<LogDisplayRule>? _displayRules;
     private readonly string? _remoteLogPattern;
     private bool _otherViewAnalysisActive;
+    private readonly bool _captureModelErrors;
+    private bool AnalyzeOtherViews => _captureModelErrors || TaskLogModel.ErrorsEnabled;
     private TaskLogModel.Session? _modelSession;
     private TaskLogPanel? _modelPanel;
     private readonly IExternalLogAdapter? _initialAdapter;
@@ -57,7 +59,7 @@ public sealed class ExternalLogPipeline
     /// <param name="adapter">显式线索命中的适配器；<c>null</c> 时靠内容探针。</param>
     public ExternalLogPipeline(string? view, bool? maafw, IExternalLogAdapter? adapter,
         bool analyzeOtherViews = false, ExternalLogAdapterHint? hint = null,
-        IReadOnlyList<LogDisplayRule>? displayRules = null, string? remoteLogPattern = null)
+        IReadOnlyList<LogDisplayRule>? displayRules = null, string? remoteLogPattern = null, bool captureModelErrors = false)
     {
         _view = ExternalLogViews.Normalize(view);
         _adapter = adapter;
@@ -66,6 +68,7 @@ public sealed class ExternalLogPipeline
         _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
         _displayRules = _view == ExternalLogViews.Panel ? displayRules : null;
         _remoteLogPattern = remoteLogPattern;
+        _captureModelErrors = captureModelErrors;
         if (analyzeOtherViews && _view != ExternalLogViews.Panel)
             _analysisPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, maafw, ExternalLogAdapterRegistry.Select(hint));
     }
@@ -74,7 +77,7 @@ public sealed class ExternalLogPipeline
         TaskLogModel.Session? session, string? sourceFile = null)
     {
         if (_view != ExternalLogViews.Panel)
-            return TaskLogModel.ErrorsEnabled && _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
+            return AnalyzeOtherViews && _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
                 ? AnalyzeOtherViewAsync(line, inputs, taskName, session, sourceFile)
                 : Task.FromResult(line);
 
@@ -175,7 +178,7 @@ public sealed class ExternalLogPipeline
             }
         }
         if (_analysisPipeline is null) return;
-        if (!TaskLogModel.ErrorsEnabled)
+        if (!AnalyzeOtherViews)
         {
             if (_otherViewAnalysisActive) _analysisPipeline.Reset();
             _otherViewAnalysisActive = false;
@@ -327,7 +330,7 @@ public sealed class ExternalLogPipeline
     public IReadOnlyList<ExternalLogLine> Tick()
     {
         var lines = TickCore();
-        if (_otherViewAnalysisActive && TaskLogModel.ErrorsEnabled && _analysisPipeline?.TickCore() is { Count: > 0 } inputs)
+        if (_otherViewAnalysisActive && AnalyzeOtherViews && _analysisPipeline?.TickCore() is { Count: > 0 } inputs)
         {
             if (lines.Count == 0) lines.Add(new ExternalLogLine { NodeText = inputs[0].ArchiveText });
             lines[0].AnalysisInputs = inputs;

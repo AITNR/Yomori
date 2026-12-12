@@ -126,6 +126,9 @@ public sealed class CommandFrame : AgentFrame
     [JsonPropertyName("enableLogErrorScreenshot")]
     public bool EnableLogErrorScreenshot { get; set; }
 
+    [JsonPropertyName("enableModelLogErrorScreenshot")]
+    public bool EnableModelLogErrorScreenshot { get; set; }
+
     [JsonPropertyName("preWaitDoneForOrder")]
     public int PreWaitDoneForOrder { get; set; }
 
@@ -464,6 +467,7 @@ public static class AgentProtocol
                 fields["shutdownDelaySeconds"] = f.ShutdownDelaySeconds;
                 fields["enableTimeoutScreenshot"] = f.EnableTimeoutScreenshot;
                 if (f.EnableLogErrorScreenshot) fields["enableLogErrorScreenshot"] = true;
+                if (f.EnableModelLogErrorScreenshot) fields["enableModelLogErrorScreenshot"] = true;
                 fields["preWaitDoneForOrder"] = f.PreWaitDoneForOrder;
                 fields["notifyOnTaskDone"] = f.NotifyOnTaskDone;
                 fields["notifyOnAllDone"] = f.NotifyOnAllDone;

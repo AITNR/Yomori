@@ -107,6 +107,11 @@ def verify_ndjson(fixtures):
                 check(msg.get("phase") in ALLOWED_PHASES, f"{path.name}:{idx}: phase 非法")
                 check(len(msg.get("events", [])) <= 500, f"{path.name}:{idx}: events 超过 500")
 
+            if "enableModelLogErrorScreenshot" in msg:
+                check(msg.get("type") == "command" and msg["enableModelLogErrorScreenshot"] is True
+                      and not msg.get("enableLogErrorScreenshot", False),
+                      f"{path.name}:{idx}: 模型报错截图指令应关闭原始报错截图")
+
             if "captureTail" in msg:
                 token = msg["captureTail"]
                 check(msg.get("type") == "log" and type(token) is int and 0 < token < 2**64,

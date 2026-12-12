@@ -76,6 +76,7 @@ pub struct TailConfig {
     pub recursive: bool,
     pub keywords: Vec<String>,
     pub track_capture_baseline: bool,
+    pub detect_raw_errors: bool,
 }
 
 impl Default for TailConfig {
@@ -88,6 +89,7 @@ impl Default for TailConfig {
             recursive: false,
             keywords: Vec::new(),
             track_capture_baseline: false,
+            detect_raw_errors: true,
         }
     }
 }
@@ -147,6 +149,7 @@ struct Ctx<'a> {
     encoding: EncodingMode,
     keywords: &'a [String],
     error_watch_start: Option<u64>,
+    detect_raw_errors: bool,
 }
 
 pub struct LogTail {
@@ -161,6 +164,7 @@ pub struct LogTail {
     last_error: String,
     current_file: Option<String>,
     error_watch_start: Option<u64>,
+    detect_raw_errors: bool,
 }
 
 impl LogTail {
@@ -176,6 +180,7 @@ impl LogTail {
             note: String::new(),
             last_error: String::new(),
             current_file: None,
+            detect_raw_errors: config.detect_raw_errors,
             error_watch_start: config.track_capture_baseline.then(|| {
                 let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
@@ -316,7 +321,7 @@ impl LogTail {
         order.retain(|path| seen.insert(path.to_ascii_lowercase()));
 
         let mut files = std::mem::take(&mut self.files);
-        let ctx = Ctx { encoding: self.encoding, keywords: &self.keywords,
+        let ctx = Ctx { encoding: self.encoding, keywords: &self.keywords, detect_raw_errors: self.detect_raw_errors,
             error_watch_start: if final_pass { None } else { self.error_watch_start } };
         let mut bytes_remaining = MAX_READ_BYTES_PER_POLL;
 
@@ -671,7 +676,7 @@ fn add_line(cursor: &Cursor, bytes: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>,
     let level = text::classify(&text);
     let keyword_hit = text::matches_keyword(&text, ctx.keywords);
     let fresh = ctx.error_watch_start.is_some() && line_start >= cursor.error_baseline;
-    let raw_error = fresh && text::is_screenshot_error(raw);
+    let raw_error = fresh && ctx.detect_raw_errors && text::is_screenshot_error(raw);
     result.push(Line { text, level, keyword_hit, fresh, raw_error });
 }
 
@@ -914,6 +919,21 @@ mod tests {
             assert!(lines.iter().any(|line| line.text.contains("收尾")));
             assert!(lines.iter().all(|line| !line.fresh && !line.raw_error));
         }
+
+        std::fs::write(&path, "[ERROR] 历史错误\n").unwrap();
+        let mut tail = LogTail::new(TailConfig {
+            root: path.to_string_lossy().to_string(),
+            follow_tail: false,
+            track_capture_baseline: true,
+            detect_raw_errors: false,
+            ..Default::default()
+        });
+        append("[ERROR] 本轮错误\n");
+        let lines = tail.poll();
+        assert!(lines.iter().all(|line| !line.raw_error));
+        let fresh: Vec<_> = lines.iter().filter(|line| line.fresh).collect();
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].text.contains("本轮错误"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

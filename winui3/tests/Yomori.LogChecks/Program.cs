@@ -381,6 +381,16 @@ static void TestExternalLogErrorScreenshot()
             Assert(final.Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
             Assert(tail.RawErrorCaptureId.Length == 0 && final.All(line => !line.CanCaptureError), "final drain is ineligible");
         }
+
+        File.WriteAllText(path, "[ERROR] 历史错误\n");
+        using var modelTail = new ExternalLogTail(path, null, ExternalLogEncodings.Utf8, followTail: false,
+            trackCaptureBaseline: true, captureModelErrors: true);
+        File.AppendAllText(path, "[ERROR] 本轮错误\n");
+        var modelRows = modelTail.Poll(null);
+        Assert(modelTail.RawErrorCaptureId.Length == 0 && modelRows.All(line => line.ErrorCaptureId.Length == 0),
+            "model mode never starts raw error capture");
+        Assert(modelRows.Single(line => line.CanCaptureError).Text.Contains("本轮错误", StringComparison.Ordinal),
+            "model mode retains capture eligibility only for the fresh error");
     }
     finally { File.Delete(path); }
 }

@@ -27,7 +27,7 @@ internal static class TaskLogModel
 
     public static bool Installed => TaskLogModelPackage.Installed;
     public static bool Enabled => Volatile.Read(ref _enabled) && !Volatile.Read(ref _importing);
-    internal static bool ErrorsEnabled => Enabled && Volatile.Read(ref _errorsEnabled);
+    internal static bool ErrorsEnabled => Volatile.Read(ref _enabled) && Volatile.Read(ref _errorsEnabled);
 
     public static void SetEnabled(bool enabled, bool errorsEnabled = false)
     {

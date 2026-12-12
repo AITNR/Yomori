@@ -177,7 +177,9 @@ internal static class Program
         };
     }
 
-    private static Dictionary<string, object?> Command(params TaskConfig[] tasks)
+    private static Dictionary<string, object?> Command(params TaskConfig[] tasks) => Command(false, tasks);
+
+    private static Dictionary<string, object?> Command(bool modelCapture, params TaskConfig[] tasks)
     {
         var msg = Envelope("command", CommandId);
         msg["createdAt"] = FixedTime;
@@ -186,6 +188,7 @@ internal static class Program
         msg["shutdownAfterDone"] = false;
         msg["shutdownDelaySeconds"] = 60;
         msg["enableTimeoutScreenshot"] = true;
+        if (modelCapture) msg["enableModelLogErrorScreenshot"] = true;
         msg["preWaitDoneForOrder"] = 0;
         msg["notifyOnTaskDone"] = false;
         msg["notifyOnAllDone"] = false;
@@ -196,6 +199,8 @@ internal static class Program
     {
         WriteLine(dir, "command-minimal.ndjson", Command(
             Script("TRRAS 日常", 1, @"D:\TRRAS\TRRAS.exe")));
+
+        WriteLine(dir, "command-model-log-capture.ndjson", Command(true));
 
         WriteLine(dir, "command-wait.ndjson", Command(
             new TaskConfig
