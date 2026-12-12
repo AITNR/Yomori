@@ -67,6 +67,15 @@
 
   "managed": [
     {
+      "package": "Markdig",
+      "name": "Markdig",
+      "license": "BSD-2-Clause",
+      "licenseFile": "licenses/markdig.txt",
+      "copyright": "Copyright (c) 2016-2026, Alexandre Mutel",
+      "purpose": "解析应用更新说明中的 Markdown",
+      "homepage": "https://github.com/xoofx/markdig"
+    },
+    {
       "package": "Microsoft.WindowsAppSDK",
       "name": "Windows App SDK / WinUI 3",
       "license": "MIT License",

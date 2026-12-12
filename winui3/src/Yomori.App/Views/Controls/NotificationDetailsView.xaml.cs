@@ -3,11 +3,8 @@ using System;
 using System.ComponentModel;
 using System.IO;
 using System.Threading.Tasks;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Documents;
-using Microsoft.UI.Xaml.Media;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
@@ -145,7 +142,7 @@ public sealed partial class NotificationDetailsView : UserControl
             }
             else
             {
-                BodyText.Text = update is not null ? "该发布未提供更新说明。" : body;
+                BodyContent.Content = ReleaseNotesRenderer.PlainText(update is not null ? "该发布未提供更新说明。" : body);
             }
         }
 
@@ -154,42 +151,16 @@ public sealed partial class NotificationDetailsView : UserControl
 
     private void ShowReleaseNotes(string notes)
     {
-        BodyText.Inlines.Clear();
-        var lines = notes.ReplaceLineEndings("\n").Split('\n');
-        var codeFont = new FontFamily("Cascadia Mono, Consolas");
-        var inCode = false;
-        for (var index = 0; index < lines.Length; index++)
+        try
         {
-            var line = lines[index];
-            var trimmed = line.TrimStart();
-            var fence = trimmed.StartsWith("```", StringComparison.Ordinal)
-                || trimmed.StartsWith("~~~", StringComparison.Ordinal);
-            var run = new Run { Text = line };
-            if (inCode || fence)
-            {
-                run.FontFamily = codeFont;
-            }
-            else if (trimmed.StartsWith('#'))
-            {
-                var heading = trimmed.TrimStart('#');
-                if (heading.StartsWith(' '))
-                {
-                    run.Text = heading.TrimStart();
-                    run.FontWeight = FontWeights.SemiBold;
-                    run.FontSize = 16;
-                }
-            }
-
-            BodyText.Inlines.Add(run);
-            if (index + 1 < lines.Length)
-            {
-                BodyText.Inlines.Add(new LineBreak());
-            }
-
-            if (fence)
-            {
-                inCode = !inCode;
-            }
+            var renderer = new ReleaseNotesRenderer(notes,
+                (Style)Resources["ReleaseNotesBorderStyle"], (Style)Resources["ReleaseNotesCodeStyle"]);
+            BodyContent.Content = renderer.Render();
+        }
+        catch (Exception ex)
+        {
+            App.ViewModel.AppendLog($"[更新检查] Markdown 显示失败：{ex.Message}");
+            BodyContent.Content = ReleaseNotesRenderer.PlainText(notes);
         }
     }
 

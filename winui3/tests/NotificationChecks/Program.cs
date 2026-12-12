@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Markdig.Extensions.Tables;
+using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -16,6 +19,7 @@ var tests = new (string Name, Action Run)[]
     ("rapid mutations coalesce into one background write", TestRapidMutationsCoalesce),
     ("explicit flush, 50-item bound, clear and reset semantics", TestExplicitFlushAndLifecycle),
     ("full release notes survive refresh and persistence", TestUpdateDetails),
+    ("release notes parse tables, formatting and links", TestReleaseNotesMarkdown),
     ("download progress starts indeterminate, shows a percentage, and clears", TestDownloadProgress),
     ("corrupt file remains tolerant and next flush repairs it", TestCorruptFileTolerance),
     ("process exit flushes a still-pending snapshot", TestProcessExitFlush),
@@ -43,6 +47,67 @@ foreach (var failure in failures)
 }
 
 return failures.Count == 0 ? 0 : 1;
+
+static void TestReleaseNotesMarkdown()
+{
+    const string notes = """
+        ## 本次编译的归档
+
+        这是第 **230** 次构建，*测试版*，~~旧说明~~。
+
+        | 项 | 值 |
+        |---|---|
+        | 版本 | `2.6.2-dev.230` |
+        | 构建 | [run #230](https://github.com/AITNR/Yomori/actions/runs/48926682766) |
+
+        ### 本次提交
+
+        ```
+        fix(scripts): import WinUI automation peers namespace
+        ```
+
+        - 外层列表
+          - 内层列表
+
+        3. 安装前先关闭程序
+
+        > 请阅读说明
+
+        ---
+
+        <b>这里按文字显示</b>
+
+        ![截图](https://example.com/image.png)
+        """;
+
+    var document = ReleaseNotesMarkdown.Parse(notes);
+    Equal(2, document.Descendants<HeadingBlock>().Count(), "headings stay in document order");
+    var table = document.Descendants<Table>().Single();
+    Equal(2, ReleaseNotesMarkdown.GetTableColumnCount(table), "a trailing pipe adds no extra display column");
+    Equal(3, table.Count, "header and both table rows are preserved");
+    Assert(((TableRow)table[0]).IsHeader, "the first row is the table header");
+    Equal("2.6.2-dev.230", document.Descendants<CodeInline>().Single().Content, "inline code excludes backticks");
+    Equal(3, document.Descendants<EmphasisInline>().Count(), "bold, italic and strikethrough are parsed");
+    Assert(document.Descendants<FencedCodeBlock>().Single().Lines.ToString().StartsWith("fix(scripts):"),
+        "fenced code keeps the commit message without delimiters");
+    Equal(3, document.Descendants<ListBlock>().Count(), "both nested and numbered lists are retained");
+    Assert(document.Descendants<QuoteBlock>().Any() && document.Descendants<ThematicBreakBlock>().Any(),
+        "quotes and thematic breaks stay distinct");
+    Assert(!document.Descendants<HtmlBlock>().Any() && !document.Descendants<HtmlInline>().Any(),
+        "remote HTML remains literal text");
+    var links = document.Descendants<LinkInline>().ToList();
+    Assert(links.Any(link => link.IsImage), "image alt text can be read from the syntax tree");
+    Equal("github.com", ReleaseNotesMarkdown.GetWebLink(links.Single(link => !link.IsImage).Url)!.Host,
+        "release link keeps its validated web address");
+
+    foreach (var invalid in new[] { "file:///C:/Windows", "javascript:alert(1)", "mailto:person@example.com", "relative.md", "https://" })
+    {
+        Assert(ReleaseNotesMarkdown.GetWebLink(invalid) is null, $"reject non-web or invalid address {invalid}");
+    }
+
+    Assert(!ReleaseNotesMarkdown.Parse("| 项 | 值 |\n没有表格分隔线").Descendants<Table>().Any(),
+        "a malformed table remains readable as text");
+}
 
 static void TestRapidMutationsCoalesce()
 {

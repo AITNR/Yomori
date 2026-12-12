@@ -282,9 +282,12 @@ def _render(
         out.append(f"   用途：{comp['purpose']}")
         out.append(f"   项目主页：{comp['homepage']}")
         out.append("")
+        if license_file := comp.get("licenseFile"):
+            out.append(_read_text_any(_COMPONENTS_JSON.parent / license_file).strip())
+            out.append("")
 
     out.append(_SUB)
-    out.append("MIT 许可证全文（适用于上列全部托管层组件）")
+    out.append("MIT 许可证全文（适用于标注 MIT 的托管层组件）")
     out.append(_SUB)
     out.append("")
     out.append(_MIT_TEXT.strip())
