@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI.Text;
 using Yomori.Services;
+using MarkdownBlock = Markdig.Syntax.Block;
 
 namespace Yomori.Views.Controls;
 
@@ -47,7 +48,7 @@ internal sealed class ReleaseNotesRenderer(string notes, Style borderStyle, Styl
         return panel;
     }
 
-    private UIElement RenderBlock(Block block, bool bold)
+    private UIElement RenderBlock(MarkdownBlock block, bool bold)
     {
         switch (block)
         {
