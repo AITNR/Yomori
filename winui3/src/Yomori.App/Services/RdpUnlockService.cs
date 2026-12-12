@@ -1,9 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
-using System.Net.Http;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -13,30 +11,10 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 /// <summary>
-/// 「解锁 RDP」「还原注册表」的编排（计划书 3.3 的十步 + 5.4 的补偿）。
+/// 编排随包 RDP Wrapper 的首次启用、已有部署的 INI 更新与注册表还原。
 /// </summary>
-/// <remarks>
-/// <para><b>顺序不能换</b>，每一步都在计划书里对应一句话：</para>
-/// <list type="number">
-/// <item>本机只读预检、权限与活动会话影响确认</item>
-/// <item>缺少组件时取得人工杀软确认（确认前不查 metadata、不下载）</item>
-/// <item>解析最新正式版，下载安装器及配套卸载器</item>
-/// <item>校验资产并锁定本轮 release ID，创建安装前快照</item>
-/// <item>调用外部安装器，等待结束并回读实际安装状态</item>
-/// <item>持久化注册表变更日志，逐项应用及回读</item>
-/// <item>备份 INI；缺段时先走设置里的代理自己下载，失败再退回 <c>RDPWInst.exe -w</c></item>
-/// <item>正常结束后显式执行一轮 TermService 重启</item>
-/// <item>内置检测收敛四项状态</item>
-/// <item>结果中提醒用户重新开启安全防护</item>
-/// </list>
-/// <para><b>为什么每一步都落账本</b>：中途失败时要能按逆序补偿；崩溃之后要能看出做到哪了。
-/// <see cref="RdpTransactionStatus.Running"/> 留在盘上就是"没走完"的证据。</para>
-/// </remarks>
 public static class RdpUnlockService
 {
-    /// <summary>安装器/卸载器的等待上限。工具是控制台程序，正常几秒内结束。</summary>
-    private static readonly TimeSpan ToolTimeout = TimeSpan.FromSeconds(180);
-
     /// <summary>INI 更新（<c>RDPWInst -w</c>）的等待上限，计划书 6.2 给的初值是 120 秒。</summary>
     private static readonly TimeSpan IniTimeout = TimeSpan.FromSeconds(120);
 
@@ -86,6 +64,18 @@ public static class RdpUnlockService
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var current = RdpReadOnlyDetector.Detect();
+        if (RdpBundledWrapper.IsManagedPath(current.ServiceDllPath))
+        {
+            return UnlockAsync(new RdpUnlockRequest { ManualIniText = submittedText, UpdateIni = false },
+                new UpdateNetworkSettings("system", ""), progress, cancellationToken);
+        }
+
+        if (current.WrapperState != RdpWrapperState.Installed)
+        {
+            return Task.FromResult(Fail(new List<RdpStepRecord>(), "请先启用随包 RDP Wrapper。", "", current));
+        }
+
         return Task.FromResult(ApplyManualIni(submittedText, progress));
     }
 
@@ -346,7 +336,6 @@ public static class RdpUnlockService
     /// <summary>
     /// 解锁流程。
     /// </summary>
-    /// <param name="request">必须带 <see cref="RdpUnlockRequest.AntivirusConfirmed"/> 才能下载。</param>
     /// <param name="network">下载与查发布用的代理设置。</param>
     public static async Task<RdpOperationResult> UnlockAsync(
         RdpUnlockRequest request,
@@ -368,7 +357,7 @@ public static class RdpUnlockService
         // ---- 互斥锁：三个修改动作共享 ----
         if (!RdpOperationLock.TryAcquire(LockTimeout, out var lease, out var lockReason))
         {
-            return Fail(steps, "无法开始：", lockReason);
+            return Fail(steps, "无法开始：", lockReason, blocker: RdpOperationBlocker.OperationLock);
         }
 
         using (lease)
@@ -379,15 +368,22 @@ public static class RdpUnlockService
 
             // 半截事务：既不能当成功，也不能直接覆盖（计划书 5.2）。
             // 但"上次装成功了只是没退出"这种半截不能把用户卡死 —— 现状已是目标状态就自动结案。
+            if (!before.IsElevated)
+            {
+                return Fail(steps, "需要管理员权限：", "请以管理员身份重启 Yomori。", before);
+            }
+
             var stale = RdpTransactionStore.ResolveStale(before);
             if (stale.Blocked)
             {
-                return Fail(steps, "上一次操作没有收尾，先处理它：", stale.Message, before);
+                return Fail(steps, "上一次操作没有收尾，先处理它：", stale.Message, before,
+                    blocker: RdpOperationBlocker.PendingRecovery);
             }
 
             if (stale.Message.Length > 0)
             {
                 Add(steps, "stale", "收尾未完成事务", RdpStepOutcome.Warn, stale.Message);
+                before = RdpReadOnlyDetector.Detect();
             }
             Add(steps, "precheck", "只读预检", before.AllPass ? RdpStepOutcome.Ok : RdpStepOutcome.Warn,
                 $"Wrapper={RdpProbeText.WrapperLabel(before.WrapperState)}，"
@@ -396,14 +392,9 @@ public static class RdpUnlockService
                 + $"Support={RdpProbeText.SupportLabel(before.SupportState)}"
                 + (before.SessionCount > 0 ? $"；{before.SessionCount} 个会话" : ""));
 
-            if (!before.IsElevated)
-            {
-                return Fail(steps, "需要管理员权限：", "本进程不是管理员。重启程序并通过 UAC 后再试。", before);
-            }
-
             // ---- 1b. Wrapper 状态门禁 ----
-            // 只有**明确**「未安装」才允许下载安装，明确「已安装」才允许复用。
-            // ThirdParty / Unknown 一律停在诊断，不进下载与安装分支（2026-10-26 检查记录 P0）：
+            // 只有明确「未安装」才部署，明确「已安装」才复用。
+            // ThirdParty / Unknown 一律停在诊断：
             // 前者会覆盖别人的接管，后者是把「读不出来」当成「没装」。
             if (before.WrapperState == RdpWrapperState.ThirdParty)
             {
@@ -421,114 +412,16 @@ public static class RdpUnlockService
                     + "常见原因是 TermService\\Parameters 被策略限制，或该键被安全软件拦读。", before);
             }
 
-            // ---- 2 / 3 / 4：需要下载时才有这两步 ----
-            RdpReleaseInfo? release = null;
-            RdpDownloadedTool? installer = null;
-            RdpDownloadedTool? uninstaller = null;
-            var needsDownload = before.WrapperState == RdpWrapperState.NotInstalled;
-
-            if (needsDownload)
+            if (before.WrapperState == RdpWrapperState.NotInstalled)
             {
-                if (!request.AntivirusConfirmed)
-                {
-                    // 硬门禁：没有人工确认，连 metadata 都不查（计划书 3.2）
-                    return Fail(steps, "缺少解锁组件，需要先确认：",
-                        "本机没有安装 RDP Wrapper 解锁组件。下载任何东西之前，请先确认已关闭所有杀毒软件，"
-                        + "然后在确认窗口里勾选并点「确定并开始下载」。", before);
-                }
-
-                Report(progress, 2, "解析官方最新正式版");
-                var (resolved, resolveError) = await RdpReleaseResolver
-                    .ResolveLatestAsync(network, cancellationToken, forceRefresh: true,
-                        acceleration: acceleration)
+                return await InstallBundledAsync(before, request, network, steps, progress, cancellationToken)
                     .ConfigureAwait(false);
-
-                if (resolved is null)
-                {
-                    return Fail(steps, "拿不到官方发布信息：", resolveError, before);
-                }
-
-                if (!resolved.TrySelect(out var installerAsset, out var uninstallerAsset, out var selectError))
-                {
-                    return Fail(steps, "官方这份发布的附件不可用：",
-                        selectError + "。请到发布页确认：" + RdpReleaseResolver.ReleasesPageUrl, before);
-                }
-
-                release = resolved;
-
-                // 来源必须写出来：官方接口 / 本地缓存 / 发布页重定向，三者的校验能力不一样
-                // （后两者拿不到官方大小与摘要）。
-                var releaseSource = resolved.Source.Length > 0 ? resolved.Source : "官方接口";
-                Add(steps, "release", "锁定发布",
-                    resolved.Id > 0 ? RdpStepOutcome.Ok : RdpStepOutcome.Warn,
-                    $"{resolved.Tag}（release {(resolved.Id > 0 ? resolved.Id.ToString() : "未知")}）；来源：{releaseSource}");
-
-                // ---- 安装器：手动指定的优先，其次官方下载 ----
-                if (request.ManualInstallerPath.Length > 0)
-                {
-                    Report(progress, 3, "校验手动指定的安装包");
-                    var (manual, manualError) = RdpToolDownloader.InspectLocalTool(request.ManualInstallerPath);
-
-                    if (manual is null)
-                    {
-                        return Fail(steps, "手动指定的安装包不可用：", manualError, before);
-                    }
-
-                    installer = manual;
-                    Add(steps, "manual", "手动指定安装包", RdpStepOutcome.Warn,
-                        $"{Path.GetFileName(request.ManualInstallerPath)}（{manual.SizeBytes} 字节，"
-                        + $"sha256={Short(manual.Sha256)}）；来源由用户提供，未与官方摘要比对。");
-                }
-                else
-                {
-                    Report(progress, 3, "下载安装器");
-                    var (downloadedInstaller, installerError) = await DownloadWithRetryAsync(
-                        installerAsset, resolved.Tag, resolved.Id, network, acceleration,
-                        steps, "安装器", cancellationToken)
-                        .ConfigureAwait(false);
-
-                    if (downloadedInstaller is null)
-                    {
-                        return Fail(steps, "下载安装器失败：",
-                            installerError + ManualHint, before);
-                    }
-
-                    installer = downloadedInstaller;
-                }
-
-                // ---- 卸载器：手动模式允许没有（装完就有本地控制台工具可卸） ----
-                Report(progress, 3, "下载卸载器");
-                var (downloadedUninstaller, uninstallerError) = await DownloadWithRetryAsync(
-                    uninstallerAsset, resolved.Tag, resolved.Id, network, acceleration,
-                    steps, "卸载器", cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (downloadedUninstaller is null)
-                {
-                    if (request.ManualInstallerPath.Length == 0)
-                    {
-                        // 卸载器拿不到就别装了：装完无法按计划书卸载，等于留一个卸不掉的东西
-                        return Fail(steps, "下载配套卸载器失败：", uninstallerError + "（没有卸载器就不安装）", before);
-                    }
-
-                    // 手动模式下继续：装完之后安装目录里会有 RDPWInst.exe，「卸载」按钮就靠它。
-                    // 代价是这一步失败时无法自动回滚，所以必须写成「注意」而不是「通过」。
-                    Add(steps, "uninstaller", "下载配套卸载器", RdpStepOutcome.Warn,
-                        $"未取到卸载器：{uninstallerError}（本轮继续安装，中途失败将无法自动回滚）");
-                }
-                else
-                {
-                    uninstaller = downloadedUninstaller;
-
-                    Add(steps, "download", "下载与校验", RdpStepOutcome.Ok,
-                        $"安装器 {installer.SizeBytes} 字节 sha256={Short(installer.Sha256)}，卸载器同批下载；"
-                        + installer.Limits);
-                }
             }
-            else
+
+            if (RdpBundledWrapper.IsManagedPath(before.ServiceDllPath))
             {
-                Add(steps, "reuse", "复用已有安装", RdpStepOutcome.Ok,
-                    "已有解锁组件，本轮只更新配置，不重装。");
+                return await RefreshBundledIniAsync(before, request, network, steps, progress, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             // ---- 建事务 + 安装前快照 ----
@@ -543,7 +436,8 @@ public static class RdpUnlockService
             {
                 // 计划书 §0：备份失败不得开始系统变更
                 return Fail(steps, "无法创建事务账本，未做任何修改：",
-                    $"{ex.GetType().Name}: {ex.Message}（{RdpTransactionStore.RootDir}）", before);
+                    $"{ex.GetType().Name}: {ex.Message}（{RdpTransactionStore.RootDir}）", before,
+                    blocker: RdpOperationBlocker.RecoveryStorage);
             }
 
             // 备份目录权限：做不到「只有 SYSTEM 与 Administrators 可写」就不动系统
@@ -554,26 +448,8 @@ public static class RdpUnlockService
                 return Fail(steps, "备份目录的权限没能收紧，未做任何修改：",
                     $"无法确认 {RdpTransactionStore.DirectoryFor(manifest.Id)} 只有管理员与 SYSTEM 可写，"
                     + "所以不开始修改系统 —— 备份是恢复的唯一依据，它不能放在别人能改的位置。"
-                    + "请确认 %ProgramData%\\Yomori 的权限没被放宽，或以管理员身份重试。", before, manifest.Id);
-            }
-
-            manifest.InstalledByUs = needsDownload;
-            if (release is not null)
-            {
-                manifest.ReleaseId = release.Id;
-                manifest.ReleaseTag = release.Tag;
-            }
-
-            if (installer is not null)
-            {
-                manifest.InstallerPath = installer.LocalPath;
-                manifest.InstallerSha256 = installer.Sha256;
-            }
-
-            if (uninstaller is not null)
-            {
-                manifest.UninstallerPath = uninstaller.LocalPath;
-                manifest.UninstallerSha256 = uninstaller.Sha256;
+                    + "请确认 %ProgramData%\\Yomori 的权限没被放宽，或以管理员身份重试。", before, manifest.Id,
+                    blocker: RdpOperationBlocker.RecoveryStorage);
             }
 
             // 注册表基线：白名单里每个值的现状。原值不存在也是一个状态
@@ -613,166 +489,8 @@ public static class RdpUnlockService
                 $"事务 {manifest.Id}；{manifest.Registry.Count} 个键值；"
                 + (manifest.IniBackup.Length > 0 ? "INI 已备份" : "INI 尚不存在"));
 
-            // ---- 5. 调安装器 ----
             var installDir = before.InstallDirectory;
-            var installedThisRun = false;
-
-            if (needsDownload && installer is not null)
-            {
-                Report(progress, 5, "运行官方安装器");
-                var verify = RdpToolDownloader.VerifyExisting(installer.LocalPath, installer.Sha256, installer.SizeBytes);
-                if (!verify.Ok)
-                {
-                    RdpTransactionStore.Finish(manifest, RdpTransactionStatus.Failed, "安装器二次核对失败：" + verify.Message);
-                    return Fail(steps, "安装器在下载后被改动过，已停止：", verify.Message, before);
-                }
-
-                // 上游这个「安装器」是一键图形程序：装完会照官方 install.bat 的做法把 RDP_CnC.exe
-                // 拉起来当状态窗口 —— 既挡屏幕，又让我们永远等不到"进程退出"（2026-10-26 真机）。
-                // 所以优先在隐藏桌面上启动：窗口照建，但不会出现在用户屏幕上，句柄也不继承。
-                var hidden = RdpHiddenProcess.StartTracked(installer.LocalPath, RdpToolRunner.InstallArguments);
-                var run = new RdpToolRunResult(0, false, "（隐藏桌面启动，无输出）");
-
-                if (hidden.Record is not null)
-                {
-                    // 先落盘再等：超时/崩溃之后要靠这条记录判断它还在不在写系统文件。
-                    // 落不下去就不许开跑 —— 打开一个我们无法跟踪的安装器等于放弃并发保护
-                    // （2026-10-26 检查记录 P0）。
-                    manifest.ToolProcesses.Add(hidden.Record);
-                    if (!RdpTransactionStore.TrySaveCritical(manifest, out var ledgerError))
-                    {
-                        return Fail(steps, "事务账本写不进磁盘，已停止，未启动安装器：",
-                            $"{ledgerError}（{RdpTransactionStore.DirectoryFor(manifest.Id)}）。"
-                            + "账本写不下去就没法在超时或崩溃后判断安装器做到哪一步，所以不开始安装。"
-                            + "请检查磁盘空间与 %ProgramData% 权限后重试。", before, manifest.Id);
-                    }
-
-                    RdpTransactionStore.AppendStep(manifest, $"安装器在隐藏桌面上启动，pid={hidden.Record.Pid}");
-
-                    var reached = await WaitUntilAsync(
-                        () => RdpReadOnlyDetector.Detect().WrapperState == RdpWrapperState.Installed,
-                        ToolTimeout,
-                        cancellationToken).ConfigureAwait(false);
-
-                    if (!reached)
-                    {
-                        // 关键：超时只是「我们不等了」，不代表安装器停了。
-                        // 它还在写文件时必须让事务停在 Running（结果不明），绝不能说「失败」了事。
-                        var (stillRunning, runningDetail) = RdpToolProcessTree.Check(hidden.Record);
-
-                        if (stillRunning)
-                        {
-                            Add(steps, "install", "运行官方安装器", RdpStepOutcome.Fail,
-                                $"超时 {ToolTimeout.TotalSeconds:0} 秒，ServiceDll 未被接管，安装器仍在运行，结果不明。");
-
-                            RdpTransactionStore.AppendStep(
-                                manifest, $"结论：安装器仍在运行（{runningDetail}），事务保持未完成");
-                            RdpTransactionStore.Save(manifest);
-
-                            return Fail(steps, "安装器还没结束，结果不明：",
-                                "它仍在运行（很可能停在隐藏桌面的某个提示上），所以现在既不能说成功也不能说失败，"
-                                + "事务保持「未完成」。不要在这个时候点解锁或卸载 —— 两边会抢同一个服务文件。"
-                                + "等它自行结束后点「重新检测」；明显卡住就重启电脑。"
-                                + "如果重启后仍挡住操作，点「查看诊断」把结果发出来。", before, manifest.Id);
-                        }
-
-                        Add(steps, "install", "运行官方安装器", RdpStepOutcome.Fail,
-                            $"超时 {ToolTimeout.TotalSeconds:0} 秒，ServiceDll 未被接管，安装器已退出。");
-
-                        // 到这里才有结论：进程树确实退出了，系统不会再被它继续改写。
-                        RdpTransactionStore.AppendStep(manifest, "结论：安装器已退出且未生效，事务记为失败");
-                        RdpTransactionStore.Finish(
-                            manifest,
-                            RdpTransactionStatus.Failed,
-                            "安装器在隐藏桌面上未在超时内接管 ServiceDll，进程树已退出");
-
-                        return Fail(steps, "安装器没有生效：",
-                            "它的窗口开在隐藏桌面上（你看不到），可能停在某个提示上。重启电脑后再试一次；"
-                            + "仍然不行请点「查看诊断」把结果发出来。", before, manifest.Id);
-                    }
-
-                    Add(steps, "install", "运行官方安装器", RdpStepOutcome.Ok,
-                        "已在隐藏桌面完成，没有弹出任何窗口。");
-
-                    // 上游安装器按官方 install.bat 的做法会拉起 RDP_CnC.exe 并常驻。
-                    // 这不是我们启动的，也没有开关能拒绝；如实报告，别假装它不存在
-                    // （2026-10-26 检查记录 P1）。
-                    ReportCnCResidue(manifest, steps);
-                }
-                else
-                {
-                    // 隐藏桌面建不出来（会话异常 / 权限被改，极少见）→ 退回可见启动，并如实说明会弹窗
-                    Add(steps, "install", "运行官方安装器", RdpStepOutcome.Warn,
-                        $"隐藏桌面启动失败（{hidden.Error}），改为普通启动，会弹出安装界面。");
-
-                    run = await RdpToolRunner
-                        .RunAsync(installer.LocalPath, RdpToolRunner.InstallArguments, ToolTimeout, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    RdpTransactionStore.AppendStep(
-                        manifest, $"安装器（{RdpToolRunner.InstallArguments}）退出码 {run.ExitCode}：{run.OutputTail}");
-
-                    var reachedByRun = RdpReadOnlyDetector.Detect().WrapperState == RdpWrapperState.Installed;
-
-                    if (!reachedByRun)
-                    {
-                        if (run.TimedOut)
-                        {
-                            var (toolRunning, toolDetail) = RdpToolRunner.DescribeRunning(run, "安装器");
-                            Add(steps, "install", "运行官方安装器", RdpStepOutcome.Fail,
-                                $"超时 {ToolTimeout.TotalSeconds:0} 秒，ServiceDll 未被接管"
-                                + (toolRunning ? "，安装器仍在运行" : "") + "，结果不明。");
-                            return Fail(steps, "安装器超时，结果不明：",
-                                "没有强制结束安装器。请等它自行结束后重新检测；若一直不结束，重启电脑后再来。",
-                                before, manifest.Id);
-                        }
-
-                        var compensated = await CompensateAsync(manifest, uninstaller, steps, cancellationToken)
-                            .ConfigureAwait(false);
-                        return Fail(steps, "安装器报告成功，但本机没有接管：",
-                            $"ServiceDll 仍为 {RdpReadOnlyDetector.Detect().ServiceDllPath}。"
-                            + "可能是安全软件拦截，或系统版本不被该版本支持。", before, manifest.Id, compensated);
-                    }
-
-                    if (run.TimedOut || run.ExitCode != 0)
-                    {
-                        Add(steps, "install", "运行官方安装器", RdpStepOutcome.Warn,
-                            $"退出码 {run.ExitCode}{(run.TimedOut ? "、超时" : "")}，"
-                            + "但 ServiceDll 已被接管，按已安装继续。");
-                    }
-                    else
-                    {
-                        Add(steps, "install", "运行官方安装器", RdpStepOutcome.Ok, "退出码 0，安装完成。");
-                    }
-                }
-
-                // 安装目录落定（后续 INI 更新要靠它定位 RDPWInst.exe）
-                var afterInstall = RdpReadOnlyDetector.Detect();
-                installDir = afterInstall.InstallDirectory;
-
-                // 本轮真的装了组件 —— 后面「要不要重启服务」「INI 判据用哪份状态」都靠它
-                installedThisRun = afterInstall.WrapperState == RdpWrapperState.Installed;
-
-                // 装完先清点文件。上游 Release 的安装器只带 rdpwrap.dll / rdpwrap.ini /
-                // RDP_CnC.exe，**不带 RDPWInst.exe**（v1.8.9.9 的说明只写了「给 CnC 加了
-                // Update ini 与 Restart TermService 两个按钮」，却没把那个控制台工具打进包），
-                // 所以「在线更新 INI」在新装的机器上很可能根本没有工具可跑 —— 提前说清，
-                // 不要等到调用时才发现，也别让用户以为下载缺了东西。
-                var inventory = CheckInstallFiles(installDir);
-                Add(steps, "files", "安装文件清点",
-                    inventory.AllCore ? RdpStepOutcome.Ok : RdpStepOutcome.Warn, inventory.Summary);
-
-                // 安装器会用它自带的 rdpwrap.ini 无条件覆盖现有文件，而且不问你。
-                // 2026-10-26 真机：覆盖进来的是一份 31 KB / 67 个段、段名全是 10.0.10240.x 的
-                // 残本（Updated 却写着 2026-10-07），把本来覆盖当前构建的那份顶掉了。
-                // 备份在快照那一步已经留好，这里发现「新不如旧」就换回来。
-                RestoreIniIfInstallMadeItWorse(manifest, installDir, before.TermsrvVersion, steps);
-            }
-            else
-            {
-                Report(progress, 5, "跳过安装（已有安装）");
-                Add(steps, "install", "运行官方安装器", RdpStepOutcome.Skipped, "本机已有有效安装，不重装。");
-            }
+            Report(progress, 5, "复用已安装的组件");
 
             // ---- 6. 注册表事务 ----
             Report(progress, 6, "应用注册表变更");
@@ -791,13 +509,12 @@ public static class RdpUnlockService
                     $"{registry.LedgerError}（{RdpTransactionStore.DirectoryFor(manifest.Id)}）。"
                     + "记账失败意味着无法可靠执行逆序补偿，所以这次没有自动恢复。"
                     + "请先检查磁盘空间与 %ProgramData% 权限，再把「查看诊断」的结果发出来核对当前状态。",
-                    before, manifest.Id);
+                    before, manifest.Id, blocker: RdpOperationBlocker.RecoveryStorage);
             }
 
             if (!registry.Ok)
             {
-                var compensated = await CompensateAsync(manifest, uninstaller, steps, cancellationToken)
-                    .ConfigureAwait(false);
+                var compensated = Compensate(manifest, steps);
                 return Fail(steps, "注册表变更失败：", registry.Message, before, manifest.Id, compensated);
             }
 
@@ -809,24 +526,15 @@ public static class RdpUnlockService
             // 用户看完仍不知道自己属于哪一种（2026-11-07 反馈）。
             var iniNotAdapted = false;
 
-            // ⚠️ 判据用**安装之后**的状态，不是安装之前那个 before：
-            // 全新机器上 before 是「未知」（那时还没有 INI 文件），拿它判必然要走一次在线更新；
-            // 而安装包自带一份 rdpwrap.ini，装完很可能已经覆盖当前构建 —— 白跑一趟还会因为
-            // 上不了 GitHub 把整轮判死（2026-10-26 真机就是这么把刚装好的组件又卸掉的）。
-            //
-            // ⚠️ 而且只认**静态**结论（IniState）：监听器在不在是「有没有生效」的问题，
-            // 不是「文件缺不缺段」的问题。混进来会让运行态暂时不可用触发一次重复联网
-            // （2026-10-26 检查记录 P1）。
-            var iniProbe = installedThisRun ? RdpReadOnlyDetector.Detect() : before;
-            var iniPathNow = iniProbe.IniPath.Length > 0 ? iniProbe.IniPath : before.IniPath;
-            var termsrvVersion = before.TermsrvVersion.Length > 0 ? before.TermsrvVersion : iniProbe.TermsrvVersion;
+            var iniPathNow = before.IniPath;
+            var termsrvVersion = before.TermsrvVersion;
 
             if (!request.UpdateIni)
             {
                 Report(progress, 7, "跳过 INI 更新");
                 Add(steps, "ini", "更新 INI", RdpStepOutcome.Skipped, "本轮请求没有要求更新 INI。");
             }
-            else if (!RdpIniUpdatePolicy.NeedsOnlineUpdate(iniProbe.IniState))
+            else if (!RdpIniUpdatePolicy.NeedsOnlineUpdate(before.IniState))
             {
                 Report(progress, 7, "INI 已覆盖当前版本");
                 Add(steps, "ini", "更新 INI", RdpStepOutcome.Skipped,
@@ -891,9 +599,7 @@ public static class RdpUnlockService
             // ---- 8. 显式重启 TermService ----
             // 只有本轮**真的改过**注册表或 INI 才需要重启：什么都没改还去停一次服务，
             // 除了打断远程会话、清掉监听以外没有任何作用。
-            // 「本轮装过组件」同样是必须重启的理由：安装器换了 ServiceDll，正在跑的
-            // TermService 还是旧映像，不重启就不会有 RDP-Tcp 监听。
-            if (request.RestartService && !registryChanged && !iniUpdated && !installedThisRun)
+            if (request.RestartService && !registryChanged && !iniUpdated)
             {
                 Report(progress, 8, "跳过服务重启");
                 Add(steps, "service", "重启远程桌面服务", RdpStepOutcome.Skipped,
@@ -912,7 +618,8 @@ public static class RdpUnlockService
                 {
                     return Fail(steps, "事务账本写不进磁盘，已停止，没有动远程桌面服务：",
                         $"{serviceLedgerError}（{RdpTransactionStore.DirectoryFor(manifest.Id)}）。"
-                        + "请检查磁盘空间与 %ProgramData% 权限后重试。", before, manifest.Id);
+                        + "请检查磁盘空间与 %ProgramData% 权限后重试。", before, manifest.Id,
+                        blocker: RdpOperationBlocker.RecoveryStorage);
                 }
 
                 var restart = RdpServiceControl.Restart(RdpServiceControl.TermServiceName);
@@ -939,8 +646,7 @@ public static class RdpUnlockService
 
                 if (!restartOk)
                 {
-                    var compensated = await CompensateAsync(manifest, uninstaller, steps, cancellationToken)
-                        .ConfigureAwait(false);
+                    var compensated = Compensate(manifest, steps);
                     return Fail(steps, "重启远程桌面服务失败：", restartMessage, before, manifest.Id, compensated);
                 }
             }
@@ -974,7 +680,7 @@ public static class RdpUnlockService
             }
 
             var nothingChanged = before.WrapperState == RdpWrapperState.Installed
-                                 && !registryChanged && !iniUpdated && !installedThisRun;
+                                 && !registryChanged && !iniUpdated;
 
             var summary = finalOk
                 ? nothingChanged
@@ -999,14 +705,6 @@ public static class RdpUnlockService
                 finalOk ? RdpTransactionStatus.Completed : RdpTransactionStatus.Failed,
                 finalOk ? "" : RdpUnlockDiagnostics.FormatSummaryLine(final));
 
-            // ---- 10. 提醒恢复防护 ----
-            var reminder = needsDownload;
-            if (reminder)
-            {
-                Add(steps, "protect", "安全防护提醒", RdpStepOutcome.Warn,
-                    "下载前您关闭过杀毒软件，请现在重新开启安全防护。");
-            }
-
             Report(progress, 10, "完成");
 
             return new RdpOperationResult
@@ -1017,14 +715,347 @@ public static class RdpUnlockService
                 Steps = steps,
                 Final = final,
                 TransactionId = manifest.Id,
-                NeedsProtectionReminder = reminder,
             };
         }
     }
 
-    /// <summary>
-    /// 独立的「还原注册表」（计划书 5.3）。
-    /// </summary>
+    private static async Task<RdpOperationResult> InstallBundledAsync(
+        RdpUnlockSnapshot before,
+        RdpUnlockRequest request,
+        UpdateNetworkSettings network,
+        List<RdpStepRecord> steps,
+        IProgress<RdpProgressInfo>? progress,
+        CancellationToken token)
+    {
+        RdpTransactionManifest? transaction = null;
+        try
+        {
+            if (!request.RestartService)
+            {
+                return Fail(steps, "启用随包组件需要重启远程桌面服务。", "", before);
+            }
+
+            Report(progress, 2, "校验随包 RDP Wrapper");
+            var integrity = RdpSystemIntegrity.Check();
+            if (integrity.IsStripped || before.TermsrvVersion.Length == 0
+                || before.ServiceState is not (RdpServiceState.Running or RdpServiceState.Stopped))
+            {
+                return Fail(steps, "本机远程桌面组件无法启用：", string.Join("；", integrity.Reasons.Append(
+                    $"termsrv.dll={before.TermsrvVersion}，服务={RdpProbeText.ServiceLabel(before.ServiceState)}")), before);
+            }
+
+            var original = RdpBundledWrapper.ReadNativeServiceDll();
+            var policy = RdpRegistryService.ReadPolicyValue();
+            if (policy.Kind != RdpRegistryKind.NotFound
+                && (policy.Kind != RdpRegistryKind.Dword || policy.NumberValue != 0))
+            {
+                throw new InvalidOperationException("本机策略限制远程桌面连接。请先核对管理员下发的远程桌面策略。");
+            }
+
+            var package = RdpBundledWrapper.ReadPackage();
+            Add(steps, "package", "校验随包组件", RdpStepOutcome.Ok, $"来源提交 {package.SourceSha}，SHA-256 {package.DllSha256}");
+
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Unlock);
+            if (!transaction.BackupAclVerified)
+            {
+                throw new IOException("无法保护 RDP 事务目录。");
+            }
+
+            Report(progress, 3, "检查当前 Windows 的 INI 配置");
+            var ini = await AcquireBundledIniAsync(before, package.Ini, request, network, transaction, token)
+                .ConfigureAwait(false);
+            if (ini.Text.Length == 0)
+            {
+                Add(steps, "ini-required", "等待兼容的 INI", RdpStepOutcome.Fail, ini.Message);
+                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Failed, ini.Message);
+                return Fail(steps, "无法启用随包组件：", ini.Message, before, transaction.Id);
+            }
+
+            Add(steps, "ini", "检查当前 Windows 的 INI 配置", RdpStepOutcome.Ok, ini.Message);
+            token.ThrowIfCancellationRequested();
+            var current = RdpReadOnlyDetector.Detect();
+            if (current.WrapperState != RdpWrapperState.NotInstalled || current.TermsrvVersion != before.TermsrvVersion
+                || current.ServiceState != before.ServiceState || current.SessionCount != before.SessionCount
+                || !RdpRegistryService.Matches(RdpBundledWrapper.ReadNativeServiceDll(), original))
+            {
+                throw new InvalidOperationException("INI 准备期间，本机服务、系统版本或会话发生变化，请重新确认后重试。");
+            }
+
+            var (dependents, dependentError) = RdpServiceControl.QueryRunningDependents(RdpServiceControl.TermServiceName);
+            if (dependentError.Length > 0)
+            {
+                throw new InvalidOperationException(dependentError);
+            }
+
+            Report(progress, 4, "保存服务与注册表快照");
+            foreach (var (key, name) in RdpRegistryService.Whitelist)
+            {
+                if (string.Equals(key, RdpRegistryService.PolicyKeyPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var value = RdpRegistryService.Read(key, name);
+                transaction.Registry.Add(new RdpRegistryDelta { Before = value, After = value });
+            }
+
+            transaction.BundledServiceDllBefore = original;
+            transaction.BundledDllSha256 = package.DllSha256;
+            transaction.BundledServiceWasRunning = current.ServiceState == RdpServiceState.Running;
+            transaction.ServicesTouched.AddRange(dependents);
+            SaveBundledTransaction(transaction);
+
+            Report(progress, 5, "部署随包组件");
+            RdpBundledWrapper.Stage(transaction, package, ini.Text);
+            var deployed = RdpBundledWrapper.VerifyInstalledDll(transaction);
+            token.ThrowIfCancellationRequested();
+            transaction.ServiceTouched = true;
+            if (!RdpTransactionStore.TrySaveCritical(transaction, out var ledgerError))
+            {
+                transaction.ServiceTouched = false;
+                throw new IOException(ledgerError);
+            }
+
+            Report(progress, 8, "应用配置并重启远程桌面服务");
+            var (restart, error, invoked) = RdpServiceControl.RestartWithWork(RdpServiceControl.TermServiceName, () =>
+            {
+                var registry = ApplyRegistry(transaction);
+                if (!registry.Ok || registry.LedgerError.Length > 0)
+                {
+                    throw new IOException(registry.Message + " " + registry.LedgerError);
+                }
+
+                RdpBundledWrapper.Activate(transaction);
+            });
+            Add(steps, "service", "重启远程桌面服务", restart.CoreOk && invoked && error is null
+                ? RdpStepOutcome.Ok : RdpStepOutcome.Fail, restart.Message);
+            if (!invoked || error is not null || !restart.CoreOk || !restart.DependentsOk)
+            {
+                throw new IOException(error?.Message ?? restart.Message);
+            }
+
+            Report(progress, 9, "回读 RDP 状态");
+            var final = RdpReadOnlyDetector.Detect();
+            if (!final.AllPass || !string.Equals(final.ServiceDllPath, deployed, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(RdpUnlockDiagnostics.FormatSummaryLine(final));
+            }
+
+            RdpBundledWrapper.VerifyLoadedDll(deployed);
+            Add(steps, "verify", "检查服务加载", RdpStepOutcome.Ok, deployed);
+
+            transaction.InstalledByUs = true;
+            SaveBundledTransaction(transaction);
+            RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Completed);
+            Report(progress, 10, "完成");
+            return new RdpOperationResult
+            {
+                Success = true,
+                Summary = "已启用随包 RDP Wrapper。请使用目标账户重新连接并验证远程桌面。",
+                Detail = RdpUnlockDiagnostics.FormatDetail(final),
+                Steps = steps,
+                Final = final,
+                TransactionId = transaction.Id,
+            };
+        }
+        catch (Exception ex)
+        {
+            var restored = false;
+            if (transaction is not null)
+            {
+                if (transaction.BundledServiceDllBefore is not null)
+                {
+                    var result = RdpBundledWrapper.Restore(transaction);
+                    restored = result.Ok;
+                    Add(steps, "restore", "恢复远程桌面服务", restored ? RdpStepOutcome.Ok : RdpStepOutcome.Fail, result.Message);
+                }
+
+                var status = restored ? RdpTransactionStatus.Compensated : transaction.ServiceTouched
+                    ? RdpTransactionStatus.CompensationFailed : RdpTransactionStatus.Failed;
+                RdpTransactionStore.Finish(transaction, status, ex.Message);
+            }
+
+            Add(steps, "bundled-install", "启用随包 RDP Wrapper", RdpStepOutcome.Fail, ex.Message);
+            return Fail(steps, "启用未完成：", ex.Message, RdpReadOnlyDetector.Detect(), transaction?.Id ?? "", restored);
+        }
+    }
+
+    private static async Task<(string Text, string Message)> AcquireBundledIniAsync(
+        RdpUnlockSnapshot before, string bundledIni, RdpUnlockRequest request, UpdateNetworkSettings network,
+        RdpTransactionManifest transaction, CancellationToken token)
+    {
+        var version = before.TermsrvVersion;
+        bool Covers(string value) => value.Contains("[Main]", StringComparison.Ordinal)
+            && value.Contains("[PatchCodes]", StringComparison.Ordinal)
+            && RdpReadOnlyDetector.AnalyzeIni(value, version, is64BitProcess: true).StrictSectionMatch;
+
+        var existing = ReadText(before.IniPath);
+        if (request.ManualIniText.Length > 0)
+        {
+            var validation = RdpIniMerge.ValidateSubmitted(request.ManualIniText, version);
+            if (!validation.Ok)
+            {
+                return ("", validation.Message);
+            }
+
+            var merge = RdpIniMerge.Merge(existing.Length > 0 ? existing : bundledIni, request.ManualIniText);
+            return merge.Ok && Covers(merge.MergedText)
+                ? (merge.MergedText, $"提交的配置已覆盖 [{version}]。")
+                : ("", $"请提交覆盖 [{version}] 的完整 INI 或对应配置段。{merge.Message}");
+        }
+
+        if (Covers(existing)) return (existing, $"使用本机已有的 [{version}] 配置。");
+        if (Covers(bundledIni)) return (bundledIni, $"使用随包的 [{version}] 配置。");
+        if (!request.UpdateIni) return ("", $"本机和随包 INI 均缺少 [{version}] 配置。");
+
+        var staging = Path.Combine(RdpTransactionStore.DirectoryFor(transaction.Id), "candidate.ini");
+        var (ok, message, _) = await DownloadIniAsync(transaction, staging, version, network, RdpAccelerationSettings.Disabled, token)
+            .ConfigureAwait(false);
+        var text = ok ? ReadText(staging) : "";
+        TryDeleteFile(staging);
+        return Covers(text) ? (text, $"已同步 [{version}] 配置。{message}")
+            : ("", $"本机和随包 INI 均缺少 [{version}]，在线同步也未取得可用配置。{message}");
+    }
+
+    private static async Task<RdpOperationResult> RefreshBundledIniAsync(
+        RdpUnlockSnapshot before, RdpUnlockRequest request, UpdateNetworkSettings network,
+        List<RdpStepRecord> steps, IProgress<RdpProgressInfo>? progress, CancellationToken token)
+    {
+        RdpTransactionManifest? transaction = null;
+        try
+        {
+            var installation = RdpBundledWrapper.FindInstallation(before.ServiceDllPath);
+            var dll = RdpBundledWrapper.VerifyInstalledDll(installation);
+            Add(steps, "package", "检查已部署组件", RdpStepOutcome.Ok, $"{dll}，SHA-256 {installation.BundledDllSha256}");
+
+            if (before.AllPass && request.ManualIniText.Length == 0)
+            {
+                RdpBundledWrapper.VerifyLoadedDll(dll);
+                return BundledIniResult(before, "现有配置已覆盖当前 Windows 版本。", steps, "");
+            }
+
+            if (!request.RestartService)
+            {
+                return Fail(steps, "更新配置需要重启远程桌面服务。", "", before);
+            }
+
+            if (before.TermsrvVersion.Length == 0 || before.ServiceState is not (RdpServiceState.Running or RdpServiceState.Stopped))
+            {
+                return Fail(steps, "无法更新 INI：", "没有读到系统版本或稳定的远程桌面服务状态。", before);
+            }
+
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.BundledIniUpdate);
+            if (!transaction.BackupAclVerified)
+            {
+                throw new IOException("无法保护 INI 事务目录。");
+            }
+
+            Report(progress, 3, "校验当前 Windows 的 INI 配置");
+            var ini = await AcquireBundledIniAsync(before, RdpBundledWrapper.ReadPackage().Ini, request, network, transaction, token)
+                .ConfigureAwait(false);
+            if (ini.Text.Length == 0)
+            {
+                Add(steps, "ini-required", "等待兼容的 INI", RdpStepOutcome.Fail, ini.Message);
+                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Failed, ini.Message);
+                return Fail(steps, "无法更新 INI：", ini.Message, before, transaction.Id);
+            }
+
+            token.ThrowIfCancellationRequested();
+            var current = RdpReadOnlyDetector.Detect();
+            if (!string.Equals(current.ServiceDllPath, dll, StringComparison.OrdinalIgnoreCase)
+                || current.TermsrvVersion != before.TermsrvVersion || current.ServiceState != before.ServiceState
+                || current.SessionCount != before.SessionCount)
+            {
+                throw new InvalidOperationException("INI 准备期间，本机服务、系统版本或会话发生变化。请重新确认后重试。");
+            }
+
+            var (dependents, dependentError) = RdpServiceControl.QueryRunningDependents(RdpServiceControl.TermServiceName);
+            if (dependentError.Length > 0)
+            {
+                throw new IOException(dependentError);
+            }
+
+            transaction.IniSourcePath = current.IniPath;
+            if (File.Exists(current.IniPath))
+            {
+                transaction.IniBackup = RdpTransactionStore.BackupIni(transaction.Id, current.IniPath);
+                if (transaction.IniBackup.Length == 0)
+                {
+                    throw new IOException("无法备份当前 INI。");
+                }
+            }
+
+            transaction.BundledInstallationId = installation.Id;
+            transaction.BundledServiceDllBefore = installation.BundledServiceDllBefore;
+            transaction.BundledServiceWasRunning = current.ServiceState == RdpServiceState.Running;
+            transaction.BundledIniAfterSha256 = RdpBundledWrapper.HashIni(ini.Text);
+            transaction.ServicesTouched.AddRange(dependents);
+            transaction.ServiceTouched = true;
+            if (!RdpTransactionStore.TrySaveCritical(transaction, out var ledgerError))
+            {
+                transaction.ServiceTouched = false;
+                throw new IOException(ledgerError);
+            }
+
+            Report(progress, 8, "应用 INI 并重启远程桌面服务");
+            var (restart, error, invoked) = RdpServiceControl.RestartWithWork(RdpServiceControl.TermServiceName,
+                () => RdpBundledWrapper.WriteIni(transaction, ini.Text));
+            var final = RdpReadOnlyDetector.Detect();
+            if (!invoked || error is not null || !restart.CoreOk || !restart.DependentsOk || !final.AllPass
+                || !string.Equals(final.ServiceDllPath, dll, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException(error?.Message ?? $"{restart.Message}；{RdpUnlockDiagnostics.FormatSummaryLine(final)}");
+            }
+
+            RdpBundledWrapper.VerifyLoadedDll(dll);
+
+            Add(steps, "ini", "已应用 INI", RdpStepOutcome.Ok, ini.Message);
+            RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Completed);
+            Report(progress, 10, "完成");
+            return BundledIniResult(final, "已应用 INI 并恢复远程桌面监听。请重新连接验证。", steps, transaction.Id);
+        }
+        catch (Exception ex)
+        {
+            var restored = false;
+            if (transaction is { ServiceTouched: true })
+            {
+                var result = RdpBundledWrapper.RestoreIni(transaction);
+                restored = result.Ok;
+                Add(steps, "restore-ini", "恢复原 INI", restored ? RdpStepOutcome.Ok : RdpStepOutcome.Fail, result.Message);
+            }
+
+            if (transaction is not null)
+            {
+                var status = restored ? RdpTransactionStatus.Compensated : transaction.ServiceTouched
+                    ? RdpTransactionStatus.CompensationFailed : RdpTransactionStatus.Failed;
+                RdpTransactionStore.Finish(transaction, status, ex.Message);
+            }
+
+            Add(steps, "bundled-install", "更新随包 RDP Wrapper 配置", RdpStepOutcome.Fail, ex.Message);
+            return Fail(steps, "配置更新未完成：", ex.Message, RdpReadOnlyDetector.Detect(), transaction?.Id ?? "", restored);
+        }
+    }
+
+    private static RdpOperationResult BundledIniResult(RdpUnlockSnapshot final, string summary,
+        List<RdpStepRecord> steps, string transactionId) => new()
+    {
+        Success = true,
+        Summary = summary,
+        Detail = RdpUnlockDiagnostics.FormatDetail(final),
+        Steps = steps,
+        Final = final,
+        TransactionId = transactionId,
+    };
+
+    private static void SaveBundledTransaction(RdpTransactionManifest transaction)
+    {
+        if (!RdpTransactionStore.TrySaveCritical(transaction, out var error))
+        {
+            throw new IOException("无法保存 RDP Wrapper 事务：" + error);
+        }
+    }
+
+    /// <summary>独立还原注册表。</summary>
     /// <remarks>
     /// 这是**只恢复注册表**，不等于卸载组件：不动 INI、不动组成员、不删账户与凭据。
     /// 也不顺手卸载 Wrapper —— 若恢复范围里含服务接管键且 Wrapper 仍在加载，先拦住，
@@ -1836,11 +1867,7 @@ public static class RdpUnlockService
     /// 失败补偿（计划书 5.4）。范围比「还原注册表」大：它还会回滚 INI、恢复服务，
     /// 并在本轮自己装的 Wrapper 上执行一次经核实的卸载。
     /// </summary>
-    private static async Task<bool> CompensateAsync(
-        RdpTransactionManifest manifest,
-        RdpDownloadedTool? uninstaller,
-        List<RdpStepRecord> steps,
-        CancellationToken cancellationToken)
+    private static bool Compensate(RdpTransactionManifest manifest, List<RdpStepRecord> steps)
     {
         var notes = new List<string>();
         var allOk = true;
@@ -1893,19 +1920,6 @@ public static class RdpUnlockService
             notes.Add("本轮没有动过远程桌面服务，跳过重启");
         }
 
-        // 刚装的 Wrapper：执行卸载补偿，并**回读确认**它真的不再接管
-        if (manifest.InstalledByUs)
-        {
-            var (removed, removalNote) = await RunUninstallCompensationAsync(
-                manifest, uninstaller, steps, cancellationToken).ConfigureAwait(false);
-
-            notes.Add(removalNote);
-            if (!removed)
-            {
-                allOk = false;
-            }
-        }
-
         var summary = notes.Count == 0 ? "无需要补偿的项" : string.Join("；", notes);
         Add(steps, "compensate", "失败补偿", allOk ? RdpStepOutcome.Ok : RdpStepOutcome.Warn, summary);
 
@@ -1919,121 +1933,6 @@ public static class RdpUnlockService
             allOk ? summary : summary + "　补偿未完成：系统可能仍处于接管状态，请按诊断人工处理。");
 
         return allOk;
-    }
-
-    /// <summary>
-    /// 卸载补偿：优先用安装目录里的控制台工具，其次用下载的卸载器；最后**按状态**判定是否真的解除接管。
-    /// </summary>
-    /// <remarks>
-    /// <para>先找控制台工具的原因：<c>RDPWInst.exe -u</c> 不碰 GUI。2026-10-26 真机补偿跑的是
-    /// 图形卸载器，它会按官方 bat 的流程拉起 <c>RDP_CnC.exe</c>，而那时 TermService 正在切换 ——
-    /// CnC 起不来，屏幕上留下一个「应用程序无法正常启动(0x0000142)」的报错框。</para>
-    /// <para>为什么退出码不能当结论：卸载器被安全软件拦下、或文件被远程会话占用时，
-    /// 它可能照样返回 0，而 ServiceDll 一点没变。唯一可信的判据是回读。</para>
-    /// </remarks>
-    private static async Task<(bool Removed, string Note)> RunUninstallCompensationAsync(
-        RdpTransactionManifest manifest,
-        RdpDownloadedTool? uninstaller,
-        List<RdpStepRecord> steps,
-        CancellationToken cancellationToken)
-    {
-        var notes = new List<string>();
-        var ran = false;
-
-        var consoleTool = FindConsoleUninstaller();
-        if (consoleTool.Length > 0)
-        {
-            var consoleRun = await RdpToolRunner
-                .RunAsync(consoleTool, RdpToolRunner.UninstallArguments, ToolTimeout, cancellationToken)
-                .ConfigureAwait(false);
-
-            ran = true;
-            notes.Add($"卸载补偿（控制台工具 {Path.GetFileName(consoleTool)}）退出码 {consoleRun.ExitCode}"
-                      + (consoleRun.TimedOut ? "（超时）" : ""));
-
-            Add(steps, "compensate-uninstall", "卸载补偿", RdpStepOutcome.Ok,
-                $"用安装目录里的 {Path.GetFileName(consoleTool)} -u 完成。");
-        }
-        else
-        {
-            var uninstallPath = uninstaller?.LocalPath ?? manifest.UninstallerPath;
-            if (uninstallPath.Length > 0 && File.Exists(uninstallPath))
-            {
-                var verify = RdpToolDownloader.VerifyExisting(
-                    uninstallPath, manifest.UninstallerSha256, uninstaller?.SizeBytes ?? 0);
-
-                if (!verify.Ok)
-                {
-                    notes.Add("卸载补偿跳过：卸载器二次核对失败（" + verify.Message + "）");
-                }
-                else
-                {
-                    var run = await RdpToolRunner
-                        .RunAsync(uninstallPath, RdpToolRunner.UninstallArguments, ToolTimeout, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    ran = true;
-                    notes.Add($"卸载补偿（{Path.GetFileName(uninstallPath)}）退出码 {run.ExitCode}"
-                              + (run.TimedOut ? "（超时）" : ""));
-                }
-            }
-            else
-            {
-                notes.Add("卸载补偿不可用：找不到配套卸载器");
-            }
-        }
-
-        // 判据只认回读
-        var after = RdpReadOnlyDetector.Detect();
-        var removed = after.WrapperState == RdpWrapperState.NotInstalled;
-
-        var verdict = removed
-            ? $"回读确认：ServiceDll 已回到 {after.ServiceDllPath}，接管已解除"
-            : $"回读确认：ServiceDll 仍为 {after.ServiceDllPath}"
-              + $"（Wrapper={RdpProbeText.WrapperLabel(after.WrapperState)}），接管尚未解除";
-
-        notes.Add(verdict);
-        Add(steps, "compensate-verify", "补偿后回读", removed ? RdpStepOutcome.Ok : RdpStepOutcome.Fail, verdict);
-
-        if (!removed && !ran)
-        {
-            notes.Add("请按诊断手工卸载，或重启电脑后再点「卸载 RDP 解锁」");
-        }
-
-        return (removed, string.Join("；", notes));
-    }
-
-    /// <summary>
-    /// 报告上游安装器拉起的 <c>RDP_CnC.exe</c> 残留。
-    /// </summary>
-    /// <remarks>
-    /// 官方 <c>install.bat</c> 最后一句就是 <c>start "" RDP_CnC.exe</c>，安装器照做了。
-    /// 隐藏桌面只让窗口不可见，不改变「它被启动了」这件事，也没有开关能拒绝
-    /// （2026-10-26 检查记录 P1）。所以我们只做两件事：如实报告，并记成 residue ——
-    /// 不写进阻塞型记录，否则一个常驻 GUI 会把以后每次解锁/卸载都拦下来。
-    /// </remarks>
-    private static void ReportCnCResidue(RdpTransactionManifest manifest, List<RdpStepRecord> steps)
-    {
-        var running = RdpToolProcessTree.FindByName("RDP_CnC");
-        if (running.Count == 0)
-        {
-            return;
-        }
-
-        var pids = new List<string>();
-        foreach (var (pid, name) in running)
-        {
-            pids.Add($"{name}(pid {pid})");
-            manifest.ToolProcesses.Add(new RdpToolProcessRecord
-            {
-                Pid = pid,
-                Name = name,
-                Role = RdpToolProcessRecord.RoleResidue,
-            });
-        }
-
-        Add(steps, "residue", "界面进程仍在运行", RdpStepOutcome.Warn,
-            $"安装器拉起了 {string.Join("、", pids)}，窗口在隐藏桌面；不影响使用，重启后消失。");
     }
 
     /// <summary>读文本文件；读不出来返回空串。</summary>
@@ -2061,67 +1960,6 @@ public static class RdpUnlockService
     private static int IniSectionCount(string text) =>
         text.Length == 0 ? 0 : text.Split('\n').Count(line => line.TrimStart().StartsWith("[", StringComparison.Ordinal));
 
-    /// <summary>
-    /// 安装器覆盖 INI 之后，如果新的那份反而不覆盖当前构建，而备份覆盖 —— 换回备份。
-    /// </summary>
-    /// <remarks>
-    /// 安装器释放文件时是无条件的：它不管磁盘上那份是不是比自己的新、是不是已经覆盖当前构建。
-    /// 2026-10-26 真机：它把一份 31 KB / 67 个段（全是 10.0.10240.x）的残本盖上来，
-    /// Updated 还写着 2026-10-07，看起来像新的。结果本来能用的机器变成「Support 未覆盖」。
-    /// </remarks>
-    private static void RestoreIniIfInstallMadeItWorse(
-        RdpTransactionManifest manifest,
-        string installDir,
-        string version,
-        List<RdpStepRecord> steps)
-    {
-        if (installDir.Length == 0 || version.Length == 0 || manifest.IniBackup.Length == 0)
-        {
-            return;
-        }
-
-        var iniPath = Path.Combine(installDir, "rdpwrap.ini");
-        var current = ReadText(iniPath);
-
-        if (current.Length == 0 || IniCovers(current, version))
-        {
-            return;
-        }
-
-        var backup = RdpTransactionStore.ReadIniBackup(manifest);
-
-        if (IniCovers(backup, version))
-        {
-            var (ok, message) = RdpTransactionStore.RestoreIni(manifest);
-            Add(steps, "ini-restore", "恢复安装前的 INI",
-                ok ? RdpStepOutcome.Warn : RdpStepOutcome.Fail,
-                ok
-                    ? $"安装器自带的 INI 不含 [{version}] 段，已换回安装前那份（{IniSectionCount(backup)} 个段）"
-                    : "安装器覆盖了 INI，且恢复备份失败：" + message);
-            return;
-        }
-
-        // 本轮备份也是残本（说明上一轮已经被盖过）：去历史事务里找一份还含该段的。
-        var older = RdpTransactionStore.FindIniBackupCovering(version);
-        if (older.Length == 0)
-        {
-            return;
-        }
-
-        try
-        {
-            File.Copy(older, iniPath, overwrite: true);
-            Add(steps, "ini-restore", "恢复历史 INI",
-                RdpStepOutcome.Warn,
-                $"安装器自带的 INI 不含 [{version}] 段，已从历史事务换回一份含该段的 INI。");
-        }
-        catch (Exception ex)
-        {
-            Add(steps, "ini-restore", "恢复历史 INI", RdpStepOutcome.Fail,
-                $"从 {older} 复制到 {iniPath} 失败：{ex.GetType().Name}: {ex.Message}");
-        }
-    }
-
     /// <summary>把备份换回来；成功返回 true。供 <c>-w</c> 分支复用。</summary>
     private static bool RestoreIniIfBetter(RdpTransactionManifest manifest, string version)
     {
@@ -2139,87 +1977,6 @@ public static class RdpUnlockService
         return RdpTransactionStore.RestoreIni(manifest).Ok;
     }
 
-    /// <summary>装完之后清点关键文件，并把缺了哪些说出来。</summary>
-    /// <remarks>
-    /// <para>要清点的原因：上游安装包的文件集不是固定的。<c>RDPW_Installer.exe</c> 只保证
-    /// <c>rdpwrap.dll</c> 与 <c>rdpwrap.ini</c>；<c>RDPWInst.exe</c>（控制台工具）在 v1.8.9.9
-    /// 里没有随包提供，而 CnC 的「Update ini」按钮正是调它 —— 于是用户看到
-    /// 「RDPWInst.exe not found」。</para>
-    /// <para>这不是「下载少了一块」，是上游包装与按钮不匹配。我们能做的是：提前说清缺什么，
-    /// 以及哪些功能因此不可用（在线更新 INI / 用本地工具卸载）。</para>
-    /// </remarks>
-    private static (bool AllCore, string Summary) CheckInstallFiles(string installDir)
-    {
-        if (installDir.Length == 0)
-        {
-            return (false, "拿不到安装目录，无法清点文件。");
-        }
-
-        var core = new[] { "rdpwrap.dll", "rdpwrap.ini" };
-        var optional = new[] { "RDPWInst.exe", "RDP_CnC.exe", "RDPConf.exe" };
-
-        var missingCore = new List<string>();
-        var presentOptional = new List<string>();
-
-        foreach (var name in core)
-        {
-            if (!File.Exists(Path.Combine(installDir, name)))
-            {
-                missingCore.Add(name);
-            }
-        }
-
-        foreach (var name in optional)
-        {
-            if (File.Exists(Path.Combine(installDir, name)))
-            {
-                presentOptional.Add(name);
-            }
-        }
-
-        if (missingCore.Count > 0)
-        {
-            return (false, $"缺少关键文件：{string.Join("、", missingCore)}（目录 {installDir}）。");
-        }
-
-        var text = $"rdpwrap.dll / rdpwrap.ini 就位；同目录还有 {string.Join("、", presentOptional.DefaultIfEmpty("（无其它文件）"))}。";
-
-        if (!presentOptional.Contains("RDPWInst.exe"))
-        {
-            text += "　注意：没有 RDPWInst.exe（上游 Release 安装器不带它），"
-                    + "所以「在线更新 INI」与「用本地工具卸载」都不可用 —— "
-                    + "前者请用「指定 INI」粘贴配置段，后者会自动改用下载的卸载器。";
-        }
-
-        return (true, text);
-    }
-
-    /// <summary>
-    /// 安装目录里的控制台卸载工具（<c>RDPWInst.exe</c>）；没有就返回空串。
-    /// </summary>
-    /// <remarks>
-    /// 与图形卸载器同源、但不带 GUI —— 补偿时用它可以完全避免 CnC 弹窗与随之而来的
-    /// 「0x0000142 无法正常启动」。
-    /// </remarks>
-    private static string FindConsoleUninstaller()
-    {
-        try
-        {
-            var dir = RdpReadOnlyDetector.Detect().InstallDirectory;
-            if (dir.Length == 0)
-            {
-                return "";
-            }
-
-            var path = Path.Combine(dir, "RDPWInst.exe");
-            return File.Exists(path) ? path : "";
-        }
-        catch
-        {
-            return "";
-        }
-    }
-
     private static bool ManifestTouchesServiceDll(RdpTransactionManifest manifest)
     {
         foreach (var delta in manifest.Registry)
@@ -2233,8 +1990,6 @@ public static class RdpUnlockService
         return false;
     }
 
-    private static string Short(string sha) => sha.Length > 12 ? sha.Substring(0, 12) : sha;
-
     /// <summary>
     /// INI 在线更新失败时给出的手工出口。
     /// </summary>
@@ -2247,71 +2002,8 @@ public static class RdpUnlockService
         "；拿到能覆盖本机版本的配置段后点「指定 INI」粘贴即可"
         + (installDir.Length == 0 ? "" : $"（本机 INI 在 {Path.Combine(installDir, "rdpwrap.ini")}）");
 
-    /// <summary>下载失败时附在后面的出口：告诉用户「还可以手动给一个安装包」。</summary>
-    private const string ManualHint =
-        "　如果本机网络拿不到 GitHub 的附件（被代理或安全软件拦截时很常见），"
-        + "可以用浏览器手动下载 RDPW_Installer.exe，再点「指定安装包」选中它，然后重试。";
-
-    /// <summary>
-    /// 下载一个资产。候选地址轮换已在 <see cref="RdpToolDownloader.DownloadAsync"/> 内部完成。
-    /// </summary>
-    /// <remarks>
-    /// 每个候选都独立下载、独立校验，任一通过即返回；官方直连是最后一个候选。
-    /// 因此这里不再额外重试一次 —— 那会把所有候选再跑一遍，只会拖长等待。
-    /// 失败时在步骤里留一条 Warn，把各候选的原因原样带出来。
-    /// </remarks>
-    private static async Task<(RdpDownloadedTool? Tool, string Error)> DownloadWithRetryAsync(
-        RdpAsset asset,
-        string releaseTag,
-        long releaseId,
-        UpdateNetworkSettings network,
-        RdpAccelerationSettings acceleration,
-        List<RdpStepRecord> steps,
-        string label,
-        CancellationToken cancellationToken)
-    {
-        var (tool, error) = await RdpToolDownloader
-            .DownloadAsync(asset, releaseTag, releaseId, network,
-                progress: null, cancellationToken, acceleration)
-            .ConfigureAwait(false);
-
-        if (tool is null)
-        {
-            Add(steps, "download-fail", $"{label}下载未成功", RdpStepOutcome.Warn, error);
-        }
-
-        return (tool, error);
-    }
-
     private static void Add(List<RdpStepRecord> steps, string key, string title, RdpStepOutcome outcome, string detail) =>
         steps.Add(new RdpStepRecord { Key = key, Title = title, Outcome = outcome, Detail = detail });
-
-    /// <summary>轮询直到条件成立或超时。装完与否看状态，不看进程退没退。</summary>
-    private static async Task<bool> WaitUntilAsync(Func<bool> predicate, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        var deadline = DateTimeOffset.Now + timeout;
-
-        while (DateTimeOffset.Now < deadline)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (predicate())
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-                // 读失败当作"还没好"，继续等
-            }
-
-            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-        }
-
-        return false;
-    }
 
     private static void Report(IProgress<RdpProgressInfo>? progress, int step, string text) =>
         progress?.Report(new RdpProgressInfo(step, TotalSteps, text));
@@ -2322,7 +2014,8 @@ public static class RdpUnlockService
         string reason,
         RdpUnlockSnapshot? snapshot = null,
         string transactionId = "",
-        bool compensated = false)
+        bool compensated = false,
+        RdpOperationBlocker blocker = RdpOperationBlocker.None)
     {
         var summary = summaryPrefix + reason;
         if (compensated)
@@ -2338,6 +2031,7 @@ public static class RdpUnlockService
             Steps = new List<RdpStepRecord>(steps),
             Final = snapshot,
             TransactionId = transactionId,
+            Blocker = blocker,
         };
     }
 }

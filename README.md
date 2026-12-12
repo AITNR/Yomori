@@ -76,6 +76,8 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 
 远程桌面支持 **mstscax 纹理**、**mstscax 控件内嵌**、**FreeRDP 内嵌**和 **mstsc 独立窗口**。内嵌画面支持键鼠操作。FreeRDP 可在连接与设备支持时使用硬件解码及 AVC444 GPU 直显，并提供可选的跨会话显存直传。内嵌画面帧率可在「设置 → 开发者」开启。
 
+需要启用本机多用户远程桌面时，在设置的「多用户并发远程桌面（RDP）」中选择「一键解锁」。安装版和绿色版自带 RDP Wrapper。缺少当前 Windows 构建的 INI 时，可以同步配置或手工提交。启用和卸载可能重启本机远程桌面服务，请保存工作后从本机操作。移除 Yomori 前，可先在同一页卸载已启用的 RDP Wrapper。
+
 ## 统计、日志和诊断
 
 - **统计**包含近 60 天耗时趋势、近 30 天执行热力图和按日明细。卡片可拖拽排序和调整大小。执行时间线支持缩放与筛查，同一时段的错误会聚合，悬停可查看关联日志和截图。手动停止的任务也会写入执行历史。
@@ -133,7 +135,7 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 
 本项目采用 [GNU General Public License v3.0](LICENSE)。Copyright (c) 2026 YukinoChan。分发程序时须提供对应源码与许可证全文。分发修改版时须按 GPL-3.0 发布并提供对应源码。
 
-发布包包含 FFmpeg、FreeRDP、WinPR、OpenSSL、zlib、cJSON、.NET 与 Windows App SDK 等组件。完整版权声明与许可证见安装目录或发布包中的 `THIRD-PARTY-NOTICES.txt`，也可通过「设置 → 关于 → 开源许可」查看。[第三方组件清单](winui3/third_party/components.json)
+发布包包含 FFmpeg、FreeRDP、WinPR、RDP Wrapper、OpenSSL、zlib、cJSON、.NET 与 Windows App SDK 等组件。完整版权声明与许可证见安装目录或发布包中的 `THIRD-PARTY-NOTICES.txt`，也可通过「设置 → 关于 → 开源许可」查看。[第三方组件清单](winui3/third_party/components.json)
 
 ---
 

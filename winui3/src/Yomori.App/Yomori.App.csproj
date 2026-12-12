@@ -62,11 +62,18 @@
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 第三方组件清单（「设置 → 关于 → 开源许可」的数据源）。
-       ⚠️ 这份 JSON 是**单一数据源**：打包脚本 tools/gen_third_party_notices.py 读同一个文件
-          生成 THIRD-PARTY-NOTICES.txt。改依赖只改它，别在 C# 或脚本里另抄一份清单。
-       ⚠️ LogicalName 被 Services/ThirdPartyNotices.cs 硬引用（ResourceName 常量），
-          改名必须两边一起改，否则界面会静默显示"清单读取失败"。 -->
+  <!-- 构建工作流先验证此组件清单。运行时以程序集内的摘要校验部署源。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="$(RdpWrapperPackageDir)/manifest.json"
+                      Condition="'$(RdpWrapperPackageDir)' != ''"
+                      LogicalName="Yomori.RdpWrapper.manifest.json" />
+    <Content Include="$(RdpWrapperPackageDir)/rdpwrap.dll;$(RdpWrapperPackageDir)/rdpwrap.ini;$(RdpWrapperPackageDir)/LICENSE.txt;$(RdpWrapperPackageDir)/manifest.json"
+             Condition="'$(RdpWrapperPackageDir)' != ''"
+             Link="rdp-wrapper/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- 与打包脚本共用第三方许可清单。LogicalName 由 Services/ThirdPartyNotices.cs 引用。 -->
   <ItemGroup>
     <EmbeddedResource Include="..\..\third_party\components.json"
                       Link="ThirdParty\components.json"

@@ -46,10 +46,23 @@ public static class RdpServiceControl
     /// <summary>查当前状态。<c>Error</c> 非空时 <c>State</c> 为 Unknown。</summary>
     public static (RdpServiceState State, uint Raw, string Error) Query(string serviceName)
     {
+        var (state, raw, _, error) = QueryStatus(serviceName);
+        return (state, raw, error);
+    }
+
+    internal static (uint ProcessId, string Error) QueryProcess(string serviceName)
+    {
+        var (state, _, processId, error) = QueryStatus(serviceName);
+        return state == RdpServiceState.Running && processId != 0 ? (processId, "")
+            : (0, error.Length > 0 ? error : $"{serviceName} 没有运行中的服务进程。");
+    }
+
+    private static (RdpServiceState State, uint Raw, uint ProcessId, string Error) QueryStatus(string serviceName)
+    {
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
-            return (RdpServiceState.Unknown, 0, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
+            return (RdpServiceState.Unknown, 0, 0, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
         }
 
         try
@@ -57,7 +70,7 @@ public static class RdpServiceControl
             var service = Native.OpenServiceW(scm, serviceName, Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
             {
-                return (RdpServiceState.Unknown, 0, $"OpenService 失败：Win32 {Marshal.GetLastWin32Error()}");
+                return (RdpServiceState.Unknown, 0, 0, $"OpenService 失败：Win32 {Marshal.GetLastWin32Error()}");
             }
 
             try
@@ -69,10 +82,10 @@ public static class RdpServiceControl
                         (uint)Marshal.SizeOf<Native.SERVICE_STATUS_PROCESS>(),
                         out _))
                 {
-                    return (RdpServiceState.Unknown, 0, $"QueryServiceStatusEx 失败：Win32 {Marshal.GetLastWin32Error()}");
+                    return (RdpServiceState.Unknown, 0, 0, $"QueryServiceStatusEx 失败：Win32 {Marshal.GetLastWin32Error()}");
                 }
 
-                return (RdpReadOnlyDetector.MapServiceState(status.dwCurrentState), status.dwCurrentState, "");
+                return (RdpReadOnlyDetector.MapServiceState(status.dwCurrentState), status.dwCurrentState, status.dwProcessId, "");
             }
             finally
             {
@@ -373,7 +386,7 @@ public static class RdpServiceControl
     /// <b>work 根本没有执行</b>。调用方必须把它当失败，不能因为 WorkError 为 null 就当成写成功了。</para>
     /// </remarks>
     public static (RdpServiceRestartResult Result, Exception? WorkError, bool WorkInvoked) RestartWithWork(
-        string serviceName, Action work, TimeSpan? wait = null)
+        string serviceName, Action work, TimeSpan? wait = null, bool startAfter = true)
     {
         Exception? workError = null;
         var workInvoked = false;
@@ -388,13 +401,13 @@ public static class RdpServiceControl
             {
                 workError = ex;
             }
-        }, wait);
+        }, wait, startAfter);
 
         return (result, workError, workInvoked);
     }
 
     private static RdpServiceRestartResult RestartCore(
-        string serviceName, Action? between, TimeSpan? wait)
+        string serviceName, Action? between, TimeSpan? wait, bool startAfter = true)
     {
         var touched = new List<string>();
         var notes = new List<string>();
@@ -447,6 +460,11 @@ public static class RdpServiceControl
         // 宿主已停、依赖服务也已停：此刻 rdpwrap.dll 不再持有 rdpwrap.ini 的句柄，
         // 是覆写它的唯一安全窗口。异常由 RestartWithWork 吞下，保证下面一定会把服务拉回来。
         between?.Invoke();
+
+        if (!startAfter)
+        {
+            return new RdpServiceRestartResult(true, dependentError.Length == 0, string.Join("；", notes), touched);
+        }
 
         var (startOk, startMessage) = Start(serviceName, wait);
         notes.Add(startMessage);

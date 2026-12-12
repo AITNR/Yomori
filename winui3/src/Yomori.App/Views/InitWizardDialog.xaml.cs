@@ -98,7 +98,6 @@ public sealed partial class InitWizardDialog : ContentDialog
         _controller.StatusChanged += text => StatusText.Text = text;
         _controller.ProgressChanged += (step, total, text) =>
             ProgressText.Text = $"第 {step}/{total} 步 —— {text}";
-        _controller.NodeSelected += text => NodeText.Text = text;
         _controller.Succeeded += _ => ShowDone();
         _controller.NeedIni += snapshot =>
         {
@@ -140,7 +139,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         var index = step switch
         {
             InitWizardPlan.WelcomeId => 0,
-            InitWizardPlan.AntivirusId => 1,
+            InitWizardPlan.RdpConfirmId => 1,
             InitWizardPlan.DetectId => 2,
             InitWizardPlan.IniId => 3,
             InitWizardPlan.DoneId => 4,
@@ -169,7 +168,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         UpdateStepBar(step);
         PageWelcome.Visibility = step == InitWizardPlan.WelcomeId ? Visibility.Visible : Visibility.Collapsed;
-        PageAntivirus.Visibility = step == InitWizardPlan.AntivirusId ? Visibility.Visible : Visibility.Collapsed;
+        PageRdpConfirm.Visibility = step == InitWizardPlan.RdpConfirmId ? Visibility.Visible : Visibility.Collapsed;
         PageDetect.Visibility = step == InitWizardPlan.DetectId ? Visibility.Visible : Visibility.Collapsed;
         PageIni.Visibility = step == InitWizardPlan.IniId ? Visibility.Visible : Visibility.Collapsed;
         PageDone.Visibility = step == InitWizardPlan.DoneId ? Visibility.Visible : Visibility.Collapsed;
@@ -178,7 +177,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         SubtitleText.Text = step switch
         {
             InitWizardPlan.WelcomeId => "第 1 步 · 欢迎",
-            InitWizardPlan.AntivirusId => "第 2 步 · 安全软件",
+            InitWizardPlan.RdpConfirmId => "第 2 步 · 确认变更",
             InitWizardPlan.DetectId => "第 3 步 · 自动初始化",
             InitWizardPlan.IniId => "第 3.5 步 · 补充配置",
             InitWizardPlan.DoneId => "第 4 步 · 完成",
@@ -189,7 +188,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
 
         // 底部按钮：欢迎页「下一步」由勾选状态决定；检测页禁用；完成页「完成」；其余隐藏
-        NextButton.Visibility = step == InitWizardPlan.WelcomeId || step == InitWizardPlan.AntivirusId
+        NextButton.Visibility = step == InitWizardPlan.WelcomeId || step == InitWizardPlan.RdpConfirmId
             ? Visibility.Visible
             : Visibility.Collapsed;
         FinishButton.Visibility = step == InitWizardPlan.DoneId ? Visibility.Visible : Visibility.Collapsed;
@@ -198,9 +197,9 @@ public sealed partial class InitWizardDialog : ContentDialog
         {
             NextButton.IsEnabled = true;
         }
-        else if (step == InitWizardPlan.AntivirusId)
+        else if (step == InitWizardPlan.RdpConfirmId)
         {
-            NextButton.IsEnabled = AntivirusConfirm.IsOn;
+            NextButton.IsEnabled = RdpChangeConfirm.IsOn;
         }
     }
 
@@ -212,7 +211,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     private void ShowFailure(string title, System.Collections.Generic.IReadOnlyList<string> reasons)
     {
         PageWelcome.Visibility = Visibility.Collapsed;
-        PageAntivirus.Visibility = Visibility.Collapsed;
+        PageRdpConfirm.Visibility = Visibility.Collapsed;
         PageDetect.Visibility = Visibility.Collapsed;
         PageIni.Visibility = Visibility.Collapsed;
         PageDone.Visibility = Visibility.Collapsed;
@@ -240,13 +239,11 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         if (PageWelcome.Visibility == Visibility.Visible)
         {
-            ShowStep(InitWizardPlan.AntivirusId);
+            ShowStep(InitWizardPlan.RdpConfirmId);
         }
-        else if (PageAntivirus.Visibility == Visibility.Visible)
+        else if (PageRdpConfirm.Visibility == Visibility.Visible)
         {
-            // 跳过安全软件页也照常走真实检测（用户确认重看时第三步真跑）
-            ShowStep(InitWizardPlan.DetectId);
-            _ = _controller!.RunAsync(_config!);
+            CloseReplay();
         }
         else if (PageDetect.Visibility == Visibility.Visible)
         {
@@ -262,11 +259,11 @@ public sealed partial class InitWizardDialog : ContentDialog
     }
 
     // ---- 事件 ----
-    private void OnAntivirusToggled(object sender, RoutedEventArgs e)
+    private void OnRdpChangeToggled(object sender, RoutedEventArgs e)
     {
-        if (PageAntivirus.Visibility == Visibility.Visible)
+        if (PageRdpConfirm.Visibility == Visibility.Visible)
         {
-            NextButton.IsEnabled = AntivirusConfirm.IsOn;
+            NextButton.IsEnabled = RdpChangeConfirm.IsOn;
         }
     }
 
@@ -274,13 +271,12 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         if (PageWelcome.Visibility == Visibility.Visible)
         {
-            ShowStep(InitWizardPlan.AntivirusId);
+            ShowStep(InitWizardPlan.RdpConfirmId);
             return;
         }
 
-        if (PageAntivirus.Visibility == Visibility.Visible && AntivirusConfirm.IsOn)
+        if (PageRdpConfirm.Visibility == Visibility.Visible && RdpChangeConfirm.IsOn)
         {
-            // 第二页勾选 = AntivirusConfirmed=true 的人工确认门禁
             ShowStep(InitWizardPlan.DetectId);
             _ = _controller!.RunAsync(_config!);
         }

@@ -161,6 +161,7 @@ jobs:
     timeout-minutes: 60
     env:
       YomoriAdaptationPublicKey: ${{ vars.YOMORI_ADAPTATION_PUBLIC_KEY }}
+      RdpWrapperPackageDir: ${{ github.workspace }}/rdp-wrapper-component
     outputs:
       version: ${{ steps.ver.outputs.version }}
       zip_name: ${{ steps.pack.outputs.zip_name }}
@@ -262,6 +263,17 @@ jobs:
         run: |
           dotnet run --project winui3/tests/NotificationChecks/NotificationChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '通知专项回归失败' }
+
+      - name: 从源码构建随包 RDP Wrapper
+        shell: pwsh
+        run: |
+          cmake -S winui3/third_party/rdpwrap -B rdp-wrapper-build -A x64
+          if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 配置失败' }
+          cmake --build rdp-wrapper-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 构建失败' }
+          python winui3/tools/package_rdp_wrapper.py `
+            rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
+          if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
       - name: 编译（Release / x64）
         shell: pwsh

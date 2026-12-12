@@ -15,14 +15,14 @@ public static class InitWizardPlan
 {
     // ---- 步骤 id（顺序即 §1 状态机的顺序）----
     public const string WelcomeId = "welcome";
-    public const string AntivirusId = "antivirus";
+    public const string RdpConfirmId = "rdp-confirm";
     public const string DetectId = "detect";
     public const string IniId = "ini";
     public const string DoneId = "done";
 
     public static readonly IReadOnlyList<string> StepIds = new[]
     {
-        WelcomeId, AntivirusId, DetectId, IniId, DoneId,
+        WelcomeId, RdpConfirmId, DetectId, IniId, DoneId,
     };
 
     // ---- 重试参数（用户确认：首次 + 3 次重试 = 最多 4 次解锁）----
@@ -40,13 +40,13 @@ public static class InitWizardPlan
     public const string WelcomeBody =
         "Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。";
 
-    public const string AntivirusTitle = "先处理杀毒软件";
-    public const string AntivirusNotice =
-        "在进入下一步之前，请关闭 Windows 安全中心或其他杀毒软件的实时防护；如果弹出拦截通知，请选择放行。";
-    public const string AntivirusSwitchText = "我已关闭或已设置为放行杀毒软件";
-    public const string AntivirusSwitchHelp =
-        "不勾选就不能进入下一步：解锁需要下载组件并修改系统服务，被拦截会直接失败。";
-    public const string AntivirusNextText = "下一步";
+    public const string RdpConfirmTitle = "确认本机远程桌面更改";
+    public const string RdpConfirmNotice =
+        "启用随包组件可能修改本机远程桌面配置并重启服务，当前远程会话可能断开。";
+    public const string RdpConfirmSwitchText = "我同意在本机启用远程桌面组件";
+    public const string RdpConfirmSwitchHelp =
+        "只有缺少当前 Windows 构建的配置时才联网同步 INI。";
+    public const string RdpConfirmNextText = "下一步";
 
     public const string DetectTitle = "正在初始化";
 
@@ -67,6 +67,4 @@ public static class InitWizardPlan
     public const string RetryInitText = "重试初始化";
     public const string CloseHint =
         "关闭窗口将退出程序，下次启动会重新初始化。";
-    public const string AllNodesUnreachable =
-        "所有线路都不可达，将使用官方直连继续；如果下载失败，请检查网络或代理设置。";
 }

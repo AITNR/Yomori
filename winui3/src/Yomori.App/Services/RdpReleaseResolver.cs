@@ -22,8 +22,7 @@ namespace Yomori.Services;
 /// 正好等于「最新正式版」；草稿与预发布在接口层已经排除了。</para>
 /// <para>为什么不用官方的 <c>releases</c> 列表自己排序：那就要处理版本号比较、tag 命名漂移、
 /// 预发布混入三种情况，每一种都能把用户送到测试版上。能少一层判断就少一层。</para>
-/// <para>⚠️ 只在「用户已经人工确认关闭安全软件」之后调用（计划书 3.2：确认前不预取组件、
-/// 连 metadata 都不查）。这个约束由 <see cref="RdpUnlockService"/> 把守。</para>
+/// <para>用于用户已确认需要下载卸载工具的旧版部署。</para>
 /// </remarks>
 public static class RdpReleaseResolver
 {

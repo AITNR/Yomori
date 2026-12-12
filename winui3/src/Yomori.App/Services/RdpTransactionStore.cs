@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -148,7 +149,21 @@ public static class RdpTransactionStore
         try
         {
             var json = File.ReadAllText(path);
-            return JsonSerializer.Deserialize<RdpTransactionManifest>(json, JsonOptions);
+            var manifest = JsonSerializer.Deserialize<RdpTransactionManifest>(json, JsonOptions);
+            if (manifest is null || !string.Equals(manifest.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (manifest.BundledServiceDllBefore is not null
+                && (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)
+                    || File.GetAttributes(DirectoryFor(id)).HasFlag(FileAttributes.ReparsePoint)
+                    || !DirectoryIsRestricted(DirectoryFor(id))))
+            {
+                return null;
+            }
+
+            return manifest;
         }
         catch
         {
@@ -251,8 +266,11 @@ public static class RdpTransactionStore
     /// </returns>
     public static (bool Blocked, string Message) ResolveStale(RdpUnlockSnapshot current)
     {
-        var incomplete = RdpTransactionStore.ListIncomplete();
-        if (incomplete.Count == 0)
+        var incomplete = RdpTransactionStore.ListIncomplete()
+            .Concat(List().Where(info => info.Status == RdpTransactionStatus.CompensationFailed
+                && Load(info.Id)?.BundledServiceDllBefore is not null))
+            .ToArray();
+        if (incomplete.Length == 0)
         {
             return (false, "");
         }
@@ -277,6 +295,22 @@ public static class RdpTransactionStore
             {
                 // 账本读不出来也要放行：拦住用户对他没有任何帮助，而快照文件本身还在
                 notes.Add($"事务 {info.Id} 的账本读不出来（文件损坏），已忽略；快照仍在 {RootDir} 下。");
+                continue;
+            }
+
+            if (manifest.BundledServiceDllBefore is not null)
+            {
+                var restored = manifest.Kind == RdpTransactionKind.BundledIniUpdate
+                    ? RdpBundledWrapper.RestoreIni(manifest)
+                    : RdpBundledWrapper.Restore(manifest);
+                AppendStep(manifest, "恢复中断的随包组件事务：" + restored.Message);
+                if (!restored.Ok)
+                {
+                    return (true, $"事务 {info.Id} 仍需恢复：{restored.Message}");
+                }
+
+                Finish(manifest, RdpTransactionStatus.Compensated, restored.Message);
+                notes.Add($"{info.Id}：{restored.Message}");
                 continue;
             }
 

@@ -11,8 +11,7 @@ using Yomori.Services;
 namespace Yomori.Views;
 
 /// <summary>
-/// 首次启动初始化向导的编排器：精简检测 → 四项检测 → 自动测速 + 解锁（首次 + 3 重试）
-/// → 仅第四项未过时写 INI。状态通过事件抛给 <see cref="InitWizardDialog"/>，控制器不碰任何控件。
+/// 首次启动初始化向导的编排器。检查系统与随包组件，缺少匹配配置时进入 INI 补充页。
 /// </summary>
 /// <remarks>
 /// <para>🔑 线程纪律：所有探测 / 下载 / 解锁都在 <c>Task.Run</c> 里起步（解锁含注册表写入与
@@ -40,25 +39,22 @@ internal sealed class InitWizardController
     /// <summary>进度更新：当前步 / 总步 / 描述。</summary>
     public event Action<int, int, string>? ProgressChanged;
 
-    /// <summary>选中线路更新。</summary>
-    public event Action<string>? NodeSelected;
-
     /// <summary>解锁成功，进入完成页。</summary>
     public event Action<RdpUnlockSnapshot>? Succeeded;
 
-    /// <summary>需要用户粘贴 INI（仅第四项未过），带当前快照。</summary>
+    /// <summary>当前构建缺少 INI 配置，带当前快照。</summary>
     public event Action<RdpUnlockSnapshot>? NeedIni;
 
     /// <summary>精简系统 / 重试耗尽 / 不可恢复失败，带原因列表。</summary>
     public event Action<string, IReadOnlyList<string>>? Failed;
 
-    /// <summary>INI 写入后仍只有第四项没过：留在 3.5 步，带错误原因。</summary>
+    /// <summary>提交的 INI 未通过校验或服务回读，返回原因。</summary>
     public event Action<string>? IniRejected;
 
     /// <summary>取消（窗口关闭）。</summary>
     public void Cancel() => _cts?.Cancel();
 
-    /// <summary>跑完整初始化链：精简检测 → 四项检测 → 测速 → 解锁（最多 4 次）。</summary>
+    /// <summary>完成本机预检并按需启用随包组件。</summary>
     public async Task RunAsync(AppConfig config)
     {
         _cts = new CancellationTokenSource();
@@ -98,31 +94,16 @@ internal sealed class InitWizardController
 
                 if (attempt == 1)
                 {
-                    ReportStatus("正在选择下载线路…");
+                    ReportStatus("正在检查本机 RDP 配置…");
                 }
                 else
                 {
                     ReportStatus(InitWizardPlan.RetryingPrefix + (attempt - 1) + InitWizardPlan.RetryingSuffix);
                 }
 
-                // 每轮都重新测速（线路会抖动）；全部不可达时直连兜底，不阻塞
-                var nodes = RdpAccelerationProbe.Nodes(_config.RdpAccelerationPrefix);
-                var ranked = await Task.Run(
-                    () => RdpAccelerationProbe.ProbeAsync(nodes, network, cancellationToken: token), token);
-                var best = ranked.FirstOrDefault(r => r.Ok);
-                var acceleration = best.Name is null
-                    ? RdpAccelerationSettings.Disabled
-                    : RdpAccelerationProbe.ToSettings(best);
-                Fire(() => NodeSelected?.Invoke(
-                    best.Name is null
-                        ? InitWizardPlan.AllNodesUnreachable
-                        : $"已选线路：{best.Name} —— {best.Display}"));
-
                 var request = new RdpUnlockRequest
                 {
-                    AntivirusConfirmed = true,   // 第二页勾选确认
-                    Acceleration = acceleration,
-                    // ManualIniText 留空 —— 第四项单独走 3.5 步
+                    Acceleration = RdpAccelerationSettings.Disabled,
                 };
 
                 var progress = new DispatcherProgress<RdpProgressInfo>(_queue, info =>
@@ -138,7 +119,7 @@ internal sealed class InitWizardController
                 }
 
                 // 仅第四项未过 → 交给 3.5 步
-                if (FirstThreePass(snapshot))
+                if (FirstThreePass(snapshot) || result.Steps.Any(step => step.Key == "ini-required"))
                 {
                     Fire(() => NeedIni?.Invoke(snapshot));
                     return;
@@ -184,15 +165,17 @@ internal sealed class InitWizardController
             ReportStatus("正在写入 INI 配置…");
             var progress = new DispatcherProgress<RdpProgressInfo>(_queue, info =>
                 ProgressChanged?.Invoke(info.Step, info.Total, info.Text));
-            var result = await Task.Run(
-                () => RdpUnlockService.ApplyManualIniAsync(text, progress, token), token);
+            var result = await Task.Run(() => snapshot.WrapperState == RdpWrapperState.NotInstalled
+                ? RdpUnlockService.UnlockAsync(new RdpUnlockRequest { ManualIniText = text },
+                    UpdateNetworkSettings.FromConfig(_config), progress, token)
+                : RdpUnlockService.ApplyManualIniAsync(text, progress, token), token);
             var final = result.Final ?? await Task.Run(() => RdpReadOnlyDetector.Detect(), token);
 
             if (final.AllPass)
             {
                 Fire(() => Succeeded?.Invoke(final));
             }
-            else if (FirstThreePass(final))
+            else if (FirstThreePass(final) || snapshot.WrapperState == RdpWrapperState.NotInstalled)
             {
                 // 版本对上了但仍没覆盖 —— 留在 3.5 步让用户改文本重试
                 Fire(() => IniRejected?.Invoke(
@@ -238,6 +221,7 @@ internal sealed class InitWizardController
             var key = step.Key ?? "";
             if (key.StartsWith("lock", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("precheck", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("bundled-install", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("elevat", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("backup", StringComparison.OrdinalIgnoreCase))
             {

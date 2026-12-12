@@ -657,7 +657,7 @@
                                 </Grid>
 
                                 <InfoBar x:Name="RdpUnlockConfirmBar" Severity="Warning" IsClosable="True" IsOpen="False" CornerRadius="10"
-                                         Title="确认解锁 RDP" Message="将安装组件并修改本机服务配置，操作不可自动回退。">
+                                         Title="确认解锁 RDP" Message="将启用随包组件并修改本机服务配置，远程会话可能断开。">
                                     <InfoBar.ActionButton>
                                         <Button Content="确认授权" Click="OnRdpUnlock"
                                                 IsEnabled="{Binding ElementName=RdpUnlockButton, Path=IsEnabled}" />
@@ -700,7 +700,6 @@
 
                                 <Expander Header="手动安装兜底选项" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button x:Name="RdpPickInstallerButton" Content="指定本地安装包" Click="OnRdpPickInstaller" />
                                         <Button x:Name="RdpPickIniButton" Content="粘贴补丁 INI" Click="OnRdpPickIni" />
                                         <Button Content="排查教程" Click="OnRdpTutorial" />
                                     </StackPanel>

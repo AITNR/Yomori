@@ -106,21 +106,21 @@
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="Yomori 只负责把已有脚本按预设顺序稳定地跑完，不提供任何游戏内自动化逻辑。"
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                    <TextBlock Text="首次启动会自动完成一次初始化：检查远程桌面环境，必要时自动下载组件并解锁，让通道连接一步到位。"
+                    <TextBlock Text="初始化会检查远程桌面环境，并在你确认后按需启用随包 RDP Wrapper。"
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                 </StackPanel>
 
-                <!-- ===== 步骤 2：杀软提醒 ===== -->
-                <StackPanel x:Name="PageAntivirus" Spacing="14" Visibility="Collapsed">
-                    <TextBlock Text="先处理杀毒软件"
+                <!-- ===== 步骤 2：确认远程桌面变更 ===== -->
+                <StackPanel x:Name="PageRdpConfirm" Spacing="14" Visibility="Collapsed">
+                    <TextBlock Text="确认本机远程桌面更改"
                                Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock Text="在进入下一步之前，请关闭 Windows 安全中心或其他杀毒软件的实时防护；如果弹出拦截通知，请选择放行。"
+                    <TextBlock Text="启用随包组件可能修改本机远程桌面配置并重启服务，当前远程会话可能断开。"
                                TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                    <ToggleSwitch x:Name="AntivirusConfirm"
-                                  Header="我已关闭或已设置为放行杀毒软件"
+                    <ToggleSwitch x:Name="RdpChangeConfirm"
+                                  Header="我同意在本机启用远程桌面组件"
                                   IsOn="False"
-                                  Toggled="OnAntivirusToggled" />
-                    <TextBlock Text="不勾选就不能进入下一步：解锁需要下载组件并修改系统服务，被拦截会直接失败。"
+                                  Toggled="OnRdpChangeToggled" />
+                    <TextBlock Text="只有缺少当前 Windows 构建的配置时才联网同步 INI。"
                                TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>
 
@@ -133,8 +133,6 @@
                         <TextBlock x:Name="StatusText" Text="正在检测系统 RDP 组件…"
                                    TextWrapping="Wrap" VerticalAlignment="Center" />
                     </StackPanel>
-                    <TextBlock x:Name="NodeText" Text=""
-                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                     <TextBlock x:Name="ProgressText" Text=""
                                TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>

@@ -321,6 +321,12 @@ def _verify(
     # 第三方组件与许可声明。FreeRDP / WinPR / OpenSSL 都是 Apache-2.0，§4 要求分发时
     # 随附许可证副本 —— 这个文件缺了就是不合规的包，按硬性缺失处理（与"跑不起来"同级）。
     need("THIRD-PARTY-NOTICES.txt", "第三方组件与许可声明（Apache-2.0 要求随包分发）")
+    from package_rdp_wrapper import verify_package as verify_rdp_wrapper_package
+
+    try:
+        verify_rdp_wrapper_package(app_dir / "rdp-wrapper")
+    except (OSError, ValueError) as exc:
+        problems.append(f"随包 RDP Wrapper 组件校验失败：{exc}")
     # 本程序自己的许可证：GPL-3.0 §1 要求「随目标代码分发本许可证副本」。
     # 与上面那份同为硬性缺失 —— 少了它，这个包在合规上与"跑不起来"同级。
     need("LICENSE.txt", "本程序许可证全文（GPL-3.0 要求随包分发）")

@@ -148,6 +148,7 @@ public enum RdpTransactionKind
     Unlock = 0,
     Uninstall = 1,
     RegistryRestore = 2,
+    BundledIniUpdate = 3,
 }
 
 /// <summary>
@@ -226,6 +227,21 @@ public sealed class RdpTransactionManifest
     /// <summary>本次事务是否由 Yomori 自己装上了 Wrapper（决定失败时能不能做卸载补偿）。</summary>
     [JsonPropertyName("installed_by_us")]
     public bool InstalledByUs { get; set; }
+
+    [JsonPropertyName("bundled_service_dll_before")]
+    public RdpRegistryValueState? BundledServiceDllBefore { get; set; }
+
+    [JsonPropertyName("bundled_dll_sha256")]
+    public string BundledDllSha256 { get; set; } = "";
+
+    [JsonPropertyName("bundled_service_was_running")]
+    public bool BundledServiceWasRunning { get; set; }
+
+    [JsonPropertyName("bundled_installation_id")]
+    public string BundledInstallationId { get; set; } = "";
+
+    [JsonPropertyName("bundled_ini_after_sha256")]
+    public string BundledIniAfterSha256 { get; set; } = "";
 
     [JsonPropertyName("registry")]
     public List<RdpRegistryDelta> Registry { get; set; } = new();
@@ -333,6 +349,7 @@ public sealed class RdpTransactionInfo
         RdpTransactionKind.Unlock => "解锁",
         RdpTransactionKind.Uninstall => "卸载",
         RdpTransactionKind.RegistryRestore => "还原注册表",
+        RdpTransactionKind.BundledIniUpdate => "更新随包组件 INI",
         _ => "未知",
     };
 

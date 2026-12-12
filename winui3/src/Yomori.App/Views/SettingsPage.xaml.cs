@@ -33,7 +33,6 @@ public sealed partial class SettingsPage : Page
     private RdpUnlockSnapshot? _rdpSnapshot;
 
     /// <summary>用户手动指定的安装包路径；空串表示按官方发布下载。</summary>
-    private string _rdpManualInstaller = "";
 
     /// <summary>
     /// 用户在「指定 INI」里粘贴的补丁段文本。点「写入 INI」时已就地合并落盘；
@@ -2439,7 +2438,6 @@ public sealed partial class SettingsPage : Page
         RdpRestoreRegistryButton.IsEnabled = !busy && hasBaseline;
         RdpBackupButton.IsEnabled = !busy && hasAnyTransaction;
         RdpDiagnoseButton.IsEnabled = !busy && _rdpSnapshot is not null;
-        RdpPickInstallerButton.IsEnabled = !busy;
         RdpPickIniButton.IsEnabled = !busy;
 
         // 令牌按钮不跟着 RDP 忙闲走：令牌区已挪进「开发者」卡，和解锁流程没有关系。
@@ -2548,44 +2546,15 @@ public sealed partial class SettingsPage : Page
         }
 
         _rdpManualIniText = text;
+        if (_rdpSnapshot?.WrapperState == RdpWrapperState.NotInstalled)
+        {
+            SetRdpAction("已准备 INI 配置，点击「一键解锁」后应用。");
+            return;
+        }
 
         // 只有「段名与本机版本一致」时服务层才重启 TermService；重启会断开当前远控会话。
         await RunRdpOperationAsync("写入 INI 配置",
             (progress, token) => RdpUnlockService.ApplyManualIniAsync(text, progress, token));
-    }
-
-    /// <summary>
-    /// 指定本地安装包：GitHub 附件在国内网络常被拦成网页，这时让用户自己下一个交给程序。
-    /// </summary>
-    /// <remarks>
-    /// 选完不立刻安装 —— 装系统组件是重动作，要用户在确认窗口里看到「会用什么、从哪来」。
-    /// 所以这里只记路径并把状态写到操作行，下次点「解锁 RDP」才用它。
-    /// </remarks>
-    private async void OnRdpPickInstaller(object sender, RoutedEventArgs e)
-    {
-        if (_rdpBusy || _rdpDetecting)
-        {
-            return;
-        }
-
-        var path = await DialogHelper.PickOpenFileAsync(("可执行文件", ".exe"));
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        var pe = RdpToolDownloader.InspectPe(path);
-        if (!pe.IsPe)
-        {
-            // 用户选错文件是常事（选成网页另存的 .exe、选成压缩包），必须当场说清楚
-            _rdpManualInstaller = "";
-            SetRdpAction($"这个文件用不了：{Path.GetFileName(path)} {pe.ProblemText}");
-            return;
-        }
-
-        _rdpManualInstaller = path;
-        SetRdpAction($"已指定安装包：{Path.GetFileName(path)}（{new FileInfo(path).Length} 字节，架构 {pe.MachineName}）。"
-                     + "下次点「解锁 RDP」将直接使用它，不再下载。");
     }
 
     /// <summary>
@@ -2804,34 +2773,21 @@ public sealed partial class SettingsPage : Page
 
         // 对话框必须在界面线程上创建（见 RunOnUiAsync 的说明），而这里已经在 await 之后
         var queue = DispatcherQueue;
-        var needDownload = _rdpSnapshot?.WrapperState != RdpWrapperState.Installed;
+        var firstInstall = _rdpSnapshot?.WrapperState == RdpWrapperState.NotInstalled;
 
-        if (!await RunOnUiAsync(queue, () => ConfirmUnlockRiskAsync(needDownload)))
+        if (!await RunOnUiAsync(queue, () => ConfirmUnlockRiskAsync(firstInstall)))
         {
             return;
-        }
-
-        // ---- 2. 下载前的人肉确认（计划书 3.2）----
-        var antivirusConfirmed = false;
-        if (needDownload)
-        {
-            if (!await RunOnUiAsync(queue, ConfirmAntivirusAsync))
-            {
-                SetRdpAction("已取消：没有下载任何东西，也没有改动系统。");
-                return;
-            }
-
-            antivirusConfirmed = true;
         }
 
         var network = UpdateNetworkSettings.FromConfig(VM.Config);
         var savedPrefix = VM.Config.RdpAccelerationPrefix;
 
-        // ---- 3. 选择下载节点：两个确认弹窗都过完才弹 ----
         RdpAccelerationSettings acceleration;
-        if (!needDownload && _rdpSnapshot?.IniState == RdpSupportState.FullySupported)
+        if (firstInstall || _rdpSnapshot is not { WrapperState: RdpWrapperState.Installed }
+            || RdpBundledWrapper.IsManagedPath(_rdpSnapshot.ServiceDllPath)
+            || _rdpSnapshot.IniState == RdpSupportState.FullySupported)
         {
-            // 本轮既不需要下载组件、INI 也已覆盖当前版本：不打扰用户
             acceleration = RdpAccelerationSettings.Disabled;
         }
         else
@@ -2871,8 +2827,6 @@ public sealed partial class SettingsPage : Page
 
         var request = new RdpUnlockRequest
         {
-            AntivirusConfirmed = antivirusConfirmed,
-            ManualInstallerPath = _rdpManualInstaller,
             ManualIniText = _rdpManualIniText,
             Acceleration = acceleration,
         };
@@ -2968,23 +2922,23 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        var antivirusConfirmed = false;
+        var allowDownload = false;
         if (!hasLocalTool)
         {
-            if (!await RunOnUiAsync(DispatcherQueue, ConfirmAntivirusAsync))
+            if (!await RunOnUiAsync(DispatcherQueue, ConfirmLegacyUninstallerDownloadAsync))
             {
                 SetRdpAction("已取消：没有下载任何东西，也没有改动系统。");
                 return;
             }
 
-            antivirusConfirmed = true;
+            allowDownload = true;
         }
 
         // 卸载不弹测速界面：沿用已保存的自定义节点，其余交给内置候选轮换兜底。
         // 同样走 network 里的代理设置。
         var request = new RdpUninstallRequest
         {
-            AntivirusConfirmed = antivirusConfirmed,
+            AllowDownload = allowDownload,
             Acceleration = new RdpAccelerationSettings(true, VM.Config.RdpAccelerationPrefix),
         };
         var network = UpdateNetworkSettings.FromConfig(VM.Config);
@@ -3096,29 +3050,20 @@ public sealed partial class SettingsPage : Page
         await RefreshRdpSectionAsync(announce: false);
     }
 
-    private async Task<bool> ConfirmUnlockRiskAsync(bool needDownload)
+    private async Task<bool> ConfirmUnlockRiskAsync(bool firstInstall)
     {
         var scope = new System.Text.StringBuilder();
-        scope.AppendLine("这个操作会修改本机系统：");
-        scope.AppendLine("1. " + (needDownload ? "下载并安装第三方 RDP Wrapper 解锁组件" : "复用本机已有的解锁组件（不重装）"));
-        scope.AppendLine("2. 修改注册表：HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server 的 fDenyTSConnections 改为 0");
-        scope.AppendLine("3. 修改注册表：fSingleSessionPerUser 改为 1（本机键；若策略键里已有该值也一并改为 1）");
-        scope.AppendLine("   这一项让同一账户只保留一条会话 —— 不设它，每连一次就会多一条「已断开」的历史会话。");
-        scope.AppendLine("4. 更新本机 rdpwrap.ini（需要联网；下载会走设置里配的更新代理）");
-        scope.AppendLine("5. 重启 Remote Desktop Services（TermService）");
+        scope.AppendLine(firstInstall
+            ? "Yomori 会启用随包 RDP Wrapper，并设置本机允许远程桌面连接、每个账户保留一个会话。"
+            : "Yomori 会检查已安装的 RDP Wrapper 和当前 Windows 构建的 INI 配置。");
+        scope.AppendLine("如果缺少适配，会通过设置中的更新代理同步 INI。");
+        scope.AppendLine("应用变更可能重启远程桌面服务并断开现有远程会话。请先保存正在进行的工作。");
         scope.AppendLine();
-        scope.AppendLine("风险：");
-        scope.AppendLine("· 精简版系统上可能无效；");
-        scope.AppendLine("· 重启服务会断开当前所有远程会话，正在跑的任务无法通过注册表备份恢复；");
-        scope.AppendLine("· 卸载不保证能还原成安装前的全部状态。");
-        scope.AppendLine();
-        scope.AppendLine("备份位置：");
-        scope.AppendLine("· " + RdpTransactionStore.RootDir + "\\<事务ID>\\");
-        scope.AppendLine("  内含注册表快照、INI 备份与逐步日志。");
+        scope.AppendLine("操作记录与恢复备份保存在 " + RdpTransactionStore.RootDir + "。");
 
         var dialog = new ContentDialog
         {
-            Title = needDownload ? "解锁 RDP：将下载组件并修改系统" : "解锁 RDP：将修改系统",
+            Title = "确认本机 RDP 解锁",
             Content = new ScrollViewer
             {
                 Content = new TextBlock
@@ -3137,53 +3082,11 @@ public sealed partial class SettingsPage : Page
         return await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary;
     }
 
-    /// <summary>
-    /// 下载前的人肉确认（计划书 3.2）。文案是计划书给定的，不要"优化"掉任何一句 ——
-    /// 其中「不检测、不验证也不修改」「取消后不会开始下载」「请及时重新开启防护」都是承诺。
-    /// </summary>
-    private async Task<bool> ConfirmAntivirusAsync()
-    {
-        var check = new CheckBox
-        {
-            Content = "我已确认关闭所有杀毒软件",
-            Margin = new Thickness(0, 8, 0, 0),
-        };
-
-        var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(new TextBlock
-        {
-            Text = "此操作将从 RDP Wrapper 官方 Releases 下载最新正式版。"
-                   + "请确认已关闭所有杀毒软件（包括系统自带防护及第三方安全软件）后再点击「继续」。"
-                   + "Yomori 不检测、不验证也不修改杀毒软件状态。取消后不会开始下载。"
-                   + "操作完成、失败或取消后，请及时重新开启安全防护。",
-            TextWrapping = TextWrapping.Wrap,
-            FontSize = 13,
-        });
-        panel.Children.Add(new TextBlock
-        {
-            Text = "下载源：" + RdpReleaseResolver.LatestApiUrl,
-            FontSize = 12,
-            Opacity = 0.65,
-            TextWrapping = TextWrapping.Wrap,
-            IsTextSelectionEnabled = true,
-        });
-        panel.Children.Add(check);
-
-        var dialog = new ContentDialog
-        {
-            Title = "下载前确认",
-            Content = panel,
-            PrimaryButtonText = "继续",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            IsPrimaryButtonEnabled = false,
-        };
-
-        check.Checked += (_, __) => dialog.IsPrimaryButtonEnabled = true;
-        check.Unchecked += (_, __) => dialog.IsPrimaryButtonEnabled = false;
-
-        return await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary;
-    }
+    private async Task<bool> ConfirmLegacyUninstallerDownloadAsync() =>
+        await DialogHelper.ShowMessageAsync(
+            "下载旧版 RDP Wrapper 卸载器",
+            "本机没有可用的旧版卸载器。继续后将尝试从上游发布页获取匹配版本。",
+            closeText: "取消", primaryText: "继续") == ContentDialogResult.Primary;
 
     /// <summary>
     /// 跑一次修改操作并渲染结果。
@@ -3300,14 +3203,7 @@ public sealed partial class SettingsPage : Page
             RenderRdpSnapshot(result.Final);
         }
 
-        if (result.NeedsProtectionReminder)
-        {
-            SetRdpAction($"提示：本轮下载前您确认关闭过安全软件，请现在重新开启 —— {DateTime.Now:HH:mm:ss}");
-        }
-        else
-        {
-            SetRdpAction($"{title} 结束：{(result.Success ? "成功" : "未全部成功")} —— {DateTime.Now:HH:mm:ss}");
-        }
+        SetRdpAction($"{title} 结束：{(result.Success ? "成功" : "未全部成功")} —— {DateTime.Now:HH:mm:ss}");
 
         VM.AppendLog($"[RDP 解锁] {title}：{(result.Success ? "完成" : "未全部成功")}");
 

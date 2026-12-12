@@ -198,7 +198,9 @@ def _collect_native(vcpkg_inst: Path, freeze_dir: Path) -> tuple[list[dict], lis
 
     for comp in native:
         src_key = comp.get("copyright_from", comp["key"])
-        if source == "vcpkg":
+        if license_file := comp.get("licenseFile"):
+            path = _COMPONENTS_JSON.parent / license_file
+        elif source == "vcpkg":
             path = share / src_key / "copyright"
         else:
             path = freeze_dir / f"{src_key}.txt"
@@ -220,7 +222,7 @@ def _collect_native(vcpkg_inst: Path, freeze_dir: Path) -> tuple[list[dict], lis
             )
             continue
 
-        comp["version"] = versions.get(comp.get("version_from", comp["key"])) or "（未知）"
+        comp["version"] = comp.get("version") or versions.get(comp.get("version_from", comp["key"])) or "（未知）"
         comp["copyright_text"] = text
 
     return native, problems, source
@@ -258,9 +260,14 @@ def _render(
         out.append(f"   分发文件：{', '.join(comp['files'])}")
         out.append(f"   用途：{comp['purpose']}")
         out.append(f"   项目主页：{comp['homepage']}")
+        if copyright := comp.get("copyright"):
+            out.append(f"   {copyright}")
         out.append("")
         out.append("   " + _SUB[3:])
-        origin = "随程序冻结的副本" if source == "freeze" else "vcpkg 安装目录"
+        if comp.get("licenseFile"):
+            origin = "仓库内的上游许可证"
+        else:
+            origin = "随程序冻结的副本" if source == "freeze" else "vcpkg 安装目录"
         out.append(f"   以下为 {comp['name']} 的许可与版权声明原文（取自{origin}）：")
         out.append("   " + _SUB[3:])
         out.append("")
@@ -408,6 +415,8 @@ def _export_licenses(vcpkg_inst: Path, freeze_dir: Path) -> int:
 
     # 按 vcpkg 的 key 落地（winpr3 复用 freerdp 的正文，不重复写一份）
     for comp in native:
+        if comp.get("licenseFile"):
+            continue
         src_key = comp.get("copyright_from", comp["key"])
         text = comp["copyright_text"] + "\n"
         # 只在文件内容真的变了时才重写，避免制造无意义的 diff

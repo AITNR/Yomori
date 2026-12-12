@@ -10,13 +10,10 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 /// <summary>卸载请求。</summary>
-/// <remarks>
-/// <see cref="AntivirusConfirmed"/> 与解锁同义：只有需要**重新下载**卸载器时才起作用，
-/// 而且是计划书要求的同一个门禁（下载前人工确认，不检测杀软状态）。
-/// </remarks>
 public sealed class RdpUninstallRequest
 {
-    public bool AntivirusConfirmed { get; init; }
+    /// <summary>用户同意从上游获取用于旧版部署的卸载器。</summary>
+    public bool AllowDownload { get; init; }
 
     /// <summary>
     /// 允许使用与当前安装版本不一致的卸载器。默认 false ——
@@ -70,6 +67,10 @@ public static class RdpUninstallService
             // ---- 1. 只读检测：到底有没有东西可卸 ----
             Report(progress, 1, "检查当前安装状态");
             var before = RdpReadOnlyDetector.Detect();
+            if (!before.IsElevated)
+            {
+                return Fail(steps, "卸载需要管理员权限。", "", before);
+            }
 
             // 半截事务：能结案就结案（原因见 RdpUnlockService.ResolveStaleTransactions）
             var stale = RdpTransactionStore.ResolveStale(before);
@@ -80,6 +81,7 @@ public static class RdpUninstallService
 
             if (stale.Message.Length > 0)
             {
+                before = RdpReadOnlyDetector.Detect();
                 steps.Add(new RdpStepRecord
                 {
                     Key = "stale", Title = "收尾上一次未完成的事务",
@@ -136,6 +138,11 @@ public static class RdpUninstallService
                     Steps = steps,
                     Final = before,
                 };
+            }
+
+            if (RdpBundledWrapper.IsManagedPath(before.ServiceDllPath))
+            {
+                return UninstallBundled(before, steps, progress, cancellationToken);
             }
 
             steps.Add(new RdpStepRecord
@@ -367,6 +374,74 @@ public static class RdpUninstallService
     }
 
     /// <summary>卸载后安装目录里还剩下什么（逗号分隔）；目录不存在或已空返回空串。</summary>
+    private static RdpOperationResult UninstallBundled(RdpUnlockSnapshot before, List<RdpStepRecord> steps,
+        IProgress<RdpProgressInfo>? progress, CancellationToken token)
+    {
+        RdpTransactionManifest? transaction = null;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var installation = RdpBundledWrapper.FindInstallation(before.ServiceDllPath);
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall);
+            if (!transaction.BackupAclVerified)
+            {
+                throw new IOException("无法保护卸载事务目录。");
+            }
+
+            if (File.Exists(before.IniPath))
+            {
+                transaction.IniSourcePath = before.IniPath;
+                transaction.IniBackup = RdpTransactionStore.BackupIni(transaction.Id, before.IniPath);
+                if (transaction.IniBackup.Length == 0)
+                {
+                    throw new IOException("备份当前 INI 失败。");
+                }
+            }
+
+            token.ThrowIfCancellationRequested();
+            transaction.BundledInstallationId = installation.Id;
+            transaction.BundledServiceDllBefore = installation.BundledServiceDllBefore;
+            transaction.BundledDllSha256 = installation.BundledDllSha256;
+            transaction.BundledServiceWasRunning = installation.BundledServiceWasRunning;
+            transaction.Registry = installation.Registry;
+            transaction.ServicesTouched = installation.ServicesTouched;
+            transaction.ServiceTouched = true;
+            if (!RdpTransactionStore.TrySaveCritical(transaction, out var ledgerError))
+            {
+                throw new IOException(ledgerError);
+            }
+
+            Report(progress, 3, "还原原有远程桌面服务");
+            var restored = RdpBundledWrapper.Restore(transaction);
+            var final = RdpReadOnlyDetector.Detect();
+            var ok = restored.Ok && final.WrapperState == RdpWrapperState.NotInstalled;
+            RdpTransactionStore.AppendStep(transaction, restored.Message);
+            if (ok)
+            {
+                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Completed);
+            }
+
+            return new RdpOperationResult
+            {
+                Success = ok,
+                Summary = restored.Message,
+                Detail = RdpUnlockDiagnostics.FormatDetail(final),
+                Steps = steps,
+                Final = final,
+                TransactionId = transaction.Id,
+            };
+        }
+        catch (Exception ex)
+        {
+            if (transaction is not null)
+            {
+                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Failed, ex.Message);
+            }
+
+            return Fail(steps, "卸载随包 RDP Wrapper 失败：", ex.Message, before, transaction?.Id ?? "");
+        }
+    }
+
     private static string LeftoverFiles(string installDir)
     {
         try
@@ -480,10 +555,10 @@ public static class RdpUninstallService
         }
 
         // 3) 只能重新下载
-        if (!request.AntivirusConfirmed)
+        if (!request.AllowDownload)
         {
             return new UninstallerLookup(null, false, "",
-                "本机没有可用的卸载器，需要重新下载。下载前请先确认已关闭所有杀毒软件。",
+                "本机没有可用的卸载器，需要重新下载。请确认是否允许下载。",
                 0, recordedTag);
         }
 
@@ -542,6 +617,13 @@ public static class RdpUninstallService
     /// </remarks>
     public static bool HasLocalUninstaller(out string detail)
     {
+        var snapshot = RdpReadOnlyDetector.Detect();
+        if (RdpBundledWrapper.IsManagedPath(snapshot.ServiceDllPath))
+        {
+            detail = "通过本机事务还原 Windows 远程桌面服务";
+            return true;
+        }
+
         foreach (var info in RdpTransactionStore.List())
         {
             if (info.Kind != RdpTransactionKind.Unlock)
@@ -702,7 +784,7 @@ public static class RdpUninstallService
             }
 
             var manifest = RdpTransactionStore.Load(info.Id);
-            if (manifest is { InstalledByUs: true })
+            if (manifest is { InstalledByUs: true, BundledServiceDllBefore: null })
             {
                 return true;
             }

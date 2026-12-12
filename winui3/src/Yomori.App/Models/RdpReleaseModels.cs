@@ -285,43 +285,21 @@ public sealed class RdpStepRecord
 /// <summary>给界面用的进度。</summary>
 public readonly record struct RdpProgressInfo(int Step, int Total, string Text);
 
-/// <summary>
-/// 一次修改操作的请求。
-/// </summary>
-/// <remarks>
-/// <see cref="AntivirusConfirmed"/> 是「人工确认门禁」的唯一凭据：为 false 时
-/// 服务层**不允许**发起任何 metadata 请求或下载（计划书 3.2 最后一条）。
-/// 由界面在用户勾选并点确定之后置 true —— 服务层不检测、不验证杀软状态。
-/// </remarks>
+/// <summary>启用随包组件或更新本机 RDP Wrapper 的请求。</summary>
 public sealed class RdpUnlockRequest
 {
-    public required bool AntivirusConfirmed { get; init; }
-
     /// <summary>
-    /// 用户手动指定的安装包（本机路径）。空串表示按官方发布下载。
-    /// </summary>
-    /// <remarks>
-    /// 存在的理由：GitHub 的 Release 附件在国内网络下经常拿不到完整文件
-    /// （2026-10-26 真机报「不是有效的 PE 文件」，实际是被拦成了网页）。
-    /// 这时让用户用浏览器自己下一个，再指给程序，比反复重试有意义。
-    /// 手动指定的文件仍然要做 PE 校验与哈希记录，只是不能和官方 digest 比对。
-    /// </remarks>
-    public string ManualInstallerPath { get; init; } = "";
-
-    /// <summary>
-    /// 用户直接提交的 <c>rdpwrap.ini</c> 配置文本（补丁段）。空串表示按「自己下载 → RDPWInst -w」的顺序取。
+    /// 用户提交的 <c>rdpwrap.ini</c> 或配置段。空串时按需同步当前构建的配置。
     /// </summary>
     /// <remarks>
     /// <para>2026-11-07 起界面不再让用户选本地 ini 文件，而是粘贴社区在
     /// <c>stascorp/rdpwrap/issues</c> 里针对当前系统版本贴出的补丁段。服务层按段名合并进本机
     /// rdpwrap.ini（见 <see cref="RdpIniMerge"/>），不是整份替换 —— 完整 INI 还有
     /// <c>[Main]</c> / <c>Updated=</c> / <c>[SLInit]</c> / <c>[PatchCodes]</c> 与上千个历史版本段。</para>
-    /// <para>界面点「写入 INI」时已经就地合并落盘；这里再带一次是兜底：解锁流程里的安装器会
-    /// 无条件覆盖 rdpwrap.ini，带着文本就能在覆盖之后重新合并回来。</para>
     /// </remarks>
     public string ManualIniText { get; init; } = "";
 
-    /// <summary>是否在安装后更新 INI（<c>RDPWInst -w</c>）。</summary>
+    /// <summary>是否允许在线获取 INI。手工提交的配置仍可应用。</summary>
     public bool UpdateIni { get; init; } = true;
 
     /// <summary>是否在 INI 更新后显式重启 TermService（计划书 6.2 的既定要求）。</summary>
@@ -337,6 +315,15 @@ public sealed class RdpUnlockRequest
     public RdpAccelerationSettings Acceleration { get; init; } = RdpAccelerationSettings.Disabled;
 }
 
+// 提前结束时可能还没有失败步骤，通过此字段保留可供界面使用的原因。
+internal enum RdpOperationBlocker
+{
+    None,
+    OperationLock,
+    PendingRecovery,
+    RecoveryStorage,
+}
+
 /// <summary>一次修改操作的结果。</summary>
 public sealed class RdpOperationResult
 {
@@ -346,9 +333,7 @@ public sealed class RdpOperationResult
     public IReadOnlyList<RdpStepRecord> Steps { get; init; } = Array.Empty<RdpStepRecord>();
     public RdpUnlockSnapshot? Final { get; init; }
     public string TransactionId { get; init; } = "";
-
-    /// <summary>本轮曾人工确认下载 → 结果里必须提醒重新开启安全防护（不检测是否已开启）。</summary>
-    public bool NeedsProtectionReminder { get; init; }
+    internal RdpOperationBlocker Blocker { get; init; }
 
     public static RdpOperationResult Fail(string summary, IEnumerable<RdpStepRecord>? steps = null, string detail = "") =>
         new()

@@ -8,6 +8,18 @@
 
   "native": [
     {
+      "key": "rdpwrap",
+      "name": "RDP Wrapper Library",
+      "version": "a5c64a4",
+      "license": "Apache License 2.0",
+      "licenseFile": "rdpwrap/LICENSE",
+      "copyright": "Copyright 2014 Stas'M Corp. and contributors",
+      "files": ["rdp-wrapper/rdpwrap.dll", "rdp-wrapper/rdpwrap.ini"],
+      "purpose": "按需启用本机多用户远程桌面",
+      "homepage": "https://github.com/stascorp/rdpwrap",
+      "mustContain": ["Apache License", "Version 2.0"]
+    },
+    {
       "key": "ffmpeg",
       "name": "FFmpeg",
       "license": "GNU Lesser General Public License v2.1 or later",

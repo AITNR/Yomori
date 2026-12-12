@@ -37,9 +37,6 @@ public readonly record struct RdpToolRunResult(int ExitCode, bool TimedOut, stri
 /// </remarks>
 public static class RdpToolRunner
 {
-    /// <summary>安装动作开关（RDPWInst 系工具通用）。</summary>
-    public const string InstallArguments = "-i";
-
     /// <summary>卸载动作开关。</summary>
     public const string UninstallArguments = "-u";
 

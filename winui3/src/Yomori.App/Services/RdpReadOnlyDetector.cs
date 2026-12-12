@@ -1044,7 +1044,7 @@ public static class RdpReadOnlyDetector
 
     private static string WrapperAdvice(RdpWrapperState state, RdpProbeLevel level) => state switch
     {
-        RdpWrapperState.NotInstalled => "本机没有解锁组件。点击「解锁 RDP」可按官方最新正式版安装（需先确认关闭安全软件）。",
+        RdpWrapperState.NotInstalled => "本机没有解锁组件。点击「一键解锁」可启用随 Yomori 分发的组件。",
         RdpWrapperState.ThirdParty => "ServiceDll 被第三方程序接管。Yomori 不会自动覆盖别人的接管，请先确认那是什么。",
         RdpWrapperState.Installed when level == RdpProbeLevel.Warn => "ServiceDll 指向的 rdpwrap.dll 已不存在，服务下次启动会失败；建议重新安装或卸载后还原。",
         RdpWrapperState.Installed => "",
