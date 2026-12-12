@@ -292,6 +292,64 @@ jobs:
           & (Join-Path $outDir 'Yomori.Watchdog.exe') --dump-self-test
           if ($LASTEXITCODE -ne 0) { throw '小型转储现场自测失败' }
 
+      - name: 验证 RDP Wrapper 首次部署目录权限
+        shell: pwsh
+        run: |
+          $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path 'ci-build/Yomori.dll').Path)
+          $wrapper = $assembly.GetType('Yomori.Services.RdpBundledWrapper', $true)
+          $prepare = $wrapper.GetMethod('PrepareDirectory', [Reflection.BindingFlags]'NonPublic, Static')
+          $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('rdp-wrapper-acl-' + [guid]::NewGuid().ToString('N')))).FullName
+          $existing = Join-Path $scratch 'existing'
+          $fresh = Join-Path $scratch 'fresh'
+          $junction = Join-Path $scratch 'junction'
+          $expected = @{
+            'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
+            'S-1-5-32-544' = [Security.AccessControl.FileSystemRights]::FullControl
+            'S-1-5-20' = [Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize'
+          }
+
+          function Assert-DeploymentAcl([string]$path) {
+            $acl = Get-Acl -LiteralPath $path
+            $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or $rules.Count -ne $expected.Count) {
+              throw "部署目录所有者或权限条目不符：$path"
+            }
+            foreach ($rule in $rules) {
+              $sid = $rule.IdentityReference.Value
+              if ($rule.AccessControlType -ne 'Allow' -or !$expected.ContainsKey($sid) -or $rule.FileSystemRights -ne $expected[$sid] -or
+                  $rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' -or
+                  $rule.PropagationFlags -ne 'None' -or $rule.IsInherited) {
+                throw "部署目录 ACL 规则不符：$sid $path"
+              }
+            }
+          }
+
+          try {
+            New-Item -ItemType Directory -Path $existing | Out-Null
+            $acl = Get-Acl -LiteralPath $existing
+            $account = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($account, 'FullControl', 'Allow'))
+            Set-Acl -LiteralPath $existing -AclObject $acl
+            $prepare.Invoke($null, @($existing, $true))
+            Assert-DeploymentAcl $existing
+            $prepare.Invoke($null, @($existing, $true))
+            Assert-DeploymentAcl $existing
+            $prepare.Invoke($null, @($fresh, $false))
+            Assert-DeploymentAcl $fresh
+            New-Item -ItemType Junction -Path $junction -Target $existing | Out-Null
+            try {
+              $prepare.Invoke($null, @($junction, $true))
+              throw '部署目录接受了重解析点'
+            } catch {
+              if ($_.Exception.InnerException -isnot [IO.IOException] -or $_.Exception.InnerException.Message -notlike '*不是普通目录*') { throw }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
+            foreach ($path in @($fresh, $existing, $scratch)) {
+              if (Test-Path -LiteralPath $path) { [IO.Directory]::Delete($path) }
+            }
+          }
+
       - name: 发布（自包含，带 .NET 运行时）
         if: inputs.self_contained
         shell: pwsh

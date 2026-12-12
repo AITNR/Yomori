@@ -85,20 +85,16 @@ internal static class RdpBundledWrapper
         return value;
     }
 
-    internal static void Stage(RdpTransactionManifest transaction, RdpWrapperPackage package, string iniText)
+    internal static string Stage(RdpTransactionManifest transaction, RdpWrapperPackage package, string iniText)
     {
-        PrepareDirectory(Root);
+        PrepareDirectory(Root, allowExisting: true);
         var directory = DirectoryFor(transaction.Id);
-        if (Directory.Exists(directory))
-        {
-            throw new IOException($"部署目录已经存在：{directory}");
-        }
-
-        PrepareDirectory(directory);
+        PrepareDirectory(directory, allowExisting: false);
         var dll = InstalledDll(transaction.Id);
         File.Copy(package.Dll, dll);
         CheckHash(dll, package.DllSha256);
         File.WriteAllText(Path.Combine(directory, IniName), iniText);
+        return dll;
     }
 
     internal static string VerifyInstalledDll(RdpTransactionManifest installation)
@@ -366,19 +362,45 @@ internal static class RdpBundledWrapper
         }
     }
 
-    private static void PrepareDirectory(string path)
+    private static void PrepareDirectory(string path, bool allowExisting)
     {
-        var directory = Directory.CreateDirectory(path);
-        if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || !RdpTransactionStore.TryHardenDirectory(path))
-        {
-            throw new IOException($"无法保护 RDP Wrapper 部署目录：{path}");
-        }
+        var security = new DirectorySecurity();
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        security.SetOwner(administrators);
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
 
-        var security = directory.GetAccessControl();
+        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl,
+            inherit, PropagationFlags.None, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(administrators, FileSystemRights.FullControl,
+            inherit, PropagationFlags.None, AccessControlType.Allow));
         security.AddAccessRule(new FileSystemAccessRule(
             new SecurityIdentifier(WellKnownSidType.NetworkServiceSid, null), FileSystemRights.ReadAndExecute,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        directory.SetAccessControl(security);
+            inherit, PropagationFlags.None, AccessControlType.Allow));
+
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (FileNotFoundException)
+        {
+            security.CreateDirectory(path);
+            return;
+        }
+
+        if (!attributes.HasFlag(FileAttributes.Directory) || attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            throw new IOException($"RDP Wrapper 部署路径不是普通目录：{path}");
+        }
+
+        if (!allowExisting)
+        {
+            throw new IOException($"部署目录已经存在：{path}");
+        }
+
+        new DirectoryInfo(path).SetAccessControl(security);
     }
 
     private static void CleanDirectory(string id, string expected)

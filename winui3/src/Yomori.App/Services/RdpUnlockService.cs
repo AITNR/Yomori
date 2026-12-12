@@ -842,8 +842,7 @@ public static class RdpUnlockService
             SaveBundledTransaction(transaction);
 
             Report(progress, 5, "部署随包组件");
-            RdpBundledWrapper.Stage(transaction, package, ini.Text);
-            var deployed = RdpBundledWrapper.VerifyInstalledDll(transaction);
+            var deployed = RdpBundledWrapper.Stage(transaction, package, ini.Text);
             token.ThrowIfCancellationRequested();
             transaction.ServiceTouched = true;
             if (!RdpTransactionStore.TrySaveCritical(transaction, out var ledgerError))
