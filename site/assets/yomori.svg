@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 126" fill="url(#pearl)">
+  <linearGradient id="pearl" gradientUnits="userSpaceOnUse" x1="52" y1="30" x2="411" y2="216">
+    <stop stop-color="#fff"/><stop offset=".58" stop-color="#f7edff"/><stop offset="1" stop-color="#ccaaff"/>
+  </linearGradient>
+  <path d="M1 8Q-1 4 4 4H27Q30 4 32 8L58 53 84 8Q86 4 89 4H110Q115 4 113 8L71 77V118Q71 122 67 122H48Q44 122 44 118V77Z"/>
+  <path id="ring" fill-rule="evenodd" d="M131 35a45 45 0 1 1 0 90 45 45 0 1 1 0-90m0 23a20 22 0 1 0 0 44 20 22 0 1 0 0-44"/>
+  <path d="M186 42Q186 38 190 38H206Q210 38 210 42V48C216 39 225 35 236 35Q254 35 262 49Q273 35 291 35C312 35 323 48 323 70V118Q323 122 319 122H302Q298 122 298 118V74Q298 58 284 58C274 58 268 65 268 77V118Q268 122 264 122H246Q242 122 242 118V74Q242 58 228 58C218 58 211 65 211 77V118Q211 122 207 122H190Q186 122 186 118Z" transform="translate(20) scale(.876 1)"/>
+  <use href="#ring" x="227"/>
+  <path d="M412 42Q412 38 416 38H432Q436 38 436 42V54Q443 36 456 36V62C446 62 437 70 437 86V118Q437 122 433 122H416Q412 122 412 118Z" transform="translate(40) scale(.89 1)"/>
+  <rect x="460" y="40" width="24" height="82" rx="4" transform="translate(-6)"/>
+  <path fill="#ff548c" d="M465 0C469 0 468 12 480 15Q484 17 480 19C469 22 469 34 465 34S461 22 450 19Q446 17 450 15C461 12 461 0 465 0Z"/>
+</svg>

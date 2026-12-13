@@ -66,7 +66,7 @@ Python / PySide6 版（v1.0 RC1，legacy）的变更记录见仓库根的 [CHANG
 
 ### 文档
 
-- 上线 Yomori 官网，提供 Windows 下载、快速上手和应用界面展示。[Yomori 官网](https://aitnr.github.io/Yomori/)
+- 更新 Yomori 官网，支持深浅主题切换和实机截图放大预览，统一快速上手、常见问题和 Windows 下载区的视觉风格。[Yomori 官网](https://aitnr.github.io/Yomori/)
 
 ---
 
