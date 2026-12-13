@@ -421,6 +421,12 @@ pub enum WgcCaptureStatus {
     NoNewFrame,
 }
 
+#[derive(Default)]
+pub(crate) struct FramePoolResults {
+    pub content_size: Option<i32>,
+    pub recreate: Option<i32>,
+}
+
 /// WGC（Windows.Graphics.Capture）GPU 桌面采集器，支持 RDP 会话内运行。
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -1111,7 +1117,10 @@ impl WgcCapturer {
 
     /// 纯共享显存模式专用（Direct GPU）：排空 WGC 帧池并直接 GPU→GPU 拷贝进跨会话共享纹理，
     /// 绝不创建或映射 CPU staging 纹理。
-    pub fn capture_latest_to_shared_gpu(&mut self) -> Result<WgcCaptureStatus, String> {
+    pub(crate) fn capture_latest_to_shared_gpu(
+        &mut self,
+        frame_pool: &mut FramePoolResults,
+    ) -> Result<WgcCaptureStatus, String> {
         if !self.is_gpu_shared_attached() {
             return Err("跨会话共享显存纹理尚未挂载".to_string());
         }
@@ -1147,9 +1156,10 @@ impl WgcCapturer {
                     std::mem::transmute(*com_vtbl(latest_frame).add(8));
                 get_csz(latest_frame, &mut content_sz)
             };
+            frame_pool.content_size = Some(hr_csz);
             if hr_csz >= 0 && content_sz.width > 0 && content_sz.height > 0 && content_sz != self.pool_size {
                 self.pool_size = content_sz;
-                let _ = unsafe {
+                let hr_recreate = unsafe {
                     let recreate: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, SizeInt32) -> i32 =
                         std::mem::transmute(*com_vtbl(self.frame_pool).add(6));
                     recreate(
@@ -1160,6 +1170,7 @@ impl WgcCapturer {
                         content_sz,
                     )
                 };
+                frame_pool.recreate = Some(hr_recreate);
             }
 
             let mut surface: *mut c_void = std::ptr::null_mut();
@@ -1169,7 +1180,7 @@ impl WgcCapturer {
                 get_surf(latest_frame, &mut surface)
             };
             if hr_surf < 0 || surface.is_null() {
-                return Err(format!("IDirect3D11CaptureFrame::get_Surface 失败：0x{:08X}", hr_surf as u32));
+                return Err(format!("IDirect3D11CaptureFrame::get_Surface 失败：0x{:08X} surface_null={}", hr_surf as u32, surface.is_null()));
             }
 
             let access = match unsafe { com_qi(surface, &IID_IDIRECT3D_DXGI_INTERFACE_ACCESS) } {
@@ -1191,7 +1202,7 @@ impl WgcCapturer {
             };
             unsafe { com_release(access) };
             if hr_tex < 0 || tex.is_null() {
-                return Err(format!("GetInterface(ID3D11Texture2D) 失败：0x{:08X}", hr_tex as u32));
+                return Err(format!("GetInterface(ID3D11Texture2D) 失败：0x{:08X} texture_null={}", hr_tex as u32, tex.is_null()));
             }
 
             let mut desc = D3d11Texture2dDesc::default();

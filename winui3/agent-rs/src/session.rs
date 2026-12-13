@@ -200,10 +200,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let mcp_worker = thread::spawn({
         let tx_mcp = tx.clone();
         let abort_mcp = Arc::clone(&mcp_abort);
+        let log = Arc::clone(&shared.log);
         move || {
             while let Ok(call) = mcp_rx.recv() {
                 abort_mcp.store(false, Ordering::Relaxed);
-                let reply = desktop::execute(call, &abort_mcp);
+                let reply = desktop::execute(call, &abort_mcp, &log);
                 if tx_mcp.send(reply).is_err() {
                     break;
                 }

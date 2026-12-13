@@ -10,11 +10,14 @@
 //   4. 切页重建 SwapChain 时支持 `rebind_shared_texture` 原地换绑新纹理，并立刻从 VRAM 末帧缓存补绘 1 帧。
 
 use crate::desktop::now_ms;
+use crate::log::AgentLog;
 use crate::wgc_capture::{
-    presentation_adapter_luid, query_primary_monitor_info, WgcCaptureStatus, WgcCapturer,
+    presentation_adapter_luid, query_primary_monitor_info, FramePoolResults, WgcCaptureStatus,
+    WgcCapturer,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -126,12 +129,19 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 查询当前活跃输入桌面名（如 `"Default"`）。
-/// 处于 Winlogon / UAC 安全桌面或会话尚未激活时返回 `None`。
-pub fn query_input_desktop_name() -> Option<String> {
+#[derive(Debug)]
+struct DesktopProbeError {
+    api: &'static str,
+    code: u32,
+}
+
+fn query_input_desktop_name() -> Result<String, DesktopProbeError> {
     let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if hdesk == 0 {
-        return None;
+        return Err(DesktopProbeError {
+            api: "OpenInputDesktop",
+            code: unsafe { GetLastError() },
+        });
     }
     let mut buf = [0u16; 128];
     let mut needed: u32 = 0;
@@ -144,37 +154,39 @@ pub fn query_input_desktop_name() -> Option<String> {
             &mut needed,
         )
     };
-    unsafe {
-        CloseDesktop(hdesk);
-    }
-    if ok == 0 {
-        return None;
+    let error = (ok == 0).then(|| DesktopProbeError {
+        api: "GetUserObjectInformationW(UOI_NAME)",
+        code: unsafe { GetLastError() },
+    });
+    unsafe { CloseDesktop(hdesk) };
+    if let Some(error) = error {
+        return Err(error);
     }
     let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..nul]))
+    Ok(String::from_utf16_lossy(&buf[..nul]))
 }
 
-pub fn is_default_input_desktop() -> bool {
-    matches!(query_input_desktop_name(), Some(name) if name.eq_ignore_ascii_case("Default"))
+fn is_default_input_desktop(desktop: &Result<String, DesktopProbeError>) -> bool {
+    matches!(desktop, Ok(name) if name.eq_ignore_ascii_case("Default"))
 }
 
 /// Windows 10/11 的锁屏 `LockApp.exe` 运行在 `WinSta0\Default` 而非 `Winlogon`；
 /// 检查前台窗口进程名以拦截锁屏/登录过渡态，避免 WGC 绑死到锁屏表面。
-pub fn is_lock_or_logon_foreground() -> bool {
+fn lock_or_logon_foreground() -> Option<&'static str> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd == 0 {
-        return false;
+        return None;
     }
     let mut pid: u32 = 0;
     unsafe {
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == 0 {
-        return false;
+        return None;
     }
     let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if hproc == 0 {
-        return false;
+        return None;
     }
     let mut buf = [0u16; 512];
     let mut len: u32 = buf.len() as u32;
@@ -183,13 +195,51 @@ pub fn is_lock_or_logon_foreground() -> bool {
         CloseHandle(hproc);
     }
     if ok == 0 || len == 0 {
-        return false;
+        return None;
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     let file_name = path.rsplit(['\\', '/']).next().unwrap_or("");
-    file_name.eq_ignore_ascii_case("LockApp.exe")
-        || file_name.eq_ignore_ascii_case("LogonUI.exe")
-        || file_name.eq_ignore_ascii_case("CredentialUIBroker.exe")
+    ["LockApp.exe", "LogonUI.exe", "CredentialUIBroker.exe"]
+        .into_iter()
+        .find(|name| file_name.eq_ignore_ascii_case(name))
+}
+
+fn desktop_invalidation(
+    desktop: &Result<String, DesktopProbeError>,
+    lock_process: Option<&str>,
+    bound_monitor: isize,
+    current_monitor: Option<(isize, u32, u32)>,
+) -> Option<(&'static str, String)> {
+    match desktop {
+        Err(error) => Some((
+            "waiting_desktop",
+            format!(
+                "input_desktop=unknown api={} win32={}",
+                error.api, error.code
+            ),
+        )),
+        Ok(name) if !name.eq_ignore_ascii_case("Default") => {
+            let kind = ["Winlogon", "Disconnect", "Screen-saver"]
+                .into_iter()
+                .find(|known| name.eq_ignore_ascii_case(known))
+                .unwrap_or("non_default");
+            Some(("waiting_desktop", format!("input_desktop={kind}")))
+        }
+        Ok(_) => {
+            if let Some(process) = lock_process {
+                return Some((
+                    "waiting_unlock",
+                    format!("input_desktop=Default foreground={process}"),
+                ));
+            }
+            let (hmon, width, height) = current_monitor?;
+            (hmon != 0 && hmon != bound_monitor).then(|| {
+                ("rebuilding_monitor_changed", format!(
+                    "bound_monitor=0x{bound_monitor:X} current_monitor=0x{hmon:X} current_size={width}x{height}"
+                ))
+            })
+        }
+    }
 }
 
 pub fn has_desktop_shell() -> bool {
@@ -441,17 +491,158 @@ enum GpuCmd {
     ResetWgc,
 }
 
-struct RebindChannel {
-    state: Mutex<(Option<GpuCmd>, Option<Result<String, String>>)>,
-    done: Condvar,
+struct RebindRequest {
+    cmd: GpuCmd,
+    reply: Sender<Result<String, String>>,
 }
 
-impl RebindChannel {
-    fn new() -> Self {
+#[derive(Default)]
+struct RebindChannel {
+    caller: Mutex<()>,
+    pending: Mutex<Option<RebindRequest>>,
+}
+
+struct CaptureFailure {
+    stage: &'static str,
+    reason: String,
+    repeated: u64,
+}
+
+struct WgcDiagnostics<'a> {
+    log: &'a AgentLog,
+    ctrl: &'a DirectGpuControlBlock,
+    adapter_luid: &'a AtomicU64,
+    context: String,
+    failure: Option<CaptureFailure>,
+    content_size_error: Option<(i32, u64)>,
+    recreate_error: Option<(i32, u64)>,
+}
+
+impl<'a> WgcDiagnostics<'a> {
+    fn new(
+        log: &'a AgentLog,
+        ctrl: &'a DirectGpuControlBlock,
+        name: &str,
+        adapter_luid: &'a AtomicU64,
+    ) -> Self {
+        let session = crate::wts::current_session_id()
+            .map_or_else(|| "unknown".to_string(), |id| id.to_string());
+        let (width, height) = ctrl.dimensions();
         Self {
-            state: Mutex::new((None, None)),
-            done: Condvar::new(),
+            log,
+            ctrl,
+            adapter_luid,
+            context: format!(
+                "pid={} session={session} control={name} target={width}x{height}",
+                std::process::id()
+            ),
+            failure: None,
+            content_size_error: None,
+            recreate_error: None,
         }
+    }
+
+    fn record(&self, message: &str) {
+        let luid = self.adapter_luid.load(Ordering::Relaxed);
+        let adapter = if luid == 0 {
+            "unknown".to_string()
+        } else {
+            format!("0x{luid:016X}")
+        };
+        let line = format!(
+            "[direct-gpu] {} seq={} adapter_luid={adapter} {message}",
+            self.context,
+            self.ctrl.published_seq()
+        );
+        self.log.diagnostic(&line.replace(['\r', '\n'], " "));
+    }
+
+    fn failed(&mut self, stage: &'static str, reason: &str, next: &str, terminal: bool) {
+        self.flush_frame_pool_repeats();
+        if let Some(previous) = &mut self.failure {
+            if !terminal && previous.stage == stage && previous.reason == reason {
+                previous.repeated += 1;
+                return;
+            }
+        }
+        self.flush_repeats();
+        self.record(&format!("stage={stage} {next} reason={reason}"));
+        self.failure = Some(CaptureFailure {
+            stage,
+            reason: reason.to_string(),
+            repeated: 0,
+        });
+    }
+
+    fn flush_repeats(&mut self) {
+        if let Some(previous) = &mut self.failure {
+            let repeated = std::mem::take(&mut previous.repeated);
+            if repeated != 0 {
+                let message = format!(
+                    "stage={} repeated={repeated} reason={}",
+                    previous.stage, previous.reason
+                );
+                self.record(&message);
+            }
+        }
+    }
+
+    fn frame_published(&mut self) {
+        self.flush_repeats();
+        if let Some(previous) = self.failure.take() {
+            self.record(&format!("stage=capture_resumed after={}", previous.stage));
+        }
+    }
+
+    const CONTENT_SIZE: &'static str = "IDirect3D11CaptureFrame::get_ContentSize";
+    const RECREATE: &'static str = "IDirect3D11CaptureFramePool::Recreate";
+
+    fn frame_pool_results(&mut self, results: FramePoolResults) {
+        self.content_size_error = self.frame_pool_result(
+            Self::CONTENT_SIZE,
+            results.content_size,
+            self.content_size_error,
+        );
+        self.recreate_error =
+            self.frame_pool_result(Self::RECREATE, results.recreate, self.recreate_error);
+    }
+
+    fn frame_pool_result(
+        &self,
+        api: &str,
+        result: Option<i32>,
+        previous: Option<(i32, u64)>,
+    ) -> Option<(i32, u64)> {
+        let Some(hr) = result else { return previous };
+        if let Some((code, repeated)) = previous {
+            if code == hr {
+                return Some((code, repeated + 1));
+            }
+        }
+        self.frame_pool_repeats(api, previous);
+        (hr < 0).then(|| {
+            self.record(&format!(
+                "stage=frame_pool next=continue api={api} hresult=0x{:08X}",
+                hr as u32
+            ));
+            (hr, 0)
+        })
+    }
+
+    fn frame_pool_repeats(&self, api: &str, previous: Option<(i32, u64)>) {
+        if let Some((hr, repeated)) = previous.filter(|(_, count)| *count != 0) {
+            self.record(&format!(
+                "stage=frame_pool api={api} hresult=0x{:08X} repeated={repeated}",
+                hr as u32
+            ));
+        }
+    }
+
+    fn flush_frame_pool_repeats(&mut self) {
+        let content_size = self.content_size_error.take();
+        let recreate = self.recreate_error.take();
+        self.frame_pool_repeats(Self::CONTENT_SIZE, content_size);
+        self.frame_pool_repeats(Self::RECREATE, recreate);
     }
 }
 
@@ -536,7 +727,7 @@ pub fn parse_start_payload(payload: &str) -> Result<(String, String), String> {
     Ok((ctrl.to_string(), tex.to_string()))
 }
 
-pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, String> {
+pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> Result<String, String> {
     let (ctrl_name, initial_tex_name) = parse_start_payload(&payload)?;
     stop_publisher();
 
@@ -559,7 +750,7 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
     let desktop_state = Arc::new(Mutex::new("waiting_desktop".to_string()));
     let last_error = Arc::new(Mutex::new(String::new()));
     let shared_tex_name = Arc::new(Mutex::new(initial_tex_name.clone()));
-    let rebind = Arc::new(RebindChannel::new());
+    let rebind = Arc::new(RebindChannel::default());
 
     let stop_bg = Arc::clone(&stop);
     let wake_bg = Arc::clone(&wake);
@@ -577,11 +768,13 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
     let err_bg = Arc::clone(&last_error);
     let tex_name_bg = Arc::clone(&shared_tex_name);
     let rebind_bg = Arc::clone(&rebind);
+    let ctrl_name_bg = ctrl_name.clone();
 
     let worker = thread::spawn(move || {
         const MAX_WGC_COLD_RETRIES: u32 = 8;
 
         ctrl.set_online(true, 0);
+        let mut diagnostics = WgcDiagnostics::new(&log, &ctrl, &ctrl_name_bg, &adapter_luid_bg);
         let target_size = ctrl.dimensions();
         let mut wgc: Option<WgcCapturer> = None;
         let mut wgc_attempts: u32 = 0;
@@ -596,95 +789,91 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
             let loop_start = Instant::now();
 
             // 1. 优先响应主控下发的换绑纹理 / 重建 WGC 命令。
-            if let Ok(mut st) = rebind_bg.state.lock() {
-                if let Some(cmd) = st.0.take() {
-                    let res = match cmd {
-                        GpuCmd::Rebind(new_name) => {
-                            current_tex_name = new_name.clone();
-                            if let Ok(mut tn) = tex_name_bg.lock() {
-                                *tn = new_name.clone();
-                            }
-                            if presentation_adapter_luid(&new_name).is_some_and(|luid| {
-                                wgc.as_ref().is_some_and(|capturer| capturer.adapter_luid() != luid)
-                            }) {
+            let request = rebind_bg.pending.lock().ok().and_then(|mut pending| pending.take());
+            if let Some(RebindRequest { cmd, reply }) = request {
+                let res = match cmd {
+                    GpuCmd::Rebind(new_name) => {
+                        current_tex_name = new_name.clone();
+                        if let Ok(mut tn) = tex_name_bg.lock() {
+                            *tn = new_name.clone();
+                        }
+                        if let (Some(capturer), Some(luid)) = (wgc.as_ref(), presentation_adapter_luid(&new_name)) {
+                            let previous_luid = capturer.adapter_luid();
+                            if previous_luid != luid {
+                                diagnostics.failed("rebind_adapter", &format!(
+                                    "previous_luid=0x{previous_luid:016X} requested_luid=0x{luid:016X}"
+                                ), "next=rebuild_wgc", false);
                                 wgc = None;
                                 wgc_attempts = 0;
                                 wgc_retry_after = Instant::now();
                                 gpu_shared_bg.store(false, Ordering::Relaxed);
                                 ctrl.set_producer_flags(0);
                             }
-                            if let Some(capturer) = wgc.as_mut() {
-                                match capturer.attach_shared_texture(&new_name) {
-                                    Ok(msg) => {
-                                        gpu_shared_bg.store(true, Ordering::Relaxed);
-                                        fatal_bg.store(false, Ordering::Relaxed);
-                                        if let Ok(mut e) = err_bg.lock() {
-                                            e.clear();
-                                        }
-                                        if capturer.reblit_last_gpu_to_shared() {
-                                            let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
-                                            frames_bg.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
-                                        }
-                                        Ok(msg)
+                        }
+                        if let Some(capturer) = wgc.as_mut() {
+                            match capturer.attach_shared_texture(&new_name) {
+                                Ok(msg) => {
+                                    gpu_shared_bg.store(true, Ordering::Relaxed);
+                                    fatal_bg.store(false, Ordering::Relaxed);
+                                    if let Ok(mut e) = err_bg.lock() {
+                                        e.clear();
                                     }
-                                    Err(err) => {
-                                        gpu_shared_bg.store(false, Ordering::Relaxed);
-                                        fatal_bg.store(true, Ordering::Relaxed);
-                                        ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_FATAL_ERROR);
-                                        if let Ok(mut e) = err_bg.lock() {
-                                            *e = err.clone();
-                                        }
-                                        Err(err)
+                                    if capturer.reblit_last_gpu_to_shared() {
+                                        let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                        frames_bg.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                                     }
+                                    Ok(msg)
                                 }
-                            } else {
-                                fatal_bg.store(false, Ordering::Relaxed);
-                                Ok(format!("已更新待挂载显存纹理名 {new_name}（等待 WGC 就绪）"))
+                                Err(err) => {
+                                    diagnostics.failed("rebind_texture", &err, "next=fatal", true);
+                                    gpu_shared_bg.store(false, Ordering::Relaxed);
+                                    fatal_bg.store(true, Ordering::Relaxed);
+                                    ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_FATAL_ERROR);
+                                    if let Ok(mut e) = err_bg.lock() {
+                                        *e = err.clone();
+                                    }
+                                    Err(err)
+                                }
                             }
-                        }
-                        GpuCmd::ResetWgc => {
-                            // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
-                            wgc = None;
-                            gpu_shared_bg.store(false, Ordering::Relaxed);
+                        } else {
                             fatal_bg.store(false, Ordering::Relaxed);
-                            wgc_attempts = 0;
-                            wgc_retry_after = Instant::now();
-                            desktop_gate.reset();
-                            ctrl.set_producer_flags(0);
-                            if let Ok(mut ds) = desktop_state_bg.lock() {
-                                *ds = "resetting_wgc".to_string();
-                            }
-                            if let Ok(mut e) = err_bg.lock() {
-                                e.clear();
-                            }
-                            Ok("已重建 WGC 采集器并重新绑定当前显示拓扑".to_string())
+                            Ok(format!("已更新待挂载显存纹理名 {new_name}（等待 WGC 就绪）"))
                         }
-                    };
-                    st.1 = Some(res);
-                    rebind_bg.done.notify_all();
-                }
+                    }
+                    GpuCmd::ResetWgc => {
+                        // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
+                        diagnostics.failed("reset_wgc", "gpu_direct_reset_wgc", "next=rebuild_wgc", false);
+                        wgc = None;
+                        gpu_shared_bg.store(false, Ordering::Relaxed);
+                        fatal_bg.store(false, Ordering::Relaxed);
+                        wgc_attempts = 0;
+                        wgc_retry_after = Instant::now();
+                        desktop_gate.reset();
+                        ctrl.set_producer_flags(0);
+                        if let Ok(mut ds) = desktop_state_bg.lock() {
+                            *ds = "resetting_wgc".to_string();
+                        }
+                        if let Ok(mut e) = err_bg.lock() {
+                            e.clear();
+                        }
+                        Ok("已重建 WGC 采集器并重新绑定当前显示拓扑".to_string())
+                    }
+                };
+                let _ = reply.send(res);
             }
 
             // 1.5 运行期监测桌面切换（Winlogon/UAC/LockApp）与主显示器句柄/拓扑变更：
-            // 一旦离开交互桌面，主动释放旧 WGC 并清零 FLAG_GPU_SHARED_ACTIVE，让主控无缝退回原生 RDP。
+            // 离开交互桌面或原主显示器被替换时，释放旧 WGC 并清零 FLAG_GPU_SHARED_ACTIVE。
             if let Some(ref capturer) = wgc {
                 if last_desktop_check.elapsed() >= DESKTOP_POLL_INTERVAL {
                     last_desktop_check = Instant::now();
-                    let default_desktop = is_default_input_desktop();
-                    let lock_fg = default_desktop && is_lock_or_logon_foreground();
+                    let desktop = query_input_desktop_name();
+                    let lock_process = is_default_input_desktop(&desktop).then(lock_or_logon_foreground).flatten();
                     let cur_mon = query_primary_monitor_info();
-                    let invalid_reason: Option<&'static str> = if !default_desktop {
-                        Some("waiting_desktop")
-                    } else if lock_fg {
-                        Some("waiting_unlock")
-                    } else if cur_mon.is_some_and(|(hmon, _, _)| hmon != 0 && hmon != capturer.bound_monitor()) {
-                        Some("rebuilding_monitor_changed")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = invalid_reason {
+                    if let Some((state, reason)) = desktop_invalidation(&desktop, lock_process, capturer.bound_monitor(), cur_mon) {
+                        diagnostics.failed(state, &reason, "next=rebuild_wgc", false);
                         wgc = None;
                         gpu_shared_bg.store(false, Ordering::Relaxed);
                         wgc_attempts = 0;
@@ -692,7 +881,7 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                         desktop_switches_bg.fetch_add(1, Ordering::Relaxed);
                         ctrl.set_producer_flags(0);
                         if let Ok(mut ds) = desktop_state_bg.lock() {
-                            *ds = reason.to_string();
+                            *ds = state.to_string();
                         }
                     }
                 }
@@ -700,8 +889,8 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
 
             // 2. 检测到真实交互桌面（"Default" + 非 LockApp + 目标分辨率匹配 + 外壳稳定 800ms）后，再初始化 WGC 并挂载跨会话显存纹理。
             if wgc.is_none() && !fatal_bg.load(Ordering::Relaxed) && Instant::now() >= wgc_retry_after {
-                let default_desktop = is_default_input_desktop();
-                let lock_fg = default_desktop && is_lock_or_logon_foreground();
+                let default_desktop = is_default_input_desktop(&query_input_desktop_name());
+                let lock_fg = default_desktop && lock_or_logon_foreground().is_some();
                 let mon_size = query_primary_monitor_info().map(|(_, w, h)| (w, h));
                 let readiness = desktop_gate.evaluate(
                     Instant::now(),
@@ -743,6 +932,7 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                                 wgc = Some(inst);
                             }
                             Err(err) => {
+                                diagnostics.failed("attach_texture", &err, "next=fatal", true);
                                 gpu_shared_bg.store(false, Ordering::Relaxed);
                                 fatal_bg.store(true, Ordering::Relaxed);
                                 ctrl.set_online(true, FLAG_WGC_ACTIVE | FLAG_GPU_FATAL_ERROR);
@@ -755,11 +945,15 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                         }
                     }
                     Err(wgc_err) => {
+                        let attempt = wgc_attempts + 1;
+                        let terminal = attempt >= MAX_WGC_COLD_RETRIES;
+                        let next = if terminal { "fatal" } else { "retry" };
+                        diagnostics.failed("initialize_wgc", &wgc_err, &format!("attempt={attempt} next={next}"), terminal);
                         wgc_retries_bg.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut e) = err_bg.lock() {
-                            *e = format!("WGC 初始化失败（第 {} 次）：{wgc_err}", wgc_attempts + 1);
+                            *e = format!("WGC 初始化失败（第 {attempt} 次）：{wgc_err}");
                         }
-                        if wgc_attempts + 1 >= MAX_WGC_COLD_RETRIES {
+                        if terminal {
                             fatal_bg.store(true, Ordering::Relaxed);
                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
                         } else {
@@ -821,11 +1015,15 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
             // 4. 纯 GPU 零拷贝采集推帧（WGC Texture → Shared Texture）。
             if let Some(capturer) = wgc.as_mut() {
                 if capturer.is_gpu_shared_attached() {
-                    match capturer.capture_latest_to_shared_gpu() {
+                    let mut frame_pool = FramePoolResults::default();
+                    let result = capturer.capture_latest_to_shared_gpu(&mut frame_pool);
+                    diagnostics.frame_pool_results(frame_pool);
+                    match result {
                         Ok(WgcCaptureStatus::FramePublished(_)) => {
                             let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                             frames_bg.fetch_add(1, Ordering::Relaxed);
                             last_hb = Instant::now();
+                            diagnostics.frame_published();
                             let elapsed = loop_start.elapsed();
                             if elapsed < frame_interval {
                                 let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, frame_interval - elapsed);
@@ -841,6 +1039,7 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
                             continue;
                         }
                         Err(err) => {
+                            diagnostics.failed("capture_frame", &err, "next=rebuild_wgc", false);
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             if let Ok(mut e) = err_bg.lock() {
                                 *e = err;
@@ -866,6 +1065,8 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
             let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, Duration::from_millis(50));
         }
 
+        diagnostics.flush_frame_pool_repeats();
+        diagnostics.flush_repeats();
         ctrl.set_online(false, 0);
     });
 
@@ -897,32 +1098,47 @@ pub fn start_publisher(payload: String, target_fps: u32) -> Result<String, Strin
 
 fn send_gpu_cmd(cmd: GpuCmd, timeout_msg: &str) -> Result<String, String> {
     let (rebind, wake) = {
-        let guard = publisher_slot().lock().map_err(|_| "gpu publisher 锁异常".to_string())?;
-        let p = guard.as_ref().ok_or_else(|| "纯显存直传推流尚未启动".to_string())?;
+        let guard = publisher_slot()
+            .lock()
+            .map_err(|_| "gpu publisher 锁异常".to_string())?;
+        let p = guard
+            .as_ref()
+            .ok_or_else(|| "纯显存直传推流尚未启动".to_string())?;
         (Arc::clone(&p.rebind), Arc::clone(&p.wake))
     };
 
-    let mut st = rebind.state.lock().map_err(|_| "rebind 锁异常".to_string())?;
-    st.0 = Some(cmd);
-    st.1 = None;
+    let _caller = rebind
+        .caller
+        .lock()
+        .map_err(|_| "rebind 调用锁异常".to_string())?;
+    let (reply, result) = mpsc::channel();
+    *rebind
+        .pending
+        .lock()
+        .map_err(|_| "rebind 请求锁异常".to_string())? = Some(RebindRequest { cmd, reply });
     if let Ok(mut gen) = wake.0.lock() {
         *gen = gen.wrapping_add(1);
         wake.1.notify_all();
     }
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while st.1.is_none() {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            st.0 = None;
-            return Err(timeout_msg.to_string());
+    match result.recv_timeout(Duration::from_millis(2500)) {
+        Ok(reply) => reply,
+        Err(RecvTimeoutError::Disconnected) => Err("WGC 工作线程未返回命令结果".to_string()),
+        Err(RecvTimeoutError::Timeout) => {
+            if rebind
+                .pending
+                .lock()
+                .map_err(|_| "rebind 请求锁异常".to_string())?
+                .take()
+                .is_some()
+            {
+                return Err(timeout_msg.to_string());
+            }
+            // 已领取的原生命令仍在执行，等待它完成后再回包。
+            result
+                .recv()
+                .map_err(|_| "WGC 工作线程未返回命令结果".to_string())?
         }
-        let (new_st, _) = rebind
-            .done
-            .wait_timeout(st, rem)
-            .map_err(|_| "rebind 等待异常".to_string())?;
-        st = new_st;
     }
-    st.1.take().unwrap_or_else(|| Err("空结果".to_string()))
 }
 
 pub fn rebind_shared_texture(new_shared_tex_name: String) -> Result<String, String> {
@@ -986,6 +1202,94 @@ pub fn publisher_status_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_invalidation_retains_probe_error_and_observed_desktop_reason() {
+        let probe = Err(DesktopProbeError {
+            api: "OpenInputDesktop",
+            code: 5,
+        });
+        let changed_monitor = Some((2, 1280, 720));
+        let lock = Some("LockApp.exe");
+        let reason = desktop_invalidation(&probe, lock, 1, changed_monitor).unwrap();
+        assert_eq!(reason.0, "waiting_desktop");
+        assert_eq!(
+            reason.1,
+            "input_desktop=unknown api=OpenInputDesktop win32=5"
+        );
+        let desktop = Ok("Winlogon".to_string());
+        assert_eq!(
+            desktop_invalidation(&desktop, None, 1, None).unwrap().1,
+            "input_desktop=Winlogon"
+        );
+        let desktop = Ok("Default".to_string());
+        assert_eq!(
+            desktop_invalidation(&desktop, lock, 1, changed_monitor)
+                .unwrap()
+                .0,
+            "waiting_unlock"
+        );
+        let reason = desktop_invalidation(&desktop, None, 1, changed_monitor).unwrap();
+        assert_eq!(reason.0, "rebuilding_monitor_changed");
+        assert_eq!(
+            reason.1,
+            "bound_monitor=0x1 current_monitor=0x2 current_size=1280x720"
+        );
+        assert_eq!(
+            desktop_invalidation(&desktop, None, 1, Some((1, 1280, 720))),
+            None
+        );
+        assert_eq!(desktop_invalidation(&desktop, None, 1, None), None);
+    }
+
+    #[test]
+    fn wgc_diagnostics_writes_original_codes_counts_repeats_and_records_recovery() {
+        let pid = std::process::id();
+        let control = format!("Local\\YomoriWgcLogTest_{pid}");
+        let ctrl = DirectGpuControlBlock::create_local(&control, 1920, 1080).unwrap();
+        let path = std::env::temp_dir().join(format!("yomori-wgc-log-test-{pid}.log"));
+        std::fs::File::create(&path).unwrap();
+        let log = AgentLog::for_test(path.clone());
+        let luid = AtomicU64::new(42);
+        let mut diag = WgcDiagnostics::new(&log, &ctrl, &control, &luid);
+        let original = "TryGetNextFrame 失败：0x887A0005";
+
+        ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+        diag.failed("capture_frame", original, "next=rebuild_wgc", false);
+        diag.failed("capture_frame", original, "next=rebuild_wgc", false);
+        for _ in 0..2 {
+            diag.frame_pool_results(FramePoolResults {
+                content_size: Some(0x8000_4005u32 as i32),
+                recreate: Some(0x887A_0007u32 as i32),
+            });
+        }
+        diag.frame_pool_results(FramePoolResults {
+            content_size: Some(0),
+            recreate: Some(0),
+        });
+        ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+        diag.frame_published();
+        diag.frame_published();
+        diag.failed("capture_frame", original, "next=rebuild_wgc", false);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 8, "{contents}");
+        assert!(lines[0].contains(&format!("control={control} target=1920x1080 seq=1")));
+        assert!(lines[0].ends_with(original));
+        assert!(
+            lines[1].contains("api=IDirect3D11CaptureFrame::get_ContentSize hresult=0x80004005")
+        );
+        assert!(lines[2].contains("api=IDirect3D11CaptureFramePool::Recreate hresult=0x887A0007"));
+        assert!(lines[3].ends_with("hresult=0x80004005 repeated=1"));
+        assert!(lines[4].ends_with("hresult=0x887A0007 repeated=1"));
+        assert!(lines[5].contains("stage=capture_frame repeated=1"));
+        assert!(lines[6].contains(
+            "seq=2 adapter_luid=0x000000000000002A stage=capture_resumed after=capture_frame"
+        ));
+        assert!(lines[7].ends_with(original));
+    }
 
     #[test]
     fn gpu_control_block_roundtrip_and_flags_isolation() {

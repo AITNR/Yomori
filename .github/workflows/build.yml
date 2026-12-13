@@ -383,6 +383,12 @@ jobs:
             -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
             -r win-x64 --self-contained true -o $pub
 
+      - name: 验证 Rust 显存直传诊断
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib gpu_direct_capture::tests::
+          if ($LASTEXITCODE -ne 0) { throw 'Rust 显存直传诊断测试失败' }
+
       - name: 构建 Rust 会话代理
         shell: pwsh
         run: |

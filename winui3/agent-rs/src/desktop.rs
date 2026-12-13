@@ -1,11 +1,12 @@
 // 目标会话内的桌面抓屏与无状态键鼠执行（供 MCP `mcp_call` 使用，零外部依赖）。
 // 首次调用开启 Per-Monitor V2 DPI 感知（1:1 物理像素），抓屏直接在内存 IStream 编码 PNG。
 
+use crate::log::AgentLog;
 use crate::proto::Frame;
 use crate::secret;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,7 +107,7 @@ pub struct CallParams {
     pub button: String, pub key: String, pub text: String,
 }
 
-pub fn execute(call: CallParams, abort: &AtomicBool) -> Frame {
+pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Frame {
     ensure_dpi_aware();
     match call.op.trim().to_ascii_lowercase().as_str() {
         "observe" => capture_screen(&call),
@@ -120,7 +121,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool) -> Frame {
         "abort" | "release_all" => { release_all(); crate::gpu_direct_capture::notify_input_activity(); ok_reply(&call.id, 0, 0) }
         "gpu_direct_start" => {
             let fps = if call.hold_ms > 0 { call.hold_ms as u32 } else { 60 };
-            match crate::gpu_direct_capture::start_publisher(call.text.clone(), fps) {
+            match crate::gpu_direct_capture::start_publisher(call.text, fps, Arc::clone(log)) {
                 Ok(msg) => Frame::McpReply {
                     id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                     source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
@@ -549,11 +550,12 @@ mod tests {
     #[test]
     fn in_memory_png_capture_has_exact_header_and_iend_trailer() {
         let abort = AtomicBool::new(false);
+        let log = Arc::new(AgentLog::for_test(std::env::temp_dir().join("yomori-desktop-test.log")));
         let reply = execute(CallParams {
             id: "t1".to_string(), op: "observe".to_string(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 64, height: 48, max_width: 32, delta: 0, scancode: 0, extended: false,
             hold_ms: 0, button: String::new(), key: String::new(), text: String::new(),
-        }, &abort);
+        }, &abort, &log);
         if let Frame::McpReply { ok: true, width, height, data, .. } = reply {
             assert_eq!((width, height), (32, 24));
             let raw = secret::base64_decode(&data).expect("valid base64");

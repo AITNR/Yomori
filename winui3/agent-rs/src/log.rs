@@ -26,11 +26,23 @@ impl AgentLog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        Self {
+            dir: std::env::temp_dir(),
+            path,
+        }
+    }
+
     /// 日志根目录。截图等"跟着日志走"的副产品放它下面，排查时一处就能找齐。
     pub fn dir(&self) -> PathBuf { self.dir.clone() }
 
     pub fn line(&self, text: &str) {
         self.write(&format!("[{}] {}\n", time::now_hhmmss(), text));
+    }
+
+    pub(crate) fn diagnostic(&self, text: &str) {
+        self.write(&format!("[{}] {}\n", time::now_iso8601(), text));
     }
 
     /// Diagnostic line with a fixed schema. Never feed it user names, task names, paths or arguments.
