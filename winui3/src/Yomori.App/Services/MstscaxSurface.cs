@@ -363,8 +363,17 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         if (capture)
         {
+            // Win10(19045) 的 Windows.Graphics.Capture 不接受带 WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE
+            // 的窗口：这样建出来的容器再走 IGraphicsCaptureItemInterop::CreateForWindow 会返回
+            // E_INVALIDARG(0x80070057)，纹理模式因此必然启动失败。这两个样式只在 Win11 上无副作用，
+            // 所以按系统 build 门控；隐身仍由 DWM cloak 负责，ShowWindow(SW_SHOWNOACTIVATE)
+            // 已经保证不抢焦点。
+            var containerExStyle = Environment.OSVersion.Version.Build >= 22000
+                ? CaptureNative.WsExToolWindow | CaptureNative.WsExNoActivate
+                : 0u;
+
             _containerHwnd = NativeMethods.CreateWindowExW(
-                CaptureNative.WsExToolWindow | CaptureNative.WsExNoActivate,
+                containerExStyle,
                 CaptureNative.ContainerClass, string.Empty,
                 NativeMethods.WsPopup | NativeMethods.WsClipChildren,
                 0, 0, width, height,
