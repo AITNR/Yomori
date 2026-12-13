@@ -131,12 +131,19 @@ internal static partial class TaskLogInt8Features
         uint Unique(string key) { var value = Hash(key); return seen.Add(value) ? value : 0; }
         for (var i = 0; i < runes.Length;)
         {
-            if (Space(runes[i])) { i++; continue; }
             var start = i++;
-            if (AsciiWord(runes[start]))
-                while (i < runes.Length && (AsciiWord(runes[i]) || AsciiDigit(runes[i]))) i++;
-            else if (Rune.IsDigit(runes[start]))
+            var first = runes[start];
+            // features.py WORDS: [a-z_][a-z_0-9.-]* | \d+ | [^\W\d_].
+            // Punctuation still contributes to the prefix, suffix and character grams below.
+            if (AsciiWord(first))
+            {
+                while (i < runes.Length && (AsciiWord(runes[i]) || AsciiDigit(runes[i]) || runes[i].Value is '.' or '-')) i++;
+            }
+            else if (Rune.IsDigit(first))
+            {
                 while (i < runes.Length && Rune.IsDigit(runes[i])) i++;
+            }
+            else if (!Rune.IsLetterOrDigit(first) && !Rune.IsNumber(first)) continue;
             var piece = Slice(runes, start, i - start);
             pieces.Add(piece);
             if (Unique("w:" + piece) is var word && word != 0) yield return word;
