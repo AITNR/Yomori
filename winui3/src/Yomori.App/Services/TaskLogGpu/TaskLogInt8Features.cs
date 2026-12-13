@@ -39,10 +39,11 @@ internal static partial class TaskLogInt8Features
         var text = Normalize(body);
         var task = Normalize(row.Task);
         var previous = history.Select(item => Normalize(item.Text)).ToArray();
+        var recentFirst = System.Linq.Enumerable.Reverse(previous);
         var scan = RegexScalars(text);
         var currentSignals = MatchSignals(scan);
         var current = new HashSet<string>(currentSignals, StringComparer.Ordinal);
-        var prevSignals = previous.Reverse().Select(item => MatchSignals(RegexScalars(item))).ToArray();
+        var prevSignals = recentFirst.Select(item => MatchSignals(RegexScalars(item))).ToArray();
         var recent = prevSignals.SelectMany(items => items).ToHashSet(StringComparer.Ordinal);
 
         var prefix = new List<uint>();
@@ -72,7 +73,7 @@ internal static partial class TaskLogInt8Features
         var taskIds = LineFeatures(task).Take(128);
         var packed = new uint[Slots * 3];
         Copy(prefix.Concat(cues).Concat(LineFeatures(text)), packed, 0);
-        Copy(positions.Concat(previous.Reverse().SelectMany(item => LineFeatures(item).Take(96))), packed, Slots);
+        Copy(positions.Concat(recentFirst.SelectMany(item => LineFeatures(item).Take(96))), packed, Slots);
         Copy(named ? taskIds.Append(Hash("named-task-in-message")) : taskIds, packed, Slots * 2);
         return packed;
     }
