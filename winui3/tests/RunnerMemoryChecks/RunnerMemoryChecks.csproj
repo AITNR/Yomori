@@ -14,6 +14,12 @@
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
+    <Compile Include="ScriptMcpChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptSetup.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptTransferGate.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageInstall.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageTransfer.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Scripts.cs" />
     <Compile Include="ScriptAdaptationChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />

@@ -1,0 +1,454 @@
+using System.Net;
+using System.Net.Sockets;
+using Yomori.Services;
+
+{
+    static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+        "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
+    var observer = Fields("\"adapter_luid\":\"1\",\"access\":\"observe\"");
+    var control = Fields("\"adapter_luid\":\"1\",\"access\":\"control\"");
+    Require(WindowFrameOpen.TryParse(observer, out _) && !WindowFrameOpen.TryParse(control, out _), "Pipe access isolation");
+    Require(WindowFrameOpen.TryParse(control, out _, "png") && WindowFrameOpen.TryParse(control, out _, "slot"), "Control negotiation");
+    Require(!WindowFrameOpen.TryParse(Fields("\"adapter_luid\":\"1\",\"access\":\"observe\",\"lease_id\":\"x\""), out _, "png"), "Observation with lease");
+    Require(WindowActivation.TryParse(Fields("\"x\":0,\"y\":0"), out _, "pick"), "Explicit pick");
+    Require(WindowActivation.TryParse(Fields("\"method\":\"restore\""), out _), "Explicit restore");
+    foreach (var extra in new[] { "\"method\":\"pointer\",\"x\":0,\"y\":0", "\"method\":\"restore\",\"x\":2", "\"window_ref\":\"0\"", "\"method\":\"restore\",\"method\":\"foreground\"" })
+        Require(!WindowActivation.TryParse(Fields(extra), out _), "Unsafe action selector");
+}
+
+foreach (var invalid in new[] { "{}", "[]", """{"channel_id":"a","process_exe":"*.exe"}""",
+    """{"channel_id":"a","process_exe":"dir/app.exe"}""", """{"channel_id":"a","channel_id":"b","process_exe":"app.exe"}""",
+    """{"channel_id":"a","process_exe":"app.exe","x":0}""", """{"channel_id":" a","process_exe":"app.exe"}""" })
+{
+    using var doc = System.Text.Json.JsonDocument.Parse(invalid);
+    Require(!WindowActivation.TryParse(doc.RootElement, out _), "Invalid activation selector accepted");
+}
+using (var valid = System.Text.Json.JsonDocument.Parse("""{"channel_id":"a","process_exe":"sample.exe"}"""))
+    Require(WindowActivation.TryParse(valid.RootElement, out var parsed) && parsed == new WindowActivation("a", "sample.exe"), "Activation selector");
+
+using (var argsDoc = System.Text.Json.JsonDocument.Parse("""{"channel_id":"a","process_exe":"app.exe","adapter_luid":"-123"}"""))
+{
+    Require(WindowFrameOpen.TryParse(argsDoc.RootElement, out var request) && request.Luid == -123 &&
+        request.Channel == "a" && request.Exe == "app.exe", "Explicit window request rejected");
+    foreach (var extra in new[] { "\"for_input\":true", "\"scope\":\"channel\"", "\"adapter_luid\":\"2\"", "\"format\":\"png\"" })
+    {
+        using var invalid = System.Text.Json.JsonDocument.Parse(argsDoc.RootElement.GetRawText()[..^1] + "," + extra + "}");
+        Require(!WindowFrameOpen.TryParse(invalid.RootElement, out _), "Unexpected or duplicate open field");
+    }
+    foreach (var bad in new[] { "0", " 1", "01", "+1", "9223372036854775808", "" })
+    {
+        using var invalid = System.Text.Json.JsonDocument.Parse(argsDoc.RootElement.GetRawText().Replace("-123", bad));
+        Require(!WindowFrameOpen.TryParse(invalid.RootElement, out _), "Noncanonical LUID");
+    }
+}
+var traceLines = new List<string>();
+var timing = new FrameTimings(traceLines.Add, true, false, false);
+timing.Agent(null);
+timing.Agent([1, 2]);
+timing.Agent([7, 8000, 4000, null, -1]);
+for (int sample = 0; sample < 1024; ++sample) timing.Add(FrameTimings.Stage.Submit, sample);
+timing.Failed(new TimeoutException("sensitive"));
+timing.Failed(new OperationCanceledException());
+timing.Report();
+timing.Report();
+var trace = traceLines.Single();
+Require(trace.Contains("Submit=1024:767/998/1018") && trace.Contains("AgentWork=1:8000/8000/8000") &&
+    trace.Contains("failed=2 cancelled=1 timeouts=1") && !trace.Contains("sensitive") &&
+    !trace.Contains("Export=") && !trace.Contains("Clock="), "Frame diagnostics bounds or redaction");
+new FrameTimings(_ => throw new IOException(), false, false, true).Report();
+var timingProbe = new McpCallFrame { Op = "gpu_read" };
+Require(!AgentProtocol.Serialize(timingProbe).Contains("frameTiming"), "Unexpected timing by default");
+timingProbe.FrameTiming = true;
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(timingProbe)) is McpCallFrame { FrameTiming: true }, "Timing flag");
+var measured = new McpReplyFrame { FrameTimingUs = [1, 2, 3, 4, null] };
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(measured)) is McpReplyFrame { FrameTimingUs: [1, 2, 3, 4, null] }, "Timing reply");
+Require(!AgentProtocol.Serialize(new McpReplyFrame()).Contains("frameTiming"), "Unexpected reply timing");
+var failures = new FrameTimings(traceLines.Add, true, true, false);
+failures.Agent([1, 2, 3, 4, 5], confirm: true);
+failures.Agent([null, 60_000_001, null, null, null]);
+try
+{
+    using var elapsed = new FrameTimings.Span(failures, FrameTimings.Stage.Acquire);
+    throw new OperationCanceledException();
+}
+catch (OperationCanceledException ex) { failures.Failed(ex, deadline: true); }
+failures.Invalidated(true);
+failures.Invalidated(false);
+failures.Discard();
+failures.Report();
+Require(traceLines.Last().Contains("failed=3 cancelled=0 timeouts=1 expired=1 changed=1 discarded=1") &&
+    traceLines.Last().Contains("Acquire=1:") && traceLines.Last().Contains("ConfirmWork=1:2/2/2") &&
+    !traceLines.Last().Contains("AgentWork=") && !traceLines.Last().Contains("NewFrame="), "Failed request timing");
+
+var local = new IPEndPoint(IPAddress.Loopback, 23100);
+var peer = new IPEndPoint(IPAddress.IPv6Loopback, 44000);
+var external = new IPEndPoint(IPAddress.Parse("192.0.2.1"), 23100);
+const string host = "127.0.0.1:23100";
+Require(LocalMcpAccess.Accept(local, peer, 23100, host, null) &&
+    LocalMcpAccess.Accept(local, peer, 23100, "LOCALHOST:23100", null), "Local MCP rejected");
+Require(!LocalMcpAccess.Accept(external, peer, 23100, host, null) &&
+    !LocalMcpAccess.Accept(local, external, 23100, host, null) &&
+    !LocalMcpAccess.Accept(local, peer, 23100, host, "null"), "External endpoint or browser accepted");
+foreach (var invalidHost in new[] { "", "localhost", "localhost:1", "localhost.invalid:23100", "[::1]x:23100" })
+    Require(!LocalMcpAccess.Accept(local, peer, 23100, invalidHost, null), "Invalid Host accepted");
+var anonymous = new LocalMcpAccess(null);
+var protectedAccess = new LocalMcpAccess("fixture");
+Require(anonymous.FrameAccess == "loopback" && anonymous.Authorized(null), "Local frames required a token");
+Require(protectedAccess.FrameAccess == "bearer" && !protectedAccess.Authorized(null) &&
+    !protectedAccess.Authorized("Bearer wrong") && protectedAccess.Authorized("Bearer fixture") &&
+    protectedAccess.Authorized(null, "fixture"), "Explicit token policy changed");
+Require(LocalMcpAccess.CanOpen(false, false, false) && !LocalMcpAccess.CanOpen(false, true, true) &&
+    !LocalMcpAccess.CanOpen(true, true, false) && LocalMcpAccess.CanOpen(true, true, true), "Frame input permission changed");
+var corner = DirectFrameLayout.Create(1920, 1080, "png", [1600, 900, 320, 180]);
+Require(corner == new DirectFrameLayout(1600, 900, 320, 180, 8524800) && corner.Scaled(160) == (160, 90), "ROI shape or budget");
+Require(DirectFrameLayout.Create(1920, 1080, "png", [1919, 1079, 1, 1]).Scaled(64) == (1, 1), "Last pixel lost");
+foreach (var fmt in new[] { "d3d11", "png", "bgra8" })
+{
+    var full = DirectFrameLayout.Create(1920, 1080, fmt, null);
+    Require(full.Scaled(0) == (1920, 1080) && full.Budget == (fmt == "bgra8" ? 24883216 : 16588800), "Full frame budget");
+    foreach (int[] bad in new int[][] { [0, 0], [-1, 0, 1, 1], [0, 0, 0, 1], [0, 1080, 1, 1], [1, 0, int.MaxValue, 1], [int.MaxValue, 1, 2, 3], [0, 0, 1, 1] })
+    {
+        if (fmt == "png" && bad is [0, 0, 1, 1]) continue;
+        try { DirectFrameLayout.Create(1920, 1080, fmt, bad); }
+        catch (InvalidOperationException) { continue; }
+        throw new Exception("Invalid frame region accepted");
+    }
+}
+Console.WriteLine("Local MCP access and GPU readback layout checks passed.");
+
+var receipts = new FrameCloseReceipts();
+var firstStream = Guid.NewGuid().ToString("N");
+var otherStream = Guid.NewGuid().ToString("N");
+Require(!receipts.Confirms("close", firstStream), "Unknown stream confirmed closed");
+try { receipts.DisposeAndRemember(firstStream, () => throw new IOException("fixture")); }
+catch (IOException) { }
+Require(!receipts.Confirms("close", firstStream), "Failed disposal acknowledged");
+receipts.DisposeAndRemember(firstStream, () =>
+    Require(!receipts.Confirms("close", firstStream), "Premature close receipt"));
+Require(receipts.Confirms("close", firstStream) && receipts.Confirms("close", firstStream), "Close not idempotent");
+Require(!receipts.Confirms("close", otherStream) && !receipts.Confirms("acquire", firstStream) &&
+    !receipts.Confirms("release", firstStream), "Close receipt escaped original stream/action");
+for (var i = 0; i < FrameCloseReceipts.Capacity; i++)
+    receipts.DisposeAndRemember(Guid.NewGuid().ToString("N"), () => { });
+Require(!receipts.Confirms("close", firstStream), "Close receipt was not evicted");
+Console.WriteLine("Frame close receipt checks passed.");
+
+// Stop can arrive after the last validity check, before the owner exits.
+using (var capacity = new SemaphoreSlim(8, 8))
+{
+    for (int pass = 0; pass < 2; pass++)
+    {
+        var gates = Enumerable.Range(0, 8).Select(_ => new FrameUseGate()).ToArray();
+        foreach (var gate in gates)
+            Require(capacity.Wait(0) && gate.TryEnter() && !gate.TryEnter(), "Concurrent slot use");
+        foreach (var gate in gates)
+        {
+            Require(!gate.RequestRetirement(), "Stop disposed an active slot");
+            Require(gate.Exit(false), "Busy frame skipped by stop was never retired");
+            capacity.Release();
+            Require(!gate.TryEnter() && !gate.RequestRetirement(), "Retired slot reopened or released twice");
+        }
+        Require(capacity.CurrentCount == 8, "Restart lost frame capacity");
+    }
+}
+var reusable = new FrameUseGate();
+Require(reusable.TryEnter() && !reusable.Exit(false) && reusable.TryEnter() && reusable.Exit(true), "Request retirement");
+for (var i = 0; i < 256; i++)
+{
+    var gate = new FrameUseGate();
+    Require(gate.TryEnter(), "Fresh gate rejected");
+    var releases = 0;
+    Parallel.Invoke(() => { if (gate.Exit(false)) Interlocked.Increment(ref releases); },
+        () => { if (gate.RequestRetirement()) Interlocked.Increment(ref releases); });
+    Require(releases == 1 && !gate.TryEnter(), "Concurrent retire must have exactly one owner");
+}
+Console.WriteLine("Frame stop and retirement checks passed.");
+await ReadOnlyFrameChecks.Run();
+await WindowFrameFanoutChecks.Run();
+await LocalFramePipeChecks.Run();
+
+const string user = "window-check";
+const string processExe = "sample.exe";
+var keyPath = Path.GetTempFileName();
+var key = AgentKeyStore.DeriveKey("fixture-password", user);
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+try
+{
+    File.WriteAllText(keyPath, key);
+    using var server = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
+    server.Start();
+    using var legacy = await Connect();
+    var absent = server.CaptureWindowAsync(processExe, deadline.Token);
+    var capabilities = legacy.Expect("window_capabilities");
+    Require(capabilities.ProcessExe is null, "Capability probe must use the old wire shape");
+    legacy.Reply(capabilities, false, "", "unknown op");
+    var (missing, missingGeneration) = await absent;
+    Require(!missing.Ok && missingGeneration is null, "Missing capability must not yield a binding");
+
+    var gpu = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_info", ProcessExe = processExe }, null, deadline.Token);
+    var info = legacy.Expect("gpu_info");
+    Require(info.ProcessExe == processExe, "GPU scope lost on wire");
+    legacy.Reply(info, false, "", "unknown op");
+    await ExpectRejection(gpu);
+    var legacyTiming = new FrameTimings(traceLines.Add, false, false, false);
+    var probe = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_info" }, null, deadline.Token, timings: legacyTiming);
+    var legacyCall = legacy.Expect("gpu_info");
+    Require(legacyCall.FrameTiming, "Missing diagnostic request");
+    legacy.Reply(legacyCall, true, "123");
+    var (_, pinned, epoch) = await probe;
+    legacyTiming.Report();
+    Require(traceLines.Last().Contains("CaptureRpc=1:") && !traceLines.Last().Contains("AgentWork="), "Legacy reply");
+    const string ready = """{"active":true,"gpuShared":true,"adapterLuid":123,"sharedTexture":"present:123:a","fatal":false}""";
+    const string settling = """{"active":true,"gpuShared":false,"adapterLuid":0,"sharedTexture":"present:123:a","fatal":false,"desktopState":"settling"}""";
+    DirectGpuReadiness Binding() => new(server, pinned, "present:123:a", 123, 0);
+    var binding = Binding();
+    Require(!binding.TryBegin(799, false) && binding.TryBegin(800, false), "Initial diagnostic not scheduled");
+    Require(!binding.TryBegin(801, true), "Overlapping GPU status requests");
+    binding.Complete(850, settling);
+    Require(binding.AdapterLuid == 0 && !binding.TryBegin(900, true), "Inactive or unthrottled GPU probe");
+    Require(!binding.TryBegin(1150, false) && binding.TryBegin(1200, true), "No bounded retry after settling");
+    binding.Complete(1250, ready);
+    Require(binding.AdapterLuid == 123 && !binding.TryBegin(4000, true), "Healthy producer kept polling");
+    foreach (var invalid in new[] { settling, "not-json", "{}", ready.Replace("123,", "456,"), ready.Replace("123,", "0,"),
+        ready.Replace(":a", ":b"), ready.Replace("false", "true"), ready.Replace("true", "false") })
+    {
+        var b = Binding();
+        Require(b.TryBegin(800, true), "Missing initial query");
+        b.Complete(900, invalid);
+        Require(b.AdapterLuid == 0, "Accepted invalid GPU status");
+        Require(!b.TryBegin(26000, true), "Probe continued after deadline");
+    }
+    var zero = Binding();
+    for (var now = 800; now < 25000; now += 400)
+    {
+        Require(zero.TryBegin(now, true), "A zero LUID must permit a later status probe");
+        zero.Complete(now, ready.Replace("123,", "0,"));
+    }
+    Require(!zero.TryBegin(25000, true) && zero.AdapterLuid == 0, "Persistent zero LUID exceeded its budget");
+    var cancelled = Binding();
+    Require(cancelled.TryBegin(800, true), "Missing in-flight query");
+    cancelled.Cancel();
+    cancelled.Complete(900, ready);
+    Require(cancelled.AdapterLuid == 0 && !cancelled.TryBegin(1400, true), "Disposed binding revived");
+    var late = Binding();
+    Require(late.TryBegin(800, true), "Missing delayed response test");
+    late.Complete(26000, ready);
+    Require(late.AdapterLuid == 0, "Accepted GPU status after deadline");
+    var replacedBinding = Binding();
+    Require(replacedBinding.TryBegin(800, true), "Missing connection replacement test");
+    var request = new McpCallFrame { Op = "gpu_read", Width = 1920, Height = 1080, Text = "slot", Key = "binding", ProcessExe = processExe };
+    var pending = server.CaptureGpuAsync(request, pinned, deadline.Token, epoch);
+    var wire = legacy.Expect("gpu_read");
+    Require(wire is { Width: 1920, Height: 1080, Text: "slot", Key: "binding", ProcessExe: processExe }, "GPU slot lost on wire");
+    server.RevokeCaptures();
+    legacy.Reply(wire, true, "1");
+    await ExpectRejection(pending);
+    await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_confirm" }, pinned, deadline.Token, epoch));
+
+    static async Task ExpectRejection(Task operation)
+    {
+        try { await operation; } catch (InvalidOperationException) { return; }
+        throw new Exception("A rejected or revoked GPU request returned a frame");
+    }
+
+    var desktop = server.CallMcpAsync(new McpCallFrame { Op = "observe" }, TimeSpan.FromSeconds(5), deadline.Token);
+    legacy.Reply(legacy.Expect("observe"), true, "desktop");
+    Require((await desktop).Data == "desktop", "Legacy desktop calls must still work");
+
+    using var first = await Connect();
+    replacedBinding.Complete(900, ready);
+    Require(replacedBinding.AdapterLuid == 0 && binding.AdapterLuid == 0, "GPU identity survived reconnect");
+    Console.WriteLine("Direct GPU startup readiness checks passed.");
+    var (frame1, generation1) = await Capture(first, negotiate: true, "first-binding");
+    Require(frame1.Ok && frame1.WindowBinding == "first-binding" && server.IsCurrentGeneration(generation1), "First window frame lacked a current generation");
+
+    var replaced = server.CaptureWindowAsync(processExe, deadline.Token);
+    first.Expect("observe_window"); // The capability is cached only for this TCP connection.
+    using var second = await Connect();
+    var (discarded, discardedGeneration) = await replaced;
+    Require(!discarded.Ok && discardedGeneration is null && !server.IsCurrentGeneration(generation1), "An interrupted connection retained its generation");
+
+    var (frame2, generation2) = await Capture(second, negotiate: true, "second-binding");
+    Require(frame2.Ok && frame2.WindowBinding == "second-binding" && generation2 != generation1
+        && server.IsCurrentGeneration(generation2), "The new connection must negotiate and use a new generation");
+
+    int retired = 0;
+    bool authorized = true;
+    Task<McpReplyFrame> Activate(uint session = 73) => server.ActivateWindowAsync(generation2!,
+        server.CaptureEpoch(generation2!)!.Value, session, processExe, () => authorized, () => retired++, deadline.Token);
+    Require(!(await Activate(72)).Ok, "Wrong Windows session");
+    var unsupported = Activate();
+    second.Reply(second.Expect("window_activate_capabilities"), false, "", "unknown");
+    Require(!(await unsupported).Ok && retired == 0, "Legacy activation must not close streams");
+    var revoked = Activate();
+    var activationProbe = second.Expect("window_activate_capabilities");
+    authorized = false;
+    second.Reply(activationProbe, true, "window_activate_v1");
+    Require(!(await revoked).Ok && retired == 0, "Control revoked during activation");
+    authorized = true;
+    var stopped = Activate();
+    var paused = second.Expect("window_activate_capabilities");
+    server.RevokeCaptures();
+    second.Reply(paused, true, "window_activate_v1");
+    Require(!(await stopped).Ok && retired == 0, "Activation survived stop");
+    var oldEpoch = server.CaptureEpoch(generation2!);
+    var activation = Activate();
+    second.Reply(second.Expect("window_activate_capabilities"), true, "window_activate_v1");
+    var focus = second.Expect("window_activate");
+    Require(focus.ProcessExe == processExe && focus.WindowInput == null && retired == 1 &&
+        oldEpoch != server.CaptureEpoch(generation2!) && !(await Activate()).Ok, "Activation isolation");
+    second.Reply(focus, true, "activated");
+    Require((await activation).Ok, "Activation status lost");
+    var unknown = Activate();
+    second.Reply(second.Expect("window_activate_capabilities"), true, "window_activate_v1");
+    second.Reply(second.Expect("window_activate"), true, "invalid");
+    Require((await unknown).DeliveryUncertain, "Unknown activation receipt accepted");
+    Console.WriteLine("Window activation protocol checks passed.");
+
+    McpCallFrame Press() => new() { Op = "window_input", Key = "W",
+        WindowInput = new WindowInputFrame { Action = "key_down", Binding = "second-binding", FrameSeq = 2, LeaseId = "mock-lease" } };
+    Require(!(await server.WindowInputAsync(generation1!, Press(), deadline.Token)).Ok, "Old generation must not dispatch on new connection");
+    var unsupportedInput = server.WindowInputAsync(generation2!, Press(), deadline.Token);
+    var inputProbe = second.Expect("window_input_capabilities");
+    Require(inputProbe.WindowInput is null, "Capability probe must omit extension fields");
+    second.Reply(inputProbe, false, "", "unsupported");
+    Require(!(await unsupportedInput).Ok, "Old agents must not receive window inputs");
+
+    var interrupted = server.WindowInputAsync(generation2!, Press(), deadline.Token);
+    var pendingProbe = second.Expect("window_input_capabilities");
+    Require(!(await server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input_stop" }, deadline.Token)).Ok,
+        "Stop must not send an unsupported command during negotiation");
+    second.Reply(pendingProbe, true, "window_input_v1");
+    Require(!(await interrupted).Ok, "Stop must fence the input waiting on negotiation");
+
+    var noReply = server.WindowInputAsync(generation2!, Press(), deadline.Token);
+    second.Reply(second.Expect("window_input_capabilities"), true, "window_input_v1");
+    var down = second.Expect("window_input");
+    Require(down.WindowInput is { Action: "key_down", FrameSeq: 2, LeaseId: "mock-lease" } && down.Key == "W", "Input fields lost on wire");
+    // Lose the down reply. The next request must be a targeted stop, not another down.
+    second.Reply(second.Expect("window_input_stop"), true, "");
+    var uncertain = await noReply;
+    Require(!uncertain.Ok && uncertain.DeliveryUncertain && uncertain.CleanupConfirmed == true,
+        "Timeout must report failure and confirm cleanup separately");
+
+    var release = server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input", Key = "W",
+        WindowInput = new WindowInputFrame { Action = "key_up", LeaseId = "mock-lease" } }, deadline.Token);
+    var up = second.Expect("window_input");
+    Require(up.WindowInput is { Action: "key_up", FrameSeq: null }, "Up must not require a fresh frame");
+    second.Reply(up, true, "");
+    Require((await release).Ok, "Explicit up reply not relayed");
+
+    using var otherServer = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
+    otherServer.Start();
+    using var other = await Connect(otherServer);
+    var (_, otherGeneration) = await Capture(other, negotiate: true, "other-binding", otherServer);
+    var otherInput = otherServer.WindowInputAsync(otherGeneration!, Press(), deadline.Token);
+    other.Reply(other.Expect("window_input_capabilities"), true, "window_input_v1");
+    var otherDown = other.Expect("window_input");
+    var stopSecond = server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input_stop" }, deadline.Token);
+    second.Reply(second.Expect("window_input_stop"), true, "");
+    Require((await stopSecond).Ok, "Directed stop did not get the target connection's reply");
+    other.Reply(otherDown, true, "");
+    Require((await otherInput).Ok, "Directed stop must not invalidate input on another connection");
+
+    var inFlight = server.WindowInputAsync(generation2!, Press(), deadline.Token);
+    second.Expect("window_input");
+    using var third = await Connect();
+    var disconnected = await inFlight;
+    Require(!disconnected.Ok && disconnected.DeliveryUncertain && disconnected.CleanupConfirmed == false,
+        "Replacing a connection must report unconfirmed cleanup without retrying its input");
+    var (frame3, _) = await Capture(third, negotiate: true, "third-binding");
+    Require(frame3.Ok, "Old input or its cleanup leaked into the replacement connection");
+    Console.WriteLine("Window MCP session checks passed.");
+
+    async Task<FakeAgent> Connect(AgentSessionServer? target = null)
+    {
+        var tcp = new TcpClient();
+        try
+        {
+            await tcp.ConnectAsync("127.0.0.1", (target ?? server).ListeningPort, deadline.Token);
+            tcp.ReceiveTimeout = 5000;
+            tcp.SendTimeout = 5000;
+            var fake = new FakeAgent(tcp, user, key);
+            // hello_ok is flushed before publication. The next ping confirms read-loop entry.
+            fake.ConfirmReady();
+            return fake;
+        }
+        catch { tcp.Dispose(); throw; }
+    }
+
+    async Task<(McpReplyFrame, string?)> Capture(FakeAgent fake, bool negotiate, string binding, AgentSessionServer? target = null)
+    {
+        var capture = (target ?? server).CaptureWindowAsync(processExe, deadline.Token);
+        if (negotiate) fake.Reply(fake.Expect("window_capabilities"), true, "window_capture_v1");
+        var observe = fake.Expect("observe_window");
+        Require(observe.ProcessExe == processExe, "Process selector changed in flight");
+        fake.Reply(observe, true, "frame", binding: binding);
+        return await capture;
+    }
+}
+finally { File.Delete(keyPath); }
+
+static void Require(bool valid, string message)
+{
+    if (!valid) throw new InvalidOperationException(message);
+}
+
+sealed class FakeAgent : IDisposable
+{
+    private readonly TcpClient _tcp;
+    private readonly AgentFrameReader _reader;
+    private readonly AgentFrameWriter _writer;
+
+    public FakeAgent(TcpClient tcp, string user, string key)
+    {
+        _tcp = tcp;
+        var stream = tcp.GetStream();
+        _reader = new(stream);
+        _writer = new(stream);
+        var challenge = (ChallengeFrame)_reader.ReadFrame()!;
+        var nonce = new byte[16];
+        _writer.Write(new AuthFrame { Mac = Convert.ToBase64String(AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce)), AgentNonce = Convert.ToBase64String(nonce) });
+        _writer.Write(new HelloFrame { AgentVersion = "3.2.5", Impl = "rust", User = user, SessionId = 73 });
+        if (_reader.ReadFrame() is not HelloOkFrame) throw new InvalidOperationException("Mock agent denied");
+    }
+
+    public void ConfirmReady()
+    {
+        _writer.Write(new PingFrame { Type = AgentMessageTypes.Ping, T = 42 });
+        if (_reader.ReadFrame() is not PingFrame { Type: AgentMessageTypes.Pong, T: 42 })
+            throw new InvalidOperationException("Mock agent handshake incomplete");
+    }
+
+    public McpCallFrame Expect(string op) => _reader.ReadFrame() is McpCallFrame call && call.Op == op
+        ? call : throw new InvalidOperationException($"Expected {op}");
+
+    public void Reply(McpCallFrame call, bool ok, string data, string error = "", string? binding = null) => _writer.Write(
+        new McpReplyFrame { Id = call.Id, Ok = ok, Data = data, Error = error, WindowBinding = binding });
+
+    public void Dispose() => _tcp.Dispose();
+}
+
+namespace Yomori.Models
+{
+    // This check links the production TCP protocol but does not submit task commands.
+    public sealed class TaskConfig { public bool HasEnabledSubtasks => false; }
+    public sealed class RdpTaskEvent { }
+    public sealed class RdpCandidateProcess { }
+    internal sealed class AnalyzedTaskError { }
+}
+
+namespace Yomori.Services
+{
+    public sealed class RuntimeRecord { }
+    public sealed class RuntimeHistoryItem
+    {
+        public int Count { get; set; }
+        public long TotalSeconds { get; set; }
+        public double AverageSeconds { get; set; }
+        public string AverageText { get; set; } = "";
+        public long LastSeconds { get; set; }
+        public string LastText { get; set; } = "";
+        public string LastTime { get; set; } = "";
+    }
+}

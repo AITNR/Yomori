@@ -49,6 +49,15 @@ pub struct CandidateProcess {
 
 fn is_zero(value: &u64) -> bool { *value == 0 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowInput {
+    pub action: String,
+    pub binding: Option<String>,
+    pub frame_seq: Option<i64>,
+    pub lease_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
@@ -293,6 +302,12 @@ pub enum Frame {
         key: String,
         #[serde(default)]
         text: String,
+        #[serde(rename = "processExe", default, skip_serializing_if = "Option::is_none")]
+        process_exe: Option<String>,
+        #[serde(rename = "windowInput", default, skip_serializing_if = "Option::is_none")]
+        window_input: Option<WindowInput>,
+        #[serde(rename = "frameTiming", default, skip_serializing_if = "std::ops::Not::not")]
+        frame_timing: bool,
     },
     McpReply {
         #[serde(default)]
@@ -315,6 +330,11 @@ pub enum Frame {
         captured_at_ms: i64,
         #[serde(default)]
         data: String,
+        #[serde(rename = "windowBinding", default, skip_serializing_if = "Option::is_none")]
+        window_binding: Option<String>,
+        // Optional microseconds: worker queue, worker total, new frame, clock, export.
+        #[serde(rename = "frameTimingUs", default, skip_serializing_if = "Option::is_none")]
+        frame_timing_us: Option<[Option<u64>; 5]>,
     },
 }
 
@@ -382,4 +402,38 @@ pub fn read_frame<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Frame>, S
     }
     let line = line.trim_end_matches('\n').trim_end_matches('\r');
     parse_line(line).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_mcp_wire_contract() {
+        let reply = r#"{"type":"mcp_reply","id":"c1","ok":true,"error":"","width":0,"height":0,"sourceWidth":0,"sourceHeight":0,"frameSeq":0,"capturedAtMs":10,"data":"window_capture_v1"}"#;
+        assert_eq!(parse_line(reply).unwrap().to_line().unwrap(), reply);
+        let call = r#"{"type":"mcp_call","id":"c2","op":"observe_window","processExe":"game.exe"}"#;
+        let timed = reply.replace("window_capture_v1\"", "window_capture_v1\",\"frameTimingUs\":[1,5,2,0,null]");
+        assert_eq!(parse_line(&timed).unwrap().to_line().unwrap(), timed);
+        let request = r#"{"type":"mcp_call","id":"t","op":"gpu_read","frameTiming":true}"#;
+        assert!(matches!(parse_line(request).unwrap(), Frame::McpCall { frame_timing: true, .. }));
+        let frame = parse_line(call).unwrap();
+        assert!(matches!(frame, Frame::McpCall { process_exe: Some(ref exe), .. } if exe == "game.exe"));
+        let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();
+        assert_eq!(value["processExe"].as_str(), Some("game.exe"));
+        let window = r#"{"type":"mcp_reply","id":"c2","ok":true,"error":"","width":10,"height":10,"sourceWidth":10,"sourceHeight":10,"frameSeq":1,"capturedAtMs":10,"data":"png","windowBinding":"binding"}"#;
+        assert_eq!(parse_line(window).unwrap().to_line().unwrap(), window);
+
+        let press = r#"{"type":"mcp_call","id":"c3","op":"window_input","key":"W","windowInput":{"action":"key_down","binding":"binding","frameSeq":7,"leaseId":"lease"}}"#;
+        let frame = parse_line(press).unwrap();
+        assert!(matches!(&frame, Frame::McpCall { window_input: Some(input), .. }
+            if input.action == "key_down" && input.frame_seq == Some(7)));
+        let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();
+        assert_eq!(value["windowInput"]["leaseId"].as_str(), Some("lease"));
+        for op in ["key", "window_input_capabilities", "window_input_stop"] {
+            let call = format!(r#"{{"type":"mcp_call","id":"legacy-shape","op":"{op}"}}"#);
+            let value: Value = serde_json::from_str(&parse_line(&call).unwrap().to_line().unwrap()).unwrap();
+            assert!(value.get("windowInput").is_none());
+        }
+    }
 }

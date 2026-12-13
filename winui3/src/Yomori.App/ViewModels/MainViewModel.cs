@@ -2481,7 +2481,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public void Start()
     {
-        if (IsRunning)
+        if (IsRunning || ScriptTransferGate.BlocksStart)
         {
             return;
         }
@@ -2525,11 +2525,14 @@ public sealed partial class MainViewModel : ObservableObject
         return (session.PausedByController ? ChannelRunAction.Resume : ChannelRunAction.Pause, canPause, true, true);
     }
 
+    internal bool CanActivateWindow(string id) => _pendingScriptStarts == 0 && ActiveRunForScope(id) is null;
+
     private RdpChannelSession? ActiveRunForScope(string id) => _sessions.FirstOrDefault(session =>
         !session.CompletionReported && string.Equals(session.ChannelId, id, StringComparison.OrdinalIgnoreCase));
 
     public async Task StartScopeAsync(string id)
     {
+        if (ScriptTransferGate.BlocksStart) return;
         if (ActiveRunForScope(id) is not null || (IsRunning && _runAbortRequested)) return;
         if (id.Length != 0 && !RdpSettings.Enabled) return;
 
@@ -2668,13 +2671,19 @@ public sealed partial class MainViewModel : ObservableObject
         FinishRunPart();
     }
 
+    private int _pendingScriptStarts;
     private async Task StartWithChannelAgentsAsync(ExecutionPlan plan)
     {
-        if (!await EnsureChannelAgentsAsync(plan.ToLaunch.Select(entry => entry.Channel))) return;
-        await RunOnUiThreadAsync(() =>
+        _pendingScriptStarts++;
+        try
         {
-            if (!IsRunning) StartCore(plan);
-        });
+            if (!await EnsureChannelAgentsAsync(plan.ToLaunch.Select(entry => entry.Channel))) return;
+            await RunOnUiThreadAsync(() =>
+            {
+                if (!IsRunning && !ScriptTransferGate.BlocksStart) StartCore(plan);
+            });
+        }
+        finally { _pendingScriptStarts--; }
     }
 
     private AgentStartGate.Target GetAgentTarget(RdpChannel channel)
@@ -5774,6 +5783,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     /// <summary>获取通道对应的会话代理 TCP 服务端（供本机回环 MCP 转发桌面截图与输入）。</summary>
     public AgentSessionServer? GetAgentServer(RdpChannel channel) => _agentSessions.GetOrCreate(channel)?.Server;
+
+    internal AgentSessionServer? FindExistingAgentServer(RdpChannel channel) => _agentSessions.FindExisting(channel)?.Server;
 
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)

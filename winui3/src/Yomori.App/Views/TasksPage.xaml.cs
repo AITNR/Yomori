@@ -97,6 +97,9 @@ public sealed partial class TasksPage : Page
             SyncForm();
             SyncRunFocus();
             _isPageLoaded = true;
+            VM.ScriptEditor = this;
+            foreach (var undo in VM.PendingScriptUndo) RecordUndo(undo);
+            VM.PendingScriptUndo.Clear();
         };
         Unloaded += (_, _) =>
         {
@@ -155,6 +158,7 @@ public sealed partial class TasksPage : Page
     {
         CommitAndFlushBeforeLeaving();
         _isPageLoaded = false;
+        if (ReferenceEquals(VM.ScriptEditor, this)) VM.ScriptEditor = null;
         _scriptTransfer?.Cancel();
         _syncing = true;
         try
@@ -1016,6 +1020,16 @@ public sealed partial class TasksPage : Page
         }
 
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
+    }
+
+    internal bool HasUncommittedScriptEdit => _detailDirty || _editingSubtaskDraft is not null
+        || _dragTask is not null || _dragSubtaskParent is not null || _scriptFolderTask is not null
+        || _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0;
+
+    internal void ScriptEditSaved(Func<bool>? undo)
+    {
+        if (undo is not null) RecordUndo(undo);
+        SyncForm();
     }
 
     private void RecordUndo(Func<bool> undo)

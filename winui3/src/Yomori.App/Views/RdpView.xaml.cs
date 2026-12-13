@@ -593,8 +593,10 @@ namespace Yomori.Views
             }
 
             _renderer = new RdpD3DRenderer();
-            var preferredLuid = (_client?.DirectBridge as DirectGpuBridge)?.PreferredAdapterLuid ?? 0;
-            if (_renderer.Initialize(PartPanel, width, height, preferredLuid != 0 ? preferredLuid : null))
+            var direct = _client?.DirectBridge as DirectGpuBridge;
+            var preferredLuid = direct?.PreferredAdapterLuid ?? 0;
+            if (_renderer.Initialize(PartPanel, width, height, preferredLuid != 0 ? preferredLuid : null,
+                                     directOnly: direct is not null))
             {
                 PartPanel.Visibility = Visibility.Visible;
                 PartViewbox.Visibility = Visibility.Visible;

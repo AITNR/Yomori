@@ -177,19 +177,19 @@ namespace Yomori.Services
 
         public string? LastError { get; private set; }
 
-        /// <summary>创建设备/交换链（远端分辨率）并绑定到 SwapChainPanel。
+        /// <summary>直呈只创建设备，普通 RDP 才创建 DXGI 后缓冲。
         /// ⚠️ **必须在 UI 线程调**：内部 SetSwapChain 要触碰 XAML 面板。</summary>
         public bool Initialize(Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid = null)
+            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid = null, bool directOnly = false)
         {
             lock (_gate)
             {
-                return InitializeLocked(panel, remoteWidth, remoteHeight, preferredAdapterLuid);
+                return InitializeLocked(panel, remoteWidth, remoteHeight, preferredAdapterLuid, directOnly);
             }
         }
 
         private bool InitializeLocked(Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
-            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid)
+            uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid, bool directOnly)
         {
             try
             {
@@ -253,10 +253,19 @@ namespace Yomori.Services
                 var adapterDesc = adapter.Description;
                 _adapterName = (adapterDesc.Description ?? string.Empty).Trim('\0', ' ');
                 _adapterLuid = ((long)adapterDesc.Luid.HighPart << 32) | (uint)adapterDesc.Luid.LowPart;
-                using var factory = adapter.GetParent<IDXGIFactory2>();
+                _panel = panel;
+                _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
 
                 _remoteWidth = remoteWidth;
                 _remoteHeight = remoteHeight;
+                if (directOnly)
+                {
+                    // TryPresentDirect binds the composition surface after a verified first frame.
+                    if (!Initialized) System.Threading.Interlocked.Increment(ref _liveRenderers);
+                    Initialized = true;
+                    return true;
+                }
+                using var factory = adapter.GetParent<IDXGIFactory2>();
 
                 var desc = new SwapChainDescription1
                 {
@@ -279,8 +288,6 @@ namespace Yomori.Services
                 }
                 System.Threading.Interlocked.Increment(ref s_swapChainCreates);
 
-                _panel = panel;
-                _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
                 SetPanelSwapChain(_swapChain.NativePointer);
 
                 // _staging 与 _frameTexture 按需懒创建：direct_gpu 共享显存零拷贝模式不分配闲置显存。
@@ -370,7 +377,7 @@ namespace Yomori.Services
                 {
                     var texture = presentation.TakeReadyTexture();
                     if (texture is null) return false;
-                    if (warmup is not null && !CaptureTextureBgraLocked(texture, warmup))
+                    if (warmup is not null && !CaptureTextureBgraLocked(texture, warmup, sampleGrid: true))
                     {
                         presentation.RejectReadyTexture();
                         return false;
@@ -411,12 +418,15 @@ namespace Yomori.Services
             }
         }
 
-        private unsafe bool CaptureTextureBgraLocked(ID3D11Texture2D texture, DirectBgraSpanConsumer consumer)
+        private unsafe bool CaptureTextureBgraLocked(ID3D11Texture2D texture, DirectBgraSpanConsumer consumer, bool sampleGrid = false)
         {
+            // Preserve the bridge's 4x4 sample positions (1/5 ... 4/5), not a resized image.
+            uint width = sampleGrid ? 10u : _remoteWidth, height = sampleGrid ? 10u : _remoteHeight;
+            if (sampleGrid && (_remoteWidth < 8 || _remoteHeight < 8)) return false;
             using var staging = _device!.CreateTexture2D(new Texture2DDescription
             {
-                Width = _remoteWidth,
-                Height = _remoteHeight,
+                Width = width,
+                Height = height,
                 MipLevels = 1,
                 ArraySize = 1,
                 Format = Format.B8G8R8A8_UNorm,
@@ -424,12 +434,22 @@ namespace Yomori.Services
                 Usage = ResourceUsage.Staging,
                 CPUAccessFlags = CpuAccessFlags.Read,
             });
-            _context!.CopyResource(staging, texture);
-            var mapped = _context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+            if (sampleGrid)
+            {
+                for (uint r = 1; r <= 4; r++)
+                for (uint c = 1; c <= 4; c++)
+                {
+                    int x = (int)(_remoteWidth * c / 5), y = (int)(_remoteHeight * r / 5);
+                    var box = new Vortice.Mathematics.Box(x, y, 0, x + 1, y + 1, 1);
+                    _context!.CopySubresourceRegion(staging, 0, c * 2, r * 2, 0, texture, 0, box);
+                }
+            }
+            else _context!.CopyResource(staging, texture);
+            var mapped = _context!.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
             try
             {
-                var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, checked((int)(mapped.RowPitch * _remoteHeight)));
-                return consumer(span, _remoteWidth, _remoteHeight, mapped.RowPitch);
+                var span = new ReadOnlySpan<byte>((void*)mapped.DataPointer, checked((int)(mapped.RowPitch * height)));
+                return consumer(span, width, height, mapped.RowPitch);
             }
             finally { _context.Unmap(staging, 0); }
         }
@@ -570,7 +590,7 @@ namespace Yomori.Services
             }
         }
 
-        internal static unsafe IntPtr CreateNamedTextureHandle(ID3D11Texture2D texture, string name, IntPtr descriptor)
+        internal static unsafe IntPtr CreateNamedTextureHandle(ID3D11Texture2D texture, string name, IntPtr descriptor, bool readOnly = false)
         {
             var iid = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(texture.NativePointer, ref iid, out var resource));
@@ -585,7 +605,8 @@ namespace Yomori.Services
                 IntPtr handle = IntPtr.Zero;
                 fixed (char* namePtr = name)
                 {
-                    Marshal.ThrowExceptionForHR(createHandle(resource, &security, DxgiSharedResourceReadWrite, namePtr, &handle));
+                    const uint dxgiSharedResourceRead = 0x80000000u;
+                    Marshal.ThrowExceptionForHR(createHandle(resource, &security, readOnly ? dxgiSharedResourceRead : DxgiSharedResourceReadWrite, namePtr, &handle));
                 }
                 if (handle == IntPtr.Zero) throw new InvalidOperationException("CreateSharedHandle returned a null handle");
                 return handle;
@@ -1029,10 +1050,10 @@ namespace Yomori.Services
                 _frameTexture = null;
                 _frameTextureValid = false;
                 TrackFrameTextureBytes();
-                _swapChain!.ResizeBuffers(0, width, height, Format.B8G8R8A8_UNorm, 0);
+                _swapChain?.ResizeBuffers(0, width, height, Format.B8G8R8A8_UNorm, 0);
                 _remoteWidth = width;
                 _remoteHeight = height;
-                _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+                _backBuffer = _swapChain?.GetBuffer<ID3D11Texture2D>(0);
                 return true;
             }
             catch (Exception ex)

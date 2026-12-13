@@ -1,0 +1,114 @@
+# 本机应用读取直连显存帧
+
+## 独立窗口 v2（本地试装）
+
+按下文准备连接及硬件 LUID。在 `yomori_frame_stream.open` 的 `window` 对象中添加 `access:"observe"`，可另传 `window_ref`；仅支持只读 D3D11。单槽 `yomori_window_frames_open` 在顶层添加 `access`（observe 或 control）、可选 `window_ref` 和 `format`（d3d11 或 bgra8）。两种模式均不依赖查看器纹理。仅 control 在前台帧归还确认后可申请租约。操作前核对 `forInput`。
+
+代理按窗口生命周期、访问方式与显卡区分最多八个来源；3 秒空闲释放采集资源，35 秒移除绑定。仍受主控八路、256 MiB 限制。多读者可共享同一观察来源，但不能合并控制与观察。窗口平移允许只读在下一帧重新核对，布局或尺寸变化需重开。未传 access 时使用下面的 v1 规则。
+
+适用于声明 `frameProtocol: direct_gpu_v1` 的主控和配套 Rust 会话代理。免令牌订阅、区域读回和源时间复核已进入本地试装包，尚未正式发布。`open` 成功不代表已取得新帧。请遵守各游戏的用户协议，用自己的号。
+
+## 准备
+
+在「设置 → 开发者」启用本机 MCP，连接 `direct_gpu` 通道。只查看时不要开启控制。客户端与主控须在同一 Windows 用户、同一主会话内运行。连接主控显示的回环地址，不经代理，不带浏览器 `Origin`，`Host` 须匹配回环地址和监听端口。回环不区分本机用户，免令牌控制意味着其他可访问端口的本机进程也可请求控制。
+
+用 `yomori_status` 核对通道 ID、模式和 `frameFormats`。`frameAccess: loopback` 表示本机默认免令牌；`bearer` 表示用户在主控启动前显式设置了 `YOMORI_MCP_TOKEN`，每次帧请求须发送 `Authorization: Bearer <token>`。帧接口不接受 URL 令牌。不要记录令牌、流 ID、租约或资源名。旧版没有 `frameAccess` 时，不能用 `tokenRequired: false` 推断允许免令牌订阅；例如 `dev.24` 仍须配置令牌才能订阅。
+
+声明支持不代表显卡已就绪，以 `open` 和新帧响应为准。GPU 应用按实际 LUID 打开 AMD 或 NVIDIA 的硬件 D3D11 设备，不需要 CUDA，不允许换卡重试。需要图片的 AI 请使用[通道区域截图或窗口 PNG](window-mcp.md)，不要把本机纹理句柄发给模型。
+
+如果首次状态查询时代理仍在初始化，主控会在显存生产者就绪后自动复查，核验成功后停止查询。预览显示画面不等于应用已经取得取帧权限。检查主控日志中的“显存源已核验”，再发起一次新的只读窗口检查。若启动期间一直未核验、显卡不匹配或连接已更换，请先检查对应通道的代理、显卡和连接状态，不要修改应用的点击延时、复用旧帧或切换到桌面采集。
+
+## 独立只读窗口开流（可选，需配套代理）
+
+通过 `tools/list` 确认 `yomori_window_frames_open` 存在。保持本机 `direct_gpu` 通道连接，客户端从本次 DXGI 枚举选择硬件卡，将 LUID 的高低 32 位按原位组合为有符号 64 位整数，再传规范十进制字符串。不要保存上次启动的 LUID。请求仅含 `channel_id`、`process_exe` 和 `adapter_luid` 三个字符串，不传 `action`、`format`、`for_input` 或租约。沿用帧接口回环和 Bearer 检查。
+
+此入口不要求预览已启动，仍要求唯一前台窗口。成功后核对 `adapterLuid`、`scope=window`、`format=d3d11`、`forInput=false`，使用下文 `yomori_frames` 的 acquire、release、close，不再调用普通 open。首帧才创建窗口 WGC，开流成功不等于首帧通过。每个代理连接的独立采集器一次绑定一个窗口和显卡，约 3 秒空闲后释放采集资源。输入租约占用、硬件不符或代理不支持时拒绝，不换路径。该入口仍逐帧请求，不是持续推流或输入授权。
+
+## 调用示例
+
+以下为 SDK 调用顺序。`call` 表示调用 MCP 工具并取成功结果的 `structuredContent`，`consume` 表示按下一节的约定读取并完成本机复制。只读示例不申请输入，也不保存图像。
+
+```python
+def read_one(call, consume, channel_id, process_exe):
+    opened = call('yomori_frames', {'action': 'open', 'scope': 'window',
+                  'channel_id': channel_id, 'process_exe': process_exe, 'format': 'd3d11'})
+    stream = opened['stream']
+    try:
+        f = call('yomori_frames', {'action': 'acquire', 'stream': stream,
+                 'after_seq': 0, 'timeout_ms': 3000})
+        if any(f[k] != opened[k] for k in ('channelId', 'sessionGeneration', 'stream',
+                                          'adapterLuid', 'width', 'height', 'format')):
+            raise RuntimeError('source changed')
+        if f['slotGeneration'] != stream or f['sourceSeq'] <= 0:
+            raise RuntimeError('obsolete slot')
+        if f['format'] != 'd3d11' or (f['acquireKey'], f['releaseKey']) != (1, 0):
+            raise RuntimeError('unexpected GPU slot')
+        result = consume(f)  # 在返回前按下文完成 GPU 同步。
+        ack = call('yomori_frames', {'action': 'release', 'stream': stream,
+                   'source_seq': f['sourceSeq']})
+        if any(ack[k] != f[k] for k in ('stream', 'channelId', 'sourceSeq',
+                                       'sessionGeneration', 'capturedAtMs')):
+            raise RuntimeError('delivery not confirmed')
+        return result
+    finally:
+        call('yomori_frames', {'action': 'close', 'stream': stream})
+```
+
+- `scope: channel` 读取副会话主显示器，不传 `process_exe`；`window` 需要唯一前台窗口的准确 `.exe` 文件名，不接受路径、PID、HWND 或自定义资源名。
+- `acquire` 的 `after_seq` 首次为 0，后续传上次成功归还的 `sourceSeq`。该值是 WGC 时间刻度（100 纳秒），不要当成 Unix 时间。用 `capturedAtMs` 检查帧龄。每个流只能有一个未归还帧。`timeout_ms` 为 1–5000，默认 4000；代理等待新画面最多约 1200 毫秒。静止场景可能无新帧。
+- 失败时丢弃结果，关闭原流。不要自动重试、切换通道或将上次画面当成新帧。若打开了多个读取流，分别维护各自的源序号和资源；不保证它们获得同一瞬间的帧。
+- 主控保留最近 64 个成功回收的流 ID。若取帧失败时主控已释放资源，随后对原流调用 `close` 仍可收到 `closed: true`。这只确认流已关闭，不代表取帧成功或输入租约已释放。其他流、仍在处理中的请求和无法确认回收的流不返回成功。
+- 会话代理只在源时间领先不超过 50 ms 且请求期限允许时，按实际差值等待并复核同一帧。复核后仍超前、已超时或来源变化时拒绝交付，不修改源时间戳。
+
+## 读取资源
+
+`resource` 是主控生成的 `Local\YomoriRead_` 加 32 位十六进制随机名。首次读取后固定名称、尺寸、代次和显卡。不得创建同名对象。归还前必须把需要保留的像素复制到应用自己的资源中。
+
+- 默认 `d3d11`：在 `adapterLuid`（有符号十进制字符串）对应的硬件设备上，用 `ID3D11Device1::OpenSharedResourceByName` 以 `DXGI_SHARED_RESOURCE_READ` 打开 `ID3D11Texture2D`。验证 BGRA8 UNORM、原生宽高、单采样、单层。查询 `IDXGIKeyedMutex`，用有限超时 `AcquireSync(1, timeout)`，只接受 `S_OK`。完成 GPU 读取并提交后 `ReleaseSync(0)`，成功后再调用 `release`。超时或所有者异常时销毁本地引用、关闭流，不能仅靠 HTTP 归还。
+- `bgra8`：用 `OpenFileMappingW(FILE_MAP_READ, ...)` 和 `MapViewOfFile` 只读映射 `length` 字节。`stride = width * 4`，`length = 16 + stride * height`。前后各 8 字节为小端有符号 `sourceSeq`，偏移 8 起为从上到下的 BGRA 行。核对首序号，复制或转换像素，再核对尾序号和首序号；两者均须匹配元数据。解除映射并关闭句柄后归还。不要保留指向共享区的数组视图。
+
+## 窗口控制与预算
+
+默认只读。需要控制时在 `open` 指定 `scope: window` 和 `for_input: true`，主控必须允许控制。首次成功 `release` 后，使用其 `windowBinding`、`sessionGeneration` 和 `frameSeq` 单独申请窗口租约。后续观察沿用同一流。`sourceSeq` 不授予输入权限。结束时先用原租约释放键鼠并关闭租约，再关闭流；关闭流不代替释放输入。
+
+主控最多同时分配 8 个流或一次性 PNG 请求，像素缓冲区合计上限 256 MiB。1920×1080 下每个 D3D11 流的两张纹理约 15.82 MiB；BGRA 流的写入纹理、读回暂存和共享映射约 23.73 MiB。预算不包含 WGC 帧池、驱动、应用副本或 PNG 编码。没有读请求时不额外复制。窗口采集器空闲约 3 秒释放，未归还帧 5 秒、空闲流 30 秒失效，主控每秒清理。外部进程仍持有的旧资源无法强制收回，不再写入或向其他订阅复用。
+
+停用 MCP 时，主控立即回收空闲订阅；在途请求或定时检查退出时负责回收已标记的订阅。代理的每个 WGC 采集器最多保留一个持续订阅的写入纹理和互斥锁，不能作为截图来源。相同目标、尺寸、设备下只复用写入对象，每次仍须取得新帧。换槽、复制失败、解绑或采集器销毁时释放；无新请求时约 3 秒后回收。一次性 PNG 不保留写入对象。`close` 回执仅确认主控已关闭该流，不保证驱动或其他进程已归还所有资源。
+
+排查开销时同时记录进程和整卡专用、共享及提交计数。重复打开共享纹理可能只增加进程专用计数，不能据此单独判定物理显存泄漏。代理限频记录未交付请求的范围、操作、原因及耗时，`clock-budget` 表示剩余时间不足，`epoch` 表示输入代次已变化，均不表示输入成功。
+
+## 分段诊断（可选）
+
+使用包含此功能的主控和代理。在启动主控的进程环境中设 `YOMORI_FRAME_TIMING=1`，重新启动主控后，用同一只读测试窗口开流、读取并关闭。主控日志中查找 `[frame-timing-us]`。移除变量并重启即可关闭。默认关闭，不改公开的 v1 请求，不记录像素、目标标识、流名或租约。一次性 PNG 不采样。旧代理未回传的阶段不显示。
+
+主控在开流分配后的失败或最终回收时输出一次。`阶段=累计次数:P50/P95/P99` 使用最近 512 个观测，单位微秒，含预热和进入该阶段后失败的尝试。`confirmed` 是主控确认归还次数；`discarded` 是回收时尚未确认的在途帧，不是源掉帧。`failed` 统计开流、操作异常和失效回收，不含开流前拒绝、并发拒绝和可纠正的参数错误。`timeouts`、`cancelled`、`expired`、`changed` 是按异常类型、截止状态和已有错误文本归类的子集，不能单凭分类确定根因。
+
+| 阶段 | 计时边界 |
+| --- | --- |
+| `Open` / `Validate` | 申请名额后协商和建立槽 / 单次 UI 与连接复核 |
+| `CaptureGate` / `CaptureRpc` / `ConfirmRpc` | 通道门控 / 采集往返 / 需要代理确认时的往返 |
+| `AgentQueue` / `AgentWork` / `ConfirmQueue` / `ConfirmWork` | 采集或确认在代理的排队、工作耗时，见[代理协议](agent-protocol.md) |
+| `NewFrame` / `Clock` / `Export` | 窗口候选等待及初检 / 时间复核 / 写槽。显示器等待已含生产端复制，不单列 `Export` |
+| `Mutex` / `Submit` / `Map` / `Rows` | 每次互斥获取 / 复制和 Flush 提交 / 暂存映射 / 复制到 BGRA 映射。提交不代表 GPU 已完成 |
+| `Acquire` / `Release` / `Age` | 主控处理时间，不含 HTTP 传输 / 归还处理时间 / 确认时按源时间计算的毫秒级帧龄，换算为微秒 |
+
+开启诊断后，配套代理的每个工作线程每收集 100 个进入身份核验的窗口 `gpu_read` 或 `gpu_window_read` 请求，就在代理日志输出一次 `[window-identity-us]` 的 P50/P95/P99，随后清空，不足一批不输出。每个样本累计该请求实际进入的核验耗时（正常为请求开始、复制前和复制后三次，含中途失败时已执行的部分）。同一线程可混合不同订阅，不含开流探测、控制、PNG 或显示器请求。此时间包含在 `AgentWork` 内，不扩展 `frameTimingUs` 的五项格式。
+
+分段存在嵌套，不能相加分位数。不同流可能打印相同标签，定位单流时单独测量。对照诊断开关应保持同一分辨率、源负载和预览状态；有效 FPS 和最长停顿以客户端收到确认的墙钟记录为准。
+
+## 可选的双槽只读窗口流：window_pipe_v1
+
+先从 `tools/list` 确认 `yomori_frame_stream`。仅在本机回环按现有 Bearer 配置调用。该工具不改变 `direct_gpu_v1`，也不授予输入权限。首次借用才启动预取，之后取最新可用帧，不保证采集发生在请求之后。不支持时直接报错，不切换来源。
+
+1. `open` 仅传 `action: "open"`、读者进程号 `client_pid` 和对象 `window`。对象内只有 `channel_id`、`process_exe` 和有符号十进制字符串 `adapter_luid`。核对响应的协议、通道、代次、尺寸、硬件、`format: "d3d11"` 和 `forInput: false`。
+2. 读者与主控必须是同一 Windows 用户、同一会话。连接本机 `pipe`，反查 `serverPid` 和 `serverStarted`。5 秒内将 `secret` 从十六进制解成 32 字节发送一次。服务端核对进程身份、创建时间和密钥后才返回两个各 32 字节的 ASCII 资源后缀。不得把握手信息、资源名或票据写入日志或命令行。
+3. 按 `Local\YomoriRead_` 前缀只读打开两张纹理。每次发送字节 `1`，读满 25 字节小端票据：槽号 u8、版本 i64、源序号 i64、采集时间 Unix 毫秒 i64。检查槽号、递增版本与序号和帧龄。仅在取得互斥键 1 后同步处理，提交复制并释放到键 0，原样回传票据，收到字节 `1` 才使用结果。每次只借一帧，不保留借用指针。
+4. `status` 和 `close` 只传 `action` 与 `stream`。前者返回 `connected/confirmed/dropped`，后者须核对 `closed: true`。借还约 5 秒、空闲约 30 秒超时；错误票据、失联或来源失效会结束流。失败时也应释放本地资源并请求关闭。
+
+[C++17 参考读者](../tools/frame-sdk/window_pipe.hpp)面向 Windows x64，链接 `dxgi.lib d3d11.lib`。调用方负责 MCP 协商与关闭，`yomori::window_pipe::read` 负责单次借还。
+
+### 同源多读者（P2.2）
+
+每个客户端单独 `open`、握手、借还和关闭。主控每次开流都重新向代理核验。仅同一监听周期、通道、代理连接与代次、停止代次、直连桥、账户 SID、进程名、窗口绑定、尺寸及硬件 LUID 完全一致的只读管道共用采集。新读者从首次请求之后开始的采集轮次加入，不补发历史帧。窗口或连接失效时整组停止；单个读者断开不撤销其他读者。
+
+N 个读者占用 N 个全局名额，像素预算为 `(1 + 2 × N) × 宽 × 高 × 4` 字节。每组只有一张代理输入纹理，每个读者两张独立只读输出，纯显存路径不建 CPU 暂存。旧版逐帧接口、显示器和控制帧不加入该组。预算不是驱动实测显存。

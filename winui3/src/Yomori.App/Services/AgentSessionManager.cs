@@ -50,6 +50,19 @@ public sealed class AgentSessionManager : IDisposable
         }
     }
 
+    internal AgentSessionGateway? FindExisting(RdpChannel channel)
+    {
+        var key = TryEndpointKey(channel);
+        if (!channel.IsConfigured || key is null) return null;
+        lock (_gate)
+        {
+            return _channelEndpoints.TryGetValue(channel.Id, out var mapped)
+                && string.Equals(key, mapped, StringComparison.OrdinalIgnoreCase)
+                && _gateways.TryGetValue(key, out var gateway)
+                && string.Equals(gateway.CaptureHost, channel.Host, StringComparison.OrdinalIgnoreCase) ? gateway : null;
+        }
+    }
+
     /// <summary>取（必要时创建）该通道的 TCP 网关。</summary>
     public AgentSessionGateway? GetOrCreate(RdpChannel channel)
     {
@@ -128,7 +141,7 @@ public sealed class AgentSessionManager : IDisposable
                     if (AgentArtifactSink.SaveShot(bridgeDir, shot, _log) is not null)
                         TimelineArtifactsChanged?.Invoke();
                 },
-                logProjector);
+                logProjector) { CaptureHost = channel.Host };
             _gateways[key] = gateway;
             TrackChannelEndpointLocked(channel, key);
             return gateway;

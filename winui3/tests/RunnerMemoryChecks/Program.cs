@@ -28,6 +28,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
+    ("Installer MCP consent is create-only", TestInstallMcp),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
     ("First-run wizard fits inside the display work area", TestWizardWindowPlacement),
@@ -35,6 +36,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
+    ("Script MCP catalog, transfer, confirmation, save and undo", YomoriMcpServer.CheckAsync),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),
@@ -647,12 +649,53 @@ static Task TestSnapMarks()
     return Task.CompletedTask;
 }
 
+static Task TestInstallMcp()
+{
+    using var fixture = new RunnerFixture();
+    var path = Path.Combine(fixture.Path, "config.json");
+    var manager = new ConfigManager(path);
+    Assert(manager.TryInstallMcpDefaults(), "fresh consent");
+    var config = new ConfigManager(path).Load();
+    Assert(config.McpEnabled && config.McpAllowControl && config.McpPort == 23100, "deferred startup");
+    Assert(!config.AutoStartTasks && config.Tasks.Count == 0 && config.Rdp.Channels.Count == 0
+        && config.Window.ChannelEventsWidth == 311, "preserve clean defaults");
+    foreach (var enabled in new[] { true, false })
+    {
+        config.McpEnabled = enabled;
+        config.McpAllowControl = false;
+        config.McpPort = 23456;
+        manager.Save(config);
+        var before = File.ReadAllBytes(path);
+        Assert(!manager.TryInstallMcpDefaults() && before.SequenceEqual(File.ReadAllBytes(path)), "no upgrade rewrite");
+        var loaded = manager.Load();
+        Assert(loaded.McpEnabled == enabled && !loaded.McpAllowControl && loaded.McpPort == 23456, "restart");
+    }
+    File.WriteAllText(path, "{");
+    Assert(!manager.TryInstallMcpDefaults() && File.ReadAllText(path) == "{", "leave corruption untouched");
+    Assert(!manager.Load().McpEnabled, "recovery never grants control");
+    File.Delete(path);
+    Assert(!manager.TryInstallMcpDefaults(), "backup is not a fresh install");
+    File.Delete(Path.ChangeExtension(path, ".broken.json"));
+    File.WriteAllText(path + ".tmp", "unfinished");
+    Assert(!manager.TryInstallMcpDefaults(), "pending save");
+    File.Delete(path + ".tmp");
+    var blocked = new ConfigManager(Path.Combine(path, "config.json"));
+    File.WriteAllText(path, "blocked");
+    Assert(!blocked.TryInstallMcpDefaults(), "unwritable directory");
+    File.Delete(path);
+    var wins = 0;
+    Parallel.For(0, 8, _ => { if (manager.TryInstallMcpDefaults()) Interlocked.Increment(ref wins); });
+    Assert(wins == 1 && manager.Load().McpEnabled && !Directory.EnumerateFiles(fixture.Path, "*.tmp").Any(), "one atomic winner");
+    return Task.CompletedTask;
+}
+
 static Task TestDefaultConfig()
 {
     using var fixture = new RunnerFixture();
     var path = Path.Combine(fixture.Path, "config.json");
     var manager = new ConfigManager(path);
     var config = manager.Load();
+    Assert(!config.McpEnabled, "no consent by default");
     Assert(File.Exists(path), "first launch persists the preset");
     Equal(WindowBackdrops.Acrylic, config.Backdrop, "installed backdrop");
     Equal(0, config.BackdropOpacity, "installed backdrop opacity");
@@ -695,6 +738,7 @@ static Task TestExistingConfig()
     File.WriteAllText(path, saved);
     var manager = new ConfigManager(path);
     var config = manager.Load();
+    Assert(!manager.TryInstallMcpDefaults(), "existing tasks block install consent");
     Assert(File.ReadAllText(path) == saved, "existing config is not rewritten");
     Equal(((int?)66, (int?)635, 2567, 1205),
         (config.Window.X, config.Window.Y, config.Window.Width, config.Window.Height), "existing window geometry is preserved");
