@@ -246,11 +246,35 @@ jobs:
           if (-not (Test-Path $dll)) { throw "UuFix 没有产出 uu_session_fix.dll" }
           Get-ChildItem $dst | Select-Object Name, Length
 
-      - name: 验证子任务调度与标注识别
+      - name: 缓存 GPU 日志模型原发布资产
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/task-log-model-preview-20261213
+          key: task-log-preview-assets-${{ hashFiles('winui3/tools/task_log_model_manifest.json') }}
+
+      - name: 验证子任务调度、标注识别与两种 GPU 日志模型包
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR = Join-Path $env:RUNNER_TEMP 'task-log-model-preview-20261213'
+          New-Item -ItemType Directory -Force -Path $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR | Out-Null
+          $release = 'https://github.com/AITNR/Yomori/releases/download/task-log-model-preview-20261213'
+          foreach ($name in 'yomori-minimind3-q4_0-preview-20261213.zip', 'yomori-vulkan-int8-preview-20261213.zip') {
+            $path = Join-Path $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR $name
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+              Invoke-WebRequest -Uri "$release/$name" -OutFile "$path.download" -MaximumRetryCount 2
+              Move-Item -LiteralPath "$path.download" -Destination $path
+            }
+          }
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '子任务专项回归失败' }
+          if ($LASTEXITCODE -ne 0) { throw '子任务、标注或 GPU 日志模型回归失败' }
+
+      - name: 归档真机 GPU 日志模型校验工具
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-log-model-gpu-checks
+          path: winui3/tests/RunnerMemoryChecks/bin/Release/net8.0-windows/
+          if-no-files-found: error
 
       - name: 本地诊断包专项回归
         shell: pwsh

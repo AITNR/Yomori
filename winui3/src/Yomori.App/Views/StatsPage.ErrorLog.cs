@@ -21,23 +21,24 @@ public sealed partial class StatsPage
         public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
     }
 
-    private sealed record TimelineLogAnalysis(string CachePath, string? Projection);
+    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model);
 
     private static TimelineLogAnalysis? ReadTimelineLogAnalysis(TimelineErrorLog log, string taskName)
     {
         if (log.Lines.Count == 0 || !TaskLogModel.Enabled) return null;
 
         // The excerpt can grow while late log lines are still arriving.
+        var model = TaskLogModel.Identity;
         var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            Version = 1, TaskLogModel.ModelHash, TaskLogModel.TokenizerHash, taskName, log.ScriptPath, log.Original,
+            Version = 2, model, taskName, log.ScriptPath, log.Original,
         }));
         var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
         string? projection = null;
         try { projection = File.ReadAllText(path); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        return new TimelineLogAnalysis(path, projection);
+        return new TimelineLogAnalysis(path, projection, model);
     }
 
     private static void SaveTimelineLogAnalysis(string path, string projection)
@@ -171,20 +172,20 @@ public sealed partial class StatsPage
     }
 
     private static async Task<string?> FormatTimelineErrorLogAsync(TimelineErrorLog log, string taskName,
-        string cachePath, CancellationToken cancellation)
+        TimelineLogAnalysis analysis, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         using var usage = TaskLogModel.Acquire();
-        if (usage.ActiveSession is not { } session) return null;
+        if (usage.ActiveSession is not { } session || analysis.Model != session.Identity) return null;
 
         var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
         bool? ready = null;
         var completed = true;
-        var panel = new TaskLogPanel(async (name, text, history) =>
+        var panel = new TaskLogPanel(async input =>
         {
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
             if (ready != true) return null;
-            var label = await session.ClassifyAsync(name, text, history, cancellation).ConfigureAwait(false);
+            var label = await session.ClassifyAsync(input, cancellation).ConfigureAwait(false);
             if (label is null) completed = false;
             return label;
         });
@@ -221,7 +222,7 @@ public sealed partial class StatsPage
         if (ready is false || !ReferenceEquals(usage.ActiveSession, session)) return null;
 
         var projection = string.Join(Environment.NewLine, output);
-        if (completed) SaveTimelineLogAnalysis(cachePath, projection);
+        if (completed) SaveTimelineLogAnalysis(analysis.CachePath, projection);
 
         // The dialog already switches to the original excerpt when formatting is unavailable.
         return projection.Length == 0 ? null : projection;

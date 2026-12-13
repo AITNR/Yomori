@@ -874,7 +874,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="整理任务面板和历史异常日志。需要支持 Vulkan 的显卡。"
+                                        <TextBlock Text="整理任务面板和历史异常日志。需要支持 Vulkan 的显卡。导入另一个模型会替换当前模型；预览模型可能漏报或误报。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelToggle" Grid.Column="1" AutomationProperties.Name="GPU 日志模型"
@@ -886,7 +886,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="开启后，耗时统计只标记模型确认的任务错误。报错截图从下一轮任务起跟随此设置。"
+                                        <TextBlock Text="开启后，在耗时统计中整理任务异常。不改变报错截图、任务状态或通知的判定。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"

@@ -275,7 +275,7 @@ public sealed partial class StatsPage : Page
                 dialog.Opened += (_, _) => RevealStatsElement(screenshot, TimelineMotionMs, opacity: 0.3, scale: 0.96);
             if (needsAnalysis && analysis is not null)
             {
-                dialog.Opened += (_, _) => projectionTask = ProjectAsync(analysis.CachePath);
+                dialog.Opened += (_, _) => projectionTask = ProjectAsync(analysis);
                 dialog.Closed += (_, _) => projectionLifetime.Cancel();
             }
             try { await DialogHelper.ShowAsync(dialog); }
@@ -285,11 +285,11 @@ public sealed partial class StatsPage : Page
                 if (projectionTask is not null) await projectionTask;
             }
 
-            async Task ProjectAsync(string cachePath)
+            async Task ProjectAsync(TimelineLogAnalysis request)
             {
                 try
                 {
-                    projectedLog = WithFinding(await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, cachePath, cancellation), cancellation));
+                    projectedLog = WithFinding(await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, request, cancellation), cancellation));
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
                 catch (Exception ex)

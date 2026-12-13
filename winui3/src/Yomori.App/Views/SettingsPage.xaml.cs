@@ -1078,13 +1078,15 @@ public sealed partial class SettingsPage : Page
         _syncingTaskLogModel = true;
         try
         {
-            var installed = TaskLogModel.Installed;
+            var model = TaskLogModelPackage.Current;
+            var installed = model is not null;
             TaskLogModelToggle.IsOn = installed && TaskLogModel.Enabled;
             TaskLogModelErrorToggle.IsOn = installed && TaskLogModel.ErrorsEnabled;
             TaskLogModelToggle.IsEnabled = installed && !_importingTaskLogModel;
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
-            TaskLogModelStatus.Text = status ?? (installed ? $"已导入 {TaskLogModelPackage.Version}" : "请先导入 GPU 日志模型 ZIP。");
+            TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
+                : "请选择 MiniMind3 Q4_0 或 Vulkan INT8 的发布 ZIP。新版不再使用 V33。");
         }
         finally { _syncingTaskLogModel = false; }
     }
@@ -1109,9 +1111,10 @@ public sealed partial class SettingsPage : Page
             var path = await DialogHelper.PickOpenFileAsync(("Yomori GPU 日志模型", ".zip"));
             if (string.IsNullOrEmpty(path)) return;
             RefreshTaskLogModelSettings("正在校验并导入 GPU 日志模型…");
-            await TaskLogModelPackage.ImportAsync(path);
-            status = $"已导入 {TaskLogModelPackage.Version}。可在下方开启模型功能。";
-            VM.AppendLog($"已导入 GPU 日志模型 {TaskLogModelPackage.Version}。");
+            var model = await TaskLogModelPackage.ImportAsync(path);
+            status = $"已导入 {model.DisplayName}。开启后有日志需要整理时才加载。";
+            VM.AppendLog($"已导入 GPU 日志模型 {model.DisplayName}。");
+            VM.RefreshOpenStatsPage();
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
         {

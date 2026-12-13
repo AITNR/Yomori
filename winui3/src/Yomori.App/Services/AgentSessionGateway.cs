@@ -290,6 +290,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     ArchiveMessage = frame.ArchiveMessage,
                     AnalysisErrors = frame.AnalysisErrors,
                     AnalysisComplete = frame.AnalysisComplete,
+                    AnalysisModelIdentity = frame.AnalysisModelIdentity,
                     CaptureTail = frame.CaptureTail,
                     RawCaptureId = frame.RawCaptureId,
                     Level = frame.Level,

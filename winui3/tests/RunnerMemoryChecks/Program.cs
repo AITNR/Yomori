@@ -1,12 +1,17 @@
 using System.Diagnostics;
 using System.Reflection;
-using System.Text.Json;
 using Yomori.Models;
 using Yomori.Services;
 
 if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
     ScriptAdaptationChecks.ValidatePayload(args[1], args.Length == 3 ? args[2] : null);
+    return 0;
+}
+
+if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
+{
+    TaskLogModelChecks.RunGpuParity(assetDirectory, backend);
     return 0;
 }
 
@@ -36,6 +41,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
+    ("GPU model archives, published input parity and display boundaries", TaskLogModelChecks.Run),
     ("GPU log model shutdown preserves startup ordering without loading an unused session", TestTaskLogModelShutdown),
     ("MaaFramework screenshot excerpts preserve readable task context", TestTaskLogScreenshotContext),
     ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
@@ -282,14 +288,6 @@ static async Task TestTaskLogPanel()
 
 static async Task TestTaskLogModelShutdown()
 {
-    using var manifestStream = typeof(TaskLogModel).Assembly.GetManifestResourceStream("Yomori.TaskLogModelManifest.json")
-        ?? throw new InvalidOperationException("GPU model manifest is missing");
-    using var manifest = JsonDocument.Parse(manifestStream);
-    var files = manifest.RootElement.GetProperty("files");
-    Assert(files.GetProperty("model-q4_0.gguf").GetString() == TaskLogModel.ModelHash &&
-           files.GetProperty("tokenizer.json").GetString() == TaskLogModel.TokenizerHash,
-        "The model import and history cache identify the same weights and tokenizer");
-
     var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var unused = new TaskLogModel.Session(previousStop.Task);
     Assert(ReferenceEquals(previousStop.Task, unused.StopAsync()), "Stopping an unused session should not enqueue startup.");

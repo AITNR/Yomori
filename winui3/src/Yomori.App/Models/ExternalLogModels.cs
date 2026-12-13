@@ -82,6 +82,9 @@ public sealed class ExternalLogLine
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; init; } = Array.Empty<AnalyzedTaskError>();
     internal IReadOnlyList<ExternalLogLine>? AnalysisInputs { get; set; }
     internal bool AnalysisComplete { get; set; }
+    internal string AnalysisModelIdentity { get; set; } = string.Empty;
+    internal long AnalysisModelGeneration { get; set; }
+    internal bool ModelOnly { get; init; }
     internal string ErrorCaptureId { get; set; } = string.Empty;
     internal bool CanCaptureError { get; set; }
     internal LogDisplay? DisplayOverride { get; set; }

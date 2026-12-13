@@ -21,6 +21,7 @@ internal static class TaskLogArchiveReplay
     {
         var roots = ExternalLogStore.ViewRoots();
         var archives = new List<Archive>();
+        var identity = analyze ? TaskLogModel.Identity : null;
         foreach (var source in sources)
         {
             var relative = Path.GetRelativePath(ExternalLogStore.RootDir, ExternalLogStore.TodayFilePath(source.Channel, day));
@@ -37,7 +38,7 @@ internal static class TaskLogArchiveReplay
                         : new TaskLogFindings.Scan(creation, 0, Array.Empty<TaskLogFindings.ArchiveLine>(),
                             Array.Empty<TaskLogFindings.Finding>(), string.Empty);
                     var live = TaskLogFindings.ReadLive(path, creation, length,
-                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation, errorsOnly: !analyze).ToArray();
+                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation, errorsOnly: !analyze, model: identity).ToArray();
                     archives.Add(new Archive(path, source.Channel, source.Label, day, creation, length, scan, live));
                 }
                 catch (IOException) { }
@@ -89,6 +90,7 @@ internal static class TaskLogArchiveReplay
         IReadOnlyList<RuntimeStatsRun> runs, TaskLogModel.Session session, CancellationToken cancellation)
     {
         var scan = archive.Scan;
+        if (scan.Rules != TaskLogFindings.RulesFor(session.Identity)) return false;
         var offset = scan.Offset;
         var errors = scan.Errors.ToList();
         var live = archive.Live.GroupBy(entry => entry.Offset).ToDictionary(group => group.Key, group => group.Last());
@@ -98,14 +100,14 @@ internal static class TaskLogArchiveReplay
         var projections = new List<ExternalLogLine>();
         var skipInference = false;
         bool? ready = null;
-        var panel = new TaskLogPanel(async (name, text, history) =>
+        var panel = new TaskLogPanel(async input =>
         {
             if (skipInference) return 0;
             if (!TaskLogModel.ErrorsEnabled) return null;
             // Submit at most one history row at a time to the shared GPU queue.
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
             if (ready != true) return null;
-            return await session.ClassifyAsync(name, text, history, cancellation).ConfigureAwait(false);
+            return await session.ClassifyAsync(input, cancellation).ConfigureAwait(false);
         });
         ExternalLogPipeline? pipeline = null;
         RuntimeStatsRun? currentRun = null;
@@ -157,10 +159,14 @@ internal static class TaskLogArchiveReplay
         }
         finally { Save(); }
 
-        void Save() => TaskLogFindings.SaveScan(archive.Path, scan with
+        void Save()
         {
-            Offset = offset, Context = context.ToArray(), Errors = errors.ToArray(),
-        });
+            if (TaskLogModel.Identity != session.Identity) return;
+            TaskLogFindings.SaveScan(archive.Path, scan with
+            {
+                Offset = offset, Context = context.ToArray(), Errors = errors.ToArray(),
+            });
+        }
 
         async Task<TaskLogFindings.Finding[]?> AnalyzeAsync(TaskLogFindings.ArchiveLine entry, bool replayContext)
         {
@@ -181,7 +187,7 @@ internal static class TaskLogArchiveReplay
                 return Array.Empty<TaskLogFindings.Finding>();
             projections.Clear();
             pipeline.Append(parsed, message, null, projections);
-            skipInference = replayContext || (live.TryGetValue(entry.Offset, out var recorded) && recorded.Complete &&
+            skipInference = replayContext || (live.TryGetValue(entry.Offset, out var recorded) && recorded.Complete && recorded.Model == session.Identity &&
                 recorded.End == entry.End && recorded.Signature == entry.Signature);
             var found = new List<AnalyzedTaskError>();
             foreach (var line in projections)

@@ -172,6 +172,7 @@ public sealed class AgentLogProjector
             ArchiveMessage = line.ArchiveText,
             AnalysisErrors = line.AnalysisErrors,
             AnalysisComplete = line.AnalysisComplete,
+            AnalysisModelIdentity = line.AnalysisModelIdentity,
             CaptureTail = template?.CaptureTail ?? 0,
             RawCaptureId = template?.RawCaptureId ?? string.Empty,
             Level = line.Level.ToString().ToLowerInvariant(),

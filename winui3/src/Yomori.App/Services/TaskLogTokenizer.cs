@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
 
-/// <summary>MiniMind3 V27 uses GPT-2 byte-level BPE. The GGUF runtime uses a different digit splitter.</summary>
+/// <summary>The published MiniMind3 uses GPT-2 byte-level BPE; GGUF's digit splitting is different.</summary>
 internal sealed class TaskLogTokenizer
 {
     private static readonly Regex Pieces = new(@"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+", RegexOptions.Compiled);
@@ -43,9 +43,28 @@ internal sealed class TaskLogTokenizer
 
     private void EncodePlain(string text, List<int> output)
     {
-        foreach (Match piece in Pieces.Matches(text))
+        // Regex categories in .NET operate on UTF-16. Present astral letters/numbers as
+        // one character of the same category, then tokenize the original UTF-8 bytes.
+        var scan = text;
+        List<int>? offsets = null;
+        if (text.Any(char.IsSurrogate))
         {
-            var symbols = Encoding.UTF8.GetBytes(piece.Value).Select(value => ByteSymbols[value].ToString()).ToList();
+            offsets = new();
+            var mapped = new StringBuilder(text.Length);
+            var position = 0;
+            foreach (var rune in text.EnumerateRunes())
+            {
+                offsets.Add(position);
+                position += rune.Utf16SequenceLength;
+                mapped.Append(rune.IsBmp ? (char)rune.Value : Rune.IsLetter(rune) ? '文' : Rune.IsNumber(rune) ? '9' : '~');
+            }
+            offsets.Add(position);
+            scan = mapped.ToString();
+        }
+        foreach (Match piece in Pieces.Matches(scan))
+        {
+            var value = offsets is null ? piece.Value : text[offsets[piece.Index]..offsets[piece.Index + piece.Length]];
+            var symbols = Encoding.UTF8.GetBytes(value).Select(octet => ByteSymbols[octet].ToString()).ToList();
             while (symbols.Count > 1)
             {
                 var rank = int.MaxValue;

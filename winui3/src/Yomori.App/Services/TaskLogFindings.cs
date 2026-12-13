@@ -15,15 +15,16 @@ internal static class TaskLogFindings
     internal sealed record Finding(long Offset, DateTime Time, string Task, string Error, string CaptureId = "", string RunId = "", int Index = 0);
     internal sealed record ArchiveLine(long Offset, long End, DateTime Time, string Task, string Message, string Signature = "");
     internal sealed record Scan(long Creation, long Offset, ArchiveLine[] Context, Finding[] Errors, string Rules, string Anchor = "");
-    internal sealed record LiveRow(long Offset, long End, bool Complete, string Signature, Finding[] Errors);
+    internal sealed record LiveRow(long Offset, long End, bool Complete, string Signature, Finding[] Errors, string? Model = null);
 
     internal static event Action<DateTime>? NewFinding;
 
-    private static string Rules => $"{Version}-{TaskLogModel.ModelHash}-{TaskLogModel.TokenizerHash}";
+    internal static string RulesFor(string modelIdentity) => $"{Version}-{modelIdentity}";
+    private static string Rules => RulesFor(TaskLogModel.Identity);
     private static string LivePath(string path, long creation) => $"{path}.errors-{creation}.ndjson";
     private static string ScanPath(string path) => $"{path}.analysis.json";
 
-    internal static void Append(string path, string row, bool analyzed, IReadOnlyList<Finding> findings)
+    internal static void Append(string path, string row, bool analyzed, IReadOnlyList<Finding> findings, string? model = null)
     {
         try
         {
@@ -40,7 +41,7 @@ internal static class TaskLogFindings
                     var ledger = LivePath(path, File.GetCreationTimeUtc(path).Ticks);
                     using var events = new FileStream(ledger, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
                     var entry = new LiveRow(offset, offset + bytes.Length, analyzed, RowSignature(row),
-                        findings.Select(finding => finding with { Offset = offset }).ToArray());
+                        findings.Select(finding => finding with { Offset = offset }).ToArray(), model);
                     events.Write(Utf8.GetBytes(JsonSerializer.Serialize(entry) + "\n"));
                 }
             }
@@ -153,7 +154,7 @@ internal static class TaskLogFindings
     internal static string RowSignature(string row) => Convert.ToHexString(SHA256.HashData(Utf8.GetBytes(row)));
 
     internal static IEnumerable<LiveRow> ReadLive(string path, long creation, long length,
-        IReadOnlySet<long> historicalErrors, CancellationToken cancellation, bool errorsOnly = false)
+        IReadOnlySet<long> historicalErrors, CancellationToken cancellation, bool errorsOnly = false, string? model = null)
     {
         using var ledger = OpenArchive(LivePath(path, creation));
         using var archive = OpenArchive(path);
@@ -172,7 +173,9 @@ internal static class TaskLogFindings
             catch (JsonException) { continue; }
             if (entry is not { Offset: >= 0, Errors: not null } || entry.End <= entry.Offset || entry.End > length)
                 continue;
-            if (errorsOnly && entry.Errors.Length == 0) continue;
+            if (model is not null && entry.Model != model)
+                entry = entry with { Complete = false, Errors = entry.Errors.Where(error => error.CaptureId.Length > 0).ToArray() };
+            if ((errorsOnly || !entry.Complete) && entry.Errors.Length == 0) continue;
             if ((entry.Errors.Length > 0 || historicalErrors.Contains(entry.Offset)) && !MatchesArchiveRow(archive, entry))
                 continue;
             yield return entry;

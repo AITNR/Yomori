@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
     <Compile Include="ScriptAdaptationChecks.cs" />
@@ -59,6 +60,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogPipeline.cs;..\..\src\Yomori.App\Services\LogLabelStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs;..\..\src\Yomori.App\Services\TaskLogPanel.cs;..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelInput.cs;..\..\src\Yomori.App\Services\TaskLogModelProcess.cs;..\..\src\Yomori.App\Services\TaskLogGpu\*.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\Services\FileLogger.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MonitoredProcess.cs" Link="Production\Services\MonitoredProcess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />
@@ -69,9 +71,13 @@
 
   <ItemGroup>
     <PackageReference Include="System.Security.AccessControl" Version="6.0.0" />
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.22.0" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="..\..\tools\task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
+    <EmbeddedResource Include="..\..\src\Yomori.App\Services\TaskLogGpu\casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
+    <EmbeddedResource Include="task-log-model-golden.json" LogicalName="Yomori.TaskLogModelGolden.json" />
+    <EmbeddedResource Include="task-log-model-gpu-reference.json" LogicalName="Yomori.TaskLogModelGpuReference.json" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelPackage.cs" />
   </ItemGroup>
 </Project>

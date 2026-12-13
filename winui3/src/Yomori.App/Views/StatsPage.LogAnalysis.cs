@@ -14,6 +14,7 @@ namespace Yomori.Views;
 public sealed partial class StatsPage
 {
     private bool _modelFindingsEnabled;
+    private string _analysisModel = string.Empty;
     private TimelineEvent[] _findings = Array.Empty<TimelineEvent>();
     private DateTime _analysisDay;
     private DateTime _analysisRetryAt;
@@ -53,7 +54,8 @@ public sealed partial class StatsPage
     {
         if (!_active) return;
         var analyze = TaskLogModel.ErrorsEnabled;
-        var modeChanged = _modelFindingsEnabled != analyze;
+        var model = analyze ? TaskLogModel.Identity : string.Empty;
+        var modeChanged = _modelFindingsEnabled != analyze || _analysisModel != model;
         if (_analysisDay != _selectedDate || _analysisCancellation is null || modeChanged)
         {
             _analysisCancellation?.Cancel();
@@ -61,6 +63,7 @@ public sealed partial class StatsPage
             _analysisCancellation = new CancellationTokenSource();
             _analysisDay = _selectedDate;
             _modelFindingsEnabled = analyze;
+            _analysisModel = model;
             _findings = Array.Empty<TimelineEvent>();
             _analysisRetryAt = default;
             _readingFindings = _replayingArchives = false;
@@ -101,7 +104,7 @@ public sealed partial class StatsPage
             }
             finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }
             if (cancellation.IsCancellationRequested) return;
-            if (analyze != TaskLogModel.ErrorsEnabled || !ReferenceEquals(runs, VM.StatsRuns))
+            if (analyze != TaskLogModel.ErrorsEnabled || (analyze && model != TaskLogModel.Identity) || !ReferenceEquals(runs, VM.StatsRuns))
             {
                 RefreshTimelineFindings();
                 return;

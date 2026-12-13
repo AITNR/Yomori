@@ -47,6 +47,7 @@
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.22.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -131,5 +132,8 @@
        Windows.AI / OnnxRuntime / DirectML / Widgets。 -->
   <ItemGroup>
     <EmbeddedResource Include="..\..\tools\task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
+    <EmbeddedResource Include="Services\TaskLogGpu\casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
+    <None Update="Services\TaskLogGpu\LICENSE-Unicode.txt" TargetPath="LICENSE-Unicode.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Services\TaskLogGpu\LICENSE-Silk.NET.txt" TargetPath="LICENSE-Silk.NET.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

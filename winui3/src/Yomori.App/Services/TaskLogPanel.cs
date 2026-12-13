@@ -9,7 +9,7 @@ namespace Yomori.Services;
 internal sealed class TaskLogPanel
 {
     private static readonly Regex Markup = new(@"\[/?color(?::[^\]\r\n]*)?\]|<[^>\r\n]{1,300}>", RegexOptions.IgnoreCase);
-    private static readonly Regex Technical = new(@"Traceback|\b(?:OCR|ONNX)\b|\.(?:cpp|hpp|dll|exe)\b|截图|截屏|窗口句柄|堆栈|点按元素战技|匹配到战斗脚本|正在检查画面|^当前界面|^Fetching:", RegexOptions.IgnoreCase);
+    private static readonly Regex Technical = new(@"Traceback|\b(?:OCR|ONNX)\b|\.(?:cpp|hpp|dll|exe)\b|截图|截屏|窗口句柄|堆栈|点按元素战技|匹配到战斗脚本|正在检查画面|^Fetching:", RegexOptions.IgnoreCase);
     private static readonly Regex Address = new(@"(?:https?|wss?)://\S+|[A-Za-z]:[\\/]\S+|(?:\d{1,3}\.){3}\d{1,3}", RegexOptions.IgnoreCase);
     private static readonly Regex Secret = new(@"密码|账号|用户名|口令|令牌|凭据|\b(?:password|token|secret|cookie|authorization)\b", RegexOptions.IgnoreCase);
     private static readonly Regex Human = new(@"[\p{IsCJKUnifiedIdeographs}]|[A-Za-z]{2,}\s+[A-Za-z]{2,}");
@@ -30,8 +30,12 @@ internal sealed class TaskLogPanel
     private static readonly Regex OkFile = new(@"^ok-script(?:\.\d{4}-\d\d-\d\d)?\.log$", RegexOptions.IgnoreCase);
     private static readonly Regex OkStepFailure = new(@"^任务失败标记\s*\|\s*(?<step>[^:：]+)\s*[:：]\s*(?:异常\s*[:：]\s*)?(?<reason>.+)$");
     private static readonly Regex OkDiagnostic = new(@"^(?:info_set\b|left_click\b|right_click\b|middle_click\b|send_key\b|Page\s|UI goto\b)", RegexOptions.IgnoreCase);
+    private static readonly Regex GameEvidence = new(@"(?:\binfo_set\s+(?:current_stamina|back_up_stamina|stamina|sanity|trailblaze_power|battle_count)\s*[:=]?\s*\d|点击\s*[「『“][^」』”\r\n]{1,120}[」』”])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex BareInput = new(@"^(?:(?:[A-Za-z_][\w.]*):\s*)?(?:send[_ ]?key\b|press(?:ed|ing)?\s+(?:key\b|\S+\s+key\b)|按下|按键|(?:left_click|right_click|middle_click|click|点击)\s*\(?-?\d+\s*[,，]\s*-?\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private readonly Queue<string> _context = new();
-    private readonly Func<string, string, string[], Task<int?>> _classify;
+    private readonly Func<TaskLogModelInput, Task<int?>> _classify;
+    private string _contextTask = string.Empty;
+    private string? _outerTask;
     private string _task = string.Empty;
     private string _stopReason = string.Empty;
     private string _failure = string.Empty;
@@ -42,11 +46,16 @@ internal sealed class TaskLogPanel
     private string _okFailure = string.Empty;
     private bool _okStream;
 
-    internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify) => _classify = classify;
+    internal TaskLogPanel(Func<TaskLogModelInput, Task<int?>> classify) => _classify = classify;
+    internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify)
+        : this(input => classify(input.Task, input.Text, input.Context)) { }
+
+    internal static bool CanConsiderGameEvidence(string raw) => !Secret.IsMatch(raw) && !Technical.IsMatch(raw) && GameEvidence.IsMatch(raw);
 
     public void Reset()
     {
         _context.Clear();
+        _contextTask = string.Empty;
         _task = _stopReason = _failure = string.Empty;
         _betterName = _betterKind = _betterStartTime = string.Empty;
         _okTask = _okFailure = string.Empty;
@@ -55,6 +64,11 @@ internal sealed class TaskLogPanel
 
     public Task<ExternalLogLine> Prepare(ExternalLogLine line, string? taskName, string? sourceFile = null)
     {
+        if (!string.Equals(_outerTask, taskName, StringComparison.Ordinal))
+        {
+            Reset();
+            _outerTask = taskName;
+        }
         if (line.Text.Length == 0 || line.Kind is ExternalLogKind.Heartbeat or ExternalLogKind.Gap ||
             line.Level is ExternalLogLevel.Trace or ExternalLogLevel.Debug)
             return Task.FromResult(WithAnalysis(line, line.Text));
@@ -71,7 +85,7 @@ internal sealed class TaskLogPanel
         var text = Markup.Replace(isOk ? ok.Groups["message"].Value : line.Text, string.Empty)
             .Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
         if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
-        if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) || Secret.IsMatch(text))
+        if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) || Secret.IsMatch(text) || BareInput.IsMatch(text))
             return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
         if (line.Kind == ExternalLogKind.TaskStart)
@@ -92,6 +106,7 @@ internal sealed class TaskLogPanel
                 _betterStartTime = line.SourceTime;
                 _task = _betterName;
             }
+            if (!Secret.IsMatch(_task)) Remember(_task, ModelMessage(line, text, isOk));
             return Task.FromResult(Create(line, archive, "▶ " + text, line.Kind));
         }
 
@@ -129,23 +144,46 @@ internal sealed class TaskLogPanel
             return verified;
         }
 
-        var modelText = Address.Replace(text, "<path>").Normalize(NormalizationForm.FormKC);
-        if (!Human.IsMatch(modelText))
+        if (!Human.IsMatch(text) && !GameEvidence.IsMatch(text))
             return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
-        var context = _context.ToArray();
-        if (_context.Count == 0 || _context.Last() != modelText)
-        {
-            if (_context.Count == 4) _context.Dequeue();
-            _context.Enqueue(modelText);
-        }
         var name = CurrentTask(taskName);
         if (Secret.IsMatch(name)) name = string.Empty;
+        var modelText = ModelMessage(line, text, isOk);
+        if (!string.Equals(_contextTask, name, StringComparison.Ordinal)) _context.Clear();
+        var context = _context.ToArray();
+        Remember(name, modelText);
         // A MaaFramework focus message is authored by the task. Keep it when the
         // model abstains, after the same diagnostics and privacy filters above.
         var keepFocus = line.Kind == ExternalLogKind.Notice && line.Compact &&
             MaaEndGrammar.KernelLine.IsMatch(line.Raw) && ExternalLogGrammar.EventName.IsMatch(line.Raw);
-        return ResolveAsync(line, archive, text, Address.Replace(name, "<path>"), modelText, context, keepFocus, isOk);
+        return ResolveAsync(line, archive, text, new TaskLogModelInput(Address.Replace(name, "<path>"), modelText, context,
+            Focus: _task.Length > 0), keepFocus, isOk);
+    }
+
+    private void Remember(string task, string text)
+    {
+        _contextTask = task;
+        if (_context.Count > 0 && _context.Last() == text) return;
+        if (_context.Count == 4) _context.Dequeue();
+        _context.Enqueue(text);
+    }
+
+    private static string ModelMessage(ExternalLogLine line, string body, bool isOk)
+    {
+        var raw = line.Raw.Length > 0 ? line.Raw : line.Text;
+        if ((!line.Compact || line.ModelOnly || isOk) && TaskLogModelInputView.HasTransport(raw) && !Secret.IsMatch(raw))
+            return Address.Replace(raw, "<path>");
+        var safe = Address.Replace(body, "<path>");
+        return line.Level switch
+        {
+            ExternalLogLevel.Trace => "<time> TRACE | " + safe,
+            ExternalLogLevel.Debug => "<time> DEBUG | " + safe,
+            ExternalLogLevel.Info => "<time> INFO | " + safe,
+            ExternalLogLevel.Warn => "<time> WARN | " + safe,
+            ExternalLogLevel.Error => "<time> ERROR | " + safe,
+            _ => safe,
+        };
     }
 
     private ExternalLogLine? ProjectOkRecord(ExternalLogLine line, string archive, Match record)
@@ -170,6 +208,8 @@ internal sealed class TaskLogPanel
             Reset();
             _okStream = true;
         }
+        if (GameEvidence.IsMatch(message) && !Secret.IsMatch(message) && !Technical.IsMatch(message)) return null;
+
         if (thread != "TaskExecutor" || sender is "ui_mixin" or "task_login_patch" || OkDiagnostic.IsMatch(message))
             return SuppressOkDiagnostic(line, archive);
 
@@ -307,11 +347,13 @@ internal sealed class TaskLogPanel
     });
 
     private async Task<ExternalLogLine> ResolveAsync(ExternalLogLine original, string archive, string text,
-        string name, string modelText, string[] context, bool keepFocus, bool isOk)
+        TaskLogModelInput input, bool keepFocus, bool isOk)
     {
-        var label = await _classify(name, modelText, context).ConfigureAwait(false);
+        var label = await _classify(input).ConfigureAwait(false);
         return label switch
         {
+            null when original.ModelOnly => new ExternalLogLine { NodeText = archive, Raw = original.Raw, Level = original.Level,
+                SourceTime = original.SourceTime, CanCaptureError = original.CanCaptureError, ErrorCaptureId = original.ErrorCaptureId },
             null => original,
             1 when !isOk && ScopeStart.IsMatch(text) => Create(original, archive, "▶ " + text, ExternalLogKind.TaskStart),
             2 => Create(original, archive, text, ExternalLogKind.Notice),
@@ -360,6 +402,11 @@ internal sealed class TaskLogQueue<T>
             if (!item.Output.IsCompleted && !final && _pending.Count <= 256) break;
             _pending.Dequeue();
             var output = item.Output.IsCompletedSuccessfully ? item.Output.Result : item.Original;
+            if (output.AnalysisModelIdentity.Length != 0 &&
+                (!TaskLogModel.Enabled || output.AnalysisModelIdentity != TaskLogModel.Identity ||
+                 output.AnalysisModelGeneration != TaskLogModel.Generation)) output = item.Original;
+            if (output.ModelOnly) output = new ExternalLogLine { NodeText = output.ArchiveText, Raw = output.Raw,
+                Level = output.Level, SourceTime = output.SourceTime, CanCaptureError = output.CanCaptureError, ErrorCaptureId = output.ErrorCaptureId };
             output.DisplayOverride = item.Original.DisplayOverride;
             emit(item.Value, output);
         }

@@ -84,11 +84,23 @@ public sealed class ExternalLogPipeline
         if (_modelSession != session)
         {
             _modelSession = session;
-            _modelPanel = session is null ? null : new TaskLogPanel((name, text, history) =>
-                session.ClassifyAsync(name, text, history));
+            _modelPanel = session is null ? null : new TaskLogPanel(input => session.ClassifyAsync(input));
         }
 
-        return _modelPanel?.Prepare(line, taskName, sourceFile) ?? Task.FromResult(line);
+        return _modelPanel is { } panel && session is not null
+            ? ObservePanelAsync(panel.Prepare(line, taskName, sourceFile), session)
+            : Task.FromResult(line);
+    }
+
+    private static async Task<ExternalLogLine> ObservePanelAsync(Task<ExternalLogLine> pending, TaskLogModel.Session session)
+    {
+        var output = await pending.ConfigureAwait(false);
+        if (output.AnalysisComplete)
+        {
+            output.AnalysisModelIdentity = session.Identity;
+            output.AnalysisModelGeneration = session.Generation;
+        }
+        return output;
     }
 
     private async Task<ExternalLogLine> AnalyzeOtherViewAsync(ExternalLogLine line, IReadOnlyList<ExternalLogLine> inputs,
@@ -103,6 +115,8 @@ public sealed class ExternalLogPipeline
             Kind = line.Kind, KeywordHit = line.KeywordHit, SourceTime = line.SourceTime, Compact = line.Compact,
             AnalysisErrors = analyzed.SelectMany(item => item.AnalysisErrors).ToArray(),
             AnalysisComplete = analyzed.All(item => item.AnalysisComplete),
+            AnalysisModelIdentity = session.Identity,
+            AnalysisModelGeneration = session.Generation,
             CanCaptureError = line.CanCaptureError, ErrorCaptureId = line.ErrorCaptureId,
         };
     }
@@ -194,6 +208,19 @@ public sealed class ExternalLogPipeline
     }
 
     private void AppendCore(
+        ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
+    {
+        var count = result.Count;
+        AppendProjected(line, raw, keywords, result);
+        // Some adapters omit the row before the panel gets it. Give well-formed game
+        // evidence a model-only input, not a new unconditional display rule.
+        if (result.Count == count && _view == ExternalLogViews.Panel && TaskLogModel.Enabled &&
+            line.Level is not (ExternalLogLevel.Trace or ExternalLogLevel.Debug) && TaskLogPanel.CanConsiderGameEvidence(raw))
+            result.Add(new ExternalLogLine { Text = line.Text, Raw = raw, NodeText = line.ArchiveText,
+                Level = line.Level, SourceTime = line.SourceTime, ModelOnly = true });
+    }
+
+    private void AppendProjected(
         ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
     {
         // 原文视图不投影：用户要看原文时再套一层"重写"就自相矛盾了。

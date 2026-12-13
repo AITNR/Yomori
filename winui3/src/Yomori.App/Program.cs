@@ -130,6 +130,11 @@ public static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is [TaskLogModelWire.WorkerArgument, ..])
+        {
+            Environment.ExitCode = TaskLogModelWorker.Run(args);
+            return;
+        }
         // 启动伊始即注册扩展代码页（CP936/CP950 等），避免新机首次执行 schtasks / taskkill / netsh
         // 时 ProcessHelper 因尚未触达其他类的静态构造而把 OEM 中文错误输出误当 UTF-8 解成乱码。
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);

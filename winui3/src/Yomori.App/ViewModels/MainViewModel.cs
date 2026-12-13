@@ -176,6 +176,8 @@ public sealed partial class MainViewModel : ObservableObject
             () => IsRunning);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
         _logger = new FileLogger(AppPaths.LogDir, DiagnosticRun.BindLog);
+        var modelLogger = _logger;
+        TaskLogModel.DiagnosticLog = message => modelLogger.Log(message);
         DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
@@ -2907,7 +2909,7 @@ public sealed partial class MainViewModel : ObservableObject
             _logger,
             _statsManager,
             Config.EnableTimeoutScreenshot,
-            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot, captureModelErrors: TaskLogModel.ErrorsEnabled);
+            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot);
 
         _runner.Logged += OnRunnerLogged;
         _runner.StatusChanged += OnRunnerStatus;
@@ -3458,7 +3460,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     // ---------------- 统计 ----------------
 
-    private void RefreshOpenStatsPage() => Post(() =>
+    internal void RefreshOpenStatsPage() => Post(() =>
     {
         if (StatsUpdated is not null) RefreshStats();
     });
@@ -8395,17 +8397,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
-        var useModelForScreenshots = TaskLogModel.ErrorsEnabled;
-        var modelLogErrorScreenshot = false;
-        if (logErrorScreenshot && useModelForScreenshots)
-        {
-            modelLogErrorScreenshot = gateway is AgentSessionGateway modelShotGateway &&
-                modelShotGateway.Server.Implementation == "rust" &&
-                AgentVersionInfo.IsAtLeast(modelShotGateway.Server.AgentVersion, "3.2.8");
-            if (!modelLogErrorScreenshot)
-                AppendLog($"[通道：{tag}] 模型报错截图需要 Rust 会话代理 3.2.8 或更新版本，请更新代理后重新登录目标账户。");
-            logErrorScreenshot = false;
-        }
         if (commandTasks.Any(t => t.UsesScriptExitCleanup) &&
             (gateway is not AgentSessionGateway gameExitGateway || gameExitGateway.Server.Implementation != "rust" ||
              !AgentVersionInfo.IsAtLeast(gameExitGateway.Server.AgentVersion, "3.2.3")))
@@ -8435,7 +8426,6 @@ public sealed partial class MainViewModel : ObservableObject
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,
             EnableLogErrorScreenshot = logErrorScreenshot,
-            EnableModelLogErrorScreenshot = modelLogErrorScreenshot,
             PreWaitDoneForOrder = preWaitOrder,
             // 通知一律由主控端发（见下面的 ApplyChannelTick / ReportSessionCompletion）。
             // 这两个键现在只用来让"目标账户里仍部署着的旧版代理"闭嘴 —— 它的通知在主控端
@@ -8791,7 +8781,6 @@ public sealed partial class MainViewModel : ObservableObject
                 var offset = session.LiveLogByteOffset;
                 // TCP 下代理不再写归档文件：收到 log 帧后由主控按通道落盘（协议 3.11）。
                 var channel = RdpChannelPaths.Slug(session.Channel?.User);
-                var captureModelErrors = session.CaptureModelErrors;
                 var snapshot = await Task.Run(() =>
                 {
                     var ok = session.Gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
@@ -8827,15 +8816,12 @@ public sealed partial class MainViewModel : ObservableObject
                         var time = TaskLogFindings.LogTime(DateTime.Now,
                             log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
                         var archivePath = ExternalLogStore.TodayFilePath(channel, time);
-                        var modelErrors = captureModelErrors || TaskLogModel.ErrorsEnabled;
-                        var captureId = captureModelErrors && log.AnalysisErrors.Count != 0 && log.CaptureTail != 0 && string.IsNullOrEmpty(log.RawCaptureId)
-                            ? Guid.NewGuid().ToString("N")[..12] : string.Empty;
+                        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == log.AnalysisModelIdentity;
                         var findings = modelErrors ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
-                            captureId.Length > 0 ? captureId : log.RawCaptureId ?? string.Empty, commandId)
+                            log.RawCaptureId ?? string.Empty, commandId)
                             : Array.Empty<TaskLogFindings.Finding>();
-                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}", modelErrors && log.AnalysisComplete, findings);
-                        if (captureId.Length > 0 && session.Gateway is AgentSessionGateway gateway)
-                            gateway.Server.SendLogErrorCapture(commandId, log.TaskName, captureId, log.CaptureTail);
+                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}",
+                            modelErrors && log.AnalysisComplete, findings, log.AnalysisModelIdentity);
                     }
 
                     return (Status: status, Logs: logs, Ok: ok);
@@ -8901,11 +8887,11 @@ public sealed partial class MainViewModel : ObservableObject
         var text = ExternalLogText(item.Line.ArchiveText, item.Line.Level);
         var sourceTime = item.Line.AnalysisErrors.FirstOrDefault()?.SourceTime;
         var time = TaskLogFindings.LogTime(DateTime.Now, string.IsNullOrEmpty(sourceTime) ? item.Line.SourceTime : sourceTime);
-        var modelErrors = item.CaptureModelErrors || TaskLogModel.ErrorsEnabled;
+        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == item.Line.AnalysisModelIdentity;
         var findings = modelErrors ? TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName,
             item.Line.ErrorCaptureId, item.RunId) : Array.Empty<TaskLogFindings.Finding>();
         TaskLogFindings.Append(ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, time),
-            $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", modelErrors && item.Line.AnalysisComplete, findings);
+            $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", modelErrors && item.Line.AnalysisComplete, findings, item.Line.AnalysisModelIdentity);
         if (item.Line.PanelText.Length == 0) return;
         _localLiveLogs.Enqueue((session, item));
         // The display queue is bounded independently from the archive.

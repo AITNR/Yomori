@@ -220,6 +220,7 @@ public sealed class LogFrame : AgentFrame
     [JsonIgnore]
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
     internal bool AnalysisComplete { get; set; }
+    internal string AnalysisModelIdentity { get; set; } = string.Empty;
 
     [JsonPropertyName("captureTail")]
     public ulong CaptureTail { get; set; }
