@@ -60,9 +60,11 @@ public sealed class RdpBridge : IRdpChannelGateway
     private readonly object _readFailureGate = new();
     private readonly FailureLog.RepeatedFailure _readCommandFailure = new("rdp-bridge.read-command");
     private readonly FailureLog.RepeatedFailure _readStatusFailure = new("rdp-bridge.read-status");
+    private readonly FailureLog.RepeatedFailure _reloadStatusFailure = new("rdp-bridge.reload-status");
     private readonly FailureLog.RepeatedFailure _readStopFailure = new("rdp-bridge.read-stop");
     private readonly FailureLog.RepeatedFailure _readLiveLogFailure = new("rdp-bridge.read-live-log");
     private readonly FailureLog.RepeatedStatus _liveLogReadLimit = new("rdp-bridge.live-log-no-delimiter");
+    private static readonly Encoding StrictLiveLogUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly JsonSerializerOptions LiveLogOptions = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -349,23 +351,7 @@ public sealed class RdpBridge : IRdpChannelGateway
         {
             EnsureDirectory();
             LastError = string.Empty;
-            RdpStatus status;
-            try
-            {
-                var existing = ReadTextWithRetry(StatusPath, MaxStatusReadBytes, missingIsNormal: true);
-                status = string.IsNullOrWhiteSpace(existing)
-                    ? new RdpStatus()
-                    : JsonSerializer.Deserialize<RdpStatus>(existing, ReadOptions) ?? new RdpStatus();
-            }
-            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
-            {
-                status = new RdpStatus();
-            }
-            catch (Exception error)
-            {
-                FailureLog.Write("rdp-bridge.reload-status", error, level: FailureLog.Level.Warning);
-                status = new RdpStatus();
-            }
+            var status = ReadPollingFile<RdpStatus>(StatusPath, _reloadStatusFailure, MaxStatusReadBytes) ?? new RdpStatus();
 
             commandId = status.CommandId;
             status = mutator(status);
@@ -488,14 +474,17 @@ public sealed class RdpBridge : IRdpChannelGateway
         try
         {
             using var stream = new FileStream(LiveLogPath(commandId), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (byteOffset < 0 || byteOffset > stream.Length)
+            var lengthAtOpen = stream.Length;
+            if (byteOffset < 0 || byteOffset > lengthAtOpen)
             {
+                FailureLog.Write("rdp-bridge.live-log-offset-reset", correlation: commandId,
+                    code: byteOffset < 0 ? 1 : 2, level: FailureLog.Level.Warning);
                 byteOffset = 0;
             }
 
             stream.Position = byteOffset;
             // Bound each poll so a backlog cannot allocate an entire run on the UI thread.
-            var count = (int)Math.Min(MaxLiveLogReadBytes, stream.Length - byteOffset);
+            var count = (int)Math.Min(MaxLiveLogReadBytes, lengthAtOpen - byteOffset);
             var bytes = new byte[count];
             var read = 0;
             while (read < bytes.Length)
@@ -511,7 +500,11 @@ public sealed class RdpBridge : IRdpChannelGateway
 
             var completeEnd = 0;
             var invalidRows = 0;
+            var invalidEncodingRows = 0;
+            var emptyRows = 0;
+            var otherCommandRows = 0;
             JsonException? firstInvalidRow = null;
+            DecoderFallbackException? firstEncodingError = null;
             for (var i = 0; i < read; i++)
             {
                 if (bytes[i] != (byte)'\n')
@@ -527,11 +520,13 @@ public sealed class RdpBridge : IRdpChannelGateway
 
                 if (length > 0)
                 {
-                    var line = Encoding.UTF8.GetString(bytes, completeEnd, length);
                     try
                     {
+                        var line = StrictLiveLogUtf8.GetString(bytes, completeEnd, length);
                         var item = JsonSerializer.Deserialize<RdpLiveLog>(line, ReadOptions);
-                        if (item is not null && string.Equals(item.CommandId, commandId, StringComparison.Ordinal) && !string.IsNullOrEmpty(item.Message))
+                        if (item is null || string.IsNullOrEmpty(item.CommandId) || string.IsNullOrEmpty(item.Message)) emptyRows++;
+                        else if (!string.Equals(item.CommandId, commandId, StringComparison.Ordinal)) otherCommandRows++;
+                        else
                         {
                             logs.Add(item);
                             if (logs.Count >= MaxLiveLogLinesPerRead)
@@ -540,6 +535,11 @@ public sealed class RdpBridge : IRdpChannelGateway
                                 break;
                             }
                         }
+                    }
+                    catch (DecoderFallbackException error)
+                    {
+                        firstEncodingError ??= error;
+                        invalidEncodingRows++;
                     }
                     catch (JsonException error)
                     {
@@ -558,6 +558,15 @@ public sealed class RdpBridge : IRdpChannelGateway
                 FailureLog.Write("rdp-bridge.invalid-live-log-rows", firstInvalidRow, commandId,
                     level: FailureLog.Level.Warning, observations: invalidRows);
             }
+            if (firstEncodingError is not null)
+                FailureLog.Write("rdp-bridge.invalid-live-log-encoding", firstEncodingError, commandId,
+                    level: FailureLog.Level.Warning, observations: invalidEncodingRows);
+            if (emptyRows > 0)
+                FailureLog.Write("rdp-bridge.empty-live-log-records", correlation: commandId,
+                    level: FailureLog.Level.Warning, observations: emptyRows);
+            if (otherCommandRows > 0)
+                FailureLog.Write("rdp-bridge.live-log-command-mismatch", correlation: commandId,
+                    level: FailureLog.Level.Warning, observations: otherCommandRows);
             _liveLogReadLimit.Observe(completeEnd == 0 && read == MaxLiveLogReadBytes ? read : 0, commandId);
             lock (_readFailureGate) _readLiveLogFailure.End(recovered: true);
             return true;
@@ -605,35 +614,57 @@ public sealed class RdpBridge : IRdpChannelGateway
     }
 
     /// <summary>主控端侧：读本桥的统计快照。文件不存在 / 空内容 / 解析失败一律返回 null。</summary>
-    public Dictionary<string, RuntimeHistoryItem>? TryReadStatsSnapshot()
+    public Dictionary<string, RuntimeHistoryItem>? TryReadStatsSnapshot() => TryReadStatsSnapshot(null);
+
+    internal Dictionary<string, RuntimeHistoryItem>? TryReadStatsSnapshot(string? correlation)
     {
+        var retries = 0;
+        var stage = "rdp-bridge.read-stats";
         try
         {
-            var text = ReadTextWithRetry(StatsPath, missingIsNormal: true);
+            var text = ReadTextWithRetry(StatsPath, missingIsNormal: true, onRetry: (attempt, error) =>
+            {
+                correlation ??= Guid.NewGuid().ToString("N")[..12];
+                retries = attempt;
+                FailureLog.Write("rdp-bridge.read-stats-retry", error, correlation,
+                    level: FailureLog.Level.Warning, observations: attempt);
+            });
+            if (retries > 0)
+                FailureLog.Write("rdp-bridge.read-stats-recovered", correlation: correlation,
+                    level: FailureLog.Level.Info, observations: retries + 1);
             if (string.IsNullOrWhiteSpace(text))
             {
-                FailureLog.Write("rdp-bridge.stats-file-empty", level: FailureLog.Level.Warning);
+                FailureLog.Write("rdp-bridge.stats-file-empty", correlation: correlation, level: FailureLog.Level.Warning);
                 return null;
             }
 
+            stage = "rdp-bridge.parse-stats";
             var history = JsonSerializer.Deserialize<Dictionary<string, RuntimeHistoryItem>>(text, ReadOptions);
             if (history is null)
             {
-                FailureLog.Write("rdp-bridge.stats-content-invalid", level: FailureLog.Level.Warning);
+                FailureLog.Write("rdp-bridge.stats-content-invalid", correlation: correlation, level: FailureLog.Level.Warning);
                 return null;
             }
             var invalid = history.Where(pair => pair.Value is null).Select(pair => pair.Key).ToArray();
             if (invalid.Length > 0)
             {
-                FailureLog.Write("rdp-bridge.invalid-stats-rows", level: FailureLog.Level.Warning, observations: invalid.Length);
+                FailureLog.Write("rdp-bridge.invalid-stats-rows", correlation: correlation,
+                    level: FailureLog.Level.Warning, observations: invalid.Length);
                 foreach (var key in invalid) history.Remove(key);
             }
             return history.Count > 0 ? history : null;
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (retries > 0)
+                FailureLog.Write("rdp-bridge.stats-missing-after-retry", error, correlation,
+                    level: FailureLog.Level.Info, observations: retries + 1);
+            return null;
+        }
         catch (Exception error)
         {
-            FailureLog.Write("rdp-bridge.read-stats", error);
+            FailureLog.Write(stage, error, correlation,
+                observations: stage == "rdp-bridge.read-stats" ? retries + 1 : null);
             return null;
         }
     }
@@ -664,14 +695,20 @@ public sealed class RdpBridge : IRdpChannelGateway
         return command is not null;
     }
 
-    public RdpStatus? TryReadStatus() => ReadPollingFile<RdpStatus>(StatusPath, _readStatusFailure, MaxStatusReadBytes);
+    public RdpStatus? TryReadStatus() => TryReadStatus(null);
+
+    public RdpStatus? TryReadStatus(string? correlation) =>
+        ReadPollingFile<RdpStatus>(StatusPath, _readStatusFailure, MaxStatusReadBytes, correlation);
 
     private T? ReadPollingFile<T>(string path, FailureLog.RepeatedFailure failure, int? maxBytes = null,
         string? correlation = null) where T : class
     {
         try
         {
-            var text = ReadTextWithRetry(path, maxBytes, missingIsNormal: true);
+            var text = ReadTextWithRetry(path, maxBytes, missingIsNormal: true, onRetry: (_, error) =>
+            {
+                lock (_readFailureGate) failure.Report(error, correlation);
+            });
             var record = string.IsNullOrWhiteSpace(text)
                 ? null
                 : JsonSerializer.Deserialize<T>(text, ReadOptions) ?? throw new InvalidDataException();
@@ -847,7 +884,8 @@ public sealed class RdpBridge : IRdpChannelGateway
         }
     }
 
-    private static string ReadTextWithRetry(string path, int? maxBytes = null, bool missingIsNormal = false)
+    private static string ReadTextWithRetry(string path, int? maxBytes = null, bool missingIsNormal = false,
+        Action<int, IOException>? onRetry = null)
     {
         for (var attempt = 0; attempt < ReadRetry; attempt++)
         {
@@ -880,6 +918,7 @@ public sealed class RdpBridge : IRdpChannelGateway
             catch (IOException error) when (attempt < ReadRetry - 1 &&
                 !(missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException)))
             {
+                onRetry?.Invoke(attempt + 1, error);
                 System.Threading.Thread.Sleep(40);
             }
         }

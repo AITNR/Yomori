@@ -8,36 +8,48 @@ namespace Yomori.Services;
 
 internal sealed class TaskLogModelProcess : IDisposable
 {
+    private const int StopWaitMs = 2000;
+    private const int ErrorDrainWaitMs = 250;
+    private const string StatusPrefix = "Yomori GPU log model: ";
     private readonly Process _child;
     private readonly AnonymousPipeServerStream _requests, _responses;
     private readonly string _correlation;
     private readonly int _pid;
+    private readonly object _exitGate = new();
+    private readonly TaskCompletionSource _stderrEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool _stderrReading;
+    private long _unrecognizedErrorLines;
     private int _aborted;
-    private int _exitReported;
+    private bool _exitReported;
     private int _serial;
     private int _disposed;
 
-    private TaskLogModelProcess(Process child, AnonymousPipeServerStream requests, AnonymousPipeServerStream responses, string correlation)
+    private TaskLogModelProcess(Process child, int pid, AnonymousPipeServerStream requests, AnonymousPipeServerStream responses, string correlation)
     {
         (_child, _requests, _responses) = (child, requests, responses);
         _correlation = correlation;
-        _pid = child.Id;
+        _pid = pid;
         AppDomain.CurrentDomain.ProcessExit += OnExit;
     }
 
     internal bool IsAlive => Volatile.Read(ref _aborted) == 0 && !_child.HasExited;
 
-    internal static async Task<TaskLogModelProcess> StartAsync(TaskLogModelPackage.Manifest manifest, string correlation, CancellationToken stop)
+    internal static async Task<TaskLogModelProcess> StartAsync(TaskLogModelPackage.Manifest manifest, string correlation,
+        CancellationToken stop, Func<ProcessStartInfo, Process?>? launch = null)
     {
-        stop.ThrowIfCancellationRequested();
         var startedAt = Stopwatch.GetTimestamp();
-        var stage = "log-model.worker-create-pipes";
+        var stage = "log-model.worker-cancelled-before-start";
         AnonymousPipeServerStream? requests = null;
         AnonymousPipeServerStream? responses = null;
+        Process? child = null;
+        int? pid = null;
         TaskLogModelProcess? worker = null;
         try
         {
+            stop.ThrowIfCancellationRequested();
+            stage = "log-model.worker-create-request-pipe";
             requests = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+            stage = "log-model.worker-create-response-pipe";
             responses = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
             stage = "log-model.worker-start";
             var exe = Path.Combine(AppContext.BaseDirectory, "Yomori.exe");
@@ -48,21 +60,28 @@ internal sealed class TaskLogModelProcess : IDisposable
             start.ArgumentList.Add(responses.GetClientHandleAsString());
             start.ArgumentList.Add(manifest.Sha256);
             start.Environment[TaskLogModelWire.WorkerCorrelationVariable] = correlation;
-            var child = Process.Start(start) ?? throw new InvalidOperationException("Could not start GPU worker.");
-            worker = new TaskLogModelProcess(child, requests, responses, correlation);
-            stage = "log-model.worker-bind-pipes";
+            child = (launch is null ? Process.Start(start) : launch(start)) ??
+                throw new InvalidOperationException("Could not start GPU worker.");
+            stage = "log-model.worker-register-process";
+            pid = child.Id;
+            worker = new TaskLogModelProcess(child, pid.Value, requests, responses, correlation);
+            FailureLog.Write("log-model.worker-started", correlation: correlation, code: pid,
+                level: FailureLog.Level.Info, elapsedMs: Elapsed(startedAt));
+            stage = "log-model.worker-bind-request-pipe";
             requests.DisposeLocalCopyOfClientHandle();
+            stage = "log-model.worker-bind-response-pipe";
             responses.DisposeLocalCopyOfClientHandle();
             stage = "log-model.worker-monitor";
             child.Exited += worker.OnWorkerExited;
             child.EnableRaisingEvents = true;
-            child.ErrorDataReceived += (_, e) =>
-            {
-                if (e.Data?.StartsWith("Yomori GPU log model: ", StringComparison.Ordinal) == true)
-                    TaskLogModel.Report(e.Data, correlation);
-            };
+            stage = "log-model.worker-start-stderr-reader";
+            child.ErrorDataReceived += worker.OnWorkerErrorData;
             child.BeginErrorReadLine();
+            worker._stderrReading = true;
+            stage = "log-model.worker-start-stdout-reader";
             child.BeginOutputReadLine();
+            stage = "log-model.worker-ready-cancelled";
+            stop.ThrowIfCancellationRequested();
             stage = "log-model.worker-read-ready";
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
             deadline.CancelAfter(TimeSpan.FromSeconds(15));
@@ -72,34 +91,80 @@ internal sealed class TaskLogModelProcess : IDisposable
                 return reader.ReadInt32();
             });
             int ready;
-            try { ready = await startup.WaitAsync(deadline.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException)
+            try
             {
-                stage = "log-model.worker-ready-timeout";
+                ready = await startup.WaitAsync(deadline.Token).ConfigureAwait(false);
+                stop.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                stage = stop.IsCancellationRequested ? "log-model.worker-ready-cancelled" : "log-model.worker-ready-timeout";
                 _ = ObserveLateFaultAsync(startup, "log-model.worker-ready-after-cancel", correlation, worker._pid, startedAt);
                 throw;
             }
-            if (ready != TaskLogModelWire.Ready || !worker.IsAlive)
+            if (ready != TaskLogModelWire.Ready)
             {
                 stage = "log-model.worker-invalid-ready";
-                if (ready != TaskLogModelWire.Ready)
-                    FailureLog.Write("log-model.worker-ready-marker", correlation: correlation, code: ready, observations: worker._pid);
+                FailureLog.Write("log-model.worker-ready-marker", correlation: correlation, code: ready, observations: pid);
                 throw new InvalidDataException("GPU worker was not ready.");
             }
+            stage = "log-model.worker-confirm-ready-process";
+            if (!worker.IsAlive)
+                throw new InvalidDataException("GPU worker exited before its ready state could be confirmed.");
+            FailureLog.Write("log-model.worker-ready", correlation: correlation, code: pid,
+                level: FailureLog.Level.Info, elapsedMs: Elapsed(startedAt));
             return worker;
         }
         catch (Exception error)
         {
-            if (error is not OperationCanceledException || !stop.IsCancellationRequested)
-                FailureLog.Write(stage, error, correlation, elapsedMs: Elapsed(startedAt));
-            if (worker is not null) worker.Dispose();
+            var level = error is OperationCanceledException && stop.IsCancellationRequested
+                ? FailureLog.Level.Info : FailureLog.Level.Error;
+            FailureLog.Write(stage, error, correlation, code: pid, level: level, elapsedMs: Elapsed(startedAt));
+            if (worker is not null)
+                DisposeResource(worker, "log-model.worker-cleanup-after-start-failure", correlation, pid);
             else
             {
-                DisposeResource(requests, "log-model.worker-close-request-pipe", correlation);
-                DisposeResource(responses, "log-model.worker-close-response-pipe", correlation);
+                if (child is not null) StopUnregisteredWorker(child, correlation, pid);
+                DisposeResource(requests, "log-model.worker-close-request-pipe", correlation, pid);
+                DisposeResource(responses, "log-model.worker-close-response-pipe", correlation, pid);
             }
             throw;
         }
+    }
+
+    private static void StopUnregisteredWorker(Process child, string correlation, int? pid)
+    {
+        try
+        {
+            if (!child.HasExited) child.Kill();
+            if (!child.WaitForExit(StopWaitMs))
+                FailureLog.Write("log-model.worker-stop-unregistered-timeout", correlation: correlation, code: pid, elapsedMs: StopWaitMs);
+            else
+                FailureLog.Write("log-model.worker-unregistered-exit", correlation: correlation, code: child.ExitCode,
+                    level: FailureLog.Level.Info, observations: pid);
+        }
+        catch (Exception error) { FailureLog.Write("log-model.worker-stop-unregistered", error, correlation, pid); }
+        finally { DisposeResource(child, "log-model.worker-dispose-process", correlation, pid); }
+    }
+
+    private void OnWorkerErrorData(object sender, DataReceivedEventArgs e)
+    {
+        if (e.Data is null)
+        {
+            ReportUnrecognizedErrorLines();
+            _stderrEnded.TrySetResult();
+            return;
+        }
+        if (e.Data.StartsWith(StatusPrefix, StringComparison.Ordinal)) TaskLogModel.Report(e.Data, _correlation);
+        else if (!string.IsNullOrWhiteSpace(e.Data)) Interlocked.Increment(ref _unrecognizedErrorLines);
+    }
+
+    private void ReportUnrecognizedErrorLines()
+    {
+        var unrecognized = Interlocked.Exchange(ref _unrecognizedErrorLines, 0);
+        if (unrecognized > 0)
+            FailureLog.Write("log-model.worker-stderr-unrecognized", correlation: _correlation, code: _pid,
+                level: FailureLog.Level.Warning, observations: (int)Math.Min(unrecognized, int.MaxValue));
     }
 
     internal async Task<int?> ScoreAsync(TaskLogModelInput input, CancellationToken deadline,
@@ -181,21 +246,23 @@ internal sealed class TaskLogModelProcess : IDisposable
 
     private void ReportWorkerExit()
     {
-        if (Volatile.Read(ref _exitReported) != 0) return;
-        try
+        lock (_exitGate)
         {
-            if (!_child.HasExited) return;
-            var code = _child.ExitCode;
-            if (Interlocked.Exchange(ref _exitReported, 1) != 0) return;
-            var expected = Volatile.Read(ref _aborted) != 0;
-            FailureLog.Write(expected ? "log-model.worker-stopped" : "log-model.worker-unexpected-exit",
-                correlation: _correlation, code: code, observations: _pid,
-                level: expected ? FailureLog.Level.Info : FailureLog.Level.Error);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
-        {
-            if (Volatile.Read(ref _exitReported) == 0)
+            if (_exitReported) return;
+            try
+            {
+                if (!_child.HasExited) return;
+                var code = _child.ExitCode;
+                var expected = Volatile.Read(ref _aborted) != 0;
+                FailureLog.Write(expected ? "log-model.worker-stopped" : "log-model.worker-unexpected-exit",
+                    correlation: _correlation, code: code, observations: _pid,
+                    level: expected ? FailureLog.Level.Info : FailureLog.Level.Error);
+                _exitReported = true;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
                 FailureLog.Write("log-model.worker-exit-code", ex, _correlation, _pid);
+            }
         }
     }
 
@@ -224,12 +291,13 @@ internal sealed class TaskLogModelProcess : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         AppDomain.CurrentDomain.ProcessExit -= OnExit;
         _child.Exited -= OnWorkerExited;
+        var startedAt = Stopwatch.GetTimestamp();
         try
         {
             Abort();
-            if (!_child.WaitForExit(2000))
+            if (!_child.WaitForExit(StopWaitMs))
             {
-                FailureLog.Write("log-model.worker-stop-timeout", correlation: _correlation, code: _pid, elapsedMs: 2000);
+                FailureLog.Write("log-model.worker-stop-timeout", correlation: _correlation, code: _pid, elapsedMs: Elapsed(startedAt));
                 throw new IOException("GPU 日志模型进程未退出，未替换模型包。");
             }
             ReportWorkerExit();
@@ -241,6 +309,11 @@ internal sealed class TaskLogModelProcess : IDisposable
         }
         finally
         {
+            if (_stderrReading && !_stderrEnded.Task.Wait((int)Math.Clamp(StopWaitMs - Elapsed(startedAt), 0, ErrorDrainWaitMs)))
+                FailureLog.Write("log-model.worker-stderr-drain-timeout", correlation: _correlation, code: _pid,
+                    level: FailureLog.Level.Warning, elapsedMs: Elapsed(startedAt));
+            ReportUnrecognizedErrorLines();
+            _child.ErrorDataReceived -= OnWorkerErrorData;
             DisposeResource(_requests, "log-model.worker-close-request-pipe", _correlation, _pid);
             DisposeResource(_responses, "log-model.worker-close-response-pipe", _correlation, _pid);
             DisposeResource(_child, "log-model.worker-dispose-process", _correlation, _pid);

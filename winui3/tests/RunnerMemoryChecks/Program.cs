@@ -32,6 +32,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
     ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
+    ("Subtask startup errors and exit codes retain their run and process identifiers", TestSubtaskFailureLogs),
     ("Concurrent PowerShell stderr is bounded, correlated and redacted", TestGuiReplayErrorCapture),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
@@ -942,6 +943,8 @@ static Task TestStatsHistoryRecovery()
 {
     using var fixture = new RunnerFixture();
     var stats = new RuntimeStatsManager(fixture.StatsDir);
+    const string refresh = "27aeb423f77b";
+    const string save = "cfcf830f9e0f";
     const string damaged = "{\"synthetic-private-task\":";
     File.WriteAllText(stats.HistoryPath, damaged);
     stats.AddRecord("existing", 7, "完成", "等待完成");
@@ -949,25 +952,69 @@ static Task TestStatsHistoryRecovery()
     FailureLog.Configure(fixture.LogDir, fixture.LogDir);
     try
     {
-        Assert(stats.LoadHistory().Count == 0, "The statistics view can fall back when the history is unreadable.");
+        Assert(stats.LoadHistory(refresh).Count == 0, "The statistics view can fall back when the history is unreadable.");
         try
         {
-            stats.SaveSession();
+            stats.SaveSession(save);
             throw new InvalidOperationException("Saving accepted unreadable history as an empty history.");
         }
         catch (System.Text.Json.JsonException) { }
         Assert(File.ReadAllText(stats.HistoryPath) == damaged, "The original history must remain available for recovery.");
         Assert(File.Exists(Path.Combine(stats.StatsDir, $"session_{stats.SessionId}.json")), "The current run remains in the timeline archive.");
 
+        const string overflow = """{"existing":{"Count":2147483647,"TotalSeconds":20}}""";
+        File.WriteAllText(stats.HistoryPath, overflow);
+        try
+        {
+            stats.SaveSession(save);
+            throw new InvalidOperationException("Saving accepted overflow in the runtime history.");
+        }
+        catch (OverflowException) { }
+        Assert(File.ReadAllText(stats.HistoryPath) == overflow, "An overflowing merge must preserve the original history.");
+
         File.WriteAllText(stats.HistoryPath, """{"existing":{"Count":2,"TotalSeconds":20}}""");
-        stats.SaveSession();
+        if (OperatingSystem.IsWindows())
+        {
+            var sessionCsv = Path.Combine(stats.StatsDir, $"session_{stats.SessionId}.csv");
+            using (File.Open(sessionCsv, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                try
+                {
+                    stats.SaveSession(save);
+                    throw new InvalidOperationException("Saving accepted a locked session CSV.");
+                }
+                catch (IOException) { }
+            }
+            Assert(stats.LoadHistory(refresh)["existing"].Count == 2, "A failed CSV write must precede the history merge.");
+
+            File.WriteAllText(stats.SummaryPath, "prior summary");
+            using (File.Open(stats.SummaryPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                try
+                {
+                    stats.SaveSession(save);
+                    throw new InvalidOperationException("Saving accepted a locked statistics summary.");
+                }
+                catch (IOException) { }
+            }
+            Assert(File.ReadAllText(stats.SummaryPath) == "prior summary", "The locked summary retains its contents.");
+        }
+        else stats.SaveSession(save);
         var history = stats.LoadHistory();
-        Assert(history["existing"] is { Count: 3, TotalSeconds: 27 }, "Retrying the save merges the current run into the repaired history once.");
+        Assert(history["existing"] is { Count: 3, TotalSeconds: 27 }, "The repaired history includes the current run once.");
 
         var rows = Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log")
             .SelectMany(File.ReadAllLines).ToArray();
-        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history ", StringComparison.Ordinal)), "The failed view read is logged.");
-        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history-for-update ", StringComparison.Ordinal)), "The aborted history merge is logged.");
+        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history ") && row.Contains($" {refresh} ")),
+            "The failed view read retains its refresh identifier.");
+        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history-for-update ") && row.Contains($" {save} ")),
+            "The aborted history read retains its script run identifier.");
+        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.merge-history ") && row.Contains($" {save} ") &&
+            row.Contains("hresult=0x80131516 count=1")), "The overflowing merge records its phase and record count.");
+        if (OperatingSystem.IsWindows())
+            foreach (var stage in new[] { "write-session-csv", "write-summary" })
+                Assert(rows.Any(row => row.Contains($"[failure-v1] runtime-stats.{stage} ") && row.Contains($" {save} ") &&
+                    row.Contains("hresult=0x80070020 count=1")), $"The locked statistics file logs {stage} and the original sharing error.");
         Assert(!rows.Any(row => row.Contains("synthetic-private-task", StringComparison.Ordinal)), "History contents are excluded from diagnostics.");
     }
     finally { FailureLog.Configure(null); }
@@ -1250,15 +1297,57 @@ static async Task TestSubtaskCancellation()
     File.WriteAllText(child, "@echo off\r\necho ran>cancel-ran.txt\r\n");
     var parent = new TaskConfig { TaskKind = TaskKinds.Wait, WaitSeconds = 0 };
     parent.Subtasks.Add(new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 30 });
-    var runner = fixture.CreateRunner(new[] { parent });
+    const string id = "bf93426061b7";
+    var runner = fixture.CreateRunner(new[] { parent }, id);
     var parentDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     runner.TaskCompleted += (_, _) => parentDone.TrySetResult();
-    var run = runner.RunAsync();
-    await parentDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
-    Assert(!run.IsCompleted, "run remains active during a pending subtask");
-    runner.RequestStop();
-    await run.WaitAsync(TimeSpan.FromSeconds(3));
-    Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        var run = runner.RunAsync();
+        await parentDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(!run.IsCompleted, "run remains active during a pending subtask");
+        runner.RequestStop();
+        await run.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
+        var rows = Directory.EnumerateFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines);
+        Assert(rows.Any(row => row.Contains(" script-runner.subtask-delay-cancelled ") && row.Contains($" {id} ") &&
+            row.Contains(" info ") && row.Contains(" count=1 ")), "a cancelled delayed subtask keeps its phase, run ID and order");
+    }
+    finally { FailureLog.Configure(null); }
+}
+
+static async Task TestSubtaskFailureLogs()
+{
+    using var fixture = new RunnerFixture();
+    const string id = "c1cab42423d0";
+    const string privateFile = "private-missing-subtask.cmd";
+    var failing = Path.Combine(fixture.Path, "exit-child.cmd");
+    var next = Path.Combine(fixture.Path, "next-child.cmd");
+    File.WriteAllText(failing, "@echo off\r\nexit /b 17\r\n");
+    File.WriteAllText(next, "@echo off\r\necho ran>next-ran.txt\r\nexit /b 0\r\n");
+    var parent = new TaskConfig { TaskKind = TaskKinds.Wait, WaitSeconds = 0 };
+    foreach (var path in new[] { Path.Combine(fixture.Path, privateFile), failing, next })
+        parent.Subtasks.Add(new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, ScriptPath = path, DelaySeconds = 0 });
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        var runner = fixture.CreateRunner(new[] { parent }, id);
+        await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        Assert(File.Exists(Path.Combine(fixture.Path, "next-ran.txt")), "the next subtask runs after both startup and command failures");
+        var rows = Directory.EnumerateFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        var own = rows.Where(row => row.Contains($" {id} ")).ToArray();
+        Assert(own.Any(row => row.Contains(" script-runner.subtask-start ") && row.Contains("hresult=0x80070002") &&
+            row.Contains(" count=1 ")), "the missing script preserves its original file error and sequence");
+        var start = own.Single(row => row.Contains(" script-runner.subtask-started ") && row.Contains(" count=2"));
+        var fields = start.Split(' ');
+        var pid = fields[Array.IndexOf(fields, id) + 1];
+        Assert(int.TryParse(pid, out var observed) && observed > 0 &&
+            own.Any(row => row.Contains(" script-runner.subtask-exit ") && row.Contains($" {id} 17 error count={pid} ")),
+            "the exit code can be matched to the child PID in its startup record");
+        Assert(rows.All(row => !row.Contains(privateFile) && !row.Contains(fixture.Path)), "structured logs omit file names and paths");
+    }
+    finally { FailureLog.Configure(null); }
 }
 
 static Task TestRedMarks()
@@ -1760,13 +1849,14 @@ sealed class RunnerFixture : IDisposable
     public string LogDir { get; }
     public string StatsDir { get; }
 
-    public ScriptRunner CreateRunner(IEnumerable<TaskConfig> tasks) => new(
+    public ScriptRunner CreateRunner(IEnumerable<TaskConfig> tasks, string? correlation = null) => new(
         tasks,
         shutdownAfterDone: false,
         shutdownDelaySeconds: 0,
         logger: new FileLogger(LogDir),
         stats: new RuntimeStatsManager(StatsDir),
-        enableTimeoutScreenshot: false);
+        enableTimeoutScreenshot: false,
+        correlation: correlation);
 
     public void Dispose()
     {

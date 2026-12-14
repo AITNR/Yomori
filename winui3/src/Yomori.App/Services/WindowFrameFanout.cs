@@ -10,7 +10,7 @@ internal sealed class WindowFrameFanout : IDisposable
     private readonly object _gate = new();
     private readonly Key _key;
     private readonly TimeProvider _time;
-    private readonly Dictionary<Buffer, Action<int, bool>> _readers = new();
+    private readonly Dictionary<Buffer, (Action<int, bool> Copy, string? DiagnosticId)> _readers = new();
     private bool _closed, _capturing;
     private long _last;
 
@@ -22,7 +22,7 @@ internal sealed class WindowFrameFanout : IDisposable
         _time = time;
     }
 
-    internal Buffer Join(Key verified, Action<int, bool> copy)
+    internal Buffer Join(Key verified, Action<int, bool> copy, string? diagnosticId = null)
     {
         ArgumentNullException.ThrowIfNull(copy);
         lock (_gate)
@@ -30,7 +30,7 @@ internal sealed class WindowFrameFanout : IDisposable
             if (_closed || verified != _key || _readers.Count >= 8)
                 throw new InvalidOperationException("Window group unavailable");
             var reader = new Buffer(verified.Source, _time);
-            _readers.Add(reader, copy);
+            _readers.Add(reader, (copy, diagnosticId));
             return reader;
         }
     }
@@ -49,9 +49,10 @@ internal sealed class WindowFrameFanout : IDisposable
     internal async Task<int> TickAsync(Func<CancellationToken, Task<Buffer.Frame>> capture,
         Func<Key> current, CancellationToken token, Action<Action>? withInput = null)
     {
-        KeyValuePair<Buffer, Action<int, bool>>[] cohort;
+        KeyValuePair<Buffer, (Action<int, bool> Copy, string? DiagnosticId)>[] cohort;
         lock (_gate)
         {
+            token.ThrowIfCancellationRequested();
             if (_closed || _capturing) throw new InvalidOperationException("Window group unavailable");
             cohort = _readers.ToArray();
             if (cohort.Length == 0) return 0;
@@ -59,8 +60,11 @@ internal sealed class WindowFrameFanout : IDisposable
         }
         Buffer.Source Verify()
         {
-            token.ThrowIfCancellationRequested();
-            lock (_gate) ObjectDisposedException.ThrowIf(_closed, this);
+            lock (_gate)
+            {
+                token.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(_closed, this);
+            }
             if (current() != _key) throw new InvalidOperationException("Window domain changed");
             return _key.Source;
         }
@@ -74,7 +78,7 @@ internal sealed class WindowFrameFanout : IDisposable
             int published = 0;
             void Publish()
             {
-                foreach (var (reader, copy) in cohort)
+                foreach (var (reader, output) in cohort)
                 {
                     Verify();
                     bool copyFailed = false;
@@ -82,10 +86,10 @@ internal sealed class WindowFrameFanout : IDisposable
                     {
                         if (reader.Publish(frame, (index, reclaim) =>
                         {
-                            try { copy(index, reclaim); }
+                            try { output.Copy(index, reclaim); }
                             catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException)
                             {
-                                FailureLog.Write("frame-pipe.copy-to-reader", e, _key.Source.Channel, index);
+                                FailureLog.Write("frame-pipe.copy-to-reader", e, output.DiagnosticId ?? _key.Source.Channel, index);
                                 copyFailed = true;
                                 throw;
                             }

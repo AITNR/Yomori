@@ -455,7 +455,9 @@ namespace Yomori.Services
             else if (TryParseNativeSendDiagnostic(message, out var operation, out var nativeCode, out var count, out var recovered))
             {
                 var terminal = operation.StartsWith("rdp-native.event-loop-", StringComparison.Ordinal) ||
-                    operation.StartsWith("rdp-native.connect-setup-", StringComparison.Ordinal);
+                    operation.StartsWith("rdp-native.connect-setup-", StringComparison.Ordinal) ||
+                    operation.StartsWith("rdp-native.avc444-", StringComparison.Ordinal) ||
+                    operation.StartsWith("rdp-native.gfx-", StringComparison.Ordinal);
                 QueueNativeLog(operation, nativeCode, count,
                     recovered ? FailureLog.Level.Info : terminal ? FailureLog.Level.Error : FailureLog.Level.Warning);
             }
@@ -1028,6 +1030,14 @@ namespace Yomori.Services
                 "40" when singleFailure => "rdp-native.connect-setup-credential-arguments",
                 "41" when singleFailure => "rdp-native.connect-setup-credential-allocation",
                 "42" when singleFailure => "rdp-native.connect-setup-certificate-rejected",
+                "43" when singleFailure => "rdp-native.avc444-update",
+                "44" when singleFailure => "rdp-native.avc444-publish",
+                "45" when singleFailure => "rdp-native.avc444-present",
+                "46" when singleFailure => "rdp-native.gfx-end-frame",
+                "47" when singleFailure => "rdp-native.gfx-end-frame-exception",
+                "48" when singleFailure => "rdp-native.gfx-surface-command",
+                "49" when singleFailure => "rdp-native.gfx-surface-callback-missing",
+                "50" when singleFailure => "rdp-native.gfx-surface-command-invalid",
                 _ => null,
             };
             if (stage is null) return false;

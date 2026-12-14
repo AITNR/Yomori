@@ -127,16 +127,24 @@ static void TestNativeSendDiagnostic()
         ("40 0 87 1", "rdp-native.connect-setup-credential-arguments", 87),
         ("41 0 14 1", "rdp-native.connect-setup-credential-allocation", 14),
         ("42 0 128 1", "rdp-native.connect-setup-certificate-rejected", 128),
+        ("43 0 2147942487 1", "rdp-native.avc444-update", unchecked((int)0x80070057)),
+        ("44 0 2147942414 1", "rdp-native.avc444-publish", unchecked((int)0x8007000E)),
+        ("45 0 2289696773 1", "rdp-native.avc444-present", unchecked((int)0x887A0005)),
+        ("46 0 1359 1", "rdp-native.gfx-end-frame", 1359),
+        ("47 0 3221225477 1", "rdp-native.gfx-end-frame-exception", unchecked((int)0xC0000005)),
+        ("48 0 13 1", "rdp-native.gfx-surface-command", 13),
+        ("49 0 127 1", "rdp-native.gfx-surface-callback-missing", 127),
+        ("50 0 87 1", "rdp-native.gfx-surface-command-invalid", 87),
     })
     {
         Assert(RdpEmbeddedClient.TryParseNativeSendDiagnostic(message, out operation, out code, out count, out recovered),
-            "asynchronous connection diagnostic");
-        Equal(expectedOperation, operation, "asynchronous connection stage");
-        Equal(expectedCode, code, "asynchronous connection error code");
-        Equal(1, count, "one failure per setup attempt");
-        Equal(false, recovered, "setup failure recovery flag");
+            "single native failure diagnostic");
+        Equal(expectedOperation, operation, "native failure stage");
+        Equal(expectedCode, code, "original native error code");
+        Equal(1, count, "one failure per observation");
+        Equal(false, recovered, "native failure recovery flag");
     }
-    foreach (var invalid in new[] { "3 1 5 12 PRIVATE", "3 1 5 0", "4 0 0 1", "19 0 0 1", "19 2 5 1", "20 1 0 1", "22 0 6 2", "27 2 0 1", "41 0 14 2", "43 0 0 1", "0 0 -1 2" })
+    foreach (var invalid in new[] { "3 1 5 12 PRIVATE", "3 1 5 0", "4 0 0 1", "19 0 0 1", "19 2 5 1", "20 1 0 1", "22 0 6 2", "27 2 0 1", "41 0 14 2", "43 2 0 1", "45 0 2289696773 2", "51 0 0 1", "0 0 -1 2" })
         Equal(false, RdpEmbeddedClient.TryParseNativeSendDiagnostic(invalid, out _, out _, out _, out _), "reject text and invalid fields");
 }
 

@@ -24,6 +24,29 @@ void check(HRESULT result)
         throw result;
 }
 
+// Called from the catch handler while the original exception is still active.
+void describeGpuException(YcnAvc444Error* error, const char* phase) noexcept
+{
+    try { throw; }
+    catch (HRESULT result)
+    {
+        error->code = static_cast<UINT32>(result);
+        if (!error->detail[0])
+            std::snprintf(error->detail, sizeof(error->detail), "D3D11 %s HRESULT=0x%08lX",
+                          phase, static_cast<unsigned long>(result));
+    }
+    catch (const std::bad_alloc&)
+    {
+        error->code = static_cast<UINT32>(E_OUTOFMEMORY);
+        std::snprintf(error->detail, sizeof(error->detail), "D3D11 %s allocation failed", phase);
+    }
+    catch (...)
+    {
+        error->code = static_cast<UINT32>(E_UNEXPECTED);
+        std::snprintf(error->detail, sizeof(error->detail), "unexpected D3D11 %s exception", phase);
+    }
+}
+
 bool coversDesktop(const RECTANGLE_16* rects, UINT count, UINT width, UINT height)
 {
     REGION16 coverage;
@@ -310,7 +333,6 @@ struct YcnAvc444Gpu
     bool enabled = true;
     bool published = false;
     bool refreshRequested = false;
-    char updateError[96]{};
 };
 
 YcnAvc444Gpu* ycn_avc444_gpu_new()
@@ -383,13 +405,15 @@ BOOL ycn_avc444_gpu_take_refresh(YcnAvc444Gpu* gpu)
 
 BOOL ycn_avc444_gpu_update(YcnAvc444Gpu* gpu, void* texture, UINT32 slice,
                           UINT32 frameWidth, UINT32 frameHeight, UINT32 width, UINT32 height,
-                          UINT32 codec, BOOL chroma, const RECTANGLE_16* rects, UINT32 count)
+                          UINT32 codec, BOOL chroma, const RECTANGLE_16* rects, UINT32 count,
+                          YcnAvc444Error* error)
 {
     const std::lock_guard lock(gpu->mutex);
-    gpu->updateError[0] = 0;
+    error->code = 0;
+    error->detail[0] = '\0';
     if (!gpu->enabled || !texture || !rects || !count)
     {
-        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "update unavailable rects=%u", count);
+        std::snprintf(error->detail, sizeof(error->detail), "update unavailable rects=%u", count);
         return FALSE;
     }
 
@@ -402,62 +426,46 @@ BOOL ycn_avc444_gpu_update(YcnAvc444Gpu* gpu, void* texture, UINT32 slice,
         {
             if (chroma || !coversDesktop(rects, count, width, height))
             {
-                std::snprintf(gpu->updateError, sizeof(gpu->updateError), "waiting for full luma update");
+                std::snprintf(error->detail, sizeof(error->detail), "waiting for full luma update");
                 return FALSE;
             }
             gpu->surface = std::make_unique<Avc444Surface>(device.Get(), width, height, codec);
         }
         if (!gpu->surface->matches(device.Get(), width, height, codec))
         {
-            std::snprintf(gpu->updateError, sizeof(gpu->updateError), "device, dimensions or codec changed");
+            std::snprintf(error->detail, sizeof(error->detail), "device, dimensions or codec changed");
             return FALSE;
         }
         gpu->surface->update(decoder, slice, frameWidth, frameHeight, chroma, rects, count,
-                             gpu->updateError, sizeof(gpu->updateError));
+                             error->detail, sizeof(error->detail));
         return TRUE;
-    }
-    catch (HRESULT result)
-    {
-        if (!gpu->updateError[0])
-            std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 error=0x%08lX",
-                          static_cast<unsigned long>(result));
-        gpu->enabled = false;
-        return FALSE;
     }
     catch (...)
     {
+        describeGpuException(error, "update");
         gpu->enabled = false;
         return FALSE;
     }
 }
 
-void ycn_avc444_gpu_update_error(YcnAvc444Gpu* gpu, char* error, size_t size)
-{
-    const std::lock_guard lock(gpu->mutex);
-    strncpy_s(error, size, gpu->updateError, _TRUNCATE);
-}
-
-BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu)
+BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu, YcnAvc444Error* error)
 {
     const std::lock_guard lock(gpu->mutex);
     if (!gpu->enabled || !gpu->surface)
+    {
+        std::snprintf(error->detail, sizeof(error->detail), "publish unavailable enabled=%d surface=%d",
+                      int(gpu->enabled), int(bool(gpu->surface)));
         return FALSE;
+    }
     try
     {
         gpu->surface->publish();
         gpu->published = true;
         return TRUE;
     }
-    catch (HRESULT result)
-    {
-        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 publish HRESULT=0x%08lX",
-                      static_cast<unsigned long>(result));
-        gpu->enabled = false;
-        return FALSE;
-    }
     catch (...)
     {
-        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "unexpected D3D11 publish failure");
+        describeGpuException(error, "publish");
         gpu->enabled = false;
         return FALSE;
     }
@@ -481,7 +489,7 @@ BOOL ycn_avc444_gpu_copy(YcnAvc444Gpu* gpu, BYTE* pixels, UINT32 stride, UINT32 
 }
 
 int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swapChain,
-                           UINT32* width, UINT32* height)
+                           UINT32* width, UINT32* height, YcnAvc444Error* error)
 {
     const std::unique_lock lock(gpu->mutex, std::try_to_lock);
     if (!lock.owns_lock())
@@ -515,16 +523,9 @@ int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swapChain
         *height = surface.height();
         return 1;
     }
-    catch (HRESULT result)
-    {
-        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 present HRESULT=0x%08lX",
-                      static_cast<unsigned long>(result));
-        gpu->enabled = false;
-        return -1;
-    }
     catch (...)
     {
-        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "unexpected D3D11 present failure");
+        describeGpuException(error, "present");
         gpu->enabled = false;
         return -1;
     }

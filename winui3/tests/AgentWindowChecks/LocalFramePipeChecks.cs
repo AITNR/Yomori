@@ -14,6 +14,8 @@ internal static class LocalFramePipeChecks
         try
         {
             await CheckModesAsync(pid, started, source, journal);
+            await CheckReaderFailureLogsAsync(source, journal);
+            await CheckCancellationCleanupAsync(source, journal);
         }
         finally
         {
@@ -21,6 +23,81 @@ internal static class LocalFramePipeChecks
             Directory.Delete(journal, recursive: true);
         }
         Console.WriteLine("Local read-only frame pipe checks passed.");
+    }
+
+    private static async Task CheckReaderFailureLogsAsync(Buffer.Source source, string journal)
+    {
+        const string failedReader = "278f81a3845c";
+        const string healthyReader = "3f15c23eebfb";
+        const string privateMessage = "private-frame-copy-and-release-fixture";
+        var key = new WindowFrameFanout.Key(source, "sid", "test.exe");
+        using var fanout = new WindowFrameFanout(key, TimeProvider.System);
+        var failed = fanout.Join(key, (_, _) => throw new IOException(privateMessage), failedReader);
+        var healthy = fanout.Join(key, (_, _) => { }, healthyReader);
+        var frame = new Buffer.Frame(source, 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (await fanout.TickAsync(_ => Task.FromResult(frame), () => key, default) != 1 ||
+            failed.Reason != Buffer.Failure.Transfer || healthy.Borrow(source)?.Image != frame)
+            throw new InvalidOperationException("A failed texture copy stopped another reader");
+
+        await using var producer = new WindowFrameProducer(key, TimeProvider.System, default, () => key,
+            _ => Task.FromResult(frame), publish => publish());
+        var released = 0;
+        var releaseFailure = new IOException(privateMessage);
+        var pump = new ReadOnlyFramePump(producer, (_, _) => { }, _ => { }, () =>
+        {
+            Interlocked.Increment(ref released);
+            return Task.FromException(releaseFailure);
+        }, failedReader);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                await pump.DisposeAsync();
+                throw new InvalidOperationException("Reader shutdown lost the release failure");
+            }
+            catch (IOException error) when (ReferenceEquals(error, releaseFailure)) { }
+        }
+        if (released != 1 || producer.Completion.IsCompleted)
+            throw new InvalidOperationException("Reader shutdown duplicated release or stopped the shared capture");
+
+        var rows = Directory.EnumerateFiles(Path.Combine(journal, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        if (rows.Count(row => row.Contains(" frame-pipe.copy-to-reader ") && row.Contains($" {failedReader} 0 error")) != 1 ||
+            rows.Count(row => row.Contains(" frame-pipe.release-reader ") && row.Contains($" {failedReader} ")) != 1 ||
+            rows.Any(row => row.Contains(privateMessage) || row.Contains($" {healthyReader} ")))
+            throw new InvalidOperationException("Reader diagnostics lost the identifier or exposed fixture details");
+    }
+
+    private static async Task CheckCancellationCleanupAsync(Buffer.Source source, string journal)
+    {
+        const string channel = "61f839f2";
+        source = source with { Channel = channel };
+        var key = new WindowFrameFanout.Key(source, "sid", "test.exe");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackFailure = new IOException("private-frame-cancellation-fixture");
+        async Task<Buffer.Frame> Capture(CancellationToken token)
+        {
+            _ = token.Register(() => throw callbackFailure);
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            throw new InvalidOperationException("Capture continued without cancellation");
+        }
+
+        using var deadline = new CancellationTokenSource(5000);
+        var producer = new WindowFrameProducer(key, TimeProvider.System, default, () => key, Capture, publish => publish());
+        var reader = producer.Start((_, _) => { }, channel);
+        await entered.Task.WaitAsync(deadline.Token);
+        try
+        {
+            await producer.DisposeAsync().AsTask().WaitAsync(deadline.Token);
+            throw new InvalidOperationException("Producer shutdown lost the cancellation callback failure");
+        }
+        catch (AggregateException error) when (error.InnerExceptions.Contains(callbackFailure)) { }
+        if (!producer.Completion.IsCompletedSuccessfully || !reader.Drained.IsCompletedSuccessfully)
+            throw new InvalidOperationException("The producer and reader must finish even if cancellation callbacks fail");
+        var rows = Directory.EnumerateFiles(Path.Combine(journal, "failures"), "failures-*.log").SelectMany(File.ReadAllLines);
+        if (!rows.Any(row => row.Contains(" frame-pipe.cancel-capture-worker ") && row.Contains($" {channel} ")))
+            throw new InvalidOperationException("The cancellation callback failure lost its channel identifier");
     }
 
     private static async Task CheckModesAsync(int pid, long started, Buffer.Source source, string journal)

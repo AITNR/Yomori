@@ -97,6 +97,8 @@ internal static class RuntimeStatsTimeline
             files = Array.Empty<string>();
         }
 
+        Exception? firstRemovedFile = null;
+        var removedFiles = 0;
         foreach (var path in files)
         {
             var archiveId = bridge ? Path.GetFileNameWithoutExtension(path)[4..] : string.Empty;
@@ -130,12 +132,19 @@ internal static class RuntimeStatsTimeline
                     FailureLog.Write("runtime-stats.invalid-run-rows", correlation: fileCorrelation, level: FailureLog.Level.Warning,
                         observations: invalid);
             }
-            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+            {
+                firstRemovedFile ??= error;
+                removedFiles++;
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
             {
                 FailureLog.Write("runtime-stats.read-run", error, fileCorrelation);
             }
         }
+        if (firstRemovedFile is not null)
+            FailureLog.Write("runtime-stats.run-disappeared-after-enumeration", firstRemovedFile, correlation, bridge ? 1 : 0,
+                FailureLog.Level.Info, observations: removedFiles);
         return runs;
     }
 

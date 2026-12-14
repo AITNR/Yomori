@@ -33,6 +33,8 @@ public interface IRdpChannelGateway
 
     RdpStatus? TryReadStatus();
 
+    RdpStatus? TryReadStatus(string? correlation) => TryReadStatus();
+
     /// <summary>
     /// 读取实时日志。<paramref name="byteOffset"/> 在文件桥下是字节偏移，
     /// 在 TCP 网关下是「已消费的最大 Seq」—— 调用方只当它是不透明游标，不要自己算。

@@ -90,6 +90,9 @@ internal static class UuSessionFixService
     private const uint MEM_RELEASE = 0x8000;
     private const uint PAGE_READWRITE = 0x04;
     private const uint WAIT_OBJECT_0 = 0;
+    private const uint WAIT_TIMEOUT = 258;
+    private const uint WAIT_FAILED = uint.MaxValue;
+    private const int ERROR_NO_MORE_FILES = 18;
     private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
     private const uint TOKEN_QUERY = 0x0008;
     private const int SE_PRIVILEGE_ENABLED = 0x0002;
@@ -215,7 +218,7 @@ internal static class UuSessionFixService
             return ServiceUnavailable(observed, correlation, "UU 服务未运行，等它启动后连接通道时会自动补装。");
         }
 
-        var result = await Task.Run(() => Inject(pid, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var result = await LoadAsync(pid, correlation, cancellationToken).ConfigureAwait(false);
         ReportLoadOutcome(result, pid, correlation);
         return result with { ServicePid = pid };
     }
@@ -243,7 +246,7 @@ internal static class UuSessionFixService
         var consoleKnown = TryGetConsoleSessionId(correlation, out var consoleId);
         if (!consoleKnown) FailureLog.Write("uu-fix.console-session-unconfirmed", correlation: correlation, level: FailureLog.Level.Warning);
 
-        var inject = await Task.Run(() => Inject(pid, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var inject = await LoadAsync(pid, correlation, cancellationToken).ConfigureAwait(false);
         ReportLoadOutcome(inject, pid, correlation);
         if (inject.Outcome != UuFixOutcome.Success && inject.Outcome != UuFixOutcome.AlreadyInstalled)
         {
@@ -330,9 +333,11 @@ internal static class UuSessionFixService
     /// <summary>撤销：重启 UU 服务，进程内 hook 随进程消失。</summary>
     public static UuFixResult Restore()
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
             var result = RdpServiceControl.Restart(ServiceName);
+            if (!result.CoreOk) FailureLog.Write("uu-fix.restore-service-failed", correlation: correlation);
             return new UuFixResult
             {
                 Outcome = result.CoreOk ? UuFixOutcome.Restored : UuFixOutcome.RestoreFailed,
@@ -343,6 +348,7 @@ internal static class UuSessionFixService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("uu-fix.restore-service", ex, correlation);
             return new UuFixResult
             {
                 Outcome = UuFixOutcome.RestoreFailed,
@@ -353,25 +359,41 @@ internal static class UuSessionFixService
 
     // ---------------- 注入 ----------------
 
-    private static UuFixResult Inject(int pid, CancellationToken cancellationToken)
+    private static async Task<UuFixResult> LoadAsync(int pid, string correlation, CancellationToken cancellationToken)
     {
-        if (!EnableDebugPrivilege())
-        {
-            // 非致命：管理员令牌通常已足够，失败继续尝试
-        }
-
-        IntPtr hProcess = OpenProcess(PROCESS_ALL_ACCESS, false, pid);
-        if (hProcess == IntPtr.Zero)
-        {
-            return new UuFixResult
-            {
-                Outcome = UuFixOutcome.AccessDenied,
-                Detail = $"打不开目标进程（Win32 {Marshal.GetLastWin32Error()}）。本程序需以管理员身份运行。",
-            };
-        }
-
         try
         {
+            return await Task.Run(() => Inject(pid, correlation, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested)
+        {
+            FailureLog.Write("uu-fix.load-cancelled-before-start", error, correlation, level: FailureLog.Level.Info, observations: pid);
+            throw;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("uu-fix.load-worker-failed", error, correlation, observations: pid);
+            throw;
+        }
+    }
+
+    private static UuFixResult Inject(int pid, string correlation, CancellationToken cancellationToken)
+    {
+        var hProcess = IntPtr.Zero;
+        try
+        {
+            EnableDebugPrivilege(correlation, pid);
+            hProcess = OpenProcess(PROCESS_ALL_ACCESS, false, pid);
+            if (hProcess == IntPtr.Zero)
+            {
+                var error = RecordWin32Failure("open-service-process", correlation, pid);
+                return new UuFixResult
+                {
+                    Outcome = UuFixOutcome.AccessDenied,
+                    Detail = $"打不开目标进程（Win32 {error}）。本程序需以管理员身份运行。诊断编号 {correlation}。",
+                };
+            }
+
             var path = PayloadPath;
             var pathBytes = System.Text.Encoding.Unicode.GetBytes(path + "\0");
 
@@ -379,31 +401,31 @@ internal static class UuSessionFixService
                 MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (remotePath == IntPtr.Zero)
             {
-                return Fail(UuFixOutcome.InjectFailed, "远程分配路径缓冲区失败");
+                return NativeLoadFailure("allocate-path-buffer", "远程分配路径缓冲区失败", correlation, pid);
             }
 
             try
             {
                 if (!WriteProcessMemory(hProcess, remotePath, pathBytes, (IntPtr)pathBytes.Length, out _))
                 {
-                    return Fail(UuFixOutcome.InjectFailed, "写入远程路径失败");
+                    return NativeLoadFailure("write-path-buffer", "写入远程路径失败", correlation, pid);
                 }
 
                 IntPtr kernel32 = GetModuleHandleW("kernel32.dll");
                 if (kernel32 == IntPtr.Zero)
                 {
-                    return Fail(UuFixOutcome.InjectFailed, "取不到 kernel32 模块句柄");
+                    return NativeLoadFailure("query-kernel-module", "取不到 kernel32 模块句柄", correlation, pid);
                 }
 
                 IntPtr loadLibrary = GetProcAddress(kernel32, "LoadLibraryW");
                 if (loadLibrary == IntPtr.Zero)
                 {
-                    return Fail(UuFixOutcome.InjectFailed, "在当前进程里解析不到 LoadLibraryW");
+                    return NativeLoadFailure("resolve-loader", "在当前进程里解析不到 LoadLibraryW", correlation, pid);
                 }
 
-                if (!RunRemote(hProcess, loadLibrary, remotePath, cancellationToken, out _))
+                if (!RunRemote(hProcess, loadLibrary, remotePath, "load", correlation, pid, cancellationToken, out _))
                 {
-                    return Fail(UuFixOutcome.InjectFailed, "远程 LoadLibrary 超时或失败");
+                    return Fail(UuFixOutcome.InjectFailed, "远程 LoadLibrary 超时、取消或失败", correlation);
                 }
 
                 // 关键：GetExitCodeThread 只有 32 位，装不下 x64 的 HMODULE。
@@ -416,17 +438,18 @@ internal static class UuSessionFixService
                 // 于是「远端基址 + 本地偏移」算出来的地址落在对方的代码中间 ——
                 // 远程线程跳过去就是 0xC0000005，且崩在函数中间（偏移不对齐）。
                 // 2026-10-27 21:02 与 21:27 两次故障都是这个形状。
-                if (!TryFindRemoteModule(pid, path, out var remoteModule))
+                if (!TryFindRemoteModule(pid, path, correlation, out var remoteModule))
                 {
+                    FailureLog.Write("uu-fix.loaded-module-unconfirmed", correlation: correlation, observations: pid);
                     return Fail(UuFixOutcome.InjectFailed,
-                        "载荷没出现在目标进程的模块表里（加载被拒，或已加载的是另一份同名文件）");
+                        "载荷没出现在目标进程的模块表里（加载被拒，或已加载的是另一份同名文件）", correlation);
                 }
 
                 // 远端导出地址 = 远端基址 + (本地偏移)
                 IntPtr localModule = LoadLibraryW(path);
                 if (localModule == IntPtr.Zero)
                 {
-                    return Fail(UuFixOutcome.InjectFailed, "本地加载载荷失败，无法定位导出");
+                    return NativeLoadFailure("load-local-payload", "本地加载载荷失败，无法定位导出", correlation, pid);
                 }
 
                 try
@@ -434,21 +457,22 @@ internal static class UuSessionFixService
                     IntPtr localInstall = GetProcAddress(localModule, "UuFixInstall");
                     if (localInstall == IntPtr.Zero)
                     {
-                        return Fail(UuFixOutcome.InjectFailed, "载荷缺少 UuFixInstall 导出");
+                        return NativeLoadFailure("resolve-payload-export", "载荷缺少 UuFixInstall 导出", correlation, pid);
                     }
 
                     // 再用 PE 时间戳确认「远端那份」与「本地这份」是同一个产物。
                     // 不同版本的代码布局不同，偏移一错就跳到函数中间。
-                    if (!TryReadPeIdentity(hProcess, remoteModule, out var remoteStamp, out var remoteSize))
+                    if (!TryReadPeIdentity(hProcess, remoteModule, correlation, pid, out var remoteStamp, out var remoteSize))
                     {
-                        return Fail(UuFixOutcome.InjectFailed, "读不到远端载荷的 PE 头，拒绝按错误的基址调用");
+                        return Fail(UuFixOutcome.InjectFailed, "读不到远端载荷的 PE 头，拒绝按错误的基址调用", correlation);
                     }
 
-                    var localStamp = ReadLocalPeTimeStamp(localModule);
+                    var localStamp = ReadLocalPeTimeStamp(localModule, correlation, pid);
                     if (localStamp != 0 && remoteStamp != localStamp)
                     {
+                        FailureLog.Write("uu-fix.payload-identity-mismatch", correlation: correlation, observations: pid);
                         return Fail(UuFixOutcome.InjectFailed,
-                            "目标进程里已加载另一份同名载荷（版本不一致），需先重启 UU 服务再注入");
+                            "目标进程里已加载另一份同名载荷（版本不一致），需先重启 UU 服务再注入", correlation);
                     }
 
                     var offset = localInstall.ToInt64() - localModule.ToInt64();
@@ -458,15 +482,18 @@ internal static class UuSessionFixService
                     if (remoteSize == 0 || remoteInstall < remoteModule.ToInt64()
                         || remoteInstall >= remoteModule.ToInt64() + remoteSize)
                     {
+                        FailureLog.Write("uu-fix.payload-export-out-of-range", correlation: correlation, observations: pid);
                         return Fail(UuFixOutcome.InjectFailed,
-                            "算出的远程函数地址不在载荷映像内（基址不可信），已放弃调用");
+                            "算出的远程函数地址不在载荷映像内（基址不可信），已放弃调用", correlation);
                     }
 
-                    if (!RunRemote(hProcess, (IntPtr)remoteInstall, IntPtr.Zero, cancellationToken, out var code))
+                    if (!RunRemote(hProcess, (IntPtr)remoteInstall, IntPtr.Zero, "install", correlation, pid, cancellationToken, out var code))
                     {
-                        return Fail(UuFixOutcome.InjectFailed, "调用远程安装函数超时");
+                        return Fail(UuFixOutcome.InjectFailed, "调用远程安装函数超时、取消或失败", correlation);
                     }
 
+                    FailureLog.Write("uu-fix.payload-install-result", correlation: correlation, code: unchecked((int)code),
+                        level: code is 1 or 2 ? FailureLog.Level.Info : FailureLog.Level.Error, observations: pid);
                     return (int)code switch
                     {
                         1 => new UuFixResult { Outcome = UuFixOutcome.Success, Detail = "载荷已安装。" },
@@ -487,66 +514,92 @@ internal static class UuSessionFixService
                 }
                 finally
                 {
-                    FreeLibrary(localModule);
+                    if (!FreeLibrary(localModule)) RecordWin32Failure("release-local-payload", correlation, pid);
                 }
             }
             finally
             {
-                VirtualFreeEx(hProcess, remotePath, IntPtr.Zero, MEM_RELEASE);
+                if (!VirtualFreeEx(hProcess, remotePath, IntPtr.Zero, MEM_RELEASE))
+                    RecordWin32Failure("release-path-buffer", correlation, pid);
             }
         }
         catch (Exception ex)
         {
-            return Fail(UuFixOutcome.Unknown, ex.Message.Length == 0 ? ex.GetType().Name : ex.Message);
+            FailureLog.Write("uu-fix.load-unexpected", ex, correlation, observations: pid);
+            return Fail(UuFixOutcome.Unknown, ex.Message.Length == 0 ? ex.GetType().Name : ex.Message, correlation);
         }
         finally
         {
-            CloseHandle(hProcess);
+            if (hProcess != IntPtr.Zero && !CloseHandle(hProcess)) RecordWin32Failure("close-service-process", correlation, pid);
         }
     }
 
     private static bool RunRemote(IntPtr hProcess, IntPtr start, IntPtr parameter,
-        CancellationToken cancellationToken, out uint result)
+        string phase, string correlation, int pid, CancellationToken cancellationToken, out uint result)
     {
         result = 0;
 
         var thread = CreateRemoteThread(hProcess, IntPtr.Zero, IntPtr.Zero, start, parameter, 0, out _);
         if (thread == IntPtr.Zero)
         {
+            RecordWin32Failure($"{phase}-start-thread", correlation, pid);
             return false;
         }
 
+        var clock = Stopwatch.StartNew();
         try
         {
             // 等 15 秒：加载 DLL 一般远快于此，超时按失败处理但不重试
-            var deadline = DateTime.UtcNow.AddSeconds(15);
-            while (DateTime.UtcNow < deadline)
+            while (clock.ElapsedMilliseconds < 15_000)
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
+                    FailureLog.Write($"uu-fix.{phase}-wait-cancelled", correlation: correlation,
+                        level: FailureLog.Level.Info, observations: pid, elapsedMs: clock.ElapsedMilliseconds);
                     return false;
                 }
 
-                if (WaitForSingleObject(thread, 250) == WAIT_OBJECT_0)
+                var wait = WaitForSingleObject(thread, 250);
+                if (wait == WAIT_OBJECT_0)
                 {
-                    GetExitCodeThread(thread, out result);
-                    return true;
+                    if (GetExitCodeThread(thread, out result)) return true;
+                    RecordWin32Failure($"{phase}-read-thread-exit", correlation, pid);
+                    return false;
                 }
+
+                if (wait == WAIT_TIMEOUT) continue;
+                if (wait == WAIT_FAILED) RecordWin32Failure($"{phase}-wait-thread", correlation, pid);
+                else FailureLog.Write($"uu-fix.{phase}-wait-unexpected", correlation: correlation,
+                    code: unchecked((int)wait), observations: pid, elapsedMs: clock.ElapsedMilliseconds);
+                return false;
             }
 
+            FailureLog.Write($"uu-fix.{phase}-wait-timeout", correlation: correlation, code: (int)WAIT_TIMEOUT,
+                observations: pid, elapsedMs: clock.ElapsedMilliseconds);
             return false;
         }
         finally
         {
-            CloseHandle(thread);
+            if (!CloseHandle(thread)) RecordWin32Failure($"{phase}-close-thread", correlation, pid);
         }
     }
 
-    private static UuFixResult Fail(UuFixOutcome outcome, string detail)
+    private static int RecordWin32Failure(string stage, string correlation, int pid,
+        FailureLog.Level level = FailureLog.Level.Error)
     {
-        var suffix = Marshal.GetLastWin32Error() is var err && err != 0 ? $"（Win32 {err}）" : string.Empty;
-        return new UuFixResult { Outcome = outcome, Detail = detail + suffix };
+        var code = Marshal.GetLastPInvokeError();
+        FailureLog.Write($"uu-fix.{stage}", correlation: correlation, code: code, level: level, observations: pid);
+        return code;
     }
+
+    private static UuFixResult NativeLoadFailure(string stage, string detail, string correlation, int pid)
+    {
+        var code = RecordWin32Failure(stage, correlation, pid);
+        return Fail(UuFixOutcome.InjectFailed, $"{detail}（Win32 {code}）", correlation);
+    }
+
+    private static UuFixResult Fail(UuFixOutcome outcome, string detail, string correlation) =>
+        new() { Outcome = outcome, Detail = $"{detail}。诊断编号 {correlation}。" };
 
     /// <summary>
     /// 在目标进程的模块表里按**完整路径**找载荷基址。
@@ -559,7 +612,7 @@ internal static class UuSessionFixService
     /// <p>也不能用 <c>GetExitCodeThread</c> 接 <c>LoadLibraryW</c> 的返回值：那个 API 只给
     /// 32 位，而 x64 的 HMODULE 是 64 位，高位被截断后算出的导出地址必然是野指针。</p>
     /// </summary>
-    private static bool TryFindRemoteModule(int pid, string modulePath, out IntPtr baseAddress)
+    private static bool TryFindRemoteModule(int pid, string modulePath, string correlation, out IntPtr baseAddress)
     {
         const uint TH32CS_SNAPMODULE = 0x00000008;
         const uint TH32CS_SNAPMODULE32 = 0x00000010;
@@ -570,6 +623,7 @@ internal static class UuSessionFixService
         var snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (snapshot == invalid || snapshot == IntPtr.Zero)
         {
+            RecordWin32Failure("take-module-snapshot", correlation, pid);
             return false;
         }
 
@@ -581,6 +635,9 @@ internal static class UuSessionFixService
             var entry = new MODULEENTRY32W { dwSize = (uint)Marshal.SizeOf<MODULEENTRY32W>() };
             if (!Module32FirstW(snapshot, ref entry))
             {
+                var code = Marshal.GetLastPInvokeError();
+                if (code != ERROR_NO_MORE_FILES)
+                    FailureLog.Write("uu-fix.read-first-module", correlation: correlation, code: code, observations: pid);
                 return false;
             }
 
@@ -599,16 +656,20 @@ internal static class UuSessionFixService
                 }
             }
             while (Module32NextW(snapshot, ref entry));
+
+            var endCode = Marshal.GetLastPInvokeError();
+            if (endCode != ERROR_NO_MORE_FILES)
+                FailureLog.Write("uu-fix.read-next-module", correlation: correlation, code: endCode, observations: pid);
         }
         finally
         {
-            CloseHandle(snapshot);
+            if (!CloseHandle(snapshot)) RecordWin32Failure("close-module-snapshot", correlation, pid);
         }
 
         // 路径对不上（例如长短名差异）：退一步按「同名 + PE 时间戳一致」认。
         // 同名但时间戳不同，说明目标进程里加载的是**另一份**载荷 —— 宁可失败，
         // 也不能拿它的基址去加本地偏移。
-        var localStamp = ReadLocalFilePeTimeStamp(modulePath);
+        var localStamp = ReadLocalFilePeTimeStamp(modulePath, correlation, pid);
         if (localStamp == 0)
         {
             return false;
@@ -616,7 +677,7 @@ internal static class UuSessionFixService
 
         foreach (var candidate in candidates)
         {
-            if (TryReadPeIdentity(IntPtr.Zero, candidate.Base, out var stamp, out _) && stamp == localStamp)
+            if (TryReadPeIdentity(IntPtr.Zero, candidate.Base, correlation, pid, out var stamp, out _) && stamp == localStamp)
             {
                 baseAddress = candidate.Base;
                 return true;
@@ -627,21 +688,22 @@ internal static class UuSessionFixService
     }
 
     /// <summary>按文件路径取 PE 时间戳（临时加载一份，读完立刻释放）。</summary>
-    private static uint ReadLocalFilePeTimeStamp(string path)
+    private static uint ReadLocalFilePeTimeStamp(string path, string correlation, int pid)
     {
         var module = LoadLibraryW(path);
         if (module == IntPtr.Zero)
         {
+            RecordWin32Failure("load-local-payload-for-identity", correlation, pid);
             return 0;
         }
 
         try
         {
-            return ReadLocalPeTimeStamp(module);
+            return ReadLocalPeTimeStamp(module, correlation, pid);
         }
         finally
         {
-            FreeLibrary(module);
+            if (!FreeLibrary(module)) RecordWin32Failure("release-local-identity-payload", correlation, pid);
         }
     }
 
@@ -649,35 +711,40 @@ internal static class UuSessionFixService
     /// 读某个模块的 PE 时间戳与映像大小。
     /// <paramref name="hProcess"/> 传 <see cref="IntPtr.Zero"/> 表示读当前进程。
     /// </summary>
-    private static bool TryReadPeIdentity(IntPtr hProcess, IntPtr moduleBase, out uint timeStamp, out uint sizeOfImage)
+    private static bool TryReadPeIdentity(IntPtr hProcess, IntPtr moduleBase, string correlation, int pid,
+        out uint timeStamp, out uint sizeOfImage)
     {
         timeStamp = 0;
         sizeOfImage = 0;
 
         if (moduleBase == IntPtr.Zero)
         {
+            FailureLog.Write("uu-fix.payload-identity-missing-module", correlation: correlation, observations: pid);
             return false;
         }
 
         var header = new byte[0x400];
-        if (!TryReadMemory(hProcess, moduleBase, header, header.Length))
+        if (!TryReadMemory(hProcess, moduleBase, header, correlation, pid))
         {
             return false;
         }
 
         if (header[0] != (byte)'M' || header[1] != (byte)'Z')
         {
+            FailureLog.Write("uu-fix.payload-invalid-dos-signature", correlation: correlation, observations: pid);
             return false;
         }
 
         var peOffset = BitConverter.ToInt32(header, 0x3C);
-        if (peOffset <= 0 || peOffset + 0x60 > header.Length)
+        if (peOffset <= 0 || peOffset > header.Length - 0x60)
         {
+            FailureLog.Write("uu-fix.payload-invalid-pe-offset", correlation: correlation, observations: pid);
             return false;
         }
 
         if (header[peOffset] != (byte)'P' || header[peOffset + 1] != (byte)'E')
         {
+            FailureLog.Write("uu-fix.payload-invalid-pe-signature", correlation: correlation, observations: pid);
             return false;
         }
 
@@ -686,26 +753,35 @@ internal static class UuSessionFixService
         return true;
     }
 
-    private static bool TryReadMemory(IntPtr hProcess, IntPtr address, byte[] buffer, int size)
+    private static bool TryReadMemory(IntPtr hProcess, IntPtr address, byte[] buffer, string correlation, int pid)
     {
         if (hProcess == IntPtr.Zero)
         {
-            Marshal.Copy(address, buffer, 0, size);
+            Marshal.Copy(address, buffer, 0, buffer.Length);
             return true;
         }
 
-        return ReadProcessMemory(hProcess, address, buffer, (IntPtr)size, out var read)
-               && read.ToInt64() == size;
+        if (!ReadProcessMemory(hProcess, address, buffer, (IntPtr)buffer.Length, out var read))
+        {
+            RecordWin32Failure("read-payload-identity", correlation, pid);
+            return false;
+        }
+
+        if (read.ToInt64() == buffer.Length) return true;
+        FailureLog.Write("uu-fix.payload-identity-short-read", correlation: correlation,
+            code: unchecked((int)read.ToInt64()), observations: pid);
+        return false;
     }
 
-    private static uint ReadLocalPeTimeStamp(IntPtr moduleBase)
+    private static uint ReadLocalPeTimeStamp(IntPtr moduleBase, string correlation, int pid)
     {
         try
         {
-            return TryReadPeIdentity(IntPtr.Zero, moduleBase, out var stamp, out _) ? stamp : 0;
+            return TryReadPeIdentity(IntPtr.Zero, moduleBase, correlation, pid, out var stamp, out _) ? stamp : 0;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("uu-fix.read-local-payload-identity", error, correlation, observations: pid);
             return 0;
         }
     }
@@ -797,26 +873,38 @@ internal static class UuSessionFixService
         }
     }
 
-    private static bool EnableDebugPrivilege()
+    private static void EnableDebugPrivilege(string correlation, int pid)
     {
-        if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var token))
-        {
-            return false;
-        }
-
+        var token = IntPtr.Zero;
         try
         {
+            using var current = Process.GetCurrentProcess();
+            if (!OpenProcessToken(current.Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token))
+            {
+                RecordWin32Failure("open-debug-token", correlation, pid, FailureLog.Level.Warning);
+                return;
+            }
+
             if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out var luid))
             {
-                return false;
+                RecordWin32Failure("lookup-debug-privilege", correlation, pid, FailureLog.Level.Warning);
+                return;
             }
 
             var state = new TOKEN_PRIVILEGES { Count = 1, Luid = luid, Attributes = SE_PRIVILEGE_ENABLED };
-            return AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+            var adjusted = AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+            var code = Marshal.GetLastPInvokeError();
+            if (!adjusted || code != 0)
+                FailureLog.Write("uu-fix.adjust-debug-privilege", correlation: correlation, code: code,
+                    level: FailureLog.Level.Warning, observations: pid);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("uu-fix.probe-debug-privilege", error, correlation, level: FailureLog.Level.Warning, observations: pid);
         }
         finally
         {
-            CloseHandle(token);
+            if (token != IntPtr.Zero && !CloseHandle(token)) RecordWin32Failure("close-debug-token", correlation, pid);
         }
     }
 

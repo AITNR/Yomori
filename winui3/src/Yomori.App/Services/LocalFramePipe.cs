@@ -206,6 +206,9 @@ internal sealed class LocalFramePipe
             if (_pump.ReaderFailure is { } failure and not ReadOnlyFrameBuffer.Failure.Closed)
                 FailureLog.Write("frame-pipe.reader-invalidated", correlation: DiagnosticId, code: (int)failure,
                     level: FailureLog.Level.Warning, elapsedMs: Environment.TickCount64 - _created);
+            if (_pump.CaptureFailure is { } captureFailure)
+                FailureLog.Write("frame-pipe.reader-source-failed", captureFailure, DiagnosticId, _pid,
+                    elapsedMs: Environment.TickCount64 - _created);
             try { _stop.Dispose(); }
             catch (Exception error)
             {

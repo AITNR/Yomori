@@ -85,7 +85,7 @@ public sealed partial class YomoriMcpServer
             CancellationToken lifetime;
             lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
             stage = "open-source";
-            (pump, first, second) = await OpenBufferedWindowAsync(request).ConfigureAwait(false);
+            (pump, first, second) = await OpenBufferedWindowAsync(request, diagnosticId).ConfigureAwait(false);
             stage = "open-bind-source";
             var source = pump.Source;
             lifetime.ThrowIfCancellationRequested();

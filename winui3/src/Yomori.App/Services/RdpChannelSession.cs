@@ -484,7 +484,7 @@ public sealed class RdpChannelSession
         string commandId, long offset, Action<string, Exception> onError)
     {
         RdpStatus? status = null;
-        try { status = _gateway.TryReadStatus(); }
+        try { status = _gateway.TryReadStatus(commandId); }
         catch (Exception error) { onError("dispatch.read-status", error); }
 
         var logs = new List<RdpLiveLog>();

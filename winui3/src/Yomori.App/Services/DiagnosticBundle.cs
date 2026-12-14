@@ -1245,6 +1245,11 @@ internal static class DiagnosticBundle
                 "log-model.worker-unexpected-exit" or "log-model.worker-stopped" => ("退出码", "工作进程 PID"),
                 "log-model.worker-ready-marker" => ("实际就绪标记", "工作进程 PID"),
                 "log-model.worker-ready-after-cancel" or "log-model.worker-stop-timeout" => ("工作进程 PID", "次数"),
+                "log-model.worker-stderr-unrecognized" => ("工作进程 PID", "未识别的标准错误行数"),
+                "log-model.worker-started" or "log-model.worker-ready" or "log-model.worker-ready-cancelled" or
+                    "log-model.worker-ready-timeout" or "log-model.worker-confirm-ready-process" or "log-model.worker-read-ready" or
+                    "log-model.worker-stderr-drain-timeout" or "log-model.worker-cleanup-after-start-failure" => ("PID 或 HRESULT", "次数"),
+                "log-model.worker-unregistered-exit" => ("退出码", "工作进程 PID"),
                 "log-model.exchange-after-cancel" or "log-model.exchange-stopped" => ("请求序号", "次数"),
                 "log-model.response-sequence-value" => ("实际响应序号", "请求序号"),
                 "log-model.response-label-value" => ("实际分类值", "请求序号"),
@@ -1252,6 +1257,25 @@ internal static class DiagnosticBundle
                 "log-model.llama-decode-result" => ("llama_decode 返回值", "请求序号"),
                 "update.download-body-idle-timeout" => ("值", "已下载字节数"),
                 "update.download-invalid-length" => ("声明字节数", "已下载字节数"),
+                "runtime-stats.write-session-json" or "runtime-stats.write-session-csv" or "runtime-stats.merge-history" or
+                    "runtime-stats.write-history" or "runtime-stats.write-summary" => ("HRESULT", "本轮记录数"),
+                "rdp-bridge.read-stats" or "rdp-bridge.read-stats-retry" or "rdp-bridge.read-stats-recovered" or
+                    "rdp-bridge.stats-missing-after-retry" => ("HRESULT", "读取尝试序号"),
+                "runtime-stats.run-disappeared-after-enumeration" => ("来源（0=会话目录，1=代理桥）", "消失文件数"),
+                "rdp-bridge.live-log-offset-reset" => ("原因（1=负偏移，2=超出当前文件长度）", "次数"),
+                "rdp-bridge.invalid-live-log-encoding" or "rdp-bridge.invalid-live-log-rows" or
+                    "rdp-bridge.empty-live-log-records" or "rdp-bridge.live-log-command-mismatch" => ("HRESULT", "行数"),
+                "frame-pipe.copy-to-reader" => ("纹理槽序号", "次数"),
+                "script-runner.subtask-started" or "gui-replay.started" or "script-runner.subtask-delay" or
+                    "script-runner.subtask-pause" or "script-runner.subtask-start" or "script-runner.subtask-monitor" or
+                    "script-runner.subtask-timeout" or "script-runner.subtask-delay-cancelled" or
+                    "script-runner.subtask-pause-cancelled" or "script-runner.subtask-start-cancelled" or
+                    "script-runner.subtask-monitor-cancelled" => ("PID 或 HRESULT", "子任务序号"),
+                "script-runner.subtask-exit" or "script-runner.subtask-exit-after-stop" or "gui-replay.exited" =>
+                    ("退出码", "子任务进程 PID"),
+                "script-runner.subtask-terminate" or "script-runner.subtask-exit-unconfirmed" or
+                    "script-runner.subtask-read-exit-after-stop" or "script-runner.subtask-dispose-process" or
+                    "gui-replay.stderr-finish" => ("子任务进程 PID", "次数"),
                 "mcp-frame.invalid-probe-reply" or "mcp-frame.invalid-capture-reply" or
                     "mcp-frame.invalid-confirmation-reply" => ("异常字段位掩码", "次数"),
                 "process.command-stop-failed" or "process.command-root-exited" or "process.command-stop-timeout" or
@@ -1280,6 +1304,26 @@ internal static class DiagnosticBundle
                 "rdp-session.wts-user-buffer-invalid" or "rdp-session.wts-domain-buffer-invalid" or
                     "rdp-session.wts-client-buffer-invalid" or "rdp-session.wts-protocol-buffer-invalid" => ("会话 ID", "缓冲字节数"),
                 "uu-fix.load-outcome" => ("载荷装载结果", "服务进程 PID"),
+                "uu-fix.payload-install-result" => ("载荷返回码", "服务进程 PID"),
+                "uu-fix.open-service-process" or "uu-fix.allocate-path-buffer" or "uu-fix.write-path-buffer" or
+                    "uu-fix.query-kernel-module" or "uu-fix.resolve-loader" or "uu-fix.load-local-payload" or
+                    "uu-fix.resolve-payload-export" or "uu-fix.release-local-payload" or "uu-fix.release-path-buffer" or
+                    "uu-fix.close-service-process" or "uu-fix.take-module-snapshot" or "uu-fix.read-first-module" or
+                    "uu-fix.read-next-module" or "uu-fix.close-module-snapshot" or "uu-fix.load-local-payload-for-identity" or
+                    "uu-fix.release-local-identity-payload" or "uu-fix.read-payload-identity" or "uu-fix.open-debug-token" or
+                    "uu-fix.lookup-debug-privilege" or "uu-fix.adjust-debug-privilege" or "uu-fix.close-debug-token" or
+                    "uu-fix.load-start-thread" or "uu-fix.load-read-thread-exit" or "uu-fix.load-wait-thread" or "uu-fix.load-close-thread" or
+                    "uu-fix.install-start-thread" or "uu-fix.install-read-thread-exit" or "uu-fix.install-wait-thread" or
+                    "uu-fix.install-close-thread" => ("Win32", "服务进程 PID"),
+                "uu-fix.load-wait-unexpected" or "uu-fix.load-wait-timeout" or "uu-fix.install-wait-unexpected" or
+                    "uu-fix.install-wait-timeout" => ("等待返回码", "服务进程 PID"),
+                "uu-fix.payload-identity-short-read" => ("实际读取字节数", "服务进程 PID"),
+                "uu-fix.load-cancelled-before-start" or "uu-fix.load-worker-failed" or "uu-fix.probe-debug-privilege" or
+                    "uu-fix.load-unexpected" or "uu-fix.loaded-module-unconfirmed" or
+                    "uu-fix.payload-identity-mismatch" or "uu-fix.payload-export-out-of-range" or "uu-fix.payload-identity-missing-module" or
+                    "uu-fix.payload-invalid-dos-signature" or "uu-fix.payload-invalid-pe-offset" or "uu-fix.payload-invalid-pe-signature" or
+                    "uu-fix.read-local-payload-identity" or "uu-fix.load-wait-cancelled" or "uu-fix.install-wait-cancelled" =>
+                    ("HRESULT", "服务进程 PID"),
                 "uu-fix.server-stop-requested" or "uu-fix.stop-server" => ("投屏进程 PID", "次数"),
                 "uu-fix.wait-server-observed" or "uu-fix.server-already-in-console" or "uu-fix.server-console-confirmed" or
                     "uu-fix.server-console-unconfirmed" => ("会话 ID", "次数"),

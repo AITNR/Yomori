@@ -36,6 +36,7 @@ var tests = new (string Name, Action Run)[]
     ("Agent gateway continues processing after a statistics sink failure",
         () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
     ("Agent statistics publication preserves partial results and earlier artifacts", () => TestAgentStatsArtifacts(failureLogs.Path)),
+    ("Statistics refresh correlates bridge retries, fallback and malformed history", () => TestStatsRefreshDiagnostics(failureLogs.Path)),
     ("Agent screenshot validation and atomic publication", () => TestAgentShotArtifacts(failureLogs.Path)),
     ("Agent framing distinguishes truncation, invalid UTF-8 and size limits", TestAgentFrameBoundaries),
     ("Mstscax readiness and following events share a bounded pipe reader",
@@ -313,33 +314,50 @@ void TestRdpBridgeFailureLogs()
     var bridge = new RdpBridge(temp.Path);
     const string commandId = "102030405060";
     const string privatePayload = "private-bridge-payload";
+    const string wrongCommandId = "foreign-command-private";
+    IRdpChannelGateway gateway = bridge;
     string Journal() => string.Concat(Directory.EnumerateFiles(Path.Combine(failureLogs.Path, "failures"), "*.log")
         .Select(path => File.ReadAllText(path)));
 
+    Assert(gateway.TryReadStatus(commandId) is null, "a missing status file is idle");
     bridge.ResetStatus(commandId);
     using (File.Open(bridge.StatusPath, FileMode.Open, FileAccess.Read, FileShare.None))
     {
-        Assert(bridge.TryReadStatus() is null, "locked status cannot be read");
-        Assert(bridge.TryReadStatus() is null, "a second locked read remains unavailable");
+        Assert(gateway.TryReadStatus(commandId) is null, "locked status cannot be read");
+        Assert(gateway.TryReadStatus(commandId) is null, "a second locked read remains unavailable");
     }
-    Equal(commandId, bridge.TryReadStatus()?.CommandId, "status read resumes after unlocking");
+    Equal(commandId, gateway.TryReadStatus(commandId)?.CommandId, "status read resumes after unlocking");
 
     var livePath = bridge.LiveLogPath(commandId);
-    File.WriteAllText(livePath, $"{{{privatePayload}}}\n");
+    using (var stream = File.Create(livePath))
+    {
+        stream.Write(Encoding.UTF8.GetBytes(
+            $"{{{privatePayload}}}\n\nnull\n{{\"CommandId\":\"{wrongCommandId}\",\"Message\":\"foreign\"}}\n"));
+        stream.Write(Encoding.UTF8.GetBytes($"{{\"CommandId\":\"{commandId}\",\"Message\":\""));
+        stream.WriteByte(0xFF);
+        stream.Write("\"}\n"u8);
+    }
     Assert(bridge.AppendLiveLogBatch(commandId, new[] { new RdpLiveLog { Seq = 1, Message = privatePayload } }),
         "append to fixture after the malformed line");
     var offset = 0L;
     Assert(bridge.TryReadLiveLogs(commandId, ref offset, out var rows), "malformed row does not block reading");
     Equal(privatePayload, rows.Single().Message, "valid row is delivered after the malformed line");
+    Equal(new FileInfo(livePath).Length, offset, "rejected complete rows do not block the read cursor");
+    File.WriteAllText(livePath, string.Empty);
+    Assert(bridge.TryReadLiveLogs(commandId, ref offset, out rows) && offset == 0 && rows.Count == 0,
+        "a truncated file resets the cursor and produces no lines");
 
     var journal = Journal();
-    Assert(journal.Contains("rdp-bridge.read-status-recovered", StringComparison.Ordinal) &&
-        journal.Split('\n').Any(line => line.Contains("rdp-bridge.read-status-recovered", StringComparison.Ordinal) &&
-            line.Contains(" count=2", StringComparison.Ordinal)), "status failure is aggregated and recovery counts both attempts");
-    Assert(journal.Split('\n').Any(line => line.Contains("rdp-bridge.invalid-live-log-rows", StringComparison.Ordinal) &&
-        line.Contains(commandId, StringComparison.Ordinal) && line.Contains(" count=1", StringComparison.Ordinal)),
-        "invalid row is logged with its command ID and count");
-    Assert(!journal.Contains(privatePayload, StringComparison.Ordinal) && !journal.Contains(temp.Path, StringComparison.OrdinalIgnoreCase),
+    var ownRows = journal.Split('\n').Where(line => line.Contains($" {commandId} ", StringComparison.Ordinal)).ToArray();
+    Equal(1, ownRows.Count(line => line.Contains(" rdp-bridge.read-status ")), "one first failure is recorded across repeated status attempts");
+    Assert(ownRows.Any(line => line.Contains(" rdp-bridge.read-status-recovered ") &&
+        line.Contains("hresult=0x80070020") && line.Contains(" count=10 ")), "status recovery counts all ten failed reads and keeps the original code");
+    foreach (var stage in new[] { "invalid-live-log-rows", "invalid-live-log-encoding", "empty-live-log-records", "live-log-command-mismatch" })
+        Assert(ownRows.Any(line => line.Contains($" rdp-bridge.{stage} ") && line.Contains(" count=1")), $"{stage} keeps the command ID and count");
+    Assert(ownRows.Any(line => line.Contains(" rdp-bridge.live-log-offset-reset ") && line.Contains($" {commandId} 2 warning")),
+        "the diagnostic distinguishes an offset beyond current file length");
+    Assert(!journal.Contains(privatePayload, StringComparison.Ordinal) && !journal.Contains(wrongCommandId, StringComparison.Ordinal) &&
+        !journal.Contains(temp.Path, StringComparison.OrdinalIgnoreCase),
         "fault journal excludes payload and bridge path");
 }
 
@@ -1340,6 +1358,56 @@ static async Task TestAgentGatewaySinkFailure(string logDirectory)
 
 static string[] ReadFailureJournal(string logDirectory) =>
     Directory.EnumerateFiles(Path.Combine(logDirectory, "failures"), "failures-*.log").SelectMany(File.ReadLines).ToArray();
+
+static void TestStatsRefreshDiagnostics(string logDirectory)
+{
+    const string missing = "c68d50ee3600";
+    const string locked = "c68d50ee3601";
+    const string malformed = "c68d50ee3602";
+    const string privateTask = "private-stats-refresh-fixture";
+    using var temp = new TempDirectory();
+    var bridge = RdpBridge.For(temp.Path);
+    var fallback = Directory.CreateDirectory(Path.Combine(temp.Path, "fallback")).FullName;
+    var fallbackFile = Path.Combine(fallback, StatsSourcePlanner.HistoryFileName);
+    File.WriteAllText(fallbackFile, """{"fallback":{"Count":2}}""");
+    StatsSource[] sources =
+    [
+        new("Channel", StatsSourceKind.Bridge, temp.Path),
+        new("Channel", StatsSourceKind.AgentPayload, fallback),
+    ];
+
+    Assert(StatsSourcePlanner.Collect(sources, missing).Single().History["fallback"].Count == 2,
+        "a missing bridge snapshot uses the old statistics source");
+    File.WriteAllText(bridge.StatsPath, """{"bridge":{"Count":3}}""");
+    if (OperatingSystem.IsWindows())
+    {
+        using (File.Open(bridge.StatsPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert(StatsSourcePlanner.Collect(sources, locked).Single().History["fallback"].Count == 2,
+                "a fully locked snapshot leaves the fallback available");
+        Assert(StatsSourcePlanner.Collect(sources, locked).Single().History["bridge"].Count == 3,
+            "after release the bridge again takes precedence");
+    }
+
+    File.WriteAllText(bridge.StatsPath, "{\"" + privateTask + "\":");
+    File.WriteAllText(fallbackFile, "{\"" + privateTask + "\":");
+    Assert(StatsSourcePlanner.Collect(sources, malformed).Count == 0,
+        "corrupt snapshot and history are reported independently");
+
+    var journal = ReadFailureJournal(logDirectory);
+    Assert(journal.All(row => !row.Contains($" {missing} ")), "normal missing snapshots have no failure event");
+    if (OperatingSystem.IsWindows())
+    {
+        var lockedRows = journal.Where(row => row.Contains($" {locked} ")).ToArray();
+        for (var attempt = 1; attempt <= 4; attempt++)
+            Assert(lockedRows.Any(row => row.Contains(" rdp-bridge.read-stats-retry ") &&
+                row.Contains($"hresult=0x80070020 count={attempt}")), $"sharing violation in attempt {attempt} was lost");
+        Assert(lockedRows.Any(row => row.Contains(" rdp-bridge.read-stats ") && row.Contains("hresult=0x80070020 count=5")),
+            "the exhausted read keeps the fifth attempt and error code");
+    }
+    foreach (var stage in new[] { "rdp-bridge.parse-stats", "runtime-stats.read-history" })
+        Assert(journal.Any(row => row.Contains($" {stage} ") && row.Contains($" {malformed} ")), $"{stage} lost the refresh ID");
+    Assert(journal.All(row => !row.Contains(privateTask)), "diagnostic output excludes statistics contents");
+}
 
 static void TestAgentStatsArtifacts(string logDirectory)
 {

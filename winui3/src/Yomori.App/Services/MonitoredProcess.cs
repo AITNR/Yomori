@@ -23,6 +23,8 @@ public interface IMonitoredProcess : IDisposable
     bool Wait(int milliseconds);
 
     void Terminate();
+
+    void Terminate(string? correlation) => Terminate();
 }
 
 public sealed class ManagedProcessAdapter : IMonitoredProcess
@@ -90,7 +92,9 @@ public sealed class ManagedProcessAdapter : IMonitoredProcess
         }
     }
 
-    public void Terminate()
+    public void Terminate() => Terminate(null);
+
+    public void Terminate(string? correlation)
     {
         try
         {
@@ -104,11 +108,11 @@ public sealed class ManagedProcessAdapter : IMonitoredProcess
                 _process.Kill(entireProcessTree: true);
             }
 
-            if (!Wait(5000)) FailureLog.Write("process.terminate-wait-timeout", code: _pid, elapsedMs: 5000);
+            if (!Wait(5000)) FailureLog.Write("process.terminate-wait-timeout", correlation: correlation, code: _pid, elapsedMs: 5000);
         }
         catch (Exception error)
         {
-            FailureLog.Write("process.terminate-managed", error, code: _pid);
+            FailureLog.Write("process.terminate-managed", error, correlation, _pid);
         }
     }
 
@@ -210,9 +214,11 @@ public sealed class ElevatedProcessAdapter : IMonitoredProcess
         return result;
     }
 
-    public void Terminate()
+    public void Terminate() => Terminate(null);
+
+    public void Terminate(string? correlation)
     {
-        var id = Guid.NewGuid().ToString("N");
+        var id = correlation ?? Guid.NewGuid().ToString("N");
         try
         {
             if (Pid > 0 && Poll() is null)
@@ -268,13 +274,16 @@ public static class ProcessLauncher
     /// 被启动的 .exe / .bat 会自己弹出控制台窗口，这正是用户想在目标会话屏幕上看到的效果。
     /// （内部工具调用如 tasklist / powershell 仍应隐藏，见 ProcessHelper.RunHidden。）
     /// </summary>
-    public static IMonitoredProcess Start(string fileName, string arguments, string workingDirectory, bool requireElevation = false)
+    public static IMonitoredProcess Start(string fileName, string arguments, string workingDirectory, bool requireElevation = false) =>
+        Start(fileName, arguments, workingDirectory, requireElevation, null);
+
+    internal static IMonitoredProcess Start(string fileName, string arguments, string workingDirectory, bool requireElevation, string? correlation)
     {
         if (requireElevation)
         {
             using var identity = WindowsIdentity.GetCurrent();
             if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-                return StartElevated(fileName, arguments, workingDirectory);
+                return StartElevated(fileName, arguments, workingDirectory, correlation);
         }
 
         try
@@ -297,8 +306,8 @@ public static class ProcessLauncher
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 740)
         {
-            FailureLog.Write("process.launch-requires-elevation", ex, level: FailureLog.Level.Warning);
-            return StartElevated(fileName, arguments, workingDirectory);
+            FailureLog.Write("process.launch-requires-elevation", ex, correlation, level: FailureLog.Level.Warning);
+            return StartElevated(fileName, arguments, workingDirectory, correlation);
         }
     }
 
@@ -378,7 +387,10 @@ public static class ProcessLauncher
     }
 
     /// <summary>拆分后的完整命令行提权启动。</summary>
-    public static IMonitoredProcess StartElevated(string fileName, string arguments, string workingDirectory)
+    public static IMonitoredProcess StartElevated(string fileName, string arguments, string workingDirectory) =>
+        StartElevated(fileName, arguments, workingDirectory, null);
+
+    private static IMonitoredProcess StartElevated(string fileName, string arguments, string workingDirectory, string? correlation)
     {
         var info = new NativeMethods.ShellExecuteInfoW
         {
@@ -398,26 +410,26 @@ public static class ProcessLauncher
             var failure = new Win32Exception(error);
             if (error == 1223)
             {
-                FailureLog.Write("process.launch-elevation-canceled", failure, level: FailureLog.Level.Info);
+                FailureLog.Write("process.launch-elevation-canceled", failure, correlation, level: FailureLog.Level.Info);
                 throw new InvalidOperationException("用户取消了 UAC 管理员权限确认。", failure);
             }
 
-            FailureLog.Write("process.launch-elevated", failure);
+            FailureLog.Write("process.launch-elevated", failure, correlation);
             throw failure;
         }
 
         if (info.hProcess == IntPtr.Zero)
         {
-            FailureLog.Write("process.launch-elevated-no-handle");
+            FailureLog.Write("process.launch-elevated-no-handle", correlation: correlation);
             throw new InvalidOperationException("提权启动后无法取得可监控的进程句柄。");
         }
         var pid = NativeMethods.GetProcessId(info.hProcess);
         if (pid == 0)
         {
             var failure = new Win32Exception(Marshal.GetLastPInvokeError());
-            FailureLog.Write("process.launch-elevated-read-id", failure);
+            FailureLog.Write("process.launch-elevated-read-id", failure, correlation);
             if (!NativeMethods.CloseHandle(info.hProcess))
-                FailureLog.Write("process.launch-elevated-close", new Win32Exception(Marshal.GetLastPInvokeError()));
+                FailureLog.Write("process.launch-elevated-close", new Win32Exception(Marshal.GetLastPInvokeError()), correlation);
             throw new InvalidOperationException("提权启动后无法取得可监控的进程 ID。", failure);
         }
         return new ElevatedProcessAdapter(info.hProcess, (int)pid);

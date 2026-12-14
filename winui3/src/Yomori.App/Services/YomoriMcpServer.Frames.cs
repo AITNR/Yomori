@@ -221,7 +221,7 @@ public sealed partial class YomoriMcpServer
     private readonly object _groupGate = new();
     private readonly Dictionary<GroupKey, CaptureGroup> _groups = new();
 
-    private CaptureGroup CreateGroup(GroupKey key, string user)
+    private CaptureGroup CreateGroup(GroupKey key, string user, string diagnosticId)
     {
         var identity = key.Window.Source;
         var slot = new DirectFrameSlot(identity.AdapterLuid, identity.Width, identity.Height, user, "buffered-d3d11", null, identity.Channel);
@@ -246,23 +246,24 @@ public sealed partial class YomoriMcpServer
         catch
         {
             try { slot.Dispose(); }
-            catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-create-group", cleanup, identity.Channel); }
+            catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-create-group", cleanup, diagnosticId); }
             throw;
         }
     }
 
-    private async Task ReleaseReaderAsync(GroupKey key, CaptureGroup group, DirectFrameSlot.BufferedPair? pair)
+    private async Task ReleaseReaderAsync(GroupKey key, CaptureGroup group, DirectFrameSlot.BufferedPair? pair, string diagnosticId)
     {
         Exception? failure = null;
-        var channel = group.Stream.Channel;
+        void Record(string stage, Exception error)
+        {
+            failure ??= error;
+            FailureLog.Write(stage, error, diagnosticId);
+        }
+
         try
         {
             try { pair?.Dispose(); }
-            catch (Exception error)
-            {
-                failure = error;
-                FailureLog.Write("mcp-frame.release-reader-pair", error, channel);
-            }
+            catch (Exception error) { Record("mcp-frame.release-reader-pair", error); }
             bool last;
             lock (_groupGate)
             {
@@ -272,24 +273,22 @@ public sealed partial class YomoriMcpServer
             if (last)
             {
                 try { await group.Producer.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error)
-                {
-                    failure ??= error;
-                    FailureLog.Write("mcp-frame.release-group-producer", error, channel);
-                }
+                catch (Exception error) { Record("mcp-frame.release-group-producer", error); }
                 try { group.Stream.Dispose(); }
-                catch (Exception error)
-                {
-                    failure ??= error;
-                    FailureLog.Write("mcp-frame.release-group-slot", error, channel);
-                }
+                catch (Exception error) { Record("mcp-frame.release-group-slot", error); }
             }
         }
-        finally { _frameLimit.Release(); }
+        catch (Exception error) { Record("mcp-frame.detach-reader-group", error); }
+        finally
+        {
+            try { _frameLimit.Release(); }
+            catch (Exception error) { Record("mcp-frame.release-reader-capacity", error); }
+        }
         if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 
-    internal async Task<(ReadOnlyFramePump Pump, string First, string Second)> OpenBufferedWindowAsync(WindowFrameOpen request)
+    private async Task<(ReadOnlyFramePump Pump, string First, string Second)> OpenBufferedWindowAsync(WindowFrameOpen request,
+        string diagnosticId)
     {
         var (channel, server) = await ResolveExactChannelAsync(request.Channel).ConfigureAwait(false);
         if (channel == null || server == null || request.Access == "control") throw new InvalidOperationException("独立只读窗口通道不可用");
@@ -314,25 +313,26 @@ public sealed partial class YomoriMcpServer
             lock (_groupGate)
             {
                 lifetime.ThrowIfCancellationRequested();
-                if (!_groups.TryGetValue(key, out group)) _groups.Add(key, group = CreateGroup(key, user));
+                if (!_groups.TryGetValue(key, out group)) _groups.Add(key, group = CreateGroup(key, user, diagnosticId));
                 group.Readers++;
             }
             group.Producer.Current();
             pair = group.Stream.Slot.CreatePair();
             var first = pair.Resource(0);
             var second = pair.Resource(1);
-            var pump = new ReadOnlyFramePump(group.Producer, pair.Copy, pair.Returned, () => ReleaseReaderAsync(key, group, pair));
+            var pump = new ReadOnlyFramePump(group.Producer, pair.Copy, pair.Returned,
+                () => ReleaseReaderAsync(key, group, pair, diagnosticId), diagnosticId);
             return (pump, first, second);
         }
         catch (Exception error)
         {
-            FailureLog.Write("mcp-frame.open-buffered", error, channel.Id);
-            if (group == null) _frameLimit.Release();
-            else
+            FailureLog.Write("mcp-frame.open-buffered", error, diagnosticId);
+            try
             {
-                try { await ReleaseReaderAsync(key!, group, pair).ConfigureAwait(false); }
-                catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-buffered", cleanup, channel.Id); }
+                if (group == null) _frameLimit.Release();
+                else await ReleaseReaderAsync(key!, group, pair, diagnosticId).ConfigureAwait(false);
             }
+            catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-buffered", cleanup, diagnosticId); }
             throw;
         }
     }

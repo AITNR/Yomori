@@ -3763,8 +3763,8 @@ public sealed partial class MainViewModel : ObservableObject
                 stage = "runtime-stats.load-timeline";
                 var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today, correlation);
                 stage = "runtime-stats.load-summary";
-                var history = _statsManager.LoadHistory().Values
-                    .Concat(StatsSourcePlanner.Collect(sources).SelectMany(source => source.History.Values))
+                var history = _statsManager.LoadHistory(correlation).Values
+                    .Concat(StatsSourcePlanner.Collect(sources, correlation).SelectMany(source => source.History.Values))
                     .ToArray();
                 var count = history.Sum(item => (long)item.Count);
                 var averageText = count > 0

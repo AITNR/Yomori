@@ -821,21 +821,37 @@ public sealed class ScriptRunner
         }
         finally
         {
-            if (subtasks is not null)
+            try
             {
-                if (outcome != RunOutcome.Continue) subtaskStop.Cancel();
-                subtasks.GetAwaiter().GetResult();
+                if (subtasks is not null)
+                {
+                    if (outcome != RunOutcome.Continue)
+                    {
+                        try { subtaskStop.Cancel(); }
+                        catch (Exception error) { FailureLog.Write("script-runner.subtask-cancel-worker", error, _correlation); }
+                    }
+                    try { subtasks.GetAwaiter().GetResult(); }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("script-runner.subtask-join-worker", error, _correlation);
+                        throw;
+                    }
+                }
+                else if (task.HasEnabledSubtasks && !_stopRequested)
+                {
+                    Log($"[子任务] {task.DisplayName} 未启动，已跳过子任务。");
+                }
             }
-            else if (task.HasEnabledSubtasks && !_stopRequested)
+            finally
             {
-                Log($"[子任务] {task.DisplayName} 未启动，已跳过子任务。");
-            }
-            RecordCandidateProcesses(task, beforePids);
-            Interlocked.Decrement(ref s_liveTaskWorkers);
-            var remaining = Interlocked.Decrement(ref _liveTaskWorkers);
-            if (remaining == 0)
-            {
-                QueueAllTrackedProcessesForDisposeIfFinished();
+                try { RecordCandidateProcesses(task, beforePids); }
+                catch (Exception error) { FailureLog.Write("script-runner.collect-candidate-processes", error, _correlation); }
+                Interlocked.Decrement(ref s_liveTaskWorkers);
+                if (Interlocked.Decrement(ref _liveTaskWorkers) == 0)
+                {
+                    try { QueueAllTrackedProcessesForDisposeIfFinished(); }
+                    catch (Exception error) { FailureLog.Write("script-runner.queue-process-cleanup", error, _correlation); }
+                }
             }
         }
         if (scriptExited && closeGames && !_stopRequested)
@@ -847,80 +863,129 @@ public sealed class ScriptRunner
 
     private async Task RunSubtasksAsync(TaskConfig task, Stopwatch clock, CancellationToken cancellation)
     {
+        var order = 0;
         // OrderBy is stable: equal offsets retain their configuration order.
         foreach (var step in System.Linq.Enumerable.OrderBy(task.Subtasks.FindAll(s => s?.Enabled == true), s => s.DelaySeconds))
         {
+            order++;
             var name = $"{task.DisplayName} / {(string.IsNullOrWhiteSpace(step.Name) ? "子任务" : step.Name)}";
             var replayId = step.Kind == SubtaskConfig.GuiClickKind ? Guid.NewGuid().ToString("N")[..12] : null;
             if (replayId is not null) name += $"（回放 {replayId}）";
+            var correlation = replayId ?? _correlation;
+            var stage = "delay";
+            IMonitoredProcess? process = null;
+            GuiReplayErrorCapture? replayErrors = null;
+            var exited = false;
             try
             {
                 var remaining = TimeSpan.FromSeconds(step.DelaySeconds) - clock.Elapsed;
                 if (remaining > TimeSpan.Zero) await Task.Delay(remaining, cancellation).ConfigureAwait(false);
+                stage = "pause";
                 while (_pauseRequested) await Task.Delay(100, cancellation).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
+                stage = "start";
                 Log($"[子任务] {name} 开始（父任务已运行 {clock.Elapsed.TotalSeconds:F1} 秒）。");
-                using var process = StartSubtask(step, replayId, out var replayErrors);
-                try
+                process = StartSubtask(step, replayId, correlation, out replayErrors);
+                FailureLog.Write(replayId is null ? "script-runner.subtask-started" : "gui-replay.started",
+                    correlation: correlation, code: process.Pid, level: FailureLog.Level.Info, observations: order);
+
+                stage = "monitor";
+                var timer = Stopwatch.StartNew();
+                while (true)
                 {
-                    var timer = Stopwatch.StartNew();
-                    while (true)
+                    cancellation.ThrowIfCancellationRequested();
+                    if (process.Poll() is int code)
                     {
-                        cancellation.ThrowIfCancellationRequested();
-                        if (process.Poll() is int code)
-                        {
-                            if (replayId is not null)
-                                FailureLog.Write("gui-replay.exited", correlation: replayId, code: code,
-                                    level: code == 0 ? FailureLog.Level.Info : FailureLog.Level.Error);
-                            else if (code != 0) FailureLog.Write("script-runner.subtask-exit", code: code);
-                            Log(code == 0 ? $"[子任务] {name} 已完成。" : $"[子任务] {name} 失败，退出码 {code}。");
-                            break;
-                        }
-                        if (timer.Elapsed >= TimeSpan.FromMinutes(2)) throw new TimeoutException("超过 2 分钟。");
-                        await Task.Delay(100, cancellation).ConfigureAwait(false);
+                        exited = true;
+                        FailureLog.Write(replayId is null ? "script-runner.subtask-exit" : "gui-replay.exited",
+                            correlation: correlation, code: code, level: code == 0 ? FailureLog.Level.Info : FailureLog.Level.Error,
+                            observations: process.Pid, elapsedMs: timer.ElapsedMilliseconds);
+                        Log(code == 0 ? $"[子任务] {name} 已完成。" : $"[子任务] {name} 失败，退出码 {code}。");
+                        break;
                     }
-                }
-                catch
-                {
-                    process.Terminate();
-                    throw;
-                }
-                finally
-                {
-                    if (replayErrors is not null) await replayErrors.FinishAsync().ConfigureAwait(false);
+                    if (timer.Elapsed >= TimeSpan.FromMinutes(2))
+                    {
+                        stage = "timeout";
+                        throw new TimeoutException("超过 2 分钟。");
+                    }
+                    await Task.Delay(100, cancellation).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            catch (OperationCanceledException error) when (cancellation.IsCancellationRequested)
             {
+                FailureLog.Write($"script-runner.subtask-{stage}-cancelled", error, correlation, process?.Pid,
+                    FailureLog.Level.Info, observations: order, elapsedMs: clock.ElapsedMilliseconds);
                 Log($"[子任务] {name} 已取消。");
                 return;
             }
             catch (Exception ex)
             {
-                FailureLog.Write("script-runner.subtask", ex, replayId);
+                FailureLog.Write($"script-runner.subtask-{stage}", ex, correlation, process?.Pid,
+                    observations: order, elapsedMs: clock.ElapsedMilliseconds);
                 Log($"[子任务] {name} 失败：{ex.Message}");
+            }
+            finally
+            {
+                if (process is not null)
+                {
+                    if (!exited) StopSubtaskProcess(process, correlation);
+                    try { if (replayErrors is not null) await replayErrors.FinishAsync().ConfigureAwait(false); }
+                    catch (Exception error) { FailureLog.Write("gui-replay.stderr-finish", error, correlation, process.Pid); }
+                    DisposeSubtaskProcess(process, correlation);
+                }
             }
         }
     }
 
-    private static IMonitoredProcess StartSubtask(SubtaskConfig step, string? replayId, out GuiReplayErrorCapture? replayErrors)
+    private static void StopSubtaskProcess(IMonitoredProcess process, string correlation)
+    {
+        var timer = Stopwatch.StartNew();
+        try { process.Terminate(correlation); }
+        catch (Exception error) { FailureLog.Write("script-runner.subtask-terminate", error, correlation, process.Pid); }
+        try
+        {
+            var code = process.Poll();
+            if (code is not null)
+                FailureLog.Write("script-runner.subtask-exit-after-stop", correlation: correlation, code: code,
+                    level: FailureLog.Level.Info, observations: process.Pid, elapsedMs: timer.ElapsedMilliseconds);
+            else
+                FailureLog.Write("script-runner.subtask-exit-unconfirmed", correlation: correlation, code: process.Pid,
+                    level: FailureLog.Level.Warning, elapsedMs: timer.ElapsedMilliseconds);
+        }
+        catch (Exception error) { FailureLog.Write("script-runner.subtask-read-exit-after-stop", error, correlation, process.Pid); }
+    }
+
+    private static void DisposeSubtaskProcess(IMonitoredProcess process, string correlation)
+    {
+        try { process.Dispose(); }
+        catch (Exception error) { FailureLog.Write("script-runner.subtask-dispose-process", error, correlation, process.Pid); }
+    }
+
+    private static void CheckSubtaskFile(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
+            throw new InvalidDataException("子任务入口应为文件，当前选择的是目录。");
+    }
+
+    private static IMonitoredProcess StartSubtask(SubtaskConfig step, string? replayId, string correlation,
+        out GuiReplayErrorCapture? replayErrors)
     {
         replayErrors = null;
         if (step.Kind == SubtaskConfig.ScriptKind)
         {
             var path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(step.ScriptPath));
-            if (!File.Exists(path)) throw new FileNotFoundException("找不到子任务脚本。", path);
+            CheckSubtaskFile(path);
             var (file, args) = CommandLine.BuildTaskCommand(path, !string.IsNullOrWhiteSpace(step.Args), step.Args);
-            return ProcessLauncher.Start(file, args, Path.GetDirectoryName(path)!);
+            return ProcessLauncher.Start(file, args, Path.GetDirectoryName(path)!, requireElevation: false, correlation);
         }
         if (replayId is null || step.Locator is not ("annotated" or "template" or "uia"))
             throw new InvalidOperationException("不支持的子任务类型或定位方式。");
 
         var tools = Path.Combine(AppPaths.BaseDir, "gui");
         var script = Path.Combine(tools, "GuiReplay.ps1");
-        if (!File.Exists(script)) throw new FileNotFoundException("未安装 GUI 回放组件。", script);
+        CheckSubtaskFile(script);
         var profile = Path.GetFullPath(Environment.ExpandEnvironmentVariables(step.ProfilePath));
-        if (!File.Exists(profile)) throw new FileNotFoundException("找不到 GUI 定位配置。", profile);
+        CheckSubtaskFile(profile);
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
         {
             WorkingDirectory = tools, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
@@ -938,13 +1003,12 @@ public sealed class ScriptRunner
         try
         {
             replayErrors = new GuiReplayErrorCapture(child, replayId);
-            FailureLog.Write("gui-replay.started", correlation: replayId, code: owner.Pid, level: FailureLog.Level.Info);
             return owner;
         }
         catch
         {
-            owner.Terminate();
-            owner.Dispose();
+            StopSubtaskProcess(owner, correlation);
+            DisposeSubtaskProcess(owner, correlation);
             throw;
         }
     }
@@ -3492,7 +3556,7 @@ public sealed class ScriptRunner
     {
         try
         {
-            var paths = _stats.SaveSession();
+            var paths = _stats.SaveSession(_correlation);
             if (paths.Count > 0)
             {
                 Log($"{label}耗时统计已保存：{paths[0]}");
@@ -3500,8 +3564,8 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
-            FailureLog.Write("script-runner.save-stats", ex);
-            Log($"{label}耗时统计保存失败（不影响任务结果）：{ex.Message}");
+            FailureLog.Write("script-runner.save-stats", ex, _correlation);
+            Log($"{label}耗时统计保存失败（不影响任务结果）：{ex.Message}。诊断编号 {_correlation}。");
         }
     }
 

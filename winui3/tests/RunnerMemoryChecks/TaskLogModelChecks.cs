@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -30,6 +31,7 @@ internal static class TaskLogModelChecks
         try
         {
             await CheckLateWorkerDiagnostics(root);
+            await CheckWorkerStartupDiagnostics(root);
             CheckZipRules(root);
             if (Environment.GetEnvironmentVariable("YOMORI_TASK_LOG_PACKAGE_TEST_DIR") is { Length: > 0 } packages)
                 CheckPublishedPackages(root, packages, cases);
@@ -80,6 +82,94 @@ internal static class TaskLogModelChecks
     private sealed class BrokenStatusWriter(string message, int hresult) : StringWriter
     {
         public override void WriteLine(string? value) => throw new IOException(message, hresult);
+    }
+
+    private static async Task CheckWorkerStartupDiagnostics(string root)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string beforeStart = "73125c8cd701";
+        const string failedStart = "73125c8cd702";
+        const string earlyExit = "73125c8cd703";
+        const string cancelledReady = "73125c8cd704";
+        const string privateText = "worker-startup-private-fixture";
+        var manifest = new TaskLogModelPackage.Manifest("test", "test", "test", new string('a', 64), new(), new());
+        var logDir = Directory.CreateDirectory(Path.Combine(root, "worker-startup-logs")).FullName;
+        FailureLog.Configure(logDir, Path.Combine(logDir, "emergency"));
+        try
+        {
+            var attemptedStart = false;
+            using var stopBeforeLaunch = new CancellationTokenSource();
+            stopBeforeLaunch.Cancel();
+            try
+            {
+                using var unexpected = await TaskLogModelProcess.StartAsync(manifest, beforeStart, stopBeforeLaunch.Token,
+                    _ => { attemptedStart = true; return null; });
+                throw new InvalidOperationException("The worker started after cancellation.");
+            }
+            catch (OperationCanceledException error) when (error.CancellationToken == stopBeforeLaunch.Token) { }
+            Check(!attemptedStart, "A pre-canceled startup must not create a child process.");
+
+            var launchError = new Win32Exception(2, privateText);
+            try
+            {
+                using var unexpected = await TaskLogModelProcess.StartAsync(manifest, failedStart, default, _ => throw launchError);
+                throw new InvalidOperationException("The worker launch failure was lost.");
+            }
+            catch (Win32Exception error) when (ReferenceEquals(error, launchError)) { }
+
+            int earlyPid = 0;
+            try
+            {
+                using var unexpected = await TaskLogModelProcess.StartAsync(manifest, earlyExit, default, _ =>
+                {
+                    var child = LaunchStubWorker($"[Console]::Error.WriteLine('{privateText}'); exit 17", out earlyPid);
+                    if (child.WaitForExit(5000)) return child;
+                    using (child) child.Kill();
+                    throw new TimeoutException("The synthetic worker did not exit.");
+                });
+                throw new InvalidOperationException("A process that exits without a ready marker was accepted.");
+            }
+            catch (EndOfStreamException) { }
+
+            int cancelledPid = 0;
+            using var stopDuringStartup = new CancellationTokenSource();
+            try
+            {
+                using var unexpected = await TaskLogModelProcess.StartAsync(manifest, cancelledReady, stopDuringStartup.Token, _ =>
+                {
+                    var child = LaunchStubWorker("Start-Sleep -Seconds 20", out cancelledPid);
+                    stopDuringStartup.Cancel();
+                    return child;
+                });
+                throw new InvalidOperationException("Canceling readiness was not reported to the caller.");
+            }
+            catch (OperationCanceledException error) when (error.CancellationToken == stopDuringStartup.Token) { }
+
+            var journal = Directory.EnumerateFiles(Path.Combine(logDir, "failures"), "failures-*.log")
+                .SelectMany(File.ReadAllLines).ToArray();
+            bool Has(string stage, string fields) => journal.Any(row => row.Contains($" log-model.{stage} ") && row.Contains(fields));
+            Check(Has("worker-cancelled-before-start", $" {beforeStart} ") && Has("worker-start", $" {failedStart} ") &&
+                journal.Any(row => row.Contains($" {failedStart} ") && row.Contains("native=2")), "Pre-start cancel and original launch error are retained.");
+            Check(Has("worker-read-ready", $" {earlyExit} {earlyPid} error ") &&
+                Has("worker-unexpected-exit", $" {earlyExit} 17 error count={earlyPid}"), "Early exit retains the readiness stage, PID and exit code.");
+            Check(Has("worker-stderr-unrecognized", $" {earlyExit} {earlyPid} warning count=1"), "Unexpected stderr is counted on exit.");
+            Check(Has("worker-ready-cancelled", $" {cancelledReady} {cancelledPid} info ") &&
+                journal.Any(row => row.Contains(" log-model.worker-stopped ") && row.Contains($" {cancelledReady} ") &&
+                    row.Contains($" count={cancelledPid}")), "Readiness cancellation preserves the PID and the confirmed shutdown result.");
+            Check(journal.All(row => !row.Contains(privateText)), "Unexpected stderr and exception messages must stay private.");
+        }
+        finally { FailureLog.Configure(null); }
+    }
+
+    private static Process LaunchStubWorker(string command, out int pid)
+    {
+        var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command", command }) start.ArgumentList.Add(argument);
+        var child = Process.Start(start) ?? throw new InvalidOperationException("The synthetic worker did not start.");
+        pid = child.Id;
+        return child;
     }
 
     private static void CheckRequestHeader()

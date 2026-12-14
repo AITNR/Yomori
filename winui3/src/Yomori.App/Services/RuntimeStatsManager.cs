@@ -93,7 +93,9 @@ public sealed class RuntimeStatsManager
     }
 
     /// <summary>保存本次会话的 json / csv，并更新历史平均值。</summary>
-    public List<string> SaveSession()
+    public List<string> SaveSession() => SaveSession(null);
+
+    internal List<string> SaveSession(string? correlation)
     {
         List<RuntimeRecord> records;
         lock (_lock)
@@ -106,11 +108,40 @@ public sealed class RuntimeStatsManager
             return new List<string>();
         }
 
-        var sessionJson = Path.Combine(StatsDir, $"session_{SessionId}.json");
-        var sessionCsv = Path.Combine(StatsDir, $"session_{SessionId}.csv");
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        var stage = "runtime-stats.write-session-json";
+        try
+        {
+            var sessionJson = Path.Combine(StatsDir, $"session_{SessionId}.json");
+            File.WriteAllText(sessionJson, JsonSerializer.Serialize(records, Options), new UTF8Encoding(false));
 
-        File.WriteAllText(sessionJson, JsonSerializer.Serialize(records, Options), new UTF8Encoding(false));
+            stage = "runtime-stats.write-session-csv";
+            var sessionCsv = Path.Combine(StatsDir, $"session_{SessionId}.csv");
+            File.WriteAllText(sessionCsv, BuildSessionCsv(records), new UTF8Encoding(true));
 
+            // Preserve unreadable history for repair. The session exports above still contain this run.
+            stage = "runtime-stats.read-history-for-update";
+            var history = ReadHistoryFileCore(HistoryPath, updating: true, correlation);
+            stage = "runtime-stats.merge-history";
+            MergeHistory(history, records);
+
+            stage = "runtime-stats.write-history";
+            var serialized = JsonSerializer.Serialize(history, Options);
+            File.WriteAllText(HistoryPath, serialized, new UTF8Encoding(false));
+            stage = "runtime-stats.write-summary";
+            File.WriteAllText(SummaryPath, serialized, new UTF8Encoding(false));
+
+            return new List<string> { sessionJson, sessionCsv, HistoryPath, SummaryPath };
+        }
+        catch (Exception error) when (stage != "runtime-stats.read-history-for-update")
+        {
+            FailureLog.Write(stage, error, correlation, observations: records.Count);
+            throw;
+        }
+    }
+
+    private static string BuildSessionCsv(List<RuntimeRecord> records)
+    {
         var csv = new StringBuilder();
         csv.AppendLine("session_id,time,task_name,elapsed_seconds,elapsed_text,status,wait_mode");
         foreach (var record in records)
@@ -127,10 +158,11 @@ public sealed class RuntimeStatsManager
             }));
         }
 
-        File.WriteAllText(sessionCsv, csv.ToString(), new UTF8Encoding(true));
+        return csv.ToString();
+    }
 
-        // Preserve unreadable history for repair. The session exports above still contain this run.
-        var history = ReadHistoryFileCore(HistoryPath, updating: true);
+    private static void MergeHistory(Dictionary<string, RuntimeHistoryItem> history, List<RuntimeRecord> records)
+    {
         foreach (var record in records)
         {
             var name = string.IsNullOrWhiteSpace(record.TaskName) ? "未命名" : record.TaskName;
@@ -139,8 +171,8 @@ public sealed class RuntimeStatsManager
                 item = new RuntimeHistoryItem();
             }
 
-            item.Count += 1;
-            item.TotalSeconds += record.ElapsedSeconds;
+            item.Count = checked(item.Count + 1);
+            item.TotalSeconds = checked(item.TotalSeconds + record.ElapsedSeconds);
             item.AverageSeconds = Math.Round(item.TotalSeconds / (double)Math.Max(1, item.Count), 2);
             item.AverageText = FormatHelper.FormatSeconds((long)item.AverageSeconds);
             item.LastSeconds = record.ElapsedSeconds;
@@ -148,14 +180,11 @@ public sealed class RuntimeStatsManager
             item.LastTime = record.Time;
             history[name] = item;
         }
-
-        File.WriteAllText(HistoryPath, JsonSerializer.Serialize(history, Options), new UTF8Encoding(false));
-        File.WriteAllText(SummaryPath, JsonSerializer.Serialize(history, Options), new UTF8Encoding(false));
-
-        return new List<string> { sessionJson, sessionCsv, HistoryPath, SummaryPath };
     }
 
-    public Dictionary<string, RuntimeHistoryItem> LoadHistory() => ReadHistoryFile(HistoryPath);
+    public Dictionary<string, RuntimeHistoryItem> LoadHistory() => LoadHistory(null);
+
+    internal Dictionary<string, RuntimeHistoryItem> LoadHistory(string? correlation) => ReadHistoryFile(HistoryPath, correlation);
 
     /// <summary>
     /// 读任意一份历史统计文件，读不到（不存在 / 空 / 坏 JSON）就给空字典。
@@ -165,9 +194,12 @@ public sealed class RuntimeStatsManager
     /// 而不是只能读自己那个 RuntimeStatsManager 实例（它还会顺手建目录，不适合拿来做探测）。
     /// </summary>
     public static Dictionary<string, RuntimeHistoryItem> ReadHistoryFile(string path) =>
-        ReadHistoryFileCore(path, updating: false);
+        ReadHistoryFile(path, null);
 
-    private static Dictionary<string, RuntimeHistoryItem> ReadHistoryFileCore(string path, bool updating)
+    internal static Dictionary<string, RuntimeHistoryItem> ReadHistoryFile(string path, string? correlation) =>
+        ReadHistoryFileCore(path, updating: false, correlation);
+
+    private static Dictionary<string, RuntimeHistoryItem> ReadHistoryFileCore(string path, bool updating, string? correlation)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -183,7 +215,8 @@ public sealed class RuntimeStatsManager
             if (invalid.Length > 0)
             {
                 if (updating) throw new InvalidDataException("Runtime history contains a missing task record.");
-                FailureLog.Write("runtime-stats.invalid-history-rows", level: FailureLog.Level.Warning, observations: invalid.Length);
+                FailureLog.Write("runtime-stats.invalid-history-rows", correlation: correlation,
+                    level: FailureLog.Level.Warning, observations: invalid.Length);
                 foreach (var key in invalid) history.Remove(key);
             }
             return history;
@@ -194,7 +227,7 @@ public sealed class RuntimeStatsManager
         }
         catch (Exception error)
         {
-            FailureLog.Write(updating ? "runtime-stats.read-history-for-update" : "runtime-stats.read-history", error);
+            FailureLog.Write(updating ? "runtime-stats.read-history-for-update" : "runtime-stats.read-history", error, correlation);
             if (updating) throw;
             return new Dictionary<string, RuntimeHistoryItem>();
         }

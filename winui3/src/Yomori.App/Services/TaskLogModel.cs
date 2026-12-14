@@ -149,7 +149,8 @@ internal static class TaskLogModel
             lock (_gate)
             {
                 if (_shutdown is not null) return _shutdown;
-                _stop.Cancel();
+                try { _stop.Cancel(); }
+                catch (Exception error) { FailureLog.Write("log-model.worker-cancel-session", error, _correlation); }
                 if (Volatile.Read(ref _queued) == 0) ReportMissTotals();
                 var worker = _worker;
                 _worker = null;

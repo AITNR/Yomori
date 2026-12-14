@@ -651,6 +651,10 @@ internal static class DiagnosticChecks
                     command, 41, FailureLog.Level.Warning, observations: 5);
                 FailureLog.Write("rdp-session.wts-protocol-buffer-invalid", correlation: command,
                     code: 41, level: FailureLog.Level.Warning, observations: 1);
+                FailureLog.Write("uu-fix.load-wait-thread", correlation: command, code: 6, observations: 826);
+                FailureLog.Write("uu-fix.install-wait-timeout", correlation: command, code: 258, observations: 826, elapsedMs: 15_009);
+                FailureLog.Write("uu-fix.release-path-buffer", correlation: command, code: 5, observations: 826);
+                FailureLog.Write("uu-fix.payload-install-result", correlation: command, code: -3, observations: 826);
                 var file = Directory.GetFiles(Path.Combine(logs, "failures"), "*.log").Single();
                 var journal = File.ReadAllText(file);
                 Has(journal, "external-log-tail.read-recovered");
@@ -695,6 +699,15 @@ internal static class DiagnosticChecks
                 Has(timeline, "来源尝试序号=3\t" + command);
                 Has(timeline, "会话 ID=41；级别=warning；HRESULT=0x80004005；原始错误码=7022；WTS 属性编号=5\t" + command);
                 Has(timeline, "会话 ID=41；级别=warning；缓冲字节数=1\t" + command);
+                var timelineRows = timeline.Split('\n');
+                Has(timelineRows.Single(row => row.Contains("\tuu-fix.load-wait-thread\t")),
+                    "Win32=6；级别=error；服务进程 PID=826\t" + command);
+                Has(timelineRows.Single(row => row.Contains("\tuu-fix.install-wait-timeout\t")),
+                    "等待返回码=258；级别=error；服务进程 PID=826；耗时毫秒=15009\t" + command);
+                Has(timelineRows.Single(row => row.Contains("\tuu-fix.release-path-buffer\t")),
+                    "Win32=5；级别=error；服务进程 PID=826\t" + command);
+                Has(timelineRows.Single(row => row.Contains("\tuu-fix.payload-install-result\t")),
+                    "载荷返回码=-3；级别=error；服务进程 PID=826\t" + command);
                 Has(timeline, "dispatch.clone-task-configuration");
                 Has(timeline, "值=12；级别=error；HRESULT=0x80131509；原始错误码=1314");
                 Has(timeline, "原始错误码=32；次数=2");

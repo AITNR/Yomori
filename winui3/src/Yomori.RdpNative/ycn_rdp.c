@@ -158,7 +158,15 @@ enum
 	YCN_SETUP_PROBE_DRDYNVC,
 	YCN_SETUP_AUTH_ARGUMENTS,
 	YCN_SETUP_AUTH_ALLOCATE,
-	YCN_SETUP_CERTIFICATE_REJECTED
+	YCN_SETUP_CERTIFICATE_REJECTED,
+	YCN_AVC444_UPDATE_FAILED,
+	YCN_AVC444_PUBLISH_FAILED,
+	YCN_AVC444_PRESENT_FAILED,
+	YCN_GFX_END_FRAME_FAILED,
+	YCN_GFX_END_FRAME_EXCEPTION,
+	YCN_GFX_SURFACE_COMMAND_FAILED,
+	YCN_GFX_SURFACE_CALLBACK_MISSING,
+	YCN_GFX_SURFACE_COMMAND_INVALID
 };
 
 typedef struct
@@ -566,6 +574,26 @@ static void defer_send_reports_locked(YcnSession* s, const YcnSendReport* report
 		else if (pending->dropped < INT_MAX)
 			pending->dropped++;
 	}
+}
+
+static BOOL defer_graphics_failure_locked(YcnSession* s, unsigned kind, UINT32 code)
+{
+	if (!s->cb.on_error)
+		return FALSE;
+	const BOOL room = s->deferred_send_reports.count < YCN_DEFERRED_SEND_CAP;
+	const YcnSendReport report = { kind, 0, { code, 1 } };
+	defer_send_reports_locked(s, &report, 1);
+	return room;
+}
+
+static void report_graphics_failure(YcnSession* s, unsigned kind, UINT32 code)
+{
+	EnterCriticalSection(&g_lock);
+	const int session = s->id;
+	const BOOL queued = defer_graphics_failure_locked(s, kind, code);
+	LeaveCriticalSection(&g_lock);
+	if (!queued)
+		WLog_ERR(TAG, "GFX session=%d kind=%u code=0x%08X", session, kind, (unsigned)code);
 }
 
 /* Does not change queue acceptance: the event loop can still drain work after a failed signal. */
@@ -1648,7 +1676,7 @@ typedef struct
 	UINT32 codec;
 	UINT32 submitted;
 	BOOL attempted;
-	char rejection[96];
+	YcnAvc444Error error;
 } YcnAvc444Command;
 
 static void ycn_set_fatal_detail(YcnSession* s, const char* msg)
@@ -1698,7 +1726,8 @@ static BOOL ycn_avc444_frame(void* user, void* texture, UINT32 slice, UINT32 wid
 	if ((op != 0 && chroma != (op == 2)) ||
 	    (meta->numRegionRects != 0 && command->submitted != precedingUpdates))
 	{
-		strcpy_s(command->rejection, sizeof(command->rejection), "unexpected bitstream order");
+		strcpy_s(command->error.detail, sizeof(command->error.detail), "unexpected bitstream order");
+		report_graphics_failure(command->session, YCN_AVC444_UPDATE_FAILED, 0);
 		return FALSE;
 	}
 	/* The decoder consumed this bitstream, but there are no surface pixels to update. */
@@ -1707,10 +1736,9 @@ static BOOL ycn_avc444_frame(void* user, void* texture, UINT32 slice, UINT32 wid
 
 	if (!ycn_avc444_gpu_update(command->session->avc444_gpu, texture, slice, width, height,
 	                           command->width, command->height, command->codec, chroma,
-	                           meta->regionRects, meta->numRegionRects))
+	                           meta->regionRects, meta->numRegionRects, &command->error))
 	{
-		ycn_avc444_gpu_update_error(command->session->avc444_gpu, command->rejection,
-		                            sizeof(command->rejection));
+		report_graphics_failure(command->session, YCN_AVC444_UPDATE_FAILED, command->error.code);
 		return FALSE;
 	}
 	command->submitted++;
@@ -1760,12 +1788,11 @@ static BOOL ycn_avc444_publish(YcnSession* s, RdpgfxClientContext* ctx)
 	if (!s->avc444_pending)
 		return TRUE;
 	s->avc444_pending = FALSE;
-	if (!s->avc444_gpu || !ycn_avc444_gpu_publish(s->avc444_gpu))
+	YcnAvc444Error error = { 0 };
+	if (!s->avc444_gpu || !ycn_avc444_gpu_publish(s->avc444_gpu, &error))
 	{
-		char error[YCN_ERRBUF_LEN] = { 0 };
-		if (s->avc444_gpu)
-			ycn_avc444_gpu_update_error(s->avc444_gpu, error, sizeof(error));
-		ycn_avc444_fail(s, error[0] ? error : "GPU publish failed or presenter disabled");
+		report_graphics_failure(s, YCN_AVC444_PUBLISH_FAILED, error.code);
+		ycn_avc444_fail(s, error.detail[0] ? error.detail : "GPU unavailable at publish");
 		return FALSE;
 	}
 	EnterCriticalSection(&g_lock);
@@ -1859,9 +1886,18 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 	uint32_t policy = YCN_DECODE_POLICY_LEGACY;
 	uint64_t t0;
 	UINT rc;
+	UINT surface_rc = CHANNEL_RC_OK;
 
-	if (!s || !cmd)
+	if (!s)
+	{
+		WLog_ERR(TAG, "GFX SurfaceCommand has no session");
 		return ERROR_INTERNAL_ERROR;
+	}
+	if (!cmd)
+	{
+		report_graphics_failure(s, YCN_GFX_SURFACE_COMMAND_INVALID, ERROR_INVALID_PARAMETER);
+		return ERROR_INTERNAL_ERROR;
+	}
 	InterlockedIncrement64(&s->perf_gfx_commands);
 	InterlockedAdd64(&s->perf_gfx_bytes, cmd->length);
 	if (ycn_direct_skip_decode(s))
@@ -1890,6 +1926,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 		probe->setThreadPolicy(policy);
 	if (!orig)
 	{
+		report_graphics_failure(s, YCN_GFX_SURFACE_CALLBACK_MISSING, ERROR_PROC_NOT_FOUND);
 		EnterCriticalSection(&g_lock);
 		ycn_dirty_force_full_locked(s);
 		LeaveCriticalSection(&g_lock);
@@ -1914,7 +1951,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 			LeaveCriticalSection(&ctx->mux);
 			return ERROR_INTERNAL_ERROR;
 		}
-		rc = orig(ctx, cmd);
+		surface_rc = rc = orig(ctx, cmd);
 		if (admitted)
 		{
 			ycn_avc444_direct_set_thread_v1(NULL, NULL, FALSE, NULL);
@@ -1942,7 +1979,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 			{
 				char reason[160];
 				_snprintf_s(reason, sizeof(reason), _TRUNCATE, "codec=%u op=%u streams=%u/%u rc=0x%X %s",
-				            cmd->codecId, direct.stream->LC, direct.submitted, expected, rc, direct.rejection);
+				            cmd->codecId, direct.stream->LC, direct.submitted, expected, rc, direct.error.detail);
 				ycn_avc444_fail(s, reason);
 				rc = ERROR_INTERNAL_ERROR;
 			}
@@ -1950,7 +1987,9 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 		LeaveCriticalSection(&ctx->mux);
 	}
 	else
-		rc = orig(ctx, cmd);
+		surface_rc = rc = orig(ctx, cmd);
+	if (surface_rc != CHANNEL_RC_OK)
+		report_graphics_failure(s, YCN_GFX_SURFACE_COMMAND_FAILED, surface_rc);
 	if (rc != CHANNEL_RC_OK)
 	{
 		EnterCriticalSection(&g_lock);
@@ -2180,6 +2219,7 @@ static UINT ycn_gfx_on_open(RdpgfxClientContext* ctx, BOOL* do_caps_advertise, B
 static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_PDU* pdu)
 {
 	UINT rc = CHANNEL_RC_OK;
+	UINT32 exception_code = 0;
 	YcnSession* s = ycn_find_session_for_gfx(ctx);
 	pcRdpgfxEndFrame orig = NULL;
 	pcRdpgfxFrameAcknowledge send_ack = NULL;
@@ -2208,11 +2248,15 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		              ? EXCEPTION_EXECUTE_HANDLER
 		              : EXCEPTION_CONTINUE_SEARCH)
 		{
+			exception_code = GetExceptionCode();
 			ycn_note_av("EndFrame-AV(0xC0000005)");
 			ycn_set_fatal_detail(s, "GFX EndFrame 发生内存访问违例（0xC0000005）");
 			rc = ERROR_INTERNAL_ERROR;
 		}
 	}
+	if (s && rc != CHANNEL_RC_OK)
+		report_graphics_failure(s, exception_code ? YCN_GFX_END_FRAME_EXCEPTION : YCN_GFX_END_FRAME_FAILED,
+		                        exception_code ? exception_code : rc);
 	if (s && s->avc444_gpu)
 	{
 		EnterCriticalSection(&ctx->mux);
@@ -5035,16 +5079,20 @@ YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap
 	YcnAvc444Gpu* gpu = ycn_avc444_acquire(session);
 	if (!gpu)
 		return 0;
-	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height);
+	YcnAvc444Error error = { 0 };
+	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height, &error);
 	if (result < 0)
 	{
-		char error[YCN_ERRBUF_LEN] = { 0 };
-		ycn_avc444_gpu_update_error(gpu, error, sizeof(error));
+		const char* detail = error.detail[0] ? error.detail : "AVC444 D3D11 present failed";
 		EnterCriticalSection(&g_lock);
 		YcnSession* s = find_session(session);
 		if (s && s->avc444_gpu == gpu)
-			set_session_error(s, "%s", error[0] ? error : "AVC444 D3D11 present failed");
+		{
+			set_session_error(s, "%s", detail);
+			(void)defer_graphics_failure_locked(s, YCN_AVC444_PRESENT_FAILED, error.code);
+		}
 		LeaveCriticalSection(&g_lock);
+		WLog_ERR(TAG, "AVC444 present session=%d code=0x%08X: %s", session, (unsigned)error.code, detail);
 	}
 	ycn_avc444_gpu_release(gpu);
 	return result;

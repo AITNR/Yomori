@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Buffer = Yomori.Services.ReadOnlyFrameBuffer;
 
 namespace Yomori.Services;
@@ -44,12 +45,14 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
     }
 
     internal Task Completion => _worker;
+    internal string Channel => _key.Source.Channel;
+    internal Exception? CaptureFailure => Volatile.Read(ref _failure);
     internal Buffer.Source Current() => !_worker.IsCompleted && _current() == _key ? _key.Source :
-        throw new InvalidOperationException("只读窗口源已失效", Volatile.Read(ref _failure));
+        throw new InvalidOperationException("只读窗口源已失效", CaptureFailure);
 
-    internal Buffer Start(Action<int, bool> copy)
+    internal Buffer Start(Action<int, bool> copy, string? diagnosticId)
     {
-        var reader = _fanout.Join(_current(), copy);
+        var reader = _fanout.Join(_current(), copy, diagnosticId);
         _wake.Release();
         return reader;
     }
@@ -58,10 +61,22 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel();
-        await _worker.ConfigureAwait(false);
-        _stop.Dispose();
-        _wake.Dispose();
+        Exception? failure = null;
+        void Record(string stage, Exception error)
+        {
+            failure ??= error;
+            FailureLog.Write(stage, error, Channel);
+        }
+
+        try { _stop.Cancel(); }
+        catch (Exception error) { Record("frame-pipe.cancel-capture-worker", error); }
+        try { await _worker.ConfigureAwait(false); }
+        catch (Exception error) { Record("frame-pipe.join-capture-worker", error); }
+        try { _stop.Dispose(); }
+        catch (Exception error) { Record("frame-pipe.dispose-capture-cancellation", error); }
+        try { _wake.Dispose(); }
+        catch (Exception error) { Record("frame-pipe.dispose-capture-wake", error); }
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 }
 
@@ -71,16 +86,19 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
     private readonly WindowFrameProducer _source;
     private readonly Action<int, bool> _copy;
     private readonly Action<int> _returned;
+    private readonly string _diagnosticId;
     private readonly object _gate = new();
     private readonly TaskCompletionSource _stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<Buffer> _demand = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Buffer? _buffer;
 
-    internal ReadOnlyFramePump(WindowFrameProducer source, Action<int, bool> copy, Action<int> returned, Func<Task> release)
+    internal ReadOnlyFramePump(WindowFrameProducer source, Action<int, bool> copy, Action<int> returned, Func<Task> release,
+        string? diagnosticId = null)
     {
         _source = source;
         _copy = copy;
         _returned = returned;
+        _diagnosticId = diagnosticId ?? source.Channel;
         Completion = WatchAsync(release);
     }
 
@@ -96,13 +114,27 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
         {
             Buffer? reader;
             lock (_gate) { _stop.TrySetResult(); reader = _buffer; }
+            Exception? drainError = null;
             try { if (reader != null) await _source.LeaveAsync(reader).ConfigureAwait(false); }
-            finally { await release().ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                drainError = error;
+                FailureLog.Write("frame-pipe.drain-reader", error, _diagnosticId);
+            }
+            try { await release().ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                FailureLog.Write("frame-pipe.release-reader", error, _diagnosticId);
+                if (drainError is not null) throw new AggregateException(drainError, error);
+                throw;
+            }
+            if (drainError is not null) ExceptionDispatchInfo.Throw(drainError);
         }
     }
 
     internal long Dropped => _buffer?.Dropped ?? 0;
     internal Buffer.Failure? ReaderFailure => Volatile.Read(ref _buffer)?.Reason;
+    internal Exception? CaptureFailure => _source.CaptureFailure;
     internal Buffer.Source Source => _source.Current();
     internal Task Completion { get; }
 
@@ -115,7 +147,7 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (_stop.Task.IsCompleted) throw new InvalidOperationException("订阅已停止");
-                reader = _buffer ??= _source.Start(_copy);
+                reader = _buffer ??= _source.Start(_copy, _diagnosticId);
                 _demand.TrySetResult(reader);
             }
             while (true)
