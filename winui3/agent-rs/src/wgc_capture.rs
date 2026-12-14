@@ -1317,7 +1317,7 @@ impl WgcCapturer {
             return Ok(WgcCaptureStatus::NoNewFrame);
         }
 
-        let res = (|| -> Result<u64, String> {
+        let res = (|| -> Result<WgcCaptureStatus, String> {
             let mut content_sz = SizeInt32::default();
             let hr_csz = unsafe {
                 let get_csz: unsafe extern "system" fn(*mut c_void, *mut SizeInt32) -> i32 =
