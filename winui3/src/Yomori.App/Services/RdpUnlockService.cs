@@ -1568,8 +1568,6 @@ public static class RdpUnlockService
         }
 
         var failures = new List<string>();
-        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id) ?? Guid.NewGuid().ToString("N")[..12];
-        var attempt = 0;
 
         // ---- 1. 界面粘贴的补丁段 ----
         if (manualIniText.Length > 0)
@@ -1644,6 +1642,8 @@ public static class RdpUnlockService
             RdpTransactionStore.DirectoryFor(manifest.Id),
             "rdpwrap.ini" + RdpToolDownloader.PartialExtension);
 
+        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id) ?? Guid.NewGuid().ToString("N")[..12];
+        var attempt = 0;
         var failures = new List<string>();
         // 只要有一条路径真的下到了像 INI 的内容、却没有当前构建号的段，
         // 就是「社区还没适配」，与网络通不通无关。
