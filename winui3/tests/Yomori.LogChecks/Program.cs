@@ -1579,9 +1579,10 @@ static async Task TestMstscaxHostPipe(string logDirectory)
     var ready = new MstscaxHostIpc.Event { Kind = "ready", HostHwnd = 11, ControlHwnd = 12, CaptureHwnd = 13 };
     var state = new MstscaxHostIpc.Event { Kind = "state", Value = "connected", Text = "状态回报" };
     var combined = Encoding.UTF8.GetBytes(MstscaxHostIpc.Write(ready) + "\r\n" + MstscaxHostIpc.Write(state) + "\r\n");
-    await client.WriteAsync(combined, deadline.Token);
     var reader = new AgentFrameReader(server);
-    var line = await reader.ReadLineAsync(deadline.Token);
+    var firstRead = reader.ReadLineAsync(deadline.Token).AsTask();
+    await client.WriteAsync(combined, deadline.Token);
+    var line = await firstRead;
     Assert(MstscaxHostIpc.ReadReady(line!, capture: true, channel, peerPid: 73) is { CaptureHwnd: 13 },
         "the complete ready frame validates the host, control and capture window");
     var afterReady = await reader.ReadLineAsync(deadline.Token);
