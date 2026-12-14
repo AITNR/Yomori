@@ -136,7 +136,7 @@ jobs:
           echo "资产：$SETUP（安装版）、$ZIP（绿色版，自包含：${{ inputs.self_contained }}）" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger MirrorChyanUploading
-        if: ${{ !inputs.draft }}
+        if: ${{ !inputs.draft && !contains(needs.build.outputs.version, 'dev') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ needs.build.outputs.version }}

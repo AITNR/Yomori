@@ -12,7 +12,11 @@ on:
 
 jobs:
   mirrorchyan:
-    if: ${{ github.repository_owner == 'AITNR' && (github.event_name != 'release' || !github.event.release.prerelease) }}
+    if: >-
+      github.repository_owner == 'AITNR' &&
+      (inputs.tag || github.event.release.tag_name) != 'test-build' &&
+      !contains(inputs.tag || github.event.release.tag_name, 'dev') &&
+      (github.event_name != 'release' || !github.event.release.prerelease)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
