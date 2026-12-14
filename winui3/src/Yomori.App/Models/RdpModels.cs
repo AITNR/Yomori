@@ -1335,6 +1335,8 @@ public sealed class RdpLiveLog
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
     internal bool AnalysisComplete { get; set; }
     internal string AnalysisModelIdentity { get; set; } = string.Empty;
+    internal long AnalysisModelGeneration { get; set; }
+    internal string? CaptureConnectionGeneration { get; set; }
     internal ulong CaptureTail { get; set; }
     internal string RawCaptureId { get; set; } = string.Empty;
     public string CommandId { get; set; } = string.Empty;

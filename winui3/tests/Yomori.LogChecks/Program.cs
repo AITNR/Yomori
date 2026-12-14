@@ -32,6 +32,8 @@ var tests = new (string Name, Action Run)[]
     ("Agent capability placeholder and takeover", TestAgentCapabilities),
     ("Agent session replacement, pending replies and diagnostic redaction",
         () => TestAgentSessionReplacement(failureLogs.Path).GetAwaiter().GetResult()),
+    ("Model-confirmed screenshot requests keep their live command and connection",
+        () => TestModelLogErrorCapture().GetAwaiter().GetResult()),
     ("Agent listener startup isolates credential and log callback faults", () => TestAgentManagerStartup(failureLogs.Path)),
     ("Agent gateway continues processing after a statistics sink failure",
         () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
@@ -1602,8 +1604,87 @@ static async Task TestAgentSessionReplacement(string logDirectory)
 
 }
 
+static async Task TestModelLogErrorCapture()
+{
+    const string account = "synthetic-agent-account";
+    const string commandId = "abc123def501";
+    const string taskName = "synthetic task";
+    using var temp = new TempDirectory();
+    using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    var token = budget.Token;
+    var keyPath = Path.Combine(temp.Path, "agent.key");
+    var key = Convert.ToBase64String(new byte[32]);
+    File.WriteAllText(keyPath, key);
+    using var server = new AgentSessionServer(0, account, keyPath, _ => { });
+    server.Start();
+    using var gateway = new AgentSessionGateway(server, "loopback", server.BoundPort);
+
+    using var olderAgent = new TcpClient();
+    var (olderReader, _) = await ConnectAgentAsync(olderAgent, server.BoundPort, account, key, 12344, token);
+    Assert(await olderReader.ReadFrameAsync(token) is HelloOkFrame, "the older agent authenticated");
+    while (!server.IsOnline) await Task.Delay(10, token);
+    Assert(!server.SupportsModelLogErrorCapture, "the older agent lacks model-only screenshot support");
+
+    using var agent = new TcpClient();
+    var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12345, token, agentVersion: "3.2.10");
+    Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, "the supported agent authenticated");
+    while (!server.SupportsModelLogErrorCapture) await Task.Delay(10, token);
+    Assert(gateway.WriteCommand(new RdpCommand { Id = commandId, EnableModelLogErrorScreenshot = true }), "the command was sent");
+    Assert(await reader.ReadFrameAsync(token) is CommandFrame
+        { Id: commandId, EnableModelLogErrorScreenshot: true, EnableLogErrorScreenshot: false },
+        "the wire command authorizes model screenshots without enabling raw captures");
+
+    long offset = 0;
+    writer.Write(new LogFrame { Id = commandId, Seq = 1, TaskName = taskName, Message = "synthetic error", Level = "error", CaptureTail = 7 });
+    var live = await ReadLogAsync();
+    Equal(7UL, live.CaptureTail, "the fresh error carries the agent's capture token");
+    Assert(gateway.TryCaptureModelLogError(commandId, live) is null, "a raw error alone cannot request model capture");
+
+    // Supply the structured result at the boundary after projection, without using a GPU in this test.
+    live.AnalysisErrors = [new AnalyzedTaskError("confirmed error", "12:34:56")];
+    var captureId = gateway.TryCaptureModelLogError(commandId, live);
+    Assert(captureId is { Length: 12 }, "the confirmed live error received a screenshot identifier");
+    Assert(await reader.ReadFrameAsync(token) is CaptureLogErrorFrame capture && capture.Id == commandId &&
+        capture.TaskName == taskName && capture.TailToken == 7 && capture.CaptureId == captureId,
+        "the agent receives the original command, task and capture token");
+    Assert(gateway.TryCaptureModelLogError(commandId, live) is null, "the same row cannot send a second request");
+
+    writer.Write(new StatusFrame { Id = commandId, Phase = "done" });
+    while (gateway.TryReadStatus()?.Phase != "done") await Task.Delay(10, token);
+    writer.Write(new LogFrame { Id = commandId, Seq = 2, TaskName = taskName, Message = "late result", CaptureTail = 7 });
+    var final = await ReadLogAsync();
+    final.AnalysisErrors = live.AnalysisErrors;
+    Assert(gateway.TryCaptureModelLogError(commandId, final) is null, "a result delivered in the terminal drain only archives");
+    writer.Write(new PingFrame { T = 18 });
+    Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 18 },
+        "duplicate and terminal results did not reach the agent");
+
+    using var replacement = new TcpClient();
+    var (replacementReader, replacementWriter) = await ConnectAgentAsync(replacement, server.BoundPort, account, key, 12346,
+        token, agentVersion: "3.2.10");
+    Assert(await replacementReader.ReadFrameAsync(token) is HelloOkFrame, "the replacement agent authenticated");
+    while (server.CurrentGeneration is null || server.IsCurrentGeneration(live.CaptureConnectionGeneration))
+        await Task.Delay(10, token);
+    Assert(!server.SendLogErrorCapture(commandId, taskName, "abc123def502", live.CaptureTail, live.CaptureConnectionGeneration),
+        "a token from the old connection is rejected before sending to the replacement");
+    replacementWriter.Write(new PingFrame { T = 19 });
+    Assert(await replacementReader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 19 },
+        "the stale request did not reach the replacement agent");
+
+    async Task<RdpLiveLog> ReadLogAsync()
+    {
+        while (true)
+        {
+            gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
+            if (logs.Count != 0) return logs.Single();
+            await Task.Delay(10, token);
+        }
+    }
+}
+
 static async Task<(AgentFrameReader Reader, AgentFrameWriter Writer)> ConnectAgentAsync(
-    TcpClient client, int port, string account, string key, int pid, CancellationToken token, bool validKey = true)
+    TcpClient client, int port, string account, string key, int pid, CancellationToken token, bool validKey = true,
+    string agentVersion = "3.2.4")
 {
     await client.ConnectAsync(IPAddress.Loopback, port, token);
     client.SendTimeout = 5_000;
@@ -1615,7 +1696,7 @@ static async Task<(AgentFrameReader Reader, AgentFrameWriter Writer)> ConnectAge
     var nonce = new byte[32];
     var mac = validKey ? AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce) : new byte[32];
     writer.Write(new AuthFrame { AgentNonce = Convert.ToBase64String(nonce), Mac = Convert.ToBase64String(mac) });
-    writer.Write(new HelloFrame { User = account, AgentVersion = "3.2.4", Impl = "rust", Pid = pid });
+    writer.Write(new HelloFrame { User = account, AgentVersion = agentVersion, Impl = "rust", Pid = pid });
     return (reader, writer);
 }
 

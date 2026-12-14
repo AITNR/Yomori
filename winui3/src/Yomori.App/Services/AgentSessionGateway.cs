@@ -43,6 +43,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// <summary>主控投影序号独立递增，代理序号只用于接收去重。</summary>
     private long _maxLogSeq;
     private long _rawLogSeq;
+    private long _lastModelCaptureSeq;
+    private bool _captureModelErrors;
 
     /// <summary>
     /// 主控侧日志投影器（P7）。<c>null</c> = 不投影（保持代理原样，用于排障对照）。
@@ -149,6 +151,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             ResetStatus(command.Id);
+            _captureModelErrors = command.EnableModelLogErrorScreenshot;
             if (_logProjector is not null)
             {
                 _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot, command.Id);
@@ -200,6 +203,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             _lastLogSeq = 0;
             _maxLogSeq = 0;
             _rawLogSeq = 0;
+            _lastModelCaptureSeq = 0;
             _logProjector?.Reset();
         }
         LastError = string.Empty;
@@ -209,7 +213,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     {
         lock (_gate)
         {
-            if (!string.Equals(commandId, _currentId, StringComparison.Ordinal) || _logProjector is null) return;
+            if (!string.Equals(commandId, _currentId, StringComparison.Ordinal)) return;
+            _captureModelErrors = false;
+            if (_logProjector is null) return;
             _analyzeLogs = false;
             _modelAcquireFailure.End(recovered: false);
             ReleaseLogModel(_logProjector);
@@ -278,11 +284,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
                 try
                 {
-                    var terminal = _latestStatus?.Id == _currentId &&
-                        (_latestStatus.Phase is "done" or "stopped" or "error" ||
-                         _latestStatus.Events?.Any(e => e?.Kind == RdpEventKinds.Finished) == true);
                     var source = template ?? new LogFrame { Id = _currentId };
-                    foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, terminal)) EnqueueProjected(tick);
+                    foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, CurrentRunIsTerminal)) EnqueueProjected(tick);
                     _tickFailure.End(recovered: true);
                 }
                 catch (Exception error) { _tickFailure.Report(error, _currentId); }
@@ -307,7 +310,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     AnalysisErrors = frame.AnalysisErrors,
                     AnalysisComplete = frame.AnalysisComplete,
                     AnalysisModelIdentity = frame.AnalysisModelIdentity,
+                    AnalysisModelGeneration = frame.AnalysisModelGeneration,
                     CaptureTail = frame.CaptureTail,
+                    CaptureConnectionGeneration = frame.CaptureConnectionGeneration,
                     RawCaptureId = frame.RawCaptureId,
                     Level = frame.Level,
                     IsAbnormal = frame.IsAbnormal,
@@ -321,6 +326,27 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             if (_lastLogSeq >= _maxLogSeq) _unreadLogOverflow.Observe(0);
             return logs.Count > 0 || _latestStatus is not null;
         }
+    }
+
+    // Access under _gate. The latest status and projected log queue share the same command ID.
+    private bool CurrentRunIsTerminal => _latestStatus is { } status &&
+        (status.Phase is "done" or "stopped" or "error" ||
+         status.Events?.Any(e => e?.Kind == RdpEventKinds.Finished) == true);
+
+    internal string? TryCaptureModelLogError(string commandId, RdpLiveLog log)
+    {
+        if (log.CommandId != commandId || log.CaptureTail == 0 || log.AnalysisErrors.Count == 0 ||
+            !string.IsNullOrEmpty(log.RawCaptureId)) return null;
+        lock (_gate)
+        {
+            if (_disposed != 0 || !_captureModelErrors || commandId != _currentId || CurrentRunIsTerminal ||
+                log.Seq <= _lastModelCaptureSeq) return null;
+            _lastModelCaptureSeq = log.Seq;
+        }
+
+        var captureId = Guid.NewGuid().ToString("N")[..12];
+        return _server.SendLogErrorCapture(commandId, log.TaskName, captureId, log.CaptureTail, log.CaptureConnectionGeneration)
+            ? captureId : null;
     }
 
     public bool SupportsPause => _server.SupportsPause;

@@ -3133,6 +3133,8 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
+    private bool UseModelForLogErrorScreenshots => Config.UseTaskLogModel && Config.UseTaskLogModelForErrors;
+
     private void StartLocalRunCore(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string batchId)
     {
         StatusText = "启动确认中";
@@ -3151,6 +3153,10 @@ public sealed partial class MainViewModel : ObservableObject
         RaisePanelChanged();
 
         var snapshots = tasks.Select(t => t.Clone()).ToList();
+        var enableLogErrorScreenshot = Config.EnableLogErrorScreenshot;
+        var captureModelErrors = UseModelForLogErrorScreenshots;
+        if (enableLogErrorScreenshot && captureModelErrors && snapshots.Any(task => task.ExternalLogActive) && !TaskLogModel.Enabled)
+            AppendLog("[本地执行] GPU 日志模型当前不可用，模型确认异常后才会保存报错截图。");
 
         var runner = new ScriptRunner(
             snapshots,
@@ -3159,7 +3165,7 @@ public sealed partial class MainViewModel : ObservableObject
             _logger,
             _statsManager,
             Config.EnableTimeoutScreenshot,
-            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot, correlation: batchId);
+            enableLogErrorScreenshot: enableLogErrorScreenshot, captureModelErrors: captureModelErrors, correlation: batchId);
 
         _runner = runner;
         runner.Logged += OnRunnerLogged;
@@ -8621,7 +8627,20 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        var logErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
+        var enableLogErrorScreenshot = Config.EnableLogErrorScreenshot && commandTasks.Any(t => t.ExternalLogActive);
+        var useModelForScreenshots = UseModelForLogErrorScreenshots;
+        var logErrorScreenshot = enableLogErrorScreenshot && !useModelForScreenshots;
+        var modelLogErrorScreenshot = enableLogErrorScreenshot && useModelForScreenshots;
+        if (modelLogErrorScreenshot)
+        {
+            if (gateway is not AgentSessionGateway modelGateway || !modelGateway.Server.SupportsModelLogErrorCapture)
+            {
+                AppendLog($"[通道：{tag}] 模型报错截图需要 Rust 会话代理 {AgentSessionServer.MinimumModelLogErrorCaptureVersion} 或更新版本，请更新代理后重新登录目标账户。");
+                modelLogErrorScreenshot = false;
+            }
+            else if (!TaskLogModel.Enabled)
+                AppendLog($"[通道：{tag}] GPU 日志模型当前不可用，模型确认异常后才会保存报错截图。");
+        }
         if (commandTasks.Any(t => t.UsesScriptExitCleanup) &&
             (gateway is not AgentSessionGateway gameExitGateway || gameExitGateway.Server.Implementation != "rust" ||
              !AgentVersionInfo.IsAtLeast(gameExitGateway.Server.AgentVersion, "3.2.3")))
@@ -8652,6 +8671,7 @@ public sealed partial class MainViewModel : ObservableObject
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,
             EnableLogErrorScreenshot = logErrorScreenshot,
+            EnableModelLogErrorScreenshot = modelLogErrorScreenshot,
             PreWaitDoneForOrder = preWaitOrder,
             // 通知一律由主控端发（见下面的 ApplyChannelTick / ReportSessionCompletion）。
             // 这两个键现在只用来让"目标账户里仍部署着的旧版代理"闭嘴 —— 它的通知在主控端
@@ -9041,6 +9061,8 @@ public sealed partial class MainViewModel : ObservableObject
 
         var offset = session.LiveLogByteOffset;
         var channel = RdpChannelPaths.Slug(session.Channel?.User);
+        var captureModelErrors = session.CaptureModelErrors;
+        var captureGateway = captureModelErrors ? session.Gateway as AgentSessionGateway : null;
         var snapshot = await Task.Run(() =>
         {
             var result = session.ReadPollSnapshot(commandId, offset,
@@ -9048,7 +9070,15 @@ public sealed partial class MainViewModel : ObservableObject
             // TCP 代理由主控按通道归档日志。单条归档失败不应拦住状态帧和接下来的日志。
             foreach (var log in result.Logs)
             {
-                try { ArchiveChannelLog(channel, commandId, log); }
+                string? captureId = null;
+                try
+                {
+                    if (captureGateway is not null && log.CaptureTail != 0 && session.CommandId == commandId && !session.StopRequested &&
+                        TaskLogModel.IsCurrentAnalysis(log.AnalysisModelIdentity, log.AnalysisModelGeneration))
+                        captureId = captureGateway.TryCaptureModelLogError(commandId, log);
+                }
+                catch (Exception error) { FailureLog.Write("dispatch.capture-model-log-error", error, commandId); }
+                try { ArchiveChannelLog(channel, commandId, log, captureModelErrors, captureId); }
                 catch (Exception error) { FailureLog.Write("dispatch.archive-live-log", error, commandId); }
             }
             return result;
@@ -9075,7 +9105,7 @@ public sealed partial class MainViewModel : ObservableObject
         });
     }
 
-    private static void ArchiveChannelLog(string channel, string commandId, RdpLiveLog log)
+    private static void ArchiveChannelLog(string channel, string commandId, RdpLiveLog log, bool captureModelErrors, string? captureId)
     {
         var level = (log.Level ?? string.Empty).Trim().ToLowerInvariant() switch
         {
@@ -9091,9 +9121,10 @@ public sealed partial class MainViewModel : ObservableObject
         var time = TaskLogFindings.LogTime(DateTime.Now,
             log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
         var archivePath = ExternalLogStore.TodayFilePath(channel, time);
-        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == log.AnalysisModelIdentity;
-        var findings = modelErrors ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
-            log.RawCaptureId ?? string.Empty, commandId) : Array.Empty<TaskLogFindings.Finding>();
+        var modelErrors = (TaskLogModel.ErrorsEnabled || captureModelErrors) &&
+            TaskLogModel.IsCurrentAnalysis(log.AnalysisModelIdentity, log.AnalysisModelGeneration);
+        var findings = modelErrors || captureId is not null ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
+            captureId ?? log.RawCaptureId ?? string.Empty, commandId) : Array.Empty<TaskLogFindings.Finding>();
         TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}",
             modelErrors && log.AnalysisComplete, findings, log.AnalysisModelIdentity);
     }
@@ -9143,8 +9174,10 @@ public sealed partial class MainViewModel : ObservableObject
         var text = ExternalLogText(item.Line.ArchiveText, item.Line.Level);
         var sourceTime = item.Line.AnalysisErrors.FirstOrDefault()?.SourceTime;
         var time = TaskLogFindings.LogTime(DateTime.Now, string.IsNullOrEmpty(sourceTime) ? item.Line.SourceTime : sourceTime);
-        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == item.Line.AnalysisModelIdentity;
-        var findings = modelErrors ? TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName,
+        var modelErrors = (TaskLogModel.ErrorsEnabled || item.CaptureModelErrors) &&
+            TaskLogModel.IsCurrentAnalysis(item.Line.AnalysisModelIdentity, item.Line.AnalysisModelGeneration);
+        var hasModelCapture = item.CaptureModelErrors && item.Line.ErrorCaptureId.Length > 0;
+        var findings = modelErrors || hasModelCapture ? TaskLogFindings.FromAnalysis(item.Line.AnalysisErrors, time, item.TaskName,
             item.Line.ErrorCaptureId, item.RunId) : Array.Empty<TaskLogFindings.Finding>();
         TaskLogFindings.Append(ExternalLogStore.TodayFilePath(ExternalLogStore.LocalChannelTag, time),
             $"[{time:HH:mm:ss}] [{item.TaskName}] {text}", modelErrors && item.Line.AnalysisComplete, findings, item.Line.AnalysisModelIdentity);

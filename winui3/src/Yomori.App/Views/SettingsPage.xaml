@@ -203,7 +203,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="日志报错时截图" Body="按本轮选定的异常识别规则截图。同一组连续报错只拍一次。" />
+                                        <yc:HelpTip Title="日志报错时截图" Body="按任务启动时选定的异常识别规则截图。开启模型辅助识别后，由模型确认实时异常时触发。同一组连续报错只拍一次。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
@@ -886,7 +886,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="开启后，在耗时统计中整理任务异常。不改变报错截图、任务状态或通知的判定。"
+                                        <TextBlock Text="在耗时统计中标出模型确认的任务异常。若同时开启「日志报错时截图」，从下一轮任务起由模型确认实时异常后触发。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"

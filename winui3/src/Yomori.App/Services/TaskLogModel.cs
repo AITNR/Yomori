@@ -19,6 +19,9 @@ internal static class TaskLogModel
     internal static long Generation => Interlocked.Read(ref _generation);
     internal static Action<string>? DiagnosticLog { get; set; }
 
+    internal static bool IsCurrentAnalysis(string identity, long generation) =>
+        identity.Length != 0 && Enabled && identity == Identity && generation == Generation;
+
     internal static void Report(string message, string? correlation = null)
     {
         try { DiagnosticLog?.Invoke(message); }

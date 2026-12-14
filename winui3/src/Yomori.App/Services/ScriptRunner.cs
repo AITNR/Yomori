@@ -433,8 +433,9 @@ public sealed class ScriptRunner
 
         void Emit(ExternalLogLine line)
         {
-            if (!final && _captureModelErrors && line.CanCaptureError &&
-                line.AnalysisErrors.Count != 0 && line.ErrorCaptureId.Length == 0)
+            if (!final && _captureModelErrors && line.CanCaptureError && line.AnalysisErrors.Count != 0 &&
+                line.ErrorCaptureId.Length == 0 &&
+                TaskLogModel.IsCurrentAnalysis(line.AnalysisModelIdentity, line.AnalysisModelGeneration))
             {
                 var id = Guid.NewGuid().ToString("N")[..12];
                 if (RequestLogErrorScreenshot(state, id, fromModel: true)) line.ErrorCaptureId = id;
@@ -446,7 +447,7 @@ public sealed class ScriptRunner
     private bool RequestLogErrorScreenshot(ExternalLogTailState state, string captureId, bool fromModel)
     {
         var now = Environment.TickCount64;
-        if (state.ScreenshotProcess is null || _stopRequested) { return false; }
+        if (state.ScreenshotProcess is null || _stopRequested || (fromModel && state.Stop.IsCancellationRequested)) { return false; }
         if (!ExternalLogFilter.StartsScreenshotErrorGroup(state.LastLogErrorAt, now))
         {
             state.LastLogErrorAt = now;
@@ -465,7 +466,8 @@ public sealed class ScriptRunner
                 lock (_sync)
                 {
                     var process = state.ScreenshotProcess;
-                    if (_stopRequested || process is null || !_currentProcesses.Contains(process) ||
+                    if (_stopRequested || (fromModel && state.Stop.IsCancellationRequested) ||
+                        process is null || !_currentProcesses.Contains(process) ||
                         process.Poll() is not null) { return; }
                 }
                 _lastLogErrorShotAt = started;

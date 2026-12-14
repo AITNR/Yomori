@@ -26,6 +26,7 @@ public sealed class AgentLogProjector
     private readonly Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> _taskPipelines = new(StringComparer.Ordinal);
     private readonly TaskLogQueue<LogFrame> _pending = new();
     private readonly HashSet<string> _activeTasks = new(StringComparer.Ordinal);
+    private long _lastCaptureSourceSeq;
 
     internal TaskLogModel.Usage? ModelUsage { get; set; }
 
@@ -85,6 +86,7 @@ public sealed class AgentLogProjector
     internal void Reset()
     {
         _pending.Clear();
+        _lastCaptureSourceSeq = 0;
         _pipeline.Reset();
         _activeTasks.Clear();
         foreach (var entry in _taskPipelines.Values) entry.Pipeline.Reset();
@@ -164,27 +166,36 @@ public sealed class AgentLogProjector
                 _pending.Add(source, line, pipeline.ClassifyPanel(line, name, ModelUsage?.ActiveSession), source.Id);
             }
         }
-        _pending.Drain((source, line) => result.Add(Shape(source, line)), final);
+        _pending.Drain((source, line) => result.Add(Shape(source, line, final)), final);
 
         return result;
     }
 
     /// <summary>把投影结果套回协议帧。</summary>
-    private static LogFrame Shape(LogFrame? template, ExternalLogLine line)
+    private LogFrame Shape(LogFrame template, ExternalLogLine line, bool final = false)
     {
+        // One source row can project to several rows, including across separate drains.
+        var captureTail = 0UL;
+        if (!final && template.CaptureTail != 0 && template.Seq > _lastCaptureSourceSeq && line.AnalysisErrors.Count != 0)
+        {
+            _lastCaptureSourceSeq = template.Seq;
+            captureTail = template.CaptureTail;
+        }
         return new LogFrame
         {
-            Id = template?.Id ?? string.Empty,
-            Seq = template?.Seq ?? 0,
-            Time = line.SourceTime.Length > 0 ? line.SourceTime : template?.Time ?? string.Empty,
-            TaskName = template?.TaskName ?? string.Empty,
+            Id = template.Id,
+            Seq = template.Seq,
+            Time = line.SourceTime.Length > 0 ? line.SourceTime : template.Time,
+            TaskName = template.TaskName,
             Message = line.PanelText,
             ArchiveMessage = line.ArchiveText,
             AnalysisErrors = line.AnalysisErrors,
             AnalysisComplete = line.AnalysisComplete,
             AnalysisModelIdentity = line.AnalysisModelIdentity,
-            CaptureTail = template?.CaptureTail ?? 0,
-            RawCaptureId = template?.RawCaptureId ?? string.Empty,
+            AnalysisModelGeneration = line.AnalysisModelGeneration,
+            CaptureTail = captureTail,
+            CaptureConnectionGeneration = template.CaptureConnectionGeneration,
+            RawCaptureId = template.RawCaptureId,
             Level = line.Level.ToString().ToLowerInvariant(),
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。

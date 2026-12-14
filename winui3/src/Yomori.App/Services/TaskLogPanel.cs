@@ -453,8 +453,7 @@ internal sealed class TaskLogQueue<T>
             }
             var output = status == TaskStatus.RanToCompletion ? item.Output.Result : item.Original;
             if (output.AnalysisModelIdentity.Length != 0 &&
-                (!TaskLogModel.Enabled || output.AnalysisModelIdentity != TaskLogModel.Identity ||
-                 output.AnalysisModelGeneration != TaskLogModel.Generation)) output = item.Original;
+                !TaskLogModel.IsCurrentAnalysis(output.AnalysisModelIdentity, output.AnalysisModelGeneration)) output = item.Original;
             if (output.ModelOnly) output = new ExternalLogLine { NodeText = output.ArchiveText, Raw = output.Raw,
                 Level = output.Level, SourceTime = output.SourceTime, CanCaptureError = output.CanCaptureError, ErrorCaptureId = output.ErrorCaptureId };
             output.DisplayOverride = item.Original.DisplayOverride;

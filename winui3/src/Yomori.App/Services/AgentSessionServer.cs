@@ -318,6 +318,7 @@ public sealed partial class AgentSessionServer : IDisposable
                             routed = _statuses.Writer.TryWrite(status);
                             break;
                         case LogFrame log:
+                            if (log.CaptureTail != 0) log.CaptureConnectionGeneration = session.Generation;
                             routed = _logs.Writer.TryWrite(log);
                             break;
                         case StatsFrame stats:
@@ -526,24 +527,36 @@ public sealed partial class AgentSessionServer : IDisposable
         return true;
     }
 
-    internal void SendLogErrorCapture(string id, string task, string captureId, ulong tailToken)
+    internal const string MinimumModelLogErrorCaptureVersion = "3.2.8";
+
+    internal bool SupportsModelLogErrorCapture => _session is { IsFresh: true } session &&
+        session.Implementation == "rust" && AgentVersionInfo.IsAtLeast(session.Version, MinimumModelLogErrorCaptureVersion);
+
+    internal bool SendLogErrorCapture(string id, string task, string captureId, ulong tailToken, string? connectionGeneration)
     {
-        if (tailToken == 0) return;
+        if (tailToken == 0) return false;
         if (_session is not { IsFresh: true } session)
         {
             FailureLog.Write("agent-server.error-capture-offline", correlation: id, level: FailureLog.Level.Warning);
-            return;
+            return false;
         }
-        if (session.Implementation != "rust" || !AgentVersionInfo.IsAtLeast(session.Version, "3.2.4"))
+        if (session.Generation != connectionGeneration)
+        {
+            FailureLog.Write("agent-server.error-capture-connection-changed", correlation: id, code: session.Pid, level: FailureLog.Level.Info);
+            return false;
+        }
+        if (session.Implementation != "rust" || !AgentVersionInfo.IsAtLeast(session.Version, MinimumModelLogErrorCaptureVersion))
         {
             FailureLog.Write("agent-server.error-capture-unsupported", correlation: id, code: session.Pid, level: FailureLog.Level.Warning);
-            return;
+            return false;
         }
         try { session.Send(new CaptureLogErrorFrame { Id = id, TaskName = task, CaptureId = captureId, TailToken = tailToken }); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             FailureLog.Write("agent-server.send-error-capture", ex, id);
+            return false;
         }
+        return true;
     }
 
     private const string WindowCaptureCapability = "window_capture_v1";

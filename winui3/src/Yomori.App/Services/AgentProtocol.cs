@@ -224,6 +224,8 @@ public sealed class LogFrame : AgentFrame
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
     internal bool AnalysisComplete { get; set; }
     internal string AnalysisModelIdentity { get; set; } = string.Empty;
+    internal long AnalysisModelGeneration { get; set; }
+    internal string? CaptureConnectionGeneration { get; set; }
 
     [JsonPropertyName("captureTail")]
     public ulong CaptureTail { get; set; }
