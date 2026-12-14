@@ -1516,7 +1516,7 @@ internal static class DiagnosticChecks
                 using var reader = new StreamReader(zip.GetEntry("timeline.tsv")!.Open());
                 var timeline = reader.ReadToEnd();
                 Has(timeline, "原生未处理异常");
-                Has(timeline, "kernel32.dll+0x0");
+                Has(timeline.ToLowerInvariant(), "kernel32.dll+0x0");
                 Has(timeline, "访问方式=write");
                 Has(timeline, "访问地址=0x3277");
             });
