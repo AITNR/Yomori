@@ -18,7 +18,7 @@ use crate::task;
 use crate::window_capture::WindowFrames;
 use crate::window_input::{self, InputState};
 use crate::wts;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 thread_local! {
     static WINDOW_WGC_REQUEST: Cell<Option<[u8; 12]>> = const { Cell::new(None) };
+    static WINDOW_PROBE_LOG: OnceCell<Arc<AgentLog>> = const { OnceCell::new() };
 }
 
 struct WindowWgcRequest(Option<[u8; 12]>);
@@ -55,6 +56,16 @@ impl WindowWgcRequest {
 
 impl Drop for WindowWgcRequest {
     fn drop(&mut self) { WINDOW_WGC_REQUEST.with(|slot| slot.set(self.0)); }
+}
+
+pub(crate) fn report_window_probe(stage: &'static str, code: u32) {
+    let request = WINDOW_WGC_REQUEST.with(Cell::get);
+    let Some(id) = request.as_ref().and_then(|value| std::str::from_utf8(value).ok()) else { return; };
+    WINDOW_PROBE_LOG.with(|slot| {
+        if let Some(log) = slot.get() {
+            crate::gpu_direct_capture::trace_desktop_probe(log, id, stage, code, 0);
+        }
+    });
 }
 
 fn window_wgc_record(stage: &'static str, code: crate::wgc_capture::WgcNativeCode) -> String {
@@ -313,6 +324,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         let closed = Arc::clone(&mcp_closed);
         let owner = Arc::clone(shared);
         move || {
+            WINDOW_PROBE_LOG.with(|slot| { slot.get_or_init(|| Arc::clone(&owner.log)); });
             let capture_log = Arc::clone(&owner.log);
             let mut windows = WindowFrames::with_capture_report(Arc::new(move |stage, code| {
                 capture_log.diagnostic(&window_wgc_record(stage, code));

@@ -20,7 +20,7 @@ fn last_win32_error() -> u32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
 }
 
-fn interactive(target: &Window, report: &mut impl FnMut(&'static str, u32)) -> bool {
+pub(super) fn interactive(target: &Window, report: &mut impl FnMut(&'static str, u32)) -> bool {
     if target.session == 0 || !gpu_direct_capture::interactive_desktop(&mut *report) { return false; }
     unsafe {
         let mut state = std::ptr::null_mut();

@@ -203,7 +203,7 @@ impl BoundWindow {
             || pid != w.pid
             || unsafe { IsWindowVisible(w.hwnd) } == 0
             || dwm_attr::<u32>(w.hwnd, 14)? != 0
-            || !activation::interactive(w)
+            || !activation::interactive(w, &mut crate::session::report_window_probe)
             || process_start(pid, &self.exe, w.session, &mut vec![0; 32768])? != w.started_at
         {
             return Err("WINDOW_CHANGED_OR_UNAVAILABLE".into());
@@ -224,7 +224,9 @@ impl BoundWindow {
             (!observe).then(|| unsafe { GetForegroundWindow() }),
             life.explicit.then_some(h),
         )?;
-        if !same_identity(&self.window, &window) || !activation::interactive(&window) {
+        if !same_identity(&self.window, &window)
+            || !activation::interactive(&window, &mut crate::session::report_window_probe)
+        {
             return Err("WINDOW_IDENTITY_CHANGED".into());
         }
         life.check(h)?;

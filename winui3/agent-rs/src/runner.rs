@@ -1869,7 +1869,7 @@ impl Runner {
                 snapshot_complete = complete;
                 let matching_name = relay_names.iter().find(|candidate| {
                     let bare = proc::bare_image_name(candidate);
-                    !bare.is_empty() && snapshot.iter().any(|item| proc::bare_image_name(&item.name).eq_ignore_ascii_case(bare))
+                    !bare.is_empty() && snapshot.iter().any(|item| proc::bare_image_name(&item.name).eq_ignore_ascii_case(&bare))
                 });
                 if let Some(candidate) = matching_name {
                     self.log(&format!(
@@ -2328,7 +2328,7 @@ impl Runner {
     /// 按镜像名结束整棵树（可带 `.exe`，也可写路径），并复查。
     fn terminate_process_keyword(&self, keyword: &str, scope: &str) {
         let candidates = process_name_candidates(keyword);
-        let names: Vec<&str> = candidates.iter().map(|value| proc::bare_image_name(value))
+        let names: Vec<String> = candidates.iter().map(|value| proc::bare_image_name(value))
             .filter(|value| !value.is_empty()).collect();
         if names.is_empty() { return; }
         let (snapshot, complete) = self.observe_process_snapshot();
@@ -2336,7 +2336,7 @@ impl Runner {
         let mut targets = Vec::new();
         for name in names {
             for item in &snapshot {
-                if proc::bare_image_name(&item.name).eq_ignore_ascii_case(name) && seen.insert(item.pid) {
+                if proc::bare_image_name(&item.name).eq_ignore_ascii_case(&name) && seen.insert(item.pid) {
                     targets.push(item.pid);
                 }
             }

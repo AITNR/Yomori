@@ -301,7 +301,7 @@ impl WindowFrames {
         let began = Instant::now();
         let result = (|| {
             let exe = exe.filter(|exe| validate_exe(exe)).ok_or_else(|| "需提供确切 .exe 文件名，不接受文件路径".to_string())?;
-            Self::capture(exe).map(|(window, width, height, time, png)| (BoundWindow { window, exe: exe.to_ascii_lowercase(), life: None }, width, height, time, png))
+            self.capture(exe).map(|(window, width, height, time, png)| (BoundWindow { window, exe: exe.to_ascii_lowercase(), life: None }, width, height, time, png))
         })();
         match result {
             Ok((target, width, height, time, png)) => {
@@ -330,7 +330,7 @@ impl WindowFrames {
         Ok(target)
 }
 
-    fn capture(exe: &str) -> Result<(Window, i32, i32, i64, Vec<u8>), String> {
+    fn capture(&self, exe: &str) -> Result<(Window, i32, i32, i64, Vec<u8>), String> {
         let _dpi = PhysicalPixels::enter()?;
         let before = identify(exe)?;
         let (fw, fh, crop) = before.geometry()?;
