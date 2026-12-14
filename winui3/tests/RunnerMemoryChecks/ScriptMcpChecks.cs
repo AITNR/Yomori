@@ -218,6 +218,9 @@ internal static class UpdateService
 {
     internal static string Version = "v1.0.0";
     internal static bool BlockDownload;
+    internal static HttpClient NetworkClient(UpdateNetworkSettings network, bool allowAutoRedirect = true) =>
+        throw new InvalidOperationException("Runner checks do not fetch adaptation releases.");
+
     internal static int CompareVersions(string a, string b) => string.CompareOrdinal(a, b);
     internal static Task<JsonDocument?> GetLatestGitHubReleaseAsync(string repository,
         UpdateNetworkSettings network, CancellationToken token, string? correlation = null)

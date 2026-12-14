@@ -37,11 +37,5 @@ namespace Yomori.Services
     internal sealed class UpdateNetworkSettings
     {
         internal static UpdateNetworkSettings FromConfig(Yomori.Models.AppConfig _) => new();
-        internal static HttpClient NetworkClient(UpdateNetworkSettings network, bool allowAutoRedirect = true) =>
-            throw new InvalidOperationException("Runner checks do not fetch adaptation releases.");
-
-        internal static Task<System.Text.Json.JsonDocument?> GetLatestGitHubReleaseAsync(
-            string repository, UpdateNetworkSettings network, CancellationToken cancellationToken, string? correlation = null) =>
-            throw new InvalidOperationException("Runner checks use local release fixtures.");
     }
 }
