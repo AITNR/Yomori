@@ -101,7 +101,7 @@ DisablePrecompiledFileVerifications=setupldr
 
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-WizardStyle=modern
+WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
