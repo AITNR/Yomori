@@ -16,7 +16,7 @@ internal static class FrameReplyValidation
         Adapter = 32,
     }
 
-    internal static long CheckProbe(McpReplyFrame reply, long adapter, bool window, int width, int height)
+    internal static long CheckProbe(McpReplyFrame reply, long adapter, bool window, long width, long height)
     {
         var mismatch = Mismatch.None;
         if (!long.TryParse(reply.Data, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var luid) ||
