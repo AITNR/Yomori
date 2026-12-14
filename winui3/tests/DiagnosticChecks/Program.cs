@@ -994,9 +994,10 @@ internal static class DiagnosticChecks
         if (!OperatingSystem.IsWindows()) return;
         InSandbox((logs, data) =>
         {
-            var at = Now.AddMinutes(-1);
+            var now = DateTimeOffset.UtcNow;
+            var at = now.AddMinutes(-1);
             var day = at.LocalDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            var run = Run(923, Now.AddHours(-1), null);
+            var run = Run(923, now.AddHours(-1), null);
             var journal = Directory.CreateDirectory(Path.Combine(logs, "failures")).FullName;
             var agentDir = Directory.CreateDirectory(Path.Combine(data, "logs")).FullName;
             const string command = "664ed32db85a";
@@ -1010,7 +1011,7 @@ internal static class DiagnosticChecks
             {
                 for (var i = 0; i < 32; i++) Hold(Path.Combine(journal, $"failures-{day}-{1100 + i}.log"));
                 for (var i = 0; i < 16; i++) Hold(Path.Combine(agentDir, $"agent-{Sensitive}-{i}-{day}.log"));
-                var (summary, timeline) = Export(logs, data, run, NoEvents);
+                var (summary, timeline) = Export(logs, data, run, NoEvents, now);
                 Has(summary, "HRESULT=0x80070020");
                 Has(timeline, "probe.older-source");
                 Has(timeline, "代理状态帧投递失败（1=离线，2=写线程退出，3=发送状态锁）");

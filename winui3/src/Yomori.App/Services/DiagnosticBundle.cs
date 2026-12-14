@@ -32,7 +32,7 @@ internal static class DiagnosticBundle
     private static readonly Regex ExceptionType = new(@"^\s*(?:--->\s*)?((?:System|Microsoft|WinRT|Yomori)(?:\.[a-zA-Z_][a-zA-Z0-9_]{0,70})+Exception)(?=\s|:|$)", RegexOptions.CultureInvariant);
     private static readonly Regex StackMethod = new(@"^\s*at ((?:System|Microsoft|WinRT|Yomori)\.[a-zA-Z0-9_.`+<>]{1,180})\(", RegexOptions.CultureInvariant);
     private static readonly Regex BuildVersion = new(@"\A\d+(?:\.\d+){1,3}(?:-[a-zA-Z0-9.-]{1,48})?(?:\+[a-fA-F0-9]{7,40})?\z", RegexOptions.CultureInvariant);
-    private static readonly Regex SafeModule = new(@"\A(?:ycn_rdp|coreclr|ntdll|kernelbase|windows\.ui\.xaml|microsoft\.ui\.xaml|combase|d3d11|dxgi|mstscax|freerdp[0-9-]*|winpr[0-9-]*)\.dll\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex SafeModule = new(@"\A(?:ycn_rdp|coreclr|ntdll|kernel32|kernelbase|windows\.ui\.xaml|microsoft\.ui\.xaml|combase|d3d11|dxgi|mstscax|freerdp[0-9-]*|winpr[0-9-]*)\.dll\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex SafeHex = new(@"\A(?:0x)?[0-9a-fA-F]{1,16}\z", RegexOptions.CultureInvariant);
     private static readonly string[] FullStamp = ["yyyy-MM-dd HH:mm:ss.fff", "yyyy-MM-dd HH:mm:ss"];
     private static readonly string[] NativeCrashStamp = ["yyyy-MM-dd HH:mm:ss.fff 'UTC'", "yyyy-MM-dd HH:mm:ss 'UTC'"];
@@ -633,6 +633,7 @@ internal static class DiagnosticBundle
                 sources.Add($"本机 Rust 代理：采集 {captured} 个文件，尝试读取 {checkedCount} 个，已达本次采集上限");
         }
         catch (DirectoryNotFoundException) { sources.Add("本机 Rust 代理：日志目录不存在"); }
+        catch (FileNotFoundException) { sources.Add("本机 Rust 代理：日志目录不存在"); }
         catch (Exception error) { RecordSourceFailure("本机 Rust 代理日志", "diagnostic-bundle.list-agent-logs", error); }
 
         foreach (var (slot, label) in new[] { ("agent", "主槽"), ("agent_b", "备用槽") })
@@ -851,7 +852,7 @@ internal static class DiagnosticBundle
             }
             if (body.StartsWith("[window-wgc] ", StringComparison.Ordinal))
             {
-                var match = WindowGpuLine.Match(body);
+                var match = WindowGpuLine.Match(body.TrimEnd('\r'));
                 if (match.Success && DirectGpuStage(match.Groups["stage"].Value) is { } operation &&
                     int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var windowPid) && windowPid > 0)
                 {
