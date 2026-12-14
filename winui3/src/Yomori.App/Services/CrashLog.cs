@@ -1099,7 +1099,7 @@ public static class CrashLog
             var length = stream.Length;
             var bytes = new byte[(int)Math.Min(length, 64 * 1024)];
             stream.Position = length - bytes.Length;
-            var bytesRead = stream.ReadAtLeast(bytes, bytes.Length, throwIfEndOfStream: false);
+            var bytesRead = stream.ReadAtLeast(bytes, bytes.Length, false);
             using var reader = new StringReader(Encoding.UTF8.GetString(bytes, 0, bytesRead));
             if (length > bytes.Length) reader.ReadLine(); // Skip the partial line at the start of the window.
             var tail = new Queue<string>(lines);
