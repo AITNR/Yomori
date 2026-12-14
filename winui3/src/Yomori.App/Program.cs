@@ -144,6 +144,15 @@ public static class Program
 
         // 崩溃日志必须先于一切业务代码装上：装晚了，从进程起到装上之间这段代码崩掉就没人管。
         //
+        // 安装器专用：不启动 UI、监听器或代理，也不沿开发目录向上查找配置。
+        if (args is ["--install-mcp-defaults"])
+        {
+            var path = System.IO.Path.Combine(AppContext.BaseDirectory, AppPaths.ConfigFileName);
+            Environment.ExitCode = RdpSessionService.IsElevated &&
+                new ConfigManager(path).TryInstallMcpDefaults() ? 0 : 1;
+            return;
+        }
+
         Services.CrashLog.Install();
         if (!RdpSessionService.IsElevated)
         {

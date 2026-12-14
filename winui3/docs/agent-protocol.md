@@ -1,5 +1,13 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
+## 窗口扩展 v2（本地试装）
+
+`window_v2_capabilities` 必须在同连接返回 `window_v2`。`windows_list` 传 `processExe`，结果在 `data` 中编码 JSON。`window_v2_action` 用 `button` 指明 foreground、restore、pick 或 pointer，`key` 传选择引用，点击用 `text` 传凭证，`x/y` 为客户区像素。仅 pick 签发预览，不能申请租约。
+
+`gpu_v2_info` 用 `key` 传硬件 LUID，`button` 传 observe/control，`text` 传可选引用。`gpu_v2_read` 和 `gpu_v2_png` 使用返回的来源绑定作 key，text 为槽，PNG 的 button 可传当前租约。只有控制帧可用 `gpu_v2_confirm` 确认同槽、时间、设备、租约和停止代次。帧管道与旧握手不变。下述单次激活为 v1。
+
+> 可选窗口激活扩展：不变更 v1 握手。每次先以 `mcp_call` 的 `window_activate_capabilities` 查询同一连接，须收到 `window_activate_v1`，再以 `window_activate` 携带 `processExe`。不携带输入租约或帧。成功 `mcp_reply.data` 仅为 `activated` 或 `already_foreground`，失败不得重放。见[调用条件及旧帧撤销](window-mcp.md#显式激活窗口)。
+
 - 适用对象：`Yomori.exe`（主控端）与 `Yomori.Agent.exe`（目标会话代理，.NET 2.x 或 Rust 3.x）
 - 状态：**v1 冻结**，批次 P0 产物
 - 上位规范：《Yomori-代理Rust重写计划书-2026-11-30.md》第三章
@@ -137,6 +145,18 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | `mcp_call` | 主控 → 代理 | `type`、`id`、`op`、`x`、`y`、`endX`、`endY`、`width`、`height`、`maxWidth`、`delta`、`scancode`、`extended`、`holdMs`、`button`、`key`、`text`（Rust 3.1.0+） |
 | `mcp_reply` | 代理 → 主控 | `type`、`id`、`ok`、`error`、`width`、`height`、`sourceWidth`、`sourceHeight`、`frameSeq`、`capturedAtMs`、`data` |
 
+**独立窗口只读。** `gpu_window_info` 必须带 `processExe`，`key` 是显式硬件 LUID 的规范有符号十进制字符串，成功返回 `data`（同一 LUID）、原生客户区尺寸和独立绑定。`gpu_window_read` 的 `key` 改为该绑定，`text` 为目标写槽，尺寸与进程名必须匹配。不依赖显示器生产者，不接受租约，不生成 `gpu_confirm` 所需的待确认帧。旧代理拒绝时终止，不改发其他操作。采样启用时该读取与 `gpu_read` 同属只读窗口身份统计。
+
+**直接显存模式。** 主控在同一连接发送 `gpu_info`（可带 `processExe`）。成功时 `data` 是十进制 LUID，`frameSeq` 为 0，返回原生尺寸和可选的内部窗口绑定。代理不支持、连接代次或停止代次改变时拒绝，不改发 `observe` 或 `observe_window`。
+
+`gpu_read`（只读）、`gpu_control`（窗口控制观察）、`gpu_png`（兼容 PNG）复用 `text` 传主控生成的内部槽名、`key` 传内部绑定，`width/height` 指定原生尺寸。直连 PNG 可用 `button` 传原租约 ID。回包 `data` 和 `frameSeq` 均为 WGC 源时间刻度，`capturedAtMs` 为换算后的 Unix 毫秒。像素经独立共享纹理交付，不在这个回包内。待确认帧不含 `windowBinding`；仅在窗口 PNG 编码或应用消费成功后，主控用 `gpu_confirm` 的 `text` 和 `key` 传原槽名和源刻度，代理复核身份、代次和帧龄，返回输入观察的绑定和序号。普通只读流不发送确认。不要记录内部槽名、绑定或租约 ID。见[本机共享帧](shared-frames.md)。
+
+**普通模式。**
+
+窗口取帧扩展不更改握手或旧消息形状。主控在当前连接发 `mcp_call`（`op: "window_capabilities"`）；仅在收到 `ok: true` 且 `data: "window_capture_v1"` 后，才在同一连接发 `op: "observe_window"` 与 `processExe`。成功的 `mcp_reply` 额外携带 `windowBinding`，`data` 是原生客户区 PNG 的 base64，源尺寸与输出尺寸相同；`capturedAtMs` 是代理读到 WGC 帧时的 Unix 毫秒数。其他请求和回包省略扩展字段。主控的等待者及能力缓存属于具体 TCP 连接，重连后重新协商，旧连接回包不得作为当前连接结果。公开工具参见 [MCP 窗口取帧](window-mcp.md)。
+
+输入扩展在同一连接另行探测 `op: "window_input_capabilities"`，要求 `ok: true` 且 `data: "window_input_v1"`。合并上游后的测试包使用 Rust 3.2.9；版本号不能代替能力探测。探测通过后才发送 `op: "window_input"` 及 `windowInput` 对象：`action`、`binding`（可选）、`frameSeq`（可选）、`leaseId`（可选）。键、坐标、鼠标键、滚轮量复用原有 `mcp_call` 字段。`acquire` 成功时 `data` 为租约 ID；其他操作成功时为空。`op: "window_input_stop"` 不携带扩展字段，在目标连接的读取路径上使排队的旧输入失效并清理该租约，不停止任务队列。代理在连接关闭时也尝试清理；释放失败则保留待清理状态，拒绝新输入并继续尝试。主控不会在新连接重发回执不确定的动作。公开参数参见 [MCP 窗口取帧与输入](window-mcp.md)。
+
 ### 5.3 嵌套结构
 
 `command.tasks[]` 元素为现有 `TaskConfig` 模型，共 40 个键，全部为 snake_case。完整键名见 `tests/fixtures/agent/command-minimal.ndjson`。任务类型由 `task_kind` 决定（`script` / `wait` / `finish`）。
@@ -169,6 +189,12 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 6. **心跳由代理发起**：空闲时也必须按 `hello_ok.heartbeatSeconds` 发 `ping`（主控回 `pong`）。两侧都按"收到消息"刷新在线时间，所以代理一旦静默，主控 20 秒后就会判掉线 —— 用户看到的是「代理明明开着，开跑却说未连接」。主控不需要主动发 `ping`。
 
 ---
+
+### 共享帧的可选分段计时
+
+主控启用[分段诊断](shared-frames.md)时，在内部 `mcp_call` 的 `gpu_read`、`gpu_control` 和 `gpu_confirm` 请求中发送 `frameTiming: true`。沿用请求与回执的 `id` 配对，不记录 ID。关闭时省略字段，缺省为 `false`。不改变 `direct_gpu_v1` 或任何控制授权。
+
+进入代理工作线程的请求可在 `mcp_reply` 返回 `frameTimingUs: [queue, work, wait, clock, export]`。每项为本地单调时钟测得的非负微秒数，未进入的阶段为 `null`。排队截至工作开始，含采集器过期检查；工作总时长包含子阶段，不含回执发送。窗口等待不含冷启动建池；显示器等待从接收候选开始，已含生产线程复制。确认只返回前两项。旧代理或提前拒绝可以省略整组，不能用缺测代替零值，不得依据耗时字段接受帧。
 
 ## 6 时间常数
 

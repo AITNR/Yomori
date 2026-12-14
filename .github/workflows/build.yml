@@ -383,6 +383,24 @@ jobs:
             -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
             -r win-x64 --self-contained true -o $pub
 
+      - name: 验证窗口 MCP 与 Rust 代理协议
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/AgentWindowChecks/AgentWindowChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 主控回归失败' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
+          if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::clock::tests | Tee-Object -Variable clockTests
+          if ($LASTEXITCODE -ne 0 -or -not ($clockTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw 'WGC 源时间回归失败或未执行' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost | Tee-Object -Variable timingTests
+          if ($LASTEXITCODE -ne 0 -or -not ($timingTests -match 'test result: ok\. 1 passed')) { throw '显存帧计时回归失败或未执行' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::slot::tests | Tee-Object -Variable slotTests
+          if ($LASTEXITCODE -ne 0 -or -not ($slotTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '显存导出槽回归失败或未执行' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_input::tests
+          if ($LASTEXITCODE -ne 0) { throw '窗口输入租约回归失败' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib proto::tests::window_mcp_wire_contract
+          if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 协议回归失败' }
+
       - name: 验证 Rust 显存直传诊断
         shell: pwsh
         run: |

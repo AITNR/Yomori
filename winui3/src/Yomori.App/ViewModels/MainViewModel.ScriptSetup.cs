@@ -1,0 +1,37 @@
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.ViewModels;
+
+public sealed partial class MainViewModel
+{
+    internal Views.TasksPage? ScriptEditor { get; set; }
+    internal List<Func<bool>> PendingScriptUndo { get; } = new();
+    internal bool CanEditScripts => CanEdit && _pendingScriptStarts == 0 && !_applyingConfig && ScriptEditor?.HasUncommittedScriptEdit != true;
+
+    internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft)
+    {
+        if (!CanEditScripts || !ScriptSetup.SaveEdit(Tasks, Config.Rdp.Channels, current, draft, SaveConfig, out var undo))
+        {
+            Config.Tasks = new(Tasks);
+            return false;
+        }
+        bool Undo()
+        {
+            if (!CanEditScripts || ScriptTransferGate.Busy) return false;
+            var ok = undo();
+            if (!ok) Config.Tasks = new(Tasks);
+            RefreshChannelScopes();
+            ScriptEditor?.ScriptEditSaved(null);
+            return ok;
+        }
+        RefreshChannelScopes();
+        if (ScriptEditor is { } editor) editor.ScriptEditSaved(Undo);
+        else
+        {
+            if (PendingScriptUndo.Count >= 20) PendingScriptUndo.RemoveAt(0);
+            PendingScriptUndo.Add(Undo);
+        }
+        return true;
+    }
+}

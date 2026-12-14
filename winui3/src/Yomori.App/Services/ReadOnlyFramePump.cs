@@ -1,0 +1,147 @@
+using Buffer = Yomori.Services.ReadOnlyFrameBuffer;
+
+namespace Yomori.Services;
+
+// One serial producer per verified source. Reserved pipes join only on first demand.
+internal sealed class WindowFrameProducer : IAsyncDisposable
+{
+    private readonly WindowFrameFanout _fanout;
+    private readonly WindowFrameFanout.Key _key;
+    private readonly Func<WindowFrameFanout.Key> _current;
+    private readonly CancellationTokenSource _stop;
+    private readonly SemaphoreSlim _wake = new(0);
+    private readonly Task _worker;
+    private Exception? _failure;
+
+    internal WindowFrameProducer(WindowFrameFanout.Key key, TimeProvider time, CancellationToken lifetime,
+        Func<WindowFrameFanout.Key> current, Func<CancellationToken, Task<Buffer.Frame>> capture, Action<Action> withInput)
+    {
+        _key = key;
+        _current = current;
+        _fanout = new(key, time);
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        var token = _stop.Token;
+        _worker = Task.Run(async () =>
+        {
+            using var registration = token.Register(_fanout.Dispose);
+            try
+            {
+                while (true)
+                {
+                    await _wake.WaitAsync(token).ConfigureAwait(false);
+                    while (await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false) != 0)
+                        token.ThrowIfCancellationRequested();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception e) { Volatile.Write(ref _failure, e); }
+            finally { _fanout.Dispose(); }
+        });
+    }
+
+    internal Task Completion => _worker;
+    internal Buffer.Source Current() => !_worker.IsCompleted && _current() == _key ? _key.Source :
+        throw new InvalidOperationException("只读窗口源已失效", Volatile.Read(ref _failure));
+
+    internal Buffer Start(Action<int, bool> copy)
+    {
+        var reader = _fanout.Join(_current(), copy);
+        _wake.Release();
+        return reader;
+    }
+
+    internal Task LeaveAsync(Buffer reader) => _fanout.LeaveAsync(reader);
+
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        await _worker.ConfigureAwait(false);
+        _stop.Dispose();
+        _wake.Dispose();
+    }
+}
+
+// Pipe-local lifetime. No shared capture is cancelled by an individual reader.
+internal sealed class ReadOnlyFramePump : IAsyncDisposable
+{
+    private readonly WindowFrameProducer _source;
+    private readonly Action<int, bool> _copy;
+    private readonly Action<int> _returned;
+    private readonly object _gate = new();
+    private readonly TaskCompletionSource _stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<Buffer> _demand = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Buffer? _buffer;
+
+    internal ReadOnlyFramePump(WindowFrameProducer source, Action<int, bool> copy, Action<int> returned, Func<Task> release)
+    {
+        _source = source;
+        _copy = copy;
+        _returned = returned;
+        Completion = WatchAsync(release);
+    }
+
+    private async Task WatchAsync(Func<Task> release)
+    {
+        try
+        {
+            await Task.WhenAny(_source.Completion, _stop.Task, _demand.Task).ConfigureAwait(false);
+            if (_demand.Task.IsCompletedSuccessfully)
+                await Task.WhenAny(_source.Completion, _stop.Task, _demand.Task.Result.Drained).ConfigureAwait(false);
+        }
+        finally
+        {
+            Buffer? reader;
+            lock (_gate) { _stop.TrySetResult(); reader = _buffer; }
+            try { if (reader != null) await _source.LeaveAsync(reader).ConfigureAwait(false); }
+            finally { await release().ConfigureAwait(false); }
+        }
+    }
+
+    internal long Dropped => _buffer?.Dropped ?? 0;
+    internal Buffer.Source Source => _source.Current();
+    internal Task Completion { get; }
+
+    internal async Task<Buffer.Ticket> BorrowAsync(CancellationToken cancellation)
+    {
+        try
+        {
+            Buffer reader;
+            lock (_gate)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (_stop.Task.IsCompleted) throw new InvalidOperationException("订阅已停止");
+                reader = _buffer ??= _source.Start(_copy);
+                _demand.TrySetResult(reader);
+            }
+            while (true)
+            {
+                await reader.WaitAsync(cancellation).ConfigureAwait(false);
+                cancellation.ThrowIfCancellationRequested();
+                if (reader.Borrow(Source) is { } ticket) return ticket;
+                if (reader.Reason != null) throw new InvalidOperationException("窗口帧已失效");
+            }
+        }
+        catch { Stop(); throw; }
+    }
+
+    internal void Return(Buffer.Ticket ticket)
+    {
+        try
+        {
+            if (_buffer?.Return(ticket, index => { _returned(index); return Source; }) != true)
+                throw new InvalidOperationException("窗口帧归还失败");
+        }
+        catch { Stop(); throw; }
+    }
+
+    private void Stop()
+    {
+        lock (_gate) { _stop.TrySetResult(); _buffer?.Close(); }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Stop();
+        return new ValueTask(Completion);
+    }
+}

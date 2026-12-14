@@ -154,7 +154,7 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
     /// <summary>
     /// 构造受保护每用户 SID ACL（D:P 切断继承，仅授予 SYSTEM / Administrators / 目标用户 SID，拒绝 Everyone）。
     /// </summary>
-    internal static bool TryCreateSecurityDescriptorForSid(string? targetUserSid, out IntPtr securityDescriptor, out int lastError)
+    internal static bool TryCreateSecurityDescriptorForSid(string? targetUserSid, out IntPtr securityDescriptor, out int lastError, bool readOnly = false)
     {
         securityDescriptor = IntPtr.Zero;
         lastError = 0;
@@ -172,7 +172,7 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
                 return false;
             }
         }
-        var sddl = $"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})";
+        var sddl = readOnly ? $"D:P(A;;GA;;;SY)(A;;GR;;;{sid})" : $"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})";
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SddlRevision1, out securityDescriptor, out _))
         {
             lastError = Marshal.GetLastWin32Error();

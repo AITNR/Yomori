@@ -76,6 +76,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     }
 
     public AgentSessionServer Server => _server;
+    internal string CaptureHost { get; init; } = string.Empty;
 
     public int Port => _port;
 

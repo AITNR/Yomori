@@ -92,6 +92,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut c_void) -> i32;
     fn GdipCreateBitmapFromHBITMAP(bitmap: isize, palette: isize, image: *mut *mut c_void) -> i32;
+    fn GdipCreateBitmapFromScan0(width: i32, height: i32, stride: i32, format: i32, pixels: *mut u8, image: *mut *mut c_void) -> i32;
     fn GdipSaveImageToStream(image: *mut c_void, stream: *mut IStream, clsid: *const Guid, params: *const c_void) -> i32;
     fn GdipDisposeImage(image: *mut c_void) -> i32;
 }
@@ -125,6 +126,8 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
                 Ok(msg) => Frame::McpReply {
                     id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                     source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+                    window_binding: None,
+                    frame_timing_us: None,
                 },
                 Err(err) => fail_reply(&call.id, err),
             }
@@ -133,6 +136,8 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
             Ok(msg) => Frame::McpReply {
                 id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                 source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+                window_binding: None,
+                frame_timing_us: None,
             },
             Err(err) => fail_reply(&call.id, err),
         },
@@ -140,6 +145,8 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
             Ok(msg) => Frame::McpReply {
                 id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                 source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
+                window_binding: None,
+                frame_timing_us: None,
             },
             Err(err) => fail_reply(&call.id, err),
         },
@@ -151,6 +158,8 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
             id: call.id, ok: true, error: String::new(), width: 0, height: 0,
             source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(),
             data: crate::gpu_direct_capture::publisher_status_json(),
+            window_binding: None,
+            frame_timing_us: None,
         },
         _ => fail_reply(&call.id, format!("未知桌面操作：{}", call.op)),
     }
@@ -246,6 +255,8 @@ fn capture_screen(call: &CallParams) -> Frame {
             width: out_w, height: out_h, source_width: sw, source_height: sh,
             frame_seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
             captured_at_ms: now_ms(), data: secret::base64_encode(&png),
+            window_binding: None,
+            frame_timing_us: None,
         },
         Err(err) => fail_reply(&call.id, err),
     }
@@ -308,7 +319,25 @@ unsafe fn encode_hbitmap_to_png(hbitmap: isize) -> Result<Vec<u8>, String> {
     let mut image: *mut c_void = std::ptr::null_mut();
     let st = GdipCreateBitmapFromHBITMAP(hbitmap, 0, &mut image);
     if st != 0 || image.is_null() { return Err(format!("GdipCreateBitmapFromHBITMAP 失败（{st}）")); }
+    save_png(image)
+}
 
+pub(crate) fn encode_bgrx_to_png(width: i32, height: i32, pixels: &mut [u8]) -> Result<Vec<u8>, String> {
+    ensure_gdiplus()?;
+    let stride = width.checked_mul(4).filter(|value| *value > 0).ok_or("窗口行距无效")?;
+    if height <= 0 || (stride as usize).checked_mul(height as usize) != Some(pixels.len()) {
+        return Err("窗口像素尺寸不一致".to_string());
+    }
+    unsafe {
+        let mut image = std::ptr::null_mut();
+        // PixelFormat32bppRGB: B, G, R, unused; ignore untrusted compositor alpha.
+        let st = GdipCreateBitmapFromScan0(width, height, stride, 0x0002_2009, pixels.as_mut_ptr(), &mut image);
+        if st != 0 || image.is_null() { return Err(format!("窗口 PNG 位图初始化失败（{st}）")); }
+        save_png(image)
+    }
+}
+
+unsafe fn save_png(image: *mut c_void) -> Result<Vec<u8>, String> {
     let mut stream: *mut IStream = std::ptr::null_mut();
     if CreateStreamOnHGlobal(0, 1, &mut stream) < 0 || stream.is_null() {
         GdipDisposeImage(image);
@@ -509,7 +538,7 @@ fn unicode_in(unit: u16, up: bool) -> NativeInput {
     NativeInput { input_type: INPUT_KEYBOARD, u: InputUnion { ki: KeybdInput { w_vk: 0, w_scan: unit, dw_flags: KEY_UNICODE | if up { KEY_UP } else { 0 }, time: 0, dw_extra_info: 0 } } }
 }
 
-fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), String> {
+pub(crate) fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), String> {
     let flags = KEY_SCAN | if ext { KEY_EXT } else { 0 } | if up { KEY_UP } else { 0 };
     send_inputs(&[NativeInput { input_type: INPUT_KEYBOARD, u: InputUnion { ki: KeybdInput { w_vk: 0, w_scan: sc, dw_flags: flags, time: 0, dw_extra_info: 0 } } }])
 }
@@ -520,16 +549,45 @@ fn send_inputs(inputs: &[NativeInput]) -> Result<(), String> {
     if sent == inputs.len() as u32 { Ok(()) } else { Err(format!("SendInput 失败（err={}）", unsafe { GetLastError() })) }
 }
 
+pub(crate) fn send_button(button: &str, up: bool) -> Result<(), String> {
+    let (down_flag, up_flag) = mouse_flags(button)?;
+    send_inputs(&[mouse_in(0, 0, 0, if up { up_flag } else { down_flag })])
+}
+
+pub(crate) enum WindowPointer { Move, Down(&'static str), Wheel(i32) }
+
+pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<(), String> {
+    let (left, top, width, height) = get_bounds()?;
+    let (px, py) = (x.checked_sub(left).ok_or("横坐标超出虚拟桌面")?, y.checked_sub(top).ok_or("纵坐标超出虚拟桌面")?);
+    check_point(px, py, width, height)?;
+    let (nx, ny) = norm_coord(width, height, px, py);
+    match action {
+        WindowPointer::Move => send_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK)]),
+        WindowPointer::Down(button) => {
+            let (down, _) = mouse_flags(button)?;
+            send_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK | down)])
+        }
+        WindowPointer::Wheel(delta) if (-24..=24).contains(&delta) && delta != 0 =>
+            send_inputs(&[mouse_in(nx, ny, (delta * 120) as u32, MOUSE_MOVE | MOUSE_ABS_DESK | MOUSE_WHEEL)]),
+        WindowPointer::Wheel(_) => Err("滚轮格数必须是 -24 到 24 的非零整数".to_string()),
+    }
+}
+
+pub(crate) fn reply_data(id: String, data: String) -> Frame {
+    Frame::McpReply { id, ok: true, error: String::new(), width: 0, height: 0, source_width: 0,
+        frame_timing_us: None,
+        source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data, window_binding: None }
+}
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 fn ok_reply(id: &str, sw: i32, sh: i32) -> Frame {
-    Frame::McpReply { id: id.to_string(), ok: true, error: String::new(), width: 0, height: 0, source_width: sw, source_height: sh, frame_seq: 0, captured_at_ms: now_ms(), data: String::new() }
+    Frame::McpReply { id: id.to_string(), ok: true, error: String::new(), width: 0, height: 0, source_width: sw, source_height: sh, frame_seq: 0, captured_at_ms: now_ms(), data: String::new(), window_binding: None, frame_timing_us: None }
 }
 
-fn fail_reply(id: &str, error: impl Into<String>) -> Frame {
-    Frame::McpReply { id: id.to_string(), ok: false, error: error.into(), width: 0, height: 0, source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: String::new() }
+pub(crate) fn fail_reply(id: &str, error: impl Into<String>) -> Frame {
+    Frame::McpReply { id: id.to_string(), ok: false, error: error.into(), width: 0, height: 0, source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: String::new(), window_binding: None, frame_timing_us: None }
 }
 
 #[cfg(test)]
@@ -553,11 +611,11 @@ mod tests {
         let log = Arc::new(AgentLog::for_test(std::env::temp_dir().join("yomori-desktop-test.log")));
         let reply = execute(CallParams {
             id: "t1".to_string(), op: "observe".to_string(), x: 0, y: 0, end_x: 0, end_y: 0,
-            width: 64, height: 48, max_width: 32, delta: 0, scancode: 0, extended: false,
+            width: 128, height: 96, max_width: 64, delta: 0, scancode: 0, extended: false,
             hold_ms: 0, button: String::new(), key: String::new(), text: String::new(),
         }, &abort, &log);
         if let Frame::McpReply { ok: true, width, height, data, .. } = reply {
-            assert_eq!((width, height), (32, 24));
+            assert_eq!((width, height), (64, 48));
             let raw = secret::base64_decode(&data).expect("valid base64");
             assert!(raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
             assert!(raw.ends_with(&[0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));

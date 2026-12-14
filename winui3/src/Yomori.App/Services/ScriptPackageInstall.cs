@@ -1,0 +1,93 @@
+using Yomori.Models;
+using Package = Yomori.Services.ScriptPackageService.Package;
+
+namespace Yomori.Services;
+
+// The input archive and the destination are local to this worker, never caller-supplied paths.
+internal static class ScriptPackageInstall
+{
+    internal static string InstallerKey(LaunchProject project, Package package) =>
+        ScriptSetup.Digest(new { project.Id, package.Version });
+
+    internal static async Task<string> StageAsync(LaunchPresetLibrary library, LaunchProject project,
+        string root, Package package, string? installed, string? hash,
+        Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token)
+    {
+        var folder = ScriptSetup.Folder(root, project);
+        if (!ScriptSetup.LocalPath(folder) || (installed is null && Directory.Exists(folder))) return "stale";
+        if (installed is not null && (!ScriptSetup.LocalPath(installed) || !File.Exists(installed) ||
+            !installed.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))) return "stale";
+        var stage = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
+        var keep = false;
+        Directory.CreateDirectory(stage);
+        try
+        {
+            var archive = Path.Combine(stage, "package" + (hash is not null ? ".download" :
+                package.IsArchive ? Path.GetExtension(package.Name) : ".exe"));
+            if (!await download(archive)) { token.ThrowIfCancellationRequested(); return "download_failed"; }
+            token.ThrowIfCancellationRequested();
+            if (hash is not null)
+            {
+                var name = ScriptPackageService.MirrorPackageName(project, package.Version, archive);
+                if (name is null) return "unsupported_package";
+                package = package with { Name = name };
+                var renamed = Path.Combine(stage, "package" + Path.GetExtension(name));
+                File.Move(archive, renamed);
+                archive = renamed;
+            }
+            var extracted = Path.Combine(stage, "extracted");
+            IReadOnlyList<string> entries = package.IsArchive
+                ? await ScriptPackageService.ExtractAsync(project, package, archive, extracted, token,
+                    writeVersionMarker: installed is null, library: library)
+                : Array.Empty<string>();
+            token.ThrowIfCancellationRequested();
+            if (!await stillValid() || !ScriptSetup.LocalPath(folder)) return "stale";
+            token.ThrowIfCancellationRequested();
+            if (!package.IsArchive && !package.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "unsupported_package";
+            var installer = !package.IsArchive ? archive : entries.Count == 0
+                ? ScriptPackageService.FindSingleInstaller(project, extracted) : null;
+            if (installer is not null)
+            {
+                if (!ScriptPackageService.IsWindowsExecutable(installer)) return "invalid_package";
+                var inbox = Path.Combine(root, "Installers");
+                if (!ScriptSetup.LocalPath(inbox)) return "invalid_directory";
+                Directory.CreateDirectory(inbox);
+                var target = Path.Combine(inbox, InstallerKey(project, package) + ".exe");
+                if (!File.Exists(target)) File.Move(installer, target);
+                return "manual_required";
+            }
+            if (entries.Count == 0) return "no_entry";
+            if (installed is not null)
+            {
+                if (!entries.Any(p => Path.GetFileName(p).Equals(Path.GetFileName(installed), StringComparison.OrdinalIgnoreCase)
+                    && ScriptPackageService.IsWindowsExecutable(p))) return "incompatible_package";
+                ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installed, stage, token);
+                return "updated";
+            }
+            var runnable = entries.Any(p => ScriptSetup.EntryType(p) == "executable" && ScriptPackageService.IsWindowsExecutable(p)
+                && !(project.Id == OneDragonInstallation.ProjectId && Path.GetFileName(p).Equals(
+                    OneDragonInstallation.SourceLauncher, StringComparison.OrdinalIgnoreCase)));
+            if (!runnable)
+            {
+                var inbox = Path.Combine(root, "Installers");
+                if (!ScriptSetup.LocalPath(inbox)) return "invalid_directory";
+                Directory.CreateDirectory(inbox);
+                var target = Path.Combine(inbox, InstallerKey(project, package));
+                if (!Directory.Exists(target)) Directory.Move(extracted, target);
+                return "manual_required";
+            }
+            Directory.Move(extracted, folder);
+            return "installed";
+        }
+        catch (ScriptPackageService.UpdateRollbackException) { keep = true; throw; }
+        finally
+        {
+            if (!keep && Directory.Exists(stage))
+            {
+                try { Directory.Delete(stage, recursive: true); }
+                catch (IOException) { /* Leave only this operation's staging files for manual cleanup. */ }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+}

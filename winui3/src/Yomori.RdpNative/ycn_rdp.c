@@ -905,7 +905,9 @@ static BOOL ycn_end_paint(rdpContext* context)
 
 	if (!s || !s->instance || !s->instance->context || !s->instance->context->gdi)
 		return orig_ok;
-	if (s->use_gfx == 2 && ycn_direct_skip_decode(s))
+	/* direct_gpu never consumes an RDP snapshot, even before the WGC first frame.
+	 * Keep the original EndPaint above for protocol bookkeeping, not a BGRA mirror. */
+	if (s->use_gfx == 2)
 		return orig_ok;
 
 	gdi = s->instance->context->gdi;
@@ -4626,6 +4628,11 @@ YCN_API int ycn_rdp_connect_ex2(const ycn_rdp_params* params, const ycn_rdp_call
 		set_global_error("unknown graphics option: 0x%08X", (unsigned)gfx_options);
 		return YCN_ERR_INVALID_ARG;
 	}
+	if (params && params->use_gfx == 2 && (gfx_options & YCN_GFX_OPTION_AVC444_DIRECT))
+	{
+		set_global_error("direct_gpu cannot present RDP graphics");
+		return YCN_ERR_INVALID_ARG;
+	}
 	return ycn_connect_impl(params, callbacks, user, decode_policy, gfx_options);
 }
 
@@ -5144,7 +5151,7 @@ YCN_API int ycn_rdp_grab_frame(int session, uint32_t* out_width, uint32_t* out_h
 		LeaveCriticalSection(&g_lock);
 		return YCN_ERR_SESSION_NOT_FOUND;
 	}
-	if (InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
+	if (s->use_gfx != 2 && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
 	    s->frame_valid && s->frame_snapshot_complete && s->frame)
 	{
 		*out_width = s->frame_width;
@@ -5175,7 +5182,7 @@ YCN_API int ycn_rdp_copy_frame(int session, uint8_t* dst, uint32_t dst_size,
 	 * 因此绝不会读到拷贝到一半的帧（撕裂安全）。 */
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
-	if (s && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
+	if (s && s->use_gfx != 2 && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
 	    s->frame_valid && s->frame_snapshot_complete &&
 	    s->frame && s->frame_height > 0)
 	{
@@ -5219,7 +5226,7 @@ YCN_API int ycn_rdp_copy_frame_strided(int session, uint8_t* dst, uint32_t dst_s
 	/* 与 end_paint 的整帧写入互斥；尺寸、stride 与容量都在同一次锁内校验。 */
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
-	if (s && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
+	if (s && s->use_gfx != 2 && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
 	    s->frame_valid && s->frame_snapshot_complete &&
 	    s->frame && s->frame_width > 0 && s->frame_height > 0)
 	{

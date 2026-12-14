@@ -90,7 +90,28 @@ public sealed class ConfigManager
         },
     };
 
-    public void Save(AppConfig config)
+    // 只在安装器取得明确授权后调用。绝不 Load：损坏的旧文件也不能在这里修复或替换。
+    internal bool TryInstallMcpDefaults()
+    {
+        if (Path.Exists(ConfigPath) || Path.Exists(Path.ChangeExtension(ConfigPath, ".broken.json"))
+            || Path.Exists(ConfigPath + ".tmp")) return false;
+        var config = CreateDefaultConfig();
+        config.McpEnabled = true;
+        config.McpAllowControl = true;
+        try
+        {
+            WriteConfig(config, overwrite: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    public void Save(AppConfig config) => WriteConfig(config, overwrite: true);
+
+    private void WriteConfig(AppConfig config, bool overwrite)
     {
         var directory = Path.GetDirectoryName(ConfigPath);
         if (!string.IsNullOrEmpty(directory))
@@ -116,12 +137,12 @@ public sealed class ConfigManager
         // 只能走 .broken.json 兜底并重置成默认配置，等于把用户的全部任务丢掉。
         // File.Move(overwrite) 在 Windows 上是 MoveFileEx(REPLACE_EXISTING)，替换是原子的：
         // 要么还是旧文件，要么就是完整的新文件。
-        var temp = ConfigPath + ".tmp";
+        var temp = overwrite ? ConfigPath + ".tmp" : $"{ConfigPath}.{Guid.NewGuid():N}.tmp";
 
         try
         {
             File.WriteAllText(temp, json, new UTF8Encoding(false));
-            File.Move(temp, ConfigPath, overwrite: true);
+            File.Move(temp, ConfigPath, overwrite);
         }
         catch
         {

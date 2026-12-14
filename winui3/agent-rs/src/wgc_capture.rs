@@ -12,6 +12,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[path = "wgc_window.rs"]
+mod window;
+pub(crate) use window::capture_window_bgra;
+#[path = "frame_export.rs"]
+pub(crate) mod export;
+
 const RO_INIT_MULTITHREADED: u32 = 1;
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
 
@@ -210,6 +216,7 @@ const _: () = assert!(std::mem::size_of::<DxgiAdapterDesc>() == 304);
 #[link(name = "runtimeobject")]
 unsafe extern "system" {
     fn RoInitialize(init_type: u32) -> i32;
+    fn RoUninitialize();
     fn RoGetActivationFactory(activatable_class_id: isize, iid: *const Guid, factory: *mut *mut c_void) -> i32;
     fn WindowsCreateStringReference(
         source_string: *const u16,
@@ -527,6 +534,7 @@ pub struct WgcCapturer {
     adapter_name: String,
     adapter_luid: i64,
     presentation_slots: Option<PresentationSlots>,
+    destination: export::Destination,
     shared_tex: *mut c_void,
     shared_mutex: *mut c_void,
     shared_w: u32,
@@ -538,9 +546,14 @@ pub struct WgcCapturer {
     last_gpu_h: u32,
     last_gpu_format: u32,
     has_last_gpu_frame: bool,
+    _apartment: Option<MonitorApartment>,
 }
 
-unsafe impl Send for WgcCapturer {}
+// RoUninitialize must balance each successful RoInitialize on this same thread.
+struct MonitorApartment;
+impl Drop for MonitorApartment {
+    fn drop(&mut self) { unsafe { RoUninitialize() }; }
+}
 
 unsafe fn query_adapter_info(dxgi_dev: *mut c_void) -> (String, i64) {
     let mut adapter: *mut c_void = std::ptr::null_mut();
@@ -596,8 +609,8 @@ fn open_adapter(luid: i64) -> Result<*mut c_void, String> {
         d4: [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
     };
     const ADAPTER: Guid = Guid {
-        d1: 0x2411e7e1, d2: 0x12ac, d3: 0x4ccf,
-        d4: [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+        d1: 0x29038f61, d2: 0x3839, d3: 0x4626, // IDXGIAdapter1
+        d4: [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
     };
     let mut factory = std::ptr::null_mut();
     let mut adapter = std::ptr::null_mut();
@@ -615,7 +628,27 @@ fn open_adapter(luid: i64) -> Result<*mut c_void, String> {
             return Err(format!("EnumAdapterByLuid({luid:016X}): 0x{:08X}", hr as u32));
         }
     }
+    #[repr(C)]
+    struct Desc1 { base: DxgiAdapterDesc, flags: u32 }
+    unsafe {
+        let mut desc: Desc1 = std::mem::zeroed();
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut Desc1) -> i32 =
+            std::mem::transmute(*com_vtbl(adapter).add(10)); // IDXGIAdapter1::GetDesc1
+        let hr = get_desc(adapter, &mut desc);
+        let id = desc.base.adapter_luid;
+        if hr < 0 || desc.flags & 2 != 0 || luid == 0 ||
+            ((id.high_part as i64) << 32 | id.low_part as i64) != luid {
+            com_release(adapter);
+            return Err("无法核验指定硬件显卡".into());
+        }
+    }
     Ok(adapter)
+}
+
+pub(crate) fn verify_hardware_adapter(luid: i64) -> Result<(), String> {
+    let adapter = open_adapter(luid)?;
+    unsafe { com_release(adapter) };
+    Ok(())
 }
 
 impl WgcCapturer {
@@ -624,13 +657,28 @@ impl WgcCapturer {
         if hr_ro < 0 && hr_ro != RPC_E_CHANGED_MODE {
             return Err(format!("RoInitialize 失败：0x{:08X}", hr_ro as u32));
         }
+        let apartment = (hr_ro >= 0).then(|| MonitorApartment);
 
         let hmon = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         if hmon == 0 {
             return Err("MonitorFromPoint 未找到主显示器".to_string());
         }
+        let mut capture = Self::new_for_target(wake, preferred_luid, hmon, None)?;
+        capture._apartment = apartment;
+        Ok(capture)
+    }
 
-        // 创建带 BGRA_SUPPORT 的 D3D11 设备（优先硬件，失败退 WARP）。
+    fn new_for_target(
+        wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>, target: isize,
+        window_size: Option<SizeInt32>,
+    ) -> Result<Self, String> {
+        Self::create_target(wake, preferred_luid, target, window_size, false)
+    }
+
+    fn create_target(wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>, target: isize,
+        window_size: Option<SizeInt32>, legacy_software: bool) -> Result<Self, String> {
+
+        // Only legacy, unpinned window capture may use software rendering.
         let mut device: *mut c_void = std::ptr::null_mut();
         let mut context: *mut c_void = std::ptr::null_mut();
         let mut fl: u32 = 0;
@@ -653,7 +701,7 @@ impl WgcCapturer {
             )
         };
         unsafe { com_release(adapter) };
-        if preferred_luid.is_none() && (hr_d3d < 0 || device.is_null() || context.is_null()) {
+        if legacy_software && window_size.is_some() && preferred_luid.is_none() && (hr_d3d < 0 || device.is_null() || context.is_null()) {
             hr_d3d = unsafe {
                 D3D11CreateDevice(
                     std::ptr::null_mut(),
@@ -711,7 +759,7 @@ impl WgcCapturer {
             }
         };
 
-        // 1. 创建主显示器 GraphicsCaptureItem
+        // 同一帧池实现可绑定显示器或 HWND，两条路径不互相回退。
         let item_factory = match get_activation_factory(
             "Windows.Graphics.Capture.GraphicsCaptureItem",
             &IID_IGRAPHICS_CAPTURE_ITEM_INTEROP,
@@ -729,9 +777,10 @@ impl WgcCapturer {
 
         let mut item: *mut c_void = std::ptr::null_mut();
         let hr_item = unsafe {
-            let create_for_mon: unsafe extern "system" fn(*mut c_void, isize, *const Guid, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*com_vtbl(item_factory).add(4));
-            create_for_mon(item_factory, hmon, &IID_IGRAPHICS_CAPTURE_ITEM, &mut item)
+            let slot = if window_size.is_some() { 3 } else { 4 }; // CreateForWindow / CreateForMonitor
+            let create: unsafe extern "system" fn(*mut c_void, isize, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*com_vtbl(item_factory).add(slot));
+            create(item_factory, target, &IID_IGRAPHICS_CAPTURE_ITEM, &mut item)
         };
         unsafe { com_release(item_factory) };
         if hr_item < 0 || item.is_null() {
@@ -740,7 +789,7 @@ impl WgcCapturer {
                 com_release(context);
                 com_release(device);
             }
-            return Err(format!("CreateForMonitor 失败：0x{:08X}", hr_item as u32));
+            return Err(format!("创建 WGC 采集对象失败：0x{:08X}", hr_item as u32));
         }
 
         let mut size = SizeInt32::default();
@@ -749,7 +798,7 @@ impl WgcCapturer {
                 std::mem::transmute(*com_vtbl(item).add(7));
             get_size(item, &mut size)
         };
-        if hr_sz < 0 || size.width <= 0 || size.height <= 0 {
+        if hr_sz < 0 || size.width <= 0 || size.height <= 0 || window_size.is_some_and(|expected| expected != size) {
             unsafe {
                 com_release(item);
                 com_release(winrt_device);
@@ -829,7 +878,7 @@ impl WgcCapturer {
             return Err(format!("add_FrameArrived 失败：0x{:08X}", hr_add as u32));
         }
 
-        // 4. 创建并启动 CaptureSession（尽力关闭黄色边框、开启光标采集）
+        // 4. 启动 CaptureSession；保留窗口捕获指示，仅显示器路径尝试关闭边框。
         let mut session: *mut c_void = std::ptr::null_mut();
         let hr_sess = unsafe {
             let create_sess: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32 =
@@ -852,16 +901,18 @@ impl WgcCapturer {
         }
 
         unsafe {
-            if let Ok(sess3) = com_qi(session, &IID_IGRAPHICS_CAPTURE_SESSION3) {
-                let put_border: unsafe extern "system" fn(*mut c_void, u8) -> i32 =
-                    std::mem::transmute(*com_vtbl(sess3).add(7));
-                let _ = put_border(sess3, 0);
-                com_release(sess3);
+            if window_size.is_none() {
+                if let Ok(sess3) = com_qi(session, &IID_IGRAPHICS_CAPTURE_SESSION3) {
+                    let put_border: unsafe extern "system" fn(*mut c_void, u8) -> i32 =
+                        std::mem::transmute(*com_vtbl(sess3).add(7));
+                    let _ = put_border(sess3, 0);
+                    com_release(sess3);
+                }
             }
             if let Ok(sess2) = com_qi(session, &IID_IGRAPHICS_CAPTURE_SESSION2) {
                 let put_cursor: unsafe extern "system" fn(*mut c_void, u8) -> i32 =
                     std::mem::transmute(*com_vtbl(sess2).add(7));
-                let _ = put_cursor(sess2, 1);
+                let _ = put_cursor(sess2, u8::from(window_size.is_none()));
                 com_release(sess2);
             }
         }
@@ -888,7 +939,8 @@ impl WgcCapturer {
         }
 
         Ok(Self {
-            hmon,
+            _apartment: None,
+            hmon: if window_size.is_none() { target } else { 0 },
             device,
             context,
             winrt_device,
@@ -901,6 +953,7 @@ impl WgcCapturer {
             adapter_name,
             adapter_luid,
             presentation_slots: None,
+            destination: export::Destination::default(),
             shared_tex: std::ptr::null_mut(),
             shared_mutex: std::ptr::null_mut(),
             shared_w: 0,
@@ -932,6 +985,7 @@ impl WgcCapturer {
     }
 
     pub fn detach_shared_texture(&mut self) {
+        self.destination = export::Destination::default();
         self.presentation_slots = None;
         unsafe {
             com_release(self.shared_mutex);
@@ -1117,10 +1171,7 @@ impl WgcCapturer {
 
     /// 纯共享显存模式专用（Direct GPU）：排空 WGC 帧池并直接 GPU→GPU 拷贝进跨会话共享纹理，
     /// 绝不创建或映射 CPU staging 纹理。
-    pub(crate) fn capture_latest_to_shared_gpu(
-        &mut self,
-        frame_pool: &mut FramePoolResults,
-    ) -> Result<WgcCaptureStatus, String> {
+    pub(crate) fn capture_latest_to_shared_gpu(&mut self, export: &mut Option<export::Export>, preview: bool, frame_pool: &mut FramePoolResults) -> Result<WgcCaptureStatus, String> {
         if !self.is_gpu_shared_attached() {
             return Err("跨会话共享显存纹理尚未挂载".to_string());
         }
@@ -1219,6 +1270,21 @@ impl WgcCapturer {
                 ));
             }
 
+            if let Some(request) = export.as_ref() {
+                let result = request.try_frame(self, latest_frame, tex);
+                if !matches!(result, Ok(None)) {
+                    if let Some(request) = export.take() {
+                        let failed = result.is_err();
+                        let sent = request.done.try_send(result.and_then(|stamp| stamp.ok_or_else(|| "无新帧".into())));
+                        if failed || sent.is_err() { self.destination = export::Destination::default(); }
+                    }
+                }
+            }
+            if !preview {
+                unsafe { com_release(tex) };
+                skipped_busy = true;
+                return Ok(0);
+            }
             if self.presentation_slots.is_some() {
                 let cache = if self.ensure_last_gpu_tex(&desc) { self.last_gpu_tex } else { std::ptr::null_mut() };
                 let result = self.presentation_slots.as_mut().unwrap().publish(self.context, tex, cache);
@@ -1344,5 +1410,26 @@ mod tests {
 
             com_release(ptr);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a local hardware D3D11 adapter, no capture or input"]
+fn hardware_adapter_roundtrip() {
+    unsafe {
+        let mut device = std::ptr::null_mut();
+        let mut context = std::ptr::null_mut();
+        let mut level = 0;
+        assert!(D3D11CreateDevice(std::ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE, 0,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, std::ptr::null(), 0, D3D11_SDK_VERSION,
+            &mut device, &mut level, &mut context) >= 0);
+        let dxgi = com_qi(device, &IID_IDXGIDEVICE).unwrap();
+        let (_, luid) = query_adapter_info(dxgi);
+        com_release(dxgi);
+        com_release(context);
+        com_release(device);
+        assert_ne!(luid, 0);
+        verify_hardware_adapter(luid).unwrap();
+        assert!(verify_hardware_adapter(0).is_err());
     }
 }

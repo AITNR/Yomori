@@ -522,15 +522,7 @@ public sealed partial class TasksPage
         _suppressExternalLogEvents = true;
         try
         {
-            task.ScriptPath = path;
-            if (primary is not null)
-            {
-                LaunchPresetResolver.Apply(primary, task, applyRecommended: true, log, library.Rev);
-            }
-            else if (oldPath.Length == 0 || task.ExternalLogPresetId.Length > 0)
-            {
-                LaunchPresetResolver.ApplyLog(task, log, library.Rev, clearMissingDirectory: true);
-            }
+            ScriptSetup.Bind(task, path, primary, log, library.Rev);
         }
         finally
         {
@@ -556,6 +548,12 @@ public sealed partial class TasksPage
         if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task, library) is not { } project
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
+        using var packageLease = ScriptTransferGate.TryEnter();
+        if (packageLease is null)
+        {
+            await DialogHelper.ShowMessageAsync("脚本传输中", "请等待当前下载或更新完成。");
+            return;
+        }
         var update = task.HasScriptPath;
         var tryMirror = VM.Config.PreferMirrorChyanForScripts && project.MirrorChyanRid.Length > 0;
         var remote = ScriptRunsOnRemoteHost(task);
@@ -972,8 +970,6 @@ public sealed partial class TasksPage
     {
         var viaMirror = expectedSha256 is not null;
         ReportScriptTransfer(viaMirror ? "正在通过 Mirror 酱下载…" : $"正在从上游下载 {package.Name}…");
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(transfer.Token);
-        if (viaMirror) budget.CancelAfter(TimeSpan.FromMinutes(30));
         var progressClock = Stopwatch.StartNew();
         long lastProgressTick = -250;
         var isDownloading = true;
@@ -991,8 +987,7 @@ public sealed partial class TasksPage
             });
         });
 
-        var result = await UpdateService.DownloadAsync(package.Url, path, network, progress, budget.Token,
-            timeout: TimeSpan.FromMinutes(60), expectedSha256: expectedSha256);
+        var result = await ScriptPackageTransfer.DownloadAsync(package, path, network, expectedSha256, progress, transfer.Token);
         isDownloading = false;
         return result;
     }

@@ -1,0 +1,138 @@
+use super::*;
+impl WindowFrames {
+    pub(crate) fn sync_window_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.selection = Default::default();
+            self.pick = None;
+            self.sources.clear();
+            self.epoch = epoch;
+        }
+    }
+    pub(crate) fn gpu_v2(
+        &mut self,
+        c: &desktop::CallParams,
+        exe: &str,
+        epoch: u64,
+        leased: bool,
+        owns: bool,
+        current: impl FnOnce(i64) -> bool,
+    ) -> Result<Frame, String> {
+        let _dpi = PhysicalPixels::enter()?;
+        let began = Instant::now();
+        let info = c.op == "gpu_v2_info";
+        let index =
+            if info {
+                let observe = match c.button.as_str() {
+                    "observe" => true,
+                    "control" => false,
+                    _ => return Err("WINDOW_ACCESS_INVALID".into()),
+                };
+                let luid = parse_adapter(&c.key)?;
+                wgc_capture::verify_hardware_adapter(luid)?;
+                let target = self.selection.select(exe, &c.text)?.refreshed(observe)?;
+                if let Some(i) = self.sources.iter().position(|g| {
+                    g.target == target && g.observe == observe && g.pinned == Some(luid)
+                }) {
+                    i
+                } else {
+                    self.expire_capture();
+                    if self.sources.len() >= 8 {
+                        return Err("WINDOW_SOURCE_LIMIT".into());
+                    }
+                    self.sources.push(GpuWindow {
+                        target,
+                        observe,
+                        pinned: Some(luid),
+                        token: secret::base64_encode(&secret::random_bytes(24)),
+                        source: None,
+                        pending: None,
+                        last_use: began,
+                    });
+                    self.sources.len() - 1
+                }
+            } else {
+                self.sources
+                    .iter()
+                    .position(|g| g.token == c.key && g.target.exe.eq_ignore_ascii_case(exe))
+                    .ok_or("WINDOW_SOURCE_CHANGED")?
+            };
+        let g = &mut self.sources[index];
+        g.last_use = began;
+        let luid = g.pinned.ok_or("WINDOW_ADAPTER_UNKNOWN")?;
+        let (w, h, crop) = g.target.window.geometry()?;
+        let (width, height) = (crop[2] as i32, crop[3] as i32);
+        let mut binding = Some(g.token.clone());
+        let (frame_seq, captured_at_ms, data) = if info {
+            (0, desktop::now_ms(), luid.to_string())
+        } else {
+            let png = c.op == "gpu_v2_png";
+            let owner = if png { "" } else { c.text.as_str() };
+            if (width, height) != (c.width, c.height)
+                || !valid_slot(&c.text)
+                || (!c.button.is_empty() && (!png || !owns || g.observe))
+            {
+                return Err("WINDOW_REQUEST_INVALID".into());
+            }
+            if !g.observe
+                && leased
+                && (owner != self.input_source
+                    || (png && !owns)
+                    || self
+                        .latest_input
+                        .as_ref()
+                        .is_none_or(|(b, _)| *b != g.target))
+            {
+                return Err("WINDOW_LEASE_CHANGED".into());
+            }
+            let now = g.target.refreshed(g.observe)?;
+            if now != g.target && (!g.observe || now.window.geometry()? != (w, h, crop)) {
+                return Err("WINDOW_LAYOUT_CHANGED".into());
+            }
+            g.target = now;
+            g.pending = None;
+            let after = wgc_capture::export::ticks()?;
+            if g.source.is_none() {
+                g.source = Some(WindowSource::new(g.target.window.hwnd, w, h, luid)?)
+            }
+            let source = g.source.as_mut().ok_or("WINDOW_SOURCE_CHANGED")?;
+            let stamp = source.next(after, crop, &c.text, !png, None, || {
+                g.target.verify_mode(g.observe)
+            });
+            if stamp.is_err() {
+                g.source = None;
+            }
+            let (ticks, time) = stamp?.for_delivery(current)?;
+            if began.elapsed() >= Duration::from_secs(5) {
+                return Err("WINDOW_FRAME_EXPIRED".into());
+            }
+            if !g.observe {
+                g.pending = Some(Pending {
+                    name: c.text.clone(),
+                    lease: c.button.clone(),
+                    owner: owner.into(),
+                    epoch,
+                    began,
+                    ticks,
+                    time,
+                    luid,
+                });
+                binding = None;
+            }
+            (ticks, time, ticks.to_string())
+        };
+        Ok(Frame::McpReply {
+            id: c.id.clone(),
+            ok: true,
+            error: String::new(),
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+            frame_seq,
+            captured_at_ms,
+            data,
+            window_binding: binding,
+            frame_timing_us: None,
+        })
+    }
+}

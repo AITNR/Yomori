@@ -141,7 +141,7 @@ Type: filesandordirs; Name: "{app}\agent"
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。
 ; UU 修复载荷单列，按内容决定是否更新；同时显式排除用户运行期文件（config.json / init-wizard.json / logs / runtime_stats），
 ; 避免本地曾试跑 dist\app\Yomori.exe 后打包进安装包、覆盖用户既有配置。
-Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll,\config.json,\init-wizard.json,\logs\*,\runtime_stats\*"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "\uu_session_fix.dll,\config.json,\config.broken.json,\config.json*.tmp,\init-wizard.json,\logs\*,\runtime_stats\*"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 ; GUI 操作录制 / 回放脚本（2026-12-01）：装到公共目录，代理在目标会话里以脚本任务
 ; 调用它们。录的是控件身份（ControlType + Name + AutomationId + 同名序号）而不是
@@ -218,6 +218,65 @@ Type: files; Name: "{app}\uu_session_fix.dll"
 Type: files; Name: "{app}\uu_session_fix.dll.new"
 
 [Code]
+const
+  InstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}_is1';
+var
+  AiPage: TInputOptionWizardPage;
+  InstallMcp, McpNotSaved: Boolean;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if WizardSilent and McpNotSaved then Result := 21;
+end;
+
+function FreshInstall: Boolean;
+var
+  Root: String;
+begin
+  Root := AddBackslash(WizardDirValue);
+  Result := not (RegKeyExists(HKLM64, InstallKey) or RegKeyExists(HKCU64, InstallKey) or
+    RegKeyExists(HKLM32, InstallKey) or RegKeyExists(HKCU32, InstallKey) or
+    FileExists(Root + 'Yomori.exe') or FileExists(Root + 'config.json') or
+    FileExists(Root + 'config.broken.json') or FileExists(Root + 'config.json.tmp') or
+    FileExists(Root + 'init-wizard.json') or DirExists(Root + 'runtime_stats'));
+end;
+
+// 不使用任务列表：/TASKS、/LOADINF 和上次安装记录均不能替用户勾选。
+procedure InitializeWizard();
+begin
+  AiPage := CreateInputOptionPage(wpSelectTasks, '本机 AI 助手（可选）',
+    '不勾选也能正常使用 Yomori。',
+    '勾选后，启动主控时将开启本机 MCP 并允许控制。其他本机应用也可能查看画面、发送输入和管理任务。可在「设置 → 开发者」关闭。', False, False);
+  AiPage.Add('允许本机 AI 助手协助配置 Yomori');
+  AiPage.Values[0] := False;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if PageID = AiPage.ID then Result := not FreshInstall;
+end;
+
+procedure ApplyInstallMcp();
+var
+  Code: Integer;
+begin
+  if not InstallMcp then Exit;
+  McpNotSaved := True;
+  if Exec(ExpandConstant('{app}\{#MyAppExe}'), '--install-mcp-defaults',
+          ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+  begin
+    McpNotSaved := False;
+    Log('已保存新装 MCP 授权；主控启动后按设置和环境变量生效。');
+  end
+  else begin
+    Log('未能写入新装 MCP 授权，请在「设置 → 开发者」核对。');
+    if not WizardSilent then
+      MsgBox('未能保存 MCP 授权。请启动 Yomori，在「设置 → 开发者」核对。', mbInformation, MB_OK);
+  end;
+end;
+
 // 兜底：万一谁用「没打补丁的编译器模板」编出这个安装包（外层清单还是 asInvoker），
 // 至少别让它静默地以普通用户身份往 Program Files 里写 —— 那样会装一半失败，报错还看不懂。
 // ⚠️ [Code] 是 Pascal Script：注释只能写 // 或 { }，不能用分号（分号是语句分隔符）。
@@ -361,6 +420,16 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   LegacyDir: String;
 begin
+  // 在落盘前识别升级；文件落盘后卸载键和主程序都会存在。
+  if CurStep = ssInstall then
+  begin
+    if WizardSilent then
+      InstallMcp := ExpandConstant('{param:ALLOWAIMCP|0}') = '1'
+    else
+      InstallMcp := AiPage.Values[0];
+    McpNotSaved := InstallMcp and not FreshInstall;
+    if McpNotSaved then InstallMcp := False;
+  end;
   if CurStep = ssPostInstall then
   begin
     LegacyDir := ExpandConstant('{pf}\{#LegacyDirName}');
@@ -375,6 +444,7 @@ begin
     // 主程序与载荷落盘后立即部署，先于可选的「安装完成后启动」。
     DeploySessionAgent();
     InstallUuFixPayload();
+    ApplyInstallMcp();
   end;
 end;
 

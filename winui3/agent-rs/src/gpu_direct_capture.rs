@@ -170,6 +170,10 @@ fn is_default_input_desktop(desktop: &Result<String, DesktopProbeError>) -> bool
     matches!(desktop, Ok(name) if name.eq_ignore_ascii_case("Default"))
 }
 
+pub(crate) fn interactive_desktop() -> bool {
+    is_default_input_desktop(&query_input_desktop_name()) && lock_or_logon_foreground().is_none()
+}
+
 /// Windows 10/11 的锁屏 `LockApp.exe` 运行在 `WinSta0\Default` 而非 `Winlogon`；
 /// 检查前台窗口进程名以拦截锁屏/登录过渡态，避免 WGC 绑死到锁屏表面。
 fn lock_or_logon_foreground() -> Option<&'static str> {
@@ -664,6 +668,7 @@ struct ActiveGpuPublisher {
     desktop_state: Arc<Mutex<String>>,
     last_error: Arc<Mutex<String>>,
     rebind: Arc<RebindChannel>,
+    exports: std::sync::mpsc::SyncSender<crate::wgc_capture::export::Export>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -671,6 +676,44 @@ static GPU_PUBLISHER: OnceLock<Mutex<Option<ActiveGpuPublisher>>> = OnceLock::ne
 
 fn publisher_slot() -> &'static Mutex<Option<ActiveGpuPublisher>> {
     GPU_PUBLISHER.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn publisher_running() -> bool {
+    publisher_slot().lock().map_or(true, |slot| slot.is_some())
+}
+
+pub(crate) fn active_adapter() -> Result<i64, String> {
+    let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
+    let p = guard.as_ref().ok_or("显存发布器尚未启动")?;
+    let luid = p.adapter_luid.load(Ordering::Acquire) as i64;
+    if luid == 0 || p.stop.load(Ordering::Acquire) || p.fatal_error.load(Ordering::Acquire)
+        || !p.gpu_shared_active.load(Ordering::Acquire) || !interactive_desktop() {
+        return Err("显存直传未就绪或桌面已切换".into());
+    }
+    Ok(luid)
+}
+
+pub(crate) fn export_frame(name: String, width: u32, height: u32, persistent: bool,
+    mut timing: Option<&mut crate::wgc_capture::export::CaptureTimes>) -> Result<crate::wgc_capture::export::Stamp, String> {
+    use crate::wgc_capture::export::{measured, ticks, Export};
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    {
+        let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
+        let p = guard.as_ref().ok_or("显存发布器已关闭")?;
+        p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, deadline, done })
+            .map_err(|_| "显存取帧忙或已关闭")?;
+        if let Ok(mut seq) = p.wake.0.lock() {
+            *seq = seq.wrapping_add(1);
+            p.wake.1.notify_all();
+        };
+    }
+    // The private slot is not delivered to a reader until this RPC succeeds.
+    // The monitor producer exports before sending the candidate; this wait includes its copy.
+    let candidate = measured(timing.as_deref_mut().map(|t| &mut t.wait), ||
+        result.recv_timeout(deadline.saturating_duration_since(Instant::now())))
+        .map_err(|_| "等待新桌面显存帧超时或连接已断开")??;
+    measured(timing.map(|t| &mut t.clock), || candidate.finish(deadline))
 }
 
 pub fn notify_input_activity() {
@@ -751,6 +794,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
     let last_error = Arc::new(Mutex::new(String::new()));
     let shared_tex_name = Arc::new(Mutex::new(initial_tex_name.clone()));
     let rebind = Arc::new(RebindChannel::default());
+    let (exports, requests) = std::sync::mpsc::sync_channel::<crate::wgc_capture::export::Export>(1);
 
     let stop_bg = Arc::clone(&stop);
     let wake_bg = Arc::clone(&wake);
@@ -784,9 +828,12 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
         let mut last_hb = Instant::now();
         let mut seen_wake_gen: u64 = 0;
         let mut current_tex_name = initial_tex_name;
+        let mut export: Option<crate::wgc_capture::export::Export> = None;
 
         while !stop_bg.load(Ordering::Relaxed) {
             let loop_start = Instant::now();
+            // This also runs when no viewer is visible, before any pause/continue.
+            if let Some(capturer) = wgc.as_mut() { capturer.expire_export(loop_start); }
 
             // 1. 优先响应主控下发的换绑纹理 / 重建 WGC 命令。
             let request = rebind_bg.pending.lock().ok().and_then(|mut pending| pending.take());
@@ -967,7 +1014,12 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             // 3. 后台无可见预览视图时进入零拷贝休眠（CPU/GPU 占用归零，仅维持心跳）。
             let (managed, preview_active, fps_cap) = ctrl.read_consumer_ctrl();
             let warmed_up = ctrl.published_seq() >= 2;
-            let should_pause = managed && !preview_active && warmed_up;
+            if export.is_none() { export = requests.try_recv().ok(); }
+            if export.as_ref().is_some_and(|r| Instant::now() >= r.deadline || wgc.is_none() || fatal_bg.load(Ordering::Acquire)) {
+                if let Some(r) = export.take() { let _ = r.done.try_send(Err("显存源失效或取帧超时".into())); }
+            }
+            let preview = !managed || preview_active || !warmed_up;
+            let should_pause = !preview && export.is_none();
             if should_pause {
                 if !is_paused_bg.swap(true, Ordering::Relaxed) {
                     let base = if gpu_shared_bg.load(Ordering::Relaxed) {
@@ -1016,7 +1068,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             if let Some(capturer) = wgc.as_mut() {
                 if capturer.is_gpu_shared_attached() {
                     let mut frame_pool = FramePoolResults::default();
-                    let result = capturer.capture_latest_to_shared_gpu(&mut frame_pool);
+                    let result = capturer.capture_latest_to_shared_gpu(&mut export, preview, &mut frame_pool);
                     diagnostics.frame_pool_results(frame_pool);
                     match result {
                         Ok(WgcCaptureStatus::FramePublished(_)) => {
@@ -1089,6 +1141,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             desktop_state,
             last_error,
             rebind,
+            exports,
             worker: Some(worker),
         });
     }

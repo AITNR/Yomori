@@ -387,6 +387,7 @@ namespace Yomori.Services
         {
             width = height = stride = 0;
             pixels = Array.Empty<byte>();
+            if (DirectBridge is not null) return false; // Do not expose pre-takeover RDP pixels.
 
             // 第一步只问尺寸：拿不到就快速失败，也顺便决定缓冲大小
             var rc = RdpNativeInterop.ycn_rdp_grab_frame(_session, out var w, out var h, out var st, out _);

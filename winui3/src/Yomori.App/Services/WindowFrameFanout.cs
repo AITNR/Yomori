@@ -1,0 +1,115 @@
+using Buffer = Yomori.Services.ReadOnlyFrameBuffer;
+
+namespace Yomori.Services;
+
+// Internal scheduler for verified read-only window captures only. The owner holds
+// the global reservations and keeps the captured input alive until TickAsync exits.
+internal sealed class WindowFrameFanout : IDisposable
+{
+    internal sealed record Key(Buffer.Source Source, string UserSid, string Executable);
+    private readonly object _gate = new();
+    private readonly Key _key;
+    private readonly TimeProvider _time;
+    private readonly Dictionary<Buffer, Action<int, bool>> _readers = new();
+    private bool _closed, _capturing;
+    private long _last;
+
+    internal WindowFrameFanout(Key key, TimeProvider time)
+    {
+        if (string.IsNullOrWhiteSpace(key.UserSid) || string.IsNullOrWhiteSpace(key.Executable))
+            throw new ArgumentException("Incomplete window domain");
+        _key = key;
+        _time = time;
+    }
+
+    internal Buffer Join(Key verified, Action<int, bool> copy)
+    {
+        ArgumentNullException.ThrowIfNull(copy);
+        lock (_gate)
+        {
+            if (_closed || verified != _key || _readers.Count >= 8)
+                throw new InvalidOperationException("Window group unavailable");
+            var reader = new Buffer(verified.Source, _time);
+            _readers.Add(reader, copy);
+            return reader;
+        }
+    }
+
+    // Caller must await this before disposing that reader's output textures.
+    internal Task LeaveAsync(Buffer reader)
+    {
+        lock (_gate)
+        {
+            if (_readers.Remove(reader)) reader.Close();
+            else if (reader.Reason == null) throw new InvalidOperationException("Unknown reader");
+            return reader.Drained;
+        }
+    }
+
+    internal async Task<int> TickAsync(Func<CancellationToken, Task<Buffer.Frame>> capture,
+        Func<Key> current, CancellationToken token, Action<Action>? withInput = null)
+    {
+        KeyValuePair<Buffer, Action<int, bool>>[] cohort;
+        lock (_gate)
+        {
+            if (_closed || _capturing) throw new InvalidOperationException("Window group unavailable");
+            cohort = _readers.ToArray();
+            if (cohort.Length == 0) return 0;
+            _capturing = true;
+        }
+        Buffer.Source Verify()
+        {
+            token.ThrowIfCancellationRequested();
+            lock (_gate) ObjectDisposedException.ThrowIf(_closed, this);
+            if (current() != _key) throw new InvalidOperationException("Window domain changed");
+            return _key.Source;
+        }
+        try
+        {
+            Verify();
+            var frame = await capture(token).ConfigureAwait(false);
+            if (frame.Origin != Verify() || frame.Sequence <= _last)
+                throw new InvalidOperationException("Invalid window capture");
+            _last = frame.Sequence;
+            int published = 0;
+            void Publish()
+            {
+                foreach (var (reader, copy) in cohort)
+                {
+                    Verify();
+                    bool copyFailed = false;
+                    try
+                    {
+                        if (reader.Publish(frame, (index, reclaim) =>
+                        {
+                            try { copy(index, reclaim); }
+                            catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException)
+                            {
+                                copyFailed = true;
+                                throw;
+                            }
+                            return Verify();
+                        })) published++;
+                    }
+                    catch when (copyFailed) { Verify(); } // Publish marked this output as Transfer.
+                    // Only the resource owner awaits Drained. Never stall sibling readers here.
+                    if (reader.Reason != null) _ = LeaveAsync(reader);
+                }
+            }
+            if (withInput == null) Publish(); else withInput(Publish);
+            return published;
+        }
+        catch { Dispose(); throw; }
+        finally { lock (_gate) _capturing = false; }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _closed = true;
+            foreach (var reader in _readers.Keys) reader.Close();
+            _readers.Clear();
+        }
+    }
+}
