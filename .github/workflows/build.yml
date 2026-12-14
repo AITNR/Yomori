@@ -634,18 +634,14 @@ jobs:
           $iscc = Join-Path '${{ steps.inno.outputs.inno_dir }}' 'ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "找不到 ISCC.exe（Inno Setup 没装上？）：$iscc" }
 
-          # 改名后的硬性前提：装到 {pf}\Yomori，且不许被旧安装目录顶掉。
-          # UsePreviousAppDir 默认 yes，会把旧版登记过的 InstallLocation 盖在 DefaultDirName 上，
-          # 结果新版本（AppId 没变，走升级）又装回 {pf}\YukinoChan —— 目录名和产品名脱节，
-          # 卸载项 / 开始菜单 / 任务栏固定项全指向旧路径。整行精确匹配，防止被注释蒙过去。
+          # 由安装脚本选择升级目录，并单独处理改名前的默认目录。
           $issLines = Get-Content 'winui3/tools/installer.iss'
-          if ($issLines -notcontains 'DefaultDirName={pf}\Yomori') {
-            throw 'installer.iss 的 DefaultDirName 不是 {pf}\Yomori'
+          if ($issLines -notcontains 'DefaultDirName={code:GetDefaultInstallDir}') {
+            throw 'installer.iss 的 DefaultDirName 没有接入升级目录解析'
           }
           if ($issLines -notcontains 'UsePreviousAppDir=no') {
-            throw 'installer.iss 缺 UsePreviousAppDir=no —— 从旧版升级会被装回 YukinoChan'
+            throw 'installer.iss 缺 UsePreviousAppDir=no，Inno 会覆盖脚本选择的目录'
           }
-          Write-Host '✅ 安装目录：{pf}\Yomori（且不让旧安装目录覆盖）'
 
           # 安装时自动部署会话代理的唯一落地点就是这个脚本里的 Exec。只在 C# 里加了
           # --deploy-agent 分支、忘了改 iss，功能等于不存在 —— 而且两边都不会报错，
@@ -716,34 +712,81 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '安装包清单不是 requireAdministrator —— 模板补丁没生效' }
           Write-Host '✅ 安装包清单：requireAdministrator'
 
-      - name: 验证安装包不随附 GPU 日志模型并保留旧配置
+      - name: 验证自选目录覆盖升级、保留用户数据且安装包不随附 GPU 日志模型
         shell: pwsh
         timeout-minutes: 10
         run: |
           $setup = Join-Path $env:GITHUB_WORKSPACE 'dist/${{ steps.setup.outputs.setup_name }}'
-          $app = Join-Path $env:RUNNER_TEMP 'yomori-task-log-model-install'
+          $app = Join-Path $env:RUNNER_TEMP 'Yomori 自选安装目录'
           $model = Join-Path $app 'assets/task-log-model'
-          $config = Join-Path $app 'config.json'
+          $exe = Join-Path $app 'Yomori.exe'
+          $defaultExe = Join-Path $env:ProgramFiles 'Yomori/Yomori.exe'
+          $registry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}_is1'
 
-          function Install-AndVerify([string]$case) {
-            $log = Join-Path $env:RUNNER_TEMP "yomori-model-$case.log"
+          function Install-AndVerify([string]$case, [string]$explicitDir, [int]$expectedExitCode = 0) {
+            $log = Join-Path $env:RUNNER_TEMP "yomori-install-$case.log"
             $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/NOCLOSEAPPLICATIONS',
-                           "/DIR=`"$app`"", "/LOG=`"$log`"")
+                           "/LOG=`"$log`"")
+            if ($explicitDir) { $arguments += "/DIR=`"$explicitDir`"" }
             $result = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-            if ($result.ExitCode -ne 0) {
+            if ($result.ExitCode -ne $expectedExitCode) {
               Get-Content -LiteralPath $log -Tail 25 -ErrorAction SilentlyContinue
-              throw "安装验证 $case 失败（exit $($result.ExitCode)）"
+              throw "安装验证 $case 退出码 $($result.ExitCode)，预期 $expectedExitCode"
             }
+            if ($expectedExitCode -ne 0) {
+              if (-not (Select-String -LiteralPath $log -SimpleMatch 'install.directory blocked target=' -Quiet)) {
+                throw "安装验证 $case 缺少目录拦截日志"
+              }
+              return
+            }
+
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "install.directory final=`"$app`"" -Quiet)) {
+              throw "安装验证 $case 未选中自选目录 $app"
+            }
+            $registration = Get-ItemProperty -LiteralPath $registry
+            if ($registration.'Inno Setup: App Path'.TrimEnd('\') -ne $app -or
+                $registration.InstallLocation.TrimEnd('\') -ne $app) {
+              throw "安装验证 $case 的卸载项未登记自选目录 $app"
+            }
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
           }
 
-          Install-AndVerify 'fresh'
-          Set-Content -LiteralPath $config -Value '{"use_task_log_model":true}'
-          $configHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
-          Install-AndVerify 'overwrite'
-          if ((Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash -ne $configHash) {
-            throw '覆盖安装修改了用户配置'
+          if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
+          Install-AndVerify 'fresh' $app
+          $fixtures = @{
+            'config.json' = '{"use_task_log_model":true}'
+            'logs/upgrade-fixture.log' = '覆盖安装保留日志'
+            'runtime_stats/upgrade-fixture.json' = '{"sentinel":true}'
           }
+          $before = @{}
+          $before[$exe] = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          foreach ($fixture in $fixtures.GetEnumerator()) {
+            $path = Join-Path $app $fixture.Key
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
+            Set-Content -LiteralPath $path -Value $fixture.Value
+            $before[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          }
+
+          Install-AndVerify 'overwrite'
+
+          $missing = Join-Path $env:RUNNER_TEMP 'Yomori 未连接的安装目录'
+          $registration = Get-ItemProperty -LiteralPath $registry
+          try {
+            Set-ItemProperty -LiteralPath $registry -Name 'Inno Setup: App Path' -Value $missing
+            Set-ItemProperty -LiteralPath $registry -Name 'InstallLocation' -Value $missing
+            Install-AndVerify 'unavailable' -expectedExitCode 7
+          } finally {
+            Set-ItemProperty -LiteralPath $registry -Name 'Inno Setup: App Path' -Value $registration.'Inno Setup: App Path'
+            Set-ItemProperty -LiteralPath $registry -Name 'InstallLocation' -Value $registration.InstallLocation
+          }
+
+          foreach ($entry in $before.GetEnumerator()) {
+            if ((Get-FileHash -LiteralPath $entry.Key -Algorithm SHA256).Hash -ne $entry.Value) {
+              throw "覆盖安装修改了用户文件 $($entry.Key)"
+            }
+          }
+          if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4

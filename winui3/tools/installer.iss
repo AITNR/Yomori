@@ -63,9 +63,9 @@
 ; 仓库地址（产品已从 Anigame-script-manager 改名为 Yomori，旧名会 301 跳转 —— 这里写新名）
 #define MyAppURL "https://github.com/AITNR/Yomori"
 
-; 改名前（v2.1.1 及更早）的安装目录名。仅用于升级后收掉旧目录的空壳，
-; 不参与任何路径安装逻辑 —— 见 [Setup] 里 UsePreviousAppDir 的说明。
+; 改名前（v2.1.1 及更早）的默认安装目录和程序名。
 #define LegacyDirName "YukinoChan"
+#define LegacyAppExe "YukinoChan.exe"
 
 [Setup]
 AppId={{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}
@@ -78,18 +78,13 @@ AppSupportURL={#MyAppURL}/issues
 ; ⚠️ 别写 UpdatesInfoURL / AppUpdatesInfoURL —— 这指令在新版 Inno 才有，
 ;    runner 上装的版本（6.2.x）不认，编译直接 abort。
 
-; 公共目录（Program Files）—— 装这里必须管理员，下面显式要求
-DefaultDirName={pf}\Yomori
+; 首次安装默认用 Program Files，升级由目录解析函数选择原目录。
+DefaultDirName={code:GetDefaultInstallDir}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+DisableDirPage=no
 
-; ⚠️ 必须显式关掉：默认值 yes 会让 Inno 把**旧安装的 InstallLocation** 当作默认目录，
-;    直接盖掉上面的 DefaultDirName。改名前旧版装在 {pf}\YukinoChan，于是新版本
-;    （AppId 不变，走升级）不声不响又装回 YukinoChan —— 目录名与产品名就此脱节，
-;    卸载项、开始菜单、任务栏固定项全指向旧路径。
-;    关掉之后：升级仍会先静默卸载旧版（同 AppId 的标准升级流程），再把文件铺到 {pf}\Yomori。
-;    代价是用户当年手动改过的安装目录不再被沿用 —— 对这个产品可接受（路径规范、极少自定义）。
+; 由 GetDefaultInstallDir 复用已验证的目录，并处理改名前的默认安装路径。
 UsePreviousAppDir=no
 
 ; 装到 Program Files 就要管理员：不降权装到用户目录（那样数据与程序就分家了）
@@ -233,6 +228,8 @@ var
   InstallMcp, McpNotSaved: Boolean;
   MaintenanceFilename, MaintenanceLogPath: String;
   MaintenanceErrors: Integer;
+  SuggestedInstallDir, RegisteredInstallDir, InstallDirProblem: String;
+  HasExplicitInstallDir: Boolean;
 
 function AppendMaintenanceLine(const Path, Line: String): Boolean;
 var
@@ -354,6 +351,65 @@ begin
   if WizardSilent and McpNotSaved then Result := 21;
 end;
 
+function NormalizeInstallDir(const Path: String): String;
+var
+  Candidate, Drive: String;
+begin
+  Result := '';
+  Candidate := Trim(Path);
+  Drive := ExtractFileDrive(Candidate);
+  if (Drive = '') or (Copy(Candidate, Length(Drive) + 1, 1) <> '\') or
+     PathHasInvalidCharacters(Candidate, True) then
+    Exit;
+  Result := RemoveBackslashUnlessRoot(ExpandFileName(Candidate));
+end;
+
+procedure ResolveInstallDir();
+var
+  RecordedPath, Source, Root: String;
+begin
+  SuggestedInstallDir := ExpandConstant('{pf}\{#MyAppName}');
+  HasExplicitInstallDir := Trim(ExpandConstant('{param:DIR|}')) <> '';
+  if not RegKeyExists(HKLM64, InstallKey) then
+  begin
+    MaintenanceLog('install.directory', 'source=default suggested="' + SuggestedInstallDir + '"');
+    Exit;
+  end;
+
+  if not RegQueryStringValue(HKLM64, InstallKey, 'Inno Setup: App Path', RecordedPath) or
+     (Trim(RecordedPath) = '') then
+    RegQueryStringValue(HKLM64, InstallKey, 'InstallLocation', RecordedPath);
+
+  RegisteredInstallDir := NormalizeInstallDir(RecordedPath);
+  Root := AddBackslash(RegisteredInstallDir);
+  Source := 'registered';
+  if RegisteredInstallDir = '' then
+    InstallDirProblem := '安装记录中没有有效的原安装位置。'
+  else if not DirExists(RegisteredInstallDir) then
+    InstallDirProblem := '原安装目录无法访问。请确认原磁盘已连接。'
+  else if FileExists(Root + '{#MyAppExe}') then
+    SuggestedInstallDir := RegisteredInstallDir
+  else if FileExists(Root + '{#LegacyAppExe}') then
+  begin
+    if CompareText(RegisteredInstallDir, ExpandConstant('{pf}\{#LegacyDirName}')) = 0 then
+      Source := 'legacy-default'
+    else
+      SuggestedInstallDir := RegisteredInstallDir;
+  end
+  else
+    InstallDirProblem := '原安装目录中找不到已安装的 Yomori 程序。';
+
+  if InstallDirProblem <> '' then
+    Source := 'unavailable';
+  MaintenanceLog('install.directory', 'source=' + Source + ' recorded="' + RecordedPath +
+    '" suggested="' + SuggestedInstallDir + '" ' + InstallDirProblem);
+end;
+
+function GetDefaultInstallDir(Param: String): String;
+begin
+  Result := SuggestedInstallDir;
+end;
+
 function FreshInstall: Boolean;
 var
   Root: String;
@@ -368,7 +424,19 @@ end;
 
 // 不使用任务列表：/TASKS、/LOADINF 和上次安装记录均不能替用户勾选。
 procedure InitializeWizard();
+var
+  ExtraHeight: Integer;
 begin
+  if (InstallDirProblem <> '') and not WizardSilent then
+  begin
+    if not HasExplicitInstallDir then
+      WizardForm.DirEdit.Text := RegisteredInstallDir;
+    WizardForm.SelectDirBrowseLabel.Caption := InstallDirProblem + ' 请核对或选择安装目录。';
+    ExtraHeight := WizardForm.AdjustLabelHeight(WizardForm.SelectDirBrowseLabel);
+    WizardForm.DirEdit.Top := WizardForm.DirEdit.Top + ExtraHeight;
+    WizardForm.DirBrowseButton.Top := WizardForm.DirBrowseButton.Top + ExtraHeight;
+  end;
+
   AiPage := CreateInputOptionPage(wpSelectTasks, '本机 AI 助手（可选）',
     '不勾选也能正常使用 Yomori。',
     '勾选后，启动主控时将开启本机 MCP 并允许控制。其他本机应用也可能查看画面、发送输入和管理任务。可在「设置 → 开发者」关闭。', False, False);
@@ -379,7 +447,28 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
+  if PageID = wpSelectDir then
+    Result := (RegisteredInstallDir <> '') and (InstallDirProblem = '') and
+      (CompareText(WizardDirValue, SuggestedInstallDir) = 0);
   if PageID = AiPage.ID then Result := not FreshInstall;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Target: String;
+begin
+  Result := '';
+  Target := WizardDirValue;
+  if WizardSilent and (InstallDirProblem <> '') and not HasExplicitInstallDir then
+    Result := InstallDirProblem + ' 请在安装向导中确认目录，或使用 /DIR 明确指定目标目录。'
+  else if (RegisteredInstallDir <> '') and (CompareText(Target, RegisteredInstallDir) = 0) and
+          not DirExists(Target) then
+    Result := '原安装目录无法访问。请接回原磁盘后重试，或明确选择其他安装目录。';
+
+  if Result <> '' then
+    MaintenanceLog('install.directory', 'blocked target="' + Target + '" ' + Result)
+  else
+    MaintenanceLog('install.directory', 'final="' + Target + '"');
 end;
 
 procedure ApplyInstallMcp();
@@ -418,7 +507,9 @@ begin
     MsgBox('本安装程序需要管理员权限，才能把程序装到 Program Files。' + #13#10 + #13#10 +
            '请右键点击安装包，选择「以管理员身份运行」。', mbError, MB_OK);
     Result := False;
-  end;
+  end
+  else
+    ResolveInstallDir();
 end;
 
 // ── UU 远程修复载荷：内容没变就不碰 ─────────────────────────────────────
@@ -554,9 +645,6 @@ begin
   end;
 end;
 
-// 从旧版（装在 {pf}\YukinoChan）升级上来时，同 AppId 会让 Inno 先静默跑一遍旧卸载器，
-// 但卸载器只删它自己登记过的文件，目录本身会留下一个空壳。
-// 这里在文件全部铺完之后收掉它 —— RemoveDir 只删空目录，里面还有用户放的东西就不动。
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   // 在落盘前识别升级；文件落盘后卸载键和主程序都会存在。
@@ -571,6 +659,7 @@ begin
   end;
   if CurStep = ssPostInstall then
   begin
+    // 只收掉改名前默认目录的空壳。
     RemoveEmptyMaintenanceDirectory('install.legacy-directory', ExpandConstant('{pf}\{#LegacyDirName}'));
 
     // 主程序与载荷落盘后立即部署，先于可选的「安装完成后启动」。
