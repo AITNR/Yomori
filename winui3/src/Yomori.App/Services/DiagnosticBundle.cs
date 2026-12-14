@@ -1116,7 +1116,7 @@ internal static class DiagnosticBundle
                 case ("attempt", _): detail.Append("；尝试=").Append(value); break;
                 case ("repeated", _): detail.Append("；重复=").Append(value); break;
                 case ("win32", _): detail.Append("；Win32=").Append(value); break;
-                case (_, "next") when token is "continue" or "capture" or "rebuild_wgc" or "fatal" or "retry":
+                case (_, "next") when token is "continue" or "capture" or "rebuild_wgc" or "rebind" or "fatal" or "retry":
                     detail.Append("；处置=").Append(token); break;
                 case (_, "after") when DirectGpuStage(token) is { } previous:
                     detail.Append("；此前=").Append(previous); break;
@@ -1152,6 +1152,7 @@ internal static class DiagnosticBundle
         "rebind_adapter" => "适配器变更后重建捕获",
         "reset_wgc" => "请求重建 WGC 捕获",
         "capture_resumed" => "WGC 捕获已恢复",
+        "recovery_rebind" => "写入超时后已接收新共享纹理",
         "winrt_apartment_mode" => "WGC 线程沿用现有 WinRT 单元模式",
         "hardware_device_fallback" => "WGC 硬件设备创建失败，尝试 WARP",
         "get_adapter" => "WGC 查询 DXGI 适配器失败",

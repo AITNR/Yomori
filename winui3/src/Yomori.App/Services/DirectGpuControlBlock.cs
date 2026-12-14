@@ -19,6 +19,8 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
     public const uint FlagGpuSharedActive = 1u << 3;
     public const uint FlagProducerPaused = 1u << 4;
     public const uint FlagGpuFatalError = 1u << 5;
+    public const uint FlagGpuRecovering = 1u << 6;
+    public const uint FlagGpuRebindRequired = 1u << 7;
 
     private const uint ProducerFlagMask = 0x0000_FFFFu;
     private const uint CtrlManaged = 1u << 16;

@@ -1,9 +1,7 @@
 // -*- coding: utf-8 -*-
 // 纯跨会话共享显存直传桥接器（Direct GPU — 严格无静默回退）：
 //   - 仅走 Composition Swapchain 直呈路径（present:<luid>:<name>），不再静默降级旧 KeyedMutex 路径；
-//   - 任何前置失败（代理未上线超时、软渲染、创建直呈缓冲失败、代理启动/换绑失败、
-//     非黑帧超时、心跳超时、呈现异常）立即置为 Fatal 并通过 FatalError 透出给 RdpView 覆盖层，
-//     绝不静默回退到底层 RDP 帧渲染。
+//   - 已出画面的连接遇到 GPU 写入超时时尝试换绑。终止错误通过 FatalError 透出给 RdpView。
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
@@ -42,6 +40,7 @@ public sealed class DirectGpuBridge : IDisposable
     private const long WgcResetMinIntervalMs = 800;
     private const int MaxStaleWgcResets = 6;
     private const long HeartbeatStaleMs = 5000;
+    private const string RecoveryAgentVersion = "3.2.10";
 
     private readonly string _channelSlug;
     private readonly string _targetUser;
@@ -58,7 +57,8 @@ public sealed class DirectGpuBridge : IDisposable
     private DirectGpuControlBlock? _ctrl;
     private string? _targetUserSid;
     private WeakReference<RdpD3DRenderer>? _boundRenderer;
-    private int _gpuSharedGeneration;
+    private static long _nextGpuSharedGeneration;
+    private long _gpuSharedGeneration;
     private bool _agentStarted;
     private long _startupDeadline;
     private long _waitAgentSinceTick;
@@ -82,6 +82,10 @@ public sealed class DirectGpuBridge : IDisposable
     private bool _lastLoggedPaused;
     private int _lastLoggedFpsCap = -1;
     private DirectGpuReadiness? _readiness;
+    private DirectGpuRecovery? _recovery;
+    private Task<bool>? _legacyRecoveryProbe;
+    private bool _hasPresented;
+    private (AgentSessionServer Server, string Generation, string StartRequest)? _publisher;
     private int _disposed;
 
     public DirectGpuBridge(
@@ -117,7 +121,7 @@ public sealed class DirectGpuBridge : IDisposable
     {
         get
         {
-            lock (_gate) return _disposed == 0 && _ctrl is { ProducerOnline: true, IsGpuSharedActive: true }
+            lock (_gate) return _disposed == 0 && _recovery is null && _ctrl is { ProducerOnline: true, IsGpuSharedActive: true }
                 && !Volatile.Read(ref _fatal);
         }
     }
@@ -298,11 +302,9 @@ public sealed class DirectGpuBridge : IDisposable
         if (shouldLog)
         {
             FailureLog.Write("direct-gpu." + stage, fault, _client.DiagnosticChannelId);
-            try
-            {
-                renderer?.RestoreRdpSurface();
-                renderer?.ReleaseSharedTexture();
-            }
+            try { renderer?.RestoreRdpSurface(); }
+            catch (Exception ex) { FailureLog.Write("direct-gpu.fault-restore-surface", ex, _client.DiagnosticChannelId); }
+            try { renderer?.ReleaseSharedTexture(); }
             catch (Exception ex) { FailureLog.Write("direct-gpu.fault-cleanup", ex, _client.DiagnosticChannelId); }
             try { _log?.Invoke($"[direct-gpu] 致命错误（未静默回退 RDP 或旧显存路径）：{reason}"); }
             catch (Exception ex) { FailureLog.Write("direct-gpu.fault-log-callback", ex, _client.DiagnosticChannelId); }
@@ -333,7 +335,7 @@ public sealed class DirectGpuBridge : IDisposable
 
     /// <summary>
     /// 在 UI 线程确保当前 RdpD3DRenderer 已绑定到 Composition Swapchain 共享显存直呈并启动/换绑副会话推流。
-    /// 任何失败直接标记 Fatal 并在界面显式报错，绝不静默降级到旧路径或底层 RDP 画面。
+    /// 初始化、视图切换和写入超时恢复都在这里创建直呈缓冲。
     /// </summary>
     private void EnsureBoundOnUi(RdpD3DRenderer renderer)
     {
@@ -357,8 +359,12 @@ public sealed class DirectGpuBridge : IDisposable
 
         DirectGpuControlBlock? ctrl;
         bool needStart;
-        bool needRebind;
         string? sid;
+        AgentSessionServer server;
+        string generation;
+        DirectGpuRecovery? recovery;
+        long textureGeneration;
+        string publisherRequest;
         var now = Environment.TickCount64;
         lock (_gate)
         {
@@ -381,11 +387,9 @@ public sealed class DirectGpuBridge : IDisposable
             }
             if (_rpcInFlight) return;
 
-            var sameRenderer = _boundRenderer is not null
-                && _boundRenderer.TryGetTarget(out var prev)
-                && ReferenceEquals(prev, renderer)
-                && _boundWidth == renderer.RemoteWidth && _boundHeight == renderer.RemoteHeight;
-            if (_agentStarted && sameRenderer)
+            var sameRenderer = IsBoundRenderer(renderer);
+            recovery = _recovery;
+            if (_agentStarted && (recovery is null ? sameRenderer : !recovery.NeedsBind))
             {
                 return;
             }
@@ -394,7 +398,7 @@ public sealed class DirectGpuBridge : IDisposable
             // 若远端会话已建立超过 AgentWakeDelayMs 代理仍未连入（例如覆盖升级停掉旧代理或先登录后部署），
             // 主动通过已注册的计划任务拉起一次代理，避免用户被迫注销副会话或在白屏上干等 25 秒。
             var serverNow = _serverProvider();
-            if (serverNow is not { IsOnline: true, SupportsMcpDesktop: true })
+            if (serverNow is not { IsOnline: true, SupportsMcpDesktop: true } || serverNow.CurrentGeneration is not { } currentGeneration)
             {
                 if (!_waitingAgentLogged)
                 {
@@ -429,13 +433,19 @@ public sealed class DirectGpuBridge : IDisposable
                 }
                 return;
             }
+            if (recovery is not null && (!ReferenceEquals(serverNow, recovery.Origin.Server) ||
+                currentGeneration != recovery.Origin.Generation)) return;
 
             ctrl = EnsureControlBlockLocked();
             if (ctrl is null) return;
+            if (recovery is not null && !recovery.TryBegin(now, ctrl.PublishedSeq)) return;
+            recovery?.SetStage("创建共享纹理");
 
+            server = serverNow;
+            generation = currentGeneration;
+            publisherRequest = _publisher?.StartRequest ?? string.Empty;
             sid = _targetUserSid;
             needStart = !_agentStarted;
-            needRebind = _agentStarted && !sameRenderer;
             _rpcInFlight = true;
             _readiness?.Cancel();
             _readiness = null;
@@ -443,16 +453,17 @@ public sealed class DirectGpuBridge : IDisposable
             _boundWidth = renderer.RemoteWidth;
             _boundHeight = renderer.RemoteHeight;
             _warmupVerified = false;
+            _legacyRecoveryProbe = null;
+            textureGeneration = _gpuSharedGeneration = Interlocked.Increment(ref _nextGpuSharedGeneration);
             _startupDeadline = now + StartupTimeoutMs;
-            _statusMessage = needRebind
-                ? "显存直传切换中：正在换绑共享显存直呈缓冲…"
-                : "显存直传初始化中：正在启动副会话 WGC 显存采集…";
+            _statusMessage = recovery is not null ? "显存直传恢复中：正在换绑共享纹理…"
+                : needStart ? "显存直传初始化中：正在启动副会话 WGC 显存采集…"
+                : "显存直传切换中：正在换绑共享显存直呈缓冲…";
         }
 
         SyncConsumerControl();
 
-        var gen = Interlocked.Increment(ref _gpuSharedGeneration);
-        var sharedName = $"{DirectGpuControlBlock.BuildGpuSharedName(_channelSlug, renderer.RemoteWidth, renderer.RemoteHeight, global: true)}_p{Environment.ProcessId}_g{gen}";
+        var sharedName = $"{DirectGpuControlBlock.BuildGpuSharedName(_channelSlug, renderer.RemoteWidth, renderer.RemoteHeight, global: true)}_p{Environment.ProcessId}_g{textureGeneration}";
         if (!DirectGpuPresentation.Enabled)
         {
             lock (_gate) { _rpcInFlight = false; }
@@ -462,7 +473,9 @@ public sealed class DirectGpuBridge : IDisposable
         if (!renderer.TryCreateDirectPresentation(sharedName, sid, out var presentationError))
         {
             lock (_gate) { _rpcInFlight = false; }
-            FailFatal(renderer, "presentation-create-failed", $"创建 Composition Swapchain 直呈缓冲失败：{presentationError ?? "未知错误"}（渲染端={renderer.AdapterName} luid=0x{renderer.AdapterLuid:X16}）");
+            var reason = $"创建 Composition Swapchain 直呈缓冲失败：{presentationError ?? "未知错误"}（渲染端={renderer.AdapterName} luid=0x{renderer.AdapterLuid:X16}）";
+            if (recovery is not null) FailRecovery(renderer, recovery, "创建共享纹理", reason);
+            else FailFatal(renderer, "presentation-create-failed", reason);
             return;
         }
 
@@ -473,98 +486,88 @@ public sealed class DirectGpuBridge : IDisposable
         var width = (int)renderer.RemoteWidth;
         var height = (int)renderer.RemoteHeight;
 
+        var call = new McpCallFrame
+        {
+            Id = Guid.NewGuid().ToString("N")[..12],
+            Op = needStart ? "gpu_direct_start" : "gpu_direct_rebind",
+            Text = needStart ? $"{ctrlName}|{target}" : target,
+            Key = publisherRequest,
+            Width = width,
+            Height = height,
+            HoldMs = needStart ? _targetFps : 0,
+        };
+        if (needStart)
+        {
+            lock (_gate)
+            {
+                if (_disposed != 0 || _fatal) return;
+                _publisher = (server, generation, call.Id);
+            }
+        }
+        var readiness = new DirectGpuReadiness(server, generation, target, rendererLuid, now, recovery is not null);
+        if (recovery is not null)
+        {
+            lock (_gate) { recovery.SetStage("等待共享纹理换绑回执"); }
+            _log?.Invoke($"[direct-gpu] 正在恢复显存直传（第 {recovery.Attempts}/{DirectGpuRecovery.MaxAttempts} 次，代理代际={generation}，纹理代际={textureGeneration}，seq={recovery.SequenceBeforeBind}）。");
+        }
+
         _ = Task.Run(async () =>
         {
-            try
+            lock (_gate)
             {
-                var server = _serverProvider();
-                if (server is not { IsOnline: true, SupportsMcpDesktop: true } || server.CurrentGeneration is not { } generation)
+                if (_disposed != 0 || _fatal || _gpuSharedGeneration != textureGeneration) return;
+            }
+            var reply = await server.CallMcpAsync(generation, call, TimeSpan.FromSeconds(needStart ? 5 : 4),
+                CancellationToken.None, () => Volatile.Read(ref _disposed) == 0 && !_fatal &&
+                    Interlocked.Read(ref _gpuSharedGeneration) == textureGeneration &&
+                    (recovery is null || ReferenceEquals(Volatile.Read(ref _recovery), recovery))).ConfigureAwait(false);
+            lock (_gate)
+            {
+                if (_disposed != 0 || _fatal || _gpuSharedGeneration != textureGeneration) return;
+                _rpcInFlight = false;
+                if (recovery is not null)
                 {
-                    renderer.ReleaseSharedTexture();
-                    lock (_gate)
-                    {
-                        _boundRenderer = null;
-                        _nextAttemptTick = Environment.TickCount64 + 500;
-                        _rpcInFlight = false;
-                    }
-                    Volatile.Write(ref _statusMessage, "显存直传初始化中：副会话代理离线，继续等待至超时…");
+                    _readiness = readiness;
+                    if (reply.DeliveryUncertain) recovery.SetUncertain();
+                    recovery.SetStage(reply.Ok ? "等待副会话输出新帧" : "等待确认纹理换绑结果",
+                        reply.Ok ? null : reply.Error);
+                    _statusMessage = $"显存直传恢复中：{recovery.Stage}…";
                     return;
                 }
-
-                var readiness = new DirectGpuReadiness(server, generation, target, rendererLuid, Environment.TickCount64);
-                if (needStart)
+                if (reply.Ok && readiness.Current)
                 {
-                    var startCall = new McpCallFrame
-                    {
-                        Op = "gpu_direct_start",
-                        Text = $"{ctrlName}|{target}",
-                        Width = width,
-                        Height = height,
-                        HoldMs = _targetFps,
-                    };
-                    var reply = await server.CallMcpAsync(startCall, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
-                    if (reply.Ok)
-                    {
-                        lock (_gate)
-                        {
-                            if (_disposed != 0 || _fatal) return;
-                            _readiness = readiness;
-                            _agentStarted = true;
-                            _waitingAgentLogged = false;
-                            _rpcInFlight = false;
-                            _statusMessage = "显存直传初始化中：等待副会话输出首个非黑桌面帧…";
-                        }
-                        _log?.Invoke($"[direct-gpu] 已启动副会话纯显存直传：{reply.Data}（共享缓冲={sharedName}，渲染端={rendererAdapter} luid=0x{rendererLuid:X16}）。");
-                    }
-                    else
-                    {
-                        lock (_gate) { _rpcInFlight = false; }
-                        FailFatal(renderer, "publisher-start-rejected", $"代理启动纯显存直传失败：{reply.Error ?? "未知错误"}");
-                    }
+                    _readiness = readiness;
+                    _agentStarted = true;
+                    _waitingAgentLogged = false;
+                    _statusMessage = needStart ? "显存直传初始化中：等待副会话输出首个非黑桌面帧…"
+                        : "显存直传切换中：等待换绑后首帧…";
                 }
-                else if (needRebind)
+                else if (!readiness.IsCurrentGeneration && needStart)
                 {
-                    var rebindCall = new McpCallFrame
-                    {
-                        Op = "gpu_direct_rebind",
-                        Text = target,
-                        Width = width,
-                        Height = height,
-                    };
-                    var reply = await server.CallMcpAsync(rebindCall, TimeSpan.FromSeconds(4), CancellationToken.None).ConfigureAwait(false);
-                    if (reply.Ok)
-                    {
-                        lock (_gate)
-                        {
-                            if (_disposed != 0 || _fatal) return;
-                            _readiness = readiness;
-                            _rpcInFlight = false;
-                            _statusMessage = "显存直传切换中：等待换绑后首帧…";
-                        }
-                        _log?.Invoke($"[direct-gpu] 切页换绑共享显存缓冲成功：{reply.Data}（渲染端={rendererAdapter} luid=0x{rendererLuid:X16}）。");
-                    }
-                    else
-                    {
-                        lock (_gate) { _rpcInFlight = false; }
-                        FailFatal(renderer, "publisher-rebind-rejected", $"切页换绑跨会话共享显存缓冲失败：{reply.Error ?? "未知错误"}");
-                    }
+                    _boundWidth = _boundHeight = 0;
+                    _nextAttemptTick = Environment.TickCount64 + 500;
+                    return;
                 }
             }
-            catch (Exception ex)
-            {
-                lock (_gate) { _rpcInFlight = false; }
-                FailFatal(renderer, "publisher-handshake", $"显存直传握手异常：{ex.Message}", ex);
-            }
+            if (reply.Ok && readiness.Current)
+                _log?.Invoke($"[direct-gpu] {(needStart ? "已启动显存直传" : "已换绑共享显存缓冲")}：{reply.Data}（共享缓冲={sharedName}，渲染端={rendererAdapter} luid=0x{rendererLuid:X16}）。");
+            else
+                FailFatal(renderer, needStart ? "publisher-start-rejected" : "publisher-rebind-rejected",
+                    $"{(needStart ? "启动显存直传" : "换绑共享纹理")}失败：{reply.Error}");
         });
     }
 
-    private void CheckAdapter(bool producerReady)
+    private bool IsBoundRenderer(RdpD3DRenderer renderer) =>
+        _boundRenderer is not null && _boundRenderer.TryGetTarget(out var previous) && ReferenceEquals(previous, renderer)
+        && _boundWidth == renderer.RemoteWidth && _boundHeight == renderer.RemoteHeight;
+
+    private void CheckAdapter(bool producerReady, bool refresh = false)
     {
         DirectGpuReadiness? probe;
         lock (_gate)
         {
             probe = _readiness;
-            if (_disposed != 0 || _fatal || probe == null || !probe.TryBegin(Environment.TickCount64, producerReady)) return;
+            if (_disposed != 0 || _fatal || probe == null || !probe.TryBegin(Environment.TickCount64, producerReady, refresh)) return;
         }
 
         QueryAdapter(probe);
@@ -582,7 +585,7 @@ public sealed class DirectGpuBridge : IDisposable
             try
             {
                 if (!probe.Current) return;
-                var reply = await probe.Server.CallMcpAsync(call,
+                var reply = await probe.Server.CallMcpAsync(probe.Generation, call,
                     TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
                 if (reply.Ok) data = reply.Data;
                 else rejected = true;
@@ -598,10 +601,14 @@ public sealed class DirectGpuBridge : IDisposable
             int attempts;
             DirectGpuReadiness.StatusIssue issue;
             Exception? parseError;
+            DirectGpuRecovery? recovery;
             lock (_gate)
             {
                 if (_disposed != 0 || _fatal || probe != _readiness || !probe.Current) return;
                 fatalReason = probe.Complete(Environment.TickCount64, data, out issue, out parseError);
+                recovery = _recovery;
+                if (recovery is not null && fatalReason is not null)
+                    recovery.ReportFault(fatalReason, issue == DirectGpuReadiness.StatusIssue.AdapterMismatch);
                 adapter = probe.AdapterLuid;
                 attempts = probe.Attempts;
             }
@@ -616,9 +623,11 @@ public sealed class DirectGpuBridge : IDisposable
 
             if (fatalReason is not null)
             {
-                FailFatal(null, "publisher-status-error", fatalReason, expectedReadiness: probe);
+                if (recovery is null)
+                    FailFatal(null, "publisher-status-error", fatalReason, expectedReadiness: probe);
                 return;
             }
+            if (recovery is not null) return;
 
             try
             {
@@ -644,6 +653,106 @@ public sealed class DirectGpuBridge : IDisposable
         _log?.Invoke($"[direct-gpu] 已解除 RDP 图形裁剪（{reason}）。");
     }
 
+    private static bool HasFreshProducer(DirectGpuControlBlock ctrl)
+    {
+        var heartbeat = ctrl.HeartbeatMs;
+        return ctrl.ProducerOnline && heartbeat > 0 &&
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - heartbeat <= HeartbeatStaleMs;
+    }
+
+    private DirectTickOutcome? ObserveRecoveryOnUi(RdpD3DRenderer renderer, DirectGpuControlBlock ctrl, uint flags)
+    {
+        DirectGpuRecovery recovery;
+        string? failure = null;
+        var now = Environment.TickCount64;
+        var fresh = HasFreshProducer(ctrl);
+        var rebindRequired = (flags & DirectGpuControlBlock.FlagGpuRebindRequired) != 0;
+        var fatal = (flags & DirectGpuControlBlock.FlagGpuFatalError) != 0;
+        var shared = (flags & DirectGpuControlBlock.FlagGpuSharedActive) != 0;
+        lock (_gate)
+        {
+            if (_recovery is null)
+            {
+                var origin = _readiness;
+                if (!_hasPresented || _client.State != RdpClientState.Connected || _rpcInFlight || !fresh || fatal ||
+                    origin is not { Current: true })
+                    return null;
+                if (!rebindRequired)
+                {
+                    if (shared || !_warmupVerified || !IsBoundRenderer(renderer) ||
+                        AgentVersionInfo.IsAtLeast(origin.Server.AgentVersion, RecoveryAgentVersion))
+                    {
+                        _legacyRecoveryProbe = null;
+                        return null;
+                    }
+                    _legacyRecoveryProbe ??= ProbeLegacyRecovery(origin, ctrl.MappingName);
+                    if (!_legacyRecoveryProbe.IsCompleted)
+                    {
+                        _statusMessage = "显存直传恢复中：正在确认代理状态…";
+                        return DirectTickOutcome.Starting;
+                    }
+                    if (!_legacyRecoveryProbe.GetAwaiter().GetResult()) return null;
+                }
+                _legacyRecoveryProbe = null;
+                origin.Cancel();
+                _recovery = new DirectGpuRecovery(origin, now, ctrl.PublishedSeq);
+            }
+            recovery = _recovery;
+            if (_client.State != RdpClientState.Connected || !fresh || !recovery.Origin.IsCurrentGeneration ||
+                !ReferenceEquals(_serverProvider(), recovery.Origin.Server))
+                failure = "远程连接或副会话代理已离线或更换";
+            else if (recovery.Expired(now))
+                failure = recovery.Error ?? "12 秒内未收到可呈现的新帧";
+            else if (!_rpcInFlight && !recovery.NeedsBind && _readiness is { } binding)
+            {
+                if (fatal && rebindRequired) recovery.SetStage("代理打开新共享纹理");
+                if (fatal && recovery.ReportedFault is null)
+                {
+                    CheckAdapter(shared, refresh: true);
+                    return DirectTickOutcome.Starting;
+                }
+                if ((recovery.TerminalFault || (fatal && !rebindRequired)) && recovery.ReportedFault is { } terminal)
+                    failure = terminal;
+                else if (binding.TargetConfirmed && (rebindRequired || !IsBoundRenderer(renderer) || now >= recovery.AttemptDeadline))
+                {
+                    if (recovery.CanRetry) recovery.RequestRetry();
+                    else if (!recovery.ReplyUncertain && (rebindRequired || !shared || !IsBoundRenderer(renderer)))
+                        failure = recovery.Error ?? "未能在新的共享纹理上恢复出帧";
+                }
+                if (failure is null && !recovery.NeedsBind && (fatal || rebindRequired || !binding.TargetConfirmed))
+                {
+                    CheckAdapter(shared, refresh: true);
+                    return DirectTickOutcome.Starting;
+                }
+            }
+        }
+        if (failure is null) return null;
+        FailRecovery(renderer, recovery, recovery.Stage, failure);
+        return DirectTickOutcome.Fatal;
+    }
+
+    private static Task<bool> ProbeLegacyRecovery(DirectGpuReadiness binding, string control) => Task.Run(async () =>
+    {
+        var call = new McpCallFrame { Op = "gpu_direct_status" };
+        var reply = await binding.Server.CallMcpAsync(binding.Generation, call, TimeSpan.FromSeconds(2),
+            CancellationToken.None).ConfigureAwait(false);
+        return reply.Ok && binding.Current && binding.IsLegacyWriteTimeout(control, reply.Data);
+    });
+
+    private void FailRecovery(RdpD3DRenderer renderer, DirectGpuRecovery recovery, string stage, string reason)
+    {
+        RdpD3DRenderer? bound = null;
+        lock (_gate)
+        {
+            if (_disposed != 0 || _fatal || !ReferenceEquals(_recovery, recovery)) return;
+            _boundRenderer?.TryGetTarget(out bound);
+            _recovery = null;
+        }
+        _log?.Invoke($"[direct-gpu] 写入超时后恢复失败（阶段={stage}，代理代际={recovery.Origin.Generation}，纹理代际={_gpuSharedGeneration}，尝试={recovery.Attempts}，耗时={Environment.TickCount64 - recovery.Started}ms，seq={recovery.OriginalSequence}）：{reason}");
+        FailFatal(bound ?? renderer, "shared-write-recovery-failed", $"GPU 共享纹理写入超时，{stage}失败：{reason}");
+        StopOwnedPublisher(onlyScoped: true);
+    }
+
     /// <summary>
     /// 纯显存直呈渲染拍：仅走 Composition Swapchain 直呈；启动中返回 Starting，失败直接返回 Fatal，
     /// 绝不静默回退到底层 RDP 渲染或旧 KeyedMutex 路径。
@@ -659,6 +768,11 @@ public sealed class DirectGpuBridge : IDisposable
         {
             return DirectTickOutcome.Fatal;
         }
+
+        var connectedControl = _ctrl;
+        var flags = connectedControl?.Flags ?? 0u;
+        if (connectedControl is not null && ObserveRecoveryOnUi(renderer, connectedControl, flags) is { } recoveryOutcome)
+            return recoveryOutcome;
 
         EnsureBoundOnUi(renderer);
         if (Volatile.Read(ref _fatal))
@@ -679,8 +793,10 @@ public sealed class DirectGpuBridge : IDisposable
             FailFatal(renderer, "control-block-unavailable", "显存控制块未初始化");
             return DirectTickOutcome.Fatal;
         }
+        if (!ReferenceEquals(ctrl, connectedControl)) flags = ctrl.Flags;
 
-        if (ctrl.HasFatalError)
+        var recovery = _recovery;
+        if ((flags & DirectGpuControlBlock.FlagGpuFatalError) != 0 && recovery is null)
         {
             // Preserve the fatal diagnostic, but never let it publish a new adapter identity.
             if (_serverProvider() is { IsOnline: true } server && server.CurrentGeneration is { } generation)
@@ -711,7 +827,7 @@ public sealed class DirectGpuBridge : IDisposable
             return DirectTickOutcome.Fatal;
         }
 
-        if (!_warmupVerified && Environment.TickCount64 >= _startupDeadline)
+        if (recovery is null && !_warmupVerified && Environment.TickCount64 >= _startupDeadline)
         {
             FailFatal(renderer, "first-visible-frame-timeout", $"等待首个非黑直呈帧超时（{StartupTimeoutMs / 1000} 秒，WGC 重建 {_wgcResetCount} 次）");
             return DirectTickOutcome.Fatal;
@@ -719,8 +835,17 @@ public sealed class DirectGpuBridge : IDisposable
 
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var hbMs = ctrl.HeartbeatMs;
-        var producerReady = ctrl.ProducerOnline && ctrl.IsGpuSharedActive && (hbMs <= 0 || nowMs - hbMs <= HeartbeatStaleMs);
+        var producerReady = ctrl.ProducerOnline && (flags & DirectGpuControlBlock.FlagGpuSharedActive) != 0 &&
+            (hbMs <= 0 || nowMs - hbMs <= HeartbeatStaleMs);
         CheckAdapter(producerReady);
+        if (recovery is not null)
+        {
+            lock (_gate)
+            {
+                if (!producerReady || !IsBoundRenderer(renderer) || !recovery.CanPresent(_readiness, ctrl.PublishedSeq))
+                    return DirectTickOutcome.Starting;
+            }
+        }
         if (!producerReady)
         {
             if (_warmupVerified)
@@ -751,10 +876,11 @@ public sealed class DirectGpuBridge : IDisposable
         {
             if (error is not null)
             {
-                FailFatal(renderer, "present-failed", $"Composition Swapchain 直呈失败：{error}");
+                if (recovery is not null) FailRecovery(renderer, recovery, "提交新画面", error);
+                else FailFatal(renderer, "present-failed", $"Composition Swapchain 直呈失败：{error}");
                 return DirectTickOutcome.Fatal;
             }
-            if (nonBlack >= 0)
+            if (nonBlack >= 0 && recovery is null)
             {
                 TryTriggerStaleWgcReset(nonBlack, ctrl.PublishedSeq);
                 Volatile.Write(ref _statusMessage,
@@ -763,6 +889,12 @@ public sealed class DirectGpuBridge : IDisposable
             return _warmupVerified ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.Starting;
         }
 
+        _hasPresented = true;
+        if (recovery is not null)
+        {
+            lock (_gate) { _recovery = null; }
+            _log?.Invoke($"[direct-gpu] 写入超时后恢复呈现（代理代际={recovery.Origin.Generation}，纹理代际={_gpuSharedGeneration}，尝试={recovery.Attempts}，耗时={Environment.TickCount64 - recovery.Started}ms，seq={recovery.OriginalSequence}->{ctrl.PublishedSeq}）。");
+        }
         if (!_warmupVerified)
         {
             _warmupVerified = true;
@@ -782,9 +914,12 @@ public sealed class DirectGpuBridge : IDisposable
     private void TryTriggerStaleWgcReset(int nonBlack, ulong pubSeq)
     {
         var nowTick = Environment.TickCount64;
+        DirectGpuReadiness binding;
+        string publisherRequest;
         lock (_gate)
         {
-            if (_wgcResetInFlight || _rpcInFlight || _wgcResetCount >= MaxStaleWgcResets)
+            if (_wgcResetInFlight || _rpcInFlight || _recovery is not null ||
+                _readiness is not { Current: true } current || _wgcResetCount >= MaxStaleWgcResets)
             {
                 return;
             }
@@ -795,6 +930,8 @@ public sealed class DirectGpuBridge : IDisposable
             _wgcResetInFlight = true;
             _lastWgcResetTickMs = nowTick;
             _wgcResetCount++;
+            binding = current;
+            publisherRequest = _publisher?.StartRequest ?? string.Empty;
         }
 
         var attempt = _wgcResetCount;
@@ -804,10 +941,11 @@ public sealed class DirectGpuBridge : IDisposable
         {
             try
             {
-                var server = _serverProvider();
-                if (server is { IsOnline: true, SupportsMcpDesktop: true })
+                if (binding.Current)
                 {
-                    var reply = await server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_reset_wgc" }, TimeSpan.FromSeconds(4), CancellationToken.None).ConfigureAwait(false);
+                    var reply = await binding.Server.CallMcpAsync(binding.Generation,
+                        new McpCallFrame { Op = "gpu_direct_reset_wgc", Key = publisherRequest },
+                        TimeSpan.FromSeconds(4), CancellationToken.None, () => binding.Current).ConfigureAwait(false);
                     if (reply.Ok)
                     {
                         _log?.Invoke($"[direct-gpu] WGC 重建完成（第 {attempt} 次）：{reply.Data}");
@@ -867,6 +1005,7 @@ public sealed class DirectGpuBridge : IDisposable
         RdpD3DRenderer? renderer = null;
         lock (_gate)
         {
+            if (_recovery is not null) return false;
             if (_boundRenderer is not null)
             {
                 _boundRenderer.TryGetTarget(out renderer);
@@ -889,24 +1028,16 @@ public sealed class DirectGpuBridge : IDisposable
 
         ReleaseSuppressIfActive("显存直传桥释放");
 
-        var server = _serverProvider();
-        if (server is { IsOnline: true, SupportsMcpDesktop: true })
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var reply = await server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_stop" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
-                    if (!reply.Ok) FailureLog.Write("direct-gpu.stop-rejected", correlation: reply.Id);
-                }
-                catch (Exception error) { FailureLog.Write("direct-gpu.stop-publisher", error); }
-            });
-        }
+        StopOwnedPublisher();
 
         DirectGpuControlBlock? ctrl;
         RdpD3DRenderer? renderer = null;
+        DirectGpuRecovery? recovery;
         lock (_gate)
         {
+            recovery = _recovery;
+            _recovery = null;
+            _legacyRecoveryProbe = null;
             _readiness?.Cancel();
             _readiness = null;
             ctrl = _ctrl;
@@ -917,7 +1048,28 @@ public sealed class DirectGpuBridge : IDisposable
                 _boundRenderer = null;
             }
         }
+        if (recovery is not null)
+            _log?.Invoke($"[direct-gpu] 连接关闭，已取消显存直传恢复（代理代际={recovery.Origin.Generation}，纹理代际={_gpuSharedGeneration}，尝试={recovery.Attempts}，耗时={Environment.TickCount64 - recovery.Started}ms，seq={recovery.OriginalSequence}）。");
         renderer?.ReleaseSharedTexture();
         ctrl?.Dispose();
+    }
+
+    private void StopOwnedPublisher(bool onlyScoped = false)
+    {
+        (AgentSessionServer Server, string Generation, string StartRequest)? publisher;
+        lock (_gate)
+        {
+            publisher = _publisher;
+            if (publisher is { } owner && onlyScoped && !AgentVersionInfo.IsAtLeast(owner.Server.AgentVersion, RecoveryAgentVersion)) return;
+            _publisher = null;
+        }
+        if (publisher is not { } active || !active.Server.IsCurrentGeneration(active.Generation)) return;
+        _ = Task.Run(async () =>
+        {
+            var reply = await active.Server.CallMcpAsync(active.Generation,
+                new McpCallFrame { Op = "gpu_direct_stop", Text = active.StartRequest },
+                TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+            if (!reply.Ok) FailureLog.Write("direct-gpu.stop-rejected", correlation: reply.Id);
+        });
     }
 }

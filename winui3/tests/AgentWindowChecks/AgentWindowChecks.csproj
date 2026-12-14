@@ -10,6 +10,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionServer.cs" Link="Production\AgentSessionServer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowActivation.cs" Link="Production\WindowActivation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DirectGpuReadiness.cs" Link="Production\DirectGpuReadiness.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\DirectGpuRecovery.cs" Link="Production\DirectGpuRecovery.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DirectFrameLayout.cs" Link="Production\DirectFrameLayout.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameCloseReceipts.cs" Link="Production\FrameCloseReceipts.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameReplyValidation.cs" Link="Production\FrameReplyValidation.cs" />

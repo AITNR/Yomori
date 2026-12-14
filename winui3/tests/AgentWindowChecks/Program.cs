@@ -272,6 +272,34 @@ try
     var fatal = Binding();
     Require(fatal.TryBegin(800, true) && fatal.Complete(900, ready.Replace("\"fatal\":false", "\"fatal\":true")) is not null &&
         fatal.IsCurrentGeneration && !fatal.Current, "A terminal probe must still be identifiable by connection generation");
+    const string rebuilding = """{"active":true,"control":"control","sharedTexture":"present:123:a","desktopState":"rebuilding_after_error","lastError":"GPU 共享纹理写入超时"}""";
+    Require(binding.IsLegacyWriteTimeout("control", rebuilding) &&
+        !binding.IsLegacyWriteTimeout("other", rebuilding) &&
+        !binding.IsLegacyWriteTimeout("control", rebuilding.Replace(":a", ":old")) &&
+        !binding.IsLegacyWriteTimeout("control", rebuilding.Replace("GPU 共享纹理写入超时", "其他错误")),
+        "Legacy recovery must match the active publisher and the write timeout");
+    var recovery = new DirectGpuRecovery(Binding(), 1_000, 41);
+    Require(recovery.TryBegin(1_010, 41) && !recovery.TryBegin(1_020, 41), "One recovery rebind may be in flight");
+    var rebound = new DirectGpuReadiness(server, pinned, "present:123:b", 123, 1_010, recovering: true);
+    Require(rebound.TryBegin(1_010, false) && !recovery.CanPresent(rebound, 42), "A rebind acknowledgment cannot authorize presentation");
+    rebound.Complete(1_020, ready);
+    Require(!recovery.CanPresent(rebound, 42), "Status from the previous texture must be ignored");
+    Require(rebound.TryBegin(1_320, true), "Rebound producer should be checked again after a stale status");
+    rebound.Complete(1_330, ready.Replace(":a", ":b"));
+    Require(!recovery.CanPresent(rebound, 41) && recovery.CanPresent(rebound, 42), "Recovery requires a fresh frame from the confirmed binding");
+    rebound.Cancel();
+    recovery.RequestRetry();
+    Require(recovery.TryBegin(2_000, 42) && !recovery.CanPresent(rebound, 43), "Retired recovery binding survived a retry");
+    recovery.RequestRetry();
+    Require(!recovery.TryBegin(3_000, 43) && !recovery.Expired(12_999) && recovery.Expired(13_000),
+        "Repeated failure reset the recovery budget");
+    var uncertain = new DirectGpuRecovery(Binding(), 1_000, 41);
+    Require(uncertain.TryBegin(1_000, 41), "Missing recovery attempt");
+    uncertain.SetUncertain();
+    uncertain.RequestRetry();
+    Require(!uncertain.TryBegin(2_000, 41), "An uncertain rebind must not enqueue another one");
+    uncertain.ReportFault("device lost", terminal: true);
+    Require(uncertain.TerminalFault && uncertain.ReportedFault == "device lost", "Terminal recovery failure was lost");
     var replacedBinding = Binding();
     Require(replacedBinding.TryBegin(800, true), "Missing connection replacement test");
     var request = new McpCallFrame { Op = "gpu_read", Width = 1920, Height = 1080, Text = "slot", Key = "binding", ProcessExe = processExe };
@@ -297,6 +325,9 @@ try
     replacedBinding.Complete(900, ready);
     Require(replacedBinding.AdapterLuid == 0 && binding.AdapterLuid == 0 && !fatal.IsCurrentGeneration,
         "GPU identity or a terminal probe survived reconnect");
+    var retiredRebind = await server.CallMcpAsync(pinned, new McpCallFrame { Op = "gpu_direct_rebind" },
+        TimeSpan.FromSeconds(1), deadline.Token);
+    Require(!retiredRebind.Ok && !retiredRebind.DeliveryUncertain, "A stale rebind must never reach the replacement agent");
     Console.WriteLine("Direct GPU startup readiness checks passed.");
     var (frame1, generation1) = await Capture(first, negotiate: true, "first-binding");
     Require(frame1.Ok && frame1.WindowBinding == "first-binding" && server.IsCurrentGeneration(generation1), "First window frame lacked a current generation");

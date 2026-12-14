@@ -175,7 +175,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
                 }
             }
         }
-        "gpu_direct_rebind" => match crate::gpu_direct_capture::rebind_shared_texture(call.text.clone()) {
+        "gpu_direct_rebind" => match crate::gpu_direct_capture::rebind_shared_texture(call.text.clone(), &call.key) {
             Ok(msg) => Frame::McpReply {
                 id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                 source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
@@ -187,7 +187,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
                 fail_reply(&call.id, err)
             }
         },
-        "gpu_direct_reset_wgc" => match crate::gpu_direct_capture::reset_wgc() {
+        "gpu_direct_reset_wgc" => match crate::gpu_direct_capture::reset_wgc(&call.key) {
             Ok(msg) => Frame::McpReply {
                 id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                 source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,
@@ -200,7 +200,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
             }
         },
         "gpu_direct_stop" => {
-            crate::gpu_direct_capture::stop_publisher();
+            crate::gpu_direct_capture::stop_matching_publisher(&call.text);
             ok_reply(&call.id, 0, 0)
         }
         "gpu_direct_status" => {

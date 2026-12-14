@@ -499,6 +499,8 @@ impl FrameArrivedHandler {
 pub enum WgcCaptureStatus {
     FramePublished(u64),
     NoNewFrame,
+    SharedWriteTimedOut,
+    DeviceLost(u32),
 }
 
 #[derive(Default)]
@@ -561,7 +563,7 @@ impl Drop for PresentationSlots {
 }
 
 impl PresentationSlots {
-    fn publish(&mut self, context: *mut c_void, frame: *mut c_void, cache: *mut c_void) -> Result<bool, String> {
+    fn publish(&mut self, context: *mut c_void, frame: *mut c_void, cache: *mut c_void) -> Result<WgcCaptureStatus, String> {
         let mut selected = None;
         for offset in 0..self.slots.len() {
             let index = (self.next + offset) % self.slots.len();
@@ -577,7 +579,7 @@ impl PresentationSlots {
                 _ => return Err(format!("WaitForSingleObject(writable): unexpected wait result {result}")),
             }
         }
-        let Some(index) = selected else { return Ok(false) };
+        let Some(index) = selected else { return Ok(WgcCaptureStatus::NoNewFrame) };
         let slot = &self.slots[index];
         self.next = (index + 1) % self.slots.len();
         unsafe {
@@ -593,25 +595,36 @@ impl PresentationSlots {
             if !cache.is_null() { copy(context, cache, frame); }
             end(context, self.completion);
             flush(context);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-            loop {
-                let hr = get_data(context, self.completion, std::ptr::null_mut(), 0, 1);
-                if hr == S_OK { break; }
-                if hr < 0 {
-                    return Err(format!("D3D11 GetData: 0x{:08X}", hr as u32));
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err("GPU 共享纹理写入超时".to_string());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            let completion = wait_for_shared_write(std::time::Duration::from_millis(150), || {
+                get_data(context, self.completion, std::ptr::null_mut(), 0, 1)
+            })?;
+            if !matches!(&completion, WgcCaptureStatus::FramePublished(_)) { return Ok(completion); }
             if SetEvent(slot.ready) == 0 {
                 let code = GetLastError();
                 (self.report)("signal_ready_event", WgcNativeCode::Win32(code));
                 return Err(format!("SetEvent(ready): {code}"));
             }
         }
-        Ok(true)
+        Ok(WgcCaptureStatus::FramePublished(1))
+    }
+}
+
+fn wait_for_shared_write(timeout: std::time::Duration, mut get_data: impl FnMut() -> i32) -> Result<WgcCaptureStatus, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let hr = get_data();
+        if hr == S_OK { return Ok(WgcCaptureStatus::FramePublished(1)); }
+        if hr < 0 {
+            if matches!(hr as u32, 0x887A0005..=0x887A0007) {
+                return Ok(WgcCaptureStatus::DeviceLost(hr as u32));
+            }
+            return Err(format!("D3D11 GetData: 0x{:08X}", hr as u32));
+        }
+        if std::time::Instant::now() >= deadline {
+            // The copy may still be in flight. Keep this slot quarantined until rebind.
+            return Ok(WgcCaptureStatus::SharedWriteTimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -1233,14 +1246,14 @@ impl WgcCapturer {
     }
 
     /// 切页重建 SwapChain 换绑新共享纹理后，立刻将显存内缓存的末帧补绘到新共享纹理，静止桌面也能 <2ms 出画面。
-    pub fn reblit_last_gpu_to_shared(&mut self) -> Result<bool, String> {
+    pub fn reblit_last_gpu_to_shared(&mut self) -> Result<WgcCaptureStatus, String> {
         if !self.is_gpu_shared_attached()
             || !self.has_last_gpu_frame
             || self.last_gpu_tex.is_null()
             || self.last_gpu_w != self.shared_w
             || self.last_gpu_h != self.shared_h
         {
-            return Ok(false);
+            return Ok(WgcCaptureStatus::NoNewFrame);
         }
         if let Some(slots) = &mut self.presentation_slots {
             return slots.publish(self.context, self.last_gpu_tex, std::ptr::null_mut());
@@ -1251,7 +1264,7 @@ impl WgcCapturer {
             acq(self.shared_mutex, 0, 16)
         };
         if hr_acq == WAIT_TIMEOUT_HR {
-            return Ok(false);
+            return Ok(WgcCaptureStatus::NoNewFrame);
         }
         if hr_acq != S_OK {
             return Err(format!("补绘 IDXGIKeyedMutex::AcquireSync 失败：0x{:08X}", hr_acq as u32));
@@ -1271,7 +1284,7 @@ impl WgcCapturer {
             return Err(format!("补绘 IDXGIKeyedMutex::ReleaseSync 失败：0x{:08X}", hr_release as u32));
         }
         self.shared_has_frame = true;
-        Ok(true)
+        Ok(WgcCaptureStatus::FramePublished(1))
     }
 
     /// 纯共享显存模式专用（Direct GPU）：排空 WGC 帧池并直接 GPU→GPU 拷贝进跨会话共享纹理，
@@ -1304,7 +1317,6 @@ impl WgcCapturer {
             return Ok(WgcCaptureStatus::NoNewFrame);
         }
 
-        let mut skipped_busy = false;
         let res = (|| -> Result<u64, String> {
             let mut content_sz = SizeInt32::default();
             let hr_csz = unsafe {
@@ -1387,24 +1399,16 @@ impl WgcCapturer {
             }
             if !preview {
                 unsafe { com_release(tex) };
-                skipped_busy = true;
-                return Ok(0);
+                return Ok(WgcCaptureStatus::NoNewFrame);
             }
             if self.presentation_slots.is_some() {
                 let cache = if self.ensure_last_gpu_tex(&desc) { self.last_gpu_tex } else { std::ptr::null_mut() };
                 let result = self.presentation_slots.as_mut().unwrap().publish(self.context, tex, cache);
                 unsafe { com_release(tex) };
-                return match result {
-                    Ok(true) => {
-                        self.has_last_gpu_frame = !cache.is_null();
-                        Ok(1)
-                    }
-                    Ok(false) => {
-                        skipped_busy = true;
-                        Ok(0)
-                    }
-                    Err(err) => Err(err),
-                };
+                if matches!(&result, Ok(WgcCaptureStatus::FramePublished(_))) {
+                    self.has_last_gpu_frame = !cache.is_null();
+                }
+                return result;
             }
 
             let hr_acq = unsafe {
@@ -1438,11 +1442,10 @@ impl WgcCapturer {
                 if cache_ready {
                     self.has_last_gpu_frame = true;
                 }
-                Ok(1)
+                Ok(WgcCaptureStatus::FramePublished(1))
             } else if hr_acq == WAIT_TIMEOUT_HR {
                 unsafe { com_release(tex) };
-                skipped_busy = true;
-                Ok(0)
+                Ok(WgcCaptureStatus::NoNewFrame)
             } else {
                 unsafe { com_release(tex) };
                 self.detach_shared_texture();
@@ -1451,10 +1454,7 @@ impl WgcCapturer {
         })();
 
         unsafe { frame_pool.close_frame(latest_frame) };
-        if skipped_busy {
-            return Ok(WgcCaptureStatus::NoNewFrame);
-        }
-        res.map(WgcCaptureStatus::FramePublished)
+        res
     }
 
 }
@@ -1487,6 +1487,16 @@ impl Drop for WgcCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_write_without_completion_reaches_recovery_branch() {
+        let timeout = std::time::Duration::ZERO;
+        assert!(matches!(wait_for_shared_write(timeout, || 1), Ok(WgcCaptureStatus::SharedWriteTimedOut)));
+        assert!(matches!(wait_for_shared_write(timeout, || S_OK), Ok(WgcCaptureStatus::FramePublished(1))));
+        assert!(matches!(wait_for_shared_write(timeout, || 0x887A0005_u32 as i32),
+            Ok(WgcCaptureStatus::DeviceLost(0x887A0005))));
+        assert!(wait_for_shared_write(timeout, || 0x80070057_u32 as i32).is_err());
+    }
 
     #[repr(C)]
     struct TestCaptureObject {

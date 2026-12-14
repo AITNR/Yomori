@@ -600,6 +600,12 @@ public sealed partial class AgentSessionServer : IDisposable
     internal bool IsCurrentGeneration(string? generation) =>
         generation is not null && _session is { IsFresh: true } session && session.Generation == generation;
 
+    internal Task<McpReplyFrame> CallMcpAsync(string generation, McpCallFrame call, TimeSpan timeout,
+        CancellationToken cancellation, Func<bool>? canSend = null) =>
+        _session is { IsFresh: true } session && session.Generation == generation
+            ? CallMcpAsync(session, call, timeout, cancellation, canSend)
+            : Task.FromResult(new McpReplyFrame { Id = call.Id, Error = "会话代理连接已变更" });
+
     internal bool MatchesWindowSession(uint id) => _session is { IsFresh: true } s && s.WindowsSession == id;
     internal bool IndependentInput(string generation, string? binding) => binding != null &&
         _session is { IsFresh: true } s && s.Generation == generation && s.V2Binding == binding;

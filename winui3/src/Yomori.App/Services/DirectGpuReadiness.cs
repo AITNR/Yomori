@@ -4,7 +4,8 @@ namespace Yomori.Services;
 
 // One instance per presentation binding. DirectGpuBridge serializes transitions under its gate.
 internal sealed class DirectGpuReadiness(
-    AgentSessionServer server, string generation, string target, long rendererLuid, long started)
+    AgentSessionServer server, string generation, string target, long rendererLuid, long started,
+    bool recovering = false)
 {
     internal enum StatusIssue
     {
@@ -21,22 +22,25 @@ internal sealed class DirectGpuReadiness(
     private readonly long _deadline = started + 25_000;
     private bool _inFlight;
     private volatile bool _cancelled;
-    private long _next = started + 800;
+    private long _next = recovering ? started : started + 800;
     private long _luid;
     public int Attempts { get; private set; }
     public AgentSessionServer Server => server;
+    public string Generation => generation;
+    public string Target => target;
+    public bool TargetConfirmed { get; private set; }
     public bool IsCurrentGeneration => server.IsCurrentGeneration(generation);
     public bool Current => !_cancelled && IsCurrentGeneration;
     public long AdapterLuid => Current ? _luid : 0;
 
     public void Cancel() => _cancelled = true;
 
-    public bool TryBegin(long now, bool producerReady)
+    public bool TryBegin(long now, bool producerReady, bool refresh = false)
     {
         // Keep the initial diagnostic even if WGC is still settling. Subsequent
         // checks only run once the producer has actually activated GPU sharing.
-        if (_luid != 0 || _inFlight || now < _next || now >= _deadline ||
-            (Attempts != 0 && !producerReady) || !Current) return false;
+        if ((!refresh && _luid != 0) || _inFlight || now < _next || now >= _deadline ||
+            (!refresh && Attempts != 0 && !producerReady) || !Current) return false;
         _inFlight = true;
         Attempts++;
         return true;
@@ -52,6 +56,7 @@ internal sealed class DirectGpuReadiness(
         if (!_inFlight || !Current) return null;
         _inFlight = false;
         _next = now + 300;
+        TargetConfirmed = false;
         if (now >= _deadline)
         {
             issue = StatusIssue.DeadlineExpired;
@@ -84,6 +89,7 @@ internal sealed class DirectGpuReadiness(
                 issue = StatusIssue.StaleTarget;
                 return null;
             }
+            TargetConfirmed = active.ValueKind == JsonValueKind.True;
             if (!root.TryGetProperty("fatal", out var fatal) || fatal.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
                 issue = StatusIssue.InvalidShape;
@@ -93,7 +99,7 @@ internal sealed class DirectGpuReadiness(
             {
                 var reason = root.TryGetProperty("lastError", out var err) && err.ValueKind == JsonValueKind.String
                     ? err.GetString() : null;
-                Cancel();
+                if (!recovering) Cancel();
                 return string.IsNullOrWhiteSpace(reason) ? "副会话显存代理报告致命错误" : reason;
             }
             if (active.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
@@ -112,7 +118,7 @@ internal sealed class DirectGpuReadiness(
             if (luid != rendererLuid)
             {
                 issue = StatusIssue.AdapterMismatch;
-                Cancel();
+                if (!recovering) Cancel();
                 return "显存代理与直呈渲染器的显卡不一致";
             }
             _luid = luid;
@@ -123,5 +129,27 @@ internal sealed class DirectGpuReadiness(
             parseError = error;
         }
         return null;
+    }
+
+    internal bool IsLegacyWriteTimeout(string control, string? data)
+    {
+        if (string.IsNullOrEmpty(data)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(data);
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("active", out var active) && active.ValueKind == JsonValueKind.True &&
+                Matches("control", control) && Matches("sharedTexture", Target) &&
+                Matches("desktopState", "rebuilding_after_error") &&
+                Matches("lastError", "GPU 共享纹理写入超时");
+
+            bool Matches(string name, string expected) => root.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String && value.GetString() == expected;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
+        {
+            return false;
+        }
     }
 }
