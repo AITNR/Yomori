@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -11,6 +12,9 @@ internal static class TaskLogModelPackage
     private const string ImportMarker = "imported-package.sha256";
     private static readonly Lazy<Manifest[]> Expected = new(ReadManifest);
     private static readonly SemaphoreSlim Imports = new(1);
+    private static readonly object ProbeLogGate = new();
+    private static string? _probeStage;
+    private static FailureLog.RepeatedFailure? _probeFailure;
     private static InstalledSnapshot? _installed;
     internal static string DirectoryPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "task-log-model");
@@ -56,54 +60,116 @@ internal static class TaskLogModelPackage
 
     internal static Manifest? ReadInstalled(string directory)
     {
+        var stage = "log-model.read-install-marker";
         try
         {
-            var marker = Path.Combine(directory, ImportMarker);
-            if (!File.Exists(marker) || new FileInfo(marker).Length != 64) return null;
-            var manifest = Find(File.ReadAllText(marker));
-            return manifest is not null && manifest.Extract.Values.All(name => File.Exists(Path.Combine(directory, name))) ? manifest : null;
+            string hash;
+            using (var marker = new FileStream(Path.Combine(directory, ImportMarker), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                stage = "log-model.validate-install-marker";
+                if (marker.Length != 64) throw new InvalidDataException("Unexpected model marker length.");
+                using var reader = new StreamReader(marker);
+                hash = reader.ReadToEnd();
+            }
+            var manifest = Find(hash) ?? throw new InvalidDataException("Unknown model marker.");
+            stage = "log-model.probe-installed-files";
+            foreach (var name in manifest.Extract.Values)
+            {
+                if ((File.GetAttributes(Path.Combine(directory, name)) & FileAttributes.Directory) != 0)
+                    throw new InvalidDataException("Model component is a directory.");
+            }
+            ReportProbe(directory, stage, null);
+            return manifest;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception ex) when (stage == "log-model.read-install-marker" && ex is (FileNotFoundException or DirectoryNotFoundException))
+        {
+            ReportProbe(directory, stage, null);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            ReportProbe(directory, stage, ex);
+            return null;
+        }
+    }
+
+    private static void ReportProbe(string directory, string stage, Exception? error)
+    {
+        if (!string.Equals(directory, DirectoryPath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (error is not null) FailureLog.Write(stage, error);
+            return;
+        }
+
+        lock (ProbeLogGate)
+        {
+            if (error is null || _probeStage != stage)
+            {
+                _probeFailure?.End(recovered: error is null && stage == "log-model.probe-installed-files");
+                _probeFailure = null;
+                _probeStage = null;
+            }
+            if (error is null) return;
+            _probeStage = stage;
+            (_probeFailure ??= new FailureLog.RepeatedFailure(stage)).Report(error);
+        }
     }
 
     internal static async Task<Manifest> ImportAsync(string archivePath)
     {
         await Imports.WaitAsync().ConfigureAwait(false);
+        var correlation = Guid.NewGuid().ToString("N");
+        var startedAt = Stopwatch.GetTimestamp();
         var parent = Path.GetDirectoryName(DirectoryPath)!;
-        var temporary = Path.Combine(parent, ".task-log-model-import-" + Guid.NewGuid().ToString("N"));
-        var previous = Path.Combine(parent, ".task-log-model-previous-" + Guid.NewGuid().ToString("N"));
+        var temporary = Path.Combine(parent, ".task-log-model-import-" + correlation);
+        var previous = Path.Combine(parent, ".task-log-model-previous-" + correlation);
+        var stage = "log-model.import-verify-archive";
         try
         {
             var manifest = await Task.Run(() => ExtractVerified(archivePath, temporary)).ConfigureAwait(false);
             try
             {
+                stage = "log-model.import-stop-worker";
                 await TaskLogModel.SuspendForImportAsync().ConfigureAwait(false);
+                stage = "log-model.import-lock";
                 using var exclusive = new FileStream(ImportLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                ReplaceDirectory(DirectoryPath, temporary, previous);
+                stage = "log-model.import-replace";
+                ReplaceDirectory(DirectoryPath, temporary, previous, correlation);
                 Volatile.Write(ref _installed, new InstalledSnapshot(Environment.TickCount64, manifest));
-                DeleteTemporary(previous);
+                DeleteTemporary(previous, "log-model.import-remove-previous", correlation);
                 return manifest;
             }
             finally { TaskLogModel.ResumeAfterImport(); }
         }
+        catch (Exception ex)
+        {
+            FailureLog.Write(stage, ex, correlation, elapsedMs: (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
+            throw;
+        }
         finally
         {
-            DeleteTemporary(temporary);
-            Imports.Release();
+            try { DeleteTemporary(temporary, "log-model.import-remove-staging", correlation); }
+            finally { Imports.Release(); }
         }
     }
 
-    internal static void ReplaceDirectory(string target, string temporary, string previous)
+    internal static void ReplaceDirectory(string target, string temporary, string previous, string? correlation = null)
     {
         if (Directory.Exists(target)) Directory.Move(target, previous);
         try { Directory.Move(temporary, target); }
-        catch
+        catch (Exception replaceError)
         {
             if (Directory.Exists(previous))
             {
-                try { Directory.Move(previous, target); }
+                try
+                {
+                    Directory.Move(previous, target);
+                    FailureLog.Write("log-model.import-rollback-restored", correlation: correlation, level: FailureLog.Level.Info);
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
+                    FailureLog.Write("log-model.import-rollback-failed", ex, correlation);
+                    FailureLog.Write("log-model.import-publish-failed", replaceError, correlation);
                     throw new IOException($"无法恢复原模型目录；原文件仍保存在 {previous}。", ex);
                 }
             }
@@ -194,10 +260,13 @@ internal static class TaskLogModelPackage
     private static bool HashMatches(string value, string expected) =>
         string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
 
-    private static void DeleteTemporary(string path)
+    private static void DeleteTemporary(string path, string operation, string correlation)
     {
-        try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        try { Directory.Delete(path, recursive: true); }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write(operation, ex, correlation, level: FailureLog.Level.Warning);
+        }
     }
 }

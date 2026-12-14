@@ -62,7 +62,7 @@ internal static class ScriptAdaptationChecks
         }
     }
 
-    internal static Task Run()
+    internal static async Task Run()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var source = Path.Combine(AppContext.BaseDirectory, "launch_presets.json");
@@ -128,7 +128,67 @@ internal static class ScriptAdaptationChecks
             LaunchPresetStore.Activate(baseline);
         }
 
-        return Task.CompletedTask;
+        if (OperatingSystem.IsWindows()) await CheckCacheEvidenceAsync(package, key, snapshot.Rev);
+    }
+
+    private static async Task CheckCacheEvidenceAsync(byte[] original, ECDsa key, int revision)
+    {
+        var fixture = Directory.CreateTempSubdirectory("yomori-adaptation-cache-");
+        var path = Path.Combine(fixture.FullName, ScriptAdaptationPackage.AssetName);
+        var lockPath = Path.Combine(fixture.FullName, "update.lock");
+        const string id = "b8b500102276";
+        const string sensitive = "synthetic-private-adaptation-input";
+        const string asset = "script-adaptation.library";
+        FailureLog.Configure(fixture.FullName, fixture.FullName);
+        try
+        {
+            // Corrupt a signature while keeping the JSON envelope and validation input readable.
+            var tampered = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(original).Replace("TaskStart", "TaskDone"));
+            File.WriteAllBytes(path, tampered);
+            File.WriteAllBytes(path + ".previous", original);
+            var primary = ScriptAdaptationUpdates.ReadCache(path, bytes => Read(bytes, key), asset + "-primary", id);
+            var backup = ScriptAdaptationUpdates.ReadCache(path + ".previous", bytes => Read(bytes, key), asset + "-backup", id);
+            Same<ScriptAdaptationPackage?>("Tampered cache is rejected", null, primary);
+            Same("Valid backup remains readable", revision, backup!.Library.Rev);
+
+            await ScriptAdaptationUpdates.WriteCacheAsync(path, original, false, asset, id, CancellationToken.None);
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                try
+                {
+                    await ScriptAdaptationUpdates.WriteCacheAsync(path, tampered, true, asset, id, CancellationToken.None);
+                    throw new InvalidOperationException("A locked cache was replaced.");
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                Same("Locked primary retains contents", true, File.ReadAllBytes(path).SequenceEqual(original));
+            }
+            await ScriptAdaptationUpdates.WriteCacheAsync(path, original, true, asset, id, CancellationToken.None);
+            Same("Cache retry preserves the valid previous version", true, File.ReadAllBytes(path + ".previous").SequenceEqual(original));
+            Same("No staging files left", false, Directory.EnumerateFiles(fixture.FullName, "*.tmp").Any());
+
+            Task<FileStream> waiting;
+            using (File.Open(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                waiting = ScriptAdaptationUpdates.LockCacheAsync(fixture.FullName, asset + "-lock-cache", id, CancellationToken.None);
+            using (await waiting) { }
+
+            string? notified = null;
+            Action<string> subscribers = _ => throw new InvalidOperationException(sensitive);
+            subscribers += correlation => notified = correlation;
+            ScriptAdaptationUpdates.Notify(subscribers, asset + "-observer", id);
+            Same("Second observer receives the same operation ID", id, notified);
+
+            var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(fixture.FullName, "failures"), "*.log").SelectMany(File.ReadAllLines));
+            foreach (var stage in new[] { "primary-validate-signature", "publish-cache", "lock-cache-busy", "lock-cache-recovered", "observer" })
+                Same($"Correlated {stage}", true, journal.Split('\n').Any(line =>
+                    line.Contains($"{asset}-{stage} ", StringComparison.Ordinal) && line.Contains($" {id} ", StringComparison.Ordinal)));
+            Same("Private exception content omitted", false, journal.Contains(sensitive, StringComparison.Ordinal));
+            Same("Cache path omitted", false, journal.Contains(fixture.FullName, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            FailureLog.Configure(null);
+            fixture.Delete(recursive: true);
+        }
     }
 
     private static void CheckMarch7thMain(ECDsa key, JsonObject document, LaunchPresetLibrary snapshot)
@@ -230,7 +290,7 @@ internal static class ScriptAdaptationChecks
     private static void Reject(Action read)
     {
         try { read(); }
-        catch (InvalidDataException) { return; }
+        catch (Exception error) when (error is InvalidDataException or CryptographicException) { return; }
         throw new InvalidOperationException("Accepted invalid adaptation package.");
     }
 

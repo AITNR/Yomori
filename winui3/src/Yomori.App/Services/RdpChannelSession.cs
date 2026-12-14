@@ -92,6 +92,8 @@ public sealed class RdpChannelSession
     private bool _staleReported;
     private bool _awaitingLogged;
     private bool _completionReported;
+    private DateTimeOffset? _statusGapSince;
+    private readonly FailureLog.RepeatedStatus _invalidChannelEvents = new("dispatch.invalid-channel-events");
 
     /// <param name="channel">
     /// 通道配置快照；本地执行（未分配通道）传 null —— 那种情况下本对象只用于承载
@@ -235,6 +237,7 @@ public sealed class RdpChannelSession
     /// </summary>
     public void Begin(string commandId, int total, DateTimeOffset now, bool captureModelErrors = false)
     {
+        _invalidChannelEvents.End();
         CommandId = commandId;
         CaptureModelErrors = captureModelErrors;
         IssuedAt = now;
@@ -247,8 +250,6 @@ public sealed class RdpChannelSession
         HeartbeatText = "－";
         IsStale = false;
         LastHeartbeatAt = null;
-        Events.Clear();
-        ExternalLogs.Clear();
         LiveLogStatusText = "等待代理接管与日志输出。";
 
         _lastEventSeq = 0;
@@ -256,7 +257,12 @@ public sealed class RdpChannelSession
         _staleReported = false;
         _awaitingLogged = false;
         _completionReported = false;
+        _statusGapSince = null;
         ResetStopTracking();
+        try { Events.Clear(); }
+        catch (Exception error) { FailureLog.Write("dispatch.clear-previous-events", error, commandId); }
+        try { ExternalLogs.Clear(); }
+        catch (Exception error) { FailureLog.Write("dispatch.clear-previous-live-logs", error, commandId); }
     }
 
     /// <summary>
@@ -264,6 +270,7 @@ public sealed class RdpChannelSession
     /// </summary>
     public void BeginLocal(int total)
     {
+        _invalidChannelEvents.End();
         Total = total;
         Progress = 0;
         ElapsedSeconds = 0;
@@ -460,13 +467,79 @@ public sealed class RdpChannelSession
     /// </summary>
     public void MarkCompletionReported()
     {
+        if (_completionReported) return;
         _completionReported = true;
-        if (CommandId is { } commandId) _gateway.EndLogAnalysis(commandId);
+        var commandId = CommandId;
         CommandId = null;
         ResetStopTracking();
+        _invalidChannelEvents.End();
+        if (commandId is null) return;
+        try { _gateway.EndLogAnalysis(commandId); }
+        catch (Exception error) { FailureLog.Write("dispatch.release-command-log-analysis", error, commandId); }
     }
 
     // ---------------- 轮询 ----------------
+
+    internal (RdpStatus? Status, List<RdpLiveLog> Logs, long Offset, bool LogsRead) ReadPollSnapshot(
+        string commandId, long offset, Action<string, Exception> onError)
+    {
+        RdpStatus? status = null;
+        try { status = _gateway.TryReadStatus(); }
+        catch (Exception error) { onError("dispatch.read-status", error); }
+
+        var logs = new List<RdpLiveLog>();
+        var logsRead = false;
+        try
+        {
+            if (TryReadLogBatch(out var first))
+            {
+                logs = first;
+                logsRead = true;
+            }
+            if (status?.CommandId == commandId && (status.Phase is "done" or "stopped" or "error" ||
+                status.Events?.Any(e => e?.Kind == RdpEventKinds.Finished) == true))
+            {
+                for (var i = 0; i < 64; i++)
+                {
+                    var before = offset;
+                    if (!TryReadLogBatch(out var batch)) break;
+                    logsRead = true;
+                    logs.AddRange(batch);
+                    if (logs.Count > MaxExternalLogLines) logs.RemoveRange(0, logs.Count - MaxExternalLogLines);
+                    if (before == offset) break;
+                }
+            }
+        }
+        catch (Exception error) { onError("dispatch.read-live-logs", error); }
+        return (status, logs, offset, logsRead);
+
+        bool TryReadLogBatch(out List<RdpLiveLog> batch)
+        {
+            var next = offset;
+            if (!_gateway.TryReadLiveLogs(commandId, ref next, out batch)) return false;
+            offset = next;
+            return true;
+        }
+    }
+
+    internal (string Operation, long ElapsedMs, bool Recovered)? ObserveStatusGap(RdpStatus? status, DateTimeOffset now, int connectTimeoutSeconds)
+    {
+        if (CommandId is null) return null;
+        var matches = status?.CommandId == CommandId;
+        if (matches && DateTimeOffset.TryParse(status?.UpdatedAt, out _))
+        {
+            if (_statusGapSince is not { } since) return null;
+            _statusGapSince = null;
+            return ("dispatch.status-observation-recovered", Math.Max(0, (long)(now - since).TotalMilliseconds), true);
+        }
+
+        var expectedSince = LastHeartbeatAt ?? IssuedAt;
+        var elapsed = now - expectedSince;
+        var limit = LastHeartbeatAt.HasValue ? RdpHeartbeat.TimeoutSeconds : RdpHeartbeat.ResolveGraceSeconds(connectTimeoutSeconds);
+        if (_statusGapSince.HasValue || elapsed.TotalSeconds < limit) return null;
+        _statusGapSince = expectedSince;
+        return (matches ? "dispatch.status-invalid-timestamp" : "dispatch.status-missing", (long)elapsed.TotalMilliseconds, false);
+    }
 
     /// <summary>
     /// 应用一次 status.json 快照。返回本拍的变化，由调用方转成日志 / 通知 / 收尾。
@@ -538,8 +611,14 @@ public sealed class RdpChannelSession
             LastCandidates = new List<RdpCandidateProcess>(status.CandidateProcesses);
         }
 
-        foreach (var ev in status.Events)
+        var invalidEvents = status.Events is null ? 1 : 0;
+        foreach (var ev in status.Events ?? [])
         {
+            if (ev is null)
+            {
+                invalidEvents++;
+                continue;
+            }
             if (ev.Seq <= _lastEventSeq)
             {
                 continue;
@@ -553,12 +632,6 @@ public sealed class RdpChannelSession
                 continue;
             }
 
-            Events.Add(ev);
-            while (Events.Count > _eventLineLimit)
-            {
-                Events.RemoveAt(0);
-            }
-
             tick.NewEvents.Add(ev);
 
             // 只【记录】、不在这里收尾 —— 收尾统一由调用方在循环外做一次，
@@ -568,7 +641,15 @@ public sealed class RdpChannelSession
                 tick.SawFinished = true;
                 tick.FinishedAbnormal |= ev.IsAbnormal;
             }
+
+            try
+            {
+                Events.Add(ev);
+                while (Events.Count > _eventLineLimit) Events.RemoveAt(0);
+            }
+            catch (Exception error) { FailureLog.Write("dispatch.publish-channel-event", error, CommandId); }
         }
+        _invalidChannelEvents.Observe(invalidEvents, CommandId);
 
         // ③ 心跳健康度与「失联 / 恢复」的边沿
         if (!beat.Parsed)

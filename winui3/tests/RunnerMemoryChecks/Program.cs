@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
+using System.Text;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -19,6 +22,9 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
+    ("Agent frame reads honor cancellation and preserve buffered frames", TestAgentFrameReadCancellation),
+    ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),
+    ("Run batch records failed startup and finishes once despite broken UI observers", TestRunBatchCompletion),
     ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
@@ -26,13 +32,18 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
     ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
     ("Stop cancels a pending subtask", TestSubtaskCancellation),
+    ("Concurrent PowerShell stderr is bounded, correlated and redacted", TestGuiReplayErrorCapture),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
     ("Installer MCP consent is create-only", TestInstallMcp),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
+    ("Config recovery preserves failed writes and original invalid data", TestConfigWriteRecovery),
+    ("RDP transaction catalog reports damaged records and preserves a locked manifest", TestRdpLedgerRecovery),
+    ("External log cleanup reports partial results and retries orphaned analysis", TestExternalLogCleanupFailures),
     ("First-run wizard fits inside the display work area", TestWizardWindowPlacement),
     ("First-run failures retain key RDP evidence and the actual failed step", TestWizardFailureReport),
+    ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
@@ -40,15 +51,22 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),
+    ("Update cleanup preserves unreadable markers and retries in-use packages", TestUpdatePackageCleanup),
     ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
+    ("Process waits distinguish unavailable handles from a real exit code", TestProcessWaitEvidence),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
+    ("Projection and failed asynchronous analysis preserve archives and diagnostic evidence", TestLogProjectionFailures),
+    ("MaaFW repairs, field fallback and adapter exceptions retain correlated diagnostics", TestMaafwProjectionDiagnostics),
     ("GPU model archives, published input parity and display boundaries", TaskLogModelChecks.Run),
     ("GPU log model shutdown preserves startup ordering without loading an unused session", TestTaskLogModelShutdown),
+    ("Log label resources report partial failures and preserve readable labels", TestLogLabelResourceFailures),
+    ("Unreadable runtime history is preserved and the session can be saved after repair", TestStatsHistoryRecovery),
     ("MaaFramework screenshot excerpts preserve readable task context", TestTaskLogScreenshotContext),
     ("Script-exit cleanup takes precedence over preset monitor keywords", TestScriptExitCleanupMonitor),
     ("OK presets monitor the task's own script window", TestOkWindowMonitor),
+    ("Failed monitor observation resets the continuous absence window", TestMonitorObservationFailure),
 };
 
 var failures = new List<string>();
@@ -74,6 +92,382 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static Task TestRdpProbeReadFailures()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    using var fixture = new RunnerFixture();
+    const string id = "7a55e86b292d";
+    const string raw = "synthetic-private-probe-input";
+    var iniPath = Path.Combine(fixture.Path, "rdpwrap.ini");
+    var errors = new List<string>();
+    FailureLog.Configure(fixture.Path, fixture.Path);
+    try
+    {
+        var versions = new[] { "10.0.26100.9549" };
+        var missing = RdpReadOnlyDetector.ReadAndAnalyzeIni(iniPath, versions, errors, id);
+        Assert(missing.Detail.StartsWith("未找到", StringComparison.Ordinal) && errors.Count == 0,
+            "absent optional INI should be distinguishable from failed I/O");
+        File.WriteAllText(iniPath, raw);
+        using (File.Open(iniPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var locked = RdpReadOnlyDetector.ReadAndAnalyzeIni(iniPath, versions, errors, id);
+            Assert(locked.Detail.Contains("读取失败", StringComparison.Ordinal) && errors.Count == 1,
+                "locked INI should retain the read failure");
+        }
+        File.WriteAllText(iniPath, "  ");
+        Assert(RdpReadOnlyDetector.ReadAndAnalyzeIni(iniPath, versions, errors, id).Detail.Contains("内容为空", StringComparison.Ordinal),
+            "empty INI should be reported independently");
+
+        var absentDll = RdpReadOnlyDetector.ReadTermsrvVersion(Path.Combine(fixture.Path, "missing-termsrv.dll"), errors, id);
+        Assert(absentDll.Primary.Length == 0 && absentDll.Candidates.Count == 0,
+            "an unreadable version produces an empty, safe result");
+        var knownMissing = RdpSystemIntegrity.Evaluate(new RdpSystemSignals { TermServiceKeyExists = true, ServiceEntryExists = true });
+        var unreadable = RdpSystemIntegrity.Evaluate(new RdpSystemSignals
+        {
+            TermServiceKeyExists = true, ServiceEntryExists = true, ReadErrors = new[] { "DLL read failed" },
+        });
+        Assert(knownMissing.IsStripped && unreadable.HasUnreadableSignal && !unreadable.IsStripped &&
+            unreadable.Reasons.SequenceEqual(new[] { "DLL read failed" }), "uncertain component access cannot prove system stripping");
+        var diagnostic = RdpUnlockDiagnostics.FormatDetail(new RdpUnlockSnapshot { DiagnosticId = id, Tcp3389QuerySucceeded = false });
+        Assert(diagnostic.Contains("TCP 3389：查询失败", StringComparison.Ordinal) && diagnostic.Contains(id, StringComparison.Ordinal),
+            "diagnostic detail must not report a failed TCP observation as absence");
+
+        var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(fixture.Path, "failures"), "*.log").SelectMany(File.ReadAllLines));
+        foreach (var operation in new[] { "read-ini", "ini-empty", "read-termsrv-version" })
+            Assert(journal.Split('\n').Any(line => line.Contains($"rdp-probe.{operation} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"Missing correlated evidence for {operation}.");
+        Assert(!journal.Contains(raw, StringComparison.Ordinal) && !journal.Contains(fixture.Path, StringComparison.OrdinalIgnoreCase),
+            "structured diagnostics omit paths and INI contents");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestRdpLedgerRecovery()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    using var fixture = new RunnerFixture();
+    var root = Path.Combine(fixture.Path, "transactions");
+    const string goodId = "20261214-030000-818bd7fd";
+    const string badId = "20261214-040000-2ce61f0a";
+    const string syntheticValue = "synthetic-transaction-registry-content";
+    var manifest = new RdpTransactionManifest
+    {
+        Id = goodId,
+        Kind = RdpTransactionKind.Unlock,
+        Status = RdpTransactionStatus.Running,
+        StartedAt = DateTimeOffset.UtcNow,
+        Registry = new List<RdpRegistryDelta> { new() { Note = syntheticValue } },
+    };
+    FailureLog.Configure(fixture.Path);
+    try
+    {
+        var missing = RdpTransactionStore.ReadCatalog(root);
+        Assert(missing.Items.Count == 0 && missing.Failed == 0, "An absent optional ledger root should read as empty.");
+        RdpTransactionStore.SaveManifest(root, manifest);
+        var badDir = Directory.CreateDirectory(Path.Combine(root, badId)).FullName;
+        File.WriteAllText(Path.Combine(badDir, "manifest.json"), "{" + syntheticValue);
+        var partial = RdpTransactionStore.ReadCatalog(root);
+        Assert(partial.Failed == 1 && partial.FirstBaseline?.Id == goodId && partial.Items.Count == 1,
+            "The available baseline should survive a damaged neighboring transaction.");
+
+        var goodDir = Path.Combine(root, goodId);
+        var path = Path.Combine(goodDir, "manifest.json");
+        var previous = File.ReadAllText(path);
+        manifest.ToolProcesses.Add(new RdpToolProcessRecord { Pid = 1234, StartTimeUtcTicks = 200 });
+        manifest.Status = RdpTransactionStatus.Completed;
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var rejected = false;
+            try { RdpTransactionStore.SaveManifest(root, manifest); }
+            catch (IOException) { rejected = true; }
+            Assert(rejected && File.ReadAllText(path) == previous && !Directory.EnumerateFiles(goodDir, "*.tmp").Any(),
+                "Failed publication must preserve the old manifest and clean its temporary file.");
+        }
+        RdpTransactionStore.SaveManifest(root, manifest);
+        Assert(RdpTransactionStore.ReadCatalog(root).Items.Single().Status == RdpTransactionStatus.Completed,
+            "Retry after unlock must publish the completed manifest.");
+        var restored = System.Text.Json.JsonSerializer.Deserialize<RdpTransactionManifest>(File.ReadAllText(path));
+        Assert(restored?.ToolProcesses.Single() is { Pid: 1234, StartTimeUtcTicks: 200, Role: RdpToolProcessRecord.RoleBlocking },
+            "the saved ledger preserves the PID, start time and blocking role used after restart");
+
+        var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(fixture.Path, "failures"), "*.log").SelectMany(File.ReadLines));
+        Assert(journal.Contains("rdp-transaction.read-manifest", StringComparison.Ordinal) && journal.Contains("2ce61f0a", StringComparison.Ordinal),
+            "Damaged manifest must identify its transaction.");
+        Assert(journal.Contains("rdp-transaction.publish-manifest", StringComparison.Ordinal) && journal.Contains("818bd7fd", StringComparison.Ordinal),
+            "Publication failures must retain the transaction number.");
+        Assert(journal.Contains(partial.Correlation, StringComparison.Ordinal) && !journal.Contains(syntheticValue, StringComparison.Ordinal),
+            "The partial scan must be traceable without exposing registry content.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestExternalLogCleanupFailures()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    using var fixture = new RunnerFixture();
+    var root = Directory.CreateDirectory(Path.Combine(fixture.Path, "archives")).FullName;
+    const string tag = "synthetic-private-channel";
+    var channel = Directory.CreateDirectory(Path.Combine(root, tag)).FullName;
+    var kept = WriteArchive("2026-01-03", 3);
+    var locked = WriteArchive("2026-01-02", 2);
+    var removable = WriteArchive("2026-01-01", 1);
+    var lockedSidecar = removable + ".analysis.json";
+    var indexed = removable + ".errors-638000000000000000.ndjson";
+    var unrelated = Path.Combine(channel, "unrelated.log.analysis.json");
+    File.WriteAllText(lockedSidecar, "{}");
+    File.WriteAllText(indexed, "{}");
+    File.WriteAllText(unrelated, "{}");
+    var wrongType = Path.Combine(fixture.Path, "invalid-archive-root");
+    File.WriteAllText(wrongType, "not a directory");
+    var readable = new ExternalLogRoot { Path = root };
+    var invalid = new ExternalLogRoot { Path = wrongType, IsAgent = true, DiagnosticName = "agent" };
+    const string attempt = "3d7939a59168";
+    FailureLog.Configure(fixture.Path);
+    try
+    {
+        using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (File.Open(lockedSidecar, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var partial = ExternalLogStore.CleanArchives(new[] { readable, invalid }, 1, null, attempt);
+            Assert(partial.HasFailures && partial.Deleted == 1 && partial.FreedBytes == 6 && partial.ScanFailures == 1 &&
+                   partial.ArchiveFailures == 1 && partial.SidecarFailures == 1, "Cleanup did not preserve the three distinct failure counts.");
+            Assert(File.Exists(kept) && File.Exists(locked) && !File.Exists(removable) && File.Exists(lockedSidecar) &&
+                   !File.Exists(indexed) && File.Exists(unrelated), "Cleanup removed or retained the wrong files.");
+            Assert(partial.Summary().Contains(attempt, StringComparison.Ordinal), "The partial result lost its diagnostic number.");
+        }
+
+        var retry = ExternalLogStore.CleanArchives(new[] { readable }, 1, null, "f0f5a552e771");
+        Assert(!retry.HasFailures && retry.Deleted == 1 && retry.FreedBytes == 6 && File.Exists(kept) &&
+               !File.Exists(locked) && !File.Exists(lockedSidecar) && File.Exists(unrelated),
+            "Retry must clean the formerly locked old archive and known orphan without removing the latest or an unrelated file.");
+
+        var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(fixture.Path, "failures"), "*.log").SelectMany(File.ReadLines));
+        foreach (var stage in new[] { "external-log-store.agent-root-not-directory", "external-log-store.local-delete-archive",
+                     "task-log-findings.delete-sidecar", "external-log-store.cleanup-incomplete" })
+            Assert(journal.Split('\n').Any(row => row.Contains($"[failure-v1] {stage} ", StringComparison.Ordinal) &&
+                row.Contains($" {attempt} ", StringComparison.Ordinal)), $"Missing correlated event {stage}.");
+        Assert(!journal.Contains(tag, StringComparison.Ordinal), "Structured diagnostics leaked a channel name or path.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+
+    string WriteArchive(string day, int order)
+    {
+        var path = Path.Combine(channel, $"{tag}-{day}.log");
+        File.WriteAllText(path, "line");
+        File.SetLastWriteTimeUtc(path, new DateTime(2026, 1, order, 0, 0, 0, DateTimeKind.Utc));
+        return path;
+    }
+}
+
+static async Task TestGuiReplayErrorCapture()
+{
+    using var fixture = new RunnerFixture();
+    var emergency = Directory.CreateDirectory(Path.Combine(fixture.Path, "gui-emergency")).FullName;
+    File.WriteAllText(Path.Combine(fixture.Path, "failures"), "occupies primary log directory");
+    FailureLog.Configure(fixture.Path, emergency);
+    const string parserId = "3e0a0c043f96";
+    const string permissionId = "719e25f6c588";
+    const string marker = "synthetic-private-replay-text";
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    try
+    {
+        var parser = ObserveAsync(parserId, "if (1 + ) { } # " + marker);
+        var permission = ObserveAsync(permissionId,
+            $"[Console]::Error.WriteLine('[Yomori-GuiReplay] entered {permissionId}'); [Console]::Error.WriteLine(('X' * 70000)); " +
+            $"Write-Error '{marker}' -Category PermissionDenied -ErrorAction Stop");
+        await Task.WhenAll(parser, permission);
+        var rows = Directory.EnumerateFiles(emergency, "failures-*.log").SelectMany(File.ReadLines).ToArray();
+        bool Has(string stage, string id) => rows.Any(row => row.Contains($"[failure-v1] {stage} ", StringComparison.Ordinal) &&
+            row.Contains($" {id} ", StringComparison.Ordinal));
+        Assert(Has("gui-replay.stderr-parser", parserId) && Has("gui-replay.stderr-expected-expression", parserId),
+            "Startup parser errors must retain a fixed category and known parser identifier.");
+        Assert(Has("gui-replay.stderr-permission", permissionId) && !Has("gui-replay.stderr-permission", parserId),
+            "Concurrent runs must keep their own PowerShell error categories even after a large line.");
+        Assert(Has("gui-replay.script-entered", permissionId) && !Has("gui-replay.script-entered", parserId),
+            "The entry marker must belong to the run that actually reached the script.");
+        Assert(Has("gui-replay.stderr-bytes", parserId) && Has("gui-replay.stderr-bytes", permissionId),
+            "Both error streams must be drained and counted.");
+        Assert(rows.All(row => !row.Contains(marker, StringComparison.Ordinal) && !row.Contains(new string('X', 128), StringComparison.Ordinal)),
+            "Raw error output must never enter the diagnostic journal.");
+    }
+    finally { FailureLog.Configure(null); }
+
+    async Task ObserveAsync(string id, string source)
+    {
+        var script = Path.Combine(fixture.Path, id + ".ps1");
+        File.WriteAllText(script, source, Encoding.UTF8);
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+        };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", script })
+            info.ArgumentList.Add(argument);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("Could not start test PowerShell.");
+        var errors = new GuiReplayErrorCapture(process, id);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+            Assert(process.ExitCode != 0, "Each test command must produce a failure exit code.");
+        }
+        finally
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            finally { await errors.FinishAsync(); }
+        }
+    }
+}
+
+static async Task TestAgentFrameReadCancellation()
+{
+    using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var accept = listener.AcceptTcpClientAsync(budget.Token);
+    using var sender = new TcpClient();
+    await sender.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, budget.Token);
+    using var receiver = await accept;
+    var reader = new AgentFrameReader(receiver.GetStream());
+    using var staleHandshake = new CancellationTokenSource();
+    var pending = reader.ReadFrameAsync(staleHandshake.Token).AsTask();
+    Assert(!pending.IsCompleted, "A socket with no data should be waiting for a frame.");
+    staleHandshake.Cancel();
+    try
+    {
+        await pending.WaitAsync(budget.Token);
+        throw new Exception("A cancelled read unexpectedly received a frame.");
+    }
+    catch (OperationCanceledException ex) when (ex.CancellationToken == staleHandshake.Token) { }
+
+    const string id = "43578a748324";
+    var frames = AgentProtocol.Serialize(new HelloOkFrame { ServerVersion = "3.0.0" }) + "\n" +
+        AgentProtocol.Serialize(new AckFrame { Id = id, Ok = true }) + "\n";
+    await sender.GetStream().WriteAsync(Encoding.UTF8.GetBytes(frames).AsMemory(), budget.Token);
+    Assert(await reader.ReadFrameAsync(budget.Token) is HelloOkFrame { ServerVersion: "3.0.0" }, "The first frame should be received after cancellation.");
+    Assert(await reader.ReadFrameAsync(budget.Token) is AckFrame { Ok: true } ack && ack.Id == id,
+        "The same reader should deliver any buffered frame following the handshake.");
+}
+
+static Task TestChannelPollFailure()
+{
+    const string id = "43677984ef26";
+    var issued = DateTimeOffset.UtcNow;
+    var gateway = new PollFailureGateway();
+    var session = new RdpChannelSession(new RdpChannel(), gateway);
+    session.Begin(id, 1, issued);
+    var failures = new List<string>();
+    void Report(string stage, Exception error) => failures.Add(stage);
+
+    Assert(session.ObserveStatusGap(null, issued.AddSeconds(29), 30) is null, "Startup grace avoids premature missing-status warnings.");
+    var missing = session.ObserveStatusGap(null, issued.AddSeconds(30), 30);
+    Assert(missing is { Operation: "dispatch.status-missing", ElapsedMs: 30000 }, "No first status is diagnosed after grace.");
+    Assert(session.ObserveStatusGap(null, issued.AddSeconds(31), 30) is null, "A lasting outage is logged once.");
+    Assert(session.ObserveStatusGap(new RdpStatus { CommandId = "old", UpdatedAt = issued.ToString("O") }, issued.AddSeconds(32), 30) is null,
+        "An old command cannot recover the current observation.");
+
+    var status = new RdpStatus { CommandId = id, Phase = "done", UpdatedAt = issued.AddSeconds(33).ToString("O") };
+    gateway.StatusError = true;
+    var unavailable = session.ReadPollSnapshot(id, 0, Report);
+    Assert(unavailable.Status is null && unavailable.LogsRead && unavailable.Offset == 1 && unavailable.Logs.Count == 1,
+        "A failed status read cannot suppress available live logs.");
+    Assert(failures.SequenceEqual(new[] { "dispatch.read-status" }), "Status failure has its own stage.");
+
+    gateway.StatusError = false;
+    gateway.Status = status;
+    failures.Clear();
+    var final = session.ReadPollSnapshot(id, 0, Report);
+    Assert(final.Status == status && final.LogsRead && final.Offset == 1 && final.Logs.Count == 1,
+        "A failed terminal log drain retains the status and the last successfully fetched batch.");
+    Assert(failures.SequenceEqual(new[] { "dispatch.read-live-logs" }), "Live drain failure has its own stage.");
+    Assert(session.ObserveStatusGap(final.Status, issued.AddSeconds(33), 30) is { Recovered: true, ElapsedMs: 33000 },
+        "The correct command's real status recovers the observation and reports the elapsed time.");
+
+    var peer = new RdpChannelSession(new RdpChannel(), new PollFailureGateway());
+    peer.Begin("a3858bc004ed", 1, issued);
+    Assert(peer.ObserveStatusGap(new RdpStatus { CommandId = peer.CommandId!, UpdatedAt = "invalid" }, issued.AddSeconds(32), 30)
+        is { Operation: "dispatch.status-invalid-timestamp", ElapsedMs: 32000 },
+        "Another channel independently diagnoses its malformed timestamp.");
+
+    session.MarkStopping(emergency: false, issued.AddSeconds(33));
+    Assert(session.Tick(status, issued.AddSeconds(33), 30).CompletionSignaled, "Recovered status can settle the command.");
+    using var fixture = new RunnerFixture();
+    FailureLog.Configure(fixture.Path, fixture.Path);
+    try
+    {
+        session.MarkCompletionReported();
+        session.MarkCompletionReported();
+        Assert(session.CompletionReported && !session.HasCommand && !session.StopRequested && gateway.ReleaseCalls == 1,
+            "A failing cleanup cannot leave a command current or cause repeated cleanup.");
+        var journal = Directory.GetFiles(Path.Combine(fixture.Path, "failures"), "*.log").SelectMany(path => File.ReadAllLines(path));
+        Assert(journal.Count(row => row.Contains("dispatch.release-command-log-analysis", StringComparison.Ordinal) && row.Contains(id, StringComparison.Ordinal)) == 1,
+            "Cleanup failure is recorded once with the original command ID.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestRunBatchCompletion()
+{
+    const string commandId = "e2a0b3ef741c";
+    const string sensitive = "fixture-private-channel-binding-error";
+    using var fixture = new RunnerFixture();
+    var gateway = new PollFailureGateway();
+    var batch = new RunBatch();
+    var channel = new RdpChannel { Id = "a0b1c2d3", User = "fixture" };
+    var remote = new RdpChannelSession(channel, gateway);
+    var failedStartup = new RdpChannelSession(new RdpChannel { Id = "a0b1c2d4" }, new PollFailureGateway());
+    var local = new RdpChannelSession(null, new PollFailureGateway());
+    var retired = new RdpChannelSession(channel, new PollFailureGateway());
+    FailureLog.Configure(fixture.Path, fixture.Path);
+    try
+    {
+        Assert(batch.Register(remote) && batch.Register(failedStartup) && batch.Register(local) && !batch.Register(remote),
+            "Each registered session counts once.");
+        var failed = new RunPartResult("启动失败组", true, true, "任务配置准备失败", ["任务配置准备失败"]);
+        Assert(batch.TryComplete(failedStartup, failed) && !batch.TryComplete(failedStartup, failed),
+            "A failure without a dispatched command still settles its own slot once.");
+        Assert(!batch.TryComplete(retired, failed) && batch.PendingCount == 2 && !batch.TryFinalize(),
+            "A previous session with the same channel ID cannot consume a live slot.");
+
+        remote.Events.CollectionChanged += (_, _) => throw new IOException(sensitive);
+        remote.ExternalLogs.CollectionChanged += (_, _) => throw new IOException(sensitive);
+        var now = DateTimeOffset.Now;
+        remote.Begin(commandId, 1, now);
+        Assert(remote.CommandId == commandId && remote.Events.Count == 0 && remote.ExternalLogs.Count == 0,
+            "An observer exception while clearing the panel cannot break tracking of an accepted command.");
+        var terminal = remote.Tick(new RdpStatus
+        {
+            CommandId = commandId,
+            Phase = "idle",
+            UpdatedAt = now.ToString("O"),
+            Events = [null!, new RdpTaskEvent { Seq = 1, Kind = RdpEventKinds.Finished }],
+        }, now, 30);
+        Assert(terminal.CompletionSignaled && terminal.NewEvents.Count == 1,
+            "A malformed row and a throwing UI subscriber do not hide a valid terminal event in an idle heartbeat.");
+        var succeeded = new RunPartResult("远程执行", true, false, "代理确认完成");
+        Assert(batch.TryComplete(remote, succeeded) && !batch.TryComplete(remote, succeeded) && gateway.ReleaseCalls == 1 && !remote.HasCommand,
+            "One terminal result removes the command and runs cleanup once even when cleanup throws.");
+
+        Assert(batch.TryComplete(local, new RunPartResult("本地执行", false, false, "已手动停止", Stopped: true)),
+            "A stopped local run consumes its own slot.");
+        Assert(batch.TryFinalize() && !batch.TryFinalize() && !batch.Register(retired), "The completed batch can finalize only once.");
+        Assert(batch.Results.Count == 3 && RunSummary.ComposeHeadline(batch.Results).Contains("成功 1、异常 1、停止 1", StringComparison.Ordinal),
+            "The batch summary preserves success, failed startup and stopped outcomes separately.");
+
+        var journal = Directory.EnumerateFiles(Path.Combine(fixture.Path, "failures"), "*.log")
+            .SelectMany(File.ReadLines).ToArray();
+        foreach (var stage in new[] { "clear-previous-events", "clear-previous-live-logs", "publish-channel-event",
+            "invalid-channel-events", "release-command-log-analysis" })
+            Assert(journal.Any(line => line.Contains($" dispatch.{stage} ") && line.Contains($" {commandId} ")),
+                $"{stage} records the command ID.");
+        Assert(journal.All(line => !line.Contains(sensitive, StringComparison.Ordinal)), "Failure messages remain out of structured logs.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
 
 static Task TestCatalogEntryFormats()
 {
@@ -175,6 +569,19 @@ static Task TestScriptExitCleanupMonitor()
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Window, "The window monitor retains priority without cleanup.");
     task.WindowKeywords = new();
     Assert(ScriptRunner.BuildMonitorSpec(task).Kind == MonitorKinds.Process, "The process monitor retains priority without cleanup.");
+    return Task.CompletedTask;
+}
+
+static Task TestMonitorObservationFailure()
+{
+    double? since = null;
+    Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, false, true, 1), "first observation starts the wait");
+    Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, false, false, 16) && since is null,
+        "a failed query must clear the previous absence window");
+    Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, false, true, 17), "a new wait starts after recovery");
+    Assert(ScriptRunner.ConfirmedMonitorAbsence(ref since, false, true, 32), "15 seconds of observed absence should complete");
+    Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, true, true, 33) && since is null,
+        "a match resets the absence window again");
     return Task.CompletedTask;
 }
 
@@ -289,6 +696,78 @@ static async Task TestTaskLogPanel()
         "A repeated terminal error cannot close a second task");
 }
 
+static async Task TestLogProjectionFailures()
+{
+    using var fixture = new RunnerFixture();
+    const string correlation = "75164b2eb2c8";
+    const string privateText = "synthetic-private-log-body";
+    FailureLog.Configure(fixture.Path);
+    try
+    {
+        var adapter = new FailingLogAdapter(privateText);
+        var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, adapter, correlation: correlation);
+        var original = new ExternalLogLine { Text = privateText, Raw = privateText, Level = ExternalLogLevel.Error };
+        var rows = new List<ExternalLogLine>();
+        pipeline.Append(original, original.Raw, null, rows);
+        Assert(rows.Count == 1 && ReferenceEquals(rows[0], original), "Adapter failure lost or changed the original line.");
+        pipeline.Append(original, original.Raw, null, rows);
+        Assert(rows.Count == 2 && rows[1].Text == "projected", "A valid subsequent line should use the adapter normally.");
+        Assert(pipeline.Tick().Count == 0, "A failed heartbeat must allow later polling.");
+        Assert(pipeline.Tick().Count == 0 && adapter.EmptyTickCount == ExternalLogPipeline.MaxOutputLinesPerPoll,
+            "An adapter that keeps returning empty projections must stop at the per-poll limit.");
+        adapter.Stall = false;
+        pipeline.Tick();
+
+        var queue = new TaskLogQueue<int>();
+        var late = new TaskCompletionSource<ExternalLogLine>();
+        var emitted = new List<int>();
+        queue.Add(1, original, late.Task, correlation);
+        queue.Add(2, original, Task.FromException<ExternalLogLine>(new IOException(privateText)), correlation);
+        queue.Drain((id, _) => emitted.Add(id));
+        Assert(emitted.Count == 0, "Faulted work must not overtake an earlier pending row.");
+        queue.Drain((id, line) =>
+        {
+            Assert(ReferenceEquals(line, original), "Failed or released inference should retain the original row.");
+            emitted.Add(id);
+        }, final: true);
+        Assert(emitted.SequenceEqual(new[] { 1, 2 }), "Terminal drain changed order or dropped a row.");
+        late.SetException(new InvalidDataException(privateText));
+        var cleared = new TaskCompletionSource<ExternalLogLine>();
+        queue.Add(3, original, cleared.Task, correlation);
+        queue.Clear();
+        cleared.SetException(new InvalidDataException(privateText));
+
+        var records = Directory.CreateDirectory(Path.Combine(fixture.Path, "ExecutionRecords")).FullName;
+        File.WriteAllText(Path.Combine(records, "20261214.json"), "{" + privateText);
+        var source = Path.Combine(fixture.Path, "better-genshin-impact20261214.log");
+        var panel = new TaskLogPanel(_ => Task.FromResult<int?>(null), correlation);
+        await panel.Prepare(new ExternalLogLine
+        {
+            Text = "开始执行 JS 脚本：测试", SourceTime = "01:02:03", Kind = ExternalLogKind.TaskStart,
+        }, null, source);
+        var terminal = await panel.Prepare(new ExternalLogLine
+        {
+            Text = "脚本执行结束：测试（5 秒）", SourceTime = "01:02:08", Kind = ExternalLogKind.TaskDone,
+        }, null, source);
+        Assert(terminal.Kind == ExternalLogKind.Notice && terminal.AnalysisErrors.Count == 0,
+            "Damaged BetterGI records must leave the end unconfirmed.");
+
+        var log = Directory.EnumerateFiles(Path.Combine(fixture.Path, "failures"), "*.log").Single();
+        var journal = File.ReadAllText(log);
+        foreach (var operation in new[] { "external-log-pipeline.append", "external-log-pipeline.append-recovered",
+                     "external-log-pipeline.tick", "external-log-pipeline.tick-empty-limit", "task-log-queue.analysis-failed",
+                     "task-log-queue.final-pending-analysis", "task-log-panel.better-record-read" })
+            Assert(journal.Split('\n').Any(line => line.Contains($"[failure-v1] {operation} ", StringComparison.Ordinal) &&
+                line.Contains(correlation, StringComparison.Ordinal)), $"Missing correlated event {operation}.");
+        Assert(SpinWait.SpinUntil(() => File.ReadLines(log).Count(line =>
+            line.Contains("[failure-v1] task-log-queue.released-analysis-failed ", StringComparison.Ordinal) &&
+            line.Contains(correlation, StringComparison.Ordinal)) == 2, TimeSpan.FromSeconds(2)),
+            "Both terminal drain and reset must observe later faults.");
+        Assert(!File.ReadAllText(log).Contains(privateText, StringComparison.Ordinal), "Raw log or result content leaked into diagnostics.");
+    }
+    finally { FailureLog.Configure(null); }
+}
+
 static async Task TestTaskLogModelShutdown()
 {
     var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -303,6 +782,196 @@ static async Task TestTaskLogModelShutdown()
     await stopped.WaitAsync(TimeSpan.FromSeconds(5));
     Assert(!await ready, "A canceled startup must not start the runtime after the predecessor exits.");
     Assert(!await starting.CheckReadyAsync(CancellationToken.None), "A stopped session must not start again.");
+}
+
+static Task TestMaafwProjectionDiagnostics()
+{
+    using var fixture = new RunnerFixture();
+    const string genericId = "77376543abcd";
+    const string adapterId = "77376543abce";
+    const string secret = "synthetic-private-maafw-detail";
+    FailureLog.Configure(fixture.Path);
+    try
+    {
+        var trailingDamage = MaafwDetails.Parse("[details={\"entry\":\"Recovered\"} damaged]", out var readResult, out var parseError);
+        Assert(readResult == MaafwDetails.ReadResult.Repaired && parseError is not null && trailingDamage.Entry == "Recovered",
+            "unexpected trailing bytes must be reported while preserving the recovered task");
+        var projector = new ExternalLogPipeline(ExternalLogViews.Panel, true, null, correlation: genericId);
+        var adapter = new ExternalLogPipeline(ExternalLogViews.Panel, null, new MaaEndLogAdapter(), correlation: adapterId);
+        foreach (var pipeline in new[] { projector, adapter })
+        {
+            var rows = new List<ExternalLogLine>();
+            void Append(string details)
+            {
+                var raw = "[2026-10-29 13:17:13.190][INF][Px82844][Tx54350][Utils/EventDispatcher.hpp][L65]" +
+                    "[MaaNS::EventDispatcher::notify] !!!OnEventNotify!!! [handle=true] [msg=Tasker.Task.Starting] [details=" + details;
+                pipeline.Append(ExternalLogFilter.Parse(raw, null, false), raw, null, rows);
+            }
+
+            Append("{\"entry\":\"Healthy\"}] [handle=true]");
+            Append($"{{\"entry\":\"{secret}-repair\"");
+            Append($"{{\"entry\":\"{secret}-repair-again\"");
+            Append($"{{\"entry\":\"{secret}-regex\",\"other\":broken}}]");
+            Append($"{{\"other\":{secret}}}]");
+            Append("{\"entry\":\"ValidAgain\"}]");
+            Append("{\"entry\":\"\\uD800\"}]");
+            Append("{\"entry\":\"AfterInvalidString\"}]");
+            Assert(rows.Any(row => row.Kind == ExternalLogKind.TaskStart && row.Text.Contains(secret + "-repair", StringComparison.Ordinal)),
+                "repair must retain the same task projection");
+            Assert(rows.Any(row => row.Kind == ExternalLogKind.TaskStart && row.Text.Contains(secret + "-regex", StringComparison.Ordinal)),
+                "field fallback must continue to project the recovered task");
+            Assert(rows.Any(row => row.Text.Contains("\\uD800", StringComparison.Ordinal)),
+                "an exception reading a malformed event string must leave the raw row available");
+            Assert(rows.Any(row => row.Kind == ExternalLogKind.TaskStart && row.Text.Contains("AfterInvalidString", StringComparison.Ordinal)),
+                "an invalid event must not prevent projection of later healthy events");
+            pipeline.EndDiagnostics();
+        }
+
+        var journal = Directory.GetFiles(Path.Combine(fixture.Path, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        foreach (var (operation, id) in new[] { ("external-log-projector", genericId), ("external-log-adapter.maaend", adapterId) })
+        {
+            var details = operation == "external-log-projector" ? operation + ".details" : operation + "-details";
+            var project = operation == "external-log-projector" ? operation + ".project" : operation + "-project";
+            foreach (var code in new[] { 1, 2, 3 })
+                Assert(journal.Any(row => row.Contains($"[failure-v1] {details} ", StringComparison.Ordinal) &&
+                    row.Contains($" {id} {code} warning", StringComparison.Ordinal)), $"Missing parse result {code} for {operation}.");
+            Assert(journal.Count(row => row.Contains($"[failure-v1] {details} ", StringComparison.Ordinal) &&
+                row.Contains($" {id} 1 warning", StringComparison.Ordinal)) == 1, "consecutive repairs should share one first report");
+            Assert(journal.Any(row => row.Contains($"[failure-v1] {details}-ended ", StringComparison.Ordinal) &&
+                row.Contains($" {id} 1 warning count=2", StringComparison.Ordinal)), "changing the fallback preserves the former repair count");
+            Assert(journal.Any(row => row.Contains($"[failure-v1] {details}-recovered ", StringComparison.Ordinal) &&
+                row.Contains($" {id} 3 info", StringComparison.Ordinal)), "a valid details object closes the failed interval");
+            Assert(journal.Any(row => row.Contains($"[failure-v1] {project} ", StringComparison.Ordinal) &&
+                row.Contains($" {id} ", StringComparison.Ordinal)), "each path records the original projection exception");
+        }
+        Assert(!journal.Any(row => row.Contains(secret, StringComparison.Ordinal)), "event details must stay out of diagnostics");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestLogLabelResourceFailures()
+{
+    using var fixture = new RunnerFixture();
+    var project = Directory.CreateDirectory(Path.Combine(fixture.Path, "synthetic-private-project")).FullName;
+    var tasks = Directory.CreateDirectory(Path.Combine(project, "tasks")).FullName;
+    var pipeline = Directory.CreateDirectory(Path.Combine(project, "resource", "pipeline")).FullName;
+    File.WriteAllText(Path.Combine(project, "interface.json"), """{"import":["tasks/synthetic-private-missing.json"]}""");
+    File.WriteAllText(Path.Combine(tasks, "broken.json"), "{\"task\":[\"synthetic-private-incomplete");
+    File.WriteAllText(Path.Combine(tasks, "valid.json"), """
+        { "task": [ { "entry": "VisitEntry", "label": "访问好友", }, ], } // accepted comment
+        """);
+    File.WriteAllText(Path.Combine(pipeline, "invalid.json"), "[]");
+
+    FailureLog.Configure(fixture.Path, fixture.Path);
+    try
+    {
+        var labels = LogLabelStore.Get(project);
+        Assert(labels.Resolve("VisitEntry") == "访问好友", "A bad import and bad task file do not discard valid labels.");
+        Assert(ReferenceEquals(labels, LogLabelStore.Get(project)), "An unchanged project uses the existing label cache.");
+
+        var rows = Directory.GetFiles(Path.Combine(fixture.Path, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        var events = rows.Where(row => row.Contains("[failure-v1] log-label.", StringComparison.Ordinal)).ToArray();
+        Assert(events.Length == 3, "Expected a missing import, one invalid task file and one invalid pipeline file.");
+        foreach (var stage in new[] { "read-import", "invalid-task", "invalid-pipeline" })
+        {
+            Assert(events.Any(row => row.Contains($"[failure-v1] log-label.{stage} ", StringComparison.Ordinal)), $"Missing label event {stage}.");
+        }
+        Assert(events.Select(row => row.Split(' ')[6]).Distinct().Count() == 1, "Resource failures share the same load ID.");
+        Assert(!rows.Any(row => row.Contains("synthetic-private-", StringComparison.Ordinal)), "Resource paths and JSON fragments stay out of diagnostics.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestUpdatePackageCleanup()
+{
+    using var fixture = new RunnerFixture();
+    var directory = Directory.CreateDirectory(Path.Combine(fixture.Path, "updates")).FullName;
+    var installer = Path.Combine(directory, "synthetic-private-setup.exe");
+    var outside = Path.Combine(fixture.Path, "outside-setup.exe");
+    var marker = Path.Combine(directory, UpdatePackageCleanup.MarkerFileName);
+    File.WriteAllText(installer, "setup fixture");
+    File.WriteAllText(outside, "outside the update directory");
+
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        const string installId = "26106ac9fe61";
+        File.WriteAllText(marker, "{bad marker");
+        Assert(UpdatePackageCleanup.RunPendingCleanup(directory) == (0, 0), "A damaged marker is not interpreted as cleanup instructions.");
+        UpdatePackageCleanup.MarkPendingDeletion(directory, installer);
+        Assert(File.ReadAllText(marker) == "{bad marker", "A later install attempt preserves the unreadable marker.");
+
+        File.WriteAllText(marker, System.Text.Json.JsonSerializer.Serialize(new { Paths = new[] { installer, outside } }));
+        UpdatePackageCleanup.MarkPendingDeletion(directory, installer, installId);
+        var encodedMarker = File.ReadAllText(marker);
+        Assert(encodedMarker.Contains(installId, StringComparison.Ordinal), "the install diagnosis ID is persisted alongside the legacy path list");
+        using (File.Open(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            UpdatePackageCleanup.MarkPendingDeletion(directory, installer, "e2466a606f89");
+            Assert(File.ReadAllText(marker) == encodedMarker, "a failed marker replacement preserves the previous diagnosis ID");
+            Assert(!Directory.EnumerateFiles(directory, "*.tmp").Any(), "failed marker publication removes its temporary file");
+        }
+        using (File.Open(installer, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert(UpdatePackageCleanup.RunPendingCleanup(directory) == (0, 1), "A package held open without delete sharing remains pending.");
+            Assert(File.Exists(installer) && File.Exists(outside), "Cleanup preserves the locked package and does not follow an external path.");
+            Assert(File.ReadAllText(marker).Contains(installId, StringComparison.Ordinal), "a pending cleanup retry keeps its install diagnosis ID");
+        }
+        Assert(UpdatePackageCleanup.RunPendingCleanup(directory) == (1, 0), "Cleanup retries the package once released.");
+        Assert(!File.Exists(installer) && !File.Exists(marker) && File.Exists(outside), "Only the intended package and consumed marker were deleted.");
+
+        var journal = string.Join('\n', Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines));
+        foreach (var stage in new[] { "read-marker", "write-marker", "delete-package", "invalid-entries" })
+            Assert(journal.Contains($"[failure-v1] update.cleanup-{stage} ", StringComparison.Ordinal), $"Missing cleanup event {stage}.");
+        Assert(journal.Split('\n').Any(line => line.Contains("update.cleanup-delete-package ") && line.Contains($" {installId} ")),
+            "the failed retry can be traced back to installation");
+        Assert(journal.Split('\n').Any(line => line.Contains("update.cleanup-package-processed ") && line.Contains($" {installId} ")),
+            "the later successful retry uses the same install ID");
+        Assert(journal.Contains("update.cleanup-marker.publish-json"), "blocked marker replacement keeps its original failure stage");
+        Assert(!journal.Contains("synthetic-private-setup", StringComparison.Ordinal), "Cleanup diagnostics omit local package paths.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestStatsHistoryRecovery()
+{
+    using var fixture = new RunnerFixture();
+    var stats = new RuntimeStatsManager(fixture.StatsDir);
+    const string damaged = "{\"synthetic-private-task\":";
+    File.WriteAllText(stats.HistoryPath, damaged);
+    stats.AddRecord("existing", 7, "完成", "等待完成");
+
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        Assert(stats.LoadHistory().Count == 0, "The statistics view can fall back when the history is unreadable.");
+        try
+        {
+            stats.SaveSession();
+            throw new InvalidOperationException("Saving accepted unreadable history as an empty history.");
+        }
+        catch (System.Text.Json.JsonException) { }
+        Assert(File.ReadAllText(stats.HistoryPath) == damaged, "The original history must remain available for recovery.");
+        Assert(File.Exists(Path.Combine(stats.StatsDir, $"session_{stats.SessionId}.json")), "The current run remains in the timeline archive.");
+
+        File.WriteAllText(stats.HistoryPath, """{"existing":{"Count":2,"TotalSeconds":20}}""");
+        stats.SaveSession();
+        var history = stats.LoadHistory();
+        Assert(history["existing"] is { Count: 3, TotalSeconds: 27 }, "Retrying the save merges the current run into the repaired history once.");
+
+        var rows = Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history ", StringComparison.Ordinal)), "The failed view read is logged.");
+        Assert(rows.Any(row => row.Contains("[failure-v1] runtime-stats.read-history-for-update ", StringComparison.Ordinal)), "The aborted history merge is logged.");
+        Assert(!rows.Any(row => row.Contains("synthetic-private-task", StringComparison.Ordinal)), "History contents are excluded from diagnostics.");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
 }
 
 static async Task TestTaskLogScreenshotContext()
@@ -689,6 +1358,49 @@ static Task TestInstallMcp()
     return Task.CompletedTask;
 }
 
+static Task TestProcessWaitEvidence()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    using var fixture = new RunnerFixture();
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        // This handle can query a process but lacks SYNCHRONIZE and cannot wait on it.
+        var currentPid = Environment.ProcessId;
+        var restricted = NativeMethods.OpenProcess(0x1000, 0, (uint)currentPid);
+        Assert(restricted != IntPtr.Zero, "can open a query-only handle to the test process");
+        using (var monitor = new ElevatedProcessAdapter(restricted, currentPid))
+        {
+            Equal(null, monitor.Poll(), "an unsuccessful wait does not produce an exit code");
+            Equal(null, monitor.Poll(), "the failed poll can be repeated safely");
+            Assert(!monitor.Wait(1000), "an unsuccessful wait cannot confirm exit");
+        }
+
+        using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c exit /b 259")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        }) ?? throw new InvalidOperationException("Could not start the exit-code fixture.");
+        var waitable = NativeMethods.OpenProcess(0x00101000, 0, (uint)child.Id);
+        Assert(waitable != IntPtr.Zero, "can open the fixture process while the launcher holds its handle");
+        using (var monitor = new ElevatedProcessAdapter(waitable, child.Id))
+        {
+            Assert(monitor.Wait(5000), "the fixture reaches a signaled process handle");
+            Equal(259, monitor.Poll(), "259 is preserved when the process really has exited");
+        }
+
+        var journal = Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert(journal.Count(row => row.Contains("[failure-v1] process.monitor-wait ", StringComparison.Ordinal) &&
+            row.Contains($" {currentPid} warning", StringComparison.Ordinal) && row.Contains("native=5", StringComparison.Ordinal)) == 1,
+            "the first wait failure records the PID and Windows access-denied code");
+        Assert(journal.Any(row => row.Contains("[failure-v1] process.monitor-wait-ended ", StringComparison.Ordinal) &&
+            row.Contains("native=5 count=3", StringComparison.Ordinal)), "release records how many equivalent waits failed");
+    }
+    finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
 static Task TestDefaultConfig()
 {
     using var fixture = new RunnerFixture();
@@ -755,6 +1467,127 @@ static Task TestExistingConfig()
     manager.Save(config);
     var reloaded = manager.Load();
     Assert(reloaded.UseTaskLogModel && reloaded.UseTaskLogModelForErrors, "new opt-ins survive restart");
+    const string legacyWithComments = """
+        {
+          // Legacy fixtures can carry comments and trailing commas.
+          "tasks": [{ "name": "legacy", "game_window_keywords": ["fixture-game"], "start_process": "fixture.exe", }],
+        }
+        """;
+    File.WriteAllText(path, legacyWithComments);
+    var legacy = manager.Load().Tasks.Single(task => task.Name == "legacy");
+    Assert(legacy.WindowKeywords.SequenceEqual(new[] { "fixture-game" }) && legacy.LauncherProcess == "fixture.exe",
+        "legacy fields migrate even with comments and trailing commas");
+    Equal(legacyWithComments, File.ReadAllText(path), "legacy migration does not rewrite the existing file");
+    return Task.CompletedTask;
+}
+
+static Task TestConfigWriteRecovery()
+{
+    using var fixture = new RunnerFixture();
+    var path = Path.Combine(fixture.Path, "config.json");
+    var backup = Path.ChangeExtension(path, ".broken.json");
+    var manager = new ConfigManager(path);
+    const string invalid = "{\"synthetic-private-config\":";
+    File.WriteAllText(path, invalid);
+    Directory.CreateDirectory(backup);
+
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        const string readId = "d001950a4730";
+        var missingPath = Path.Combine(fixture.Path, "missing-config.json");
+        try
+        {
+            _ = new ConfigManager(missingPath).LoadExisting(readId);
+            throw new InvalidOperationException("Read-only configuration lookup created a file.");
+        }
+        catch (FileNotFoundException) { }
+        Assert(!File.Exists(missingPath), "an absent configuration stays absent in a read-only lookup");
+
+        try
+        {
+            _ = manager.LoadExisting(readId);
+            throw new InvalidOperationException("Read-only configuration lookup recovered an invalid file.");
+        }
+        catch (System.Text.Json.JsonException) { }
+        Equal(invalid, File.ReadAllText(path), "read-only config lookup preserves the damaged file");
+
+        try
+        {
+            manager.Load();
+            throw new InvalidOperationException("Invalid configuration was accepted without a backup.");
+        }
+        catch (IOException) { }
+        Equal(invalid, File.ReadAllText(path), "failed backup leaves the invalid config for repair");
+        Directory.Delete(backup);
+
+        File.WriteAllText(backup, "previous backup");
+        File.WriteAllText(path, invalid, System.Text.Encoding.Unicode);
+        var exactBytes = File.ReadAllBytes(path);
+        var config = manager.Load();
+        Equal("previous backup", File.ReadAllText(backup), "recovery keeps an earlier broken configuration");
+        var currentBackup = Directory.GetFiles(fixture.Path, "config.broken-*.json").Single();
+        Equal(invalid, File.ReadAllText(currentBackup), "default config is published after saving the damaged original");
+        Assert(File.ReadAllBytes(currentBackup).SequenceEqual(exactBytes), "recovery keeps the exact bytes including the original encoding marker");
+        var before = File.ReadAllText(path);
+
+        var partialDir = Directory.CreateDirectory(Path.Combine(fixture.Path, "locked-invalid")).FullName;
+        var partialPath = Path.Combine(partialDir, "config.json");
+        File.WriteAllBytes(partialPath, exactBytes);
+        using (File.Open(partialPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            try
+            {
+                _ = new ConfigManager(partialPath).Load();
+                throw new InvalidOperationException("A locked invalid configuration was unexpectedly replaced.");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            Assert(File.ReadAllBytes(partialPath).SequenceEqual(exactBytes), "failed recovery leaves the original bytes in place");
+            Assert(File.ReadAllBytes(Path.ChangeExtension(partialPath, ".broken.json")).SequenceEqual(exactBytes),
+                "a finished backup survives a failed replacement");
+            Assert(Directory.GetFiles(partialDir, "*.tmp").Length == 0, "failed recovery removes its temporary configuration");
+        }
+
+        const string correlation = "faca1234bead";
+        var autoSave = new ConfigAutoSaver();
+        config.Backdrop = WindowBackdrops.Mica;
+        Assert(autoSave.MarkDirty(correlation) && autoSave.BeginApply(), "config edit starts an autosave");
+        Assert(!autoSave.MarkDirty(), "a notification generated while saving does not enqueue a duplicate");
+        Equal(correlation, autoSave.Correlation, "the autosave starts with the supplied diagnosis ID");
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            try
+            {
+                manager.Save(config, correlation);
+                throw new InvalidOperationException("A locked configuration was unexpectedly replaced.");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            finally { autoSave.EndApply(succeeded: false); }
+            Equal(before, File.ReadAllText(path), "a blocked atomic replacement preserves the old config");
+            Assert(autoSave.HasPending, "the unsaved edit stays pending for a later flush");
+        }
+
+        Assert(autoSave.MarkDirty() && autoSave.Correlation == correlation, "additional edits keep the failed autosave diagnosis ID");
+        Assert(autoSave.BeginApply(), "an explicit flush can retry the failed autosave");
+        manager.Save(config, autoSave.Correlation);
+        autoSave.EndApply(succeeded: true);
+        Assert(autoSave.Correlation is null, "successful publication clears the pending save ID");
+        Assert(!autoSave.HasPending && manager.Load().Backdrop == WindowBackdrops.Mica, "retry commits the edit");
+        Assert(Directory.GetFiles(fixture.Path, "config.json.*.tmp").Length == 0, "attempt files are removed");
+
+        var journal = string.Join('\n', Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines));
+        Assert(journal.Contains("[failure-v1] config.backup-invalid ", StringComparison.Ordinal), "blocked backup reports its original error");
+        Assert(journal.Contains("[failure-v1] config.backup-name-in-use ", StringComparison.Ordinal), "backup filename collision is recorded");
+        Assert(journal.Contains("[failure-v1] config.default-after-backup ", StringComparison.Ordinal), "successful fallback is recorded");
+        Assert(journal.Split('\n').Any(line => line.Contains("[failure-v1] config.replace ", StringComparison.Ordinal) &&
+            line.Contains($" {correlation} ", StringComparison.Ordinal)), "failed atomic replacement retains the save ID");
+        Assert(journal.Split('\n').Count(line => line.Contains($" {readId} ", StringComparison.Ordinal) &&
+            (line.Contains("[failure-v1] config.read ", StringComparison.Ordinal) ||
+             line.Contains("[failure-v1] config.load-invalid ", StringComparison.Ordinal))) == 2,
+            "read-only failures are correlated even when no recovery is attempted");
+        Assert(!journal.Contains("synthetic-private-config", StringComparison.Ordinal), "configuration body stays out of diagnostics");
+    }
+    finally { FailureLog.Configure(null); }
     return Task.CompletedTask;
 }
 
@@ -846,6 +1679,71 @@ static void Equal<T>(T expected, T actual, string message)
     {
         throw new InvalidOperationException($"{message}; expected '{expected}', actual '{actual}'");
     }
+}
+
+sealed class PollFailureGateway : IRdpChannelGateway
+{
+    public RdpStatus? Status { get; set; }
+    public bool StatusError { get; set; }
+    public int ReleaseCalls { get; private set; }
+    public string LastError => string.Empty;
+    public string CommandPath => string.Empty;
+    public void EnsureDirectory() { }
+    public bool WriteCommand(RdpCommand command) => true;
+    public void ResetStatus(string commandId) { }
+    public RdpStatus? TryReadStatus() => StatusError ? throw new IOException("status is temporarily unreadable") : Status;
+    public bool WriteStop(string commandId, bool emergency) => true;
+
+    public void EndLogAnalysis(string commandId)
+    {
+        ReleaseCalls++;
+        throw new IOException("cleanup failed");
+    }
+
+    public bool TryReadLiveLogs(string commandId, ref long byteOffset, out List<RdpLiveLog> logs)
+    {
+        if (byteOffset != 0)
+        {
+            byteOffset = 2;
+            throw new IOException("reading the next log batch failed");
+        }
+        logs = new() { new RdpLiveLog { CommandId = commandId, Seq = 1, Message = "first batch" } };
+        byteOffset = 1;
+        return true;
+    }
+}
+
+sealed class FailingLogAdapter(string privateText) : IExternalLogAdapter
+{
+    private bool _failedAppend;
+    private bool _failedTick;
+    public string Id => "synthetic";
+    public bool Stall { get; set; } = true;
+    public int EmptyTickCount { get; private set; }
+
+    public ExternalLogProjection Project(string rawLine, long nowMs)
+    {
+        if (!_failedAppend)
+        {
+            _failedAppend = true;
+            throw new IOException(privateText);
+        }
+        return ExternalLogProjection.CompactLine("projected", rawLine, ExternalLogKind.Notice, "");
+    }
+
+    public ExternalLogProjection? Tick(long nowMs)
+    {
+        if (!_failedTick)
+        {
+            _failedTick = true;
+            throw new InvalidDataException(privateText);
+        }
+        if (!Stall) return null;
+        EmptyTickCount++;
+        return ExternalLogProjection.Drop;
+    }
+
+    public void Reset() { }
 }
 
 sealed class RunnerFixture : IDisposable

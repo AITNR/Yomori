@@ -33,12 +33,18 @@ public sealed partial class InitWizardDialog : ContentDialog
     private readonly Ellipse[] _stepDots;
     private readonly FontIcon[] _stepChecks;
     private readonly Rectangle[] _stepLines;
+    private readonly InitWizardState _state;
 
     /// <summary>只有点「完成」才触发（关闭弹窗走 Exit，不触发），App 据此回主窗口。重看模式不触发。</summary>
     public event Action? Completed;
 
-    public InitWizardDialog()
+    public InitWizardDialog() : this(new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json")))
     {
+    }
+
+    internal InitWizardDialog(InitWizardState state)
+    {
+        _state = state;
         InitializeComponent();
 
         _stepDots = new[] { WizardStepDot0, WizardStepDot1, WizardStepDot2, WizardStepDot3, WizardStepDot4 };
@@ -56,9 +62,9 @@ public sealed partial class InitWizardDialog : ContentDialog
                     new Uri(logoPath, UriKind.Absolute));
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 图标缺失不应阻止向导
+            FailureLog.Write("init-wizard.load-logo", error, _state.DiagnosticId, level: FailureLog.Level.Warning);
         }
 
         // 退出按钮和 Esc 都走 Closing；首次启动退出程序，重看模式返回设置页。
@@ -94,7 +100,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
         var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
                     ?? throw new InvalidOperationException("初始化向导必须在 UI 线程 Start。");
-        _controller = new InitWizardController(queue, config);
+        _controller = new InitWizardController(queue, config, _state.DiagnosticId);
         _controller.StatusChanged += text => StatusText.Text = text;
         _controller.ProgressChanged += (step, total, text) =>
             ProgressText.Text = $"第 {step}/{total} 步 —— {text}";
@@ -283,8 +289,9 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         if (PageRdpConfirm.Visibility == Visibility.Visible && RdpChangeConfirm.IsOn)
         {
+            // 第二页勾选 = RdpChangeConfirmed=true 的人工确认门禁
             ShowStep(InitWizardPlan.DetectId);
-            _ = _controller!.RunAsync(_config!);
+            _ = _controller!.RunAsync();
         }
     }
 
@@ -319,7 +326,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     private void OnRetryClick(object sender, RoutedEventArgs e)
     {
         ShowStep(InitWizardPlan.DetectId);
-        _ = _controller!.RunAsync(_config!);
+        _ = _controller!.RunAsync();
     }
 
     private void OnExitClick(object sender, RoutedEventArgs e) => Hide();
@@ -343,12 +350,10 @@ public sealed partial class InitWizardDialog : ContentDialog
         _completing = true;
         _controller?.Cancel();
 
-        var baseDir = AppPaths.BaseDir;
-        var state = new InitWizardState(System.IO.Path.Combine(baseDir, "init-wizard.json"));
-        if (!state.MarkCompleted(DateTimeOffset.Now))
+        if (!_state.MarkCompleted(DateTimeOffset.Now))
         {
             // 写失败不阻塞导航 —— 下次启动会再弹，但用户这次能用
-            App.ViewModel.AppendLog("[初始化向导] 写 init-wizard.json 失败，下次启动会重新初始化。");
+            App.ViewModel.AppendLog($"[初始化向导] 未能保存完成标记，下次启动会再次显示向导。诊断编号 {_state.DiagnosticId}。");
         }
 
         Hide();

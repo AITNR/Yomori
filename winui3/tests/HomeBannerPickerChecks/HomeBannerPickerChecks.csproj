@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\HomeBannerPicker.cs" Link="Production\Helpers\HomeBannerPicker.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
   </ItemGroup>
 </Project>

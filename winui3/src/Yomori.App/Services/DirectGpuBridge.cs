@@ -219,7 +219,7 @@ public sealed class DirectGpuBridge : IDisposable
 
     internal void NotifySoftwareRenderBlocked()
     {
-        FailFatal(null, "当前处于软件渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存。请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（自动）。");
+        FailFatal(null, "software-renderer", "当前处于软件渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存。请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（自动）。");
     }
 
     private void TriggerAgentWakeAsync()
@@ -252,7 +252,7 @@ public sealed class DirectGpuBridge : IDisposable
 
                 if (result.TaskMissing)
                 {
-                    FailFatal(null, $"副会话代理未运行且未找到计划任务 {result.TaskName}，请先点击「部署会话代理」后再重新连接。");
+                    FailFatal(null, "agent-task-missing", $"副会话代理未运行且未找到计划任务 {result.TaskName}，请先点击「部署会话代理」后再重新连接。");
                     return;
                 }
 
@@ -279,12 +279,14 @@ public sealed class DirectGpuBridge : IDisposable
         });
     }
 
-    private void FailFatal(RdpD3DRenderer? renderer, string reason)
+    private void FailFatal(RdpD3DRenderer? renderer, string stage, string reason, Exception? fault = null,
+        DirectGpuReadiness? expectedReadiness = null)
     {
         var shouldLog = false;
         lock (_gate)
         {
-            if (!_fatal)
+            if (!_fatal && (expectedReadiness is null || (_disposed == 0 &&
+                ReferenceEquals(expectedReadiness, _readiness) && expectedReadiness.IsCurrentGeneration)))
             {
                 _fatal = true;
                 _readiness?.Cancel();
@@ -295,9 +297,15 @@ public sealed class DirectGpuBridge : IDisposable
         }
         if (shouldLog)
         {
-            renderer?.RestoreRdpSurface();
-            renderer?.ReleaseSharedTexture();
-            _log?.Invoke($"[direct-gpu] 致命错误（未静默回退 RDP 或旧显存路径）：{reason}");
+            FailureLog.Write("direct-gpu." + stage, fault, _client.DiagnosticChannelId);
+            try
+            {
+                renderer?.RestoreRdpSurface();
+                renderer?.ReleaseSharedTexture();
+            }
+            catch (Exception ex) { FailureLog.Write("direct-gpu.fault-cleanup", ex, _client.DiagnosticChannelId); }
+            try { _log?.Invoke($"[direct-gpu] 致命错误（未静默回退 RDP 或旧显存路径）：{reason}"); }
+            catch (Exception ex) { FailureLog.Write("direct-gpu.fault-log-callback", ex, _client.DiagnosticChannelId); }
         }
     }
 
@@ -306,14 +314,15 @@ public sealed class DirectGpuBridge : IDisposable
         if (_ctrl is not null) return _ctrl;
         try
         {
-            _targetUserSid = DirectGpuControlBlock.TryResolveUserSid(_targetUser);
+            _targetUserSid = DirectGpuControlBlock.TryResolveUserSid(_targetUser, _client.DiagnosticChannelId);
             var ctrlName = DirectGpuControlBlock.BuildName(_channelSlug, _width, _height, global: true);
-            _ctrl = DirectGpuControlBlock.Create(ctrlName, _width, _height, _targetUserSid);
+            _ctrl = DirectGpuControlBlock.Create(ctrlName, _width, _height, _targetUserSid, _client.DiagnosticChannelId);
             _log?.Invoke($"[direct-gpu] 已创建 64B 跨会话显存控制块 {ctrlName}（SID={_targetUserSid ?? "default"}）。");
             return _ctrl;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("direct-gpu.create-control-block", ex, _client.DiagnosticChannelId);
             _fatal = true;
             _fatalError = $"创建显存直传控制块失败：{ex.Message}";
             _statusMessage = $"显存直传失败：{_fatalError}";
@@ -334,7 +343,7 @@ public sealed class DirectGpuBridge : IDisposable
         }
         if (RdpD3DRenderer.ShouldUseSoftware)
         {
-            FailFatal(renderer, "当前处于软件渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存直传；请在设置中切回 D3D11 硬件渲染。");
+            FailFatal(renderer, "software-renderer", "当前处于软件渲染（SoftwareBitmap）模式，无法使用 DXGI 共享显存直传；请在设置中切回 D3D11 硬件渲染。");
             return;
         }
         if (_client.State != RdpClientState.Connected)
@@ -447,13 +456,13 @@ public sealed class DirectGpuBridge : IDisposable
         if (!DirectGpuPresentation.Enabled)
         {
             lock (_gate) { _rpcInFlight = false; }
-            FailFatal(renderer, "已禁用 Composition Swapchain 直呈（--direct-gpu-no-direct-presentation），且已禁止静默回退旧路径。");
+            FailFatal(renderer, "presentation-disabled", "已禁用 Composition Swapchain 直呈（--direct-gpu-no-direct-presentation），且已禁止静默回退旧路径。");
             return;
         }
         if (!renderer.TryCreateDirectPresentation(sharedName, sid, out var presentationError))
         {
             lock (_gate) { _rpcInFlight = false; }
-            FailFatal(renderer, $"创建 Composition Swapchain 直呈缓冲失败：{presentationError ?? "未知错误"}（渲染端={renderer.AdapterName} luid=0x{renderer.AdapterLuid:X16}）");
+            FailFatal(renderer, "presentation-create-failed", $"创建 Composition Swapchain 直呈缓冲失败：{presentationError ?? "未知错误"}（渲染端={renderer.AdapterName} luid=0x{renderer.AdapterLuid:X16}）");
             return;
         }
 
@@ -510,7 +519,7 @@ public sealed class DirectGpuBridge : IDisposable
                     else
                     {
                         lock (_gate) { _rpcInFlight = false; }
-                        FailFatal(renderer, $"代理启动纯显存直传失败：{reply.Error ?? "未知错误"}");
+                        FailFatal(renderer, "publisher-start-rejected", $"代理启动纯显存直传失败：{reply.Error ?? "未知错误"}");
                     }
                 }
                 else if (needRebind)
@@ -537,14 +546,14 @@ public sealed class DirectGpuBridge : IDisposable
                     else
                     {
                         lock (_gate) { _rpcInFlight = false; }
-                        FailFatal(renderer, $"切页换绑跨会话共享显存缓冲失败：{reply.Error ?? "未知错误"}");
+                        FailFatal(renderer, "publisher-rebind-rejected", $"切页换绑跨会话共享显存缓冲失败：{reply.Error ?? "未知错误"}");
                     }
                 }
             }
             catch (Exception ex)
             {
                 lock (_gate) { _rpcInFlight = false; }
-                FailFatal(renderer, $"显存直传握手异常：{ex.Message}");
+                FailFatal(renderer, "publisher-handshake", $"显存直传握手异常：{ex.Message}", ex);
             }
         });
     }
@@ -567,25 +576,60 @@ public sealed class DirectGpuBridge : IDisposable
         _ = Task.Run(async () =>
         {
             string? data = null;
+            var call = new McpCallFrame { Op = "gpu_direct_status" };
+            Exception? queryError = null;
+            var rejected = false;
             try
             {
                 if (!probe.Current) return;
-                var reply = await probe.Server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_status" },
+                var reply = await probe.Server.CallMcpAsync(call,
                     TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
                 if (reply.Ok) data = reply.Data;
+                else rejected = true;
             }
-            catch (Exception ex) { _log?.Invoke($"[direct-gpu] 查询代理状态失败：{ex.Message}"); }
+            catch (Exception error)
+            {
+                queryError = error;
+                FailureLog.Write("direct-gpu.query-adapter", error, call.Id);
+            }
 
+            string? fatalReason;
+            long adapter;
+            int attempts;
+            DirectGpuReadiness.StatusIssue issue;
+            Exception? parseError;
             lock (_gate)
             {
                 if (_disposed != 0 || _fatal || probe != _readiness || !probe.Current) return;
-                var error = probe.Complete(Environment.TickCount64, data);
-                if (error != null) FailFatal(null, error);
-                else if (probe.AdapterLuid != 0)
-                    _log?.Invoke($"[direct-gpu] 显存源已核验（第 {probe.Attempts} 次，luid=0x{probe.AdapterLuid:X16}）。");
-                else if (probe.Attempts == 1)
+                fatalReason = probe.Complete(Environment.TickCount64, data, out issue, out parseError);
+                adapter = probe.AdapterLuid;
+                attempts = probe.Attempts;
+            }
+
+            if (rejected)
+                FailureLog.Write("direct-gpu.publisher-status-rejected", correlation: call.Id, observations: attempts);
+            else if (queryError is null && issue != DirectGpuReadiness.StatusIssue.None)
+                FailureLog.Write("direct-gpu.publisher-status-invalid", parseError, call.Id,
+                    code: (int)issue, level: FailureLog.Level.Warning, observations: attempts);
+            else if (fatalReason is not null)
+                FailureLog.Write("direct-gpu.publisher-status-fatal", correlation: call.Id, observations: attempts);
+
+            if (fatalReason is not null)
+            {
+                FailFatal(null, "publisher-status-error", fatalReason, expectedReadiness: probe);
+                return;
+            }
+
+            try
+            {
+                if (queryError is not null)
+                    _log?.Invoke($"[direct-gpu] 查询代理状态失败：{queryError.Message}");
+                else if (adapter != 0)
+                    _log?.Invoke($"[direct-gpu] 显存源已核验（第 {attempts} 次，luid=0x{adapter:X16}）。");
+                else if (attempts == 1)
                     _log?.Invoke("[direct-gpu] 首次查询未取得有效显卡标识，将在显存生产者就绪后复查。");
             }
+            catch (Exception error) { FailureLog.Write("direct-gpu.log-status-probe", error, _client.DiagnosticChannelId); }
         });
     }
 
@@ -632,7 +676,7 @@ public sealed class DirectGpuBridge : IDisposable
         var ctrl = _ctrl;
         if (ctrl is null)
         {
-            FailFatal(renderer, "显存控制块未初始化");
+            FailFatal(renderer, "control-block-unavailable", "显存控制块未初始化");
             return DirectTickOutcome.Fatal;
         }
 
@@ -643,25 +687,33 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 _ = Task.Run(async () =>
                 {
+                    var call = new McpCallFrame { Op = "gpu_direct_status" };
                     try
                     {
-                        var reply = await server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_status" },
+                        if (!server.IsCurrentGeneration(generation)) return;
+                        var reply = await server.CallMcpAsync(call,
                             TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
-                        if (!reply.Ok || string.IsNullOrEmpty(reply.Data) || !server.IsCurrentGeneration(generation)) return;
+                        if (!server.IsCurrentGeneration(generation)) return;
+                        if (!reply.Ok || string.IsNullOrEmpty(reply.Data))
+                        {
+                            FailureLog.Write(reply.Ok ? "direct-gpu.publisher-fault-details-empty" : "direct-gpu.publisher-fault-details-rejected",
+                                correlation: call.Id);
+                            return;
+                        }
                         using var doc = JsonDocument.Parse(reply.Data);
                         if (doc.RootElement.TryGetProperty("lastError", out var err) && err.ValueKind == JsonValueKind.String)
                             _log?.Invoke($"[direct-gpu] 代理错误：{err.GetString()}");
                     }
-                    catch (Exception ex) { _log?.Invoke($"[direct-gpu] 查询代理错误失败：{ex.Message}"); }
+                    catch (Exception ex) { FailureLog.Write("direct-gpu.publisher-fault-details", ex, call.Id); }
                 });
             }
-            FailFatal(renderer, "副会话代理上报显存直呈致命错误");
+            FailFatal(renderer, "publisher-reported-fault", "副会话代理上报显存直呈致命错误");
             return DirectTickOutcome.Fatal;
         }
 
         if (!_warmupVerified && Environment.TickCount64 >= _startupDeadline)
         {
-            FailFatal(renderer, $"等待首个非黑直呈帧超时（{StartupTimeoutMs / 1000} 秒，WGC 重建 {_wgcResetCount} 次）");
+            FailFatal(renderer, "first-visible-frame-timeout", $"等待首个非黑直呈帧超时（{StartupTimeoutMs / 1000} 秒，WGC 重建 {_wgcResetCount} 次）");
             return DirectTickOutcome.Fatal;
         }
 
@@ -673,7 +725,7 @@ public sealed class DirectGpuBridge : IDisposable
         {
             if (_warmupVerified)
             {
-                FailFatal(renderer, $"副会话显存代理离线或心跳超时（online={ctrl.ProducerOnline}, gpuActive={ctrl.IsGpuSharedActive}）");
+                FailFatal(renderer, "publisher-offline", $"副会话显存代理离线或心跳超时（online={ctrl.ProducerOnline}, gpuActive={ctrl.IsGpuSharedActive}）");
                 return DirectTickOutcome.Fatal;
             }
             Volatile.Write(ref _statusMessage, "显存直传初始化中：等待副会话共享显存生产者就绪…");
@@ -699,7 +751,7 @@ public sealed class DirectGpuBridge : IDisposable
         {
             if (error is not null)
             {
-                FailFatal(renderer, $"Composition Swapchain 直呈失败：{error}");
+                FailFatal(renderer, "present-failed", $"Composition Swapchain 直呈失败：{error}");
                 return DirectTickOutcome.Fatal;
             }
             if (nonBlack >= 0)
@@ -844,9 +896,10 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 try
                 {
-                    await server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_stop" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+                    var reply = await server.CallMcpAsync(new McpCallFrame { Op = "gpu_direct_stop" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+                    if (!reply.Ok) FailureLog.Write("direct-gpu.stop-rejected", correlation: reply.Id);
                 }
-                catch { }
+                catch (Exception error) { FailureLog.Write("direct-gpu.stop-publisher", error); }
             });
         }
 

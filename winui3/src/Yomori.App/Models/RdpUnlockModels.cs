@@ -163,6 +163,7 @@ public sealed class RdpProbeItem
 public sealed class RdpUnlockSnapshot
 {
     public DateTimeOffset CapturedAt { get; init; } = DateTimeOffset.Now;
+    public string DiagnosticId { get; init; } = "";
     public bool IsElevated { get; init; }
 
     // ---- Wrapper ----
@@ -187,6 +188,8 @@ public sealed class RdpUnlockSnapshot
     public int SessionCount { get; init; }
     public string SessionSummary { get; init; } = "";
     public bool Tcp3389Listening { get; init; }
+    public bool Tcp3389QuerySucceeded { get; init; } = true;
+    public string Tcp3389Status => !Tcp3389QuerySucceeded ? "查询失败" : Tcp3389Listening ? "有监听" : "无监听";
     public string TcpDetail { get; init; } = "";
 
     // ---- Support ----
@@ -502,7 +505,8 @@ public static class RdpUnlockDiagnostics
         sb.AppendLine(snapshot.ListenerSessionId > 0
             ? $"RDP-Tcp 会话 ID：{snapshot.ListenerSessionId}（{RdpProbeText.SessionStateLabel(snapshot.ListenerSessionState)}）"
             : "RDP-Tcp 会话 ID：—");
-        sb.AppendLine($"TCP 3389：{(snapshot.Tcp3389Listening ? "有监听" : "无监听")}{FormatSuffix(snapshot.TcpDetail)}");
+        sb.AppendLine($"TCP 3389：{snapshot.Tcp3389Status}{FormatSuffix(snapshot.TcpDetail)}");
+        if (snapshot.DiagnosticId.Length > 0) sb.AppendLine($"诊断编号：{snapshot.DiagnosticId}");
 
         if (snapshot.Errors.Count > 0)
         {

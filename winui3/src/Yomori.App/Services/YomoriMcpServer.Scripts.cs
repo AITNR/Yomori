@@ -12,6 +12,7 @@ public sealed partial class YomoriMcpServer
     {
         internal readonly CancellationTokenSource Stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         internal readonly string Id = Guid.NewGuid().ToString("N");
+        internal readonly string DiagnosticId = Guid.NewGuid().ToString("N")[..12];
         internal string State = "running";
         internal long FinishedAt;
         internal string[] EntryIds = [];
@@ -20,7 +21,7 @@ public sealed partial class YomoriMcpServer
         public void Report(double fraction) => Volatile.Write(ref _percent, (int)Math.Clamp(fraction * 100, 0, 100));
         internal object Describe() => new
         {
-            operationId = Id, projectId, status = State, entryIds = EntryIds,
+            operationId = Id, diagnosticId = DiagnosticId, projectId, status = State, entryIds = EntryIds,
             downloadPercent = Volatile.Read(ref _percent), next = Next,
         };
     }
@@ -33,20 +34,29 @@ public sealed partial class YomoriMcpServer
 
     private async Task<object> ScriptsAsync(string tool, JsonElement args)
     {
+        var diagnosticId = Guid.NewGuid().ToString("N")[..12];
         ScriptRequest request;
         try { request = ScriptRequest.Parse(tool, args); }
-        catch (ArgumentException) { return ScriptError("invalid_arguments", "请核对操作及必需字段，不接受自定义命令或路径。"); }
+        catch (ArgumentException error)
+        {
+            FailureLog.Write("mcp-script.invalid-arguments", error, diagnosticId, level: FailureLog.Level.Warning);
+            return ScriptError("invalid_arguments", "请核对操作及必需字段，不接受自定义命令或路径。");
+        }
         try
         {
             CancellationToken lifetime;
             lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? new CancellationToken(true);
-            return await OnUiAsync(() => ScriptOnUiAsync(tool, request, lifetime)).Unwrap().ConfigureAwait(false);
+            return await OnUiAsync(() => ScriptOnUiAsync(tool, request, lifetime, diagnosticId)).Unwrap().ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { return ScriptError("cancelled", "请求已取消或超时。"); }
+        catch (OperationCanceledException error)
+        {
+            FailureLog.Write("mcp-script.request-cancelled", error, diagnosticId, level: FailureLog.Level.Info);
+            return ScriptError("cancelled", $"请求已取消或超时。诊断编号 {diagnosticId}");
+        }
         catch (Exception ex)
         {
-            _log($"[MCP] 脚本请求失败：{ex.GetType().Name}");
-            return ScriptError("unavailable", "无法核对脚本目录或发布源，请在任务编排中检查。");
+            FailureLog.Write("mcp-script.request", ex, diagnosticId);
+            return ScriptError("unavailable", $"无法核对脚本目录或发布源，请在任务编排中检查。诊断编号 {diagnosticId}");
         }
     }
 
@@ -63,7 +73,7 @@ public sealed partial class YomoriMcpServer
         return Ok(job.Describe());
     }
 
-    private async Task<object> ScriptOnUiAsync(string tool, ScriptRequest request, CancellationToken lifetime)
+    private async Task<object> ScriptOnUiAsync(string tool, ScriptRequest request, CancellationToken lifetime, string diagnosticId)
     {
         lifetime.ThrowIfCancellationRequested();
         var read = tool == "yomori_scripts";
@@ -151,8 +161,8 @@ public sealed partial class YomoriMcpServer
                 verifySessionAccess = true,
                 file = Path.GetFileName(entry.Path), presetId = choice?.Key, enabled = false, needsManualSetup = choice is null };
             if (Confirm(draft, preview) is { } reply) return reply;
-            return _vm.SaveScriptEdit(current, draft) ? Ok(new { status = "saved", task = preview })
-                : ScriptError("save_failed", "保存失败，未应用任务修改。");
+            return _vm.SaveScriptEdit(current, draft, diagnosticId) ? Ok(new { status = "saved", task = preview })
+                : ScriptError("save_failed", $"保存失败，未应用任务修改。诊断编号 {diagnosticId}");
         }
 
         if (entry is not null && !entry.Managed) return ScriptError("manual_required", "非受管安装请在任务编排中更新。");
@@ -183,6 +193,7 @@ public sealed partial class YomoriMcpServer
 
         async Task RunPackageAsync()
         {
+            var stage = "delivery";
             try
             {
                 var token = job.Stop.Token;
@@ -191,36 +202,53 @@ public sealed partial class YomoriMcpServer
                 if (delivery is not { } file)
                 {
                     job.Next = "请在任务编排中检查镜像设置或更换来源后重新预览。";
+                    FailureLog.Write("mcp-script.delivery-unavailable", correlation: job.DiagnosticId, level: FailureLog.Level.Warning);
                     job.State = "manual_required";
                     return;
                 }
                 if (!Current()) { job.State = "stale"; return; }
+                stage = "stage-package";
                 job.State = await Task.Run(() => ScriptPackageInstall.StageAsync(library, project, PackageRoot, file.Package,
                     entry?.Path, file.Sha256, async path => (await ScriptPackageTransfer.DownloadAsync(file.Package,
-                        path, network, file.Sha256, job, token)).Ok,
+                        path, network, file.Sha256, job, token, job.DiagnosticId)).Ok,
                     async () => (entry is null || ScriptSetup.Entries(library, project, PackageRoot, Array.Empty<string>())
-                        .Any(e => e.Id == entry.Id)) && await OnUiAsync(Current), token), token);
+                        .Any(e => e.Id == entry.Id)) && await OnUiAsync(Current), token, job.DiagnosticId), token);
                 if (job.State == "manual_required")
                     job.Next = @"请在 %LOCALAPPDATA%\Yomori\ScriptPackages\Installers 核对安装包或目录："
                         + ScriptPackageInstall.InstallerKey(project, file.Package) + "，安装后在任务编排中选择实际入口。";
                 if (job.State is "installed" or "updated")
                 {
+                    stage = "verify-entry";
                     var final = job.State;
                     job.State = "running";
                     job.EntryIds = await Task.Run(() => ScriptSetup.Entries(library, project, PackageRoot, [])
                         .Select(e => e.Id).ToArray());
                     job.State = job.EntryIds.Length == 0 ? "manual_required" : final;
+                    if (job.EntryIds.Length == 0)
+                        FailureLog.Write("mcp-script.no-entry-after-install", correlation: job.DiagnosticId, level: FailureLog.Level.Warning);
                 }
             }
-            catch (OperationCanceledException) { job.State = "cancelled"; }
-            catch (ScriptPackageService.UpdateRollbackException)
+            catch (OperationCanceledException error)
             {
+                FailureLog.Write("mcp-script.job-cancelled", error, job.DiagnosticId, level: FailureLog.Level.Info);
+                job.State = "cancelled";
+            }
+            catch (ScriptPackageService.UpdateRollbackException error)
+            {
+                FailureLog.Write("mcp-script.rollback-failed", error, job.DiagnosticId);
                 job.Next = @"请保留 %LOCALAPPDATA%\Yomori\ScriptPackages 内的 .staging-* 备份并人工核对。";
                 job.State = "rollback_failed";
             }
-            catch (Exception ex) { job.State = "failed"; _log($"[MCP] 脚本下载失败：{ex.GetType().Name}"); }
+            catch (Exception error)
+            {
+                FailureLog.Write("mcp-script." + stage, error, job.DiagnosticId);
+                job.State = "failed";
+            }
             finally
             {
+                if (job.State is "stale" or "download_failed" or "unsupported_package" or "invalid_package"
+                    or "invalid_directory" or "no_entry" or "incompatible_package")
+                    FailureLog.Write("mcp-script." + job.State.Replace('_', '-'), correlation: job.DiagnosticId, level: FailureLog.Level.Warning);
                 job.FinishedAt = Environment.TickCount64;
                 job.Stop.Dispose();
                 lease.Dispose();

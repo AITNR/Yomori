@@ -96,6 +96,7 @@ namespace Yomori.Services
         /// 锁用 Monitor 是因为 Present 内部有 unsafe/fixed 块（不能跨 await 持锁，Present 也不 await）。
         /// </summary>
         private readonly object _gate = new();
+        private readonly string? _diagnosticChannelId;
 
         private ID3D11Device? _device;
         private ID3D11DeviceContext? _context;
@@ -165,6 +166,10 @@ namespace Yomori.Services
         private static extern bool CloseHandle(IntPtr hObject);
 
         private const int DxgiErrorWasStillDrawing = unchecked((int)0x887A000A);
+        private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
+        private const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
+        private const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
+        private const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
         private const int WaitTimeoutHr = 0x00000102;
         private const uint DxgiSharedResourceReadWrite = 0x80000001u;
 
@@ -176,6 +181,30 @@ namespace Yomori.Services
         public bool HasSharedTexture => _sharedTexture is not null && _sharedMutex is not null;
 
         public string? LastError { get; private set; }
+
+        internal RdpD3DRenderer(string? diagnosticChannelId = null) => _diagnosticChannelId = diagnosticChannelId;
+
+        private void ReportFailure(string stage, int? code = null, Exception? error = null)
+        {
+            FailureLog.Write("rdp-renderer." + stage, error, _diagnosticChannelId, code);
+            if ((code ?? error?.HResult) is not (DxgiErrorDeviceRemoved or DxgiErrorDeviceHung or DxgiErrorDeviceReset) || _device is null)
+                return;
+            try
+            {
+                var reason = _device.DeviceRemovedReason;
+                FailureLog.Write("rdp-renderer.device-removed-reason", correlation: _diagnosticChannelId, code: reason.Code);
+            }
+            catch (Exception failure)
+            {
+                FailureLog.Write("rdp-renderer.query-device-removed-reason", failure, _diagnosticChannelId);
+            }
+        }
+
+        private void SetFailure(string stage, string detail, int? code = null, Exception? error = null)
+        {
+            LastError = detail;
+            ReportFailure(stage, code, error);
+        }
 
         /// <summary>直呈只创建设备，普通 RDP 才创建 DXGI 后缓冲。
         /// ⚠️ **必须在 UI 线程调**：内部 SetSwapChain 要触碰 XAML 面板。</summary>
@@ -191,15 +220,28 @@ namespace Yomori.Services
         private bool InitializeLocked(Microsoft.UI.Xaml.Controls.SwapChainPanel panel,
             uint remoteWidth, uint remoteHeight, long? preferredAdapterLuid, bool directOnly)
         {
+            var stage = "create-device";
             try
             {
                 ID3D11Device? device = null;
                 if (preferredAdapterLuid is long wantedLuid && wantedLuid != 0)
                 {
+                    stage = "create-adapter-factory";
                     using var enumFactory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
                     var foundAdapter = false;
-                    for (uint idx = 0; enumFactory.EnumAdapters1(idx, out var cand).Success; idx++)
+                    for (uint idx = 0; ; idx++)
                     {
+                        stage = "enumerate-adapters";
+                        var enumerated = enumFactory.EnumAdapters1(idx, out var cand);
+                        if (enumerated.Failure || cand is null)
+                        {
+                            if (enumerated.Code != DxgiErrorNotFound)
+                            {
+                                SetFailure(stage, $"EnumAdapters1 failed: 0x{enumerated.Code:X8}", enumerated.Code);
+                                return false;
+                            }
+                            break;
+                        }
                         using (cand)
                         {
                             var ad = cand.Description1;
@@ -207,6 +249,7 @@ namespace Yomori.Services
                             if (candLuid == wantedLuid)
                             {
                                 foundAdapter = true;
+                                stage = "create-adapter-device";
                                 var rcMatch = D3D11.D3D11CreateDevice(
                                     cand,
                                     DriverType.Unknown,
@@ -215,7 +258,7 @@ namespace Yomori.Services
                                     out device);
                                 if (rcMatch.Failure || device is null)
                                 {
-                                    LastError = $"D3D11CreateDevice(luid=0x{wantedLuid:X16}) failed: 0x{rcMatch.Code:X8}";
+                                    SetFailure(stage, $"D3D11CreateDevice(luid=0x{wantedLuid:X16}) failed: 0x{rcMatch.Code:X8}", rcMatch.Code);
                                     return false;
                                 }
                                 break;
@@ -224,13 +267,14 @@ namespace Yomori.Services
                     }
                     if (!foundAdapter)
                     {
-                        LastError = $"未找到目标 GPU 适配器（luid=0x{wantedLuid:X16}）";
+                        SetFailure("adapter-not-found", $"未找到目标 GPU 适配器（luid=0x{wantedLuid:X16}）");
                         return false;
                     }
                 }
 
                 if (device is null)
                 {
+                    stage = "create-hardware-device";
                     var rc = D3D11.D3D11CreateDevice(
                         null,
                         DriverType.Hardware,
@@ -239,15 +283,17 @@ namespace Yomori.Services
                         out device);
                     if (rc.Failure || device is null)
                     {
-                        LastError = $"D3D11CreateDevice(Hardware) failed: 0x{rc.Code:X8}（未静默回退 WARP 软光栅）";
+                        SetFailure(stage, $"D3D11CreateDevice(Hardware) failed: 0x{rc.Code:X8}", rc.Code);
                         return false;
                     }
                 }
 
                 _device = device;
-                _context = device.ImmediateContext;
                 System.Threading.Interlocked.Increment(ref s_deviceCreates);
+                stage = "get-device-context";
+                _context = device.ImmediateContext;
 
+                stage = "get-device-adapter";
                 using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
                 using var adapter = dxgiDevice.GetAdapter();
                 var adapterDesc = adapter.Description;
@@ -280,10 +326,11 @@ namespace Yomori.Services
                     SwapEffect = SwapEffect.FlipSequential,
                     AlphaMode = AlphaMode.Ignore,
                 };
+                stage = "create-swap-chain";
                 _swapChain = factory.CreateSwapChainForComposition(device, desc);
                 if (_swapChain is null)
                 {
-                    LastError = "CreateSwapChainForComposition returned null";
+                    SetFailure(stage, "CreateSwapChainForComposition returned null");
                     return false;
                 }
                 System.Threading.Interlocked.Increment(ref s_swapChainCreates);
@@ -291,14 +338,16 @@ namespace Yomori.Services
                 SetPanelSwapChain(_swapChain.NativePointer);
 
                 // _staging 与 _frameTexture 按需懒创建：direct_gpu 共享显存零拷贝模式不分配闲置显存。
+                stage = "get-back-buffer";
                 _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
                 if (!Initialized) { System.Threading.Interlocked.Increment(ref _liveRenderers); }
                 Initialized = true;
+                LastError = null;
                 return true;
             }
             catch (Exception ex)
             {
-                LastError = ex.Message;
+                SetFailure(stage, ex.Message, error: ex);
                 return false;
             }
         }
@@ -332,6 +381,7 @@ namespace Yomori.Services
         {
             lock (_gate)
             {
+                var stage = "direct-get-panel-interface";
                 try
                 {
                     if (!Initialized || _device is null || _panelPtr == IntPtr.Zero)
@@ -346,6 +396,7 @@ namespace Yomori.Services
                         // 2) 防止 Windows 立即复用相同句柄数值时被 SwapChainPanel 判为“未变化”而继续冻在旧帧。
                         if (_directSurfaceBound)
                         {
+                            stage = "direct-detach-old-surface";
                             var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
                             Marshal.ThrowExceptionForHR(setHandle(native, IntPtr.Zero));
                             _directSurfaceBound = false;
@@ -353,13 +404,16 @@ namespace Yomori.Services
                         }
                     }
                     finally { Marshal.Release(native); }
+                    stage = "direct-release-old-presentation";
                     ReleaseSharedTextureLocked();
-                    _directPresentation = new DirectGpuPresentation(_device, _remoteWidth, _remoteHeight, name, sid);
+                    stage = "direct-create-presentation";
+                    _directPresentation = new DirectGpuPresentation(_device, _remoteWidth, _remoteHeight, name, sid, _diagnosticChannelId);
                     error = null;
                     return true;
                 }
                 catch (Exception ex)
                 {
+                    ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
                 }
@@ -373,18 +427,23 @@ namespace Yomori.Services
                 error = null;
                 var presentation = _directPresentation;
                 if (presentation is null) return false;
+                var stage = "direct-take-ready-texture";
                 try
                 {
                     var texture = presentation.TakeReadyTexture();
                     if (texture is null) return false;
+                    stage = "direct-warmup-readback";
                     if (warmup is not null && !CaptureTextureBgraLocked(texture, warmup, sampleGrid: true))
                     {
+                        stage = "direct-return-rejected-texture";
                         presentation.RejectReadyTexture();
                         return false;
                     }
+                    stage = "direct-present";
                     presentation.PresentReadyTexture();
                     if (!_directSurfaceBound || _boundDirectSurfaceHandle != presentation.Handle)
                     {
+                        stage = "direct-bind-surface";
                         var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
                         Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
                         try
@@ -400,6 +459,7 @@ namespace Yomori.Services
                 }
                 catch (Exception ex)
                 {
+                    ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
                 }
@@ -411,7 +471,12 @@ namespace Yomori.Services
             lock (_gate)
             {
                 if (!_directSurfaceBound) return false;
-                SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero);
+                try { SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero); }
+                catch (Exception ex)
+                {
+                    ReportFailure("direct-restore-rdp-surface", error: ex);
+                    throw;
+                }
                 _directSurfaceBound = false;
                 _boundDirectSurfaceHandle = IntPtr.Zero;
                 return true;
@@ -505,7 +570,7 @@ namespace Yomori.Services
             }
             if (presentResult.Failure)
             {
-                LastError = $"Present failed: 0x{presentResult.Code:X8}";
+                SetFailure("present-swap-chain", $"Present failed: 0x{presentResult.Code:X8}", presentResult.Code);
                 return false;
             }
             return true;
@@ -528,6 +593,7 @@ namespace Yomori.Services
             if (!Initialized || _device is null || _remoteWidth == 0 || _remoteHeight == 0)
             {
                 error = "renderer not initialized";
+                ReportFailure("shared-create-not-ready");
                 return false;
             }
             if (_sharedTexture is not null && _sharedMutex is not null && string.Equals(_sharedName, globalName, StringComparison.Ordinal))
@@ -541,6 +607,7 @@ namespace Yomori.Services
             ID3D11Texture2D? tex = null;
             IDXGIKeyedMutex? mutex = null;
             IntPtr handle = IntPtr.Zero;
+            var stage = "shared-create-texture";
             try
             {
                 tex = _device.CreateTexture2D(new Texture2DDescription
@@ -557,14 +624,17 @@ namespace Yomori.Services
                     MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
                 });
 
+                stage = "shared-get-keyed-mutex";
                 mutex = tex.QueryInterface<IDXGIKeyedMutex>();
 
                 if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(targetUserSid, out sd, out var sdErr))
                 {
                     error = $"构造显存共享 SDDL 失败（err={sdErr}）";
+                    ReportFailure("shared-create-security-descriptor", sdErr);
                     return false;
                 }
 
+                stage = "shared-create-handle";
                 handle = CreateNamedTextureHandle(tex, globalName, sd);
 
                 _sharedTexture = tex;
@@ -578,13 +648,15 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                ReportFailure(stage, error: ex);
                 error = $"创建跨会话共享纹理异常：{ex.Message}";
                 return false;
             }
             finally
             {
-                DirectGpuControlBlock.FreeSecurityDescriptor(sd);
-                if (handle != IntPtr.Zero) CloseHandle(handle);
+                DirectGpuControlBlock.FreeSecurityDescriptor(sd, _diagnosticChannelId);
+                if (handle != IntPtr.Zero && !CloseHandle(handle))
+                    ReportFailure("shared-close-unpublished-handle", Marshal.GetLastPInvokeError());
                 mutex?.Dispose();
                 tex?.Dispose();
             }
@@ -625,20 +697,27 @@ namespace Yomori.Services
 
         private void ReleaseSharedTextureLocked()
         {
-            _directPresentation?.Dispose();
+            DisposeResource(_directPresentation, "direct-release-presentation");
             _directPresentation = null;
             _directSurfaceBound = false;
             _boundDirectSurfaceHandle = IntPtr.Zero;
-            _sharedMutex?.Dispose();
+            DisposeResource(_sharedMutex, "shared-release-keyed-mutex");
             _sharedMutex = null;
-            _sharedTexture?.Dispose();
+            DisposeResource(_sharedTexture, "shared-release-texture");
             _sharedTexture = null;
             if (_sharedHandle != IntPtr.Zero)
             {
-                CloseHandle(_sharedHandle);
+                if (!CloseHandle(_sharedHandle)) ReportFailure("shared-close-handle", Marshal.GetLastPInvokeError());
                 _sharedHandle = IntPtr.Zero;
             }
             _sharedName = null;
+        }
+
+        private void DisposeResource(IDisposable? resource, string stage)
+        {
+            if (resource is null) return;
+            try { resource.Dispose(); }
+            catch (Exception error) { ReportFailure(stage, error: error); }
         }
 
         /// <summary>
@@ -672,24 +751,28 @@ namespace Yomori.Services
                     skippedBusy = true;
                     return false;
                 }
-                if (hrAcq < 0)
+                if (hrAcq != 0)
                 {
-                    LastError = $"Shared AcquireSync failed: 0x{hrAcq:X8}";
+                    SetFailure("shared-acquire-mutex", $"Shared AcquireSync failed: 0x{hrAcq:X8}", hrAcq);
                     return false;
                 }
+                int released;
                 try
                 {
                     _context.CopyResource(_backBuffer, _sharedTexture);
                 }
                 finally
                 {
-                    _ = releaseSync(mutexPtr, 0);
+                    released = releaseSync(mutexPtr, 0);
+                    if (released != 0)
+                        SetFailure("shared-release-mutex", $"Shared ReleaseSync failed: 0x{released:X8}", released);
                 }
+                if (released != 0) return false;
                 return PresentSwapChainLocked();
             }
             catch (Exception ex)
             {
-                LastError = "TryPresentFromSharedTexture: " + ex.Message;
+                SetFailure("shared-present", "TryPresentFromSharedTexture: " + ex.Message, error: ex);
                 return false;
             }
         }
@@ -708,7 +791,7 @@ namespace Yomori.Services
                     try { return CaptureTextureBgraLocked(current, consumer); }
                     catch (Exception ex)
                     {
-                        LastError = "CaptureTextureBgra: " + ex.Message;
+                        SetFailure("direct-preview-readback", "CaptureTextureBgra: " + ex.Message, error: ex);
                         return false;
                     }
                 }
@@ -733,32 +816,41 @@ namespace Yomori.Services
                             acquiredKey = key;
                             break;
                         }
+                        if (hr != WaitTimeoutHr)
+                        {
+                            SetFailure("shared-preview-acquire-mutex", $"Shared AcquireSync failed: 0x{hr:X8}", hr);
+                            return false;
+                        }
                     }
                     if (acquiredKey == ulong.MaxValue)
                     {
                         return false;
                     }
 
-                    tempStaging = _device.CreateTexture2D(new Texture2DDescription
-                    {
-                        Width = _remoteWidth,
-                        Height = _remoteHeight,
-                        MipLevels = 1,
-                        ArraySize = 1,
-                        Format = Format.B8G8R8A8_UNorm,
-                        SampleDescription = new SampleDescription(1, 0),
-                        Usage = ResourceUsage.Staging,
-                        BindFlags = BindFlags.None,
-                        CPUAccessFlags = CpuAccessFlags.Read,
-                    });
+                    int released;
                     try
                     {
+                        tempStaging = _device.CreateTexture2D(new Texture2DDescription
+                        {
+                            Width = _remoteWidth,
+                            Height = _remoteHeight,
+                            MipLevels = 1,
+                            ArraySize = 1,
+                            Format = Format.B8G8R8A8_UNorm,
+                            SampleDescription = new SampleDescription(1, 0),
+                            Usage = ResourceUsage.Staging,
+                            BindFlags = BindFlags.None,
+                            CPUAccessFlags = CpuAccessFlags.Read,
+                        });
                         _context.CopyResource(tempStaging, _sharedTexture);
                     }
                     finally
                     {
-                        _ = releaseSync(mutexPtr, acquiredKey);
+                        released = releaseSync(mutexPtr, acquiredKey);
+                        if (released != 0)
+                            SetFailure("shared-preview-release-mutex", $"Shared ReleaseSync failed: 0x{released:X8}", released);
                     }
+                    if (released != 0) return false;
 
                     var mapped = _context.Map(tempStaging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
                     bool accepted;
@@ -775,16 +867,19 @@ namespace Yomori.Services
                     if (releaseKey0OnReject && !accepted && acquiredKey == 1)
                     {
                         // 预热拒收黑帧时必须把 KeyedMutex 归还为 key=0，否则 WGC 生产者会一直 WAIT_TIMEOUT，永远写不出第 2 帧。
-                        if (acquireSync(mutexPtr, 1, 4) == 0)
+                        var acquired = acquireSync(mutexPtr, 1, 4);
+                        if (acquired == 0)
                         {
-                            _ = releaseSync(mutexPtr, 0);
+                            var returned = releaseSync(mutexPtr, 0);
+                            if (returned != 0) ReportFailure("shared-preview-return-rejected-mutex", returned);
                         }
+                        else if (acquired != WaitTimeoutHr) ReportFailure("shared-preview-retake-rejected-mutex", acquired);
                     }
                     return accepted;
                 }
                 catch (Exception ex)
                 {
-                    LastError = "TryCaptureSharedTextureBgra: " + ex.Message;
+                    SetFailure("shared-preview-readback", "TryCaptureSharedTextureBgra: " + ex.Message, error: ex);
                     return false;
                 }
                 finally
@@ -886,25 +981,30 @@ namespace Yomori.Services
             width = height = stride = 0; copyTicks = presentTicks = 0;
             if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null)
             {
-                LastError = "dirty renderer not attached or initialized";
-                return RdpDirtyPresentResult.FatalFailure;
-            }
-            EnsureStagingLocked();
-            EnsureFrameTextureLocked();
-            if (_frameTexture is null || _staging is null)
-            {
-                LastError = "dirty staging/frame texture unavailable";
+                SetFailure("dirty-not-ready", "dirty renderer not attached or initialized");
                 return RdpDirtyPresentResult.FatalFailure;
             }
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             var mapped = false;
+            var stage = "dirty-create-staging";
             try
             {
+                EnsureStagingLocked();
+                stage = "dirty-create-frame-texture";
+                EnsureFrameTextureLocked();
+                if (_frameTexture is null || _staging is null)
+                {
+                    SetFailure("dirty-texture-unavailable", "dirty staging/frame texture unavailable");
+                    return RdpDirtyPresentResult.FatalFailure;
+                }
+                stage = "dirty-map-staging";
                 var map = _context.Map(_staging, 0, MapMode.Write, Vortice.Direct3D11.MapFlags.None);
                 mapped = true;
+                stage = "dirty-frame-capacity";
                 var capacity64 = (ulong)(uint)map.RowPitch * _remoteHeight;
                 if (capacity64 == 0 || capacity64 > uint.MaxValue) throw new InvalidOperationException("staging capacity overflow");
                 var dirtyRects = _dirtyRects ??= new RdpNativeInterop.YcnDirtyRect[2048];
+                stage = "dirty-copy-native";
                 var rc = client.CopyPendingDirty(_dirtyToken, map.DataPointer, (uint)capacity64, (uint)map.RowPitch, out var info, dirtyRects);
                 copyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
                 if (rc is -4 or -8)
@@ -914,6 +1014,7 @@ namespace Yomori.Services
                 }
                 if (RdpEmbeddedClient.ShouldResizeDirtyTarget(rc, in info, _dirtyToken, _remoteWidth, _remoteHeight))
                 {
+                    stage = "dirty-unmap-staging";
                     _context.Unmap(_staging, 0); mapped = false;
                     if (!ResizeRemoteLocked(info.Width, info.Height))
                     {
@@ -925,30 +1026,34 @@ namespace Yomori.Services
                 }
                 if (rc != 0)
                 {
-                    LastError = $"dirty copy failed: {rc}";
+                    SetFailure(stage, $"dirty copy failed: {rc}", rc);
                     _frameTextureValid = false;
                     return RdpDirtyPresentResult.FatalFailure;
                 }
                 width = info.Width; height = info.Height; stride = info.Stride;
                 if (info.ApiVersion != 1 || info.Token != _dirtyToken || info.RectCount > dirtyRects.Length || width == 0 || height == 0)
                 {
-                    LastError = "invalid dirty frame info";
+                    SetFailure("dirty-invalid-frame-info", "invalid dirty frame info");
                     _frameTextureValid = false;
                     return RdpDirtyPresentResult.FatalFailure;
                 }
                 if (width != _remoteWidth || height != _remoteHeight)
                 {
+                    stage = "dirty-unmap-staging";
                     _context.Unmap(_staging, 0); mapped = false;
-                    if (!ResizeRemoteLocked(width, height)) throw new InvalidOperationException("dirty resize failed");
+                    if (!ResizeRemoteLocked(width, height)) return RdpDirtyPresentResult.FatalFailure;
                     _frameTextureValid = false;
                     return RdpDirtyPresentResult.NoFrame;
                 }
                 if (info.Kind == RdpNativeInterop.DirtyKindEmpty)
                 {
+                    stage = "dirty-unmap-staging";
                     _context.Unmap(_staging, 0); mapped = false;
                     return RdpDirtyPresentResult.NoFrame;
                 }
+                stage = "dirty-unmap-staging";
                 _context.Unmap(_staging, 0); mapped = false;
+                stage = "dirty-upload-frame";
                 if (info.Kind == RdpNativeInterop.DirtyKindFull)
                 {
                     _context.CopyResource(_frameTexture, _staging);
@@ -957,7 +1062,7 @@ namespace Yomori.Services
                 }
                 else if (!_frameTextureValid)
                 {
-                    LastError = "dirty D3D texture invalid without FULL snapshot";
+                    SetFailure("dirty-missing-full-frame", "dirty D3D texture invalid without FULL snapshot");
                     return RdpDirtyPresentResult.FatalFailure;
                 }
                 else if (info.Kind == RdpNativeInterop.DirtyKindBoxes)
@@ -973,18 +1078,21 @@ namespace Yomori.Services
                 }
                 else
                 {
-                    LastError = "unknown dirty frame kind";
+                    SetFailure("dirty-unknown-frame-kind", "unknown dirty frame kind", unchecked((int)info.Kind));
                     _frameTextureValid = false;
                     return RdpDirtyPresentResult.FatalFailure;
                 }
+                stage = "dirty-copy-back-buffer";
                 _context.CopyResource(_backBuffer, _frameTexture);
+                stage = "dirty-present";
                 var presentResult = _swapChain!.Present(0, 0);
                 if (presentResult.Failure)
                 {
-                    LastError = $"dirty Present failed: 0x{presentResult.Code:X8}";
+                    SetFailure(stage, $"dirty Present failed: 0x{presentResult.Code:X8}", presentResult.Code);
                     _frameTextureValid = false;
                     return RdpDirtyPresentResult.FatalFailure;
                 }
+                stage = "dirty-ack";
                 var ackRc = client.AckDirtyFrame(_dirtyToken, info.Seq);
                 var ackOutcome = RdpEmbeddedClient.ClassifyDirtyAckResult(ackRc);
                 if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.Ok)
@@ -1000,13 +1108,13 @@ namespace Yomori.Services
                     presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
                     return RdpDirtyPresentResult.Presented;
                 }
-                LastError = $"dirty frame ack rejected: {ackRc}";
+                SetFailure(stage, $"dirty frame ack rejected: {ackRc}", ackRc);
                 _frameTextureValid = false;
                 return RdpDirtyPresentResult.FatalFailure;
             }
             catch (Exception ex)
             {
-                LastError = "dirty D3D failure: " + ex.Message;
+                SetFailure(stage, "dirty D3D failure: " + ex.Message, error: ex);
                 _frameTextureValid = false;
                 return RdpDirtyPresentResult.FatalFailure;
             }
@@ -1015,7 +1123,7 @@ namespace Yomori.Services
                 if (mapped)
                 {
                     try { _context.Unmap(_staging, 0); }
-                    catch (Exception ex) { LastError = "Unmap: " + ex.Message; }
+                    catch (Exception ex) { ReportFailure("dirty-unmap-cleanup", error: ex); }
                 }
             }
         }
@@ -1033,13 +1141,15 @@ namespace Yomori.Services
 
         private bool ResizeRemoteLocked(uint width, uint height)
         {
-            if (!Initialized || (_remoteWidth == width && _remoteHeight == height))
+            if (!Initialized || (_backBuffer is not null && _remoteWidth == width && _remoteHeight == height))
             {
                 return true;
             }
+            var stage = "resize-restore-surface";
             try
             {
                 RestoreRdpSurface();
+                stage = "resize-release-old-resources";
                 _backBuffer?.Dispose();
                 _backBuffer = null;
                 ReleaseSharedTextureLocked();
@@ -1050,17 +1160,33 @@ namespace Yomori.Services
                 _frameTexture = null;
                 _frameTextureValid = false;
                 TrackFrameTextureBytes();
-                _swapChain?.ResizeBuffers(0, width, height, Format.B8G8R8A8_UNorm, 0);
+                stage = "resize-buffers";
+                var result = _swapChain?.ResizeBuffers(0, width, height, Format.B8G8R8A8_UNorm, 0);
+                if (result is { Failure: true } failure)
+                {
+                    SetFailure(stage, $"ResizeBuffers failed: 0x{failure.Code:X8}", failure.Code);
+                    TryRecoverBackBuffer();
+                    return false;
+                }
                 _remoteWidth = width;
                 _remoteHeight = height;
+                stage = "resize-get-back-buffer";
                 _backBuffer = _swapChain?.GetBuffer<ID3D11Texture2D>(0);
                 return true;
             }
             catch (Exception ex)
             {
-                LastError = "ResizeRemote: " + ex.Message;
+                SetFailure(stage, "ResizeRemote: " + ex.Message, error: ex);
+                TryRecoverBackBuffer();
                 return false;
             }
+        }
+
+        private void TryRecoverBackBuffer()
+        {
+            if (_backBuffer is not null || _swapChain is null) return;
+            try { _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0); }
+            catch (Exception ex) { ReportFailure("resize-reacquire-back-buffer", error: ex); }
         }
 
         /// <summary>
@@ -1098,13 +1224,7 @@ namespace Yomori.Services
 
             if (!Initialized || _backBuffer is null || _context is null)
             {
-                LastError = "renderer not initialized";
-                return RdpD3DPresentResult.FatalFailure;
-            }
-            EnsureStagingLocked();
-            if (_staging is null)
-            {
-                LastError = "staging texture unavailable";
+                SetFailure("mapped-not-ready", "renderer not initialized");
                 return RdpD3DPresentResult.FatalFailure;
             }
 
@@ -1113,25 +1233,28 @@ namespace Yomori.Services
                 var mapped = false;
                 var needsResize = false;
                 var mappedDimensions = false;
+                var stage = "mapped-create-staging";
                 try
                 {
                     EnsureStagingLocked();
                     if (_staging is null)
                     {
-                        LastError = "staging texture unavailable after resize";
+                        SetFailure("mapped-staging-unavailable", "staging texture unavailable");
                         return RdpD3DPresentResult.FatalFailure;
                     }
+                    stage = "mapped-map-staging";
                     var map = _context.Map(_staging, 0, MapMode.Write, Vortice.Direct3D11.MapFlags.None);
                     mapped = true; // Map 已成功；任何后续失败和 return 都必须在 finally 中 Unmap
 
                     var capacity = (ulong)(uint)map.RowPitch * _remoteHeight;
                     if (capacity == 0 || capacity > uint.MaxValue)
                     {
-                        LastError = "staging capacity overflow";
+                        SetFailure("mapped-invalid-capacity", "staging capacity overflow");
                         return RdpD3DPresentResult.FatalFailure;
                     }
 
                     var copyStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                    stage = "mapped-copy-native";
                     var copyResult = client.TryCopyFrameToMappedBuffer(
                         map.DataPointer,
                         (uint)capacity,
@@ -1147,7 +1270,7 @@ namespace Yomori.Services
                     }
                     else if (copyResult == RdpMappedFrameCopyResult.Unsupported)
                     {
-                        LastError = "native strided frame copy unavailable";
+                        SetFailure("mapped-api-unavailable", "native strided frame copy unavailable");
                         return RdpD3DPresentResult.Unsupported;
                     }
                     else if (copyResult == RdpMappedFrameCopyResult.NoFrame)
@@ -1170,18 +1293,25 @@ namespace Yomori.Services
 
                     if (mappedDimensions)
                     {
+                        stage = "mapped-unmap-staging";
                         _context.Unmap(_staging, 0);
                         mapped = false;
+                        stage = "mapped-copy-back-buffer";
                         _context.CopyResource(_backBuffer, _staging);
+                        stage = "mapped-present";
                         var presentResult = _swapChain!.Present(0, 0);
-                        if (presentResult.Failure) { LastError = $"Present failed: {presentResult.Code}"; return RdpD3DPresentResult.FatalFailure; }
+                        if (presentResult.Failure)
+                        {
+                            SetFailure(stage, $"Present failed: 0x{presentResult.Code:X8}", presentResult.Code);
+                            return RdpD3DPresentResult.FatalFailure;
+                        }
                         presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - totalStart;
                         return RdpD3DPresentResult.Presented;
                     }
                 }
                 catch (Exception ex)
                 {
-                    LastError = ex.Message;
+                    SetFailure(stage, ex.Message, error: ex);
                     presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - totalStart;
                     return RdpD3DPresentResult.FatalFailure;
                 }
@@ -1190,7 +1320,7 @@ namespace Yomori.Services
                     if (mapped)
                     {
                         try { _context.Unmap(_staging, 0); }
-                        catch (Exception ex) { LastError = "Unmap: " + ex.Message; }
+                        catch (Exception ex) { ReportFailure("mapped-unmap-cleanup", error: ex); }
                     }
                 }
 
@@ -1228,7 +1358,7 @@ namespace Yomori.Services
         {
             if (!Initialized || _backBuffer is null || _context is null)
             {
-                LastError = "renderer not initialized";
+                SetFailure("upload-not-ready", "renderer not initialized");
                 return false;
             }
             if (width != _remoteWidth || height != _remoteHeight)
@@ -1238,22 +1368,25 @@ namespace Yomori.Services
                     return false;
                 }
             }
-            EnsureStagingLocked();
-            if (_staging is null)
-            {
-                LastError = "staging texture unavailable";
-                return false;
-            }
-
+            var stage = "upload-create-staging";
             try
             {
+                EnsureStagingLocked();
+                if (_staging is null)
+                {
+                    SetFailure("upload-staging-unavailable", "staging texture unavailable");
+                    return false;
+                }
                 // 上传远端帧：Map/Unmap 手动拷贝。不用 UpdateSubresource 的 span 重载——
                 // 每帧 new 的数组若在原生执行期间被 GC 回收会 AV（M4 崩溃 bug），fixed 显式固定
+                stage = "upload-map-staging";
                 var mapped = _context.Map(_staging, 0, MapMode.Write, Vortice.Direct3D11.MapFlags.None);
+                var unmapped = true;
                 try
                 {
                     unsafe
                     {
+                        stage = "upload-copy-pixels";
                         fixed (byte* src = pixels)
                         {
                             var dst = (byte*)mapped.DataPointer;
@@ -1278,14 +1411,22 @@ namespace Yomori.Services
                 }
                 finally
                 {
-                    _context.Unmap(_staging, 0);
+                    try { _context.Unmap(_staging, 0); }
+                    catch (Exception ex)
+                    {
+                        unmapped = false;
+                        SetFailure("upload-unmap-staging", ex.Message, error: ex);
+                    }
                 }
+                if (!unmapped) return false;
+                stage = "upload-copy-back-buffer";
                 _context.CopyResource(_backBuffer, _staging);
+                stage = "upload-present";
                 return PresentSwapChainLocked();
             }
             catch (Exception ex)
             {
-                LastError = ex.Message;
+                SetFailure(stage, ex.Message, error: ex);
                 return false;
             }
         }
@@ -1300,19 +1441,19 @@ namespace Yomori.Services
                 _directSurfaceBound = false;
                 _boundDirectSurfaceHandle = IntPtr.Zero;
                 try { SetPanelSwapChain(IntPtr.Zero); }
-                catch (Exception ex) { LastError = ex.Message; }
+                catch (Exception ex) { ReportFailure("dispose-unbind-swap-chain", error: ex); }
                 finally
                 {
                     _panelPtr = IntPtr.Zero;
                     _panel = null;
                 }
                 ReleaseSharedTextureLocked();
-                _staging?.Dispose();
-                _frameTexture?.Dispose();
-                _backBuffer?.Dispose();
-                _swapChain?.Dispose();
-                _context?.Dispose();
-                _device?.Dispose();
+                DisposeResource(_staging, "dispose-staging");
+                DisposeResource(_frameTexture, "dispose-frame-texture");
+                DisposeResource(_backBuffer, "dispose-back-buffer");
+                DisposeResource(_swapChain, "dispose-swap-chain");
+                DisposeResource(_context, "dispose-device-context");
+                DisposeResource(_device, "dispose-device");
                 // 计数结算必须在字段清空之前：清零后就看不出这一路曾持有多少固定资源。
                 if (_stagingBytes != 0) { System.Threading.Interlocked.Add(ref s_liveStagingBytes, -_stagingBytes); _stagingBytes = 0; }
                 if (_frameTextureBytes != 0) { System.Threading.Interlocked.Add(ref s_liveFrameTextureBytes, -_frameTextureBytes); _frameTextureBytes = 0; }

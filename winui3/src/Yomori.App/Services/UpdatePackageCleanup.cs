@@ -13,14 +13,14 @@ namespace Yomori.Services;
 ///
 /// <para>为什么不能在「点了安装」那一刻就删：安装器正拿着那个 exe 在跑
 /// （本程序启动它、然后自己退出），文件被占用，删不掉也不该删 —— 那是安装器的可执行文件本体。
-/// 所以走「先记账、下次启动再删」：安装前把路径写进清单，新版本第一次启动时把清单上的文件删掉。
+/// 所以在安装器启动后把路径写进清单，下次启动时再处理清单上的文件。
 /// 这一步同时覆盖了另一个意外：用户中途取消安装，包还在，下次启动照样会被清掉
 /// （他要么已经升级了，要么再点一次更新就会重新下载）。</para>
 ///
 /// <para>另外兜底扫一遍超期残留：装失败、杀进程、断网留下的 <c>*.part</c> 和旧安装包
 /// 会一直堆在 <c>updates</c> 目录里，光靠清单清不到。</para>
 ///
-/// <para>⚠️ 纯文件操作、全部吞异常：清理失败最坏就是多占几十 MB，绝不能让启动挂住。</para>
+/// <para>清理失败写到运行诊断，启动和安装可以继续。</para>
 /// </summary>
 public static class UpdatePackageCleanup
 {
@@ -30,15 +30,18 @@ public static class UpdatePackageCleanup
     /// <summary>超过这么多天的安装包 / 半成品一律当残留。留一个星期足够用户反悔重装。</summary>
     public const int StaleDays = 7;
 
+    private static readonly object MarkerGate = new();
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
+        PropertyNameCaseInsensitive = true,
         WriteIndented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
     private sealed class MarkerFile
     {
-        public List<string> Paths { get; set; } = new();
+        public required List<string> Paths { get; init; }
+        public Dictionary<string, string> InstallIds { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -46,31 +49,40 @@ public static class UpdatePackageCleanup
     /// </summary>
     /// <param name="directory">清单所在目录（就是安装包目录）。</param>
     /// <param name="path">待删文件的完整路径。</param>
-    public static void MarkPendingDeletion(string directory, string path)
+    public static void MarkPendingDeletion(string directory, string path, string? correlation = null)
     {
+        var id = correlation is { Length: 8 or 12 or 32 } && correlation.All(Uri.IsHexDigit)
+            ? correlation : Guid.NewGuid().ToString("N");
         if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrWhiteSpace(path))
         {
+            FailureLog.Write("update.cleanup-mark-target-missing", correlation: id, level: FailureLog.Level.Warning);
             return;
         }
 
         try
         {
-            var marker = ReadMarker(directory);
-
-            if (!marker.Paths.Exists(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase)))
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            var fullPath = ResolvePackagePath(folder, path);
+            if (fullPath is null)
             {
-                marker.Paths.Add(path);
+                FailureLog.Write("update.cleanup-mark-target-rejected", correlation: id, level: FailureLog.Level.Warning);
+                return;
             }
-
-            Directory.CreateDirectory(directory);
-            File.WriteAllText(
-                Path.Combine(directory, MarkerFileName),
-                JsonSerializer.Serialize(marker, JsonOptions),
-                new UTF8Encoding(false));
+            lock (MarkerGate)
+            {
+                var markerPath = Path.Combine(folder, MarkerFileName);
+                var marker = ReadMarker(markerPath) ?? new MarkerFile { Paths = [] };
+                if (!marker.Paths.Exists(item => string.Equals(item, fullPath, StringComparison.OrdinalIgnoreCase)))
+                    marker.Paths.Add(fullPath);
+                marker.InstallIds[fullPath] = id;
+                Directory.CreateDirectory(folder);
+                if (WriteMarker(markerPath, marker, id))
+                    FailureLog.Write("update.cleanup-marked", correlation: id, level: FailureLog.Level.Info);
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // 记不上就只是这一次没清掉 —— 比"为此拦住安装流程"划算得多
+            FailureLog.Write("update.cleanup-write-marker", error, id, level: FailureLog.Level.Warning);
         }
     }
 
@@ -86,40 +98,61 @@ public static class UpdatePackageCleanup
             return (0, 0);
         }
 
-        var markerPath = Path.Combine(directory, MarkerFileName);
-        if (!File.Exists(markerPath))
+        lock (MarkerGate)
         {
+            return RunPendingCleanupLocked(directory);
+        }
+    }
+
+    private static (int Deleted, int Remaining) RunPendingCleanupLocked(string directory)
+    {
+        var correlation = Guid.NewGuid().ToString("N");
+        string folder;
+        string markerPath;
+        MarkerFile? marker;
+        try
+        {
+            folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            markerPath = Path.Combine(folder, MarkerFileName);
+            marker = ReadMarker(markerPath);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("update.cleanup-read-marker", error, correlation, level: FailureLog.Level.Warning);
             return (0, 0);
         }
-
-        var marker = ReadMarker(directory);
+        if (marker is null) return (0, 0);
         var remaining = new List<string>();
+        var remainingIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var deleted = 0;
+        var rejected = 0;
 
         foreach (var path in marker.Paths)
         {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                continue;
-            }
-
+            var id = path is not null && marker.InstallIds.TryGetValue(path, out var installId) ? installId : correlation;
             try
             {
-                if (!File.Exists(path))
+                var fullPath = ResolvePackagePath(folder, path);
+                if (fullPath is null)
                 {
-                    // 已经不在了（用户自己删了 / 上次删成功但清单没写回去）—— 不算失败
-                    deleted++;
+                    rejected++;
                     continue;
                 }
 
-                File.Delete(path);
+                // File.Delete succeeds if another process has already removed the package.
+                File.Delete(fullPath);
                 deleted++;
+                FailureLog.Write("update.cleanup-package-processed", correlation: id, level: FailureLog.Level.Info);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("update.cleanup-delete-package", error, id, level: FailureLog.Level.Warning);
                 remaining.Add(path);
+                remainingIds[path] = id;
             }
         }
+        if (rejected > 0)
+            FailureLog.Write("update.cleanup-invalid-entries", correlation: correlation, level: FailureLog.Level.Warning, observations: rejected);
 
         try
         {
@@ -129,15 +162,12 @@ public static class UpdatePackageCleanup
             }
             else
             {
-                File.WriteAllText(
-                    markerPath,
-                    JsonSerializer.Serialize(new MarkerFile { Paths = remaining }, JsonOptions),
-                    new UTF8Encoding(false));
+                WriteMarker(markerPath, new MarkerFile { Paths = remaining, InstallIds = remainingIds }, correlation);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 清单写不回去也不影响这次已经删掉的那些
+            FailureLog.Write("update.cleanup-save-remaining", error, correlation, level: FailureLog.Level.Warning);
         }
 
         return (deleted, remaining.Count);
@@ -152,12 +182,13 @@ public static class UpdatePackageCleanup
     /// <param name="now">当前时间（注入是为了让冒烟能验边界，不传就是 <see cref="DateTime.UtcNow"/>）。</param>
     public static int SweepStale(string directory, int days = StaleDays, DateTime? now = null)
     {
-        if (string.IsNullOrWhiteSpace(directory) || days < 0 || !Directory.Exists(directory))
+        if (string.IsNullOrWhiteSpace(directory) || days < 0)
         {
             return 0;
         }
 
         var cutoff = (now ?? DateTime.UtcNow).AddDays(-days);
+        var correlation = Guid.NewGuid().ToString("N");
         var deleted = 0;
 
         string[] files;
@@ -165,8 +196,10 @@ public static class UpdatePackageCleanup
         {
             files = Directory.GetFiles(directory);
         }
-        catch
+        catch (DirectoryNotFoundException) { return 0; }
+        catch (Exception error)
         {
+            FailureLog.Write("update.cleanup-list-stale-packages", error, correlation, level: FailureLog.Level.Warning);
             return 0;
         }
 
@@ -188,9 +221,9 @@ public static class UpdatePackageCleanup
                 File.Delete(file);
                 deleted++;
             }
-            catch
+            catch (Exception error)
             {
-                // 占用 / 只读：留给下一次
+                FailureLog.Write("update.cleanup-delete-stale-package", error, correlation, level: FailureLog.Level.Warning);
             }
         }
 
@@ -203,26 +236,26 @@ public static class UpdatePackageCleanup
         || name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
         || name.EndsWith(".part", StringComparison.OrdinalIgnoreCase);
 
-    private static MarkerFile ReadMarker(string directory)
+    private static string? ResolvePackagePath(string directory, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
+        var fullPath = Path.GetFullPath(path);
+        return string.Equals(Path.GetDirectoryName(fullPath), directory, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Path.GetExtension(fullPath), ".exe", StringComparison.OrdinalIgnoreCase) ? fullPath : null;
+    }
+
+    private static MarkerFile? ReadMarker(string markerPath)
     {
         try
         {
-            var markerPath = Path.Combine(directory, MarkerFileName);
-            if (!File.Exists(markerPath))
-            {
-                return new MarkerFile();
-            }
-
-            var marker = JsonSerializer.Deserialize<MarkerFile>(
-                File.ReadAllText(markerPath, Encoding.UTF8),
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-
-            return marker?.Paths is { } paths ? new MarkerFile { Paths = paths } : new MarkerFile();
+            var marker = JsonSerializer.Deserialize<MarkerFile>(File.ReadAllText(markerPath, Encoding.UTF8), JsonOptions);
+            if (marker?.Paths is null || marker.InstallIds is null) throw new InvalidDataException("The pending update cleanup list is missing.");
+            return marker;
         }
-        catch
-        {
-            // 清单坏了就当没有：总比因为一行坏 JSON 拒不清理由好
-            return new MarkerFile();
-        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
     }
+
+    private static bool WriteMarker(string path, MarkerFile marker, string correlation) =>
+        ArtifactFileWriter.Publish(path, stream => JsonSerializer.Serialize(stream, marker, JsonOptions),
+            "update.cleanup-marker", "json", correlation);
 }

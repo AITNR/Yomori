@@ -97,6 +97,7 @@
   <ItemGroup>
     <Compile Include="..\..\tools\GuiLocatorMath.cs" Link="Models\GuiLocatorMath.cs" />
     <Compile Include="..\..\tools\GuiTemplateMatch.cs" Link="Models\GuiTemplateMatch.cs" />
+    <Compile Include="..\Yomori.Watchdog\HangProbe.cs" Link="Services\HangProbe.cs" />
   </ItemGroup>
 
   <!-- RdpNative：ycn_rdp.dll + FreeRDP 运行时（仅 x64；构建前置 = 先 build Yomori.RdpNative） -->

@@ -27,9 +27,11 @@ param(
 )
 
 if ($Mode -in @('annotated', 'template') -and -not $InputFile) { $InputFile = $Profile }
-if (-not $InputFile) { throw '请给 -InputFile（或 -Profile）指定 JSON 路径。' }
 
 $ErrorActionPreference = 'Stop'
+$script:ReplayRunId = if ($env:YOMORI_GUI_REPLAY_ID -cmatch '\A[0-9a-f]{12}\z') { $env:YOMORI_GUI_REPLAY_ID } else { [Guid]::NewGuid().ToString('N').Substring(0, 12) }
+$script:ReplayFallbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'Yomori-GuiReplay.log'
+$script:ReplayLogUnavailable = $false
 
 # 异常必须落盘：代理用 CreateProcess 起 powershell，既没接 stdout 也没接 stderr，
 # 「退出码 1」就是「脚本抛了异常」却看不到原因（2026-12-02 通道里点不成的现场）。
@@ -41,26 +43,67 @@ if (-not $Log) {
     if ($InputFile -and (Test-Path -LiteralPath $InputFile)) {
         try { $logPlaces.Add((Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $InputFile).ProviderPath) 'GuiReplay.log')) } catch { }
     }
-    $logPlaces.Add((Join-Path ([System.IO.Path]::GetTempPath()) 'Yomori-GuiReplay.log'))
+    $logPlaces.Add($script:ReplayFallbackLog)
     foreach ($place in $logPlaces) {
         try { [System.IO.File]::AppendAllText($place, ''); $Log = $place; break } catch { }
     }
     if (-not $Log) { $Log = $logPlaces[0] }
 }
 $script:RplLog = $Log
+function Write-ReplayEvidence([string]$line) {
+    try {
+        $primaryLine = $line
+        if ($script:ReplayLogUnavailable) {
+            $recovery = '[{0:O}] [replay {1} pid={2}] 已恢复主回放日志写入。{3}' -f [DateTimeOffset]::Now, $script:ReplayRunId, $PID, [Environment]::NewLine
+            $primaryLine = $recovery + $line
+        }
+        [System.IO.File]::AppendAllText($script:RplLog, $primaryLine)
+        $script:ReplayLogUnavailable = $false
+    } catch {
+        $errorCode = $_.Exception.GetBaseException().HResult
+        $prefix = ''
+        if (-not $script:ReplayLogUnavailable) {
+            $prefix = '[{0:O}] [replay {1} pid={2}] 主回放日志写入失败（HRESULT=0x{3:X8}）。{4}' -f [DateTimeOffset]::Now, $script:ReplayRunId, $PID, $errorCode, [Environment]::NewLine
+        }
+        $script:ReplayLogUnavailable = $true
+        if ($script:RplLog -ne $script:ReplayFallbackLog) {
+            try { [System.IO.File]::AppendAllText($script:ReplayFallbackLog, $prefix + $line); return } catch { }
+        }
+        try { [Console]::Error.Write($prefix + $line) } catch { }
+    }
+}
+
+function Format-ReplayFailure([System.Management.Automation.ErrorRecord]$failure, [switch]$IncludeMessage) {
+    $cause = $failure.Exception.GetBaseException()
+    $native = if ($cause -is [System.ComponentModel.Win32Exception]) { '，Win32=' + $cause.NativeErrorCode } else { '' }
+    $detail = '{0}（HRESULT=0x{1:X8}{2}）' -f $cause.GetType().FullName, $cause.HResult, $native
+    if ($IncludeMessage) { $detail += '：' + ($cause.Message -replace '[\r\n]+', ' ') }
+    return $detail
+}
+
 trap {
-    # 这里只能用最原始的方式写文件：Write-RplLog 可能还没定义（函数按执行顺序生效）。
-    $why = $_.Exception.GetType().FullName + '：' + $_.Exception.Message
+    $why = Format-ReplayFailure $_ -IncludeMessage
     if ($_.InvocationInfo) {
         $why += ' @ ' + $_.InvocationInfo.ScriptName + ':' + $_.InvocationInfo.ScriptLineNumber
-        $why += ' 行内容：' + ([string]$_.InvocationInfo.Line).Trim()
     }
     if ($_.ScriptStackTrace) { $why += ' ← ' + (($_.ScriptStackTrace -split "`r?`n") -join ' ← ') }
-    $text = '[{0:HH:mm:ss}] ✗ 脚本异常：{1}{2}' -f (Get-Date), $why, [Environment]::NewLine
-    try { [System.IO.File]::AppendAllText($script:RplLog, $text) } catch { }
+    $text = '[{0:O}] [replay {1} pid={2}] ✗ 脚本异常：{3}{4}' -f [DateTimeOffset]::Now, $script:ReplayRunId, $PID, $why, [Environment]::NewLine
+    Write-ReplayEvidence $text
     try { [Console]::Error.Write($text) } catch { }
     exit 1
 }
+
+Write-ReplayEvidence ('[{0:O}] [replay {1} pid={2}] 已进入回放脚本，模式 {3}。{4}' -f `
+    [DateTimeOffset]::Now, $script:ReplayRunId, $PID, $Mode, [Environment]::NewLine)
+if ($env:YOMORI_GUI_REPLAY_ID -ceq $script:ReplayRunId) {
+    try { [Console]::Error.WriteLine('[Yomori-GuiReplay] entered ' + $script:ReplayRunId) }
+    catch {
+        Write-ReplayEvidence ('[{0:O}] [replay {1} pid={2}] 向启动器确认已进入脚本失败。{3}{4}' -f `
+            [DateTimeOffset]::Now, $script:ReplayRunId, $PID, (Format-ReplayFailure $_), [Environment]::NewLine)
+    }
+}
+
+if (-not $InputFile) { throw '请给 -InputFile（或 -Profile）指定 JSON 路径。' }
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -86,7 +129,7 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class GuiRplNative {
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -94,19 +137,38 @@ public static class GuiRplNative {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
-    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    public static void MoveCursor(int x, int y) {
+        if (!SetCursorPos(x, y))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SetCursorPos failed");
+    }
 
     public static RECT GetPhysicalWindowRect(IntPtr hwnd) {
         IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per Monitor V2
+        if (previous == IntPtr.Zero)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SetThreadDpiAwarenessContext failed");
+        RECT rect;
+        bool read;
+        int readError;
+        bool restored;
+        int restoreError;
         try {
-            RECT rect;
-            if (!GetWindowRect(hwnd, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
-                throw new InvalidOperationException("目标窗口边界不可用。");
-            return rect;
+            read = GetWindowRect(hwnd, out rect);
+            readError = read ? 0 : Marshal.GetLastWin32Error();
         } finally {
-            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+            restored = SetThreadDpiAwarenessContext(previous) != IntPtr.Zero;
+            restoreError = restored ? 0 : Marshal.GetLastWin32Error();
         }
+        if (!read)
+            throw new System.ComponentModel.Win32Exception(readError, restored ? "GetWindowRect failed" :
+                "GetWindowRect failed and restoring DPI awareness failed with Win32=" + restoreError);
+        if (!restored)
+            throw new System.ComponentModel.Win32Exception(restoreError, "Restoring thread DPI awareness failed");
+        if (rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+            throw new InvalidOperationException("目标窗口边界为空。");
+        return rect;
     }
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
@@ -176,12 +238,9 @@ public static class GuiRplNative {
 '@
 
 function Write-RplLog([string]$text) {
-    $line = '[{0:HH:mm:ss}] {1}' -f (Get-Date), $text
+    $line = '[{0:O}] [replay {1} pid={2}] {3}' -f [DateTimeOffset]::Now, $script:ReplayRunId, $PID, $text
     Write-Host $line
-    if ($Log) {
-        # 日志写不进去（另一个账户占着 / 目录只读）绝不能把回放本身带崩。
-        try { [System.IO.File]::AppendAllText($Log, $line + [Environment]::NewLine) } catch { }
-    }
+    Write-ReplayEvidence ($line + [Environment]::NewLine)
 }
 
 function Find-Window($titleContains, $processName) {
@@ -241,7 +300,8 @@ function Invoke-Element($el) {
     )
     foreach ($t in $tries) {
         try {
-            $pattern = $el.GetCurrentPattern($t.p)
+            $pattern = $null
+            if (-not $el.TryGetCurrentPattern($t.p, [ref]$pattern)) { continue }
             switch ($t.n) {
                 'Invoke'         { $pattern.Invoke() }
                 'SelectionItem'  { $pattern.Select() }
@@ -250,13 +310,13 @@ function Invoke-Element($el) {
             }
             return $t.n
         }
-        catch { }
+        catch { Write-RplLog ('[uia] {0} 失败：{1}' -f $t.n, (Format-ReplayFailure $_)) }
     }
     return ''
 }
 
 function Click-Point($x, $y, $button) {
-    [void][GuiRplNative]::SetCursorPos([int]$x, [int]$y)
+    [GuiRplNative]::MoveCursor([int]$x, [int]$y)
     Start-Sleep -Milliseconds 60
     if ($button -eq 'right') {
         [GuiRplNative]::mouse_event([GuiRplNative]::RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
@@ -370,8 +430,9 @@ function Assert-ClickPoint([IntPtr]$hwnd, [int]$x, [int]$y, [string]$stage) {
 
 function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
     [void](Assert-ClickPoint $hwnd $x $y '点击前检查')
-    if (-not [GuiRplNative]::SetCursorPos($x, $y)) {
-        Write-RplLog ('✗ 无法把光标移到 (' + $x + ',' + $y + ')，放弃点击。')
+    try { [GuiRplNative]::MoveCursor($x, $y) }
+    catch {
+        Write-RplLog ('✗ 无法把光标移到 ({0},{1})，放弃点击。{2}' -f $x, $y, (Format-ReplayFailure $_))
         exit 3
     }
     Start-Sleep -Milliseconds 40
@@ -532,7 +593,11 @@ foreach ($act in $doc.actions) {
     $path = @($act.path)
     $el = $null
     if ($path.Count -gt 1) {
-        try { $el = Resolve-ByPath $window $path } catch { $el = $null }
+        try { $el = Resolve-ByPath $window $path }
+        catch {
+            Write-RplLog ('[uia] 解析控件路径失败：' + (Format-ReplayFailure $_))
+            $el = $null
+        }
     }
 
     $patternUsed = ''

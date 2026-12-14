@@ -90,13 +90,14 @@ public static class LocalUserPasswordPolicy
     /// </summary>
     /// <returns>AllOk = 所有账户都处理成功；Summary = 可直接写进运行日志的逐账户结果；Changed = 实际改动的账户数。</returns>
     public static (bool AllOk, string Summary, int Changed) Apply(
-        IReadOnlyList<string> accounts, bool neverExpires)
+        IReadOnlyList<string> accounts, bool neverExpires, string? correlation = null)
     {
         if (accounts is null || accounts.Count == 0)
         {
             return (true, "没有需要维护的通道账户。", 0);
         }
 
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         var lines = new List<string>(accounts.Count);
         var allOk = true;
         var changed = 0;
@@ -112,7 +113,7 @@ public static class LocalUserPasswordPolicy
                 continue;
             }
 
-            var read = ReadFlags(account);
+            var read = ReadFlags(account, correlation);
             if (!read.Ok)
             {
                 allOk = false;
@@ -129,7 +130,7 @@ public static class LocalUserPasswordPolicy
 
             if (!neverExpires)
             {
-                var guard = WouldExpireIfCleared(account);
+                var guard = WouldExpireIfCleared(account, correlation);
                 if (guard.WouldExpire)
                 {
                     // 有一个账户还原不得，整批都不动：调用方据此把开关拨回原位。
@@ -152,7 +153,7 @@ public static class LocalUserPasswordPolicy
 
         foreach (var pair in pending)
         {
-            var write = WriteFlags(pair.Key, pair.Value);
+            var write = WriteFlags(pair.Key, pair.Value, correlation);
             if (!write.Ok)
             {
                 allOk = false;
@@ -164,6 +165,8 @@ public static class LocalUserPasswordPolicy
             lines.Add($"「{pair.Key}」已{(neverExpires ? "设为密码永不过期" : "还原为系统默认期限")}。");
         }
 
+        if (!allOk)
+            FailureLog.Write("account-policy.apply-incomplete", correlation: correlation, observations: changed);
         return (allOk, string.Join(" ", lines), changed);
     }
 
@@ -186,19 +189,20 @@ public static class LocalUserPasswordPolicy
     public static (bool Ok, bool NeverExpires, long PasswordAgeSeconds,
         long MaxPasswordAgeSeconds, string Detail) ReadPolicyState(string account)
     {
-        var flags = ReadFlags(account);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var flags = ReadFlags(account, correlation);
         if (!flags.Ok)
         {
             return (false, false, 0, 0, flags.Detail);
         }
 
-        var age = ReadPasswordAge(account);
+        var age = ReadPasswordAge(account, correlation);
         if (!age.Ok)
         {
             return (false, false, 0, 0, age.Detail);
         }
 
-        var policy = ReadMaxPasswordAge();
+        var policy = ReadMaxPasswordAge(correlation);
         if (!policy.Ok)
         {
             return (false, false, 0, 0, policy.Detail);
@@ -208,7 +212,7 @@ public static class LocalUserPasswordPolicy
             age.Seconds, policy.Seconds, string.Empty);
     }
 
-    private static (bool Ok, uint Flags, string Detail) ReadFlags(string account)
+    private static (bool Ok, uint Flags, string Detail) ReadFlags(string account, string? correlation = null)
     {
         IntPtr buffer = IntPtr.Zero;
         try
@@ -220,6 +224,7 @@ public static class LocalUserPasswordPolicy
             var code = Native.NetUserGetInfo(null, account, LevelUserInfo3, out buffer);
             if (code != NerrSuccess)
             {
+                FailureLog.Write("account-policy.read-flags", correlation: correlation, code: code);
                 return (false, 0, DescribeCode(code));
             }
 
@@ -228,18 +233,16 @@ public static class LocalUserPasswordPolicy
         }
         catch (Exception ex)
         {
+            FailureLog.Write("account-policy.read-flags", ex, correlation);
             return (false, 0, ex.GetType().Name + "：" + ex.Message);
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                Native.NetApiBufferFree(buffer);
-            }
+            FreePolicyBuffer(buffer, correlation);
         }
     }
 
-    private static (bool Ok, string Detail) WriteFlags(string account, uint flags)
+    private static (bool Ok, string Detail) WriteFlags(string account, uint flags, string correlation)
     {
         try
         {
@@ -247,18 +250,21 @@ public static class LocalUserPasswordPolicy
             var code = Native.NetUserSetInfo(null, account, LevelUserInfo1008, ref info, out var parmErr);
             if (code != NerrSuccess)
             {
+                FailureLog.Write("account-policy.write-flags", correlation: correlation, code: code);
                 return (false, $"{DescribeCode(code)}（参数索引 {parmErr.ToString(CultureInfo.InvariantCulture)}）");
             }
 
             // 写完必须读回：NetUserSetInfo 返回 0 不代表标志位真的落下了（组策略覆盖等）。
-            var readback = ReadFlags(account);
+            var readback = ReadFlags(account, correlation);
             if (!readback.Ok)
             {
+                FailureLog.Write("account-policy.flags-readback-failed", correlation: correlation);
                 return (false, "写入后无法读回：" + readback.Detail);
             }
 
             if (readback.Flags != flags)
             {
+                FailureLog.Write("account-policy.flags-readback-mismatch", correlation: correlation);
                 return (false, $"写入后读回不一致：期望 0x{flags:X8}，实得 0x{readback.Flags:X8}");
             }
 
@@ -266,20 +272,21 @@ public static class LocalUserPasswordPolicy
         }
         catch (Exception ex)
         {
+            FailureLog.Write("account-policy.write-flags", ex, correlation);
             return (false, ex.GetType().Name + "：" + ex.Message);
         }
     }
 
     /// <summary>判断清掉标志位后，该账户会不会立刻被判成密码过期。读不到就保守地当作「会」。</summary>
-    private static (bool WouldExpire, string Detail) WouldExpireIfCleared(string account)
+    private static (bool WouldExpire, string Detail) WouldExpireIfCleared(string account, string correlation)
     {
-        var age = ReadPasswordAge(account);
+        var age = ReadPasswordAge(account, correlation);
         if (!age.Ok)
         {
             return (true, "读不到密码年龄（" + age.Detail + "），为防断连跳过还原。");
         }
 
-        var policy = ReadMaxPasswordAge();
+        var policy = ReadMaxPasswordAge(correlation);
         if (!policy.Ok)
         {
             return (true, "读不到系统密码策略（" + policy.Detail + "），为防断连跳过还原。");
@@ -295,13 +302,14 @@ public static class LocalUserPasswordPolicy
             return (false, $"密码年龄 {age.Seconds} 秒，未达策略上限 {policy.Seconds} 秒。");
         }
 
+        FailureLog.Write("account-policy.clear-would-expire", correlation: correlation, level: FailureLog.Level.Warning);
         return (true,
             $"密码年龄 {age.Seconds.ToString(CultureInfo.InvariantCulture)} 秒已达策略上限 "
             + $"{policy.Seconds.ToString(CultureInfo.InvariantCulture)} 秒；"
             + "请先在 Windows 里修改密码并重新保存凭据，再关闭本开关。");
     }
 
-    private static (bool Ok, long Seconds, string Detail) ReadPasswordAge(string account)
+    private static (bool Ok, long Seconds, string Detail) ReadPasswordAge(string account, string correlation)
     {
         IntPtr buffer = IntPtr.Zero;
         try
@@ -309,6 +317,7 @@ public static class LocalUserPasswordPolicy
             var code = Native.NetUserGetInfo(null, account, LevelUserInfo3, out buffer);
             if (code != NerrSuccess)
             {
+                FailureLog.Write("account-policy.read-password-age", correlation: correlation, code: code);
                 return (false, 0, DescribeCode(code));
             }
 
@@ -318,18 +327,16 @@ public static class LocalUserPasswordPolicy
         }
         catch (Exception ex)
         {
+            FailureLog.Write("account-policy.read-password-age", ex, correlation);
             return (false, 0, ex.GetType().Name + "：" + ex.Message);
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                Native.NetApiBufferFree(buffer);
-            }
+            FreePolicyBuffer(buffer, correlation);
         }
     }
 
-    private static (bool Ok, long Seconds, string Detail) ReadMaxPasswordAge()
+    private static (bool Ok, long Seconds, string Detail) ReadMaxPasswordAge(string correlation)
     {
         IntPtr buffer = IntPtr.Zero;
         try
@@ -337,6 +344,7 @@ public static class LocalUserPasswordPolicy
             var code = Native.NetUserModalsGet(null, LevelUserModals0, out buffer);
             if (code != NerrSuccess)
             {
+                FailureLog.Write("account-policy.read-system-limit", correlation: correlation, code: code);
                 return (false, 0, DescribeCode(code));
             }
 
@@ -345,15 +353,24 @@ public static class LocalUserPasswordPolicy
         }
         catch (Exception ex)
         {
+            FailureLog.Write("account-policy.read-system-limit", ex, correlation);
             return (false, 0, ex.GetType().Name + "：" + ex.Message);
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                Native.NetApiBufferFree(buffer);
-            }
+            FreePolicyBuffer(buffer, correlation);
         }
+    }
+
+    private static void FreePolicyBuffer(IntPtr buffer, string? correlation)
+    {
+        if (buffer == IntPtr.Zero) return;
+        try
+        {
+            var code = Native.NetApiBufferFree(buffer);
+            if (code != NerrSuccess) FailureLog.Write("account-policy.release-buffer", correlation: correlation, code: code);
+        }
+        catch (Exception error) { FailureLog.Write("account-policy.release-buffer", error, correlation); }
     }
 
     private static string DescribeCode(int code) => code switch

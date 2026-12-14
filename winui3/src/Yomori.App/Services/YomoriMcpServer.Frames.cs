@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Yomori.Models;
 
@@ -99,8 +100,9 @@ public sealed partial class YomoriMcpServer
 
     private void RetireFrame(FrameStream stream)
     {
-        if (_frames.TryRemove(new KeyValuePair<string, FrameStream>(stream.Id, stream)))
-            _frameCloseReceipts.DisposeAndRemember(stream.Id, stream.Dispose);
+        if (!_frames.TryRemove(new KeyValuePair<string, FrameStream>(stream.Id, stream))) return;
+        try { _frameCloseReceipts.DisposeAndRemember(stream.Id, stream.Dispose); }
+        catch (Exception error) { FailureLog.Write("mcp-frame.dispose", error, stream.Channel); }
     }
 
     private void ReapFrames(bool all = false)
@@ -118,8 +120,16 @@ public sealed partial class YomoriMcpServer
             try
             {
                 expired = s.Expired;
-                if (expired) s.Slot.Timings?.Invalidated(s.Invalid);
+                if (expired)
+                {
+                    var invalid = s.Invalid;
+                    s.Slot.Timings?.Invalidated(invalid);
+                    if (s.Outstanding is { } pending)
+                        FailureLog.Write(invalid ? "mcp-frame.source-lost" : "mcp-frame.return-timeout",
+                            correlation: pending.Id, level: FailureLog.Level.Warning);
+                }
             }
+            catch (Exception error) { FailureLog.Write("mcp-frame.reap", error, s.Channel); }
             finally { if (s.Gate.Exit(expired)) RetireFrame(s); }
         }
     }
@@ -138,19 +148,22 @@ public sealed partial class YomoriMcpServer
             using var host = System.Diagnostics.Process.GetCurrentProcess();
             if (channel == null || current != server || RdpSessionService.FindSession(channel.User) is not { IsActive: true } session ||
                 session.Id == host.SessionId || !server.MatchesWindowSession(session.Id)) throw new InvalidOperationException("WINDOW_SESSION_CHANGED");
-            var (capability, _, stopEpoch) = await server.CaptureGpuAsync(new McpCallFrame { Op = "window_v2_capabilities" }, expected, lifetime).ConfigureAwait(false);
-            if (capability.Data != "window_v2") throw new InvalidOperationException("WINDOW_V2_UNAVAILABLE");
+            var (_, _, stopEpoch) = await server.CaptureGpuAsync(new McpCallFrame { Op = "window_v2_capabilities" }, expected, lifetime,
+                validateReply: reply =>
+                {
+                    if (reply.Data == "window_v2") return;
+                    FailureLog.Write("mcp-frame.invalid-capability-reply", correlation: reply.Id, level: FailureLog.Level.Warning);
+                    throw new InvalidOperationException("WINDOW_V2_UNAVAILABLE");
+                }).ConfigureAwait(false);
             expectedEpoch = stopEpoch;
         }
         var probe = new McpCallFrame { Op = v2 ? "gpu_v2_info" : pinned.HasValue ? "gpu_window_info" : "gpu_info", ProcessExe = exe,
             Button = request?.Access ?? "", Text = request?.Reference ?? "",
             Key = pinned?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "" };
-        var (info, generation, epoch) = await server.CaptureGpuAsync(probe, expected, lifetime, expectedEpoch).ConfigureAwait(false);
-        if (!long.TryParse(info.Data, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var luid) ||
-            luid == 0 || luid != (pinned ?? bridge!.PreferredAdapterLuid) ||
-            info.FrameSeq != 0 || info.Width != info.SourceWidth || info.Height != info.SourceHeight ||
-            (exe == null ? info.WindowBinding != null || info.Width != bridge!.Width || info.Height != bridge.Height : string.IsNullOrEmpty(info.WindowBinding)))
-            throw new InvalidOperationException("无法核验显存源、窗口或适配器，请检查代理版本");
+        long luid = 0;
+        var (info, generation, epoch) = await server.CaptureGpuAsync(probe, expected, lifetime, expectedEpoch,
+            validateReply: reply => luid = FrameReplyValidation.CheckProbe(reply, pinned ?? bridge!.PreferredAdapterLuid,
+                exe != null, exe == null ? bridge!.Width : 0, exe == null ? bridge!.Height : 0)).ConfigureAwait(false);
         return (info, generation, epoch, luid);
     }
 
@@ -173,7 +186,7 @@ public sealed partial class YomoriMcpServer
             if (pinned.HasValue && (pinned == 0 || exe == null || request?.Access == null && (control || format != "d3d11") || crop != null))
                 throw new InvalidOperationException("独立显存流仅支持只读窗口 D3D11");
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, exe, pinned, lifetime, request).ConfigureAwait(false);
-            slot = new DirectFrameSlot(luid, info.Width, info.Height, channel.User, format, crop);
+            slot = new DirectFrameSlot(luid, info.Width, info.Height, channel.User, format, crop, channel.Id);
             slot.Timings = timing;
             var stream = new FrameStream { Server = server, Bridge = bridge, Generation = generation, Lifetime = lifetime,
                 Epoch = epoch, Luid = luid, Width = info.Width, Height = info.Height, Channel = channel.Id,
@@ -184,7 +197,9 @@ public sealed partial class YomoriMcpServer
         }
         catch (Exception error)
         {
+            FailureLog.Write("mcp-frame.open", error, id);
             try { slot?.Dispose(); }
+            catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-failure", cleanup, id); }
             finally
             {
                 _frameLimit.Release();
@@ -209,7 +224,7 @@ public sealed partial class YomoriMcpServer
     private CaptureGroup CreateGroup(GroupKey key, string user)
     {
         var identity = key.Window.Source;
-        var slot = new DirectFrameSlot(identity.AdapterLuid, identity.Width, identity.Height, user, "buffered-d3d11", null);
+        var slot = new DirectFrameSlot(identity.AdapterLuid, identity.Width, identity.Height, user, "buffered-d3d11", null, identity.Channel);
         try
         {
             if (FrameTimings.Enabled) slot.Timings = new FrameTimings(_log, true, false, false);
@@ -228,23 +243,50 @@ public sealed partial class YomoriMcpServer
             }
             return new(s, new WindowFrameProducer(key.Window, TimeProvider.System, s.Lifetime, Current, Capture, slot.WithInput));
         }
-        catch { slot.Dispose(); throw; }
+        catch
+        {
+            try { slot.Dispose(); }
+            catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-create-group", cleanup, identity.Channel); }
+            throw;
+        }
     }
 
     private async Task ReleaseReaderAsync(GroupKey key, CaptureGroup group, DirectFrameSlot.BufferedPair? pair)
     {
+        Exception? failure = null;
+        var channel = group.Stream.Channel;
         try
         {
-            pair?.Dispose();
+            try { pair?.Dispose(); }
+            catch (Exception error)
+            {
+                failure = error;
+                FailureLog.Write("mcp-frame.release-reader-pair", error, channel);
+            }
+            bool last;
             lock (_groupGate)
             {
-                if (--group.Readers != 0) return;
-                _groups.Remove(key);
+                last = --group.Readers == 0;
+                if (last) _groups.Remove(key);
             }
-            try { await group.Producer.DisposeAsync().ConfigureAwait(false); }
-            finally { group.Stream.Dispose(); }
+            if (last)
+            {
+                try { await group.Producer.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception error)
+                {
+                    failure ??= error;
+                    FailureLog.Write("mcp-frame.release-group-producer", error, channel);
+                }
+                try { group.Stream.Dispose(); }
+                catch (Exception error)
+                {
+                    failure ??= error;
+                    FailureLog.Write("mcp-frame.release-group-slot", error, channel);
+                }
+            }
         }
         finally { _frameLimit.Release(); }
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 
     internal async Task<(ReadOnlyFramePump Pump, string First, string Second)> OpenBufferedWindowAsync(WindowFrameOpen request)
@@ -263,7 +305,7 @@ public sealed partial class YomoriMcpServer
         {
             if (!LocalMcpAccess.CanOpen(true, false, _vm.Config.McpAllowControl)) throw new UnauthorizedAccessException();
             var user = channel.User;
-            var sid = DirectGpuControlBlock.TryResolveUserSid(user) ?? throw new InvalidOperationException("无法核验窗口账户");
+            var sid = DirectGpuControlBlock.TryResolveUserSid(user, channel.Id) ?? throw new InvalidOperationException("无法核验窗口账户");
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid, lifetime, request).ConfigureAwait(false);
             var identity = new ReadOnlyFrameBuffer.Source(channel.Id, generation, epoch, info.WindowBinding!, luid, info.Width, info.Height);
             key = new(server, bridge, lifetime, new(identity, sid, request.Exe), request.Access != null);
@@ -282,10 +324,15 @@ public sealed partial class YomoriMcpServer
             var pump = new ReadOnlyFramePump(group.Producer, pair.Copy, pair.Returned, () => ReleaseReaderAsync(key, group, pair));
             return (pump, first, second);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("mcp-frame.open-buffered", error, channel.Id);
             if (group == null) _frameLimit.Release();
-            else await ReleaseReaderAsync(key!, group, pair).ConfigureAwait(false);
+            else
+            {
+                try { await ReleaseReaderAsync(key!, group, pair).ConfigureAwait(false); }
+                catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-buffered", cleanup, channel.Id); }
+            }
             throw;
         }
     }
@@ -298,11 +345,8 @@ public sealed partial class YomoriMcpServer
         var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = op, Text = s.Slot.Target,
             Key = s.Binding ?? "", ProcessExe = s.Exe, Width = s.Width, Height = s.Height, Button = lease ?? "" },
             s.Generation, token, s.Epoch, s.Slot.Timings).ConfigureAwait(false);
-        if (r.Width != s.Width || r.Height != s.Height || r.SourceWidth != s.Width || r.SourceHeight != s.Height ||
-            r.FrameSeq <= s.Last || !long.TryParse(r.Data, out var ticks) || ticks != r.FrameSeq ||
-            (s.Exe == null ? r.WindowBinding != null : s.Control ? r.WindowBinding != null :
-             r.WindowBinding != s.Binding && !(op == "gpu_png" && r.WindowBinding == null)))
-            throw new InvalidOperationException("显存帧序号、目标或尺寸无效");
+        FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Exe == null || s.Control ? null : s.Binding,
+            allowMissingBinding: op == "gpu_png");
         CheckAge(r);
         token.ThrowIfCancellationRequested();
         return r;
@@ -321,11 +365,8 @@ public sealed partial class YomoriMcpServer
         return (r, png);
     }
 
-    private static void CheckAge(McpReplyFrame reply)
-    {
-        var age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - reply.CapturedAtMs;
-        if (age is < 0 or >= 5000) throw new InvalidOperationException("显存帧时间无效或已过期");
-    }
+    private static void CheckAge(McpReplyFrame reply) =>
+        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     private async Task<McpReplyFrame> ConfirmAsync(FrameStream s, McpReplyFrame source, string? lease = null)
     {
@@ -333,10 +374,11 @@ public sealed partial class YomoriMcpServer
         CheckAge(source);
         if (s.Exe == null || source.WindowBinding != null) return source;
         var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = s.V2 ? "gpu_v2_confirm" : "gpu_confirm", Text = s.Slot.Target, Key = source.Data, Button = s.V2 ? lease ?? "" : "" },
-            s.Generation, s.Lifetime, s.Epoch, s.Slot.Timings).ConfigureAwait(false);
-        if (string.IsNullOrEmpty(r.WindowBinding) || r.Data != source.Data || r.CapturedAtMs != source.CapturedAtMs ||
-            r.FrameSeq <= 0 || r.Width != s.Width || r.Height != s.Height || r.SourceWidth != s.Width || r.SourceHeight != s.Height)
-            throw new InvalidOperationException("窗口观察确认不匹配");
+            s.Generation, s.Lifetime, s.Epoch, s.Slot.Timings, validateReply: reply =>
+            {
+                FrameReplyValidation.CheckConfirmation(reply, source, s.Width, s.Height);
+                CheckAge(reply);
+            }).ConfigureAwait(false);
         await ValidateAsync(s).ConfigureAwait(false);
         CheckAge(r);
         return r;
@@ -426,6 +468,10 @@ public sealed partial class YomoriMcpServer
         catch (Exception error)
         {
             retire = true;
+            var stage = action == "release" ? "mcp-frame.release" : "mcp-frame.acquire";
+            if (timedOut) stage = "mcp-frame.acquire-timeout";
+            FailureLog.Write(stage, error, s.Channel,
+                level: error is OperationCanceledException && !timedOut ? FailureLog.Level.Info : FailureLog.Level.Warning);
             if (timing != null && error.Message == "帧流已过期") timing.Invalidated(s.Invalid);
             else timing?.Failed(error, timedOut);
             throw;

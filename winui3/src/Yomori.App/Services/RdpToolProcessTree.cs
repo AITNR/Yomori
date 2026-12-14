@@ -2,7 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.Linq;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -24,6 +24,9 @@ namespace Yomori.Services;
 /// </remarks>
 public static class RdpToolProcessTree
 {
+    internal enum ProcessState { Exited, Running, Unverified }
+    internal readonly record struct ProcessObservation(ProcessState State, string Detail);
+
     /// <summary>把一个刚启动的进程记成可查询的记录。进程已退出或读不到启动时间时返回 null。</summary>
     public static RdpToolProcessRecord? Capture(int pid, string role, string path = "")
     {
@@ -46,86 +49,135 @@ public static class RdpToolProcessTree
                 Role = role,
             };
         }
-        catch
+        catch (ArgumentException)
         {
-            // 进程已经退出（很常见：控制台工具秒退）→ 没有需要跟踪的东西
+            return null;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-tool.capture-process", error, level: FailureLog.Level.Warning);
             return null;
         }
     }
 
-    /// <summary>
-    /// 一条记录对应的进程树是否还在跑。<c>Detail</c> 为空表示整棵树都没了。
-    /// </summary>
-    /// <remarks>
-    /// 根进程被 PID 复用时靠启动时间区分：启动时间对不上就当它已经退出了。
-    /// 子进程不做启动时间比对（它们没有记录），但父链里出现「PID 相同而启动时间不同」时，
-    /// 那条父链不算我们的子树 —— 复用 PID 的新进程不会替旧进程养孩子。
-    /// </remarks>
-    public static (bool Alive, string Detail) Check(RdpToolProcessRecord record)
+    /// <summary>查询是否发现这条记录对应的进程树仍在运行。</summary>
+    public static (bool Alive, string Detail) Check(RdpToolProcessRecord record, string? correlation = null)
     {
-        var processes = Snapshot();
-        if (processes.Count == 0)
+        var result = Observe(record, correlation);
+        return result.State == ProcessState.Running ? (true, result.Detail) : (false, "");
+    }
+
+    internal static ProcessObservation Observe(RdpToolProcessRecord record, string? correlation)
+    {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        var processes = Snapshot(out var complete, correlation);
+        return Observe(record, processes, complete, ReadProcessStartTime, correlation);
+    }
+
+    internal static ProcessObservation Observe(RdpToolProcessRecord record, List<RdpProcess> processes, bool complete,
+        Func<int, long?> readStartTime, string correlation)
+    {
+        if (record.Pid <= 0)
         {
-            // 快照读不出来：不知道就当「还在跑」是更安全的答案 —— 但它会让流程永远等下去，
-            // 所以这里返回「查不到」，由调用方按「无法确认」处理（既不放行也不断言还活着）。
-            return (false, "");
+            Record("rdp-tool.invalid-process-id", FailureLog.Level.Warning);
+            return new(ProcessState.Unverified, "工具进程号无效");
         }
 
         var rootIndex = IndexOfPid(processes, record.Pid);
-        var rootIsOurs = rootIndex >= 0 && StartTimeMatches(record);
-
+        var reused = false;
+        var identityUnknown = false;
         var alive = new List<string>();
-
-        if (rootIsOurs)
+        if (rootIndex >= 0)
         {
             var root = processes[rootIndex];
-            alive.Add($"{root.Name}(pid {root.Pid})");
+            if (record.StartTimeUtcTicks <= 0)
+            {
+                Record("rdp-tool.process-pid-only", FailureLog.Level.Warning);
+                alive.Add($"{root.Name}(pid {root.Pid})");
+            }
+            else
+            {
+                try
+                {
+                    var ticks = readStartTime(record.Pid);
+                    if (ticks is null)
+                    {
+                        Record("rdp-tool.process-gone-on-query", FailureLog.Level.Info);
+                    }
+                    else if (ticks == record.StartTimeUtcTicks)
+                    {
+                        alive.Add($"{root.Name}(pid {root.Pid})");
+                    }
+                    else
+                    {
+                        reused = true;
+                        Record("rdp-tool.process-pid-reused", FailureLog.Level.Info);
+                    }
+                }
+                catch (Exception error)
+                {
+                    identityUnknown = true;
+                    Record("rdp-tool.read-process-start-time", FailureLog.Level.Warning, error);
+                }
+            }
         }
 
-        // 子进程：父链能走到我们那个 PID 的都算。根进程已退出时 Windows 不会改父 PID，
-        // 所以孤儿进程照样能被找回来。
+        var ambiguousDescendants = 0;
         foreach (var process in processes)
         {
-            if (rootIsOurs && process.Pid == record.Pid)
-            {
-                continue;
-            }
-
-            if (IsDescendantOf(processes, process, record.Pid))
-            {
-                alive.Add($"{process.Name}(pid {process.Pid})");
-            }
+            if (process.Pid == record.Pid || !IsDescendantOf(processes, process, record.Pid)) continue;
+            if (reused || identityUnknown || (!complete && rootIndex < 0)) ambiguousDescendants++;
+            else alive.Add($"{process.Name}(pid {process.Pid})");
         }
 
-        return alive.Count == 0
-            ? (false, "")
-            : (true, string.Join("、", alive));
+        if (ambiguousDescendants > 0)
+        {
+            Record("rdp-tool.process-descendants-unverified", FailureLog.Level.Warning, count: ambiguousDescendants);
+            return new(ProcessState.Unverified, "无法确认这些子进程是否属于上一次工具运行");
+        }
+        if (alive.Count > 0) return new(ProcessState.Running, string.Join("、", alive));
+        if (!complete || identityUnknown)
+        {
+            Record("rdp-tool.process-tree-unverified", FailureLog.Level.Warning, count: processes.Count);
+            return new(ProcessState.Unverified, complete ? "工具进程身份查询失败" : "进程快照不完整");
+        }
+        return new(ProcessState.Exited, "");
+
+        void Record(string operation, FailureLog.Level level, Exception? error = null, int? count = null) =>
+            FailureLog.Write(operation, error, correlation, record.Pid, level, observations: count);
     }
 
-    /// <summary>
-    /// 一组记录里还活着的阻塞型工具（<see cref="RdpToolProcessRecord.RoleBlocking"/>）。
-    /// </summary>
-    /// <param name="records">账本里记下的进程。</param>
-    /// <param name="detail">为空表示没有阻塞型工具在跑。</param>
-    public static bool AnyBlockingAlive(IEnumerable<RdpToolProcessRecord> records, out string detail)
+    /// <summary>检查账本里的阻塞型工具是否仍在运行。</summary>
+    public static bool AnyBlockingAlive(IEnumerable<RdpToolProcessRecord> records, out string detail) =>
+        AnyBlockingAlive(records, out detail, out _, null);
+
+    internal static bool AnyBlockingAlive(IEnumerable<RdpToolProcessRecord> records, out string detail,
+        out int unverified, string? correlation)
     {
-        var alive = new List<string>();
-
-        foreach (var record in records)
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        var entries = records.ToArray();
+        unverified = entries.Count(record => record is null);
+        if (unverified > 0)
+            FailureLog.Write("rdp-tool.transaction-process-record-invalid", correlation: correlation,
+                level: FailureLog.Level.Warning, observations: unverified);
+        var blocking = entries.Where(record => record is not null &&
+            string.Equals(record.Role, RdpToolProcessRecord.RoleBlocking, StringComparison.Ordinal)).ToArray();
+        if (blocking.Length == 0)
         {
-            if (!string.Equals(record.Role, RdpToolProcessRecord.RoleBlocking, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var (running, text) = Check(record);
-            if (running && text.Length > 0)
-            {
-                alive.Add(text);
-            }
+            detail = "";
+            return false;
         }
 
-        detail = alive.Count == 0 ? "" : string.Join("；", alive);
+        var processes = Snapshot(out var complete, correlation);
+        var alive = new List<string>();
+        foreach (var record in blocking)
+        {
+            var result = Observe(record, processes, complete, ReadProcessStartTime, correlation);
+            if (result.State == ProcessState.Running) alive.Add(result.Detail);
+            if (result.State == ProcessState.Unverified) unverified++;
+        }
+
+        detail = string.Join("；", alive);
         return detail.Length > 0;
     }
 
@@ -145,47 +197,19 @@ public static class RdpToolProcessTree
         return result;
     }
 
-    /// <summary>读一份进程快照（PID / 父 PID / 映像名）。读不出来返回空表。</summary>
-    public static List<RdpProcess> Snapshot()
+    /// <summary>读一份进程快照（PID / 父 PID / 映像名），保留已枚举的条目。</summary>
+    public static List<RdpProcess> Snapshot(string? correlation = null) => Snapshot(out _, correlation);
+
+    private static List<RdpProcess> Snapshot(out bool complete, string? correlation)
     {
-        var result = new List<RdpProcess>();
-        var snapshot = Native.CreateToolhelp32Snapshot(Native.TH32CS_SNAPPROCESS, 0);
-
-        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+        var snapshot = ProcessHelper.SnapshotProcesses(out complete, correlation);
+        if (!complete)
         {
-            return result;
+            FailureLog.Write("rdp-tool.process-snapshot-incomplete", correlation: correlation,
+                level: FailureLog.Level.Warning, observations: snapshot.Count);
         }
 
-        try
-        {
-            var entry = new Native.PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<Native.PROCESSENTRY32W>() };
-
-            if (!Native.Process32FirstW(snapshot, ref entry))
-            {
-                return result;
-            }
-
-            do
-            {
-                result.Add(new RdpProcess(
-                    (int)entry.th32ProcessID,
-                    (int)entry.th32ParentProcessID,
-                    (entry.szExeFile ?? "").TrimEnd('\0')));
-
-                entry.dwSize = (uint)Marshal.SizeOf<Native.PROCESSENTRY32W>();
-            }
-            while (Native.Process32NextW(snapshot, ref entry));
-        }
-        catch
-        {
-            // 快照读到一半失败：已读到的部分照样有用，别丢
-        }
-        finally
-        {
-            Native.CloseHandle(snapshot);
-        }
-
-        return result;
+        return snapshot.ConvertAll(entry => new RdpProcess(entry.Pid, entry.ParentPid, entry.Name));
     }
 
     /// <summary>一条进程快照记录。</summary>
@@ -234,60 +258,20 @@ public static class RdpToolProcessTree
         return -1;
     }
 
-    /// <summary>记录里的启动时间与当前同名 PID 的启动时间是否一致（读不到启动时间时按一致处理）。</summary>
-    private static bool StartTimeMatches(RdpToolProcessRecord record)
+    private static long? ReadProcessStartTime(int pid)
     {
-        if (record.StartTimeUtcTicks <= 0)
-        {
-            return true;
-        }
-
+        Process process;
         try
         {
-            using var process = Process.GetProcessById(record.Pid);
-            return process.StartTime.ToUniversalTime().Ticks == record.StartTimeUtcTicks;
+            process = Process.GetProcessById(pid);
         }
-        catch
+        catch (ArgumentException)
         {
-            return false;
+            return null;
         }
-    }
-
-    /// <summary>子进程不做启动时间比对（它们没有单独记录），只在父链上确认归属。</summary>
-    private static class Native
-    {
-        public const uint TH32CS_SNAPPROCESS = 0x00000002;
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        public struct PROCESSENTRY32W
+        using (process)
         {
-            public uint dwSize;
-            public uint cntUsage;
-            public uint th32ProcessID;
-            public IntPtr th32DefaultHeapID;
-            public uint th32ModuleID;
-            public uint cntThreads;
-            public uint th32ParentProcessID;
-            public int pcPriClassBase;
-            public uint dwFlags;
-
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-            public string szExeFile;
+            return process.StartTime.ToUniversalTime().Ticks;
         }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool Process32FirstW(IntPtr snapshot, ref PROCESSENTRY32W entry);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool Process32NextW(IntPtr snapshot, ref PROCESSENTRY32W entry);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool CloseHandle(IntPtr handle);
     }
 }

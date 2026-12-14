@@ -105,6 +105,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly RuntimeStatsManager _statsManager;
     private readonly AgentSessionManager _agentSessions;
     private readonly DispatcherQueue _dispatcher;
+    private readonly UiDispatch _uiDispatch;
 
     /// <summary>
     /// 自动切回主控会话的闸门。字段初始化器即创建，因为它的构造没有副作用，
@@ -164,6 +165,7 @@ public sealed partial class MainViewModel : ObservableObject
     public MainViewModel()
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _uiDispatch = new UiDispatch(() => _dispatcher.HasThreadAccess, action => _dispatcher.TryEnqueue(() => action()));
         _uuFixScheduler = new UuSessionFixScheduler(
             _dispatcher,
             AppendLog,
@@ -175,10 +177,9 @@ public sealed partial class MainViewModel : ObservableObject
             () => Config.TrimWorkingSetOnIdle,
             () => IsRunning);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
-        _logger = new FileLogger(AppPaths.LogDir, DiagnosticRun.BindLog);
+        _logger = new FileLogger(AppPaths.LogDir, bindLog: DiagnosticRun.BindLog);
         var modelLogger = _logger;
         TaskLogModel.DiagnosticLog = message => modelLogger.Log(message);
-        DiagnosticRun.BindLog(_logger.LogPath);
         _statsManager = new RuntimeStatsManager(AppPaths.StatsDir);
         _agentSessions = new AgentSessionManager(AppendLog);
         _agentSessions.TimelineArtifactsChanged += RefreshOpenStatsPage;
@@ -281,12 +282,13 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 if (!File.Exists(downloadedFile))
                 {
+                    FailureLog.Write("update.downloaded-file-unavailable", correlation: item.Id, level: FailureLog.Level.Warning);
                     item.DownloadedFile = string.Empty;
                     item.DownloadStatus = "下载文件已移除，可以重新下载。";
                 }
                 else if (IsInstaller(downloadedFile))
                 {
-                    StartInstallerAndExit(downloadedFile);
+                    StartInstallerAndExit(downloadedFile, item.Id);
                 }
                 else
                 {
@@ -317,12 +319,14 @@ public sealed partial class MainViewModel : ObservableObject
                 case AppNotificationActions.Download:
                     return DownloadNotificationPackageAsync(item, item.ActionTarget, UpdateNetworkSettings.FromConfig(Config));
                 case AppNotificationActions.Install:
-                    StartInstallerAndExit(item.ActionTarget);
+                    StartInstallerAndExit(item.ActionTarget, item.Id);
                     break;
             }
         }
         catch (Exception ex)
         {
+            FailureLog.Write("notification.execute-action", ex, item.Id,
+                level: ex is Win32Exception { NativeErrorCode: 1223 } ? FailureLog.Level.Info : FailureLog.Level.Error);
             item.DownloadStatus = $"操作失败：{ex.Message}";
             AppendLog($"[通知] {item.DownloadStatus}");
         }
@@ -451,44 +455,52 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (Interlocked.CompareExchange(ref _updateDownloadBusy, 1, 0) != 0)
         {
+            FailureLog.Write("update.download-already-running", correlation: item.Id, level: FailureLog.Level.Info);
             Post(() =>
             {
                 if (!item.HasProgress)
                 {
                     item.DownloadStatus = "另一项更新正在下载，请稍后再试。";
                 }
-            });
+            }, item.Id);
             return;
         }
 
-        var fileName = UpdateService.FileNameFromUrl(url);
-        var target = Path.Combine(UpdateDownloadDir, fileName);
+        var fileName = string.Empty;
+        var target = string.Empty;
         var ok = false;
         string message;
+        var stage = "update.resolve-download-target";
 
         try
         {
+            fileName = UpdateService.FileNameFromUrl(url);
+            target = Path.Combine(UpdateDownloadDir, fileName);
+            stage = "update.begin-download-ui";
             await RunOnUiThreadAsync(() =>
             {
                 item.DownloadStatus = "正在连接…";
                 item.Progress = AppNotification.IndeterminateProgress;
-            }).ConfigureAwait(false);
+            }, item.Id).ConfigureAwait(false);
 
+            stage = "update.notification-download";
             AppendLog($"[更新检查] 开始下载 {fileName}（代理：{UpdateProxyModes.Label(network.ProxyMode)}）。");
             (ok, message) = await DownloadFromUpdateSourceAsync(url, fileName, target, network, item)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, item.Id);
             message = ex.Message;
         }
-        AppendLog($"[更新检查] {message}");
+        try { AppendLog($"[更新检查] {message}"); }
+        catch (Exception error) { FailureLog.Write("update.download-result-log", error, item.Id); }
 
         void CompleteDownload()
         {
             try
             {
-                item.DownloadedFile = ok ? target : string.Empty;
+                if (ok) item.DownloadedFile = target;
                 item.DownloadStatus = ok ? $"已下载 {fileName}" : $"下载失败：{message}";
                 item.Progress = AppNotification.NoProgress;
                 Notifications.MarkUnread(item);
@@ -499,8 +511,9 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
-        if (!_dispatcher.TryEnqueue(CompleteDownload))
+        if (!EnqueueUi(CompleteDownload, item.Id, "publish-update-download"))
         {
+            FailureLog.Write("update.download-result-dispatch-rejected", correlation: item.Id, code: ok ? 1 : 0);
             Interlocked.Exchange(ref _updateDownloadBusy, 0);
         }
     }
@@ -515,14 +528,14 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 item.DownloadStatus = status;
                 item.Progress = AppNotification.IndeterminateProgress;
-            }).ConfigureAwait(false);
+            }, item.Id).ConfigureAwait(false);
 
             using var progressLifetime = new CancellationTokenSource();
             try
             {
                 var progress = CreateDownloadProgress(item, progressLifetime.Token);
                 return await UpdateService.DownloadAsync(url, targetPath, network, progress, cancellationToken,
-                    expectedSha256: sha256).ConfigureAwait(false);
+                    expectedSha256: sha256, correlation: item.Id, readIdleTimeout: TimeSpan.FromSeconds(45)).ConfigureAwait(false);
             }
             finally
             {
@@ -533,7 +546,8 @@ public sealed partial class MainViewModel : ObservableObject
         if (MirrorChyanUpdate.MatchInstaller(githubUrl, fileName) is { } installer
             && MirrorChyanUpdate.ReadCdk() is { Length: > 0 } cdk)
         {
-            var (mirror, error) = await MirrorChyanUpdate.QueryAsync(network, installer.Channel, cdk).ConfigureAwait(false);
+            var (mirror, error) = await MirrorChyanUpdate.QueryAsync(network, installer.Channel, cdk,
+                correlation: item.Id).ConfigureAwait(false);
             if (mirror is { Url: { } url, Sha256: { } sha256 } && mirror.Version == installer.Version)
             {
                 using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(5));
@@ -544,13 +558,19 @@ public sealed partial class MainViewModel : ObservableObject
                     return (true, $"已通过 Mirror 酱下载并校验 {fileName}");
                 }
 
+                if (budget.IsCancellationRequested)
+                    FailureLog.Write("update.mirror-download-budget-expired", correlation: item.Id, level: FailureLog.Level.Warning);
                 error = result.Message;
             }
-
+            else
+            {
+                FailureLog.Write("update.mirror-installer-unavailable", correlation: item.Id, level: FailureLog.Level.Warning);
+            }
             error ??= "Mirror 酱当前提供的安装包与所选更新版本不一致。";
             var warning = error + " 已改用 GitHub 下载。";
+            FailureLog.Write("update.installer-fallback-github", correlation: item.Id, level: FailureLog.Level.Warning);
             AppendLog($"[更新检查] {warning}");
-            Post(() => Notifications.Add("Mirror 酱下载回退", warning, AppNotificationKinds.Warning));
+            Post(() => Notifications.Add("Mirror 酱下载回退", warning, AppNotificationKinds.Warning), item.Id);
         }
 
         return await DownloadAttemptAsync(githubUrl, "正在连接 GitHub…").ConfigureAwait(false);
@@ -597,35 +617,45 @@ public sealed partial class MainViewModel : ObservableObject
 
                 item.Progress = percent;
                 item.DownloadStatus = $"正在下载 {percent}%";
-            });
+            }, item.Id);
         });
     }
 
-    private void StartInstallerAndExit(string setupPath)
+    private void StartInstallerAndExit(string setupPath, string correlation)
     {
-        if (!File.Exists(setupPath) || !IsInstaller(setupPath))
+        var stage = "update.installer-validate";
+        try
         {
-            throw new FileNotFoundException("找不到可运行的安装包，请重新下载安装包。", setupPath);
+            if (!IsInstaller(setupPath) || File.GetAttributes(setupPath).HasFlag(FileAttributes.Directory))
+                throw new InvalidDataException("找不到可运行的安装包，请重新下载安装包。");
+
+            stage = "update.installer-main-window-unavailable";
+            var window = App.MainWindow ?? throw new InvalidOperationException("主窗口未就绪，请稍后再运行安装程序。");
+            stage = "update.installer-start";
+            using var installer = Process.Start(new ProcessStartInfo(setupPath) { UseShellExecute = true })
+                ?? throw new InvalidOperationException("Windows 未返回安装程序进程，Yomori 将保持运行。");
+            FailureLog.Write("update.installer-started", correlation: correlation, code: installer.Id, level: FailureLog.Level.Info);
+            UpdatePackageCleanup.MarkPendingDeletion(UpdateDownloadDir, setupPath, correlation);
+
+            try { AppendLog("[更新检查] 安装程序已启动，本程序退出以便覆盖文件。"); }
+            catch (Exception error) { FailureLog.Write("update.installer-status-log", error, correlation); }
+
+            stage = "update.installer-request-exit";
+            window.RequestExit(correlation);
         }
-
-        // 先记账再启动：安装器运行期间那个 exe 被它自己占着，删不掉；
-        // 只能写进清单，等新版本第一次启动时删（见 UpdatePackageCleanup）。
-        UpdatePackageCleanup.MarkPendingDeletion(UpdateDownloadDir, setupPath);
-
-        Process.Start(new ProcessStartInfo(setupPath) { UseShellExecute = true });
-
-        AppendLog("[更新检查] 安装程序已启动，本程序退出以便覆盖文件。");
-
-        // ⚠️ 必须走 RequestExit：直接 Close() 会被关闭拦截变成"收进托盘"，
-        //    进程留着就会锁住 Yomori.exe，安装程序随即覆盖失败。
-        App.MainWindow?.RequestExit();
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, correlation,
+                level: error is Win32Exception { NativeErrorCode: 1223 } ? FailureLog.Level.Info : FailureLog.Level.Error);
+            throw;
+        }
     }
 
     /// <summary>
     /// 清掉「已经装完」的安装包与超期残留。
     ///
     /// <para>为什么必然只能放在启动时做：点「安装」那一刻，安装器正拿着那个 exe 在跑，
-    /// 文件被占用；本程序随即退出，没有机会再删。于是安装前记账、新版本首次启动删 ——
+    /// 文件被占用；本程序随即退出，没有机会再删。安装器启动后登记，留到下次启动处理。
     /// 记账与清单格式见 <see cref="UpdatePackageCleanup"/>。</para>
     ///
     /// <para>失败一律只写日志：清理是多占几十 MB 的问题，不能影响启动。</para>
@@ -649,36 +679,51 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("update.cleanup-on-startup", ex);
             AppendLog($"[更新检查] 清理安装包失败：{ex.Message}");
         }
     }
 
     private void LogMemorySample()
     {
+        EmbedConnection[] connections;
+        try { connections = _embeds.Values.ToArray(); }
+        catch (Exception ex)
+        {
+            FailureLog.Write("memory.enumerate-connections", ex);
+            return;
+        }
         try
         {
             using var process = System.Diagnostics.Process.GetCurrentProcess();
             // 归因字段（2026-11-03）：把「托管帧缓冲 / 整帧拷贝 / D3D 固定资源」与 Private Bytes
             // 放在同一行，才能判断上涨究竟跟着哪一项走，而不是一律归给 FreeRDP。
-            AppendLog($"[memory] private_mib={process.PrivateMemorySize64 / 1048576} working_set_mib={process.WorkingSet64 / 1048576} " +
+            AppendLog($"[memory] pid={process.Id} private_mib={process.PrivateMemorySize64 / 1048576} working_set_mib={process.WorkingSet64 / 1048576} " +
                 $"threads={process.Threads.Count} handles={process.HandleCount} managed_mib={GC.GetTotalMemory(false) / 1048576} " +
-                $"renderers={RdpD3DRenderer.LiveRenderers} clients={_embeds.Values.Count(c => c.Client is not null)} " +
+                $"renderers={RdpD3DRenderer.LiveRenderers} clients={connections.Count(c => c.Client is not null)} " +
                 $"task_workers={ScriptRunner.LiveTaskWorkers} log_workers={ScriptRunner.LiveLogWorkers} " +
                 $"soft_states={Yomori.Views.RdpView.LiveSoftRenderStates} soft_in_flight={Yomori.Views.RdpView.SoftRendersInFlight} " +
                 $"{RdpD3DRenderer.ResourceSummary()} {RdpEmbeddedClient.FrameCopySummary()}");
-            foreach (var connection in _embeds.Values)
-            {
-                if (connection.Client is { } client) { AppendSurfaceLog(connection.Key, "[memory] " + client.Diag()); }
-            }
+        }
+        catch (Exception ex) { FailureLog.Write("memory.sample-controller", ex); }
 
-            // 长时间挂着时工作集会被零散触碰慢慢拉回去，隔 30 分钟补清一次。
-            // 只有「有连接且没有任务在跑」才做；调度器内部还有最小间隔闸门。
-            if (_embeds.Values.Any(c => c.Client is not null))
+        foreach (var connection in connections)
+        {
+            if (connection.Client is not { } client) continue;
+            try { AppendSurfaceLog(connection.Key, "[memory] " + client.Diag()); }
+            catch (Exception ex)
             {
-                _workingSetTrimScheduler.NotifyIdle(30);
+                FailureLog.Write("memory.sample-embedded", ex, connection.Key, code: client.Session);
             }
         }
-        catch (Exception) { /* Sampling must not interrupt execution. */ }
+
+        // 长时间挂着时工作集会被零散触碰慢慢拉回去，隔 30 分钟补清一次。
+        // 只有「有连接且没有任务在跑」才做；调度器内部还有最小间隔闸门。
+        if (connections.Any(c => c.Client is not null))
+        {
+            try { _workingSetTrimScheduler.NotifyIdle(30); }
+            catch (Exception ex) { FailureLog.Write("memory.schedule-idle-trim", ex); }
+        }
     }
 
     // ---------------- 配置 ----------------
@@ -977,17 +1022,18 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void PruneExternalLogsQuietly()
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
-            var (deleted, freed) = ExternalLogStore.Prune(Config.ExternalLogKeepFiles);
-            if (deleted > 0)
+            var result = ExternalLogStore.Prune(Config.ExternalLogKeepFiles, correlation);
+            if (result.Deleted > 0 || result.HasFailures)
             {
-                AppendLog($"外部日志清理：已删除 {deleted} 份，释放 {ExternalLogStore.FormatBytes(freed)}。");
+                AppendLog("外部日志清理：" + result.Summary());
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 静默：清理失败不影响启动
+            FailureLog.Write("external-log-store.startup-cleanup", error, correlation);
         }
     }
     public void Initialize()
@@ -1066,8 +1112,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// 返回的结果由调用方自己收口回 UI 线程（await 的续体在 WinUI 3 不保证回界面线程）。
     /// </summary>
     public Task<(bool AllOk, string Summary, int Changed)> ApplyChannelPasswordPolicyAsync(
-        IReadOnlyList<string> accounts, bool neverExpires) =>
-        Task.Run(() => LocalUserPasswordPolicy.Apply(accounts, neverExpires));
+        IReadOnlyList<string> accounts, bool neverExpires, string? correlation = null) =>
+        Task.Run(() => LocalUserPasswordPolicy.Apply(accounts, neverExpires, correlation));
 
     /// <summary>
     /// 保存凭据之后的静默补置：新增账户也算「添加进 Yomori」，不能等下次启动才生效。
@@ -1399,18 +1445,41 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>P0-C2：把指定任务改派到目标通道（跨通道拖拽用，不依赖当前选中项）。</summary>
-    public void MoveTaskToScope(TaskConfig task, string targetScopeId)
+    public void MoveTaskToScope(TaskConfig task, string targetScopeId) =>
+        TryMoveTaskToScope(task, targetScopeId);
+
+    internal bool TryMoveTaskToScope(TaskConfig task, string targetScopeId, string? correlation = null,
+        bool restoreMissingScope = false)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         var id = TaskScopePlanner.NormalizeId(targetScopeId);
+        var rejected = IsRunning ? "running" : _applyingConfig ? "config-in-progress" :
+            !Tasks.Contains(task) ? "missing-task" : TaskTypeResolver.IsFinish(task) ? "finish-task" : null;
+        if (rejected is not null)
+        {
+            FailureLog.Write("task-edit.move-" + rejected, correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
+        }
+        if (string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), id, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!restoreMissingScope && id.Length != 0 && !ChannelScopes.Any(scope =>
+            string.Equals(scope.Id, id, StringComparison.OrdinalIgnoreCase)))
+        {
+            FailureLog.Write("task-edit.move-missing-channel", correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
+        }
         TaskScopePlanner.MoveToScope(Tasks, task, id, Config.Rdp.Channels);
 
         RefreshChannelScopes();
 
-        var target = ChannelScopes.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.Ordinal));
+        var target = ChannelScopes.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
         if (target is not null)
         {
             SelectedScope = target;
+            return true;
         }
+        FailureLog.Write("task-edit.move-refresh-missing-channel", correlation: correlation);
+        return false;
     }
 
     /// <summary>
@@ -1431,13 +1500,17 @@ public sealed partial class MainViewModel : ObservableObject
     /// 立即落盘（会写运行日志）。留给"确实需要当场写完"的位置：
     /// 开始执行、导入配置、通道增删、设置页里那些拨了就该立刻生效的开关。
     /// </summary>
-    public bool SaveConfig()
+    public bool SaveConfig() => SaveConfig(correlation: null);
+
+    internal bool SaveConfig(string? correlation)
     {
-        var saved = SaveConfigNow(announce: true);
+        var id = correlation ?? _autoSaver.Correlation ?? Guid.NewGuid().ToString("N");
+        var saved = SaveConfigNow(announce: true, correlation: id);
 
         // 刚把完整配置写下去了：作废排队中的那次自动保存，
         // 否则 600 毫秒后会把同一个文件原样再写一遍。
-        _autoSaver.Clear();
+        if (saved) _autoSaver.Clear();
+        else if (_autoSaveEnabled) _autoSaver.MarkDirty(id);
         return saved;
     }
 
@@ -1472,37 +1545,98 @@ public sealed partial class MainViewModel : ObservableObject
         return null;
     }
 
-    /// <summary>
-    /// 落盘内核。
-    ///
-    /// <para><paramref name="announce"/> 为 false 时（自动保存）成功不写运行日志 ——
-    /// 每改一个字段就冒一行"配置已保存"会把任务调度那几条信息淹掉；失败则走
-    /// <see cref="ReportAutoSaveFailure"/>，一次失败只报一次。</para>
-    ///
-    /// <para>整个方法<b>同步</b>执行并置 <see cref="_applyingConfig"/>：它自己会改
-    /// <c>Order</c>、给 <c>Config.Tasks</c> 赋值、调 <c>Sanitize()</c>，这些都会发出通知；
-    /// 不挡住就会"落盘 → 通知 → 再排一次落盘"空转。</para>
-    /// </summary>
-    internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> subtasks)
+    internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> subtasks, string? correlation = null)
     {
-        if (IsRunning || parent.IsFinishTask || !Tasks.Contains(parent) || _applyingConfig) return false;
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        var rejected = IsRunning ? "running" : parent.IsFinishTask ? "finish-task" :
+            !Tasks.Contains(parent) ? "missing-parent" : _applyingConfig ? "config-in-progress" : null;
+        if (rejected is not null)
+        {
+            FailureLog.Write("task-edit.subtasks-" + rejected, correlation: correlation,
+                observations: subtasks.Count, level: FailureLog.Level.Warning);
+            return false;
+        }
         var previous = parent.Subtasks;
-        parent.Subtasks = subtasks;
-        if (SaveConfigNow(announce: false)) return true;
-        parent.Subtasks = previous;
-        return false;
+        return TrySaveEdit("task-edit.subtasks", correlation, () => parent.Subtasks = subtasks, () => parent.Subtasks = previous);
     }
+
+    internal bool TrySaveTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)
+    {
+        if (changes.Count == 0) return true;
+        var rejected = IsRunning ? "running" : _applyingConfig ? "config-in-progress" :
+            changes.Any(change => !Tasks.Contains(change.Task) || change.Task.IsFinishTask) ? "invalid-task" : null;
+        if (rejected is not null)
+        {
+            FailureLog.Write("task-edit.task-toggle-" + rejected, correlation: correlation, observations: changes.Count,
+                level: FailureLog.Level.Warning);
+            return false;
+        }
+        return TrySaveEdit("task-edit.task-toggle", correlation, () =>
+        {
+            foreach (var change in changes) change.Task.Enabled = change.Enabled;
+        }, () =>
+        {
+            foreach (var change in changes)
+            {
+                try { change.Task.Enabled = change.Previous; }
+                catch (Exception error) { FailureLog.Write("task-edit.task-toggle-restore-item", error, correlation); }
+            }
+        });
+    }
+
+    internal bool TrySaveEdit(string operation, string correlation, Action apply, Action rollback)
+    {
+        if (_applyingConfig)
+        {
+            FailureLog.Write(operation + "-config-in-progress", correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
+        }
+        var stage = "apply";
+        try
+        {
+            SetValues(apply);
+            stage = "save";
+            if (SaveConfigNow(announce: false, correlation: correlation))
+            {
+                _autoSaver.Clear();
+                return true;
+            }
+        }
+        catch (Exception error) { FailureLog.Write($"{operation}-{stage}", error, correlation); }
+
+        try { SetValues(rollback); }
+        catch (Exception error) { FailureLog.Write($"{operation}-rollback", error, correlation); }
+        FailureLog.Write($"{operation}-rejected", correlation: correlation, level: FailureLog.Level.Warning);
+        return false;
+
+        void SetValues(Action set)
+        {
+            _applyingConfig = true;
+            try { set(); }
+            finally { _applyingConfig = false; }
+        }
+    }
+
+    // 导入任务清单会替换对象实例，旧撤销记录不能再应用到新清单。
+    internal int TaskListRevision { get; private set; }
 
     /// <summary>每次配置成功写入 config.json 后触发（供任务页/通道页刷新「已保存」状态指示）。</summary>
     public event Action? ConfigSaved;
 
-    private bool SaveConfigNow(bool announce)
+    /// <summary>
+    /// 同步保存配置。保存期间抑制由重编序号、归一化和刷新绑定发出的自动保存通知。
+    /// <paramref name="announce"/> 为 false 时仅在失败时提示用户。
+    /// </summary>
+    private bool SaveConfigNow(bool announce, string? correlation = null)
     {
         if (_applyingConfig)
         {
+            FailureLog.Write("config.save-in-progress", correlation: correlation, level: FailureLog.Level.Warning);
             return false;
         }
 
+        var id = correlation ?? Guid.NewGuid().ToString("N");
+        var stage = "config.prepare-task-orders";
         _applyingConfig = true;
         try
         {
@@ -1512,28 +1646,39 @@ public sealed partial class MainViewModel : ObservableObject
             var ordersChanged = !OrdersMatch(before);
 
             Config.Tasks = new List<TaskConfig>(Tasks);
-            WindowsStartupService.Apply(Config.WindowsStartup);
+            stage = "config.sync-startup";
+            WindowsStartupService.Apply(Config.WindowsStartup, id);
 
-            _configManager.Save(Config);
+            stage = "config.save-attempt";
+            _configManager.Save(Config, id);
+            _windowPreferencesPending = false;
+            if (_lastAutoSaveError.Length > 0)
+                FailureLog.Write("config.save-recovered", correlation: _autoSaver.Correlation ?? id, level: FailureLog.Level.Info);
             _lastAutoSaveError = string.Empty;
 
-            if (announce)
+            try
             {
-                AppendLog("配置已保存。");
+                if (announce) AppendLog("配置已保存。");
+                if (ordersChanged) RefreshScopeTasks();
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("config.refresh-after-save", error, id);
             }
 
-            // 序号被重排时界面上的序号还是旧的：就地刷当前通道的任务视图。
-            // 不重建 ChannelScopes —— 整体替换那个集合是已知崩法，这里也没有必要。
-            if (ordersChanged)
+            if (ConfigSaved is { } savedHandlers)
             {
-                RefreshScopeTasks();
+                foreach (Action handler in savedHandlers.GetInvocationList())
+                {
+                    try { handler(); }
+                    catch (Exception error) { FailureLog.Write("config.saved-subscriber", error, id); }
+                }
             }
-
-            ConfigSaved?.Invoke();
             return true;
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, id);
             if (announce)
             {
                 AppendLog($"保存配置失败：{ex.Message}");
@@ -1541,7 +1686,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
             else
             {
-                ReportAutoSaveFailure(ex);
+                ReportAutoSaveFailure(ex, id);
             }
             return false;
         }
@@ -1598,11 +1743,6 @@ public sealed partial class MainViewModel : ObservableObject
 
         Config.PropertyChanged += OnConfigChangedForAutoSave;
         HookRdpForAutoSave();
-
-        _autoSaveTimer = _dispatcher.CreateTimer();
-        _autoSaveTimer.Interval = TimeSpan.FromMilliseconds(_autoSaver.DelayMs);
-        _autoSaveTimer.IsRepeating = false;
-        _autoSaveTimer.Tick += OnAutoSaveTick;
     }
 
     /// <summary>
@@ -1616,21 +1756,8 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        _autoSaveTimer?.Stop();
-
-        if (!_autoSaver.BeginApply())
-        {
-            return;
-        }
-
-        try
-        {
-            SaveConfigNow(announce: false);
-        }
-        finally
-        {
-            _autoSaver.EndApply();
-        }
+        StopAutoSaveTimer(_autoSaveTimer);
+        ApplyPendingConfig();
     }
 
     /// <summary>排一次落盘（去抖窗口内的多次调用合并成一次写盘）。</summary>
@@ -1644,7 +1771,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 属性通知可能来自后台续体（例如预检回调改通道字段）：计时器只能在 UI 线程上操作
         if (!_dispatcher.HasThreadAccess)
         {
-            Post(ScheduleAutoSave);
+            EnqueueUi(ScheduleAutoSave, operation: "schedule-config-autosave");
             return;
         }
 
@@ -1653,26 +1780,55 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        _autoSaveTimer?.Stop();
-        _autoSaveTimer?.Start();
+        var stage = "config.create-autosave-timer";
+        try
+        {
+            if (_autoSaveTimer is null)
+            {
+                var timer = _dispatcher.CreateTimer();
+                timer.Interval = TimeSpan.FromMilliseconds(_autoSaver.DelayMs);
+                timer.IsRepeating = false;
+                timer.Tick += OnAutoSaveTick;
+                _autoSaveTimer = timer;
+            }
+            stage = "config.restart-autosave-timer";
+            _autoSaveTimer.Stop();
+            _autoSaveTimer.Start();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, _autoSaver.Correlation);
+            ReportAutoSaveFailure(error, _autoSaver.Correlation);
+        }
     }
 
     private void OnAutoSaveTick(DispatcherQueueTimer sender, object args)
     {
-        sender.Stop();
+        StopAutoSaveTimer(sender);
+        ApplyPendingConfig();
+    }
 
+    private void StopAutoSaveTimer(DispatcherQueueTimer? timer)
+    {
+        try { timer?.Stop(); }
+        catch (Exception error) { FailureLog.Write("config.stop-autosave-timer", error, _autoSaver.Correlation); }
+    }
+
+    private void ApplyPendingConfig()
+    {
         if (!_autoSaver.BeginApply())
         {
             return;
         }
 
+        var saved = false;
         try
         {
-            SaveConfigNow(announce: false);
+            saved = SaveConfigNow(announce: false, correlation: _autoSaver.Correlation);
         }
         finally
         {
-            _autoSaver.EndApply();
+            _autoSaver.EndApply(saved);
         }
     }
 
@@ -1791,7 +1947,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 撞成 COMException（项目已知崩法）。失败意味着用户这次改动没进盘，所以必须留痕，
     /// 不能只在日志里说一句。</para>
     /// </summary>
-    private void ReportAutoSaveFailure(Exception ex)
+    private void ReportAutoSaveFailure(Exception ex, string? correlation)
     {
         var message = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
 
@@ -1801,7 +1957,8 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         _lastAutoSaveError = message;
-        AppendLog($"配置自动保存失败：{message}");
+        try { AppendLog($"配置自动保存失败：{message}"); }
+        catch (Exception error) { FailureLog.Write("config.autosave-report-log", error, correlation); }
 
         try
         {
@@ -1810,9 +1967,9 @@ public sealed partial class MainViewModel : ObservableObject
                 $"改动没能写入 config.json：{message}。程序仍在运行，但这部分改动会在退出后丢失。",
                 AppNotificationKinds.Warning);
         }
-        catch
+        catch (Exception error)
         {
-            // 通知本身失败不该再抛（日志里已经有那一行了）
+            FailureLog.Write("config.autosave-notification", error, correlation);
         }
     }
 
@@ -1822,19 +1979,31 @@ public sealed partial class MainViewModel : ObservableObject
     /// 刻意不走 <see cref="SaveConfig"/>：那条路径会顺带重排任务序号、重新同步开机自启项，
     /// 换一张图不该牵动这些。这里只写 config.json。
     /// </summary>
-    public void SaveHomeBanner(string? path)
+    internal bool SaveHomeBanner(string path, string correlation)
     {
-        Config.HomeBannerPath = (path ?? string.Empty).Trim();
+        var previous = Config.HomeBannerPath;
+        if (string.Equals(previous, path, StringComparison.Ordinal)) return true;
+        if (_applyingConfig)
+        {
+            FailureLog.Write("window.wallpaper-save-in-progress", correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
+        }
 
+        _applyingConfig = true;
         try
         {
-            _configManager.Save(Config);
+            Config.HomeBannerPath = path;
+            _configManager.Save(Config, correlation);
+            _windowPreferencesPending = false;
+            return true;
         }
         catch (Exception ex)
         {
-            AppendLog($"保存首页图片设置失败：{ex.Message}");
-            _ = DialogHelper.ShowMessageAsync("保存失败", $"保存首页图片设置失败：{ex.Message}");
+            Config.HomeBannerPath = previous;
+            FailureLog.Write("window.wallpaper-save-selection", ex, correlation);
+            return false;
         }
+        finally { _applyingConfig = false; }
     }
 
     /// <summary>
@@ -1856,6 +2025,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (window.Maximized == maximized)
             {
+                FlushWindowPreferences();
                 return;
             }
 
@@ -1868,6 +2038,7 @@ public sealed partial class MainViewModel : ObservableObject
                 window.Width == placement.Width && window.Height == placement.Height &&
                 window.Maximized == maximized)
             {
+                FlushWindowPreferences();
                 return;
             }
 
@@ -1878,14 +2049,7 @@ public sealed partial class MainViewModel : ObservableObject
             window.Maximized = maximized;
         }
 
-        try
-        {
-            _configManager.Save(Config);
-        }
-        catch
-        {
-            // 窗口几何记不住不该影响用户关窗口
-        }
+        SaveWindowPreference("window.save-placement");
     }
 
     /// <summary>
@@ -1898,38 +2062,49 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (Config.Window.SidebarCollapsed == collapsed)
         {
+            FlushWindowPreferences();
             return;
         }
 
         Config.Window.SidebarCollapsed = collapsed;
 
-        try
-        {
-            _configManager.Save(Config);
-        }
-        catch
-        {
-            // 记不住状态栏的折叠状态不该影响用户操作
-        }
+        SaveWindowPreference("window.save-sidebar-state");
     }
 
     public void SaveNavPaneCollapsed(bool collapsed)
     {
         if (Config.Window.NavPaneCollapsed == collapsed)
         {
+            FlushWindowPreferences();
             return;
         }
 
         Config.Window.NavPaneCollapsed = collapsed;
 
+        SaveWindowPreference("window.save-navigation-state");
+    }
+
+    private bool _windowPreferencesPending;
+
+    internal void FlushWindowPreferences()
+    {
+        if (_windowPreferencesPending) SaveWindowPreference("window.retry-preferences");
+    }
+
+    private void SaveWindowPreference(string operation)
+    {
+        _windowPreferencesPending = true;
+        if (_applyingConfig) return;
+
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        _applyingConfig = true;
         try
         {
-            _configManager.Save(Config);
+            _configManager.Save(Config, correlation);
+            _windowPreferencesPending = false;
         }
-        catch
-        {
-            // 记不住导航栏折叠状态不该影响用户操作
-        }
+        catch (Exception error) { FailureLog.Write(operation, error, correlation); }
+        finally { _applyingConfig = false; }
     }
 
     /// <summary>
@@ -1939,24 +2114,30 @@ public sealed partial class MainViewModel : ObservableObject
     /// 随手发生、不写运行日志、不弹窗，值没变时连盘都不写；**只改 Config.Window**，
     /// 不牵动任务列表的自动保存（那边有自己的去抖窗口）。
     /// </summary>
-    public void SaveCloseAction(string action)
+    public bool SaveCloseAction(string action)
     {
         var normalized = Models.WindowConfig.NormalizeCloseAction(action);
 
         if (string.Equals(Config.Window.CloseAction, normalized, StringComparison.Ordinal))
         {
-            return;
+            return true;
         }
 
+        var previous = Config.Window.CloseAction;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         Config.Window.CloseAction = normalized;
 
         try
         {
-            _configManager.Save(Config);
+            _configManager.Save(Config, correlation);
+            return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 记不住关闭行为不该影响用户关窗口
+            FailureLog.Write("settings.close-action-save", error, correlation);
+            try { Config.Window.CloseAction = previous; }
+            catch (Exception rollbackError) { FailureLog.Write("settings.close-action-rollback", rollbackError, correlation); }
+            return false;
         }
     }
 
@@ -2030,6 +2211,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("config.export", ex);
             AppendLog($"导出配置失败：{ex.Message}");
         }
     }
@@ -2168,6 +2350,8 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        var correlation = Guid.NewGuid().ToString("N");
+        var stage = "config.import-read";
         try
         {
             var text = File.ReadAllText(path);
@@ -2184,6 +2368,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             imported.Sanitize();
+            stage = "config.import-apply";
 
             // ⚠️ 顺序要紧：先解掉旧选中态，再动集合。
             //
@@ -2216,6 +2401,7 @@ public sealed partial class MainViewModel : ObservableObject
                 // 那就**别把现有任务清掉** —— 空文件不该等价于"清空一切"。
                 if (HasImportedTasks(imported))
                 {
+                    TaskListRevision++;
                     Tasks.Clear();
                     foreach (var task in imported.Tasks)
                     {
@@ -2238,15 +2424,27 @@ public sealed partial class MainViewModel : ObservableObject
 
             // 密码写进 Windows 凭据管理器，不进 config.json —— 这步**不能**放进上面的
             // UI 线程块（CredWrite 是同步 IO），也不能在 UI 线程外碰任何绑定属性。
-            var savedCredentials = SaveImportedCredentials(imported);
+            stage = "config.import-credentials";
+            var (savedCredentials, savedChannels) = SaveImportedCredentials(imported, correlation);
 
-            SaveConfig();
+            stage = "config.import-save";
+            var saved = false;
+            await RunOnUiThreadAsync(() =>
+            {
+                foreach (var channel in Config.Rdp.Channels.Where(channel => savedChannels.Contains(channel.Id)))
+                    channel.CredentialSaved = true;
+                saved = SaveConfigNow(announce: false, correlation: correlation);
+                if (saved) _autoSaver.Clear();
+                else ScheduleAutoSave();
+            });
+            if (!saved) throw new IOException("配置已导入到当前会话，但暂未保存到磁盘。");
 
             AppendLog($"配置已导入并保存：{path}");
             AppendLog(DescribeImport(imported, savedCredentials));
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, correlation);
             // ⚠️ 别只记 ex.Message：WinRT/COM 异常的 Message 经常是空串或一句没信息量的
             // 「该操作尝试访问的数据超出了有效范围」，落到日志里就是光秃秃一行
             // 「导入配置失败：」，完全看不出是哪一步炸的。类型名 + 栈 + 聚合内层一起记。
@@ -2332,11 +2530,12 @@ public sealed partial class MainViewModel : ObservableObject
     /// "密码没保存进去"和"文件里根本没密码"是两回事，不说清楚会让人以为能直接连。
     /// 写完后导出用的临时字段要清掉，免得被后面的 <c>SaveConfig()</c> 带进 config.json。
     /// </summary>
-    private int SaveImportedCredentials(AppConfig imported)
+    private (int Count, HashSet<string> Channels) SaveImportedCredentials(AppConfig imported, string correlation)
     {
+        var channels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (imported.ExportOptions?.IncludePasswords != true)
         {
-            return 0;
+            return (0, channels);
         }
 
         var saved = 0;
@@ -2346,14 +2545,17 @@ public sealed partial class MainViewModel : ObservableObject
             var rdp = imported.Rdp;
             if (rdp is null)
             {
-                return 0;
+                return (0, channels);
             }
 
-            if (!string.IsNullOrEmpty(rdp.ExportPassword)
-                && RdpCredentialStore.Write(rdp.TargetHost, rdp.TargetUser, rdp.ExportPassword))
+            if (!string.IsNullOrEmpty(rdp.ExportPassword))
             {
-                rdp.CredentialSaved = true;
-                saved++;
+                if (RdpCredentialStore.Write(rdp.TargetHost, rdp.TargetUser, rdp.ExportPassword))
+                {
+                    rdp.CredentialSaved = true;
+                    saved++;
+                }
+                else FailureLog.Write("config.import-legacy-credential-rejected", correlation: correlation);
             }
 
             foreach (var channel in rdp.Channels ?? new List<RdpChannel>())
@@ -2365,38 +2567,31 @@ public sealed partial class MainViewModel : ObservableObject
 
                 if (!RdpCredentialStore.Write(channel.Host, channel.User, channel.ExportPassword))
                 {
+                    FailureLog.Write("config.import-channel-credential-rejected", correlation: correlation);
                     continue;
                 }
 
                 saved++;
-
-                // 标记要落在**运行期那份**通道上（导入时 ApplyImportedRdp 已经把
-                // imported 的通道搬进 Config.Rdp.Channels 了，但这里按 id 找一份，
-                // 不假设两边是同一个对象）
-                var live = Config.Rdp.Channels.FirstOrDefault(c =>
-                    string.Equals(c.Id, channel.Id, StringComparison.OrdinalIgnoreCase));
-                if (live is not null)
-                {
-                    live.CredentialSaved = true;
-                }
+                channels.Add(channel.Id);
             }
         }
         catch (Exception ex)
         {
+            FailureLog.Write("config.import-credential-write", ex, correlation);
             // 密码保存失败不该让整个导入算失败：配置已经搬进来了，只是要重新输一次密码。
             AppendLog($"导入的密码没能存进凭据管理器（需要手动重输一次）：{ex.Message}");
         }
         finally
         {
             // 清掉临时字段：它们只属于导出产物，绝不能进 config.json
-            imported.Rdp.ExportPassword = string.Empty;
+            if (imported.Rdp is { } rdp) rdp.ExportPassword = string.Empty;
             foreach (var channel in imported.Rdp?.Channels ?? new List<RdpChannel>())
             {
                 channel.ExportPassword = string.Empty;
             }
         }
 
-        return saved;
+        return (saved, channels);
     }
 
     /// <summary>给用户一句"这次到底导入了什么"的实话，别让人猜。</summary>
@@ -2586,25 +2781,37 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var run = ActiveRunForScope(id)!;
-        _pendingRuns++;
-        IsRunning = true;
-        RaisePanelChanged();
+        if (!_runBatch.Register(run))
+        {
+            FailureLog.Write("run.scope-registration-rejected", correlation: _runBatch.Id);
+            return;
+        }
+        RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
+        RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
         if (remote is null)
         {
             _runTaskErrorCount = 0;
-            StartLocalRun(runTasks);
+            StartLocalRun(run, runTasks);
             return;
         }
 
-        run.SetStatusText("正在检查通道代理…");
-        MirrorSessionIfActive(run);
-        if (!await EnsureChannelAgentsAsync(new[] { remote.Channel }) || run.StopBeforeCommand)
+        var batchId = _runBatch.Id;
+        try
         {
-            FinishScopeStartup(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪");
-            return;
+            run.SetStatusText("正在检查通道代理…");
+            MirrorSessionIfActive(run);
+            if (!await EnsureChannelAgentsAsync(new[] { remote.Channel }) || run.StopBeforeCommand)
+            {
+                await FinishStartupOnUiAsync(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪", batchId);
+                return;
+            }
+            await RunChannelsAsync(plan.ToLaunch, prevalidated: true);
         }
-        StartRdpPolling();
-        await RunChannelsAsync(plan.ToLaunch, prevalidated: true);
+        catch (Exception error)
+        {
+            FailureLog.Write("run.scope-start", error, batchId);
+            await FinishStartupOnUiAsync(run, "通道启动失败", batchId);
+        }
     }
 
     public void ToggleScopePause(string id)
@@ -2660,15 +2867,22 @@ public sealed partial class MainViewModel : ObservableObject
         _runStoppedOrError = true;
     }
 
-    private void FinishScopeStartup(RdpChannelSession session, string status)
+    private async Task FinishStartupOnUiAsync(RdpChannelSession session, string status, string correlation)
     {
-        session.SetStatusText(status);
-        session.MarkCompletionReported();
-        _runStoppedOrError = true;
+        try { await RunOnUiThreadAsync(() => FinishScopeStartup(session, status, correlation), correlation); }
+        catch (Exception error) { FailureLog.Write("run.publish-startup-failure", error, correlation); }
+    }
+
+    private void FinishScopeStartup(RdpChannelSession session, string status, string correlation)
+    {
         var stopped = status == "已停止";
-        _runParts.Add(new RunPartResult(session.DisplayName, true, !stopped, status, null, stopped));
-        MirrorSessionIfActive(session);
-        FinishRunPart();
+        FinishRunPart(session, new RunPartResult(session.DisplayName, session.IsRemote, !stopped, status, [status], stopped),
+            correlation, () =>
+            {
+                session.UpdateLocal(phase: stopped ? "stopped" : "error", statusText: status);
+                if (!session.IsRemote) StatusText = status;
+                MirrorSessionIfActive(session);
+            });
     }
 
     private int _pendingScriptStarts;
@@ -2724,7 +2938,11 @@ public sealed partial class MainViewModel : ObservableObject
                     await RunOnUiThreadAsync(() =>
                     {
                         sameTargets = targets.SequenceEqual(selected.Select(GetAgentTarget).Distinct());
-                        if (!sameTargets) AppendLog("[会话代理] 检查期间通道配置已变更，请重新发起操作。");
+                        if (!sameTargets)
+                        {
+                            FailureLog.Write("agent-preflight.configuration-changed", code: targets.Length, level: FailureLog.Level.Warning);
+                            AppendLog("[会话代理] 检查期间通道配置已变更，请重新发起操作。");
+                        }
                     });
                     return sameTargets;
                 }
@@ -2758,7 +2976,8 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            _dispatcher.TryEnqueue(() => AppendLog($"[会话代理] 检查或修复失败：{ex.Message}"));
+            FailureLog.Write("agent-preflight.run", ex);
+            EnqueueUi(() => AppendLog($"[会话代理] 检查或修复失败：{ex.Message}"), operation: "report-agent-repair-failure");
             return false;
         }
         finally
@@ -2769,14 +2988,24 @@ public sealed partial class MainViewModel : ObservableObject
 
     private static async Task<AgentStartGate.Check> CheckChannelAgentAsync(AgentStartGate.Target target)
     {
+        var probe = Task.Run(() => AgentStartGate.CheckTarget(target));
         try
         {
-            return await Task.Run(() => AgentStartGate.CheckTarget(target)).WaitAsync(TimeSpan.FromSeconds(20));
+            return await probe.WaitAsync(TimeSpan.FromSeconds(20));
         }
-        catch (TimeoutException)
+        catch (TimeoutException error)
         {
+            FailureLog.Write("agent-preflight.timeout", error, target.TaskChannelId, code: target.AgentPort);
+            _ = probe.ContinueWith(task => FailureLog.Write("agent-preflight.failed-after-timeout", task.Exception,
+                    target.TaskChannelId, code: target.AgentPort), CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return new AgentStartGate.Check(target, RdpTargets.IsLocal(RdpTargets.Normalize(target.Host)),
                 "代理部署检查超时", "无法核验登录自启计划");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("agent-preflight.probe", error, target.TaskChannelId, code: target.AgentPort);
+            throw;
         }
     }
 
@@ -2804,16 +3033,16 @@ public sealed partial class MainViewModel : ObservableObject
         ResetSessions(plan);
 
         BeginRunBatch();
-        _pendingRuns = plan.ToLaunch.Count + (plan.LocalTasks.Count > 0 ? 1 : 0);
+        foreach (var session in _sessions) _runBatch.Register(session);
 
-        if (_pendingRuns == 0)
+        if (_runBatch.PendingCount == 0)
         {
             _ = DialogHelper.ShowMessageAsync("提示",
                 "启用的任务都落在未启动的通道里（见运行日志里的原因），本轮没有可执行的任务。");
             return;
         }
 
-        IsRunning = true;
+        RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
 
         // 有通道被并发上限截断时弹一次说明（放在"本轮还有任务要跑"之后，免得和空任务提示叠两个窗）
         if (overflow.Count > 0)
@@ -2824,14 +3053,10 @@ public sealed partial class MainViewModel : ObservableObject
                 "\n\n被截断通道里的任务本轮不会执行。可以让这些通道分两轮跑，或把任务合并到排在前面的通道。");
         }
 
-        if (plan.LocalTasks.Count > 0)
-        {
-            StartLocalRun(plan.LocalTasks);
-        }
+        if (LocalGroup is { } local) StartLocalRun(local, plan.LocalTasks);
 
         if (plan.ToLaunch.Count > 0)
         {
-            StartRdpPolling();
             AppendLog(
                 $"本轮启动 {plan.ToLaunch.Count} 条会话通道并行执行：" +
                 string.Join("、", plan.ToLaunch.Select(p => p.Channel.DisplayName)) + "。");
@@ -2848,12 +3073,15 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void BeginRunBatch()
     {
+        var exitTimer = _runExitTimer;
+        _runExitTimer = null;
+        if (exitTimer is not null) RunCompletionStep("run.cancel-previous-auto-exit", _runBatch.Id, exitTimer.Stop);
         _runAbortRequested = false;
         _runStoppedOrError = false;
         ResetRunSummaryState();
         _runStartedAt = DateTimeOffset.Now;
         _runEndedAt = null;
-        _pendingRuns = 0;
+        _runBatch = new RunBatch();
     }
 
     private RdpChannelSession CreateRunSession(RdpChannel? channel, int total)
@@ -2892,7 +3120,20 @@ public sealed partial class MainViewModel : ObservableObject
     /// 本地执行组：跑在主控端当前会话里。与改造前完全一致，只是任务集合来自规划结果
     /// （只含 channel_id 为空的那批）。
     /// </summary>
-    private void StartLocalRun(IReadOnlyList<TaskConfig> tasks)
+    private void StartLocalRun(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks)
+    {
+        var batchId = _runBatch.Id;
+        try { StartLocalRunCore(session, tasks, batchId); }
+        catch (Exception error)
+        {
+            FailureLog.Write("run.start-local", error, batchId);
+            _runner = null;
+            _runTask = null;
+            FinishScopeStartup(session, "本地执行启动失败", batchId);
+        }
+    }
+
+    private void StartLocalRunCore(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string batchId)
     {
         StatusText = "启动确认中";
         CurrentTaskName = "-";
@@ -2900,7 +3141,7 @@ public sealed partial class MainViewModel : ObservableObject
         ProgressText = $"0 / {tasks.Count}";
 
         // 同一份进度也记进本地执行组：面板 / 主页概览 / 整轮汇总都从会话里读
-        LocalGroup?.UpdateLocal(
+        session.UpdateLocal(
             phase: "running",
             statusText: "启动确认中",
             progress: 0,
@@ -2911,34 +3152,55 @@ public sealed partial class MainViewModel : ObservableObject
 
         var snapshots = tasks.Select(t => t.Clone()).ToList();
 
-        _runner = new ScriptRunner(
+        var runner = new ScriptRunner(
             snapshots,
             Config.ShutdownAfterDone,
             Config.ShutdownDelaySeconds,
             _logger,
             _statsManager,
             Config.EnableTimeoutScreenshot,
-            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot);
+            enableLogErrorScreenshot: Config.EnableLogErrorScreenshot, correlation: batchId);
 
-        _runner.Logged += OnRunnerLogged;
-        _runner.StatusChanged += OnRunnerStatus;
-        _runner.ProgressChanged += OnRunnerProgress;
-        _runner.TaskStarted += OnRunnerTaskStarted;
-        _runner.TaskCompleted += OnRunnerTaskCompleted;
-        _runner.ElapsedChanged += OnRunnerElapsed;
-        _runner.TaskLaunchSucceeded += OnRunnerTaskLaunchSucceeded;
-        _runner.TaskScreenshotSaved += (_, _) => RefreshOpenStatsPage();
-        _runner.TaskError += OnRunnerTaskError;
-        _runner.ShutdownPrompt += OnRunnerShutdownPrompt;
-        _runner.Finished += OnRunnerFinished;
+        _runner = runner;
+        runner.Logged += OnRunnerLogged;
+        runner.StatusChanged += OnRunnerStatus;
+        runner.ProgressChanged += OnRunnerProgress;
+        runner.TaskStarted += OnRunnerTaskStarted;
+        runner.TaskCompleted += OnRunnerTaskCompleted;
+        runner.ElapsedChanged += OnRunnerElapsed;
+        runner.TaskLaunchSucceeded += OnRunnerTaskLaunchSucceeded;
+        runner.TaskScreenshotSaved += (_, _) => RefreshOpenStatsPage(batchId);
+        runner.TaskError += OnRunnerTaskError;
+        runner.ShutdownPrompt += OnRunnerShutdownPrompt;
+        runner.Finished += OnRunnerFinished;
 
         // 外部脚本实时日志（本地执行路径）：远程通道使用独立 live-log 流，
         // 本地没有桥，所以在这里直接写入独立日志集合 + 落进归档文件。
         // 同样是**全部保留**，滚动窗口由事件列表自己维护。
-        var logSession = LocalGroup;
-        _runner.TaskExternalLogLineRead += (_, item) => OnExternalLogLine(logSession, item);
+        runner.TaskExternalLogLineRead += (_, item) => OnExternalLogLine(session, item);
 
-        _runTask = _runner.RunAsync();
+        _runTask = runner.RunAsync();
+        _ = ObserveLocalRunnerAsync(_runTask, runner, session, batchId);
+    }
+
+    private async Task ObserveLocalRunnerAsync(Task run, ScriptRunner runner, RdpChannelSession session, string batchId)
+    {
+        try { await run.ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            FailureLog.Write("run.local-execution-task", error, batchId);
+            try
+            {
+                await RunOnUiThreadAsync(() =>
+                {
+                    if (!ReferenceEquals(_runner, runner) || !_runBatch.IsPending(session)) return;
+                    _runner = null;
+                    _runTask = null;
+                    FinishScopeStartup(session, "本地执行异常退出", batchId);
+                }, batchId);
+            }
+            catch (Exception dispatchError) { FailureLog.Write("run.report-local-fault", dispatchError, batchId); }
+        }
     }
 
     /// <summary>
@@ -2947,48 +3209,60 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private async Task RunChannelsAsync(IReadOnlyList<ChannelPlan> plans, bool prevalidated = false)
     {
+        var batch = _runBatch;
         var jobs = new List<Task>();
         var localChannels = 0;
-
-        // 任务启动会新开会话、改变控制台归属 —— 交给调度器延迟应用
-        NotifyUuFixRelevantAction("开始执行任务");
 
         Interlocked.Increment(ref _channelRunDepth);
         try
         {
-            foreach (var entry in plans)
+            await RunOnUiThreadAsync(() =>
             {
-                var session = _sessions.FirstOrDefault(s =>
-                    s.IsRemote && string.Equals(s.ChannelId, entry.Channel.Id, StringComparison.OrdinalIgnoreCase));
-
-                if (session is null)
+                if (!ReferenceEquals(batch, _runBatch)) return;
+                RunCompletionStep("run.schedule-uu-fix", batch.Id, () => NotifyUuFixRelevantAction("开始执行任务"));
+                var pollingReady = RunCompletionStep("dispatch.start-polling", batch.Id, StartRdpPolling);
+                foreach (var entry in plans)
                 {
-                    continue;
-                }
+                    var session = _sessions.FirstOrDefault(s =>
+                        s.IsRemote && string.Equals(s.ChannelId, entry.Channel.Id, StringComparison.OrdinalIgnoreCase));
+                    if (session is null)
+                    {
+                        FailureLog.Write("dispatch.planned-session-missing", correlation: entry.Channel.Id);
+                        continue;
+                    }
+                    if (!batch.IsPending(session)) continue;
 
-                // 预检（凭据 / 账户 / 远程桌面开关 / 共享目录）不通过就跳过这条通道 ——
-                // 但计数必须减掉，否则整轮永远不会判定结束。
-                if (!prevalidated && !ValidateChannel(entry.Channel, entry.Tasks))
-                {
-                    AppendLog($"[通道：{entry.Channel.DisplayName}] 预检未通过，该通道本轮不执行（原因见上方提示）。");
-                    session.MarkCompletionReported();
-                    FinishRunPart();
-                    continue;
-                }
+                    try
+                    {
+                        if (!pollingReady)
+                        {
+                            FinishScopeStartup(session, "无法启动通道状态轮询", batch.Id);
+                            continue;
+                        }
+                        if (!prevalidated && !ValidateChannel(entry.Channel, entry.Tasks))
+                        {
+                            FailureLog.Write("dispatch.channel-validation-rejected", correlation: entry.Channel.Id);
+                            FinishScopeStartup(session, "通道预检未通过", batch.Id);
+                            continue;
+                        }
 
-                if (RdpTargets.IsLocal(entry.Channel.Host))
-                {
-                    localChannels++;
+                        if (RdpTargets.IsLocal(entry.Channel.Host)) localChannels++;
+                        jobs.Add(RunChannelAsync(session, entry.Tasks));
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("dispatch.start-channel-job", error, entry.Channel.Id);
+                        FinishScopeStartup(session, "通道准备失败", batch.Id);
+                    }
                 }
-
-                jobs.Add(RunChannelAsync(session, entry.Tasks));
-            }
+            }, batch.Id, "start-channel-jobs");
 
             if (jobs.Count > 0)
             {
                 await Task.WhenAll(jobs);
             }
         }
+        catch (Exception error) { FailureLog.Write("dispatch.run-channel-jobs", error, batch.Id); }
         finally
         {
             Interlocked.Decrement(ref _channelRunDepth);
@@ -3051,34 +3325,40 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        ControllerSessionReturnResult result;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
-            result = await _controllerSessionReturn
-                .RequestAsync(source, enabled: true, hasLocalChannel: true, CancellationToken.None)
+            var result = await _controllerSessionReturn
+                .RequestAsync(source, enabled: true, hasLocalChannel: true, CancellationToken.None, correlation)
                 .ConfigureAwait(false);
+            Publish(DescribeControllerSessionReturn(result), result);
         }
         catch (Exception ex)
         {
-            AppendLog($"[切回] 请求异常：{(ex.Message.Length == 0 ? ex.GetType().Name : ex.Message)}");
-            return;
+            FailureLog.Write("controller-return.request", ex, correlation);
+            Publish("[切回] 请求异常。", null);
         }
 
-        AppendLog(DescribeControllerSessionReturn(result));
-
-        if (!result.IsSuccess)
+        void Publish(string message, ControllerSessionReturnResult? result)
         {
-            return;
-        }
-
-        // 状态栏只在确实做过动作时更新；AppendLog 自带编组，UI 属性必须 Post。
-        Post(() =>
-        {
-            if (result.Outcome == ControllerSessionReturnOutcome.Succeeded)
+            try
             {
-                RdpStatusText = $"已切回主控会话（会话 {result.ControllerSessionId}）";
+                if (_dispatcher.HasThreadAccess) Apply();
+                else if (!_dispatcher.TryEnqueue(Apply)) FailureLog.Write("controller-return.enqueue-result", correlation: correlation);
             }
-        });
+            catch (Exception error) { FailureLog.Write("controller-return.enqueue-result", error, correlation); }
+
+            void Apply()
+            {
+                try
+                {
+                    AppendLog($"{message} 诊断编号 {correlation}。");
+                    if (result is { Outcome: ControllerSessionReturnOutcome.Succeeded })
+                        RdpStatusText = $"已切回主控会话（会话 {result.ControllerSessionId}）";
+                }
+                catch (Exception error) { FailureLog.Write("controller-return.publish-result", error, correlation); }
+            }
+        }
     }
 
     private static string DescribeControllerSessionReturn(ControllerSessionReturnResult result) =>
@@ -3135,12 +3415,11 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>程序退出前调用：抑制尚未提交的切回，避免退出流程与会话切换抢时序。</summary>
     public void SuppressControllerSessionReturn() => _controllerSessionReturn.CancelPending();
 
-    public void CancelShutdown()
+    public async Task CancelShutdownAsync()
     {
-        if (ShutdownService.Cancel())
-        {
-            AppendLog("已发送取消关机命令：shutdown /a");
-        }
+        var result = await ShutdownService.CancelAsync();
+        AppendLog(result.Ok ? "Windows 已取消计划关机。"
+            : $"无法确认已取消关机（退出码 {result.ExitCode}）：{result.Detail}");
     }
 
     // ---------------- 执行器回调（均在 UI 线程执行） ----------------
@@ -3190,72 +3469,49 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void OnRunnerTaskError(object? sender, string message) => Post(() => _runTaskErrorCount++);
 
-    private void OnRunnerShutdownPrompt(object? sender, int delay) => Post(() =>
+    private async void OnRunnerShutdownPrompt(object? sender, int delay)
     {
-        ShutdownService.Schedule(delay);
-        AppendLog($"已发送延迟关机命令：shutdown /s /t {delay}");
-        ShutdownPromptRequested?.Invoke(this, delay);
-    });
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            var result = await ShutdownService.ScheduleAsync(delay);
+            if (!result.Ok)
+            {
+                AppendLog($"Windows 未确认计划关机（退出码 {result.ExitCode}）：{result.Detail}");
+                return;
+            }
+            AppendLog($"Windows 已接受延迟关机请求（{Math.Max(1, delay)} 秒）。");
+            await RunOnUiThreadAsync(() =>
+            {
+                var remaining = Math.Max(1, delay) - (int)clock.Elapsed.TotalSeconds;
+                if (remaining > 0) ShutdownPromptRequested?.Invoke(this, remaining);
+            });
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("shutdown.dispatch-countdown", error);
+        }
+    }
 
     private void OnRunnerFinished(object? sender, bool stoppedOrError) => Post(() =>
     {
+        if (!ReferenceEquals(_runner, sender) || LocalGroup is not { } session || !_runBatch.IsPending(session)) return;
         _runner = null;
         _runTask = null;
-        _runStoppedOrError |= stoppedOrError;
-
-        var stopped = StatusText.Contains("停止");
-        string summary;
-
-        if (stoppedOrError)
-        {
-            if (stopped)
-            {
-                StatusText = "已停止";
-                summary = "被手动停止";
-            }
-            else
-            {
-                StatusText = "已完成（有异常）";
-                var count = Math.Max(1, _runTaskErrorCount);
-
-                // 有原因就说原因：「发生 1 次任务异常」这种句子不含任何线索，
-                // 用户在汇总通知/日志里看到它仍然不知道是哪个任务、为什么。
-                summary = _localAbnormalReasons.Count > 0
-                    ? _localAbnormalReasons[0]
-                    : $"发生 {count} 次任务异常";
-            }
-        }
-        else
-        {
-            StatusText = "已完成";
-            summary = "全部任务结束";
-        }
-
-        // 与远程通道同构：只登记这块自己的结果，终态交给整轮汇总 ——
-        // 多通道并行时"本地跑完了"不等于"整轮结束"。
-        // 主动停止不算异常（它不该把整轮判成"有异常"，只影响是否放行自动退出）。
+        var stopped = stoppedOrError && (session.StopBeforeCommand || StatusText.Contains("停止"));
+        var abnormal = stoppedOrError && !stopped;
+        var finalText = stopped ? "已停止" : abnormal ? "已完成（有异常）" : "已完成";
         var localReasons = _localAbnormalReasons.ToList();
         _localAbnormalReasons.Clear();
-
-        _runParts.Add(new RunPartResult(
-            "本地执行",
-            false,
-            stoppedOrError && !stopped,
-            summary,
-            stopped ? null : localReasons,
-            stopped));
-
-        // 本地执行组同步落终态：单块跑本地时，面板/概览就是靠它显示"已完成"
-        LocalGroup?.UpdateLocal(
-            phase: stopped ? "stopped" : stoppedOrError ? "error" : "done",
-            statusText: StatusText);
-        LocalGroup?.MarkCompletionReported();
-        RaisePanelChanged();
-
-        // 本地这一块收尾：还有远程通道在跑就只减计数，
-        // 整轮结束才落终态、刷新预检、放行"完成后自动退出"（在 FinishRunPart 里）。
-        FinishRunPart();
-    });
+        var summary = stopped ? "被手动停止" : abnormal
+            ? localReasons.FirstOrDefault() ?? $"发生 {Math.Max(1, _runTaskErrorCount)} 次任务异常"
+            : "全部任务结束";
+        FinishRunPart(session, new RunPartResult("本地执行", false, abnormal, summary, localReasons, stopped), _runBatch.Id, () =>
+        {
+            session.UpdateLocal(phase: stopped ? "stopped" : abnormal ? "error" : "done", statusText: finalText);
+            StatusText = finalText;
+        });
+    }, _runBatch.Id);
 
     /// <summary>
     /// 把 <c>ScriptRunner</c> 的中文状态映射成会话字段用的 phase。
@@ -3469,25 +3725,44 @@ public sealed partial class MainViewModel : ObservableObject
 
     // ---------------- 统计 ----------------
 
-    internal void RefreshOpenStatsPage() => Post(() =>
+    internal void RefreshOpenStatsPage(string? correlation = null)
     {
-        if (StatsUpdated is not null) RefreshStats();
-    });
+        if (StatsUpdated is null) return;
+        var id = correlation ?? Guid.NewGuid().ToString("N")[..12];
+        try
+        {
+            if (_dispatcher.HasThreadAccess) RefreshIfOpen();
+            else if (!_dispatcher.TryEnqueue(RefreshIfOpen))
+                FailureLog.Write("runtime-stats.dispatch-refresh-rejected", correlation: id);
+        }
+        catch (Exception error) { FailureLog.Write("runtime-stats.dispatch-refresh", error, id); }
 
-    public void RefreshStats()
-    {
-        var request = ++_statsRequestSeq;
-        _ = RefreshStatsAsync(request, DateTime.Today, Config.Rdp);
+        void RefreshIfOpen()
+        {
+            try { if (StatsUpdated is not null) RefreshStats(id); }
+            catch (Exception error) { FailureLog.Write("runtime-stats.start-refresh", error, id); }
+        }
     }
 
-    private async Task RefreshStatsAsync(int request, DateTime today, RdpConfig rdp)
+    public void RefreshStats() => RefreshStats(Guid.NewGuid().ToString("N")[..12]);
+
+    private void RefreshStats(string correlation)
     {
+        var request = ++_statsRequestSeq;
+        _ = RefreshStatsAsync(request, DateTime.Today, Config.Rdp, correlation);
+    }
+
+    private async Task RefreshStatsAsync(int request, DateTime today, RdpConfig rdp, string correlation)
+    {
+        var stage = "runtime-stats.plan-sources";
         try
         {
             var (timeline, average) = await Task.Run(() =>
             {
                 var sources = StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs());
-                var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today);
+                stage = "runtime-stats.load-timeline";
+                var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today, correlation);
+                stage = "runtime-stats.load-summary";
                 var history = _statsManager.LoadHistory().Values
                     .Concat(StatsSourcePlanner.Collect(sources).SelectMany(source => source.History.Values))
                     .ToArray();
@@ -3497,163 +3772,66 @@ public sealed partial class MainViewModel : ObservableObject
                     : "00:00";
                 return (loadedTimeline, averageText);
             });
-            _dispatcher.TryEnqueue(() =>
+            stage = "runtime-stats.publish-refresh";
+            await RunOnUiThreadAsync(() =>
             {
                 if (request != _statsRequestSeq) return;
                 StatsRuns = timeline;
                 StatsThrough = today;
                 StatsAverageText = average;
-                OnPropertyChanged(nameof(StatsAverageText));
-                StatsUpdated?.Invoke();
-            });
+                try { OnPropertyChanged(nameof(StatsAverageText)); }
+                catch (Exception error) { FailureLog.Write("runtime-stats.notify-average", error, correlation, request); }
+                var observers = StatsUpdated;
+                if (observers is null) return;
+                foreach (Action observer in observers.GetInvocationList())
+                {
+                    try { observer(); }
+                    catch (Exception error) { FailureLog.Write("runtime-stats.notify-refresh", error, correlation, request); }
+                }
+            }, correlation);
         }
         catch (Exception ex)
         {
-            AppendLog($"读取统计失败：{ex.Message}");
+            FailureLog.Write(stage, ex, correlation, request);
+            try { AppendLog($"刷新统计失败，诊断编号 {correlation}。"); }
+            catch (Exception error) { FailureLog.Write("runtime-stats.refresh-log-callback", error, correlation, request); }
         }
     }
 
     public void OpenDirectory(string path)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var stage = "app.prepare-directory";
         try
         {
             Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            stage = "app.open-directory";
+            using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            AppendLog($"无法打开目录：{ex.Message}");
+            FailureLog.Write(stage, ex, correlation);
+            AppendLog($"无法打开目录。诊断编号 {correlation}。");
         }
     }
 
     public void Navigate(string target) => RequestNavigation?.Invoke(this, target);
 
-    private void Post(Action action)
+    private bool Post(Action action, string? correlation = null, [CallerMemberName] string operation = "post") =>
+        _uiDispatch.Post(action, operation, correlation);
+
+    private bool EnqueueUi(Action action, string? correlation = null, [CallerMemberName] string operation = "enqueue") =>
+        _uiDispatch.Post(action, operation, correlation, alwaysEnqueue: true);
+
+    /// <summary>在 UI 线程更新绑定对象，等待回调结束并向调用方传播实际异常。</summary>
+    private Task RunOnUiThreadAsync(Action action, string? correlation = null, [CallerMemberName] string operation = "run-async") =>
+        _uiDispatch.RunAsync(action, operation, correlation, UiThreadSyncTimeout);
+
+    /// <summary>同步等待短暂的界面更新，超时后跳过仍在排队的回调。</summary>
+    private void RunOnUiThreadSync(Action action, string? correlation = null, [CallerMemberName] string operation = "run-sync")
     {
-        if (_dispatcher.HasThreadAccess)
-        {
-            action();
-            return;
-        }
-
-        _dispatcher.TryEnqueue(() => action());
-    }
-
-    /// <summary>
-    /// <see cref="Post"/> 的可等待版本：把一段代码**保证**跑在 UI 线程上并等它做完。
-    ///
-    /// 什么时候必须用它：<b>动 <c>ObservableCollection</c>（Tasks / ChannelScopes / ScopeTasks）</b>。
-    /// 主页有 <c>x:Bind VM.Tasks.Count</c>，x:Bind 生成的 setter 是
-    /// <c>TextBlock.set_Text</c> —— WinRT 对象<b>只能在它所属的 UI 线程上碰</b>，
-    /// 从别的线程调用直接抛 <c>COMException 0x8001010E (RPC_E_WRONG_THREAD)</c>。
-    ///
-    /// 为什么会跑到别的线程去：<c>async</c> 方法在 <c>await</c> 一个<b>不捕获
-    /// SynchronizationContext</b> 的 awaitable（Windows App SDK 1.8 的
-    /// <c>FileOpenPicker.PickSingleFileAsync</c> 就是这种）之后，续体不一定回到 UI 线程。
-    /// 于是「await 选完文件 → 直接 Tasks.Clear()」这一段就可能在工作线程上跑，
-    /// 集合一清就把绑定的 TextBlock 戳炸。
-    ///
-    /// 触发链路（现场栈，2026-10-04）：
-    /// <c>ImportConfigAsync → Tasks.Clear() → ClearItems()
-    /// → HomePage.g.cs Update_VM_Tasks_Count → TextBlock.set_Text → 0x8001010E</c>
-    /// </summary>
-    private Task RunOnUiThreadAsync(Action action)
-    {
-        if (_dispatcher.HasThreadAccess)
-        {
-            action();
-            return Task.CompletedTask;
-        }
-
-        var tcs = new TaskCompletionSource();
-        if (!_dispatcher.TryEnqueue(() =>
-            {
-                try
-                {
-                    action();
-                    tcs.SetResult();
-                }
-                catch (Exception ex)
-                {
-                    // 异常必须在这里接住并搬回调用方，否则 tcs 永远挂着 = 死等。
-                    tcs.SetException(ex);
-                }
-            }))
-        {
-            // 队列已关闭（窗口正在关）：直接失败，别 await 一个永远不会完成的 Task。
-            tcs.SetException(new InvalidOperationException("UI 线程队列已关闭，无法继续导入配置。"));
-        }
-
-        return tcs.Task;
-    }
-
-    /// <summary>
-    /// 在 UI 线程上**同步**执行 <paramref name="action"/>，并把异常搬回调用线程。
-    ///
-    /// 🔑 与 <see cref="RunOnUiThreadAsync"/> 的分工（别混用）：
-    /// <list type="bullet">
-    /// <item>需要「改完再按结果继续」→ 用本方法（有状态机或多步判断的动作，
-    /// 异步化会让判断与赋值在两个线程上交错）。</item>
-    /// <item>只是「把值刷到界面」，晚一帧无所谓 → 用 <c>TryEnqueue</c> 投递即可
-    /// （如 <see cref="MirrorSessionIfActive"/>），绝不阻塞。</item>
-    /// </list>
-    ///
-    /// ⚠️ 绝不能在 UI 线程上同步等一个还没排到队里的任务（自己等自己 = 死锁），
-    /// 所以本方法只在**非 UI 线程**时才会阻塞；已在 UI 线程就直接执行。
-    ///
-    /// ⚠️ 等待<b>必须有超时</b>：本方法只防住了「UI 线程等自己」这种死锁，
-    /// 防不住「UI 线程因为别的原因卡住」——后者正是 <c>UiHangWatchdog</c> 要抓的假死。
-    /// UI 线程一旦卡住，排进队列的 action 永远得不到执行，无限期的 <c>Wait()</c> 会让调用线程
-    /// 跟着一起挂住，而且<b>不留任何日志</b>：进程活着、crash.log 干净、看门狗只报 UI 线程卡死，
-    /// 查不出还有一批后台线程被同一场卡死拖住。
-    /// 超时后如实记一条日志再返回 —— 调用方都是「错过了无所谓」的界面刷新操作，
-    /// 丢一次远比挂死一个后台线程划算。
-    /// </summary>
-    private void RunOnUiThreadSync(Action action)
-    {
-        if (_dispatcher.HasThreadAccess)
-        {
-            action();
-            return;
-        }
-
-        using var done = new ManualResetEventSlim(false);
-        Exception? failure = null;
-
-        if (!_dispatcher.TryEnqueue(() =>
-            {
-                try
-                {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    failure = ex;
-                }
-                finally
-                {
-                    // 必须在 try/finally 里放行：action 抛异常时也要唤醒等待方，否则调用线程死等。
-                    done.Set();
-                }
-            }))
-        {
-            throw new InvalidOperationException("UI 线程队列已关闭，无法继续更新界面状态。");
-        }
-
-        if (!done.Wait(UiThreadSyncTimeout))
-        {
-            // UI 线程没在超时内把活干完（多半是它卡住了）。这里绝不再 throw：
-            // 调用方（如界面刷新）拿这个结果只是刷个界面，抛异常反而会打断业务流程。
-            // 记一条日志，让「后台线程被 UI 卡死拖住」这件事在日志里留痕、可查。
-            AppendLog("[UI 线程] 同步等待界面操作超时（" + UiThreadSyncTimeout.TotalSeconds
-                + "s 未完成）—— UI 线程可能已卡死，本次界面更新已放弃。");
-            return;
-        }
-
-        if (failure is not null)
-        {
-            throw failure;
-        }
+        if (!_uiDispatch.RunSync(action, operation, correlation, UiThreadSyncTimeout))
+            AppendLog("[界面] 等待界面更新超时，详细阶段见诊断日志。");
     }
 
     // ==================================================================
@@ -3691,16 +3869,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>无活跃通道时的空实时日志列表（保证绑定属性不返回 null）。</summary>
     private readonly ObservableCollection<RdpLiveLog> _emptyExternalLogs = new();
 
-    /// <summary>本轮还剩几块没跑完：本地执行算一块，每条远程通道各算一块（归零即整轮结束）。</summary>
-    private int _pendingRuns;
-
-    /// <summary>
-    /// 本轮各块（本地执行 / 每条通道）的收尾结果，**整轮结束**时才拿来出汇总。
-    ///
-    /// 为什么要攒着：多通道并行时各块收尾时间不同。若每块收尾就直接落终态，
-    /// A 通道跑完而 B 还在跑时汇总会提前"休息" —— 与事实不符。取最差见 <see cref="RunSummary"/>。
-    /// </summary>
-    private readonly List<RunPartResult> _runParts = new();
+    private RunBatch _runBatch = new();
+    private DispatcherQueueTimer? _runExitTimer;
 
     /// <summary>
     /// 本轮是否被停止或出现异常 —— 决定整轮结束时是否放行「完成后自动退出」。
@@ -3863,11 +4033,14 @@ public sealed partial class MainViewModel : ObservableObject
     /// 而这里正处在 ToggleSwitch 的 <c>Toggled</c> 里 —— 控件还绑着刚被换掉的旧对象，
     /// 正是本项目反复出现的「集合整体替换 × 绑定源失效」崩法。改成就地刷这一行。
     /// </summary>
-    public void SetScopeEnabled(ChannelScope? scope, bool enabled)
+    internal bool SetScopeEnabled(ChannelScope scope, bool enabled, string correlation)
     {
-        if (_syncingScopeToggle || scope is null || !scope.CanToggle)
+        var rejected = _syncingScopeToggle || _applyingConfig ? "config-in-progress" :
+            !scope.CanToggle || !ChannelScopes.Contains(scope) ? "invalid-scope" : null;
+        if (rejected is not null)
         {
-            return;
+            FailureLog.Write("task-edit.scope-toggle-" + rejected, correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
         }
 
         _syncingScopeToggle = true;
@@ -3875,8 +4048,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (scope.IsLocal)
             {
-                SetLocalScopeEnabled(scope, enabled);
-                return;
+                return SetLocalScopeEnabled(scope, enabled, correlation);
             }
 
             var channel = Config.Rdp.Channels.FirstOrDefault(
@@ -3884,19 +4056,20 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (channel is null)
             {
-                // 通道已在别处被删：把开关退回「不是用户刚拨的那个值」，别留一个假状态
-                scope.Enabled = !enabled;
-                return;
+                FailureLog.Write("task-edit.scope-toggle-missing-channel", correlation: correlation, level: FailureLog.Level.Warning);
+                return false;
             }
 
             // 列表项实体化时 x:Bind 会先填一次 IsOn，也会走到这里；值没变就空转，别落盘
             if (channel.Enabled == enabled)
             {
-                return;
+                scope.Enabled = enabled;
+                return true;
             }
 
-            channel.Enabled = enabled;
-            SaveConfig();
+            var previous = channel.Enabled;
+            if (!TrySaveEdit("task-edit.scope-toggle", correlation, () => channel.Enabled = enabled, () => channel.Enabled = previous))
+                return false;
 
             // 就地刷新（顺序无妨，都是各自通知各自的绑定）
             scope.Enabled = channel.Enabled;
@@ -3906,6 +4079,7 @@ public sealed partial class MainViewModel : ObservableObject
 
             AppendLog($"[会话通道] 通道「{channel.DisplayName}」已{(enabled ? "启用" : "停用")}"
                       + "，改动在下一次「开始执行」生效。");
+            return true;
         }
         finally
         {
@@ -3916,7 +4090,8 @@ public sealed partial class MainViewModel : ObservableObject
             // 重建 / ListView 容器复用而不同步，就会走进「值没变」的空转分支，菜单永远不刷新。
             // 窗口那边自己延后一拍并合并重复触发；本地执行 / 空转这类无内容变化的情况
             // 会被签名短路消化掉，不会落在 Toggled 栈里，也没有额外副作用。
-            RaiseChannelMenuChanged();
+            try { RaiseChannelMenuChanged(); }
+            catch (Exception error) { FailureLog.Write("task-edit.scope-toggle-refresh-menu", error, correlation); }
         }
     }
 
@@ -3926,16 +4101,19 @@ public sealed partial class MainViewModel : ObservableObject
     /// <para>只落一个布尔，任务、顺序、归属一概不动 —— 关掉再打开，原样回来。
     /// 与远程通道开关的区别：远程关的是"这条通道"，本地关的是"主控端当前会话那一组"。</para>
     /// </summary>
-    private void SetLocalScopeEnabled(ChannelScope scope, bool enabled)
+    private bool SetLocalScopeEnabled(ChannelScope scope, bool enabled, string correlation)
     {
         // 列表项实体化时 x:Bind 会先填一次 IsOn，也会走到这里；值没变就空转，别落盘
         if (Config.LocalExecutionEnabled == enabled)
         {
-            return;
+            scope.Enabled = enabled;
+            return true;
         }
 
-        Config.LocalExecutionEnabled = enabled;
-        SaveConfig();
+        var previous = Config.LocalExecutionEnabled;
+        if (!TrySaveEdit("task-edit.local-scope-toggle", correlation, () => Config.LocalExecutionEnabled = enabled,
+            () => Config.LocalExecutionEnabled = previous))
+            return false;
 
         // 就地刷新这一行（同远程通道：不重建集合）
         scope.Enabled = enabled;
@@ -3946,6 +4124,7 @@ public sealed partial class MainViewModel : ObservableObject
         AppendLog(enabled
             ? "[本地执行] 已启用：本机任务会在下一次「开始执行」时一起跑。"
             : "[本地执行] 已停用：本机任务下一次「开始执行」时不会下发；任务本身保留，随时可以再打开。");
+        return true;
     }
 
     /// <summary>按当前通道重算任务视图 + 通道内序号，并刷新各通道的任务数。</summary>
@@ -4260,16 +4439,17 @@ public sealed partial class MainViewModel : ObservableObject
             });
 
             // ⚠️ await 之后不保证回到 UI 线程（工程铁律），必须显式投递。
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (!IsCurrentReadinessRequest(seq, channelId)) return;
                 ApplyChannelReadiness(channel, readiness, session);
-            });
+            }, channelId, "publish-channel-readiness");
         }
         catch (Exception ex)
         {
+            FailureLog.Write("channel.readiness", ex, channelId, seq);
             AppendLog($"[通道预检] 探测失败（{channelId}）：{ex.GetType().Name}: {ex.Message}");
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (!IsCurrentReadinessRequest(seq, channelId)) return;
                 ChannelReadinessText = "预检失败，请点「重新检查」重试。";
@@ -4277,7 +4457,7 @@ public sealed partial class MainViewModel : ObservableObject
                 ChannelAgentStatusText = "－";
                 ChannelCredentialText = "－";
                 ChannelGrantText = CurrentChannelGrantText(channelId);
-            });
+            }, channelId, "publish-channel-readiness-failure");
         }
     }
 
@@ -4545,7 +4725,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (!RdpSessionService.SaveCredential(channel.Host, channel.User, password, out var message))
+        if (!RdpSessionService.SaveCredential(channel.Host, channel.User, password, out var message, channel.Id))
         {
             _ = DialogHelper.ShowMessageAsync("保存失败", message);
             return;
@@ -4663,7 +4843,7 @@ public sealed partial class MainViewModel : ObservableObject
                     }
 
                     // 到这里一定是「账户存在 + 确认不是管理员」：统一弹一次确认
-                    var confirmed = await ShowGrantDialogOnUiThreadAsync(account);
+                    var confirmed = await ShowGrantDialogOnUiThreadAsync(account, channelId);
 
                     if (confirmed != ContentDialogResult.Primary)
                     {
@@ -4763,15 +4943,15 @@ public sealed partial class MainViewModel : ObservableObject
     /// 在别的线程上 new ContentDialog 会拿到 <c>0x8001010E</c>，而 <see cref="DialogHelper"/>
     /// 会把它吞成「取消」—— 表现就是"点了保存、什么都没发生、也没授权"，查起来极费劲。
     /// </remarks>
-    private async Task<ContentDialogResult> ShowGrantDialogOnUiThreadAsync(string account)
+    private async Task<ContentDialogResult> ShowGrantDialogOnUiThreadAsync(string account, string correlation)
     {
         if (_dispatcher.HasThreadAccess)
         {
             return await ShowAdministratorGrantDialog(account);
         }
 
-        var tcs = new TaskCompletionSource<ContentDialogResult>();
-        if (!_dispatcher.TryEnqueue(() => ShowOnUiThreadAsync()))
+        var tcs = new TaskCompletionSource<ContentDialogResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!EnqueueUi(() => _ = ShowOnUiThreadAsync(), correlation))
         {
             // 队列已关闭（窗口正在关）：按取消处理，别让调用方死等
             return ContentDialogResult.None;
@@ -4779,7 +4959,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         return await tcs.Task;
 
-        async void ShowOnUiThreadAsync()
+        async Task ShowOnUiThreadAsync()
         {
             try
             {
@@ -4787,6 +4967,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
             catch (Exception ex)
             {
+                FailureLog.Write("channel.grant-dialog.execute", ex, correlation);
                 tcs.SetException(ex);
             }
         }
@@ -4844,7 +5025,7 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 ChannelGrantText = text;
             }
-        });
+        }, channelId);
     }
 
     public void ClearChannelCredential()
@@ -4880,17 +5061,32 @@ public sealed partial class MainViewModel : ObservableObject
         var targetUser = channel?.User ?? RdpSettings.TargetUser;
         // 端口来自通道配置（agent_port）：写进计划任务的 --connect:，换端口等于重新注册任务
         var agentPort = channel?.AgentPort ?? RdpSettings.TargetAgentPort;
+        var correlation = channel?.Id;
+        if (string.IsNullOrWhiteSpace(correlation)) correlation = Guid.NewGuid().ToString("N")[..12];
+        _ = DeployAsync();
 
-        Task.Run(() =>
+        async Task DeployAsync()
         {
-            var ok = RdpSessionService.DeployAgent(
-                out var message, bridge, targetUser, agentPort);
-            return (Ok: ok, Message: message);
-        }).ContinueWith(task =>
-        {
-            var (ok, message) = task.Result;
-            _dispatcher.TryEnqueue(() =>
+            bool ok;
+            string message;
+            try
             {
+                (ok, message) = await Task.Run(() =>
+                {
+                    var result = RdpSessionService.DeployAgent(out var detail, bridge, targetUser, agentPort);
+                    return (result, detail);
+                }).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("channel.deploy-agent", error, correlation, agentPort);
+                ok = false;
+                message = $"部署会话代理时发生异常。诊断编号 {correlation}。";
+            }
+
+            EnqueueUi(() =>
+            {
+                IsRdpBusy = false;
                 if (ok)
                 {
                     AppendLog($"[会话通道] 会话代理：{Flatten(message)}");
@@ -4907,7 +5103,6 @@ public sealed partial class MainViewModel : ObservableObject
                     _ = DialogHelper.ShowMessageAsync("部署失败", message);
                 }
 
-                IsRdpBusy = false;
                 RefreshChannelReadiness();
                 // 回执必须写在刷新之后：RefreshChannelReadiness 会把它清空（见那里的注释）
                 ChannelAgentActionText = ok
@@ -4916,8 +5111,8 @@ public sealed partial class MainViewModel : ObservableObject
                         : "上次操作：会话代理已部署")
                     : "上次操作：部署失败 —— " + Flatten(message);
                 RefreshRdpReadiness();
-            });
-        });
+            }, correlation, "publish-channel-agent-deployment");
+        }
     }
 
     private void OpenChannelBridgeFolder()
@@ -5117,7 +5312,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// <returns>true = 继续连接（永远为 true，保留返回值便于将来加入"取消"）。</returns>
     public async Task<bool> ConfirmSingleSessionBeforeConnectAsync(string scope)
     {
-        var state = RdpSingleSessionPolicy.Read();
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var state = RdpSingleSessionPolicy.Read(correlation);
 
         if (state.Proven)
         {
@@ -5126,6 +5322,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (state.Status == SingleSessionPolicyStatus.ReadFailed)
         {
+            FailureLog.Write("rdp-session-policy.connect-unverified", correlation: correlation, level: FailureLog.Level.Warning);
             // 读不到就不拦：既不能证明有问题，也不该凭空打断用户
             AppendLog($"[连接前检查] 读不到 {RdpSingleSessionPolicy.ValueName}（{state.Error}），本次不做提示。");
             return true;
@@ -5150,7 +5347,7 @@ public sealed partial class MainViewModel : ObservableObject
             return true;
         }
 
-        var change = RdpSingleSessionPolicy.Enable();
+        var change = RdpSingleSessionPolicy.Enable(correlation);
         AppendLog($"[连接前检查] {change.Message}");
 
         if (change.Ok)
@@ -5256,7 +5453,7 @@ public sealed partial class MainViewModel : ObservableObject
             AppendLog($"[远程桌面] 连接前检查失败：{ex.Message}");
         }
 
-        _dispatcher.TryEnqueue(() =>
+        EnqueueUi(() =>
         {
             if (!exists)
             {
@@ -5265,7 +5462,7 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
             ConnectSurfaceNowCore(channel, host, user, isLocal, reusable, singleActive);
-        });
+        }, channel?.Id, "connect-surface-after-preflight");
     }
 
     private void ConnectSurfaceNowCore(
@@ -5369,17 +5566,7 @@ public sealed partial class MainViewModel : ObservableObject
     private object GetChannelMstscaxLock(string channelId)
         => _channelMstscaxLocks.GetOrAdd(channelId ?? string.Empty, static _ => new object());
 
-    private void RequestSurfaceRefresh()
-    {
-        if (_dispatcher.HasThreadAccess)
-        {
-            SurfaceRefreshRequested?.Invoke();
-        }
-        else
-        {
-            _dispatcher.TryEnqueue(() => SurfaceRefreshRequested?.Invoke());
-        }
-    }
+    private void RequestSurfaceRefresh() => Post(() => SurfaceRefreshRequested?.Invoke());
 
     /// <summary>
     /// 诊断开关：<c>--mstscax-inproc</c> 退回进程内承载。
@@ -5416,7 +5603,8 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 AppendLog($"[mstscax] 通道「{channelId}」的连接方式已切换，重建画面承载。");
                 DisposeCaptureSession(channelId);
-                try { existing.Dispose(); } catch { }
+                try { existing.Dispose(); }
+                catch (Exception disposeError) { FailureLog.Write("mstscax.replace-surface-on-mode-change", disposeError, channelId); }
                 _channelMstscax.TryRemove(channelId, out _);
                 _mstscaxTargets.TryRemove(channelId, out _);
             }
@@ -5427,7 +5615,8 @@ public sealed partial class MainViewModel : ObservableObject
                 DisposeCaptureSession(channelId);
                 _channelMstscax.TryRemove(channelId, out _);
                 _mstscaxTargets.TryRemove(channelId, out _);
-                try { existing.Dispose(); } catch { }
+                try { existing.Dispose(); }
+                catch (Exception disposeError) { FailureLog.Write("mstscax.replace-failed-surface", disposeError, channelId); }
             }
             else
             {
@@ -5441,7 +5630,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 所以只有「非纹理 + 诊断开关 --mstscax-inproc」才走进程内承载。
         var capture = IsMstscaxCaptureMode;
         IMstscaxSurface surface = s_mstscaxInProc && !capture
-            ? new MstscaxSurface()
+            ? new MstscaxSurface(channelId)
             : new RemoteMstscaxSurface(channelId, capture);
 
         var hostOk = surface is MstscaxSurface inProc
@@ -5459,24 +5648,24 @@ public sealed partial class MainViewModel : ObservableObject
         // 连上之后补一次静音：音频会话要等媒体流建立才存在，
         // 连接前无法施加，配置里的静音状态只能在这时候补。
         surface.Connected += () =>
-            _dispatcher.TryEnqueue(() => ApplyPendingMute(channelId));
+            EnqueueUi(() => ApplyPendingMute(channelId), channelId, "apply-surface-mute");
 
         surface.LoginCompleted += () =>
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (!ReferenceEquals(GetMstscaxSurface(channelId), surface)) return;
                 AppendLog($"[mstscax] 通道「{channelId}」已收到远程登录完成事件。");
                 SurfaceRefreshRequested?.Invoke();
-            });
+            }, channelId, "surface-login-completed");
 
         // 断开/失败要立刻通知界面：否则状态文本变了、宿主窗口还留在原地显示白底，
         // 要等下一次布局同步（1 秒）才会收起来。
         surface.Disconnected += reason =>
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 AppendLog($"[mstscax] 通道「{channelId}」{reason}");
                 SurfaceRefreshRequested?.Invoke();
-            });
+            }, channelId, "surface-disconnected");
 
         _channelMstscax[channelId] = surface;
         return surface;
@@ -5498,11 +5687,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (surface.SetLocalMuted(desiredMuted, AppendLog)) return;
 
         _ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ =>
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 var latestMuted = SurfaceChannelPreference(channelId)?.LocalMuted == true;
                 GetMstscaxSurface(channelId)?.SetLocalMuted(latestMuted, AppendLog);
-            }));
+            }, channelId, "retry-surface-mute"));
     }
     public void SyncMstscaxBounds(string channelId, IntPtr parentHwnd,
         int x, int y, int width, int height, bool visible)
@@ -5701,14 +5890,24 @@ public sealed partial class MainViewModel : ObservableObject
 
             await RunOnUiThreadAsync(() =>
             {
-                if (result != ContentDialogResult.Primary || !IsMstscaxCaptureMode ||
+                if (result != ContentDialogResult.Primary)
+                {
+                    FailureLog.Write("mstscax-capture.fallback-declined", correlation: channelId, level: FailureLog.Level.Info);
+                    return;
+                }
+                if (!IsMstscaxCaptureMode ||
                     !ReferenceEquals(GetMstscaxSurface(channelId), surface) ||
-                    !RdpSettings.Channels.Contains(channel)) return;
+                    !RdpSettings.Channels.Contains(channel))
+                {
+                    FailureLog.Write("mstscax-capture.fallback-target-changed", correlation: channelId, level: FailureLog.Level.Info);
+                    return;
+                }
 
                 RdpSettings.ClientMode = ClientModes.Embedded;
                 if (!SaveConfigNow(announce: true))
                 {
                     RdpSettings.ClientMode = ClientModes.MstscaxCapture;
+                    FailureLog.Write("mstscax-capture.fallback-save-mode", correlation: channelId);
                     return;
                 }
                 _autoSaver.Clear();
@@ -5720,6 +5919,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-capture.fallback-dialog", ex, channelId);
             AppendSurfaceLog(channelId, $"处理 FreeRDP 切换提示失败：{ex.Message}");
         }
         finally
@@ -5761,8 +5961,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (expected is not null && !_channelCapture.TryRemove(new KeyValuePair<string, MstscaxCaptureSession>(channelId, expected))) return;
         if (expected is null && !_channelCapture.TryRemove(channelId, out expected)) return;
         var session = expected;
-        if (_dispatcher.HasThreadAccess) session.Dispose();
-        else _dispatcher.TryEnqueue(session.Dispose);
+        Post(session.Dispose, channelId, "dispose-capture-session");
     }
 
     public void DisposeMstscaxSurface(string channelId)
@@ -6149,14 +6348,24 @@ public sealed partial class MainViewModel : ObservableObject
 
     private bool RegisterChannelMstsc(RdpChannel channel, string host, uint sessionId)
     {
-        var processIds = RdpSessionService.FindMstscProcessIdsForSession(sessionId);
-        if (processIds.Count != 1) return false;
+        var processIds = RdpSessionService.FindMstscProcessIdsForSession(sessionId, channel.Id);
+        if (processIds.Count != 1)
+        {
+            if (processIds.Count > 1)
+                FailureLog.Write("mstsc-window.session-process-ambiguous", correlation: channel.Id,
+                    code: unchecked((int)sessionId), observations: processIds.Count, level: FailureLog.Level.Warning);
+            return false;
+        }
         try
         {
             using var process = Process.GetProcessById(processIds[0]);
-            return RegisterChannelMstsc(channel, host, MstscClientIdentity.TryCapture(process));
+            return RegisterChannelMstsc(channel, host, MstscClientIdentity.TryCapture(process, channel.Id));
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            FailureLog.Write("mstsc-window.register-session-process", ex, channel.Id, processIds[0], FailureLog.Level.Warning);
+            return false;
+        }
     }
 
     internal MstscClientIdentity? GetChannelMstsc(RdpChannel channel)
@@ -6164,7 +6373,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (_channelMstsc.TryGetValue(channel.Id, out var entry)
             && string.Equals(entry.Host, RdpTargets.Normalize(channel.Host), StringComparison.OrdinalIgnoreCase)
             && string.Equals(entry.User, channel.User, StringComparison.OrdinalIgnoreCase)
-            && MstscWindowPreview.FindWindow(entry.Client) != 0)
+            && MstscWindowPreview.FindWindow(entry.Client, channel.Id) != 0)
         {
             return entry.Client;
         }
@@ -6239,7 +6448,7 @@ public sealed partial class MainViewModel : ObservableObject
                 return (found, m);
             });
 
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (session is null)
                 {
@@ -6249,7 +6458,7 @@ public sealed partial class MainViewModel : ObservableObject
                 RdpStatusText = "已请求断开目标会话";
                 AppendLog($"[远程桌面] {message}");
                 RefreshRdpReadiness();
-            });
+            }, operation: "publish-session-disconnect");
         }
         catch (Exception ex)
         {
@@ -6466,13 +6675,13 @@ public sealed partial class MainViewModel : ObservableObject
         conn.LocalMuted = muted;
         PersistSurfaceToggle(key, channel => channel.LocalMuted = muted);
         // 原生侧按本会话静音（rdpsnd 音量置 0）：不用断线重连，立即生效
-        conn.Client.SetMuted(muted);
+        var muteAccepted = conn.Client.SetMuted(muted);
         if (!muted && RdpSettings.AudioEnabled)
         {
             EnsureControllerAudioUnmutedIfNeeded(key);
         }
-        AppendSurfaceLog(key, muted
-            ? "已静音：这条通道的远端声音不在本机播放（远端照常出声）。"
+        AppendSurfaceLog(key, !muteAccepted ? "本次静音设置未能应用，已保留请求。请查看本通道的运行诊断。"
+            : muted ? "已静音：这条通道的远端声音不在本机播放（远端照常出声）。"
             : "已取消静音：恢复在本机播放这条通道的远端声音。");
         SurfaceRefreshRequested?.Invoke();
         return muted;
@@ -6484,7 +6693,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void EnsureControllerAudioUnmutedIfNeeded(string key)
     {
-        if (ProcessAudioMute.ClearOwnMuteIfMuted(out var wasMuted, out var err))
+        if (ProcessAudioMute.ClearOwnMuteIfMuted(out var wasMuted, out var err, key))
         {
             if (wasMuted)
             {
@@ -6791,7 +7000,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 事件处理器闭包捕获 conn 本身 —— 多通道并存时才知道回调属于哪条通道。
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
         var connectAt = Stopwatch.GetTimestamp();
-        var client = new RdpEmbeddedClient();
+        var client = new RdpEmbeddedClient { DiagnosticChannelId = key };
         var useDirectGpu = RdpTargets.IsLocal(normalized)
             && (IsDirectGpuMode || Array.Exists(Environment.GetCommandLineArgs(), a =>
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
@@ -7060,7 +7269,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <para>延迟一拍（1.5 秒）是让代理先把注销 / 断开真正发出去：我们断的是本端画面，
     /// 不影响目标会话的处置，但抢在收尾动作之前断开，日志顺序会变成"画面先没了、会话还在"。</para>
     /// </summary>
-    private void ScheduleSurfaceReleaseAfterFinish(RdpChannelSession session, string finishMode)
+    private void ScheduleSurfaceReleaseAfterFinish(RdpChannelSession session, string finishMode, string correlation)
     {
         if (!session.IsRemote)
         {
@@ -7088,6 +7297,7 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
+            var client = conn.Client;
             StopFinishTimer(conn);
             var timer = _dispatcher.CreateTimer();
             conn.FinishTimer = timer;   // 必须挂住：局部 timer 会被 GC，Tick 永不来（静默失败）
@@ -7095,22 +7305,18 @@ public sealed partial class MainViewModel : ObservableObject
             timer.IsRepeating = false;
             timer.Tick += (_, _) =>
             {
-                timer.Stop();
-                if (ReferenceEquals(conn.FinishTimer, timer))
-                {
-                    conn.FinishTimer = null;
-                }
+                if (!ReferenceEquals(conn.FinishTimer, timer)) return;
+                conn.FinishTimer = null;
+                if (!_embeds.TryGetValue(key, out var current) || !ReferenceEquals(current, conn) ||
+                    !ReferenceEquals(conn.Client, client) || _sessions.Any(candidate =>
+                        string.Equals(candidate.ChannelId, key, StringComparison.OrdinalIgnoreCase) && _runBatch.IsPending(candidate))) return;
 
-                if (conn.Client is null)
-                {
-                    return;
-                }
-
-                AppendSurfaceLog(key, $"任务已收尾（{SessionFinishModes.Label(mode)}），释放画面：{endReason}。");
-                DisposeSurface(key, endReason);
+                RunCompletionStep("dispatch.log-finished-surface-release", correlation, () =>
+                    AppendSurfaceLog(key, $"任务已收尾（{SessionFinishModes.Label(mode)}），释放画面：{endReason}。"));
+                RunCompletionStep("dispatch.dispose-finished-surface", correlation, () => DisposeSurface(key, endReason));
             };
             timer.Start();
-        });
+        }, correlation);
     }
 
     /// <summary>停掉还没落地的收尾释放（重新建连 / 重复收尾时用）。</summary>
@@ -7233,7 +7439,7 @@ public sealed partial class MainViewModel : ObservableObject
                 return _lastRunStopped ? "已停止" : "已完成";
             }
 
-            return $"执行中（{_pendingRuns} 块）";
+            return $"执行中（{_runBatch.PendingCount} 块）";
         }
     }
 
@@ -7528,20 +7734,21 @@ public sealed partial class MainViewModel : ObservableObject
             });
 
             // ⚠️ await 之后不保证回到 UI 线程，必须显式投递。
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (seq != _rdpReadinessRequestSeq) return;
                 ApplyRdpReadiness(host, readiness, session);
-            });
+            }, operation: "publish-rdp-readiness");
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp.readiness", ex, code: seq);
             AppendLog($"[远程桌面] 预检失败：{ex.GetType().Name}: {ex.Message}");
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 if (seq != _rdpReadinessRequestSeq) return;
                 RdpReadinessText = "预检失败，请稍后重试。";
-            });
+            }, operation: "publish-rdp-readiness-failure");
         }
     }
 
@@ -7677,13 +7884,14 @@ public sealed partial class MainViewModel : ObservableObject
             }
             catch (Exception ex)
             {
-                _dispatcher.TryEnqueue(() =>
+                FailureLog.Write("rdp.deploy-agent", ex);
+                EnqueueUi(() =>
                 {
                     AppendLog($"[远程桌面] 会话代理部署异常：{ex.Message}");
                     RdpStatusText = "会话代理部署失败";
                     IsRdpBusy = false;
                     RefreshRdpReadiness();
-                });
+                }, operation: "publish-agent-deploy-failure");
             }
         }
     }
@@ -7853,7 +8061,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        _dispatcher.TryEnqueue(() =>
+        EnqueueUi(() =>
         {
             if (session is null)
             {
@@ -7868,7 +8076,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             _ = DoLogoffSessionAsync(session.Id);
-        });
+        }, operation: "confirm-target-logoff");
     }
 
     private async Task DoLogoffSessionAsync(uint sessionId)
@@ -7880,11 +8088,11 @@ public sealed partial class MainViewModel : ObservableObject
                 RdpSessionService.LogoffSession(sessionId, out var m);
                 return m;
             });
-            _dispatcher.TryEnqueue(() =>
+            EnqueueUi(() =>
             {
                 AppendLog(message);
                 RefreshRdpReadiness();
-            });
+            }, operation: "publish-session-logoff");
         }
         catch (Exception ex)
         {
@@ -7947,15 +8155,19 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (IsRunning || IsRdpBusy || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
 
-            _runStoppedOrError = false;
-            _runAbortRequested = false;
-            ResetRunSummaryState();
-            var session = EnsureSession(channel);
-            ActiveSession = session;
-            _pendingRuns = Math.Max(1, _pendingRuns);
-            IsRunning = true;
-            StartRdpPolling();
-            run = RunChannelAsync(session, tasks);
+            var session = CreateRunSession(channel, tasks.Count);
+            var previous = _sessions.FindIndex(candidate => candidate.IsRemote &&
+                string.Equals(candidate.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase));
+            if (previous >= 0) _sessions[previous] = session;
+            else _sessions.Add(session);
+            BeginRunBatch();
+            _runBatch.Register(session);
+            RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
+            RunCompletionStep("run.select-settings-channel", _runBatch.Id, () => ActiveSession = session);
+            RunCompletionStep("run.publish-settings-channel", _runBatch.Id, RaiseSessionsChanged);
+            if (RunCompletionStep("dispatch.start-polling", _runBatch.Id, StartRdpPolling))
+                run = RunChannelAsync(session, tasks);
+            else FinishScopeStartup(session, "无法启动通道状态轮询", _runBatch.Id);
         });
         await run;
     }
@@ -8021,23 +8233,6 @@ public sealed partial class MainViewModel : ObservableObject
         return (IRdpChannelGateway?)_agentSessions.GetOrCreate(channel) ?? RdpBridge.ForChannel(channel);
     }
 
-    /// <summary>按通道 id 取已有的会话（没有就新建一个并登记进本轮）。</summary>
-    private RdpChannelSession EnsureSession(RdpChannel channel)
-    {
-        var existing = _sessions.FirstOrDefault(s =>
-            s.IsRemote && string.Equals(s.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
-        {
-            // 同一通道再次下发：刷新配置快照（用户可能刚改过账户/分辨率）
-            return existing;
-        }
-
-        var session = new RdpChannelSession(channel, GatewayFor(channel));
-        _sessions.Add(session);
-        RaiseSessionsChanged();
-        return session;
-    }
-
     /// <summary>
     /// 把某条通道的状态镜像到界面（仅当它正在被展示）。
     ///
@@ -8074,7 +8269,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 非 UI 线程：只投递，不在这里等结果（调用点多在状态机里，阻塞会互相等死）。
         // 镜像只是"把当前值刷到界面"，晚一帧无所谓；真出错也不该炸掉状态机本身。
-        if (!_dispatcher.TryEnqueue(MirrorActiveSession))
+        if (!EnqueueUi(MirrorActiveSession, session.ChannelId))
         {
             AppendLog("[界面] 界面线程队列已关闭，本次状态镜像被丢弃（通常正在关窗口）。");
         }
@@ -8196,7 +8391,12 @@ public sealed partial class MainViewModel : ObservableObject
         var deadline = DateTime.UtcNow.AddMilliseconds(1500);
         while (DateTime.UtcNow < deadline)
         {
-            ack = gateway.TryReadAck(commandId);
+            try { ack = gateway.TryReadAck(commandId); }
+            catch (Exception error)
+            {
+                FailureLog.Write("dispatch.ack-read-continue", error, commandId, level: FailureLog.Level.Warning);
+                return true;
+            }
             if (ack is not null)
             {
                 break;
@@ -8205,11 +8405,18 @@ public sealed partial class MainViewModel : ObservableObject
             await Task.Delay(100).ConfigureAwait(true);
         }
 
-        if (ack is null || ack.Ok)
+        if (ack is null)
+        {
+            FailureLog.Write("dispatch.ack-timeout-continue", correlation: commandId);
+            return true;
+        }
+
+        if (ack.Ok)
         {
             return true;
         }
 
+        FailureLog.Write("dispatch.ack-rejected", correlation: commandId);
         AppendLog($"[通道：{tag}] ✗ 代理拒收了本批指令：上一轮任务还没结束（{commandId}）。");
         _ = DialogHelper.ShowMessageAsync("指令被拒收",
             $"通道「{tag}」的代理正在执行上一批任务，本批指令没有被接受。\n\n"
@@ -8227,9 +8434,9 @@ public sealed partial class MainViewModel : ObservableObject
     /// <para>读不到（还没跑过代理 / 文件缺失）按"未知"放行：无法判断时不该阻止用户执行，
     /// 真遇到旧代理会在结果里表现为"脚本路径为空，已跳过"，日志能看出来。</para>
     ///
-    /// <returns>true = 可以下发；false = 已拦截（提示与计数都处理过了）。</returns>
+    /// <returns>true 表示可以下发，false 表示版本不支持。</returns>
     /// </summary>
-    private bool EnsureAgentSupportsTypedTasks(IRdpChannelGateway gateway, RdpChannelSession session, string tag)
+    private bool EnsureAgentSupportsTypedTasks(IRdpChannelGateway gateway, string tag)
     {
         const string minimum = "2.1.0";
         // TCP 通道优先读取当前活跃连接的握手版本（避免 TryReadStatus() 在新任务下发前为空，或命中旧连接残留缓存）；
@@ -8255,14 +8462,30 @@ public sealed partial class MainViewModel : ObservableObject
             $"通道「{tag}」目标账户里运行的代理是 {reported}，新版的等待 / 收尾任务需要 ≥ {minimum}。\n\n" +
             "本轮这条通道不会下发。请在「通道管理」里重新部署代理（或重启目标会话让安装程序铺一次），再执行。");
 
-        session.SetStatusText("代理版本过旧");
-        MirrorSessionIfActive(session);
-        session.MarkCompletionReported();
-        FinishRunPart();
         return false;
     }
 
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks)
+    {
+        // Reserve the command ID before preflight so failures before sending can be matched
+        // to the same UI and protocol records as a successful dispatch.
+        var commandId = Guid.NewGuid().ToString("N")[..12];
+        try
+        {
+            AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
+            await RunChannelCoreAsync(session, tasks, commandId);
+        }
+        catch (Exception error)
+        {
+            var tracking = session.CommandId == commandId;
+            FailureLog.Write(tracking ? "dispatch.channel-setup-after-send" : "dispatch.channel-start-exception", error, commandId);
+            RunCompletionStep("dispatch.log-channel-start-exception", commandId, () =>
+                AppendLog($"[通道：{session.DisplayName}] 启动指令 {commandId} 时出错（{error.GetType().Name}，0x{error.HResult:X8}）。"));
+            if (!tracking) await FinishStartupOnUiAsync(session, "通道启动失败", commandId);
+        }
+    }
+
+    private async Task RunChannelCoreAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string commandId)
     {
         var channel = session.Channel!;
         var gateway = session.Gateway;
@@ -8294,21 +8517,16 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (await WaitAbortableAsync(session, seconds))
             {
-                session.SetStatusText("已停止");
-                MirrorSessionIfActive(session);
                 AppendLog($"[通道：{tag}] [等待] 连接前等待被停止请求打断，本条通道不下发。");
-                session.MarkCompletionReported();
-                FinishRunPart();
+                await FinishStartupOnUiAsync(session, "已停止", commandId);
                 return;
             }
 
             // 等待期间代理文件或计划任务可能已被移除，建连或下发之前重新核验。
             if ((seconds > 0 && !await EnsureChannelAgentsAsync(new[] { channel })) || session.StopBeforeCommand)
             {
-                session.SetStatusText(session.StopBeforeCommand ? "已停止" : "通道代理未就绪");
-                MirrorSessionIfActive(session);
-                session.MarkCompletionReported();
-                FinishRunPart();
+                if (!session.StopBeforeCommand) FailureLog.Write("dispatch.agent-preflight-failed", correlation: commandId);
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : "通道代理未就绪", commandId);
                 return;
             }
 
@@ -8332,17 +8550,16 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 if (channel.Id == SettingsChannelId) ConnectSurfaceNow(channel);
                 else ConnectChannelSurfaceCore(channel);
-            });
+            }, commandId);
 
             if (!await WaitForAgentOnlineAsync(session, channel, tag, AgentOnlineTimeoutSeconds))
             {
                 if (session.StopBeforeCommand)
                 {
-                    FinishScopeStartup(session, "已停止");
+                    await FinishStartupOnUiAsync(session, "已停止", commandId);
                     return;
                 }
-                session.SetStatusText($"失败：{AgentOnlineTimeoutSeconds} 秒内代理未连接");
-                MirrorSessionIfActive(session);
+                FailureLog.Write("dispatch.agent-online-timeout", correlation: commandId, code: AgentOnlineTimeoutSeconds);
                 AppendLog($"[通道：{tag}] ✗ 失败：连接通道后 {AgentOnlineTimeoutSeconds} 秒内仍未等到代理上线，本轮不下发任务。");
                 AppendLog($"[通道：{tag}] 排查：① 目标账户是否真的登录了（会话列表里能看到它吗）；"
                     + "② 登录自启任务是否在（任务计划程序里的 YomoriAgent_…）；"
@@ -8355,8 +8572,7 @@ public sealed partial class MainViewModel : ObservableObject
                     _ = PromptLogoffAndReconnectAsync(user);
                 }
 
-                session.MarkCompletionReported();
-                FinishRunPart();
+                await FinishStartupOnUiAsync(session, $"{AgentOnlineTimeoutSeconds} 秒内代理未连接", commandId);
                 return;
             }
 
@@ -8366,15 +8582,17 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (session.StopBeforeCommand)
         {
-            FinishScopeStartup(session, "已停止");
+            await FinishStartupOnUiAsync(session, "已停止", commandId);
             return;
         }
 
         // 代理已确认在线后再核验其真实握手版本：避免冷启动时因尚未连接而被当作“未知”放行，
         // 也避免使用重连前的旧状态缓存。
         if (orderedEnabled.Any(t => !TaskKinds.IsScript(t.TaskKind))
-            && !EnsureAgentSupportsTypedTasks(gateway, session, tag))
+            && !EnsureAgentSupportsTypedTasks(gateway, tag))
         {
+            FailureLog.Write("dispatch.agent-typed-tasks-unsupported", correlation: commandId);
+            await FinishStartupOnUiAsync(session, "代理版本过旧", commandId);
             return;
         }
 
@@ -8385,11 +8603,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("dispatch.clone-task-configuration", ex, commandId);
             AppendLog($"[通道：{tag}] ✗ 任务配置准备失败，未下发指令：{ex.GetType().Name}: {ex.Message}");
-            session.SetStatusText("任务配置准备失败");
-            MirrorSessionIfActive(session);
-            session.MarkCompletionReported();
-            FinishRunPart();
+            await FinishStartupOnUiAsync(session, "任务配置准备失败", commandId);
             return;
         }
 
@@ -8398,12 +8614,10 @@ public sealed partial class MainViewModel : ObservableObject
              !AgentVersionInfo.IsAtLeast(windowGateway.Server.AgentVersion, "3.2.7")))
         {
             const string message = "OK 系列的窗口完成判断需要 Rust 会话代理 3.2.7 或更新版本。请重新部署代理后重新登录目标账户。";
+            FailureLog.Write("dispatch.agent-window-monitor-unsupported", correlation: commandId);
             AppendLog($"[通道：{tag}] {message}");
             _ = DialogHelper.ShowMessageAsync("请更新会话代理", $"通道「{tag}」{message}");
-            session.SetStatusText("代理版本过旧");
-            MirrorSessionIfActive(session);
-            session.MarkCompletionReported();
-            FinishRunPart();
+            await FinishStartupOnUiAsync(session, "代理版本过旧", commandId);
             return;
         }
 
@@ -8432,6 +8646,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         var command = new RdpCommand
         {
+            Id = commandId,
             Tasks = commandTasks,
             ShutdownAfterDone = Config.ShutdownAfterDone,
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
@@ -8451,34 +8666,43 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (!gateway.WriteCommand(command))
             {
+                FailureLog.Write("dispatch.gateway-write-failed", correlation: commandId);
                 AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
                 _ = DialogHelper.ShowMessageAsync("下发失败",
                     $"通道「{tag}」无法把指令送到代理（{gateway.CommandPath}）。\n\n" +
                     "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");
 
                 // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
-                session.MarkCompletionReported();
-                FinishRunPart();
+                await FinishStartupOnUiAsync(session, "指令下发失败", commandId);
                 return;
             }
 
             // 等代理回 ack：被明确拒收（上一轮还没跑完）就不能把界面切到"运行中"。
             if (!await ConfirmCommandAcceptedAsync(gateway, tag, command.Id))
             {
-                session.MarkCompletionReported();
-                FinishRunPart();
+                await FinishStartupOnUiAsync(session, "代理拒收本批指令", commandId);
                 return;
             }
 
             // 复位状态累加器并记下本指令的归属与下发时刻，供轮询校验状态和启动宽限期。
-            gateway.ResetStatus(command.Id);
-            session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot);
-            trackingCommand = true;
+            try { gateway.ResetStatus(command.Id); }
+            catch (Exception error) { FailureLog.Write("dispatch.reset-gateway-status", error, commandId); }
+            await RunOnUiThreadAsync(() =>
+            {
+                if (!_runBatch.IsPending(session)) return;
+                session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot);
+                trackingCommand = true;
+            }, commandId, "track-dispatched-command");
         }
         finally
         {
-            if (!trackingCommand) gateway.EndLogAnalysis(command.Id);
+            if (!trackingCommand)
+            {
+                try { gateway.EndLogAnalysis(command.Id); }
+                catch (Exception error) { FailureLog.Write("dispatch.end-log-analysis", error, commandId); }
+            }
         }
+        if (!trackingCommand) return;
         if (session.StopBeforeCommand)
         {
             session.StopBeforeCommand = false;
@@ -8524,11 +8748,10 @@ public sealed partial class MainViewModel : ObservableObject
             // 内嵌模式：FreeRDP 连接，画面嵌入窗口；会话建立后代理照常接管（桥/心跳零改动）
             if (!TryStartEmbeddedConnect(channel.Id, host, user, channel.DesktopWidth, channel.DesktopHeight, out var embedMessage))
             {
+                FailureLog.Write("dispatch.embedded-connect-failed", correlation: commandId);
                 _ = DialogHelper.ShowMessageAsync("连接失败", embedMessage);
-                session.SetStatusText("连接失败");
+                session.SetStatusText("指令已下发，内嵌画面连接失败");
                 MirrorSessionIfActive(session);
-                session.MarkCompletionReported();
-                FinishRunPart();
                 return;
             }
 
@@ -8539,11 +8762,10 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (!StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero, _mstscaxConnectWidth, _mstscaxConnectHeight, out var mstscaxMessage))
             {
+                FailureLog.Write("dispatch.mstscax-connect-failed", correlation: commandId);
                 _ = DialogHelper.ShowMessageAsync("mstscax 连接失败", mstscaxMessage);
-                session.SetStatusText("连接失败");
+                session.SetStatusText("指令已下发，mstscax 画面连接失败");
                 MirrorSessionIfActive(session);
-                session.MarkCompletionReported();
-                FinishRunPart();
                 return;
             }
             AppendChannelLog(session, GetMstscaxSurface(channel.Id)?.IsLoginComplete == true
@@ -8558,11 +8780,10 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (!started)
             {
+                FailureLog.Write("dispatch.mstsc-connect-failed", correlation: commandId);
                 _ = DialogHelper.ShowMessageAsync("连接失败", connectMessage);
-                session.SetStatusText("连接失败");
+                session.SetStatusText("指令已下发，远程桌面窗口启动失败");
                 MirrorSessionIfActive(session);
-                session.MarkCompletionReported();
-                FinishRunPart();
                 return;
             }
 
@@ -8583,12 +8804,20 @@ public sealed partial class MainViewModel : ObservableObject
             AppendChannelLog(session, "通道已连接、代理已上线（开跑前已确认），本轮直接复用。");
         }
 
-        IsRdpBusy = true;
-        MirrorSessionIfActive(session);
+        if (gateway is not AgentSessionGateway)
+        {
+            if (!_runBatch.IsPending(session) || session.CommandId != commandId) return;
+            IsRdpBusy = true;
+            MirrorSessionIfActive(session);
+            await WaitForChannelReadyAsync(session, isLocal, hasReusableSession, reusableSession);
+        }
 
-        await WaitForChannelReadyAsync(session, isLocal, hasReusableSession, reusableSession);
-
-        RefreshRdpReadiness();
+        await RunOnUiThreadAsync(() =>
+        {
+            if (!_runBatch.IsPending(session) || session.CommandId != commandId) return;
+            if (gateway is AgentSessionGateway) IsRdpBusy = false;
+            RefreshRdpReadiness();
+        }, commandId, "publish-channel-connection-result");
     }
 
     /// <summary>
@@ -8681,7 +8910,8 @@ public sealed partial class MainViewModel : ObservableObject
             user,
             channel.BridgePath,
             timeout,
-            CancellationToken.None));
+            CancellationToken.None,
+            channel.Id));
 
         IsRdpBusy = false;
 
@@ -8754,17 +8984,19 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void StartRdpPolling()
     {
-        _rdpPollTimer?.Stop();
-        _rdpPollTimer = _dispatcher.CreateTimer();
-        _rdpPollTimer.Interval = TimeSpan.FromSeconds(1);
-        _rdpPollTimer.Tick += (_, _) => PollRdpStatus();
-        _rdpPollTimer.Start();
+        if (_rdpPollTimer is not null) return;
+        var timer = _dispatcher.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(1);
+        timer.Tick += (sender, _) => { if (ReferenceEquals(_rdpPollTimer, sender)) PollRdpStatus(); };
+        timer.Start();
+        _rdpPollTimer = timer;
     }
 
     private void StopRdpPolling()
     {
-        _rdpPollTimer?.Stop();
+        var timer = _rdpPollTimer;
         _rdpPollTimer = null;
+        timer?.Stop();
     }
 
     /// <summary>
@@ -8786,72 +9018,84 @@ public sealed partial class MainViewModel : ObservableObject
         {
             foreach (var session in _sessions.ToList())
             {
-                if (!session.IsRemote || !session.HasCommand) continue;
-                var commandId = session.CommandId!;
-                ServiceStopRequest(session, DateTimeOffset.Now);
-                var offset = session.LiveLogByteOffset;
-                // TCP 下代理不再写归档文件：收到 log 帧后由主控按通道落盘（协议 3.11）。
-                var channel = RdpChannelPaths.Slug(session.Channel?.User);
-                var snapshot = await Task.Run(() =>
+                if (!session.IsRemote || session.CommandId is not { } commandId) continue;
+                try { await PollChannelAsync(session, commandId); }
+                catch (Exception error)
                 {
-                    var ok = session.Gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
-                    var status = session.Gateway.TryReadStatus();
-                    if (status?.CommandId == commandId && (status.Phase is "done" or "stopped" or "error" ||
-                        status.Events.Any(e => e.Kind == RdpEventKinds.Finished)))
-                    {
-                        // The agent flushes before Finished. Drain the remaining bounded backlog.
-                        for (var i = 0; i < 64; i++)
-                        {
-                            var before = offset;
-                            if (!session.Gateway.TryReadLiveLogs(commandId, ref offset, out var batch)) break;
-                            ok = true;
-                            logs.AddRange(batch);
-                            if (logs.Count > RdpChannelSession.MaxExternalLogLines)
-                                logs.RemoveRange(0, logs.Count - RdpChannelSession.MaxExternalLogLines);
-                            if (offset == before) break;
-                        }
-                    }
-                    foreach (var log in logs)
-                    {
-                        var level = (log.Level ?? string.Empty).Trim().ToLowerInvariant() switch
-                        {
-                            "trc" or "trace" => ExternalLogLevel.Trace,
-                            "dbg" or "debug" => ExternalLogLevel.Debug,
-                            "wrn" or "warn" => ExternalLogLevel.Warn,
-                            "err" or "error" => ExternalLogLevel.Error,
-                            _ => ExternalLogLevel.Unknown,
-                        };
-                        if (!ExternalLogFilter.ShouldArchive(level)) continue;
-                        var text = log.ArchiveMessage ?? log.Message ?? string.Empty;
-                        if (text.Length == 0 && log.AnalysisErrors.Count == 0) continue;
-                        var time = TaskLogFindings.LogTime(DateTime.Now,
-                            log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
-                        var archivePath = ExternalLogStore.TodayFilePath(channel, time);
-                        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == log.AnalysisModelIdentity;
-                        var findings = modelErrors ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
-                            log.RawCaptureId ?? string.Empty, commandId)
-                            : Array.Empty<TaskLogFindings.Finding>();
-                        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}",
-                            modelErrors && log.AnalysisComplete, findings, log.AnalysisModelIdentity);
-                    }
-
-                    return (Status: status, Logs: logs, Ok: ok);
-                });
-                await RunOnUiThreadAsync(() =>
-                {
-                    if (!_sessions.Contains(session) || session.CommandId != commandId) return;
-                    if (snapshot.Ok) session.ApplyLiveLogs(commandId, offset, snapshot.Logs);
-                    if (snapshot.Status is not null)
-                    {
-                        var tick = session.Tick(snapshot.Status, DateTimeOffset.Now, RdpSettings.ConnectTimeoutSeconds);
-                        ApplyChannelTick(session, tick);
-                    }
-                });
+                    FailureLog.Write("dispatch.apply-channel-poll", error, commandId);
+                }
             }
             await RunOnUiThreadAsync(() => { if (_activeSession is not null) MirrorActiveSession(); });
         }
-        catch (Exception ex) { AppendLog($"读取通道状态失败：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            FailureLog.Write("dispatch.poll-status", ex);
+        }
         finally { _rdpPollBusy = false; }
+    }
+
+    private async Task PollChannelAsync(RdpChannelSession session, string commandId)
+    {
+        try { ServiceStopRequest(session, DateTimeOffset.Now); }
+        catch (Exception error) { FailureLog.Write("dispatch.resend-stop", error, commandId); }
+
+        var offset = session.LiveLogByteOffset;
+        var channel = RdpChannelPaths.Slug(session.Channel?.User);
+        var snapshot = await Task.Run(() =>
+        {
+            var result = session.ReadPollSnapshot(commandId, offset,
+                (operation, error) => FailureLog.Write(operation, error, commandId));
+            // TCP 代理由主控按通道归档日志。单条归档失败不应拦住状态帧和接下来的日志。
+            foreach (var log in result.Logs)
+            {
+                try { ArchiveChannelLog(channel, commandId, log); }
+                catch (Exception error) { FailureLog.Write("dispatch.archive-live-log", error, commandId); }
+            }
+            return result;
+        });
+        await RunOnUiThreadAsync(() =>
+        {
+            if (!_sessions.Contains(session) || session.CommandId != commandId) return;
+            if (snapshot.LogsRead)
+            {
+                try { session.ApplyLiveLogs(commandId, snapshot.Offset, snapshot.Logs); }
+                catch (Exception error) { FailureLog.Write("dispatch.apply-live-logs", error, commandId); }
+            }
+            var now = DateTimeOffset.Now;
+            var timeout = RdpSettings.ConnectTimeoutSeconds;
+            if (session.ObserveStatusGap(snapshot.Status, now, timeout) is { } observation)
+                FailureLog.Write(observation.Operation, correlation: commandId, elapsedMs: observation.ElapsedMs,
+                    level: observation.Recovered ? FailureLog.Level.Info : FailureLog.Level.Warning);
+            if (snapshot.Status is { } status)
+            {
+                var tick = session.Tick(status, now, timeout);
+                try { ApplyChannelTick(session, tick); }
+                finally { if (tick.CompletionSignaled) ReportSessionCompletion(session, tick); }
+            }
+        });
+    }
+
+    private static void ArchiveChannelLog(string channel, string commandId, RdpLiveLog log)
+    {
+        var level = (log.Level ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "trc" or "trace" => ExternalLogLevel.Trace,
+            "dbg" or "debug" => ExternalLogLevel.Debug,
+            "wrn" or "warn" => ExternalLogLevel.Warn,
+            "err" or "error" => ExternalLogLevel.Error,
+            _ => ExternalLogLevel.Unknown,
+        };
+        if (!ExternalLogFilter.ShouldArchive(level)) return;
+        var text = log.ArchiveMessage ?? log.Message ?? string.Empty;
+        if (text.Length == 0 && log.AnalysisErrors.Count == 0) return;
+        var time = TaskLogFindings.LogTime(DateTime.Now,
+            log.AnalysisErrors.FirstOrDefault()?.SourceTime is { Length: > 0 } errorTime ? errorTime : log.Time);
+        var archivePath = ExternalLogStore.TodayFilePath(channel, time);
+        var modelErrors = TaskLogModel.ErrorsEnabled && TaskLogModel.Identity == log.AnalysisModelIdentity;
+        var findings = modelErrors ? TaskLogFindings.FromAnalysis(log.AnalysisErrors, time, log.TaskName,
+            log.RawCaptureId ?? string.Empty, commandId) : Array.Empty<TaskLogFindings.Finding>();
+        TaskLogFindings.Append(archivePath, $"[{time:HH:mm:ss}] [{log.TaskName}] {text}",
+            modelErrors && log.AnalysisComplete, findings, log.AnalysisModelIdentity);
     }
 
     /// <summary>
@@ -8867,6 +9111,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 不弹通知 —— 日志是高频流，一条一弹等于刷屏；通知只留给任务完成这类里程碑。
     /// </summary>
     private readonly ConcurrentQueue<(RdpChannelSession Session, TaskExternalLogLine Item)> _localLiveLogs = new();
+    private readonly FailureLog.RepeatedStatus _localLiveLogOverflow = new("ui.local-live-log-overflow");
     private int _localLiveLogPostPending;
 
     /// <summary>本地执行路径下累计被省略的 TRACE/DEBUG 行数（见 <see cref="ExternalLogFilter.ShouldArchive"/>）。</summary>
@@ -8906,25 +9151,49 @@ public sealed partial class MainViewModel : ObservableObject
         if (item.Line.PanelText.Length == 0) return;
         _localLiveLogs.Enqueue((session, item));
         // The display queue is bounded independently from the archive.
-        while (_localLiveLogs.Count > 4000) _localLiveLogs.TryDequeue(out _);
-        if (Interlocked.Exchange(ref _localLiveLogPostPending, 1) == 0)
-            Post(DrainLocalLiveLogs);
+        while (_localLiveLogs.Count > 4000 && _localLiveLogs.TryDequeue(out var omitted))
+            _localLiveLogOverflow.Observe(4000, omitted.Item.RunId);
+        ScheduleLocalLiveLogDrain(item.RunId);
+    }
+
+    private void ScheduleLocalLiveLogDrain(string? correlation, bool defer = false)
+    {
+        if (Interlocked.CompareExchange(ref _localLiveLogPostPending, 1, 0) != 0) return;
+        var posted = false;
+        try
+        {
+            posted = _uiDispatch.Post(DrainLocalLiveLogs, "drain-local-live-logs", correlation, alwaysEnqueue: defer);
+        }
+        finally
+        {
+            if (!posted) Volatile.Write(ref _localLiveLogPostPending, 0);
+        }
     }
 
     private void DrainLocalLiveLogs()
     {
-        for (var i = 0; i < 500 && _localLiveLogs.TryDequeue(out var entry); i++)
+        try
         {
-            var line = entry.Item.Line;
-            // 深度适配行自带 ✗ / ⚠ 符号，再套一层 [警告] 就重复了（与远程通道同一口径）。
-            var text = line.PanelCompact ? line.PanelText : ExternalLogText(line.PanelText, line.Level);
-            entry.Session.AddExternalLogLine(text, line.Level == ExternalLogLevel.Error,
-                line.Level.ToString().ToLowerInvariant(), entry.Item.TaskName,
-                line.PanelCompact, line.PanelKind.ToString(), line.SourceTime);
+            for (var i = 0; i < 500 && _localLiveLogs.TryDequeue(out var entry); i++)
+            {
+                try
+                {
+                    var line = entry.Item.Line;
+                    // 深度适配行自带 ✗ / ⚠ 符号，紧凑行直接显示。
+                    var text = line.PanelCompact ? line.PanelText : ExternalLogText(line.PanelText, line.Level);
+                    entry.Session.AddExternalLogLine(text, line.Level == ExternalLogLevel.Error,
+                        line.Level.ToString().ToLowerInvariant(), entry.Item.TaskName,
+                        line.PanelCompact, line.PanelKind.ToString(), line.SourceTime);
+                }
+                catch (Exception error) { FailureLog.Write("ui.display-local-live-log", error, entry.Item.RunId); }
+            }
         }
-        Interlocked.Exchange(ref _localLiveLogPostPending, 0);
-        if (!_localLiveLogs.IsEmpty && Interlocked.Exchange(ref _localLiveLogPostPending, 1) == 0)
-            _dispatcher.TryEnqueue(DrainLocalLiveLogs);
+        finally
+        {
+            Volatile.Write(ref _localLiveLogPostPending, 0);
+            if (_localLiveLogs.TryPeek(out var next)) ScheduleLocalLiveLogDrain(next.Item.RunId, defer: true);
+            else _localLiveLogOverflow.Observe(0);
+        }
     }
 
     /// <summary>给日志文本加级别前缀（错误 / 警告），其余原样。</summary>
@@ -8963,7 +9232,8 @@ public sealed partial class MainViewModel : ObservableObject
         // ② 事件
         foreach (var ev in tick.NewEvents)
         {
-            AppendLog($"[通道：{tag}] {ev.Time} {ev.Headline}");
+            try { AppendLog($"[通道：{tag}] {ev.Time} {ev.Headline}"); }
+            catch (Exception error) { FailureLog.Write("dispatch.log-task-event", error, session.CommandId); }
 
             // 通知只在这里（主控端）发：目标会话里弹的 Toast 在主控端桌面上看不到，
             // 所以代理侧已经完全不发通知了，全部由主控端轮询到事件后补发。
@@ -8973,26 +9243,32 @@ public sealed partial class MainViewModel : ObservableObject
             // 这些都与焦点无关，按焦点拦截只会把「切到别的窗口」这种正常场景一起吞掉。
             if (ev.Kind == RdpEventKinds.TaskDone && RdpSettings.NotifyOnTaskDone)
             {
-                var title = NotificationService.TaskDoneTitle(ev.Index, ev.Total, ev.IsAbnormal);
-                var body = NotificationService.TaskDoneBody(ev.TaskName, ev.ElapsedSeconds);
-
-                // 投递失败 = 通知注册本身就是坏的（见 NotificationService），只提醒一次。
-                if (!NotificationService.Show(title, body))
+                try
                 {
-                    WarnNotificationOnce();
+                    var title = NotificationService.TaskDoneTitle(ev.Index, ev.Total, ev.IsAbnormal);
+                    var body = NotificationService.TaskDoneBody(ev.TaskName, ev.ElapsedSeconds);
+                    if (!NotificationService.Show(title, body, session.CommandId, ev.Index))
+                    {
+                        FailureLog.Write("dispatch.task-notification-rejected", correlation: session.CommandId, code: ev.Index);
+                        WarnNotificationOnce();
+                    }
                 }
+                catch (Exception error) { FailureLog.Write("dispatch.task-notification", error, session.CommandId, code: ev.Index); }
             }
         }
 
         // 心跳恢复要补一条日志（否则日志会永远停在"断开连接"，用户翻日志只看到误报）
         if (tick.HeartbeatRecovered)
         {
+            FailureLog.Write("dispatch.heartbeat-recovered", correlation: session.CommandId, level: FailureLog.Level.Info);
             AppendLog($"[通道：{tag}] ✓ 会话代理心跳已恢复，任务继续运行。");
         }
 
         // ③ 失联：只报一次，避免每秒刷屏
         if (tick.JustWentStale)
         {
+            FailureLog.Write("dispatch.heartbeat-stale", correlation: session.CommandId, code: RdpHeartbeat.TimeoutSeconds,
+                level: FailureLog.Level.Warning);
             var summary =
                 $"任务「{session.TaskDisplay}」停在 {session.Progress} / {session.Total}（已运行 {session.ElapsedText}）";
 
@@ -9004,16 +9280,13 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (RdpSettings.NotifyOnChannelDone)
             {
-                NotificationService.ShowSummary($"Yomori：通道「{tag}」代理失联", $"最后状态：{summary}");
+                if (!NotificationService.ShowSummary($"Yomori：通道「{tag}」代理失联", $"最后状态：{summary}", session.CommandId))
+                    WarnNotificationOnce();
             }
         }
 
-        // ④ 完成（幂等：一轮指令只收尾一次，事件通道与终态相位可能同时命中）
-        if (tick.CompletionSignaled)
-        {
-            ReportSessionCompletion(session, tick);
-            return;
-        }
+        // ④ 完成由调用方结算，确保活动日志或通知失败也不会丢掉终态。
+        if (tick.CompletionSignaled) return;
 
         // ⑤ 停止请求的回执：代理把相位切成 stopping，或回了"收到停止请求"的日志事件。
         //    拿到回执就不再重发，界面文案也跟着切成"正在收尾"。
@@ -9069,6 +9342,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (!session.WriteStop(session.StopEmergency, out var error))
         {
+            FailureLog.Write("dispatch.resend-stop-write-failed", correlation: session.CommandId, code: session.StopSendCount);
             AppendChannelLog(session, $"⚠ 重发停止请求失败：{error}");
             return;
         }
@@ -9079,6 +9353,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (session.StopGiveUp)
         {
+            FailureLog.Write("dispatch.stop-ack-missing", correlation: session.CommandId, code: times);
             AppendLog($"[通道：{tag}] ⚠ 已下发 {times} 次停止请求，目标会话的代理始终没有回执。");
             AppendLog($"[通道：{tag}] 大概率是目标会话里跑的还是旧版本代理（不认识 stop.json）。");
             AppendLog($"[通道：{tag}] 请在设置页重新「部署会话代理」，然后注销目标账户再重新连接一次。");
@@ -9099,12 +9374,27 @@ public sealed partial class MainViewModel : ObservableObject
     /// <param name="tick">完成那一刻的轮询结果（用于取结束文案与异常标记）。</param>
     private void ReportSessionCompletion(RdpChannelSession session, RdpChannelTick tick)
     {
-        if (session.CompletionReported)
-        {
-            return;
-        }
+        if (!_runBatch.IsPending(session)) return;
 
-        session.MarkCompletionReported();
+        var commandId = session.CommandId ?? _runBatch.Id;
+        var stopped = session.StopRequested || tick.Status?.Phase == "stopped";
+        var abnormal = tick.Abnormal && !stopped;
+        var result = new RunPartResult(session.DisplayName, true, abnormal, "代理已报告结束，生成通道汇总时失败", null, stopped);
+        try
+        {
+            if (abnormal) FailureLog.Write("dispatch.agent-reported-abnormal", correlation: commandId);
+            result = BuildSessionCompletion(session, tick, stopped, abnormal);
+        }
+        catch (Exception error) { FailureLog.Write("dispatch.compose-channel-completion", error, commandId); }
+        FinishRunPart(session, result, commandId, () =>
+        {
+            session.UpdateLocal(phase: stopped ? "stopped" : abnormal ? "error" : "done", statusText: result.Summary);
+            PublishSessionCompletion(session, result.Summary, commandId);
+        });
+    }
+
+    private static RunPartResult BuildSessionCompletion(RdpChannelSession session, RdpChannelTick tick, bool stopped, bool abnormal)
+    {
 
         var status = tick.Status;
         var tag = session.DisplayName;
@@ -9118,17 +9408,9 @@ public sealed partial class MainViewModel : ObservableObject
             summary = string.IsNullOrWhiteSpace(status?.StatusText) ? "全部任务结束" : status!.StatusText;
         }
 
-        // 收尾方式由本通道的收尾任务决定（收尾行恒在末位，一条通道只有一条）。
-        // 与代理侧同一个纯函数，两边不会各说一套。
-        var finishMode = TaskTypeResolver.ResolveSessionFinish(
-            TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(t => t.Enabled));
-
         // 「手动停止」不是异常：代理对停止请求同样以 abnormal 收尾
         // （旧副本更是直接把停止写成「已完成（有异常）」）。
         // 主控端自己下发过停止请求，就按"停止"记 —— 与本地执行组的判定保持一致。
-        var stopped = session.StopRequested;
-        var abnormal = tick.Abnormal && !stopped;
-
         if (stopped)
         {
             summary = "已手动停止（本轮未跑完）";
@@ -9137,29 +9419,26 @@ public sealed partial class MainViewModel : ObservableObject
         // 异常时把"哪个任务、为什么"一并收回：状态栏与运行日志都要能说出来
         var reasons = abnormal ? CollectSessionAbnormalReasons(session, status) : null;
 
-        // 只登记这块**自己的**结果，暂不定终态 ——
-        // 还有别的块在跑时看板娘必须继续"工作"，终态由 FinalizeRunSummary 取最差统一决定。
-        _runParts.Add(new RunPartResult($"通道「{tag}」", true, abnormal, summary, reasons, stopped));
+        return new RunPartResult($"通道「{tag}」", true, abnormal, summary, reasons, stopped);
+    }
 
-        if (RdpSettings.NotifyOnChannelDone)
+    private void PublishSessionCompletion(RdpChannelSession session, string summary, string commandId)
+    {
+        RunCompletionStep("dispatch.channel-completion-notification", commandId, () =>
         {
-            var title = $"Yomori：通道「{tag}」任务结束";
-
-            // 直接投递，不看窗口焦点（理由同 ApplyChannelTick 里的任务完成通知）。
-            // 投递失败 = 通知注册坏了（桌面横幅不会出现），这时只能退到应用内提示。
-            if (!NotificationService.ShowSummary(title, summary))
+            if (RdpSettings.NotifyOnChannelDone && !NotificationService.ShowSummary($"Yomori：通道「{session.DisplayName}」任务结束", summary, commandId))
             {
+                FailureLog.Write("dispatch.channel-completion-notification-rejected", correlation: commandId);
                 WarnNotificationOnce();
             }
-        }
+        });
 
-        AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。");
-
-        // 收尾要注销 / 断开会话时，这路画面已经"没内容可看"了：
-        // 不等原生的断开回调（它可能永远不来），按收尾方式主动收口。
-        ScheduleSurfaceReleaseAfterFinish(session, finishMode);
-
-        FinishRunPart();
+        var finishMode = SessionFinishModes.Keep;
+        RunCompletionStep("dispatch.resolve-session-finish", commandId, () => finishMode = TaskTypeResolver.ResolveSessionFinish(
+            TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(t => t.Enabled)));
+        RunCompletionStep("dispatch.log-channel-completion", commandId, () =>
+            AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。"));
+        RunCompletionStep("dispatch.release-finished-surface", commandId, () => ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId));
     }
 
     /// <summary>
@@ -9225,7 +9504,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void FinishChannel(RdpChannelSession session)
     {
-        if (!ReferenceEquals(_activeSession, session) || _pendingRuns <= 0)
+        if (!ReferenceEquals(_activeSession, session) || _runBatch.PendingCount <= 0)
         {
             return;
         }
@@ -9242,62 +9521,65 @@ public sealed partial class MainViewModel : ObservableObject
     /// 本轮执行的一块（本地执行算一块，每条远程通道各算一块）跑完。
     /// 归零才停轮询、刷终态、放行自动退出 —— 多通道并行时"一部分结束"不等于"整轮结束"。
     /// </summary>
-    private void FinishRunPart()
+    private void FinishRunPart(RdpChannelSession session, RunPartResult result, string correlation, Action? publish = null)
     {
-        _pendingRuns = Math.Max(0, _pendingRuns - 1);
+        var batch = _runBatch;
+        if (!batch.TryComplete(session, result)) return;
+        _runStoppedOrError |= result.Abnormal || result.Stopped;
+        FailureLog.Write(result.Stopped ? "run.part-stopped" : result.Abnormal ? "run.part-failed" : "run.part-completed",
+            correlation: correlation, level: result.Abnormal ? FailureLog.Level.Error : FailureLog.Level.Info,
+            observations: batch.PendingCount);
+        if (publish is not null) RunCompletionStep("run.publish-part-result", correlation, publish);
+        if (!ReferenceEquals(batch, _runBatch)) return;
 
-        RaisePanelChanged();
-        if (_sessions.Count > 0 && _pendingRuns > 0)
+        if (batch.PendingCount > 0)
         {
-            // 还有通道/本地任务在跑：只把已结束的那条切走，别停轮询
-            var finished = _sessions.FirstOrDefault(s => s.IsRemote && !s.HasCommand && s.CompletionReported);
-            if (finished is not null)
-            {
-                FinishChannel(finished);
-            }
-
+            RunCompletionStep("run.publish-part-panel", correlation, RaisePanelChanged);
+            if (session.IsRemote) RunCompletionStep("run.select-next-channel", correlation, () => FinishChannel(session));
             return;
         }
+        if (!batch.TryFinalize()) return;
 
-        StopRdpPolling();
-        IsRdpBusy = false;
-        IsRunning = false;
         _runEndedAt = DateTimeOffset.Now;
-        RefreshStats();
-        RefreshRdpReadiness();
-
-        // 整轮结束：清掉活跃指针（菜单项与事件列表留给用户看，见计划书 D3）
-        RaiseRunFinished();
-
-        // 定终态 + 出汇总（看板娘取最差、一条汇总通知、逐块汇总日志）
-        FinalizeRunSummary();
-
-        RaisePanelChanged();
-
-        if (Config.AutoExitAfterDone && !_runStoppedOrError)
+        var mayExit = Config.AutoExitAfterDone && !_runStoppedOrError;
+        RunCompletionStep("run.stop-polling", batch.Id, StopRdpPolling);
+        RunCompletionStep("run.finalize-summary", batch.Id, () => FinalizeRunSummary(batch));
+        RunCompletionStep("run.clear-rdp-busy", batch.Id, () => IsRdpBusy = false);
+        RunCompletionStep("run.clear-running", batch.Id, () => IsRunning = false);
+        if (!ReferenceEquals(batch, _runBatch)) return;
+        RunCompletionStep("run.refresh-stats", batch.Id, () => RefreshStats(batch.Id));
+        RunCompletionStep("run.refresh-readiness", batch.Id, RefreshRdpReadiness);
+        RunCompletionStep("run.publish-remote-session", batch.Id, () => OnPropertyChanged(nameof(HasRemoteSession)));
+        RunCompletionStep("run.publish-finished-panel", batch.Id, RaisePanelChanged);
+        if (mayExit && ReferenceEquals(batch, _runBatch))
         {
-            AppendLog("已启用任务完成后自动退出程序，程序即将退出。");
-            var timer = _dispatcher.CreateTimer();
-            timer.Interval = TimeSpan.FromMilliseconds(1500);
-            timer.Tick += (_, _) =>
+            RunCompletionStep("run.log-auto-exit", batch.Id, () => AppendLog("已启用任务完成后自动退出程序，程序即将退出。"));
+            RunCompletionStep("run.schedule-auto-exit", batch.Id, () =>
             {
-                timer.Stop();
-                if (IsRunning) return;
-
-                // 必须走 RequestExit 而不是 Close()：装了关闭拦截之后，Close() 会被
-                // "关闭Yomori？"弹窗拦住 —— 开了自动退出的用户每次都会看到一个莫名其妙的确认框，
-                // 而且窗口若收在状态栏里，那个弹窗压根看不见，程序就永远退不掉了。
-                App.MainWindow?.RequestExit();
-            };
-            timer.Start();
+                var timer = _dispatcher.CreateTimer();
+                timer.IsRepeating = false;
+                timer.Interval = TimeSpan.FromMilliseconds(1500);
+                timer.Tick += (_, _) =>
+                {
+                    if (!ReferenceEquals(_runExitTimer, timer)) return;
+                    _runExitTimer = null;
+                    if (!ReferenceEquals(batch, _runBatch) || IsRunning) return;
+                    RunCompletionStep("run.auto-exit", batch.Id, () => App.MainWindow?.RequestExit());
+                };
+                timer.Start();
+                _runExitTimer = timer;
+            });
         }
     }
 
-    /// <summary>整轮执行结束（本地 + 全部通道）时通知界面刷新。</summary>
-    private void RaiseRunFinished()
+    private static bool RunCompletionStep(string operation, string correlation, Action action)
     {
-        OnPropertyChanged(nameof(HasRemoteSession));
-        RefreshRdpReadiness();
+        try { action(); return true; }
+        catch (Exception error)
+        {
+            FailureLog.Write(operation, error, correlation);
+            return false;
+        }
     }
 
     /// <summary>
@@ -9307,7 +9589,6 @@ public sealed partial class MainViewModel : ObservableObject
     private void ResetRunSummaryState()
     {
         _runTaskErrorCount = 0;
-        _runParts.Clear();
         _localAbnormalReasons.Clear();
         _lastRunAbnormalReasons.Clear();
         _lastRunAbnormal = false;
@@ -9319,15 +9600,14 @@ public sealed partial class MainViewModel : ObservableObject
     ///
     /// 为什么不在各块收尾时直接定：多通道并行时各块完成时间不同，
     /// A 跑完就落终态会让用户以为整轮结束（而 B 其实还在跑）。
-    /// 所以各块只往 <see cref="_runParts"/> 里登记结果，真正的终态在这里一次性决定。
+    /// 执行组登记结果后，由整轮汇总结算最终状态。
     ///
     /// 单块（只有本地、或只有一条通道）时不发汇总通知 —— 它和按块的收尾反馈完全重复；
     /// 但**异常原因明细照写日志**：那正是用户缺的信息，越少块越不该省。
     /// </summary>
-    private void FinalizeRunSummary()
+    private void FinalizeRunSummary(RunBatch batch)
     {
-        var parts = _runParts.ToList();
-        _runParts.Clear();
+        var parts = batch.Results;
 
         if (parts.Count == 0)
         {
@@ -9349,27 +9629,27 @@ public sealed partial class MainViewModel : ObservableObject
             _lastRunAbnormalReasons.AddRange(RunSummary.ComposeReasons(parts));
             foreach (var line in _lastRunAbnormalReasons)
             {
-                AppendLog("[异常] " + line);
+                RunCompletionStep("run.log-abnormal-reason", batch.Id, () => AppendLog("[异常] " + line));
             }
         }
 
         if (parts.Count > 1)
         {
-            AppendLog($"[汇总] {RunSummary.ComposeHeadline(parts)}");
+            var body = RunSummary.ComposeHeadline(parts);
+            RunCompletionStep("run.log-summary", batch.Id, () => AppendLog($"[汇总] {body}"));
             foreach (var line in RunSummary.ComposeLines(parts))
             {
-                AppendLog("[汇总] " + line);
+                RunCompletionStep("run.log-part-summary", batch.Id, () => AppendLog("[汇总] " + line));
             }
 
             if (RdpSettings.NotifyOnAllDone)
             {
-                var body = RunSummary.ComposeHeadline(parts);
-
-                // 直接投递，不看窗口焦点（理由同上）。
-                if (!NotificationService.ShowSummary(RunSummary.Title, body))
+                RunCompletionStep("run.summary-notification", batch.Id, () =>
                 {
+                    if (NotificationService.ShowSummary(RunSummary.Title, body, batch.Id)) return;
+                    FailureLog.Write("run.summary-notification-rejected", correlation: batch.Id);
                     WarnNotificationOnce();
-                }
+                });
             }
         }
 
@@ -9388,13 +9668,14 @@ public sealed partial class MainViewModel : ObservableObject
         _notificationWarned = true;
         var reason = NotificationService.LastError;
         AppendLog(reason.Length > 0
-            ? $"⚠ 系统通知不可用，完成通知只会显示为应用内气泡（原因：{reason}）。"
-            : "⚠ 系统通知不可用（未注册成功），完成通知只会显示为应用内气泡。");
+            ? $"⚠ 系统通知提交未确认（{reason}）。完成结果可在应用状态和运行日志中查看。"
+            : "⚠ 系统通知提交未确认。完成结果可在应用状态和运行日志中查看，投递原因见诊断日志。");
     }
 
     /// <summary>本地执行时每完成一个任务也发通知（由设置开关控制）。</summary>
     private void OnRunnerTaskCompleted(object? sender, TaskCompletedInfo info) => Post(() =>
     {
+        if (!ReferenceEquals(_runner, sender)) return;
         AppendLog($"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
 
         // 异常任务的结束原因就地留一份：本地组收尾时并进整轮汇总，
@@ -9405,11 +9686,12 @@ public sealed partial class MainViewModel : ObservableObject
                 $"任务「{info.Name}」{(string.IsNullOrWhiteSpace(info.Status) ? "异常结束" : info.Status.Trim())}");
         }
 
-        if (RdpSettings.NotifyLocalTaskDone)
+        if (RdpSettings.NotifyLocalTaskDone &&
+            !NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal, _runBatch.Id))
         {
-            NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal);
+            FailureLog.Write("run.local-task-notification-rejected", correlation: _runBatch.Id, code: info.Index);
         }
-    });
+    }, _runBatch.Id);
 
     /// <summary>记一条本地异常原因（去重、有上限）。并发组下可能从工作线程回调，但外部已 <c>Post</c> 到 UI 线程。</summary>
     private void AddLocalAbnormalReason(string reason)

@@ -17,6 +17,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Yomori.Services;
 
 namespace Yomori.Watchdog;
 
@@ -24,10 +25,10 @@ public static class Program
 {
     // ---------------- P/Invoke：找主控端窗口 ----------------
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     [DllImport("user32.dll")]
@@ -36,7 +37,7 @@ public static class Program
     private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
 
     /// <summary>脱离控制台。常驻模式下调用，避免开机自启时弹出黑窗。</summary>
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FreeConsole();
 
     // ---------------- P/Invoke：抓崩溃转储 ----------------
@@ -115,28 +116,12 @@ public static class Program
     /// <summary>本看门狗自己的日志文件名。</summary>
     private const string WatchdogLogName = "watchdog.log";
 
-    /// <summary>
-    /// 日志文件大小上限（5 MB）。超过就截断保留末尾部分。
-    /// 看门狗是常驻进程（开机至关机），不加上限的话会一直长；
-    /// 而且真正有用的总是最近那几次卡死记录。
-    /// </summary>
-    private const long MaxLogBytes = 5 * 1024 * 1024;
-
-    private static readonly object Gate = new();
-
-    private static StreamWriter? _log;
-
-    /// <summary>当前日志文件路径；与 _log 配套，用于检测目标变化时重开。</summary>
-    private static string? _logPath;
-
     /// <summary>当前被监视的 PID（日志与 dump 目录要按它定位）。</summary>
     private static int? _currentPid;
 
-    private static int _consecutiveFailures;
-    private static bool _reported;
-    private static DateTime _hangStartedAt;
-    private static DateTime _lastReportAt;
-    private static DateTime _lastDumpAt = DateTime.MinValue;
+    private static IntPtr _currentWindow;
+    private static readonly HangObservation Observation = new(FailuresBeforeReport, RereportInterval);
+    private static long? _lastDumpAt;
     private static bool _dumpTaken;
 
     /// <summary>常驻模式是否已脱离控制台（只做一次）。</summary>
@@ -144,27 +129,45 @@ public static class Program
 
     public static int Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-
-        var once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
-        var forcedPid = ReadIntArg(args, "--pid");
+        var stage = "watchdog.initialize";
 
         try
         {
+            FailureLog.Configure(DataDir);
+            Console.OutputEncoding = Encoding.UTF8;
             if (args is ["--own-window", var pidText, var startText, var hwndText, var token, var packetText])
             {
                 if (!int.TryParse(pidText, out var pid) || pid <= 0 || !long.TryParse(startText, out var start)
                     || !long.TryParse(hwndText, out var hwnd) || hwnd == 0 || !Guid.TryParseExact(token, "N", out _)
-                    || !long.TryParse(packetText, out var packet) || packet <= 0) return 2;
+                    || !long.TryParse(packetText, out var packet) || packet <= 0)
+                {
+                    FailureLog.Write("watchdog.invalid-owner-arguments", code: pid > 0 ? pid : null);
+                    return 2;
+                }
+                _currentPid = pid;
+                stage = "watchdog.open-owner-process";
                 using var parent = Process.GetProcessById(pid);
                 var window = new IntPtr(hwnd);
-                GetWindowThreadProcessId(window, out var owner);
+                stage = "watchdog.verify-owner";
+                var windowThread = GetWindowThreadProcessId(window, out var owner);
+                if (windowThread == 0)
+                {
+                    FailureLog.Write("watchdog.owner-window-unavailable", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()), code: pid);
+                    return 2;
+                }
                 if (owner != pid || parent.StartTime.ToUniversalTime().ToFileTimeUtc() != start
-                    || !parent.ProcessName.Equals(TargetProcessName, StringComparison.OrdinalIgnoreCase)) return 2;
+                    || !parent.ProcessName.Equals(TargetProcessName, StringComparison.OrdinalIgnoreCase))
+                {
+                    FailureLog.Write("watchdog.owner-identity-mismatch", code: pid);
+                    return 2;
+                }
                 // Hold the original process handle for the entire watch, even if the numeric PID is reused.
                 _ = parent.Handle;
+                stage = "watchdog.open-stop-signal";
                 using var stop = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.stop");
+                stage = "watchdog.open-dump-request";
                 using var request = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.request");
+                stage = "watchdog.open-dump-completion";
                 using var done = EventWaitHandle.OpenExisting($@"Local\Yomori.Dump.{token}.done");
                 _parent = parent;
                 _parentWindow = window;
@@ -172,28 +175,41 @@ public static class Program
                 _crashDone = done;
                 _signals = [stop, request];
                 _allowDump = true;
+                stage = "watchdog.publish-ready";
                 Console.WriteLine("ready");
                 Console.Out.Flush();
+                FailureLog.Write("watchdog.owner-ready", code: pid, level: FailureLog.Level.Info);
+                stage = "watchdog.run";
                 return RunLoop(pid);
             }
+            if (args.Contains("--own-window", StringComparer.OrdinalIgnoreCase))
+            {
+                FailureLog.Write("watchdog.invalid-owner-arguments");
+                return 2;
+            }
+            stage = "watchdog.run";
             if (args is ["--dump-self-test"]) return DumpSelfTest();
             if (args is ["--dump-self-test-child"]) { Console.WriteLine("ready"); Console.ReadLine(); return 0; }
+            var once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
+            var forcedPid = ReadIntArg(args, "--pid");
+            if (args.Contains("--pid", StringComparer.OrdinalIgnoreCase) && forcedPid is not > 0)
+            {
+                FailureLog.Write("watchdog.invalid-target-pid", code: forcedPid);
+                return 2;
+            }
             return once ? RunOnce(forcedPid) : RunLoop(forcedPid);
         }
         catch (Exception ex)
         {
             // 看门狗自己绝不能无声无息地死掉
-            Console.Error.WriteLine("看门狗异常退出：" + ex);
+            FailureLog.Write(stage, ex, code: _currentPid);
+            try { Console.Error.WriteLine("看门狗异常退出：" + ex); }
+            catch (Exception error) { FailureLog.Write("watchdog.write-error-console", error, code: _currentPid); }
             return 1;
         }
         finally
         {
-            lock (Gate)
-            {
-                _log?.Dispose();
-                _log = null;
-                _logPath = null;
-            }
+            FailureLog.FlushPending(force: true, waitForWriter: false);
         }
     }
 
@@ -204,6 +220,7 @@ public static class Program
         var target = FindTarget(forcedPid);
         if (target is null)
         {
+            FailureLog.Write("watchdog.once-target-missing", code: forcedPid, level: FailureLog.Level.Warning);
             Console.WriteLine("未找到主控端进程（" + TargetProcessName + ".exe，可见窗口）。");
             return 2;
         }
@@ -211,17 +228,22 @@ public static class Program
         Console.WriteLine("目标 PID=" + target.Value.Pid + " HWND=" + target.Value.Hwnd.ToInt64());
 
         var result = HangProbe.Probe(target.Value.Hwnd, ProbeTimeoutMs);
-        Console.WriteLine("探测结果 = " + result);
+        Console.WriteLine($"探测结果 = {result.Result}，Win32={result.NativeError}");
 
-        if (result == HangProbe.ProbeResult.Hung)
+        if (result.Result == HangProbe.ProbeResult.Hung)
         {
-            var threads = HangProbe.CaptureThreads(target.Value.Pid);
-            Console.WriteLine(threads is null
-                ? "（线程快照失败）"
-                : HangProbe.FormatThreads(threads));
+            FailureLog.Write("watchdog.once-window-unresponsive", code: result.NativeError,
+                level: FailureLog.Level.Warning, observations: target.Value.Pid);
+            var snapshot = HangProbe.CaptureThreads(target.Value.Pid);
+            Console.WriteLine(snapshot.Threads is { } threads
+                ? HangProbe.FormatThreads(threads)
+                : $"线程快照失败（{snapshot.Failure}，值={snapshot.Code}）。");
+            if (snapshot.Threads is null) LogSnapshotFailure(snapshot, target.Value.Pid);
         }
+        else if (result.Result == HangProbe.ProbeResult.WindowGone)
+            FailureLog.Write("watchdog.once-window-gone", code: result.NativeError, observations: target.Value.Pid);
 
-        return result == HangProbe.ProbeResult.Hung ? 1 : 0;
+        return result.Result == HangProbe.ProbeResult.Hung ? 1 : result.Result == HangProbe.ProbeResult.WindowGone ? 2 : 0;
     }
 
     // ---------------- 常驻模式 ----------------
@@ -231,10 +253,14 @@ public static class Program
         // 🔑 脱离控制台（2026-10-16 实测踩过）：本工程 OutputType=Exe，
         // 进程一启动就会附加一个控制台窗口（实测到 ConsoleWindowClass 类的顶层窗口）。
         // 看门狗是开机自启、常驻后台的，不该弹黑窗扰人。
-        // 不改成 WinExe 是为了保留 --once / --pid 的控制台输出（人工自检需要）。
+        // 保留 Exe 以支持 --once 的控制台输出。
         if (!_consoleDetached)
         {
-            try { FreeConsole(); } catch { }
+            try
+            {
+                if (!FreeConsole()) FailureLog.Write("watchdog.detach-console", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+            }
+            catch (Exception error) { FailureLog.Write("watchdog.detach-console", error); }
             _consoleDetached = true;
         }
 
@@ -242,159 +268,189 @@ public static class Program
             + "，间隔 " + ProbeInterval.TotalSeconds + "s，超时 " + ProbeTimeoutMs + "ms"
             + "，连续 " + FailuresBeforeReport + " 次判定，" + (_allowDump ? $"假死 {DumpAfter.TotalSeconds}s 后抓小型转储" : "不采集内存转储") + "）");
 
-        while (true)
+        var targetFailure = new FailureLog.RepeatedFailure("watchdog.find-target");
+        var probeFailure = new FailureLog.RepeatedFailure("watchdog.probe-window");
+        try
         {
-            try
+            while (true)
             {
-                if (_signals is { } signals)
+                try
                 {
-                    var signaled = WaitHandle.WaitAny(signals, ProbeInterval);
-                    if (signaled == 0) return 0;
-                    if (signaled == 1)
+                    if (_signals is { } signals)
                     {
-                        try { if (_parent is { HasExited: false } crashing) TryCaptureDump(crashing.Id, fatal: true); }
-                        finally { _crashDone!.Set(); }
-                        return 0;
+                        var signaled = WaitHandle.WaitAny(signals, ProbeInterval);
+                        if (signaled == 0)
+                        {
+                            FailureLog.Write("watchdog.stop-signal", correlation: Observation.Id, code: _currentPid,
+                                level: FailureLog.Level.Info);
+                            return 0;
+                        }
+                        if (signaled == 1)
+                        {
+                            var id = Guid.NewGuid().ToString("N")[..12];
+                            try { TryCaptureDump(_parent!.Id, fatal: true, correlation: id); }
+                            finally
+                            {
+                                try
+                                {
+                                    if (!_crashDone!.Set()) FailureLog.Write("watchdog.acknowledge-dump", correlation: id, code: _currentPid);
+                                }
+                                catch (Exception error) { FailureLog.Write("watchdog.acknowledge-dump", error, id, _currentPid); }
+                            }
+                            return 0;
+                        }
                     }
+                    else Thread.Sleep(ProbeInterval);
                 }
-                else Thread.Sleep(ProbeInterval);
-            }
-            catch
-            {
-                // 被唤醒打断就继续下一轮
-            }
-
-            (int Pid, IntPtr Hwnd)? target;
-            try
-            {
-                if (_parent is { } ownerProcess)
+                catch (ThreadInterruptedException error)
                 {
-                    if (ownerProcess.HasExited) return 0;
-                    GetWindowThreadProcessId(_parentWindow, out var ownerPid);
-                    if (ownerPid != ownerProcess.Id) return 0;
-                    target = (ownerProcess.Id, _parentWindow);
+                    FailureLog.Write("watchdog.wait-interrupted", error, Observation.Id, _currentPid);
+                    continue;
                 }
-                else target = FindTarget(forcedPid);
-            }
-            catch (Exception ex)
-            {
-                Log("查找目标进程失败：" + ex.Message);
-                continue;
-            }
+                catch (Exception error)
+                {
+                    FailureLog.Write("watchdog.wait-signals", error, Observation.Id, _currentPid);
+                    return 1;
+                }
+                FailureLog.FlushPending(waitForWriter: false);
 
-            if (target is null)
-            {
-                // 主控端没开：复位状态，等它下次启动
-                Reset();
-                continue;
+                (int Pid, IntPtr Hwnd)? target;
+                try
+                {
+                    if (_parent is { } ownerProcess)
+                    {
+                        if (ownerProcess.HasExited)
+                        {
+                            EndTarget();
+                            FailureLog.Write("watchdog.owner-exited", code: ownerProcess.Id, level: FailureLog.Level.Info);
+                            return 0;
+                        }
+                        var thread = GetWindowThreadProcessId(_parentWindow, out var ownerPid);
+                        if (thread == 0 || ownerPid != ownerProcess.Id)
+                        {
+                            var native = thread == 0 ? Marshal.GetLastPInvokeError() : 0;
+                            EndTarget(native);
+                            FailureLog.Write("watchdog.owner-window-ended", code: ownerProcess.Id,
+                                level: FailureLog.Level.Info, observations: native);
+                            return 0;
+                        }
+                        target = (ownerProcess.Id, _parentWindow);
+                    }
+                    else target = FindTarget(forcedPid);
+                    targetFailure.End(recovered: true);
+                }
+                catch (Exception error)
+                {
+                    targetFailure.Report(error, Observation.Id);
+                    continue;
+                }
+
+                if (target is not { } window)
+                {
+                    EndTarget();
+                    continue;
+                }
+                if (_currentPid != window.Pid || _currentWindow != window.Hwnd)
+                {
+                    EndTarget();
+                    _currentPid = window.Pid;
+                    _currentWindow = window.Hwnd;
+                }
+
+                HangProbe.ProbeObservation sample;
+                try
+                {
+                    sample = HangProbe.Probe(window.Hwnd, ProbeTimeoutMs);
+                    probeFailure.End(recovered: true);
+                }
+                catch (Exception error)
+                {
+                    probeFailure.Report(error, Observation.Id);
+                    continue;
+                }
+
+                var now = Stopwatch.GetTimestamp();
+                if (Observation.Observe(sample, now) is { } change) ReportHang(change, window.Pid);
+                if (sample.Result == HangProbe.ProbeResult.WindowGone)
+                {
+                    EndTarget();
+                    continue;
+                }
+                if (sample.Result == HangProbe.ProbeResult.Alive) _dumpTaken = false;
+
+                if (_allowDump && !_dumpTaken && Observation.Id is { } hang && Observation.Duration(now) >= DumpAfter
+                    && (_lastDumpAt is not { } last || Stopwatch.GetElapsedTime(last, now) >= DumpCooldown))
+                {
+                    _dumpTaken = true;
+                    _lastDumpAt = now;
+                    TryCaptureDump(window.Pid, correlation: hang);
+                }
             }
-
-            HangProbe.ProbeResult result;
-            try
-            {
-                result = HangProbe.Probe(target.Value.Hwnd, ProbeTimeoutMs);
-            }
-            catch (Exception ex)
-            {
-                // 探测本身出错（句柄失效等）：当作「窗口没了」，不误报
-                Log("探测异常（当作窗口已关闭）：" + ex.Message);
-                result = HangProbe.ProbeResult.WindowGone;
-            }
-
-            _currentPid = target.Value.Pid;
-
-            switch (result)
-            {
-                case HangProbe.ProbeResult.Alive:
-                    HandleAlive(target.Value);
-                    break;
-
-                case HangProbe.ProbeResult.Hung:
-                    HandleHung(target.Value);
-                    break;
-
-                default:
-                    Reset();
-                    break;
-            }
+        }
+        finally
+        {
+            targetFailure.End(recovered: false);
+            probeFailure.End(recovered: false);
         }
     }
 
-    private static void HandleAlive((int Pid, IntPtr Hwnd) target)
+    private static void EndTarget(int nativeError = 0)
     {
-        if (!_reported)
-        {
-            _consecutiveFailures = 0;
-            return;
-        }
-
-        var since = DateTime.Now - _hangStartedAt;
-        Log("UI 线程无响应已恢复（本次持续 " + FormatDuration(since)
-            + "，pid=" + target.Pid + "）");
-        Reset();
+        var ended = Observation.Observe(new(HangProbe.ProbeResult.WindowGone, nativeError), Stopwatch.GetTimestamp());
+        if (_currentPid is { } pid && ended is { } change) ReportHang(change, pid);
+        _currentPid = null;
+        _currentWindow = IntPtr.Zero;
+        _dumpTaken = false;
     }
 
-    private static void HandleHung((int Pid, IntPtr Hwnd) target)
+    private static void ReportHang(HangObservation.Change change, int pid)
     {
-        var failures = Interlocked.Increment(ref _consecutiveFailures);
-        if (failures < FailuresBeforeReport)
+        var isHung = change.Stage is "detected" or "ongoing";
+        var error = change.NativeError == 0 ? null : new System.ComponentModel.Win32Exception(change.NativeError);
+        FailureLog.Write("watchdog.hang-" + change.Stage, error, change.Id, pid,
+            isHung ? FailureLog.Level.Warning : FailureLog.Level.Info, change.Failures, change.ElapsedMs);
+        var duration = FormatDuration(TimeSpan.FromMilliseconds(change.ElapsedMs));
+        var message = change.Stage switch
         {
-            return;
-        }
-
-        var now = DateTime.Now;
-
-        if (!_reported)
-        {
-            _reported = true;
-            _hangStartedAt = now;
-            _lastReportAt = now;
-
-            Log("UI 线程无响应（假死）：连续 " + failures + " 次探测失败"
-                + "（每次 " + ProbeTimeoutMs + "ms），pid=" + target.Pid
-                + "。这是假死，不是崩溃：进程仍活着但消息泵停摆。"
-                + " 进程内看门狗在这种场景下会一起被冻住，所以由本进程（外部）记录。");
-
-            WriteThreadSnapshot(target.Pid);
-        }
-        else if (now - _lastReportAt >= RereportInterval)
-        {
-            _lastReportAt = now;
-            Log("UI 线程仍无响应（已持续 " + FormatDuration(now - _hangStartedAt)
-                + "，pid=" + target.Pid + "），追加线程快照。");
-            WriteThreadSnapshot(target.Pid);
-        }
-
-        // 持续假死足够久 → 抓一次转储，留下可分析的栈
-        if (_allowDump && !_dumpTaken && now - _hangStartedAt >= DumpAfter
-            && now - _lastDumpAt >= DumpCooldown)
-        {
-            _dumpTaken = true;
-            _lastDumpAt = now;
-            TryCaptureDump(target.Pid);
-        }
+            "detected" => $"UI 线程无响应（假死）：连续 {change.Failures} 次探测失败，pid={pid}，Win32={change.NativeError}。",
+            "ongoing" => $"UI 线程仍无响应（已持续 {duration}，pid={pid}）。",
+            "recovered" => $"UI 线程无响应已恢复（本次持续 {duration}，pid={pid}）。",
+            _ => $"UI 线程无响应观察结束：目标窗口消失，历时 {duration}，pid={pid}。",
+        };
+        Log($"{message} 诊断编号 {change.Id}。");
+        if (isHung) WriteThreadSnapshot(pid, change.Id);
     }
 
-    private static void WriteThreadSnapshot(int pid)
+    private static void WriteThreadSnapshot(int pid, string correlation)
     {
         try
         {
-            var threads = HangProbe.CaptureThreads(pid);
-            Log(threads is null
-                ? "  线程快照失败（NtQuerySystemInformation 未返回该进程）。"
-                : HangProbe.FormatThreads(threads));
+            var snapshot = HangProbe.CaptureThreads(pid);
+            if (snapshot.Threads is { } threads) Log(HangProbe.FormatThreads(threads));
+            else LogSnapshotFailure(snapshot, pid, correlation);
         }
         catch (Exception ex)
         {
-            Log("  线程快照异常：" + ex.Message);
+            FailureLog.Write("watchdog.capture-threads", ex, correlation, pid);
         }
     }
 
-    private static void TryCaptureDump(int pid, bool fatal = false)
+    private static void LogSnapshotFailure(HangProbe.ThreadCapture snapshot, int pid, string? correlation = null)
+    {
+        FailureLog.Write("watchdog.threads-" + snapshot.Failure, correlation: correlation,
+            code: snapshot.Code ?? pid, observations: snapshot.Count);
+        Log($"  线程快照失败（{snapshot.Failure}，值={snapshot.Code}，pid={pid}）。");
+    }
+
+    private static void TryCaptureDump(int pid, bool fatal = false, string? correlation = null)
     {
         try
         {
-            if (_parent is not { HasExited: false } parent || parent.Id != pid) return;
+            if (_parent is not { HasExited: false } parent || parent.Id != pid)
+            {
+                FailureLog.Write("watchdog.dump-target-unavailable", correlation: correlation, code: pid);
+                return;
+            }
             for (DirectoryInfo? directory = new(PrivateDumpDir); directory is not null; directory = directory.Parent)
                 if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     throw new IOException("转储目录不能经过重解析点。");
@@ -411,35 +467,59 @@ public static class Program
                 .Where(item => item.Name.StartsWith("hang-", StringComparison.OrdinalIgnoreCase) || item.Name.StartsWith("crash-", StringComparison.OrdinalIgnoreCase)).Take(4).ToArray();
             if (existing.Length >= 4 || existing.Sum(file => file.Length) > 48L * 1024 * 1024)
             {
+                FailureLog.Write("watchdog.dump-quota", correlation: correlation, code: pid, level: FailureLog.Level.Warning, observations: existing.Length);
                 Log($"  转储跳过：本地配额已满，pid={pid}。");
                 return;
             }
-            var fileName = $"{(fatal ? "crash" : "hang")}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{pid}-{Guid.NewGuid():N}.dmp";
-            var context = fatal ? ReadFaultContext(parent, _crashPacket) : null;
+            var dumpId = correlation ?? Guid.NewGuid().ToString("N");
+            var fileName = $"{(fatal ? "crash" : "hang")}-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{pid}-{dumpId}.dmp";
+            var context = fatal ? ReadFaultContext(parent, _crashPacket, correlation) : null;
             var destination = Path.Combine(PrivateDumpDir, fileName);
             try { CaptureStackDump(parent, destination, context); }
-            catch (System.ComponentModel.Win32Exception) when (context.HasValue && !parent.HasExited)
+            catch (System.ComponentModel.Win32Exception error) when (context.HasValue && !parent.HasExited)
             {
                 // If the runtime did not preserve usable exception pointers, the stacks still have diagnostic value.
+                FailureLog.Write("watchdog.dump-context-rejected", error, correlation, pid, FailureLog.Level.Warning);
+                Log($"  带异常上下文的转储失败，pid={pid}，Win32=0x{error.NativeErrorCode:X8}，重试线程栈转储。");
                 context = null;
                 CaptureStackDump(parent, destination);
             }
+            FailureLog.Write(fatal ? "watchdog.crash-dump-saved" : "watchdog.hang-dump-saved", correlation: correlation,
+                code: pid, level: FailureLog.Level.Info);
             Log($"  已保存小型{(fatal ? "崩溃" : "假死")}转储，pid={pid}。" +
                 (fatal && context is null ? "未取得原生异常上下文。" : ""));
         }
         catch (Exception ex)
         {
+            FailureLog.Write("watchdog.capture-dump", ex, correlation, pid);
             Log($"  小型转储失败，pid={pid}，HRESULT=0x{ex.HResult:X8}。");
         }
     }
 
-    private static DumpException? ReadFaultContext(Process target, IntPtr packet)
+    private static DumpException? ReadFaultContext(Process target, IntPtr packet, string? correlation)
     {
         var bytes = new byte[12];
-        if (!ReadProcessMemory(target.Handle, packet, bytes, (UIntPtr)12, out var count) || count.ToUInt64() != 12) return null;
+        if (!ReadProcessMemory(target.Handle, packet, bytes, (UIntPtr)12, out var count))
+        {
+            var error = new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+            FailureLog.Write("watchdog.read-fault-context", error, correlation, target.Id, FailureLog.Level.Warning);
+            Log($"  读取崩溃上下文失败，pid={target.Id}，Win32=0x{error.NativeErrorCode:X8}。");
+            return null;
+        }
+        if (count.ToUInt64() != 12)
+        {
+            FailureLog.Write("watchdog.read-fault-context-short", correlation: correlation, code: target.Id, level: FailureLog.Level.Warning,
+                observations: (int)count.ToUInt64());
+            Log($"  崩溃上下文读取不完整，pid={target.Id}，读取 {count.ToUInt64()} 字节。");
+            return null;
+        }
         var pointer = BitConverter.ToInt64(bytes, 0);
         var thread = BitConverter.ToUInt32(bytes, 8);
-        if (pointer <= 0 || thread == 0) return null;
+        if (pointer <= 0 || thread == 0)
+        {
+            FailureLog.Write("watchdog.fault-context-unavailable", correlation: correlation, code: target.Id, level: FailureLog.Level.Info);
+            return null;
+        }
         return new DumpException { ThreadId = thread, Pointers = new IntPtr(pointer), ClientPointers = 1 };
     }
 
@@ -499,7 +579,8 @@ public static class Program
         }
         finally
         {
-            try { child.StandardInput.Close(); if (!child.WaitForExit(3000)) child.Kill(); } catch { }
+            try { child.StandardInput.Close(); if (!child.WaitForExit(3000)) child.Kill(); }
+            catch (Exception error) { FailureLog.Write("watchdog.stop-dump-test-child", error); }
             TryDelete(path);
         }
     }
@@ -508,14 +589,12 @@ public static class Program
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            File.Delete(path);
         }
-        catch
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 删不掉就算了，磁盘上多一个空文件不影响判断
+            FailureLog.Write("watchdog.delete-dump-file", error, level: FailureLog.Level.Warning);
         }
     }
 
@@ -551,11 +630,17 @@ public static class Program
             string name;
             try
             {
-                name = Process.GetProcessById((int)windowPid).ProcessName;
+                using var process = Process.GetProcessById((int)windowPid);
+                name = process.ProcessName;
             }
-            catch
+            catch (ArgumentException)
             {
-                return true; // 进程已退出
+                return true; // 枚举期间进程退出。
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("watchdog.read-window-process", error, code: (int)windowPid);
+                return true;
             }
 
             if (string.Equals(name, TargetProcessName, StringComparison.OrdinalIgnoreCase))
@@ -566,7 +651,8 @@ public static class Program
             return true;
         }
 
-        EnumWindows(Callback, IntPtr.Zero);
+        if (!EnumWindows(Callback, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
 
         if (found.Count == 0)
         {
@@ -599,16 +685,10 @@ public static class Program
             return true;
         }
 
-        EnumWindows(Callback, IntPtr.Zero);
+        // Callback returns false on a match. A false return without a match is an enumeration failure.
+        if (!EnumWindows(Callback, IntPtr.Zero) && result == IntPtr.Zero)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
         return result;
-    }
-
-    // ---------------- 路径解析 ----------------
-
-    private static string ResolveLogPath(int? pid)
-    {
-        _ = pid;
-        return Path.Combine(DataDir, WatchdogLogName);
     }
 
     // ---------------- 日志 ----------------
@@ -618,88 +698,22 @@ public static class Program
         var line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
             + "] " + message;
 
-        lock (Gate)
-        {
-            try
-            {
-                Directory.CreateDirectory(DataDir);
-                var path = ResolveLogPath(_currentPid);
-
-                // 超过上限就截断保留末尾：看门狗是开机至关机的常驻进程，
-                // 不编辑会一直长；有用的只有最近那几次卡死记录。
-                TruncateIfTooLarge(path);
-
-                if (_log is null || !string.Equals(_logPath, path, StringComparison.OrdinalIgnoreCase))
-                {
-                    _log?.Dispose();
-                    _logPath = path;
-                    _log = new StreamWriter(new FileStream(
-                        path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-                    {
-                        AutoFlush = true,
-                    };
-                }
-
-                _log.WriteLine(line);
-            }
-            catch
-            {
-                // 日志写不进不影响探测
-            }
-
-            // 常驻模式已 FreeConsole，这里写不出去（也不会报错）；
-            // --once / --pid 还有控制台，保留输出供人工自检。
-            if (!_consoleDetached)
-            {
-                try
-                {
-                    Console.WriteLine(line);
-                }
-                catch
-                {
-                    // 无控制台时忽略
-                }
-            }
-        }
-    }
-
-    /// <summary>日志超过上限时截断，保留末尾。</summary>
-    private static void TruncateIfTooLarge(string path)
-    {
         try
         {
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length <= MaxLogBytes)
-            {
-                return;
-            }
-
-            // 当前句柄可能还开着：先关再截断，由调用方重开
-            _log?.Dispose();
-            _log = null;
-            _logPath = null;
-
-            var keep = MaxLogBytes / 2;
-            var bytes = File.ReadAllBytes(path);
-            var tail = bytes[(bytes.Length - (int)keep)..];
-            File.WriteAllText(path,
-                "[日志超过 " + (MaxLogBytes / 1024 / 1024) + " MB，已截断保留末尾]" + Environment.NewLine,
-                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.AppendAllText(path, Encoding.UTF8.GetString(tail));
+            Directory.CreateDirectory(DataDir);
+            WatchdogLog.Append(Path.Combine(DataDir, WatchdogLogName), line, _currentPid);
         }
-        catch
+        catch (Exception ex)
         {
-            // 截断失败不影响主流程（下次再试）
+            FailureLog.Write("watchdog.write-log", ex, code: _currentPid);
+            FailureLog.WriteEmergencyBusinessLine(line);
         }
-    }
 
-    private static void Reset()
-    {
-        _reported = false;
-        _consecutiveFailures = 0;
-        _dumpTaken = false;
-        _lastReportAt = default;
-        _currentPid = null;
+        if (!_consoleDetached)
+        {
+            try { Console.WriteLine(line); }
+            catch (Exception error) { FailureLog.Write("watchdog.write-console", error, code: _currentPid); }
+        }
     }
 
     private static int? ReadIntArg(string[] args, string name)

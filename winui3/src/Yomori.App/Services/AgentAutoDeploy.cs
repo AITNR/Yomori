@@ -67,23 +67,32 @@ public static class AgentAutoDeploy
     /// </summary>
     public static int Run()
     {
+        var id = Guid.NewGuid().ToString("N");
         var lines = new List<string>();
         int code;
         try
         {
-            code = RunCore(lines);
+            code = RunCore(lines, id);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-deploy.run", ex, id, ExitFailed);
             lines.Add("安装期部署出错：" + ex.Message);
             code = ExitFailed;
         }
         lines.Add($"结论：{DescribeCode(code)}（退出码 {code}）");
-        WriteLog(lines);
+        var level = code switch
+        {
+            ExitOk or ExitChannelRequired => FailureLog.Level.Info,
+            ExitAutoStartIncomplete => FailureLog.Level.Warning,
+            _ => FailureLog.Level.Error,
+        };
+        FailureLog.Write("agent-deploy.outcome", correlation: id, code: code, level: level);
+        WriteLog(lines, id);
         return code;
     }
 
-    private static int RunCore(List<string> lines)
+    private static int RunCore(List<string> lines, string correlation)
     {
         lines.Add("账户：" + Environment.UserName);
         lines.Add("程序目录：" + AppPaths.BaseDir);
@@ -97,6 +106,7 @@ public static class AgentAutoDeploy
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-deploy.read-config", ex, correlation);
             lines.Add("无法读取通道配置，本次保留原有代理副本和自启项：" + ex.Message);
             return ExitFailed;
         }
@@ -112,7 +122,7 @@ public static class AgentAutoDeploy
         }
 
         // 不用文件桥心跳做升级闸门：即使正在执行任务，也先强停已部署的旧代理。
-        var result = RdpSessionService.AutoDeployForInstall(config, out var message);
+        var result = RdpSessionService.AutoDeployForInstall(config, out var message, correlation);
         lines.AddRange(Split(message));
         return result;
     }
@@ -144,28 +154,33 @@ public static class AgentAutoDeploy
     /// 追加一段日志到 <c>logs\agent_deploy.log</c>。写不进去就算了 —— 部署本身已经做完，
     /// 诊断信息丢失不该变成一个失败。
     /// </summary>
-    private static void WriteLog(IReadOnlyList<string> lines)
+    private static void WriteLog(IReadOnlyList<string> lines, string correlation)
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.LogDir);
-
             var builder = new StringBuilder();
             builder.Append('[').Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))
-                .AppendLine("] 安装时自动部署会话代理");
+                .Append("] 安装时自动部署会话代理，操作标识：").AppendLine(correlation);
             foreach (var line in lines)
             {
                 builder.AppendLine("  " + line);
             }
 
-            File.AppendAllText(
-                Path.Combine(AppPaths.LogDir, LogFileName),
-                builder.ToString(),
-                new UTF8Encoding(false));
+            var text = builder.ToString();
+            try
+            {
+                Directory.CreateDirectory(AppPaths.LogDir);
+                File.AppendAllText(Path.Combine(AppPaths.LogDir, LogFileName), text, new UTF8Encoding(false));
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("agent-deploy.write-report", error, correlation);
+                FailureLog.WriteEmergencyBusinessLine(text);
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // 日志失败不影响部署结论
+            FailureLog.Write("agent-deploy.format-report", error, correlation);
         }
     }
 }

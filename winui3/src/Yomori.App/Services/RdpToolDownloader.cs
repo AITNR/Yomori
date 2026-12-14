@@ -71,30 +71,34 @@ public static class RdpToolDownloader
     /// </summary>
     public static (RdpDownloadedTool? Tool, string Error) InspectLocalTool(string path)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
-            if (!File.Exists(path))
-            {
-                return (null, $"文件不存在：{path}");
-            }
-
             var info = new FileInfo(path);
             if (info.Length == 0)
             {
+                FailureLog.Write("rdp-tool.inspect-empty", correlation: correlation);
                 return (null, $"{Path.GetFileName(path)} 是空文件");
             }
 
-            var pe = RdpToolDownloader.InspectPe(path);
+            var pe = InspectPe(path, correlation);
             if (!pe.IsPe)
             {
                 return (null, $"{Path.GetFileName(path)} {pe.ProblemText}（{info.Length} 字节）");
+            }
+
+            var sha = RdpTransactionStore.Sha256File(path, correlation);
+            if (sha.Length == 0)
+            {
+                FailureLog.Write("rdp-tool.inspect-hash-unavailable", correlation: correlation);
+                return (null, "无法读取安装包的 SHA-256");
             }
 
             return (new RdpDownloadedTool
             {
                 Asset = new RdpAsset { Name = Path.GetFileName(path), Size = info.Length },
                 LocalPath = path,
-                Sha256 = RdpTransactionStore.Sha256File(path),
+                Sha256 = sha,
                 SizeBytes = info.Length,
                 VerifiedAgainstOfficialDigest = false,
                 Limits = "来源为手动指定，只校验了 PE 有效性并记录哈希；无法与官方摘要比对。",
@@ -102,6 +106,7 @@ public static class RdpToolDownloader
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-tool.inspect-local", ex, correlation);
             return (null, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -135,30 +140,35 @@ public static class RdpToolDownloader
         UpdateNetworkSettings network,
         IProgress<double>? progress = null,
         CancellationToken cancellationToken = default,
-        RdpAccelerationSettings? acceleration = null)
+        RdpAccelerationSettings? acceleration = null,
+        string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         if (asset.DownloadUrl.Length == 0)
         {
+            FailureLog.Write("rdp-tool.download-url-missing", correlation: correlation);
             return (null, $"{asset.Name} 没有下载地址");
         }
 
         if (!asset.DownloadUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
+            FailureLog.Write("rdp-tool.download-url-rejected", correlation: correlation);
             // 只走 HTTPS（计划书 4.1）。上游是 GitHub，20 年来没有非 HTTPS 资产
             return (null, $"{asset.Name} 的下载地址不是 HTTPS，已拒绝");
         }
 
         var dir = StagingDir(releaseId);
         var finalPath = Path.Combine(dir, asset.Name);
-        var stagingPath = finalPath + PartialExtension;
 
         try
         {
             Directory.CreateDirectory(dir);
-            RdpTransactionStore.TryHardenDirectory(dir);
+            if (!RdpTransactionStore.TryHardenDirectory(dir))
+                FailureLog.Write("rdp-tool.download-directory-acl", correlation: correlation, level: FailureLog.Level.Warning);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-tool.download-directory", ex, correlation);
             return (null, $"无法创建下载目录：{ex.GetType().Name}: {ex.Message}");
         }
 
@@ -166,36 +176,52 @@ public static class RdpToolDownloader
         var expectedBaseline = RdpToolHashes.Find(releaseTag, asset.Name);
         var failures = new List<string>();
 
+        var attempt = 0;
         foreach (var candidate in RdpAcceleration.Candidates(asset.DownloadUrl, accel))
         {
-            TryDelete(stagingPath);
-
-            var (ok, message) = await UpdateService
-                .DownloadAsync(candidate.Url, stagingPath, network, progress, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!ok)
-            {
-                failures.Add($"[{candidate.Source}] {message}");
-                continue;
-            }
-
+            attempt++;
+            var stagingPath = $"{finalPath}.{Guid.NewGuid():N}{PartialExtension}";
+            var stage = "rdp-tool.download-transfer";
+            FailureLog.Write("rdp-tool.download-attempt", correlation: correlation,
+                code: candidate.Accelerated ? 1 : 0, level: FailureLog.Level.Info, observations: attempt);
             try
             {
-                var fileInfo = new FileInfo(stagingPath);
-                if (!fileInfo.Exists || fileInfo.Length == 0)
+                var (ok, message) = await UpdateService
+                    .DownloadAsync(candidate.Url, stagingPath, network, progress, cancellationToken, correlation: correlation)
+                    .ConfigureAwait(false);
+
+                if (!ok)
                 {
+                    failures.Add($"[{candidate.Source}] {message}");
+                    if (cancellationToken.IsCancellationRequested) break;
+                    FailureLog.Write(stage, correlation: correlation, level: FailureLog.Level.Warning, observations: attempt);
+                    continue;
+                }
+
+                stage = "rdp-tool.download-validate";
+                var fileInfo = new FileInfo(stagingPath);
+                var size = fileInfo.Length;
+                if (size == 0)
+                {
+                    Reject("rdp-tool.download-empty");
                     failures.Add($"[{candidate.Source}] {asset.Name} 下载后为空文件");
                     continue;
                 }
 
-                if (asset.Size > 0 && fileInfo.Length != asset.Size)
+                if (asset.Size > 0 && size != asset.Size)
                 {
+                    Reject("rdp-tool.download-size-mismatch");
                     failures.Add($"[{candidate.Source}] {asset.Name} 大小不符：期望 {asset.Size} 字节，实际 {fileInfo.Length} 字节");
                     continue;
                 }
 
-                var sha = RdpTransactionStore.Sha256File(stagingPath);
+                var sha = RdpTransactionStore.Sha256File(stagingPath, correlation);
+                if (sha.Length == 0)
+                {
+                    Reject("rdp-tool.download-hash-unavailable");
+                    failures.Add($"[{candidate.Source}] 无法读取 {asset.Name} 的 SHA-256");
+                    continue;
+                }
                 var officialSha = asset.Sha256FromDigest;
                 var verifiedAgainstOfficial = false;
 
@@ -203,6 +229,7 @@ public static class RdpToolDownloader
                 {
                     if (!string.Equals(officialSha, sha, StringComparison.OrdinalIgnoreCase))
                     {
+                        Reject("rdp-tool.download-digest-mismatch");
                         failures.Add($"[{candidate.Source}] {asset.Name} SHA-256 与官方摘要不符：官方 {officialSha}，本地 {sha}");
                         continue;
                     }
@@ -217,6 +244,7 @@ public static class RdpToolDownloader
                 {
                     if (!string.Equals(expectedBaseline, sha, StringComparison.OrdinalIgnoreCase))
                     {
+                        Reject("rdp-tool.download-baseline-mismatch");
                         failures.Add($"[{candidate.Source}] {asset.Name} 与内置 SHA-256 基线不符：期望 {expectedBaseline}，本地 {sha}");
                         continue;
                     }
@@ -224,7 +252,7 @@ public static class RdpToolDownloader
                     verifiedAgainstBaseline = true;
                 }
 
-                var pe = InspectPe(stagingPath);
+                var pe = InspectPe(stagingPath, correlation);
                 if (!pe.IsPe)
                 {
                     failures.Add($"[{candidate.Source}] {asset.Name} {pe.ProblemText}（实际 {fileInfo.Length} 字节）");
@@ -238,12 +266,10 @@ public static class RdpToolDownloader
                 // 大小/摘要/签名三项上暴露。
 
                 // 校验全过之后才改名成 .exe —— 中途失败的文件永远带着 .download 后缀
-                if (File.Exists(finalPath))
-                {
-                    File.Delete(finalPath);
-                }
-
-                File.Move(stagingPath, finalPath);
+                stage = "rdp-tool.download-publish";
+                File.Move(stagingPath, finalPath, overwrite: true);
+                FailureLog.Write("rdp-tool.download-published", correlation: correlation,
+                    level: FailureLog.Level.Info, observations: attempt);
 
                 var limits = new List<string>
                 {
@@ -277,22 +303,28 @@ public static class RdpToolDownloader
                     Asset = asset,
                     LocalPath = finalPath,
                     Sha256 = sha,
-                    SizeBytes = fileInfo.Length,
+                    SizeBytes = size,
                     VerifiedAgainstOfficialDigest = verifiedAgainstOfficial,
                     Limits = string.Join(" ", limits),
                 }, "");
             }
             catch (Exception ex)
             {
-                TryDelete(stagingPath);
+                FailureLog.Write(stage, ex, correlation, level: FailureLog.Level.Warning, observations: attempt);
                 failures.Add($"[{candidate.Source}] 校验 {asset.Name} 时出错：{ex.GetType().Name}: {ex.Message}");
             }
+            finally { TryDelete(stagingPath, correlation); }
         }
 
-        TryDelete(stagingPath);
+        FailureLog.Write(cancellationToken.IsCancellationRequested ? "rdp-tool.download-cancelled" : "rdp-tool.download-unavailable",
+            correlation: correlation, level: cancellationToken.IsCancellationRequested ? FailureLog.Level.Info : FailureLog.Level.Error,
+            observations: attempt);
         return (null, failures.Count > 0
             ? string.Join("；", failures)
             : $"{asset.Name} 没有可用的下载地址");
+
+        void Reject(string operation) => FailureLog.Write(operation, correlation: correlation,
+            level: FailureLog.Level.Warning, observations: attempt);
     }
 
     /// <summary>
@@ -302,29 +334,41 @@ public static class RdpToolDownloader
     /// 计划书 4.1 的最后一句要求「实际执行前二次核对文件，避免普通用户替换」。
     /// 从下载完成到点击执行之间，程序并没有独占那个目录。
     /// </remarks>
-    public static (bool Ok, string Message) VerifyExisting(string path, string expectedSha256, long expectedSize)
+    public static (bool Ok, string Message) VerifyExisting(string path, string expectedSha256, long expectedSize,
+        string? correlation = null)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        try
         {
-            return (false, "文件不存在");
-        }
+            if (string.IsNullOrWhiteSpace(path)) return Reject("rdp-tool.verify-path-missing", "文件不存在");
+            var size = new FileInfo(path).Length;
+            if (expectedSize > 0 && size != expectedSize)
+                return Reject("rdp-tool.verify-size-mismatch", $"文件大小已变化（期望 {expectedSize}，实际 {size}）");
 
-        var info = new FileInfo(path);
-        if (expectedSize > 0 && info.Length != expectedSize)
-        {
-            return (false, $"文件大小已变化（期望 {expectedSize}，实际 {info.Length}）");
-        }
-
-        if (expectedSha256.Length > 0)
-        {
-            var sha = RdpTransactionStore.Sha256File(path);
-            if (!string.Equals(sha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            if (expectedSha256.Length > 0)
             {
-                return (false, "文件哈希已变化");
+                var sha = RdpTransactionStore.Sha256File(path, correlation);
+                if (sha.Length == 0) return Reject("rdp-tool.verify-hash-unavailable", "无法读取文件哈希");
+                if (!string.Equals(sha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    return Reject("rdp-tool.verify-hash-mismatch", "文件哈希已变化");
             }
+
+            return (true, "");
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Reject("rdp-tool.verify-file-missing", "文件不存在", error);
+        }
+        catch (Exception error)
+        {
+            return Reject("rdp-tool.verify-file-access", $"无法读取文件：{error.Message}", error);
         }
 
-        return (true, "");
+        (bool, string) Reject(string operation, string message, Exception? error = null)
+        {
+            FailureLog.Write(operation, error, correlation);
+            return (false, message);
+        }
     }
 
     /// <summary>
@@ -336,28 +380,32 @@ public static class RdpToolDownloader
     /// 数据目录在可选头里：PE32 偏移 96、PE32+ 偏移 112，每项 8 字节，
     /// 第 4 项（索引 4）是 <c>IMAGE_DIRECTORY_ENTRY_SECURITY</c>。
     /// </remarks>
-    public static RdpPeInspection InspectPe(string path)
+    public static RdpPeInspection InspectPe(string path, string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         // 刚下载完的文件常被杀软实时扫描短暂独占（FileShare.None），
         // 这时打不开**不代表文件无效**。重试几次，仍然不行才报「读不出来」。
         RdpPeInspection last = default;
 
         for (var attempt = 0; attempt < 6; attempt++)
         {
-            last = InspectPeOnce(path);
+            last = InspectPeOnce(path, correlation, attempt + 1);
             if (last.IsPe || !last.Unreadable)
             {
+                if (last.IsPe && attempt > 0)
+                    FailureLog.Write("rdp-tool.pe-read-recovered", correlation: correlation,
+                        level: FailureLog.Level.Info, observations: attempt);
                 return last;
             }
 
-            Thread.Sleep(attempt == 0 ? 80 : 150);
+            if (attempt < 5) Thread.Sleep(attempt == 0 ? 80 : 150);
         }
 
         return last;
     }
 
     /// <summary>读一次 PE 头。失败时区分「读不出来」与「内容不是 PE」。</summary>
-    private static RdpPeInspection InspectPeOnce(string path)
+    private static RdpPeInspection InspectPeOnce(string path, string correlation, int attempt)
     {
         try
         {
@@ -374,26 +422,26 @@ public static class RdpToolDownloader
             if (length < 0x40)
             {
                 // 太小也要说清是什么：48 字节的 HTML 页面比「文件只有 48 字节」有用得多
-                return NotPe($"{SniffHead(head)}（{length} 字节）");
+                return NotPe($"{SniffHead(head)}（{length} 字节）", 1);
             }
 
             if (head.Length < 2 || head[0] != (byte)'M' || head[1] != (byte)'Z')
             {
-                return NotPe(SniffHead(head));
+                return NotPe(SniffHead(head), 2);
             }
 
             stream.Seek(0x3C, SeekOrigin.Begin);
             var peOffset = reader.ReadInt32();
 
-            if (peOffset <= 0 || peOffset + 24 > length)
+            if (peOffset <= 0 || (long)peOffset + 24 > length)
             {
-                return NotPe($"PE 头偏移不合法（{peOffset}），文件可能没下完");
+                return NotPe($"PE 头偏移不合法（{peOffset}），文件可能没下完", 3);
             }
 
             stream.Seek(peOffset, SeekOrigin.Begin);
             if (reader.ReadUInt32() != 0x00004550)   // "PE\0\0"
             {
-                return NotPe("有 MZ 头但 PE 签名不符，文件可能没下完或被改过");
+                return NotPe("有 MZ 头但 PE 签名不符，文件可能没下完或被改过", 4);
             }
 
             var machine = reader.ReadUInt16();
@@ -406,7 +454,7 @@ public static class RdpToolDownloader
 
             var is64 = (characteristics & 0x0020) != 0;   // IMAGE_FILE_LARGE_ADDRESS_AWARE 只是暗示，下面用 Magic 判
 
-            var optionalHeaderOffset = peOffset + 24;
+            var optionalHeaderOffset = (long)peOffset + 24;
             var signed = false;
 
             if (sizeOfOptionalHeader >= 70 && optionalHeaderOffset + sizeOfOptionalHeader <= length)
@@ -428,22 +476,24 @@ public static class RdpToolDownloader
             _ = numberOfSections;
             return new RdpPeInspection(true, machine, is64, signed);
 
-            RdpPeInspection NotPe(string detail) => new(false, 0, false, false, detail);
         }
-        catch (UnauthorizedAccessException ex)
+        catch (Exception error)
         {
-            return new RdpPeInspection(false, 0, false, false,
-                $"拒绝访问：{ex.Message}", Unreadable: true);
+            FailureLog.Write("rdp-tool.pe-read", error, correlation, level: FailureLog.Level.Warning, observations: attempt);
+            var detail = error switch
+            {
+                UnauthorizedAccessException => $"拒绝访问：{error.Message}",
+                IOException => error.GetType().Name,
+                _ => $"{error.GetType().Name}: {error.Message}",
+            };
+            return new RdpPeInspection(false, 0, false, false, detail, Unreadable: true);
         }
-        catch (IOException ex)
+
+        RdpPeInspection NotPe(string detail, int reason)
         {
-            return new RdpPeInspection(false, 0, false, false,
-                ex.GetType().Name, Unreadable: true);
-        }
-        catch (Exception ex)
-        {
-            return new RdpPeInspection(false, 0, false, false,
-                $"{ex.GetType().Name}: {ex.Message}", Unreadable: true);
+            FailureLog.Write("rdp-tool.pe-invalid", correlation: correlation, code: reason,
+                level: FailureLog.Level.Warning, observations: attempt);
+            return new RdpPeInspection(false, 0, false, false, detail);
         }
     }
 
@@ -477,18 +527,16 @@ public static class RdpToolDownloader
         return $"开头是 {hex}（不是 MZ）";
     }
 
-    private static void TryDelete(string path)
+    private static void TryDelete(string path, string correlation)
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            File.Delete(path);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 删不掉就留着，反正 .download 不会被当成可执行工具
+            FailureLog.Write("rdp-tool.delete-staging", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 }

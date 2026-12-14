@@ -48,7 +48,7 @@ public static class RunSummary
 
     /// <summary>成功的块数。</summary>
     public static int SuccessCount(IReadOnlyList<RunPartResult>? parts) =>
-        parts?.Count(p => !p.Abnormal) ?? 0;
+        parts?.Count(p => !p.Abnormal && !p.Stopped) ?? 0;
 
     /// <summary>异常的块数。</summary>
     public static int AbnormalCount(IReadOnlyList<RunPartResult>? parts) =>
@@ -77,6 +77,8 @@ public static class RunSummary
         {
             text += $"、异常 {bad}";
         }
+        var stopped = parts.Count(p => p.Stopped);
+        if (stopped > 0) text += $"、停止 {stopped}";
 
         return text + "。";
     }
@@ -93,7 +95,7 @@ public static class RunSummary
 
         return parts
             .OrderByDescending(p => p.Abnormal)
-            .Select(p => $"· {p.Label}：{(p.Abnormal ? "异常" : "成功")} —— {p.Summary}")
+            .Select(p => $"· {p.Label}：{(p.Abnormal ? "异常" : p.Stopped ? "已停止" : "成功")} —— {p.Summary}")
             .ToList();
     }
 

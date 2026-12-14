@@ -1,4 +1,5 @@
 using Yomori.Helpers;
+using Yomori.Services;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -6,6 +7,7 @@ var tests = new (string Name, Action Run)[]
     ("reuses unchanged catalog and refreshes after add/remove", TestCatalogInvalidation),
     ("random selection keeps avoid-last contract", TestRandomSelection),
     ("missing directory behaves as an empty gallery", TestMissingDirectory),
+    ("invalid catalog sources report the failure and allow recovery", TestCatalogFailureEvidence),
 };
 
 var failures = new List<string>();
@@ -110,6 +112,45 @@ static void TestMissingDirectory()
     var missing = Path.Combine(Path.GetTempPath(), $"home-banner-missing-{Guid.NewGuid():N}");
     Assert(HomeBannerPicker.EnumerateImages(missing).Count == 0, "missing directory should be empty");
     Assert(HomeBannerPicker.PickRandom(missing) is null, "missing directory should not produce a pick");
+}
+
+static void TestCatalogFailureEvidence()
+{
+    using var temp = new TempDirectory();
+    const string attempt = "04732dff85ca";
+    const string missingId = "a585189bbf1e";
+    const string sensitive = "synthetic-local-filename";
+    var directory = Path.Combine(temp.Path, sensitive);
+    FailureLog.Configure(temp.Path, Path.Combine(temp.Path, "emergency"));
+    try
+    {
+        Directory.CreateDirectory(directory);
+        File.WriteAllBytes(Path.Combine(directory, "first.png"), [1]);
+        var ready = HomeBannerPicker.ReadCatalog(directory, null);
+        Assert(ready.State == HomeBannerPicker.CatalogState.Ready && ready.Images.Count == 1, "expected a readable catalog");
+        File.Delete(Path.Combine(directory, "first.png"));
+        Directory.Delete(directory);
+        File.WriteAllText(directory, "a file occupying the catalog path");
+        var failed = HomeBannerPicker.ReadCatalog(directory, attempt);
+        Assert(failed.State == HomeBannerPicker.CatalogState.Failed && failed.Images.Count == 0, "a file occupying the catalog directory must be a failure");
+        var invalid = HomeBannerPicker.ReadCatalog(directory + '\0', attempt);
+        Assert(invalid.State == HomeBannerPicker.CatalogState.Failed, "an invalid path must not be reported as missing");
+        File.Delete(directory);
+        var missing = HomeBannerPicker.ReadCatalog(directory, missingId);
+        Assert(missing.State == HomeBannerPicker.CatalogState.Missing, "missing optional directory should be distinguishable from a read failure");
+        Directory.CreateDirectory(directory);
+        File.WriteAllBytes(Path.Combine(directory, "second.webp"), [1]);
+        var recovered = HomeBannerPicker.ReadCatalog(directory, null);
+        AssertSequence(recovered.Images.Select(Path.GetFileName), ["second.webp"]);
+
+        var journal = File.ReadAllText(Directory.GetFiles(Path.Combine(temp.Path, "failures"), "*.log").Single());
+        Assert(journal.Split('\n').Any(line => line.Contains("wallpaper-catalog.not-directory", StringComparison.Ordinal) &&
+                                               line.Contains(attempt, StringComparison.Ordinal)), "wrong target type should retain the request number");
+        Assert(journal.Contains("wallpaper-catalog.resolve-directory", StringComparison.Ordinal), "invalid path should have a separate stage");
+        Assert(!journal.Contains(sensitive, StringComparison.Ordinal) && !journal.Contains(missingId, StringComparison.Ordinal),
+            "failure log should omit path data and normal optional-directory absence");
+    }
+    finally { FailureLog.Configure(null); }
 }
 
 static void BumpDirectoryTimestamp(string path)

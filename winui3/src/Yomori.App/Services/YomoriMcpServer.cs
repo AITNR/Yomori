@@ -186,10 +186,12 @@ public sealed partial class YomoriMcpServer : IDisposable
 
     private void StopListenerUnsafe()
     {
-        try { _listenerCts?.Cancel(); } catch { }
+        try { _listenerCts?.Cancel(); }
+        catch (Exception error) { FailureLog.Write("mcp-server.cancel-listener", error); }
         _frameTimer?.Dispose(); _frameTimer = null;
         ReapFrames(all: true);
-        try { _listener?.Stop(); _listener?.Close(); } catch { }
+        try { _listener?.Stop(); _listener?.Close(); }
+        catch (Exception error) { FailureLog.Write("mcp-server.close-listener", error); }
         _listenerCts?.Dispose();
         (_listenerCts, _listener) = (null, null);
     }
@@ -199,8 +201,13 @@ public sealed partial class YomoriMcpServer : IDisposable
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
-            try { ctx = await listener.GetContextAsync().ConfigureAwait(false); } catch { break; }
-            _ = Task.Run(() => HandleHttpAsync(ctx), ct);
+            try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                if (!ct.IsCancellationRequested) FailureLog.Write("mcp-server.accept-request", error);
+                break;
+            }
+            _ = Task.Run(() => HandleHttpAsync(ctx));
         }
     }
 
@@ -262,8 +269,17 @@ public sealed partial class YomoriMcpServer : IDisposable
             await WriteJsonAsync(ctx, 200, reply).ConfigureAwait(false);
         }
         catch (JsonException jex) { await WriteJsonAsync(ctx, 200, RpcErr(null, -32700, $"JSON 解析失败：{jex.Message}")).ConfigureAwait(false); }
-        catch (Exception ex) { await WriteJsonAsync(ctx, 200, RpcErr(null, -32603, ex.Message)).ConfigureAwait(false); }
-        finally { try { ctx.Response.Close(); } catch { } }
+        catch (Exception ex)
+        {
+            FailureLog.Write("mcp-server.handle-request", ex);
+            try { await WriteJsonAsync(ctx, 200, RpcErr(null, -32603, ex.Message)).ConfigureAwait(false); }
+            catch (Exception error) { FailureLog.Write("mcp-server.write-error-reply", error); }
+        }
+        finally
+        {
+            try { ctx.Response.Close(); }
+            catch (Exception error) { FailureLog.Write("mcp-server.close-response", error); }
+        }
     }
 
     private async Task<object?> ProcessRpcObjectAsync(JsonElement req, HttpListenerRequest http)
@@ -289,8 +305,16 @@ public sealed partial class YomoriMcpServer : IDisposable
             };
             return new { jsonrpc = "2.0", id = reqId, result };
         }
-        catch (McpRpcException rpc) { return RpcErr(reqId, rpc.Code, rpc.Message); }
-        catch (Exception ex) { return RpcErr(reqId, -32603, ex.Message); }
+        catch (McpRpcException rpc)
+        {
+            FailureLog.Write("mcp-server.rpc-rejected", code: rpc.Code, level: FailureLog.Level.Warning);
+            return RpcErr(reqId, rpc.Code, rpc.Message);
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("mcp-server.rpc-failed", ex, code: -32603);
+            return RpcErr(reqId, -32603, ex.Message);
+        }
     }
 
     private static object BuildInitializeResult(JsonElement req)
@@ -407,6 +431,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             : await ch.Server.CallMcpAsync(call, TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
         if (bridge is null && await FrameBridgeAsync(ch.Id, ch.Server).ConfigureAwait(false) is not null)
             return Err("截图时连接方式已改变");
+        if (reply.Ok && string.IsNullOrEmpty(reply.Data))
+            FailureLog.Write("mcp-desktop.empty-screenshot", correlation: call.Id);
         if (!reply.Ok || string.IsNullOrEmpty(reply.Data)) return Err(string.IsNullOrEmpty(reply.Error) ? "未返回有效截图" : reply.Error);
 
         var cropW = args.Xywh is { Length: 4 } x4 ? x4[2] : reply.SourceWidth;
@@ -677,8 +703,13 @@ public sealed partial class YomoriMcpServer : IDisposable
         }).ConfigureAwait(false);
 
         foreach (var target in targets) target.Server!.RevokeCaptures();
+        var failed = new List<string>();
         foreach (var ch in targets)
-            await ch.Server!.CallMcpAsync(new McpCallFrame { Op = "release_all" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+        {
+            var reply = await ch.Server!.CallMcpAsync(new McpCallFrame { Op = "release_all" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+            if (!reply.Ok) failed.Add($"{ch.Name}（请求 {reply.Id}）");
+        }
+        if (failed.Count != 0) return Err($"未能确认以下通道已松开输入：{string.Join("、", failed)}。请按请求 ID 查看主控与会话代理日志。");
         return Ok(new { stopped = true, channels = targets.Select(x => x.Name).ToArray(), queueStopped = args.StopQueue == true });
     }
 

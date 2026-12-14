@@ -3,9 +3,12 @@ namespace Yomori.Services;
 // The producer always writes a native-size image. Only PNG has a smaller destination.
 internal readonly record struct DirectFrameLayout(int X, int Y, int Width, int Height, long Budget)
 {
+    internal static bool SupportsSize(int width, int height) =>
+        width is >= 1 and <= 8192 && height is >= 1 and <= 8192 && (long)width * height <= 16777216;
+
     internal static DirectFrameLayout Create(int width, int height, string format, int[]? crop)
     {
-        if (width is < 1 or > 8192 || height is < 1 or > 8192 || (long)width * height > 16777216)
+        if (!SupportsSize(width, height))
             throw new InvalidOperationException("显存帧尺寸超限");
         if (format is not ("png" or "d3d11" or "bgra8")) throw new InvalidOperationException("未知显存交付格式");
         if (crop != null && (format != "png" || crop.Length != 4 || crop[0] < 0 || crop[1] < 0 ||

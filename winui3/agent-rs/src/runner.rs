@@ -9,7 +9,7 @@
 use crate::log::AgentLog;
 use crate::logtail::{EncodingMode, LogTail, TailConfig};
 use crate::monitor::{self, MonitorSpec};
-use crate::proc::{self, ProcessOwner, SnapshotEntry};
+use crate::proc::{self, ProcessFailure, ProcessOwner, ProcessStatus, SnapshotEntry};
 use crate::proto::{CandidateProcess, Frame, TaskEvent};
 use crate::shot;
 use crate::stats::StatsRecorder;
@@ -20,11 +20,19 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use crate::session::SessionOutput;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 static LOG_ERROR_SHOT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn pump_until_stopped(stopping: mpsc::Receiver<()>, mut poll: impl FnMut() -> bool) {
+    while stopping.recv_timeout(Duration::from_millis(250)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        if !poll() { return; }
+    }
+    // 最后一批可能包含任务结束前刚落盘的日志。
+    poll();
+}
 
 fn starts_error_group(previous: &mut Option<Instant>, now: Instant) -> bool {
     previous.replace(now).is_none_or(|last| now.duration_since(last) > Duration::from_secs(5))
@@ -207,25 +215,47 @@ struct TrackedProcess {
     owner: ProcessOwner,
     pid: u32,
     names: Vec<String>,
+    poll_error: Option<(ProcessFailure, u32)>,
     /// 归属任务名。P5 的统计与清理报告要按任务归组，这里先登记着。
     #[allow(dead_code)]
     task: String,
 }
 
+fn update_poll_failure(current: &mut Option<(ProcessFailure, u32)>, failure: Option<ProcessFailure>)
+    -> (Option<ProcessFailure>, Option<u32>) {
+    if let Some((previous, count)) = current {
+        if Some(*previous) == failure {
+            *count = count.saturating_add(1);
+            return (None, None);
+        }
+    }
+    let ended = current.take().map(|(_, count)| count);
+    *current = failure.map(|failure| (failure, 1));
+    (failure, ended)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchConfirmation { Confirmed, Failed, Unverified }
+
 struct ScriptGameTracker<'a> {
+    runner: &'a Runner,
     before: &'a HashSet<u32>,
+    baseline_complete: bool,
+    evidence_incomplete: bool,
     known_names: HashSet<String>,
     launch_time: u64,
     root: Option<(u32, u32)>,
     next_scan: Instant,
     tracked: HashMap<u32, (SnapshotEntry, u8, OwnedHandle)>,
+    query_failures: HashMap<u32, (proc::ProcessFailure, u32, Instant)>,
 }
 
 impl<'a> ScriptGameTracker<'a> {
-    fn new(before: &'a HashSet<u32>, process_keywords: &[String]) -> Self {
+    fn new(runner: &'a Runner, before: &'a HashSet<u32>, baseline_complete: bool, process_keywords: &[String]) -> Self {
         let known_names = process_keywords.iter().map(|name| proc::bare_image_name(name).to_lowercase())
             .filter(|name| !name.is_empty() && !is_blocked_candidate(name)).collect();
-        Self { before, known_names, launch_time: 0, root: None, next_scan: Instant::now(), tracked: HashMap::new() }
+        Self { runner, before, baseline_complete, evidence_incomplete: false, known_names, launch_time: 0,
+            root: None, next_scan: Instant::now(), tracked: HashMap::new(), query_failures: HashMap::new() }
     }
 
     fn mark_launch(&mut self) {
@@ -233,8 +263,23 @@ impl<'a> ScriptGameTracker<'a> {
     }
 
     fn begin(&mut self, pid: u32) {
-        if self.before.is_empty() { return; }
-        self.root = crate::wts::current_session_id().map(|session| (pid, session));
+        if !self.baseline_complete || self.before.is_empty() {
+            self.evidence_incomplete = true;
+            self.runner.record_process_failure(proc::ProcessFailure {
+                event: "agent_proc_baseline_missing", pid, code: self.before.len() as i32,
+            });
+            return;
+        }
+        match crate::wts::query_process_session_id(std::process::id()) {
+            Ok(session) => self.root = Some((pid, session)),
+            Err(code) => {
+                self.evidence_incomplete = true;
+                self.root = None;
+                self.runner.record_process_failure(proc::ProcessFailure {
+                    event: "agent_proc_current_session", pid: std::process::id(), code: code as i32,
+                });
+            }
+        }
         self.observe(true);
     }
 
@@ -244,7 +289,17 @@ impl<'a> ScriptGameTracker<'a> {
         if !force && now < self.next_scan { return; }
         self.next_scan = now + Duration::from_millis(500);
         let observed_at = proc::file_time_now();
-        let snapshot = proc::snapshot_processes();
+        let (snapshot, complete) = self.runner.observe_process_snapshot();
+        self.evidence_incomplete |= !complete;
+        if complete && !self.query_failures.is_empty() {
+            let present: HashSet<_> = snapshot.iter().map(|item| item.pid).collect();
+            self.query_failures.retain(|pid, (_, count, began)| {
+                if present.contains(pid) { return true; }
+                self.runner.log.trace("agent_proc_candidate_end", &self.runner.config.command_id,
+                    *pid as i32, i64::from(*count), began.elapsed().as_millis() as u64);
+                false
+            });
+        }
         for item in &snapshot {
             if item.parent_pid == root { self.track(item, session, 1, observed_at); }
         }
@@ -266,8 +321,31 @@ impl<'a> ScriptGameTracker<'a> {
 
     fn track(&mut self, item: &SnapshotEntry, session: u32, depth: u8, observed_at: u64) {
         if self.before.contains(&item.pid) || self.tracked.contains_key(&item.pid) { return; }
-        if let Some(handle) = proc::pin_process(item, session, self.launch_time, observed_at) {
+        let mut failure = None;
+        let handle = proc::pin_process(item, session, self.launch_time, observed_at, &mut |error| failure = Some(error));
+        if let Some(error) = failure {
+            if let Some((prior, count, _)) = self.query_failures.get_mut(&item.pid) {
+                if *prior == error {
+                    *count = count.saturating_add(1);
+                    return;
+                }
+            }
+            self.end_query_failure(item.pid, false);
+            self.runner.record_process_failure(error);
+            self.query_failures.insert(item.pid, (error, 1, Instant::now()));
+            return;
+        }
+        self.end_query_failure(item.pid, true);
+        if let Some(handle) = handle {
             self.tracked.insert(item.pid, (item.clone(), depth, handle));
+        }
+    }
+
+    fn end_query_failure(&mut self, pid: u32, recovered: bool) {
+        if let Some((_, count, began)) = self.query_failures.remove(&pid) {
+            let event = if recovered { "agent_proc_candidate_recover" } else { "agent_proc_candidate_end" };
+            self.runner.log.trace(event, &self.runner.config.command_id, pid as i32,
+                i64::from(count), began.elapsed().as_millis() as u64);
         }
     }
 
@@ -277,6 +355,76 @@ impl<'a> ScriptGameTracker<'a> {
             .collect();
         targets.sort_by_key(|(_, depth, _)| std::cmp::Reverse(*depth));
         targets.into_iter().map(|(item, _, _)| item.clone()).collect()
+    }
+}
+
+impl Drop for ScriptGameTracker<'_> {
+    fn drop(&mut self) {
+        for (pid, (_, count, began)) in self.query_failures.drain() {
+            self.runner.log.trace("agent_proc_candidate_end", &self.runner.config.command_id,
+                pid as i32, i64::from(count), began.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+struct MonitorDiagnostics<'a> {
+    runner: &'a Runner,
+    task_index: i32,
+    active: HashMap<proc::ProcessFailure, (u32, Instant)>,
+    observed: HashSet<proc::ProcessFailure>,
+    commandline_failure: Option<(u32, Instant)>,
+}
+
+impl MonitorDiagnostics<'_> {
+    fn report(&mut self, failure: proc::ProcessFailure) {
+        self.observed.insert(failure);
+        let (count, _) = self.active.entry(failure).or_insert_with(|| {
+            self.runner.record_process_failure(failure);
+            (0, Instant::now())
+        });
+        *count = count.saturating_add(1);
+    }
+
+    fn end_observation(&mut self) {
+        self.active.retain(|failure, (count, began)| {
+            if self.observed.contains(failure) { return true; }
+            let event = if failure.pid == 0 && self.observed.is_empty() { "agent_window_recovered" }
+                else { "agent_window_observation_end" };
+            self.runner.log.trace(event, &self.runner.config.command_id, failure.pid as i32,
+                i64::from(*count), began.elapsed().as_millis() as u64);
+            false
+        });
+        self.observed.clear();
+    }
+
+    fn observe_commandline_result(&mut self, complete: bool) {
+        if complete {
+            self.finish_commandline_failure(true);
+            return;
+        }
+        let (count, _) = self.commandline_failure.get_or_insert_with(|| {
+            self.runner.log.trace("monitor_cmd_unconfirmed", &self.runner.config.command_id, self.task_index, 0, 0);
+            (0, Instant::now())
+        });
+        *count = count.saturating_add(1);
+    }
+
+    fn finish_commandline_failure(&mut self, recovered: bool) {
+        if let Some((count, began)) = self.commandline_failure.take() {
+            let event = if recovered { "monitor_cmd_recovered" } else { "monitor_cmd_observation_end" };
+            self.runner.log.trace(event, &self.runner.config.command_id, self.task_index, i64::from(count),
+                began.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+impl Drop for MonitorDiagnostics<'_> {
+    fn drop(&mut self) {
+        self.finish_commandline_failure(false);
+        for (failure, (count, began)) in self.active.drain() {
+            self.runner.log.trace("agent_window_observation_end", &self.runner.config.command_id, failure.pid as i32,
+                i64::from(count), began.elapsed().as_millis() as u64);
+        }
     }
 }
 
@@ -318,11 +466,12 @@ struct TailEntry {
     awaiting_process: bool,
     screenshot_worker: Option<std::thread::JoinHandle<()>>,
     last_log_error: Option<Instant>,
+    read_failure: Option<(i32, u32)>,
 }
 
 pub struct Runner {
     config: RunnerConfig,
-    tx: Sender<Frame>,
+    tx: Arc<SessionOutput>,
     log: Arc<AgentLog>,
     stop: Arc<StopFlag>,
     stats: Arc<StatsRecorder>,
@@ -339,12 +488,15 @@ pub struct Runner {
     /// 会话断开重连时它通常还活着（任务在跑），但主控重启后要补发的正是
     /// "上一轮跑到哪了" —— 这份状态必须在 Runner 之外也留得住（协议 3.12.2）。
     status_cache: Arc<Mutex<Option<Frame>>>,
+    dropped_log_frames: std::sync::atomic::AtomicUsize,
+    log_drop_reasons: std::sync::atomic::AtomicUsize,
+    snapshot_failures: Mutex<HashMap<proc::ProcessFailure, (u32, Instant)>>,
 }
 
 impl Runner {
-    pub fn new(
+    pub(crate) fn new(
         config: RunnerConfig,
-        tx: Sender<Frame>,
+        tx: Arc<SessionOutput>,
         log: Arc<AgentLog>,
         stop: Arc<StopFlag>,
         stats: Arc<StatsRecorder>,
@@ -362,6 +514,9 @@ impl Runner {
             tails: Mutex::new(Vec::new()),
             tail_token: AtomicU64::new(0),
             status_cache,
+            dropped_log_frames: std::sync::atomic::AtomicUsize::new(0),
+            log_drop_reasons: std::sync::atomic::AtomicUsize::new(0),
+            snapshot_failures: Mutex::new(HashMap::new()),
         })
     }
 
@@ -380,6 +535,7 @@ impl Runner {
 
         let root = task.external_log_path.trim();
         if root.is_empty() {
+            self.log.trace("agent_tail_missing_path", &self.config.command_id, 0, 0, 0);
             self.log(&format!(
                 "任务「{}」启用了实时日志，但没有配日志路径 —— 本次不采集（面板上不会出现这个任务的日志）。",
                 task.display_name()));
@@ -399,8 +555,9 @@ impl Runner {
 
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
         let task_name = task.display_name();
-        self.log(&format!("实时日志：开始跟踪 {root}（任务「{task_name}」）。"));
-        if let Ok(mut tails) = self.tails.lock() {
+        let started_message = format!("实时日志：开始跟踪 {root}（任务「{task_name}」）。");
+        {
+            let mut tails = self.lock_tails("agent_tail_start_lock", token)?;
             tails.push(TailEntry {
                 token,
                 task: task_name,
@@ -412,9 +569,11 @@ impl Runner {
                 awaiting_process: self.config.log_error_screenshot_enabled() && !task.is_wait(),
                 screenshot_worker: None,
                 last_log_error: None,
+                read_failure: None,
             });
         }
 
+        self.log(&started_message);
         Some(token)
     }
 
@@ -424,31 +583,72 @@ impl Runner {
         let Some(token) = token else {
             return;
         };
-        let entry = self.tails.lock().ok().and_then(|mut tails| {
+        let entry = self.lock_tails("agent_tail_stop_lock", token).and_then(|mut tails| {
             let position = tails.iter().position(|entry| entry.token == token)?;
             Some(tails.remove(position))
         });
         let Some(mut entry) = entry else { return; };
+        let mut unread = true;
         for _ in 0..64 {
             for line in entry.tail.drain() {
                 self.send_external_log_line(&entry.task, line, 0, String::new());
             }
-            if !entry.tail.has_unread_data() { break; }
+            self.trace_tail_read(&mut entry);
+            unread = entry.tail.has_unread_data();
+            if !unread { break; }
         }
-        if let Some(worker) = entry.screenshot_worker { let _ = worker.join(); }
+        if unread {
+            self.log.trace("agent_tail_drain_limit", &self.config.command_id, entry.token as i32, 64, 0);
+        }
+        if let Some((_, count)) = entry.read_failure {
+            self.log.trace("agent_tail_read_end", &self.config.command_id, entry.token as i32, i64::from(count), 0);
+        }
+        if let Some(worker) = entry.screenshot_worker {
+            if worker.join().is_err() {
+                self.log.trace("agent_shot_worker_panic", &self.config.command_id, entry.token as i32, 1, 0);
+            }
+        }
         self.log(&format!("实时日志：停止跟踪 {}（任务「{}」）。", entry.tail.current_file().unwrap_or("(未知文件)"), entry.task));
     }
 
+    fn trace_tail_read(&self, entry: &mut TailEntry) {
+        let current = entry.tail.read_error_code();
+        let token = entry.token as i32;
+        match (entry.read_failure, current) {
+            (Some((previous, count)), Some(code)) if previous == code => {
+                entry.read_failure = Some((previous, count.saturating_add(1)));
+            }
+            (previous, current) => {
+                if let Some((_, count)) = previous {
+                    let stage = if current.is_none() { "agent_tail_read_recover" } else { "agent_tail_read_end" };
+                    self.log.trace(stage, &self.config.command_id, token, i64::from(count), 0);
+                }
+                if let Some(code) = current {
+                    self.log.trace("agent_tail_read_error", &self.config.command_id, token, i64::from(code), 0);
+                    self.log.diagnostic(&format!("agent-tail.read: tail={token} {}", entry.tail.last_error()));
+                }
+                entry.read_failure = current.map(|code| (code, 1));
+            }
+        }
+    }
+
     /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
-    fn pump_logs(self: &Arc<Self>) {
+    fn lock_tails(&self, stage: &str, token: u64) -> Option<MutexGuard<'_, Vec<TailEntry>>> {
+        match self.tails.lock() {
+            Ok(tails) => Some(tails),
+            Err(_) => {
+                self.log.trace(stage, &self.config.command_id, token as i32, 0, 0);
+                None
+            }
+        }
+    }
+
+    fn pump_logs(self: &Arc<Self>) -> bool {
         let mut batch: Vec<(String, crate::logtail::Line, u64, String)> = Vec::new();
         let mut warnings: Vec<(String, String)> = Vec::new();
         let mut raw_errors = Vec::new();
         {
-            let mut tails = match self.tails.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
+            let Some(mut tails) = self.lock_tails("agent_tail_pump_lock", 0) else { return false; };
             for entry in tails.iter_mut() {
                 if entry.awaiting_process { continue; }
                 for line in entry.tail.poll() {
@@ -470,6 +670,7 @@ impl Runner {
                     let capture_tail = if line.fresh && !line.raw_error && entry.screenshot_pid.is_some() { entry.token } else { 0 };
                     batch.push((entry.task.clone(), line, capture_tail, raw_capture_id));
                 }
+                self.trace_tail_read(entry);
 
                 // 一直匹配不到文件时必须说一句。否则面板只会显示"正在接收日志"，
                 // 用户没法判断是「日志路径写错了」还是「代理压根没干活」——
@@ -496,7 +697,7 @@ impl Runner {
         }
 
         if batch.is_empty() && warnings.is_empty() {
-            return;
+            return true;
         }
 
         for (task_name, message) in warnings {
@@ -507,6 +708,7 @@ impl Runner {
         for (task_name, line, capture_tail, raw_capture_id) in batch {
             self.send_external_log_line(&task_name, line, capture_tail, raw_capture_id);
         }
+        true
     }
 
     fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line, capture_tail: u64, raw_capture_id: String) {
@@ -522,7 +724,7 @@ impl Runner {
     }
 
     fn queue_log_error_shot(self: &Arc<Self>, token: u64, name: String, capture_id: String) {
-        let Ok(mut tails) = self.tails.lock() else { return; };
+        let Some(mut tails) = self.lock_tails("agent_shot_queue_tail_lock", token) else { return; };
         let Some(entry) = tails.iter_mut().find(|entry| entry.token == token && entry.task == name) else { return; };
         let Some(pid) = entry.screenshot_pid else { return; };
         let requested_at = Instant::now();
@@ -530,27 +732,45 @@ impl Runner {
             entry.screenshot_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
             return;
         }
+        if entry.screenshot_worker.take().is_some_and(|worker| worker.join().is_err()) {
+            self.log.trace("agent_shot_worker_panic", &self.config.command_id, token as i32, 1, 0);
+        }
         let runner = Arc::clone(self);
         match std::thread::Builder::new().name("log-error-shot".into()).spawn(move || {
-            let Ok(mut last) = LOG_ERROR_SHOT.try_lock() else { return; };
+            let mut last = match LOG_ERROR_SHOT.try_lock() {
+                Ok(last) => last,
+                Err(TryLockError::WouldBlock) => return,
+                Err(TryLockError::Poisoned(_)) => {
+                    runner.log.trace("agent_shot_rate_lock", &runner.config.command_id, token as i32, 0, 0);
+                    return;
+                }
+            };
             let now = Instant::now();
             if now.duration_since(requested_at) >= Duration::from_secs(2) ||
                 last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(2)) ||
-                runner.stop.is_stopped() || !runner.is_log_shot_process_alive(pid) ||
-                !runner.tails.lock().is_ok_and(|tails| tails.iter().any(|entry|
-                    entry.token == token && entry.screenshot_pid == Some(pid))) {
+                runner.stop.is_stopped() || !runner.is_log_shot_process_alive(pid) {
+                return;
+            }
+            let tail_is_current = runner.lock_tails("agent_shot_worker_tail_lock", token).is_some_and(|tails|
+                tails.iter().any(|entry| entry.token == token && entry.screenshot_pid == Some(pid)));
+            if !tail_is_current {
                 return;
             }
             *last = Some(Instant::now());
             runner.capture_task_shot(&name, "log_error", &capture_id);
         }) {
             Ok(worker) => entry.screenshot_worker = Some(worker),
-            Err(error) => self.log(&format!("日志报错截图工作器启动失败：{error}")),
+            Err(error) => {
+                self.log.trace("agent_shot_worker_start", &self.config.command_id, token as i32,
+                    error.raw_os_error().map_or(-1, i64::from), 0);
+                self.log(&format!("日志报错截图工作器启动失败：{error}"));
+            }
         }
     }
 
     fn set_log_shot_process(&self, token: Option<u64>, pid: Option<u32>) {
-        if let (Some(token), Ok(mut tails)) = (token, self.tails.lock()) {
+        let Some(token) = token else { return; };
+        if let Some(mut tails) = self.lock_tails("agent_tail_set_process_lock", token) {
             if let Some(entry) = tails.iter_mut().find(|entry| entry.token == token) {
                 entry.screenshot_pid = pid;
                 entry.awaiting_process = false;
@@ -559,8 +779,23 @@ impl Runner {
     }
 
     fn is_log_shot_process_alive(&self, pid: u32) -> bool {
-        self.state.lock().is_ok_and(|mut state| state.tracked.iter_mut()
-            .find(|item| item.pid == pid).is_some_and(|item| item.owner.poll().is_none()))
+        let observed = match self.state.lock() {
+            Ok(mut state) => state.tracked.iter_mut().find(|item| item.pid == pid)
+                .map(|item| item.owner.observe()),
+            Err(_) => {
+                self.log.trace("agent_shot_process_lock", &self.config.command_id, pid as i32, 0, 0);
+                return false;
+            }
+        };
+        match observed {
+            Some((ProcessStatus::Running, None)) => true,
+            Some((_, Some(failure))) => {
+                self.log.trace("agent_shot_process_poll", &self.config.command_id, pid as i32, i64::from(failure.code), 0);
+                self.record_process_failure(failure);
+                false
+            }
+            _ => false,
+        }
     }
 
     /// 发一帧 `log`。序号在 `state` 上递增，跨轮不清（主控按 seq 去重 / 排序）。
@@ -568,13 +803,16 @@ impl Runner {
         let seq = {
             let mut state = match self.state.lock() {
                 Ok(guard) => guard,
-                Err(_) => return,
+                Err(_) => {
+                    self.record_dropped_log(4);
+                    return;
+                }
             };
             state.live_log_seq += 1;
             state.live_log_seq
         };
 
-        let _ = self.tx.send(Frame::Log {
+        if let Err(error) = self.tx.send(Frame::Log {
             id: self.config.command_id.clone(),
             seq,
             time: time::now_hhmmss(),
@@ -586,27 +824,30 @@ impl Runner {
             kind: String::new(),
             capture_tail,
             raw_capture_id,
-        });
+        }) {
+            self.record_dropped_log(error.code());
+        }
+    }
+
+    fn record_dropped_log(&self, code: i64) {
+        let reason = 1 << (code - 1);
+        if self.log_drop_reasons.fetch_or(reason, Ordering::Relaxed) & reason == 0 {
+            self.log.trace("agent_log_delivery_failed", &self.config.command_id, 0, code, 0);
+        }
+        self.dropped_log_frames.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 起一条抽水线程，跑到本轮结束为止。
     ///
     /// 节拍 250 ms 与 C# 代理的 `_liveLogTimer` 一致：更慢会让人以为"日志不动了"，
     /// 更快只是空转（脚本写盘的突发间隔通常就是几百毫秒）。
-    fn spawn_log_pump(self: &Arc<Self>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-        let alive = Arc::new(AtomicBool::new(true));
-        let flag = Arc::clone(&alive);
+    fn spawn_log_pump(self: &Arc<Self>) -> std::io::Result<(mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
+        let (stop, stopping) = mpsc::channel();
         let runner = Arc::clone(self);
-        let handle = std::thread::spawn(move || {
-            while flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                runner.pump_logs();
-            }
-            // 收尾再抽一次：最后几行往往就是"任务为什么结束"的答案。
-            runner.pump_logs();
-        });
+        let handle = std::thread::Builder::new().name("task-log-pump".into())
+            .spawn(move || pump_until_stopped(stopping, || runner.pump_logs()))?;
 
-        (alive, handle)
+        Ok((stop, handle))
     }
 
     // ---------------- 状态与日志 ----------------
@@ -657,10 +898,13 @@ impl Runner {
     fn push_status(&self, apply: impl FnOnce(&mut ExecState)) {
         let frame = self.update(apply);
         // 先落缓存再发：主控恰好此刻重启时，重连后才拿得到"最后一帧"。
-        if let Ok(mut slot) = self.status_cache.lock() {
-            *slot = Some(frame.clone());
+        match self.status_cache.lock() {
+            Ok(mut slot) => *slot = Some(frame.clone()),
+            Err(_) => self.log.trace("agent_cache_failed", &self.config.command_id, 0, 1, 0),
         }
-        let _ = self.tx.send(frame);
+        if let Err(error) = self.tx.send(frame) {
+            self.log.trace("agent_status_delivery_failed", &self.config.command_id, 0, error.code(), 0);
+        }
     }
 
     fn raise_status(&self, text: &str) {
@@ -762,10 +1006,23 @@ impl Runner {
     /// 停止、异常、一条任务都没跑，这三种情况主控同样需要看到已有数据。
     pub fn run(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
         // 抽水线程与本轮同生命周期：任务跑完就停，绝不把 Arc<Runner> 带进下一条指令。
-        let (alive, pump) = self.spawn_log_pump();
+        let pump = self.spawn_log_pump().inspect_err(|error| {
+            self.log.trace("agent_log_pump_start_failed", &self.config.command_id, 0,
+                error.raw_os_error().map_or(-1, i64::from), 0);
+            self.log.diagnostic(&format!("agent-tail.start-pump: kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+        }).ok();
         let summary = self.run_inner(tasks);
-        alive.store(false, Ordering::Relaxed);
-        let _ = pump.join();
+        if let Some((stop, pump)) = pump {
+            drop(stop);
+            if pump.join().is_err() {
+                self.log.trace("agent_log_pump_panic", &self.config.command_id, 0, 1, 0);
+            }
+        }
+        let dropped = self.dropped_log_frames.load(Ordering::Relaxed);
+        if dropped > 0 {
+            self.log.trace("agent_log_loss_total", &self.config.command_id, 0, dropped as i64, 0);
+        }
+        self.finish_snapshot_observation(Vec::new(), false);
         self.publish_stats();
         summary
     }
@@ -776,11 +1033,13 @@ impl Runner {
             return;
         }
         // 协议 §5.2：stats 是整批而非增量，一轮只发一次。
-        let _ = self.tx.send(Frame::Stats {
+        if let Err(error) = self.tx.send(Frame::Stats {
             id: self.config.command_id.clone(),
             records,
             runs: if self.config.include_stats_runs { runs } else { Vec::new() },
-        });
+        }) {
+            self.log.trace("agent_stats_delivery_failed", &self.config.command_id, 0, error.code(), 0);
+        }
     }
 
     fn run_inner(self: &Arc<Self>, tasks: Vec<TaskSpec>) -> RunSummary {
@@ -865,8 +1124,10 @@ impl Runner {
                 self.config.shutdown_delay_seconds
             };
             let delay = delay.max(1);
-            self.log(&format!("已启用自动关机，{delay} 秒后关机（可在目标会话执行 shutdown /a 取消）。"));
-            schedule_shutdown(delay);
+            self.log(&format!("正在请求 Windows 在 {delay} 秒后关机。"));
+            if let Err(error) = schedule_shutdown(delay, Arc::clone(&self.log), self.config.command_id.clone()) {
+                self.log.diagnostic(&format!("安排自动关机失败：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+            }
         } else {
             self.log("未启用自动关机。");
         }
@@ -900,11 +1161,12 @@ impl Runner {
 
     fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>) -> RunOutcome {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
-        let before: HashSet<u32> = proc::snapshot_processes().iter().map(|item| item.pid).collect();
+        let (snapshot, baseline_complete) = self.observe_process_snapshot();
+        let before: HashSet<u32> = snapshot.iter().map(|item| item.pid).collect();
         let cancel = AtomicBool::new(false);
         let close_games = task.uses_script_exit_cleanup();
         let mut game_tracker = (close_games && task.game_process.trim().is_empty())
-            .then(|| ScriptGameTracker::new(&before, &task.process_keywords));
+            .then(|| ScriptGameTracker::new(self, &before, baseline_complete, &task.process_keywords));
         let mut script_exited = false;
         let outcome = std::thread::scope(|scope| {
             let mut worker = None;
@@ -912,13 +1174,15 @@ impl Runner {
                 if task.subtasks.iter().any(|step| step.enabled) {
                     let start = self.stop.active_time();
                     let cancel = &cancel;
-                    worker = Some(scope.spawn(move || self.run_subtasks(task, start, cancel)));
+                    worker = Some(scope.spawn(move || self.run_subtasks(task, index, start, cancel)));
                 }
             }, game_tracker.as_mut(), &mut script_exited);
             self.set_log_shot_process(log_token, None);
             if outcome != RunOutcome::Continue { cancel.store(true, Ordering::Release); }
             if let Some(worker) = worker {
-                let _ = worker.join();
+                if worker.join().is_err() {
+                    self.log.trace("agent_subtask_panic", &self.config.command_id, index, 1, 0);
+                }
             } else if !task.is_finish() && task.subtasks.iter().any(|step| step.enabled) && !self.stop.is_stopped() {
                 self.log(&format!("[子任务] {} 未启动，已跳过子任务。", task.display_name()));
             }
@@ -931,7 +1195,7 @@ impl Runner {
         if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
-    fn run_subtasks(&self, task: &TaskSpec, start: Instant, cancel: &AtomicBool) {
+    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool) {
         let mut steps: Vec<_> = task.subtasks.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.delay_seconds);
         let cancelled = || self.stop.is_stopped() || cancel.load(Ordering::Acquire);
@@ -954,24 +1218,57 @@ impl Runner {
                 self.stop.wait(left.min(Duration::from_millis(100)));
             }
             if cancelled() { return; }
-            let label = format!("{} / {}", task.display_name(), if step.name.is_empty() { "子任务" } else { &step.name });
+            let mut label = format!("{} / {}", task.display_name(), if step.name.is_empty() { "子任务" } else { &step.name });
+            let replay_id = (step.kind == "gui_click").then(crate::gui_replay::run_id);
+            if let Some(id) = &replay_id { label.push_str(&format!("（回放 {id}）")); }
             self.report_subtask(&label, "开始", start, false);
+            let mut poll_error = None;
             let result = (|| -> Result<(), String> {
-                let mut child = start_subtask(step)?;
+                let startup = Instant::now();
+                let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, task_index,
+                    i64::from(code), startup.elapsed().as_millis() as u64);
+                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), &mut report)?;
                 let launched = self.stop.active_time();
                 loop {
                     self.stop.wait_while_paused();
                     if cancelled() || self.stop.elapsed(launched) >= Duration::from_secs(120) {
-                        if child.poll().is_none() { child.terminate_tree(); }
-                        return Err(if cancelled() { "已取消" } else { "超过 2 分钟" }.to_string());
+                        let cancelled = cancelled();
+                        if !cancelled {
+                            if let Some(id) = &replay_id {
+                                self.log.trace("agent_gui_replay_timeout", id, child.pid() as i32, 120_000, 120_000);
+                            }
+                        }
+                        let status = self.observe_subtask(&mut child, &mut poll_error);
+                        if !matches!(status, ProcessStatus::Exited(_)) && !child.terminate_tree_with(&mut |failure|
+                            self.record_process_failure(failure)).ok {
+                            let (stage, id) = replay_id.as_deref().map_or(
+                                ("agent_subtask_terminate_failed", self.config.command_id.as_str()),
+                                |id| ("agent_gui_replay_terminate_failed", id));
+                            self.log.trace(stage, id, child.pid() as i32, 1, 0);
+                        }
+                        return Err(if cancelled { "已取消" } else { "超过 2 分钟" }.to_string());
                     }
-                    if let Some(code) = child.poll() {
+                    if let ProcessStatus::Exited(code) = self.observe_subtask(&mut child, &mut poll_error) {
+                        let elapsed_ms = self.stop.elapsed(launched).as_millis() as u64;
+                        let Some(code) = code else {
+                            let (stage, id) = replay_id.as_deref().map_or(
+                                ("agent_subtask_exit_unreadable", self.config.command_id.as_str()),
+                                |id| ("agent_gui_replay_exit_unreadable", id));
+                            self.log.trace(stage, id, child.pid() as i32, 0, elapsed_ms);
+                            return Err("进程已退出，无法读取退出码".into());
+                        };
+                        if let Some(id) = &replay_id {
+                            self.log.trace("agent_gui_replay_exit", id, child.pid() as i32, i64::from(code), elapsed_ms);
+                        }
                         return if code == 0 { Ok(()) } else { Err(format!("退出码 {code}")) };
                     }
                     heartbeat();
                     self.stop.wait(Duration::from_millis(100));
                 }
             })();
+            if let Some((failure, count)) = poll_error {
+                self.log.trace("agent_proc_poll_end", &self.config.command_id, failure.pid as i32, i64::from(count), 0);
+            }
             if cancelled() {
                 self.report_subtask(&label, "已取消", start, false);
                 return;
@@ -1029,6 +1326,7 @@ impl Runner {
         }
 
         if script_text.is_empty() {
+            self.log.trace("script_start_path_unset", &self.config.command_id, index, 0, 0);
             let message = format!("任务「{name}」脚本路径为空，已跳过。");
             self.log(&message);
             self.mark_task_error(&message);
@@ -1039,6 +1337,7 @@ impl Runner {
         let script_path = match expand_path(&script_text) {
             Some(path) => path,
             None => {
+                self.log.trace("script_start_path_invalid", &self.config.command_id, index, 0, 0);
                 let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
                 self.log(&message);
                 self.mark_task_error(&message);
@@ -1047,11 +1346,14 @@ impl Runner {
             }
         };
 
-        if !std::path::Path::new(&script_path).exists() {
-            let message = format!("任务「{name}」脚本不存在，已跳过：{script_path}");
+        if let Err(error) = std::fs::metadata(&script_path) {
+            self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
+                i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+            let cause = if error.kind() == std::io::ErrorKind::NotFound { "脚本不存在" } else { "无法访问脚本" };
+            let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
             self.log(&message);
             self.mark_task_error(&message);
-            self.raise_task_completed(&name, index, total, 0, "脚本不存在，已跳过", true);
+            self.raise_task_completed(&name, index, total, 0, &format!("{cause}，已跳过"), true);
             return RunOutcome::Continue;
         }
 
@@ -1071,6 +1373,8 @@ impl Runner {
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        let mut window_diagnostics = MonitorDiagnostics { runner: self, task_index: index, active: HashMap::new(),
+            observed: HashSet::new(), commandline_failure: None };
         let worker_path = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\python\pythonw.exe");
         let launch_ok_ap = (monitor_spec.is_direct() || monitor_ok_window) && !fire_and_continue
             && std::path::Path::new(&script_path).file_name().and_then(|name| name.to_str())
@@ -1079,7 +1383,9 @@ impl Runner {
         let track_ok_ap = launch_ok_ap && !monitor_ok_window;
         if launch_ok_ap {
             let main_script = PathBuf::from(&working_directory).join(r"data\apps\ok-ap\working\main.py");
-            if !worker_path.is_file() || !main_script.is_file() {
+            let worker_found = self.verify_portable_launch_file(&worker_path, "agent_proc_ok_worker_file", index);
+            let script_found = self.verify_portable_launch_file(&main_script, "agent_proc_ok_entry_file", index);
+            if !worker_found || !script_found {
                 let message = format!("任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。");
                 self.log(&message);
                 self.mark_task_error(&message);
@@ -1088,7 +1394,11 @@ impl Runner {
             }
         }
         let worker_session = if launch_ok_ap || monitor_ok_window {
-            let Some(session) = crate::wts::current_session_id() else {
+            let Ok(session) = crate::wts::query_process_session_id(std::process::id()).inspect_err(|&code| {
+                self.record_process_failure(proc::ProcessFailure {
+                    event: "agent_proc_current_session", pid: std::process::id(), code: code as i32,
+                });
+            }) else {
                 let message = format!("任务「{name}」无法确认 OK 脚本的执行会话，已跳过。");
                 self.log(&message);
                 self.mark_task_error(&message);
@@ -1100,9 +1410,14 @@ impl Runner {
 
         if let Some(tracker) = game_tracker.as_deref_mut() { tracker.mark_launch(); }
         let launched_at = if launch_ok_ap || monitor_ok_window { proc::file_time_now() } else { 0 };
-        let start = if launch_ok_ap && crate::integrity::is_elevated() != Some(true) {
-            proc::start_elevated(&file_name, &arguments, &working_directory)
-        } else { proc::start_process(&file_name, &arguments, &working_directory) };
+        let startup = Instant::now();
+        let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, index,
+            i64::from(code), startup.elapsed().as_millis() as u64);
+        let elevation = launch_ok_ap.then(|| crate::integrity::probe_with_log(&self.log, &self.config.command_id, index));
+        let start = if launch_ok_ap && elevation.flatten() != Some(true) {
+            report("script_start_runas_selected", 0);
+            proc::start_elevated(&file_name, &arguments, &working_directory, &mut report)
+        } else { proc::start_process(&file_name, &arguments, &working_directory, &mut report) };
         let owner = match start {
             Ok(owner) => owner,
             Err(error) => {
@@ -1113,7 +1428,8 @@ impl Runner {
                     proc::StartError::NeedElevation(_) => format!(
                         "任务「{name}」启动失败，已跳过：目标需要管理员权限（WinError 740），\
                          而当前代理为{}。请确认代理由计划任务以最高权限拉起（或手动以管理员启动一次）。",
-                        crate::integrity::describe()),
+                        crate::integrity::describe_elevation(elevation.unwrap_or_else(||
+                            crate::integrity::probe_with_log(&self.log, &self.config.command_id, index)))),
                     other => format!("任务「{name}」启动失败，已跳过：{other}"),
                 };
                 self.log(&message);
@@ -1142,12 +1458,16 @@ impl Runner {
 
         let started = self.stop.active_time();
 
-        let confirmed = if let Some(session) = worker_session.filter(|_| track_ok_ap) {
+        let confirmation = if let Some(session) = worker_session.filter(|_| track_ok_ap) {
             self.log(&format!("任务「{name}」正在等待 ok-ap 便携版启动工作进程。"));
             let mut found = false;
             while self.stop.elapsed(started).as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
                 if self.stop.is_stopped() { break; }
-                if let Some(worker) = proc::find_started_child(pid, &worker_path, launched_at, session) {
+                let (snapshot, _) = self.observe_process_snapshot();
+                let worker = proc::find_started_child(pid, &worker_path, launched_at, session, &snapshot,
+                    &mut |failure| window_diagnostics.report(failure));
+                window_diagnostics.end_observation();
+                if let Some(worker) = worker {
                     let worker_pid = worker.pid();
                     self.track(worker, worker_pid, process_names.clone(), &name);
                     if self.config.log_error_screenshot_enabled() { self.set_log_shot_process(log_token, Some(worker_pid)); }
@@ -1161,17 +1481,22 @@ impl Runner {
                 if self.stop.wait(Duration::from_millis(100)) { break; }
             }
             if !found && !self.stop.is_stopped() {
+                self.log.trace("agent_proc_ok_worker_timeout", &self.config.command_id, pid as i32, 0,
+                    self.stop.elapsed(started).as_millis() as u64);
                 self.terminate_tracked_tree(pid, "ok-ap 启动失败");
                 let message = format!("任务「{name}」未检测到本次启动的 ok-ap 工作进程，请检查完整解压、管理员权限及本次启动日志。");
                 self.log(&message);
                 self.mark_task_error(&message);
             }
-            found
-        } else {
+            if found { LaunchConfirmation::Confirmed } else { LaunchConfirmation::Failed }
+        } else if monitor_ok_window {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
-            monitor_ok_window || self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec, game_tracker.as_deref_mut())
+            LaunchConfirmation::Confirmed
+        } else {
+            self.confirm_launch_success(task, pid, index, &name, started, &monitor_spec,
+                game_tracker.as_deref_mut(), &mut window_diagnostics)
         };
-        if !confirmed {
+        if confirmation == LaunchConfirmation::Failed || (confirmation == LaunchConfirmation::Unverified && fire_and_continue) {
             if self.stop.is_stopped() {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
@@ -1180,11 +1505,18 @@ impl Runner {
                 return RunOutcome::StopRequested;
             }
 
+            let status = if confirmation == LaunchConfirmation::Unverified {
+                self.mark_task_error(&format!("任务「{name}」无法确认启动，进程状态查询失败。"));
+                "无法确认启动"
+            } else { "启动失败或提前退出" };
             self.untrack(pid);
             let elapsed = self.stop.elapsed(started).as_secs() as i32;
-            self.stats.add(&name, elapsed as i64, "启动失败或提前退出", &task.wait_mode);
-            self.raise_task_completed(&name, index, total, elapsed, "启动失败或提前退出", true);
+            self.stats.add(&name, elapsed as i64, status, &task.wait_mode);
+            self.raise_task_completed(&name, index, total, elapsed, status, true);
             return RunOutcome::Continue;
+        }
+        if confirmation == LaunchConfirmation::Unverified {
+            self.log(&format!("任务「{name}」启动确认期内无法核验进程状态，继续按配置监控。"));
         }
 
         if fire_and_continue {
@@ -1202,6 +1534,7 @@ impl Runner {
 
         let mut last_emit_second = -1;
         let mut monitor_seen = false;
+        let mut known_window_pid = None;
         let mut launcher_exited_at: Option<f64> = None;
         let mut monitor_absent_since: Option<f64> = None;
         let mut last_sweep = self.stop.elapsed(started);
@@ -1214,8 +1547,13 @@ impl Runner {
                 return RunOutcome::StopRequested;
             }
 
-            let exit_code = self.poll_tracked(pid);
-            if let Some(tracker) = game_tracker.as_deref_mut() { tracker.observe(exit_code.is_some()); }
+            let Some(status) = self.poll_tracked(pid) else {
+                let message = "进程登记已丢失，无法确认执行结果";
+                self.mark_task_error(&format!("任务「{name}」{message}。"));
+                return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+            };
+            let exited = matches!(status, ProcessStatus::Exited(_));
+            if let Some(tracker) = game_tracker.as_deref_mut() { tracker.observe(exited); }
             let elapsed = self.stop.elapsed(started);
             let now = elapsed.as_secs_f64();
 
@@ -1228,11 +1566,16 @@ impl Runner {
                 monitor::MonitorKind::Window
                 | monitor::MonitorKind::Process
                 | monitor::MonitorKind::Cmdline => {
-                    let hit = if monitor_ok_window {
-                        worker_session.and_then(|session| monitor::find_ok_script_window(&script_path, launched_at, session))
-                            .map(|(owner, title)| {
+                    let (hit, complete) = if monitor_ok_window {
+                        let (window, complete) = worker_session.map_or((None, false), |session| {
+                            monitor::find_ok_script_window(&script_path, launched_at, session, known_window_pid,
+                                &mut |failure| window_diagnostics.report(failure))
+                        });
+                        window_diagnostics.end_observation();
+                        let hit = window.map(|(owner, title)| {
                                 let window_pid = owner.pid();
-                                if exit_code.is_some() && window_pid != pid {
+                                known_window_pid = Some(window_pid);
+                                if exited && window_pid != pid {
                                     self.track(owner, window_pid, process_names.clone(), &name);
                                     self.untrack(pid);
                                     pid = window_pid;
@@ -1241,15 +1584,18 @@ impl Runner {
                                     }
                                 }
                                 format!("{title}，PID {window_pid}")
-                            })
+                        });
+                        (hit, complete)
                     } else {
-                        monitor_spec.present()
+                        self.probe_monitor(&monitor_spec, index, &mut window_diagnostics)
                     };
                     let label = monitor_spec.label;
+                    let previously_absent = monitor_absent_since.is_some();
+                    let absence_confirmed = monitor_seen && monitor::confirmed_absence(&mut monitor_absent_since,
+                        hit.is_some(), complete, now, MONITOR_ABSENT_GRACE_SECONDS);
 
                     match hit {
                         Some(keyword) => {
-                            monitor_absent_since = None;
                             if !monitor_seen {
                                 monitor_seen = true;
                                 self.log(&format!("检测到{label}「{keyword}」，现在开始等待它消失。"));
@@ -1257,12 +1603,11 @@ impl Runner {
                             }
                         }
                         None if monitor_seen => {
-                            if monitor_absent_since.is_none() {
-                                monitor_absent_since = Some(now);
+                            if !previously_absent && monitor_absent_since.is_some() {
                                 self.log(&format!(
                                     "{label}暂时消失，开始 {} 秒确认，避免更新/闪退造成误判。",
                                     MONITOR_ABSENT_GRACE_SECONDS as i32));
-                            } else if now - monitor_absent_since.unwrap_or(now) >= MONITOR_ABSENT_GRACE_SECONDS {
+                            } else if absence_confirmed {
                                 return self.finish_task_with_log(
                                     task, pid, &name, index, total, started,
                                     &format!("{label}已连续消失 {} 秒", MONITOR_ABSENT_GRACE_SECONDS as i32),
@@ -1270,7 +1615,7 @@ impl Runner {
                             }
                         }
                         None => {
-                            if exit_code.is_some() {
+                            if exited {
                                 if launcher_exited_at.is_none() {
                                     launcher_exited_at = Some(now);
                                     self.log(&format!(
@@ -1282,6 +1627,12 @@ impl Runner {
                                 if detection_elapsed >= MONITOR_DETECT_DEADLINE_SECONDS &&
                                     (!monitor_ok_window || timeout_seconds <= 0 || now < f64::from(timeout_seconds)) {
                                     let keywords = monitor_spec.keywords.join(", ");
+                                    if !complete {
+                                        let message = format!("未能确认{label}出现，监控查询失败。指令 {}。", self.config.command_id);
+                                        self.log.trace("agent_monitor_appearance_unverified", &self.config.command_id, index, 0, 0);
+                                        self.mark_task_error(&message);
+                                        return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                                    }
                                     if monitor_ok_window {
                                         let message = format!("启动失败：直接进程退出后 {} 秒内未检测到本轮{label}「{keywords}」",
                                             MONITOR_DETECT_DEADLINE_SECONDS as i32);
@@ -1300,14 +1651,14 @@ impl Runner {
                     }
                 }
                 monitor::MonitorKind::Direct => {
-                    if let Some(code) = exit_code {
-                        if task.uses_script_exit_cleanup() {
-                            *script_exited = self.state.lock().unwrap().tracked.iter()
-                                .any(|item| item.pid == pid && item.owner.has_exited());
-                            if !*script_exited {
-                                self.log(&format!("任务「{name}」：无法确认脚本进程已退出，跳过关闭游戏。"));
-                            }
-                        }
+                    if let ProcessStatus::Exited(code) = status {
+                        *script_exited = task.uses_script_exit_cleanup();
+                        let Some(code) = code else {
+                            let message = "进程已退出，无法读取退出码";
+                            self.log.trace("script_exit_unreadable", &self.config.command_id, index, i64::from(pid), elapsed.as_millis() as u64);
+                            self.mark_task_error(&format!("任务「{name}」{message}。"));
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                        };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
@@ -1389,6 +1740,32 @@ impl Runner {
         RunOutcome::Continue
     }
 
+    fn probe_monitor(&self, spec: &MonitorSpec, index: i32, diagnostics: &mut MonitorDiagnostics<'_>) -> (Option<String>, bool) {
+        let result = spec.observe(|failure| {
+            let event = match failure.stage {
+                "spawn" => "monitor_cmd_spawn_failed",
+                "wait" => "monitor_cmd_wait_failed",
+                "timeout" => "monitor_cmd_timeout",
+                "drain-timeout" => "monitor_cmd_drain_timeout",
+                "read-output" => "monitor_cmd_read_failed",
+                "read-stderr" => "monitor_cmd_stderr_read_failed",
+                "missing-pipe" => "monitor_cmd_missing_pipe",
+                "stderr" => "monitor_cmd_stderr",
+                "cim-hresult" => "monitor_cmd_cim_hresult",
+                "cim-status" => "monitor_cmd_cim_status",
+                "invalid-output" => "monitor_cmd_invalid_output",
+                "nonzero-exit" => "monitor_cmd_nonzero_exit",
+                "kill" => "monitor_cmd_kill_failed",
+                "reap-timeout" => "monitor_cmd_reap_timeout",
+                _ => "monitor_cmd_reap_failed",
+            };
+            self.log.trace(event, &self.config.command_id, index, i64::from(failure.code), 0);
+        }, &mut |failure| diagnostics.report(failure), || self.observe_process_snapshot());
+        diagnostics.end_observation();
+        if spec.kind == monitor::MonitorKind::Cmdline { diagnostics.observe_commandline_result(result.1); }
+        result
+    }
+
     fn confirm_launch_success(
         &self,
         task: &TaskSpec,
@@ -1398,42 +1775,60 @@ impl Runner {
         started: Instant,
         monitor_spec: &MonitorSpec,
         mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
-    ) -> bool {
+        diagnostics: &mut MonitorDiagnostics<'_>,
+    ) -> LaunchConfirmation {
+        let mut observed_running = false;
         while self.stop.elapsed(started).as_secs_f64() < LAUNCH_CONFIRM_SECONDS {
             if self.stop.wait_while_paused() {
-                return false;
+                return LaunchConfirmation::Failed;
             }
 
             if let Some(tracker) = game_tracker.as_deref_mut() { tracker.observe(false); }
 
-            if let Some(exit_code) = self.poll_tracked(pid) {
-                self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(exit_code), self.stop.elapsed(started).as_millis() as u64);
-                if let Some(keyword) = monitor_spec.present() {
+            let Some(status) = self.poll_tracked(pid) else {
+                self.mark_task_error(&format!("任务「{name}」启动确认失败，进程登记已丢失。"));
+                return LaunchConfirmation::Failed;
+            };
+            observed_running = status == ProcessStatus::Running;
+            if let ProcessStatus::Exited(exit_code) = status {
+                let elapsed_ms = self.stop.elapsed(started).as_millis() as u64;
+                if let Some(code) = exit_code {
+                    self.log.trace("script_launch_exit", &self.config.command_id, index, i64::from(code), elapsed_ms);
+                } else {
+                    self.log.trace("script_exit_unreadable", &self.config.command_id, index, i64::from(pid), elapsed_ms);
+                }
+                if let Some(keyword) = self.probe_monitor(monitor_spec, index, diagnostics).0 {
                     self.log(&format!(
                         "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定启动成功。",
                         monitor_spec.label));
-                    return true;
+                    return LaunchConfirmation::Confirmed;
                 }
 
                 // 直接进程秒退 ≠ 启动失败：提权重启（runas 后原进程带 553 退出）、
                 // 单实例转发都会让原进程立刻退出、由新进程接手。
-                if self.try_confirm_relay_launch(task, name, started, monitor_spec) {
-                    return true;
+                if self.try_confirm_relay_launch(task, name, started, monitor_spec, index, diagnostics) {
+                    return LaunchConfirmation::Confirmed;
                 }
 
-                let message = format!(
-                    "工作出现了问题！！！任务「{name}」运行出现问题或者提前退出了，退出码：{exit_code}。");
+                let result = exit_code.map_or_else(|| "退出码无法读取".to_string(), |code| format!("退出码：{code}"));
+                let message = format!("任务「{name}」在启动确认阶段提前退出，{result}。");
                 self.log(&message);
                 self.mark_task_error(&message);
-                return false;
+                return LaunchConfirmation::Failed;
             }
 
             self.stop.wait(Duration::from_millis(200));
         }
 
-        self.log(&format!("任务「{name}」启动确认通过：进程稳定运行超过 {} 秒。",
+        if self.stop.is_stopped() { return LaunchConfirmation::Failed; }
+        if !observed_running {
+            self.log.trace("script_launch_unverified", &self.config.command_id, index, i64::from(pid),
+                self.stop.elapsed(started).as_millis() as u64);
+            return LaunchConfirmation::Unverified;
+        }
+        self.log(&format!("任务「{name}」启动确认通过：确认期结束时进程仍在运行（{} 秒）。",
             LAUNCH_CONFIRM_SECONDS as i32));
-        true
+        LaunchConfirmation::Confirmed
     }
 
     fn try_confirm_relay_launch(
@@ -1442,6 +1837,8 @@ impl Runner {
         name: &str,
         started: Instant,
         monitor_spec: &MonitorSpec,
+        index: i32,
+        diagnostics: &mut MonitorDiagnostics<'_>,
     ) -> bool {
         if monitor_spec.is_direct() {
             return false;
@@ -1454,20 +1851,27 @@ impl Runner {
             }
         }
 
+        let mut snapshot_complete = true;
         while self.stop.elapsed(started).as_secs_f64() < LAUNCH_RELAY_GRACE_SECONDS {
             if self.stop.wait_while_paused() {
                 return false;
             }
 
-            if let Some(keyword) = monitor_spec.present() {
+            if let Some(keyword) = self.probe_monitor(monitor_spec, index, diagnostics).0 {
                 self.log(&format!(
                     "任务「{name}」直接进程已退出，但已检测到{}「{keyword}」，判定为提权/单实例接力成功。",
                     monitor_spec.label));
                 return true;
             }
 
-            for candidate in &relay_names {
-                if proc::is_process_name_running(candidate) {
+            if !relay_names.is_empty() {
+                let (snapshot, complete) = self.observe_process_snapshot();
+                snapshot_complete = complete;
+                let matching_name = relay_names.iter().find(|candidate| {
+                    let bare = proc::bare_image_name(candidate);
+                    !bare.is_empty() && snapshot.iter().any(|item| proc::bare_image_name(&item.name).eq_ignore_ascii_case(bare))
+                });
+                if let Some(candidate) = matching_name {
                     self.log(&format!(
                         "任务「{name}」直接进程已退出，但检测到同名进程「{candidate}」在运行，判定为提权/单实例接力成功。"));
                     return true;
@@ -1477,6 +1881,10 @@ impl Runner {
             self.stop.wait(Duration::from_millis(300));
         }
 
+        if !snapshot_complete {
+            self.log.trace("script_relay_unverified", &self.config.command_id, index, 0,
+                self.stop.elapsed(started).as_millis() as u64);
+        }
         false
     }
 
@@ -1559,10 +1967,14 @@ impl Runner {
 
     fn capture_task_shot(&self, task_name: &str, stage: &str, capture_id: &str) -> Option<String> {
         let label = if stage == "log_error" { "日志报错" } else { "超时" };
-        let shot = match shot::capture_png(&self.shot_dir, &self.config.agent_user, task_name, stage, capture_id) {
+        let began = Instant::now();
+        let report = |event: &str, value: i64| {
+            self.log.trace(event, &self.config.command_id, shot::phase_code(stage), value, began.elapsed().as_millis() as u64);
+        };
+        let shot = match shot::capture_png(&self.shot_dir, &self.config.agent_user, task_name, stage, capture_id, &report) {
             Ok(shot) => shot,
             Err(error) => {
-                self.log(&format!("{label}截图失败：{error}"));
+                self.log(&format!("{label}截图失败（{stage}）：{error}"));
                 return None;
             }
         };
@@ -1584,7 +1996,8 @@ impl Runner {
             height: shot.height,
             data: shot.base64(),
         }) {
-            self.log(&format!("{label}截图回传失败：{error}"));
+            report("agent_shot_delivery_failed", error.code());
+            self.log.diagnostic(&format!("{label}截图回传失败（{stage}）：{error}。"));
         }
 
         Some(file_name)
@@ -1623,22 +2036,94 @@ impl Runner {
             owner,
             pid,
             names,
+            poll_error: None,
             task: task.to_string(),
         });
     }
 
     fn untrack(&self, pid: u32) {
         // Drop 会 CloseHandle，不能留在表里等最后一并释放。
-        self.state.lock().unwrap().tracked.retain(|item| item.pid != pid);
+        let ended = {
+            let mut state = self.state.lock().unwrap();
+            state.tracked.iter().position(|item| item.pid == pid)
+                .and_then(|index| state.tracked.remove(index).poll_error)
+        };
+        if let Some((_, observations)) = ended {
+            self.log.trace("agent_proc_poll_end", &self.config.command_id, pid as i32, i64::from(observations), 0);
+        }
     }
 
-    fn poll_tracked(&self, pid: u32) -> Option<i32> {
-        let mut state = self.state.lock().unwrap();
-        state
-            .tracked
-            .iter_mut()
-            .find(|item| item.pid == pid)
-            .and_then(|item| item.owner.poll())
+    fn poll_tracked(&self, pid: u32) -> Option<ProcessStatus> {
+        let (status, first, ended) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(tracked) = state.tracked.iter_mut().find(|item| item.pid == pid) else {
+                drop(state);
+                self.log.trace("agent_proc_tracking_missing", &self.config.command_id, pid as i32, 0, 0);
+                return None;
+            };
+            let (status, failure) = tracked.owner.observe();
+            let (first, ended) = update_poll_failure(&mut tracked.poll_error, failure);
+            (status, first, ended)
+        };
+        self.record_poll_transition(pid, first, ended);
+        Some(status)
+    }
+
+    fn observe_subtask(&self, process: &mut ProcessOwner, poll_error: &mut Option<(ProcessFailure, u32)>) -> ProcessStatus {
+        let (status, failure) = process.observe();
+        let (first, ended) = update_poll_failure(poll_error, failure);
+        self.record_poll_transition(process.pid(), first, ended);
+        status
+    }
+
+    fn record_poll_transition(&self, pid: u32, first: Option<ProcessFailure>, ended: Option<u32>) {
+        if let Some(observations) = ended {
+            let stage = if first.is_some() { "agent_proc_poll_end" } else { "agent_proc_poll_recover" };
+            self.log.trace(stage, &self.config.command_id, pid as i32, i64::from(observations), 0);
+        }
+        if let Some(failure) = first { self.record_process_failure(failure); }
+    }
+
+    fn record_process_failure(&self, failure: proc::ProcessFailure) {
+        self.log.trace(failure.event, &self.config.command_id, failure.pid as i32, i64::from(failure.code), 0);
+    }
+
+    fn verify_portable_launch_file(&self, path: &std::path::Path, event: &str, index: i32) -> bool {
+        let code = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => return true,
+            Ok(_) => 0,
+            Err(error) => error.raw_os_error().unwrap_or(-1),
+        };
+        self.log.trace(event, &self.config.command_id, index, i64::from(code), 0);
+        false
+    }
+
+    fn observe_process_snapshot(&self) -> (Vec<SnapshotEntry>, bool) {
+        let mut failures = Vec::new();
+        let result = proc::snapshot_processes_with(0, &mut |failure| failures.push(failure));
+        self.finish_snapshot_observation(failures, true);
+        result
+    }
+
+    fn finish_snapshot_observation(&self, observed: Vec<proc::ProcessFailure>, active: bool) {
+        let mut previous = self.snapshot_failures.lock().unwrap_or_else(|poison| poison.into_inner());
+        previous.retain(|failure, (count, began)| {
+            if observed.contains(failure) { return true; }
+            let event = if active && observed.is_empty() { "agent_proc_snapshot_recover" } else { "agent_proc_snapshot_end" };
+            self.log.trace(event, &self.config.command_id, 0, i64::from(*count), began.elapsed().as_millis() as u64);
+            false
+        });
+        for failure in observed {
+            let (count, _) = previous.entry(failure).or_insert_with(|| {
+                self.record_process_failure(failure);
+                (0, Instant::now())
+            });
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn terminate_process_tree(&self, pid: u32) -> proc::TerminateResult {
+        proc::terminate_process_tree_with(pid, &mut |failure| self.record_process_failure(failure))
     }
 
     /// 结束一个已登记进程的整棵树（五步终止，结论靠复查）。
@@ -1651,10 +2136,13 @@ impl Runner {
             match state.tracked.iter().find(|item| item.pid == pid) {
                 Some(item) => {
                     let names = item.names.join(", ");
-                    let result = item.owner.terminate_tree();
+                    let result = item.owner.terminate_tree_with(&mut |failure| self.record_process_failure(failure));
                     (names, result.detail)
                 }
-                None => (String::new(), "进程已不在登记表".to_string()),
+                None => {
+                    self.log.trace("agent_proc_cleanup_tracking_missing", &self.config.command_id, pid as i32, 0, 0);
+                    (String::new(), "进程已不在登记表".to_string())
+                }
             }
         };
         self.log(&format!("{scope}：正在终止脚本进程 PID {pid}（{names}）；{detail}"));
@@ -1668,7 +2156,7 @@ impl Runner {
                 // 它们会随宿主退出，单独结束每个要白等约 2 秒。
                 continue;
             }
-            let result = proc::terminate_process_tree(item.pid);
+            let result = self.terminate_process_tree(item.pid);
             if result.ok {
                 killed += 1;
             } else {
@@ -1698,24 +2186,39 @@ impl Runner {
             self.log(&format!("{scope}：未登记游戏进程，已跳过。"));
             return;
         }
-        let Some(session) = crate::wts::current_session_id() else {
-            self.log(&format!("{scope}：无法确认当前会话，已跳过。"));
-            return;
+        let session = match crate::wts::query_process_session_id(std::process::id()) {
+            Ok(session) => session,
+            Err(code) => {
+                self.record_process_failure(proc::ProcessFailure {
+                    event: "agent_proc_current_session", pid: std::process::id(), code: code as i32,
+                });
+                self.log(&format!("{scope}：无法确认当前会话，已跳过（Win32 {code}）。"));
+                return;
+            }
         };
 
         let mut found = false;
-        let targets = game_tracker.map(ScriptGameTracker::targets).unwrap_or_else(proc::snapshot_processes);
+        let (targets, mut complete) = match game_tracker {
+            Some(tracker) => (tracker.targets(), !tracker.evidence_incomplete && tracker.query_failures.is_empty()),
+            None => self.observe_process_snapshot(),
+        };
         for item in targets {
             if self.stop.is_stopped() { return; }
             if game_tracker.is_none() && !names.contains(&proc::bare_image_name(&item.name).to_lowercase()) { continue; }
-            match proc::terminate_game(&item, session) {
+            match proc::terminate_game(&item, session, &mut |failure| self.record_process_failure(failure)) {
                 Ok(false) => continue,
                 Ok(true) => self.log(&format!("{scope}：已结束 {}。", item.display())),
-                Err(error) => self.log(&format!("{scope}：未能确认 {} 已结束：{error}", item.display())),
+                Err(error) => {
+                    complete = false;
+                    self.log(&format!("{scope}：未能确认 {} 已结束：{error}", item.display()));
+                }
             }
             found = true;
         }
-        if !found {
+        if !complete {
+            self.log.trace("agent_proc_game_unverified", &self.config.command_id, 0, 0, 0);
+            self.log(&format!("{scope}：进程查询或退出确认未完成。"));
+        } else if !found {
             let reason = if game_tracker.is_some() { "未找到本次启动的匹配进程。" }
                          else { "当前会话没有匹配的游戏进程。" };
             self.log(&format!("{scope}：{reason}"));
@@ -1746,7 +2249,7 @@ impl Runner {
             if is_shared_host(&item.name) {
                 continue;
             }
-            let result = proc::terminate_process_tree(item.pid);
+            let result = self.terminate_process_tree(item.pid);
             if result.ok {
                 killed += 1;
             } else {
@@ -1824,27 +2327,27 @@ impl Runner {
 
     /// 按镜像名结束整棵树（可带 `.exe`，也可写路径），并复查。
     fn terminate_process_keyword(&self, keyword: &str, scope: &str) {
-        let mut targets: Vec<u32> = Vec::new();
-        for candidate in process_name_candidates(keyword) {
-            let bare = proc::bare_image_name(&candidate);
-            if bare.is_empty() {
-                continue;
-            }
-            for item in proc::snapshot_processes() {
-                if proc::bare_image_name(&item.name).eq_ignore_ascii_case(&bare)
-                    && !targets.contains(&item.pid)
-                {
+        let candidates = process_name_candidates(keyword);
+        let names: Vec<&str> = candidates.iter().map(|value| proc::bare_image_name(value))
+            .filter(|value| !value.is_empty()).collect();
+        if names.is_empty() { return; }
+        let (snapshot, complete) = self.observe_process_snapshot();
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for name in names {
+            for item in &snapshot {
+                if proc::bare_image_name(&item.name).eq_ignore_ascii_case(name) && seen.insert(item.pid) {
                     targets.push(item.pid);
                 }
             }
         }
-
-        if targets.is_empty() {
-            return;
+        if !complete {
+            self.log.trace("agent_proc_cleanup_scan_incomplete", &self.config.command_id, 0, targets.len() as i64, 0);
+            self.log(&format!("{scope}：进程枚举未完成，已找到 {} 个匹配目标。", targets.len()));
         }
 
         for pid in targets {
-            let result = proc::terminate_process_tree(pid);
+            let result = self.terminate_process_tree(pid);
             if result.ok {
                 self.log(&format!("{scope}：已结束「{keyword}」（PID {pid}）：{}", result.detail));
             } else {
@@ -1855,13 +2358,14 @@ impl Runner {
 
     /// 按窗口标题找 PID 再结束整棵树：配置里的「原神」这种中文标题只能走这条路。
     fn terminate_by_window_keyword(&self, keyword: &str, scope: &str) {
-        let pids = monitor::window_pids_by_keyword(keyword);
+        let (pids, complete) = monitor::window_pids_by_keyword(keyword, &mut |failure| self.record_process_failure(failure));
+        if !complete { self.log(&format!("{scope}：窗口查询未完成，仅清理已确认的目标。")); }
         if pids.is_empty() {
             return;
         }
 
         for pid in pids {
-            let result = proc::terminate_process_tree(pid);
+            let result = self.terminate_process_tree(pid);
             if result.ok {
                 self.log(&format!("{scope}：已结束窗口「{keyword}」所属进程（PID {pid}）。"));
             } else {
@@ -1900,13 +2404,27 @@ impl Runner {
             return;
         }
 
+        let (snapshot, complete) = self.observe_process_snapshot();
         let leftovers: Vec<String> = names
             .into_iter()
-            .filter(|name| proc::is_process_name_running(name))
+            .filter(|name| snapshot.iter().any(|item| proc::bare_image_name(&item.name).eq_ignore_ascii_case(name)))
             .collect();
+        let mut residual_pids = HashSet::new();
+        for item in &snapshot {
+            if leftovers.iter().any(|name| proc::bare_image_name(&item.name).eq_ignore_ascii_case(name)) && residual_pids.insert(item.pid) {
+                self.log.trace("agent_proc_cleanup_residual", &self.config.command_id, item.pid as i32, 0, 0);
+            }
+        }
+        if !complete {
+            self.log.trace("agent_proc_cleanup_unverified", &self.config.command_id, 0, residual_pids.len() as i64, 0);
+        }
 
         if leftovers.is_empty() {
-            self.log(&format!("{scope}：复查完成，登记名单里的进程都已结束。"));
+            if complete {
+                self.log(&format!("{scope}：复查完成，登记名单里的进程都已结束。"));
+            } else {
+                self.log(&format!("{scope}：进程快照不完整，无法确认登记名单里的进程都已结束。"));
+            }
         } else {
             self.log(&format!(
                 "{scope}：复查发现仍有进程在运行：{}。可能被反作弊保护，或需要管理员权限才能结束。",
@@ -1917,7 +2435,7 @@ impl Runner {
     /// 增量登记脚本后代。中间层（启动器）拉起游戏后自己就退了，
     /// 等按停止时它早不在进程表里，所以必须在执行期间反复爬。
     fn learn_script_descendants(&self, extra_roots: &[u32]) {
-        let snapshot = proc::snapshot_processes();
+        let (snapshot, _) = self.observe_process_snapshot();
         if snapshot.is_empty() {
             return;
         }
@@ -1964,11 +2482,11 @@ impl Runner {
             return;
         }
 
-        let snapshot = proc::snapshot_processes();
+        let (snapshot, _) = self.observe_process_snapshot();
         let mut learned: Vec<String> = Vec::new();
 
         for keyword in &task.window_keywords {
-            for pid in monitor::window_pids_by_keyword(keyword) {
+            for pid in monitor::window_pids_by_keyword(keyword, &mut |failure| self.record_process_failure(failure)).0 {
                 let Some(item) = snapshot.iter().find(|item| item.pid == pid) else { continue };
                 let bare = proc::bare_image_name(&item.name);
                 if bare.is_empty() || learned.iter().any(|known| known.eq_ignore_ascii_case(&bare)) {
@@ -1999,7 +2517,7 @@ impl Runner {
             return;
         }
 
-        let after = proc::snapshot_processes();
+        let (after, _) = self.observe_process_snapshot();
         if after.is_empty() {
             return;
         }
@@ -2068,7 +2586,7 @@ impl Runner {
         let log = Arc::clone(&self.log);
         let task_name = task_name.to_string();
 
-        std::thread::spawn(move || {
+        let worker = std::thread::Builder::new().name("task-delayed-enter".into()).spawn(move || {
             let deadline = stop.active_time() + Duration::from_secs(delay_seconds.max(0) as u64);
             loop {
                 if stop.wait_while_paused() { return; }
@@ -2079,6 +2597,10 @@ impl Runner {
             press_enter();
             log.line(&format!("任务「{task_name}」已按配置在 {delay_seconds} 秒后发送一次回车。"));
         });
+        if let Err(error) = worker {
+            self.log.trace("agent_delayed_enter_start", &self.config.command_id, 0,
+                error.raw_os_error().map_or(-1, i64::from), 0);
+        }
     }
 }
 
@@ -2180,17 +2702,30 @@ fn expand_path(text: &str) -> Option<String> {
 ///
 /// `.bat` / `.cmd` 必须经 `cmd /d /s /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
-fn start_subtask(step: &task::SubtaskSpec) -> Result<ProcessOwner, String> {
+fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,
+    report: &mut impl FnMut(&'static str, i32))
+    -> Result<(ProcessOwner, Option<crate::gui_replay::ErrorCapture>), String> {
     if step.kind == "script" {
-        let path = expand_path(&step.script_path).filter(|p| std::path::Path::new(p).is_file())
-            .ok_or_else(|| "找不到子任务脚本".to_string())?;
+        let path = expand_path(&step.script_path).ok_or_else(|| {
+            report("script_start_path_unset", 0);
+            "找不到子任务脚本".to_string()
+        })?;
+        let metadata = std::fs::metadata(&path).map_err(|error| {
+            report("script_start_path_stat_failed", error.raw_os_error().unwrap_or(-1));
+            if error.kind() == std::io::ErrorKind::NotFound { "找不到子任务脚本" } else { "无法访问子任务脚本" }.to_string()
+        })?;
+        if !metadata.is_file() {
+            report("script_start_path_not_file", 0);
+            return Err("找不到子任务脚本".to_string());
+        }
         let (file, args) = build_command(&path, !step.args.is_empty(), &step.args)?;
         let dir = std::path::Path::new(&path).parent().and_then(|p| p.to_str()).unwrap_or("");
-        return proc::start_process(&file, &args, dir).map_err(|e| e.to_string());
+        return proc::start_process(&file, &args, dir, report).map(|owner| (owner, None)).map_err(|e| e.to_string());
     }
-    if step.kind != "gui_click" || !matches!(step.locator.as_str(), "annotated" | "template" | "uia") {
+    if !matches!(step.locator.as_str(), "annotated" | "template" | "uia") {
         return Err("不支持的子任务类型或定位方式".to_string());
     }
+    let id = replay_id.ok_or_else(|| "不支持的子任务类型".to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or_else(|| "无法解析代理目录".to_string())?.join("gui");
     let script = dir.join("GuiReplay.ps1");
@@ -2205,20 +2740,31 @@ fn start_subtask(step: &task::SubtaskSpec) -> Result<ProcessOwner, String> {
     // 只有账户在 HKCU 里被改成 RemoteSigned 才跑得动脚本。通道里的目标账户通常没有这条
     // 覆盖 → powershell 直接拒绝执行 `-File GuiReplay.ps1`，子任务只剩「退出码 1」，
     // 而脚本**一行都没运行**（连日志都写不出来）。2026-12-02 现场就是这么翻车的。
-    //
-    // stderr 一并落到 profile 同目录：策略拒绝 / 语法错误这类「脚本还没跑就死」的情形，
-    // 异常文本只会出现在 powershell 自己的 stderr 上，代理不接就等于扔掉。
-    let mut stderr_file = std::process::Stdio::null();
-    if let Some(parent) = std::path::Path::new(&profile).parent() {
-        if let Ok(file) = std::fs::File::create(parent.join("GuiReplay.stderr.log")) {
-            stderr_file = std::process::Stdio::from(file);
-        }
-    }
-    std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+    let mut child = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File"])
         .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
-        .current_dir(dir).creation_flags(0x08000000).stderr(stderr_file).spawn()
-        .map(ProcessOwner::Child).map_err(|e| e.to_string())
+        .env("YOMORI_GUI_REPLAY_ID", id)
+        .current_dir(dir).creation_flags(0x08000000).stderr(std::process::Stdio::piped()).spawn()
+        .map_err(|error| {
+            log.trace("agent_gui_replay_start_failed", id, 0, i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+            error.to_string()
+        })?;
+    let pid = child.id();
+    log.trace("agent_gui_replay_started", id, pid as i32, 0, 0);
+    let capture = match child.stderr.take() {
+        Some(stderr) => match crate::gui_replay::ErrorCapture::start(stderr, Arc::clone(log), id.to_string(), pid) {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                log.trace("agent_gui_stderr_reader_start", id, pid as i32, i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+                None
+            }
+        },
+        None => {
+            log.trace("agent_gui_stderr_unavailable", id, pid as i32, 0, 0);
+            None
+        }
+    };
+    Ok((ProcessOwner::Child(child), capture))
 }
 
 fn build_command(script_path: &str, use_args: bool, args: &str) -> Result<(String, String), String> {
@@ -2458,18 +3004,76 @@ fn press_enter() {
     }
 }
 
-fn schedule_shutdown(delay_seconds: i32) {
+fn schedule_shutdown(delay_seconds: i32, log: Arc<AgentLog>, command_id: String) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let _ = std::process::Command::new("shutdown")
-        .args(["/s", "/t", &delay_seconds.max(1).to_string()])
+    let delay = delay_seconds.max(1);
+    log.trace("agent_shutdown_request", &command_id, 0, i64::from(delay), 0);
+    // Issue the request before returning to the session runner, which may log off the agent.
+    let mut child = std::process::Command::new("shutdown")
+        .args(["/s", "/t", &delay.to_string()])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+        .spawn().inspect_err(|error| {
+            log.trace("agent_shutdown_spawn", &command_id, 0, error.raw_os_error().map_or(-1, i64::from), 0);
+        })?;
+    let monitor_log = Arc::clone(&log);
+    let monitor_command = command_id.clone();
+    let monitor = std::thread::Builder::new().name("shutdown-result".to_string()).spawn(move || {
+        match child.wait() {
+            Ok(status) if !status.success() => monitor_log.trace("agent_shutdown_failed", &monitor_command, 0, status.code().unwrap_or(-1) as i64, 0),
+            Err(error) => {
+                monitor_log.trace("agent_shutdown_wait", &monitor_command, 0, error.raw_os_error().map_or(-1, i64::from), 0);
+                monitor_log.diagnostic(&format!("读取自动关机退出结果失败：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+            }
+            Ok(_) => monitor_log.trace("agent_shutdown_accepted", &monitor_command, 0, i64::from(delay), 0),
+        }
+    });
+    if let Err(error) = monitor {
+        log.trace("agent_shutdown_worker", &command_id, 0, error.raw_os_error().map_or(-1, i64::from), 0);
+        log.diagnostic(&format!("关机命令已启动，无法创建结果监控线程：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_pump_flushes_once_when_runner_releases_its_sender() {
+        let (owner, stopping) = mpsc::channel();
+        drop(owner);
+        let mut polls = 0;
+        pump_until_stopped(stopping, || { polls += 1; true });
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn process_poll_aggregates_repeated_codes_and_ends_each_failure_run() {
+        let wait = ProcessFailure { event: "agent_proc_wait_status_failed", pid: 55, code: 6 };
+        let denied = ProcessFailure { event: "agent_proc_read_exit_code_failed", pid: 55, code: 5 };
+        let mut active = None;
+        assert_eq!(update_poll_failure(&mut active, Some(wait)), (Some(wait), None));
+        assert_eq!(update_poll_failure(&mut active, Some(wait)), (None, None));
+        assert_eq!(update_poll_failure(&mut active, Some(denied)), (Some(denied), Some(2)));
+        assert_eq!(update_poll_failure(&mut active, None), (None, Some(1)));
+        assert_eq!(update_poll_failure(&mut active, Some(wait)), (Some(wait), None));
+    }
+
+    #[test]
+    fn log_pump_exits_after_unrecoverable_state_failure() {
+        let (owner, stopping) = mpsc::channel();
+        let (poll_done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut polls = 0;
+            pump_until_stopped(stopping, || { polls += 1; false });
+            poll_done.send(polls).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(5));
+        drop(owner);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(1));
+    }
 
     #[test]
     fn stop_flag_wakes_waiter_immediately() {

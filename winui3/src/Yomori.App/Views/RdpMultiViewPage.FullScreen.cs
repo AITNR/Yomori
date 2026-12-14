@@ -29,7 +29,7 @@ public sealed partial class RdpMultiViewPage
         }
         else
         {
-            if (!MstscWindowPreview.EnterFullScreen(VM.GetMultiViewMstscWindow(channelId)))
+            if (!MstscWindowPreview.EnterFullScreen(VM.GetMultiViewMstscWindow(channelId, reportUnavailable: true), channelId))
                 VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 无法切换远程桌面窗口到全屏。");
         }
     }
@@ -37,6 +37,7 @@ public sealed partial class RdpMultiViewPage
     private void EnterNativeFullScreen(string channelId)
     {
         _nativeFullScreen?.Exit();
+        if (_nativeFullScreen?.IsFullScreen == true) return;
         if (VM.GetMstscaxSurface(channelId) is not { State: MstscaxSurfaceState.Connected } surface ||
             !VM.SetMstscaxFullScreenInput(channelId, true)) return;
 
@@ -50,7 +51,7 @@ public sealed partial class RdpMultiViewPage
             _hostRectCache.Remove(channelId);
             if (_pageAlive) LayoutSurfaces();
         });
-        if (_nativeFullScreen.Enter(surface.HostHwnd, surface.DesktopWidth, surface.DesktopHeight, surface)) return;
+        if (_nativeFullScreen.Enter(surface.HostHwnd, surface.DesktopWidth, surface.DesktopHeight, surface, channelId)) return;
 
         _nativeFullScreenChannel = null;
         VM.SetMstscaxFullScreenInput(channelId, false);

@@ -1,7 +1,5 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -26,50 +24,11 @@ namespace Yomori;
 /// </summary>
 public static class Program
 {
-    /// <summary>agent 模式下把启动上下文写进该文件，便于排查「进程秒退」。</summary>
-    private const string AgentBootLogName = "agent_boot.log";
-
     /// <summary>M4 自检通道：--embed-auto <host> <user> <password> 启动时自动连接内嵌预览。
     /// 状态全走 VM.AppendLog（日志文件），供外部无人值守验收。</summary>
     /// <summary>M5/M6 自检：--embed-vm host user password 走正式 VM 连接路径（client_mode=embedded）。</summary>
     public static string[]? EmbedVmArgs { get; private set; }
     public static bool EmbedNoKeys { get; private set; }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetStdHandle(int nStdHandle);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr GetProcessWindowStation();
-
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool GetUserObjectInformationW(
-        IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfo
-    {
-        public int cb;
-        public IntPtr lpReserved;
-        public IntPtr lpDesktop;
-        public IntPtr lpTitle;
-        public int dwX;
-        public int dwY;
-        public int dwXSize;
-        public int dwYSize;
-        public int dwXCountChars;
-        public int dwYCountChars;
-        public int dwFillAttribute;
-        public int dwFlags;
-        public short wShowWindow;
-        public short cbReserved2;
-        public IntPtr lpReserved2;
-        public IntPtr hStdInput;
-        public IntPtr hStdOutput;
-        public IntPtr hStdError;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetStartupInfoW(out StartupInfo lpStartupInfo);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
@@ -113,64 +72,102 @@ public static class Program
     /// 必须在 Application.Start（进而创建第一个窗口）**之前**调：身份是进程级属性，
     /// 窗口创建完再补，任务栏已经按旧身份登记过了。
     ///
-    /// 失败不致命 —— 图标会退回到 exe 内嵌图标那条路（ApplicationIcon），所以只吞异常。
+    /// 设置失败时记录原因，图标沿用 exe 内嵌图标（ApplicationIcon）。
     /// </summary>
     private static void ApplyAppUserModelId()
     {
         try
         {
-            SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+            var result = SetCurrentProcessExplicitAppUserModelID(AppUserModelId);
+            if (result < 0) FailureLog.Write("app.set-user-model-id", code: result, level: FailureLog.Level.Warning);
         }
-        catch
+        catch (Exception error)
         {
-            // 非交互窗口站等场景下可能失败，不影响启动
+            FailureLog.Write("app.set-user-model-id", error, level: FailureLog.Level.Warning);
         }
     }
 
     [STAThread]
     private static void Main(string[] args)
     {
+        var stage = "app.configure-startup-logging";
+        try { Run(args, ref stage); }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error);
+            try { CrashLog.MarkStartupFailure(); }
+            catch (Exception markerError) { FailureLog.Write("app.mark-startup-failure", markerError); }
+            if (stage == "app.start-xaml")
+            {
+                try { DiagnosticRun.Finish(startupFailure: true); }
+                catch (Exception finishError) { FailureLog.Write("app.finish-failed-run", finishError); }
+                AppPaths.WriteStartupError(error);
+            }
+            ExitWithDiagnostics(1);
+        }
+        finally { FailureLog.FlushPending(force: true, waitForWriter: false); }
+    }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ExitWithDiagnostics(int code, string? operation = null)
+    {
+        if (code != 0 && operation is not null) FailureLog.Write(operation + ".exit", code: code);
+        FailureLog.FlushPending(force: true, waitForWriter: false);
+        Environment.Exit(code);
+    }
+
+    private static void Run(string[] args, ref string stage)
+    {
+        FailureLog.Configure(AppPaths.LogDir);
         if (args is [TaskLogModelWire.WorkerArgument, ..])
         {
+            stage = "app.log-model-worker";
             Environment.ExitCode = TaskLogModelWorker.Run(args);
+            if (Environment.ExitCode != 0) FailureLog.Write("app.log-model-worker-exit", code: Environment.ExitCode);
             return;
         }
         // 启动伊始即注册扩展代码页（CP936/CP950 等），避免新机首次执行 schtasks / taskkill / netsh
         // 时 ProcessHelper 因尚未触达其他类的静态构造而把 OEM 中文错误输出误当 UTF-8 解成乱码。
+        stage = "app.register-code-pages";
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
         // 旧的登录自启项可能仍指向主控程序。收到旧参数时直接退出。
-        if (IsAgentInvocation(args)) return;
-
-        // 崩溃日志必须先于一切业务代码装上：装晚了，从进程起到装上之间这段代码崩掉就没人管。
-        //
-        // 安装器专用：不启动 UI、监听器或代理，也不沿开发目录向上查找配置。
-        if (args is ["--install-mcp-defaults"])
+        if (IsAgentInvocation(args))
         {
-            var path = System.IO.Path.Combine(AppContext.BaseDirectory, AppPaths.ConfigFileName);
-            Environment.ExitCode = RdpSessionService.IsElevated &&
-                new ConfigManager(path).TryInstallMcpDefaults() ? 0 : 1;
+            FailureLog.Write("app.legacy-agent-invocation");
             return;
         }
 
-        Services.CrashLog.Install();
+        // 安装器专用：不启动 UI、监听器或代理，也不沿开发目录向上查找配置。
+        if (args is ["--install-mcp-defaults"])
+        {
+            stage = "app.install-mcp-defaults";
+            if (!RdpSessionService.IsElevated)
+            {
+                FailureLog.Write("app.install-mcp-not-elevated");
+                Environment.ExitCode = 1;
+                return;
+            }
+            var path = Path.Combine(AppContext.BaseDirectory, AppPaths.ConfigFileName);
+            Environment.ExitCode = new ConfigManager(path).TryInstallMcpDefaults() ? 0 : 1;
+            if (Environment.ExitCode != 0) FailureLog.Write("app.install-mcp-defaults-rejected", code: Environment.ExitCode);
+            return;
+        }
+
+        stage = "app.install-crash-handler";
+        CrashLog.Install();
+        stage = "app.check-elevation";
         if (!RdpSessionService.IsElevated)
         {
-            // manifest 已经声明 requireAdministrator，还能走到这里只有两种可能：
-            // 用户在 UAC 上点了「否」，或进程被非交互式宿主拉起（弹不出 UAC）。
-            // 别再 runas 重试 —— manifest 仍生效，重试只会**再弹一次 UAC**，多半还是被拒。
-            //
-            // 这一轮要 MarkHandoff：它是"没跑起来"的一轮，不该把 last_run.state 写成 clean-exit，
-            // 否则下次启动的"上次退出"判据会把提权被拒误判成正常退出。
-            Services.CrashLog.MarkHandoff();
-
             // 安装时自动部署是无人值守的：被拒时只留日志与退出码，绝不弹这个对话框
             // （调用方在安装向导后面，静默安装时连向导都没有，弹出来只会把安装卡住）。
             if (AgentAutoDeploy.IsInvocation(args))
             {
-                Environment.Exit(AgentAutoDeploy.Run());
+                stage = "app.deploy-agent";
+                ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
             }
 
+            stage = "app.report-elevation-refused";
             ReportElevationRefused();
             return;
         }
@@ -195,7 +192,8 @@ public static class Program
         // 第二个宿主会被交接逻辑叫回主控、根本起不来。
         if (RdpHostMain.IsInvocation(args))
         {
-            Environment.Exit(RdpHostMain.Run(args));
+            stage = "app.rdp-host";
+            ExitWithDiagnostics(RdpHostMain.Run(args), stage);
         }
 
         // 安装时自动部署（安装程序在文件铺完后调 `Yomori.exe --deploy-agent`）。
@@ -208,7 +206,8 @@ public static class Program
         //      ReportElevationRefused，否则被拒时会弹一个没人看得见的消息框。
         if (AgentAutoDeploy.IsInvocation(args))
         {
-            Environment.Exit(AgentAutoDeploy.Run());
+            stage = "app.deploy-agent";
+            ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
         }
 
         // RDP 解锁的无界面诊断（计划书 M4）：只读检测 + 事务账本，退出码即结论。
@@ -216,7 +215,8 @@ public static class Program
         // 「用户正开着主控端」就被交接逻辑叫回去，也不需要窗口。
         if (RdpDiagnoseCli.IsInvocation(args))
         {
-            Environment.Exit(RdpDiagnoseCli.Run());
+            stage = "app.rdp-diagnose";
+            ExitWithDiagnostics(RdpDiagnoseCli.Run(), stage);
         }
 
         ApplyAppUserModelId();
@@ -224,38 +224,29 @@ public static class Program
         // 单实例：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe。
         // 没有这道闸门就是两个进程、两个托盘图标、两套任务（两条脚本可能抢同一个存档）。
         // 必须放在创建窗口之前：已有实例时把它的窗口叫出来，本进程立刻退出。
+        stage = "app.claim-main-instance";
         if (!SingleInstance.TryClaim())
         {
             SingleInstance.SignalExisting();
-
-            // 这一轮什么活都没干，绝不能把自己的退出写成 clean-exit ——
-            // 那会把正在跑的那一份的"上次是否正常退出"证据覆盖掉（真正的崩溃会被误报成正常）。
-            // handoff 标记的语义正是"本进程只做了交接"，见 CrashLog.MarkCleanExit。
-            Services.CrashLog.MarkHandoff();
             return;
         }
 
-        // 所有 CLI、宿主及单实例交接都已分流；它们不能覆盖主控的运行记录。
-        if (SingleInstance.IsOwner) DiagnosticRun.StartForPrimary(AppPaths.LogDir);
-        try
+        stage = "app.begin-main-run";
+        if (SingleInstance.IsOwner)
         {
-            // 走 WinUI 的标准启动流程。unpackaged 模式下用 Application.Start，
-            // 由它创建 App 实例并驱动消息循环。
-            Application.Start(_ =>
-            {
-                // 自定义入口同样需要建立 UI 同步上下文，让界面事件的 await 回到 UI 线程。
-                var queue = DispatcherQueue.GetForCurrentThread();
-                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
-                new App();
-            });
-            DiagnosticRun.Finish();
+            DiagnosticRun.StartForPrimary(AppPaths.LogDir);
+            CrashLog.BeginPrimaryRun();
         }
-        catch (Exception ex)
+
+        stage = "app.start-xaml";
+        Application.Start(_ =>
         {
-            DiagnosticRun.Finish(startupFailure: true);
-            AppPaths.WriteStartupError(ex);
-            Environment.Exit(1);
-        }
+            var queue = DispatcherQueue.GetForCurrentThread();
+            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
+            new App();
+        });
+        stage = "app.finish-main-run";
+        DiagnosticRun.Finish();
     }
 
     /// <summary>
@@ -286,20 +277,21 @@ public static class Program
         {
             // 提权被拒时还没起 XAML 运行时，不能用 ContentDialog（那需要 XAML 就绪）。
             // 这里退到最朴素可靠的通道：系统消息框。
-            MessageBoxW(
+            var result = MessageBoxW(
                 IntPtr.Zero,
                 "Yomori需要管理员权限才能运行。\n\n"
                 + "原因：要写入安装目录（配置与日志）与 ProgramData（部署会话代理），这些位置标准用户没有权限。\n\n"
                 + "请关闭本窗口，然后右键程序图标 →「以管理员身份运行」。",
                 "Yomori — 需要管理员权限",
                 MB_OK | MB_ICONWARNING);
+            if (result == 0) FailureLog.Write("app.elevation-message-box", code: Marshal.GetLastPInvokeError());
         }
-        catch
+        catch (Exception error)
         {
-            // 连消息框都弹不出来（非交互式宿主）就静默退出，日志已经写过了
+            FailureLog.Write("app.elevation-message-box", error);
         }
 
-        Environment.Exit(3);
+        ExitWithDiagnostics(3, "app.elevation-refused");
     }
 
     private static bool IsAgentInvocation(string[] args)
@@ -315,70 +307,4 @@ public static class Program
         return false;
     }
 
-    /// <summary>
-    /// 把启动环境写下来：账户、会话、窗口站、桌面 —— 这几项能直接判定
-    /// 「是不是跑在非交互式窗口站里」，也就是 WinUI 启动失败的典型原因。
-    /// </summary>
-    private static void WriteAgentBootLog(string[] args)
-    {
-        try
-        {
-            var builder = new StringBuilder();
-            builder.AppendLine(new string('=', 70));
-            builder.AppendLine("时间      : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-            builder.AppendLine("账户      : " + Environment.UserName);
-            builder.AppendLine("进程ID    : " + Environment.ProcessId);
-            builder.AppendLine("BaseDir   : " + AppContext.BaseDirectory);
-            builder.AppendLine("命令行    : " + string.Join(' ', args));
-            builder.AppendLine("桌面      : " + DescribeDesktop());
-            builder.AppendLine("窗口站    : " + DescribeWindowStation());
-
-            var path = Path.Combine(AppContext.BaseDirectory, AgentBootLogName);
-            File.AppendAllText(path, builder.ToString(), new UTF8Encoding(false));
-        }
-        catch
-        {
-            // 写日志失败不应影响启动
-        }
-    }
-
-    private static string DescribeWindowStation()
-    {
-        try
-        {
-            var handle = GetProcessWindowStation();
-            if (handle == IntPtr.Zero)
-            {
-                return "(拿不到窗口站句柄)";
-            }
-
-            var buffer = new StringBuilder(256);
-            // UOI_NAME = 2
-            return GetUserObjectInformationW(handle, 2, buffer, buffer.Capacity * 2, out _)
-                ? buffer.ToString()
-                : "(读取窗口站名失败)";
-        }
-        catch
-        {
-            return "(查询窗口站异常)";
-        }
-    }
-
-    private static string DescribeDesktop()
-    {
-        try
-        {
-            if (GetStartupInfoW(out var info) && info.lpDesktop != IntPtr.Zero)
-            {
-                var desktop = Marshal.PtrToStringUni(info.lpDesktop);
-                return string.IsNullOrEmpty(desktop) ? "(空)" : desktop;
-            }
-
-            return "(lpDesktop 为空 —— 通常意味着非交互式启动)";
-        }
-        catch
-        {
-            return "(查询桌面异常)";
-        }
-    }
 }

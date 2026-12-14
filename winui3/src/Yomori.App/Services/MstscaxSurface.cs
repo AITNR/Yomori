@@ -117,7 +117,17 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private IntPtr _controlHwnd;
     private IntPtr _captureInputHwnd;
     private int _captureMouseButtons;
-    private bool _captureKeyFailureLogged;
+    private readonly string? _diagnosticChannelId;
+    private readonly FailureLog.RepeatedStatus _inputClientRect = new("mstscax-input.get-client-rect");
+    private readonly FailureLog.RepeatedStatus _inputClientToScreen = new("mstscax-input.client-to-screen");
+    private readonly FailureLog.RepeatedStatus _inputScreenToClient = new("mstscax-input.screen-to-client");
+    private readonly FailureLog.RepeatedStatus _inputPointer = new("mstscax-input.post-pointer");
+    private readonly FailureLog.RepeatedStatus _inputPointerUp = new("mstscax-input.post-pointer-up");
+    private readonly FailureLog.RepeatedStatus _inputKeyDown = new("mstscax-input.post-key-down");
+    private readonly FailureLog.RepeatedStatus _inputKeyUp = new("mstscax-input.post-key-up");
+    private readonly FailureLog.RepeatedStatus _inputKeyMapping = new("mstscax-input.map-key");
+    private readonly FailureLog.RepeatedStatus _inputKeyInterface = new("mstscax-input.query-send-keys");
+    private readonly FailureLog.RepeatedStatus _inputSendKeys = new("mstscax-input.com-send-keys");
     private IntPtr _parentHwnd;
     private bool _isLayeredChild;
     private bool _stealthHidden;
@@ -133,6 +143,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     private Action<int>? _disconnectedDispatchSink;
     private bool _loginComplete;
     private Action<string>? _connectionLog;
+
+    public MstscaxSurface(string? diagnosticChannelId = null) => _diagnosticChannelId = diagnosticChannelId;
 
     /// <summary>本实例的呈现形态（决定窗口样式、是否隐身、是否跟随布局）。</summary>
     public MstscaxPresentation Presentation { get; private set; } = MstscaxPresentation.ChildWindow;
@@ -968,7 +980,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         _activationPrewarmed = false;
         _captureInputHwnd = IntPtr.Zero;
         _captureMouseButtons = 0;
-        _captureKeyFailureLogged = false;
+        EndInputFailures();
         if (!MstscaxInterop.TryCall(_ocx, _ocxType, "Connect", null, log))
         {
             Fail("Connect 调用失败", log);
@@ -1016,6 +1028,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         var wasConnecting = _state == MstscaxSurfaceState.Connecting;
         _state = wasConnecting ? MstscaxSurfaceState.Failed : MstscaxSurfaceState.Disconnected;
+        EndInputFailures();
         var action = wasConnecting ? "连接失败" : "会话已断开";
         LastError = $"{action}（{reason}）";
         Log(log, $"[mstscax] {LastError}");
@@ -1032,6 +1045,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         if (_state is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Connecting)
         {
             _state = MstscaxSurfaceState.Disconnected;
+            EndInputFailures();
             Disconnected?.Invoke("主动断开");
         }
     }
@@ -1046,7 +1060,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     {
         if (_disposed) { return; }
         Log(log, "[mstscax] 关闭画面会话：断开并销毁宿主与控件");
-        try { Disconnect(log); } catch { }
+        try { Disconnect(log); }
+        catch (Exception error) { FailureLog.Write("mstscax.disconnect-before-dispose", error); }
         Dispose();
     }
 
@@ -1120,12 +1135,18 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         Action<string>? log)
     {
         if (!IsCapturePresentation || _state != MstscaxSurfaceState.Connected ||
-            (!InputEnabled && action != "up") ||
-            !NativeMethods.GetClientRect(_controlHwnd, out var client) ||
-            client.Right <= 0 || client.Bottom <= 0) return false;
+            (!InputEnabled && action != "up")) return false;
+        var rectOk = NativeMethods.GetClientRect(_controlHwnd, out var client);
+        var rectStatus = rectOk ? (client.Right > 0 && client.Bottom > 0 ? 0 : -1) : LastWin32Failure();
+        _inputClientRect.Observe(rectStatus, _diagnosticChannelId);
+        if (rectStatus != 0) return false;
 
         var target = ResolveCaptureInputWindow();
-        if (target == IntPtr.Zero) return false;
+        if (target == IntPtr.Zero)
+        {
+            (action == "up" ? _inputPointerUp : _inputPointer).Observe(-1, _diagnosticChannelId);
+            return false;
+        }
 
         var mask = button switch
         {
@@ -1153,8 +1174,15 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             X = (int)Math.Round(Math.Clamp(normalizedX, 0, 1) * (client.Right - 1)),
             Y = (int)Math.Round(Math.Clamp(normalizedY, 0, 1) * (client.Bottom - 1)),
         };
-        if (!NativeMethods.ClientToScreen(_controlHwnd, ref point) ||
-            (action != "wheel" && !CaptureNative.ScreenToClient(target, ref point))) return false;
+        var converted = NativeMethods.ClientToScreen(_controlHwnd, ref point);
+        _inputClientToScreen.Observe(converted ? 0 : LastWin32Failure(), _diagnosticChannelId);
+        if (!converted) return false;
+        if (action != "wheel")
+        {
+            converted = CaptureNative.ScreenToClient(target, ref point);
+            _inputScreenToClient.Observe(converted ? 0 : LastWin32Failure(), _diagnosticChannelId);
+            if (!converted) return false;
+        }
 
         var buttons = action switch
         {
@@ -1166,8 +1194,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         if (action == "wheel") wParam |= (uint)(delta & 0xFFFF) << 16;
         var ok = NativeMethods.PostMessageW(target, message, (IntPtr)wParam,
             (IntPtr)CaptureNative.MakeLParam(point.X, point.Y));
+        var status = ok ? 0 : LastWin32Failure();
+        (action == "up" ? _inputPointerUp : _inputPointer).Observe(status, _diagnosticChannelId);
         if (ok) _captureMouseButtons = buttons;
-        else Log(log, $"[mstscax] 定向指针消息失败 action={action} err={Marshal.GetLastWin32Error()}");
         return ok;
     }
 
@@ -1200,7 +1229,9 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
 
         // IPC 的扫描码用 0xE0 前缀携带物理扩展键标志。缺少扫描码时用 MAPVK_VK_TO_VSC_EX。
         var scan = scanCode > 0 ? (uint)scanCode : CaptureNative.MapVirtualKey((uint)virtualKey, 4);
-        if ((scan & 0xFF) == 0) return false;
+        var mapped = (scan & 0xFF) != 0;
+        _inputKeyMapping.Observe(mapped ? 0 : -1, _diagnosticChannelId);
+        if (!mapped) return false;
         var keyData = 1u | ((scan & 0xFF) << 16);
         if ((scan & 0xFF00) == 0xE000) keyData |= 1u << 24;
         if (!down) keyData |= 3u << 30;
@@ -1213,31 +1244,61 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             var message = down ? CaptureNative.WmKeyDown : CaptureNative.WmKeyUp;
             var queued = target != IntPtr.Zero &&
                 NativeMethods.PostMessageW(target, message, (IntPtr)virtualKey, (IntPtr)keyParam);
-            if (!queued && !_captureKeyFailureLogged && log is not null)
-            {
-                _captureKeyFailureLogged = true;
-                Log(log, $"[mstscax] 纹理模式键盘消息投递失败 target=0x{target:X}");
-            }
+            var status = queued ? 0 : target == IntPtr.Zero ? -1 : LastWin32Failure();
+            (down ? _inputKeyDown : _inputKeyUp).Observe(status, _diagnosticChannelId);
             return queued;
         }
 
-        var ok = MstscaxInterop.TrySendKey(_ocx, keyParam, down, _captureKeyFailureLogged ? null : log);
-        if (!ok && log is not null) _captureKeyFailureLogged = true;
-        return ok;
+        var result = MstscaxInterop.SendPhysicalKey(_ocx, keyParam, down, _diagnosticChannelId);
+        _inputKeyInterface.Observe(result.InterfaceStatus, _diagnosticChannelId);
+        if (result.InterfaceStatus == 0) _inputSendKeys.Observe(result.SendStatus, _diagnosticChannelId);
+        return result.InterfaceStatus == 0 && result.SendStatus == 0;
     }
 
     /// <summary>把一段文本按 <c>WM_CHAR</c> 送进控件（IME / 粘贴路径）。同样待真机验证。</summary>
     public bool SendText(string text, Action<string>? log)
     {
-        if (!InputEnabled || _controlHwnd == IntPtr.Zero || string.IsNullOrEmpty(text)) { return false; }
-
-        var ok = true;
-        foreach (var ch in text)
+        if (!InputEnabled || string.IsNullOrEmpty(text)) return false;
+        if (_controlHwnd == IntPtr.Zero)
         {
-            ok &= NativeMethods.PostMessageW(_controlHwnd, CaptureNative.WmChar, (IntPtr)ch, (IntPtr)1);
+            FailureLog.Write("mstscax-input.text-target-missing", correlation: _diagnosticChannelId);
+            return false;
         }
 
-        return ok;
+        var failed = 0;
+        var firstError = 0;
+        var lastError = 0;
+        foreach (var ch in text)
+        {
+            if (NativeMethods.PostMessageW(_controlHwnd, CaptureNative.WmChar, (IntPtr)ch, (IntPtr)1)) continue;
+            lastError = LastWin32Failure();
+            if (failed++ == 0) firstError = lastError;
+        }
+
+        if (failed == 0) return true;
+        FailureLog.Write("mstscax-input.post-text", correlation: _diagnosticChannelId, code: firstError, observations: failed);
+        if (lastError != firstError) FailureLog.Write("mstscax-input.post-text-last", correlation: _diagnosticChannelId, code: lastError);
+        return false;
+    }
+
+    private static int LastWin32Failure()
+    {
+        var code = Marshal.GetLastPInvokeError();
+        return code == 0 ? -1 : code;
+    }
+
+    private void EndInputFailures()
+    {
+        _inputClientRect.End();
+        _inputClientToScreen.End();
+        _inputScreenToClient.End();
+        _inputPointer.End();
+        _inputPointerUp.End();
+        _inputKeyDown.End();
+        _inputKeyUp.End();
+        _inputKeyMapping.End();
+        _inputKeyInterface.End();
+        _inputSendKeys.End();
     }
 
     /// <summary>
@@ -1639,7 +1700,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int index);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         public static extern bool ScreenToClient(IntPtr hwnd, ref NativeMethods.POINT point);
 
         [DllImport("user32.dll")]
@@ -1707,26 +1768,31 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
     {
         if (_disposed) { return; }
         _disposed = true;
+        EndInputFailures();
 
         if (_ocx is not null)
         {
             if (_connectedDispatchSink is not null)
             {
-                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, 2, _connectedDispatchSink); } catch { }
+                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, 2, _connectedDispatchSink); }
+                catch (Exception error) { FailureLog.Write("mstscax.remove-connected-handler", error); }
                 _connectedDispatchSink = null;
             }
             if (_loginCompleteDispatchSink is not null)
             {
-                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdLoginComplete, _loginCompleteDispatchSink); } catch { }
+                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdLoginComplete, _loginCompleteDispatchSink); }
+                catch (Exception error) { FailureLog.Write("mstscax.remove-login-handler", error); }
                 _loginCompleteDispatchSink = null;
             }
             if (_disconnectedDispatchSink is not null)
             {
-                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdDisconnected, _disconnectedDispatchSink); } catch { }
+                try { ComEventsHelper.Remove(_ocx, IidMsTscAxEvents, DispIdDisconnected, _disconnectedDispatchSink); }
+                catch (Exception error) { FailureLog.Write("mstscax.remove-disconnected-handler", error); }
                 _disconnectedDispatchSink = null;
             }
             _connectionLog = null;
-            try { MstscaxInterop.TryCall(_ocx, _ocx.GetType(), "Disconnect", null, null); } catch { }
+            try { MstscaxInterop.TryCall(_ocx, _ocx.GetType(), "Disconnect", null, null); }
+            catch (Exception error) { FailureLog.Write("mstscax.disconnect-control", error); }
         }
 
         // 断开是异步的：立刻 DestroyWindow 会让 mstscax 来不及回收内部线程与 GDI 对象。
@@ -1750,7 +1816,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             {
                 if (Marshal.IsComObject(_ocx)) { Marshal.ReleaseComObject(_ocx); }
             }
-            catch { }
+            catch (Exception error) { FailureLog.Write("mstscax.release-control", error); }
             _ocx = null;
         }
 

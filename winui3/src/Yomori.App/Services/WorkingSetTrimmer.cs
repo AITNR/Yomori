@@ -20,35 +20,41 @@ namespace Yomori.Services
         [DllImport("psapi.dll", SetLastError = true)]
         private static extern bool EmptyWorkingSet(IntPtr hProcess);
 
-        /// <summary>本进程当前工作集（MiB）。</summary>
-        public static long CurrentWorkingSetMiB()
-        {
-            using var process = System.Diagnostics.Process.GetCurrentProcess();
-            return process.WorkingSet64 / 1048576;
-        }
-
         /// <summary>
-        /// 回收本进程工作集。返回 (回收前 MiB, 回收后 MiB)；失败返回 null。
+        /// 回收本进程工作集。回收失败返回 null；回收成功但后续取样失败时只返回回收前的数值。
         ///
         /// <para>⚠️ 只影响常驻页，**不改变提交量** —— 提交量要降只能减少分配。</para>
         /// </summary>
-        public static (long Before, long After)? TryTrim()
+        public static (long Before, long? After)? TryTrim(string? channelId = null)
         {
-            var before = CurrentWorkingSetMiB();
+            var stage = "memory.sample-before-trim";
             try
             {
                 using var process = System.Diagnostics.Process.GetCurrentProcess();
+                var before = process.WorkingSet64 / 1048576;
+                stage = "memory.empty-working-set";
                 if (!EmptyWorkingSet(process.Handle))
                 {
+                    FailureLog.Write(stage, correlation: channelId, code: Marshal.GetLastPInvokeError());
                     return null;
                 }
+
+                try
+                {
+                    process.Refresh();
+                    return (before, process.WorkingSet64 / 1048576);
+                }
+                catch (Exception ex)
+                {
+                    FailureLog.Write("memory.sample-after-trim", ex, channelId);
+                    return (before, null);
+                }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                FailureLog.Write(stage, ex, channelId);
                 return null;
             }
-
-            return (before, CurrentWorkingSetMiB());
         }
     }
 }

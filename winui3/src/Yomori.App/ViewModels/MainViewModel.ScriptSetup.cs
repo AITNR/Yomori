@@ -9,10 +9,11 @@ public sealed partial class MainViewModel
     internal List<Func<bool>> PendingScriptUndo { get; } = new();
     internal bool CanEditScripts => CanEdit && _pendingScriptStarts == 0 && !_applyingConfig && ScriptEditor?.HasUncommittedScriptEdit != true;
 
-    internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft)
+    internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId)
     {
-        if (!CanEditScripts || !ScriptSetup.SaveEdit(Tasks, Config.Rdp.Channels, current, draft, SaveConfig, out var undo))
+        if (!CanEditScripts || !ScriptSetup.SaveEdit(Tasks, Config.Rdp.Channels, current, draft, () => SaveConfig(diagnosticId), out var undo))
         {
+            FailureLog.Write("mcp-script.save-edit-rejected", correlation: diagnosticId, level: FailureLog.Level.Warning);
             Config.Tasks = new(Tasks);
             return false;
         }

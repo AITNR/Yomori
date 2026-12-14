@@ -32,34 +32,20 @@ internal sealed class ControllerSessionReturnCoordinator : IDisposable
         _service = service;
     }
 
-    /// <summary>生命周期取消源：Stop / 退出 / 系统结束会话时触发，一次性作废所有排队请求。</summary>
-    public CancellationToken LifetimeToken
-    {
-        get
-        {
-            lock (_gate)
-            {
-                _lifetime ??= new CancellationTokenSource();
-                return _lifetime.Token;
-            }
-        }
-    }
-
-    /// <summary>该主控进程所在的 Windows 会话（运行期身份，不落盘）。</summary>
-    public uint ControllerSessionId => _service.GetControllerSessionId();
-
     /// <summary>
     /// 停止或退出时调用：丢弃尚未提交的切回请求。
     /// 已经提交给系统的命令无法撤回，这里只负责不再发起新的。
     /// </summary>
     public void CancelPending()
     {
+        CancellationTokenSource? old;
         lock (_gate)
         {
-            _lifetime?.Cancel();
-            _lifetime?.Dispose();
+            if (_disposed) return;
+            old = _lifetime;
             _lifetime = new CancellationTokenSource();
         }
+        CancelLifetime(old);
     }
 
     /// <summary>
@@ -67,7 +53,7 @@ internal sealed class ControllerSessionReturnCoordinator : IDisposable
     /// 开关关闭不执行、没有本机通道不执行、已有执行中不并发、取消后不执行。
     /// </summary>
     public async Task<ControllerSessionReturnResult> RequestAsync(
-        string source, bool enabled, bool hasLocalChannel, CancellationToken cancellationToken)
+        string source, bool enabled, bool hasLocalChannel, CancellationToken cancellationToken, string correlation)
     {
         // 先在入口做廉价判定，避免开关关闭时也去抢单飞槽位。
         if (!enabled)
@@ -82,39 +68,40 @@ internal sealed class ControllerSessionReturnCoordinator : IDisposable
 
         if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
         {
+            FailureLog.Write("controller-return.busy", correlation: correlation, level: FailureLog.Level.Info);
             return Skip(ControllerSessionReturnOutcome.Busy, source, "已有一次切回在执行，本次请求合并。");
         }
 
         try
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, LifetimeToken);
+            using var linked = LinkLifetime(cancellationToken);
             var token = linked.Token;
 
             if (token.IsCancellationRequested)
             {
+                FailureLog.Write("controller-return.cancelled-before-query", correlation: correlation, level: FailureLog.Level.Info);
                 return Skip(ControllerSessionReturnOutcome.Cancelled, source, "请求在提交前已取消。");
             }
 
-            var controllerSessionId = _service.GetControllerSessionId();
-            var consoleKnown = _service.TryGetConsoleSessionId(out var consoleSessionId);
-
-            if (controllerSessionId == 0)
-            {
-                return new ControllerSessionReturnResult
-                {
-                    Outcome = ControllerSessionReturnOutcome.QueryFailed,
-                    Source = source,
-                    Detail = "取不到主控进程的会话 ID，未执行命令。",
-                };
-            }
+            var controllerSessionId = _service.GetControllerSessionId(correlation);
+            var consoleKnown = _service.TryGetConsoleSessionId(out var consoleSessionId, correlation);
 
             return await _service
-                .ReturnAsync(source, controllerSessionId, consoleKnown, consoleSessionId, token)
+                .ReturnAsync(source, controllerSessionId, consoleKnown, consoleSessionId, token, correlation)
                 .ConfigureAwait(false);
         }
         finally
         {
             Interlocked.Exchange(ref _running, 0);
+        }
+    }
+
+    private CancellationTokenSource LinkLifetime(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            var lifetime = _disposed ? new CancellationToken(canceled: true) : (_lifetime ??= new CancellationTokenSource()).Token;
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime);
         }
     }
 
@@ -128,6 +115,7 @@ internal sealed class ControllerSessionReturnCoordinator : IDisposable
 
     public void Dispose()
     {
+        CancellationTokenSource? old;
         lock (_gate)
         {
             if (_disposed)
@@ -136,9 +124,17 @@ internal sealed class ControllerSessionReturnCoordinator : IDisposable
             }
 
             _disposed = true;
-            _lifetime?.Cancel();
-            _lifetime?.Dispose();
+            old = _lifetime;
             _lifetime = null;
         }
+        CancelLifetime(old);
+    }
+
+    private static void CancelLifetime(CancellationTokenSource? lifetime)
+    {
+        if (lifetime is null) return;
+        try { lifetime.Cancel(); }
+        catch (Exception error) { FailureLog.Write("controller-return.cancel-lifetime", error); }
+        finally { lifetime.Dispose(); }
     }
 }

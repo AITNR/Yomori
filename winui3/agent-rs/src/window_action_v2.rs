@@ -79,7 +79,7 @@ impl WindowFrames {
         if method == "pick" {
             stable()?;
             let (w, hgt, crop) = target.window.geometry()?;
-            let (mut pixels, time) = wgc_capture::capture_window_bgra(false, h, w, hgt, crop, &stable)?;
+            let (mut pixels, time) = wgc_capture::capture_window_bgra(false, h, w, hgt, crop, &stable, self.capture_report())?;
             let (width, height) = (crop[2] as i32, crop[3] as i32);
             let png = desktop::encode_bgrx_to_png(width, height, &mut pixels)?;
             if png.len() > (proto::MAX_SHOT_LINE_BYTES - 2048) / 4 * 3 {

@@ -106,7 +106,7 @@ internal static class RuntimeStatsScreenshots
 
     private static bool IsTimeout(RuntimeStatsRun run) => run.Status.StartsWith("超时", StringComparison.Ordinal);
 
-    internal static List<Shot> Read(string directory, bool bridge)
+    internal static List<Shot> Read(string directory, bool bridge, string? channel = null)
     {
         var shots = new List<Shot>();
         try
@@ -128,7 +128,12 @@ internal static class RuntimeStatsScreenshots
                 {
                     var stamp = match.Groups["time"].Value;
                     if (!DateTime.TryParseExact(stamp, stamp.Length == 9 ? "HHmmssfff" : "HHmmss",
-                        CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out var clock)) continue;
+                        CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out var clock))
+                    {
+                        FailureLog.Write("runtime-stats.shot-invalid-time", correlation: match.Groups["id"].Value,
+                            level: FailureLog.Level.Warning);
+                        continue;
+                    }
                     time = TaskLogFindings.LogTime(time, clock.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
                     time = time.AddMilliseconds(clock.Millisecond);
                 }
@@ -139,8 +144,11 @@ internal static class RuntimeStatsScreenshots
                 shots.Add(new Shot(file.FullName, id, match.Groups["task"].Value, time, archive, match.Groups["stage"].Value, model, raw));
             }
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("runtime-stats.enumerate-screenshots", error, channel, bridge ? 1 : 0, observations: shots.Count);
+        }
         return shots;
     }
 

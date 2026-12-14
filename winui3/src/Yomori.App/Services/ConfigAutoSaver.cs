@@ -40,6 +40,8 @@ public sealed class ConfigAutoSaver
     /// <summary>有没有尚未落盘的改动。</summary>
     public bool HasPending => _pending;
 
+    internal string? Correlation { get; private set; }
+
     /// <summary>是否正处在落盘过程中。</summary>
     public bool IsApplying => _applying;
 
@@ -51,13 +53,16 @@ public sealed class ConfigAutoSaver
     /// （未启用 / 正在落盘）。去抖语义要求"每次标记都重新计时"，
     /// 因此第二次及以后的标记同样返回 true。
     /// </returns>
-    public bool MarkDirty()
+    public bool MarkDirty() => MarkDirty(correlation: null);
+
+    internal bool MarkDirty(string? correlation)
     {
         if (_applying)
         {
             return false;
         }
 
+        Correlation ??= correlation ?? Guid.NewGuid().ToString("N");
         _pending = true;
         return true;
     }
@@ -78,13 +83,20 @@ public sealed class ConfigAutoSaver
         return true;
     }
 
-    /// <summary>退出落盘。之后到达的改动才会重新变成"待存"。</summary>
-    public void EndApply() => _applying = false;
+    /// <summary>退出落盘。写入失败时保留待存标记，下一次编辑或显式刷新可以重试。</summary>
+    public void EndApply(bool succeeded = true)
+    {
+        if (!_applying) return;
+        _applying = false;
+        _pending = !succeeded;
+        if (succeeded) Correlation = null;
+    }
 
     /// <summary>丢弃待存标记（不落盘）。只在明确知道改动不该保存时用。</summary>
     public void Clear()
     {
         _pending = false;
         _applying = false;
+        Correlation = null;
     }
 }

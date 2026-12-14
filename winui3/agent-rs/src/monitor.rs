@@ -8,6 +8,8 @@
 
 use crate::proc;
 use crate::task::{wait_mode, TaskSpec};
+use std::io::Read;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +20,14 @@ pub enum MonitorKind {
     Process,
     Window,
     Cmdline,
+}
+
+pub(crate) fn confirmed_absence(since: &mut Option<f64>, present: bool, complete: bool, now: f64, grace: f64) -> bool {
+    if present || !complete {
+        *since = None;
+        return false;
+    }
+    now - *since.get_or_insert(now) >= grace
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +63,18 @@ impl MonitorSpec {
     ///
     /// 关键词按配置顺序试，命中即停 —— 与 C# 一致：拿到第一个命中项就够写日志了。
     pub fn present(&self) -> Option<String> {
+        self.observe(|_| {}, &mut |_| {}, || (proc::snapshot_processes(), true)).0
+    }
+
+    pub(crate) fn observe(&self, mut report: impl FnMut(CommandlineFailure), window_report: &mut impl FnMut(proc::ProcessFailure),
+        make_snapshot: impl FnOnce() -> (Vec<proc::SnapshotEntry>, bool)) -> (Option<String>, bool) {
         if self.is_direct() {
-            return None;
+            return (None, true);
         }
 
+        let snapshot = std::cell::LazyCell::new(make_snapshot);
+        let titles = std::cell::LazyCell::new(|| collect_window_titles(window_report));
+        let mut complete = true;
         for keyword in &self.keywords {
             let text = keyword.trim();
             if text.is_empty() {
@@ -64,18 +82,29 @@ impl MonitorSpec {
             }
 
             let hit = match self.kind {
-                MonitorKind::Window => is_window_title_present(text),
-                MonitorKind::Process => is_process_keyword_present(text),
-                MonitorKind::Cmdline => is_commandline_keyword_running(text),
+                MonitorKind::Window => {
+                    complete &= titles.1;
+                    title_matches(text, &titles.0)
+                }
+                MonitorKind::Process => {
+                    let (entries, snapshot_complete) = &*snapshot;
+                    let hit = process_keyword_present(text, entries);
+                    if !hit { complete &= *snapshot_complete && titles.1; }
+                    hit || title_matches(text, &titles.0)
+                }
+                MonitorKind::Cmdline => commandline_keyword_running(text, &mut report).unwrap_or_else(|_| {
+                    complete = false;
+                    false
+                }),
                 MonitorKind::Direct => false,
             };
 
             if hit {
-                return Some(text.to_string());
+                return (Some(text.to_string()), complete);
             }
         }
 
-        None
+        (None, complete)
     }
 }
 
@@ -158,6 +187,37 @@ unsafe extern "system" {
     fn GetWindow(hwnd: isize, command: u32) -> isize;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+}
+
+struct WindowVisitor<'a> {
+    visit: &'a mut dyn FnMut(isize) -> bool,
+    stopped: bool,
+}
+
+extern "system" fn visit_window(hwnd: isize, lparam: isize) -> i32 {
+    let state = unsafe { &mut *(lparam as *mut WindowVisitor<'_>) };
+    state.stopped = !(state.visit)(hwnd);
+    i32::from(!state.stopped)
+}
+
+fn enumerate_windows(mut visit: impl FnMut(isize) -> bool) -> Result<(), i32> {
+    let mut state = WindowVisitor { visit: &mut visit, stopped: false };
+    unsafe {
+        SetLastError(0);
+        let enumerated = EnumWindows(visit_window, &mut state as *mut WindowVisitor<'_> as isize);
+        let code = GetLastError();
+        window_enumeration_result(enumerated != 0, state.stopped, code)
+    }
+}
+
+fn window_enumeration_result(enumerated: bool, stopped: bool, code: u32) -> Result<(), i32> {
+    if enumerated || stopped { Ok(()) } else { Err(code as i32) }
+}
+
 fn is_ok_window_process(script_path: &Path, image_path: &Path) -> bool {
     let Some(name) = script_path.file_stem().and_then(|name| name.to_str()) else { return false; };
     let Some(directory) = script_path.parent() else { return false; };
@@ -176,156 +236,149 @@ fn is_ok_window_process(script_path: &Path, image_path: &Path) -> bool {
     image_path.parent().is_some_and(|parent| equal_path(parent, &python_directory))
 }
 
-struct OkWindowSearch<'a> {
-    script_path: &'a Path,
-    session: u32,
-    launch_time: u64,
-    observed_at: u64,
-    result: Option<(proc::ProcessOwner, String)>,
-}
-
-pub fn find_ok_script_window(script_path: &str, launch_time: u64, session: u32) -> Option<(proc::ProcessOwner, String)> {
-    let script_path = std::path::absolute(script_path).ok()?;
-    let mut search = OkWindowSearch {
-        script_path: &script_path,
-        session,
-        launch_time,
-        observed_at: proc::file_time_now(),
-        result: None,
-    };
-    unsafe { EnumWindows(find_ok_window, &mut search as *mut OkWindowSearch<'_> as isize); }
-    search.result
-}
-
-extern "system" fn find_ok_window(hwnd: isize, lparam: isize) -> i32 {
+pub(crate) fn find_ok_script_window(script_path: &str, launch_time: u64, session: u32, known_pid: Option<u32>,
+    report: &mut impl FnMut(proc::ProcessFailure)) -> (Option<(proc::ProcessOwner, String)>, bool) {
     const GW_OWNER: u32 = 4;
-    unsafe {
-        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 { return 1; }
+    let script_path = match std::path::absolute(script_path) {
+        Ok(path) => path,
+        Err(error) => {
+            report(proc::ProcessFailure { event: "agent_window_ok_path", pid: 0, code: error.raw_os_error().unwrap_or(-1) });
+            return (None, false);
+        }
+    };
+    let observed_at = proc::file_time_now();
+    let mut found = None;
+    let mut complete = true;
+    let enumerated = enumerate_windows(|hwnd| unsafe {
+        if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 { return true; }
         // PyAppify 的更新界面与 ok-script 的 Qt 主窗口是独立的界面。
         let mut class_name = [0u16; 128];
+        SetLastError(0);
         let copied = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
-        if copied <= 0 { return 1; }
-        let class_name = String::from_utf16_lossy(&class_name[..copied as usize]);
-        if !class_name.starts_with("Qt") || !class_name.contains("QWindow") { return 1; }
-
-        let Some(title) = window_title(hwnd).filter(|title| !title.trim().is_empty()) else { return 1; };
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 { return 1; }
-        let search = &mut *(lparam as *mut OkWindowSearch<'_>);
-        let owner = proc::open_started_process(pid, search.session, search.launch_time, search.observed_at,
-            |image| is_ok_window_process(search.script_path, Path::new(image)));
-        let Some(owner) = owner else { return 1; };
-        search.result = Some((owner, title));
-        0
-    }
-}
-
-fn window_title(hwnd: isize) -> Option<String> {
-    unsafe {
-        let length = GetWindowTextLengthW(hwnd);
-        if length <= 0 { return None; }
-        let mut buffer = vec![0u16; (length + 1) as usize];
-        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-        (copied > 0).then(|| String::from_utf16_lossy(&buffer[..copied as usize]))
-    }
-}
-
-extern "system" fn collect_title(hwnd: isize, lparam: isize) -> i32 {
-    unsafe {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
+        if copied <= 0 {
+            let code = GetLastError();
+            if code != 1400 && known_pid.is_some() && window_pid(hwnd, report) == known_pid { complete = false; }
+            report_window_error("agent_window_class", code, report);
+            return true;
         }
+        let class_name = String::from_utf16_lossy(&class_name[..copied as usize]);
+        if !class_name.starts_with("Qt") || !class_name.contains("QWindow") { return true; }
 
+        let Some(pid) = window_pid(hwnd, report) else { return true; };
+        let Some(title) = window_title(hwnd, &mut |mut error| {
+            error.pid = pid;
+            if known_pid == Some(pid) { complete = false; }
+            report(error);
+        }).filter(|title| !title.trim().is_empty()) else { return true; };
+        let owner = proc::open_started_process(pid, session, launch_time, observed_at,
+            |image| is_ok_window_process(&script_path, Path::new(image)), &mut |error| {
+                if known_pid == Some(pid) { complete = false; }
+                report(error);
+            });
+        let Some(owner) = owner else { return true; };
+        found = Some((owner, title));
+        false
+    });
+    if let Err(code) = enumerated {
+        report(proc::ProcessFailure { event: "agent_window_enum_ok", pid: 0, code });
+        complete = false;
+    }
+    (found, complete)
+}
+
+fn window_title(hwnd: isize, report: &mut impl FnMut(proc::ProcessFailure)) -> Option<String> {
+    unsafe {
+        SetLastError(0);
         let length = GetWindowTextLengthW(hwnd);
         if length <= 0 {
-            return 1;
+            let code = GetLastError();
+            if code != 0 { report_window_error("agent_window_title_length", code, report); }
+            return None;
         }
-
         let mut buffer = vec![0u16; (length + 1) as usize];
+        SetLastError(0);
         let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-        if copied <= 0 {
-            return 1;
-        }
-
-        // 回调里绝不能 panic：unwind 穿过 extern "system" 会直接 abort 进程。
-        let title = String::from_utf16_lossy(&buffer[..copied as usize]);
-        if title.is_empty() {
-            return 1;
-        }
-
-        let sink = &mut *(lparam as *mut Vec<String>);
-        sink.push(title);
-        1
+        if copied > 0 { return Some(String::from_utf16_lossy(&buffer[..copied as usize])); }
+        let code = GetLastError();
+        if code != 0 { report_window_error("agent_window_title_read", code, report); }
+        None
     }
+}
+
+fn report_window_error(event: &'static str, code: u32, report: &mut impl FnMut(proc::ProcessFailure)) {
+    // An enumerated window may close before its title or owner is queried.
+    if code != 1400 {
+        report(proc::ProcessFailure { event, pid: 0, code: code as i32 });
+    }
+}
+
+fn window_pid(hwnd: isize, report: &mut impl FnMut(proc::ProcessFailure)) -> Option<u32> {
+    unsafe {
+        let mut pid = 0;
+        SetLastError(0);
+        if GetWindowThreadProcessId(hwnd, &mut pid) != 0 { return Some(pid); }
+        report_window_error("agent_window_owner", GetLastError(), report);
+        None
+    }
+}
+
+fn collect_window_titles(report: &mut impl FnMut(proc::ProcessFailure)) -> (Vec<String>, bool) {
+    let mut titles = Vec::new();
+    let mut complete = true;
+    let enumerated = enumerate_windows(|hwnd| {
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            if let Some(title) = window_title(hwnd, &mut |error| { complete = false; report(error); }) {
+                titles.push(title);
+            }
+        }
+        true
+    });
+    if let Err(code) = enumerated {
+        report(proc::ProcessFailure { event: "agent_window_enum_titles", pid: 0, code });
+        complete = false;
+    }
+    (titles, complete)
 }
 
 /// 全部可见顶层窗口的标题。
 pub fn visible_window_titles() -> Vec<String> {
-    let mut titles: Vec<String> = Vec::new();
-    unsafe {
-        EnumWindows(collect_title, &mut titles as *mut Vec<String> as isize);
-    }
-    titles
+    collect_window_titles(&mut |_| {}).0
 }
 
 pub fn is_window_title_present(keyword: &str) -> bool {
     let text = keyword.trim();
-    if text.is_empty() {
-        return false;
-    }
+    !text.is_empty() && title_matches(text, &visible_window_titles())
+}
 
+fn title_matches(text: &str, titles: &[String]) -> bool {
     let lower = text.to_lowercase();
-    visible_window_titles()
-        .iter()
-        .any(|title| title.to_lowercase().contains(&lower))
+    titles.iter().any(|title| title.to_lowercase().contains(&lower))
 }
 
 /// 按窗口标题关键词收集窗口所属 PID（清理时按 PID 精确打，不按名字扫）。
-pub fn window_pids_by_keyword(keyword: &str) -> Vec<u32> {
+pub(crate) fn window_pids_by_keyword(keyword: &str, report: &mut impl FnMut(proc::ProcessFailure)) -> (Vec<u32>, bool) {
     let text = keyword.trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
+    if text.is_empty() { return (Vec::new(), true); }
 
     let lower = text.to_lowercase();
     let mut result: Vec<u32> = Vec::new();
-    unsafe {
-        EnumWindows(collect_pids, &mut (lower, &mut result) as *mut (String, &mut Vec<u32>) as isize);
+    let mut complete = true;
+    let mut record = |error| { complete = false; report(error); };
+    let enumerated = enumerate_windows(|hwnd| {
+        if unsafe { IsWindowVisible(hwnd) } == 0 { return true; }
+        if let Some(title) = window_title(hwnd, &mut record) {
+            if title.to_lowercase().contains(&lower) {
+                if let Some(pid) = window_pid(hwnd, &mut record) {
+                    if !result.contains(&pid) { result.push(pid); }
+                }
+            }
+        }
+        true
+    });
+    if let Err(code) = enumerated {
+        record(proc::ProcessFailure { event: "agent_window_enum_cleanup", pid: 0, code });
     }
-    result
-}
-
-extern "system" fn collect_pids(hwnd: isize, lparam: isize) -> i32 {
-    unsafe {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-
-        let length = GetWindowTextLengthW(hwnd);
-        if length <= 0 {
-            return 1;
-        }
-
-        let mut buffer = vec![0u16; (length + 1) as usize];
-        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-        if copied <= 0 {
-            return 1;
-        }
-
-        let state = &mut *(lparam as *mut (String, &mut Vec<u32>));
-        let title = String::from_utf16_lossy(&buffer[..copied as usize]);
-        if !title.to_lowercase().contains(&state.0) {
-            return 1;
-        }
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != 0 && !state.1.contains(&pid) {
-            state.1.push(pid);
-        }
-        1
-    }
+    (result, complete)
 }
 
 // ---------------- 进程 ----------------
@@ -333,18 +386,24 @@ extern "system" fn collect_pids(hwnd: isize, lparam: isize) -> i32 {
 /// 进程名 / 窗口标题包含关键词（对应 `ProcessHelper.IsProcessKeywordPresent`）。
 pub fn is_process_keyword_present(keyword: &str) -> bool {
     let text = keyword.trim();
+    !text.is_empty() && (process_keyword_present(text, &proc::snapshot_processes()) || is_window_title_present(text))
+}
+
+fn process_keyword_present(keyword: &str, snapshot: &[proc::SnapshotEntry]) -> bool {
+    let text = keyword.trim();
     if text.is_empty() {
         return false;
     }
 
     let lower = text.to_lowercase();
-    if proc::is_process_name_running(text) {
+    let exact = proc::bare_image_name(text);
+    if !exact.is_empty() && snapshot.iter().any(|item| proc::bare_image_name(&item.name).eq_ignore_ascii_case(&exact)) {
         return true;
     }
 
     // 先看镜像名（不带 .exe，与 Process.ProcessName 同口径），再看窗口标题。
     let self_pid = std::process::id();
-    for item in proc::snapshot_processes() {
+    for item in snapshot {
         if item.pid == self_pid {
             continue;
         }
@@ -354,9 +413,7 @@ pub fn is_process_keyword_present(keyword: &str) -> bool {
         }
     }
 
-    visible_window_titles()
-        .iter()
-        .any(|title| title.to_lowercase().contains(&lower))
+    false
 }
 
 // ---------------- 命令行 ----------------
@@ -368,34 +425,70 @@ const CMDLINE_TIMEOUT_MS: u64 = 8000;
 /// 用短缓存合并同一关键词的连续查询，false 也缓存才能覆盖"尚未出现"的高频轮询。
 const CMDLINE_CACHE_TTL_MS: u64 = 750;
 const CMDLINE_CACHE_CAPACITY: usize = 32;
+const CMDLINE_OUTPUT_LIMIT: usize = 128;
+const CMDLINE_QUERY_SCRIPT: &str = r#"
+$ProgressPreference = 'SilentlyContinue'
+try {
+    $pattern = '*' + $env:YOMORI_CIM_PATTERN + '*'
+    $found = Get-CimInstance Win32_Process -ErrorAction Stop |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like $pattern } |
+        Select-Object -First 1 -ExpandProperty ProcessId
+    if ($null -eq $found) { [Console]::Out.WriteLine('absent') }
+    else { [Console]::Out.WriteLine('hit') }
+} catch {
+    $errorCode = [int]$_.Exception.HResult
+    $cimStatus = -1
+    if ($_.Exception -is [Microsoft.Management.Infrastructure.CimException]) {
+        $cimStatus = [int]$_.Exception.NativeErrorCode
+    }
+    [Console]::Out.WriteLine(('error:{0}:{1}' -f $errorCode, $cimStatus))
+    exit 1
+}
+"#;
 
-static CMDLINE_CACHE: Mutex<Vec<(String, bool, Instant)>> = Mutex::new(Vec::new());
+static ENCODED_CMDLINE_QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let bytes: Vec<u8> = CMDLINE_QUERY_SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    crate::secret::base64_encode(&bytes)
+});
+
+type CommandlineResult = Result<bool, CommandlineFailure>;
+static CMDLINE_CACHE: Mutex<Vec<(String, CommandlineResult, Instant)>> = Mutex::new(Vec::new());
 
 pub fn is_commandline_keyword_running(keyword: &str) -> bool {
+    commandline_keyword_running(keyword, &mut |_| {}).unwrap_or(false)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommandlineFailure {
+    pub stage: &'static str,
+    pub code: i32,
+}
+
+impl CommandlineFailure {
+    fn io(stage: &'static str, error: std::io::Error) -> Self {
+        Self { stage, code: error.raw_os_error().unwrap_or(-1) }
+    }
+}
+
+fn commandline_keyword_running(keyword: &str, report: &mut impl FnMut(CommandlineFailure)) -> Result<bool, CommandlineFailure> {
     let text = keyword.trim().to_string();
     if text.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     if let Some(hit) = cache_lookup(&text) {
         return hit;
     }
 
-    match query_commandline(&text) {
-        Some(hit) => {
-            cache_store(&text, hit);
-            hit
-        }
-        // 查询失败只代表"本次无法确认"。缓存住 false 会掩盖异常，所以不写缓存 ——
-        // 下一拍会重试，与 C# 的降级口径一致（异常路径不进缓存）。
-        None => false,
-    }
+    let hit = query_commandline(&text, report).inspect_err(|&failure| report(failure));
+    cache_store(&text, hit);
+    hit
 }
 
-fn cache_lookup(key: &str) -> Option<bool> {
-    let cache = CMDLINE_CACHE.lock().ok()?;
+fn cache_lookup(key: &str) -> Option<CommandlineResult> {
+    let cache = CMDLINE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     for (known, hit, at) in cache.iter() {
-        if known == key {
+        if known.eq_ignore_ascii_case(key) {
             if at.elapsed() < Duration::from_millis(CMDLINE_CACHE_TTL_MS) {
                 return Some(*hit);
             }
@@ -405,10 +498,10 @@ fn cache_lookup(key: &str) -> Option<bool> {
     None
 }
 
-fn cache_store(key: &str, hit: bool) {
-    let Ok(mut cache) = CMDLINE_CACHE.lock() else { return };
+fn cache_store(key: &str, hit: CommandlineResult) {
+    let mut cache = CMDLINE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
 
-    if let Some(entry) = cache.iter_mut().find(|(known, _, _)| known == key) {
+    if let Some(entry) = cache.iter_mut().find(|(known, _, _)| known.eq_ignore_ascii_case(key)) {
         entry.1 = hit;
         entry.2 = Instant::now();
         return;
@@ -421,45 +514,142 @@ fn cache_store(key: &str, hit: bool) {
     cache.push((key.to_string(), hit, Instant::now()));
 }
 
-/// 一次真实的 CIM 查询。None = 查询本身失败（超时 / powershell 起不来）。
-fn query_commandline(text: &str) -> Option<bool> {
+/// 一次真实的 CIM 查询。错误只带阶段和退出码或系统码。
+fn query_commandline(text: &str, report: &mut impl FnMut(CommandlineFailure)) -> Result<bool, CommandlineFailure> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-    let safe = text.replace('\'', "''");
-    let script = format!(
-        "Get-CimInstance Win32_Process | Where-Object {{$_.CommandLine -like '*{safe}*'}} | \
-         Select-Object -First 1 -ExpandProperty ProcessId"
-    );
-
-    let mut child = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+    let shell = windows_powershell();
+    let deadline = Instant::now() + Duration::from_millis(CMDLINE_TIMEOUT_MS);
+    let mut child = std::process::Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", ENCODED_CMDLINE_QUERY.as_str()])
+        .env("YOMORI_CIM_PATTERN", text)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .ok()?;
+        .map_err(|error| CommandlineFailure::io("spawn", error))?;
 
-    let deadline = Instant::now() + Duration::from_millis(CMDLINE_TIMEOUT_MS);
+    let mut output = CommandlineOutput::default();
+    let mut errors = CommandlineOutput::default();
+    let result = read_commandline_child(&mut child, &mut output, &mut errors, deadline);
+    if errors.count != 0 && !matches!(result, Ok(0)) {
+        report(CommandlineFailure { stage: "stderr", code: errors.count.min(i32::MAX as usize) as i32 });
+    }
+    match result {
+        Ok(exit_code) => parse_commandline_output(&output, errors.count, exit_code, report),
+        Err(error) => {
+            stop_commandline_child(&mut child, report);
+            Err(error)
+        }
+    }
+}
+
+fn windows_powershell() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[derive(Default)]
+struct CommandlineOutput {
+    prefix: Vec<u8>,
+    count: usize,
+}
+
+impl CommandlineOutput {
+    fn read_available(&mut self, pipe: &mut (impl AsRawHandle + Read), retain: usize) -> std::io::Result<bool> {
+        let available = match crate::gui_replay::pending_pipe_bytes(pipe) {
+            Ok(size) => size,
+            Err(error) if matches!(error.raw_os_error(), Some(109 | 232 | 233)) => 0,
+            Err(error) => return Err(error),
+        };
+        if available == 0 { return Ok(false); }
+        let mut buffer = [0; 4096];
+        let limit = available.min(buffer.len());
+        let read = pipe.read(&mut buffer[..limit])?;
+        self.count = self.count.saturating_add(read);
+        self.prefix.extend_from_slice(&buffer[..read.min(retain - self.prefix.len())]);
+        Ok(read != 0)
+    }
+}
+
+fn read_commandline_child(child: &mut std::process::Child, output: &mut CommandlineOutput,
+    errors: &mut CommandlineOutput, deadline: Instant) -> Result<i32, CommandlineFailure> {
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(CommandlineFailure { stage: "missing-pipe", code: 0 });
+    };
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                return None;
-            }
+        let status = child.try_wait().map_err(|error| CommandlineFailure::io("wait", error))?;
+        let out = output.read_available(&mut stdout, CMDLINE_OUTPUT_LIMIT)
+            .map_err(|error| CommandlineFailure::io("read-output", error))?;
+        let err = errors.read_available(&mut stderr, 0)
+            .map_err(|error| CommandlineFailure::io("read-stderr", error))?;
+        if let Some(exit) = status {
+            // Read the bytes already queued even if another process inherited a pipe handle.
+            if !out && !err { return Ok(exit.code().unwrap_or(-1)); }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+            let stage = if status.is_some() { "drain-timeout" } else { "timeout" };
+            return Err(CommandlineFailure { stage, code: CMDLINE_TIMEOUT_MS as i32 });
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if !out && !err {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25)));
+        }
     }
+}
 
-    let output = child.wait_with_output().ok()?;
-    Some(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+fn parse_commandline_output(output: &CommandlineOutput, stderr_count: usize, exit_code: i32,
+    report: &mut impl FnMut(CommandlineFailure)) -> Result<bool, CommandlineFailure> {
+    let complete = output.count == output.prefix.len();
+    let token = output.prefix.trim_ascii();
+    if exit_code != 0 {
+        if complete && exit_code == 1 {
+            if let Some(fields) = token.strip_prefix(b"error:").and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+                if let Some((hresult, status)) = fields.split_once(':') {
+                    if let (Ok(hresult), Ok(status)) = (hresult.parse::<i32>(), status.parse::<i32>()) {
+                        report(CommandlineFailure { stage: "cim-hresult", code: hresult });
+                        if status >= 0 { report(CommandlineFailure { stage: "cim-status", code: status }); }
+                    }
+                }
+            }
+        }
+        return Err(CommandlineFailure { stage: "nonzero-exit", code: exit_code });
+    }
+    if stderr_count != 0 {
+        return Err(CommandlineFailure { stage: "stderr", code: stderr_count.min(i32::MAX as usize) as i32 });
+    }
+    if complete {
+        match token {
+            b"hit" => return Ok(true),
+            b"absent" => return Ok(false),
+            _ => {},
+        }
+    }
+    Err(CommandlineFailure { stage: "invalid-output", code: output.count.min(i32::MAX as usize) as i32 })
+}
+
+fn stop_commandline_child(child: &mut std::process::Child, report: &mut impl FnMut(CommandlineFailure)) {
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+    if let Err(error) = child.kill() {
+        report(CommandlineFailure::io("kill", error));
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                report(CommandlineFailure { stage: "reap-timeout", code: 500 });
+                return;
+            }
+            Err(error) => {
+                report(CommandlineFailure::io("reap", error));
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -569,3 +759,70 @@ mod tests {
         assert!(!is_window_title_present("   "));
     }
 }
+    #[test]
+    fn failed_window_observation_breaks_continuous_absence() {
+        let mut since = None;
+        assert!(!confirmed_absence(&mut since, false, true, 1.0, 15.0));
+        assert!(!confirmed_absence(&mut since, false, false, 16.0, 15.0));
+        assert_eq!(since, None);
+        assert!(!confirmed_absence(&mut since, false, true, 17.0, 15.0));
+        assert!(confirmed_absence(&mut since, false, true, 32.0, 15.0));
+        assert!(!confirmed_absence(&mut since, true, true, 33.0, 15.0));
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn intentional_window_enum_stop_preserves_success() {
+        let mut visitor = WindowVisitor { visit: &mut |_| false, stopped: false };
+        assert_eq!(visit_window(0, &mut visitor as *mut WindowVisitor<'_> as isize), 0);
+        assert_eq!(window_enumeration_result(false, visitor.stopped, 0), Ok(()));
+        assert_eq!(window_enumeration_result(false, false, 5), Err(5));
+    }
+    #[test]
+    fn commandline_result_requires_a_complete_token_and_preserves_numeric_failures() {
+        let make_output = |token: &[u8]| CommandlineOutput { prefix: token.to_vec(), count: token.len() };
+        let mut reported = Vec::new();
+        let mut report = |failure| reported.push(failure);
+        assert_eq!(parse_commandline_output(&make_output(b"hit\r\n"), 0, 0, &mut report), Ok(true));
+        assert_eq!(parse_commandline_output(&make_output(b"absent\r\n"), 0, 0, &mut report), Ok(false));
+        assert_eq!(parse_commandline_output(&make_output(b"absent"), 12, 0, &mut report),
+            Err(CommandlineFailure { stage: "stderr", code: 12 }));
+        assert_eq!(parse_commandline_output(&CommandlineOutput { prefix: b"hit".to_vec(), count: 162 }, 0, 0, &mut report),
+            Err(CommandlineFailure { stage: "invalid-output", code: 162 }));
+        assert_eq!(parse_commandline_output(&make_output(b"error:-2146233088:6\n"), 0, 1, &mut report),
+            Err(CommandlineFailure { stage: "nonzero-exit", code: 1 }));
+        assert_eq!(reported, [
+            CommandlineFailure { stage: "cim-hresult", code: -2146233088 },
+            CommandlineFailure { stage: "cim-status", code: 6 },
+        ]);
+    }
+
+    #[test]
+    fn commandline_cache_retains_unresolved_results() {
+        let key = "unit-probe-unresolved";
+        let failure = Err(CommandlineFailure { stage: "timeout", code: 8000 });
+        cache_store(key, failure);
+        assert_eq!(cache_lookup("UNIT-PROBE-UNRESOLVED"), Some(failure));
+        cache_store(key, Ok(false));
+        assert_eq!(cache_lookup(key), Some(Ok(false)));
+    }
+
+    #[test]
+    fn commandline_probe_drains_both_pipes_while_the_child_runs() {
+        let mut child = std::process::Command::new(windows_powershell())
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::Error.Write(('x' * 131072)); [Console]::Out.WriteLine('absent')"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().expect("start the fixture PowerShell process");
+        let mut stdout = CommandlineOutput::default();
+        let mut stderr = CommandlineOutput::default();
+        let result = read_commandline_child(&mut child, &mut stdout, &mut stderr, Instant::now() + Duration::from_secs(12));
+        if result.is_err() { stop_commandline_child(&mut child, &mut |_| {}); }
+        assert_eq!(result, Ok(0));
+        assert_eq!(stdout.prefix.trim_ascii(), b"absent");
+        assert_eq!(stderr.count, 131072);
+        assert!(stderr.prefix.is_empty());
+        assert_eq!(parse_commandline_output(&stdout, stderr.count, 0, &mut |_| {}),
+            Err(CommandlineFailure { stage: "stderr", code: 131072 }));
+    }

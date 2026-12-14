@@ -18,13 +18,44 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Report native exit codes explicitly, including commands with a fallback.
+$PSNativeCommandUseErrorActionPreference = $false
 Set-StrictMode -Version 2.0
 
 $PinnedVcpkgCommit = '10541e317a660f4165ba4ac2851ab54a8d4577b1'
+$script:BuildStep = '解析构建目录与参数'
+
+trap {
+  $errorType = $_.Exception.GetType().Name
+  $line = $_.InvocationInfo.ScriptLineNumber
+  [Console]::Error.WriteLine("[native-build] 步骤=$script:BuildStep 类型=$errorType 行=$line")
+  throw
+}
 
 function Write-Step([string]$Message) {
+  $script:BuildStep = $Message
   Write-Host ''
   Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Invoke-BuildCommand([string]$Operation, [string]$Executable, [string[]]$CommandArguments,
+    [switch]$AllowFailure) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    & $Executable @CommandArguments
+    $code = $LASTEXITCODE
+  }
+  catch {
+    $errorType = $_.Exception.GetType().Name
+    $errorCode = '0x{0:X8}' -f $_.Exception.HResult
+    [Console]::Error.WriteLine("[native-build] operation=$Operation exception=$errorType hresult=$errorCode elapsed_ms=$($clock.ElapsedMilliseconds)")
+    throw
+  }
+
+  if ($code -ne 0) {
+    [Console]::Error.WriteLine("[native-build] operation=$Operation exit=$code elapsed_ms=$($clock.ElapsedMilliseconds)")
+    if (-not $AllowFailure) { throw "$Operation 失败（退出码 $code）" }
+  }
 }
 
 function Get-FullPath([string]$Path) {
@@ -232,36 +263,31 @@ function Ensure-VcpkgCheckout {
     }
     Write-Step "创建本仓库托管的 vcpkg：$VcpkgRoot"
     New-Item -ItemType Directory -Force $VcpkgRoot | Out-Null
-    & $git init $VcpkgRoot
-    if ($LASTEXITCODE -ne 0) { throw 'git init vcpkg 失败' }
-    & $git -C $VcpkgRoot remote add origin https://github.com/microsoft/vcpkg.git
+    Invoke-BuildCommand 'git.init' $git @('init', $VcpkgRoot)
+    Invoke-BuildCommand 'git.add-origin' $git @('-C', $VcpkgRoot, 'remote', 'add', 'origin', 'https://github.com/microsoft/vcpkg.git') -AllowFailure
     if ($LASTEXITCODE -ne 0) {
-      & $git -C $VcpkgRoot remote set-url origin https://github.com/microsoft/vcpkg.git
+      Invoke-BuildCommand 'git.set-origin' $git @('-C', $VcpkgRoot, 'remote', 'set-url', 'origin', 'https://github.com/microsoft/vcpkg.git')
     }
-    & $git -C $VcpkgRoot fetch --depth 1 origin $PinnedVcpkgCommit
+    $fetch = @('-C', $VcpkgRoot, 'fetch', '--depth', '1', 'origin', $PinnedVcpkgCommit)
+    Invoke-BuildCommand 'git.fetch-pinned' $git $fetch -AllowFailure
     if ($LASTEXITCODE -ne 0) {
       Write-Host '按提交号浅取失败，退回 blobless clone' -ForegroundColor Yellow
       Remove-TreeSafely $VcpkgRoot (Split-Path $VcpkgRoot -Parent)
-      & $git clone --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg.git $VcpkgRoot
-      if ($LASTEXITCODE -ne 0) { throw '克隆 vcpkg 失败' }
-      & $git -C $VcpkgRoot fetch --depth 1 origin $PinnedVcpkgCommit
-      if ($LASTEXITCODE -ne 0) { throw "取不到固定提交 $PinnedVcpkgCommit" }
+      Invoke-BuildCommand 'git.clone-blobless' $git @('clone', '--filter=blob:none', '--no-checkout', 'https://github.com/microsoft/vcpkg.git', $VcpkgRoot)
+      Invoke-BuildCommand 'git.fetch-after-clone' $git $fetch
     }
-    & $git -C $VcpkgRoot checkout --detach FETCH_HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'checkout 固定提交失败' }
+    Invoke-BuildCommand 'git.checkout-pinned' $git @('-C', $VcpkgRoot, 'checkout', '--detach', 'FETCH_HEAD')
   }
 
-  $head = (& $git -C $VcpkgRoot rev-parse HEAD).Trim()
+  $head = Read-VcpkgHead $git
   if ($head -ne $PinnedVcpkgCommit) {
     if (-not $managedVcpkg) {
       throw "外部 vcpkg HEAD=$head，与固定提交 $PinnedVcpkgCommit 不一致。请改用匹配的只读 vcpkg 根，或让它保持原样并使用本仓库托管的 .vcpkg。"
     }
     Write-Step "把本仓库托管的 vcpkg 切到固定提交"
-    & $git -C $VcpkgRoot fetch --depth 1 origin $PinnedVcpkgCommit
-    if ($LASTEXITCODE -ne 0) { throw "取不到固定提交 $PinnedVcpkgCommit" }
-    & $git -C $VcpkgRoot checkout --detach FETCH_HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'checkout 固定提交失败' }
-    $head = (& $git -C $VcpkgRoot rev-parse HEAD).Trim()
+    Invoke-BuildCommand 'git.fetch-pinned' $git @('-C', $VcpkgRoot, 'fetch', '--depth', '1', 'origin', $PinnedVcpkgCommit)
+    Invoke-BuildCommand 'git.checkout-pinned' $git @('-C', $VcpkgRoot, 'checkout', '--detach', 'FETCH_HEAD')
+    $head = Read-VcpkgHead $git
     if ($head -ne $PinnedVcpkgCommit) { throw "vcpkg HEAD 仍是 $head" }
   }
 
@@ -269,6 +295,14 @@ function Ensure-VcpkgCheckout {
   if (-not (Test-Path -LiteralPath (Join-Path $VcpkgRoot 'ports\freerdp\vcpkg.json'))) {
     throw "vcpkg 里找不到 ports\freerdp：$VcpkgRoot"
   }
+}
+
+function Read-VcpkgHead([string]$Git) {
+  $lines = @(Invoke-BuildCommand 'git.read-head' $Git @('-C', $VcpkgRoot, 'rev-parse', 'HEAD'))
+  if ($lines.Count -ne 1 -or $lines[0] -notmatch '\A[0-9a-f]{40}\z') {
+    throw "git rev-parse HEAD 未返回有效提交号（输出 $($lines.Count) 行）"
+  }
+  return $lines[0]
 }
 
 function Ensure-VcpkgExe {
@@ -281,8 +315,7 @@ function Ensure-VcpkgExe {
     # Native command output enters PowerShell's success stream. Route it to the
     # host, otherwise Ensure-VcpkgExe returns bootstrap text plus the path and
     # the caller tries to execute the first output line as a program.
-    & (Join-Path $VcpkgRoot 'bootstrap-vcpkg.bat') -disableMetrics | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'bootstrap-vcpkg 失败' }
+    Invoke-BuildCommand 'vcpkg.bootstrap' (Join-Path $VcpkgRoot 'bootstrap-vcpkg.bat') @('-disableMetrics') | Out-Host
   }
   if (-not (Test-Path -LiteralPath $exe)) { throw "bootstrap 后仍找不到 $exe" }
   return $exe
@@ -340,8 +373,7 @@ function Install-Deps {
   Write-Step "安装固定依赖：freerdp[client,ffmpeg]:$Triplet"
   Push-Location $ManifestRoot
   try {
-    & $vcpkg @vcpkgArgs
-    if ($LASTEXITCODE -ne 0) { throw "vcpkg install 失败（exit $LASTEXITCODE）" }
+    Invoke-BuildCommand 'vcpkg.install' $vcpkg $vcpkgArgs
   }
   finally {
     Pop-Location
@@ -358,19 +390,24 @@ function Install-Deps {
     }
   }
   foreach ($component in @('avcodec', 'avutil', 'swscale', 'swresample')) {
-    $matches = @(Get-ChildItem -LiteralPath (Join-Path $VcpkgInst 'bin') -Filter ($component + '-*.dll') -File -ErrorAction SilentlyContinue)
+    $matches = @(Get-ChildItem -LiteralPath (Join-Path $VcpkgInst 'bin') -Filter ($component + '-*.dll') -File)
     if ($matches.Count -eq 0) { throw "安装后缺少 FFmpeg 组件 $component-*.dll：$VcpkgInst\bin" }
   }
 
   Write-Host "依赖安装完成：$VcpkgInst" -ForegroundColor Green
 }
 
-function Import-VsDevEnv {
+function Read-VsWhere([string]$Operation, [string[]]$CommandArguments) {
   $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-  $vsPath = $null
   if (Test-Path -LiteralPath $vswhere) {
-    $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) | Select-Object -First 1
+    $results = @(Invoke-BuildCommand $Operation $vswhere $CommandArguments -AllowFailure)
+    if ($LASTEXITCODE -eq 0) { $results | Select-Object -First 1 }
   }
+}
+
+function Import-VsDevEnv {
+  $vsPath = Read-VsWhere 'vswhere.toolchain-path' @('-latest', '-products', '*', '-requires',
+    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
   if (-not $vsPath) {
     foreach ($candidate in @(
       (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools'),
@@ -386,8 +423,7 @@ function Import-VsDevEnv {
   $devCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
   if (-not (Test-Path -LiteralPath $devCmd)) { throw "找不到 VsDevCmd.bat：$devCmd" }
   Write-Step "导入 VS 环境：$devCmd"
-  $lines = & cmd.exe /s /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
-  if ($LASTEXITCODE -ne 0) { throw "VsDevCmd 失败（exit $LASTEXITCODE）" }
+  $lines = Invoke-BuildCommand 'vsdevcmd.import-env' 'cmd.exe' @('/s', '/c', "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set")
   foreach ($line in $lines) {
     if ($line -match '^([^=]+)=(.*)$') {
       $name = $Matches[1]
@@ -402,12 +438,9 @@ function Find-CMake {
   if ($cmd) { return $cmd.Source }
 
   $candidates = New-Object System.Collections.Generic.List[string]
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-  if (Test-Path -LiteralPath $vswhere) {
-    $vsLatest = (& $vswhere -latest -products * -property installationPath) | Select-Object -First 1
-    if ($vsLatest) {
-      $candidates.Add((Join-Path $vsLatest 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
-    }
+  $vsLatest = Read-VsWhere 'vswhere.cmake-path' @('-latest', '-products', '*', '-property', 'installationPath')
+  if ($vsLatest) {
+    $candidates.Add((Join-Path $vsLatest 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
   }
   foreach ($vsRoot in @(
     (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools'),
@@ -417,8 +450,16 @@ function Find-CMake {
   )) {
     $candidates.Add((Join-Path $vsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
   }
-  $vcpkgCmakes = @(Get-ChildItem -Path (Join-Path $VcpkgRoot 'downloads\tools') -Filter 'cmake.exe' -Recurse -File -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
-  foreach ($c in $vcpkgCmakes) { $candidates.Add($c.FullName) }
+  $vcpkgToolDir = Join-Path $VcpkgRoot 'downloads\tools'
+  if (Test-Path -LiteralPath $vcpkgToolDir -PathType Container) {
+    try {
+      Get-ChildItem -LiteralPath $vcpkgToolDir -Filter 'cmake.exe' -Recurse -File |
+        Sort-Object FullName -Descending | ForEach-Object { $candidates.Add($_.FullName) }
+    }
+    catch {
+      [Console]::Error.WriteLine("[native-build] operation=find-cmake.vcpkg-tools error=$($_.Exception.GetType().Name) hresult=$('0x{0:X8}' -f $_.Exception.HResult)")
+    }
+  }
 
   foreach ($c in $candidates) {
     if (Test-Path -LiteralPath $c) { return $c }
@@ -457,15 +498,14 @@ function Build-Native {
 
   Write-Step 'CMake 配置 Yomori.RdpNative'
   $generator = 'Visual Studio 17 2022'
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-  if (Test-Path -LiteralPath $vswhere) {
-    $vsVersion = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
-    if ($vsVersion) {
-      $major = ([string]$vsVersion).Split('.')[0]
-      $match = (& $cmake --help | Select-String -Pattern ("Visual Studio " + $major + " [0-9]{4}") | Select-Object -First 1)
-      if (-not $match) { throw "CMake 不支持已安装的 Visual Studio $vsVersion" }
-      $generator = [regex]::Match([string]$match, 'Visual Studio [0-9]+ [0-9]{4}').Value
-    }
+  $vsVersion = Read-VsWhere 'vswhere.toolchain-version' @('-latest', '-products', '*', '-requires',
+    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationVersion')
+  if ($vsVersion) {
+    $major = ([string]$vsVersion).Split('.')[0]
+    $helpText = @(Invoke-BuildCommand 'cmake.read-generators' $cmake @('--help'))
+    $match = $helpText | Select-String -Pattern ("Visual Studio " + $major + " [0-9]{4}") | Select-Object -First 1
+    if (-not $match) { throw "CMake 不支持已安装的 Visual Studio $vsVersion" }
+    $generator = [regex]::Match([string]$match, 'Visual Studio [0-9]+ [0-9]{4}').Value
   }
   $configure = @(
     '-S', (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative'),
@@ -481,12 +521,10 @@ function Build-Native {
     ('-DYCN_VERIFY_TOOL=' + $VerifyTool),
     ('-DYCN_PYTHON_EXECUTABLE=' + $python)
   )
-  & $cmake @configure
-  if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败（exit $LASTEXITCODE）" }
+  Invoke-BuildCommand 'cmake.configure' $cmake $configure
 
   Write-Step "编译 ycn_rdp.dll（$Configuration / x64）"
-  & $cmake --build $BuildDir --config $Configuration --parallel
-  if ($LASTEXITCODE -ne 0) { throw "CMake 编译失败（exit $LASTEXITCODE）" }
+  Invoke-BuildCommand 'cmake.build' $cmake @('--build', $BuildDir, '--config', $Configuration, '--parallel')
 
   Write-Step "复制原生层产物到 $OutDir"
   New-Item -ItemType Directory -Force $OutDir | Out-Null
@@ -532,8 +570,7 @@ function Build-Native {
     '--patches-dir', $PatchDir
   )
   if (-not $NoCleanLoad) { $verifyArgs += @('--clean-load', '--expect-ycn-h264-api') }
-  & (Find-Python) @verifyArgs
-  if ($LASTEXITCODE -ne 0) { throw "原生层运行依赖验证失败（exit $LASTEXITCODE）" }
+  Invoke-BuildCommand 'python.verify-native-runtime' $python $verifyArgs
 
   Write-Host ''
   Write-Host '原生层构建完成：' -ForegroundColor Green
@@ -544,6 +581,7 @@ function Build-Native {
 
 if ($InstallOnly) {
   Install-Deps
+  if ($DryRun) { return }
   Write-Host ''
   Write-Host ("依赖已安装：{0}" -f $VcpkgInst) -ForegroundColor Green
   return
@@ -551,6 +589,10 @@ if ($InstallOnly) {
 
 if (-not $SkipInstall) {
   Install-Deps
+}
+if ($DryRun) {
+  Write-Host 'dry-run 完成：跳过 CMake 配置、编译和发布验证。' -ForegroundColor Green
+  return
 }
 
 if (-not (Test-Path -LiteralPath $VerifyTool)) {

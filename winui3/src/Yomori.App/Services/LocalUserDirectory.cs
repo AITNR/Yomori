@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -31,6 +30,8 @@ public sealed class LocalUserEntry
     /// <summary>Remote Desktop Users（或 Administrators）组成员 —— 决定它能不能远程登录。</summary>
     public bool CanRemoteLogon { get; init; }
 
+    internal bool GroupMembershipKnown { get; init; } = true;
+
     /// <summary>密码永不过期（UF_DONT_EXPIRE_PASSWD）。</summary>
     public bool PasswordNeverExpires { get; init; }
 
@@ -39,6 +40,8 @@ public sealed class LocalUserEntry
 
     /// <summary>最近一次登录时间；<c>null</c> = 从未登录或读不到。</summary>
     public DateTimeOffset? LastLogon { get; init; }
+
+    internal bool LastLogonKnown { get; init; } = true;
 
     /// <summary>是不是主控端当前登录的账户（拿它建通道会和当前会话抢）。</summary>
     public bool IsCurrentUser { get; init; }
@@ -89,6 +92,10 @@ public sealed class LocalUserEntry
             {
                 parts.Add("远程桌面用户");
             }
+            else if (!GroupMembershipKnown)
+            {
+                parts.Add("本机组成员关系未确认");
+            }
             else
             {
                 parts.Add("非管理员、不在远程桌面组");
@@ -105,7 +112,7 @@ public sealed class LocalUserEntry
 
             parts.Add(LastLogon is { } at
                 ? $"最近登录 {at.LocalDateTime:MM-dd HH:mm}"
-                : "从未登录");
+                : LastLogonKnown ? "从未登录" : "最近登录时间未确认");
 
             return string.Join(" · ", parts);
         }
@@ -134,6 +141,11 @@ public sealed class LocalUserEntry
             if (IsMicrosoftAccount)
             {
                 return "Microsoft 账户的密码是微软账户密码，本机改不了；请填你在微软那边的当前密码。";
+            }
+
+            if (!GroupMembershipKnown || !LastLogonKnown)
+            {
+                return "账户的组成员关系或登录时间未能确认，请刷新后再核对。";
             }
 
             if (!CanRemoteLogon && !HasLoggedOn)
@@ -167,6 +179,8 @@ public sealed class LocalUserScan
     public int Code { get; init; }
 
     public string Error { get; init; } = "";
+
+    public bool PartialDetails { get; init; }
 }
 
 /// <summary>
@@ -214,30 +228,36 @@ public static class LocalUserDirectory
     /// 扫描本机全部本地账户（含已禁用与系统内置），并挑出可用的那些。
     /// </summary>
     /// <param name="machineName">当前机器名，用于标记「当前登录账户」。</param>
-    public static LocalUserScan Scan(string? machineName = null)
+    public static LocalUserScan Scan(string? machineName = null, string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         var names = new List<(string Name, uint Flags)>();
-        var resumeHandle = IntPtr.Zero;
+        uint resume = 0;
+        var complete = false;
+        var code = NerrSuccess;
+        var incompleteDetails = 0;
 
         try
         {
-            while (true)
+            for (var page = 0; page < 256; page++)
             {
                 var buffer = IntPtr.Zero;
                 try
                 {
-                    var code = Native.NetUserEnum(
+                    code = Native.NetUserEnum(
                         null, LevelUserInfo1, FilterNormalAccount, out buffer,
-                        PreferMaxLength, out var read, out _, ref resumeHandle);
+                        PreferMaxLength, out var read, out _, ref resume);
 
                     if (code != NerrSuccess && code != ErrorMoreData)
                     {
-                        return new LocalUserScan
-                        {
-                            Code = code,
-                            Error = $"枚举本机账户失败：{DescribeCode(code)}",
-                            Summary = $"枚举失败（{DescribeCode(code)}）",
-                        };
+                        FailureLog.Write("local-account.enumerate", correlation: correlation, code: code, observations: names.Count);
+                        break;
+                    }
+                    if (read < 0 || (read > 0 && buffer == IntPtr.Zero))
+                    {
+                        FailureLog.Write("local-account.invalid-user-page", correlation: correlation, code: code, observations: names.Count);
+                        code = -1;
+                        break;
                     }
 
                     var size = Marshal.SizeOf<Native.USER_INFO_1>();
@@ -249,65 +269,84 @@ public static class LocalUserDirectory
                         {
                             names.Add((name, info.usri1_flags));
                         }
+                        else
+                        {
+                            incompleteDetails++;
+                            FailureLog.Write("local-account.empty-enumerated-name", correlation: correlation, level: FailureLog.Level.Warning);
+                        }
                     }
 
-                    if (code != ErrorMoreData)
+                    if (code == NerrSuccess)
                     {
+                        complete = true;
+                        break;
+                    }
+                    if (read == 0 || resume == 0)
+                    {
+                        FailureLog.Write("local-account.pagination-stalled", correlation: correlation, code: code, observations: names.Count);
                         break;
                     }
                 }
                 finally
                 {
-                    if (buffer != IntPtr.Zero)
-                    {
-                        _ = Native.NetApiBufferFree(buffer);
-                    }
+                    LocalGroupMembershipService.FreeNetApiBuffer(buffer, "local-account.release-user-page", correlation);
                 }
             }
         }
         catch (Exception ex)
         {
+            code = -1;
+            FailureLog.Write("local-account.enumerate", ex, correlation, observations: names.Count);
+        }
+        if (!complete)
+        {
+            FailureLog.Write("local-account.enumeration-incomplete", correlation: correlation, code: code,
+                observations: names.Count, level: FailureLog.Level.Warning);
             return new LocalUserScan
             {
-                Code = -1,
-                Error = $"枚举本机账户出错：{ex.GetType().Name}：{ex.Message}",
-                Summary = "枚举出错",
+                Code = code,
+                Error = $"本机账户枚举未完成（{DescribeCode(code)}）。诊断编号 {correlation}。",
+                Summary = "枚举未完成",
             };
         }
-        finally
-        {
-            if (resumeHandle != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(resumeHandle);
-            }
-        }
 
-        var admins = GroupMemberSids(RdpEditions.AdministratorsSid);
-        var rdpUsers = GroupMemberSids(RdpEditions.RemoteDesktopUsersSid);
+        var (admins, adminsRead) = GroupMemberSids(RdpEditions.AdministratorsSid, correlation);
+        var (rdpUsers, rdpUsersRead) = GroupMemberSids(RdpEditions.RemoteDesktopUsersSid, correlation);
         // 登录界面可见性：整张 UserList 一次读全，别逐账户开注册表
-        var userList = LocalUserVisibility.ReadUserList();
+        var userList = LocalUserVisibility.ReadUserList(correlation, out var visibilityRead);
         var currentUser = Environment.UserName;
 
         var all = new List<LocalUserEntry>(names.Count);
         foreach (var (name, enumFlags) in names)
         {
-            all.Add(ReadEntry(name, enumFlags, admins, rdpUsers, userList, currentUser));
+            var (entry, detailsRead) = ReadEntry(name, enumFlags, admins, rdpUsers, userList, currentUser, correlation, adminsRead && rdpUsersRead);
+            all.Add(entry);
+            if (!detailsRead) incompleteDetails++;
         }
 
         all.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
 
         var usable = all.FindAll(static e => e.Usable);
         var hidden = all.Count - usable.Count;
+        var summary = hidden == 0
+            ? $"扫到 {all.Count} 个本机账户，全部可用。"
+            : $"扫到 {all.Count} 个本机账户，其中 {usable.Count} 个可用"
+              + $"（其余 {hidden} 个：{DescribeExclusions(all)} —— 已从列表里隐去）。";
+        var partialDetails = incompleteDetails > 0 || !adminsRead || !rdpUsersRead || !visibilityRead;
+        if (partialDetails)
+        {
+            FailureLog.Write("local-account.details-incomplete", correlation: correlation,
+                observations: incompleteDetails, level: FailureLog.Level.Warning);
+            summary += $"部分账户资料、组成员关系或登录可见性未能确认。诊断编号 {correlation}。";
+        }
 
         return new LocalUserScan
         {
             All = all,
             Usable = usable,
             Code = NerrSuccess,
-            Summary = hidden == 0
-                ? $"扫到 {all.Count} 个本机账户，全部可用。"
-                : $"扫到 {all.Count} 个本机账户，其中 {usable.Count} 个可用"
-                  + $"（其余 {hidden} 个：{DescribeExclusions(all)} —— 已从列表里隐去）。",
+            PartialDetails = partialDetails,
+            Summary = summary,
         };
     }
 
@@ -321,6 +360,7 @@ public static class LocalUserDirectory
         var builtIn = 0;
         var current = 0;
         var service = 0;
+        var unconfirmed = 0;
 
         foreach (var entry in all)
         {
@@ -341,13 +381,17 @@ public static class LocalUserDirectory
             {
                 current++;
             }
+            else if (!entry.GroupMembershipKnown || !entry.LastLogonKnown)
+            {
+                unconfirmed++;
+            }
             else
             {
                 service++;
             }
         }
 
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (disabled > 0)
         {
             parts.Add($"已禁用 {disabled}");
@@ -367,6 +411,10 @@ public static class LocalUserDirectory
         {
             parts.Add($"服务/沙箱身份 {service}");
         }
+        if (unconfirmed > 0)
+        {
+            parts.Add($"资料未确认 {unconfirmed}");
+        }
 
         return string.Join("、", parts);
     }
@@ -381,37 +429,38 @@ public static class LocalUserDirectory
         }
 
         // 复用建账户那条链路的查重（同样是只读的 NetUserGetInfo，三态语义一致）
-        if (!LocalUserAccountService.QueryExists(text).Found)
-        {
-            return null;
-        }
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (!LocalUserAccountService.QueryExists(text, correlation).Found) return null;
 
-        return ReadEntry(
-            text, 0, GroupMemberSids(RdpEditions.AdministratorsSid),
-            GroupMemberSids(RdpEditions.RemoteDesktopUsersSid),
-            LocalUserVisibility.ReadUserList(), Environment.UserName);
+        var admins = GroupMemberSids(RdpEditions.AdministratorsSid, correlation);
+        var rdpUsers = GroupMemberSids(RdpEditions.RemoteDesktopUsersSid, correlation);
+        return ReadEntry(text, 0, admins.Members, rdpUsers.Members, LocalUserVisibility.ReadUserList(correlation, out _),
+            Environment.UserName, correlation, admins.Complete && rdpUsers.Complete).Entry;
     }
 
     /// <summary>把账户名解析成 SID 字符串（失败返回 null）。给「凭据归属」这类判断用。</summary>
     public static string? ResolveSid(string? name) => LocalGroupMembershipService.ResolveAccountSid(name);
 
-    private static LocalUserEntry ReadEntry(
+    private static (LocalUserEntry Entry, bool Complete) ReadEntry(
         string name, uint enumFlags, HashSet<string> admins, HashSet<string> rdpUsers,
-        IReadOnlyDictionary<string, int> userList, string currentUser)
+        IReadOnlyDictionary<string, int> userList, string currentUser, string correlation, bool groupsRead)
     {
-        var info = ReadInfo(name);
+        var info = ReadInfo(name, correlation);
         var flags = info.Ok ? info.Flags : enumFlags;
-        var sid = LocalGroupMembershipService.ResolveAccountSid(name);
+        var sid = LocalGroupMembershipService.ResolveAccountSid(name, correlation);
+        var microsoft = info.Ok ? ReadMicrosoftIdentity(name, correlation) : null;
+        var admin = sid is not null && admins.Contains(sid);
 
-        return new LocalUserEntry
+        return (new LocalUserEntry
         {
             Name = name,
             Comment = info.Ok ? info.Comment : string.Empty,
             Enabled = (flags & UfAccountDisable) == 0,
             IsBuiltIn = IsBuiltInName(name),
-            IsMicrosoftAccount = info.Ok && info.MicrosoftAccount,
-            IsAdministrator = sid is not null && admins.Contains(sid),
-            CanRemoteLogon = sid is not null && (admins.Contains(sid) || rdpUsers.Contains(sid)),
+            IsMicrosoftAccount = microsoft == true,
+            IsAdministrator = admin,
+            CanRemoteLogon = admin || (sid is not null && rdpUsers.Contains(sid)),
+            GroupMembershipKnown = admin || (sid is not null && groupsRead),
             PasswordNeverExpires = (flags & UfDontExpirePasswd) != 0,
             PasswordAgeDays = info.Ok && info.PasswordAgeSeconds >= 0
                 ? (int)(info.PasswordAgeSeconds / 86400)
@@ -419,9 +468,10 @@ public static class LocalUserDirectory
             LastLogon = info.Ok && info.LastLogonSeconds > 0
                 ? DateTimeOffset.FromUnixTimeSeconds(info.LastLogonSeconds).ToLocalTime()
                 : null,
+            LastLogonKnown = info.Ok,
             IsCurrentUser = string.Equals(name, currentUser, StringComparison.OrdinalIgnoreCase),
             HiddenFromLogon = LocalUserVisibility.IsHidden(userList, name),
-        };
+        }, info.Ok && sid is not null && microsoft.HasValue);
     }
 
     private static bool IsBuiltInName(string name)
@@ -437,9 +487,9 @@ public static class LocalUserDirectory
         return false;
     }
 
-    /// <summary>读 USER_INFO_3（标志位 / 密码年龄 / 最近登录）+ level 24（是否 Microsoft 账户）。</summary>
+    /// <summary>读 USER_INFO_3 的标志位、密码年龄和最近登录。</summary>
     private static (bool Ok, uint Flags, string Comment, long PasswordAgeSeconds,
-        uint LastLogonSeconds, bool MicrosoftAccount) ReadInfo(string name)
+        uint LastLogonSeconds) ReadInfo(string name, string correlation)
     {
         IntPtr buffer = IntPtr.Zero;
         try
@@ -447,132 +497,61 @@ public static class LocalUserDirectory
             var code = Native.NetUserGetInfo(null, name, LevelUserInfo3, out buffer);
             if (code != NerrSuccess || buffer == IntPtr.Zero)
             {
-                return (false, 0, string.Empty, -1, 0, false);
+                FailureLog.Write(code == NerrSuccess ? "local-account.details-null-buffer" : "local-account.read-details",
+                    correlation: correlation, code: code, level: FailureLog.Level.Warning);
+                return (false, 0, string.Empty, -1, 0);
             }
 
             var info = Marshal.PtrToStructure<Native.USER_INFO_3>(buffer);
             return (true, info.usri3_flags,
                 Marshal.PtrToStringUni(info.usri3_comment) ?? string.Empty,
                 info.usri3_password_age,
-                info.usri3_last_logon,
-                ReadMicrosoftIdentity(name));
+                info.usri3_last_logon);
         }
-        catch
+        catch (Exception error)
         {
-            return (false, 0, string.Empty, -1, 0, false);
+            FailureLog.Write("local-account.read-details", error, correlation, level: FailureLog.Level.Warning);
+            return (false, 0, string.Empty, -1, 0);
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(buffer);
-            }
+            LocalGroupMembershipService.FreeNetApiBuffer(buffer, "local-account.release-details", correlation);
         }
     }
 
     /// <summary>
     /// 是否 Microsoft 账户。<c>USER_INFO_24</c> 只读第一个 BOOL（<c>usri24_internet_identity</c>）——
-    /// 结构体后半段各版本有差异，只读首字段永远不会越界。系统不支持 level 24 时按"否"处理。
+    /// 结构体后半段各版本有差异。系统无法读取时返回未知。
     /// </summary>
-    private static bool ReadMicrosoftIdentity(string name)
+    private static bool? ReadMicrosoftIdentity(string name, string correlation)
     {
         IntPtr buffer = IntPtr.Zero;
         try
         {
             var code = Native.NetUserGetInfo(null, name, LevelUserInfo24, out buffer);
-            return code == NerrSuccess && buffer != IntPtr.Zero && Marshal.ReadInt32(buffer) != 0;
+            if (code == NerrSuccess && buffer != IntPtr.Zero) return Marshal.ReadInt32(buffer) != 0;
+            FailureLog.Write(code == NerrSuccess ? "local-account.identity-null-buffer" : "local-account.read-microsoft-identity",
+                correlation: correlation, code: code, level: FailureLog.Level.Warning);
+            return null;
         }
-        catch
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write("local-account.read-microsoft-identity", error, correlation, level: FailureLog.Level.Warning);
+            return null;
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(buffer);
-            }
+            LocalGroupMembershipService.FreeNetApiBuffer(buffer, "local-account.release-identity", correlation);
         }
     }
 
-    /// <summary>取内置组成员，统一成 SID 字符串集合。组不存在 / 读不出来时返回空集合。</summary>
-    private static HashSet<string> GroupMemberSids(string groupSid)
+    /// <summary>取内置组成员，同时报告枚举是否完整。</summary>
+    private static (HashSet<string> Members, bool Complete) GroupMemberSids(string groupSid, string correlation)
     {
-        var sids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        var groupName = LocalGroupMembershipService.ResolveGroupName(groupSid);
-        if (string.IsNullOrEmpty(groupName))
-        {
-            return sids;
-        }
-
-        var resumeHandle = IntPtr.Zero;
-        var examined = 0;
-        try
-        {
-            while (true)
-            {
-                var buffer = IntPtr.Zero;
-                try
-                {
-                    var code = Native.NetLocalGroupGetMembers(
-                        null, groupName, 0, out buffer, PreferMaxLength,
-                        out var read, out var total, ref resumeHandle);
-
-                    if (code != NerrSuccess && code != ErrorMoreData)
-                    {
-                        // 读不全就当空集合：调用方只是根据它标"是不是管理员"，不能因为读不到就崩
-                        return sids;
-                    }
-
-                    var size = Marshal.SizeOf<Native.LOCALGROUP_MEMBERS_INFO_0>();
-                    for (var i = 0; i < read; i++)
-                    {
-                        var item = Marshal.PtrToStructure<Native.LOCALGROUP_MEMBERS_INFO_0>(buffer + (i * size));
-                        if (item.pSid == IntPtr.Zero)
-                        {
-                            continue;
-                        }
-
-                        try
-                        {
-                            sids.Add(new SecurityIdentifier(item.pSid).Value);
-                        }
-                        catch
-                        {
-                            // 单条 SID 解析失败不影响其它成员
-                        }
-                    }
-
-                    examined += read;
-
-                    if (code != ErrorMoreData || read <= 0)
-                    {
-                        return sids;
-                    }
-
-                    // 说要继续却一条没给 / 已经数满却还没拿到结束信号 → 收手，别死循环
-                    if (total > 0 && examined >= total)
-                    {
-                        return sids;
-                    }
-                }
-                finally
-                {
-                    if (buffer != IntPtr.Zero)
-                    {
-                        _ = Native.NetApiBufferFree(buffer);
-                    }
-                }
-            }
-        }
-        finally
-        {
-            if (resumeHandle != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(resumeHandle);
-            }
-        }
+        var groupName = LocalGroupMembershipService.ResolveGroupName(groupSid, correlation);
+        return string.IsNullOrEmpty(groupName)
+            ? (new HashSet<string>(StringComparer.OrdinalIgnoreCase), false)
+            : LocalGroupMembershipService.ReadMemberSids(groupName, correlation, LocalGroupMembershipService.GroupDiagnosticPrefix(groupSid));
     }
 
     private static string DescribeCode(int code) => code switch
@@ -634,27 +613,14 @@ public static class LocalUserDirectory
             public uint usri3_password_expired;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct LOCALGROUP_MEMBERS_INFO_0
-        {
-            public IntPtr pSid;
-        }
-
         [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
         public static extern int NetUserEnum(
             string? serverName, int level, int filter, out IntPtr buffer,
-            int preferredMaximumLength, out int entriesRead, out int totalEntries, ref IntPtr resumeHandle);
+            int preferredMaximumLength, out int entriesRead, out int totalEntries, ref uint resumeHandle);
 
         [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
         public static extern int NetUserGetInfo(
             string? serverName, string userName, int level, out IntPtr buffer);
 
-        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
-        public static extern int NetLocalGroupGetMembers(
-            string? serverName, string groupName, int level, out IntPtr buffer,
-            int preferredMaximumLength, out int entriesRead, out int totalEntries, ref IntPtr resumeHandle);
-
-        [DllImport("netapi32.dll")]
-        public static extern int NetApiBufferFree(IntPtr buffer);
     }
 }

@@ -1,7 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace Yomori.Services;
@@ -12,7 +15,7 @@ public static class WindowsStartupService
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Yomori / 二游脚本助手";
 
-    public static void Apply(bool enabled)
+    public static void Apply(bool enabled, string? correlation = null)
     {
         try
         {
@@ -21,6 +24,7 @@ public static class WindowsStartupService
 
             if (key is null)
             {
+                FailureLog.Write("config.startup-registry-unavailable", correlation: correlation, level: FailureLog.Level.Warning);
                 return;
             }
 
@@ -36,9 +40,9 @@ public static class WindowsStartupService
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 注册表写入失败不应影响主流程
+            FailureLog.Write("config.startup-registry-write", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
@@ -57,31 +61,33 @@ public static class WindowsStartupService
 /// <summary>延迟关机 / 取消关机。</summary>
 public static class ShutdownService
 {
-    public static bool Schedule(int delaySeconds)
-    {
-        var delay = Math.Max(1, delaySeconds);
-        return RunHidden("shutdown", $"/s /t {delay}");
-    }
+    private static readonly SemaphoreSlim Gate = new(1, 1);
 
-    public static bool Cancel() => RunHidden("shutdown", "/a");
+    public static Task<(bool Ok, int ExitCode, string Detail)> ScheduleAsync(int delaySeconds) =>
+        RunAsync("schedule", "/s /t " + Math.Max(1, delaySeconds).ToString(CultureInfo.InvariantCulture));
 
-    private static bool RunHidden(string fileName, string arguments)
+    public static Task<(bool Ok, int ExitCode, string Detail)> CancelAsync() => RunAsync("cancel", "/a");
+
+    private static async Task<(bool Ok, int ExitCode, string Detail)> RunAsync(string operation, string arguments)
     {
+        var id = Guid.NewGuid().ToString("N");
+        await Gate.WaitAsync().ConfigureAwait(false);
+        var clock = Stopwatch.StartNew();
         try
         {
-            var startInfo = new ProcessStartInfo(fileName)
-            {
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-
-            using var process = Process.Start(startInfo);
-            return process is not null;
+            FailureLog.Write($"shutdown.{operation}-requested", correlation: id, level: FailureLog.Level.Info);
+            var result = await Task.Run(() => ProcessHelper.RunCommand(Path.Combine(Environment.SystemDirectory, "shutdown.exe"),
+                arguments, timeoutMs: 8000, correlation: id)).ConfigureAwait(false);
+            FailureLog.Write($"shutdown.{operation}-{(result.Ok ? "accepted" : "failed")}", correlation: id,
+                code: result.ExitCode, level: result.Ok ? FailureLog.Level.Info : FailureLog.Level.Error,
+                elapsedMs: clock.ElapsedMilliseconds);
+            return result;
         }
-        catch
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write($"shutdown.{operation}-failed", error, id, elapsedMs: clock.ElapsedMilliseconds);
+            return (false, -1, error.Message);
         }
+        finally { Gate.Release(); }
     }
 }

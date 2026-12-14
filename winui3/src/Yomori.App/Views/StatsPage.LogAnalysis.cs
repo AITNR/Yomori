@@ -22,6 +22,7 @@ public sealed partial class StatsPage
     private DispatcherQueueTimer? _analysisTimer;
     private bool _readingFindings;
     private bool _replayingArchives;
+    private readonly FailureLog.RepeatedFailure _findingsReadFailure = new("stats-page.read-findings");
 
     private void StartTimelineAnalysis()
     {
@@ -43,12 +44,16 @@ public sealed partial class StatsPage
         _analysisCancellation?.Cancel();
         _analysisCancellation?.Dispose();
         _analysisCancellation = null;
+        _findingsReadFailure.End(recovered: false);
     }
 
-    private void OnLiveFinding(DateTime day) => DispatcherQueue.TryEnqueue(() =>
+    private void OnLiveFinding(DateTime day)
     {
-        if (_selectedDate == day) RefreshTimelineFindings();
-    });
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_selectedDate == day) RefreshTimelineFindings();
+        })) FailureLog.Write("stats-page.finding-dispatch-rejected", level: FailureLog.Level.Warning);
+    }
 
     private void RefreshTimelineFindings()
     {
@@ -60,6 +65,7 @@ public sealed partial class StatsPage
         {
             _analysisCancellation?.Cancel();
             _analysisCancellation?.Dispose();
+            _findingsReadFailure.End(recovered: false);
             _analysisCancellation = new CancellationTokenSource();
             _analysisDay = _selectedDate;
             _modelFindingsEnabled = analyze;
@@ -73,7 +79,6 @@ public sealed partial class StatsPage
         if (_readingFindings) return;
 
         var cancellation = _analysisCancellation.Token;
-        var sources = TimelineArchiveSources();
         var day = _analysisDay;
         var runs = VM.StatsRuns;
         _readingFindings = true;
@@ -82,9 +87,11 @@ public sealed partial class StatsPage
         async Task ReadFindingsAsync()
         {
             TaskLogArchiveReplay.Archive[] archives;
+            TaskLogArchiveReplay.Source[] sources;
             TimelineEvent[] events;
             try
             {
+                sources = TimelineArchiveSources();
                 (archives, events) = await Task.Run(() =>
                 {
                     var snapshot = TaskLogArchiveReplay.Load(day, sources, cancellation, analyze);
@@ -97,13 +104,20 @@ public sealed partial class StatsPage
                 }, cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
-            catch (Exception)
+            catch (Exception error)
             {
-                if (!cancellation.IsCancellationRequested) SetAnalysisStatus("无法读取异常记录。");
+                if (cancellation.IsCancellationRequested)
+                    FailureLog.Write("stats-page.read-obsolete-findings", error, level: FailureLog.Level.Warning);
+                else
+                {
+                    _findingsReadFailure.Report(error);
+                    SetAnalysisStatus("无法读取异常记录。");
+                }
                 return;
             }
             finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }
             if (cancellation.IsCancellationRequested) return;
+            _findingsReadFailure.End(recovered: true);
             if (analyze != TaskLogModel.ErrorsEnabled || (analyze && model != TaskLogModel.Identity) || !ReferenceEquals(runs, VM.StatsRuns))
             {
                 RefreshTimelineFindings();
@@ -134,7 +148,7 @@ public sealed partial class StatsPage
                 complete = await Task.Run(() => TaskLogArchiveReplay.ReplayAsync(archives, sources, runs, cancellation), cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-            catch (Exception) { }
+            catch (Exception error) { FailureLog.Write("stats-page.replay-archives", error); }
             finally { if (!cancellation.IsCancellationRequested) _replayingArchives = false; }
             if (cancellation.IsCancellationRequested) return;
             if (!complete)
@@ -177,7 +191,7 @@ public sealed partial class StatsPage
         IReadOnlyList<TaskLogArchiveReplay.Archive> archives)
     {
         var bridge = source.Channel != ExternalLogStore.LocalChannelTag;
-        var shots = RuntimeStatsScreenshots.Read(source.Shots, bridge);
+        var shots = RuntimeStatsScreenshots.Read(source.Shots, bridge, source.Channel);
         if (bridge) return shots;
 
         // The first model-only build used the same local filename as the old raw trigger.

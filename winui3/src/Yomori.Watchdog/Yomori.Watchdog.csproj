@@ -34,6 +34,8 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+    <Compile Include="..\Yomori.App\Services\FailureLog.cs" Link="Services\FailureLog.cs" />
+    <Compile Include="..\Yomori.App\Services\ArtifactFileWriter.cs" Link="Services\ArtifactFileWriter.cs" />
   </ItemGroup>
 
 </Project>

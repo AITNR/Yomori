@@ -1,3 +1,4 @@
+using System.Net;
 using Yomori.Services;
 
 var tests = new (string Name, Func<Task> Run)[]
@@ -5,8 +6,20 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TTL and normalized keys", TestTtlAndNormalizedKeys),
     ("Concurrent lookup coalescing", TestConcurrentCoalescing),
     ("Query failure caching", TestFailureCaching),
+    ("CIM probe results distinguish misses, failures and malformed output", TestCommandlineProbeResults),
+    ("Process image fallback distinguishes confirmed misses and malformed output", TestTasklistImageResults),
     ("Bounded capacity eviction", TestCapacityEviction),
     ("AgentAutoStartTask CSV parsing and user scoping", TestAutoStartTaskParsingAndScoping),
+    ("Agent key diagnostics preserve existing keys and omit file contents", TestAgentKeyDiagnostics),
+    ("Nonzero command results retain the original correlation and exit code", TestCommandResultCorrelation),
+    ("Command timeouts record the root process cleanup separately", TestCommandTimeoutCleanup),
+    ("Command exit and inherited output pipe timeout are recorded separately", TestCommandPipeTimeout),
+    ("RDP tool launch, exit, timeout and cancellation diagnostics", TestRdpToolRunDiagnostics),
+    ("RDP tool exit code survives an inherited output pipe", TestRdpToolInheritedPipes),
+    ("RDP tool process evidence distinguishes absence, partial snapshots and reused PIDs", TestRdpToolProcessEvidence),
+    ("GitHub token verification preserves current credentials and omits secrets", TestGitHubTokenDiagnostics),
+    ("RDP operation lock distinguishes contention, fallback and release errors", TestRdpOperationLockDiagnostics),
+    ("Controller return distinguishes command failures, cancellation and console readback", TestControllerReturnDiagnostics),
 };
 
 var failures = new List<string>();
@@ -33,6 +46,520 @@ if (failures.Count > 0)
 
 return 0;
 
+static Task TestAgentKeyDiagnostics()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    var directory = Directory.CreateTempSubdirectory("yomori-key-diagnostics-");
+    var keyPath = Path.Combine(directory.FullName, "agent.key");
+    const string id = "faca7799bead";
+    const string synthetic = "private-test-key-content";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        Assert(AgentKeyStore.ReadKey(keyPath, id) is null, "an absent key remains a normal unconfigured state");
+        File.WriteAllText(keyPath, " ");
+        Assert(AgentKeyStore.ReadKey(keyPath, id) is null, "an empty file is rejected");
+        File.WriteAllText(keyPath, synthetic);
+        Assert(AgentKeyStore.ReadKey(keyPath, id) is null, "malformed key data is rejected");
+        File.WriteAllText(keyPath, new string('a', 4097));
+        Assert(AgentKeyStore.ReadKey(keyPath, id) is null, "oversize key data is rejected");
+        var original = Convert.ToBase64String(new byte[32]);
+        File.WriteAllText(keyPath, original);
+        Assert(AgentKeyStore.ReadKey(keyPath, id) == original, "valid 32-byte key data remains readable");
+        Assert(!AgentKeyStore.WriteKey(keyPath, "", "fixture", "", true, out _, id) &&
+            File.ReadAllText(keyPath) == original, "rejected rotation preserves the previous file");
+
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var principal = new System.Security.Principal.WindowsPrincipal(identity);
+        if (principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+        {
+            using (File.Open(keyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var changed = AgentKeyStore.WriteKey(keyPath, synthetic, "fixture", identity.Name, true, out var reason, id);
+                Assert(!changed && reason.StartsWith("替换 agent.key 失败", StringComparison.Ordinal), "a locked key fails specifically at replacement");
+                Assert(File.ReadAllText(keyPath) == original, "atomic replacement leaves the previous key intact");
+            }
+            Assert(AgentKeyStore.WriteKey(keyPath, synthetic, "fixture", identity.Name, true, out _, id), "replacement succeeds once the file is released");
+            Assert(AgentKeyStore.ReadKey(keyPath, id) == AgentKeyStore.DeriveKey(synthetic, "fixture"), "the protected file contains the whole new key");
+            Assert(!Directory.EnumerateFiles(directory.FullName, "agent.key.*.tmp").Any(), "the attempt leaves no temporary key files");
+        }
+
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        foreach (var stage in new[] { "read-empty", "read-invalid", "read-oversize", "empty-password" })
+            Assert(journal.Any(line => line.Contains($"[failure-v1] agent-key.{stage} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"Missing diagnostic {stage}.");
+        Assert(!journal.Any(line => line.Contains(synthetic, StringComparison.Ordinal) || line.Contains(original, StringComparison.Ordinal)),
+            "credential and key contents stay out of all diagnostic lines");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestCommandResultCorrelation()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    var directory = Directory.CreateTempSubdirectory("yomori-command-result-");
+    const string id = "faca7799bead";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var outcome = ProcessHelper.RunCommand(command, "/d /c exit 17", timeoutMs: 8000, correlation: id);
+        Assert(!outcome.Ok && outcome.ExitCode == 17, "starting a child process does not imply that its command succeeded");
+        var records = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log").SelectMany(File.ReadAllLines);
+        Assert(records.Any(line => line.Contains("[failure-v1] process.nonzero-exit ", StringComparison.Ordinal) &&
+            line.Contains($" {id} 17 error", StringComparison.Ordinal)), "the exit code and caller ID reach the journal together");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestCommandTimeoutCleanup()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    var directory = Directory.CreateTempSubdirectory("yomori-command-stop-");
+    const string id = "a03da57c9f87";
+    const string privateArgument = "private-timeout-command";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var result = ProcessHelper.RunCommand(command, $"/d /q /c ping.exe -n 30 127.0.0.1 >nul & rem {privateArgument}",
+            timeoutMs: 500, correlation: id);
+        Assert(!result.Ok && result.ExitCode == -1 && result.Detail.Contains("超时"), "cleanup preserves the original timeout result");
+        var rows = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        Assert(rows.Any(row => row.Contains("[failure-v1] process.wait-timeout ") && row.Contains($" {id} 500 error")),
+            "the caller ID and original wait limit reach the journal");
+        var confirmed = rows.Single(row => row.Contains("[failure-v1] process.command-root-exited ") && row.Contains($" {id} "));
+        var fields = confirmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var idIndex = Array.IndexOf(fields, id);
+        Assert(idIndex >= 0 && int.TryParse(fields[idIndex + 1], out var pid) && pid > 0 && fields[idIndex + 2] == "info",
+            "the separate root exit confirmation carries the actual PID");
+        Assert(rows.All(row => !row.Contains(privateArgument)), "command arguments stay out of the journal");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestTasklistImageResults()
+{
+    const string image = "fixture.exe";
+    Assert(ProcessHelper.ParseTasklistImage("\"fixture.exe\",\"1234\",\"Console\",\"1\",\"5,000 K\"\r\n", image) is true,
+        "a valid CSV row for the exact image is a confirmed match");
+    Assert(ProcessHelper.ParseTasklistImage("\"other-fixture.exe\",\"1234\",\"Console\",\"1\",\"5,000 K\"\r\n", image) is false,
+        "a longer filename containing the target is a miss");
+    Assert(ProcessHelper.ParseTasklistImage("INFO: No tasks are running which match the specified criteria.", image) is false,
+        "an English empty result confirms absence");
+    Assert(ProcessHelper.ParseTasklistImage("信息: 没有运行的任务匹配指定标准。", image) is false,
+        "a Chinese empty result confirms absence");
+    Assert(ProcessHelper.ParseTasklistImage("\"没有运行的任务.exe\",\"1234\",\"Console\",\"1\",\"5,000 K\"", "没有运行的任务.exe") is true,
+        "an image name inside a CSV row cannot be mistaken for a status message");
+    Assert(ProcessHelper.ParseTasklistImage("", image) is null &&
+        ProcessHelper.ParseTasklistImage("ERROR: fixture.exe access denied", image) is null &&
+        ProcessHelper.ParseTasklistImage("\"fixture.exe\",\"x\"", image) is null &&
+        ProcessHelper.ParseTasklistImage("\"other.exe\",\"1234\"", image) is null &&
+        ProcessHelper.ParseTasklistImage("\"other.exe\",\"1234\",\"Console\",\"1\",\"5,000 K\"\ntruncated", image) is null,
+        "empty, denied and malformed output cannot confirm absence or presence");
+
+    if (OperatingSystem.IsWindows())
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        Assert(ProcessHelper.ObserveProcessName(process.ProcessName) is true, "the managed image probe finds the current process");
+        Assert(ProcessHelper.ObserveProcessName($"yomori-missing-{Guid.NewGuid():N}") is false, "a successful empty enumeration confirms absence");
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestCommandPipeTimeout()
+{
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    var directory = Directory.CreateTempSubdirectory("yomori-command-pipe-");
+    const string id = "e3a0982b0fff";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var result = ProcessHelper.RunCommand(command, "/d /q /c start \"\" /b ping.exe -n 6 127.0.0.1",
+            timeoutMs: 2000, preserveOutput: true, correlation: id);
+        Assert(!result.Ok && result.ExitCode == 0, "the command exited successfully but its descendant retained the output pipe");
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert(journal.Any(row => row.Contains("[failure-v1] process.command-pipes-timeout ", StringComparison.Ordinal) &&
+            row.Contains($" {id} 0 error", StringComparison.Ordinal)), "pipe timeout retains the actual exit code and operation ID");
+        Assert(journal.All(row => !row.Contains("127.0.0.1", StringComparison.Ordinal)), "command arguments and pipe content stay out of logs");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static async Task TestRdpToolRunDiagnostics()
+{
+    var directory = Directory.CreateTempSubdirectory("yomori-rdp-tool-");
+    const string id = "8ac62335d082";
+    const string privateOutput = "synthetic-private-tool-output";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var failed = await RdpToolRunner.RunAsync(command,
+            $"/d /c \"echo {privateOutput} 1>&2 & exit /b 17\"", TimeSpan.FromSeconds(10), CancellationToken.None, id);
+        Assert(failed.ExitCode == 17 && failed.ExitCodeObserved && !failed.TimedOut && !failed.OutputDrainInterrupted && failed.ProcessId > 0,
+            "tool result preserves the exit code, output completion and PID");
+        Assert(failed.OutputTail.Contains(privateOutput, StringComparison.Ordinal), "result still includes the original output tail");
+
+        var missing = await RdpToolRunner.RunAsync(Path.Combine(directory.FullName, "missing.exe"), "",
+            TimeSpan.FromSeconds(3), CancellationToken.None, id);
+        Assert(missing.ExitCode == -1 && missing.ProcessId == 0, "failed startup has no PID");
+
+        var shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        const string waitArgs = "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"";
+        Yomori.Models.RdpToolProcessRecord? registered = null;
+        var timedOut = await RdpToolRunner.RunAsync(shell, waitArgs, TimeSpan.FromMilliseconds(100), CancellationToken.None, id,
+            record => registered = record);
+        Assert(timedOut.TimedOut && timedOut.ProcessId > 0 && registered is not null && registered.Pid == timedOut.ProcessId &&
+            registered.StartTimeUtcTicks == timedOut.StartTimeUtcTicks && registered.StartTimeUtcTicks > 0,
+            "the start callback captures the identity used to recheck the timed-out tool");
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var cancelled = await RdpToolRunner.RunAsync(shell, waitArgs, TimeSpan.FromSeconds(10), cancellation.Token, id,
+            _ => throw new IOException(privateOutput));
+        Assert(cancelled.TimedOut && cancelled.Cancelled && !cancelled.ExitCodeObserved,
+            "caller retains the result-unknown contract for an interrupted wait");
+        RdpToolRunner.DescribeRunning(new RdpToolRunResult(-1, true, ""), "测试工具", id);
+
+        var records = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert(records.Any(line => line.Contains("[failure-v1] rdp-tool.exit ", StringComparison.Ordinal) &&
+            line.Contains($" {id} 17 error", StringComparison.Ordinal)), "journal records the actual nonzero exit code");
+        foreach (var operation in new[] { "start", "timed-out", "cancelled", "record-started-process", "running-pid-unavailable" })
+            Assert(records.Any(line => line.Contains($"[failure-v1] rdp-tool.{operation} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"missing correlated record for {operation}");
+        Assert(records.All(line => !line.Contains(privateOutput, StringComparison.Ordinal) &&
+            !line.Contains(directory.FullName, StringComparison.OrdinalIgnoreCase)), "journal omits paths, arguments and child output");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+}
+
+static async Task TestRdpToolInheritedPipes()
+{
+    if (!OperatingSystem.IsWindows()) return;
+    var directory = Directory.CreateTempSubdirectory("yomori-rdp-tool-pipe-");
+    const string id = "36a299f812be";
+    const string privateText = "fixture-private-tool-args";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var timeout = TimeSpan.FromSeconds(2);
+        var result = await RdpToolRunner.RunAsync(command,
+            $"/d /q /c echo {privateText} & start \"\" /b ping.exe -n 6 127.0.0.1 & exit /b 17",
+            timeout, CancellationToken.None, id);
+        Assert(result.ExitCodeObserved && result.ExitCode == 17 && result.OutputDrainInterrupted && !result.TimedOut && !result.Cancelled,
+            "the real root exit code survives inherited-pipe timeout");
+        Assert(result.DescribeIncompleteWait(timeout)?.Contains("退出码 17", StringComparison.Ordinal) == true,
+            "callers still treat unfinished output as a distinct incomplete result");
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        var exit = Array.FindIndex(journal, line => line.Contains("[failure-v1] rdp-tool.exit ") && line.Contains($" {id} 17 error"));
+        var drain = Array.FindIndex(journal, line => line.Contains("[failure-v1] rdp-tool.output-drain-timeout ") &&
+            line.Contains($" {id} 17 warning") && line.Contains(" count="));
+        Assert(exit >= 0 && drain > exit && journal.All(line => !line.Contains(privateText) && !line.Contains("127.0.0.1")),
+            "the journal records the known exit before the redacted pipe timeout");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+}
+
+static Task TestRdpToolProcessEvidence()
+{
+    var directory = Directory.CreateTempSubdirectory("yomori-rdp-tree-");
+    const string id = "dee0b776012a";
+    const string privateName = "fixture-private-tool.exe";
+    const string privateMessage = "fixture-private-os-message";
+    var root = new Yomori.Models.RdpToolProcessRecord { Pid = 400, StartTimeUtcTicks = 100 };
+    List<RdpToolProcessTree.RdpProcess> snapshot = [new(400, 1, privateName), new(500, 400, "child.exe")];
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var running = RdpToolProcessTree.Observe(root, snapshot, false, _ => 100, id);
+        Assert(running.State == RdpToolProcessTree.ProcessState.Running && running.Detail.Contains("pid 500"),
+            "an incomplete snapshot can still prove the matching root and child are active");
+        var reused = RdpToolProcessTree.Observe(root, snapshot, true, _ => 200, id);
+        Assert(reused.State == RdpToolProcessTree.ProcessState.Unverified && !reused.Detail.Contains(privateName),
+            "reused PIDs cannot attribute the current descendants to the old run");
+        Assert(RdpToolProcessTree.Observe(root, [snapshot[0]], true, _ => 200, id).State == RdpToolProcessTree.ProcessState.Exited,
+            "a reused root with a complete snapshot and no conflicting child has exited");
+        Assert(RdpToolProcessTree.Observe(root, [snapshot[1]], true, _ => throw new InvalidOperationException(), id).State ==
+            RdpToolProcessTree.ProcessState.Running, "a complete snapshot still finds an orphaned child");
+        Assert(RdpToolProcessTree.Observe(root, [snapshot[1]], false, _ => null, id).State == RdpToolProcessTree.ProcessState.Unverified,
+            "a partial snapshot omitting the root cannot confirm child ownership");
+        Assert(RdpToolProcessTree.Observe(root, [], false, _ => null, id).State == RdpToolProcessTree.ProcessState.Unverified &&
+            RdpToolProcessTree.Observe(root, [], true, _ => null, id).State == RdpToolProcessTree.ProcessState.Exited,
+            "incomplete silence is distinct from a confirmed absence");
+        var denied = RdpToolProcessTree.Observe(root, [snapshot[0]], true,
+            _ => throw new System.ComponentModel.Win32Exception(5, privateMessage), id);
+        Assert(denied.State == RdpToolProcessTree.ProcessState.Unverified, "denied identity query cannot confirm exit");
+        var legacy = new Yomori.Models.RdpToolProcessRecord { Pid = root.Pid };
+        Assert(RdpToolProcessTree.Observe(legacy, [snapshot[0]], true, _ => throw new InvalidOperationException(), id).State ==
+            RdpToolProcessTree.ProcessState.Running, "older PID-only records retain their existing fallback");
+
+        var records = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        foreach (var operation in new[] { "process-pid-reused", "process-descendants-unverified", "process-tree-unverified",
+            "read-process-start-time", "process-pid-only" })
+            Assert(records.Any(row => row.Contains($"[failure-v1] rdp-tool.{operation} ") && row.Contains($" {id} 400 ")),
+                $"{operation} preserves the caller correlation and target PID");
+        Assert(records.Any(row => row.Contains($" {id} 400 warning ") && row.Contains("native=5")) &&
+            records.All(row => !row.Contains(privateName) && !row.Contains(privateMessage)),
+            "structured identity diagnostics retain the original Win32 code and omit private strings");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static async Task TestGitHubTokenDiagnostics()
+{
+    var directory = Directory.CreateTempSubdirectory("yomori-github-token-test-");
+    const string id = "ad85395f20be";
+    const string firstValue = "test_fixture_first_token_not_real";
+    const string secondValue = "test_fixture_latest_token_not_real";
+    string? entry = null;
+    var readFails = false;
+    var deleteFails = false;
+    var deleteCalls = 0;
+    var store = new GitHubTokenStore(
+        _ => (readFails ? CredentialReadStatus.Failed : entry is null ? CredentialReadStatus.Missing : CredentialReadStatus.Found, entry),
+        (value, _) => { entry = value; return true; },
+        _ => { deleteCalls++; if (deleteFails) return false; entry = null; return true; });
+
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        Assert(store.DescribeState(id).StartsWith("未配置", StringComparison.Ordinal), "missing credential is reported as absent");
+        readFails = true;
+        Assert(store.DescribeState(id).Contains(id, StringComparison.Ordinal), "credential read failure exposes a diagnostic ID");
+        readFails = false;
+
+        var first = store.Save(firstValue, id).Saved!;
+        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var pendingClient = new HttpClient(new TokenProbeHandler(async (request, _) =>
+        {
+            Assert(request.Headers.Authorization?.Parameter == firstValue, "probe is sent with the token from its own save");
+            var delayed = await response.Task;
+            delayed.RequestMessage = request;
+            return delayed;
+        }));
+        var pendingProbe = GitHubTokenProbeRunner.ProbeAsync(pendingClient, first, id);
+        var latest = store.Save(secondValue, id).Saved!;
+        response.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        Assert((await pendingProbe).State == GitHubTokenProbe.Invalid, "GitHub 401 identifies the rejected snapshot");
+        Assert(store.RemoveRejected(first, id) == GitHubTokenStore.RejectedTokenRemoval.Superseded &&
+            entry == secondValue && deleteCalls == 0, "a late rejection cannot clear the newer entry");
+
+        Assert(await Probe(HttpStatusCode.OK, "{}") == GitHubTokenProbe.Unverified, "missing quota fields are inconclusive");
+        Assert(await Probe(HttpStatusCode.OK, "{" + secondValue) == GitHubTokenProbe.Unverified, "invalid JSON is inconclusive");
+        Assert(await Probe(HttpStatusCode.OK, """{"resources":{"core":{"limit":60,"remaining":50}}}""") ==
+            GitHubTokenProbe.Unverified, "an anonymous quota does not prove the credential is invalid");
+        Assert(await Probe(HttpStatusCode.OK, """{"resources":{"core":{"limit":5000,"remaining":4312}}}""") ==
+            GitHubTokenProbe.Valid, "an authenticated quota can validate the saved credential");
+        Assert(await Probe(HttpStatusCode.TooManyRequests, "") == GitHubTokenProbe.Unverified, "a rate limit preserves the credential");
+        Assert(await Probe(HttpStatusCode.Unauthorized, "", externalEndpoint: true) == GitHubTokenProbe.Unverified,
+            "a response from another endpoint cannot invalidate the credential");
+        Assert(await Probe(HttpStatusCode.Unauthorized, "", stripAuthorization: true) == GitHubTokenProbe.Unverified,
+            "a final request without authorization cannot invalidate the credential");
+        Assert(await Probe(HttpStatusCode.Unauthorized, "") == GitHubTokenProbe.Invalid, "GitHub 401 can invalidate the current entry");
+        using var timeoutClient = new HttpClient(new TokenProbeHandler((_, _) =>
+            Task.FromException<HttpResponseMessage>(new TaskCanceledException())));
+        Assert((await GitHubTokenProbeRunner.ProbeAsync(timeoutClient, latest, id)).State == GitHubTokenProbe.Unverified,
+            "an interrupted HTTP request without caller cancellation is inconclusive");
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        Assert((await GitHubTokenProbeRunner.ProbeAsync(timeoutClient, latest, id, cancellation.Token)).State == GitHubTokenProbe.Unverified,
+            "caller cancellation is recorded separately");
+
+        deleteFails = true;
+        Assert(store.RemoveRejected(latest, id) == GitHubTokenStore.RejectedTokenRemoval.Failed && entry == secondValue,
+            "credentials are preserved when deletion fails");
+        deleteFails = false;
+        Assert(store.RemoveRejected(latest, id) == GitHubTokenStore.RejectedTokenRemoval.Cleared && entry is null,
+            "the current rejected credential can be cleared after the failure is resolved");
+
+        var journal = File.ReadAllText(Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "*.log").Single());
+        foreach (var stage in new[] { "read-failed", "probe-rejected", "stale-rejection", "probe-invalid-quota", "probe-parse-response",
+            "probe-quota-unconfirmed", "probe-http", "probe-unexpected-endpoint", "probe-authorization-missing",
+            "probe-timeout", "probe-cancelled", "clear-failed" })
+            Assert(journal.Split('\n').Any(line => line.Contains($"github-token.{stage} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"Missing correlated diagnostic {stage}.");
+        Assert(!journal.Contains(firstValue, StringComparison.Ordinal) && !journal.Contains(secondValue, StringComparison.Ordinal),
+            "no complete token or malformed response body reaches the journal");
+
+        async Task<GitHubTokenProbe> Probe(HttpStatusCode status, string json, bool externalEndpoint = false, bool stripAuthorization = false)
+        {
+            using var redirected = externalEndpoint ? new HttpRequestMessage(HttpMethod.Get, "https://example.invalid/rate_limit") : null;
+            using var client = new HttpClient(new TokenProbeHandler((request, _) =>
+            {
+                if (stripAuthorization) request.Headers.Authorization = null;
+                return Task.FromResult(new HttpResponseMessage(status)
+                {
+                    RequestMessage = redirected ?? request,
+                    Content = new StringContent(json),
+                });
+            }));
+            return (await GitHubTokenProbeRunner.ProbeAsync(client, latest, id)).State;
+        }
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+}
+
+static async Task TestRdpOperationLockDiagnostics()
+{
+    if (!OperatingSystem.IsWindows()) return;
+    var directory = Directory.CreateTempSubdirectory("yomori-operation-lock-test-");
+    const string id = "529af933";
+    const string privateDetail = "synthetic-lock-access-detail";
+    var peerName = @"Local\Yomori.LockFixture." + Guid.NewGuid().ToString("N");
+    using var peer = new Semaphore(1, 1, peerName);
+    using var gate = new SemaphoreSlim(1, 1);
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        Semaphore Open(string name) => name.StartsWith(@"Global\", StringComparison.Ordinal)
+            ? throw new UnauthorizedAccessException(privateDetail) : Semaphore.OpenExisting(peerName);
+
+        Assert(RdpOperationLock.TryAcquireCore(gate, Open, TimeSpan.Zero, out var lease, out _, id) && lease is not null,
+            "global access failure falls back to a local semaphore");
+        using (lease)
+        {
+            Assert(lease!.Name.StartsWith(@"Local\", StringComparison.Ordinal) && lease.DiagnosticId == id,
+                "lease reports the acquired scope and operation ID");
+            Assert(!RdpOperationLock.TryAcquireCore(gate, Open, TimeSpan.Zero, out _, out var reason, id) &&
+                reason.Contains(id, StringComparison.Ordinal), "a competing in-process attempt reports its diagnostic ID");
+            await Task.Run(lease.Dispose);
+            lease.Dispose();
+        }
+
+        Assert(peer.WaitOne(TimeSpan.Zero), "release is permitted across threads and disposal is idempotent");
+        try
+        {
+            Assert(!RdpOperationLock.TryAcquireCore(gate, _ => Semaphore.OpenExisting(peerName), TimeSpan.Zero, out _, out _, id),
+                "named semaphore contention has a distinct failure path");
+            Assert(gate.CurrentCount == 1, "failed cross-process acquisition releases the in-process gate");
+        }
+        finally { peer.Release(); }
+
+        Assert(RdpOperationLock.TryAcquireCore(gate, _ => Semaphore.OpenExisting(peerName), TimeSpan.Zero,
+            out var releaseTest, out _, id), "lock can be reused after contention");
+        using (releaseTest) peer.Release(); // Force the leased semaphore to be full before disposal.
+        Assert(gate.CurrentCount == 1, "a failed named release does not strand the in-process gate");
+
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        foreach (var operation in new[] { "open-global", "local-acquired", "in-process-timeout", "global-timeout", "release-named" })
+            Assert(journal.Any(line => line.Contains($"rdp-operation-lock.{operation} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"Missing correlated diagnostic {operation}.");
+        Assert(journal.All(line => !line.Contains(privateDetail, StringComparison.Ordinal) &&
+            !line.Contains(peerName, StringComparison.Ordinal)), "private exception text and semaphore names stay out of the journal");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+}
+
+static async Task TestControllerReturnDiagnostics()
+{
+    if (!OperatingSystem.IsWindows()) return;
+    const string id = "f76b836e2c14";
+    const string privateText = "synthetic-controller-output";
+    const string privateError = "synthetic-console-exception-detail";
+    var directory = Directory.CreateTempSubdirectory("yomori-controller-return-");
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        var command = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            $"/d /c \"echo {privateText} 1>&2 & exit /b 17\"");
+        var exited = await ControllerSessionReturnService.RunCommandAsync(command, TimeSpan.FromSeconds(10), CancellationToken.None, id);
+        Assert(exited.Started && exited.ExitCode == 17 && !exited.TimedOut, "actual nonzero exit code survives output draining");
+
+        var missing = new System.Diagnostics.ProcessStartInfo(Path.Combine(directory.FullName, "missing.exe"));
+        var failed = await ControllerSessionReturnService.RunCommandAsync(missing, TimeSpan.FromSeconds(3), CancellationToken.None, id);
+        Assert(!failed.Started && failed.Error.Length != 0, "launch failure remains distinct from process exit");
+
+        const uint expected = 9;
+        var calls = 0;
+        var verified = await ControllerSessionReturnService.WaitForConsoleAsync(() => ++calls == 1
+            ? throw new IOException(privateError) : expected, expected, TimeSpan.FromSeconds(2), CancellationToken.None, id);
+        Assert(verified.Verified && verified.SessionId == expected, "temporary console query error can recover to verified success");
+
+        var absent = await ControllerSessionReturnService.WaitForConsoleAsync(() => NativeMethods.WtsNoActiveConsoleSession,
+            expected, TimeSpan.Zero, CancellationToken.None, id);
+        Assert(!absent.Verified && absent.SessionId is null, "an unattached console does not manufacture a session zero");
+        var mismatch = await ControllerSessionReturnService.WaitForConsoleAsync(() => 5, expected, TimeSpan.Zero, CancellationToken.None, id);
+        Assert(!mismatch.Verified && mismatch.SessionId == 5, "the observed mismatched session remains available");
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var skipped = await ControllerSessionReturnService.RunCommandAsync(command, TimeSpan.FromSeconds(3), cancellation.Token, id);
+        Assert(skipped.Cancelled && !skipped.Started, "pre-cancelled command never starts");
+        var shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        var waiting = new System.Diagnostics.ProcessStartInfo(shell, "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"");
+        var timeout = await ControllerSessionReturnService.RunCommandAsync(waiting, TimeSpan.FromMilliseconds(100), CancellationToken.None, id);
+        Assert(timeout.Started && timeout.TimedOut && !timeout.Cancelled, "a submitted process exceeding the wait budget is unconfirmed");
+        var coordinator = new ControllerSessionReturnCoordinator(new ControllerSessionReturnService());
+        coordinator.Dispose();
+        coordinator.CancelPending();
+        var disposed = await coordinator.RequestAsync("fixture", true, true, CancellationToken.None, id);
+        Assert(disposed.Outcome == Yomori.Models.ControllerSessionReturnOutcome.Cancelled, "disposing the coordinator prevents new commands");
+
+        var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(directory.FullName, "failures"), "*.log")
+            .SelectMany(File.ReadAllLines));
+        foreach (var stage in new[] { "command-exit", "start-command", "verify-read-console", "verify-read-console-recovered",
+            "verified", "verify-unconfirmed", "cancelled-before-start", "cancelled-before-query", "command-timeout" })
+            Assert(journal.Split('\n').Any(line => line.Contains($"controller-return.{stage} ", StringComparison.Ordinal) &&
+                line.Contains($" {id} ", StringComparison.Ordinal)), $"Missing controller return evidence for {stage}.");
+        Assert(journal.Contains($" {id} 17 error", StringComparison.Ordinal), "journal includes the process exit code");
+        Assert(!journal.Contains(privateText, StringComparison.Ordinal) && !journal.Contains(privateError, StringComparison.Ordinal) &&
+            !journal.Contains(directory.FullName, StringComparison.OrdinalIgnoreCase), "journal omits output, raw exception messages and paths");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+}
+
 static Task TestTtlAndNormalizedKeys()
 {
     var now = 1000L;
@@ -43,15 +570,15 @@ static Task TestTtlAndNormalizedKeys()
         capacity: 4,
         clock: () => now);
 
-    Assert(cache.Lookup("Game.exe"), "first lookup returns the query result");
+    Assert(cache.Lookup("Game.exe") == true, "first lookup returns the query result");
     Equal(1, queries, "first lookup runs exactly one query");
 
     now += 749;
-    Assert(cache.Lookup("  game.EXE  "), "a fresh case-insensitive entry is reused");
+    Assert(cache.Lookup("  game.EXE  ") == true, "a fresh case-insensitive entry is reused");
     Equal(1, queries, "fresh cache hit does not start another query");
 
     now += 1;
-    Assert(cache.Lookup("GAME.exe"), "the boundary is refreshed after the TTL expires");
+    Assert(cache.Lookup("GAME.exe") == true, "the boundary is refreshed after the TTL expires");
     Equal(2, queries, "expired entry runs a new query at the exact TTL boundary");
     return Task.CompletedTask;
 }
@@ -86,7 +613,7 @@ static async Task TestConcurrentCoalescing()
 
     release.Set();
     var results = await Task.WhenAll(lookups).WaitAsync(TimeSpan.FromSeconds(5));
-    Assert(results.All(result => result), "every joined caller receives the shared result");
+    Assert(results.All(result => result == true), "every joined caller receives the shared result");
     Equal(1, Volatile.Read(ref queries), "query count stays at one after all callers return");
 }
 
@@ -98,19 +625,50 @@ static Task TestFailureCaching()
         _ =>
         {
             queries++;
-            throw new InvalidOperationException("query failed");
+            if (queries == 1) throw new InvalidOperationException("query failed");
+            return false;
         },
         TimeSpan.FromMilliseconds(500),
         capacity: 4,
         clock: () => now);
 
-    Assert(!cache.Lookup("broken"), "an exception is exposed as a not-found result");
-    Assert(!cache.Lookup("BROKEN"), "the failure result is reused within its TTL");
+    Assert(cache.Lookup("broken") is null, "an exception leaves the observation unresolved");
+    Assert(cache.Lookup("BROKEN") is null, "the unresolved result is reused within its TTL");
     Equal(1, queries, "exception result is cached briefly instead of retrying every poll");
 
     now = 500;
-    Assert(!cache.Lookup("broken"), "expired failures are retried");
+    Assert(cache.Lookup("broken") == false, "a retry can prove absence after a failed observation");
     Equal(2, queries, "failure retry starts exactly one new query");
+    return Task.CompletedTask;
+}
+
+static Task TestCommandlineProbeResults()
+{
+    var directory = Directory.CreateTempSubdirectory("yomori-commandline-probe-");
+    const string id = "b244698def48";
+    const string sensitive = "SYNTHETIC PRIVATE PROCESS COMMAND";
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        bool? Parse(string result, int exitCode = 0, int stderr = 0, int extra = 0) =>
+            ProcessHelper.ParseCommandlineQueryResult(result, result.Length + extra, stderr, exitCode, id, 17);
+        Assert(Parse("hit\r\n") == true, "a complete hit token confirms presence");
+        Assert(Parse("absent\r\n") == false, "a complete absence token confirms absence");
+        Assert(Parse("absent", extra: 1024) is null, "a truncated token cannot confirm absence");
+        Assert(Parse("absent", stderr: 73) is null, "an error stream invalidates apparent absence");
+        Assert(Parse("error:-2146233088:6\r\n", exitCode: 1) is null, "CIM failure remains unresolved");
+        Assert(Parse(sensitive) is null, "unrecognized output cannot confirm presence");
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        Assert(journal.Any(line => line.Contains("process.commandline-cim-hresult ") && line.Contains($" {id} -2146233088 error")), "raw HRESULT retained");
+        Assert(journal.Any(line => line.Contains("process.commandline-cim-status ") && line.Contains($" {id} 6 error")), "raw CIM status retained");
+        Assert(journal.Any(line => line.Contains("process.commandline-stderr ") && line.Contains("count=73")), "stderr character count retained");
+        Assert(!journal.Any(line => line.Contains(sensitive)), "unrecognized stdout stays private");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
     return Task.CompletedTask;
 }
 
@@ -187,6 +745,25 @@ static Task TestAutoStartTaskParsingAndScoping()
 
     var logon = AgentAutoStartTask.ReadLogonTask(xmlA, 23201, "127.0.0.1");
     Assert(logon.Enabled && logon.Command == @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe", "owner-tagged XML remains readable by ReadLogonTask");
+    Equal(AgentAutoStartTask.LogonTaskProblem.EndpointMismatch,
+        AgentAutoStartTask.ReadLogonTask(xmlA, 23299, "127.0.0.1").Problem,
+        "a wrong port is different from a missing or disabled scheduled task");
+    var taskDocument = System.Xml.Linq.XDocument.Parse(xmlA);
+    var taskNamespace = taskDocument.Root!.Name.Namespace;
+    var logonTrigger = taskDocument.Root.Element(taskNamespace + "Triggers")!.Element(taskNamespace + "LogonTrigger")!;
+    logonTrigger.SetElementValue(taskNamespace + "Enabled", "false");
+    var disabledTrigger = AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1");
+    Equal(AgentAutoStartTask.LogonTaskProblem.LogonTriggerDisabled, disabledTrigger.Problem, "disabled logon trigger reports its own reason");
+    Equal(logon.Command, disabledTrigger.Command, "payload identity still remains available for the independent deployment check");
+    logonTrigger.Remove();
+    Equal(AgentAutoStartTask.LogonTaskProblem.LogonTriggerMissing,
+        AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "missing logon trigger reports its own reason");
+    taskDocument.Root.Element(taskNamespace + "Settings")!.SetElementValue(taskNamespace + "Enabled", "false");
+    Equal(AgentAutoStartTask.LogonTaskProblem.TaskDisabled,
+        AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "disabled scheduled task reports its own reason");
+    var malformed = AgentAutoStartTask.ReadLogonTask("<Task>", 23201, "127.0.0.1");
+    Assert(malformed.Problem == AgentAutoStartTask.LogonTaskProblem.InvalidXml && malformed.Error is System.Xml.XmlException,
+        "damaged task XML retains the original parser exception for diagnostics");
 
     // 同名异主保护：两份配置共用 Gamer + default 通道时拒绝覆盖，升级前无标记任务允许原位更新。
     var defaultOwnedByA = AgentAutoStartTask.BuildXml(
@@ -246,4 +823,10 @@ static void Equal<T>(T expected, T actual, string message)
     {
         throw new InvalidOperationException($"{message}; expected '{expected}', actual '{actual}'");
     }
+}
+
+sealed class TokenProbeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        send(request, cancellationToken);
 }

@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace Yomori.Services;
 
@@ -97,33 +99,47 @@ public static class MstscaxFrameProbe
     /// </summary>
     public static Bitmap? CaptureBitmap(IntPtr controlHwnd, Action<string>? log = null)
     {
-        if (controlHwnd == IntPtr.Zero) { return null; }
-        if (!NativeMethods.GetClientRect(controlHwnd, out var rc)) { return null; }
+        try { return CaptureBitmapCore(controlHwnd); }
+        catch (Exception error)
+        {
+            log?.Invoke($"[frame] 抓帧异常: {error.GetType().Name}: {error.Message}");
+            return null;
+        }
+    }
+
+    private static Bitmap? CaptureBitmapCore(IntPtr controlHwnd)
+    {
+        if (controlHwnd == IntPtr.Zero) return null;
+        if (!NativeMethods.GetClientRect(controlHwnd, out var rc))
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "GetClientRect 失败。");
 
         var w = rc.Right - rc.Left;
         var h = rc.Bottom - rc.Top;
         if (w <= 0 || h <= 0) { return null; }
 
+        var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         try
         {
-            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-            using var g = Graphics.FromImage(bmp);
-            var hdc = g.GetHdc();
-            try
+            using (var g = Graphics.FromImage(bmp))
             {
-                if (!NativeMethods.PrintWindow(controlHwnd, hdc, NativeMethods.PwRenderFullContent))
+                var hdc = g.GetHdc();
+                try
                 {
-                    log?.Invoke("[frame] PrintWindow 返回 false（控件尚未渲染？）");
+                    if (!NativeMethods.PrintWindow(controlHwnd, hdc, NativeMethods.PwRenderFullContent))
+                    {
+                        var error = Marshal.GetLastPInvokeError();
+                        if (error != 0) throw new Win32Exception(error, "PrintWindow 失败。");
+                        throw new InvalidOperationException("PrintWindow 返回失败，未提供扩展错误码。");
+                    }
                 }
+                finally { g.ReleaseHdc(hdc); }
             }
-            finally { g.ReleaseHdc(hdc); }
-
             return bmp;
         }
-        catch (Exception ex)
+        catch
         {
-            log?.Invoke($"[frame] 抓帧异常: {ex.GetType().Name}: {ex.Message}");
-            return null;
+            bmp.Dispose();
+            throw;
         }
     }
 
@@ -138,17 +154,29 @@ public static class MstscaxFrameProbe
     /// </summary>
     public static Bitmap? CaptureWindowContent(IntPtr hwnd, Action<string>? log = null)
     {
-        var bmp = CaptureBitmap(hwnd, log);
-        if (bmp is null) { return null; }
-
-        var probe = Analyze(bmp, bmp.Width, bmp.Height);
-        if (probe.HasContent)
+        try { return CaptureWindowContentChecked(hwnd); }
+        catch (Exception error)
         {
-            return bmp;
+            log?.Invoke($"[frame] 抓帧异常: {error.GetType().Name}: {error.Message}");
+            return null;
         }
+    }
 
-        bmp.Dispose();
-        return null;
+    internal static Bitmap? CaptureWindowContentChecked(IntPtr hwnd)
+    {
+        var bmp = CaptureBitmapCore(hwnd);
+        if (bmp is null) return null;
+
+        var keep = false;
+        try
+        {
+            keep = Analyze(bmp, bmp.Width, bmp.Height).HasContent;
+            return keep ? bmp : null;
+        }
+        finally
+        {
+            if (!keep) bmp.Dispose();
+        }
     }
 
     /// <summary>

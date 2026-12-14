@@ -290,6 +290,7 @@ public sealed partial class StatsPage
         }
         catch (Exception ex)
         {
+            FailureLog.Write("stats-page.read-screenshot-preview", ex, item.Run?.ArchiveCorrelation);
             if (request != _errorPreviewRequest) return;
             TimelineErrorPreviewStatus.Text = "无法读取截图";
             VM.AppendLog($"无法显示错误截图预览：{ex.Message}");

@@ -37,6 +37,7 @@ import json
 import re
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -177,8 +178,11 @@ def _copy_tree(
             continue
 
         target = dst / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+        except OSError as exc:
+            raise SystemExit(f"打包复制失败：{item} → {target}（{type(exc).__name__}: {exc}）") from exc
         count += 1
 
     return count
@@ -551,6 +555,36 @@ def _write_license(app_dir: Path, license_src: Path) -> None:
     shutil.copyfile(license_src, app_dir / "LICENSE.txt")
 
 
+def _write_archive(app_dir: Path, zip_path: Path, root_name: str) -> None:
+    temporary_path = None
+    stage = "创建 ZIP 暂存文件"
+    try:
+        with tempfile.NamedTemporaryFile(prefix=f".{zip_path.name}.", suffix=".part", dir=zip_path.parent,
+                                         delete=False) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+        stage = "写入 ZIP 暂存文件"
+        with zipfile.ZipFile(temporary_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for item in sorted(app_dir.rglob("*")):
+                if item.is_file():
+                    relative = item.relative_to(app_dir)
+                    stage = f"压缩 {relative}"
+                    archive.write(item, Path(root_name) / relative)
+            stage = "收尾 ZIP 暂存文件"
+
+        stage = "替换最终 ZIP"
+        temporary_path.replace(zip_path)
+        temporary_path = None
+    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+        raise SystemExit(f"打包失败（{stage}）：{zip_path}（{type(exc).__name__}: {exc}）") from exc
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"清理 ZIP 暂存失败：{temporary_path}（{type(exc).__name__}: {exc}）", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main(argv: list[str] | None = None) -> int:
@@ -599,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
     assets_dir = Path(args.assets).resolve()
     out_dir = Path(args.out).resolve()
     app_dir = out_dir / "app"
+    if not args.name or args.name in {".", ".."} or any(char in args.name for char in "/\\:"):
+        parser.error("--name 需要单个 ZIP 文件名，不接受目录。")
 
     # 默认按本脚本位置回推仓库根：<repo>/winui3/tools/package_release.py
     license_src = (
@@ -634,6 +670,11 @@ def main(argv: list[str] | None = None) -> int:
     if agent_rust_dir is not None and not agent_rust_dir.is_dir():
         raise SystemExit(f"Rust 代理产物目录不存在：{agent_rust_dir}")
 
+    if app_dir.resolve() != app_dir:
+        raise SystemExit(f"打包输出 app 目录解析到其他位置：{app_dir} → {app_dir.resolve()}")
+    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir):
+        if input_dir is not None and (input_dir.is_relative_to(app_dir) or app_dir.is_relative_to(input_dir)):
+            raise SystemExit(f"打包输入与输出 app 目录重叠：{input_dir}，{app_dir}")
     if app_dir.exists():
         shutil.rmtree(app_dir)
     app_dir.mkdir(parents=True)
@@ -738,13 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     zip_path = out_dir / f"{args.name}.zip"
-    if zip_path.exists():
-        zip_path.unlink()
-
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for item in sorted(app_dir.rglob("*")):
-            if item.is_file():
-                zf.write(item, Path(args.name) / item.relative_to(app_dir))
+    _write_archive(app_dir, zip_path, args.name)
 
     zip_mb = zip_path.stat().st_size / 1024 / 1024
     print(f"已打包 {zip_path}（{zip_mb:.1f} MB）")

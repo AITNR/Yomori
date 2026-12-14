@@ -43,17 +43,19 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
         Require(root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == 3,
             "适配包外层结构无效。");
         var keyId = Convert.ToHexString(SHA256.HashData(publicKey))[..16].ToLowerInvariant();
-        Require(root.GetProperty("keyId").GetString() == keyId, "适配包签名密钥不匹配。");
-        var signature = Convert.FromBase64String(root.GetProperty("signature").GetString() ?? "");
+        if (root.GetProperty("keyId").GetString() != keyId) throw new CryptographicException("适配包签名密钥不匹配。");
+        byte[] signature;
+        try { signature = Convert.FromBase64String(root.GetProperty("signature").GetString() ?? ""); }
+        catch (FormatException error) { throw new CryptographicException("适配包签名格式无效。", error); }
         var payload = root.GetProperty("payload");
         Require(payload.ValueKind == JsonValueKind.Object, "适配包数据结构无效。");
 
         using var key = ECDsa.Create();
         key.ImportSubjectPublicKeyInfo(publicKey, out var consumed);
-        Require(consumed == publicKey.Length && key.KeySize == 256, "适配公钥无效。");
+        if (consumed != publicKey.Length || key.KeySize != 256) throw new CryptographicException("适配公钥无效。");
         var signed = Encoding.UTF8.GetBytes(context + payload.GetRawText());
-        Require(key.VerifyData(signed, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence),
-            "适配包签名校验失败。");
+        if (!key.VerifyData(signed, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+            throw new CryptographicException("适配包签名校验失败。");
 
         return payload;
     }

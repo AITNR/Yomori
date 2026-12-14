@@ -450,13 +450,13 @@ public static class RdpUnlockService
 
             if (before.WrapperState == RdpWrapperState.NotInstalled)
             {
-                return await InstallBundledAsync(before, request, network, steps, progress, cancellationToken)
+                return await InstallBundledAsync(before, request, network, steps, progress, cancellationToken, lease?.DiagnosticId)
                     .ConfigureAwait(false);
             }
 
             if (RdpBundledWrapper.IsManagedPath(before.ServiceDllPath))
             {
-                return await RefreshBundledIniAsync(before, request, network, steps, progress, cancellationToken)
+                return await RefreshBundledIniAsync(before, request, network, steps, progress, cancellationToken, lease?.DiagnosticId)
                     .ConfigureAwait(false);
             }
 
@@ -466,7 +466,7 @@ public static class RdpUnlockService
 
             try
             {
-                manifest = RdpTransactionStore.Begin(RdpTransactionKind.Unlock);
+                manifest = RdpTransactionStore.Begin(RdpTransactionKind.Unlock, lease?.DiagnosticId);
             }
             catch (Exception ex)
             {
@@ -494,13 +494,13 @@ public static class RdpUnlockService
                 RdpRegistryValueState state;
                 try
                 {
-                    state = RdpRegistryService.Read(keyPath, name);
+                    state = RdpRegistryService.Read(keyPath, name, RdpTransactionStore.TransactionCorrelation(manifest.Id));
                 }
                 catch (Exception ex)
                 {
                     Add(steps, "snapshot", "注册表快照", RdpStepOutcome.Fail, $"{keyPath}\\{name}：{ex.Message}");
                     RdpTransactionStore.Finish(manifest, RdpTransactionStatus.Failed, "注册表快照读取失败");
-                    return Fail(steps, "读取注册表失败，未做任何修改：", $"{keyPath}\\{name}：{ex.Message}", before);
+                    return Fail(steps, "读取注册表失败，未做任何修改：", $"{keyPath}\\{name}：{ex.Message}", before, manifest.Id);
                 }
 
                 manifest.Registry.Add(new RdpRegistryDelta
@@ -761,7 +761,7 @@ public static class RdpUnlockService
         UpdateNetworkSettings network,
         List<RdpStepRecord> steps,
         IProgress<RdpProgressInfo>? progress,
-        CancellationToken token)
+        CancellationToken token, string? diagnosticId)
     {
         RdpTransactionManifest? transaction = null;
         try
@@ -791,7 +791,7 @@ public static class RdpUnlockService
             var package = RdpBundledWrapper.ReadPackage();
             Add(steps, "package", "校验随包组件", RdpStepOutcome.Ok, $"来源提交 {package.SourceSha}，SHA-256 {package.DllSha256}");
 
-            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Unlock);
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Unlock, diagnosticId);
             if (!transaction.BackupAclVerified)
             {
                 throw new IOException("无法保护 RDP 事务目录。");
@@ -958,7 +958,7 @@ public static class RdpUnlockService
 
     private static async Task<RdpOperationResult> RefreshBundledIniAsync(
         RdpUnlockSnapshot before, RdpUnlockRequest request, UpdateNetworkSettings network,
-        List<RdpStepRecord> steps, IProgress<RdpProgressInfo>? progress, CancellationToken token)
+        List<RdpStepRecord> steps, IProgress<RdpProgressInfo>? progress, CancellationToken token, string? diagnosticId)
     {
         RdpTransactionManifest? transaction = null;
         try
@@ -983,7 +983,7 @@ public static class RdpUnlockService
                 return Fail(steps, "无法更新 INI：", "没有读到系统版本或稳定的远程桌面服务状态。", before);
             }
 
-            transaction = RdpTransactionStore.Begin(RdpTransactionKind.BundledIniUpdate);
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.BundledIniUpdate, diagnosticId);
             if (!transaction.BackupAclVerified)
             {
                 throw new IOException("无法保护 INI 事务目录。");
@@ -1137,11 +1137,13 @@ public static class RdpUnlockService
 
             if (string.IsNullOrWhiteSpace(id))
             {
-                var baseline = RdpTransactionStore.FindFirstBaseline();
+                var catalog = RdpTransactionStore.ReadCatalog();
+                var baseline = catalog.FirstBaseline;
                 if (baseline is null)
                 {
                     return Fail(steps, "没有可用的注册表备份：",
-                        "本机没有由 Yomori 记录的解锁事务。计划书要求无有效备份时禁用按钮，而不是猜 Windows 默认值。");
+                        catalog.Failed == 0 ? "未找到含注册表快照的基线。"
+                            : $"备份账本读取不完整，未找到可读的基线。诊断编号 {catalog.Correlation}。");
                 }
 
                 id = baseline.Id;
@@ -1173,7 +1175,7 @@ public static class RdpUnlockService
 
             try
             {
-                restoreTx = RdpTransactionStore.Begin(RdpTransactionKind.RegistryRestore);
+                restoreTx = RdpTransactionStore.Begin(RdpTransactionKind.RegistryRestore, lease?.DiagnosticId);
             }
             catch (Exception ex)
             {
@@ -1192,6 +1194,8 @@ public static class RdpUnlockService
                     before, restoreTx.Id);
             }
 
+            var correlation = RdpTransactionStore.TransactionCorrelation(restoreTx.Id);
+            var written = 0;
             var restored = 0;
             var conflicts = 0;
 
@@ -1202,7 +1206,7 @@ public static class RdpUnlockService
                 RdpRegistryValueState current;
                 try
                 {
-                    current = RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name);
+                    current = RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name, correlation);
                 }
                 catch (Exception ex)
                 {
@@ -1234,7 +1238,7 @@ public static class RdpUnlockService
                     continue;
                 }
 
-                var (writeOk, writeError) = RdpRegistryService.Write(delta.Before);
+                var (writeOk, writeError) = RdpRegistryService.Write(delta.Before, correlation);
                 if (!writeOk)
                 {
                     Add(steps, "write", delta.Before.Name, RdpStepOutcome.Fail, writeError);
@@ -1245,23 +1249,33 @@ public static class RdpUnlockService
                     continue;
                 }
 
-                var readBack = RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name);
-                var verified = RdpRegistryService.Matches(delta.Before, readBack);
-                restored++;
-
-                Add(steps, "restore", delta.Before.Name, verified ? RdpStepOutcome.Ok : RdpStepOutcome.Fail,
-                    verified
-                        ? $"已恢复为 {delta.Before.ToDisplay()}"
-                        : $"回读不符：期望 {delta.Before.ToDisplay()}，实际 {readBack.ToDisplay()}");
-
-                restoreTx.Registry.Add(new RdpRegistryDelta
+                written++;
+                var entry = new RdpRegistryDelta
                 {
                     Before = current,
                     After = delta.Before,
                     Applied = true,
-                    Verified = verified,
-                    ReadBack = readBack.ToDisplay(),
-                });
+                };
+                restoreTx.Registry.Add(entry);
+
+                try
+                {
+                    var readBack = RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name, correlation);
+                    entry.Verified = RdpRegistryService.Matches(delta.Before, readBack);
+                    entry.ReadBack = readBack.ToDisplay();
+                    if (entry.Verified) restored++;
+                    else FailureLog.Write("rdp-registry.restore-readback-mismatch", correlation: correlation);
+                    Add(steps, "restore", delta.Before.Name, entry.Verified ? RdpStepOutcome.Ok : RdpStepOutcome.Fail,
+                        entry.Verified ? $"已恢复为 {delta.Before.ToDisplay()}"
+                            : $"回读不符：期望 {delta.Before.ToDisplay()}，实际 {entry.ReadBack}");
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("rdp-registry.restore-readback", error, correlation);
+                    entry.Note = "写入成功，回读失败。";
+                    Add(steps, "readback", delta.Before.Name, RdpStepOutcome.Fail,
+                        $"已写入，但无法确认实际值。诊断编号 {correlation}。");
+                }
 
                 // 每写一项就落盘：崩溃后要能看出「恢复到哪一个值了」
                 if (!RdpTransactionStore.TrySaveCritical(restoreTx, out var restoreLedgerError))
@@ -1273,11 +1287,11 @@ public static class RdpUnlockService
                 }
             }
 
-            RdpTransactionStore.AppendStep(restoreTx, $"从 {manifest.Id} 恢复 {restored} 个值，冲突 {conflicts} 个");
+            RdpTransactionStore.AppendStep(restoreTx, $"从 {manifest.Id} 写入 {written} 个值，确认恢复 {restored} 个，冲突 {conflicts} 个");
 
             // 需要服务重新加载时提示并按受控流程重启（计划书 5.3 第 5 条）
             var serviceOk = true;
-            if (restored > 0)
+            if (written > 0)
             {
                 Report(progress, 2, "重启远程桌面服务");
                 var restart = RdpServiceControl.Restart(RdpServiceControl.TermServiceName);
@@ -1316,7 +1330,7 @@ public static class RdpUnlockService
 
             if (stepFailed)
             {
-                problems.Add("有写入或回读失败项，详见步骤");
+                problems.Add("有读取、写入或回读失败项，详见步骤");
             }
 
             Add(steps, "result", "恢复结果",
@@ -1330,14 +1344,10 @@ public static class RdpUnlockService
                 success ? RdpTransactionStatus.Completed : RdpTransactionStatus.Failed,
                 success ? "" : "部分恢复：" + string.Join("；", problems));
 
-            var summary = restored == 0
-                ? (conflicts > 0
-                    ? "注册表已是备份里的状态，但存在被第三方改动、因而未覆盖的项（见下方诊断）。"
-                    : "注册表已经是备份里的状态，无需恢复。")
-                : $"注册表已恢复 {restored} 项"
-                  + (conflicts > 0 ? $"，{conflicts} 项因第三方改动未覆盖" : "")
-                  + (serviceOk ? "" : "；TermService 重启失败，改动要等服务重新启动后才生效")
-                  + $"（事务 {restoreTx.Id}）。注册表已还原，Wrapper 仍安装 —— 需要彻底移除请用「卸载 RDP 解锁」。";
+            var summary = !success
+                ? $"注册表还原未完成，已确认恢复 {restored} 项。{string.Join("；", problems)}。事务 {restoreTx.Id}。"
+                : restored == 0 ? "可核对的注册表值均已与备份一致。"
+                    : $"已确认恢复 {restored} 项注册表值。事务 {restoreTx.Id}。";
 
             return new RdpOperationResult
             {
@@ -1441,7 +1451,8 @@ public static class RdpUnlockService
                     false, $"{delta.Label} 未写入：账本写不进磁盘", ledgerErrorBeforeWrite);
             }
 
-            var (ok, error) = RdpRegistryService.Write(target);
+            var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
+            var (ok, error) = RdpRegistryService.Write(target, correlation);
             if (!ok)
             {
                 allOk = false;
@@ -1450,10 +1461,21 @@ public static class RdpUnlockService
                 continue;
             }
 
-            var readBack = RdpRegistryService.Read(target.KeyPath, target.Name);
-            delta.Verified = RdpRegistryService.Matches(target, readBack);
             delta.Applied = true;
-            delta.ReadBack = readBack.ToDisplay();
+            try
+            {
+                var readBack = RdpRegistryService.Read(target.KeyPath, target.Name, correlation);
+                delta.Verified = RdpRegistryService.Matches(target, readBack);
+                delta.ReadBack = readBack.ToDisplay();
+            }
+            catch (Exception readError)
+            {
+                delta.Note = "写入成功，回读失败。";
+                FailureLog.Write("rdp-registry.apply-readback", readError, correlation);
+                RdpTransactionStore.TrySaveCritical(manifest, out var readbackLedgerError);
+                return new RegistryApplyOutcome(false, $"{delta.Label} 已写入，但无法回读。诊断编号 {correlation}。",
+                    readbackLedgerError);
+            }
 
             // 写入后立刻落盘「已应用 / 是否验证 / 回读到的值」
             if (!RdpTransactionStore.TrySaveCritical(manifest, out var ledgerErrorAfterWrite))
@@ -1467,7 +1489,8 @@ public static class RdpUnlockService
             if (!delta.Verified)
             {
                 allOk = false;
-                notes.Add($"{delta.Label} 回读不符：{readBack.ToDisplay()}");
+                FailureLog.Write("rdp-registry.apply-readback-mismatch", correlation: correlation);
+                notes.Add($"{delta.Label} 回读不符：{delta.ReadBack}");
                 continue;
             }
 
@@ -1652,7 +1675,7 @@ public static class RdpUnlockService
                     continue;
                 }
 
-                var updated = ReadIniUpdated(iniPath);
+                var updated = ReadIniUpdated(iniPath, RdpTransactionStore.TransactionCorrelation(manifest.Id));
 
                 return (true, $"已从 {candidate.Source} 下载 INI 并写入（{info.Length} 字节，"
                               + $"{IniSectionCount(text)} 个段"
@@ -1728,6 +1751,7 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-unlock.merge-ini", ex, RdpTransactionStore.TransactionCorrelation(manifest.Id));
             return (false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -1788,6 +1812,7 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-unlock.write-ini", ex, RdpTransactionStore.TransactionCorrelation(manifest.Id));
             return (false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -1836,20 +1861,22 @@ public static class RdpUnlockService
             manifest.IniBackup = RdpTransactionStore.BackupIni(manifest.Id, iniPath);
         }
 
+        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
         var run = await RdpToolRunner
-            .RunAsync(tool, RdpToolRunner.UpdateIniArguments, IniTimeout, cancellationToken)
+            .RunAsync(tool, RdpToolRunner.UpdateIniArguments, IniTimeout, cancellationToken, correlation,
+                process => RdpTransactionStore.RecordToolProcess(manifest, process))
             .ConfigureAwait(false);
-        RdpTransactionStore.AppendStep(manifest, $"INI 更新退出码 {run.ExitCode}：{run.OutputTail}");
+        RdpTransactionStore.AppendStep(manifest, $"INI 更新{run.ExitSummary}。{run.OutputTail}");
 
-        if (run.TimedOut)
+        if (run.DescribeIncompleteWait(IniTimeout) is { } waitIssue)
         {
             // 超时不是「失败」，是「不知道」：工具可能还在写 INI。
             // 这时候再往下重启服务，最终检测读到的文件与实际落盘时序对不上（检查记录 P1）。
-            var (toolRunning, toolDetail) = RdpToolRunner.DescribeRunning(run, "RDPWInst.exe");
+            var (toolRunning, toolDetail) = RdpToolRunner.DescribeRunning(run, "RDPWInst.exe", correlation);
 
             return (false,
-                $"-w 在 {IniTimeout.TotalSeconds:0} 秒内未结束，结果不明（未强制结束）"
-                + (toolRunning ? $"；它还在运行（{toolDetail}）" : ""),
+                $"{waitIssue}，INI 更新结果未确认"
+                + (toolRunning ? $"；它还在运行（{toolDetail}）" : toolDetail.Length == 0 ? "" : $"；{toolDetail}"),
                 true, false);
         }
 
@@ -1864,20 +1891,24 @@ public static class RdpUnlockService
         // ⚠️ `-w` 下载失败时会**静默回落到程序内置的那份 INI**，退出码仍是 0 ——
         // 2026-10-26 真机就是这样：界面显示「-w 已完成，Updated=2026-10-07」，
         // 而磁盘上那份只有 67 个段、全是 10.0.10240.x，当前构建根本没有。
-        var text = ReadText(iniPath);
+        var text = ReadText(iniPath, correlation, reportMissing: true);
 
         if (!IniCovers(text, version))
         {
+            var sections = IniSectionCount(text);
+            FailureLog.Write("rdp-unlock.ini-coverage-missing", correlation: correlation, observations: sections);
             var restored = RestoreIniIfBetter(manifest, version);
+            FailureLog.Write(restored ? "rdp-unlock.ini-backup-restored" : "rdp-unlock.ini-backup-unavailable",
+                correlation: correlation, level: restored ? FailureLog.Level.Info : FailureLog.Level.Warning);
 
             return (false,
-                $"-w 退出码 0，写入的 INI 只有 {IniSectionCount(text)} 个段、不含 [{version}] 段"
+                $"-w 退出码 0，写入的 INI 只有 {sections} 个段、不含 [{version}] 段"
                 + "（下载失败后回落的内置样本）"
                 + (restored ? "；已换回安装前那份" : ""),
                 false, true);
         }
 
-        var updated = ReadIniUpdated(iniPath);
+        var updated = ReadIniUpdated(iniPath, correlation);
         Add(steps, "ini", "更新 INI", RdpStepOutcome.Ok,
             $"已写入含 [{version}] 段的 INI（{IniSectionCount(text)} 个段"
             + (updated.Length > 0 ? $"，Updated={updated}" : "") + "）");
@@ -1885,15 +1916,10 @@ public static class RdpUnlockService
         return (true, "", false, false);
     }
 
-    private static string ReadIniUpdated(string iniPath)
+    private static string ReadIniUpdated(string iniPath, string? correlation)
     {
         try
         {
-            if (!File.Exists(iniPath))
-            {
-                return "";
-            }
-
             foreach (var line in File.ReadLines(iniPath))
             {
                 var text = line.Trim();
@@ -1903,9 +1929,9 @@ public static class RdpUnlockService
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 读不到就当没有
+            FailureLog.Write("rdp-unlock.read-ini-updated", error, correlation, level: FailureLog.Level.Warning);
         }
 
         return "";
@@ -1929,9 +1955,27 @@ public static class RdpUnlockService
                 continue;
             }
 
-            var (ok, error) = RdpRegistryService.Write(delta.Before);
-            var verified = ok && RdpRegistryService.Matches(
-                delta.Before, RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name));
+            var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
+            var (ok, error) = RdpRegistryService.Write(delta.Before, correlation);
+            var verified = false;
+            if (ok)
+            {
+                try
+                {
+                    verified = RdpRegistryService.Matches(delta.Before,
+                        RdpRegistryService.Read(delta.Before.KeyPath, delta.Before.Name, correlation));
+                    if (!verified)
+                    {
+                        error = "回读结果与备份不符。";
+                        FailureLog.Write("rdp-registry.compensate-readback-mismatch", correlation: correlation);
+                    }
+                }
+                catch (Exception readError)
+                {
+                    FailureLog.Write("rdp-registry.compensate-readback", readError, correlation);
+                    error = "补偿写入成功，回读失败。";
+                }
+            }
 
             if (!verified)
             {
@@ -1984,14 +2028,19 @@ public static class RdpUnlockService
     }
 
     /// <summary>读文本文件；读不出来返回空串。</summary>
-    private static string ReadText(string path)
+    private static string ReadText(string path, string? correlation = null, bool reportMissing = false)
     {
         try
         {
-            return File.Exists(path) ? File.ReadAllText(path) : "";
+            return string.IsNullOrWhiteSpace(path) ? "" : File.ReadAllText(path);
         }
-        catch
+        catch (Exception error) when (!reportMissing && error is (FileNotFoundException or DirectoryNotFoundException))
         {
+            return "";
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-unlock.read-ini-text", error, correlation, level: FailureLog.Level.Warning);
             return "";
         }
     }

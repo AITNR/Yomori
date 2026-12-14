@@ -107,6 +107,8 @@ def read_one(call, consume, channel_id, process_exe):
 
 [C++17 参考读者](../tools/frame-sdk/window_pipe.hpp)面向 Windows x64，链接 `dxgi.lib d3d11.lib`。调用方负责 MCP 协商与关闭，`yomori::window_pipe::read` 负责单次借还。
 
+客户端故障默认写入标准错误，也可在构造 `window_pipe` 时传入 `window_pipe_log` 回调和上下文，把 `window_pipe_diagnostic` 写到调用方的日志。回调在当前调用线程执行。日志记录本地与预期对端 PID、发生阶段、系统调用及原始代码。协议校验失败用固定原因标记。`window_pipe_error` 携带同一条诊断记录，读取回调自行抛出的异常仍向调用方传播。互斥锁归还、I/O 取消与句柄关闭失败单独留痕。日志不包含管道名、握手证明、共享纹理名或帧票据。
+
 ### 同源多读者（P2.2）
 
 每个客户端单独 `open`、握手、借还和关闭。主控每次开流都重新向代理核验。仅同一监听周期、通道、代理连接与代次、停止代次、直连桥、账户 SID、进程名、窗口绑定、尺寸及硬件 LUID 完全一致的只读管道共用采集。新读者从首次请求之后开始的采集轮次加入，不补发历史帧。窗口或连接失效时整组停止；单个读者断开不撤销其他读者。

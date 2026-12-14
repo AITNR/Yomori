@@ -115,6 +115,7 @@ def _read_text_any(path: Path) -> str:
             return path.read_text(encoding=enc)
         except UnicodeDecodeError:
             continue
+    print(f"[third-party-notices] stage=decode-text file={path} fallback=utf8-replacement", file=sys.stderr)
     return path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -126,16 +127,23 @@ def _spdx_version(share_dir: Path, pkg: str) -> str:
     "3.6.4#1" 的版本。这里剥掉。
     """
     spdx = share_dir / pkg / "vcpkg.spdx.json"
-    if not spdx.is_file():
-        return ""
     try:
         data = json.loads(_read_text_any(spdx))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"[third-party-notices] stage=read-spdx package={pkg} file={spdx} error={type(exc).__name__}: {exc}", file=sys.stderr)
         return ""
-    for entry in data.get("packages") or []:
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, list):
+        print(f"[third-party-notices] stage=validate-spdx package={pkg} file={spdx} reason=invalid-packages", file=sys.stderr)
+        return ""
+    for index, entry in enumerate(packages, 1):
+        if not isinstance(entry, dict):
+            print(f"[third-party-notices] stage=validate-spdx package={pkg} file={spdx} entry={index} reason=invalid-entry", file=sys.stderr)
+            continue
         # 只要主包本身（带 :x64-windows 后缀的那条是构建产物，不是版本来源）
         if entry.get("name") == pkg and entry.get("versionInfo"):
             return re.sub(r"#\d+$", "", str(entry["versionInfo"]))
+    print(f"[third-party-notices] stage=read-package-version package={pkg} file={spdx} reason=missing-version", file=sys.stderr)
     return ""
 
 
@@ -188,6 +196,8 @@ def _collect_native(vcpkg_inst: Path, freeze_dir: Path) -> tuple[list[dict], lis
             meta = json.loads(_read_text_any(freeze_dir / "sources.json"))
         except (OSError, ValueError) as exc:
             return [], [f"{freeze_dir / 'sources.json'} 读不出来（{exc}）"], ""
+        if not isinstance(meta, dict) or any(not isinstance(value, dict) for value in meta.values()):
+            return [], [f"{freeze_dir / 'sources.json'} 应是以组件名索引的来源对象"], ""
         versions = {k: str(v.get("version", "")) for k, v in meta.items()}
     else:
         return [], [
@@ -209,7 +219,11 @@ def _collect_native(vcpkg_inst: Path, freeze_dir: Path) -> tuple[list[dict], lis
             problems.append(f"{comp['name']}：许可证原文缺失 {path}（来源：{source}）")
             continue
 
-        text = _read_text_any(path).strip()
+        try:
+            text = _read_text_any(path).strip()
+        except OSError as exc:
+            problems.append(f"{comp['name']}：许可证原文读取失败 {path}（来源：{source}；{type(exc).__name__}: {exc}）")
+            continue
         if not text:
             problems.append(f"{comp['name']}：{path} 是空的")
             continue

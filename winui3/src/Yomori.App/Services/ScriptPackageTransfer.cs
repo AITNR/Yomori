@@ -12,12 +12,16 @@ internal static class ScriptPackageTransfer
 
     // The UI and the MCP worker share download timeout, partial-file and hash handling.
     internal static async Task<(bool Ok, string Message)> DownloadAsync(Package package, string path,
-        UpdateNetworkSettings network, string? expectedSha256, IProgress<double> progress, CancellationToken token)
+        UpdateNetworkSettings network, string? expectedSha256, IProgress<double> progress, CancellationToken token,
+        string? correlation = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (expectedSha256 is not null) budget.CancelAfter(TimeSpan.FromMinutes(30));
-        return await UpdateService.DownloadAsync(package.Url, path, network, progress, budget.Token,
-            timeout: TimeSpan.FromMinutes(60), expectedSha256: expectedSha256).ConfigureAwait(false);
+        var result = await UpdateService.DownloadAsync(package.Url, path, network, progress, budget.Token,
+            timeout: TimeSpan.FromMinutes(60), expectedSha256: expectedSha256, correlation: correlation).ConfigureAwait(false);
+        if (budget.IsCancellationRequested && !token.IsCancellationRequested)
+            FailureLog.Write("script-package.mirror-download-budget-expired", correlation: correlation, level: FailureLog.Level.Warning);
+        return result;
     }
 
     internal static async Task<Candidate?> ResolveAsync(LaunchProject project, UpdateNetworkSettings network,

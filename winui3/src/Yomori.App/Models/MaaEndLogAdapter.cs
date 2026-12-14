@@ -21,8 +21,10 @@ namespace Yomori.Models;
 /// <para>状态按实例持有；解析永不抛异常；不认识的行 <c>Pass</c> 原样放行；
 /// <c>NodeText</c> 一律传原始行，归档因此逐字等于脚本自身日志。</para>
 /// </summary>
-public sealed class MaaEndLogAdapter : IExternalLogAdapter, IExternalLogLabelAware
+public sealed class MaaEndLogAdapter : IExternalLogAdapter, IExternalLogLabelAware, IExternalLogDiagnosticSource
 {
+    private ExternalLogAdapterDiagnostics? _diagnostics;
+    ExternalLogAdapterDiagnostics? IExternalLogDiagnosticSource.Diagnostics { set => _diagnostics = value; }
     /// <summary>可读节点名的最小间隔（与 <c>ExternalLogProjector.NodeThrottleMs</c> 同量级）。</summary>
     private const long NodeThrottleMs = 30_000;
 
@@ -131,9 +133,14 @@ public sealed class MaaEndLogAdapter : IExternalLogAdapter, IExternalLogLabelAwa
         {
             var line = _inputs.Dequeue();
             var produced = _outputs.Count;
-            try { ProcessLine(line, nowMs); }
-            catch (Exception)
+            try
             {
+                ProcessLine(line, nowMs);
+                _diagnostics?.Projected();
+            }
+            catch (Exception error)
+            {
+                _diagnostics?.ReportProjection(error);
                 // 解析坏掉绝不吞行：原样放行交给粗略链路。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }
             }
@@ -186,7 +193,8 @@ public sealed class MaaEndLogAdapter : IExternalLogAdapter, IExternalLogLabelAwa
     private void ProjectEvent(string raw, string eventName, string rest, string hms,
         ExternalLogLevel level, long nowMs)
     {
-        var details = MaafwDetails.Parse(rest);
+        var details = MaafwDetails.Parse(rest, out var result, out var error);
+        _diagnostics?.ObserveDetails(result, error);
 
         if (eventName == "Tasker.Task.Starting")
         {

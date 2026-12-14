@@ -24,7 +24,7 @@ namespace Yomori.Services;
 /// </summary>
 public static class AgentPayloadIdentity
 {
-    public static bool Matches(string sourceExe, string targetExe)
+    public static bool Matches(string sourceExe, string targetExe, string? correlation = null)
     {
         try
         {
@@ -73,9 +73,11 @@ public static class AgentPayloadIdentity
 
             return true;
         }
-        catch
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception error)
         {
-            // Unverifiable copies must not be reported as current.
+            FailureLog.Write("agent-payload.compare-identity", error, correlation, level: FailureLog.Level.Warning);
             return false;
         }
     }

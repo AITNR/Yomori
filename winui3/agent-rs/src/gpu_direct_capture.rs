@@ -13,8 +13,9 @@ use crate::desktop::now_ms;
 use crate::log::AgentLog;
 use crate::wgc_capture::{
     presentation_adapter_luid, query_primary_monitor_info, FramePoolResults, WgcCaptureStatus,
-    WgcCapturer,
+    MonitorProbeFailure, WgcCapturer, WgcNativeCode, WgcReporter,
 };
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -135,12 +136,20 @@ struct DesktopProbeError {
     code: u32,
 }
 
-fn query_input_desktop_name() -> Result<String, DesktopProbeError> {
+impl DesktopProbeError {
+    fn diagnostic_reason(&self) -> String {
+        format!("input_desktop=unknown api={} win32={}", self.api, self.code)
+    }
+}
+
+fn query_input_desktop_name(observe: &mut impl FnMut(&'static str, Option<u32>)) -> Result<String, DesktopProbeError> {
     let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if hdesk == 0 {
+        let code = unsafe { GetLastError() };
+        observe("desktop_probe_open_input", Some(code));
         return Err(DesktopProbeError {
             api: "OpenInputDesktop",
-            code: unsafe { GetLastError() },
+            code,
         });
     }
     let mut buf = [0u16; 128];
@@ -158,7 +167,10 @@ fn query_input_desktop_name() -> Result<String, DesktopProbeError> {
         api: "GetUserObjectInformationW(UOI_NAME)",
         code: unsafe { GetLastError() },
     });
-    unsafe { CloseDesktop(hdesk) };
+    let close_error = (unsafe { CloseDesktop(hdesk) } == 0).then(|| unsafe { GetLastError() });
+    observe("desktop_probe_open_input", None);
+    observe("desktop_probe_read_name", error.as_ref().map(|error| error.code));
+    observe("desktop_probe_close_input", close_error);
     if let Some(error) = error {
         return Err(error);
     }
@@ -170,35 +182,49 @@ fn is_default_input_desktop(desktop: &Result<String, DesktopProbeError>) -> bool
     matches!(desktop, Ok(name) if name.eq_ignore_ascii_case("Default"))
 }
 
-pub(crate) fn interactive_desktop() -> bool {
-    is_default_input_desktop(&query_input_desktop_name()) && lock_or_logon_foreground().is_none()
+pub(crate) fn interactive_desktop(mut failed: impl FnMut(&'static str, u32)) -> bool {
+    let mut observe = |stage, error| {
+        if let Some(code) = error { failed(stage, code); }
+    };
+    is_default_input_desktop(&query_input_desktop_name(&mut observe))
+        && lock_or_logon_foreground(&mut observe).is_none()
+}
+
+pub(crate) fn trace_desktop_probe(log: &AgentLog, request: &str, stage: &'static str, code: u32, elapsed_ms: u64) {
+    log.trace(&format!("agent_{stage}"), request, 0, i64::from(code), elapsed_ms);
 }
 
 /// Windows 10/11 的锁屏 `LockApp.exe` 运行在 `WinSta0\Default` 而非 `Winlogon`；
 /// 检查前台窗口进程名以拦截锁屏/登录过渡态，避免 WGC 绑死到锁屏表面。
-fn lock_or_logon_foreground() -> Option<&'static str> {
+fn lock_or_logon_foreground(observe: &mut impl FnMut(&'static str, Option<u32>)) -> Option<&'static str> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd == 0 {
         return None;
     }
     let mut pid: u32 = 0;
-    unsafe {
-        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-    }
-    if pid == 0 {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if thread == 0 || pid == 0 {
+        let code = if thread == 0 { unsafe { GetLastError() } } else { 0 };
+        observe("desktop_probe_foreground_owner", Some(code));
         return None;
     }
+    observe("desktop_probe_foreground_owner", None);
     let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if hproc == 0 {
+        let code = unsafe { GetLastError() };
+        observe("desktop_probe_foreground_open", Some(code));
         return None;
     }
     let mut buf = [0u16; 512];
     let mut len: u32 = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) };
-    unsafe {
-        CloseHandle(hproc);
-    }
-    if ok == 0 || len == 0 {
+    let image_error = if ok == 0 { Some(unsafe { GetLastError() }) }
+        else if len == 0 || len as usize > buf.len() { Some(0) } else { None };
+    let close_error = (unsafe { CloseHandle(hproc) } == 0).then(|| unsafe { GetLastError() });
+    observe("desktop_probe_foreground_open", None);
+    observe("desktop_probe_foreground_image", image_error);
+    observe("desktop_probe_foreground_close", close_error);
+    if image_error.is_some() {
         return None;
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -217,10 +243,7 @@ fn desktop_invalidation(
     match desktop {
         Err(error) => Some((
             "waiting_desktop",
-            format!(
-                "input_desktop=unknown api={} win32={}",
-                error.api, error.code
-            ),
+            error.diagnostic_reason(),
         )),
         Ok(name) if !name.eq_ignore_ascii_case("Default") => {
             let kind = ["Winlogon", "Disconnect", "Screen-saver"]
@@ -344,6 +367,7 @@ impl DesktopReadyGate {
 pub struct DirectGpuControlBlock {
     handle: isize,
     base: *mut u8,
+    diagnostics: Option<(Arc<AgentLog>, String)>,
 }
 
 unsafe impl Send for DirectGpuControlBlock {}
@@ -384,35 +408,37 @@ impl DirectGpuControlBlock {
             hdr.slot_count = 0;
             hdr.slot_bytes = 0;
         }
-        Ok(Self { handle, base })
+        Ok(Self { handle, base, diagnostics: None })
     }
 
-    pub fn open(name: &str) -> Result<Self, String> {
+    fn open(name: &str, diagnostics: Option<(Arc<AgentLog>, String)>) -> Result<Self, String> {
         let wide = to_wide(name);
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ_WRITE, 0, wide.as_ptr()) };
-        if handle == 0 {
-            return Err(format!("OpenFileMappingW({name}) 失败：err={}", unsafe { GetLastError() }));
+        let mut control = Self { handle: 0, base: std::ptr::null_mut(), diagnostics };
+        control.handle = unsafe { OpenFileMappingW(FILE_MAP_READ_WRITE, 0, wide.as_ptr()) };
+        if control.handle == 0 {
+            let code = unsafe { GetLastError() };
+            control.report("agent_gpu_control_open", code);
+            return Err(format!("OpenFileMappingW 失败：err={code}"));
         }
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ_WRITE, 0, 0, GPU_CTRL_BYTES) };
-        if view.is_null() {
-            let err = unsafe { GetLastError() };
-            unsafe { CloseHandle(handle) };
-            return Err(format!("MapViewOfFile({name}) 失败：err={err}"));
+        control.base = unsafe { MapViewOfFile(control.handle, FILE_MAP_READ_WRITE, 0, 0, GPU_CTRL_BYTES) };
+        if control.base.is_null() {
+            let code = unsafe { GetLastError() };
+            control.report("agent_gpu_control_map", code);
+            return Err(format!("MapViewOfFile 失败：err={code}"));
         }
-        let hdr = unsafe { &*(view as *const DirectGpuControlHeader) };
+        let hdr = control.header();
         if hdr.magic != GPU_CTRL_MAGIC || hdr.version != GPU_CTRL_VERSION {
-            let magic = hdr.magic;
-            let version = hdr.version;
-            unsafe {
-                UnmapViewOfFile(view);
-                CloseHandle(handle);
-            }
-            return Err(format!("显存直传控制块魔数/版本不匹配：magic=0x{magic:08X} ver={version}"));
+            if hdr.magic != GPU_CTRL_MAGIC { control.report("agent_gpu_control_magic", hdr.magic); }
+            if hdr.version != GPU_CTRL_VERSION { control.report("agent_gpu_control_version", hdr.version); }
+            return Err(format!("显存直传控制块魔数/版本不匹配：magic=0x{:08X} ver={}", hdr.magic, hdr.version));
         }
-        Ok(Self {
-            handle,
-            base: view,
-        })
+        Ok(control)
+    }
+
+    fn report(&self, stage: &'static str, code: u32) {
+        if let Some((log, request)) = &self.diagnostics {
+            log.trace(stage, request, 0, i64::from(code), 0);
+        }
     }
 
     #[inline]
@@ -480,11 +506,13 @@ impl DirectGpuControlBlock {
 impl Drop for DirectGpuControlBlock {
     fn drop(&mut self) {
         unsafe {
-            if !self.base.is_null() {
-                UnmapViewOfFile(self.base);
+            if !self.base.is_null() && UnmapViewOfFile(self.base) == 0 {
+                let code = GetLastError();
+                self.report("agent_gpu_control_unmap", code);
             }
-            if self.handle != 0 {
-                CloseHandle(self.handle);
+            if self.handle != 0 && CloseHandle(self.handle) == 0 {
+                let code = GetLastError();
+                self.report("agent_gpu_control_close", code);
             }
         }
     }
@@ -512,14 +540,76 @@ struct CaptureFailure {
     repeated: u64,
 }
 
+fn monitor_failure_stage(failure: MonitorProbeFailure) -> &'static str {
+    match failure {
+        MonitorProbeFailure::NoMonitor => "monitor_probe_missing",
+        MonitorProbeFailure::QueryFailed(_) => "monitor_probe_get_info",
+        MonitorProbeFailure::InvalidSize => "monitor_probe_invalid_size",
+    }
+}
+
+fn report_monitor_failure(failure: MonitorProbeFailure, repeated: u64, report: impl FnOnce(&str)) {
+    let stage = monitor_failure_stage(failure);
+    let mut fields = format!("stage={stage}");
+    if let MonitorProbeFailure::QueryFailed(code) = failure {
+        if code != 0 { fields.push_str(&format!(" win32={code}")); }
+    }
+    if repeated != 0 { fields.push_str(&format!(" repeated={repeated}")); }
+    report(&fields);
+}
+
+fn track_monitor_probe(
+    previous: Option<(MonitorProbeFailure, u64)>,
+    current: Option<MonitorProbeFailure>,
+    mut report: impl FnMut(&str),
+) -> Option<(MonitorProbeFailure, u64)> {
+    if let Some((failure, repeated)) = previous {
+        if current == Some(failure) { return Some((failure, repeated.saturating_add(1))); }
+        if repeated != 0 { report_monitor_failure(failure, repeated, &mut report); }
+        if current.is_none() {
+            report(&format!("stage=monitor_probe_recovered after={}", monitor_failure_stage(failure)));
+        }
+    }
+    current.map(|failure| {
+        report_monitor_failure(failure, 0, &mut report);
+        (failure, 0)
+    })
+}
+
+fn track_desktop_api(
+    failures: &mut BTreeMap<&'static str, (u32, u64)>,
+    stage: &'static str,
+    error: Option<u32>,
+    mut report: impl FnMut(&str),
+) {
+    if let Some((code, repeated)) = failures.get_mut(stage) {
+        if error == Some(*code) {
+            *repeated = repeated.saturating_add(1);
+            return;
+        }
+    }
+    if let Some((code, repeated)) = failures.remove(stage) {
+        if repeated != 0 { report(&format!("stage={stage} win32={code} repeated={repeated}")); }
+        if error.is_none() { report(&format!("stage=desktop_probe_recovered after={stage}")); }
+    }
+    if let Some(code) = error {
+        failures.insert(stage, (code, 0));
+        report(&format!("stage={stage} win32={code}"));
+    }
+}
+
 struct WgcDiagnostics<'a> {
     log: &'a AgentLog,
     ctrl: &'a DirectGpuControlBlock,
     adapter_luid: &'a AtomicU64,
     context: String,
+    request_id: Option<String>,
     failure: Option<CaptureFailure>,
+    monitor_failure: Option<(MonitorProbeFailure, u64)>,
+    desktop_api_failures: BTreeMap<&'static str, (u32, u64)>,
     content_size_error: Option<(i32, u64)>,
     recreate_error: Option<(i32, u64)>,
+    frame_close_error: Option<(i32, u64)>,
 }
 
 impl<'a> WgcDiagnostics<'a> {
@@ -528,6 +618,7 @@ impl<'a> WgcDiagnostics<'a> {
         ctrl: &'a DirectGpuControlBlock,
         name: &str,
         adapter_luid: &'a AtomicU64,
+        request_id: Option<String>,
     ) -> Self {
         let session = crate::wts::current_session_id()
             .map_or_else(|| "unknown".to_string(), |id| id.to_string());
@@ -540,25 +631,47 @@ impl<'a> WgcDiagnostics<'a> {
                 "pid={} session={session} control={name} target={width}x{height}",
                 std::process::id()
             ),
+            request_id,
             failure: None,
+            monitor_failure: None,
+            desktop_api_failures: BTreeMap::new(),
             content_size_error: None,
             recreate_error: None,
+            frame_close_error: None,
         }
     }
 
     fn record(&self, message: &str) {
-        let luid = self.adapter_luid.load(Ordering::Relaxed);
-        let adapter = if luid == 0 {
-            "unknown".to_string()
-        } else {
-            format!("0x{luid:016X}")
-        };
-        let line = format!(
-            "[direct-gpu] {} seq={} adapter_luid={adapter} {message}",
-            self.context,
-            self.ctrl.published_seq()
-        );
-        self.log.diagnostic(&line.replace(['\r', '\n'], " "));
+        record_wgc_diagnostic(self.log, &self.context, self.ctrl.published_seq(),
+            self.adapter_luid.load(Ordering::Relaxed), self.request_id.as_deref(), message);
+    }
+
+    fn primary_monitor(&mut self) -> Option<(isize, u32, u32)> {
+        let observation = query_primary_monitor_info();
+        self.monitor_failure = track_monitor_probe(self.monitor_failure, observation.failure, |message| self.record(message));
+        observation.monitor
+    }
+
+    fn desktop_probe(&mut self) -> (Result<String, DesktopProbeError>, Option<&'static str>) {
+        let mut failures = std::mem::take(&mut self.desktop_api_failures);
+        let mut observe = |stage, code| track_desktop_api(&mut failures, stage, code, |message| self.record(message));
+        let desktop = query_input_desktop_name(&mut observe);
+        let lock_process = is_default_input_desktop(&desktop)
+            .then(|| lock_or_logon_foreground(&mut observe)).flatten();
+        self.desktop_api_failures = failures;
+        (desktop, lock_process)
+    }
+
+    fn flush_desktop_repeats(&mut self) {
+        for (stage, (code, repeated)) in std::mem::take(&mut self.desktop_api_failures) {
+            if repeated != 0 { self.record(&format!("stage={stage} win32={code} repeated={repeated}")); }
+        }
+    }
+
+    fn flush_monitor_repeats(&mut self) {
+        if let Some((failure, repeated)) = self.monitor_failure.take() {
+            if repeated != 0 { report_monitor_failure(failure, repeated, |message| self.record(message)); }
+        }
     }
 
     fn failed(&mut self, stage: &'static str, reason: &str, next: &str, terminal: bool) {
@@ -600,6 +713,7 @@ impl<'a> WgcDiagnostics<'a> {
 
     const CONTENT_SIZE: &'static str = "IDirect3D11CaptureFrame::get_ContentSize";
     const RECREATE: &'static str = "IDirect3D11CaptureFramePool::Recreate";
+    const CLOSE_FRAME: &'static str = "IDirect3D11CaptureFrame::Close";
 
     fn frame_pool_results(&mut self, results: FramePoolResults) {
         self.content_size_error = self.frame_pool_result(
@@ -609,6 +723,12 @@ impl<'a> WgcDiagnostics<'a> {
         );
         self.recreate_error =
             self.frame_pool_result(Self::RECREATE, results.recreate, self.recreate_error);
+        if results.frame_closed && results.frame_close_errors.is_empty() {
+            self.frame_close_error = self.frame_pool_result(Self::CLOSE_FRAME, Some(0), self.frame_close_error);
+        }
+        for hr in results.frame_close_errors {
+            self.frame_close_error = self.frame_pool_result(Self::CLOSE_FRAME, Some(hr), self.frame_close_error);
+        }
     }
 
     fn frame_pool_result(
@@ -645,9 +765,18 @@ impl<'a> WgcDiagnostics<'a> {
     fn flush_frame_pool_repeats(&mut self) {
         let content_size = self.content_size_error.take();
         let recreate = self.recreate_error.take();
+        let frame_close = self.frame_close_error.take();
         self.frame_pool_repeats(Self::CONTENT_SIZE, content_size);
         self.frame_pool_repeats(Self::RECREATE, recreate);
+        self.frame_pool_repeats(Self::CLOSE_FRAME, frame_close);
     }
+}
+
+fn record_wgc_diagnostic(log: &AgentLog, context: &str, seq: u64, luid: u64, request_id: Option<&str>, message: &str) {
+    let adapter = if luid == 0 { "unknown".to_string() } else { format!("0x{luid:016X}") };
+    let request = request_id.map_or_else(String::new, |id| format!(" start_request={id}"));
+    let line = format!("[direct-gpu] {context} seq={seq} adapter_luid={adapter}{request} {message}");
+    log.diagnostic(&line.replace(['\r', '\n'], " "));
 }
 
 struct ActiveGpuPublisher {
@@ -669,6 +798,7 @@ struct ActiveGpuPublisher {
     last_error: Arc<Mutex<String>>,
     rebind: Arc<RebindChannel>,
     exports: std::sync::mpsc::SyncSender<crate::wgc_capture::export::Export>,
+    log: Arc<AgentLog>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -682,37 +812,66 @@ pub(crate) fn publisher_running() -> bool {
     publisher_slot().lock().map_or(true, |slot| slot.is_some())
 }
 
-pub(crate) fn active_adapter() -> Result<i64, String> {
+pub(crate) fn active_adapter(request_id: &str) -> Result<i64, String> {
     let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
     let p = guard.as_ref().ok_or("显存发布器尚未启动")?;
     let luid = p.adapter_luid.load(Ordering::Acquire) as i64;
     if luid == 0 || p.stop.load(Ordering::Acquire) || p.fatal_error.load(Ordering::Acquire)
-        || !p.gpu_shared_active.load(Ordering::Acquire) || !interactive_desktop() {
+        || !p.gpu_shared_active.load(Ordering::Acquire) {
         return Err("显存直传未就绪或桌面已切换".into());
     }
-    Ok(luid)
+    let mut failures = Vec::new();
+    let interactive = interactive_desktop(|stage, code| failures.push((stage, code)));
+    if !interactive && !failures.is_empty() {
+        let log = Arc::clone(&p.log);
+        drop(guard);
+        for (stage, code) in failures { trace_desktop_probe(&log, request_id, stage, code, 0); }
+    }
+    if interactive { Ok(luid) } else { Err("显存直传未就绪或桌面已切换".into()) }
 }
 
 pub(crate) fn export_frame(name: String, width: u32, height: u32, persistent: bool,
-    mut timing: Option<&mut crate::wgc_capture::export::CaptureTimes>) -> Result<crate::wgc_capture::export::Stamp, String> {
+    request_id: &str, mut timing: Option<&mut crate::wgc_capture::export::CaptureTimes>) -> Result<crate::wgc_capture::export::Stamp, String> {
     use crate::wgc_capture::export::{measured, ticks, Export};
     let (done, result) = std::sync::mpsc::sync_channel(1);
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(1200);
+    let (log, queued, wake_failed) = {
         let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
         let p = guard.as_ref().ok_or("显存发布器已关闭")?;
-        p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, deadline, done })
-            .map_err(|_| "显存取帧忙或已关闭")?;
-        if let Ok(mut seq) = p.wake.0.lock() {
-            *seq = seq.wrapping_add(1);
-            p.wake.1.notify_all();
+        let queued = p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, deadline, done,
+            request_id: request_id.to_owned(), log: Arc::clone(&p.log) });
+        let wake_failed = queued.is_ok() && match p.wake.0.lock() {
+            Ok(mut seq) => {
+                *seq = seq.wrapping_add(1);
+                p.wake.1.notify_all();
+                false
+            }
+            Err(_) => true,
         };
+        (Arc::clone(&p.log), queued, wake_failed)
+    };
+    if let Err(error) = queued {
+        let code = match error {
+            mpsc::TrySendError::Full(_) => 1,
+            mpsc::TrySendError::Disconnected(_) => 2,
+        };
+        log.trace("agent_gpu_export_queue_failed", request_id, 0, code, 0);
+        return Err("显存取帧忙或已关闭".into());
     }
+    if wake_failed { log.trace("agent_gpu_export_wake_failed", request_id, 0, 0, 0); }
     // The private slot is not delivered to a reader until this RPC succeeds.
     // The monitor producer exports before sending the candidate; this wait includes its copy.
     let candidate = measured(timing.as_deref_mut().map(|t| &mut t.wait), ||
         result.recv_timeout(deadline.saturating_duration_since(Instant::now())))
-        .map_err(|_| "等待新桌面显存帧超时或连接已断开")??;
+        .map_err(|error| {
+            let code = match error {
+                RecvTimeoutError::Timeout => 1,
+                RecvTimeoutError::Disconnected => 2,
+            };
+            log.trace("agent_gpu_export_wait_failed", request_id, 0, code, started.elapsed().as_millis() as u64);
+            "等待新桌面显存帧超时或连接已断开"
+        })??;
     measured(timing.map(|t| &mut t.clock), || candidate.finish(deadline))
 }
 
@@ -770,11 +929,14 @@ pub fn parse_start_payload(payload: &str) -> Result<(String, String), String> {
     Ok((ctrl.to_string(), tex.to_string()))
 }
 
-pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> Result<String, String> {
-    let (ctrl_name, initial_tex_name) = parse_start_payload(&payload)?;
+pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, request_id: &str) -> Result<String, String> {
+    let (ctrl_name, initial_tex_name) = parse_start_payload(&payload).map_err(|error| {
+        log.trace("agent_gpu_start_invalid_payload", request_id, 0, 0, 0);
+        error
+    })?;
     stop_publisher();
 
-    let ctrl = DirectGpuControlBlock::open(&ctrl_name)?;
+    let ctrl = Arc::new(DirectGpuControlBlock::open(&ctrl_name, Some((Arc::clone(&log), request_id.to_owned())))?);
     let fps = target_fps.clamp(1, 60);
     let default_frame_interval = Duration::from_millis((1000 / fps) as u64);
 
@@ -814,11 +976,37 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
     let rebind_bg = Arc::clone(&rebind);
     let ctrl_name_bg = ctrl_name.clone();
 
-    let worker = thread::spawn(move || {
+    let mut publisher = publisher_slot().lock().map_err(|_| {
+        log.trace("agent_gpu_start_publisher_lock", request_id, 0, 0, 0);
+        "gpu publisher 锁异常".to_string()
+    })?;
+    if publisher.is_some() {
+        log.trace("agent_gpu_start_already_active", request_id, 0, 0, 0);
+        return Err("另一个显存直传工作线程已先启动".to_string());
+    }
+    let log_bg = Arc::clone(&log);
+    let request_bg = (request_id.len() == 12 && request_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| request_id.to_owned());
+    let worker = thread::Builder::new().name("wgc-publisher".into()).spawn(move || {
         const MAX_WGC_COLD_RETRIES: u32 = 8;
 
         ctrl.set_online(true, 0);
-        let mut diagnostics = WgcDiagnostics::new(&log, &ctrl, &ctrl_name_bg, &adapter_luid_bg);
+        let mut diagnostics = WgcDiagnostics::new(&log_bg, &ctrl, &ctrl_name_bg, &adapter_luid_bg, request_bg);
+        let native_report: WgcReporter = {
+            let context = diagnostics.context.clone();
+            let request = diagnostics.request_id.clone();
+            let log = Arc::clone(&log_bg);
+            let ctrl = Arc::clone(&ctrl);
+            let luid = Arc::clone(&adapter_luid_bg);
+            Arc::new(move |stage, code| {
+                let value = match code {
+                    WgcNativeCode::HResult(hr) => format!("hresult=0x{:08X}", hr as u32),
+                    WgcNativeCode::Win32(code) => format!("win32={code}"),
+                };
+                record_wgc_diagnostic(&log, &context, ctrl.published_seq(), luid.load(Ordering::Relaxed),
+                    request.as_deref(), &format!("stage={stage} {value}"));
+            })
+        };
         let target_size = ctrl.dimensions();
         let mut wgc: Option<WgcCapturer> = None;
         let mut wgc_attempts: u32 = 0;
@@ -836,7 +1024,14 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             if let Some(capturer) = wgc.as_mut() { capturer.expire_export(loop_start); }
 
             // 1. 优先响应主控下发的换绑纹理 / 重建 WGC 命令。
-            let request = rebind_bg.pending.lock().ok().and_then(|mut pending| pending.take());
+            let request = match rebind_bg.pending.lock() {
+                Ok(mut pending) => pending.take(),
+                Err(_) => {
+                    diagnostics.failed("rebind_state_lock", "rebind request lock is poisoned", "next=fatal", true);
+                    fatal_bg.store(true, Ordering::Relaxed);
+                    break;
+                }
+            };
             if let Some(RebindRequest { cmd, reply }) = request {
                 let res = match cmd {
                     GpuCmd::Rebind(new_name) => {
@@ -865,11 +1060,16 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
                                     if let Ok(mut e) = err_bg.lock() {
                                         e.clear();
                                     }
-                                    if capturer.reblit_last_gpu_to_shared() {
-                                        let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
-                                        frames_bg.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                    match capturer.reblit_last_gpu_to_shared() {
+                                        Ok(true) => {
+                                            let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                            frames_bg.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Ok(false) => ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE),
+                                        Err(err) => {
+                                            diagnostics.failed("reblit_cached_frame", &err, "next=capture", false);
+                                            ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                        }
                                     }
                                     Ok(msg)
                                 }
@@ -908,7 +1108,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
                         Ok("已重建 WGC 采集器并重新绑定当前显示拓扑".to_string())
                     }
                 };
-                let _ = reply.send(res);
+                if reply.send(res).is_err() { diagnostics.record("stage=rebind_reply_lost"); }
             }
 
             // 1.5 运行期监测桌面切换（Winlogon/UAC/LockApp）与主显示器句柄/拓扑变更：
@@ -916,9 +1116,8 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             if let Some(ref capturer) = wgc {
                 if last_desktop_check.elapsed() >= DESKTOP_POLL_INTERVAL {
                     last_desktop_check = Instant::now();
-                    let desktop = query_input_desktop_name();
-                    let lock_process = is_default_input_desktop(&desktop).then(lock_or_logon_foreground).flatten();
-                    let cur_mon = query_primary_monitor_info();
+                    let (desktop, lock_process) = diagnostics.desktop_probe();
+                    let cur_mon = diagnostics.primary_monitor();
                     if let Some((state, reason)) = desktop_invalidation(&desktop, lock_process, capturer.bound_monitor(), cur_mon) {
                         diagnostics.failed(state, &reason, "next=rebuild_wgc", false);
                         wgc = None;
@@ -936,9 +1135,13 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
 
             // 2. 检测到真实交互桌面（"Default" + 非 LockApp + 目标分辨率匹配 + 外壳稳定 800ms）后，再初始化 WGC 并挂载跨会话显存纹理。
             if wgc.is_none() && !fatal_bg.load(Ordering::Relaxed) && Instant::now() >= wgc_retry_after {
-                let default_desktop = is_default_input_desktop(&query_input_desktop_name());
-                let lock_fg = default_desktop && lock_or_logon_foreground().is_some();
-                let mon_size = query_primary_monitor_info().map(|(_, w, h)| (w, h));
+                let (desktop, lock_process) = diagnostics.desktop_probe();
+                if let Err(error) = &desktop {
+                    diagnostics.failed("waiting_desktop", &error.diagnostic_reason(), "next=retry", false);
+                }
+                let default_desktop = is_default_input_desktop(&desktop);
+                let lock_fg = lock_process.is_some();
+                let mon_size = diagnostics.primary_monitor().map(|(_, w, h)| (w, h));
                 let readiness = desktop_gate.evaluate(
                     Instant::now(),
                     default_desktop,
@@ -958,7 +1161,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
                     let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, Duration::from_millis(100));
                     continue;
                 }
-                match WgcCapturer::new(Arc::clone(&wake_bg), presentation_adapter_luid(&current_tex_name)) {
+                match WgcCapturer::new(Arc::clone(&wake_bg), presentation_adapter_luid(&current_tex_name), Arc::clone(&native_report)) {
                     Ok(mut inst) => {
                         if let Ok(mut an) = adapter_name_bg.lock() {
                             *an = inst.adapter_name().to_string();
@@ -1015,8 +1218,16 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             let (managed, preview_active, fps_cap) = ctrl.read_consumer_ctrl();
             let warmed_up = ctrl.published_seq() >= 2;
             if export.is_none() { export = requests.try_recv().ok(); }
-            if export.as_ref().is_some_and(|r| Instant::now() >= r.deadline || wgc.is_none() || fatal_bg.load(Ordering::Acquire)) {
-                if let Some(r) = export.take() { let _ = r.done.try_send(Err("显存源失效或取帧超时".into())); }
+            if let Some(request) = export.as_ref() {
+                let code = if fatal_bg.load(Ordering::Acquire) { 3 }
+                    else if wgc.is_none() { 2 }
+                    else if Instant::now() >= request.deadline { 1 }
+                    else { 0 };
+                if code != 0 {
+                    request.log.trace("agent_gpu_export_source_failed", &request.request_id, 0, code, 0);
+                    request.complete(Err("显存源失效或取帧超时".into()));
+                    export = None;
+                }
             }
             let preview = !managed || preview_active || !warmed_up;
             let should_pause = !preview && export.is_none();
@@ -1117,34 +1328,42 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>) -> 
             let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, Duration::from_millis(50));
         }
 
+        for request in export.into_iter().chain(requests.try_iter()) {
+            request.log.trace("agent_gpu_export_source_failed", &request.request_id, 0, 4, 0);
+        }
+        drop(wgc);
+        diagnostics.flush_monitor_repeats();
+        diagnostics.flush_desktop_repeats();
         diagnostics.flush_frame_pool_repeats();
         diagnostics.flush_repeats();
         ctrl.set_online(false, 0);
-    });
+    }).map_err(|error| {
+        log.trace("agent_gpu_start_worker", request_id, 0, i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+        format!("无法启动 WGC 工作线程：{error}")
+    })?;
 
-    if let Ok(mut guard) = publisher_slot().lock() {
-        *guard = Some(ActiveGpuPublisher {
-            ctrl_name: ctrl_name.clone(),
-            shared_tex_name,
-            stop,
-            wake,
-            frames,
-            paused_ticks,
-            wgc_retries,
-            desktop_switches,
-            is_paused,
-            current_fps_cap,
-            adapter_name,
-            adapter_luid,
-            gpu_shared_active,
-            fatal_error,
-            desktop_state,
-            last_error,
-            rebind,
-            exports,
-            worker: Some(worker),
-        });
-    }
+    *publisher = Some(ActiveGpuPublisher {
+        ctrl_name: ctrl_name.clone(),
+        shared_tex_name,
+        stop,
+        wake,
+        frames,
+        paused_ticks,
+        wgc_retries,
+        desktop_switches,
+        is_paused,
+        current_fps_cap,
+        adapter_name,
+        adapter_luid,
+        gpu_shared_active,
+        fatal_error,
+        desktop_state,
+        last_error,
+        rebind,
+        exports,
+        log,
+        worker: Some(worker),
+    });
 
     Ok(format!("纯显存直传推流已启动：{ctrl_name} ({fps} fps)"))
 }
@@ -1215,23 +1434,32 @@ pub fn stop_publisher() {
             active.wake.1.notify_all();
         }
         if let Some(handle) = active.worker.take() {
-            let _ = handle.join();
+            if handle.join().is_err() { active.log.diagnostic("direct-gpu.join-worker: WGC 工作线程发生 panic"); }
         }
     }
 }
 
-pub fn publisher_status_json() -> String {
+pub fn publisher_status_json(log: &AgentLog, request_id: &str) -> String {
     let Ok(guard) = publisher_slot().lock() else {
+        log.trace("agent_gpu_status_lock_failed", request_id, 0, 16, 0);
         return "{\"active\":false}".to_string();
     };
     let Some(p) = guard.as_ref() else {
         return "{\"active\":false}".to_string();
     };
-    let adapter = p.adapter_name.lock().map(|g| g.clone()).unwrap_or_default();
-    let tex = p.shared_tex_name.lock().map(|g| g.clone()).unwrap_or_default();
-    let desktop_state = p.desktop_state.lock().map(|g| g.clone()).unwrap_or_default();
-    let err = p.last_error.lock().map(|g| g.clone()).unwrap_or_default();
-    serde_json::json!({
+    let mut unavailable = 0;
+    let mut read_field = |field: &Mutex<String>, bit| match field.lock() {
+        Ok(value) => value.clone(),
+        Err(_) => {
+            unavailable |= bit;
+            String::new()
+        }
+    };
+    let adapter = read_field(&p.adapter_name, 1);
+    let tex = read_field(&p.shared_tex_name, 2);
+    let desktop_state = read_field(&p.desktop_state, 4);
+    let err = read_field(&p.last_error, 8);
+    let status = serde_json::json!({
         "active": true,
         "mode": "direct_gpu",
         "control": p.ctrl_name,
@@ -1249,12 +1477,41 @@ pub fn publisher_status_json() -> String {
         "fatal": p.fatal_error.load(Ordering::Relaxed),
         "lastError": err,
     })
-    .to_string()
+    .to_string();
+    drop(guard);
+    if unavailable != 0 { log.trace("agent_gpu_status_lock_failed", request_id, 0, unavailable, 0); }
+    status
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_reply_failure_keeps_request_and_channel_error() {
+        use crate::wgc_capture::export::Export;
+
+        let path = std::env::temp_dir().join(format!("yomori-export-reply-{}.log", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let (done, result) = mpsc::sync_channel(1);
+        let request = Export {
+            name: "private-texture-name".into(), persistent: false, width: 320, height: 180,
+            after: 0, deadline: Instant::now(), done, request_id: "012345abcdef".into(),
+            log: Arc::new(AgentLog::for_test(path.clone())),
+        };
+        assert!(request.complete(Err("private-reply-detail".into())));
+        assert!(!request.complete(Err("private-reply-detail".into())));
+        assert!(matches!(result.recv(), Ok(Err(_))));
+        drop(result);
+        assert!(!request.complete(Err("private-reply-detail".into())));
+
+        let journal = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        for code in [1, 2] {
+            assert!(journal.contains(&format!("agent_gpu_export_reply_failed 012345abcdef 0 {code} 0 ")));
+        }
+        assert!(!journal.contains("private-"));
+    }
 
     #[test]
     fn desktop_invalidation_retains_probe_error_and_observed_desktop_reason() {
@@ -1304,7 +1561,7 @@ mod tests {
         std::fs::File::create(&path).unwrap();
         let log = AgentLog::for_test(path.clone());
         let luid = AtomicU64::new(42);
-        let mut diag = WgcDiagnostics::new(&log, &ctrl, &control, &luid);
+        let mut diag = WgcDiagnostics::new(&log, &ctrl, &control, &luid, None);
         let original = "TryGetNextFrame 失败：0x887A0005";
 
         ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
@@ -1314,11 +1571,13 @@ mod tests {
             diag.frame_pool_results(FramePoolResults {
                 content_size: Some(0x8000_4005u32 as i32),
                 recreate: Some(0x887A_0007u32 as i32),
+                ..Default::default()
             });
         }
         diag.frame_pool_results(FramePoolResults {
             content_size: Some(0),
             recreate: Some(0),
+            ..Default::default()
         });
         ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
         diag.frame_published();
@@ -1345,10 +1604,71 @@ mod tests {
     }
 
     #[test]
+    fn monitor_probe_groups_repeated_errors_and_distinguishes_recovery() {
+        let mut messages = Vec::new();
+        let mut previous = None;
+        for observed in [
+            None, Some(MonitorProbeFailure::NoMonitor), Some(MonitorProbeFailure::NoMonitor),
+            Some(MonitorProbeFailure::QueryFailed(1461)), Some(MonitorProbeFailure::QueryFailed(1461)),
+            Some(MonitorProbeFailure::InvalidSize), None, None,
+        ] {
+            previous = track_monitor_probe(previous, observed, |message| messages.push(message.to_owned()));
+        }
+        assert!(previous.is_none());
+        assert_eq!(messages, [
+            "stage=monitor_probe_missing",
+            "stage=monitor_probe_missing repeated=1",
+            "stage=monitor_probe_get_info win32=1461",
+            "stage=monitor_probe_get_info win32=1461 repeated=1",
+            "stage=monitor_probe_invalid_size",
+            "stage=monitor_probe_recovered after=monitor_probe_invalid_size",
+        ]);
+    }
+
+    #[test]
+    fn desktop_probe_errors_aggregate_independently_and_recover_only_after_success() {
+        let mut log = Vec::new();
+        let mut failures = BTreeMap::new();
+        for (stage, code) in [
+            ("desktop_probe_foreground_open", Some(5)),
+            ("desktop_probe_close_input", Some(6)),
+            ("desktop_probe_foreground_open", Some(5)),
+            ("desktop_probe_foreground_open", Some(87)),
+            ("desktop_probe_close_input", None),
+            ("desktop_probe_foreground_open", None),
+            ("desktop_probe_foreground_open", None),
+        ] {
+            track_desktop_api(&mut failures, stage, code, |message| log.push(message.to_owned()));
+        }
+        assert!(failures.is_empty());
+        assert_eq!(log, [
+            "stage=desktop_probe_foreground_open win32=5",
+            "stage=desktop_probe_close_input win32=6",
+            "stage=desktop_probe_foreground_open win32=5 repeated=1",
+            "stage=desktop_probe_foreground_open win32=87",
+            "stage=desktop_probe_recovered after=desktop_probe_close_input",
+            "stage=desktop_probe_recovered after=desktop_probe_foreground_open",
+        ]);
+    }
+
+    #[test]
+    fn unavailable_gpu_control_is_logged_with_request_and_without_the_mapping_name() {
+        let id = crate::gui_replay::run_id();
+        let name = format!("Local\\YomoriSyntheticControlMissing_{id}");
+        let path = std::env::temp_dir().join(format!("yomori-gpu-control-open-{id}.log"));
+        let log = Arc::new(AgentLog::for_test(path.clone()));
+        assert!(DirectGpuControlBlock::open(&name, Some((log, id.clone()))).is_err());
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(content.contains(&format!("[diag-v1] agent_gpu_control_open {id} 0 2 0 ")));
+        assert!(!content.contains(&name));
+    }
+
+    #[test]
     fn gpu_control_block_roundtrip_and_flags_isolation() {
         let name = format!("Local\\YomoriGpuCtrlUnitTest_{}", std::process::id());
         let owner = DirectGpuControlBlock::create_local(&name, 1920, 1080).expect("create ctrl");
-        let producer = DirectGpuControlBlock::open(&name).expect("open ctrl");
+        let producer = DirectGpuControlBlock::open(&name, None).expect("open ctrl");
 
         owner.set_consumer_control(true, 15);
         producer.set_online(true, FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);

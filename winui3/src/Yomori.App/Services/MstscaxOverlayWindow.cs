@@ -1,6 +1,8 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Yomori.Services;
 
@@ -19,7 +21,7 @@ namespace Yomori.Services;
 /// （见 <see cref="MstscaxInterop.TrySetExtendedProperty"/>）。</para>
 ///
 /// <para><b>纪律（血泪）</b>：本类不画任何东西、不起定时器、不抓帧 —— 窗口过程只做
-/// <c>DefWindowProc</c> 兜底 + 销毁清理，任何托管异常都在最外层吞掉。
+/// <c>DefWindowProc</c> 兜底 + 销毁清理，托管异常在窗口过程边界转交后台诊断。
 /// 之前那套「全屏子窗口 + 抓帧 + GDI 拉伸」把整个桌面搞挂过两次，这里绝不重蹈覆辙。</para>
 /// </summary>
 internal sealed class MstscaxOverlayWindow : IDisposable
@@ -27,11 +29,9 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     private const uint WsPopup = 0x80000000;
     private const uint WsVisible = 0x10000000;
     private const uint WsClipChildren = 0x02000000;
-    private const uint WsClipSiblings = 0x04000000;
     private const uint WsChild = 0x40000000;
 
     private const int GwlStyle = -16;
-    private const int GwlpUserData = -21;
 
     private const uint SwpNoMove = 0x0002;
     private const uint SwpNoSize = 0x0001;
@@ -43,23 +43,26 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     private const uint MonitorDefaultToNearest = 0x00000002;
 
     private static string ClassName => "YomoriMstscaxOverlay";
+    private const int WmClose = 0x0010;
+    private const int WmNcDestroy = 0x0082;
+    private static readonly ConcurrentDictionary<IntPtr, MstscaxOverlayWindow> Windows = new();
+    private static readonly WndProcDelegate WindowProcedure = WndProc;
     private static bool s_registered;
-    private static WndProcDelegate? s_wndProc;
-    private static IntPtr s_backgroundBrush;
 
     private readonly Action<string> _log;
+    private readonly string _diagnosticId;
 
     private IntPtr _hwnd;
     private IntPtr _hostHwnd;
     private IntPtr _originalParent;
     private long _originalStyle;
     private bool _hostReparented;
-    private GCHandle _selfHandle;
     private bool _disposed;
 
-    public MstscaxOverlayWindow(Action<string>? log)
+    public MstscaxOverlayWindow(Action<string>? log, string diagnosticId)
     {
         _log = log ?? (_ => { });
+        _diagnosticId = diagnosticId;
     }
 
     public IntPtr Hwnd => _hwnd;
@@ -83,23 +86,41 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     /// <param name="remoteHeight">远端桌面高。</param>
     public bool Show(IntPtr ownerHwnd, IntPtr hostHwnd, int remoteWidth, int remoteHeight)
     {
-        if (hostHwnd == IntPtr.Zero || remoteWidth <= 0 || remoteHeight <= 0)
+        try { return ShowCore(ownerHwnd, hostHwnd, remoteWidth, remoteHeight); }
+        catch (Exception error)
         {
-            _log("[overlay] 参数无效，无法全屏");
+            FailureLog.Write("mstscax-overlay.show", error, _diagnosticId);
+            return false;
+        }
+    }
+
+    private bool ShowCore(IntPtr ownerHwnd, IntPtr hostHwnd, int remoteWidth, int remoteHeight)
+    {
+        if (_disposed || _hwnd != IntPtr.Zero || hostHwnd == IntPtr.Zero || remoteWidth <= 0 || remoteHeight <= 0)
+        {
+            Report("mstscax-overlay.show-invalid-state", "全屏窗口状态或画面尺寸无效");
             return false;
         }
 
-        if (!RegisterWindowClass())
+        var module = GetModuleHandleW(null);
+        if (module == IntPtr.Zero)
         {
+            Report("mstscax-overlay.get-module", "无法获取全屏窗口的程序模块", Marshal.GetLastPInvokeError());
             return false;
         }
+        if (!RegisterWindowClass(module)) return false;
 
         // 覆盖主窗口所在显示器（物理像素）
         var monitor = MonitorFromWindow(ownerHwnd, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero)
+        {
+            Report("mstscax-overlay.find-monitor", "找不到全屏窗口所在的显示器");
+            return false;
+        }
         var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         if (!GetMonitorInfoW(monitor, ref info))
         {
-            _log($"[overlay] GetMonitorInfo 失败 err={Marshal.GetLastWin32Error()}");
+            Report("mstscax-overlay.read-monitor", "无法获取全屏显示器的信息");
             return false;
         }
 
@@ -109,7 +130,7 @@ internal sealed class MstscaxOverlayWindow : IDisposable
         var screenHeight = info.rcMonitor.Bottom - info.rcMonitor.Top;
         if (screenWidth <= 0 || screenHeight <= 0)
         {
-            _log($"[overlay] 显示器尺寸无效 {screenWidth}x{screenHeight}");
+            Report("mstscax-overlay.monitor-size-invalid", "全屏显示器的尺寸无效");
             return false;
         }
 
@@ -120,124 +141,174 @@ internal sealed class MstscaxOverlayWindow : IDisposable
         var targetX = (screenWidth - targetWidth) / 2;
         var targetY = (screenHeight - targetHeight) / 2;
 
-        if (_hwnd == IntPtr.Zero)
-        {
-            _hwnd = CreateWindowExW(
-                0, ClassName, "RDP 全屏",
-                WsPopup | WsVisible | WsClipChildren,
-                screenX, screenY, screenWidth, screenHeight,
-                ownerHwnd, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
-
-            if (_hwnd == IntPtr.Zero)
-            {
-                _log($"[overlay] 创建全屏窗口失败 err={Marshal.GetLastWin32Error()}");
-                return false;
-            }
-
-            _selfHandle = GCHandle.Alloc(this);
-            SetWindowLongPtrW(_hwnd, GwlpUserData, GCHandle.ToIntPtr(_selfHandle));
-        }
-        else
-        {
-            SetWindowPos(_hwnd, IntPtr.Zero, screenX, screenY, screenWidth, screenHeight,
-                SwpNoZOrder | SwpNoActivate | SwpShowWindow);
-        }
-
-        // 每次进入都重新采集父窗口与样式：
-        // 上一次 Hide 已经把宿主还回主窗口，父窗口/样式可能都变过 ——
-        // 沿用第一次记下的旧值会在第二次进入时把宿主塞进一个错误的父窗口（进程直接崩）。
-        _hostHwnd = hostHwnd;
         _originalParent = GetParent(hostHwnd);
-        _originalStyle = GetWindowLongPtrW(hostHwnd, GwlStyle).ToInt64();
-        if (_originalParent == IntPtr.Zero || SetParent(hostHwnd, _hwnd) == IntPtr.Zero)
+        if (_originalParent == IntPtr.Zero)
         {
-            _log($"[overlay] 无法迁移画面宿主，错误 {Marshal.GetLastWin32Error()}。");
+            var error = Marshal.GetLastPInvokeError();
+            Report("mstscax-overlay.read-parent", "无法确认画面宿主的原父窗口", error == 0 ? null : error);
             return false;
         }
+        _originalStyle = GetWindowLongPtrW(hostHwnd, GwlStyle).ToInt64();
+        var styleError = Marshal.GetLastPInvokeError();
+        if (_originalStyle == 0 && styleError != 0)
+        {
+            Report("mstscax-overlay.read-style", "无法读取画面宿主的窗口样式", styleError);
+            return false;
+        }
+
+        _hwnd = CreateWindowExW(0, ClassName, "RDP 全屏", WsPopup | WsClipChildren,
+            screenX, screenY, screenWidth, screenHeight, ownerHwnd, IntPtr.Zero, module, IntPtr.Zero);
+        if (_hwnd == IntPtr.Zero)
+        {
+            Report("mstscax-overlay.create-window", "无法创建全屏窗口", Marshal.GetLastPInvokeError());
+            return false;
+        }
+        Windows[_hwnd] = this;
+
+        _hostHwnd = hostHwnd;
+        var previousParent = SetParent(hostHwnd, _hwnd);
+        var parentError = Marshal.GetLastPInvokeError();
+        if (previousParent == IntPtr.Zero && parentError != 0)
+        {
+            Report("mstscax-overlay.attach-host", "无法将画面宿主迁移到全屏窗口", parentError);
+            return false;
+        }
+        // Use the parent actually returned by SetParent if a host move raced with the snapshot.
+        if (previousParent != _originalParent)
+            FailureLog.Write("mstscax-overlay.parent-changed-before-attach", correlation: _diagnosticId, level: FailureLog.Level.Warning);
+        _originalParent = previousParent;
         _hostReparented = true;
 
         // reparent 到 overlay：窗口样式必须同时改成 WS_CHILD，否则不参与父窗口的布局与裁剪
-        SetWindowLongPtrW(hostHwnd, GwlStyle, (IntPtr)((_originalStyle & ~(long)WsPopup) | WsChild | WsVisible));
+        if (!TrySetStyle(hostHwnd, (_originalStyle & ~(long)WsPopup) | WsChild | WsVisible,
+                "mstscax-overlay.set-host-style", "无法设置全屏宿主的窗口样式")) return false;
         if (!SetWindowPos(hostHwnd, IntPtr.Zero, targetX, targetY, targetWidth, targetHeight,
-                SwpNoZOrder | SwpNoActivate | SwpFrameChanged | SwpShowWindow)) return false;
+                SwpNoZOrder | SwpNoActivate | SwpFrameChanged | SwpShowWindow))
+        {
+            Report("mstscax-overlay.position-host", "无法设置全屏宿主的位置和尺寸", Marshal.GetLastPInvokeError());
+            return false;
+        }
+        if (!SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpShowWindow))
+        {
+            Report("mstscax-overlay.show-window", "无法显示全屏窗口", Marshal.GetLastPInvokeError());
+            return false;
+        }
 
         TargetWidth = targetWidth;
         TargetHeight = targetHeight;
 
-        SetForegroundWindow(_hwnd);
-        SetFocus(hostHwnd);
+        if (!SetForegroundWindow(_hwnd))
+            Report("mstscax-overlay.foreground-rejected", "全屏窗口未取得前台焦点", level: FailureLog.Level.Warning);
+        var previousFocus = SetFocus(hostHwnd);
+        var focusError = Marshal.GetLastPInvokeError();
+        if (previousFocus == IntPtr.Zero && focusError != 0)
+            Report("mstscax-overlay.focus-host", "画面宿主未取得输入焦点", focusError, FailureLog.Level.Warning);
 
-        _log($"[overlay] 全屏窗口 0x{_hwnd:X} {screenWidth}x{screenHeight} @({screenX},{screenY})；" +
-             $"远端 {remoteWidth}x{remoteHeight} → 画面 {targetWidth}x{targetHeight} @({targetX},{targetY})");
+        Log($"[overlay] 显示器 {screenWidth}x{screenHeight}，远端 {remoteWidth}x{remoteHeight}，画面 {targetWidth}x{targetHeight}");
 
         return true;
     }
 
-    /// <summary>退出全屏：把宿主还回原来的父窗口，销毁 overlay。</summary>
-    public void Hide()
+    /// <summary>确认画面宿主已脱离全屏窗口后，再销毁全屏窗口。</summary>
+    public bool TryClose()
     {
-        if (_hostReparented && _hostHwnd != IntPtr.Zero)
+        if (_disposed) return true;
+        try
         {
-            // 原父窗口为空说明宿主已经不在可视树里了（页面卸载 / 控件销毁）——
-            // 这种情况下 SetParent(hwnd, 0) 会把宿主挂到桌面，是个危险动作，必须跳过。
-            if (_originalParent != IntPtr.Zero)
+            var host = _hostHwnd;
+            if (_hostReparented && !TryRestoreHost()) return false;
+            var hwnd = _hwnd;
+            if (hwnd != IntPtr.Zero && host != IntPtr.Zero && IsChild(hwnd, host))
             {
-                SetParent(_hostHwnd, _originalParent);
-                SetWindowLongPtrW(_hostHwnd, GwlStyle, (IntPtr)_originalStyle);
-
-                // ⚠️ 必须带 SWP_NOSIZE：不带时 cx/cy 传 0 会把宿主缩成 0×0；
-                // 而页面的位置缓存又以为「位置没变」不会重设 —— 结果就是退出全屏后画面一直是黑的。
-                SetWindowPos(_hostHwnd, IntPtr.Zero, 0, 0, 0, 0,
-                    SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
-
-                // reparent 回来强制重绘一次：控件可能还留着全屏时的绘制状态
-                InvalidateRect(_hostHwnd, IntPtr.Zero, true);
+                _hostHwnd = host;
+                _hostReparented = true;
+                Report("mstscax-overlay.host-reattached", "画面宿主重新挂接到全屏窗口，退出尚未完成");
+                return false;
             }
-            else
+            if (hwnd != IntPtr.Zero && !DestroyWindow(hwnd))
             {
-                _log("[overlay] 原父窗口为空，跳过还原（宿主可能已销毁）");
+                Report("mstscax-overlay.destroy-window", "无法销毁全屏窗口", Marshal.GetLastPInvokeError());
+                if (IsWindow(hwnd)) return false;
             }
+            if (hwnd != IntPtr.Zero && _hwnd == hwnd) Windows.TryRemove(hwnd, out _);
+            _hwnd = IntPtr.Zero;
+            _disposed = true;
+            return true;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("mstscax-overlay.close", error, _diagnosticId);
+            return false;
+        }
+    }
+
+    private bool TryRestoreHost()
+    {
+        var host = _hostHwnd;
+        if (IsWindow(host) && _hwnd != IntPtr.Zero && IsChild(_hwnd, host))
+        {
+            if (_originalParent == IntPtr.Zero)
+            {
+                Report("mstscax-overlay.original-parent-missing", "无法确认宿主的原父窗口，已保留全屏窗口以便重试");
+                return false;
+            }
+
+            var previous = SetParent(host, _originalParent);
+            var error = Marshal.GetLastPInvokeError();
+            if (previous == IntPtr.Zero && error != 0)
+            {
+                Report("mstscax-overlay.restore-parent", "画面宿主还原失败，已保留全屏窗口以便重试", error);
+                return false;
+            }
+
+            if (IsChild(_hwnd, host))
+            {
+                Report("mstscax-overlay.host-still-attached", "宿主仍在全屏窗口内，退出尚未完成");
+                return false;
+            }
+
+            TrySetStyle(host, _originalStyle, "mstscax-overlay.restore-style", "画面宿主已迁回，窗口样式未能还原");
+            if (!SetWindowPos(host, IntPtr.Zero, 0, 0, 0, 0,
+                SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged))
+                Report("mstscax-overlay.restore-layout", "画面宿主已迁回，未能刷新窗口布局", Marshal.GetLastPInvokeError());
+            if (!InvalidateRect(host, IntPtr.Zero, true))
+                Report("mstscax-overlay.invalidate-host", "画面宿主已迁回，未能请求重绘", level: FailureLog.Level.Warning);
         }
 
         _hostReparented = false;
         _hostHwnd = IntPtr.Zero;
-
-        if (_hwnd != IntPtr.Zero)
-        {
-            DestroyWindow(_hwnd);
-            _hwnd = IntPtr.Zero;
-        }
-
-        _log("[overlay] 已退出全屏，画面宿主交回主窗口");
+        return true;
     }
 
-    private bool RegisterWindowClass()
+    private bool RegisterWindowClass(IntPtr module)
     {
         if (s_registered)
         {
             return true;
         }
 
-        s_wndProc = WndProc;
-        if (s_backgroundBrush == IntPtr.Zero)
-        {
-            s_backgroundBrush = CreateSolidBrush(0);   // 黑底：letterbox 的黑边就是它
-        }
+        const int BlackBrush = 4;
+        var background = GetStockObject(BlackBrush);
+        if (background == IntPtr.Zero)
+            Report("mstscax-overlay.background-brush", "无法获取全屏窗口的黑色背景", level: FailureLog.Level.Warning);
+        var cursor = LoadCursorW(IntPtr.Zero, (IntPtr)32512);
+        if (cursor == IntPtr.Zero)
+            Report("mstscax-overlay.load-cursor", "无法加载全屏窗口的默认指针", Marshal.GetLastPInvokeError(), FailureLog.Level.Warning);
 
         var wc = new WNDCLASSEX
         {
             cbSize = Marshal.SizeOf<WNDCLASSEX>(),
             style = 0,
-            lpfnWndProc = s_wndProc,
-            hInstance = GetModuleHandleW(null),
-            hCursor = LoadCursorW(IntPtr.Zero, (IntPtr)32512),
-            hbrBackground = s_backgroundBrush,
+            lpfnWndProc = WindowProcedure,
+            hInstance = module,
+            hCursor = cursor,
+            hbrBackground = background,
             lpszClassName = ClassName,
         };
 
         if (RegisterClassExW(ref wc) == 0)
         {
-            _log($"[overlay] RegisterClassEx 失败 err={Marshal.GetLastWin32Error()}");
+            Report("mstscax-overlay.register-class", "无法注册全屏窗口类", Marshal.GetLastPInvokeError());
             return false;
         }
 
@@ -248,8 +319,6 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     private IntPtr OnMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         const int WmActivate = 0x0006;
-        const int WmDestroy = 0x0002;
-        const int WmClose = 0x0010;
 
         if (msg == WmClose)
         {
@@ -259,25 +328,37 @@ internal sealed class MstscaxOverlayWindow : IDisposable
 
         if (msg == WmActivate && (wParam.ToInt64() & 0xffff) == 0) Deactivated?.Invoke();
 
-        if (msg == WmDestroy)
+        if (msg == WmNcDestroy)
         {
+            Windows.TryRemove(hwnd, out _);
             _hwnd = IntPtr.Zero;
+            if (_hostReparented) QueueWindowFailure("mstscax-overlay.destroyed-with-host", null, _diagnosticId, msg);
         }
 
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    public void Dispose()
+    public void Dispose() => TryClose();
+
+    private bool TrySetStyle(IntPtr hwnd, long style, string operation, string message)
     {
-        if (_disposed) { return; }
-        _disposed = true;
+        var previous = SetWindowLongPtrW(hwnd, GwlStyle, (IntPtr)style);
+        var error = Marshal.GetLastPInvokeError();
+        if (previous != IntPtr.Zero || error == 0) return true;
+        Report(operation, message, error);
+        return false;
+    }
 
-        Hide();
+    private void Report(string operation, string message, int? code = null, FailureLog.Level level = FailureLog.Level.Error)
+    {
+        FailureLog.Write(operation, correlation: _diagnosticId, code: code, level: level);
+        Log(code is { } value ? $"[overlay] {message}（Win32 {value}）" : $"[overlay] {message}");
+    }
 
-        if (_selfHandle.IsAllocated)
-        {
-            _selfHandle.Free();
-        }
+    private void Log(string message)
+    {
+        try { _log(message); }
+        catch (Exception error) { FailureLog.Write("mstscax-overlay.log-callback", error, _diagnosticId, level: FailureLog.Level.Warning); }
     }
 
     // ---------------- Win32 ----------------
@@ -319,23 +400,35 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         // 托管异常绝不能穿过原生窗口过程（穿过 = 进程崩，2026-11-29 已经因此挂过整台机器）
+        if (!Windows.TryGetValue(hwnd, out var instance)) return DefWindowProcW(hwnd, msg, wParam, lParam);
         try
         {
-            var self = GetWindowLongPtrW(hwnd, GwlpUserData);
-            if (self != IntPtr.Zero && GCHandle.FromIntPtr(self).Target is MstscaxOverlayWindow instance)
-            {
-                return instance.OnMessage(hwnd, msg, wParam, lParam);
-            }
+            return instance.OnMessage(hwnd, msg, wParam, lParam);
         }
-        catch
+        catch (Exception error)
         {
-            // 只丢这一次消息处理，不丢进程
+            QueueWindowFailure("mstscax-overlay.window-procedure", error, instance._diagnosticId, msg);
+            if (msg == WmClose) return IntPtr.Zero;
         }
 
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static void QueueWindowFailure(string operation, Exception? error, string diagnosticId, int message)
+    {
+        try
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static report => FailureLog.Write(report.Operation, report.Error,
+                report.Id, report.Message), (Operation: operation, Error: error, Id: diagnosticId, Message: message), preferLocal: false);
+        }
+        catch (Exception enqueueError)
+        {
+            FailureLog.Write("mstscax-overlay.enqueue-diagnostic", enqueueError, diagnosticId, message);
+            FailureLog.Write(operation, error, diagnosticId, message);
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern IntPtr GetModuleHandleW(string? name);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -349,22 +442,22 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     [DllImport("user32.dll")]
     private static extern IntPtr DefWindowProcW(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr LoadCursorW(IntPtr instance, IntPtr cursorName);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowLongPtrW(IntPtr hwnd, int index, IntPtr value);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetParent(IntPtr child, IntPtr newParent);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetParent(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter,
         int x, int y, int cx, int cy, uint flags);
 
@@ -377,15 +470,21 @@ internal sealed class MstscaxOverlayWindow : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFO info);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetFocus(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
+
     [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateSolidBrush(uint color);
+    private static extern IntPtr GetStockObject(int index);
 }

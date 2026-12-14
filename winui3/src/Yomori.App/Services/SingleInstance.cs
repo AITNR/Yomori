@@ -51,13 +51,9 @@ public static class SingleInstance
             _mutex = mutex;
             return true;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception error)
         {
-            // 打不开同名内核对象（权限差异）：宁可允许启动，也不要因为判不出来就开不了程序
-            return true;
-        }
-        catch
-        {
+            FailureLog.Write("single-instance.claim-fallback", error, level: FailureLog.Level.Warning);
             return true;
         }
     }
@@ -74,13 +70,17 @@ public static class SingleInstance
             {
                 using (handle)
                 {
-                    handle.Set();
+                    if (!handle.Set()) FailureLog.Write("single-instance.signal-rejected", level: FailureLog.Level.Warning);
                 }
             }
+            else
+            {
+                FailureLog.Write("single-instance.signal-unavailable", level: FailureLog.Level.Warning);
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // 对方正好在退出 / 权限不够：用户再点一次就行，不值得报错
+            FailureLog.Write("single-instance.signal", error, level: FailureLog.Level.Warning);
         }
     }
 
@@ -111,14 +111,27 @@ public static class SingleInstance
                     {
                         if (!_activateEvent.WaitOne())
                         {
+                            FailureLog.Write("single-instance.activation-wait-ended", level: FailureLog.Level.Warning);
                             return;
                         }
 
-                        queue.TryEnqueue(() => onActivate());
+                        if (!queue.TryEnqueue(() =>
+                        {
+                            try { onActivate(); }
+                            catch (Exception error)
+                            {
+                                FailureLog.Write("single-instance.activate-window", error);
+                                throw;
+                            }
+                        }))
+                        {
+                            FailureLog.Write("single-instance.dispatch-rejected", level: FailureLog.Level.Warning);
+                            return;
+                        }
                     }
-                    catch
+                    catch (Exception error)
                     {
-                        // 队列已关闭（正在关窗口）：安静退出
+                        FailureLog.Write("single-instance.activation-listener", error);
                         return;
                     }
                 }
@@ -130,9 +143,9 @@ public static class SingleInstance
 
             _listener.Start();
         }
-        catch
+        catch (Exception error)
         {
-            // 建不起来只是"再点一次 exe 不会叫回窗口"，不该影响正常使用
+            FailureLog.Write("single-instance.start-listener", error);
         }
     }
 }

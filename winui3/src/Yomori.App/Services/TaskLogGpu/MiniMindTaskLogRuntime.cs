@@ -115,9 +115,14 @@ internal sealed unsafe class MiniMindTaskLogRuntime : ITaskLogGpuRuntime
         var tokens = _prompt.Encode(input);
         _clear(_memory, 0);
         fixed (int* ids = tokens)
+        {
             for (var offset = 0; offset < tokens.Length; offset += 8)
-                if (_decode(_context, _batch(ids + offset, Math.Min(8, tokens.Length - offset))) != 0)
-                    throw new InvalidOperationException("MiniMind3 GPU decode failed.");
+            {
+                var result = _decode(_context, _batch(ids + offset, Math.Min(8, tokens.Length - offset)));
+                if (result != 0)
+                    throw new TaskLogGpuException("log-model.llama-decode-result", result, "MiniMind3 GPU decode failed.");
+            }
+        }
         var logits = _logits(_context, -1);
         if (logits == null) throw new InvalidOperationException("MiniMind3 GPU logits are missing.");
         return new ReadOnlySpan<float>(logits + 51, 6).ToArray();

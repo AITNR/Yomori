@@ -11,12 +11,17 @@ var tests = new (string Name, Action Run)[]
     ("decode policy priority and frozen numeric contract", TestDecodePolicy),
     ("old RDP params ABI has no appended decode field", TestLegacyAbiShape),
     ("version/capability gate falls back without AVC export", TestDecodeApiGate),
+    ("decode probe diagnostics preserve the failed export and upstream capability details", TestDecodeProbeDiagnostics),
     ("connect info passes auto decode defaults", TestConnectInfoDefaults),
     ("decode status reports requested entry, not hardware success", TestDecodeStatus),
     ("frame phase stats aggregate windows and stay allocation-free", TestFramePhaseStats),
     ("mapped frame copy status preserves safe fallback semantics", TestMappedFrameCopyStatus),
     ("dirty frame ABI layout and constants", TestDirtyFrameAbi),
     ("dirty copy resize recovery classification", TestDirtyResizeRecovery),
+    ("native RDP input and graphics diagnostics accept only numeric status fields", TestNativeSendDiagnostic),
+    ("native callback exceptions are journaled without stopping subscribers or disconnect cleanup", TestNativeCallbacks),
+    ("native synchronous connect failure diagnostics preserve their ABI", TestConnectDiagnostics),
+    ("native teardown diagnostics retain the stage, errors and eventual completion", TestTeardownDiagnostics),
 };
 
 var failures = new List<string>();
@@ -46,6 +51,308 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static void TestNativeSendDiagnostic()
+{
+    Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic("3 1 2147942405 12", out var operation,
+        out var code, out var count, out var recovered), "valid numeric input result");
+    Equal("rdp-input.send-key-up-recovered", operation, "release recovery stage");
+    Equal(unchecked((int)0x80070005), code, "native unsigned code preserved");
+    Equal(12, count, "repeat count");
+    Equal(true, recovered, "recovery flag");
+    Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic("4 2 0 5", out operation,
+        out _, out count, out _), "queued input discarded on disconnect");
+    Equal("rdp-input.discarded-on-disconnect", operation, "discard stage");
+    Equal(5, count, "discard count");
+    foreach (var (wire, stage) in new[]
+    {
+        ("5", "output-clip"), ("6", "output-stop"), ("7", "output-full"),
+        ("8", "idr-suppress"), ("9", "idr-resume"), ("10", "refresh"),
+        ("11", "idr-refresh"), ("12", "initial-refresh"),
+    })
+    {
+        Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic(wire + " 2 127 7", out operation,
+            out code, out count, out recovered), "graphics send reported at disconnect");
+        Equal("rdp-graphics.send-" + stage + "-ended", operation, "graphics send stage");
+        Equal(127, code, "unavailable callback code");
+        Equal(7, count, "graphics failure count");
+        Equal(false, recovered, "disconnect is not recovery");
+    }
+    Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic("10 0 0 1", out operation,
+        out code, out count, out recovered), "failed refresh with no FreeRDP error code");
+    Equal("rdp-graphics.send-refresh", operation, "first refresh failure stage");
+    Equal(0, code, "missing FreeRDP error code remains zero");
+    Equal(false, recovered, "initial failure severity");
+    Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic("10 1 0 3", out operation,
+        out _, out count, out recovered), "successful refresh closes the failed interval");
+    Equal("rdp-graphics.send-refresh-recovered", operation, "refresh recovery stage");
+    Equal(3, count, "failures before recovery");
+    Equal(true, recovered, "refresh recovery severity");
+    foreach (var (message, stage, expectedCode) in new[]
+    {
+        ("13 0 2147500037 1", "send-frame-ack", unchecked((int)0x80004005)),
+        ("14 0 127 1", "send-released-frame-ack", 127),
+        ("15 0 29 1", "send-heartbeat-frame-ack", 29),
+        ("16 0 6 1", "wake-refresh", 6), ("17 0 5 1", "wake-output-mode", 5), ("18 0 6 1", "wake-fault", 6),
+    })
+    {
+        Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic(message, out operation,
+            out code, out count, out recovered), "deferred graphics result");
+        Equal("rdp-graphics." + stage, operation, "deferred graphics stage");
+        Equal(expectedCode, code, "original channel or Win32 error code");
+        Equal(1, count, "first failure count");
+        Equal(false, recovered, "first failure severity");
+    }
+    Equal(true, RdpEmbeddedClient.TryParseNativeSendDiagnostic("19 2 0 4", out operation,
+        out _, out count, out recovered), "deferred queue overflow");
+    Equal("rdp-native.deferred-send-diagnostic-overflow", operation, "deferred queue overflow stage");
+    Equal(4, count, "deferred overflow count");
+    Equal(false, recovered, "overflow severity");
+    foreach (var (message, expectedOperation, expectedCode) in new[]
+    {
+        ("26 0 0 1", "rdp-native.connect-setup-pre-context", 0),
+        ("27 0 1089 1", "rdp-native.connect-setup-pre-setting", 1089),
+        ("28 0 0 1", "rdp-native.connect-setup-channel-context", 0),
+        ("29 0 99 1", "rdp-native.connect-setup-channel-setting", 99),
+        ("30 0 4294967295 1", "rdp-native.connect-setup-subscribe-channels", -1),
+        ("31 0 0 1", "rdp-native.connect-setup-load-addins", 0),
+        ("32 0 0 1", "rdp-native.connect-setup-post-context", 0),
+        ("33 0 0 1", "rdp-native.connect-setup-gdi", 0),
+        ("34 0 0 1", "rdp-graphics.attach-missing-interface", 0),
+        ("35 0 0 1", "rdp-graphics.attach-missing-gdi", 0),
+        ("36 0 0 1", "rdp-graphics.attach-initialize-pipeline", 0),
+        ("37 0 14 1", "rdp-graphics.attach-allocate-avc444-gpu", 14),
+        ("38 0 127 1", "rdp-graphics.probe-rdpgfx-entry", 127),
+        ("39 0 127 1", "rdp-graphics.probe-drdynvc-entry", 127),
+        ("40 0 87 1", "rdp-native.connect-setup-credential-arguments", 87),
+        ("41 0 14 1", "rdp-native.connect-setup-credential-allocation", 14),
+        ("42 0 128 1", "rdp-native.connect-setup-certificate-rejected", 128),
+    })
+    {
+        Assert(RdpEmbeddedClient.TryParseNativeSendDiagnostic(message, out operation, out code, out count, out recovered),
+            "asynchronous connection diagnostic");
+        Equal(expectedOperation, operation, "asynchronous connection stage");
+        Equal(expectedCode, code, "asynchronous connection error code");
+        Equal(1, count, "one failure per setup attempt");
+        Equal(false, recovered, "setup failure recovery flag");
+    }
+    foreach (var invalid in new[] { "3 1 5 12 PRIVATE", "3 1 5 0", "4 0 0 1", "19 0 0 1", "19 2 5 1", "20 1 0 1", "22 0 6 2", "27 2 0 1", "41 0 14 2", "43 0 0 1", "0 0 -1 2" })
+        Equal(false, RdpEmbeddedClient.TryParseNativeSendDiagnostic(invalid, out _, out _, out _, out _), "reject text and invalid fields");
+}
+
+static void TestConnectDiagnostics()
+{
+    Equal(20, Marshal.SizeOf<RdpNativeInterop.ConnectDiagnostics>(), "size of connect diagnostics v1");
+    Equal(16, Marshal.OffsetOf<RdpNativeInterop.ConnectDiagnostics>(nameof(RdpNativeInterop.ConnectDiagnostics.WinsockCleanupError)).ToInt32(),
+        "offset of last cleanup error");
+    Equal<string?>(null, RdpNativeInterop.ConnectFailureOperation(0), "no diagnostic on success");
+    Equal("rdp-native.connect-invalid-graphics-options", RdpNativeInterop.ConnectFailureOperation(3), "invalid graphics mode");
+    Equal("rdp-native.connect-setting-rejected", RdpNativeInterop.ConnectFailureOperation(14), "rejected setting");
+    Equal("rdp-native.connect-create-worker", RdpNativeInterop.ConnectFailureOperation(17), "worker creation");
+    Equal("rdp-native.connect-unknown-stage", RdpNativeInterop.ConnectFailureOperation(uint.MaxValue), "future stage");
+}
+
+static void TestTeardownDiagnostics()
+{
+    const string channel = "903bc845";
+    Equal(32, Marshal.SizeOf<RdpNativeInterop.TeardownDiagnostics>(), "size of teardown diagnostics v1");
+    Equal(28, Marshal.OffsetOf<RdpNativeInterop.TeardownDiagnostics>(nameof(RdpNativeInterop.TeardownDiagnostics.CloseThreadError)).ToInt32(),
+        "offset of last teardown error");
+    var directory = Directory.CreateTempSubdirectory("yomori-teardown-check-").FullName;
+    FailureLog.Configure(directory, directory);
+    try
+    {
+        var snapshots = new (int Status, RdpNativeInterop.TeardownDiagnostics Diagnostics)[]
+        {
+            (1, new() { Stage = 2, ElapsedMs = 250 }),
+            (1, new() { Stage = 2, ElapsedMs = 5_000 }),
+            (1, new() { Stage = 2, ElapsedMs = 10_000 }),
+            (1, new() { Stage = 3, ElapsedMs = 15_000, Flags = 1, AbortError = 0x0002000B }),
+            (1, new() { Stage = 7, ElapsedMs = 20_000, Flags = 3, AbortError = 0x0002000B }),
+            (1, new() { Stage = 7, ElapsedMs = 80_000, Flags = 3, AbortError = 0x0002000B }),
+            (2, new() { Stage = 6, ElapsedMs = 85_000, Flags = 3, AbortError = 0x0002000B,
+                CloseStopError = 6, CloseInputError = 5, CloseThreadError = 6 }),
+        };
+        var next = 0;
+        var waits = new List<int>();
+        RdpNativeInterop.TrackTeardownAsync(42, channel, () => snapshots[next++], milliseconds =>
+        {
+            waits.Add(milliseconds);
+            return Task.CompletedTask;
+        }).GetAwaiter().GetResult();
+        Equal(snapshots.Length, next, "final snapshot consumed");
+        Assert(waits.SequenceEqual(new[] { 250, 5_000, 5_000, 5_000, 5_000, 5_000 }), "polling backs off for long cleanup");
+        RdpNativeInterop.TrackTeardownAsync(43, channel, () => (2, new() { Stage = 6, ElapsedMs = 1 }),
+            _ => throw new Exception("completed teardown should not be polled again")).GetAwaiter().GetResult();
+        RdpNativeInterop.TrackTeardownAsync(44, channel, () => (0, default),
+            _ => throw new Exception("an expired snapshot should end the observation")).GetAwaiter().GetResult();
+
+        var rows = Directory.EnumerateFiles(Path.Combine(directory, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).Where(line => line.Contains($" {channel} ", StringComparison.Ordinal)).ToArray();
+        int Count(string stage, string detail) => rows.Count(line =>
+            line.Contains($"[failure-v1] rdp-native.teardown-{stage} ", StringComparison.Ordinal) &&
+            line.Contains(detail, StringComparison.Ordinal));
+        Equal(1, Count("waiting-wait-references", "42 warning elapsed_ms=5000"), "first wait warning");
+        Equal(0, Count("waiting-wait-references", "elapsed_ms=10000"), "no repeated message during the rate-limit interval");
+        Equal(1, Count("waiting-protocol-disconnect", "42 warning elapsed_ms=15000"), "stage change is reported");
+        Equal(2, Count("waiting-free-context", "42 warning"), "minute-long wait is sampled again");
+        Equal(1, Count("abort-connect", "131083 warning"), "abort failure retains the original code once");
+        Equal(1, Count("protocol-disconnect", "0 warning"), "failed disconnect with no extended error is retained once");
+        Equal(1, Count("close-stop", "6 warning"), "stop handle close failure");
+        Equal(1, Count("close-input", "5 warning"), "input handle close failure");
+        Equal(1, Count("close-thread", "6 warning"), "thread handle close failure");
+        Equal(1, Count("completed-after-delay", "42 info elapsed_ms=85000"), "completion recorded after a slow teardown");
+        Equal(0, Count("completed-after-delay", "43 info"), "healthy fast cleanup needs no warning");
+        Equal(1, Count("snapshot-unavailable", "44 warning"), "expiry records the original session");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        Directory.Delete(directory, recursive: true);
+    }
+}
+
+static void TestNativeCallbacks()
+{
+    const string channel = "a1ba4321";
+    const string privatePayload = "private-native-callback-payload";
+    const int syntheticSession = 0; // Delivers managed callbacks with no native session or DLL calls.
+    var directory = Directory.CreateTempSubdirectory("yomori-callback-check-").FullName;
+    FailureLog.Configure(directory, directory);
+    try
+    {
+        using var client = new RdpEmbeddedClient { DiagnosticChannelId = channel };
+        var connected = 0;
+        var resized = 0;
+        var reported = 0;
+        var disconnected = 0;
+        var frames = 0;
+        int frameFailure = 5;
+        EventHandler<RdpFrameEventArgs> failingFrame = (_, _) =>
+        {
+            if (frameFailure != 0) throw new System.ComponentModel.Win32Exception(frameFailure, privatePayload);
+        };
+        client.Connected += (_, _) => throw new InvalidOperationException(privatePayload);
+        client.Connected += (_, _) => connected++;
+        client.DesktopResized += (_, _) => throw new InvalidOperationException(privatePayload);
+        client.DesktopResized += (_, _) => resized++;
+        client.ErrorOccurred += (_, _) => throw new InvalidOperationException(privatePayload);
+        client.ErrorOccurred += (_, _) => reported++;
+        client.Disconnected += (_, _) => throw new InvalidOperationException(privatePayload);
+        client.Disconnected += (_, _) => disconnected++;
+        client.FrameArrived += failingFrame;
+        client.FrameArrived += (_, _) => frames++;
+
+        Assert(client.TryBeginConnection(), "fresh client should acquire a connection lifetime");
+        var completion = client.Completion;
+        Assert(!completion.IsCompleted && !client.TryBeginConnection(), "a pending lifetime cannot be replaced");
+        var callbacks = client.CreateNativeCallbacks();
+        try
+        {
+            callbacks.Connected(IntPtr.Zero, syntheticSession, 1280, 720);
+            Equal(RdpClientState.Connected, client.State, "connected state");
+            callbacks.DesktopResize(IntPtr.Zero, syntheticSession, 1920, 1080);
+            callbacks.Error(IntPtr.Zero, syntheticSession, -6, privatePayload);
+            callbacks.Error(IntPtr.Zero, syntheticSession, -30, "15 0 29 1");
+            callbacks.Error(IntPtr.Zero, syntheticSession, -30, "22 0 6 1");
+            callbacks.Error(IntPtr.Zero, syntheticSession, -30, "30 0 4294967295 1");
+            callbacks.Error(IntPtr.Zero, syntheticSession, -30, "38 0 127 1");
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            frameFailure = 32;
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            frameFailure = 0;
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            frameFailure = 6;
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            client.FrameArrived -= failingFrame;
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+            frameFailure = 87;
+            client.FrameArrived += failingFrame;
+            callbacks.FrameReady(IntPtr.Zero, syntheticSession, 1280, 720, 5120);
+        }
+        finally
+        {
+            callbacks.Disconnected(IntPtr.Zero, syntheticSession, YcnDisconnectReason.Error, privatePayload);
+        }
+        Equal(1, connected, "second connected subscriber");
+        Equal(1, resized, "second resize subscriber");
+        Equal(1, reported, "second error subscriber and numeric diagnostic filtered");
+        Equal(1, disconnected, "second disconnect subscriber");
+        Equal(7, frames, "later frames and second subscriber");
+        Assert(completion.IsCompletedSuccessfully, "throwing subscribers must not block terminal cleanup");
+        Equal(RdpClientState.Disconnected, client.State, "terminal state");
+
+        var journal = string.Empty;
+        bool HasEvent(string operation, string detail) => journal.Split('\n').Any(line =>
+            line.Contains($"[failure-v1] {operation} ", StringComparison.Ordinal) &&
+            line.Contains($" {channel} ", StringComparison.Ordinal) && line.Contains(detail, StringComparison.Ordinal));
+        Assert(SpinWait.SpinUntil(() =>
+        {
+            var failures = Path.Combine(directory, "failures");
+            if (!Directory.Exists(failures)) return false;
+            journal = string.Join("\n", Directory.EnumerateFiles(failures, "failures-*.log").Select(path =>
+            {
+                using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }));
+            return journal.EndsWith('\n') && HasEvent("rdp-native.callback-disconnected", "hresult=0x80131509");
+        }, TimeSpan.FromSeconds(5)), "native callback queue should persist diagnostics");
+        Assert(HasEvent("rdp-native.callback-connected", "hresult=0x80131509"), "connected exception");
+        Assert(HasEvent("rdp-native.callback-desktop-resize", "hresult=0x80131509"), "resize exception");
+        Assert(HasEvent("rdp-native.callback-error", "hresult=0x80131509"), "error subscriber exception");
+        Assert(HasEvent("rdp-graphics.send-heartbeat-frame-ack", "29 warning count=1"), "numeric error remains available");
+        Assert(HasEvent("rdp-native.event-loop-wait", "6 error count=1"), "terminal wait failure preserves its system code");
+        Assert(HasEvent("rdp-native.connect-setup-subscribe-channels", "-1 error count=1"), "subscription keeps original signed code");
+        Assert(HasEvent("rdp-graphics.probe-rdpgfx-entry", "127 warning count=1"), "optional probe remains a warning");
+        Assert(HasEvent("rdp-native.callback-frame-ready-ended", "native=5 count=2"), "repeated errors before native code change");
+        Assert(HasEvent("rdp-native.callback-frame-ready-recovered", "native=32 count=1"), "frame subscriber recovered");
+        Assert(HasEvent("rdp-native.callback-frame-ready-ended", "native=6 count=1"), "subscriber removal closes active failure");
+        Assert(HasEvent("rdp-native.callback-frame-ready-ended", "native=87 count=1"), "disconnect closes active failure");
+        Assert(!journal.Contains(privatePayload, StringComparison.Ordinal), "diagnostics must omit exception and native message payloads");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        Directory.Delete(directory, recursive: true);
+    }
+}
+
+static void TestDecodeProbeDiagnostics()
+{
+    const string channel = "9bc92a15";
+    Equal(32, Marshal.SizeOf<RdpNativeInterop.DecodeProbeDiagnostics>(), "size of probe diagnostics v1");
+    Equal(28, Marshal.OffsetOf<RdpNativeInterop.DecodeProbeDiagnostics>(nameof(RdpNativeInterop.DecodeProbeDiagnostics.UpstreamCapabilities)).ToInt32(),
+        "offset of upstream capabilities");
+    var root = Directory.CreateTempSubdirectory("yomori-decode-probe-").FullName;
+    FailureLog.Configure(root, root);
+    try
+    {
+        RdpNativeInterop.ReportDecodeProbeDiagnostics(new() { ModuleError = 126 }, channel);
+        RdpNativeInterop.ReportDecodeProbeDiagnostics(new() { VersionExportError = 127, PolicyExportError = 127 }, channel);
+        RdpNativeInterop.ReportDecodeProbeDiagnostics(new() { UpstreamVersion = 2 }, channel);
+        RdpNativeInterop.ReportDecodeProbeDiagnostics(new() { UpstreamVersion = 1, UpstreamCapabilities = 1 }, channel);
+        RdpNativeInterop.ReportDecodeProbeDiagnostics(new() { UpstreamVersion = 1, UpstreamCapabilities = 3 }, channel);
+        var journal = Directory.EnumerateFiles(Path.Combine(root, "failures"), "failures-*.log")
+            .SelectMany(File.ReadAllLines).Where(row => row.Contains("[failure-v1] rdp-native.decode-probe-", StringComparison.Ordinal)).ToArray();
+        Equal(5, journal.Length, "report root causes and omit healthy result");
+        foreach (var (stage, code) in new[]
+        {
+            ("freerdp-module", 126), ("version-export", 127), ("policy-export", 127),
+            ("upstream-version", 2), ("upstream-capabilities", 1),
+        })
+        {
+            Assert(journal.Any(row => row.Contains($"rdp-native.decode-probe-{stage} ", StringComparison.Ordinal) &&
+                row.Contains($" {channel} {code} error", StringComparison.Ordinal)), $"missing decode probe stage {stage}");
+        }
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        Directory.Delete(root, recursive: true);
+    }
+}
 
 static void TestDecodeBackendConfig()
 {

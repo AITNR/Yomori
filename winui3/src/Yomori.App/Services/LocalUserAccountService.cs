@@ -219,7 +219,7 @@ public static class LocalUserAccountService
     /// 三态：<c>Found=true</c> 已存在；<c>Found=false &amp;&amp; Code==2221</c> 确定不存在；
     /// 其它 <c>Code</c> 表示查不清 —— 调用方必须停手，不能把「查不出来」当成「可以建」。
     /// </remarks>
-    public static (bool Found, int Code, string Error) QueryExists(string? name)
+    public static (bool Found, int Code, string Error) QueryExists(string? name, string? correlation = null)
     {
         var text = (name ?? string.Empty).Trim();
         if (text.Length == 0)
@@ -227,6 +227,7 @@ public static class LocalUserAccountService
             return (false, NerrSuccess, "账户名为空。");
         }
 
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         IntPtr buffer = IntPtr.Zero;
         try
         {
@@ -238,18 +239,17 @@ public static class LocalUserAccountService
                 return (true, NerrSuccess, string.Empty);
             }
 
+            if (code != NerrUserNotFound) FailureLog.Write("local-account.query-exists", correlation: correlation, code: code);
             return (false, code, DescribeCode(code));
         }
         catch (Exception ex)
         {
+            FailureLog.Write("local-account.query-exists", ex, correlation);
             return (false, -1, $"{ex.GetType().Name}：{ex.Message}");
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(buffer);
-            }
+            LocalGroupMembershipService.FreeNetApiBuffer(buffer, "local-account.release-existence-check", correlation);
         }
     }
 
@@ -284,7 +284,8 @@ public static class LocalUserAccountService
         }
 
         // 先只读确认「确实没有」，再动手。查不清就不建 —— 半个账户比没账户更难收场。
-        var query = QueryExists(bare);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var query = QueryExists(bare, correlation);
         if (query.Found)
         {
             return Failure(bare, -1, $"本机已有账户「{bare}」，换一个名字（或直接用现有账户建通道）。");
@@ -321,11 +322,13 @@ public static class LocalUserAccountService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("local-account.create", ex, correlation);
             return Failure(bare, -1, $"调用 NetUserAdd 时出错：{ex.GetType().Name}：{ex.Message}");
         }
 
         if (code != NerrSuccess)
         {
+            FailureLog.Write("local-account.create", correlation: correlation, code: code);
             // parmErr 指明是第几个字段被拒 —— 结构写错时它会指向一个毫不相干的字段，
             // 这条信息在排障时比错误码本身有用。
             var field = parmErr == 0 && code == 87 ? string.Empty : $"（被拒字段：{FieldName(parmErr)}）";
@@ -338,12 +341,12 @@ public static class LocalUserAccountService
 
         // 隐藏放在加组之前：它只动注册表，与组关系无关，先做完能让后面几条提前返回都带上结论
         var hidden = hiddenFromLogon
-            ? LocalUserVisibility.SetHidden(bare, true)
+            ? LocalUserVisibility.SetHidden(bare, true, correlation)
             : (Ok: true, Detail: "未勾选隐藏，登录界面照常显示该账户。");
 
         var hiddenNote = $";登录界面：{(hidden.Ok ? "已按选择处理" : $"隐藏失败：{hidden.Detail}")}";
 
-        var sid = LocalGroupMembershipService.ResolveAccountSid(bare);
+        var sid = LocalGroupMembershipService.ResolveAccountSid(bare, correlation);
         if (sid is null)
         {
             return new LocalUserCreateResult
@@ -359,7 +362,7 @@ public static class LocalUserAccountService
         }
 
         var groupSid = makeAdmin ? RdpEditions.AdministratorsSid : RdpEditions.RemoteDesktopUsersSid;
-        var groupName = LocalGroupMembershipService.ResolveGroupName(groupSid);
+        var groupName = LocalGroupMembershipService.ResolveGroupName(groupSid, correlation);
         if (groupName is null)
         {
             return new LocalUserCreateResult
@@ -374,7 +377,7 @@ public static class LocalUserAccountService
             };
         }
 
-        var (memberOk, memberCode, memberError) = LocalGroupMembershipService.AddMember(groupName, sid);
+        var (memberOk, memberCode, memberError) = LocalGroupMembershipService.AddMember(groupName, sid, correlation);
 
         var detail =
             $"NetUserAdd 成功；SID={sid}；标志位=0x{flags:X8}"

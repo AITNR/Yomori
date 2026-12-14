@@ -33,6 +33,7 @@ namespace Yomori.Views
         private bool _avc444Failed;            // AVC444 GPU 直显失败后本实例显式报错（不静默降级 GDI）
         private string? _lastDirectOverlay;    // DirectGpu 进度/错误覆盖层去重（避免 120Hz 重复写 XAML）
         private bool _initQueued;              // 惰性初始化已排队（防高频帧重复排队泄漏渲染器）
+        private int _initQueueRejected;
         private bool _renderSuspended;         // 全屏时页面内渲染器挂起，避免双路渲染
         private bool _occlusionLogged;         // 遮挡闸门变化诊断只记一次（不逐拍刷屏）
         private long _lastFrameArrivedTick;    // 最近一次 end_paint（原生线程写，帧节奏统计用）
@@ -95,11 +96,11 @@ namespace Yomori.Views
         /// 变量转达。开关是**进程级**的，所以前提必须是「整个窗口都不可见」——这正是
         /// Suspend/Resume 的语义。</para>
         ///
-        /// <para>若 ycn_rdp.dll 缺少该导出，直接抛出异常暴露版本错配，不再静默吞掉。</para>
+        /// <para>原生状态写入失败和版本不匹配记录到运行诊断。</para>
         /// </summary>
         private static void SetDecodePaused(bool paused)
         {
-            RdpNativeInterop.ycn_rdp_set_decode_paused(paused ? 1 : 0);
+            RdpNativeInterop.SetGlobalDecodePaused(paused);
         }
 
         /// <summary>
@@ -165,13 +166,19 @@ namespace Yomori.Views
             private int _retired;
             private int _disposed;
 
-            public SoftRenderState(SoftwareBitmapSource source)
+            public SoftRenderState(SoftwareBitmapSource source, string? channelId)
             {
                 Source = source;
+                ChannelId = channelId;
+                CommitFailure = new FailureLog.RepeatedFailure("rdp-renderer.software-commit", correlation: channelId);
+                PresentFailure = new FailureLog.RepeatedFailure("rdp-renderer.software-present", correlation: channelId);
                 System.Threading.Interlocked.Increment(ref RdpView.s_liveSoftRenderStates);
             }
 
             public SoftwareBitmapSource? Source { get; private set; }
+            public string? ChannelId { get; }
+            public FailureLog.RepeatedFailure CommitFailure { get; }
+            public FailureLog.RepeatedFailure PresentFailure { get; }
             public SoftwareBitmap? Bitmap { get; set; }
             public int BitmapWidth { get; set; }
             public int BitmapHeight { get; set; }
@@ -208,7 +215,8 @@ namespace Yomori.Views
                     return;
                 }
 
-                Cancellation.Cancel();
+                try { Cancellation.Cancel(); }
+                catch (Exception ex) { FailureLog.Write("rdp-renderer.software-cancel", ex, ChannelId); }
                 if (System.Threading.Volatile.Read(ref _inFlight) == 0)
                 {
                     DisposeResources();
@@ -227,16 +235,20 @@ namespace Yomori.Views
                 BitmapWidth = 0;
                 BitmapHeight = 0;
                 Source = null;
+                CommitFailure.End(recovered: false);
+                PresentFailure.End(recovered: false);
                 try
                 {
                     bitmap?.Dispose();
                 }
+                catch (Exception ex) { FailureLog.Write("rdp-renderer.software-release-bitmap", ex, ChannelId); }
                 finally
                 {
                     try
                     {
                         Cancellation.Dispose();
                     }
+                    catch (Exception ex) { FailureLog.Write("rdp-renderer.software-release-cancellation", ex, ChannelId); }
                     finally
                     {
                         System.Threading.Interlocked.Decrement(ref RdpView.s_liveSoftRenderStates);
@@ -443,10 +455,11 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
-            ReleaseAvc444Presenter();
+            ReleaseAvc444Presenter(oldClient?.DiagnosticChannelId);
             _renderer?.Dispose();
             _renderer = null;
             _initQueued = false;
+            System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
             _d3dFailed = false;
             _avc444Failed = false;
             _lastDirectOverlay = null;
@@ -497,10 +510,11 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
-            ReleaseAvc444Presenter();
+            ReleaseAvc444Presenter(oldClient.DiagnosticChannelId);
             _renderer?.Dispose();
             _renderer = null;
             _initQueued = false;
+            System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
             _d3dFailed = false;
             _avc444Failed = false;
             _lastDirectOverlay = null;
@@ -592,7 +606,7 @@ namespace Yomori.Views
                 return false;
             }
 
-            _renderer = new RdpD3DRenderer();
+            _renderer = new RdpD3DRenderer(_client?.DiagnosticChannelId);
             var direct = _client?.DirectBridge as DirectGpuBridge;
             var preferredLuid = direct?.PreferredAdapterLuid ?? 0;
             if (_renderer.Initialize(PartPanel, width, height, preferredLuid != 0 ? preferredLuid : null,
@@ -636,7 +650,7 @@ namespace Yomori.Views
         private void CreateSoftRenderState()
         {
             RetireSoftRenderState();
-            _softRenderState = new SoftRenderState(new SoftwareBitmapSource());
+            _softRenderState = new SoftRenderState(new SoftwareBitmapSource(), _client?.DiagnosticChannelId);
             PartFrame.Source = _softRenderState.Source;
         }
 
@@ -668,6 +682,8 @@ namespace Yomori.Views
         /// <summary>注入键盘事件。</summary>
         public bool SendKey(bool down, bool extended, ushort scancode)
             => _inputLocked || _layoutLocked ? false : (_client?.SendKey(down, extended, scancode) ?? false);
+
+        internal string? InputDiagnosticChannelId => _client?.DiagnosticChannelId;
 
         /// <summary>
         /// 锁定 / 解锁本画面的输入转发。
@@ -752,18 +768,11 @@ namespace Yomori.Views
                 return;
             }
 
-            if (_leftDown)
-            {
-                client.SendMouse(YcnPointerFlags.Button1, 0, 0);
-            }
-            if (_rightDown)
-            {
-                client.SendMouse(YcnPointerFlags.Button2, 0, 0);
-            }
-            if (_middleDown)
-            {
-                client.SendMouse(YcnPointerFlags.Button3, 0, 0);
-            }
+            var failed = 0;
+            if (_leftDown && !client.SendMouse(YcnPointerFlags.Button1, 0, 0)) failed++;
+            if (_rightDown && !client.SendMouse(YcnPointerFlags.Button2, 0, 0)) failed++;
+            if (_middleDown && !client.SendMouse(YcnPointerFlags.Button3, 0, 0)) failed++;
+            if (failed != 0) FailureLog.Write("rdp-input.release-pointer-incomplete", correlation: client.DiagnosticChannelId, observations: failed);
             _leftDown = _rightDown = _middleDown = false;
         }
 
@@ -816,6 +825,8 @@ namespace Yomori.Views
                     ShowOverlay($"已连接 {e.Width}×{e.Height}", progress: false, hide: true);
                 }
             });
+            if (enqueued != true && IsCurrentClient(client, generation))
+                FailureLog.Write("rdp-renderer.enqueue-connected", correlation: client.DiagnosticChannelId, code: client.Session);
         }
 
         private void OnDesktopResized(object? sender, (int Session, uint Width, uint Height) e)
@@ -844,6 +855,8 @@ namespace Yomori.Views
                 _renderer?.ResizeRemote(e.Width, e.Height);
                 UpdatePanelLayout();
             });
+            if (enqueued != true && IsCurrentClient(client, generation))
+                FailureLog.Write("rdp-renderer.enqueue-resize", correlation: client.DiagnosticChannelId, code: client.Session);
         }
 
         private void OnFrameArrived(object? sender, RdpFrameEventArgs e)
@@ -912,10 +925,17 @@ namespace Yomori.Views
                     // 且下面那个补写分支会误以为「已排队」而只写尺寸、不建渲染器。
                     if (IsCurrentClient(client, generation))
                     {
+                        if (System.Threading.Interlocked.Exchange(ref _initQueueRejected, 1) == 0)
+                            FailureLog.Write("rdp-renderer.enqueue-initialize", correlation: client.DiagnosticChannelId, code: client.Session);
                         _initQueued = false;
                         _remoteWidth = e.Width;
                         _remoteHeight = e.Height;
                     }
+                }
+                else if (System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0) != 0)
+                {
+                    FailureLog.Write("rdp-renderer.enqueue-initialize-recovered", correlation: client.DiagnosticChannelId,
+                        code: client.Session, level: FailureLog.Level.Info);
                 }
             }
             else if (_remoteWidth == 0 || _remoteHeight == 0)
@@ -1120,6 +1140,7 @@ namespace Yomori.Views
                     if (!client.SupportsDirtyFrameCopy)
                     {
                         _d3dFailed = true;
+                        FailureLog.Write("rdp-renderer.dirty-api-unavailable", correlation: client.DiagnosticChannelId, code: client.Session);
                         DiagnosticLog?.Invoke("[embed] 原生桥接缺少 D3D 脏矩形导出（未静默回退托管整帧拷贝）");
                         ShowOverlay("原生桥接 ycn_rdp.dll 缺少 D3D 脏矩形导出（版本不匹配，未静默降级）。", progress: false);
                         return;
@@ -1224,6 +1245,7 @@ namespace Yomori.Views
                 if (wasDirect)
                 {
                     _avc444Failed = true;
+                    FailureLog.Write("rdp-renderer.avc444-direct-interrupted", correlation: client.DiagnosticChannelId, code: client.Session);
                     DiagnosticLog?.Invoke("[embed] AVC444 GPU 直显已中断（未静默降级 GDI）");
                     ShowOverlay("AVC444 GPU 直显已中断（未静默降级 GDI）。", progress: false);
                     return true;
@@ -1237,8 +1259,10 @@ namespace Yomori.Views
             if (result < 0)
             {
                 _avc444Failed = true;
+                FailureLog.Write("rdp-renderer.avc444-present-native", correlation: client.DiagnosticChannelId, code: result);
+                var detail = RdpEmbeddedClient.GetLastError(client.Session);
                 ReleaseAvc444Presenter();
-                DiagnosticLog?.Invoke($"[embed] AVC444 GPU 直显呈现失败（rc={result}，未静默切回 GDI）");
+                DiagnosticLog?.Invoke($"[embed] AVC444 GPU 直显呈现失败（session={client.Session}，rc={result}）：{detail}");
                 ShowOverlay($"AVC444 GPU 直显呈现失败（rc={result}，未静默降级 GDI）。", progress: false);
                 return true;
             }
@@ -1256,6 +1280,7 @@ namespace Yomori.Views
                 catch (Exception ex)
                 {
                     _avc444Failed = true;
+                    FailureLog.Write("rdp-renderer.avc444-bind-swap-chain", ex, client.DiagnosticChannelId);
                     DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链绑定失败（0x{ex.HResult:X8}，未静默降级 GDI）");
                     client.DisableAvc444Direct();
                     ShowOverlay($"AVC444 GPU 直显交换链绑定失败（0x{ex.HResult:X8}）。", progress: false);
@@ -1280,13 +1305,14 @@ namespace Yomori.Views
             return true;
         }
 
-        private void ReleaseAvc444Presenter()
+        private void ReleaseAvc444Presenter(string? channelId = null)
         {
             if (_avc444Presenter == IntPtr.Zero)
             {
                 return;
             }
 
+            channelId ??= _client?.DiagnosticChannelId;
             try
             {
                 if (_avc444SwapChain != IntPtr.Zero)
@@ -1296,13 +1322,16 @@ namespace Yomori.Views
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-renderer.avc444-unbind-swap-chain", ex, channelId);
                 DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链解绑失败（0x{ex.HResult:X8}）");
             }
             finally
             {
                 _avc444SwapChain = IntPtr.Zero;
-                RdpNativeInterop.ycn_rdp_avc444_release_v1(_avc444Presenter);
+                var presenter = _avc444Presenter;
                 _avc444Presenter = IntPtr.Zero;
+                try { RdpNativeInterop.ycn_rdp_avc444_release_v1(presenter); }
+                catch (Exception ex) { FailureLog.Write("rdp-renderer.avc444-release-presenter", ex, channelId); }
             }
         }
 
@@ -1332,6 +1361,8 @@ namespace Yomori.Views
                 // 分两种话说：连上过再取不到帧 = 画面结束了；压根没连上 = 连接没建立起来。
                 // 混成一句会把"目标账户还没登录"报成"画面已结束"，那是误导。
                 var connected = _client?.State == Yomori.Models.RdpClientState.Connected;
+                FailureLog.Write("rdp-renderer.first-frame-retry-exhausted", correlation: _client?.DiagnosticChannelId,
+                    code: _client?.Session, observations: _pendingFirstFrameTries);
                 ShowOverlay(
                     connected
                         ? "画面已结束：连接已失效，请重新连接这条通道。"
@@ -1353,6 +1384,8 @@ namespace Yomori.Views
             }
 
             _endingOverlayShown = false;
+            FailureLog.Write("rdp-renderer.frame-recovered", correlation: _client?.DiagnosticChannelId,
+                code: _client?.Session, level: FailureLog.Level.Info);
             ShowOverlay(string.Empty, progress: false, hide: true);
         }
 
@@ -1510,13 +1543,15 @@ namespace Yomori.Views
                     // SetBitmapAsync 接收的是 SoftwareBitmap 本身。上面的同步拷贝已经完成；
                     // 从这里开始不再读取 pixels，所以复用帧缓冲不会跨 await。
                     operation = state.Source.SetBitmapAsync(state.Bitmap);
+                    if (operation is not null) state.CommitFailure.End(recovered: true);
+                    else state.CommitFailure.Report(new InvalidOperationException("SetBitmapAsync returned null."));
                     _phaseStats.RecordSoftCommit(
                         System.Diagnostics.Stopwatch.GetTimestamp() - commitStart, width, height, stride);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 尺寸切换瞬间可能抛参数异常，丢帧即可
+                state.CommitFailure.Report(ex);
             }
 
             if (operation is null)
@@ -1544,6 +1579,7 @@ namespace Yomori.Views
                 {
                     await operation;
                 }
+                state.PresentFailure.End(recovered: true);
 
                 // await 回来后再校验：等待期间可能已断开 / 换过实例。
                 // 不校验的话，后续计数会记到已废弃的对象上（无害但误导）。
@@ -1559,9 +1595,12 @@ namespace Yomori.Views
                 FramesRendered++;
                 ClearEndingOverlay();
             }
-            catch
+            catch (OperationCanceledException) when (state.IsRetired)
             {
-                // 断开取消 / 尺寸切换：丢帧即可；同一序号下一拍仍可重试。
+            }
+            catch (Exception ex)
+            {
+                state.PresentFailure.Report(ex);
                 if (!state.IsRetired
                     && generation == System.Threading.Volatile.Read(ref _renderGeneration))
                 {
@@ -1596,6 +1635,8 @@ namespace Yomori.Views
                 ShowOverlay($"已断开：{e.Detail}", progress: false);
                 SessionDisconnected?.Invoke(this, e);
             });
+            if (enqueued != true && IsCurrentClient(client, generation))
+                FailureLog.Write("rdp-renderer.enqueue-disconnect", correlation: client.DiagnosticChannelId, code: e.Reason);
         }
 
         /// <summary>按 letterbox 计算面板 DIP 尺寸与 CompositionScale（swap 像素↔DIP）。</summary>

@@ -11,7 +11,8 @@ internal static class ScriptPackageInstall
 
     internal static async Task<string> StageAsync(LaunchPresetLibrary library, LaunchProject project,
         string root, Package package, string? installed, string? hash,
-        Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token)
+        Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token,
+        string? correlation = null)
     {
         var folder = ScriptSetup.Folder(root, project);
         if (!ScriptSetup.LocalPath(folder) || (installed is null && Directory.Exists(folder))) return "stale";
@@ -38,7 +39,7 @@ internal static class ScriptPackageInstall
             var extracted = Path.Combine(stage, "extracted");
             IReadOnlyList<string> entries = package.IsArchive
                 ? await ScriptPackageService.ExtractAsync(project, package, archive, extracted, token,
-                    writeVersionMarker: installed is null, library: library)
+                    writeVersionMarker: installed is null, library: library, correlation: correlation)
                 : Array.Empty<string>();
             token.ThrowIfCancellationRequested();
             if (!await stillValid() || !ScriptSetup.LocalPath(folder)) return "stale";
@@ -61,7 +62,7 @@ internal static class ScriptPackageInstall
             {
                 if (!entries.Any(p => Path.GetFileName(p).Equals(Path.GetFileName(installed), StringComparison.OrdinalIgnoreCase)
                     && ScriptPackageService.IsWindowsExecutable(p))) return "incompatible_package";
-                ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installed, stage, token);
+                ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installed, stage, token, correlation);
                 return "updated";
             }
             var runnable = entries.Any(p => ScriptSetup.EntryType(p) == "executable" && ScriptPackageService.IsWindowsExecutable(p)
@@ -85,8 +86,10 @@ internal static class ScriptPackageInstall
             if (!keep && Directory.Exists(stage))
             {
                 try { Directory.Delete(stage, recursive: true); }
-                catch (IOException) { /* Leave only this operation's staging files for manual cleanup. */ }
-                catch (UnauthorizedAccessException) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    FailureLog.Write("script-package.cleanup-staging", error, correlation, level: FailureLog.Level.Warning);
+                }
             }
         }
     }

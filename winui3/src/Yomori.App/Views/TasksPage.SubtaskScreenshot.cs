@@ -44,11 +44,14 @@ public sealed partial class TasksPage
         _capturingSubtaskScreenshot = true;
         SubtaskScreenshotButton.IsEnabled = false;
         SubtaskScreenshotStatus.Text = "请在 Windows 选择器中选择应用窗口。";
+        var diagnosticId = Guid.NewGuid().ToString("N")[..12];
+        var showingPreview = false;
         try
         {
             if (App.MainWindow is not { } owner) return;
-            using var snapshot = await SubtaskWindowCapture.PickAndCaptureAsync(owner.NativeHandle);
+            using var snapshot = await SubtaskWindowCapture.PickAndCaptureAsync(owner.NativeHandle, diagnosticId);
             if (snapshot is null) return;
+            showingPreview = true;
             await RunOnUiThreadAsync<Task>(async () =>
             {
                 if (!IsEditingScreenshot(draft)) return;
@@ -63,11 +66,12 @@ public sealed partial class TasksPage
                     await writer.StoreAsync();
                     writer.DetachStream();
                 }
-                await RunOnUiThreadAsync<Task>(() => DecodeAndEditScreenshotAsync(draft, snapshot, bitmap, stream)).Unwrap();
+                await RunOnUiThreadAsync<Task>(() => DecodeAndEditScreenshotAsync(draft, snapshot, bitmap, stream, diagnosticId)).Unwrap();
             }).Unwrap();
         }
         catch (Exception ex)
         {
+            if (showingPreview) FailureLog.Write("subtask-capture.show-preview", ex, diagnosticId);
             DispatchToUi(() =>
             {
                 if (IsEditingScreenshot(draft)) ShowToggleNotice($"无法截屏：{ex.Message}", "知道了", null);
@@ -85,14 +89,15 @@ public sealed partial class TasksPage
     }
 
     private async Task DecodeAndEditScreenshotAsync(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot,
-        BitmapImage bitmap, InMemoryRandomAccessStream stream)
+        BitmapImage bitmap, InMemoryRandomAccessStream stream, string diagnosticId)
     {
         stream.Seek(0);
         await bitmap.SetSourceAsync(stream);
-        await RunOnUiThreadAsync<Task>(() => EditScreenshotAsync(draft, snapshot, bitmap)).Unwrap();
+        await RunOnUiThreadAsync<Task>(() => EditScreenshotAsync(draft, snapshot, bitmap, diagnosticId)).Unwrap();
     }
 
-    private Task EditScreenshotAsync(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, BitmapImage bitmap)
+    private Task EditScreenshotAsync(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, BitmapImage bitmap,
+        string diagnosticId)
     {
         if (!IsEditingScreenshot(draft)) return Task.CompletedTask;
         var image = new Image { Source = bitmap, Stretch = Stretch.Fill, IsHitTestVisible = false };
@@ -167,10 +172,11 @@ public sealed partial class TasksPage
             if (!IsEditingScreenshot(draft)) { window.Close(); return; }
             try
             {
-                if (SaveScreenshotPoint(draft, snapshot, x, y)) window.Close();
+                if (SaveScreenshotPoint(draft, snapshot, x, y, diagnosticId)) window.Close();
             }
             catch (Exception ex)
             {
+                FailureLog.Write("subtask-capture.confirm-point", ex, diagnosticId);
                 ShowToggleNotice($"无法保存截图：{ex.Message}", "知道了", null);
             }
         };
@@ -180,14 +186,14 @@ public sealed partial class TasksPage
         return closed.Task;
     }
 
-    private bool SaveScreenshotPoint(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, double x, double y)
+    private bool SaveScreenshotPoint(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, double x, double y,
+        string diagnosticId)
     {
         if (_editingSubtaskParent is not { } parent) return false;
         var index = parent.Subtasks.FindIndex(step => step.Id == draft.Id);
         if (index < 0) return false;
 
         var directory = Path.Combine(AppPaths.BaseDir, "gui_profiles");
-        Directory.CreateDirectory(directory);
         var profile = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json");
         var preview = Path.ChangeExtension(profile, ".preview.png");
         var image = snapshot.Image;
@@ -201,8 +207,11 @@ public sealed partial class TasksPage
             steps = new[] { new { kind = "annotated", xRel = windowX, yRel = windowY, ms = 0 } },
         };
         var saved = false;
+        var stage = "create-profile-directory";
         try
         {
+            Directory.CreateDirectory(directory);
+            stage = "render-marker";
             var ratio = Math.Min(1.0, 960.0 / Math.Max(image.Width, image.Height));
             using var marked = new System.Drawing.Bitmap(image, Math.Max(1, (int)(image.Width * ratio)),
                 Math.Max(1, (int)(image.Height * ratio)));
@@ -214,8 +223,11 @@ public sealed partial class TasksPage
                 graphics.FillEllipse(System.Drawing.Brushes.Red, left, top, 12, 12);
                 graphics.DrawEllipse(System.Drawing.Pens.White, left, top, 12, 12);
             }
+            stage = "write-marker-preview";
             marked.Save(preview, System.Drawing.Imaging.ImageFormat.Png);
+            stage = "write-profile";
             File.WriteAllText(profile, JsonSerializer.Serialize(payload));
+            stage = "save-subtask";
             var updated = parent.Subtasks.ToList();
             updated[index] = draft.Clone();
             updated[index].ProfilePath = profile;
@@ -223,20 +235,29 @@ public sealed partial class TasksPage
             saved = SaveSubtasksWithUndo(parent, updated);
             if (!saved)
             {
+                FailureLog.Write("subtask-capture.save-subtask-rejected", correlation: diagnosticId);
                 ShowToggleNotice("截图定位未能保存，请停止执行后重试。", "知道了", null);
                 return false;
             }
+            stage = "refresh-saved-marker";
             draft.ProfilePath = profile;
             UpdateSubtaskScreenshotPanel(draft);
             return true;
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write($"subtask-capture.{stage}", ex, diagnosticId);
+            ShowToggleNotice(saved ? $"截图已保存，无法刷新预览：{ex.Message}" : $"无法保存截图：{ex.Message}", "知道了", null);
+            return saved;
         }
         finally
         {
             if (!saved)
             {
-                try { File.Delete(profile); File.Delete(preview); }
-                catch (IOException ex) { AppPaths.WriteStartupError(ex); }
-                catch (UnauthorizedAccessException ex) { AppPaths.WriteStartupError(ex); }
+                try { File.Delete(profile); }
+                catch (Exception ex) { FailureLog.Write("subtask-capture.cleanup-profile", ex, diagnosticId); }
+                try { File.Delete(preview); }
+                catch (Exception ex) { FailureLog.Write("subtask-capture.cleanup-preview", ex, diagnosticId); }
             }
         }
     }

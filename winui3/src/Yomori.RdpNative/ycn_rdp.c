@@ -44,6 +44,7 @@
  * ⚠️ 不能 #include <freerdp/addin.h>：它会拉进 rail.h/shellapi.h，
  * 与 windows.h 的 NIIF_* 宏撞车（C2059，M0 已踩过同类坑）。 */
 #define YCN_ADDIN_CHANNEL_STATIC  0x00001000
+#define YCN_ADDIN_CHANNEL_DYNAMIC 0x00002000
 #define YCN_ADDIN_CHANNEL_ENTRYEX 0x00008000
 #include <freerdp/client.h>
 #include <winpr/wtypes.h>
@@ -117,6 +118,72 @@ typedef struct
 
 #define YCN_INPUT_QUEUE_CAP 64
 
+/* Values 0–4 are the existing input and disconnect diagnostics. */
+enum
+{
+	YCN_SEND_GRAPHICS_CLIP = 5,
+	YCN_SEND_GRAPHICS_STOP,
+	YCN_SEND_GRAPHICS_FULL,
+	YCN_SEND_IDR_SUPPRESS,
+	YCN_SEND_IDR_RESUME,
+	YCN_SEND_REFRESH,
+	YCN_SEND_IDR_REFRESH,
+	YCN_SEND_INITIAL_REFRESH,
+	YCN_SEND_FRAME_ACK,
+	YCN_SEND_RELEASED_FRAME_ACK,
+	YCN_SEND_HEARTBEAT_FRAME_ACK,
+	YCN_SEND_WAKE_REFRESH,
+	YCN_SEND_WAKE_OUTPUT,
+	YCN_SEND_WAKE_FAULT,
+	YCN_SEND_DEFERRED_OVERFLOW,
+	YCN_LOOP_CONNECT_FAILED,
+	YCN_LOOP_EVENT_HANDLES_MISSING,
+	YCN_LOOP_WAIT_FAILED,
+	YCN_LOOP_GRAPHICS_FAULT,
+	YCN_LOOP_KEYFRAME_TIMEOUT,
+	YCN_LOOP_TRANSPORT_FAILED,
+	YCN_SETUP_PRE_CONNECT_CONTEXT,
+	YCN_SETUP_PRE_CONNECT_SETTING,
+	YCN_SETUP_LOAD_CHANNELS_CONTEXT,
+	YCN_SETUP_LOAD_CHANNELS_SETTING,
+	YCN_SETUP_SUBSCRIBE_CHANNELS,
+	YCN_SETUP_LOAD_ADDINS,
+	YCN_SETUP_POST_CONNECT_CONTEXT,
+	YCN_SETUP_GDI_INIT,
+	YCN_SETUP_GFX_INTERFACE,
+	YCN_SETUP_GFX_WITHOUT_GDI,
+	YCN_SETUP_GFX_PIPELINE,
+	YCN_SETUP_AVC444_GPU,
+	YCN_SETUP_PROBE_RDPGFX,
+	YCN_SETUP_PROBE_DRDYNVC,
+	YCN_SETUP_AUTH_ARGUMENTS,
+	YCN_SETUP_AUTH_ALLOCATE,
+	YCN_SETUP_CERTIFICATE_REJECTED
+};
+
+typedef struct
+{
+	UINT32 error;
+	UINT32 count;
+} YcnSendFailure;
+
+typedef struct
+{
+	unsigned kind;
+	unsigned phase;
+	YcnSendFailure failure;
+} YcnSendReport;
+
+#define YCN_DEFERRED_SEND_CAP 32
+#define YCN_DEFERRED_SEND_KINDS (YCN_SEND_DEFERRED_OVERFLOW - YCN_SEND_FRAME_ACK)
+
+typedef struct
+{
+	YcnSendReport rows[YCN_DEFERRED_SEND_CAP];
+	unsigned count;
+	UINT32 dropped;
+} YcnDeferredSendReports;
+
 typedef struct
 {
 	int used;                 /* 槽位占用 */
@@ -131,11 +198,10 @@ typedef struct
 	volatile LONG abort_in_progress; /* CONNECTING abort protects context lifetime */
 	volatile LONG connect_in_progress;
 
-	/* teardown 阶段（诊断 + 卡死定位）：0 未开始 / 1 已置 STOPPING / 2 等 abort 引用
-	 * / 3 freerdp_disconnect / 4 gdi_free+context_free / 5 freerdp_free / 6 已释放槽位。
-	 * 2026-11-03 实测：服务器注销会话后 teardown 可能长期不返回，[memory] 诊断行里
-	 * 有了这个阶段号就能一眼看出卡在哪一步。 */
+	/* Stage values are shared by ycn_rdp_diag and ycn_rdp_get_teardown_diagnostics_v1. */
 	volatile LONG teardown_stage;
+	ULONGLONG teardown_started; /* g_lock; established before the terminal callback */
+	ycn_rdp_teardown_diagnostics_v1 teardown_diagnostics; /* g_lock */
 
 	ycn_rdp_callbacks cb;
 	void* user;
@@ -171,6 +237,9 @@ typedef struct
 	int pending_sync;
 	int pending_suppress;       /* -1 = 无待发，其余为 YCN_RDP_OUTPUT_* */
 	int pending_refresh;        /* 位掩码：1 = RefreshRect，2 = 通过间隔 SuppressOutput(0→1) 强制恢复 IDR */
+	YcnSendFailure deferred_send_failures[YCN_DEFERRED_SEND_KINDS]; /* g_lock */
+	YcnDeferredSendReports deferred_send_reports;                  /* g_lock */
+	volatile LONG failed_ack_kinds; /* active FrameAck failures, for the successful-send fast path */
 	int embedded_paused;        /* 兼容保留字段 */
 	volatile LONG session_decode_paused; /* C# 侧请求的会话级暂停态 */
 	volatile LONG skipped_frames; /* direct_gpu 暂停/静默期间实际丢弃的 GFX 帧数 */
@@ -213,7 +282,7 @@ typedef struct
 	volatile LONG gfx_state;       /* 0/1/2/3，见 ycn_rdp_gfx_state */
 	volatile LONG dvc_connected;   /* 收到的动态通道连接事件累计数 */
 	char dvc_names[256];           /* 已连上的通道名（逗号分隔，诊断用） */
-	int addins_rc;                 /* freerdp_client_load_addins 返回值（0 成功 / -1 失败 / -2 未调用） */
+	int addins_rc;                 /* 通道订阅、静态入口探测和加载后的接口位图 */
 	int gfx_init_rc;               /* gdi_graphics_pipeline_init 返回值：0 未调用 / 1 成功 / 2 失败 */
 	int gfx_codecs_null;           /* 接入后 gfx->codecs 是否为 NULL（-1 未测）：1 = NULL（解码器没准备好） */
 	int gfx_progressive_null;      /* gfx->codecs->progressive 是否为 NULL：1 = NULL（GFX 帧处理会崩的嫌疑点） */
@@ -255,9 +324,9 @@ typedef struct
 	int gfx_on_open_called;
 	int gfx_manual_ack;
 	uint32_t gfx_total_frames_decoded;
-	uint32_t gfx_sent_ack_count;
-	uint32_t gfx_heartbeat_ack_count;
-	ULONGLONG gfx_last_ack_tick;
+	volatile LONG gfx_sent_ack_count;
+	volatile LONG gfx_heartbeat_ack_count;
+	ULONGLONG gfx_last_ack_attempt_tick;
 	volatile LONG gfx_hold_ack;
 	volatile LONG direct_suppressed;
 
@@ -356,9 +425,21 @@ static YcnSession g_sessions[YCN_MAX_SESSIONS];
 static CRITICAL_SECTION g_lock;
 static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static int64_t g_next_session_id = 1;
+
+/* Keep diagnostics addressable after a slot is released and reused. Protected by g_lock. */
+typedef struct
+{
+	int session;
+	ycn_rdp_teardown_diagnostics_v1 diagnostics;
+} YcnTeardownSnapshot;
+
+static YcnTeardownSnapshot g_recent_teardowns[64];
+static unsigned g_next_teardown;
 static volatile LONG g_total_created = 0;
 static volatile LONG g_total_released = 0;
-static char g_global_error[YCN_ERRBUF_LEN]; /* session 未找到时的兜底 */
+/* 同步建连失败后，调用方在同一线程用 session=0 取回原因。并行通道不能覆盖彼此的错误。 */
+static __declspec(thread) char g_call_error[YCN_ERRBUF_LEN];
+static __declspec(thread) ycn_rdp_connect_diagnostics_v1 g_connect_diagnostics;
 static uint64_t g_qpc_freq = 0;
 static volatile LONG g_global_decode_paused = 0;
 
@@ -449,38 +530,161 @@ static BOOL ycn_perf_hook_transport(YcnSession* s, rdpContext* context)
 	return FALSE;
 }
 
-static void ycn_perf_send_ack(YcnSession* s, RdpgfxClientContext* ctx,
-                             pcRdpgfxFrameAcknowledge send_ack,
-                             const RDPGFX_FRAME_ACKNOWLEDGE_PDU* ack)
+/* A changed error ends the previous interval. A successful attempt recovers it. */
+static unsigned collect_send_reports(YcnSendFailure* failure, unsigned kind, BOOL sent,
+                                     UINT32 error, YcnSendReport reports[2])
 {
-	const ULONG64 start = ycn_thread_cycles();
-	(void)send_ack(ctx, ack);
-	InterlockedAdd64(&s->perf_ack_cycles, ycn_thread_cycle_delta(start));
-	InterlockedIncrement64(&s->perf_ack_calls);
+	unsigned count = 0;
+	if (failure->count != 0 && (sent || failure->error != error))
+	{
+		const YcnSendReport report = { kind, sent ? 1u : 2u, *failure };
+		reports[count++] = report;
+		failure->count = 0;
+	}
+	if (!sent)
+	{
+		if (failure->count == 0)
+		{
+			failure->error = error;
+			failure->count = 1;
+			const YcnSendReport report = { kind, 0, *failure };
+			reports[count++] = report;
+		}
+		else if (failure->count < INT_MAX)
+			failure->count++;
+	}
+	return count;
 }
 
-static void set_global_error(const char* fmt, ...)
+static void defer_send_reports_locked(YcnSession* s, const YcnSendReport* reports, unsigned count)
 {
-	va_list ap;
+	YcnDeferredSendReports* pending = &s->deferred_send_reports;
+	for (unsigned i = 0; i < count; i++)
+	{
+		if (pending->count < ARRAYSIZE(pending->rows))
+			pending->rows[pending->count++] = reports[i];
+		else if (pending->dropped < INT_MAX)
+			pending->dropped++;
+	}
+}
+
+/* Does not change queue acceptance: the event loop can still drain work after a failed signal. */
+static void wake_graphics_locked(YcnSession* s, unsigned kind)
+{
+	if (!s->input_event)
+		return;
+	const BOOL sent = SetEvent(s->input_event);
+	const DWORD error = sent ? ERROR_SUCCESS : GetLastError();
+	if (!s->cb.on_error)
+		return;
+	YcnSendReport reports[2];
+	const unsigned count = collect_send_reports(&s->deferred_send_failures[kind - YCN_SEND_FRAME_ACK],
+	                                            kind, sent, error, reports);
+	defer_send_reports_locked(s, reports, count);
+}
+
+static void ycn_perf_send_ack(YcnSession* s, RdpgfxClientContext* ctx,
+                             pcRdpgfxFrameAcknowledge send_ack,
+                             const RDPGFX_FRAME_ACKNOWLEDGE_PDU* ack, unsigned kind)
+{
+	UINT rc = ERROR_PROC_NOT_FOUND;
+	if (ctx && send_ack)
+	{
+		const ULONG64 start = ycn_thread_cycles();
+		rc = send_ack(ctx, ack);
+		InterlockedAdd64(&s->perf_ack_cycles, ycn_thread_cycle_delta(start));
+		InterlockedIncrement64(&s->perf_ack_calls);
+	}
+	const unsigned index = kind - YCN_SEND_FRAME_ACK;
+	const LONG bit = 1L << index;
+	const BOOL sent = rc == CHANNEL_RC_OK;
+	if (sent)
+	{
+		InterlockedIncrement(&s->gfx_sent_ack_count);
+		if (kind == YCN_SEND_HEARTBEAT_FRAME_ACK)
+			InterlockedIncrement(&s->gfx_heartbeat_ack_count);
+		if ((InterlockedCompareExchange(&s->failed_ack_kinds, 0, 0) & bit) == 0)
+			return;
+	}
+
+	YcnSendReport reports[2];
 	EnterCriticalSection(&g_lock);
-	va_start(ap, fmt);
-	_vsnprintf_s(g_global_error, sizeof(g_global_error), _TRUNCATE, fmt, ap);
-	va_end(ap);
+	const unsigned count = collect_send_reports(&s->deferred_send_failures[index], kind, sent, rc, reports);
+	if (sent)
+		InterlockedAnd(&s->failed_ack_kinds, ~bit);
+	else
+		InterlockedOr(&s->failed_ack_kinds, bit);
+	const BOOL can_report = s->cb.on_error != NULL;
+	const int session = s->id;
+	if (can_report)
+		defer_send_reports_locked(s, reports, count);
 	LeaveCriticalSection(&g_lock);
+
+	/* An in-flight GFX callback can finish after the terminal callback has detached the journal. */
+	if (!can_report)
+	{
+		for (unsigned i = 0; i < count; i++)
+			WLog_WARN(TAG, "FrameAcknowledge session=%d kind=%u phase=%u rc=0x%08X count=%u",
+			          session, reports[i].kind, reports[i].phase,
+			          (unsigned)reports[i].failure.error, (unsigned)reports[i].failure.count);
+	}
+}
+
+static void reset_connect_error(void)
+{
+	g_call_error[0] = '\0';
+	memset(&g_connect_diagnostics, 0, sizeof(g_connect_diagnostics));
+}
+
+static void set_connect_failure(ycn_rdp_connect_stage stage, uint32_t code, const char* fmt, ...)
+{
+	g_connect_diagnostics.stage = stage;
+	g_connect_diagnostics.code = code;
+	va_list ap;
+	va_start(ap, fmt);
+	_vsnprintf_s(g_call_error, sizeof(g_call_error), _TRUNCATE, fmt, ap);
+	va_end(ap);
 }
 
 /* OpenSSL legacy provider（md4 → NTLM/NLA）需要 OPENSSL_MODULES 指向本 DLL 目录。
  * 必须 _wputenv_s：SetEnvironmentVariableW 不更新 UCRT _environ，OpenSSL getenv 读不到 */
-static void setup_openssl_modules(void)
+static BOOL setup_openssl_modules(void)
 {
-	wchar_t path[MAX_PATH];
-	wchar_t* slash;
-	GetModuleFileNameW((HMODULE)&__ImageBase, path, MAX_PATH);
-	slash = wcsrchr(path, L'\\');
-	if (slash)
+	wchar_t path[32768];
+	const DWORD length = GetModuleFileNameW((HMODULE)&__ImageBase, path, (DWORD)ARRAYSIZE(path));
+	if (length == 0 || length >= ARRAYSIZE(path))
+	{
+		const DWORD error = length == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+		set_connect_failure(YCN_CONNECT_STAGE_OPENSSL_MODULE_PATH, error,
+		                    "GetModuleFileNameW(OpenSSL modules) failed (win32=0x%08lX)", error);
+		return FALSE;
+	}
+	wchar_t* slash = wcsrchr(path, L'\\');
+	if (!slash)
+	{
+		set_connect_failure(YCN_CONNECT_STAGE_OPENSSL_MODULE_PATH, ERROR_BAD_PATHNAME, "OpenSSL module directory unavailable");
+		return FALSE;
+	}
+	/* A module in a drive root needs the trailing slash to stay absolute. */
+	if (slash > path && slash[-1] == L':')
+		slash[1] = L'\0';
+	else
 		*slash = L'\0';
-	_wputenv_s(L"OPENSSL_MODULES", path);
-	SetEnvironmentVariableW(L"OPENSSL_MODULES", path);
+	const errno_t crt_error = _wputenv_s(L"OPENSSL_MODULES", path);
+	if (crt_error != 0)
+	{
+		set_connect_failure(YCN_CONNECT_STAGE_OPENSSL_CRT_ENVIRONMENT, (uint32_t)crt_error,
+		                    "_wputenv_s(OPENSSL_MODULES) failed (errno=%d)", crt_error);
+		return FALSE;
+	}
+	if (!SetEnvironmentVariableW(L"OPENSSL_MODULES", path))
+	{
+		const DWORD error = GetLastError();
+		set_connect_failure(YCN_CONNECT_STAGE_OPENSSL_WIN32_ENVIRONMENT, error,
+		                    "SetEnvironmentVariableW(OPENSSL_MODULES) failed (win32=0x%08lX)", error);
+		return FALSE;
+	}
+	return TRUE;
 }
 
 static BOOL CALLBACK init_once_cb(PINIT_ONCE once, PVOID param, PVOID* context)
@@ -495,20 +699,31 @@ static BOOL CALLBACK init_once_cb(PINIT_ONCE once, PVOID param, PVOID* context)
 		if (QueryPerformanceFrequency(&freq))
 			g_qpc_freq = (uint64_t)freq.QuadPart;
 	}
-	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+	const int wsa_error = WSAStartup(MAKEWORD(2, 2), &wsa);
+	if (wsa_error != 0)
 	{
-		set_global_error("WSAStartup 失败");
+		set_connect_failure(YCN_CONNECT_STAGE_WINSOCK, (uint32_t)wsa_error, "WSAStartup failed (winsock=%d)", wsa_error);
+		return FALSE;
 	}
 	/* 内建静态通道提供器：不注册则 rdpdr/rdpsnd 被当外部 DLL 找而失败 */
-	freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
-	setup_openssl_modules();
-	return 0;
+	const int provider = freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
+	if (provider != 0)
+		set_connect_failure(YCN_CONNECT_STAGE_ADDIN_PROVIDER, (uint32_t)provider, "FreeRDP add-in provider registration failed (%d)", provider);
+	else if (setup_openssl_modules())
+		return TRUE;
+	if (WSACleanup() == SOCKET_ERROR)
+		g_connect_diagnostics.winsock_cleanup_error = (uint32_t)WSAGetLastError();
+	return FALSE;
 }
 
 static BOOL process_init(void)
 {
-	InitOnceExecuteOnce(&g_init_once, init_once_cb, NULL, NULL);
-	return TRUE;
+	if (InitOnceExecuteOnce(&g_init_once, init_once_cb, NULL, NULL))
+		return TRUE;
+	const DWORD error = GetLastError();
+	if (g_connect_diagnostics.stage == YCN_CONNECT_STAGE_NONE)
+		set_connect_failure(YCN_CONNECT_STAGE_INIT_ONCE, error, "InitOnceExecuteOnce failed (win32=0x%08lX)", error);
+	return FALSE;
 }
 
 /* ---- GFX/AVC 设置决策（纯函数，PreConnect / LoadChannels / 自检共用） ----
@@ -617,24 +832,38 @@ static BOOL ycn_avc420_only_requested(void)
 	return v ? TRUE : FALSE;
 }
 
-static void ycn_apply_gfx_config(rdpSettings* settings, const YcnGfxConfig* cfg)
+typedef struct
 {
-	BOOL avc444;
-	if (!settings || !cfg)
-		return;
-	avc444 = (cfg->avc444 && !ycn_avc420_only_requested()) ? TRUE : FALSE;
-	freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline,
-	                          cfg->support_graphics_pipeline ? TRUE : FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, TRUE);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxThinClient, cfg->thin_client);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxSmallCache, cfg->small_cache);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxH264, cfg->h264);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, avc444);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2,
-	                          (cfg->avc444v2 && avc444) ? TRUE : FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxProgressiveV2, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_GfxPlanar, TRUE);
+	FreeRDP_Settings_Keys_Bool key;
+	BOOL value;
+} YcnBoolSetting;
+
+static uint32_t apply_bool_settings(rdpSettings* settings, const YcnBoolSetting* changes, size_t count)
+{
+	for (size_t i = 0; i < count; i++)
+	{
+		if (!freerdp_settings_set_bool(settings, changes[i].key, changes[i].value))
+			return (uint32_t)changes[i].key;
+	}
+	return 0;
+}
+
+static uint32_t ycn_apply_gfx_config(rdpSettings* settings, const YcnGfxConfig* cfg)
+{
+	const BOOL avc444 = cfg->avc444 && !ycn_avc420_only_requested();
+	const YcnBoolSetting changes[] = {
+		{ FreeRDP_SupportGraphicsPipeline, cfg->support_graphics_pipeline ? TRUE : FALSE },
+		{ FreeRDP_SupportDynamicChannels, TRUE },
+		{ FreeRDP_GfxThinClient, cfg->thin_client },
+		{ FreeRDP_GfxSmallCache, cfg->small_cache },
+		{ FreeRDP_GfxH264, cfg->h264 },
+		{ FreeRDP_GfxAVC444, avc444 },
+		{ FreeRDP_GfxAVC444v2, cfg->avc444v2 && avc444 },
+		{ FreeRDP_GfxProgressive, FALSE },
+		{ FreeRDP_GfxProgressiveV2, FALSE },
+		{ FreeRDP_GfxPlanar, TRUE },
+	};
+	return apply_bool_settings(settings, changes, ARRAYSIZE(changes));
 }
 
 typedef struct
@@ -642,7 +871,7 @@ typedef struct
 	uint32_t size;
 	uint32_t version;
 	uint32_t policy;
-	uint32_t capabilities;
+	ycn_rdp_decode_probe_diagnostics_v1 diagnostic;
 	uint32_t hardwareRequested;
 	uint32_t hardwareInitialized;
 	uint32_t activeBackend;
@@ -677,6 +906,14 @@ typedef struct
 static INIT_ONCE g_decode_probe_once = INIT_ONCE_STATIC_INIT;
 static YcnFreeRdpDecodeProbe g_decode_probe;
 
+static FARPROC lookup_decode_export(HMODULE module, const char* name, uint32_t* error)
+{
+	const FARPROC proc = GetProcAddress(module, name);
+	if (!proc)
+		*error = GetLastError();
+	return proc;
+}
+
 static BOOL CALLBACK init_decode_probe(PINIT_ONCE once, PVOID param, PVOID* context)
 {
 	HMODULE module;
@@ -685,31 +922,47 @@ static BOOL CALLBACK init_decode_probe(PINIT_ONCE once, PVOID param, PVOID* cont
 	(void)context;
 
 	module = GetModuleHandleW(L"freerdp3.dll");
+	ycn_rdp_decode_probe_diagnostics_v1* diagnostic = &g_decode_probe.diagnostic;
 	if (!module)
-		return TRUE;
-	g_decode_probe.getApiVersion =
-	    (YcnFn_U32Void)GetProcAddress(module, "ycn_h264_decode_api_version");
-	g_decode_probe.getCapabilities =
-	    (YcnFn_U32Void)GetProcAddress(module, "ycn_h264_decode_capabilities");
-	g_decode_probe.setThreadPolicy = (YcnFn_SetThreadPolicy)GetProcAddress(
-	    module, "ycn_gdi_set_thread_h264_decode_policy");
-	g_decode_probe.getGdiDiag =
-	    (YcnFn_GetGdiDiag)GetProcAddress(module, "ycn_gdi_get_h264_diagnostics");
-	if (g_decode_probe.getApiVersion && g_decode_probe.getCapabilities &&
-	    g_decode_probe.setThreadPolicy && g_decode_probe.getGdiDiag &&
-	    g_decode_probe.getApiVersion() == 1)
 	{
-		g_decode_probe.capabilities = g_decode_probe.getCapabilities();
-		g_decode_probe.ready =
-		    ((g_decode_probe.capabilities & 3u) == 3u) ? TRUE : FALSE;
+		diagnostic->module_error = GetLastError();
+		return TRUE;
+	}
+	g_decode_probe.getApiVersion =
+	    (YcnFn_U32Void)lookup_decode_export(module, "ycn_h264_decode_api_version", &diagnostic->version_export_error);
+	g_decode_probe.getCapabilities =
+	    (YcnFn_U32Void)lookup_decode_export(module, "ycn_h264_decode_capabilities", &diagnostic->capabilities_export_error);
+	g_decode_probe.setThreadPolicy = (YcnFn_SetThreadPolicy)lookup_decode_export(
+	    module, "ycn_gdi_set_thread_h264_decode_policy", &diagnostic->policy_export_error);
+	g_decode_probe.getGdiDiag = (YcnFn_GetGdiDiag)lookup_decode_export(
+	    module, "ycn_gdi_get_h264_diagnostics", &diagnostic->diagnostics_export_error);
+	if (g_decode_probe.getApiVersion && g_decode_probe.getCapabilities &&
+	    g_decode_probe.setThreadPolicy && g_decode_probe.getGdiDiag)
+	{
+		diagnostic->upstream_version = g_decode_probe.getApiVersion();
+		if (diagnostic->upstream_version == 1)
+		{
+			diagnostic->upstream_capabilities = g_decode_probe.getCapabilities();
+			const uint32_t required = YCN_DECODE_CAP_AVC | YCN_DECODE_CAP_DIAGNOSTICS;
+			g_decode_probe.ready = (diagnostic->upstream_capabilities & required) == required;
+		}
 	}
 	return TRUE;
 }
 
+static const YcnFreeRdpDecodeProbe* decode_probe_with_error(DWORD* error)
+{
+	static const YcnFreeRdpDecodeProbe unavailable = { 0 };
+	if (InitOnceExecuteOnce(&g_decode_probe_once, init_decode_probe, NULL, NULL))
+		return &g_decode_probe;
+	if (error)
+		*error = GetLastError();
+	return &unavailable;
+}
+
 static const YcnFreeRdpDecodeProbe* decode_probe(void)
 {
-	InitOnceExecuteOnce(&g_decode_probe_once, init_decode_probe, NULL, NULL);
-	return &g_decode_probe;
+	return decode_probe_with_error(NULL);
 }
 
 static YcnSession* find_session(int id)
@@ -736,15 +989,12 @@ static void ycn_dirty_force_full_locked(YcnSession* s)
 }
 
 /* Connect setup failures happen before the event thread owns the FreeRDP objects. */
-static void ycn_abandon_connect(YcnSession* s, freerdp* instance, HANDLE stop_event,
-                                HANDLE thread)
+static void ycn_abandon_connect(YcnSession* s, freerdp* instance)
 {
-	if (thread)
-		CloseHandle(thread);
-	if (stop_event)
-		CloseHandle(stop_event);
-	if (s->input_event)
-		CloseHandle(s->input_event);
+	if (s->stop_event && !CloseHandle(s->stop_event))
+		g_connect_diagnostics.close_stop_error = GetLastError();
+	if (s->input_event && !CloseHandle(s->input_event))
+		g_connect_diagnostics.close_input_error = GetLastError();
 	if (instance)
 	{
 		if (instance->context)
@@ -1111,8 +1361,44 @@ static BOOL ycn_desktop_resize(rdpContext* context)
 /* GFX 动态通道连上：把 RdpgfxClientContext 接到 GDI 图形管线（M6）。
  * 之后 GFX 解码帧经 gdi_OutputUpdate 自动 blit 进 primary_buffer 并触发
  * begin/end_paint —— ycn_end_paint 钩子照常收帧，且 EndFrame 语义保证整帧。 */
-/* 诊断落盘（定义在下面，这里先声明，回调要用） */
-static void ycn_debug_dump_gfx(const YcnSession* s, const char* tag);
+static void report_event_loop_failure(YcnSession* s, unsigned kind, UINT32 code);
+
+static YcnSession* find_callback_session(const freerdp* instance)
+{
+	if (!instance)
+		return NULL;
+	YcnSession* s = NULL;
+	EnterCriticalSection(&g_lock);
+	for (int i = 0; i < YCN_MAX_SESSIONS; i++)
+	{
+		if (g_sessions[i].used && g_sessions[i].instance == instance)
+		{
+			s = &g_sessions[i];
+			break;
+		}
+	}
+	LeaveCriticalSection(&g_lock);
+	return s;
+}
+
+/* FreeRDP calls these setup and authentication callbacks on the event thread. */
+static BOOL fail_callback_setup(YcnSession* s, unsigned kind, UINT32 code, const char* step)
+{
+	if (s)
+	{
+		set_session_error(s, "%s failed (code=0x%08X)", step, (unsigned)code);
+		report_event_loop_failure(s, kind, code);
+	}
+	else
+		WLog_ERR(TAG, "connect callback %s has no session (code=0x%08X)", step, (unsigned)code);
+	return FALSE;
+}
+
+static BOOL fail_callback_setting(YcnSession* s, unsigned kind, uint32_t key)
+{
+	const char* name = freerdp_settings_get_name_for_key((SSIZE_T)key);
+	return fail_callback_setup(s, kind, key, name ? name : "FreeRDP setting");
+}
 
 /* ---- 诊断：GFX 帧到底用的哪个编解码器 ----
  * codecId：0=UNCOMPRESSED 1=AV1 8=CLEARCODEC 9=CAPROGRESSIVE 10=PLANAR
@@ -1245,8 +1531,7 @@ static void ycn_queue_refresh(YcnSession* s, int flags)
 	{
 		s->pending_refresh |= flags;
 		ycn_dirty_force_full_locked(s);
-		if (s->input_event)
-			SetEvent(s->input_event);
+		wake_graphics_locked(s, YCN_SEND_WAKE_REFRESH);
 	}
 	LeaveCriticalSection(&g_lock);
 }
@@ -1373,8 +1658,8 @@ static void ycn_set_fatal_detail(YcnSession* s, const char* msg)
 	EnterCriticalSection(&g_lock);
 	if (s->used && s->fatal_detail[0] == '\0')
 		strncpy_s(s->fatal_detail, sizeof(s->fatal_detail), msg, _TRUNCATE);
-	if (s->used && s->input_event)
-		SetEvent(s->input_event);
+	if (s->used)
+		wake_graphics_locked(s, YCN_SEND_WAKE_FAULT);
 	LeaveCriticalSection(&g_lock);
 	set_session_error(s, "%s", msg);
 }
@@ -1475,9 +1760,12 @@ static BOOL ycn_avc444_publish(YcnSession* s, RdpgfxClientContext* ctx)
 	if (!s->avc444_pending)
 		return TRUE;
 	s->avc444_pending = FALSE;
-	if (!ycn_avc444_gpu_publish(s->avc444_gpu))
+	if (!s->avc444_gpu || !ycn_avc444_gpu_publish(s->avc444_gpu))
 	{
-		ycn_avc444_fail(s, "GPU publish failed or presenter disabled");
+		char error[YCN_ERRBUF_LEN] = { 0 };
+		if (s->avc444_gpu)
+			ycn_avc444_gpu_update_error(s->avc444_gpu, error, sizeof(error));
+		ycn_avc444_fail(s, error[0] ? error : "GPU publish failed or presenter disabled");
 		return FALSE;
 	}
 	EnterCriticalSection(&g_lock);
@@ -1703,8 +1991,7 @@ static UINT ycn_gfx_surface_command(RdpgfxClientContext* ctx, const RDPGFX_SURFA
 			            s->decode_error_phase[0] ? s->decode_error_phase : "unknown",
 			            (unsigned)rc);
 		}
-		if (s->input_event)
-			SetEvent(s->input_event);
+		wake_graphics_locked(s, YCN_SEND_WAKE_FAULT);
 	}
 	LeaveCriticalSection(&g_lock);
 	return rc;
@@ -1963,16 +2250,11 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 			s->gfx_held_q_len++;
 		}
 		else
-		{
-			s->gfx_sent_ack_count++;
-			s->gfx_last_ack_tick = GetTickCount64();
-		}
+			s->gfx_last_ack_attempt_tick = GetTickCount64();
 		LeaveCriticalSection(&g_lock);
 
-		if (!hold && send_ack)
-		{
-			ycn_perf_send_ack(s, ctx, send_ack, &ack);
-		}
+		if (!hold)
+			ycn_perf_send_ack(s, ctx, send_ack, &ack, YCN_SEND_FRAME_ACK);
 	}
 	return rc;
 }
@@ -3159,6 +3441,22 @@ static void ycn_rdpsnd_attach(YcnSession* s, const ChannelConnectedEventArgs* e)
 	(void)ycn_rdpsnd_hook(s);
 }
 
+static void report_gfx_setup_failure(YcnSession* s, const rdpContext* context, unsigned kind, UINT32 code)
+{
+	const YcnSendReport report = { kind, 0, { code, 1 } };
+	EnterCriticalSection(&g_lock);
+	const int session = s->id;
+	const BOOL queued = s->used && s->instance && s->instance->context == context && s->cb.on_error;
+	if (queued)
+		defer_send_reports_locked(s, &report, 1);
+	LeaveCriticalSection(&g_lock);
+
+	char tag[YCN_BC_LEN];
+	_snprintf_s(tag, sizeof(tag), _TRUNCATE, "gfx setup session=%d kind=%u rc=0x%08X", session, kind, (unsigned)code);
+	ycn_bc(tag);
+	WLog_WARN(TAG, "%s", tag);
+}
+
 static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs* e)
 {
 	/* ⚠️ 第一个参数是 **rdpContext***，不是 freerdp*！
@@ -3206,83 +3504,82 @@ static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs*
 	}
 	LeaveCriticalSection(&g_lock);
 
-	if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0 && context->gdi && s && s->use_gfx)
+	if (s && s->use_gfx && strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
 	{
+		if (!context->gdi)
+		{
+			report_gfx_setup_failure(s, context, YCN_SETUP_GFX_WITHOUT_GDI, 0);
+			return;
+		}
 		RdpgfxClientContext* gfx = (RdpgfxClientContext*)e->pInterface;
 		const YcnFreeRdpDecodeProbe* probe = decode_probe();
-		BOOL ok = FALSE;
-		uint32_t policy = YCN_DECODE_POLICY_LEGACY;
-
-		if (s)
-			policy = s->decode_effective_policy;
 		if (probe->setThreadPolicy)
-			probe->setThreadPolicy(policy);
-
-		if (gfx)
-			ok = gdi_graphics_pipeline_init(context->gdi, gfx);
-		WLog_INFO(TAG, "gfx pipeline: attached to GDI (full-frame mode)");
-		if (s)
+			probe->setThreadPolicy(s->decode_effective_policy);
+		const BOOL ok = gfx && gdi_graphics_pipeline_init(context->gdi, gfx);
+		EnterCriticalSection(&g_lock);
+		s->gfx_init_rc = ok ? 1 : 2;
+		s->gfx_codecs_null = (gfx && gfx->codecs) ? 0 : 1;
+		s->gfx_progressive_null = (gfx && gfx->codecs && gfx->codecs->progressive) ? 0 : 1;
+		InterlockedExchange(&s->gfx_state, ok ? 2 : 4);
+		if (!ok)
 		{
-			s->gfx_init_rc = ok ? 1 : 2;
-			s->gfx_codecs_null = (gfx && gfx->codecs) ? 0 : 1;
-			s->gfx_progressive_null = (gfx && gfx->codecs && gfx->codecs->progressive) ? 0 : 1;
-			InterlockedExchange(&s->gfx_state, ok ? 2 : 4);
-			ycn_debug_dump_gfx(s, ok ? "attach-ok" : "attach-fail"); /* 崩溃前落盘 */
-
-			if (!ok)
-			{
-				EnterCriticalSection(&g_lock);
-				ycn_dirty_force_full_locked(s);
-				LeaveCriticalSection(&g_lock);
-			}
-			if (ok)
-			{
-				/* 原回调按会话保存，避免多会话互相覆盖函数指针。 */
-				EnterCriticalSection(&g_lock);
-				s->orig_gfx_surface = gfx->SurfaceCommand;
-				s->orig_gfx_reset = gfx->ResetGraphics;
-				s->orig_gfx_start = gfx->StartFrame;
-				s->orig_gfx_end = gfx->EndFrame;
-				if ((s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT) && !s->avc444_gpu)
-					s->avc444_gpu = ycn_avc444_gpu_new();
-				s->gfx = gfx;
-				s->orig_gfx_caps_confirm = gfx->CapsConfirm;
-				s->orig_gfx_caps_advertise = gfx->CapsAdvertise;
-				if (s->use_gfx == 2)
-				{
-					s->orig_gfx_on_open = gfx->OnOpen;
-					s->orig_gfx_frame_ack = gfx->FrameAcknowledge;
-				}
-				LeaveCriticalSection(&g_lock);
-
-				gfx->SurfaceCommand = ycn_gfx_surface_command;
-				gfx->ResetGraphics = ycn_gfx_reset_graphics;
-				gfx->StartFrame = ycn_gfx_start_frame;
-				gfx->EndFrame = ycn_gfx_end_frame;
-				if (s->use_gfx == 2)
-				{
-					gfx->OnOpen = ycn_gfx_on_open;
-				}
-				if (s->avc444_gpu)
-				{
-#define YCN_AVC444_HOOK(member, original, hook) s->original = gfx->member; gfx->member = hook
-					YCN_AVC444_HOOK(OnClose, orig_gfx_close, ycn_gfx_close);
-					YCN_AVC444_HOOK(CreateSurface, orig_gfx_create_surface, ycn_gfx_create_surface);
-					YCN_AVC444_HOOK(DeleteSurface, orig_gfx_delete_surface, ycn_gfx_delete_surface);
-					YCN_AVC444_HOOK(SolidFill, orig_gfx_solid_fill, ycn_gfx_solid_fill);
-					YCN_AVC444_HOOK(SurfaceToSurface, orig_gfx_surface_to_surface, ycn_gfx_surface_to_surface);
-					YCN_AVC444_HOOK(SurfaceToCache, orig_gfx_surface_to_cache, ycn_gfx_surface_to_cache);
-					YCN_AVC444_HOOK(CacheToSurface, orig_gfx_cache_to_surface, ycn_gfx_cache_to_surface);
-					YCN_AVC444_HOOK(MapSurfaceToOutput, orig_gfx_map_output, ycn_gfx_map_output);
-					YCN_AVC444_HOOK(MapSurfaceToScaledOutput, orig_gfx_map_scaled_output, ycn_gfx_map_scaled_output);
-					YCN_AVC444_HOOK(MapSurfaceToWindow, orig_gfx_map_window, ycn_gfx_map_window);
-					YCN_AVC444_HOOK(MapSurfaceToScaledWindow, orig_gfx_map_scaled_window, ycn_gfx_map_scaled_window);
-#undef YCN_AVC444_HOOK
-				}
-				gfx->CapsConfirm = ycn_gfx_caps_confirm;
-				gfx->CapsAdvertise = ycn_gfx_caps_advertise;
-			}
+			ycn_dirty_force_full_locked(s);
+			LeaveCriticalSection(&g_lock);
+			const unsigned stage = gfx ? YCN_SETUP_GFX_PIPELINE : YCN_SETUP_GFX_INTERFACE;
+			report_gfx_setup_failure(s, context, stage, 0);
+			return;
 		}
+
+		/* 原回调按会话保存，避免多会话互相覆盖函数指针。 */
+		s->orig_gfx_surface = gfx->SurfaceCommand;
+		s->orig_gfx_reset = gfx->ResetGraphics;
+		s->orig_gfx_start = gfx->StartFrame;
+		s->orig_gfx_end = gfx->EndFrame;
+		BOOL allocation_failed = FALSE;
+		if ((s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT) && !s->avc444_gpu)
+		{
+			s->avc444_gpu = ycn_avc444_gpu_new();
+			allocation_failed = !s->avc444_gpu;
+			if (allocation_failed)
+				strncpy_s(s->avc444_direct_fallback, sizeof(s->avc444_direct_fallback), "allocation-failed", _TRUNCATE);
+		}
+		s->gfx = gfx;
+		s->orig_gfx_caps_confirm = gfx->CapsConfirm;
+		s->orig_gfx_caps_advertise = gfx->CapsAdvertise;
+		if (s->use_gfx == 2)
+		{
+			s->orig_gfx_on_open = gfx->OnOpen;
+			s->orig_gfx_frame_ack = gfx->FrameAcknowledge;
+		}
+		LeaveCriticalSection(&g_lock);
+		if (allocation_failed)
+			report_gfx_setup_failure(s, context, YCN_SETUP_AVC444_GPU, ERROR_OUTOFMEMORY);
+		WLog_INFO(TAG, "gfx pipeline: attached to GDI (full-frame mode)");
+
+		gfx->SurfaceCommand = ycn_gfx_surface_command;
+		gfx->ResetGraphics = ycn_gfx_reset_graphics;
+		gfx->StartFrame = ycn_gfx_start_frame;
+		gfx->EndFrame = ycn_gfx_end_frame;
+		if (s->use_gfx == 2)
+			gfx->OnOpen = ycn_gfx_on_open;
+		if (s->avc444_gpu)
+		{
+#define YCN_AVC444_HOOK(member, original, hook) s->original = gfx->member; gfx->member = hook
+			YCN_AVC444_HOOK(OnClose, orig_gfx_close, ycn_gfx_close);
+			YCN_AVC444_HOOK(CreateSurface, orig_gfx_create_surface, ycn_gfx_create_surface);
+			YCN_AVC444_HOOK(DeleteSurface, orig_gfx_delete_surface, ycn_gfx_delete_surface);
+			YCN_AVC444_HOOK(SolidFill, orig_gfx_solid_fill, ycn_gfx_solid_fill);
+			YCN_AVC444_HOOK(SurfaceToSurface, orig_gfx_surface_to_surface, ycn_gfx_surface_to_surface);
+			YCN_AVC444_HOOK(SurfaceToCache, orig_gfx_surface_to_cache, ycn_gfx_surface_to_cache);
+			YCN_AVC444_HOOK(CacheToSurface, orig_gfx_cache_to_surface, ycn_gfx_cache_to_surface);
+			YCN_AVC444_HOOK(MapSurfaceToOutput, orig_gfx_map_output, ycn_gfx_map_output);
+			YCN_AVC444_HOOK(MapSurfaceToScaledOutput, orig_gfx_map_scaled_output, ycn_gfx_map_scaled_output);
+			YCN_AVC444_HOOK(MapSurfaceToWindow, orig_gfx_map_window, ycn_gfx_map_window);
+			YCN_AVC444_HOOK(MapSurfaceToScaledWindow, orig_gfx_map_scaled_window, ycn_gfx_map_scaled_window);
+#undef YCN_AVC444_HOOK
+		}
+		gfx->CapsConfirm = ycn_gfx_caps_confirm;
+		gfx->CapsAdvertise = ycn_gfx_caps_advertise;
 	}
 
 	/* rdpsnd 连上后：记下设备插件并装 SetVolume 挂钩。
@@ -3312,39 +3609,12 @@ static void ycn_on_channel_connected(void* ctx, const ChannelConnectedEventArgs*
  * freerdp_client_load_addins 才能自行把 rdpgfx（dynamic）与 drdynvc（static）挂上。 */
 static BOOL ycn_load_channels(freerdp* instance)
 {
-	rdpSettings* settings;
-	YcnSession* s = NULL;
-	int i;
-	BOOL wantAudio;
-	BOOL useGfx = FALSE;
-	uint32_t decodePolicy = YCN_DECODE_POLICY_LEGACY;
+	YcnSession* s = find_callback_session(instance);
+	if (!s || !instance->context || !instance->context->channels || !instance->context->settings)
+		return fail_callback_setup(s, YCN_SETUP_LOAD_CHANNELS_CONTEXT, 0, "LoadChannels context");
+	rdpSettings* settings = instance->context->settings;
+	const uint32_t decodePolicy = s->decode_effective_policy;
 	YcnGfxConfig gfxCfg;
-
-	if (!instance || !instance->context || !instance->context->channels)
-	{
-		return FALSE;
-	}
-	settings = instance->context->settings;
-	if (!settings)
-	{
-		return FALSE;
-	}
-
-	/* 取本会话的音频开关（用户配置的 rdp.audio_enabled） */
-	EnterCriticalSection(&g_lock);
-	for (i = 0; i < YCN_MAX_SESSIONS; i++)
-	{
-		if (g_sessions[i].used && g_sessions[i].instance &&
-		    g_sessions[i].instance->context == instance->context)
-		{
-			s = &g_sessions[i];
-			break;
-		}
-	}
-	wantAudio = (s && s->enable_audio) ? TRUE : FALSE;
-	useGfx = (s && s->use_gfx) ? TRUE : FALSE;
-	decodePolicy = s ? s->decode_effective_policy : YCN_DECODE_POLICY_LEGACY;
-	LeaveCriticalSection(&g_lock);
 
 	/* 放行 GFX 需要的两条通道：
 	 *   rdpgfx  —— load_addins 的 step 1 按 SupportGraphicsPipeline 自行挂为动态通道
@@ -3354,201 +3624,112 @@ static BOOL ycn_load_channels(freerdp* instance)
 	 * DeviceRedirection 拉回 TRUE 并加载 rdpdr（rdpsnd 硬依赖它）—— 这是 FreeRDP 的既定
 	 * 行为，不是我们能绕过的。早期版本为避免 rdpdr 干扰画面把音频一起关了（那时候 GFX
 	 * 还没通、现象分不清），GFX 修好后重新放开，靠自检确认帧率是否仍稳。 */
-	freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, wantAudio);
-	freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_DeviceRedirection, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, FALSE);
+	const YcnBoolSetting channel_settings[] = {
+		{ FreeRDP_AudioPlayback, s->enable_audio ? TRUE : FALSE },
+		{ FreeRDP_AudioCapture, FALSE },
+		{ FreeRDP_DeviceRedirection, FALSE },
+		{ FreeRDP_RedirectClipboard, FALSE },
+		{ FreeRDP_SupportDisplayControl, FALSE },
+		{ FreeRDP_UseMultimon, FALSE },
+	};
+	uint32_t failed = apply_bool_settings(settings, channel_settings, ARRAYSIZE(channel_settings));
+	if (failed != 0)
+		return fail_callback_setting(s, YCN_SETUP_LOAD_CHANNELS_SETTING, failed);
 	/* PreConnect 与 LoadChannels 必须用同一个纯函数，禁止这里再无条件写 TRUE：
 	 * gfx_enabled=false 是要能当 A/B 对照真实关闭 GFX 的。 */
-	ycn_calc_gfx_config(useGfx, decodePolicy,
+	ycn_calc_gfx_config(s->use_gfx ? 1u : 0u, decodePolicy,
 	                    decodePolicy == YCN_DECODE_POLICY_LEGACY ? 1u : 0u, &gfxCfg);
-	ycn_apply_gfx_config(settings, &gfxCfg);
-	if (s)
-	{
-		/* 记录生产 setter 落到真实 settings 的 actual 值（含进程级 AVC420-only 回滚）。 */
-		s->gfx_cfg_support_pipeline =
-		    freerdp_settings_get_bool(settings, FreeRDP_SupportGraphicsPipeline) ? 1u : 0u;
-		s->gfx_cfg_thin_client = freerdp_settings_get_bool(settings, FreeRDP_GfxThinClient) ? 1u : 0u;
-		s->gfx_cfg_h264 = freerdp_settings_get_bool(settings, FreeRDP_GfxH264) ? 1u : 0u;
-		s->gfx_cfg_avc444 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444) ? 1u : 0u;
-		s->gfx_cfg_progressive = freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive) ? 1u : 0u;
-	}
+	failed = ycn_apply_gfx_config(settings, &gfxCfg);
+	if (failed != 0)
+		return fail_callback_setting(s, YCN_SETUP_LOAD_CHANNELS_SETTING, failed);
+	/* 记录实际值，包含 AVC420-only 的进程级选择。 */
+	s->gfx_cfg_support_pipeline = freerdp_settings_get_bool(settings, FreeRDP_SupportGraphicsPipeline) ? 1u : 0u;
+	s->gfx_cfg_thin_client = freerdp_settings_get_bool(settings, FreeRDP_GfxThinClient) ? 1u : 0u;
+	s->gfx_cfg_h264 = freerdp_settings_get_bool(settings, FreeRDP_GfxH264) ? 1u : 0u;
+	s->gfx_cfg_avc444 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444) ? 1u : 0u;
+	s->gfx_cfg_progressive = freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive) ? 1u : 0u;
 
-	/* 关掉 disp（Microsoft::Windows::RDS::DisplayControl，动态分辨率）：
-	 * 通道分辨率在建连参数中指定，无需动态协商额外通道。 */
-	freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, FALSE);
-
-	return freerdp_client_load_addins(instance->context->channels, settings);
-}
-
-/* ---- 诊断：把 GFX 接入结果**立刻落盘** ----
- * 为什么不用 last_error / 导出接口：GFX 半初始化会直接 AV 把进程打死，
- * C# 那边 5 秒一拍的日志根本来不及写。写文件是同步的，崩溃前一定落盘。
- * 只在异常分支调用，正常路径零 I/O（否则同步磁盘写会拖垮帧率）。 */
-static void ycn_debug_dump_gfx(const YcnSession* s, const char* tag)
-{
-	char path[MAX_PATH] = WINPR_C_ARRAY_INIT;
-	char line[640] = WINPR_C_ARRAY_INIT;
-	FILE* f = NULL;
-
-	if (!s)
-		return;
-	const DWORD n = GetTempPathA(MAX_PATH, path);
-	if (n == 0 || n >= MAX_PATH)
-		return;
-	strcat_s(path, sizeof(path), "ycn_gfx_debug.txt");
-
-	if (fopen_s(&f, path, "a") != 0 || !f)
-		return;
-
-	_snprintf_s(line, sizeof(line), _TRUNCATE,
-	            "[%s] gfx_init=%d codecs_null=%d prog_null=%d gfx_state=%d dvc=%u static_ch=%u dyn_ch=%u "
-	            "load_addins=%d names=[%s]\n",
-	            tag, s->gfx_init_rc, s->gfx_codecs_null, s->gfx_progressive_null, (int)s->gfx_state,
-	            (unsigned)s->dvc_connected,
-	            s->instance && s->instance->context && s->instance->context->settings
-	                ? (unsigned)freerdp_settings_get_uint32(s->instance->context->settings,
-	                                                         FreeRDP_StaticChannelCount)
-	                : 0u,
-	            s->instance && s->instance->context && s->instance->context->settings
-	                ? (unsigned)freerdp_settings_get_uint32(s->instance->context->settings,
-	                                                         FreeRDP_DynamicChannelCount)
-	                : 0u,
-	            s->addins_rc, s->dvc_names);
-	fputs(line, f);
-	fclose(f);
+	if (!freerdp_client_load_addins(instance->context->channels, settings))
+		return fail_callback_setup(s, YCN_SETUP_LOAD_ADDINS, freerdp_get_last_error(instance->context), "freerdp_client_load_addins");
+	return TRUE;
 }
 
 static BOOL ycn_pre_connect(freerdp* instance)
 {
-	YcnSession* s = NULL;
-	int i;
-	uint32_t decode_policy = YCN_DECODE_POLICY_LEGACY;
-	BOOL use_gfx = FALSE;
+	YcnSession* s = find_callback_session(instance);
+	if (!s || !instance->context || !instance->context->settings || !instance->context->pubSub)
+		return fail_callback_setup(s, YCN_SETUP_PRE_CONNECT_CONTEXT, 0, "PreConnect context");
 	YcnGfxConfig gfxCfg;
 	rdpSettings* settings = instance->context->settings;
+	const uint32_t decode_policy = s->decode_effective_policy;
 
-	EnterCriticalSection(&g_lock);
-	for (i = 0; i < YCN_MAX_SESSIONS; i++)
-	{
-		if (g_sessions[i].used && g_sessions[i].instance &&
-		    g_sessions[i].instance->context == instance->context)
-		{
-			s = &g_sessions[i];
-			decode_policy = s->decode_effective_policy;
-			use_gfx = s->use_gfx ? TRUE : FALSE;
-			break;
-		}
-	}
-	LeaveCriticalSection(&g_lock);
-
-	/* 标准 RDP 安全（SecurityLayer=0 服务器）下 AutoDetect PDU 会引发
-	 * RC4 解密流错位（invalid packet signature）——三项全关，M0 实测通过 */
-	freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE);
+	/* 标准 RDP 安全下保留单传输、慢速输入和全新登录，并禁用设备及剪贴板重定向。 */
+	const YcnBoolSetting pre_settings[] = {
+		{ FreeRDP_NetworkAutoDetect, FALSE },
+		{ FreeRDP_SupportMultitransport, FALSE },
+		{ FreeRDP_SupportHeartbeatPdu, FALSE },
+		{ FreeRDP_DeviceRedirection, FALSE },
+		{ FreeRDP_RedirectDrives, FALSE },
+		{ FreeRDP_RedirectPrinters, FALSE },
+		{ FreeRDP_RedirectSmartCards, FALSE },
+		{ FreeRDP_RedirectSerialPorts, FALSE },
+		{ FreeRDP_RedirectClipboard, FALSE },
+		{ FreeRDP_FastPathInput, FALSE },
+		{ FreeRDP_AutoReconnectionEnabled, FALSE },
+	};
+	uint32_t failed = apply_bool_settings(settings, pre_settings, ARRAYSIZE(pre_settings));
+	if (failed != 0)
+		return fail_callback_setting(s, YCN_SETUP_PRE_CONNECT_SETTING, failed);
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, 0))
+		return fail_callback_setting(s, YCN_SETUP_PRE_CONNECT_SETTING, FreeRDP_MultitransportFlags);
 
 	/* GFX/AVC 设置统一由纯函数生成：use_gfx 优先。旧入口（effective=legacy）
 	 * 可继续开 GFX，但不声明 ThinClient/AVC；版本化 auto/software 才声明
 	 * AVC420 + ThinClient。GFX 关闭时只关 GFX/AVC，动态通道/音频保持不变。 */
-	ycn_calc_gfx_config(use_gfx ? 1u : 0u, decode_policy,
+	ycn_calc_gfx_config(s->use_gfx ? 1u : 0u, decode_policy,
 	                    decode_policy == YCN_DECODE_POLICY_LEGACY ? 1u : 0u, &gfxCfg);
-	ycn_apply_gfx_config(settings, &gfxCfg);
-	if (s)
-	{
-		s->gfx_cfg_support_pipeline = gfxCfg.support_graphics_pipeline ? 1u : 0u;
-		s->gfx_cfg_thin_client = gfxCfg.thin_client ? 1u : 0u;
-		s->gfx_cfg_h264 = gfxCfg.h264 ? 1u : 0u;
-		s->gfx_cfg_avc444 = gfxCfg.avc444 ? 1u : 0u;
-		s->gfx_cfg_progressive = gfxCfg.progressive ? 1u : 0u;
-	}
-	freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, 0);
-	freerdp_settings_set_bool(settings, FreeRDP_SupportHeartbeatPdu, FALSE);
-
-	/* 设备/剪贴板重定向全关：rdpsnd 会自动把 DeviceRedirection 拉回 TRUE，不受影响 */
-	freerdp_settings_set_bool(settings, FreeRDP_DeviceRedirection, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectDrives, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectPrinters, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectSmartCards, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectSerialPorts, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, FALSE);
-
-	/* ---- 动态虚拟通道：GFX 全帧管线的地基 ----
-	 *
-	 * ⚠️ 这里**只开开关**，不要调 freerdp_client_load_addins ——
-	 * 真正的加载必须放在 instance->LoadChannels（见 ycn_load_channels 的注释：
-	 * PreConnect 之后 utils_reload_channels 会重建 channels，在这里加载等于白加载）。
-	 *
-	 * 也不要自己 add_static/dynamic_channel 去加 "drdynvc"/"rdpgfx"：
-	 * load_addins 内部已按 SupportGraphicsPipeline/SupportDynamicChannels 自行处理，
-	 * 手动再加一遍会重名失败，进而让 load_addins 提前 return FALSE。 */
-	freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, TRUE);
+	failed = ycn_apply_gfx_config(settings, &gfxCfg);
+	if (failed != 0)
+		return fail_callback_setting(s, YCN_SETUP_PRE_CONNECT_SETTING, failed);
+	s->gfx_cfg_support_pipeline = gfxCfg.support_graphics_pipeline ? 1u : 0u;
+	s->gfx_cfg_thin_client = gfxCfg.thin_client ? 1u : 0u;
+	s->gfx_cfg_h264 = gfxCfg.h264 ? 1u : 0u;
+	s->gfx_cfg_avc444 = gfxCfg.avc444 ? 1u : 0u;
+	s->gfx_cfg_progressive = gfxCfg.progressive ? 1u : 0u;
 
 	/* 通道连接事件就在 PreConnect 订阅（早于 utils_reload_channels / post_connect）。
 	 * GFX 全靠它把 RdpgfxClientContext 接到 GDI 图形管线。 */
-	if (s)
+	const int subscription = PubSub_SubscribeChannelConnected(instance->context->pubSub, ycn_on_channel_connected);
+	if (subscription < 0)
+		return fail_callback_setup(s, YCN_SETUP_SUBSCRIBE_CHANNELS, (UINT32)subscription, "ChannelConnected subscription");
+	int code = 2;
+	/* A static probe can miss an add-in available through FreeRDP's DLL fallback. */
+	if (gfxCfg.support_graphics_pipeline)
 	{
-		int code = 0;
-		if (PubSub_SubscribeChannelConnected(instance->context->pubSub,
-		                                     ycn_on_channel_connected) >= 0)
-		{
-			code |= 2;
-		}
-		if (gfxCfg.support_graphics_pipeline &&
-		    freerdp_channels_load_static_addin_entry("rdpgfx", NULL, NULL,
-		        YCN_ADDIN_CHANNEL_STATIC | YCN_ADDIN_CHANNEL_ENTRYEX))
-		{
+		if (freerdp_channels_load_static_addin_entry("rdpgfx", NULL, NULL, YCN_ADDIN_CHANNEL_DYNAMIC))
 			code |= 4;
-		}
-		if (freerdp_channels_load_static_addin_entry("drdynvc", NULL, NULL,
-		        YCN_ADDIN_CHANNEL_STATIC | YCN_ADDIN_CHANNEL_ENTRYEX))
-		{
-			code |= 8;
-		}
-		s->addins_rc = code;
+		else
+			report_event_loop_failure(s, YCN_SETUP_PROBE_RDPGFX, ERROR_PROC_NOT_FOUND);
 	}
-
-	/* 强制 slowpath 输入：标准 RDP 安全（SecurityLayer=0 服务器）+ 重连会话场景下，
-	 * fastpath 输入 PDU 在连接后 N 秒发出会被服务器判「协议流错误」并断开
-	 * （服务器事件日志 #97；M1 冒烟多轮复现，slowpath 实测稳定） */
-	freerdp_settings_set_bool(settings, FreeRDP_FastPathInput, FALSE);
-	/* 禁用 auto-reconnect cookie：重连已断开会话时服务器用「断线前保存的加密状态」
-	 * 校验后续 PDU，而客户端是全新加密状态 → 任何输入 PDU 都被判协议流错误断开
-	 * （M1 冒烟：0 延迟注入稳定/N 秒后注入必掉线，服务器日志 #97 实证）。
-	 * 禁掉后重连退化为全新登录（AutoLogon），加密状态两端一致 */
-	freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled, FALSE);
-	/* 这里不再重复设置 GFX/AVC：ycn_apply_gfx_config() 已按 use_gfx 优先级
-	 * 写入；再无条件置 SupportGraphicsPipeline=TRUE 会破坏 gfx_enabled=false 的
-	 * A/B 对照，也会让 LoadChannels 的同一份决策失真。 */
+	if (freerdp_channels_load_static_addin_entry("drdynvc", NULL, NULL,
+	                                            YCN_ADDIN_CHANNEL_STATIC | YCN_ADDIN_CHANNEL_ENTRYEX))
+		code |= 8;
+	else
+		report_event_loop_failure(s, YCN_SETUP_PROBE_DRDYNVC, ERROR_PROC_NOT_FOUND);
+	s->addins_rc = code;
 	return TRUE;
 }
 
 static BOOL ycn_post_connect(freerdp* instance)
 {
-	YcnSession* s = NULL;
-	int i;
+	YcnSession* s = find_callback_session(instance);
+	if (!s || !instance->context || !instance->context->settings || !instance->context->update || !instance->context->channels)
+		return fail_callback_setup(s, YCN_SETUP_POST_CONNECT_CONTEXT, 0, "PostConnect context");
 	rdpSettings* settings = instance->context->settings;
-
-	EnterCriticalSection(&g_lock);
-	for (i = 0; i < YCN_MAX_SESSIONS; i++)
-	{
-		if (g_sessions[i].used && g_sessions[i].instance &&
-		    g_sessions[i].instance->context == instance->context)
-		{
-			s = &g_sessions[i];
-			break;
-		}
-	}
-	LeaveCriticalSection(&g_lock);
-	if (!s)
-		return FALSE;
 
 	/* gdi_init 必须在 PostConnect（依赖握手后核心创建的 rdpCache） */
 	if (!gdi_init(instance, PIXEL_FORMAT_BGRA32))
-	{
-		set_session_error(s, "gdi_init 失败");
-		return FALSE;
-	}
+		return fail_callback_setup(s, YCN_SETUP_GDI_INIT, freerdp_get_last_error(instance->context), "gdi_init");
 
 	/* AVC444 低色度模式：必须在首个 GFX SurfaceCommand 之前锁定到本会话的
 	 * rdpContext 上；模式只影响这一路，且建连后不再改变（改设置需重连）。 */
@@ -3595,60 +3776,135 @@ static BOOL ycn_post_connect(freerdp* instance)
 static BOOL ycn_authenticate_ex(freerdp* instance, char** username, char** password, char** domain,
                                 rdp_auth_reason reason)
 {
-	YcnSession* s = NULL;
-	int i;
-	(void)instance;
 	(void)reason;
+	YcnSession* s = find_callback_session(instance);
+	if (!s || !username || !password || !domain)
+		return fail_callback_setup(s, YCN_SETUP_AUTH_ARGUMENTS, ERROR_INVALID_PARAMETER, "credential callback arguments");
 
-	EnterCriticalSection(&g_lock);
-	for (i = 0; i < YCN_MAX_SESSIONS; i++)
+	char* next_user = _strdup(s->username);
+	char* next_domain = s->domain[0] ? _strdup(s->domain) : NULL;
+	char* next_password = NULL;
+	if (next_user && (!s->domain[0] || next_domain))
+		next_password = _strdup(s->password);
+	if (!next_password)
 	{
-		if (g_sessions[i].used && g_sessions[i].instance &&
-		    g_sessions[i].instance->context == instance->context)
-		{
-			s = &g_sessions[i];
-			break;
-		}
+		free(next_user);
+		free(next_domain);
+		return fail_callback_setup(s, YCN_SETUP_AUTH_ALLOCATE, ERROR_OUTOFMEMORY, "credential allocation");
 	}
-	LeaveCriticalSection(&g_lock);
-	if (!s)
-		return FALSE;
 
-	*username = _strdup(s->username);
-	*password = _strdup(s->password);
-	*domain = s->domain[0] ? _strdup(s->domain) : NULL;
+	free(*username);
+	free(*domain);
+	if (*password)
+		SecureZeroMemory(*password, strlen(*password));
+	free(*password);
+	*username = next_user;
+	*password = next_password;
+	*domain = next_domain;
 	return TRUE;
 }
 
 static int ycn_verify_x509(freerdp* instance, const BYTE* data, size_t length,
                            const char* hostname, UINT16 port, DWORD flags)
 {
-	YcnSession* s = NULL;
-	int i;
-	(void)instance;
 	(void)data;
 	(void)length;
 	(void)hostname;
 	(void)port;
-	(void)flags;
-
-	EnterCriticalSection(&g_lock);
-	for (i = 0; i < YCN_MAX_SESSIONS; i++)
-	{
-		if (g_sessions[i].used && g_sessions[i].instance &&
-		    g_sessions[i].instance->context == instance->context)
-		{
-			s = &g_sessions[i];
-			break;
-		}
-	}
-	LeaveCriticalSection(&g_lock);
+	YcnSession* s = find_callback_session(instance);
 	/* allow_selfsigned = 放行（正式指纹 UI 是 M6；M0/M1 环回场景一律放行）。
 	 * 3.32 语义：返回非零信任该证书 */
-	return s ? (s->allow_selfsigned ? 1 : 0) : 0;
+	if (s && s->allow_selfsigned)
+		return 1;
+	return fail_callback_setup(s, YCN_SETUP_CERTIFICATE_REJECTED, flags, "certificate verification");
 }
 
 /* ---------------- 事件循环线程 ---------------- */
+
+/* Called only by the event thread and outside g_lock. The callback queues the journal write. */
+static void report_send(const ycn_rdp_callbacks* callbacks, void* user, int session, const YcnSendReport* report)
+{
+	if (callbacks->on_error)
+	{
+		char detail[64];
+		_snprintf_s(detail, sizeof(detail), _TRUNCATE, "%u %u %u %u", report->kind, report->phase,
+		            (unsigned)report->failure.error, (unsigned)report->failure.count);
+		callbacks->on_error(user, session, YCN_DIAG_INPUT_SEND, detail);
+	}
+}
+
+static void report_event_loop_failure(YcnSession* s, unsigned kind, UINT32 code)
+{
+	const YcnSendReport failure = { kind, 0, { code, 1 } };
+	report_send(&s->cb, s->user, s->id, &failure);
+}
+
+static uint32_t teardown_elapsed(ULONGLONG started)
+{
+	const ULONGLONG elapsed = GetTickCount64() - started;
+	return elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+}
+
+static DWORD close_teardown_handle(HANDLE handle, int session, const char* resource)
+{
+	if (!handle || CloseHandle(handle))
+		return ERROR_SUCCESS;
+	const DWORD error = GetLastError();
+	WLog_ERR(TAG, "teardown session=%d CloseHandle(%s) failed (win32=0x%08lX)", session, resource, error);
+	return error;
+}
+
+static void take_deferred_sends_locked(YcnSession* s, YcnDeferredSendReports* batch)
+{
+	YcnDeferredSendReports* pending = &s->deferred_send_reports;
+	batch->count = pending->count;
+	batch->dropped = pending->dropped;
+	if (pending->count != 0)
+		memcpy(batch->rows, pending->rows, pending->count * sizeof(pending->rows[0]));
+	pending->count = 0;
+	pending->dropped = 0;
+}
+
+static void report_deferred_sends(const ycn_rdp_callbacks* callbacks, void* user, int session,
+                                  const YcnDeferredSendReports* batch)
+{
+	for (unsigned i = 0; i < batch->count; i++)
+		report_send(callbacks, user, session, &batch->rows[i]);
+	if (batch->dropped != 0)
+	{
+		const YcnSendReport overflow = { YCN_SEND_DEFERRED_OVERFLOW, 2, { 0, batch->dropped } };
+		report_send(callbacks, user, session, &overflow);
+	}
+}
+
+static void observe_send(YcnSession* s, rdpContext* context, unsigned kind, int sent, YcnSendFailure* failures)
+{
+	YcnSendReport reports[2];
+	const UINT32 error = sent > 0 ? 0 : (sent < 0 ? ERROR_PROC_NOT_FOUND : freerdp_get_last_error(context));
+	const unsigned count = collect_send_reports(&failures[kind], kind, sent > 0, error, reports);
+	for (unsigned i = 0; i < count; i++)
+		report_send(&s->cb, s->user, s->id, &reports[i]);
+}
+
+static int send_graphics_output(YcnSession* s, rdpContext* context, unsigned kind,
+                                BYTE allow, RECTANGLE_16* bounds, YcnSendFailure* failures)
+{
+	rdpUpdate* update = context->update;
+	const int sent = (update && update->SuppressOutput)
+	                     ? (update->SuppressOutput(context, allow, bounds) ? 1 : 0) : -1;
+	observe_send(s, context, kind, sent, failures);
+	return sent;
+}
+
+static int send_graphics_refresh(YcnSession* s, rdpContext* context, unsigned kind,
+                                 RECTANGLE_16* bounds, YcnSendFailure* failures)
+{
+	rdpUpdate* update = context->update;
+	const int sent = (update && update->RefreshRect)
+	                     ? (update->RefreshRect(context, 1, bounds) ? 1 : 0) : -1;
+	observe_send(s, context, kind, sent, failures);
+	return sent;
+}
 
 static DWORD WINAPI event_loop(LPVOID arg)
 {
@@ -3658,12 +3914,16 @@ static DWORD WINAPI event_loop(LPVOID arg)
 	HANDLE stop_event = NULL;
 	HANDLE input_event = NULL;
 	ycn_rdp_callbacks callbacks;
+	unsigned pending_inputs = 0;
 	void* callback_user = NULL;
 	int callback_id = 0;
 	uint8_t* frame = NULL;
 	BOOL connected = FALSE;
 	int fail_reason = YCN_DISCONNECT_ERROR;
 	char detail[YCN_ERRBUF_LEN];
+	YcnSendFailure send_failures[YCN_SEND_FRAME_ACK] = WINPR_C_ARRAY_INIT;
+	YcnSendFailure deferred_terminal[YCN_DEFERRED_SEND_KINDS];
+	YcnDeferredSendReports deferred_batch;
 
 	detail[0] = '\0';
 
@@ -3685,8 +3945,14 @@ static DWORD WINAPI event_loop(LPVOID arg)
 		UINT32 err = freerdp_get_last_error(instance->context);
 		_snprintf_s(detail, sizeof(detail), _TRUNCATE, "connect: %s (0x%08X)",
 		            freerdp_get_last_error_string(err), err);
+		EnterCriticalSection(&g_lock);
+		if (s->last_error[0] != '\0')
+			strncpy_s(detail, sizeof(detail), s->last_error, _TRUNCATE);
+		LeaveCriticalSection(&g_lock);
 		fail_reason = YCN_DISCONNECT_ERROR;
 		set_session_error(s, "%s", detail);
+		if (InterlockedCompareExchange(&s->state, 0, 0) != YCN_STATE_STOPPING)
+			report_event_loop_failure(s, YCN_LOOP_CONNECT_FAILED, err);
 	}
 	else
 	{
@@ -3712,6 +3978,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			{
 				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "event handles unavailable");
 				set_session_error(s, "%s", detail);
+				report_event_loop_failure(s, YCN_LOOP_EVENT_HANDLES_MISSING, 0);
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
@@ -3744,23 +4011,28 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			DWORD st = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
 			if (st == WAIT_FAILED)
 			{
-				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "WaitForMultipleObjects failed");
+				const DWORD error = GetLastError();
+				_snprintf_s(detail, sizeof(detail), _TRUNCATE, "WaitForMultipleObjects failed (win32=0x%08lX)", error);
 				set_session_error(s, "%s", detail);
+				report_event_loop_failure(s, YCN_LOOP_WAIT_FAILED, error);
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
 			/* 致命解码/直显/内存违例错误立即中断会话并直报精确原因，不再隐藏。 */
 			BOOL hasFatal = FALSE;
 			EnterCriticalSection(&g_lock);
+			take_deferred_sends_locked(s, &deferred_batch);
 			if (s->fatal_detail[0] != '\0')
 			{
 				strncpy_s(detail, sizeof(detail), s->fatal_detail, _TRUNCATE);
 				hasFatal = TRUE;
 			}
 			LeaveCriticalSection(&g_lock);
+			report_deferred_sends(&s->cb, s->user, s->id, &deferred_batch);
 			if (hasFatal)
 			{
 				set_session_error(s, "%s", detail);
+				report_event_loop_failure(s, YCN_LOOP_GRAPHICS_FAULT, 0);
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
@@ -3792,6 +4064,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				            "恢复解码等待关键帧（IDR）超时（%llums），服务端未返回关键帧",
 				            (unsigned long long)YCN_WAIT_KEYFRAME_TIMEOUT_MS);
 				set_session_error(s, "%s", detail);
+				report_event_loop_failure(s, YCN_LOOP_KEYFRAME_TIMEOUT, WAIT_TIMEOUT);
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
@@ -3844,7 +4117,6 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				{
 					const BOOL suppress_allow = output_mode == YCN_RDP_OUTPUT_FULL;
 					const BOOL stop_graphics = output_mode == YCN_RDP_OUTPUT_STOP;
-					rdpUpdate* update = instance->context->update;
 					rdpSettings* settings = instance->context->settings;
 					UINT16 desktop_w = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 					UINT16 desktop_h = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
@@ -3886,13 +4158,15 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					}
 					LeaveCriticalSection(&g_lock);
 
-					if (gfx_ctx && orig_ack && had_held)
+					if (had_held)
 					{
-						EnterCriticalSection(&g_lock);
-						s->gfx_sent_ack_count++;
-						s->gfx_last_ack_tick = GetTickCount64();
-						LeaveCriticalSection(&g_lock);
-						ycn_perf_send_ack(s, gfx_ctx, orig_ack, &held_pdu);
+						if (gfx_ctx && orig_ack)
+						{
+							EnterCriticalSection(&g_lock);
+							s->gfx_last_ack_attempt_tick = GetTickCount64();
+							LeaveCriticalSection(&g_lock);
+						}
+						ycn_perf_send_ack(s, gfx_ctx, orig_ack, &held_pdu, YCN_SEND_RELEASED_FRAME_ACK);
 					}
 
 					{
@@ -3904,32 +4178,32 @@ static DWORD WINAPI event_loop(LPVOID arg)
 						ycn_gdi_set_session_paused(instance->context, effective_paused);
 					}
 
-					int clip_sent = -1;
-					if (update && update->SuppressOutput)
+					int clip_sent;
+					if (resume_avc && !graphics_stopped)
 					{
-						if (resume_avc && !graphics_stopped)
+						const ULONGLONG now_tick = GetTickCount64();
+						clip_sent = send_graphics_output(s, instance->context, YCN_SEND_IDR_SUPPRESS, 0, NULL, send_failures);
+						if (clip_sent == 1)
+							graphics_stopped = TRUE;
+						if (clip_sent >= 0)
 						{
-							const ULONGLONG now_tick = GetTickCount64();
-							clip_sent = update->SuppressOutput(instance->context, 0, NULL) ? 1 : 0;
-							if (clip_sent == 1)
-								graphics_stopped = TRUE;
 							s->last_idr_req_tick = now_tick;
 							s->idr_resume_at = now_tick + YCN_IDR_SUPPRESS_GAP_MS;
 						}
-						else
-						{
-							clip_sent = update->SuppressOutput(
-								instance->context,
-								stop_graphics ? 0 : 1,
-								stop_graphics ? NULL : (suppress_allow ? &full : &tiny)) ? 1 : 0;
-							if (clip_sent == 1)
-								graphics_stopped = stop_graphics;
-							if (suppress_allow)
-								s->idr_resume_at = 0;
-						}
-						WLog_INFO(TAG, "direct_gpu graphics output: allow_full=%d stop=%d sent=%d",
-						          suppress_allow, stop_graphics, clip_sent);
 					}
+					else
+					{
+						const unsigned kind = stop_graphics ? YCN_SEND_GRAPHICS_STOP :
+						                      (suppress_allow ? YCN_SEND_GRAPHICS_FULL : YCN_SEND_GRAPHICS_CLIP);
+						clip_sent = send_graphics_output(s, instance->context, kind, stop_graphics ? 0 : 1,
+						                               stop_graphics ? NULL : (suppress_allow ? &full : &tiny), send_failures);
+						if (clip_sent == 1)
+							graphics_stopped = stop_graphics;
+						if (clip_sent >= 0 && suppress_allow)
+							s->idr_resume_at = 0;
+					}
+					WLog_INFO(TAG, "direct_gpu graphics output: allow_full=%d stop=%d sent=%d",
+					          suppress_allow, stop_graphics, clip_sent);
 					UINT64 clip_rx_bytes = 0;
 					(void)freerdp_get_stats(instance->context->rdp, &clip_rx_bytes, NULL, NULL, NULL);
 					EnterCriticalSection(&g_lock);
@@ -3944,9 +4218,8 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				}
 				if (refresh_flags != 0 && !ycn_direct_skip_decode(s))
 				{
-					rdpUpdate* update = instance->context->update;
 					rdpSettings* settings = instance->context->settings;
-					if (update && settings)
+					if (settings)
 					{
 						UINT32 dw = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 						UINT32 dh = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
@@ -3956,24 +4229,28 @@ static DWORD WINAPI event_loop(LPVOID arg)
 							(UINT16)(dh > UINT16_MAX ? UINT16_MAX : dh)
 						};
 						BOOL scheduled_idr = FALSE;
-						if ((refresh_flags & YCN_REFRESH_IDR_FLAG) != 0 && update->SuppressOutput)
+						if ((refresh_flags & YCN_REFRESH_IDR_FLAG) != 0)
 						{
 							ULONGLONG now_tick = GetTickCount64();
 							if (s->idr_resume_at == 0 &&
 							    (s->last_idr_req_tick == 0 || now_tick - s->last_idr_req_tick >= YCN_IDR_THROTTLE_MS))
 							{
 								s->last_idr_req_tick = now_tick;
-								(void)update->SuppressOutput(instance->context, 0 /* SUPPRESS_DISPLAY_UPDATES */, NULL);
-								graphics_stopped = TRUE;
-								s->idr_resume_at = now_tick + YCN_IDR_SUPPRESS_GAP_MS;
-								scheduled_idr = TRUE;
-								WLog_INFO(TAG, "IDR recovery: sent SuppressOutput(0), resuming in %llums %ux%u",
-								          (unsigned long long)YCN_IDR_SUPPRESS_GAP_MS,
+								const int sent = send_graphics_output(s, instance->context, YCN_SEND_IDR_SUPPRESS, 0, NULL, send_failures);
+								if (sent == 1)
+									graphics_stopped = TRUE;
+								if (sent >= 0)
+								{
+									s->idr_resume_at = now_tick + YCN_IDR_SUPPRESS_GAP_MS;
+									scheduled_idr = TRUE;
+								}
+								WLog_INFO(TAG, "IDR recovery: SuppressOutput(0) sent=%d, resume_delay_ms=%llu %ux%u", sent,
+								          scheduled_idr ? (unsigned long long)YCN_IDR_SUPPRESS_GAP_MS : 0ULL,
 								          (unsigned)full.right, (unsigned)full.bottom);
 							}
 						}
-						if (!scheduled_idr && s->idr_resume_at == 0 && update->RefreshRect)
-							(void)update->RefreshRect(instance->context, 1, &full);
+						if (!scheduled_idr && s->idr_resume_at == 0)
+							send_graphics_refresh(s, instance->context, YCN_SEND_REFRESH, &full, send_failures);
 						InterlockedExchange(&s->dirty_force_full, 1);
 					}
 				}
@@ -3981,20 +4258,20 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				if (have_sync)
 				{
 					BOOL sent = freerdp_input_send_synchronize_event(instance->context->input, sync_flags);
-					WLog_DBG(TAG, "input drain: keyboard sync sent=%d flags=0x%08X", sent, sync_flags);
+					observe_send(s, instance->context, 0, sent ? 1 : 0, send_failures);
 				}
 				if (have_m)
 				{
 					BOOL sent = freerdp_input_send_mouse_event(instance->context->input, m.flags, m.x, m.y);
-					WLog_DBG(TAG, "input drain: mouse sent=%d flags=0x%04X", sent, m.flags);
-					if (!sent)
-						WLog_WARN(TAG, "input drain: mouse NOT sent (回调未注册或队列状态异常)");
+					observe_send(s, instance->context, 1, sent ? 1 : 0, send_failures);
 				}
 				if (have_k)
 				{
 					UINT32 rdp_scancode = MAKE_RDP_SCANCODE(k.scancode, k.extended ? TRUE : FALSE);
-					freerdp_input_send_keyboard_event_ex(instance->context->input,
-					                                     k.down ? TRUE : FALSE, TRUE, rdp_scancode);
+					const unsigned kind = k.down ? 2 : 3;
+					BOOL sent = freerdp_input_send_keyboard_event_ex(instance->context->input,
+					                                               k.down ? TRUE : FALSE, TRUE, rdp_scancode);
+					observe_send(s, instance->context, kind, sent ? 1 : 0, send_failures);
 				}
 				if (!have_m && !have_k && !have_sync && !have_suppress && !refresh_flags)
 					break;
@@ -4005,9 +4282,8 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				s->idr_resume_at = 0;
 				if (!ycn_direct_skip_decode(s))
 				{
-					rdpUpdate* update = instance->context->update;
 					rdpSettings* settings = instance->context->settings;
-					if (update && settings)
+					if (settings)
 					{
 						UINT32 dw = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 						UINT32 dh = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
@@ -4016,15 +4292,12 @@ static DWORD WINAPI event_loop(LPVOID arg)
 							(UINT16)(dw > UINT16_MAX ? UINT16_MAX : dw),
 							(UINT16)(dh > UINT16_MAX ? UINT16_MAX : dh)
 						};
-						if (update->SuppressOutput)
-						{
-							(void)update->SuppressOutput(instance->context, 1 /* ALLOW_DISPLAY_UPDATES */, &full);
+						const int resumed = send_graphics_output(s, instance->context, YCN_SEND_IDR_RESUME, 1, &full, send_failures);
+						if (resumed == 1)
 							graphics_stopped = FALSE;
-						}
-						if (update->RefreshRect)
-							(void)update->RefreshRect(instance->context, 1, &full);
+						const int refreshed = send_graphics_refresh(s, instance->context, YCN_SEND_IDR_REFRESH, &full, send_failures);
 						InterlockedExchange(&s->dirty_force_full, 1);
-						WLog_INFO(TAG, "IDR recovery: sent SuppressOutput(1) + RefreshRect %ux%u",
+						WLog_INFO(TAG, "IDR recovery: SuppressOutput(1) sent=%d RefreshRect sent=%d %ux%u", resumed, refreshed,
 						          (unsigned)full.right, (unsigned)full.bottom);
 					}
 				}
@@ -4051,6 +4324,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			}
 			if (!pump_ok)
 			{
+				const UINT32 err = freerdp_get_last_error(instance->context);
 				BOOL hadFatal = FALSE;
 				EnterCriticalSection(&g_lock);
 				if (s->fatal_detail[0] != '\0')
@@ -4061,11 +4335,11 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				LeaveCriticalSection(&g_lock);
 				if (!hadFatal)
 				{
-					UINT32 err = freerdp_get_last_error(instance->context);
 					_snprintf_s(detail, sizeof(detail), _TRUNCATE, "transport: %s (0x%08X)",
 					            freerdp_get_last_error_string(err), err);
 				}
 				set_session_error(s, "%s", detail);
+				report_event_loop_failure(s, hadFatal ? YCN_LOOP_GRAPHICS_FAULT : YCN_LOOP_TRANSPORT_FAILED, err);
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
@@ -4090,7 +4364,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				    InterlockedCompareExchange(&s->gfx_hold_ack, 0, 0) != 0 &&
 				    s->gfx_has_held_ack &&
 				    s->gfx && s->orig_gfx_frame_ack &&
-				    now_tick - s->gfx_last_ack_tick >= YCN_GFX_HEARTBEAT_INTERVAL_MS)
+				    now_tick - s->gfx_last_ack_attempt_tick >= YCN_GFX_HEARTBEAT_INTERVAL_MS)
 				{
 					hb_gfx = s->gfx;
 					hb_send = s->orig_gfx_frame_ack;
@@ -4106,15 +4380,13 @@ static DWORD WINAPI event_loop(LPVOID arg)
 						hb_pdu = s->gfx_held_ack_pdu;
 						s->gfx_has_held_ack = 0;
 					}
-					s->gfx_last_ack_tick = now_tick;
-					s->gfx_sent_ack_count++;
-					s->gfx_heartbeat_ack_count++;
+					s->gfx_last_ack_attempt_tick = now_tick;
 					do_hb = 1;
 				}
 				LeaveCriticalSection(&g_lock);
 				if (do_hb && hb_gfx && hb_send)
 				{
-					ycn_perf_send_ack(s, hb_gfx, hb_send, &hb_pdu);
+					ycn_perf_send_ack(s, hb_gfx, hb_send, &hb_pdu, YCN_SEND_HEARTBEAT_FRAME_ACK);
 				}
 			}
 
@@ -4135,7 +4407,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				UINT16 desktop_w = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 				UINT16 desktop_h = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 				RECTANGLE_16 full = { 0, 0, desktop_w, desktop_h };
-				BOOL sent = instance->context->update->RefreshRect(instance->context, 1, &full);
+				const int sent = send_graphics_refresh(s, instance->context, YCN_SEND_INITIAL_REFRESH, &full, send_failures);
 				WLog_INFO(TAG, "refresh rect: requested full %ux%u sent=%d", desktop_w, desktop_h, sent);
 			}
 
@@ -4146,6 +4418,14 @@ static DWORD WINAPI event_loop(LPVOID arg)
 	InterlockedExchange(&s->connect_in_progress, 0);
 
 teardown:
+	for (unsigned kind = 0; kind < ARRAYSIZE(send_failures); kind++)
+	{
+		if (send_failures[kind].count != 0)
+		{
+			const YcnSendReport ended = { kind, 2, send_failures[kind] };
+			report_send(&s->cb, s->user, s->id, &ended);
+		}
+	}
 	/* Publish STOPPING before waiting: disconnect only acquires an abort reference
 	 * while the session is CONNECTING under this same lock. */
 	EnterCriticalSection(&g_lock);
@@ -4155,6 +4435,13 @@ teardown:
 	callbacks = s->cb;
 	callback_user = s->user;
 	callback_id = s->id;
+	take_deferred_sends_locked(s, &deferred_batch);
+	memcpy(deferred_terminal, s->deferred_send_failures, sizeof(deferred_terminal));
+	memset(s->deferred_send_failures, 0, sizeof(s->deferred_send_failures));
+	InterlockedExchange(&s->failed_ack_kinds, 0);
+	pending_inputs = (unsigned)((s->mouse_head - s->mouse_tail + YCN_INPUT_QUEUE_CAP) % YCN_INPUT_QUEUE_CAP)
+	                 + (unsigned)((s->key_head - s->key_tail + YCN_INPUT_QUEUE_CAP) % YCN_INPUT_QUEUE_CAP)
+	                 + (s->pending_sync ? 1u : 0u);
 	frame = s->frame;
 	s->frame = NULL;
 	s->frame_capacity = 0;
@@ -4169,9 +4456,25 @@ teardown:
 	s->cb.on_error = NULL;
 	s->cb.on_disconnected = NULL;
 	s->user = NULL;
-	InterlockedExchange(&s->teardown_stage, 1);
+	s->teardown_started = GetTickCount64();
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_CALLBACK);
 	ycn_dirty_force_full_locked(s);
 	LeaveCriticalSection(&g_lock);
+	report_deferred_sends(&callbacks, callback_user, callback_id, &deferred_batch);
+	for (unsigned i = 0; i < ARRAYSIZE(deferred_terminal); i++)
+	{
+		if (deferred_terminal[i].count != 0)
+		{
+			const YcnSendReport ended = { YCN_SEND_FRAME_ACK + i, 2, deferred_terminal[i] };
+			report_send(&callbacks, callback_user, callback_id, &ended);
+		}
+	}
+	if (pending_inputs != 0 && callbacks.on_error)
+	{
+		char input_detail[64];
+		_snprintf_s(input_detail, sizeof(input_detail), _TRUNCATE, "4 2 0 %u", pending_inputs);
+		callbacks.on_error(callback_user, callback_id, YCN_DIAG_INPUT_SEND, input_detail);
+	}
 
 	/* 终态回调**提前**发出（2026-11-03 实测后调整顺序）。
 	 *
@@ -4188,7 +4491,7 @@ teardown:
 
 	/* References registered before STOPPING protect freerdp_connect/abort from
 	 * teardown. No new abort reference can be acquired after the locked transition. */
-	InterlockedExchange(&s->teardown_stage, 2);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_WAIT_REFERENCES);
 	while (InterlockedCompareExchange(&s->abort_in_progress, 0, 0) != 0 ||
 	       InterlockedCompareExchange(&s->connect_in_progress, 0, 0) != 0)
 		Sleep(1);
@@ -4196,26 +4499,36 @@ teardown:
 	/* 只有"本端主动停、且连接当时还健康"才值得发优雅断开 PDU。
 	 * 服务器已注销会话 / 传输已断（REMOTE、ERROR）时这一步没有意义，
 	 * 而且正是上面那次 teardown 卡死的嫌疑点。 */
-	InterlockedExchange(&s->teardown_stage, 3);
-	if (connected && fail_reason == YCN_DISCONNECT_LOCAL)
-		freerdp_disconnect(instance);
-	InterlockedExchange(&s->teardown_stage, 4);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_PROTOCOL_DISCONNECT);
+	if (connected && fail_reason == YCN_DISCONNECT_LOCAL && !freerdp_disconnect(instance))
+	{
+		const UINT32 error = instance->context ? freerdp_get_last_error(instance->context) : 0;
+		EnterCriticalSection(&g_lock);
+		s->teardown_diagnostics.flags |= YCN_TEARDOWN_DISCONNECT_FAILED;
+		s->teardown_diagnostics.disconnect_error = error;
+		LeaveCriticalSection(&g_lock);
+		WLog_WARN(TAG, "teardown session=%d freerdp_disconnect failed (0x%08X)", callback_id, (unsigned)error);
+	}
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_GDI);
 	if (instance->context)
 	{
 		/* AVC444 低色度登记按 rdpContext 索引；context 释放前必须先摘掉，
 		 * 否则同一地址被下一路会话复用时会把旧模式带过去。 */
 		ycn_gdi_release_avc444_low_chroma(instance->context);
 		gdi_free(instance);
+		InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_CONTEXT);
 		freerdp_context_free(instance);
 	}
-	InterlockedExchange(&s->teardown_stage, 5);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_INSTANCE);
 	freerdp_free(instance);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_GPU);
 	free(frame);
 	ycn_avc444_gpu_release(s->avc444_gpu);
 	s->avc444_gpu = NULL;
 
-	/* FreeRDP and every channel are gone. Release the slot. */
+	/* Detach the handles under the same lock used by disconnect to duplicate them. */
 	EnterCriticalSection(&g_lock);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_CLOSE_HANDLES);
 	thread_handle = s->thread;
 	stop_event = s->stop_event;
 	input_event = s->input_event;
@@ -4261,25 +4574,33 @@ teardown:
 	s->gfx_total_frames_decoded = 0;
 	s->gfx_sent_ack_count = 0;
 	s->gfx_heartbeat_ack_count = 0;
-	s->gfx_last_ack_tick = GetTickCount64();
+	s->gfx_last_ack_attempt_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
 	InterlockedExchange(&s->direct_suppressed, 0);
 	s->gfx_has_held_ack = 0;
 	s->gfx_held_ack_count = 0;
 	s->gfx_held_q_head = 0;
 	s->gfx_held_q_len = 0;
+	LeaveCriticalSection(&g_lock);
+
+	const DWORD close_stop = close_teardown_handle(stop_event, callback_id, "stop");
+	const DWORD close_input = close_teardown_handle(input_event, callback_id, "input");
+	const DWORD close_thread = close_teardown_handle(thread_handle, callback_id, "thread");
+
+	EnterCriticalSection(&g_lock);
+	s->teardown_diagnostics.close_stop_error = close_stop;
+	s->teardown_diagnostics.close_input_error = close_input;
+	s->teardown_diagnostics.close_thread_error = close_thread;
+	s->teardown_diagnostics.elapsed_ms = teardown_elapsed(s->teardown_started);
+	s->teardown_diagnostics.stage = YCN_TEARDOWN_COMPLETE;
+	g_recent_teardowns[g_next_teardown].session = callback_id;
+	g_recent_teardowns[g_next_teardown].diagnostics = s->teardown_diagnostics;
+	g_next_teardown = (g_next_teardown + 1) % ARRAYSIZE(g_recent_teardowns);
+	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_COMPLETE);
 	InterlockedExchange(&s->state, YCN_STATE_IDLE);
 	s->used = 0;
 	InterlockedIncrement(&g_total_released);
-	InterlockedExchange(&s->teardown_stage, 6);
 	LeaveCriticalSection(&g_lock);
-
-	if (stop_event)
-		CloseHandle(stop_event);
-	if (input_event)
-		CloseHandle(input_event);
-	if (thread_handle)
-		CloseHandle(thread_handle);
 
 	/* 终态回调已在进入 teardown 时提前发出（见上面的长注释）。
 	 * 这里不再回调 —— 提前发出保证了托管侧一定收到，也避免重复。 */
@@ -4288,6 +4609,46 @@ teardown:
 
 /* ---------------- 导出实现 ---------------- */
 
+static BOOL configure_connect_settings(rdpSettings* settings, const YcnSession* s)
+{
+	if (!settings)
+	{
+		set_connect_failure(YCN_CONNECT_STAGE_SETTINGS, 0, "FreeRDP settings unavailable");
+		return FALSE;
+	}
+
+	/* Setters return BOOL and do not promise GetLastError. The key identifies the rejected setting. */
+#define SET_CONNECT_SETTING(type, key, value) \
+	do { \
+		if (!freerdp_settings_set_##type(settings, key, value)) \
+		{ \
+			set_connect_failure(YCN_CONNECT_STAGE_SETTINGS, (uint32_t)(key), "FreeRDP rejected setting " #key); \
+			return FALSE; \
+		} \
+	} while (0)
+	SET_CONNECT_SETTING(string, FreeRDP_ServerHostname, s->host);
+	SET_CONNECT_SETTING(uint32, FreeRDP_ServerPort, (UINT32)s->port);
+	SET_CONNECT_SETTING(string, FreeRDP_Username, s->username);
+	SET_CONNECT_SETTING(string, FreeRDP_Password, s->password);
+	SET_CONNECT_SETTING(string, FreeRDP_Domain, s->domain[0] ? s->domain : NULL);
+	SET_CONNECT_SETTING(uint32, FreeRDP_DesktopWidth, s->width);
+	SET_CONNECT_SETTING(uint32, FreeRDP_DesktopHeight, s->height);
+	SET_CONNECT_SETTING(uint32, FreeRDP_ColorDepth, s->color_depth);
+	SET_CONNECT_SETTING(bool, FreeRDP_AudioPlayback, s->enable_audio ? TRUE : FALSE);
+	SET_CONNECT_SETTING(bool, FreeRDP_AudioCapture, FALSE);
+	SET_CONNECT_SETTING(bool, FreeRDP_IgnoreCertificate, s->allow_selfsigned ? TRUE : FALSE);
+	SET_CONNECT_SETTING(bool, FreeRDP_AutoLogonEnabled, TRUE);
+	/* Keep RDP direct even if this process inherits HTTP proxy environment variables. */
+	SET_CONNECT_SETTING(uint32, FreeRDP_ProxyType, PROXY_TYPE_NONE);
+	/* -1: negotiate all; 0: disable NLA; 1: require NLA. */
+	SET_CONNECT_SETTING(bool, FreeRDP_NlaSecurity, s->use_nla != 0);
+	SET_CONNECT_SETTING(bool, FreeRDP_TlsSecurity, TRUE);
+	SET_CONNECT_SETTING(bool, FreeRDP_RdpSecurity, s->use_nla <= 0);
+	SET_CONNECT_SETTING(bool, FreeRDP_NegotiateSecurityLayer, TRUE);
+#undef SET_CONNECT_SETTING
+	return TRUE;
+}
+
 static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callbacks* callbacks,
                             void* user, uint32_t requested_decode_policy, uint32_t gfx_options)
 {
@@ -4295,25 +4656,25 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	int id;
 	YcnSession* s;
 	freerdp* instance;
-	rdpSettings* settings;
 	const YcnFreeRdpDecodeProbe* probe;
 	uint32_t effective_decode_policy = YCN_DECODE_POLICY_LEGACY;
 	YcnGfxConfig gfxCfg;
 
 	if (!params || !params->host || !params->username || !params->password || !callbacks)
 	{
-		set_global_error("invalid argument: params/callbacks 为空");
+		set_connect_failure(YCN_CONNECT_STAGE_ARGUMENTS, 0, "invalid argument: params/callbacks 为空");
 		return YCN_ERR_INVALID_ARG;
 	}
 	if (requested_decode_policy > YCN_DECODE_POLICY_SOFTWARE)
 	{
-		set_global_error("invalid decode_policy: %u", (unsigned)requested_decode_policy);
+		set_connect_failure(YCN_CONNECT_STAGE_DECODE_POLICY, requested_decode_policy, "invalid decode_policy: %u", (unsigned)requested_decode_policy);
 		return YCN_ERR_INVALID_ARG;
 	}
-	process_init();
+	if (!process_init())
+		return YCN_ERR_CONNECT_FAILED;
 	probe = decode_probe();
 	if (requested_decode_policy > YCN_DECODE_POLICY_LEGACY && probe->ready &&
-	    ((probe->capabilities & YCN_DECODE_CAP_AVC) != 0) && params->use_gfx)
+	    ((probe->diagnostic.upstream_capabilities & YCN_DECODE_CAP_AVC) != 0) && params->use_gfx)
 		effective_decode_policy = requested_decode_policy;
 
 	EnterCriticalSection(&g_lock);
@@ -4328,13 +4689,13 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	if (slot < 0)
 	{
 		LeaveCriticalSection(&g_lock);
-		set_global_error("会话表已满（上限 %d）", YCN_MAX_SESSIONS);
+		set_connect_failure(YCN_CONNECT_STAGE_SESSION_CAPACITY, YCN_MAX_SESSIONS, "会话表已满（上限 %d）", YCN_MAX_SESSIONS);
 		return YCN_ERR_SESSION_FULL;
 	}
 	if (g_next_session_id > INT_MAX)
 	{
 		LeaveCriticalSection(&g_lock);
-		set_global_error("session id space exhausted");
+		set_connect_failure(YCN_CONNECT_STAGE_SESSION_IDS, 0, "session id space exhausted");
 		return YCN_ERR_SESSION_FULL;
 	}
 	s = &g_sessions[slot];
@@ -4372,7 +4733,7 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 		s->gfx_options &= ~YCN_GFX_OPTION_AVC444_DIRECT;
 	if (s->gfx_options & YCN_GFX_OPTION_AVC444_DIRECT)
 		s->gfx_options &= ~YCN_GFX_OPTION_LOW_CHROMA_AVC444;
-	s->decode_hw_compiled = (probe->capabilities & YCN_DECODE_CAP_HW_COMPILED) ? 1u : 0u;
+	s->decode_hw_compiled = (probe->diagnostic.upstream_capabilities & YCN_DECODE_CAP_HW_COMPILED) ? 1u : 0u;
 	s->decode_backend = 0;
 	s->decode_fallback = 0;
 	if ((requested_decode_policy > YCN_DECODE_POLICY_LEGACY) && !params->use_gfx)
@@ -4418,6 +4779,10 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->pending_sync = 0;
 	s->pending_suppress = -1;
 	s->pending_refresh = 0;
+	memset(s->deferred_send_failures, 0, sizeof(s->deferred_send_failures));
+	s->deferred_send_reports.count = 0;
+	s->deferred_send_reports.dropped = 0;
+	InterlockedExchange(&s->failed_ack_kinds, 0);
 	s->embedded_paused = 0;
 	InterlockedExchange(&s->session_decode_paused, 0);
 	InterlockedExchange(&s->skipped_frames, 0);
@@ -4434,7 +4799,7 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->gfx_total_frames_decoded = 0;
 	s->gfx_sent_ack_count = 0;
 	s->gfx_heartbeat_ack_count = 0;
-	s->gfx_last_ack_tick = GetTickCount64();
+	s->gfx_last_ack_attempt_tick = GetTickCount64();
 	InterlockedExchange(&s->gfx_hold_ack, 0);
 	InterlockedExchange(&s->direct_suppressed, 0);
 	s->gfx_has_held_ack = 0;
@@ -4445,8 +4810,8 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	instance = freerdp_new();
 	if (!instance)
 	{
-		set_session_error(s, "freerdp_new 失败");
-		ycn_abandon_connect(s, NULL, NULL, NULL);
+		set_connect_failure(YCN_CONNECT_STAGE_INSTANCE, 0, "freerdp_new 失败");
+		ycn_abandon_connect(s, NULL);
 		return YCN_ERR_NO_MEMORY;
 	}
 	s->instance = instance;
@@ -4460,59 +4825,25 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 
 	if (!freerdp_context_new(instance))
 	{
-		set_session_error(s, "freerdp_context_new 失败");
+		const UINT32 error = instance->context ? freerdp_get_last_error(instance->context) : 0;
+		set_connect_failure(YCN_CONNECT_STAGE_CONTEXT, error, "freerdp_context_new failed (0x%08X)", error);
 		freerdp_free(instance);
-		ycn_abandon_connect(s, NULL, NULL, NULL);
+		ycn_abandon_connect(s, NULL);
 		return YCN_ERR_NO_MEMORY;
 	}
 
-	settings = instance->context->settings;
-	freerdp_settings_set_string(settings, FreeRDP_ServerHostname, s->host);
-	freerdp_settings_set_uint32(settings, FreeRDP_ServerPort, (UINT32)s->port);
-	freerdp_settings_set_string(settings, FreeRDP_Username, s->username);
-	freerdp_settings_set_string(settings, FreeRDP_Password, s->password);
-	freerdp_settings_set_string(settings, FreeRDP_Domain, s->domain[0] ? s->domain : NULL);
-	freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, s->width);
-	freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, s->height);
-	freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, s->color_depth);
-	freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, s->enable_audio ? TRUE : FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_AudioCapture, FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, s->allow_selfsigned ? TRUE : FALSE);
-	freerdp_settings_set_bool(settings, FreeRDP_AutoLogonEnabled, TRUE);
-
-	/* 强制不走代理：FreeRDP 3.x 会读 http_proxy/https_proxy 环境变量把 RDP
-	 * 塞进 HTTP CONNECT 隧道（日志可见 proxy_parse_uri），环回/局域网直连
-	 * 场景代理层会掐断长连接（M1 冒烟：连接 5 秒后 BIO_read retries exceeded） */
-	freerdp_settings_set_uint32(settings, FreeRDP_ProxyType, PROXY_TYPE_NONE);
-
-	/* 安全层选择：-1 自动（nego 全开，服务器自选）；0 禁 NLA；1 强制 NLA */
-	if (s->use_nla < 0)
+	if (!configure_connect_settings(instance->context->settings, s))
 	{
-		freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_NegotiateSecurityLayer, TRUE);
-	}
-	else if (s->use_nla == 0)
-	{
-		freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE);
-		freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_NegotiateSecurityLayer, TRUE);
-	}
-	else
-	{
-		freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE);
-		freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE);
-		freerdp_settings_set_bool(settings, FreeRDP_NegotiateSecurityLayer, TRUE);
+		ycn_abandon_connect(s, instance);
+		return YCN_ERR_CONNECT_FAILED;
 	}
 
 	s->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 	if (!s->stop_event)
 	{
-		set_session_error(s, "CreateEvent 失败");
-		ycn_abandon_connect(s, instance, NULL, NULL);
+		const DWORD error = GetLastError();
+		set_connect_failure(YCN_CONNECT_STAGE_STOP_EVENT, error, "CreateEventW(stop) failed (win32=0x%08lX)", error);
+		ycn_abandon_connect(s, instance);
 		return YCN_ERR_NO_MEMORY;
 	}
 
@@ -4521,8 +4852,9 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 		s->input_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 		if (!s->input_event)
 		{
-			set_session_error(s, "CreateEvent (input) failed");
-			ycn_abandon_connect(s, instance, s->stop_event, NULL);
+			const DWORD error = GetLastError();
+			set_connect_failure(YCN_CONNECT_STAGE_INPUT_EVENT, error, "CreateEventW(input) failed (win32=0x%08lX)", error);
+			ycn_abandon_connect(s, instance);
 			return YCN_ERR_NO_MEMORY;
 		}
 	}
@@ -4534,9 +4866,10 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->thread = CreateThread(NULL, 0, event_loop, s, 0, NULL);
 	if (!s->thread)
 	{
+		const DWORD error = GetLastError();
 		LeaveCriticalSection(&g_lock);
-		set_session_error(s, "CreateThread 失败");
-		ycn_abandon_connect(s, instance, s->stop_event, NULL);
+		set_connect_failure(YCN_CONNECT_STAGE_WORKER, error, "CreateThread failed (win32=0x%08lX)", error);
+		ycn_abandon_connect(s, instance);
 		return YCN_ERR_THREAD_FAILED;
 	}
 	LeaveCriticalSection(&g_lock);
@@ -4558,7 +4891,8 @@ YCN_API int ycn_rdp_graphics_settings_probe(uint32_t use_gfx, uint32_t decode_po
 	if (decode_policy > YCN_DECODE_POLICY_SOFTWARE)
 		return YCN_ERR_INVALID_ARG;
 
-	process_init();
+	if (!process_init())
+		return YCN_ERR_CONNECT_FAILED;
 	settings = freerdp_settings_new(0);
 	if (!settings)
 		return YCN_ERR_NO_MEMORY;
@@ -4570,7 +4904,11 @@ YCN_API int ycn_rdp_graphics_settings_probe(uint32_t use_gfx, uint32_t decode_po
 
 	caller_size = out->size;
 	ycn_calc_gfx_config(use_gfx ? 1u : 0u, decode_policy, legacy_entry ? 1u : 0u, &cfg);
-	ycn_apply_gfx_config(settings, &cfg);
+	if (ycn_apply_gfx_config(settings, &cfg) != 0)
+	{
+		freerdp_settings_free(settings);
+		return YCN_ERR_INVALID_ARG;
+	}
 	audioPreserved = freerdp_settings_get_bool(settings, FreeRDP_AudioPlayback) == FALSE;
 
 	memset(out, 0, sizeof(*out));
@@ -4601,15 +4939,17 @@ YCN_API int ycn_rdp_graphics_settings_probe(uint32_t use_gfx, uint32_t decode_po
 YCN_API int ycn_rdp_connect(const ycn_rdp_params* params, const ycn_rdp_callbacks* callbacks,
                             void* user)
 {
+	reset_connect_error();
 	return ycn_connect_impl(params, callbacks, user, YCN_DECODE_POLICY_LEGACY, 0u);
 }
 
 YCN_API int ycn_rdp_connect_ex(const ycn_rdp_params* params, const ycn_rdp_callbacks* callbacks,
                                void* user, uint32_t decode_policy)
 {
+	reset_connect_error();
 	if (decode_policy > YCN_DECODE_POLICY_SOFTWARE)
 	{
-		set_global_error("invalid decode_policy: %u", (unsigned)decode_policy);
+		set_connect_failure(YCN_CONNECT_STAGE_DECODE_POLICY, decode_policy, "invalid decode_policy: %u", (unsigned)decode_policy);
 		return YCN_ERR_INVALID_ARG;
 	}
 	return ycn_connect_impl(params, callbacks, user, decode_policy, 0u);
@@ -4618,22 +4958,29 @@ YCN_API int ycn_rdp_connect_ex(const ycn_rdp_params* params, const ycn_rdp_callb
 YCN_API int ycn_rdp_connect_ex2(const ycn_rdp_params* params, const ycn_rdp_callbacks* callbacks,
                                 void* user, uint32_t decode_policy, uint32_t gfx_options)
 {
+	reset_connect_error();
 	if (decode_policy > YCN_DECODE_POLICY_SOFTWARE)
 	{
-		set_global_error("invalid decode_policy: %u", (unsigned)decode_policy);
+		set_connect_failure(YCN_CONNECT_STAGE_DECODE_POLICY, decode_policy, "invalid decode_policy: %u", (unsigned)decode_policy);
 		return YCN_ERR_INVALID_ARG;
 	}
 	if ((gfx_options & ~(uint32_t)(YCN_GFX_OPTION_LOW_CHROMA_AVC444 | YCN_GFX_OPTION_AVC444_DIRECT)) != 0u)
 	{
-		set_global_error("unknown graphics option: 0x%08X", (unsigned)gfx_options);
+		set_connect_failure(YCN_CONNECT_STAGE_GRAPHICS_OPTIONS, gfx_options, "unknown graphics option: 0x%08X", (unsigned)gfx_options);
 		return YCN_ERR_INVALID_ARG;
 	}
 	if (params && params->use_gfx == 2 && (gfx_options & YCN_GFX_OPTION_AVC444_DIRECT))
 	{
-		set_global_error("direct_gpu cannot present RDP graphics");
+		set_connect_failure(YCN_CONNECT_STAGE_GRAPHICS_OPTIONS, gfx_options, "direct_gpu cannot present RDP graphics");
 		return YCN_ERR_INVALID_ARG;
 	}
 	return ycn_connect_impl(params, callbacks, user, decode_policy, gfx_options);
+}
+
+YCN_API void ycn_rdp_get_connect_diagnostics_v1(ycn_rdp_connect_diagnostics_v1* diagnostics)
+{
+	if (diagnostics)
+		*diagnostics = g_connect_diagnostics;
 }
 
 YCN_API uint32_t ycn_rdp_decode_api_version(void)
@@ -4648,15 +4995,27 @@ YCN_API uint32_t ycn_rdp_decode_capabilities(void)
 		return 0u;
 	/* LOW_CHROMA 由本 DLL 的链接期保证：补丁缺失时 ycn_gdi_set_avc444_low_chroma
 	 * 无法链接，构建就失败，所以这里可以无条件报告。 */
-	return (probe->capabilities & (YCN_DECODE_CAP_AVC | YCN_DECODE_CAP_DIAGNOSTICS |
+	const uint32_t capabilities = probe->diagnostic.upstream_capabilities;
+	return (capabilities & (YCN_DECODE_CAP_AVC | YCN_DECODE_CAP_DIAGNOSTICS |
 	                               YCN_DECODE_CAP_HW_COMPILED)) |
 	       YCN_DECODE_CAP_AVC444_LOW_CHROMA |
-	       ((probe->capabilities & YCN_DECODE_CAP_HW_COMPILED) ? YCN_DECODE_CAP_AVC444_DIRECT : 0u);
+	       ((capabilities & YCN_DECODE_CAP_HW_COMPILED) ? YCN_DECODE_CAP_AVC444_DIRECT : 0u);
+}
+
+YCN_API void ycn_rdp_get_decode_probe_diagnostics_v1(ycn_rdp_decode_probe_diagnostics_v1* diagnostics)
+{
+	if (!diagnostics)
+		return;
+	DWORD error = 0;
+	const YcnFreeRdpDecodeProbe* probe = decode_probe_with_error(&error);
+	*diagnostics = probe->diagnostic;
+	diagnostics->init_once_error = error;
 }
 
 static YcnAvc444Gpu* ycn_avc444_acquire(int session)
 {
-	process_init();
+	if (!process_init())
+		return NULL;
 	EnterCriticalSection(&g_lock);
 	YcnSession* s = find_session(session);
 	YcnAvc444Gpu* gpu = (s && s->state == YCN_STATE_RUNNING) ? s->avc444_gpu : NULL;
@@ -4677,6 +5036,16 @@ YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap
 	if (!gpu)
 		return 0;
 	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height);
+	if (result < 0)
+	{
+		char error[YCN_ERRBUF_LEN] = { 0 };
+		ycn_avc444_gpu_update_error(gpu, error, sizeof(error));
+		EnterCriticalSection(&g_lock);
+		YcnSession* s = find_session(session);
+		if (s && s->avc444_gpu == gpu)
+			set_session_error(s, "%s", error[0] ? error : "AVC444 D3D11 present failed");
+		LeaveCriticalSection(&g_lock);
+	}
 	ycn_avc444_gpu_release(gpu);
 	return result;
 }
@@ -4715,13 +5084,24 @@ YCN_API int ycn_rdp_avc444_active_v1(int session)
  * 都不可见」时才应该置 paused，否则会把可见那路的画面一起冻住。 */
 YCN_API void ycn_rdp_set_decode_paused(int paused)
 {
-	LONG prev = InterlockedExchange(&g_global_decode_paused, paused ? 1 : 0);
-	SetEnvironmentVariableW(L"YOMORI_DECODE_PAUSED", paused ? L"1" : L"0");
+	const uint32_t error = ycn_rdp_set_decode_paused_v1(paused);
+	if (error != ERROR_SUCCESS)
+		WLog_WARN(TAG, "global decode pause %d failed (win32=0x%08X)", paused != 0, (unsigned)error);
+}
+
+YCN_API uint32_t ycn_rdp_set_decode_paused_v1(int paused)
+{
+	EnterCriticalSection(&g_lock);
+	if (!SetEnvironmentVariableW(L"YOMORI_DECODE_PAUSED", paused ? L"1" : L"0"))
+	{
+		const DWORD error = GetLastError();
+		LeaveCriticalSection(&g_lock);
+		return error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
+	}
+	const LONG prev = InterlockedExchange(&g_global_decode_paused, paused ? 1 : 0);
 	if (prev != 0 && !paused)
 	{
-		int i;
-		EnterCriticalSection(&g_lock);
-		for (i = 0; i < YCN_MAX_SESSIONS; i++)
+		for (int i = 0; i < YCN_MAX_SESSIONS; i++)
 		{
 			YcnSession* s = &g_sessions[i];
 			if (s->used && InterlockedCompareExchange(&s->state, 0, 0) == YCN_STATE_RUNNING &&
@@ -4738,21 +5118,29 @@ YCN_API void ycn_rdp_set_decode_paused(int paused)
 					s->wait_keyframe_started = GetTickCount64();
 					s->wait_keyframe_baseline_frames = s->decode_frames + s->avc444_direct_frames;
 				}
-				if (s->input_event)
-					SetEvent(s->input_event);
+				wake_graphics_locked(s, YCN_SEND_WAKE_REFRESH);
 			}
 		}
-		LeaveCriticalSection(&g_lock);
 	}
+	LeaveCriticalSection(&g_lock);
+	return ERROR_SUCCESS;
 }
 
 YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
 {
+	(void)ycn_rdp_set_session_decode_paused_v1(session, paused);
+}
+
+YCN_API int ycn_rdp_set_session_decode_paused_v1(int session, int paused)
+{
 	YcnSession* s;
+	int result = YCN_ERR_SESSION_NOT_FOUND;
 
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
-	if (s && s->instance && s->instance->context)
+	if (s)
+		result = YCN_ERR_NOT_CONNECTED;
+	if (s && InterlockedCompareExchange(&s->state, 0, 0) != YCN_STATE_STOPPING && s->instance && s->instance->context)
 	{
 		BOOL suppressed = (InterlockedCompareExchange(&s->direct_suppressed, 0, 0) != 0) ? TRUE : FALSE;
 		LONG was_paused = InterlockedExchange(&s->session_decode_paused, paused ? 1 : 0);
@@ -4776,21 +5164,31 @@ YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused)
 				s->wait_keyframe_started = GetTickCount64();
 				s->wait_keyframe_baseline_frames = s->decode_frames + s->avc444_direct_frames;
 			}
-			if (s->input_event)
-				SetEvent(s->input_event);
+			wake_graphics_locked(s, YCN_SEND_WAKE_REFRESH);
 		}
 		ycn_gdi_set_session_paused(s->instance->context, effective_paused);
+		result = YCN_OK;
 	}
 	LeaveCriticalSection(&g_lock);
+	return result;
 }
 
 YCN_API void ycn_rdp_disconnect(int session)
+{
+	ycn_rdp_disconnect_with_diagnostics_v1(session, NULL);
+}
+
+YCN_API void ycn_rdp_disconnect_with_diagnostics_v1(int session, ycn_rdp_disconnect_diagnostics_v1* diagnostics)
 {
 	YcnSession* s;
 	HANDLE thread = NULL;
 	HANDLE stop = NULL;
 	rdpContext* abort_context = NULL;
 	LONG state;
+	ycn_rdp_disconnect_diagnostics_v1 ignored;
+	if (!diagnostics)
+		diagnostics = &ignored;
+	memset(diagnostics, 0, sizeof(*diagnostics));
 
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
@@ -4813,12 +5211,12 @@ YCN_API void ycn_rdp_disconnect(int session)
 		}
 		if (state != YCN_STATE_IDLE)
 		{
-			if (s->thread)
-				DuplicateHandle(GetCurrentProcess(), s->thread, GetCurrentProcess(),
-				                &thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
-			if (s->stop_event)
-				DuplicateHandle(GetCurrentProcess(), s->stop_event, GetCurrentProcess(),
-				                &stop, 0, FALSE, DUPLICATE_SAME_ACCESS);
+			if (s->thread && !DuplicateHandle(GetCurrentProcess(), s->thread, GetCurrentProcess(),
+				                             &thread, 0, FALSE, DUPLICATE_SAME_ACCESS))
+				diagnostics->duplicate_thread_error = GetLastError();
+			if (s->stop_event && !DuplicateHandle(GetCurrentProcess(), s->stop_event, GetCurrentProcess(),
+				                                 &stop, 0, FALSE, DUPLICATE_SAME_ACCESS))
+				diagnostics->duplicate_stop_error = GetLastError();
 		}
 	}
 	LeaveCriticalSection(&g_lock);
@@ -4828,26 +5226,80 @@ YCN_API void ycn_rdp_disconnect(int session)
 
 	if (abort_context)
 	{
-		freerdp_abort_connect_context(abort_context);
+		const BOOL aborted = freerdp_abort_connect_context(abort_context);
+		UINT32 error = 0;
+		if (!aborted)
+		{
+			error = freerdp_get_last_error(abort_context);
+			EnterCriticalSection(&g_lock);
+			s->teardown_diagnostics.flags |= YCN_TEARDOWN_ABORT_FAILED;
+			s->teardown_diagnostics.abort_error = error;
+			LeaveCriticalSection(&g_lock);
+		}
 		InterlockedDecrement(&s->abort_in_progress);
+		if (!aborted)
+			WLog_WARN(TAG, "teardown session=%d freerdp_abort_connect_context failed (0x%08X)", session, (unsigned)error);
 	}
 
-	if (stop)
-		SetEvent(stop);
+	if (stop && !SetEvent(stop))
+		diagnostics->signal_stop_error = GetLastError();
 	if (thread)
 	{
-		/* 超时意味着线程仍可能使用对象：保留槽、句柄与全部对象供线程收尾。 */
-		if (WaitForSingleObject(thread, 5000) != WAIT_OBJECT_0)
-		{
-			CloseHandle(thread);
-			if (stop)
-				CloseHandle(stop);
-			return;
-		}
-		CloseHandle(thread);
+		/* 只等待并释放本次复制的句柄。超时时会话资源由事件线程继续持有。 */
+		diagnostics->wait_result = WaitForSingleObject(thread, 5000);
+		if (diagnostics->wait_result == WAIT_FAILED)
+			diagnostics->wait_error = GetLastError();
+		if (!CloseHandle(thread))
+			diagnostics->close_thread_error = GetLastError();
 	}
-	if (stop)
-		CloseHandle(stop);
+	if (stop && !CloseHandle(stop))
+		diagnostics->close_stop_error = GetLastError();
+}
+
+YCN_API int ycn_rdp_get_teardown_diagnostics_v1(int session, ycn_rdp_teardown_diagnostics_v1* diagnostics)
+{
+	if (!diagnostics)
+		return 0;
+	memset(diagnostics, 0, sizeof(*diagnostics));
+	if (session <= 0)
+		return 0;
+
+	int status = 0;
+	EnterCriticalSection(&g_lock);
+	YcnSession* s = find_session(session);
+	if (s)
+	{
+		const LONG stage = InterlockedCompareExchange(&s->teardown_stage, 0, 0);
+		if (stage != 0)
+		{
+			*diagnostics = s->teardown_diagnostics;
+			diagnostics->stage = (uint32_t)stage;
+			diagnostics->elapsed_ms = teardown_elapsed(s->teardown_started);
+			status = 1;
+		}
+	}
+	else
+	{
+		for (unsigned i = 0; i < ARRAYSIZE(g_recent_teardowns); i++)
+		{
+			if (g_recent_teardowns[i].session != session)
+				continue;
+			*diagnostics = g_recent_teardowns[i].diagnostics;
+			status = 2;
+			break;
+		}
+	}
+	LeaveCriticalSection(&g_lock);
+	return status;
+}
+
+/* g_lock is held: signal before publishing, so a rejected wake cannot leave an invisible queue entry. */
+static int wake_input_locked(YcnSession* s)
+{
+	if (!s->input_event) return YCN_ERR_INPUT_WAKE_UNAVAILABLE;
+	if (SetEvent(s->input_event)) return YCN_OK;
+	const DWORD error = GetLastError();
+	return error ? (int)HRESULT_FROM_WIN32(error) : YCN_ERR_INPUT_WAKE_UNAVAILABLE;
 }
 
 YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t y)
@@ -4874,7 +5326,7 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 		if (next == s->mouse_tail)
 		{
 			LeaveCriticalSection(&g_lock);
-			return YCN_ERR_NOT_CONNECTED; /* 队列满：丢帧 */
+			return YCN_ERR_INPUT_QUEUE_FULL;
 		}
 		if (s->mouse_head != s->mouse_tail)
 		{
@@ -4890,12 +5342,16 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 				return YCN_OK;
 			}
 		}
+		rc = wake_input_locked(s);
+		if (rc != YCN_OK)
+		{
+			LeaveCriticalSection(&g_lock);
+			return rc;
+		}
 		s->mouse_q[s->mouse_head].flags = flags;
 		s->mouse_q[s->mouse_head].x = x;
 		s->mouse_q[s->mouse_head].y = y;
 		s->mouse_head = next;
-		if (s->input_event)
-			SetEvent(s->input_event);
 		rc = YCN_OK;
 	}
 	LeaveCriticalSection(&g_lock);
@@ -4924,14 +5380,18 @@ YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scanc
 		if (next == s->key_tail)
 		{
 			LeaveCriticalSection(&g_lock);
-			return YCN_ERR_NOT_CONNECTED; /* 队列满：丢键 */
+			return YCN_ERR_INPUT_QUEUE_FULL;
+		}
+		rc = wake_input_locked(s);
+		if (rc != YCN_OK)
+		{
+			LeaveCriticalSection(&g_lock);
+			return rc;
 		}
 		s->key_q[s->key_head].down = down;
 		s->key_q[s->key_head].extended = extended;
 		s->key_q[s->key_head].scancode = scancode;
 		s->key_head = next;
-		if (s->input_event)
-			SetEvent(s->input_event);
 		rc = YCN_OK;
 	}
 	LeaveCriticalSection(&g_lock);
@@ -4973,12 +5433,14 @@ YCN_API int ycn_rdp_send_keyboard_sync(int session, uint32_t flags)
 		LeaveCriticalSection(&g_lock);
 		return YCN_ERR_INVALID_ARG;
 	}
-	s->sync_flags = flags;
-	s->pending_sync = 1;
-	if (s->input_event)
-		SetEvent(s->input_event);
+	const int rc = wake_input_locked(s);
+	if (rc == YCN_OK)
+	{
+		s->sync_flags = flags;
+		s->pending_sync = 1;
+	}
 	LeaveCriticalSection(&g_lock);
-	return YCN_OK;
+	return rc;
 }
 
 YCN_API int ycn_rdp_suppress_output(int session, int mode)
@@ -4999,8 +5461,7 @@ YCN_API int ycn_rdp_suppress_output(int session, int mode)
 		return YCN_ERR_NOT_CONNECTED;
 	}
 	s->pending_suppress = mode;
-	if (s->input_event)
-		SetEvent(s->input_event);
+	wake_graphics_locked(s, YCN_SEND_WAKE_OUTPUT);
 	LeaveCriticalSection(&g_lock);
 	return YCN_OK;
 }
@@ -5027,7 +5488,9 @@ YCN_API int ycn_rdp_suppress_output(int session, int mode)
 YCN_API int ycn_rdp_set_muted(int session, int muted)
 {
 	YcnSession* s;
-	int n = 0, k;
+	char buf[320];
+	int hooked[YCN_RDPSND_SLOTS];
+	int n = 0, failed = 0, k;
 
 	EnterCriticalSection(&g_lock);
 	s = find_session(session);
@@ -5067,8 +5530,7 @@ YCN_API int ycn_rdp_set_muted(int session, int muted)
 	 *   它不回头调本 DLL 的任何导出，也就不碰 g_lock。
 	 *   ⚠️ 若将来换成可能回调进来的实现，就必须改成"代次号 + 事件"方案，不能放锁内。
 	 *
-	 * 双重保险：这里仍套 IFCALLRESULT（真出 AV 时降级为无声，而不是掀进程），
-	 * 因为 device 的有效性最终由FreeRDP 决定，本 DLL 无法从锁上完全保证。 */
+	 * 记录各设备 SetVolume 的返回结果。设备拒绝更新时仍保留会话级静音标志。 */
 	for (k = 0; k < YCN_RDPSND_SLOTS; k++)
 	{
 		rdpsndDevicePlugin* d = ycn_probe_rdpsnd_device(s->rdpsnd_plugin[k]);
@@ -5077,40 +5539,25 @@ YCN_API int ycn_rdp_set_muted(int session, int muted)
 		 * 不一致说明这一拍里 plugin 与 orig 不同步（装/卸钩子途中），跳过而不是硬调。 */
 		if (d && orig_setvol && d == s->rdpsnd_device[k])
 		{
-			(void)IFCALLRESULT(FALSE, ((pcSetVolume)orig_setvol), d,
-			                   muted ? 0u : 0xFFFFFFFFu);
+			if (!IFCALLRESULT(FALSE, ((pcSetVolume)orig_setvol), d, muted ? 0u : 0xFFFFFFFFu))
+				failed++;
 			n++;
 		}
 	}
-	LeaveCriticalSection(&g_lock);
-
-	/* 诊断：把「设了静音后 Play/SetVolume 钩子各被调了多少次」落盘。
-	 * Play 计数不动 = 服务器根本没推音频（或钩子没挂在这条路径上）；
-	 * Play 计数在涨但还有声音 = 静音闸没生效。
-	 * hooked 列 = 当前 device->Play/SetVolume 是否就是我们的钩子（静音能否生效的前提）。*/
+	/* 在同一次持锁期间采集诊断，避免会话在两次加锁之间被释放。*/
+	for (k = 0; k < YCN_RDPSND_SLOTS; k++)
 	{
-		char buf[320];
-		int hooked[YCN_RDPSND_SLOTS];
-		void* dbg_dev[YCN_RDPSND_SLOTS];
-		/* ⚠️ 这段诊断同样必须锁内做：`d->SetVolume` 是解引用 device。
-		 * 早先版本把它放在锁外，与上面同一个 use-after-free 同源（只是崩在不同指令）。 */
-		EnterCriticalSection(&g_lock);
-		for (k = 0; k < YCN_RDPSND_SLOTS; k++)
-		{
-			rdpsndDevicePlugin* d = (rdpsndDevicePlugin*)s->rdpsnd_device[k];
-			dbg_dev[k] = d;
-			hooked[k] = (d && d->SetVolume == ycn_rdpsnd_set_volume_hook) ? 1 : 0;
-		}
-		_snprintf_s(buf, sizeof(buf), _TRUNCATE,
-		            "mute: set=%d slots=%d dev0=%p dev1=%p hooked0=%d hooked1=%d "
-		            "play_hits=%ld setvol_hits=%ld",
-		            muted, n, dbg_dev[0], dbg_dev[1], hooked[0], hooked[1],
-		            (long)InterlockedCompareExchange(&s->mute_play_hits, 0, 0),
-		            (long)InterlockedCompareExchange(&s->mute_setvol_hits, 0, 0));
-		LeaveCriticalSection(&g_lock);
-		ycn_bc(buf); /* UI 线程路径：不落盘 */
+		rdpsndDevicePlugin* d = (rdpsndDevicePlugin*)s->rdpsnd_device[k];
+		hooked[k] = (d && d->SetVolume == ycn_rdpsnd_set_volume_hook) ? 1 : 0;
 	}
-	return YCN_OK;
+	_snprintf_s(buf, sizeof(buf), _TRUNCATE,
+	            "mute: set=%d slots=%d failed=%d hooked0=%d hooked1=%d play_hits=%ld setvol_hits=%ld",
+	            muted, n, failed, hooked[0], hooked[1],
+	            (long)InterlockedCompareExchange(&s->mute_play_hits, 0, 0),
+	            (long)InterlockedCompareExchange(&s->mute_setvol_hits, 0, 0));
+	LeaveCriticalSection(&g_lock);
+	ycn_bc(buf); /* UI 线程路径：不落盘 */
+	return failed ? YCN_ERR_AUDIO_VOLUME : YCN_OK;
 }
 
 /* 查询当前静音标志（1 = 静音）。仅用于自检与 C# 侧状态对齐。 */
@@ -5744,10 +6191,10 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 		            s->gfx_on_open_called,
 		            s->gfx_manual_ack,
 		            (long)InterlockedCompareExchange(&s->gfx_hold_ack, 0, 0),
-		            (unsigned)s->gfx_sent_ack_count,
+		            (unsigned)InterlockedCompareExchange(&s->gfx_sent_ack_count, 0, 0),
 		            (unsigned)s->gfx_held_ack_count,
 		            (unsigned)s->gfx_held_q_len,
-		            (unsigned)s->gfx_heartbeat_ack_count,
+		            (unsigned)InterlockedCompareExchange(&s->gfx_heartbeat_ack_count, 0, 0),
 		            s->dvc_names);
 		strncat_s(buf, buflen, perf, _TRUNCATE);
 		_snprintf_s(perf, sizeof(perf), _TRUNCATE,
@@ -5779,7 +6226,7 @@ YCN_API void ycn_rdp_diag(int session, char* buf, size_t buflen)
 
 YCN_API void ycn_rdp_last_error(int session, char* buf, size_t buflen)
 {
-	const char* src = g_global_error;
+	const char* src = session <= 0 ? g_call_error : NULL;
 	if (!buf || buflen == 0)
 		return;
 	buf[0] = '\0';

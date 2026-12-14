@@ -14,7 +14,7 @@
 // 主控读的是它自己那份 `stats.json`（决策 10：主控落盘），代理这份只服务于
 // 「同一台机器多次跑同一个脚本要算平均」这一件事。
 
-use crate::time;
+use crate::{log::AgentLog, time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -74,19 +74,22 @@ struct RawRecord {
 
 pub struct StatsRecorder {
     dir: PathBuf,
+    log: Arc<AgentLog>,
     /// 本轮记录。与 C# 的 `_records` 一样只在内存里攒，`publish` 时一次性合并。
     records: Mutex<Vec<RawRecord>>,
 }
 
 impl StatsRecorder {
-    pub fn new(user: &str) -> Arc<Self> {
+    pub fn new(user: &str, log: Arc<AgentLog>) -> Arc<Self> {
         let root = env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
         let dir = PathBuf::from(root)
             .join("Yomori")
             .join("runtime_stats")
             .join(account_tag(user));
-        let _ = fs::create_dir_all(&dir);
-        Arc::new(Self { dir, records: Mutex::new(Vec::new()) })
+        if let Err(error) = fs::create_dir_all(&dir) {
+            log.diagnostic(&format!("agent-stats.create-directory: {error}"));
+        }
+        Arc::new(Self { dir, log, records: Mutex::new(Vec::new()) })
     }
 
     pub fn history_path(&self) -> PathBuf { self.dir.join("runtime_history.json") }
@@ -113,7 +116,10 @@ impl StatsRecorder {
         let records = {
             let mut list = match self.records.lock() {
                 Ok(list) => list,
-                Err(_) => return (Vec::new(), Vec::new()),
+                Err(_) => {
+                    self.log.diagnostic("agent-stats.publish: 统计记录锁已损坏");
+                    return (Vec::new(), Vec::new());
+                }
             };
             std::mem::take(&mut *list)
         };
@@ -140,17 +146,30 @@ impl StatsRecorder {
     fn load(&self) -> BTreeMap<String, HistoryItem> {
         let text = match fs::read_to_string(self.history_path()) {
             Ok(text) => text,
-            // 读不到（首次运行 / 换载荷 / 被清过）就是空历史，不是错误。
-            Err(_) => return BTreeMap::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+            Err(error) => {
+                self.log.diagnostic(&format!("agent-stats.read-history: {error}"));
+                return BTreeMap::new();
+            }
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            self.log.diagnostic(&format!("agent-stats.parse-history: line={} column={}", error.line(), error.column()));
+            BTreeMap::new()
+        })
     }
 
     fn save(&self, history: &BTreeMap<String, HistoryItem>) {
-        let Ok(text) = serde_json::to_string_pretty(history) else { return };
+        let text = match serde_json::to_string_pretty(history) {
+            Ok(text) => text,
+            Err(error) => {
+                self.log.diagnostic(&format!("agent-stats.serialize-history: {:?}", error.classify()));
+                return;
+            }
+        };
         // 先写临时文件再改名：写到一半掉电不会留下半个 JSON，读回来至少还是上一版。
         let temp = self.dir.join("runtime_history.json.tmp");
-        if fs::write(&temp, text.as_bytes()).is_err() {
+        if let Err(error) = fs::write(&temp, text.as_bytes()) {
+            self.log.diagnostic(&format!("agent-stats.write-history: {error}"));
             return;
         }
 
@@ -159,14 +178,19 @@ impl StatsRecorder {
         // "平均时长莫名其妙少了一次"，而任务本身一切正常。退一步重试：
         // 这个占用窗口通常只有几毫秒。
         for attempt in 0..3 {
-            if fs::rename(&temp, self.history_path()).is_ok() {
-                return;
+            match fs::rename(&temp, self.history_path()) {
+                Ok(()) => return,
+                Err(error) => self.log.diagnostic(&format!("agent-stats.replace-history: attempt={} {error}", attempt + 1)),
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
         }
 
         // 三次都没成：把临时文件清掉，别在目录里留半份数据误导下次排障。
-        let _ = fs::remove_file(&temp);
+        if let Err(error) = fs::remove_file(&temp) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                self.log.diagnostic(&format!("agent-stats.delete-temporary: {error}"));
+            }
+        }
     }
 }
 
@@ -266,7 +290,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let recorder = Arc::new(StatsRecorder { dir: dir.clone(), records: Mutex::new(Vec::new()) });
+        let recorder = Arc::new(StatsRecorder { dir: dir.clone(), log: Arc::new(AgentLog::for_test(dir.join("agent-test.log"))), records: Mutex::new(Vec::new()) });
         recorder.add("脚本甲", 60, "正常结束，退出码：0", "direct_process");
         recorder.add("脚本甲", 120, "正常结束，退出码：0", "direct_process");
         let (first, first_runs) = recorder.publish();

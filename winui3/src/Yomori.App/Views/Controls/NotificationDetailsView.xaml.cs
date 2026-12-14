@@ -104,9 +104,9 @@ public sealed partial class NotificationDetailsView : UserControl
         }
         finally
         {
-            await DialogHelper.ToUiThreadAsync(window);
+            var onUi = await DialogHelper.ToUiThreadAsync(window);
             details.SetTracking(false);
-            root.Changed -= OnRootChanged;
+            if (onUi) root.Changed -= OnRootChanged;
         }
     }
 

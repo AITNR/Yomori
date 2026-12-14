@@ -33,10 +33,77 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$watchId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 
 if ([string]::IsNullOrWhiteSpace($OutFile)) {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $OutFile = Join-Path (Get-Location) "memory_watch_$stamp.csv"
+    $OutFile = Join-Path (Get-Location) "memory_watch_${stamp}_$watchId.csv"
+}
+$OutFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
+$diagnosticPath = "$OutFile.diagnostics.log"
+$fallbackDiagnosticPath = Join-Path ([IO.Path]::GetTempPath()) "Yomori-memory-watch-$watchId.log"
+$script:WatchLogUnavailable = $false
+
+function Write-WatchDiagnostic([string]$Stage, [string]$Detail, [System.Management.Automation.ErrorRecord]$Failure, [switch]$Warning) {
+    if ($Failure) {
+        $cause = $Failure.Exception.GetBaseException()
+        $Detail += (' HRESULT=0x{0:X8} error_id={1}' -f $cause.HResult, $Failure.FullyQualifiedErrorId)
+        if ($cause -is [System.ComponentModel.Win32Exception]) { $Detail += ' Win32=' + $cause.NativeErrorCode }
+        $Detail += ' ' + ($cause.Message -replace '[\r\n]+', ' ')
+    }
+    $Detail = $Detail -replace '[\p{Cc}]+', ' '
+    $line = '[{0:O}] [memory-watch {1}] {2} {3}' -f [DateTimeOffset]::Now, $watchId, $Stage, $Detail
+    if ($Warning) { Write-Warning $line } else { Write-Host $line }
+    try {
+        $primaryLine = $line
+        if ($script:WatchLogUnavailable) {
+            $primaryLine = ('[{0:O}] [memory-watch {1}] diagnostics-write-recovered' -f [DateTimeOffset]::Now, $watchId) + [Environment]::NewLine + $line
+        }
+        [IO.File]::AppendAllText($diagnosticPath, $primaryLine + [Environment]::NewLine)
+        $script:WatchLogUnavailable = $false
+    } catch {
+        if (-not $script:WatchLogUnavailable) {
+            $writeFailure = 'diagnostics-write-failed HRESULT=0x{0:X8}; fallback {1}' -f $_.Exception.GetBaseException().HResult, $fallbackDiagnosticPath
+            Write-Warning $writeFailure
+            $line = ('[{0:O}] [memory-watch {1}] {2}' -f [DateTimeOffset]::Now, $watchId, $writeFailure) + [Environment]::NewLine + $line
+        }
+        $script:WatchLogUnavailable = $true
+        try { [IO.File]::AppendAllText($fallbackDiagnosticPath, $line + [Environment]::NewLine) } catch { }
+    }
+}
+
+function Get-WatchFailureKey([System.Management.Automation.ErrorRecord]$Failure) {
+    if (-not $Failure) { return '' }
+    $cause = $Failure.Exception.GetBaseException()
+    $native = if ($cause -is [System.ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { '' }
+    return ('/{0}/{1}/{2}' -f $Failure.FullyQualifiedErrorId, $cause.HResult, $native)
+}
+
+function Get-GpuLocalSample([int]$TargetId) {
+    $memory = [ordered]@{ Value = ''; State = 'gpu-instance-missing'; Detail = ''; Failure = $null }
+    try {
+        $counter = Get-Counter '\GPU Process Memory(*)\Local Usage' -ErrorAction Stop
+        $matchingSamples = @($counter.CounterSamples | Where-Object { $_.InstanceName -match "^pid_${TargetId}_" })
+        if ($matchingSamples.Count -eq 0) { return $memory }
+
+        $invalid = @($matchingSamples | Where-Object {
+            $_.Status -notin @(0, 1) -or $null -eq $_.CookedValue -or $_.CookedValue -lt 0 -or
+            [double]::IsNaN($_.CookedValue) -or [double]::IsInfinity($_.CookedValue)
+        })
+        if ($invalid.Count -gt 0) {
+            $memory.State = 'gpu-counter-invalid'
+            $memory.Detail = 'Status=0x{0:X8} invalid_samples={1}' -f $invalid[0].Status, $invalid.Count
+            return $memory
+        }
+
+        $sum = ($matchingSamples | Measure-Object -Property CookedValue -Sum).Sum
+        $memory.Value = [math]::Round($sum / 1MB, 1)
+        $memory.State = 'gpu-counter-ready'
+    } catch {
+        $memory.State = 'gpu-counter-read-failed'
+        $memory.Failure = $_
+    }
+    return $memory
 }
 
 function Get-ProcessSample {
@@ -44,48 +111,61 @@ function Get-ProcessSample {
 
     # 主控是 requireAdministrator，非提权 shell 读不到 StartTime / 线程起始地址，
     # 但 WS / Private / ThreadCount / HandleCount 这些计数是可读的（实测确认）。
-    $procs = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
+    try { $procs = @(Get-Process -Name $Name -ErrorAction Stop) }
+    catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return $null }
+        throw
+    }
     if ($procs.Count -eq 0) { return $null }
 
     # 多个实例时取占用最大的那个（多画面 / 代理副本都在同一个 exe 名下）。
     $p = $procs | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 1
 
-    $gpu = ''
-    try {
-        $counter = Get-Counter '\GPU Process Memory(*)\Local Usage' -ErrorAction Stop
-        $match = $counter.CounterSamples | Where-Object { $_.InstanceName -match "pid_$($p.Id)_" }
-        if ($match) {
-            $sum = ($match | Measure-Object -Property CookedValue -Sum).Sum
-            if ($sum -gt 0) { $gpu = [math]::Round($sum / 1MB, 1) }
-        }
-    }
-    catch {
-        # GPU 计数器读不到（权限 / 驱动不支持）不是错误，留空即可。
-    }
-
-    [pscustomobject]@{
+    $sample = [pscustomobject]@{
         Time       = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         Pid        = $p.Id
         PrivateMB  = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
         WorkingMB  = [math]::Round($p.WorkingSet64 / 1MB, 1)
         Threads    = $p.Threads.Count
         Handles    = $p.HandleCount
-        GpuLocalMB = $gpu
+        GpuLocalMB = ''
         Instances  = $procs.Count
+        StartStamp = $null
+        IdentityFailure = $null
+        Gpu = $null
+        Segment = 0
+        ElapsedSeconds = 0.0
     }
+    try { $sample.StartStamp = $p.StartTime.ToUniversalTime().Ticks }
+    catch { $sample.IdentityFailure = $_ }
+    $sample.Gpu = Get-GpuLocalSample $sample.Pid
+    if ($sample.Gpu.State -eq 'gpu-counter-ready' -and $null -ne $sample.StartStamp) {
+        try {
+            $observed = Get-Process -Id $sample.Pid -ErrorAction Stop
+            if ($observed.StartTime.ToUniversalTime().Ticks -ne $sample.StartStamp) {
+                $sample.Gpu = @{ Value = ''; State = 'gpu-process-changed'; Detail = 'Process start stamp changed during sampling.'; Failure = $null }
+            }
+        } catch {
+            $sample.Gpu = @{ Value = ''; State = 'gpu-process-identity-unavailable'; Detail = ''; Failure = $_ }
+        }
+    }
+    $sample.GpuLocalMB = $sample.Gpu.Value
+    return $sample
 }
 
 function Show-Slope {
     param($Rows, [string]$Field, [string]$Unit)
 
-    $values = @($Rows | ForEach-Object { $_.$Field } | Where-Object { $_ -ne '' -and $_ -ne $null })
-    if ($values.Count -lt 3) { return }
+    $valid = @($Rows | Where-Object { $null -ne $_.$Field -and '' -ne $_.$Field })
+    if ($valid.Count -lt 3) { return }
+    $values = @($valid | ForEach-Object { [double]$_.$Field })
 
     $first = [double]$values[0]
     $last = [double]$values[$values.Count - 1]
     $delta = $last - $first
-    $minutes = $DurationMinutes
-    $perHour = if ($minutes -gt 0) { [math]::Round($delta / $minutes * 60, 1) } else { 0 }
+    $seconds = $valid[-1].ElapsedSeconds - $valid[0].ElapsedSeconds
+    if ($seconds -le 0) { return }
+    $perHour = [math]::Round($delta / $seconds * 3600, 1)
 
     $peak = ($values | Measure-Object -Maximum).Maximum
     $trough = ($values | Measure-Object -Minimum).Minimum
@@ -96,60 +176,104 @@ function Show-Slope {
 
 # ---------------- 主循环 ----------------
 
-$deadline = (Get-Date).AddMinutes($DurationMinutes)
-$rows = New-Object System.Collections.ArrayList
+$rows = New-Object System.Collections.Generic.List[object]
+$segment = 0
+$lastPid = $null
+$lastStartStamp = $null
+$lastGpuState = ''
+$lastIdentityFailure = ''
+$lastProcessState = ''
+$missing = 0
+$unavailableGpu = 0
+$failedSamples = 0
+$stage = 'validate-interval'
+try {
+    if ($IntervalSeconds -le 0 -or $DurationMinutes -le 0) { throw 'Sampling interval and duration must be positive.' }
+    Write-WatchDiagnostic 'start' "name=$ProcessName interval_seconds=$IntervalSeconds duration_minutes=$DurationMinutes csv=$OutFile" $null
 
-Write-Host "Sampling '$ProcessName' every ${IntervalSeconds}s for $DurationMinutes min -> $OutFile"
-Write-Host 'Start the RDP connections now, and note the timestamp where they are up.'
-Write-Host ''
+    $stage = 'open-csv'
+    $header = 'time,pid,private_mb,working_mb,threads,handles,gpu_local_mb,instances'
+    [IO.File]::WriteAllText($OutFile, $header + [Environment]::NewLine, [Text.UTF8Encoding]::new($true))
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $duration = [TimeSpan]::FromMinutes($DurationMinutes)
 
-$header = 'time,pid,private_mb,working_mb,threads,handles,gpu_local_mb,instances'
-Set-Content -LiteralPath $OutFile -Value $header -Encoding UTF8
+    while ($clock.Elapsed -lt $duration) {
+        $stage = 'read-process-sample'
+        $sample = $null
+        $sampleFailure = $null
+        try { $sample = Get-ProcessSample -Name $ProcessName }
+        catch { $sampleFailure = $_; $failedSamples++ }
 
-while ((Get-Date) -lt $deadline) {
-    $sample = Get-ProcessSample -Name $ProcessName
-    if ($null -eq $sample) {
-        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] no '$ProcessName' process found"
+        if ($null -eq $sample) {
+            $state = if ($sampleFailure) { 'process-read-failed' } else { 'process-missing' }
+            if (-not $sampleFailure) { $missing++ }
+            $stateKey = $state + (Get-WatchFailureKey $sampleFailure)
+            if ($lastProcessState -ne $stateKey) {
+                Write-WatchDiagnostic $state "name=$ProcessName" $sampleFailure -Warning:([bool]$sampleFailure)
+            }
+            $lastProcessState = $stateKey
+            $lastPid = $null
+            $lastStartStamp = $null
+            $lastGpuState = ''
+            $lastIdentityFailure = ''
+        } else {
+            $changedIdentity = $sample.Pid -eq $lastPid -and $null -ne $lastStartStamp -and
+                $null -ne $sample.StartStamp -and $lastStartStamp -ne $sample.StartStamp
+            if ($sample.Pid -ne $lastPid -or $changedIdentity) {
+                $segment++
+                Write-WatchDiagnostic 'process-segment' "previous_pid=$lastPid pid=$($sample.Pid) segment=$segment changed_identity=$changedIdentity" $null
+                $lastPid = $sample.Pid
+                $lastStartStamp = $null
+                $lastGpuState = ''
+                $lastIdentityFailure = ''
+            }
+            if ($null -ne $sample.StartStamp) { $lastStartStamp = $sample.StartStamp }
+            $identityFailure = Get-WatchFailureKey $sample.IdentityFailure
+            if ($identityFailure -and $identityFailure -ne $lastIdentityFailure) {
+                Write-WatchDiagnostic 'process-start-unavailable' "pid=$($sample.Pid)" $sample.IdentityFailure -Warning
+            } elseif (-not $identityFailure -and $lastIdentityFailure) {
+                Write-WatchDiagnostic 'process-start-recovered' "pid=$($sample.Pid)" $null
+            }
+            $lastIdentityFailure = $identityFailure
+            $lastProcessState = 'ready'
+
+            $gpuState = $sample.Gpu.State + $sample.Gpu.Detail + (Get-WatchFailureKey $sample.Gpu.Failure)
+            if ($gpuState -ne $lastGpuState) {
+                Write-WatchDiagnostic $sample.Gpu.State ("pid=$($sample.Pid) " + $sample.Gpu.Detail) $sample.Gpu.Failure `
+                    -Warning:($sample.Gpu.State -notin @('gpu-counter-ready', 'gpu-instance-missing'))
+                $lastGpuState = $gpuState
+            }
+            if ($sample.Gpu.State -ne 'gpu-counter-ready') { $unavailableGpu++ }
+            $sample.Segment = $segment
+            $sample.ElapsedSeconds = $clock.Elapsed.TotalSeconds
+            $line = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0},{1},{2},{3},{4},{5},{6},{7}',
+                [object[]]@($sample.Time, $sample.Pid, $sample.PrivateMB, $sample.WorkingMB, $sample.Threads, $sample.Handles, $sample.GpuLocalMB, $sample.Instances))
+            $stage = 'append-csv'
+            [IO.File]::AppendAllText($OutFile, $line + [Environment]::NewLine)
+            $rows.Add($sample)
+            $gpuText = if ($sample.Gpu.State -eq 'gpu-counter-ready') { "$($sample.GpuLocalMB) MiB" } else { 'n/a' }
+            Write-Host ("[{0}] pid={1} private={2} MiB ws={3} MiB threads={4} handles={5} gpu_local={6}" -f `
+                $sample.Time, $sample.Pid, $sample.PrivateMB, $sample.WorkingMB, $sample.Threads, $sample.Handles, $gpuText)
+        }
+
+        $remaining = ($duration - $clock.Elapsed).TotalMilliseconds
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min([int]::MaxValue, [Math]::Min(1000.0 * $IntervalSeconds, [Math]::Ceiling($remaining)))) }
     }
-    else {
-        [void]$rows.Add($sample)
-        $line = '{0},{1},{2},{3},{4},{5},{6},{7}' -f `
-            $sample.Time, $sample.Pid, $sample.PrivateMB, $sample.WorkingMB,
-            $sample.Threads, $sample.Handles, $sample.GpuLocalMB, $sample.Instances
-        Add-Content -LiteralPath $OutFile -Value $line -Encoding UTF8
-
-        Write-Host ("[{0}] pid={1} private={2}MB ws={3}MB threads={4} handles={5} gpu={6}MB" -f `
-            (Get-Date -Format 'HH:mm:ss'), $sample.Pid, $sample.PrivateMB,
-            $sample.WorkingMB, $sample.Threads, $sample.Handles,
-            $(if ($sample.GpuLocalMB -eq '') { 'n/a' } else { $sample.GpuLocalMB }))
-    }
-
-    Start-Sleep -Seconds $IntervalSeconds
+} catch {
+    Write-WatchDiagnostic $stage "csv=$OutFile samples_saved=$($rows.Count)" $_ -Warning
+    throw
+} finally {
+    Write-WatchDiagnostic 'sampling-ended' "samples_saved=$($rows.Count) process_missing=$missing process_read_failed=$failedSamples gpu_unavailable=$unavailableGpu csv=$OutFile" $null
 }
 
-# ---------------- 摘要 ----------------
+if ($rows.Count -eq 0) { exit 1 }
 
-if ($rows.Count -eq 0) {
-    Write-Host ''
-    Write-Host 'No samples collected.'
-    exit 1
+foreach ($group in ($rows | Group-Object Segment)) {
+    Write-Host "--- PID $($group.Group[0].Pid), segment $($group.Name), samples $($group.Count) ---"
+    Show-Slope -Rows $group.Group -Field 'PrivateMB' -Unit ' MiB'
+    Show-Slope -Rows $group.Group -Field 'WorkingMB' -Unit ' MiB'
+    Show-Slope -Rows $group.Group -Field 'Threads' -Unit ''
+    Show-Slope -Rows $group.Group -Field 'Handles' -Unit ''
+    Show-Slope -Rows $group.Group -Field 'GpuLocalMB' -Unit ' MiB'
 }
-
-Write-Host ''
-Write-Host '--- summary ---'
-Show-Slope -Rows $rows -Field 'PrivateMB' -Unit 'MB'
-Show-Slope -Rows $rows -Field 'WorkingMB' -Unit 'MB'
-Show-Slope -Rows $rows -Field 'Threads' -Unit ''
-Show-Slope -Rows $rows -Field 'Handles' -Unit ''
-if ($rows[0].GpuLocalMB -ne '') {
-    Show-Slope -Rows $rows -Field 'GpuLocalMB' -Unit 'MB'
-}
-
-Write-Host ''
-Write-Host 'Read it like this:'
-Write-Host '  threads rising over time        -> thread leak (the usual suspect)'
-Write-Host '  private rising, step-shaped     -> one-off buffer alloc, normal'
-Write-Host '  private rising, smooth          -> accumulation, investigate'
-Write-Host '  no drop after disconnecting     -> teardown does not release'
-Write-Host ''
 Write-Host "CSV: $OutFile"

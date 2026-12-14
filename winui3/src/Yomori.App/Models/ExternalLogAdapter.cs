@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -69,6 +71,31 @@ public interface IExternalLogLabelAware
 {
     /// <summary>注入（或整体替换）项目资源映射；实现方必须容忍空表与多次调用。</summary>
     void SetLabels(LogLabelMap labels);
+}
+
+internal interface IExternalLogDiagnosticSource
+{
+    ExternalLogAdapterDiagnostics? Diagnostics { set; }
+}
+
+internal sealed class ExternalLogAdapterDiagnostics(string adapterId, string? correlation)
+{
+    private readonly FailureLog.RepeatedFailure _projection = new($"external-log-adapter.{adapterId}-project", correlation: correlation);
+    private readonly FailureLog.RepeatedStatus _details = new($"external-log-adapter.{adapterId}-details", correlation);
+
+    internal void Projected() => _projection.End(recovered: true);
+    internal void ReportProjection(Exception error) => _projection.Report(error);
+
+    internal void ObserveDetails(MaafwDetails.ReadResult result, JsonException? error)
+    {
+        if (result != MaafwDetails.ReadResult.Absent) _details.Observe((int)result, error: error);
+    }
+
+    internal void End()
+    {
+        _projection.End(recovered: false);
+        _details.End();
+    }
 }
 
 /// <summary>

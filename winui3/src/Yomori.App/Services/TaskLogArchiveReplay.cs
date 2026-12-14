@@ -7,7 +7,7 @@ namespace Yomori.Services;
 internal static class TaskLogArchiveReplay
 {
     internal sealed record Archive(string Path, string Channel, string Source, DateTime Day,
-        long Creation, long Length, TaskLogFindings.Scan Scan, TaskLogFindings.LiveRow[] Live)
+        long Creation, long Length, TaskLogFindings.Scan Scan, TaskLogFindings.LiveRow[] Live, string ReplayId)
     {
         internal bool Pending => Scan.Offset < Length;
     }
@@ -28,21 +28,27 @@ internal static class TaskLogArchiveReplay
             foreach (var root in roots)
             {
                 cancellation.ThrowIfCancellationRequested();
+                string? replayId = null;
                 try
                 {
                     var path = Path.Combine(root.Path, relative);
                     var file = new FileInfo(path);
                     var length = file.Length;
                     var creation = file.CreationTimeUtc.Ticks;
-                    var scan = analyze ? TaskLogFindings.ReadScan(path, creation, length)
+                    replayId = Guid.NewGuid().ToString("N");
+                    var scan = analyze ? TaskLogFindings.ReadScan(path, creation, length, replayId)
                         : new TaskLogFindings.Scan(creation, 0, Array.Empty<TaskLogFindings.ArchiveLine>(),
                             Array.Empty<TaskLogFindings.Finding>(), string.Empty);
                     var live = TaskLogFindings.ReadLive(path, creation, length,
-                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation, errorsOnly: !analyze, model: identity).ToArray();
-                    archives.Add(new Archive(path, source.Channel, source.Label, day, creation, length, scan, live));
+                        scan.Errors.Select(finding => finding.Offset).ToHashSet(), cancellation, errorsOnly: !analyze,
+                        model: identity, correlation: replayId).ToArray();
+                    archives.Add(new Archive(path, source.Channel, source.Label, day, creation, length, scan, live, replayId));
                 }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                catch (Exception error) when (replayId is null && error is (FileNotFoundException or DirectoryNotFoundException)) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    FailureLog.Write("task-log-replay.open-archive", error, replayId ?? source.Channel);
+                }
             }
         }
         return archives.ToArray();
@@ -68,7 +74,12 @@ internal static class TaskLogArchiveReplay
         IReadOnlyList<RuntimeStatsRun> runs, CancellationToken cancellation)
     {
         using var usage = TaskLogModel.Acquire();
-        if (usage.ActiveSession is not { } session) return false;
+        if (usage.ActiveSession is not { } session)
+        {
+            if (TaskLogModel.ErrorsEnabled)
+                FailureLog.Write("task-log-replay.model-unavailable", level: FailureLog.Level.Warning);
+            return false;
+        }
         var complete = true;
         foreach (var archive in archives.Where(item => item.Pending))
         {
@@ -80,8 +91,11 @@ internal static class TaskLogArchiveReplay
                 complete &= await ReplayArchiveAsync(archive, scripts, runs, session, cancellation).ConfigureAwait(false);
                 if (!ReferenceEquals(usage.ActiveSession, session)) return false;
             }
-            catch (IOException) { complete = false; }
-            catch (UnauthorizedAccessException) { complete = false; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("task-log-replay.read-archive", error, archive.ReplayId);
+                complete = false;
+            }
         }
         return complete;
     }
@@ -108,7 +122,7 @@ internal static class TaskLogArchiveReplay
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
             if (ready != true) return null;
             return await session.ClassifyAsync(input, cancellation).ConfigureAwait(false);
-        });
+        }, archive.ReplayId);
         ExternalLogPipeline? pipeline = null;
         RuntimeStatsRun? currentRun = null;
         TaskLogFindings.ArchiveLine? previous = null;
@@ -116,12 +130,17 @@ internal static class TaskLogArchiveReplay
         foreach (var entry in scan.Context)
             await AnalyzeAsync(entry, replayContext: true).ConfigureAwait(false);
 
-        if (File.GetCreationTimeUtc(archive.Path).Ticks != archive.Creation) return false;
+        if (File.GetCreationTimeUtc(archive.Path).Ticks != archive.Creation)
+        {
+            FailureLog.Write("task-log-replay.archive-replaced", correlation: archive.ReplayId, level: FailureLog.Level.Warning);
+            return false;
+        }
         using var file = new FileStream(archive.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         file.Position = offset;
         using var stream = new BufferedStream(file, 32 * 1024);
         using var row = new MemoryStream();
         var count = 0;
+        var invalidRows = 0;
         try
         {
             for (var position = offset; position < archive.Length;)
@@ -129,7 +148,11 @@ internal static class TaskLogArchiveReplay
                 cancellation.ThrowIfCancellationRequested();
                 if (!TaskLogModel.ErrorsEnabled) return false;
                 var value = stream.ReadByte();
-                if (value < 0) return false;
+                if (value < 0)
+                {
+                    FailureLog.Write("task-log-replay.archive-short-read", correlation: archive.ReplayId, level: FailureLog.Level.Warning);
+                    return false;
+                }
                 position++;
                 if (value != '\n')
                 {
@@ -145,11 +168,17 @@ internal static class TaskLogArchiveReplay
                 {
                     if (live.ContainsKey(offset)) entry = entry with { Signature = TaskLogFindings.RowSignature(text) };
                     var analyzed = await AnalyzeAsync(entry, replayContext: false).ConfigureAwait(false);
-                    if (analyzed is null) return false;
+                    if (analyzed is null)
+                    {
+                        if (TaskLogModel.ErrorsEnabled)
+                            FailureLog.Write("task-log-replay.analysis-incomplete", correlation: archive.ReplayId, level: FailureLog.Level.Warning);
+                        return false;
+                    }
                     errors.AddRange(analyzed);
                     if (context.Count == ContextRows) context.Dequeue();
                     context.Enqueue(entry);
                 }
+                else if (text.Length > 0) invalidRows++;
                 offset = position;
                 if (++count % CheckpointRows != 0) continue;
                 Save();
@@ -157,7 +186,13 @@ internal static class TaskLogArchiveReplay
             }
             return offset == archive.Length;
         }
-        finally { Save(); }
+        finally
+        {
+            if (invalidRows > 0)
+                FailureLog.Write("task-log-replay.invalid-archive-rows", correlation: archive.ReplayId,
+                    level: FailureLog.Level.Warning, observations: invalidRows);
+            Save();
+        }
 
         void Save()
         {
@@ -165,7 +200,7 @@ internal static class TaskLogArchiveReplay
             TaskLogFindings.SaveScan(archive.Path, scan with
             {
                 Offset = offset, Context = context.ToArray(), Errors = errors.ToArray(),
-            });
+            }, archive.ReplayId);
         }
 
         async Task<TaskLogFindings.Finding[]?> AnalyzeAsync(TaskLogFindings.ArchiveLine entry, bool replayContext)
@@ -177,7 +212,8 @@ internal static class TaskLogArchiveReplay
             {
                 panel.Reset();
                 if (!replayContext) context.Clear();
-                pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
+                pipeline?.EndDiagnostics();
+                pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null, correlation: archive.ReplayId);
                 if (scripts.TryGetValue(entry.Task, out var path)) pipeline.SetLabels(LogLabelStore.Get(path));
                 currentRun = run;
             }

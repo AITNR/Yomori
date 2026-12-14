@@ -94,6 +94,11 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         if (s_active is not null && !ReferenceEquals(s_active, this))
         {
             s_active.Exit();
+            if (s_active is { IsFullScreen: true })
+            {
+                FailureLog.Write("rdp-fullscreen.previous-close-pending", correlation: client.DiagnosticChannelId);
+                return;
+            }
         }
 
         // 进入全屏时对齐一次锁状态（NumLock / CapsLock / ScrollLock）。
@@ -105,31 +110,38 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         // 连接未就绪时原生侧直接拒（返回 false，不抛），安全。
         client.SyncKeyboardState();
 
-        var window = new RdpFullScreenWindow(client);
+        RdpFullScreenWindow window;
+        try { window = new RdpFullScreenWindow(client); }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-fullscreen.create-window", error, client.DiagnosticChannelId);
+            _log("无法打开独立全屏窗口，画面保留在当前页面。");
+            return;
+        }
         _fullWindow = window;
         s_active = this;
         window.View.FullScreenToggleRequested += OnFullScreenViewToggleRequested;
         void OnDisconnected(object? sender, (int Session, int Reason, string Detail) args)
         {
-            window.DispatcherQueue.TryEnqueue(() =>
+            if (!window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (ReferenceEquals(_fullWindow, window)) Exit();
-            });
+            })) FailureLog.Write("rdp-fullscreen.enqueue-disconnect", correlation: client.DiagnosticChannelId, code: args.Reason);
         }
         client.Disconnected += OnDisconnected;
         _host.ReleaseStuckButtons();
-        _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log);
+        var hook = _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log, client.DiagnosticChannelId);
         window.Activated += (_, args) =>
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
-                _kbdHook.Remove();
+                hook.Remove();
                 ReleaseInput(window.View);
             }
             else if (ReferenceEquals(_fullWindow, window) && IsFullScreen)
             {
                 client.SyncKeyboardState();
-                _kbdHook.Install();
+                hook.Install();
             }
         };
 
@@ -138,11 +150,12 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         {
             client.Disconnected -= OnDisconnected;
             window.View.FullScreenToggleRequested -= OnFullScreenViewToggleRequested;
-            _kbdHook?.Remove();
-            ReleaseInput(window.View);
+            RunStep("rdp-fullscreen.remove-hook", hook.Remove, client.DiagnosticChannelId);
+            _kbdHook = null;
+            RunStep("rdp-fullscreen.release-input", () => ReleaseInput(window.View), client.DiagnosticChannelId);
 
             // 全屏窗自己的渲染器先摘下来，再归还原宿主渲染
-            window.View.DetachClient();
+            RunStep("rdp-fullscreen.detach-view", window.View.DetachClient, client.DiagnosticChannelId);
 
             _fullWindow = null;
             IsFullScreen = false;
@@ -153,16 +166,27 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
                 s_active = null;
             }
 
-            _host.ResumeRendering();
-            _onStateChanged?.Invoke(false);
+            RunStep("rdp-fullscreen.resume-host", _host.ResumeRendering, client.DiagnosticChannelId);
+            RunStep("rdp-fullscreen.notify-close", () => _onStateChanged?.Invoke(false), client.DiagnosticChannelId);
             _log("内嵌画面退出全屏，键盘接管已停用");
         };
 
         // 宿主挂起，避免全屏期间双路渲染（CPU 翻倍）
-        _host.SuspendRendering();
         IsFullScreen = true;
-        window.Activate();
-        _onStateChanged?.Invoke(true);
+        var stage = "rdp-fullscreen.suspend-host";
+        try
+        {
+            _host.SuspendRendering();
+            stage = "rdp-fullscreen.activate-window";
+            window.Activate();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, client.DiagnosticChannelId);
+            Exit();
+            return;
+        }
+        RunStep("rdp-fullscreen.notify-open", () => _onStateChanged?.Invoke(true), client.DiagnosticChannelId);
         _log("内嵌画面进入全屏，键盘接管已启用（F11 退出）");
     }
 
@@ -174,8 +198,21 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         }
 
         // 钩子纪律：先摘钩子，再关窗。反过来的话关窗那几毫秒里本地键盘会失灵
+        var hadKeyboardHook = _kbdHook?.Active == true;
         _kbdHook?.Remove();
-        _fullWindow?.Close();
+        try { _fullWindow?.Close(); }
+        catch (Exception error)
+        {
+            _exitQueued = false;
+            FailureLog.Write("rdp-fullscreen.close-window", error, _fullWindow?.View.InputDiagnosticChannelId);
+            if (hadKeyboardHook && IsFullScreen) _kbdHook?.Install();
+        }
+    }
+
+    private static void RunStep(string operation, Action action, string? diagnosticId)
+    {
+        try { action(); }
+        catch (Exception error) { FailureLog.Write(operation, error, diagnosticId); }
     }
 
     private void OnHostToggleRequested(object? sender, EventArgs e) => Toggle();
@@ -212,9 +249,10 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
                 {
                     if (ReferenceEquals(_fullWindow, window)) Exit();
                 });
+                if (!_exitQueued) _kbdHook?.ReportExitDispatchRejected();
             }
 
-            return true;
+            return _exitQueued;
         }
 
         // 其余键：走与页面内 KeyDown 同一张映射表，转投远端
@@ -233,21 +271,20 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
 
     private void ReleaseInput(RdpView view)
     {
-        foreach (var (scanCode, extended) in _pressedKeys) TrySendUp(view, scanCode, extended);
+        var failed = 0;
+        foreach (var (scanCode, extended) in _pressedKeys)
+        {
+            try { if (!view.SendKey(false, extended, scanCode)) failed++; }
+            catch (Exception ex)
+            {
+                failed++;
+                FailureLog.Write("rdp-input.release-fullscreen-key", ex, view.InputDiagnosticChannelId);
+            }
+        }
+        if (failed != 0)
+            FailureLog.Write("rdp-input.release-fullscreen-incomplete", correlation: view.InputDiagnosticChannelId, observations: failed);
         _pressedKeys.Clear();
         view.ReleaseStuckButtons();
-    }
-
-    private static void TrySendUp(RdpView view, ushort scanCode, bool extended)
-    {
-        try
-        {
-            view.SendKey(false, extended, scanCode);
-        }
-        catch
-        {
-            // 弹窗路径里不能因为一次转发失败把钩子带崩
-        }
     }
 
     /// <summary>

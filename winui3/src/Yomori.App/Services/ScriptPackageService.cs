@@ -56,11 +56,12 @@ internal static class ScriptPackageService
     }
 
     public static async Task<Release?> GetLatestAsync(
-        LaunchProject project, UpdateNetworkSettings network, CancellationToken cancellationToken, string? installedEntry = null)
+        LaunchProject project, UpdateNetworkSettings network, CancellationToken cancellationToken, string? installedEntry = null,
+        string? correlation = null)
     {
         var repository = ReleaseRepository(project);
         if (repository is null) return null;
-        using var json = await UpdateService.GetLatestGitHubReleaseAsync(repository, network, cancellationToken)
+        using var json = await UpdateService.GetLatestGitHubReleaseAsync(repository, network, cancellationToken, correlation)
             .ConfigureAwait(false);
         if (json is null)
         {
@@ -132,7 +133,7 @@ internal static class ScriptPackageService
         return $"{project.Id}-{suffix}{extension}";
     }
 
-    internal static string? FindSingleInstaller(LaunchProject project, string directory)
+    internal static string? FindSingleInstaller(LaunchProject project, string directory, string? correlation = null)
     {
         var options = new EnumerationOptions
         {
@@ -148,19 +149,22 @@ internal static class ScriptPackageService
                 && name.Equals(OneDragonInstallation.Installer, StringComparison.OrdinalIgnoreCase))
             || GetSource(project)?.AssetPatterns.Exists(pattern => pattern.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
                 && System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true)) == true;
-        return isKnownInstaller && IsWindowsExecutable(path) ? path : null;
+        return isKnownInstaller && IsWindowsExecutable(path, correlation) ? path : null;
     }
 
-    internal static bool IsWindowsExecutable(string path)
+    internal static bool IsWindowsExecutable(string path, string? correlation = null)
     {
         try
         {
             using var stream = File.OpenRead(path);
             using var image = new PEReader(stream);
-            return image.PEHeaders is { PEHeader: not null, IsExe: true, IsDll: false };
+            if (image.PEHeaders is { PEHeader: not null, IsExe: true, IsDll: false }) return true;
+            FailureLog.Write("script-package.executable-header-invalid", correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
         }
         catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
         {
+            FailureLog.Write("script-package.read-executable-header", ex, correlation, level: FailureLog.Level.Warning);
             return false;
         }
     }
@@ -207,7 +211,7 @@ internal static class ScriptPackageService
     // 先在暂存目录解压并检查入口，再安装新脚本或覆盖已有版本。
     public static async Task<IReadOnlyList<string>> ExtractAsync(
         LaunchProject project, Package package, string archive, string destination, CancellationToken cancellationToken,
-        bool writeVersionMarker = true, LaunchPresetLibrary? library = null)
+        bool writeVersionMarker = true, LaunchPresetLibrary? library = null, string? correlation = null)
     {
         if (package.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
@@ -242,15 +246,27 @@ internal static class ScriptPackageService
             }
             catch (OperationCanceledException)
             {
-                if (!process.HasExited) process.Kill();
-                await process.WaitForExitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (!process.HasExited) process.Kill();
+                    await process.WaitForExitAsync().ConfigureAwait(false);
+                    await stderr.ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("script-package.cancel-extractor", error, correlation);
+                    throw;
+                }
                 throw;
             }
 
             if (process.ExitCode != 0)
             {
+                FailureLog.Write("script-package.extractor-nonzero-exit", correlation: correlation, code: process.ExitCode);
                 throw new IOException($"解压失败：{(await stderr.ConfigureAwait(false)).Trim()}");
             }
+            try { await stderr.ConfigureAwait(false); }
+            catch (Exception error) { FailureLog.Write("script-package.read-extractor-stderr", error, correlation, level: FailureLog.Level.Warning); }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -282,7 +298,7 @@ internal static class ScriptPackageService
     }
 
     public static void ApplyArchiveUpdate(LaunchProject project, Package package, string extracted, string installedEntry,
-        string stage, CancellationToken cancellationToken)
+        string stage, CancellationToken cancellationToken, string? correlation = null)
     {
         installedEntry = InstalledEntryPath(installedEntry);
         if (UpdateAttributes(installedEntry) is not { } installedAttributes || installedAttributes.HasFlag(FileAttributes.Directory))
@@ -354,7 +370,7 @@ internal static class ScriptPackageService
 
         var backupFolder = Path.Combine(stage, "backup");
         Directory.CreateDirectory(backupFolder);
-        var applied = new Stack<(string Target, string? Backup)>();
+        var applied = new Stack<(string Source, string Target, string? Backup)>();
         var created = new Stack<string>();
         try
         {
@@ -372,37 +388,53 @@ internal static class ScriptPackageService
                 {
                     var backup = Path.Combine(backupFolder, Path.GetRelativePath(installRoot, target));
                     Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-                    applied.Push((target, backup));
+                    applied.Push((source, target, backup));
                     File.Replace(source, target, backup, ignoreMetadataErrors: false);
                 }
                 else
                 {
                     File.Move(source, target);
-                    applied.Push((target, null));
+                    applied.Push((source, target, null));
                 }
             }
         }
         catch (Exception updateError)
         {
+            var canceled = updateError is OperationCanceledException && cancellationToken.IsCancellationRequested;
+            FailureLog.Write("script-package.replace-installation", updateError, correlation,
+                level: canceled ? FailureLog.Level.Info : FailureLog.Level.Error);
             var rollbackErrors = new List<Exception>();
-            foreach (var (target, backup) in applied)
+            foreach (var (source, target, backup) in applied)
             {
                 try
                 {
                     if (backup is null) File.Delete(target);
-                    else if (File.Exists(backup)) File.Move(backup, target, overwrite: true);
+                    else if (UpdateAttributes(backup) is not null) File.Move(backup, target, overwrite: true);
+                    else if (UpdateAttributes(source) is null || UpdateAttributes(target) is null)
+                        throw new IOException("原文件的备份缺失，无法确认覆盖是否已还原。");
                 }
-                catch (Exception error) { rollbackErrors.Add(error); }
+                catch (Exception error)
+                {
+                    FailureLog.Write("script-package.rollback-file", error, correlation);
+                    rollbackErrors.Add(error);
+                }
             }
             foreach (var directory in created)
             {
                 try { Directory.Delete(directory); }
-                catch (Exception error) { rollbackErrors.Add(error); }
+                catch (Exception error)
+                {
+                    FailureLog.Write("script-package.rollback-directory", error, correlation);
+                    rollbackErrors.Add(error);
+                }
             }
 
             if (rollbackErrors.Count > 0)
                 throw new UpdateRollbackException($"更新失败且部分文件未能恢复。备份目录：{backupFolder}\n{updateError.Message}",
                     new AggregateException(rollbackErrors.Prepend(updateError)));
+            if (applied.Count + created.Count > 0)
+                FailureLog.Write("script-package.rollback-completed", correlation: correlation, level: FailureLog.Level.Info,
+                    observations: applied.Count + created.Count);
             throw;
         }
     }

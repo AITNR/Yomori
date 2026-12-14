@@ -174,7 +174,8 @@ public sealed partial class MstscaxCaptureView : UserControl
                 : "纹理画面启动失败（原因见运行日志）。");
             if (_bindAttempts == MaxBindAttempts)
             {
-                DispatcherQueue.TryEnqueue(() => _ = VM.OfferFreeRdpFallbackAsync(channelId, session));
+                if (!DispatcherQueue.TryEnqueue(() => _ = VM.OfferFreeRdpFallbackAsync(channelId, session)))
+                    FailureLog.Write("mstscax-capture.enqueue-fallback", correlation: channelId, observations: _bindAttempts);
             }
         }
     }
@@ -187,7 +188,8 @@ public sealed partial class MstscaxCaptureView : UserControl
             ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
             _session.FramePresented -= OnFramePresented;
-            try { _session.Unbind(CapturePanel); } catch { }
+            try { _session.Unbind(CapturePanel); }
+            catch (Exception error) { FailureLog.Write("mstscax-capture.unbind-view", error, _channelId); }
             _session = null;
         }
 
@@ -209,16 +211,17 @@ public sealed partial class MstscaxCaptureView : UserControl
     private void OnSessionFaulted(string reason)
     {
         var failedSession = _session;
-        DispatcherQueue.TryEnqueue(() =>
+        var failedChannel = _channelId;
+        if (!DispatcherQueue.TryEnqueue(() =>
         {
             if (!_attached || failedSession is null || !ReferenceEquals(_session, failedSession) ||
-                !ReferenceEquals(failedSession.BoundPanel, CapturePanel)) return;
+                failedSession.IsRunning || !ReferenceEquals(failedSession.BoundPanel, CapturePanel)) return;
 
             ReleaseRemoteInput();
             VM.DisposeCaptureSession(_channelId, failedSession);
             _session = null;
             ShowStatus($"画面已停止：{reason}\n正在等待重新捕获。");
-        });
+        })) FailureLog.Write("mstscax-capture.enqueue-view-fault", correlation: failedChannel);
     }
 
     // 多画面格子显示连接占位时隐藏状态文字，保留状态面板对捕获和 FPS 的原有控制。
@@ -285,18 +288,34 @@ public sealed partial class MstscaxCaptureView : UserControl
     internal void ReleaseRemoteInput()
     {
         var session = _session;
+        var failed = 0;
         foreach (var button in _pressedButtons)
         {
-            session?.SendPointer("up", button, _lastPointerPosition.X, _lastPointerPosition.Y, 0, null);
+            try
+            {
+                if (session?.SendPointer("up", button, _lastPointerPosition.X, _lastPointerPosition.Y, 0, null) != true) failed++;
+            }
+            catch (Exception error)
+            {
+                failed++;
+                FailureLog.Write("mstscax-input.release-pointer", error, _channelId);
+            }
         }
         _pressedButtons.Clear();
         _capturedPointerId = null;
-        ReleasePointerCaptures();
+        try { ReleasePointerCaptures(); }
+        catch (Exception error) { FailureLog.Write("mstscax-input.release-pointer-capture", error, _channelId); }
 
         foreach (var (keyId, vk) in _pressedKeys)
         {
-            session?.SendKey(vk, Math.Max(0, keyId), down: false, modifiers: 0, null);
+            try { if (session?.SendKey(vk, Math.Max(0, keyId), down: false, modifiers: 0, null) != true) failed++; }
+            catch (Exception error)
+            {
+                failed++;
+                FailureLog.Write("mstscax-input.release-key", error, _channelId);
+            }
         }
+        if (failed != 0) FailureLog.Write("mstscax-input.release-incomplete", correlation: _channelId, observations: failed);
         _pressedKeys.Clear();
     }
 

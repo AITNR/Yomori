@@ -64,24 +64,27 @@ public static class RdpReleaseResolver
         UpdateNetworkSettings network,
         CancellationToken cancellationToken = default,
         bool forceRefresh = false,
-        RdpAccelerationSettings? acceleration = null)
+        RdpAccelerationSettings? acceleration = null,
+        string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         // ---- 1. 新鲜缓存：连请求都不发 ----
         // ⚠️ forceRefresh=true 时**跳过**这一层：真正要下载东西的时候，
         // 一小时内的缓存可能已经落后于官方发布（2026-10-26 检查记录 P1）。
         // 缓存只保留给「用户点重新检测 / 诊断」这类不下载的场合，
         // 以及接口彻底不可用时的离线降级（下面第 2 层）。
-        var cached = TryReadCache();
+        var cached = TryReadCache(correlation);
+        var parsedFreshCache = false;
         if (!forceRefresh && cached.Json.Length > 0 && cached.Age <= CacheTtl)
         {
-            var (cachedRelease, cachedError) = Parse(cached.Json);
+            parsedFreshCache = true;
+            var (cachedRelease, _) = ParseCore(cached.Json, correlation, "rdp-release.cached-payload");
             if (cachedRelease is not null)
             {
                 cachedRelease.Source = $"本地缓存（{cached.Age.TotalMinutes:0} 分钟前解析）";
                 return (cachedRelease, "");
             }
 
-            _ = cachedError;   // 缓存坏了就当没有，往下走接口
         }
 
         var accel = acceleration ?? RdpAccelerationSettings.Disabled;
@@ -90,8 +93,10 @@ public static class RdpReleaseResolver
 
         // 多源轮换（R1）：保持「每次真正下载时重新解析 latest」不变，
         // 只是让同一条解析请求也能经国内可达的前缀发出去。
+        var attempt = 0;
         foreach (var candidate in RdpAcceleration.Candidates(LatestApiUrl, accel))
         {
+            attempt++;
             try
             {
                 var client = UpdateService.NetworkClient(network);
@@ -103,8 +108,9 @@ public static class RdpReleaseResolver
 
                 // 经加速前缀重写的请求一律不带令牌：不能把凭据递给第三方反代（D1）。
                 // 未重写时也只有 api.github.com 该带（RdpAcceleration.ShouldSendToken）。
-                var token = GitHubTokenStore.Read();
-                if (token is not null && RdpAcceleration.ShouldSendToken(candidate.Url, candidate.Accelerated))
+                var token = RdpAcceleration.ShouldSendToken(candidate.Url, candidate.Accelerated)
+                    ? GitHubTokenStore.Default.Read(correlation) : null;
+                if (token is not null)
                 {
                     request.Headers.Authorization =
                         new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
@@ -116,12 +122,14 @@ public static class RdpReleaseResolver
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
+                    LogStatus(response);
                     return (null, "上游还没有正式发布（releases/latest 返回 404）。");
                 }
 
                 if (response.StatusCode == HttpStatusCode.Forbidden
                     || response.StatusCode == (HttpStatusCode)429)
                 {
+                    LogStatus(response);
                     apiFailure = DescribeRateLimit(response);
                     attempts.Add($"{candidate.Source}：{apiFailure}");
                     continue;
@@ -129,6 +137,7 @@ public static class RdpReleaseResolver
 
                 if (!response.IsSuccessStatusCode)
                 {
+                    LogStatus(response);
                     apiFailure = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
                     attempts.Add($"{candidate.Source}：{apiFailure}");
                     continue;
@@ -136,11 +145,14 @@ public static class RdpReleaseResolver
 
                 var json = await response.Content.ReadAsStringAsync(cancellationToken)
                     .ConfigureAwait(false);
-                var (release, error) = Parse(json);
+                var (release, error) = ParseCore(json, correlation, "rdp-release.api-payload", attempt);
 
                 if (release is not null)
                 {
-                    WriteCache(json);
+                    WriteCache(json, correlation);
+                    if (attempt > 1)
+                        FailureLog.Write("rdp-release.api-fallback-succeeded", correlation: correlation,
+                            level: FailureLog.Level.Info, observations: attempt);
                     release.Source = accel.Enabled
                         ? $"官方接口（经 {candidate.Source}）"
                         : "官方接口";
@@ -151,8 +163,11 @@ public static class RdpReleaseResolver
                 apiFailure = error.Length > 0 ? error : "返回内容不是有效的发布 JSON";
                 attempts.Add($"{candidate.Source}：{apiFailure}");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException error)
             {
+                var cancelled = cancellationToken.IsCancellationRequested;
+                FailureLog.Write(cancelled ? "rdp-release.api-cancelled" : "rdp-release.api-timeout", error, correlation,
+                    level: cancelled ? FailureLog.Level.Info : FailureLog.Level.Warning, observations: attempt);
                 // 取消 / 超时不再继续换源，避免让用户等更久；仍走下面的缓存降级
                 apiFailure = "查询上游发布被取消或超时。";
                 attempts.Add(apiFailure);
@@ -160,6 +175,8 @@ public static class RdpReleaseResolver
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-release.api-request", ex, correlation,
+                    level: FailureLog.Level.Warning, observations: attempt);
                 // 断网 / TLS / 代理配错：换下一个候选
                 apiFailure = $"{ex.GetType().Name}: {ex.Message}";
                 attempts.Add($"查询上游发布失败（{candidate.Source}）：{apiFailure}");
@@ -172,11 +189,12 @@ public static class RdpReleaseResolver
         }
 
         // ---- 2. 接口不通：过期缓存也比没有强 ----
-        if (cached.Json.Length > 0)
+        if (!parsedFreshCache && cached.Json.Length > 0)
         {
-            var (staleRelease, _) = Parse(cached.Json);
+            var (staleRelease, _) = ParseCore(cached.Json, correlation, "rdp-release.cached-payload");
             if (staleRelease is not null)
             {
+                FailureLog.Write("rdp-release.fallback-cache", correlation: correlation, level: FailureLog.Level.Info);
                 // 离线降级必须说清楚：这不是「最新」，是「上一次解析到的」。
                 // 界面与步骤里会把它原样显示出来（2026-10-26 检查记录 P1）。
                 staleRelease.Source =
@@ -187,18 +205,24 @@ public static class RdpReleaseResolver
         }
 
         // ---- 3. 最后一条路：不碰 api.github.com，直接读发布页跳转 ----
-        var (tag, tagError) = await TryResolveTagFromReleasePageAsync(network, accel, cancellationToken)
+        var (tag, tagError) = await TryResolveTagFromReleasePageAsync(network, accel, cancellationToken, correlation)
             .ConfigureAwait(false);
 
         if (tag.Length > 0)
         {
+            FailureLog.Write("rdp-release.fallback-page", correlation: correlation, level: FailureLog.Level.Info);
             var built = BuildReleaseFromTag(tag);
             built.Source = $"发布页重定向（接口暂不可用：{apiFailure}）";
             return (built, "");
         }
 
+        FailureLog.Write("rdp-release.lookup-unavailable", correlation: correlation,
+            level: cancellationToken.IsCancellationRequested ? FailureLog.Level.Info : FailureLog.Level.Error);
         return (null, apiFailure + "　也没能从发布页取到版本号：" + tagError
                       + "　可以稍等到限流恢复后重试，或用浏览器手动下载安装器再点「指定安装包」。");
+
+        void LogStatus(HttpResponseMessage response) => FailureLog.Write("rdp-release.api-http", correlation: correlation,
+            code: (int)response.StatusCode, level: FailureLog.Level.Warning, observations: attempt);
     }
 
     /// <summary>
@@ -215,7 +239,7 @@ public static class RdpReleaseResolver
 
         if (response.Headers.TryGetValues("X-RateLimit-Reset", out var reset)
             && long.TryParse(reset.FirstOrDefault(), out var seconds)
-            && seconds > 0)
+            && seconds > 0 && seconds <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
         {
             var when = DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime();
             text += $"，{when:HH:mm} 左右恢复";
@@ -235,13 +259,16 @@ public static class RdpReleaseResolver
     private static async Task<(string Tag, string Error)> TryResolveTagFromReleasePageAsync(
         UpdateNetworkSettings network,
         RdpAccelerationSettings acceleration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string correlation)
     {
         var url = $"https://github.com/{Owner}/{Repo}/releases/latest";
         var failures = new List<string>();
 
+        var attempt = 0;
         foreach (var candidate in RdpAcceleration.Candidates(url, acceleration))
         {
+            attempt++;
             try
             {
                 var client = UpdateService.NetworkClient(network);
@@ -256,6 +283,8 @@ public static class RdpReleaseResolver
 
                 if (!response.IsSuccessStatusCode)
                 {
+                    FailureLog.Write("rdp-release.page-http", correlation: correlation, code: (int)response.StatusCode,
+                        level: FailureLog.Level.Warning, observations: attempt);
                     failures.Add($"{candidate.Source}：HTTP {(int)response.StatusCode}");
                     continue;
                 }
@@ -267,14 +296,21 @@ public static class RdpReleaseResolver
                     return (tag, "");
                 }
 
+                FailureLog.Write("rdp-release.page-tag-missing", correlation: correlation,
+                    level: FailureLog.Level.Warning, observations: attempt);
                 failures.Add($"{candidate.Source}：跳转后的地址里没有 tag：{finalUri}");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException error)
             {
+                var cancelled = cancellationToken.IsCancellationRequested;
+                FailureLog.Write(cancelled ? "rdp-release.page-cancelled" : "rdp-release.page-timeout", error, correlation,
+                    level: cancelled ? FailureLog.Level.Info : FailureLog.Level.Warning, observations: attempt);
                 return ("", "查询发布页被取消或超时。");
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-release.page-request", ex, correlation,
+                    level: FailureLog.Level.Warning, observations: attempt);
                 failures.Add($"{candidate.Source}：{ex.GetType().Name}: {ex.Message}");
             }
         }
@@ -336,16 +372,11 @@ public static class RdpReleaseResolver
 
     private readonly record struct CachedRelease(string Json, TimeSpan Age);
 
-    private static CachedRelease TryReadCache()
+    private static CachedRelease TryReadCache(string correlation)
     {
         try
         {
             var path = CachePath;
-            if (!File.Exists(path))
-            {
-                return new CachedRelease("", TimeSpan.MaxValue);
-            }
-
             var json = File.ReadAllText(path);
             using var document = JsonDocument.Parse(json);
             var raw = document.RootElement.TryGetProperty("json", out var rawElement) ? rawElement.GetString() ?? "" : "";
@@ -355,30 +386,49 @@ public static class RdpReleaseResolver
                 : DateTimeOffset.MinValue;
 
             var age = DateTimeOffset.Now - at;
+            if (raw.Length == 0 || at == DateTimeOffset.MinValue || age < TimeSpan.Zero)
+                FailureLog.Write("rdp-release.cache-invalid", correlation: correlation, level: FailureLog.Level.Warning);
             return new CachedRelease(raw, age < TimeSpan.Zero ? TimeSpan.MaxValue : age);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            return new CachedRelease("", TimeSpan.MaxValue);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-release.read-cache", error, correlation, level: FailureLog.Level.Warning);
             return new CachedRelease("", TimeSpan.MaxValue);
         }
     }
 
-    private static void WriteCache(string rawJson)
+    private static void WriteCache(string rawJson, string correlation)
     {
+        var path = CachePath;
+        var temporary = path + $".{Guid.NewGuid():N}.tmp";
+        var stage = "rdp-release.cache-directory";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            stage = "rdp-release.write-cache";
             var payload = JsonSerializer.Serialize(new Dictionary<string, string>
             {
                 ["cached_at"] = DateTimeOffset.Now.ToString("O"),
                 ["json"] = rawJson,
             });
 
-            File.WriteAllText(CachePath, payload);
+            File.WriteAllText(temporary, payload);
+            stage = "rdp-release.publish-cache";
+            File.Move(temporary, path, overwrite: true);
         }
-        catch
+        catch (Exception error)
         {
-            // 缓存写不进去只是下次多消耗一次配额，不该影响这次解锁
+            FailureLog.Write(stage, error, correlation, level: FailureLog.Level.Warning);
+            try { File.Delete(temporary); }
+            catch (DirectoryNotFoundException) { }
+            catch (Exception cleanupError)
+            {
+                FailureLog.Write("rdp-release.delete-cache-temp", cleanupError, correlation, level: FailureLog.Level.Warning);
+            }
         }
     }
 
@@ -386,7 +436,11 @@ public static class RdpReleaseResolver
     /// 解析 releases/latest 的 JSON。公开是为了让冒烟能用固定样本断言字段映射，
     /// 不必联网。
     /// </summary>
-    public static (RdpReleaseInfo? Release, string Error) Parse(string json)
+    public static (RdpReleaseInfo? Release, string Error) Parse(string json) =>
+        ParseCore(json, Guid.NewGuid().ToString("N")[..12], "rdp-release.parse");
+
+    private static (RdpReleaseInfo? Release, string Error) ParseCore(string json, string correlation, string operation,
+        int? attempt = null)
     {
         try
         {
@@ -395,7 +449,7 @@ public static class RdpReleaseResolver
 
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return (null, "上游返回的内容不是预期的发布对象。");
+                return InvalidPayload("上游返回的内容不是预期的发布对象。", 1);
             }
 
             var assets = new List<RdpAsset>();
@@ -404,6 +458,8 @@ public static class RdpReleaseResolver
             {
                 foreach (var item in assetsElement.EnumerateArray())
                 {
+                    if (item.ValueKind != JsonValueKind.Object)
+                        return InvalidPayload("上游返回的附件条目格式无效。", 2);
                     assets.Add(new RdpAsset
                     {
                         Id = ReadLong(item, "id"),
@@ -432,14 +488,22 @@ public static class RdpReleaseResolver
 
             if (release.Id <= 0 || release.Tag.Length == 0)
             {
-                return (null, "上游返回的发布缺少 id 或 tag，无法锁定版本。");
+                return InvalidPayload("上游返回的发布缺少 id 或 tag，无法锁定版本。", 3);
             }
 
             return (release, "");
         }
         catch (JsonException ex)
         {
+            FailureLog.Write(operation, ex, correlation, level: FailureLog.Level.Warning, observations: attempt);
             return (null, $"上游发布 JSON 解析失败：{ex.Message}");
+        }
+
+        (RdpReleaseInfo?, string) InvalidPayload(string message, int reason)
+        {
+            FailureLog.Write(operation, correlation: correlation, code: reason, level: FailureLog.Level.Warning,
+                observations: attempt);
+            return (null, message);
         }
     }
 

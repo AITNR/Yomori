@@ -30,6 +30,9 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(3);
 
     private readonly string _channelId;
+    private readonly FailureLog.RepeatedStatus _pipePointer = new("mstscax-input.pipe-pointer");
+    private readonly FailureLog.RepeatedStatus _pipeKey = new("mstscax-input.pipe-key");
+    private readonly FailureLog.RepeatedStatus _pipeText = new("mstscax-input.pipe-text");
 
     /// <summary>是否纹理模式（宿主以无边框顶层 + DWM 隐身运行，画面由主控 WGC 取走）。</summary>
     private readonly bool _capture;
@@ -49,7 +52,9 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     private bool _loginComplete;
     private (int X, int Y, int Cx, int Cy, bool Visible)? _lastBounds;
     private MstscaxConnectOptions? _options;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int? _hostPid;
+    private int _reportedExit;
 
     public RemoteMstscaxSurface(string channelId) : this(channelId, capture: false)
     {
@@ -98,42 +103,44 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     {
         _log = log;
         _mainHwnd = belowHwnd;
+        var started = Stopwatch.GetTimestamp();
+        var stage = "mstscax-host.create-pipe";
 
         try
         {
             // 先建服务端再拉子进程，每次使用独立管道名，避免并发/旧宿主残留引发 ERROR_PIPE_BUSY
             _pipe = MstscaxHostIpc.CreateServer(_channelId, out var pipeName);
-            var wait = _pipe.WaitForConnectionAsync();
-
             if (!StartHostProcess(pipeName))
             {
-                _pipe.Dispose();
-                _pipe = null;
+                CloseTransport();
                 return false;
             }
 
+            stage = "mstscax-host.wait-pipe";
+            using var connectionCancellation = new CancellationTokenSource();
+            var wait = _pipe.WaitForConnectionAsync(connectionCancellation.Token);
             // 分段等待：宿主可能在握手前就退出（例如 DWM 隐身失败、配置缺凭据、单实例冲突）。
             // 这时立刻报出退出码，比干等 15 秒再说「握手超时」有用得多 ——
             // 用户要的是「这一路为什么失败」以及重试入口。
-            var deadline = DateTime.UtcNow + HandshakeTimeout;
             while (!wait.Wait(TimeSpan.FromMilliseconds(250)))
             {
                 if (_process is { HasExited: true })
                 {
                     var code = TryReadExitCode();
-                    Fail($"通道宿主在握手前退出（exit={code}）。详见日志 rdp-host-{_channelId}.log。");
-                    try { _pipe?.Dispose(); } catch { }
-                    _pipe = null;
-                    KillHostProcess();
+                    FailureLog.Write("mstscax-host.exit-before-handshake", correlation: _channelId, code: code, observations: _hostPid);
+                    Fail($"通道宿主在握手前退出（exit={code?.ToString() ?? "?"}）。详见日志 rdp-host-{_channelId}.log。");
+                    connectionCancellation.Cancel();
+                    CleanupFailedStart();
                     return false;
                 }
 
-                if (DateTime.UtcNow >= deadline)
+                if (Stopwatch.GetElapsedTime(started) >= HandshakeTimeout)
                 {
+                    FailureLog.Write("mstscax-host.handshake-timeout", correlation: _channelId, code: _hostPid,
+                        elapsedMs: (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                     Fail($"宿主进程未在 {HandshakeTimeout.TotalSeconds:F0} 秒内完成管道握手。");
-                    try { _pipe?.Dispose(); } catch { }
-                    _pipe = null;
-                    KillHostProcess();
+                    connectionCancellation.Cancel();
+                    CleanupFailedStart();
                     return false;
                 }
             }
@@ -141,62 +148,64 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             _writer = new StreamWriter(_pipe, new UTF8Encoding(false)) { AutoFlush = true };
 
             // 第一条必须是 ready，拿宿主/控件句柄（诊断用）
-            var first = ReadLineSync(_pipe, HandshakeTimeout);
+            stage = "mstscax-host.read-ready";
+            var reader = new AgentFrameReader(_pipe);
+            using var readyDeadline = new CancellationTokenSource(HandshakeTimeout);
+            string? first;
+            try { first = reader.ReadLineAsync(readyDeadline.Token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (readyDeadline.IsCancellationRequested)
+            {
+                FailureLog.Write("mstscax-host.ready-timeout", correlation: _channelId, code: _hostPid,
+                    elapsedMs: (long)HandshakeTimeout.TotalMilliseconds);
+                Fail("等待宿主上报 ready 超时。");
+                CleanupFailedStart();
+                return false;
+            }
             if (first is null)
             {
+                FailureLog.Write("mstscax-host.ready-missing", correlation: _channelId,
+                    code: TryReadExitCode(), observations: _hostPid);
                 Fail("宿主未上报 ready。");
-                try { _writer?.Dispose(); } catch { }
-                try { _pipe?.Dispose(); } catch { }
-                _writer = null;
-                _pipe = null;
-                KillHostProcess();
+                CleanupFailedStart();
                 return false;
             }
 
-            var ready = MstscaxHostIpc.Read<MstscaxHostIpc.Event>(first);
-            if (ready is not null && string.Equals(ready.Kind, "ready", StringComparison.OrdinalIgnoreCase))
+            var ready = MstscaxHostIpc.ReadReady(first, _capture, _channelId, _hostPid);
+            if (ready is null)
             {
-                _hostHwnd = new IntPtr(ready.HostHwnd);
-                _controlHwnd = new IntPtr(ready.ControlHwnd);
-                if (ready.CaptureHwnd != 0)
-                {
-                    _captureHwnd = new IntPtr(ready.CaptureHwnd);
-                }
-
-                _log?.Invoke($"[mstscax-host] 宿主就绪 pid={_process?.Id} host=0x{ready.HostHwnd:X} " +
-                             $"control=0x{ready.ControlHwnd:X} capture=0x{ready.CaptureHwnd:X} " +
-                             $"presentation={ready.Presentation ?? "?"}");
-
-                // 接线校验：纹理模式必须真的拿到可捕获的顶层句柄，否则后面只会得到一片黑。
-                if (_capture && _captureHwnd == IntPtr.Zero)
-                {
-                    Fail("宿主以纹理模式启动，但没有上报可捕获的顶层窗口句柄。");
-                    KillHostProcess();
-                    return false;
-                }
+                Fail("宿主就绪报文无效或缺少必需的窗口句柄。");
+                CleanupFailedStart();
+                return false;
             }
-            else
-            {
-                _log?.Invoke($"[mstscax-host] 首条报文不是 ready：{first}");
-            }
+
+            _hostHwnd = new IntPtr(ready.HostHwnd);
+            _controlHwnd = new IntPtr(ready.ControlHwnd);
+            _captureHwnd = new IntPtr(ready.CaptureHwnd);
+            FailureLog.Write("mstscax-host.ready", correlation: _channelId, code: _hostPid,
+                level: FailureLog.Level.Info, elapsedMs: (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            Report($"[mstscax-host] 宿主就绪 pid={_hostPid} host=0x{ready.HostHwnd:X} " +
+                   $"control=0x{ready.ControlHwnd:X} capture=0x{ready.CaptureHwnd:X} presentation={ready.Presentation ?? "?"}");
 
             lock (_stateLock) { _state = MstscaxSurfaceState.Hosting; }
 
             // 不再事后 reparent：宿主窗口在创建时就以主控窗口为父窗口（见 RdpHostMain）。
             // mstscax 建好连接之后再被搬父窗口会直接黑屏，这跟它拒绝离开主窗口做 OLE 激活是同一类脾气。
 
-            var reader = new StreamReader(_pipe, Encoding.UTF8);
             _ = Task.Run(() => ReadLoop(reader));
             return true;
         }
+        catch (AgentFrameReadException error)
+        {
+            MstscaxHostIpc.ReportFrameFailure(stage, error, _channelId, _hostPid);
+            Fail("宿主就绪报文读取不完整或编码无效。");
+            CleanupFailedStart();
+            return false;
+        }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, _channelId, _hostPid);
             Fail($"拉起宿主失败：{ex.GetType().Name}: {ex.Message}");
-            try { _writer?.Dispose(); } catch { }
-            try { _pipe?.Dispose(); } catch { }
-            _writer = null;
-            _pipe = null;
-            KillHostProcess();
+            CleanupFailedStart();
             return false;
         }
     }
@@ -242,7 +251,7 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             }
         }
 
-        Disconnected?.Invoke("主动断开");
+        NotifyDisconnected("主动断开");
     }
 
     public void CloseSession(Action<string>? log)
@@ -258,7 +267,7 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
 
         InputEnabled = enabled;
-        _log?.Invoke($"[mstscax-host] 画面输入已{(enabled ? "解锁" : "锁定")}（宿主）");
+        Report($"[mstscax-host] 画面输入已{(enabled ? "解锁" : "锁定")}（宿主）");
         return true;
     }
 
@@ -460,10 +469,18 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         if (_disposed) { return; }
         _disposed = true;
 
-        Send(new MstscaxHostIpc.Command { Kind = "shutdown" });
-
-        try { _writer?.Flush(); } catch { }
-        try { _pipe?.Dispose(); } catch { }
+        // EOF also requests shutdown. When a write is already in progress, closing the transport
+        // lets disposal proceed even if the host stopped reading commands.
+        if (_writer is not null)
+        {
+            try
+            {
+                if (!Task.Run(() => Send(new MstscaxHostIpc.Command { Kind = "shutdown" })).Wait(250))
+                    FailureLog.Write("mstscax-host.shutdown-write-timeout", correlation: _channelId, code: _hostPid, elapsedMs: 250);
+            }
+            catch (Exception error) { FailureLog.Write("mstscax-host.request-shutdown", error, _channelId, _hostPid); }
+        }
+        CloseTransport();
 
         // 等宿主自行退出；超时才动硬的（留给宿主清理控件与 GDI 对象的时间）
         try
@@ -472,18 +489,23 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
             {
                 if (!_process.WaitForExit((int)ShutdownGrace.TotalMilliseconds))
                 {
+                    FailureLog.Write("mstscax-host.shutdown-timeout", correlation: _channelId, code: _process.Id);
                     KillHostProcess();
                 }
             }
+            RecordHostExit(TryReadExitCode());
         }
-        catch { }
+        catch (Exception ex) { FailureLog.Write("mstscax-host.wait-shutdown", ex, _channelId); }
 
-        try { _process?.Dispose(); } catch { }
+        try { _process?.Dispose(); }
+        catch (Exception ex) { FailureLog.Write("mstscax-host.dispose-process", ex, _channelId); }
         _process = null;
-        _writer = null;
-        _pipe = null;
+        _pipePointer.End();
+        _pipeKey.End();
+        _pipeText.End();
         _hostHwnd = IntPtr.Zero;
         _controlHwnd = IntPtr.Zero;
+        _captureHwnd = IntPtr.Zero;
 
         lock (_stateLock) { _state = MstscaxSurfaceState.Idle; }
     }
@@ -569,6 +591,7 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         var exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe))
         {
+            FailureLog.Write("mstscax-host.executable-unavailable", correlation: _channelId);
             Fail("取不到当前可执行文件路径，无法拉起宿主。");
             return false;
         }
@@ -606,34 +629,44 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-host.spawn", ex, _channelId);
             Fail($"Process.Start 失败：{ex.GetType().Name}: {ex.Message}");
             return false;
         }
 
         if (_process is null)
         {
+            FailureLog.Write("mstscax-host.spawn-no-process", correlation: _channelId);
             Fail("Process.Start 返回空。");
             return false;
         }
 
-        _log?.Invoke($"[mstscax-host] 已拉起通道宿主 pid={_process.Id}（channel={_channelId}）");
+        _hostPid = _process.Id;
+        try
+        {
+            _process.Exited += OnHostExited;
+            _process.EnableRaisingEvents = true;
+        }
+        catch (Exception error) { FailureLog.Write("mstscax-host.watch-process-exit", error, _channelId, _hostPid); }
+        FailureLog.Write("mstscax-host.spawned", correlation: _channelId, code: _hostPid, level: FailureLog.Level.Info);
+        Report($"[mstscax-host] 已拉起通道宿主 pid={_hostPid}（channel={_channelId}）");
         return true;
     }
 
     /// <summary>后台读宿主上报。管道断开即视为宿主已死。</summary>
-    private void ReadLoop(StreamReader reader)
+    private async Task ReadLoop(AgentFrameReader reader)
     {
         try
         {
-            while (true)
+            while (!_disposed)
             {
-                var line = reader.ReadLine();
+                var line = await reader.ReadLineAsync(CancellationToken.None).ConfigureAwait(false);
                 if (line is null) break;
 
-                var evt = MstscaxHostIpc.Read<MstscaxHostIpc.Event>(line);
+                var evt = MstscaxHostIpc.Read<MstscaxHostIpc.Event>(line, "mstscax-host.parse-event", _channelId);
                 if (evt is null)
                 {
-                    _log?.Invoke($"[mstscax-host] 无法解析的报文：{line}");
+                    Report($"[mstscax-host] 无法解析报文，长度 {line.Length} 字符。");
                     continue;
                 }
 
@@ -649,61 +682,73 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
                             if (_state != MstscaxSurfaceState.Connected || _loginComplete) break;
                             _loginComplete = true;
                         }
-                        LoginCompleted?.Invoke();
+                        Notify(LoginCompleted, "mstscax-host.notify-login-complete");
                         break;
 
                     case "log":
-                        if (!string.IsNullOrEmpty(evt.Text)) _log?.Invoke(evt.Text);
+                        if (!string.IsNullOrEmpty(evt.Text)) Report(evt.Text);
                         break;
 
                     case "ready":
                         break;
 
                     default:
-                        _log?.Invoke($"[mstscax-host] 未知事件：{evt.Kind}");
+                        FailureLog.Write("mstscax-host.unknown-event", correlation: _channelId, level: FailureLog.Level.Warning);
+                        Report("[mstscax-host] 收到未知事件。");
                         break;
                 }
             }
         }
+        catch (AgentFrameReadException error)
+        {
+            if (!_disposed) MstscaxHostIpc.ReportFrameFailure("mstscax-host.read-event", error, _channelId, _hostPid);
+        }
         catch (Exception ex)
         {
-            _log?.Invoke($"[mstscax-host] 读循环异常：{ex.GetType().Name}: {ex.Message}");
+            if (!_disposed) FailureLog.Write("mstscax-host.pipe-read", ex, _channelId);
         }
 
-        // 宿主已消失（崩溃或正常退出）：把状态落到 Failed，页面据此显示重连入口
-        var wasLive = false;
+        if (_disposed) return;
+        CloseTransport();
+        var exitCode = TryReadExitCode(waitMs: 500);
+        RecordHostExit(exitCode);
+        MstscaxSurfaceState previous;
         lock (_stateLock)
         {
-            wasLive = _state is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected;
-            if (wasLive)
-            {
-                _state = MstscaxSurfaceState.Failed;
-                LastError = "通道宿主已退出（可能崩溃）。";
-            }
+            if (_disposed) return;
+            previous = _state;
+            _state = MstscaxSurfaceState.Failed;
+            _loginComplete = false;
+            if (previous != MstscaxSurfaceState.Failed || LastError.Length == 0)
+                LastError = exitCode is { } code ? $"通道宿主已退出（退出码 {code}）。" : "通道宿主通信已断开。";
         }
 
-        if (wasLive)
-        {
-            _log?.Invoke("[mstscax-host] 宿主进程已退出，该通道画面不可用。");
-            Disconnected?.Invoke(LastError);
-        }
+        FailureLog.Write("mstscax-host.pipe-closed", correlation: _channelId, code: exitCode, observations: _hostPid);
+        Report($"[mstscax-host] {LastError}");
+        if (previous is not (MstscaxSurfaceState.Failed or MstscaxSurfaceState.Disconnected)) NotifyDisconnected(LastError);
     }
 
     private void ApplyState(string? value, string? reason)
     {
-        var next = value?.ToLowerInvariant() switch
+        MstscaxSurfaceState? nextState = value?.ToLowerInvariant() switch
         {
             "hosting" => MstscaxSurfaceState.Hosting,
             "connecting" => MstscaxSurfaceState.Connecting,
             "connected" => MstscaxSurfaceState.Connected,
             "disconnected" => MstscaxSurfaceState.Disconnected,
             "failed" => MstscaxSurfaceState.Failed,
-            _ => _state,
+            _ => null,
         };
+        if (nextState is not { } next)
+        {
+            FailureLog.Write("mstscax-host.unknown-state", correlation: _channelId, code: _hostPid, level: FailureLog.Level.Warning);
+            return;
+        }
 
         MstscaxSurfaceState previous;
         lock (_stateLock)
         {
+            if (_disposed) return;
             previous = _state;
             _state = next;
         }
@@ -715,71 +760,145 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
 
         if (next == previous) return;
 
+        if (next == MstscaxSurfaceState.Failed)
+            FailureLog.Write("mstscax-host.surface-failed", correlation: _channelId, code: _hostPid);
+
         if (next == MstscaxSurfaceState.Connected)
         {
-            Connected?.Invoke();
+            Notify(Connected, "mstscax-host.notify-connected");
         }
         else if (next is MstscaxSurfaceState.Disconnected or MstscaxSurfaceState.Failed)
         {
-            Disconnected?.Invoke(reason ?? next.ToString());
+            NotifyDisconnected(reason ?? next.ToString());
         }
     }
 
     private bool Send(MstscaxHostIpc.Command command)
     {
-        if (_writer is null) return false;
+        var input = command.Kind switch
+        {
+            "pointer" => _pipePointer, "key" => _pipeKey, "text" => _pipeText, _ => null,
+        };
 
         try
         {
-            var payload = MstscaxHostIpc.Write(command);
             lock (_writeLock)
             {
-                _writer.WriteLine(payload);
+                if (_writer is not { } writer)
+                {
+                    input?.Observe(-1, _channelId);
+                    return false;
+                }
+                writer.WriteLine(MstscaxHostIpc.Write(command));
+                input?.Observe(0, _channelId);
             }
 
             return true;
         }
+        catch (AgentFrameReadException error)
+        {
+            MstscaxHostIpc.ReportFrameFailure("mstscax-host.write-command", error, _channelId, _hostPid);
+            return false;
+        }
         catch (Exception ex)
         {
-            _log?.Invoke($"[mstscax-host] 写管道失败：{ex.GetType().Name}: {ex.Message}");
+            if (input is not null)
+            {
+                input.Observe(ex.HResult == 0 ? -1 : ex.HResult, _channelId);
+                return false;
+            }
+            FailureLog.Write("mstscax-host.pipe-write", ex, _channelId);
+            Report($"[mstscax-host] 写管道失败：{ex.GetType().Name}: {ex.Message}");
             return false;
         }
     }
 
-    private static string? ReadLineSync(Stream stream, TimeSpan timeout)
+    private void CloseTransport()
     {
-        var task = Task.Run(() =>
+        // Every command is flushed on write. Closing the pipe first releases any pending I/O.
+        var writer = Interlocked.Exchange(ref _writer, null);
+        var pipe = Interlocked.Exchange(ref _pipe, null);
+        try { pipe?.Dispose(); }
+        catch (Exception error) { FailureLog.Write("mstscax-host.close-pipe", error, _channelId, _hostPid); }
+        if (writer is null) return;
+        lock (_writeLock)
         {
-            var buffer = new StringBuilder();
-            while (true)
-            {
-                var b = stream.ReadByte();
-                if (b < 0) return buffer.Length > 0 ? buffer.ToString() : null;
-                if (b == '\n') return buffer.ToString().TrimEnd('\r');
-                buffer.Append((char)b);
-            }
-        });
+            try { writer.Dispose(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception error) { FailureLog.Write("mstscax-host.close-writer", error, _channelId, _hostPid); }
+        }
+    }
 
-        return task.Wait(timeout) ? task.Result : null;
+    private void CleanupFailedStart()
+    {
+        CloseTransport();
+        RecordHostExit(TryReadExitCode());
+        KillHostProcess();
+        try { _process?.Dispose(); }
+        catch (Exception error) { FailureLog.Write("mstscax-host.dispose-process", error, _channelId, _hostPid); }
+        _process = null;
     }
 
     private void Fail(string reason)
     {
         LastError = reason;
         lock (_stateLock) { _state = MstscaxSurfaceState.Failed; }
-        _log?.Invoke($"[mstscax-host] 失败：{reason}");
+        Report($"[mstscax-host] 失败：{reason}");
     }
 
-    private string TryReadExitCode()
+    private void Report(string message)
+    {
+        try { _log?.Invoke(message); }
+        catch (Exception error) { FailureLog.Write("mstscax-host.notify-log", error, _channelId, _hostPid); }
+    }
+
+    private void Notify(Action? handlers, string operation)
+    {
+        if (handlers is null) return;
+        foreach (Action handler in handlers.GetInvocationList())
+        {
+            try { handler(); }
+            catch (Exception error) { FailureLog.Write(operation, error, _channelId, _hostPid); }
+        }
+    }
+
+    private void NotifyDisconnected(string reason)
+    {
+        if (Disconnected is not { } handlers) return;
+        foreach (Action<string> handler in handlers.GetInvocationList())
+        {
+            try { handler(reason); }
+            catch (Exception error) { FailureLog.Write("mstscax-host.notify-disconnected", error, _channelId, _hostPid); }
+        }
+    }
+
+    private int? TryReadExitCode(int waitMs = 0)
     {
         try
         {
-            return _process is { HasExited: true } ? _process.ExitCode.ToString() : "?";
+            return _process is { } process && (process.HasExited || (waitMs > 0 && process.WaitForExit(waitMs)))
+                ? process.ExitCode : null;
         }
-        catch
+        catch (Exception ex)
         {
-            return "?";
+            if (!_disposed) FailureLog.Write("mstscax-host.exit-code", ex, _channelId, _hostPid);
+            return null;
         }
+    }
+
+    private void RecordHostExit(int? exitCode)
+    {
+        if (exitCode is not { } code || Interlocked.Exchange(ref _reportedExit, 1) != 0) return;
+        FailureLog.Write("mstscax-host.process-exit", correlation: _channelId, code: code, observations: _hostPid,
+            level: code == 0 ? FailureLog.Level.Info : FailureLog.Level.Error);
+    }
+
+    private void OnHostExited(object? sender, EventArgs args)
+    {
+        if (sender is not Process process) return;
+        try { RecordHostExit(process.ExitCode); }
+        catch (Exception error) when (error is InvalidOperationException && _disposed) { }
+        catch (Exception error) { FailureLog.Write("mstscax-host.observe-process-exit", error, _channelId, _hostPid); }
     }
 
     private void KillHostProcess()
@@ -791,6 +910,6 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
                 _process.Kill(entireProcessTree: true);
             }
         }
-        catch { }
+        catch (Exception ex) { FailureLog.Write("mstscax-host.kill", ex, _channelId); }
     }
 }

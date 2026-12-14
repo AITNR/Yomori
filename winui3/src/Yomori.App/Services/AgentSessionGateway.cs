@@ -32,6 +32,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private string _currentId = string.Empty;
     private StatusFrame? _latestStatus;
     private readonly Queue<LogFrame> _logs = new();
+    private readonly FailureLog.RepeatedStatus _unreadLogOverflow = new("agent-gateway.unread-log-overflow");
+    private readonly FailureLog.RepeatedStatus _malformedStatusCollections = new("agent-gateway.null-status-collections");
+    private readonly FailureLog.RepeatedFailure _tickFailure = new("agent-gateway.tick-log-projection");
+    private readonly FailureLog.RepeatedFailure _modelAcquireFailure = new("agent-gateway.acquire-log-model");
     private readonly Queue<StatsFrame> _stats = new();
     private readonly Queue<ShotFrame> _shots = new();
     private long _lastLogSeq;
@@ -49,9 +53,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private readonly AgentLogProjector? _logProjector;
     private bool _analyzeLogs;
 
-    private Task? _pumpTask;
+    private readonly Task _pumpTask;
     private readonly Action<StatsFrame>? _statsSink;
     private readonly Action<ShotFrame>? _shotSink;
+    private int _disposed;
 
     /// <param name="statsSink">收到统计帧时的落盘回调（主控负责，见决策 10）。</param>
     /// <param name="shotSink">收到超时截图的落盘回调。</param>
@@ -72,7 +77,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         _statsSink = statsSink;
         _shotSink = shotSink;
         _logProjector = logProjector;
-        _pumpTask = Task.Run(() => PumpAsync(_cts.Token));
+        var token = _cts.Token;
+        _pumpTask = Task.Run(() => PumpAsync(token));
     }
 
     public AgentSessionServer Server => _server;
@@ -81,7 +87,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     public int Port => _port;
 
     /// <summary>会话是否建立且 20 秒内有消息（开跑闸门的唯一在线判据）。</summary>
-    public bool IsOnline => _server.IsOnline;
+    public bool IsOnline => Volatile.Read(ref _disposed) == 0 && _server.IsOnline;
 
     public string LastError { get; private set; } = string.Empty;
 
@@ -112,8 +118,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     public bool WriteCommand(RdpCommand command)
     {
         LastError = string.Empty;
-        if (!_server.IsOnline)
+        if (!IsOnline)
         {
+            FailureLog.Write("agent-gateway.command-offline", correlation: command.Id, code: _port);
             LastError = $"目标会话的代理未连接（{_endpoint}）。请确认代理已启动并完成认证。";
             return false;
         }
@@ -144,7 +151,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             ResetStatus(command.Id);
             if (_logProjector is not null)
             {
-                _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot);
+                _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot, command.Id);
                 _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
                     .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
                 _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
@@ -186,6 +193,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             EndLogAnalysis(_currentId);
             _currentId = commandId ?? string.Empty;
             _latestStatus = null;
+            _unreadLogOverflow.End();
+            _malformedStatusCollections.End();
+            _tickFailure.End(recovered: false);
             _logs.Clear();
             _lastLogSeq = 0;
             _maxLogSeq = 0;
@@ -201,14 +211,17 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         {
             if (!string.Equals(commandId, _currentId, StringComparison.Ordinal) || _logProjector is null) return;
             _analyzeLogs = false;
+            _modelAcquireFailure.End(recovered: false);
             ReleaseLogModel(_logProjector);
         }
     }
 
-    private static void ReleaseLogModel(AgentLogProjector projector)
+    private void ReleaseLogModel(AgentLogProjector projector)
     {
-        projector.ModelUsage?.Dispose();
+        var usage = projector.ModelUsage;
         projector.ModelUsage = null;
+        try { usage?.Dispose(); }
+        catch (Exception error) { FailureLog.Write("agent-gateway.release-log-model", error, _currentId, _port); }
     }
 
     public RdpStatus? TryReadStatus()
@@ -221,6 +234,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 return null;
             }
 
+            _malformedStatusCollections.Observe((frame.Events is null ? 1 : 0) + (frame.CandidateProcesses is null ? 2 : 0), frame.Id);
             return new RdpStatus
             {
                 CommandId = frame.Id,
@@ -234,10 +248,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 ElapsedSeconds = frame.ElapsedSeconds,
                 UpdatedAt = frame.UpdatedAt,
                 Machine = frame.Machine,
-                Events = new List<RdpTaskEvent>(frame.Events),
+                Events = frame.Events is null ? [] : new List<RdpTaskEvent>(frame.Events),
                 LiveLogProtocol = frame.LiveLogProtocol,
                 LiveLogError = frame.LiveLogError,
-                CandidateProcesses = new List<RdpCandidateProcess>(frame.CandidateProcesses),
+                CandidateProcesses = frame.CandidateProcesses is null ? [] : new List<RdpCandidateProcess>(frame.CandidateProcesses),
             };
         }
     }
@@ -245,14 +259,13 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     public bool TryReadLiveLogs(string commandId, ref long byteOffset, out List<RdpLiveLog> logs)
     {
         logs = new List<RdpLiveLog>();
-        if (!string.Equals(commandId, _currentId, System.StringComparison.Ordinal)) return false;
-
         lock (_gate)
         {
+            if (!string.Equals(commandId, _currentId, StringComparison.Ordinal)) return false;
             // 心跳 / 日志中断（缺口 #6）：这条 1 Hz 的读路径是唯一稳定的节拍源 ——
             // 代理侧不会知道主控面板上已经多久没刷新了，只有这里能补。
             // 必须在取快照**之前**入队，否则这一拍补出来的行要等下一拍才显示。
-            if (_logProjector is not null)
+            if (_logProjector is not null && Volatile.Read(ref _disposed) == 0)
             {
                 LogFrame? template = null;
                 foreach (var queued in _logs)
@@ -263,14 +276,16 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     }
                 }
 
-                var terminal = _latestStatus?.Id == _currentId &&
-                    (_latestStatus.Phase is "done" or "stopped" or "error" ||
-                     _latestStatus.Events.Any(e => e.Kind == RdpEventKinds.Finished));
-                var source = template ?? new LogFrame { Id = _currentId };
-                foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, terminal))
+                try
                 {
-                    EnqueueProjected(tick);
+                    var terminal = _latestStatus?.Id == _currentId &&
+                        (_latestStatus.Phase is "done" or "stopped" or "error" ||
+                         _latestStatus.Events?.Any(e => e?.Kind == RdpEventKinds.Finished) == true);
+                    var source = template ?? new LogFrame { Id = _currentId };
+                    foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, terminal)) EnqueueProjected(tick);
+                    _tickFailure.End(recovered: true);
                 }
+                catch (Exception error) { _tickFailure.Report(error, _currentId); }
                 // The remote run may continue during a disconnect. Resume only when new logs arrive.
                 if (!_server.IsOnline) ReleaseLogModel(_logProjector);
             }
@@ -303,6 +318,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
             _lastLogSeq = Math.Max(_lastLogSeq, seq);
             byteOffset = _lastLogSeq;
+            if (_lastLogSeq >= _maxLogSeq) _unreadLogOverflow.Observe(0);
             return logs.Count > 0 || _latestStatus is not null;
         }
     }
@@ -345,29 +361,33 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
     }
 
-    private async Task PumpAsync(CancellationToken token)
+    private Task PumpAsync(CancellationToken token) => Task.WhenAll(
+        ReadAllAsync(_server.Statuses, "agent-gateway.read-status", token),
+        ReadAllAsync(_server.Logs, "agent-gateway.read-logs", token),
+        ReadAllAsync(_server.Stats, "agent-gateway.read-stats", token),
+        ReadAllAsync(_server.Shots, "agent-gateway.read-shots", token));
+
+    private async Task ReadAllAsync<T>(ChannelReader<T> reader, string stage, CancellationToken token)
     {
         try
         {
-            var statuses = ReadAllAsync(_server.Statuses, token);
-            var logs = ReadAllAsync(_server.Logs, token);
-            var stats = ReadAllAsync(_server.Stats, token);
-            var shots = ReadAllAsync(_server.Shots, token);
-            await Task.WhenAll(statuses, logs, stats, shots).ConfigureAwait(false);
+            await foreach (var frame in reader.ReadAllAsync(token).ConfigureAwait(false))
+            {
+                if (token.IsCancellationRequested) return;
+                HandleIncomingFrame(frame);
+            }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) { FailureLog.Write(stage, error, _server.ChannelId, _port); }
     }
 
-    private async Task ReadAllAsync<T>(ChannelReader<T> reader, CancellationToken token)
+    private void HandleIncomingFrame<T>(T frame)
     {
-        await foreach (var frame in reader.ReadAllAsync(token).ConfigureAwait(false))
+        try
         {
-            // 落盘在锁外做：文件 IO 不能占着 _gate，否则 1 Hz 的状态读取会被磁盘拖住。
-            StatsFrame? statsToSave = null;
-            ShotFrame? shotToSave = null;
-
             lock (_gate)
             {
+                if (Volatile.Read(ref _disposed) != 0) return;
                 switch (frame)
                 {
                     case StatusFrame status:
@@ -376,56 +396,94 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     case LogFrame log:
                         if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
                         _rawLogSeq = log.Seq;
-                        if (_analyzeLogs && _logProjector is not null)
-                            _logProjector.ModelUsage ??= TaskLogModel.Acquire();
-                        // 投影在锁外做会破坏顺序（多帧并发投影时 seq 会交叉），
-                        // 而且投影本身很轻（纯字符串处理，无 IO、无等待）——
-                        // 唯一的重活是适配器首次加载标签表，那件事在投影器构造时
-                        // 已经丢到后台线程去了。
-                        foreach (var projected in _logProjector?.Project(log) ?? new[] { log })
+                        if (_analyzeLogs && _logProjector is { ModelUsage: null } projector)
                         {
-                            EnqueueProjected(projected);
+                            try
+                            {
+                                projector.ModelUsage = TaskLogModel.Acquire();
+                                _modelAcquireFailure.End(recovered: true);
+                            }
+                            catch (Exception error) { _modelAcquireFailure.Report(error, log.Id); }
                         }
-
-                        while (_logs.Count > 4000) _logs.Dequeue();
+                        foreach (var projected in ProjectIncomingLog(log)) EnqueueProjected(projected);
                         break;
                     case StatsFrame stats:
                         _stats.Enqueue(stats);
                         while (_stats.Count > 16) _stats.Dequeue();
-                        statsToSave = stats;
                         break;
                     case ShotFrame shot:
                         _shots.Enqueue(shot);
                         while (_shots.Count > 16) _shots.Dequeue();
-                        shotToSave = shot;
                         break;
                 }
             }
 
-            try
+            // 落盘在锁外做，避免磁盘等待阻塞状态读取。
+            if (frame is StatsFrame statsToSave) _statsSink?.Invoke(statsToSave);
+            if (frame is ShotFrame shotToSave) _shotSink?.Invoke(shotToSave);
+        }
+        catch (Exception error)
+        {
+            var (operation, id) = frame switch
             {
-                if (statsToSave is not null) _statsSink?.Invoke(statsToSave);
-                if (shotToSave is not null) _shotSink?.Invoke(shotToSave);
-            }
-            catch
-            {
-                // 回调失败绝不能把泵线程带走：它一死，整条通道就再也不更新状态了。
-            }
+                LogFrame log => ("agent-gateway.project-log", log.Id),
+                StatsFrame stats => ("agent-gateway.save-stats", stats.Id),
+                ShotFrame shot => ("agent-gateway.save-shot", shot.Id),
+                StatusFrame status => ("agent-gateway.apply-status", status.Id),
+                _ => ("agent-gateway.handle-frame", _server.ChannelId),
+            };
+            FailureLog.Write(operation, error, id, _port);
         }
     }
 
     public void Dispose()
     {
-        try { _cts.Cancel(); } catch { /* 忽略 */ }
-        try { _pumpTask?.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
-        EndLogAnalysis(_currentId);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _cts.Cancel(); }
+        catch (Exception error) { FailureLog.Write("agent-gateway.cancel", error, _server.ChannelId, _port); }
+        try
+        {
+            if (!_pumpTask.Wait(TimeSpan.FromSeconds(2)))
+                FailureLog.Write("agent-gateway.stop-timeout", correlation: _server.ChannelId, code: _port, elapsedMs: 2_000);
+        }
+        catch (Exception error) { FailureLog.Write("agent-gateway.stop", error, _server.ChannelId, _port); }
+        lock (_gate)
+        {
+            _analyzeLogs = false;
+            if (_logProjector is not null) ReleaseLogModel(_logProjector);
+            _unreadLogOverflow.End();
+            _malformedStatusCollections.End();
+            _tickFailure.End(recovered: false);
+            _modelAcquireFailure.End(recovered: false);
+            try { _logProjector?.EndDiagnostics(); }
+            catch (Exception error) { FailureLog.Write("agent-gateway.end-log-diagnostics", error, _server.ChannelId, _port); }
+        }
         _cts.Dispose();
+    }
+
+    private IReadOnlyList<LogFrame> ProjectIncomingLog(LogFrame frame)
+    {
+        if (_logProjector is not null)
+        {
+            try { return _logProjector.Project(frame); }
+            catch (Exception error)
+            {
+                FailureLog.Write("agent-gateway.project-log-fallback", error, frame.Id);
+                frame.ArchiveMessage ??= frame.Message;
+                frame.Message = string.Empty;
+            }
+        }
+        return new[] { frame };
     }
 
     private void EnqueueProjected(LogFrame frame)
     {
         frame.Seq = ++_maxLogSeq;
         _logs.Enqueue(frame);
-        while (_logs.Count > 4000) _logs.Dequeue();
+        while (_logs.Count > 4000)
+        {
+            var removed = _logs.Dequeue();
+            if (removed.Seq > _lastLogSeq) _unreadLogOverflow.Observe(4000, removed.Id);
+        }
     }
 }

@@ -20,15 +20,15 @@ internal static class UpdateProxySecretStore
     private const string DefaultAccount = "update-proxy";
 
     /// <summary>读取已保存的代理密码；没配过返回空串。</summary>
-    public static string Read() => (RdpCredentialStore.ReadSecret(Target) ?? string.Empty).Trim();
+    public static string Read(string? correlation = null) => (RdpCredentialStore.ReadSecret(Target, correlation) ?? string.Empty).Trim();
 
     /// <summary>保存密码。返回是否成功。</summary>
-    public static bool Save(string user, string password) =>
+    public static bool Save(string user, string password, string correlation) =>
         RdpCredentialStore.WriteSecret(
             Target,
             string.IsNullOrWhiteSpace(user) ? DefaultAccount : user.Trim(),
-            password);
+            password, correlation);
 
     /// <summary>清除（地址里没有认证时调用）。</summary>
-    public static void Clear() => RdpCredentialStore.DeleteSecret(Target);
+    public static bool Clear(string correlation) => RdpCredentialStore.DeleteSecret(Target, correlation);
 }

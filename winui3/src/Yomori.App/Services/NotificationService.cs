@@ -1,6 +1,9 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using Microsoft.UI.Dispatching;
 using Microsoft.Win32;
 using Windows.Data.Xml.Dom;
@@ -29,14 +32,12 @@ namespace Yomori.Services;
 /// 所以只有这条路可用。代价是失去 AppNotificationManager 的自带激活回调 ——
 /// 而本程序本来就不需要响应通知点击（原实现注册 Invoked 回调也只是为了能发通知）。
 ///
-/// 另外顺手把本程序的 AUMID 注册进 HKCU：这样 Toast 头部会显示"Yomori"这个应用名，
-/// 而不是一串兜底文案。注册失败不影响投递，只是名字可能不好看，故只吞异常。
+/// AUMID 写入 HKCU 以提供 Toast 显示名。显示名注册失败留痕后继续尝试投递。
 ///
 /// 重要：Toast 只在"发出通知的那个用户会话"里显示。跨用户会话场景（RDP）下，
 /// 目标会话里的通知主控端用户看不到，所以通知**只由主控端发**，代理侧不发。
 ///
-/// 通知属于"锦上添花"，任何失败都不能影响任务执行，因此全部调用都吞掉异常，
-/// 由调用方降级到应用内气泡 / 日志。
+/// 调用失败返回给调用方并记录诊断。Windows 接受提交和随后发出的失败回调分别留痕。
 /// </summary>
 public static class NotificationService
 {
@@ -49,11 +50,15 @@ public static class NotificationService
     /// <summary>Toast 头部显示的应用名（注册进 HKCU\...\AppUserModelId\&lt;Aumid&gt; 的 DisplayName）。</summary>
     private const string DisplayName = "Yomori";
 
-    private static DispatcherQueue? _dispatcher;
+    private const int MaxPendingPlatformResults = 64;
+    private static readonly object PlatformResultGate = new();
+    private static readonly SortedDictionary<long, (ToastNotification Toast, string Correlation)> PendingPlatformResults = new();
+    private static long _platformOrder;
+    private static volatile UiDispatch? _uiDispatch;
     private static ToastNotifier? _notifier;
-    private static bool _registered;
-    private static bool _disabled;
-    private static string _lastError = string.Empty;
+    private static volatile bool _registered;
+    private static volatile bool _disabled;
+    private static volatile string _lastError = string.Empty;
     private static string _disabledStack = string.Empty;
 
     /// <summary>通知是否可用（注册成功且未发生致命错误）。</summary>
@@ -75,13 +80,13 @@ public static class NotificationService
     {
         if (_registered)
         {
-            return "系统通知已就绪（经典 Toast API），可正常投递。";
+            return "系统通知已初始化（经典 Toast API）。";
         }
 
         if (_disabled)
         {
             var reason = _lastError.Length > 0 ? _lastError : "（无消息）";
-            return $"⚠ 系统通知不可用，完成通知只会显示为应用内气泡。原因：{reason}";
+            return $"⚠ 系统通知不可用。完成结果可在应用状态和运行日志中查看。原因：{reason}";
         }
 
         return "系统通知尚未初始化。";
@@ -90,7 +95,7 @@ public static class NotificationService
     /// <summary>在 UI 线程调用一次。重复调用安全。</summary>
     public static void Initialize(DispatcherQueue dispatcher)
     {
-        _dispatcher = dispatcher;
+        _uiDispatch = new UiDispatch(() => dispatcher.HasThreadAccess, action => dispatcher.TryEnqueue(() => action()));
         if (_registered || _disabled)
         {
             return;
@@ -114,9 +119,10 @@ public static class NotificationService
             // 否则"为什么没弹通知"永远查不出来。HResult 一并写进消息：
             // 典型值有 0x80040154 (REGDB_E_CLASSNOTREG)、0x803E0105 (通知平台未就绪) 等，
             // 只看 Message 经常是一句没有信息量的中文。
-            _disabled = true;
             _lastError = $"{ex.Message}（0x{ex.HResult:X8}）";
             _disabledStack = ex.ToString();
+            _disabled = true;
+            FailureLog.Write("system-toast.initialize", ex);
         }
     }
 
@@ -133,9 +139,9 @@ public static class NotificationService
                 File.Delete(leftover);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 删不掉不影响任何功能
+            FailureLog.Write("system-toast.remove-legacy-pending", error, level: FailureLog.Level.Warning);
         }
     }
 
@@ -151,6 +157,7 @@ public static class NotificationService
                 @"SOFTWARE\Classes\AppUserModelId\" + Aumid, writable: true);
             if (key is null)
             {
+                FailureLog.Write("system-toast.identity-key-unavailable", level: FailureLog.Level.Warning);
                 return;
             }
 
@@ -162,32 +169,43 @@ public static class NotificationService
                 key.SetValue("IconUri", icon, RegistryValueKind.String);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 注册身份失败不影响投递，只是 Toast 头部可能显示得不好看
+            FailureLog.Write("system-toast.register-identity", error, level: FailureLog.Level.Warning);
         }
     }
 
-    /// <summary>弹出一条系统通知。返回是否成功投递。</summary>
-    public static bool Show(string title, string body)
+    /// <summary>提交系统通知。返回 Windows 是否已接受提交调用。</summary>
+    public static bool Show(string title, string body, string? correlation = null, int? taskIndex = null)
     {
-        if (_disabled || !_registered || _notifier is null)
+        var id = string.IsNullOrWhiteSpace(correlation) ? Guid.NewGuid().ToString("N")[..12] : correlation;
+        if (_disabled || !_registered || _notifier is not { } notifier)
         {
+            if (!_disabled) _lastError = "系统通知尚未初始化。";
+            FailureLog.Write("system-toast.unavailable", correlation: id, code: taskIndex, level: FailureLog.Level.Warning);
             return false;
         }
 
-        var payload = BuildPayload(title, body);
-        var delivered = false;
-
-        Post(() =>
+        try
         {
-            var xml = new XmlDocument();
-            xml.LoadXml(payload);
-            _notifier!.Show(new ToastNotification(xml));
-            delivered = true;
-        });
-
-        return delivered;
+            string? error = null;
+            void Submit() => error = SubmitToast(notifier, title, body, id, taskIndex);
+            var dispatch = _uiDispatch;
+            if (dispatch is null) Submit();
+            else if (!dispatch.RunSync(Submit, "system-toast", id, TimeSpan.FromSeconds(5)))
+            {
+                _lastError = "等待系统通知提交超时，诊断日志记录了实际等待阶段。";
+                return false;
+            }
+            _lastError = error ?? string.Empty;
+            return error is null;
+        }
+        catch (Exception error)
+        {
+            _lastError = error.Message;
+            FailureLog.Write("system-toast.dispatch", error, id, taskIndex);
+            return false;
+        }
     }
 
     /// <summary>
@@ -207,10 +225,10 @@ public static class NotificationService
         $"{taskName}　耗时 {Helpers.FormatHelper.FormatSeconds(elapsedSeconds)}";
 
     /// <summary>任务完成专用通知：标题带序号，正文带耗时。</summary>
-    public static bool ShowTaskDone(string taskName, int index, int total, int elapsedSeconds, bool abnormal) =>
-        Show(TaskDoneTitle(index, total, abnormal), TaskDoneBody(taskName, elapsedSeconds));
+    public static bool ShowTaskDone(string taskName, int index, int total, int elapsedSeconds, bool abnormal, string? correlation = null) =>
+        Show(TaskDoneTitle(index, total, abnormal), TaskDoneBody(taskName, elapsedSeconds), correlation, index);
 
-    public static bool ShowSummary(string title, string body) => Show(title, body);
+    public static bool ShowSummary(string title, string body, string? correlation = null) => Show(title, body, correlation);
 
     private static string BuildPayload(string title, string body)
     {
@@ -232,49 +250,85 @@ public static class NotificationService
         .Replace("\"", "&quot;")
         .Replace("'", "&apos;");
 
-    /// <summary>
-    /// 在 UI 线程执行 Toast 投递。与调用方同线程时直接执行；
-    /// 跨线程则排队，并同步等到执行完再返回 —— 因为返回值要如实反映"是否投出去了"，
-    /// 不能像旧实现那样排完队就先返回 true（那会把失败当成功，正好掩盖本类要修的问题）。
-    /// </summary>
-    private static void Post(Action action)
+    private static string? SubmitToast(ToastNotifier notifier, string title, string body, string id, int? taskIndex)
     {
-        if (_dispatcher is not null && !_dispatcher.HasThreadAccess)
-        {
-            using var done = new System.Threading.ManualResetEventSlim(false);
-            var queued = _dispatcher.TryEnqueue(() =>
-            {
-                try
-                {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    _lastError = ex.Message;
-                }
-                finally
-                {
-                    done.Set();
-                }
-            });
-
-            if (!queued)
-            {
-                _lastError = "无法投递到 UI 线程。";
-                return;
-            }
-
-            done.Wait(TimeSpan.FromSeconds(5));
-            return;
-        }
-
+        var stage = "system-toast.prepare-payload";
+        long receipt = 0;
         try
         {
-            action();
+            try
+            {
+                var setting = notifier.Setting;
+                if (setting != NotificationSetting.Enabled)
+                {
+                    FailureLog.Write("system-toast.disabled-by-windows", correlation: id, code: (int)setting,
+                        level: FailureLog.Level.Warning);
+                    return $"Windows 系统通知设置拒绝投递（{setting}）。";
+                }
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("system-toast.read-setting", error, id, taskIndex, FailureLog.Level.Warning);
+            }
+
+            var xml = new XmlDocument();
+            xml.LoadXml(BuildPayload(title, body));
+            stage = "system-toast.create-notification";
+            var toast = new ToastNotification(xml);
+            stage = "system-toast.track-platform-result";
+            receipt = TrackPlatformResult(toast, id, taskIndex);
+            stage = "system-toast.submit";
+            notifier.Show(toast);
+            FailureLog.Write("system-toast.submitted", correlation: id, code: taskIndex, level: FailureLog.Level.Info);
+            return null;
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            _lastError = ex.Message;
+            if (receipt != 0) ForgetPlatformResult(receipt);
+            FailureLog.Write(stage, error, id, taskIndex);
+            return $"{error.GetType().Name}（0x{error.HResult:X8}，诊断编号 {id}）";
         }
+    }
+
+    private static long TrackPlatformResult(ToastNotification toast, string id, int? taskIndex)
+    {
+        var order = Interlocked.Increment(ref _platformOrder);
+        try
+        {
+            toast.Failed += (_, args) =>
+            {
+                try { FailureLog.Write("system-toast.platform-delivery", args.ErrorCode, id, taskIndex); }
+                catch (Exception error) { FailureLog.Write("system-toast.read-platform-error", error, id, taskIndex); }
+                finally { ForgetPlatformResult(order); }
+            };
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("system-toast.subscribe-failed", error, id, taskIndex, FailureLog.Level.Warning);
+            return 0;
+        }
+
+        try { toast.Dismissed += (_, _) => ForgetPlatformResult(order); }
+        catch (Exception error) { FailureLog.Write("system-toast.subscribe-dismissed", error, id, taskIndex, FailureLog.Level.Warning); }
+
+        string? displaced = null;
+        lock (PlatformResultGate)
+        {
+            PendingPlatformResults.Add(order, (toast, id));
+            if (PendingPlatformResults.Count > MaxPendingPlatformResults)
+            {
+                var oldest = PendingPlatformResults.First();
+                displaced = oldest.Value.Correlation;
+                PendingPlatformResults.Remove(oldest.Key);
+            }
+        }
+        if (displaced is not null)
+            FailureLog.Write("system-toast.outcome-tracking-limit", correlation: displaced, level: FailureLog.Level.Warning);
+        return order;
+    }
+
+    private static void ForgetPlatformResult(long order)
+    {
+        lock (PlatformResultGate) PendingPlatformResults.Remove(order);
     }
 }

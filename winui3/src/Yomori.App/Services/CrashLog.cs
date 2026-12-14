@@ -25,16 +25,14 @@ namespace Yomori.Services;
 /// <para><b>原生路径的铁律：零堆分配、零加锁。</b>
 /// <c>File.AppendAllText</c> 会分配内存并抢 <c>_writeLock</c>。若 AV 恰好发生在别的线程
 /// 持有该锁时，我们就把"记录崩溃"变成了"永久挂起" —— 进程还在、界面还在、却再也不会有
-/// 任何后续动作也不退出，比不记录更糟。所以这条路径只允许两次 syscall：
-/// 取系统时间、写文件。模块名靠启动时拍好的非托管快照二分查表（纯内存比对），
-/// 异常信息靠 <c>Marshal.ReadInt32</c> 逐字段读 —— 全程不碰任何托管对象。</para>
+/// 任何后续动作也不退出，比不记录更糟。原生路径使用预开的文件、固定的记录槽和已启用的转储信号，
+/// 只获取记录必需的时间和进程信息。文件都无法写入时才退到调试输出。模块名靠启动时拍好的非托管快照二分查表，
+/// 异常信息靠 <c>Marshal.ReadInt32</c> 逐字段读。</para>
 ///
 /// <para>判据：崩溃路径上出现的每一个 <c>new</c>、每一次 <c>ToString()</c>、
 /// 每一次 LINQ，都是"这一行可能把唯一的证据变成沉默"的地方。</para>
 ///
-/// <para><b>落盘位置</b>：<see cref="AppPaths.LogDir"/>/crash.log。代理模式下
-/// <see cref="AppPaths.LogDir"/> 已按账户分家（logs/&lt;账户&gt;/），
-/// 多个目标账户各写各的，CREATOR OWNER 机制下互不干扰。</para>
+/// <para><b>落盘位置</b>：<see cref="AppPaths.LogDir"/>/crash.log，备用文件位于账户诊断目录。</para>
 /// </summary>
 public static class CrashLog
 {
@@ -45,17 +43,12 @@ public static class CrashLog
     private const string ExitMarkerFileName = "last_run.state";
 
     private const string CleanExitToken = "clean-exit";
-
-    /// <summary>
-    /// 交接标记：这一轮不是"上一轮的结局"，只是把活交给别的进程（如提权重启）。
-    /// 少了它，每次提权启动都会被 ProcessExit 写成"正常退出"，
-    /// 真正跑的那一轮崩没崩就被彻底掩盖了。
-    /// </summary>
-    private const string HandoffToken = "handoff";
-
-    private static bool _handoff;
+    private const string ActiveToken = "running";
+    private const string StartupFailureToken = "startup-failure";
+    private static int _abnormalExit;
 
     private const int CrashBufferSize = 4096;
+    private const int NativeRecordSlots = 4;
 
     /// <summary>轮转阈值：4MB。崩溃日志的价值全在"最近几次"，无限增长只会把盘吃满。</summary>
     private const long MaxCrashLogBytes = 4L * 1024 * 1024;
@@ -70,19 +63,21 @@ public static class CrashLog
     /// 以 FILE_APPEND_DATA 打开 → 内核维护写指针，崩溃路径不必调 SetFilePointer。
     /// </summary>
     private static IntPtr _crashFile = IntPtr.Zero;
+    private static IntPtr _emergencyCrashFile = IntPtr.Zero;
 
     /// <summary>崩溃路径的固定缓冲（非托管），不参与 GC。</summary>
-    private static IntPtr _crashBuffer = IntPtr.Zero;
+    private static IntPtr _nativeRecordBuffers = IntPtr.Zero;
+    private static int _occupiedNativeSlots;
 
     /// <summary>
-    /// 退出标记：下次启动据此判断"上次是崩的还是自己关的"。
-    /// 跟着 <see cref="AppPaths.LogDir"/> 走而不是用相对路径 —— 相对路径取决于当前工作目录，
-    /// 而快捷方式启动 / 提权重启 / 代理自启三种入口的 CWD 各不相同，同一个进程重启两次
-    /// 可能读到两个不同的标记文件，判据就废了。
+    /// 仅获得主窗口所有权的进程会设置标记路径，沿用诊断运行记录的账户与会话作用域。
     /// </summary>
     private static string _exitMarker = string.Empty;
 
-    public static string CrashLogPath => Path.Combine(AppPaths.LogDir, CrashFileName);
+    private static string PrimaryCrashLogPath => Path.Combine(AppPaths.LogDir, CrashFileName);
+
+    public static string CrashLogPath => !IsOpen(_crashFile) && IsOpen(_emergencyCrashFile) &&
+        FailureLog.EmergencyDirectory is { } emergency ? Path.Combine(emergency, "crash-fallback.log") : PrimaryCrashLogPath;
 
     public static string ExitMarkerPath => _exitMarker;
 
@@ -101,32 +96,28 @@ public static class CrashLog
 
         _installed = true;
 
-        // 标记路径必须在 AppPaths.AgentMode 定下来之后算：代理模式与主控端的 LogDir 不同，
-        // 而 Install 是全进程最早跑的那段代码，那之前没人设过 AgentMode。
-        _exitMarker = Path.Combine(AppPaths.LogDir, ExitMarkerFileName);
-
         // 每一段独立 try：日志设施本身绝不能成为启动失败的原因。
         try
         {
             PrepareCrashFile();
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.prepare", error); }
 
         try
         {
             SnapshotModules();
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.snapshot-modules", error); }
 
         // ① 托管异常。后台线程 / 线程池 / 非 UI 线程抛的都会走这里；
         //    UI 线程那条由 App.UnhandledException 单独接（它能拿到 WinUI 的上下文）。
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            if (e.IsTerminating) CrashDumpSignal.NotifyManaged();
+            if (e.IsTerminating)
+            {
+                Volatile.Write(ref _abnormalExit, 1);
+                CrashDumpSignal.NotifyManaged();
+            }
             WriteManaged("托管异常（" + (e.IsTerminating ? "即将终止进程" : "未终止") + "）",
                 e.ExceptionObject as Exception);
         };
@@ -152,14 +143,14 @@ public static class CrashLog
                 _previousFilter = Marshal.GetDelegateForFunctionPointer<UnhandledExceptionFilter>(previous);
             }
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.install-filter", error); }
 
         // ④ 正常退出打标记。
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => MarkCleanExit();
-
-        WriteSessionHeader();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            MarkCleanExit();
+            FailureLog.FlushPending(force: true, waitForWriter: false);
+        };
     }
 
     // ───────────────────────────── 托管路径（可以随便分配） ─────────────────────────────
@@ -213,8 +204,10 @@ public static class CrashLog
             AppendTail(builder, 20);
             WriteRaw(builder.ToString());
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("crash-log.managed-record", error);
+            if (exc is not null) FailureLog.Write("crash-log.original-exception", exc);
         }
     }
 
@@ -230,16 +223,32 @@ public static class CrashLog
             AppendTail(builder, 10);
             WriteRaw(builder.ToString());
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.note", error); }
     }
 
-    private static void WriteSessionHeader()
+    internal static void BeginPrimaryRun()
+    {
+        var previous = "无可用记录";
+        try
+        {
+            _exitMarker = Path.Combine(DiagnosticRun.ScopedDirectory(AppPaths.LogDir), ExitMarkerFileName);
+            previous = ReadExitMarker(_exitMarker) switch
+            {
+                CleanExitToken => "正常",
+                StartupFailureToken => "启动失败",
+                ActiveToken => "未记录正常退出",
+                _ => previous,
+            };
+            WriteExitMarker(_exitMarker, ActiveToken);
+        }
+        catch (Exception error) { FailureLog.Write("crash-log.begin-primary-run", error); }
+        WriteSessionHeader(previous);
+    }
+
+    private static void WriteSessionHeader(string previous)
     {
         try
         {
-            var crashed = !IsLastRunClean();
             WriteRaw(
                 new string('=', 78) + Environment.NewLine
                 + Stamp() + "  进程启动" + Environment.NewLine
@@ -247,12 +256,10 @@ public static class CrashLog
                 + "  账户      : " + Environment.UserName + Environment.NewLine
                 + "  模式      : " + (AppPaths.AgentMode ? "会话代理" : "主控端") + Environment.NewLine
                 + "  BaseDir   : " + AppPaths.BaseDir + Environment.NewLine
-                + "  上次退出  : " + (crashed ? "未正常结束（崩溃或被强杀）—— 往上翻本文件第一条记录" : "正常")
+                + "  上次退出  : " + previous
                 + Environment.NewLine);
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.write-session-header", error); }
     }
 
     // ───────────────────────────── 原生崩溃路径（零分配 / 零加锁） ─────────────────────────────
@@ -276,14 +283,14 @@ public static class CrashLog
     private static extern uint GetCurrentThreadId();
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetSystemTimeAsFileTime(out long fileTime);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool FlushFileBuffers(IntPtr file);
+    private static extern void GetSystemTimeAsFileTime(out long fileTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool WriteFile(
         IntPtr file, IntPtr buffer, uint count, out uint written, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern void OutputDebugStringA(IntPtr message);
 
     /// <summary>CoreCLR 自己装的那个 filter。转回去，崩溃行为保持原样。</summary>
     private static UnhandledExceptionFilter? _previousFilter;
@@ -293,21 +300,39 @@ public static class CrashLog
 
     private static int OnNativeCrash(IntPtr exceptionPointers)
     {
+        Volatile.Write(ref _abnormalExit, 1);
         try
         {
-            if (_crashFile != IntPtr.Zero && _crashBuffer != IntPtr.Zero)
+            if (_nativeRecordBuffers == IntPtr.Zero)
             {
-                var length = BuildNativeRecord(exceptionPointers);
-                if (length > 0)
+                WriteNativeDiagnostic("record-buffer-unavailable", 0);
+            }
+            else
+            {
+                var claimed = false;
+                // Windows can call the exception filter on several threads. Each writer
+                // claims one preallocated buffer and never waits for another faulting thread.
+                for (var index = 0; index < NativeRecordSlots; index++)
                 {
-                    WriteFile(_crashFile, _crashBuffer, (uint)length, out _, IntPtr.Zero);
-                    FlushFileBuffers(_crashFile);
+                    var slot = 1 << index;
+                    if ((Interlocked.Or(ref _occupiedNativeSlots, slot) & slot) != 0) continue;
+                    claimed = true;
+                    try
+                    {
+                        var buffer = IntPtr.Add(_nativeRecordBuffers, index * CrashBufferSize);
+                        var length = new NativeRecordWriter(buffer).Build(exceptionPointers);
+                        if (length > 0) WriteNativeCrashRecord(buffer, (uint)length);
+                        else WriteNativeDiagnostic("record-empty", 0);
+                    }
+                    finally { Interlocked.And(ref _occupiedNativeSlots, ~slot); }
+                    break;
                 }
+                if (!claimed) WriteNativeDiagnostic("record-slots-busy", NativeRecordSlots);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 这一层不允许有任何漏出来的东西
+            WriteNativeDiagnostic("record-exception", unchecked((uint)error.HResult));
         }
 
         CrashDumpSignal.Notify(exceptionPointers);
@@ -316,10 +341,77 @@ public static class CrashLog
             // UEF 的返回值语义是"是否已处理"，我们不替 CoreCLR 做决定。
             return _previousFilter is not null ? _previousFilter(exceptionPointers) : 1;
         }
-        catch
+        catch (Exception error)
         {
+            WriteNativeDiagnostic("previous-filter-exception", unchecked((uint)error.HResult));
             return 1;
         }
+    }
+
+    private static void WriteNativeCrashRecord(IntPtr buffer, uint length)
+    {
+        var primary = TryWriteCrashFile(_crashFile, buffer, length, out var primaryCode);
+        if (primary == CrashWrite.Complete) return;
+
+        var backup = TryWriteCrashFile(_emergencyCrashFile, buffer, length, out var backupCode);
+        if (backup != CrashWrite.Complete)
+        {
+            Marshal.WriteByte(buffer, (int)length, 0);
+            OutputDebugStringA(buffer);
+        }
+        WriteNativeDiagnostic(primary switch
+        {
+            CrashWrite.Unavailable => "primary-unavailable",
+            CrashWrite.Short => "primary-short-write",
+            _ => "primary-write-failed",
+        }, primaryCode, emergencyOnly: true, debuggerOnly: backup != CrashWrite.Complete);
+        if (backup != CrashWrite.Complete)
+            WriteNativeDiagnostic(backup switch
+            {
+                CrashWrite.Unavailable => "emergency-unavailable",
+                CrashWrite.Short => "emergency-short-write",
+                _ => "emergency-write-failed",
+            }, backupCode, debuggerOnly: true);
+    }
+
+    internal static unsafe void WriteNativeDiagnostic(string stage, uint code, bool emergencyOnly = false,
+        bool debuggerOnly = false)
+    {
+        try
+        {
+            // One short record fits on the faulting thread's stack even if every crash buffer is in use.
+            byte* storage = stackalloc byte[256];
+            var buffer = (IntPtr)storage;
+            GetSystemTimeAsFileTime(out var fileTime);
+            var count = BuildNativeDiagnostic(buffer, stage, code, fileTime, GetCurrentProcessId(), GetCurrentThreadId());
+            if (!debuggerOnly)
+            {
+                if (!emergencyOnly && TryWriteCrashFile(_crashFile, buffer, (uint)count, out _) == CrashWrite.Complete) return;
+                if (TryWriteCrashFile(_emergencyCrashFile, buffer, (uint)count, out _) == CrashWrite.Complete) return;
+            }
+            storage[count] = 0;
+            OutputDebugStringA(buffer);
+        }
+        catch { /* No allocations or recursive logging on the fatal path. */ }
+    }
+
+    private static int BuildNativeDiagnostic(IntPtr buffer, string stage, uint code, long fileTime, uint pid, uint tid)
+    {
+        var pos = WriteAscii(buffer, 0, "\r\n[native-crash-diag] time=0x");
+        pos = WriteHexValue(buffer, pos, unchecked((ulong)fileTime));
+        pos = WriteNumber(buffer, WriteAscii(buffer, pos, " pid="), pid);
+        pos = WriteNumber(buffer, WriteAscii(buffer, pos, " tid="), tid);
+        pos = WriteAscii(buffer, pos, " stage=");
+        pos = WriteAscii(buffer, pos, stage, maxChars: 64);
+        pos = WriteHexValue(buffer, WriteAscii(buffer, pos, " code=0x"), code);
+        return WriteAscii(buffer, pos, "\r\n");
+    }
+
+    internal static unsafe string RenderNativeDiagnosticForTest(string stage, uint code, DateTimeOffset at, uint pid, uint tid)
+    {
+        byte* storage = stackalloc byte[256];
+        var count = BuildNativeDiagnostic((IntPtr)storage, stage, code, at.ToFileTime(), pid, tid);
+        return Encoding.ASCII.GetString(new ReadOnlySpan<byte>(storage, count));
     }
 
     /// <summary>
@@ -335,65 +427,93 @@ public static class CrashLog
     /// 在非托管缓冲里拼一条崩溃记录。全程只有栈上 Span 与 <c>Marshal.Read/WriteInt32</c>：
     /// 没有 <c>new</c>、没有 <c>ToString()</c>、没有 LINQ、没有锁。
     /// </summary>
-    private static int BuildNativeRecord(IntPtr exceptionPointers)
+    private readonly struct NativeRecordWriter(IntPtr buffer)
     {
-        var pos = 0;
-
-        pos = PutAscii(pos, "==================== NATIVE CRASH ====================\r\n");
-
-        if (GetSystemTimeAsFileTime(out var fileTime))
+        internal int Build(IntPtr exceptionPointers)
         {
+            var pos = PutAscii(0, "==================== NATIVE CRASH ====================\r\n");
+            GetSystemTimeAsFileTime(out var fileTime);
             pos = PutUtcStamp(pos, (fileTime / 10000L) - UnixEpochMilliseconds);
-        }
+            pos = PutAscii(pos, "  type        : native unhandled exception\r\n");
 
-        pos = PutAscii(pos, "  type        : native unhandled exception (access violation / stack overflow)\r\n");
-
-        // EXCEPTION_POINTERS 第一个字段就是 EXCEPTION_RECORD*，两个字段手动读，不走泛型版
-        // Marshal.PtrToStructure（那会走类型初始化与可能的装箱）。
-        var address = IntPtr.Zero;
-        var code = 0u;
-        if (exceptionPointers != IntPtr.Zero)
-        {
-            var record = Marshal.ReadIntPtr(exceptionPointers, 0);
+            var address = IntPtr.Zero;
+            var code = 0u;
+            IntPtr record = exceptionPointers == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(exceptionPointers, 0);
+            // EXCEPTION_RECORD starts with two DWORDs and then the chained EXCEPTION_RECORD*.
+            // ExceptionAddress follows the pointer on both 32-bit and 64-bit Windows.
+            var addressOffset = 8 + IntPtr.Size;
             if (record != IntPtr.Zero)
             {
                 code = unchecked((uint)Marshal.ReadInt32(record, 0));
-                address = Marshal.ReadIntPtr(record, 8);
+                address = Marshal.ReadIntPtr(record, addressOffset);
             }
+
+            pos = PutHex(pos, "  exception   : 0x", code);
+            pos = PutHex(pos, "  fault addr  : 0x", PointerValue(address));
+            if (record != IntPtr.Zero && code is (0xC0000005 or 0xC0000006))
+            {
+                var parameterCountOffset = addressOffset + IntPtr.Size;
+                var parameters = Marshal.ReadInt32(record, parameterCountOffset);
+                if (parameters >= 2)
+                {
+                    // ExceptionInformation is pointer-aligned after NumberParameters.
+                    var operation = PointerValue(Marshal.ReadIntPtr(record, parameterCountOffset + IntPtr.Size));
+                    var target = Marshal.ReadIntPtr(record, parameterCountOffset + 2 * IntPtr.Size);
+                    pos = PutAscii(pos, operation switch
+                    {
+                        0 => "  access      : read\r\n",
+                        1 => "  access      : write\r\n",
+                        8 => "  access      : execute\r\n",
+                        _ => "  access      : unknown\r\n",
+                    });
+                    pos = PutHex(pos, "  access addr : 0x", PointerValue(target));
+                    if (code == 0xC0000006 && parameters >= 3)
+                    {
+                        var status = Marshal.ReadIntPtr(record, parameterCountOffset + 3 * IntPtr.Size);
+                        pos = PutHex(pos, "  page status : 0x", unchecked((uint)status.ToInt64()));
+                    }
+                }
+            }
+            pos = PutAscii(pos, "  module      : ");
+            pos = PutModuleName(pos, address);
+            pos = PutAscii(pos, "\r\n  thread id   : ");
+            pos = PutNumber(pos, GetCurrentThreadId());
+            pos = PutAscii(pos, "\r\n  process id  : ");
+            pos = PutNumber(pos, GetCurrentProcessId());
+            pos = PutHex(PutAscii(pos, "\r\n"), "  image base  : 0x", PointerValue(GetModuleHandleW(IntPtr.Zero)));
+            return PutAscii(pos, "  note        : no managed exception object or stack for this one."
+                                 + " See the session section above in this file for what was running.\r\n");
         }
 
-        pos = PutHex(pos, "  exception   : 0x", code);
-        pos = PutHex(pos, "  fault addr  : 0x", (ulong)address.ToInt64());
-        pos = PutAscii(pos, "  module      : ");
-        pos = PutModuleName(pos, address);
-        pos = PutAscii(pos, "\r\n  thread id   : ");
-        pos = PutNumber(pos, GetCurrentThreadId());
-        pos = PutAscii(pos, "\r\n  process id  : ");
-        pos = PutNumber(pos, GetCurrentProcessId());
+        private static ulong PointerValue(IntPtr address) => unchecked((ulong)(nuint)address);
 
-        // 主模块基址：故障地址减它 = 模块内偏移，正好对上事件日志 1000 的错误偏移。
-        pos = PutHex(pos, "\r\n  image base  : 0x", (ulong)GetModuleHandleW(IntPtr.Zero).ToInt64());
-        pos = PutAscii(pos, "\r\n  note        : no managed exception object or stack for this one."
-                            + " See the session section above in this file for what was running.\r\n");
+        private int PutModuleName(int pos, IntPtr address) => WriteModuleName(buffer, pos, address);
 
-        return pos;
+        private int PutAscii(int pos, string value) => WriteAscii(buffer, pos, value);
+
+        private int PutNumber(int pos, uint value) => WriteNumber(buffer, pos, value);
+
+        private int PutHex(int pos, string label, ulong value) =>
+            WriteAscii(buffer, WriteHexValue(buffer, WriteAscii(buffer, pos, label), value), "\r\n");
+
+        private int PutUtcStamp(int pos, long unixMs) => WriteUtcStamp(buffer, pos, unixMs);
     }
 
     // ── 非托管缓冲写入原语 ──
 
-    private static int PutAscii(int pos, string value)
+    private static int WriteAscii(IntPtr buffer, int pos, string value, int maxChars = int.MaxValue)
     {
-        for (var i = 0; i < value.Length && pos < CrashBufferSize - 4; i++)
+        for (var i = 0; i < value.Length && i < maxChars && pos < CrashBufferSize - 4; i++)
         {
             var ch = value[i];
             // 调用点全是 ASCII 字面量（加载时已驻留），走到非 ASCII 只可能是意外 → 写 '?'。
-            Marshal.WriteByte(_crashBuffer, pos++, ch < 128 ? (byte)ch : (byte)'?');
+            Marshal.WriteByte(buffer, pos++, ch < 128 ? (byte)ch : (byte)'?');
         }
 
         return pos;
     }
 
-    private static int PutNumber(int pos, uint value)
+    private static int WriteNumber(IntPtr buffer, int pos, uint value)
     {
         Span<byte> digits = stackalloc byte[10];
         var n = 0;
@@ -406,13 +526,13 @@ public static class CrashLog
 
         for (var i = n - 1; i >= 0 && pos < CrashBufferSize - 4; i--)
         {
-            Marshal.WriteByte(_crashBuffer, pos++, digits[i]);
+            Marshal.WriteByte(buffer, pos++, digits[i]);
         }
 
         return pos;
     }
 
-    private static int PutHexValue(int pos, ulong value)
+    private static int WriteHexValue(IntPtr buffer, int pos, ulong value)
     {
         const string hex = "0123456789ABCDEF";
 
@@ -431,23 +551,17 @@ public static class CrashLog
 
         for (var i = n - 1; i >= 0 && pos < CrashBufferSize - 4; i--)
         {
-            Marshal.WriteByte(_crashBuffer, pos++, digits[i]);
+            Marshal.WriteByte(buffer, pos++, digits[i]);
         }
 
         return pos;
-    }
-
-    private static int PutHex(int pos, string label, ulong value)
-    {
-        pos = PutAscii(pos, label);
-        return PutHexValue(pos, value);
     }
 
     /// <summary>
     /// 把时间戳写进缓冲。<b>不调用 <c>DateTime.ToString</c></c>：那会分配字符串。
     /// 纯整数历法运算，缓冲区也是栈上的。
     /// </summary>
-    private static int PutUtcStamp(int pos, long unixMs)
+    private static int WriteUtcStamp(IntPtr buffer, int pos, long unixMs)
     {
         var days = unixMs / 86400000L;
         var rem = (int)(unixMs % 86400000L);
@@ -484,32 +598,34 @@ public static class CrashLog
             month = i + 1;
         }
 
-        pos = PutAscii(pos, "  time (UTC)  : ");
-        pos = PutPadded(pos, (uint)year, 4);
-        pos = PutAscii(pos, '-');
-        pos = PutPadded(pos, (uint)month, 2);
-        pos = PutAscii(pos, '-');
-        pos = PutPadded(pos, (uint)days + 1, 2);
-        pos = PutAscii(pos, ' ');
-        pos = PutPadded(pos, (uint)(rem / 3600000), 2);
-        pos = PutAscii(pos, ':');
-        pos = PutPadded(pos, (uint)(rem / 60000 % 60), 2);
-        pos = PutAscii(pos, ':');
-        pos = PutPadded(pos, (uint)(rem / 1000 % 60), 2);
-        return PutAscii(pos, " UTC\r\n");
+        pos = WriteAscii(buffer, pos, "  time (UTC)  : ");
+        pos = WritePadded(buffer, pos, (uint)year, 4);
+        pos = WriteAscii(buffer, pos, '-');
+        pos = WritePadded(buffer, pos, (uint)month, 2);
+        pos = WriteAscii(buffer, pos, '-');
+        pos = WritePadded(buffer, pos, (uint)days + 1, 2);
+        pos = WriteAscii(buffer, pos, ' ');
+        pos = WritePadded(buffer, pos, (uint)(rem / 3600000), 2);
+        pos = WriteAscii(buffer, pos, ':');
+        pos = WritePadded(buffer, pos, (uint)(rem / 60000 % 60), 2);
+        pos = WriteAscii(buffer, pos, ':');
+        pos = WritePadded(buffer, pos, (uint)(rem / 1000 % 60), 2);
+        pos = WriteAscii(buffer, pos, '.');
+        pos = WritePadded(buffer, pos, (uint)(rem % 1000), 3);
+        return WriteAscii(buffer, pos, " UTC\r\n");
     }
 
-    private static int PutAscii(int pos, char value)
+    private static int WriteAscii(IntPtr buffer, int pos, char value)
     {
         if (pos < CrashBufferSize - 4)
         {
-            Marshal.WriteByte(_crashBuffer, pos++, value < 128 ? (byte)value : (byte)'?');
+            Marshal.WriteByte(buffer, pos++, value < 128 ? (byte)value : (byte)'?');
         }
 
         return pos;
     }
 
-    private static int PutPadded(int pos, uint value, int width)
+    private static int WritePadded(IntPtr buffer, int pos, uint value, int width)
     {
         Span<byte> digits = stackalloc byte[12];
         var n = 0;
@@ -523,12 +639,12 @@ public static class CrashLog
 
         for (var i = n; i < width && pos < CrashBufferSize - 4; i++)
         {
-            Marshal.WriteByte(_crashBuffer, pos++, (byte)'0');
+            Marshal.WriteByte(buffer, pos++, (byte)'0');
         }
 
         for (var i = n - 1; i >= 0 && pos < CrashBufferSize - 4; i--)
         {
-            Marshal.WriteByte(_crashBuffer, pos++, digits[i]);
+            Marshal.WriteByte(buffer, pos++, digits[i]);
         }
 
         return pos;
@@ -550,25 +666,13 @@ public static class CrashLog
 
     // ───────────────────────────── 模块快照（启动时拍，崩溃时查） ─────────────────────────────
 
-    /// <summary>
-    /// <c>MODULEINFO</c>（psapi）的真实布局。
-    ///
-    /// ❗ <b>SizeOfImage 必须是 <see cref="IntPtr"/>（8 字节），不能写 uint。</b>
-    /// MSDN 上把这一字段标成了 <c>PVOID</c>，看起来像笔误，其实是真实 ABI：
-    /// 写成 <c>uint</c> 会让 <c>SizeOfImage</c> 只读到低 32 位，
-    /// 后面的 <c>ModuleHandle</c> / <c>Flags</c> 全部错位一格。
-    /// 症状很隐蔽：模块区间变成"从基址到几百 TB"，二分查找怎么写都命中不了正确的行 ——
-    /// 2026-10-06 首次跑行为验证时，快照首行是
-    /// <c>0000000000008000|000000000A3492B0|psapi.dll</c>，174TB 的 psapi.dll。
-    /// </summary>
+    /// <summary>PSAPI MODULEINFO uses a DWORD image size followed by an aligned entry pointer.</summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct ModuleInfo
     {
         public IntPtr BaseOfImage;
-        public IntPtr SizeOfImage;   // 见上方注释：PVOID 是真实 ABI，不是笔误
+        public uint SizeOfImage;
         public IntPtr EntryPoint;
-        public IntPtr ModuleHandle;
-        public uint Flags;
     }
 
     [DllImport("psapi.dll", SetLastError = true)]
@@ -579,7 +683,7 @@ public static class CrashLog
     private static extern bool GetModuleInformation(
         IntPtr process, IntPtr module, out ModuleInfo info, uint size);
 
-    [DllImport("psapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("psapi.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint GetModuleBaseNameW(
         IntPtr process, IntPtr module, StringBuilder name, uint size);
 
@@ -599,10 +703,13 @@ public static class CrashLog
         if (!EnumProcessModules(
             GetCurrentProcess(), modules, (uint)(modules.Length * IntPtr.Size), out var needed))
         {
+            FailureLog.Write("crash-log.enumerate-modules", code: Marshal.GetLastWin32Error());
             return;
         }
 
         var count = (int)Math.Min(needed / (uint)IntPtr.Size, (uint)maxModules);
+        if (needed / (uint)IntPtr.Size > maxModules)
+            FailureLog.Write("crash-log.module-list-truncated", code: (int)(needed / (uint)IntPtr.Size), level: FailureLog.Level.Warning);
         if (count <= 0)
         {
             return;
@@ -630,8 +737,8 @@ public static class CrashLog
                 continue;
             }
 
-            var start = (ulong)info.BaseOfImage.ToInt64();
-            var size = (ulong)info.SizeOfImage.ToInt64();
+            var start = unchecked((ulong)(nuint)info.BaseOfImage);
+            var size = info.SizeOfImage;
 
             // 大小为 0 的行会让区间退化成空集，二分时永远命中不了。
             // 宁可丢掉这一行（那个模块查不到名字）也不要放进来搅乱排序。
@@ -666,18 +773,18 @@ public static class CrashLog
     /// 查主模块基址这种"最该命中"的地址反而报"不属于任何已知模块"。
     /// 行为断言（拿 <c>GetModuleHandleW(NULL)</c> 当故障地址）当场抓到了这个。
     /// </summary>
-    private static int PutModuleName(int pos, IntPtr address)
+    private static int WriteModuleName(IntPtr buffer, int pos, IntPtr address)
     {
         if (_moduleSnapshot == IntPtr.Zero || address == IntPtr.Zero)
         {
-            return PutAscii(pos, "(no module snapshot)");
+            return WriteAscii(buffer, pos, "(no module snapshot)");
         }
 
-        var target = (ulong)address.ToInt64();
+        var target = unchecked((ulong)(nuint)address);
         var lineCount = CountSnapshotLines();
         if (lineCount <= 0)
         {
-            return PutAscii(pos, "(module snapshot empty)");
+            return WriteAscii(buffer, pos, "(module snapshot empty)");
         }
 
         var low = 0;
@@ -689,7 +796,7 @@ public static class CrashLog
             var lineStart = LineStart(mid);
             if (lineStart < 0)
             {
-                return PutAscii(pos, "(snapshot corrupt)");
+                return WriteAscii(buffer, pos, "(snapshot corrupt)");
             }
 
             var startValue = ReadHex(lineStart, ModuleLineStartWidth);
@@ -697,7 +804,7 @@ public static class CrashLog
 
             if (startValue == 0)
             {
-                return PutAscii(pos, "(snapshot corrupt)");
+                return WriteAscii(buffer, pos, "(snapshot corrupt)");
             }
 
             if (target < startValue)
@@ -723,20 +830,20 @@ public static class CrashLog
 
             if (length == 0)
             {
-                return PutAscii(pos, "(unnamed module)");
+                return WriteAscii(buffer, pos, "(unnamed module)");
             }
 
             for (var i = 0; i < length && pos < CrashBufferSize - 4; i++)
             {
                 var b = Marshal.ReadByte(_moduleSnapshot, nameStart + i);
-                Marshal.WriteByte(_crashBuffer, pos++, b < 128 ? b : (byte)'?');
+                Marshal.WriteByte(buffer, pos++, b < 128 ? b : (byte)'?');
             }
 
-            pos = PutAscii(pos, "+0x");
-            return PutHexValue(pos, target - startValue);
+            pos = WriteAscii(buffer, pos, "+0x");
+            return WriteHexValue(buffer, pos, target - startValue);
         }
 
-        return PutAscii(pos, "(address not in any known module)");
+        return WriteAscii(buffer, pos, "(address not in any known module)");
     }
 
     /// <summary>快照里有多少行。Install 时顺手记下来，崩溃路径就不必再数一遍。</summary>
@@ -786,59 +893,59 @@ public static class CrashLog
         return value;
     }
 
-    /// <summary>
-    /// 声明"本进程已经把活交给别的进程，正常退出不算这一轮的真实结局"。
-    /// 典型场景：主控端提权重启 —— 拉起带 <c>--elevated</c> 的新实例后自己 return。
-    /// </summary>
-    public static void MarkHandoff() => _handoff = true;
-
     // ───────────────────────────── 退出标记 ─────────────────────────────
 
-    private static bool IsLastRunClean()
+    internal static string? ReadExitMarker(string path)
     {
         try
         {
-            if (!File.Exists(_exitMarker))
-            {
-                return false;
-            }
-
-            // 上一轮是"交接"时不能算正常也不能算异常 —— 真正跑的那一轮自己会写标记。
-            return File.ReadAllText(_exitMarker, Encoding.UTF8)
-                .TrimStart().StartsWith(CleanExitToken, StringComparison.Ordinal);
+            using var reader = new StreamReader(path, Encoding.UTF8);
+            Span<char> prefix = stackalloc char[64];
+            var count = reader.ReadBlock(prefix);
+            var line = prefix[..count];
+            var end = line.IndexOfAny('\r', '\n');
+            var token = (end < 0 ? line : line[..end]).Trim().ToString();
+            if (token is CleanExitToken or ActiveToken or StartupFailureToken) return token;
+            FailureLog.Write("crash-log.invalid-exit-marker", level: FailureLog.Level.Warning);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write("crash-log.read-exit-marker", error, level: FailureLog.Level.Warning);
         }
+        return null;
+    }
+
+    internal static void MarkStartupFailure()
+    {
+        Volatile.Write(ref _abnormalExit, 1);
+        if (_exitMarker.Length != 0) WriteExitMarker(_exitMarker, StartupFailureToken);
     }
 
     private static void MarkCleanExit()
     {
-        if (_handoff)
-        {
-            // 交接轮次：留一个既非 clean 也非"崩溃"的标记，让下一轮如实报"未知"。
-            TryWriteMarker(HandoffToken + Environment.NewLine + Stamp());
-            return;
-        }
-
-        TryWriteMarker(CleanExitToken + Environment.NewLine + Stamp());
+        if (_exitMarker.Length != 0 && Volatile.Read(ref _abnormalExit) == 0)
+            WriteExitMarker(_exitMarker, CleanExitToken);
     }
 
-    private static void TryWriteMarker(string content)
+    internal static bool WriteExitMarker(string path, string token)
     {
         try
         {
-            File.WriteAllText(_exitMarker, content, new UTF8Encoding(false));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var bytes = Encoding.UTF8.GetBytes(token + Environment.NewLine + Stamp());
+            return ArtifactFileWriter.Publish(path, stream => stream.Write(bytes), "crash-log.exit-marker", "state", null);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("crash-log.write-exit-marker", error);
+            return false;
         }
     }
 
     // ───────────────────────────── 文件准备 / 写盘 ─────────────────────────────
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr CreateFileW(
         string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes,
         uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
@@ -846,28 +953,67 @@ public static class CrashLog
     private const uint FileAppendData = 0x00000004;
     private const uint FileShareReadWriteDelete = 0x00000001 | 0x00000002 | 0x00000004;
     private const uint OpenAlways = 4;
-    private const uint FileAttributeNormal = 0x00000080;
+    private const uint FileFlagWriteThrough = 0x80000000;
+
+    private static bool IsOpen(IntPtr handle) => handle != IntPtr.Zero && handle != new IntPtr(-1);
+
+    private enum CrashWrite { Complete, Unavailable, Failed, Short }
+
+    private static CrashWrite TryWriteCrashFile(IntPtr handle, IntPtr buffer, uint length, out uint code)
+    {
+        code = 0;
+        if (!IsOpen(handle)) return CrashWrite.Unavailable;
+        if (!WriteFile(handle, buffer, length, out var written, IntPtr.Zero))
+        {
+            code = unchecked((uint)Marshal.GetLastPInvokeError());
+            return CrashWrite.Failed;
+        }
+        if (written == length) return CrashWrite.Complete;
+        code = written;
+        return CrashWrite.Short;
+    }
+
+    private static bool WriteManagedCrashFile(IntPtr handle, IntPtr buffer, uint length, bool emergency)
+    {
+        switch (TryWriteCrashFile(handle, buffer, length, out var code))
+        {
+            case CrashWrite.Complete:
+                return true;
+            case CrashWrite.Failed:
+                FailureLog.Write(emergency ? "crash-log.write-emergency" : "crash-log.write-primary", code: unchecked((int)code));
+                break;
+            case CrashWrite.Short:
+                // A successful short write does not set a meaningful Win32 last-error value.
+                FailureLog.Write(emergency ? "crash-log.short-write-emergency" : "crash-log.short-write-primary", code: unchecked((int)code));
+                break;
+        }
+        return false;
+    }
 
     private static void PrepareCrashFile()
     {
-        var path = CrashLogPath;
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir))
+        _crashFile = OpenCrashFile(PrimaryCrashLogPath, "crash-log.open-primary");
+        if (FailureLog.EmergencyDirectory is { } emergency)
+            _emergencyCrashFile = OpenCrashFile(Path.Combine(emergency, "crash-fallback.log"), "crash-log.open-emergency");
+        _nativeRecordBuffers = Marshal.AllocHGlobal(CrashBufferSize * NativeRecordSlots);
+    }
+
+    private static IntPtr OpenCrashFile(string path, string stage)
+    {
+        try
         {
-            Directory.CreateDirectory(dir);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            RotateIfTooLarge(path);
+            var handle = CreateFileW(path, FileAppendData, FileShareReadWriteDelete, IntPtr.Zero,
+                OpenAlways, FileFlagWriteThrough, IntPtr.Zero);
+            if (!IsOpen(handle)) FailureLog.Write(stage, code: Marshal.GetLastPInvokeError());
+            return handle;
         }
-
-        RotateIfTooLarge(path);
-        _crashBuffer = Marshal.AllocHGlobal(CrashBufferSize);
-
-        _crashFile = CreateFileW(
-            path,
-            FileAppendData,
-            FileShareReadWriteDelete,
-            IntPtr.Zero,
-            OpenAlways,
-            FileAttributeNormal,
-            IntPtr.Zero);
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error);
+            return IntPtr.Zero;
+        }
     }
 
     private static void RotateIfTooLarge(string path)
@@ -888,9 +1034,7 @@ public static class CrashLog
 
             File.Move(path, archive);
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.rotate", error); }
     }
 
     private static void WriteRaw(string text)
@@ -899,32 +1043,30 @@ public static class CrashLog
         {
             var bytes = Encoding.UTF8.GetBytes(text);
 
-            if (_crashFile != IntPtr.Zero)
+            var unmanaged = Marshal.AllocHGlobal(Math.Max(bytes.Length, 1));
+            try
             {
-                // 与崩溃路径共用同一个句柄：两个写入口不各持一份文件位置。
-                var unmanaged = Marshal.AllocHGlobal(Math.Max(bytes.Length, 1));
-                try
-                {
-                    Marshal.Copy(bytes, 0, unmanaged, bytes.Length);
-                    WriteFile(_crashFile, unmanaged, (uint)bytes.Length, out _, IntPtr.Zero);
-                    FlushFileBuffers(_crashFile);
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(unmanaged);
-                }
-
-                return;
+                Marshal.Copy(bytes, 0, unmanaged, bytes.Length);
+                if (WriteManagedCrashFile(_crashFile, unmanaged, (uint)bytes.Length, emergency: false)) return;
+                if (WriteManagedCrashFile(_emergencyCrashFile, unmanaged, (uint)bytes.Length, emergency: true)) return;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(unmanaged);
             }
 
-            // 句柄没开成（权限 / 占用）→ 退回按路径写，至少内容还在。
-            var path = CrashLogPath;
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
+            try { Append(PrimaryCrashLogPath); }
+            catch (Exception error)
             {
-                Directory.CreateDirectory(dir);
+                FailureLog.Write("crash-log.reopen-primary", error);
+                if (FailureLog.EmergencyDirectory is not { } emergency) throw;
+                Append(Path.Combine(emergency, "crash-fallback.log"));
             }
+        }
 
+        void Append(string path)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.AppendAllText(path, text, new UTF8Encoding(false));
         }
     }
@@ -953,16 +1095,26 @@ public static class CrashLog
                 return;
             }
 
-            var all = File.ReadAllLines(latest);
+            using var stream = new FileStream(latest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = stream.Length;
+            var bytes = new byte[(int)Math.Min(length, 64 * 1024)];
+            stream.Position = length - bytes.Length;
+            var bytesRead = stream.ReadAtLeast(bytes, bytes.Length, throwIfEndOfStream: false);
+            using var reader = new StringReader(Encoding.UTF8.GetString(bytes, 0, bytesRead));
+            if (length > bytes.Length) reader.ReadLine(); // Skip the partial line at the start of the window.
+            var tail = new Queue<string>(lines);
+            while (reader.ReadLine() is { } line)
+            {
+                if (tail.Count == lines) tail.Dequeue();
+                tail.Enqueue(line);
+            }
             builder.AppendLine("  ---- 业务日志末尾（" + Path.GetFileName(latest) + "） ----");
-            foreach (var line in all.Skip(Math.Max(0, all.Length - lines)))
+            foreach (var line in tail)
             {
                 builder.Append("    ").AppendLine(line.TrimEnd());
             }
         }
-        catch
-        {
-        }
+        catch (Exception error) { FailureLog.Write("crash-log.read-business-tail", error); }
     }
 
     // ───────────────────────────── 冒烟测试钩子（internal，不参与生产流程） ─────────────────────────────
@@ -975,49 +1127,64 @@ public static class CrashLog
     /// 而真正触发一次 access violation 来验证，等于把测试进程自己搞崩。
     /// 所以这里让冒烟能直接调渲染逻辑、对着已知输入核对输出。
     ///
-    /// 内部依然走 <see cref="BuildNativeRecord"/> 那条零分配路径，不是另写一份。
+    /// 与异常过滤器共用同一记录写法。测试记录用独立的缓冲区。
     /// </summary>
-    internal static string RenderNativeRecordForTest(uint exceptionCode, ulong faultAddress)
+    internal static string RenderNativeRecordForTest(uint exceptionCode, ulong faultAddress, ulong accessedAddress, uint operation)
     {
         PrepareForTest();
 
-        // 造一个 EXCEPTION_RECORD：+0 = ExceptionCode，+8 = ExceptionAddress。
-        var record = Marshal.AllocHGlobal(64);
+        var record = Marshal.AllocHGlobal(Marshal.SizeOf<TestExceptionRecord>());
         var pointers = Marshal.AllocHGlobal(IntPtr.Size);
+        var nativeBuffer = Marshal.AllocHGlobal(CrashBufferSize);
         try
         {
-            Marshal.WriteInt32(record, 0, unchecked((int)exceptionCode));
-            Marshal.WriteIntPtr(record, 8, (IntPtr)(long)faultAddress);
+            Marshal.StructureToPtr(new TestExceptionRecord
+            {
+                Code = exceptionCode,
+                ChainedRecord = new IntPtr(0x1111),
+                ExceptionAddress = unchecked((IntPtr)(nuint)faultAddress),
+                ParameterCount = 2,
+                Operation = unchecked((IntPtr)(nuint)operation),
+                AccessedAddress = unchecked((IntPtr)(nuint)accessedAddress),
+            }, record, fDeleteOld: false);
             Marshal.WriteIntPtr(pointers, 0, record);
 
-            var length = BuildNativeRecord(pointers);
+            var length = new NativeRecordWriter(nativeBuffer).Build(pointers);
             if (length <= 0)
             {
                 return string.Empty;
             }
 
             var buffer = new byte[length];
-            Marshal.Copy(_crashBuffer, buffer, 0, length);
+            Marshal.Copy(nativeBuffer, buffer, 0, length);
             return Encoding.UTF8.GetString(buffer);
         }
         finally
         {
             Marshal.FreeHGlobal(record);
             Marshal.FreeHGlobal(pointers);
+            Marshal.FreeHGlobal(nativeBuffer);
         }
     }
 
-    /// <summary>只初始化缓冲与模块快照，不装任何处理器（供冒烟反复调用）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TestExceptionRecord
+    {
+        internal uint Code;
+        internal uint Flags;
+        internal IntPtr ChainedRecord;
+        internal IntPtr ExceptionAddress;
+        internal uint ParameterCount;
+        internal IntPtr Operation;
+        internal IntPtr AccessedAddress;
+    }
+
+    /// <summary>测试只准备模块快照，避免替换测试进程的异常过滤器。</summary>
     internal static void PrepareForTest()
     {
-        if (_crashBuffer == IntPtr.Zero)
+        lock (_writeLock)
         {
-            _crashBuffer = Marshal.AllocHGlobal(CrashBufferSize);
-        }
-
-        if (_moduleSnapshot == IntPtr.Zero)
-        {
-            SnapshotModules();
+            if (_moduleSnapshot == IntPtr.Zero) SnapshotModules();
         }
     }
 

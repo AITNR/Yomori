@@ -33,7 +33,7 @@ internal static class MstscaxVisibilityGate
         get { lock (Sync) { return _depth > 0; } }
     }
 
-    public static void Enter()
+    public static void Enter(string? correlation = null)
     {
         lock (Sync)
         {
@@ -43,11 +43,10 @@ internal static class MstscaxVisibilityGate
             }
         }
 
-        try { Suspended?.Invoke(); }
-        catch { /* 隐藏失败不应阻断对话框 */ }
+        Notify(Suspended, "dialog.suspend-rdp-host", correlation);
     }
 
-    public static void Exit()
+    public static void Exit(string? correlation = null, bool canNotify = true)
     {
         lock (Sync)
         {
@@ -55,7 +54,17 @@ internal static class MstscaxVisibilityGate
             if (--_depth > 0) return;
         }
 
-        try { Resumed?.Invoke(); }
-        catch { /* 恢复失败不应抛给调用方 */ }
+        if (canNotify) Notify(Resumed, "dialog.resume-rdp-host", correlation);
+        else FailureLog.Write("dialog.resume-rdp-host-ui-unavailable", correlation: correlation, level: FailureLog.Level.Warning);
+    }
+
+    private static void Notify(Action? handlers, string operation, string? correlation)
+    {
+        if (handlers is null) return;
+        foreach (Action handler in handlers.GetInvocationList())
+        {
+            try { handler(); }
+            catch (Exception error) { FailureLog.Write(operation, error, correlation); }
+        }
     }
 }

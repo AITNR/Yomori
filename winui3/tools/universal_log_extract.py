@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 
@@ -153,13 +154,13 @@ def march7th(lines):
         yield number, Message(raw, "march7th", label, diagnostic=level in WARN, reset=label == "start")
 
 
-def event_details(body):
+def event_details(body, number, report):
     if match := DETAILS.search(body):
         try:
             details, _ = JSON.raw_decode(body, match.end())
             return details
-        except (ValueError, RecursionError):
-            pass
+        except (ValueError, RecursionError) as error:
+            report(number, "event-details", type(error).__name__)
     return {}
 
 
@@ -168,12 +169,12 @@ def string_field(fields, key):
     return value if isinstance(value, str) else ""
 
 
-def maa_kernel(level, file, body, active):
+def maa_kernel(level, file, body, active, number, report):
     if level in DEBUG or "[message=" in body:
         return None
     if match := EVENT.search(body):
         event = match[1]
-        fields = event_details(body)
+        fields = event_details(body, number, report)
         entry = string_field(fields, "entry")
         task_id = fields.get("task_id")
         entity = str(task_id) if type(task_id) in (int, str) and task_id else entry
@@ -215,11 +216,11 @@ def maa_kernel(level, file, body, active):
     return Message(body, "maafw", entity=entity, diagnostic=level in WARN)
 
 
-def maa(lines, source):
+def maa(lines, source, report):
     active = OrderedDict()
     for number, raw in lines:
         if match := MAA_KERNEL.fullmatch(raw):
-            if message := maa_kernel(*match.groups(), active):
+            if message := maa_kernel(*match.groups(), active, number, report):
                 yield number, message
         elif source == "maabbb" and (match := MAA_GUI.fullmatch(raw)):
             level, file, body = match.groups()
@@ -241,7 +242,7 @@ def maa(lines, source):
             yield number, Message(body, "mfw", label, diagnostic=level in WARN, reset=label == "start")
 
 
-def read_lines(log, size, digest):
+def read_lines(log, size, digest, report):
     """Read the initial byte extent, ignoring any later appends."""
     number = 0
     while size:
@@ -253,10 +254,15 @@ def read_lines(log, size, digest):
         number += 1
         if len(raw) <= MAX_LINE_BYTES:
             encoding = "utf-8-sig" if number == 1 else "utf-8"
-            text = raw.decode(encoding, errors="replace").strip()
-            yield number, ARCHIVE.sub("", text, count=1)
+            try:
+                text = raw.decode(encoding)
+            except UnicodeDecodeError as error:
+                report(number, "decode-utf8", f"invalid_byte_offset={error.start}")
+                text = raw.decode(encoding, errors="replace")
+            yield number, ARCHIVE.sub("", text.strip(), count=1)
         else:
             # An oversized physical line must also break pending parser state.
+            report(number, "line-too-long", f"limit_bytes={MAX_LINE_BYTES}")
             while size and not raw.endswith(b"\n"):
                 raw = log.readline(min(size, MAX_LINE_BYTES))
                 if not raw:
@@ -266,7 +272,7 @@ def read_lines(log, size, digest):
             yield number, "\0"
 
 
-def export_file(path, source, output, other_cap, totals):
+def export_file(path, source, output, other_cap, totals, input_index):
     histories = OrderedDict()
     # Fixed-size counters bound template bookkeeping even on very varied logs.
     templates = bytearray(65_536)
@@ -283,15 +289,20 @@ def export_file(path, source, output, other_cap, totals):
             digest.update(chunk)
             remaining -= len(chunk)
         snapshot = digest.hexdigest()
+
+        def report(number, stage, detail):
+            print(f"[log-extract] source={source} input={input_index} snapshot={snapshot} line={number} stage={stage} {detail}",
+                  file=sys.stderr)
+
         log.seek(0)
         digest = hashlib.sha256()
-        lines = read_lines(log, size, digest)
+        lines = read_lines(log, size, digest, report)
         if source == "bettergi":
             messages = bettergi(lines)
         elif source == "march7th":
             messages = march7th(lines)
         else:
-            messages = maa(lines, source)
+            messages = maa(lines, source, report)
         for number, message in messages:
             text = clean(message.text)
             if not text or "\0" in text or SEPARATOR.fullmatch(text):
@@ -341,23 +352,38 @@ def main():
 
     totals = Counter(dict.fromkeys(LABELS, 0))
     temp_path = None
+    input_index = 0
+    stage = "check-inputs"
     try:
-        for path in args.logs:
+        for input_index, path in enumerate(args.logs, 1):
             if path.resolve() == args.out.resolve() or (args.out.exists() and path.samefile(args.out)):
                 raise ValueError("Output must differ from all inputs")
+        stage, input_index = "open-staging", 0
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
                                          dir=args.out.parent) as output:
             temp_path = Path(output.name)
-            for path in args.logs:
-                export_file(path, args.source, output, args.other_per_file, totals)
+            stage = "export-input"
+            for input_index, path in enumerate(args.logs, 1):
+                export_file(path, args.source, output, args.other_per_file, totals, input_index)
+            stage, input_index = "flush-staging", 0
+        stage = "publish-output"
         temp_path.replace(args.out)
+        temp_path = None
     except (OSError, ValueError) as error:
         # OS errors can embed private local filenames.
-        parser.exit(1, f"Export failed: {error.strerror if isinstance(error, OSError) else error}\n")
+        reason = error.strerror if isinstance(error, OSError) else error
+        parser.exit(1, f"[log-extract] stage={stage} input={input_index} {error_identity(error)} reason={reason}\n")
     finally:
         if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"[log-extract] stage=cleanup-staging {error_identity(error)}", file=sys.stderr)
     print(json.dumps({"files": len(args.logs), "rows": totals.total(), "labels": totals}))
+
+
+def error_identity(error):
+    return f"error={type(error).__name__} errno={getattr(error, 'errno', None)} winerror={getattr(error, 'winerror', None)}"
 
 
 if __name__ == "__main__":

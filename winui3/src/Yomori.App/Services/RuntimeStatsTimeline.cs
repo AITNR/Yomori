@@ -15,6 +15,7 @@ public sealed record RuntimeStatsRun(string Source, DateTime CompletedAt, Runtim
     internal DateTime StartedAt => CompletedAt.AddSeconds(-Math.Min(Seconds, CompletedAt.Ticks / TimeSpan.TicksPerSecond));
     internal string Channel { get; init; } = ExternalLogStore.LocalChannelTag;
     internal string ArchiveId { get; init; } = string.Empty;
+    internal string ArchiveCorrelation => ArchiveId.Length == 64 ? ArchiveId[..32] : ArchiveId;
     public string StartedText => StartedAt.ToString(StartedAt.Date == CompletedAt.Date ? "HH:mm:ss" : "MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
     public string CompletedText => CompletedAt.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
     public string TaskName => string.IsNullOrWhiteSpace(Record.TaskName) ? "未命名" : Record.TaskName;
@@ -39,31 +40,30 @@ internal static class RuntimeStatsTimeline
     public const string CompletionTimeFormat = "yyyy-MM-dd HH:mm:ss";
     public const string BridgeRunsDirectory = "runtime_runs";
 
-    public static void SaveBridgeRun(string bridgeDirectory, string commandId, IReadOnlyList<RuntimeRecord> records)
+    public static bool SaveBridgeRun(string bridgeDirectory, string commandId, IReadOnlyList<RuntimeRecord> records)
     {
-        var directory = Path.Combine(bridgeDirectory, BridgeRunsDirectory);
-        Directory.CreateDirectory(directory);
-        var id = ArchiveId(commandId);
-        var path = Path.Combine(directory, $"run-{id}.json");
-        var temporary = path + $".{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(records));
-            // 重发同一轮时替换同一文件。读者始终只会看见完整的一轮。
-            File.Move(temporary, path, overwrite: true);
+            var directory = Path.Combine(bridgeDirectory, BridgeRunsDirectory);
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, $"run-{ArchiveId(commandId)}.json");
+            return ArtifactFileWriter.Publish(path, stream => JsonSerializer.Serialize(stream, records),
+                "runtime-stats.run", "json", commandId);
         }
-        finally
+        catch (Exception error)
         {
-            File.Delete(temporary);
+            FailureLog.Write("runtime-stats.run.prepare", error, commandId);
+            return false;
         }
     }
 
-    public static IReadOnlyList<RuntimeStatsRun> Load(string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today)
+    public static IReadOnlyList<RuntimeStatsRun> Load(string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today,
+        string? correlation = null)
     {
         var first = today.Date.AddDays(1 - TrendDays);
         var end = today.Date.AddDays(1);
         var runs = ReadDirectory(localDirectory, "session_*.json", StatsSourcePlanner.LocalLabel, first, end,
-            ExternalLogStore.LocalChannelTag, bridge: false);
+            ExternalLogStore.LocalChannelTag, bridge: false, correlation);
         foreach (var group in sources.GroupBy(source => (source.Label, source.TimelineBridgePath)))
         {
             foreach (var source in group)
@@ -72,7 +72,7 @@ internal static class RuntimeStatsTimeline
                 var bridgePath = source.TimelineBridgePath ?? source.Path;
                 var directory = bridge ? Path.Combine(bridgePath, BridgeRunsDirectory) : source.Path;
                 var channelRuns = ReadDirectory(directory, bridge ? "run-*.json" : "session_*.json",
-                    source.Label, first, end, ExternalLogStore.SanitizeTag(Path.GetFileName(bridgePath)), bridge);
+                    source.Label, first, end, ExternalLogStore.SanitizeTag(Path.GetFileName(bridgePath)), bridge, correlation);
                 if (channelRuns.Count == 0) continue;
                 runs.AddRange(channelRuns);
                 break;
@@ -82,7 +82,7 @@ internal static class RuntimeStatsTimeline
     }
 
     private static List<RuntimeStatsRun> ReadDirectory(
-        string directory, string pattern, string label, DateTime first, DateTime end, string channel, bool bridge)
+        string directory, string pattern, string label, DateTime first, DateTime end, string channel, bool bridge, string? correlation)
     {
         var runs = new List<RuntimeStatsRun>();
         string[] files;
@@ -90,31 +90,51 @@ internal static class RuntimeStatsTimeline
         {
             files = Directory.GetFiles(directory, pattern);
         }
-        catch (IOException) { files = Array.Empty<string>(); }
-        catch (UnauthorizedAccessException) { files = Array.Empty<string>(); }
+        catch (DirectoryNotFoundException) { files = Array.Empty<string>(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("runtime-stats.enumerate-directory", error, correlation, bridge ? 1 : 0);
+            files = Array.Empty<string>();
+        }
 
         foreach (var path in files)
         {
+            var archiveId = bridge ? Path.GetFileNameWithoutExtension(path)[4..] : string.Empty;
+            var fileCorrelation = archiveId.Length == 64 ? archiveId[..32] : correlation;
             try
             {
                 using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var records = JsonSerializer.Deserialize<List<RuntimeRecord>>(stream);
-                if (records is null) continue;
+                if (records is null)
+                {
+                    FailureLog.Write("runtime-stats.invalid-run", correlation: fileCorrelation, level: FailureLog.Level.Warning);
+                    continue;
+                }
+                var invalid = 0;
                 foreach (var record in records)
                 {
                     if (record is null || !DateTime.TryParseExact(record.Time, CompletionTimeFormat,
-                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var completed) ||
-                        completed < first || completed >= end) continue;
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var completed))
+                    {
+                        invalid++;
+                        continue;
+                    }
+                    if (completed < first || completed >= end) continue;
                     runs.Add(new RuntimeStatsRun(label, completed, record)
                     {
                         Channel = channel,
-                        ArchiveId = bridge ? Path.GetFileNameWithoutExtension(path)[4..] : record.SessionId ?? string.Empty,
+                        ArchiveId = bridge ? archiveId : record.SessionId ?? string.Empty,
                     });
                 }
+                if (invalid > 0)
+                    FailureLog.Write("runtime-stats.invalid-run-rows", correlation: fileCorrelation, level: FailureLog.Level.Warning,
+                        observations: invalid);
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            catch (JsonException) { }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                FailureLog.Write("runtime-stats.read-run", error, fileCorrelation);
+            }
         }
         return runs;
     }

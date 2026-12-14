@@ -319,6 +319,7 @@ public sealed partial class ChannelsPage : Page
         var available = _localUserScanCode switch
         {
             null => "正在扫描本机账户…",
+            0 when _localUserPartialDetails => _localUserSummary,
             0 when _localUsers.Count == 0 => "本机没有可选的通道账户。",
             0 => $"本机可用账户 {_localUsers.Count} 个："
               + string.Join("、", _localUsers.Take(6).Select(u => u.Name))
@@ -485,6 +486,8 @@ public sealed partial class ChannelsPage : Page
     /// <summary>上一轮扫描的一句话概况，供提示行与运行日志使用。</summary>
     private string _localUserSummary = "尚未扫描本机账户。";
     private int? _localUserScanCode;
+    private bool _localUserPartialDetails;
+    private int _localUserScanSequence;
 
     /// <summary>正在按模型回填下拉选中项：此时 SelectionChanged 不算用户操作。</summary>
     private bool _syncingUserBox;
@@ -494,23 +497,32 @@ public sealed partial class ChannelsPage : Page
 
     private async Task LoadLocalUsersAsync()
     {
+        var sequence = ++_localUserScanSequence;
+        var queue = DispatcherQueue;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         LocalUserScan scan;
         try
         {
             // 十几次 netapi32 调用，放后台；回来必须显式切回 UI 线程再碰控件与绑定
-            scan = await Task.Run(() => LocalUserDirectory.Scan(Environment.MachineName));
+            scan = await Task.Run(() => LocalUserDirectory.Scan(Environment.MachineName, correlation));
         }
         catch (Exception ex)
         {
-            AppPaths.WriteStartupError(ex);
+            FailureLog.Write("local-account.channel-scan", ex, correlation);
             scan = new LocalUserScan
             {
                 Code = -1,
-                Error = $"扫描本机账户出错：{ex.GetType().Name}：{ex.Message}",
+                Error = $"扫描本机账户出错。诊断编号 {correlation}。",
             };
         }
 
-        _ = DispatcherQueue.TryEnqueue(() => ApplyLocalUserScan(scan));
+        if (!queue.TryEnqueue(() =>
+            {
+                if (sequence != _localUserScanSequence) return;
+                try { ApplyLocalUserScan(scan); }
+                catch (Exception error) { FailureLog.Write("local-account.apply-channel-scan", error, correlation); }
+            }))
+            FailureLog.Write("local-account.channel-scan-dispatch-rejected", correlation: correlation, level: FailureLog.Level.Warning);
     }
 
     private void ApplyLocalUserScan(LocalUserScan scan)
@@ -524,6 +536,7 @@ public sealed partial class ChannelsPage : Page
         _localUsers = scan.Usable.ToList();
         _allLocalUsers = scan.All.ToList();
         _localUserScanCode = scan.Code;
+        _localUserPartialDetails = scan.PartialDetails;
         _localUserSummary = scan.Error.Length > 0 ? scan.Error : scan.Summary;
 
         ApplyLocalUserItems();
@@ -648,7 +661,7 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-        var selectionHint = _localUsers.Count == 0
+        var selectionHint = _localUserPartialDetails ? _localUserSummary : _localUsers.Count == 0
             ? "本机没有可选的通道账户，可通过「新建」创建 Windows 账户。"
             : "请从下拉列表选择可用账户。";
         var name = (channel.User ?? string.Empty).Trim();
@@ -672,14 +685,15 @@ public sealed partial class ChannelsPage : Page
         if (entry is null || !entry.Usable)
         {
             var why = entry is null
-                ? "本机没有这个账户（可能是域账户，或名字打错了）"
+                ? _localUserPartialDetails ? "这次扫描没有确认该账户" : "本机没有这个账户（可能是域账户，或名字打错了）"
                 : $"它不在可选列表里：{entry.Detail}";
             ChannelUserHint.Text = $"当前通道填的是「{name}」，但{why}。已保留原账户。{selectionHint}";
             return;
         }
 
         var note = entry.Note.Length > 0 ? $"　{entry.Note}" : string.Empty;
-        ChannelUserHint.Text = $"{entry.Detail}{note}　凭据：{VM.ChannelCredentialText}";
+        var partial = _localUserPartialDetails ? $"　{_localUserSummary}" : string.Empty;
+        ChannelUserHint.Text = $"{entry.Detail}{note}　凭据：{VM.ChannelCredentialText}{partial}";
     }
 
     // ---------------- 通道增删改 ----------------

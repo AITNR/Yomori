@@ -59,29 +59,44 @@ public sealed partial class ScriptProjectIcon : UserControl
     private static void OnIdentityChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args) =>
         ((ScriptProjectIcon)sender).Refresh();
 
-    private void OnIconsChanged() => DispatcherQueue.TryEnqueue(Refresh);
+    private void OnIconsChanged(string correlation)
+    {
+        if (!DispatcherQueue.TryEnqueue(() => Refresh(correlation)))
+            FailureLog.Write("script-icon.enqueue-refresh", correlation: correlation, level: FailureLog.Level.Warning);
+    }
 
-    private async void Refresh()
+    private async void Refresh(string? correlation = null)
     {
         if (!_loaded) return;
-        var request = ++_loadRequest;
-        var id = ScriptProjectIcons.ResolveProjectId(ProjectId, TaskName, ScriptPath);
-        var queue = DispatcherQueue;
-        if (!string.Equals(_displayedProject, id, StringComparison.OrdinalIgnoreCase))
+        try
         {
-            _displayedProject = id;
-            ProjectImage.Source = null;
-            Fallback.Visibility = Visibility.Visible;
-        }
-        var image = await ScriptProjectIcons.ForProject(id);
-        if (queue.HasThreadAccess) Assign();
-        else queue.TryEnqueue(Assign);
+            var request = ++_loadRequest;
+            var id = ScriptProjectIcons.ResolveProjectId(ProjectId, TaskName, ScriptPath);
+            var queue = DispatcherQueue;
+            if (!string.Equals(_displayedProject, id, StringComparison.OrdinalIgnoreCase))
+            {
+                _displayedProject = id;
+                ProjectImage.Source = null;
+                Fallback.Visibility = Visibility.Visible;
+            }
+            var image = await ScriptProjectIcons.ForProject(id, correlation);
+            if (queue.HasThreadAccess) Assign();
+            else if (!queue.TryEnqueue(Assign)) FailureLog.Write("script-icon.enqueue-image", correlation: correlation, level: FailureLog.Level.Warning);
 
-        void Assign()
+            void Assign()
+            {
+                try
+                {
+                    if (!_loaded || request != _loadRequest || ReferenceEquals(ProjectImage.Source, image)) return;
+                    Fallback.Visibility = image is BitmapImage { PixelWidth: > 0 } ? Visibility.Collapsed : Visibility.Visible;
+                    ProjectImage.Source = image;
+                }
+                catch (Exception error) { FailureLog.Write("script-icon.assign-image", error, correlation); }
+            }
+        }
+        catch (Exception error)
         {
-            if (!_loaded || request != _loadRequest || ReferenceEquals(ProjectImage.Source, image)) return;
-            Fallback.Visibility = image is BitmapImage { PixelWidth: > 0 } ? Visibility.Collapsed : Visibility.Visible;
-            ProjectImage.Source = image;
+            FailureLog.Write("script-icon.refresh", error, correlation);
         }
     }
 

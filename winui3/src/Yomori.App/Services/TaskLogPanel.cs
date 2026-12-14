@@ -46,7 +46,13 @@ internal sealed class TaskLogPanel
     private string _okFailure = string.Empty;
     private bool _okStream;
 
-    internal TaskLogPanel(Func<TaskLogModelInput, Task<int?>> classify) => _classify = classify;
+    private readonly string? _correlation;
+
+    internal TaskLogPanel(Func<TaskLogModelInput, Task<int?>> classify, string? correlation = null)
+    {
+        _classify = classify;
+        _correlation = correlation;
+    }
     internal TaskLogPanel(Func<string, string, string[], Task<int?>> classify)
         : this(input => classify(input.Task, input.Text, input.Context)) { }
 
@@ -138,7 +144,7 @@ internal sealed class TaskLogPanel
                 : Create(line, archive, "✔ " + text, ExternalLogKind.TaskDone);
             var verified = sourceFile is not null && _stopReason.Length == 0 && _failure.Length == 0 && _betterName.Length > 0 &&
                 BetterEnd.Match(text).Groups["name"].Value == _betterName
-                ? ConfirmBetterEndAsync(line, archive, result, sourceFile, _betterName, _betterKind, _betterStartTime)
+                ? ConfirmBetterEndAsync(line, archive, result, sourceFile, _betterName, _betterKind, _betterStartTime, _correlation)
                 : Task.FromResult(result);
             Reset();
             return verified;
@@ -304,7 +310,7 @@ internal sealed class TaskLogPanel
     private string CurrentTask(string? name) => _task.Length > 0 ? _task : name ?? string.Empty;
 
     private static Task<ExternalLogLine> ConfirmBetterEndAsync(ExternalLogLine line, string archive, ExternalLogLine fallback,
-        string sourceFile, string name, string kind, string startTime) => Task.Run(() =>
+        string sourceFile, string name, string kind, string startTime, string? correlation) => Task.Run(() =>
     {
         var stem = Path.GetFileNameWithoutExtension(sourceFile);
         const string prefix = "better-genshin-impact";
@@ -316,9 +322,18 @@ internal sealed class TaskLogPanel
         {
             var path = Path.Combine(Path.GetDirectoryName(sourceFile)!, "ExecutionRecords", stem[prefix.Length..] + ".json");
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (file.Length > 4 * 1024 * 1024) return fallback;
+            if (file.Length > 4 * 1024 * 1024)
+            {
+                FailureLog.Write("task-log-panel.better-record-size", correlation: correlation, level: FailureLog.Level.Warning);
+                return fallback;
+            }
             using var records = JsonDocument.Parse(file);
-            if (!records.RootElement.TryGetProperty("execution_records", out var items)) return fallback;
+            if (records.RootElement.ValueKind != JsonValueKind.Object ||
+                !records.RootElement.TryGetProperty("execution_records", out var items) || items.ValueKind != JsonValueKind.Array)
+            {
+                FailureLog.Write("task-log-panel.better-record-schema", correlation: correlation, level: FailureLog.Level.Warning);
+                return fallback;
+            }
             bool? success = null;
             foreach (var entry in items.EnumerateArray())
             {
@@ -330,7 +345,11 @@ internal sealed class TaskLogPanel
                     Math.Abs((TimeOnly.FromDateTime(began.DateTime) - start).TotalSeconds) >= 1.1 ||
                     Math.Abs((TimeOnly.FromDateTime(finished.DateTime) - end).TotalSeconds) >= 1.2 ||
                     !entry.TryGetProperty("is_successful", out var result) || result.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) continue;
-                if (success.HasValue) return fallback;
+                if (success.HasValue)
+                {
+                    FailureLog.Write("task-log-panel.better-record-ambiguous", correlation: correlation, level: FailureLog.Level.Warning);
+                    return fallback;
+                }
                 success = result.GetBoolean();
             }
             return success switch
@@ -340,8 +359,14 @@ internal sealed class TaskLogPanel
                 null => fallback,
             };
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            FailureLog.Write("task-log-panel.better-record-unavailable", error, correlation, level: FailureLog.Level.Info);
+            return fallback;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            FailureLog.Write("task-log-panel.better-record-read", error, correlation, level: FailureLog.Level.Warning);
             return fallback;
         }
     });
@@ -391,17 +416,42 @@ internal sealed class TaskLogPanel
 /// <summary>Keep the original ordering when GPU requests complete asynchronously.</summary>
 internal sealed class TaskLogQueue<T>
 {
-    private readonly Queue<(T Value, ExternalLogLine Original, Task<ExternalLogLine> Output)> _pending = new();
+    private readonly Queue<(T Value, ExternalLogLine Original, Task<ExternalLogLine> Output, string? Correlation)> _pending = new();
+    private readonly FailureLog.RepeatedFailure _analysisFailure = new("task-log-queue.analysis-failed");
 
-    public void Add(T value, ExternalLogLine original, Task<ExternalLogLine> output) => _pending.Enqueue((value, original, output));
+    public void Add(T value, ExternalLogLine original, Task<ExternalLogLine> output, string? correlation = null) =>
+        _pending.Enqueue((value, original, output, correlation));
 
     public void Drain(Action<T, ExternalLogLine> emit, bool final = false)
     {
+        var waiting = 0;
+        var canceled = 0;
+        string? waitingId = null;
+        string? canceledId = null;
         while (_pending.TryPeek(out var item))
         {
-            if (!item.Output.IsCompleted && !final && _pending.Count <= 256) break;
+            var status = item.Output.Status;
+            var unfinished = status is not (TaskStatus.RanToCompletion or TaskStatus.Canceled or TaskStatus.Faulted);
+            if (unfinished && !final && _pending.Count <= 256) break;
             _pending.Dequeue();
-            var output = item.Output.IsCompletedSuccessfully ? item.Output.Result : item.Original;
+            if (status == TaskStatus.Faulted)
+            {
+                _analysisFailure.Report(item.Output.Exception!, item.Correlation);
+            }
+            else if (status == TaskStatus.Canceled)
+            {
+                if (canceled++ == 0) canceledId = item.Correlation;
+            }
+            else if (unfinished)
+            {
+                if (waiting++ == 0) waitingId = item.Correlation;
+                ObserveReleased(item.Output, item.Correlation);
+            }
+            else
+            {
+                _analysisFailure.End(recovered: true);
+            }
+            var output = status == TaskStatus.RanToCompletion ? item.Output.Result : item.Original;
             if (output.AnalysisModelIdentity.Length != 0 &&
                 (!TaskLogModel.Enabled || output.AnalysisModelIdentity != TaskLogModel.Identity ||
                  output.AnalysisModelGeneration != TaskLogModel.Generation)) output = item.Original;
@@ -410,7 +460,27 @@ internal sealed class TaskLogQueue<T>
             output.DisplayOverride = item.Original.DisplayOverride;
             emit(item.Value, output);
         }
+        if (waiting > 0)
+            FailureLog.Write(final ? "task-log-queue.final-pending-analysis" : "task-log-queue.backlog-fallback",
+                correlation: waitingId, observations: waiting, level: final ? FailureLog.Level.Info : FailureLog.Level.Warning);
+        if (canceled > 0)
+            FailureLog.Write("task-log-queue.analysis-canceled", correlation: canceledId,
+                observations: canceled, level: FailureLog.Level.Info);
     }
 
-    public void Clear() => _pending.Clear();
+    public void Clear()
+    {
+        while (_pending.TryDequeue(out var item))
+        {
+            if (!item.Output.IsCompletedSuccessfully && !item.Output.IsCanceled)
+                ObserveReleased(item.Output, item.Correlation);
+        }
+        _analysisFailure.End(recovered: false);
+    }
+
+    private static void ObserveReleased(Task<ExternalLogLine> output, string? correlation)
+    {
+        _ = output.ContinueWith(task => FailureLog.Write("task-log-queue.released-analysis-failed", task.Exception, correlation),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
 }

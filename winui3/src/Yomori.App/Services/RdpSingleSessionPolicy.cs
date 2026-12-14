@@ -111,21 +111,15 @@ public static class RdpSingleSessionPolicy
         "policy-ledger.ndjson");
 
     /// <summary>读两处值并给出合并结论。<b>不写任何东西</b>。</summary>
-    public static SingleSessionPolicyState Read()
+    public static SingleSessionPolicyState Read(string? correlation = null) =>
+        ReadCore(ReadDword, correlation ?? Guid.NewGuid().ToString("N")[..12]);
+
+    private static SingleSessionPolicyState ReadCore(Func<string, int?> read, string correlation)
     {
         var state = new SingleSessionPolicyState();
-
-        try
-        {
-            state.LocalValue = ReadDword(LocalKeyPath);
-            state.PolicyValue = ReadDword(PolicyKeyPath);
-        }
-        catch (Exception ex)
-        {
-            state.Status = SingleSessionPolicyStatus.ReadFailed;
-            state.Error = $"{ex.GetType().Name}: {ex.Message}";
-            return state;
-        }
+        state.LocalValue = ReadValue(LocalKeyPath, "rdp-session-policy.read-local", "本机键");
+        state.PolicyValue = ReadValue(PolicyKeyPath, "rdp-session-policy.read-policy", "策略键");
+        if (state.Error.Length != 0) return state;
 
         if (state.PolicyValue is int policy)
         {
@@ -143,6 +137,29 @@ public static class RdpSingleSessionPolicy
             _ => SingleSessionPolicyStatus.Absent,
         };
         return state;
+
+        int? ReadValue(string path, string operation, string label)
+        {
+            try
+            {
+                var value = read(path);
+                if (value is null or 0 or 1) return value;
+                FailureLog.Write(operation + "-invalid-value", correlation: correlation, code: value, level: FailureLog.Level.Warning);
+                RecordReadError(label, "单会话策略值应为 0 或 1。");
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
+                RecordReadError(label, $"{error.GetType().Name}: {error.Message}");
+            }
+            return null;
+        }
+
+        void RecordReadError(string label, string message)
+        {
+            if (state.Error.Length > 0) state.Error += "；";
+            state.Error += $"{label}：{message}";
+        }
     }
 
     /// <summary>
@@ -152,15 +169,19 @@ public static class RdpSingleSessionPolicy
     /// （这台机器上是 RDP Wrapper 的安装脚本），不改它等于没改；没有值时不去创建，
     /// 免得凭空替管理员下一条策略。</para>
     /// </summary>
-    public static SingleSessionPolicyChange Enable()
+    public static SingleSessionPolicyChange Enable(string? correlation = null) =>
+        EnableCore(ReadDword, WriteDword, LedgerPath, correlation ?? Guid.NewGuid().ToString("N")[..12]);
+
+    internal static SingleSessionPolicyChange EnableCore(Func<string, int?> read, Action<string, int> write,
+        string ledgerPath, string correlation)
     {
-        var change = new SingleSessionPolicyChange { Before = Read() };
-        var before = change.Before;
+        var before = ReadCore(read, correlation);
+        var change = new SingleSessionPolicyChange { Before = before };
 
         if (before.Status == SingleSessionPolicyStatus.ReadFailed)
         {
             change.Message = $"读不到当前值，已停止（不做无把握的写入）：{before.Error}";
-            LogLedger("enable", before, null, false, change.Message);
+            LogLedger(ledgerPath, correlation, change);
             return change;
         }
 
@@ -179,45 +200,55 @@ public static class RdpSingleSessionPolicy
 
         if (needLocal)
         {
-            var (ok, error) = WriteDword(LocalKeyPath, 1);
-            if (!ok)
-            {
-                change.Message = $"写本机键失败：{error}";
-                LogLedger("enable", before, null, false, change.Message);
-                return change;
-            }
+            if (!TryWrite(LocalKeyPath, "rdp-session-policy.write-local", "本机键")) return change;
 
             notes.Add($"本机键 0→1（原 {(before.LocalValue?.ToString() ?? "不存在")}）");
         }
 
         if (needPolicy)
         {
-            var (ok, error) = WriteDword(PolicyKeyPath, 1);
-            if (!ok)
-            {
-                change.Message = $"写策略键失败：{error}";
-                LogLedger("enable", before, null, false, change.Message);
-                return change;
-            }
+            if (!TryWrite(PolicyKeyPath, "rdp-session-policy.write-policy", "策略键")) return change;
 
             change.TouchedPolicyKey = true;
             notes.Add($"策略键 {(before.PolicyValue?.ToString() ?? "不存在")}→1");
         }
 
-        var after = Read();
+        var after = ReadCore(read, correlation);
         change.After = after;
-        change.Ok = after.Proven;
+        change.Ok = after.Proven && after.LocalValue == 1 && (!needPolicy || after.PolicyValue == 1);
 
         var summary = string.Join("；", notes);
-        change.Message = after.Proven
+        change.Message = change.Ok
             ? $"已改为 1 并回读确认（{summary}）。"
               + (change.TouchedPolicyKey
                   ? "策略键这一份若是由域策略下发的，会在下次策略刷新时被改回。"
                   : string.Empty)
-            : $"写入后回读不是 1（{after.Describe()}，{after.Detail}），请检查权限或是否有别的程序在改同一项。";
+            : $"写入后未能确认所需值均为 1（{after.Describe()}，{after.Detail}），请检查权限或是否有别的程序在改同一项。";
 
-        LogLedger("enable", before, after, change.Ok, change.Message);
+        FailureLog.Write(change.Ok ? "rdp-session-policy.enable-confirmed" : "rdp-session-policy.enable-unconfirmed",
+            correlation: correlation, code: (int)after.Status,
+            level: change.Ok ? FailureLog.Level.Info : FailureLog.Level.Error, observations: notes.Count);
+        LogLedger(ledgerPath, correlation, change);
         return change;
+
+        bool TryWrite(string path, string operation, string label)
+        {
+            try
+            {
+                write(path, 1);
+                return true;
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write(operation, error, correlation, observations: notes.Count);
+                var observed = ReadCore(read, correlation);
+                change.After = observed;
+                var detail = observed.Status == SingleSessionPolicyStatus.ReadFailed ? observed.Describe() : observed.Detail;
+                change.Message = $"写{label}失败：{error.GetType().Name}: {error.Message}。当前回读：{detail}。";
+                LogLedger(ledgerPath, correlation, change);
+                return false;
+            }
+        }
     }
 
     /// <summary>读一个 DWORD。值不存在返回 null；读失败抛异常。</summary>
@@ -240,25 +271,13 @@ public static class RdpSingleSessionPolicy
         };
     }
 
-    private static (bool Ok, string Error) WriteDword(string keyPath, int value)
+    private static void WriteDword(string keyPath, int value)
     {
-        try
-        {
-            var (hive, subKey) = SplitKeyPath(keyPath);
-            using var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64);
-            using var key = baseKey.OpenSubKey(subKey, writable: true);
-            if (key is null)
-            {
-                return (false, $"键不存在或无权写入：{keyPath}（通常需要管理员权限）");
-            }
-
-            key.SetValue(ValueName, value, RegistryValueKind.DWord);
-            return (true, string.Empty);
-        }
-        catch (Exception ex)
-        {
-            return (false, $"{ex.GetType().Name}: {ex.Message}");
-        }
+        var (hive, subKey) = SplitKeyPath(keyPath);
+        using var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64);
+        using var key = baseKey.OpenSubKey(subKey, writable: true)
+            ?? throw new IOException($"键不存在或无权写入：{keyPath}（通常需要管理员权限）");
+        key.SetValue(ValueName, value, RegistryValueKind.DWord);
     }
 
     private static (RegistryHive Hive, string SubKey) SplitKeyPath(string keyPath)
@@ -280,43 +299,44 @@ public static class RdpSingleSessionPolicy
 
     /// <summary>记一行审计。写不进去不影响"值到底改没改"这个事实。</summary>
     private static void LogLedger(
-        string action,
-        SingleSessionPolicyState? before,
-        SingleSessionPolicyState? after,
-        bool ok,
-        string message)
+        string path, string correlation, SingleSessionPolicyChange change)
     {
+        var operation = "rdp-session-policy.audit-directory";
         try
         {
-            var dir = Path.GetDirectoryName(LedgerPath);
+            var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
             }
 
+            operation = "rdp-session-policy.audit-append";
             var entry = new Dictionary<string, object?>
             {
                 ["at"] = DateTimeOffset.Now.ToString("o"),
-                ["action"] = action,
+                ["action"] = "enable",
+                ["correlation"] = correlation,
                 ["host"] = Environment.MachineName,
                 ["user"] = Environment.UserName,
                 ["value"] = ValueName,
-                ["beforeLocal"] = before?.LocalValue,
-                ["beforePolicy"] = before?.PolicyValue,
-                ["afterLocal"] = after?.LocalValue,
-                ["afterPolicy"] = after?.PolicyValue,
-                ["ok"] = ok,
-                ["message"] = message,
+                ["beforeLocal"] = change.Before?.LocalValue,
+                ["beforePolicy"] = change.Before?.PolicyValue,
+                ["beforeStatus"] = change.Before?.Status.ToString(),
+                ["afterLocal"] = change.After?.LocalValue,
+                ["afterPolicy"] = change.After?.PolicyValue,
+                ["afterStatus"] = change.After?.Status.ToString(),
+                ["ok"] = change.Ok,
+                ["message"] = change.Message,
             };
 
             File.AppendAllText(
-                LedgerPath,
+                path,
                 JsonSerializer.Serialize(entry) + Environment.NewLine,
                 new UTF8Encoding(false));
         }
-        catch
+        catch (Exception error)
         {
-            // 审计失败不改变结论
+            FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
         }
     }
 }

@@ -56,7 +56,7 @@ public partial class App : Application
             }
 
             // 队列已关闭（退出中）就丢弃：这时抛出去只会让退出过程再崩一次。
-            queue.TryEnqueue(() => action());
+            if (!queue.TryEnqueue(() => action())) FailureLog.Write("app.ui-post-rejected", level: FailureLog.Level.Warning);
         };
         Helpers.UiBridge.Notify = static (title, body) => NotificationService.Show(title, body);
 
@@ -98,16 +98,25 @@ public partial class App : Application
         if (needsInitialization)
         {
             // 等主窗口与首页布局完成，再显示首次启动向导。
-            MainWindow.DispatcherQueue.TryEnqueue(
+            if (!MainWindow.DispatcherQueue.TryEnqueue(
                 Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
                 {
-                    ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化弹窗。");
-                    var dialog = new Views.InitWizardDialog();
-                    dialog.Completed += () => ViewModel.Navigate("home");
-                    dialog.Start(ViewModel.Config);
-                    // 提前退出会在 Closing 中关闭主窗口，向导返回后无需激活窗口。
-                    await Helpers.DialogHelper.ShowAsync(dialog);
-                });
+                    try
+                    {
+                        ViewModel.AppendLog("[初始化向导] 首次启动，显示初始化弹窗。");
+                        var dialog = new Views.InitWizardDialog(wizardState);
+                        dialog.Completed += () => ViewModel.Navigate("home");
+                        dialog.Start(ViewModel.Config);
+                        // 提前退出会在 Closing 中关闭主窗口，向导返回后无需激活窗口。
+                        await Helpers.DialogHelper.ShowAsync(dialog);
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("app.initialization-wizard", error, wizardState.DiagnosticId);
+                        throw;
+                    }
+                }))
+                FailureLog.Write("app.initialization-wizard-queue-rejected", correlation: wizardState.DiagnosticId);
         }
     }
 
@@ -125,31 +134,39 @@ public partial class App : Application
     /// </summary>
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+        e.Handled = true;
         try
         {
             Services.CrashLog.WriteManaged("UI 线程未处理异常（已标记 Handled，进程继续）", e.Exception);
         }
-        catch
+        catch (Exception error)
         {
-            // 落盘失败不再抛出，避免二次崩溃
+            FailureLog.Write("app.ui-crash-record", error);
         }
 
         if (Interlocked.Exchange(ref _uiCrashNotified, 1) == 0)
         {
+            var correlation = Guid.NewGuid().ToString("N")[..12];
             // 通知是"锦上添花"：崩在 OnLaunched 之前时它还没注册，Show 会返回 false。
             // 那时用户什么提示都收不到 —— 顺手把"为什么没弹出来"记进 crash.log，
             // 否则下次看到"用户说没收到提示"时无从判断是通知坏了还是本来就没发。
-            var path = Services.CrashLog.CrashLogPath;
-            if (!Services.NotificationService.Show(
-                    "Yomori遇到问题",
-                    "界面出现了一个未处理的错误，程序没有关闭。详情见 " + path))
+            try
             {
-                Services.CrashLog.WriteNote(
-                    "UI 崩溃提示未投递（通知尚未注册或不可用）：" + Services.NotificationService.LastError);
+                var path = Services.CrashLog.CrashLogPath;
+                if (!Services.NotificationService.Show(
+                    "Yomori遇到问题",
+                    "界面出现了一个未处理的错误，程序没有关闭。详情见 " + path, correlation))
+                {
+                    FailureLog.Write("app.ui-crash-notification-unconfirmed", correlation: correlation);
+                    Services.CrashLog.WriteNote(
+                        $"UI 崩溃提示提交未确认。诊断编号 {correlation}。" + Services.NotificationService.LastError);
+                }
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("app.ui-crash-notification", error, correlation);
             }
         }
-
-        e.Handled = true;
     }
 
     /// <summary>UI 崩溃通知只发一次（1 = 已发过）。</summary>

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -56,10 +57,12 @@ public static class RdpDiagnoseCli
             AppendEditionAndGrants(text);
 
             Emit(text.ToString());
+            if (!snapshot.AllPass) FailureLog.Write("rdp-diagnose.checks-failed", code: 1);
             return snapshot.AllPass ? 0 : 1;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-diagnose.run", ex, code: 2);
             text.AppendLine();
             text.AppendLine($"诊断过程出错：{ex.GetType().Name}: {ex.Message}");
             Emit(text.ToString());
@@ -72,10 +75,13 @@ public static class RdpDiagnoseCli
         text.AppendLine("--- 事务账本 ---");
         text.AppendLine("目录：" + RdpTransactionStore.RootDir);
 
-        var list = RdpTransactionStore.List();
+        var catalog = RdpTransactionStore.ReadCatalog();
+        var list = catalog.Items;
+        if (catalog.Failed > 0)
+            text.AppendLine($"账本读取不完整，已读取 {list.Count} 条。诊断编号 {catalog.Correlation}。");
         if (list.Count == 0)
         {
-            text.AppendLine("（还没有任何事务记录）");
+            if (catalog.Failed == 0) text.AppendLine("（暂无事务记录）");
             return;
         }
 
@@ -86,11 +92,11 @@ public static class RdpDiagnoseCli
                             + (info.Failure.Length > 0 ? $"　原因={info.Failure}" : ""));
         }
 
-        var incomplete = RdpTransactionStore.ListIncomplete();
-        if (incomplete.Count > 0)
+        var incomplete = list.Count(info => info.Status == RdpTransactionStatus.Running);
+        if (incomplete > 0)
         {
             text.AppendLine();
-            text.AppendLine($"⚠ 有 {incomplete.Count} 个事务没有收尾（崩溃或强杀）。"
+            text.AppendLine($"⚠ 有 {incomplete} 个事务没有收尾（崩溃或强杀）。"
                             + "解锁/还原在它被处理掉之前会拒绝开始。");
         }
     }
@@ -114,19 +120,21 @@ public static class RdpDiagnoseCli
         var adminGroup = LocalGroupMembershipService.ResolveGroupName(RdpEditions.AdministratorsSid);
         var rdpGroup = LocalGroupMembershipService.ResolveGroupName(RdpEditions.RemoteDesktopUsersSid);
 
-        text.AppendLine($"Administrators 组：{(adminGroup is null ? "不存在（授权会直接失败）" : adminGroup)}"
+        text.AppendLine($"Administrators 组：{(adminGroup is null ? "未能解析（授权会停止）" : adminGroup)}"
                         + $"（{RdpEditions.AdministratorsSid}）");
         text.AppendLine($"本机版本：{RdpEditions.Label(edition)}"
                         + $"（EditionID={editionId}，ProductName={productName}）—— 仅诊断，不影响授权");
-        text.AppendLine($"Remote Desktop Users 组：{(rdpGroup is null ? "不存在" : rdpGroup)}"
+        text.AppendLine($"Remote Desktop Users 组：{(rdpGroup is null ? "未能解析" : rdpGroup)}"
                         + "　（仅诊断：新策略不再往这里加人）");
 
         AppendTargetAccounts(text, adminGroup);
 
-        var grants = RdpGrantStore.List();
+        var (grants, grantsComplete, grantsCorrelation) = RdpGrantStore.ReadLedger();
+        if (!grantsComplete)
+            text.AppendLine($"授权记录读取不完整，已读 {grants.Count} 条。诊断编号 {grantsCorrelation}。");
         if (grants.Count == 0)
         {
-            text.AppendLine("授权记录：（还没由 Yomori 加过组成员）");
+            if (grantsComplete) text.AppendLine("授权记录：（暂无记录）");
             return;
         }
 
@@ -201,6 +209,7 @@ public static class RdpDiagnoseCli
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-diagnose.read-config", ex);
             text.AppendLine($"（配置读不出来：{ex.GetType().Name}）");
             return;
         }
@@ -229,19 +238,20 @@ public static class RdpDiagnoseCli
                 continue;
             }
 
-            var sid = LocalGroupMembershipService.ResolveAccountSid(plan.AccountName);
+            var correlation = Guid.NewGuid().ToString("N")[..12];
+            var sid = LocalGroupMembershipService.ResolveAccountSid(plan.AccountName, correlation);
             if (sid is null)
             {
-                text.AppendLine($"· {label}：本机没有账户「{plan.AccountName}」");
+                text.AppendLine($"· {label}：未能确认本机账户「{plan.AccountName}」的 SID。诊断编号 {correlation}。");
                 continue;
             }
 
-            var member = LocalGroupMembershipService.IsMember(adminGroup!, sid);
+            var member = LocalGroupMembershipService.IsMember(adminGroup!, sid, correlation);
             var state = member switch
             {
                 true => "已是管理员",
                 false => "不是管理员",
-                _ => "成员关系读不出来",
+                _ => $"未能确认成员关系。诊断编号 {correlation}。",
             };
 
             text.AppendLine($"· {label}：{RdpGrantPlanner.QualifiedName(Environment.MachineName, plan.AccountName)}"
@@ -263,17 +273,22 @@ public static class RdpDiagnoseCli
         {
             if (AttachConsole(AttachParentProcess))
             {
-                var stdout = Console.OpenStandardOutput();
-                using var writer = new StreamWriter(stdout, new UTF8Encoding(false)) { AutoFlush = true };
-                writer.Write(text);
-                writer.WriteLine();
-                FreeConsole();
+                try
+                {
+                    using var writer = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+                    writer.Write(text);
+                    writer.WriteLine();
+                }
+                finally
+                {
+                    if (!FreeConsole()) FailureLog.Write("rdp-diagnose.release-console", code: Marshal.GetLastWin32Error());
+                }
                 return;
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 落到下面的文件路径
+            FailureLog.Write("rdp-diagnose.write-console", error, level: FailureLog.Level.Warning);
         }
 
         try
@@ -285,9 +300,10 @@ public static class RdpDiagnoseCli
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, text, new UTF8Encoding(false));
         }
-        catch
+        catch (Exception error)
         {
-            // 连文件都写不了就只剩退出码了
+            FailureLog.Write("rdp-diagnose.write-report", error);
+            FailureLog.WriteEmergencyBusinessLine(text);
         }
     }
 

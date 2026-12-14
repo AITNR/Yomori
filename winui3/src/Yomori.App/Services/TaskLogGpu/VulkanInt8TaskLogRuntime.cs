@@ -187,10 +187,10 @@ internal sealed unsafe class VulkanInt8TaskLogRuntime : ITaskLogGpuRuntime
         var submit = new SubmitInfo { SType = StructureType.SubmitInfo, CommandBufferCount = 1, PCommandBuffers = &command };
         var fence = _fence;
         _submissionUncertain = true;
-        Check(_vk.QueueSubmit(_queue, 1, &submit, fence));
-        Check(_vk.WaitForFences(_device, 1, &fence, true, 5_000_000_000));
+        Check(_vk.QueueSubmit(_queue, 1, &submit, fence), "log-model.vulkan-queue-submit");
+        Check(_vk.WaitForFences(_device, 1, &fence, true, 5_000_000_000), "log-model.vulkan-wait-fence");
         _submissionUncertain = false;
-        Check(_vk.ResetFences(_device, 1, &fence));
+        Check(_vk.ResetFences(_device, 1, &fence), "log-model.vulkan-reset-fence");
     }
 
     private GpuBuffer CreateBuffer(ulong bytes, BufferUsageFlags flags, MemoryPropertyFlags type, bool map = false)
@@ -255,9 +255,10 @@ internal sealed unsafe class VulkanInt8TaskLogRuntime : ITaskLogGpuRuntime
         _vk.Dispose();
     }
 
-    private static void Check(Result result)
+    private static void Check(Result result, string operation = "log-model.vulkan-result")
     {
-        if (result != Result.Success) throw new InvalidOperationException($"Vulkan compute failed: {result}.");
+        if (result != Result.Success)
+            throw new TaskLogGpuException(operation, (int)result, $"Vulkan compute failed: {result}.");
     }
 
     [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]

@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import os
+import shutil
 import struct
 import sys
+import tempfile
 from ctypes import wintypes
 
 RT_MANIFEST = 24
@@ -54,8 +55,6 @@ k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD
 k32.LoadLibraryExW.restype = wintypes.HMODULE
 k32.FreeLibrary.argtypes = [wintypes.HMODULE]
 k32.FreeLibrary.restype = wintypes.BOOL
-k32.FindResourceW.argtypes = [wintypes.HMODULE, wintypes.LPVOID, wintypes.LPVOID]
-k32.FindResourceW.restype = wintypes.HANDLE
 k32.FindResourceExW.argtypes = [wintypes.HMODULE, wintypes.LPVOID, wintypes.LPVOID, wintypes.WORD]
 k32.FindResourceExW.restype = wintypes.HANDLE
 k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HANDLE]
@@ -76,6 +75,15 @@ LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020
 
 
+class ManifestError(RuntimeError):
+    """A failed validation or Win32 resource operation."""
+
+
+def resource_error(operation: str) -> ManifestError:
+    code = ctypes.get_last_error()
+    return ManifestError(f"{operation} 失败（Win32 {code}）")
+
+
 def make_int_resource(ident: int):
     """MAKEINTRESOURCE：把整数 ID 塞进指针参数（ctypes 的通用写法）。"""
     return ctypes.cast(ctypes.c_void_p(ident), wintypes.LPVOID)
@@ -84,40 +92,49 @@ def make_int_resource(ident: int):
 def pe_overlay_offset(path: str) -> int:
     """返回 PE 镜像结束位置（= Inno 追加数据起点）的字节偏移。"""
     with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
         mz = f.read(0x40)
         if mz[:2] != b"MZ":
-            raise SystemExit(f"{path}: 不是 PE 文件")
+            raise ManifestError("读取 DOS 头：缺少 MZ 签名")
+        if len(mz) < 0x40:
+            raise ManifestError(f"读取 DOS 头：只读到 {len(mz)} / 64 字节")
         e_lfanew = struct.unpack_from("<I", mz, 0x3C)[0]
+        if e_lfanew < 0x40 or e_lfanew + 24 > file_size:
+            raise ManifestError(f"读取 COFF 头：偏移 {e_lfanew} 超出文件边界（{file_size} 字节）")
         f.seek(e_lfanew)
         pe = f.read(24)
-        if pe[:4] != b"PE\0\0":
-            raise SystemExit(f"{path}: 缺少 PE 签名")
+        if len(pe) != 24 or pe[:4] != b"PE\0\0":
+            raise ManifestError("读取 COFF 头：头部不完整或缺少 PE 签名")
         n_sections = struct.unpack_from("<H", pe, 6)[0]
         opt_size = struct.unpack_from("<H", pe, 20)[0]
-        f.seek(e_lfanew + 24 + opt_size)
-        end = 0
-        for _ in range(n_sections):
+        optional_offset = e_lfanew + 24
+        section_table_end = optional_offset + opt_size + n_sections * 40
+        if opt_size < 64 or n_sections == 0 or section_table_end > file_size:
+            raise ManifestError(f"读取 PE 节表：可选头长 {opt_size}，节数 {n_sections}，表尾 {section_table_end}，文件长 {file_size}")
+        optional = f.read(opt_size)
+        if len(optional) != opt_size or struct.unpack_from("<H", optional)[0] not in (0x10B, 0x20B):
+            raise ManifestError("读取 PE 可选头：头部不完整或 Magic 无效")
+        headers_size = struct.unpack_from("<I", optional, 60)[0]
+        if not section_table_end <= headers_size <= file_size:
+            raise ManifestError(f"校验 PE 头大小：SizeOfHeaders 为 {headers_size}，表尾 {section_table_end}，文件长 {file_size}")
+        end = headers_size
+        for index in range(1, n_sections + 1):
             s = f.read(40)
+            if len(s) != 40:
+                raise ManifestError(f"读取 PE 第 {index} 节：节表条目截断")
             raw_size, raw_ptr = struct.unpack_from("<II", s, 16)
             if raw_size:
+                if raw_ptr < headers_size or raw_ptr + raw_size > file_size:
+                    raise ManifestError(f"校验 PE 第 {index} 节：数据偏移 {raw_ptr}、长度 {raw_size} 超出镜像边界")
                 end = max(end, raw_ptr + raw_size)
         return end
 
 
-def file_sha256(path: str, offset: int) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        f.seek(offset)
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def read_manifest(path: str) -> tuple[int, bytes]:
     """读出第一个 RT_MANIFEST 资源的 (语言 ID, 内容)。"""
-    mod = k32.LoadLibraryExW(path, None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)
+    mod = k32.LoadLibraryExW(os.path.abspath(path), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)
     if not mod:
-        raise SystemExit(f"{path}: 打开资源失败（error {ctypes.get_last_error()}）")
+        raise resource_error("LoadLibraryExW 打开资源")
     try:
         langs: list[int] = []
 
@@ -126,24 +143,31 @@ def read_manifest(path: str) -> tuple[int, bytes]:
             return True
 
         cb = ENUM_LANG_PROC(_cb)  # 必须留引用，别让回调被回收
-        k32.EnumResourceLanguagesW(mod, make_int_resource(RT_MANIFEST),
-                                   make_int_resource(1), cb, 0)
+        if not k32.EnumResourceLanguagesW(mod, make_int_resource(RT_MANIFEST), make_int_resource(1), cb, 0):
+            raise resource_error("EnumResourceLanguagesW 枚举 RT_MANIFEST #1")
         if not langs:
-            raise SystemExit(f"{path}: 没有 RT_MANIFEST 资源")
+            raise ManifestError("枚举 RT_MANIFEST #1：没有找到资源语言")
 
         # ⚠️ 必须用 FindResourceExW：Inno 的清单资源挂在 1033 下，
         #    语言中立的 FindResourceW 会因为「当前语言没有该资源」直接 1813 失败
         res = k32.FindResourceExW(mod, make_int_resource(RT_MANIFEST),
                                   make_int_resource(1), langs[0])
         if not res:
-            raise SystemExit(f"{path}: FindResourceEx 失败（error {ctypes.get_last_error()}）")
+            raise resource_error(f"FindResourceExW 查找清单语言 0x{langs[0]:04x}")
         size = k32.SizeofResource(mod, res)
-        ptr = k32.LockResource(k32.LoadResource(mod, res))
+        if not size:
+            raise resource_error("SizeofResource 读取清单长度")
+        loaded = k32.LoadResource(mod, res)
+        if not loaded:
+            raise resource_error("LoadResource 加载清单")
+        ptr = k32.LockResource(loaded)
         if not ptr:
-            raise SystemExit(f"{path}: 读取清单内容失败")
+            raise ManifestError("LockResource 未返回清单数据")
         return langs[0], ctypes.string_at(ptr, size)
     finally:
-        k32.FreeLibrary(mod)
+        if not k32.FreeLibrary(mod):
+            error = resource_error("FreeLibrary 释放清单资源")
+            print(f"[warn] {path}: {error}", file=sys.stderr)
 
 
 def check_admin(path: str) -> bool:
@@ -157,7 +181,8 @@ def check_admin(path: str) -> bool:
 
 
 def patch(path: str, dry_run: bool) -> bool:
-    before_size = os.path.getsize(path)
+    original = os.stat(path)
+    before_size = original.st_size
     overlay_off = pe_overlay_offset(path)
 
     # ⚠️ 有追加数据就先拒绝：UpdateResource / mt.exe 写回时会把整段追加数据丢掉。
@@ -168,14 +193,13 @@ def patch(path: str, dry_run: bool) -> bool:
               f"改它会丢数据 —— 请改 Inno 的 SetupLdr 模板，别改编好的安装包", file=sys.stderr)
         return False
 
-    overlay_hash = file_sha256(path, overlay_off)
-
     lang, data = read_manifest(path)
-    if REQUIRE_ADMIN in data:
+    if REQUIRE_ADMIN in data and AS_INVOKER not in data:
         print(f"[ok] {path}: 清单已经是 requireAdministrator（语言 0x{lang:04x}），跳过")
         return True
-    if data.count(AS_INVOKER) != 1:
-        print(f"[!] {path}: 清单里 asInvoker 出现 {data.count(AS_INVOKER)} 次，不敢乱改", file=sys.stderr)
+    if REQUIRE_ADMIN in data or data.count(AS_INVOKER) != 1:
+        print(f"[!] {path}: 清单执行级别不唯一（asInvoker {data.count(AS_INVOKER)}，"
+              f"requireAdministrator {data.count(REQUIRE_ADMIN)}）", file=sys.stderr)
         return False
 
     new_data = data.replace(AS_INVOKER, REQUIRE_ADMIN)
@@ -184,48 +208,68 @@ def patch(path: str, dry_run: bool) -> bool:
         print(f"[dry] {path}: 不写盘")
         return True
 
-    h = k32.BeginUpdateResourceW(path, False)
-    if not h:
-        print(f"[!] {path}: BeginUpdateResource 失败（error {ctypes.get_last_error()}）", file=sys.stderr)
-        return False
-    ok = k32.UpdateResourceW(h, make_int_resource(RT_MANIFEST), make_int_resource(1),
-                             lang, new_data, len(new_data))
-    if not ok:
-        err = ctypes.get_last_error()
-        k32.EndUpdateResourceW(h, True)  # 回滚
-        print(f"[!] {path}: UpdateResource 失败（error {err}）", file=sys.stderr)
-        return False
-    if not k32.EndUpdateResourceW(h, False):
-        print(f"[!] {path}: EndUpdateResource 失败（error {ctypes.get_last_error()}）", file=sys.stderr)
-        return False
+    stage = "创建模板暂存文件"
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".setup-manifest-", suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
+        os.close(fd)
+        stage = "复制模板"
+        shutil.copy2(path, temporary)
 
-    # ── 自检：读回来必须真是 requireAdministrator，且仍然是「干净 PE」────────
-    # 注意别断言「文件大小一点没变」：UpdateResource 会重排资源段，模板文件长几十字节
-    # 是正常的；真正不能变的是「不能凭空长出追加数据」，以及清单得读得回来。
-    after_size = os.path.getsize(path)
-    problems = []
-    if after_size < before_size:
-        problems.append(f"文件被截短：{before_size} → {after_size}")
-    after_off = pe_overlay_offset(path)
-    if after_off != after_size:
-        problems.append(f"改完尾部多了 {after_size - after_off} 字节追加数据")
-    elif after_off != overlay_off or file_sha256(path, after_off) != overlay_hash:
-        problems.append("追加数据被改动了 —— Inno 会报「安装数据损坏」")
+        stage = "校验暂存模板"
+        if (os.path.getsize(temporary) != before_size or pe_overlay_offset(temporary) != before_size
+                or read_manifest(temporary) != (lang, data)):
+            raise ManifestError("暂存模板的结构或清单与首次读取不一致")
 
-    lang2, data2 = read_manifest(path)
-    if REQUIRE_ADMIN not in data2:
-        problems.append("写回后清单里读不到 requireAdministrator")
-    if AS_INVOKER in data2:
-        problems.append("写回后清单里仍有 asInvoker")
+        stage = "写入模板清单"
+        write_manifest(temporary, lang, new_data, path)
 
-    if problems:
-        for p in problems:
-            print(f"[!] {path}: {p}", file=sys.stderr)
-        return False
+        stage = "回读模板清单与 PE 边界"
+        after_size = os.path.getsize(temporary)
+        after_off = pe_overlay_offset(temporary)
+        if after_size < before_size or after_off != after_size:
+            raise ManifestError(f"写回后 PE 大小异常（写入前 {before_size}，写入后 {after_size}，镜像结束于 {after_off}）")
+        lang2, data2 = read_manifest(temporary)
+        if lang2 != lang or data2 != new_data:
+            raise ManifestError(f"写回后清单与目标内容不同（原语言 0x{lang:04x}，回读语言 0x{lang2:04x}）")
+
+        stage = "替换模板"
+        current = os.stat(path)
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns):
+            raise ManifestError("原模板已被其他操作修改")
+        os.replace(temporary, path)
+        temporary = None
+    except (ManifestError, OSError) as error:
+        raise ManifestError(f"{stage}：{error}") from error
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(f"[warn] {path}: 清理模板暂存文件失败：{error}", file=sys.stderr)
 
     print(f"[ok] {path}: requireAdministrator 写入成功（{before_size} → {after_size} 字节，"
           f"无追加数据）")
     return True
+
+
+def write_manifest(path: str, lang: int, data: bytes, source: str) -> None:
+    handle = k32.BeginUpdateResourceW(path, False)
+    if not handle:
+        raise resource_error("BeginUpdateResourceW 打开暂存模板")
+    try:
+        if not k32.UpdateResourceW(handle, make_int_resource(RT_MANIFEST), make_int_resource(1), lang, data, len(data)):
+            raise resource_error("UpdateResourceW 更新清单")
+    except BaseException:
+        if not k32.EndUpdateResourceW(handle, True):
+            error = resource_error("EndUpdateResourceW 放弃更新")
+            print(f"[warn] {source}: {error}", file=sys.stderr)
+        raise
+    if not k32.EndUpdateResourceW(handle, False):
+        raise resource_error("EndUpdateResourceW 提交暂存模板")
 
 
 def main() -> int:
@@ -236,10 +280,16 @@ def main() -> int:
                     help="不改文件，只断言清单要求管理员（校验编好的安装包用）")
     args = ap.parse_args()
 
-    if args.expect_admin:
-        failed = [f for f in args.files if not check_admin(f)]
-    else:
-        failed = [f for f in args.files if not patch(f, args.dry_run)]
+    failed = []
+    for path in args.files:
+        try:
+            ok = check_admin(path) if args.expect_admin else patch(path, args.dry_run)
+        except (ManifestError, OSError) as error:
+            operation = "校验安装包清单" if args.expect_admin else "处理引导模板"
+            print(f"[!] {path}: {operation}失败：{error}", file=sys.stderr)
+            ok = False
+        if not ok:
+            failed.append(path)
 
     if failed:
         print(f"\n失败 {len(failed)} 个：{', '.join(failed)}", file=sys.stderr)

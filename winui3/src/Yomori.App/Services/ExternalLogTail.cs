@@ -82,6 +82,9 @@ public sealed class ExternalLogTail : IDisposable
     private int _labelsLoading;
     private string? _currentFile;
     private string _lastError = string.Empty;
+    private readonly string _diagnosticId = Guid.NewGuid().ToString("N")[..12];
+    private readonly FailureLog.RepeatedFailure _readFailure;
+    private readonly FailureLog.RepeatedFailure _enumerationFailure;
     private string _note = string.Empty;
     private bool _disposed;
 
@@ -105,6 +108,8 @@ public sealed class ExternalLogTail : IDisposable
         IReadOnlyList<LogDisplayRule>? displayRules = null, bool captureModelErrors = false)
     {
         _captureModelErrors = captureModelErrors;
+        _readFailure = new("external-log-tail.read", correlation: _diagnosticId);
+        _enumerationFailure = new("external-log-tail.enumerate", correlation: _diagnosticId);
         _errorWatchStart = trackCaptureBaseline ? DateTime.UtcNow.Ticks : 0;
         var expanded = Environment.ExpandEnvironmentVariables((path ?? string.Empty).Trim());
         _rootPath = expanded.Length == 0 ? string.Empty : Path.GetFullPath(expanded,
@@ -117,7 +122,8 @@ public sealed class ExternalLogTail : IDisposable
         // 族判定在"打开文件之前"做一次：MaaFW 归档的头几十行往往是外壳启动日志
         // （`[INFO][mxu_lib::commands::…]`），只在逐行流里判会把这些行当"不认识"原样放出来。
         _pipeline = new ExternalLogPipeline(
-            _view, ProbeMaafw(), ExternalLogAdapterRegistry.Select(adapterHint), analyzePanel, adapterHint, displayRules, captureModelErrors: captureModelErrors);
+            _view, ProbeMaafw(), ExternalLogAdapterRegistry.Select(adapterHint), analyzePanel, adapterHint, displayRules,
+            captureModelErrors: captureModelErrors, correlation: _diagnosticId);
         BeginLoadLabels(baseDirectory);
         try
         {
@@ -158,9 +164,10 @@ public sealed class ExternalLogTail : IDisposable
                 if (detected is not null) { return detected; }
             }
         }
-        catch (Exception)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 探测失败不是错误：交给逐行判定。
+            FailureLog.Write("external-log-tail.probe-format", error, _diagnosticId, level: FailureLog.Level.Warning);
         }
 
         return null;
@@ -265,7 +272,7 @@ public sealed class ExternalLogTail : IDisposable
                             for (; queued < result.Count; queued++)
                             {
                                 var line = result[queued];
-                                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession, file));
+                                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession, file), _diagnosticId);
                             }
                         }
 
@@ -276,6 +283,7 @@ public sealed class ExternalLogTail : IDisposable
                         }
                     }
                     _lastError = string.Empty;
+                    _readFailure.End(recovered: true);
                 }
             }
             catch (Exception ex) { SetError(ex); }
@@ -322,33 +330,37 @@ public sealed class ExternalLogTail : IDisposable
         var result = new List<string>();
         var option = _recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
         var overflow = false;
+        Exception? firstError = null;
 
         foreach (var pattern in _patterns)
         {
-            IEnumerable<string> files;
             try
             {
-                files = Directory.EnumerateFiles(_rootPath, pattern, option);
+                foreach (var file in Directory.EnumerateFiles(_rootPath, pattern, option))
+                {
+                    if (_recursive && DepthOf(file) > MaxRecursiveDepth) continue;
+                    if (!seen.Add(file)) continue;
+                    if (result.Count >= MaxRecursiveFiles) { overflow = true; break; }
+                    result.Add(file);
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                continue;   // 单个模式出错不该让其它模式一起失效
-            }
-
-            foreach (var file in files)
-            {
-                if (result.Count >= MaxRecursiveFiles) { overflow = true; break; }
-                if (_recursive && DepthOf(file) > MaxRecursiveDepth) { continue; }
-                if (seen.Add(file)) { result.Add(file); }
+                firstError ??= error;
             }
 
             if (overflow) { break; }
         }
 
+        if (firstError is not null) _enumerationFailure.Report(firstError);
+        else if (!overflow) _enumerationFailure.End(recovered: true);
+
         if (overflow && _note.Length == 0)
         {
             _note = $"日志目录里的匹配文件超过 {MaxRecursiveFiles} 个，只跟了前 {MaxRecursiveFiles} 个：" +
                     $"{_rootPath}（建议缩小目录或模式）";
+            FailureLog.Write("external-log-tail.enumeration-limit", correlation: _diagnosticId,
+                code: MaxRecursiveFiles, level: FailureLog.Level.Warning);
         }
 
         return result;
@@ -357,16 +369,8 @@ public sealed class ExternalLogTail : IDisposable
     /// <summary>文件相对日志根目录的层数（根下为 0，<c>run_id\run.log</c> 为 1）。</summary>
     private int DepthOf(string file)
     {
-        try
-        {
-            var relative = Path.GetRelativePath(_rootPath, Path.GetDirectoryName(file) ?? _rootPath);
-            if (relative.Length == 0 || relative == ".") { return 0; }
-            return relative.Count(ch => ch == Path.DirectorySeparatorChar) + 1;
-        }
-        catch (Exception)
-        {
-            return 0;   // 算不出层数就当作在根下，宁可多跟一个也不整段丢掉
-        }
+        var relative = Path.GetRelativePath(_rootPath, Path.GetDirectoryName(file) ?? _rootPath);
+        return relative == "." ? 0 : relative.Count(ch => ch == Path.DirectorySeparatorChar) + 1;
     }
 
     /// <summary>把 <c>a.log;b.log</c> 拆成模式列表；空项丢弃，全空时回落默认 <c>*.log</c>。</summary>
@@ -651,6 +655,12 @@ public sealed class ExternalLogTail : IDisposable
     private void AddLine(Cursor cursor, byte[] bytes, List<ExternalLogLine> result, IReadOnlyList<string>? keywords,
         bool wasTruncated = false, long? lineStart = null)
     {
+        if (wasTruncated)
+        {
+            FailureLog.Write("external-log-tail.line-truncated", correlation: _diagnosticId,
+                level: FailureLog.Level.Warning, observations: (int)Math.Min(cursor.DiscardedBytes, int.MaxValue));
+        }
+
         string text;
         if (cursor.BomEncoding is not null) { text = cursor.BomEncoding.GetString(bytes); }
         else if (_encodingMode == ExternalLogEncodings.Gbk) { text = Encoding.GetEncoding(936).GetString(bytes); }
@@ -694,7 +704,7 @@ public sealed class ExternalLogTail : IDisposable
         {
             if (_disposed) return Array.Empty<ExternalLogLine>();
             foreach (var line in _pipeline.Tick())
-                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession));
+                _panelQueue.Add(false, line, _pipeline.ClassifyPanel(line, ModelTaskName, _modelUsage?.ActiveSession), _diagnosticId);
             var lines = new List<ExternalLogLine>();
             _panelQueue.Drain((_, line) => lines.Add(line));
             return lines;
@@ -720,9 +730,10 @@ public sealed class ExternalLogTail : IDisposable
                 // 会让界面上只剩英文 entry）—— 这件事由 pipeline 统一做。
                 _pipeline.SetLabels(LogLabelStore.Get(directory));
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 // 读不到项目资源只是"任务名显示英文"，不该影响日志采集本身。
+                FailureLog.Write("external-log-tail.load-labels", ex, _diagnosticId);
             }
         });
     }
@@ -807,14 +818,21 @@ public sealed class ExternalLogTail : IDisposable
     private static FileStream Open(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-    private void SetError(Exception ex) => _lastError =
-        $"日志读取失败：{_rootPath}：{ex.Message.Replace("异常", "错误", StringComparison.Ordinal)}";
+    private void SetError(Exception ex)
+    {
+        _readFailure.Report(ex);
+        _lastError = $"日志读取失败：{_rootPath}：{ex.Message.Replace("异常", "错误", StringComparison.Ordinal)}";
+    }
 
     public void Dispose()
     {
         lock (_sync)
         {
             _disposed = true;
+            _readFailure.End(recovered: false);
+            _enumerationFailure.End(recovered: false);
+            _pipeline.EndDiagnostics();
+            _panelQueue.Clear();
             _files.Clear(); // FileStream 只在每拍读取期间持有，均由 using 释放。
             _modelUsage?.Dispose();
         }

@@ -23,6 +23,7 @@ public sealed class AgentSessionManager : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _channelEndpoints =
         new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
 
     internal static string EndpointKey(string slug, int port) => $"{slug}:{port}";
 
@@ -38,7 +39,7 @@ public sealed class AgentSessionManager : IDisposable
 
     public AgentSessionManager(Action<string> log) => _log = log;
 
-    internal event Action? TimelineArtifactsChanged;
+    internal event Action<string?>? TimelineArtifactsChanged;
 
     /// <summary>启动时给所有配置完整的通道开户；失败的写日志但不影响界面启动。</summary>
     public void StartListeners(IEnumerable<RdpChannel> channels)
@@ -72,112 +73,114 @@ public sealed class AgentSessionManager : IDisposable
         var port = channel.AgentPort;
         if (port is < RdpConfig.AgentPortStart or > RdpConfig.AgentPortEnd)
         {
-            _log($"通道「{channel.DisplayName}」没有有效的代理端口（agent_port={port}），不监听。");
+            FailureLog.Write("agent-manager.invalid-port", correlation: channel.Id, code: port);
+            Log($"通道「{channel.DisplayName}」没有有效的代理端口（agent_port={port}），不监听。", channel.Id, port);
             return null;
         }
 
         var key = EndpointKey(slug, port);
 
+        AgentSessionGateway? gateway;
+        AgentSessionGateway? stale;
         lock (_gate)
         {
-            if (_gateways.TryGetValue(key, out var existing))
+            if (_disposed)
             {
-                TrackChannelEndpointLocked(channel, key);
-                return existing;
+                FailureLog.Write("agent-manager.listener-after-dispose", correlation: channel.Id, code: port);
+                return null;
             }
 
+            if (!_gateways.TryGetValue(key, out gateway))
+            {
+                gateway = CreateGateway(channel, slug, port);
+                if (gateway is null) return null;
+                _gateways[key] = gateway;
+            }
+            stale = TrackChannelEndpointLocked(channel, key);
+        }
+
+        if (stale is not null)
+        {
+            Log($"通道「{channel.DisplayName}」端点已变更，关闭旧监听 {stale.Port}。", channel.Id, stale.Port);
+            Close(stale);
+        }
+        return gateway;
+    }
+
+    private AgentSessionGateway? CreateGateway(RdpChannel channel, string slug, int port)
+    {
+        AgentSessionServer? server = null;
+        AgentSessionGateway? gateway = null;
+        var stage = "agent-manager.read-credential";
+        try
+        {
             var password = RdpSessionService.ResolvePassword(channel.Host, channel.User);
             if (string.IsNullOrEmpty(password))
             {
-                _log($"通道「{channel.DisplayName}」读不到已保存的 RDP 密码，不生成 agent.key、不监听 {port}。");
+                FailureLog.Write("agent-manager.credential-missing", correlation: channel.Id, code: port);
+                Log($"通道「{channel.DisplayName}」读不到已保存的 RDP 密码，不生成 agent.key、不监听 {port}。", channel.Id, port);
                 return null;
             }
 
-            var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(slug), "agent.key");
-            var derived = AgentKeyStore.DeriveKey(password, slug);
-            if (!string.Equals(AgentKeyStore.ReadKey(keyPath), derived, StringComparison.Ordinal))
-            {
-                if (!AgentKeyStore.WriteKey(
-                    keyPath, password, slug, channel.User, RdpTargets.IsLocal(channel.Host), out var error))
-                {
-                    _log($"通道「{channel.DisplayName}」写入 agent.key 失败：{error}");
-                    return null;
-                }
-            }
-
-            AgentSessionServer server;
-            try
-            {
-                server = new AgentSessionServer(port, slug, keyPath, _log);
-                server.Start();
-            }
-            catch (Exception ex)
-            {
-                _log($"通道「{channel.DisplayName}」监听 {port} 失败：{ex.GetType().Name}: {ex.Message}");
-                return null;
-            }
-
+            stage = "agent-manager.prepare-key";
             var bridgeDir = RdpChannelPaths.AgentBridgeDir(slug);
+            var keyPath = Path.Combine(bridgeDir, "agent.key");
+            if (!EnsureKey(channel, slug, keyPath, password, out _, out var error))
+            {
+                FailureLog.Write("agent-manager.key-write-rejected", correlation: channel.Id, code: port);
+                Log($"通道「{channel.DisplayName}」写入 agent.key 失败：{error}", channel.Id, port);
+                return null;
+            }
 
-            // 主控侧日志投影（P7，缺口 #5 / #6）：代理只发原始行 + 级别，
-            // 逐脚本适配器与中文任务名表都在主控这边。整条通道一份，
-            // 因为投影器带状态（适配器探测、心跳计时），每帧新建等于永不生效。
+            stage = "agent-manager.create-projector";
             var logProjector = new AgentLogProjector(
                 view: null,
-                baseDirectory: AppPaths.BaseDir);
+                baseDirectory: AppPaths.BaseDir,
+                correlation: channel.Id);
 
-            var gateway = new AgentSessionGateway(
+            stage = "agent-manager.create-gateway";
+            server = new AgentSessionServer(port, slug, keyPath, _log, channel.Id);
+            gateway = new AgentSessionGateway(
                 server,
                 $"127.0.0.1:{port}",
                 port,
-                // 统计与截图由主控落盘（决策 10）：代理只管发，落哪儿是主控的事。
                 stats =>
                 {
-                    AgentArtifactSink.SaveStats(bridgeDir, stats, _log);
-                    if (stats.Runs is { Count: > 0 }) TimelineArtifactsChanged?.Invoke();
+                    var written = AgentArtifactSink.PublishStats(bridgeDir, stats, message => Log(message, stats.Id, port));
+                    if (written.HasVisibleChanges) NotifyTimelineArtifactsChanged("agent-artifact.stats-timeline-callback", stats.Id, port);
                 },
                 shot =>
                 {
-                    if (AgentArtifactSink.SaveShot(bridgeDir, shot, _log) is not null)
-                        TimelineArtifactsChanged?.Invoke();
+                    if (AgentArtifactSink.SaveShot(bridgeDir, shot, message => Log(message, shot.Id, port)) is not null)
+                        NotifyTimelineArtifactsChanged("agent-artifact.shot-timeline-callback", shot.Id, port);
                 },
                 logProjector) { CaptureHost = channel.Host };
-            _gateways[key] = gateway;
-            TrackChannelEndpointLocked(channel, key);
+            stage = "agent-manager.start-listener";
+            server.Start();
             return gateway;
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write(stage, ex, channel.Id, port);
+            if (gateway is not null) Close(gateway);
+            else if (server is not null) CloseListener(server);
+            var detail = stage == "agent-manager.start-listener" ? ex.Message : $"{ex.GetType().Name}（0x{ex.HResult:X8}）";
+            Log($"通道「{channel.DisplayName}」启动代理监听 {port} 失败：{detail}", channel.Id, port);
+            return null;
         }
     }
 
-    private void TrackChannelEndpointLocked(RdpChannel channel, string newKey)
+    private AgentSessionGateway? TrackChannelEndpointLocked(RdpChannel channel, string newKey)
     {
-        if (string.IsNullOrWhiteSpace(channel.Id))
-        {
-            return;
-        }
-
-        if (_channelEndpoints.TryGetValue(channel.Id, out var prevKey)
-            && !string.Equals(prevKey, newKey, StringComparison.OrdinalIgnoreCase))
-        {
-            _channelEndpoints[channel.Id] = newKey;
-            var stillReferenced = false;
-            foreach (var mapped in _channelEndpoints.Values)
-            {
-                if (string.Equals(mapped, prevKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    stillReferenced = true;
-                    break;
-                }
-            }
-
-            if (!stillReferenced && _gateways.TryRemove(prevKey, out var stale))
-            {
-                _log($"通道「{channel.DisplayName}」端口已改为 {channel.AgentPort}，关闭旧监听 {stale.Port}。");
-                Close(stale);
-            }
-            return;
-        }
-
+        if (string.IsNullOrWhiteSpace(channel.Id)) return null;
+        _channelEndpoints.TryGetValue(channel.Id, out var prevKey);
         _channelEndpoints[channel.Id] = newKey;
+        if (prevKey is null || string.Equals(prevKey, newKey, StringComparison.OrdinalIgnoreCase)) return null;
+        foreach (var mapped in _channelEndpoints.Values)
+        {
+            if (string.Equals(mapped, prevKey, StringComparison.OrdinalIgnoreCase)) return null;
+        }
+        return _gateways.TryRemove(prevKey, out var stale) ? stale : null;
     }
 
     /// <summary>
@@ -186,34 +189,55 @@ public sealed class AgentSessionManager : IDisposable
     /// </summary>
     public bool RefreshKey(RdpChannel channel, string password)
     {
-        if (channel is null || string.IsNullOrEmpty(password)) return false;
-
-        var slug = RdpChannelPaths.Slug(channel.User);
-        var key = TryEndpointKey(channel);
-        var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(slug), "agent.key");
-        var derived = AgentKeyStore.DeriveKey(password, slug);
-        if (string.Equals(AgentKeyStore.ReadKey(keyPath), derived, StringComparison.Ordinal))
+        if (channel is null || string.IsNullOrEmpty(password))
         {
-            if (channel.IsConfigured && key is not null && !_gateways.ContainsKey(key))
-            {
-                GetOrCreate(channel);
-            }
-            return true;
-        }
-
-        if (!AgentKeyStore.WriteKey(
-            keyPath, password, slug, channel.User, RdpTargets.IsLocal(channel.Host), out var error))
-        {
-            _log($"通道「{channel.DisplayName}」更新代理密钥失败：{error}");
+            FailureLog.Write("agent-manager.key-refresh-invalid-input", correlation: channel?.Id);
             return false;
         }
 
-        _log($"通道「{channel.DisplayName}」的代理密钥已随密码更新，代理下次重连生效。");
-        if (channel.IsConfigured && key is not null && !_gateways.ContainsKey(key))
+        var port = channel.AgentPort;
+        bool changed;
+        bool startListener;
+        try
         {
-            GetOrCreate(channel);
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    FailureLog.Write("agent-manager.key-refresh-after-dispose", correlation: channel.Id, code: port);
+                    return false;
+                }
+
+                var slug = RdpChannelPaths.Slug(channel.User);
+                var keyPath = Path.Combine(RdpChannelPaths.AgentBridgeDir(slug), "agent.key");
+                if (!EnsureKey(channel, slug, keyPath, password, out changed, out var error))
+                {
+                    FailureLog.Write("agent-manager.key-refresh-rejected", correlation: channel.Id, code: port);
+                    Log($"通道「{channel.DisplayName}」更新代理密钥失败：{error}", channel.Id, port);
+                    return false;
+                }
+                var key = TryEndpointKey(channel);
+                startListener = channel.IsConfigured && key is not null && !_gateways.ContainsKey(key);
+            }
         }
+        catch (Exception ex)
+        {
+            FailureLog.Write("agent-manager.key-refresh", ex, channel.Id, port);
+            return false;
+        }
+
+        if (changed) Log($"通道「{channel.DisplayName}」的代理密钥已随密码更新，代理下次重连生效。", channel.Id, port);
+        if (startListener) GetOrCreate(channel);
         return true;
+    }
+
+    private static bool EnsureKey(RdpChannel channel, string slug, string path, string password, out bool changed, out string error)
+    {
+        var derived = AgentKeyStore.DeriveKey(password, slug);
+        changed = !string.Equals(AgentKeyStore.ReadKey(path, channel.Id), derived, StringComparison.Ordinal);
+        error = string.Empty;
+        return !changed || AgentKeyStore.WriteKey(path, password, slug, channel.User,
+            RdpTargets.IsLocal(channel.Host), out error, channel.Id);
     }
 
     /// <summary>该通道当前是否在线（没建过监听就是离线）。</summary>
@@ -274,20 +298,45 @@ public sealed class AgentSessionManager : IDisposable
 
     private static void Close(AgentSessionGateway gateway)
     {
-        try { gateway.Dispose(); } catch { /* 忽略 */ }
-        try { gateway.Server.Dispose(); } catch { /* 忽略 */ }
+        CloseListener(gateway.Server);
+        try { gateway.Dispose(); }
+        catch (Exception error) { FailureLog.Write("agent-manager.close-gateway", error, gateway.Server.ChannelId, gateway.Port); }
+    }
+
+    private static void CloseListener(AgentSessionServer server)
+    {
+        try { server.Dispose(); }
+        catch (Exception error) { FailureLog.Write("agent-manager.close-listener", error, server.ChannelId, server.BoundPort); }
+    }
+
+    private void Log(string message, string? correlation, int port)
+    {
+        try { _log(message); }
+        catch (Exception error) { FailureLog.Write("agent-manager.log-callback", error, correlation, port); }
+    }
+
+    private void NotifyTimelineArtifactsChanged(string stage, string? id, int port)
+    {
+        var observers = TimelineArtifactsChanged;
+        if (observers is null) return;
+        foreach (Action<string?> observer in observers.GetInvocationList())
+        {
+            try { observer(id); }
+            catch (Exception error) { FailureLog.Write(stage, error, id, port); }
+        }
     }
 
     public void Dispose()
     {
+        ICollection<AgentSessionGateway> gateways;
         lock (_gate)
         {
-            foreach (var gateway in _gateways.Values)
-            {
-                Close(gateway);
-            }
+            if (_disposed) return;
+            _disposed = true;
+            gateways = _gateways.Values;
             _gateways.Clear();
             _channelEndpoints.Clear();
         }
+        foreach (var gateway in gateways) Close(gateway);
     }
 }

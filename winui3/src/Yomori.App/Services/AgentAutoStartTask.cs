@@ -315,6 +315,7 @@ public static class AgentAutoStartTask
 
         if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
         {
+            FailureLog.Write("agent-autostart.register-payload-unavailable", correlation: channelId);
             error = $"找不到代理主程序，未注册登录自启任务：{exe}";
             return false;
         }
@@ -322,9 +323,10 @@ public static class AgentAutoStartTask
         var name = TaskName(user, channelId);
         if (!string.IsNullOrWhiteSpace(ownerTag))
         {
-            var queryStatus = QueryTaskXml(name, out var existingXml, out var queryError);
+            var queryStatus = QueryTaskXml(name, out var existingXml, out var queryError, channelId);
             if (queryStatus == TaskXmlQueryStatus.Error)
             {
+                FailureLog.Write("agent-autostart.owner-unverified", correlation: channelId);
                 error = $"无法确认同名自启任务 {name} 的归属（已中止注册以避免误覆盖）：{queryError}";
                 return false;
             }
@@ -332,6 +334,7 @@ public static class AgentAutoStartTask
             if (queryStatus == TaskXmlQueryStatus.Found
                 && HasConflictingOwner(existingXml, ownerTag, out var existingOwner))
             {
+                FailureLog.Write("agent-autostart.owner-conflict", correlation: channelId);
                 error = $"同名自启任务 {name} 归属于另一份 Yomori 配置（owner={existingOwner}），拒绝覆盖";
                 return false;
             }
@@ -349,7 +352,7 @@ public static class AgentAutoStartTask
             File.WriteAllText(xmlPath, BuildXml(user, exe, arguments, workDir, channelId, ownerTag), Encoding.Unicode);
 
             var result = ProcessHelper.RunCommand(
-                "schtasks", $"/create /tn \"{name}\" /xml \"{xmlPath}\" /f", 20000);
+                "schtasks", $"/create /tn \"{name}\" /xml \"{xmlPath}\" /f", 20000, correlation: channelId);
             if (result.Ok)
             {
                 InvalidateCache();
@@ -358,11 +361,13 @@ public static class AgentAutoStartTask
 
             // 原文照抄：GPO 禁用 HighestAvailable、账户无权限、XML 被拒，原因全在这一行里，
             // 吞掉它就又变成"部署失败但不知道为什么"。
+            FailureLog.Write("agent-autostart.register", correlation: channelId, code: result.ExitCode);
             error = $"schtasks /create 失败（退出码 {result.ExitCode}）：{result.Detail}";
             return false;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-autostart.build-task", ex, channelId);
             error = $"写入任务定义失败：{ex.Message}";
             return false;
         }
@@ -370,7 +375,8 @@ public static class AgentAutoStartTask
         {
             if (xmlPath is not null)
             {
-                try { File.Delete(xmlPath); } catch { /* 临时文件删不掉不影响结果 */ }
+                try { File.Delete(xmlPath); }
+                catch (Exception ex) { FailureLog.Write("agent-autostart.delete-task-xml", ex, channelId); }
             }
         }
     }
@@ -385,7 +391,7 @@ public static class AgentAutoStartTask
     public static bool TryQuery(string? user, string? channelId)
     {
         var name = TaskName(user, channelId);
-        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000);
+        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{name}\"", 15000, correlation: channelId);
         return result.Ok;
     }
 
@@ -407,12 +413,13 @@ public static class AgentAutoStartTask
             return false;
         }
 
-        var result = ProcessHelper.RunCommand("schtasks", $"/run /tn \"\\{name}\"", 10000);
+        var result = ProcessHelper.RunCommand("schtasks", $"/run /tn \"\\{name}\"", 10000, correlation: channelId);
         if (result.Ok)
         {
             return true;
         }
 
+        FailureLog.Write("agent-autostart.run-task", correlation: channelId, code: result.ExitCode);
         error = string.IsNullOrWhiteSpace(result.Detail)
             ? $"schtasks /run 失败（退出码 {result.ExitCode}）"
             : $"schtasks /run 失败（退出码 {result.ExitCode}）：{result.Detail}";
@@ -466,7 +473,7 @@ public static class AgentAutoStartTask
     /// 按完整任务名查询 XML 定义，严格区分「已找到」「确认不存在」「查询失败/超时」三态：
     /// 必须传 <c>preserveOutput: true</c> 避免 <see cref="ProcessHelper.RunCommand"/> 在 300 字符处截断 XML。
     /// </summary>
-    internal static TaskXmlQueryStatus QueryTaskXml(string taskName, out string xml, out string error)
+    internal static TaskXmlQueryStatus QueryTaskXml(string taskName, out string xml, out string error, string? correlation = null)
     {
         xml = string.Empty;
         error = string.Empty;
@@ -476,7 +483,8 @@ public static class AgentAutoStartTask
             return TaskXmlQueryStatus.Error;
         }
 
-        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{taskName}\" /xml", 15000, preserveOutput: true);
+        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{taskName}\" /xml", 15000,
+            preserveOutput: true, correlation: correlation);
         var status = ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
         if (status == TaskXmlQueryStatus.Found)
         {
@@ -486,6 +494,7 @@ public static class AgentAutoStartTask
 
         if (status == TaskXmlQueryStatus.Error)
         {
+            FailureLog.Write("agent-autostart.query-task-xml", correlation: correlation, code: result.ExitCode);
             error = string.IsNullOrWhiteSpace(result.Detail)
                 ? $"schtasks /query /xml 返回异常（退出码 {result.ExitCode}，输出为空）"
                 : $"schtasks /query /xml 失败（退出码 {result.ExitCode}）：{result.Detail}";
@@ -498,25 +507,46 @@ public static class AgentAutoStartTask
     internal static bool TryQueryXml(string taskName, out string xml)
         => QueryTaskXml(taskName, out xml, out _) == TaskXmlQueryStatus.Found;
 
-    internal static (bool Enabled, string? Command) ReadLogonTask(string xml, int agentPort, string? connectHost)
+    internal enum LogonTaskProblem
+    {
+        None,
+        InvalidXml,
+        TaskDisabled,
+        LogonTriggerMissing,
+        LogonTriggerDisabled,
+        EndpointMismatch,
+        CommandMissing,
+    }
+
+    internal readonly record struct LogonTaskCheck(LogonTaskProblem Problem, string? Command, Exception? Error = null)
+    {
+        public bool Enabled => Problem == LogonTaskProblem.None && !string.IsNullOrWhiteSpace(Command);
+    }
+
+    internal static LogonTaskCheck ReadLogonTask(string xml, int agentPort, string? connectHost)
     {
         try
         {
             var task = XDocument.Parse(xml.TrimStart('\uFEFF')).Root;
-            if (task is null) return default;
+            if (task is null || task.Name.LocalName != "Task") return new(LogonTaskProblem.InvalidXml, null);
 
             var ns = task.Name.Namespace;
             var action = task.Element(ns + "Actions")?.Elements(ns + "Exec").FirstOrDefault(exec =>
                 MatchesEndpoint(exec.Element(ns + "Arguments")?.Value, agentPort, connectHost));
             var command = action?.Element(ns + "Command")?.Value.Trim();
-            var trigger = task.Element(ns + "Triggers")?.Elements(ns + "LogonTrigger")
-                .Any(logon => IsEnabled(logon.Element(ns + "Enabled"))) == true;
+            var logonTriggers = task.Element(ns + "Triggers")?.Elements(ns + "LogonTrigger").ToArray() ?? [];
             var enabled = IsEnabled(task.Element(ns + "Settings")?.Element(ns + "Enabled"));
-            return (enabled && trigger && !string.IsNullOrWhiteSpace(command), command);
+            if (!enabled) return new(LogonTaskProblem.TaskDisabled, command);
+            if (logonTriggers.Length == 0) return new(LogonTaskProblem.LogonTriggerMissing, command);
+            if (!logonTriggers.Any(logon => IsEnabled(logon.Element(ns + "Enabled"))))
+                return new(LogonTaskProblem.LogonTriggerDisabled, command);
+            if (action is null) return new(LogonTaskProblem.EndpointMismatch, null);
+            if (string.IsNullOrWhiteSpace(command)) return new(LogonTaskProblem.CommandMissing, command);
+            return new(LogonTaskProblem.None, command);
         }
-        catch (System.Xml.XmlException)
+        catch (System.Xml.XmlException error)
         {
-            return default;
+            return new(LogonTaskProblem.InvalidXml, null, error);
         }
 
         static bool IsEnabled(XElement? value) => value is null || value.Value.Trim() is "true" or "1";
@@ -540,7 +570,7 @@ public static class AgentAutoStartTask
     {
         error = string.Empty;
         var name = TaskName(user, channelId);
-        var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000);
+        var result = ProcessHelper.RunCommand("schtasks", $"/delete /tn \"{name}\" /f", 15000, correlation: channelId);
         if (result.Ok)
         {
             InvalidateCache();

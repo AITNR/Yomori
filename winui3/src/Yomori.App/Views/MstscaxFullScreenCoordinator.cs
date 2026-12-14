@@ -24,8 +24,10 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     private LowLevelKeyboardHook? _kbdHook;
     private MstscaxOverlayWindow? _overlay;
     private IMstscaxSurface? _surface;
+    private string? _diagnosticId;
     private readonly Dictionary<int, int> _pressedKeys = new();
     private bool _exitQueued;
+    private bool _overlayShown;
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -66,48 +68,66 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     /// <param name="hostHwnd">mstscax 的宿主窗口（会被搬进全屏窗口）。</param>
     /// <param name="remoteWidth">远端桌面宽（通道配置的分辨率）。</param>
     /// <param name="remoteHeight">远端桌面高。</param>
-    public bool Enter(IntPtr hostHwnd, int remoteWidth, int remoteHeight, IMstscaxSurface? surface = null)
+    public bool Enter(IntPtr hostHwnd, int remoteWidth, int remoteHeight, IMstscaxSurface? surface = null,
+        string? diagnosticId = null)
     {
         if (IsFullScreen)
         {
-            return true;
+            return _overlayShown;
         }
 
+        _diagnosticId = diagnosticId ?? Guid.NewGuid().ToString("N")[..12];
         // 同一时刻只允许一个全屏：换一条通道再点全屏时，先把前一个收掉
         if (s_active is { } other && !ReferenceEquals(other, this))
         {
             other.Exit();
+            if (other.IsFullScreen)
+            {
+                FailureLog.Write("mstscax-fullscreen.previous-close-pending", correlation: _diagnosticId);
+                _log("上一条通道的全屏窗口退出尚未完成，请重试退出后再切换。");
+                return false;
+            }
         }
 
         if (App.MainWindow is not { } window)
         {
+            FailureLog.Write("mstscax-fullscreen.main-window-unavailable", correlation: _diagnosticId);
             _log("主窗口还没就绪，无法进入全屏。");
             return false;
         }
 
         if (hostHwnd == IntPtr.Zero)
         {
+            FailureLog.Write("mstscax-fullscreen.host-unavailable", correlation: _diagnosticId);
             _log("画面还没连上，无法全屏。");
             return false;
         }
 
-        var overlay = new MstscaxOverlayWindow(_log);
-        if (!overlay.Show(window.NativeHandle, hostHwnd, remoteWidth, remoteHeight))
+        var overlay = new MstscaxOverlayWindow(_log, _diagnosticId);
+        var shown = overlay.Show(window.NativeHandle, hostHwnd, remoteWidth, remoteHeight);
+        if (!shown && overlay.TryClose())
         {
-            overlay.Dispose();
             _log("全屏窗口创建失败，画面保持内嵌显示。");
             return false;
         }
 
         _overlay = overlay;
-        _surface = surface;
+        _surface = shown ? surface : null;
+        _overlayShown = shown;
         overlay.Deactivated += ReleaseKeys;
         overlay.CloseRequested += QueueExit;
-        _kbdHook ??= new LowLevelKeyboardHook(Intercept, _log);
-        _kbdHook.Install();
-
         IsFullScreen = true;
         s_active = this;
+
+        if (!shown)
+        {
+            FailureLog.Write("mstscax-fullscreen.open-rollback-pending", correlation: _diagnosticId);
+            _log("全屏打开失败且窗口清理尚未完成，请重试退出全屏。");
+            return false;
+        }
+
+        _kbdHook = new LowLevelKeyboardHook(Intercept, _log, _diagnosticId);
+        _kbdHook.Install();
         _onStateChanged?.Invoke(true);
         _log($"mstscax 画面进入独立全屏窗口（远端 {remoteWidth}x{remoteHeight}，F11 退出）");
         return true;
@@ -117,16 +137,24 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     public void Exit()
     {
         if (!IsFullScreen) return;
-        IsFullScreen = false;
         _exitQueued = false;
 
         // 钩子纪律：先摘钩子，再动窗口
+        var hadKeyboardHook = _kbdHook?.Active == true;
         _kbdHook?.Remove();
-        _kbdHook = null;
         ReleaseKeys();
-        _surface = null;
+        if (_overlay is { } overlay && !overlay.TryClose())
+        {
+            if (hadKeyboardHook) _kbdHook?.Install();
+            FailureLog.Write("mstscax-fullscreen.close-pending", correlation: _diagnosticId);
+            _log("全屏窗口退出尚未完成，请重试。");
+            return;
+        }
 
-        _overlay?.Dispose();
+        IsFullScreen = false;
+        _overlayShown = false;
+        _kbdHook = null;
+        _surface = null;
         _overlay = null;
 
         if (ReferenceEquals(s_active, this))
@@ -145,7 +173,7 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         if (virtualKey == VkF11)
         {
             if (isDown) QueueExit();
-            return true;
+            return _exitQueued;
         }
 
         if (_surface is not { State: MstscaxSurfaceState.Connected, InputEnabled: true } surface) return false;
@@ -162,17 +190,34 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
 
     private void QueueExit()
     {
-        if (_exitQueued || _overlay is not { } overlay || App.MainWindow is not { } main) return;
+        if (_exitQueued || _overlay is not { } overlay) return;
+        if (App.MainWindow is not { } main)
+        {
+            _kbdHook?.ReportExitDispatchRejected();
+            return;
+        }
         _exitQueued = main.DispatcherQueue.TryEnqueue(() =>
         {
             if (ReferenceEquals(overlay, _overlay)) Exit();
         });
+        if (!_exitQueued) _kbdHook?.ReportExitDispatchRejected();
     }
 
     private void ReleaseKeys()
     {
-        foreach (var (scan, vk) in _pressedKeys) _surface?.SendKey(vk, scan, false, 0, null);
+        var failed = 0;
+        foreach (var (scan, vk) in _pressedKeys)
+        {
+            try { if (_surface?.SendKey(vk, scan, false, 0, null) != true) failed++; }
+            catch (Exception error)
+            {
+                failed++;
+                FailureLog.Write("mstscax-fullscreen.release-key", error, _diagnosticId);
+            }
+        }
         _pressedKeys.Clear();
+        if (failed > 0)
+            FailureLog.Write("mstscax-fullscreen.release-incomplete", correlation: _diagnosticId, observations: failed);
     }
 
     public void Dispose() => Exit();

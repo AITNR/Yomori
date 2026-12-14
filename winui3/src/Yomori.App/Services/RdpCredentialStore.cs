@@ -4,6 +4,13 @@ using System.Runtime.InteropServices;
 
 namespace Yomori.Services;
 
+internal enum CredentialReadStatus
+{
+    Missing,
+    Found,
+    Failed,
+}
+
 /// <summary>
 /// 目标账户密码的存取。
 ///
@@ -42,34 +49,35 @@ internal static class RdpCredentialStore
     /// <summary>旧版本（只有主机、不含账户）的键，读取时用于回落兼容。</summary>
     private static string LegacyTarget(string host) => TargetPrefix + host;
 
-    public static bool Write(string host, string userName, string password)
+    public static bool Write(string host, string userName, string password, string? correlation = null)
     {
         if (host.Length == 0 || userName.Length == 0 || password.Length == 0)
         {
+            FailureLog.Write("credential-store.invalid-write", correlation: correlation);
             return false;
         }
 
-        return WriteTarget(BuildTarget(host, userName), userName, password);
+        return WriteTarget(BuildTarget(host, userName), userName, password, correlation);
     }
 
     /// <summary>
     /// 读取密码。先查新键（主机 + 账户）；没有则回落旧键（只有主机），
     /// 但旧条目里记录的账户名必须与请求的账户一致才认 —— 否则会拿错账户的密码去登录。
     /// </summary>
-    public static string? Read(string host, string? userName)
+    public static string? Read(string host, string? userName, string? correlation = null)
     {
         if (host.Length == 0)
         {
             return null;
         }
 
-        var direct = ReadTarget(BuildTarget(host, userName));
+        var direct = ReadTarget(BuildTarget(host, userName), correlation);
         if (direct.Password is not null)
         {
             return direct.Password;
         }
 
-        var legacy = ReadTarget(LegacyTarget(host));
+        var legacy = ReadTarget(LegacyTarget(host), correlation);
         if (legacy.Password is null)
         {
             return null;
@@ -84,15 +92,15 @@ internal static class RdpCredentialStore
     }
 
     /// <summary>删除凭据：新键与旧键一起清掉（旧键只可能属于升级前那唯一一个账户）。</summary>
-    public static void Delete(string host, string? userName)
+    public static void Delete(string host, string? userName, string? correlation = null)
     {
         if (host.Length == 0)
         {
             return;
         }
 
-        CredDeleteW(BuildTarget(host, userName), CredTypeGeneric, 0);
-        CredDeleteW(LegacyTarget(host), CredTypeGeneric, 0);
+        DeleteTarget(BuildTarget(host, userName), correlation);
+        DeleteTarget(LegacyTarget(host), correlation);
     }
 
     /// <summary>判断凭据是不是真的存在（比解析 cmdkey 的输出可靠）。</summary>
@@ -106,16 +114,21 @@ internal static class RdpCredentialStore
     /// 配置会被导出/备份/贴给别人看，凭据不会。这里把通道打开，让别的服务
     /// 也能遵守同一条规则，而不是各自去写一个明文文件。
     /// </remarks>
-    internal static bool WriteSecret(string target, string userName, string secret) =>
+    internal static bool WriteSecret(string target, string userName, string secret, string? correlation = null) =>
         target.Length > 0 && userName.Length > 0 && secret.Length > 0
-        && WriteTarget(target, userName, secret);
+        && WriteTarget(target, userName, secret, correlation);
 
     /// <summary>读一条自定义 target 的秘密；不存在返回 null。</summary>
-    internal static string? ReadSecret(string target) => ReadTarget(target).Password;
+    internal static string? ReadSecret(string target, string? correlation = null) => ReadTarget(target, correlation).Password;
+
+    internal static (CredentialReadStatus Status, string? Secret) ReadSecretWithStatus(string target, string? correlation = null)
+    {
+        var result = ReadTarget(target, correlation);
+        return (result.Status, result.Password);
+    }
 
     /// <summary>删一条自定义 target 的秘密（不存在也算成功）。</summary>
-    internal static void DeleteSecret(string target) =>
-        CredDeleteW(target, CredTypeGeneric, 0);
+    internal static bool DeleteSecret(string target, string? correlation = null) => DeleteTarget(target, correlation);
 
     /// <summary>"机器名\账户" / "域\账户" 与裸账户名视为同一账户（机器名/域名不参与区分）。</summary>
     private static bool SameUser(string? left, string? right) =>
@@ -128,14 +141,16 @@ internal static class RdpCredentialStore
         return slash >= 0 ? text[(slash + 1)..] : text;
     }
 
-    private static bool WriteTarget(string target, string userName, string password)
+    private static bool WriteTarget(string target, string userName, string password, string? correlation = null)
     {
-        var targetPtr = Marshal.StringToCoTaskMemUni(target);
-        var userPtr = Marshal.StringToCoTaskMemUni(userName);
-        var blobPtr = Marshal.StringToCoTaskMemUni(password);
-
+        var targetPtr = IntPtr.Zero;
+        var userPtr = IntPtr.Zero;
+        var blobPtr = IntPtr.Zero;
         try
         {
+            targetPtr = Marshal.StringToCoTaskMemUni(target);
+            userPtr = Marshal.StringToCoTaskMemUni(userName);
+            blobPtr = Marshal.StringToCoTaskMemUni(password);
             var credential = new NativeCredential
             {
                 Type = CredTypeGeneric,
@@ -146,10 +161,13 @@ internal static class RdpCredentialStore
                 UserName = userPtr,
             };
 
-            return CredWriteW(ref credential, 0);
+            if (CredWriteW(ref credential, 0)) return true;
+            FailureLog.Write("credential-store.write", correlation: correlation, code: Marshal.GetLastPInvokeError());
+            return false;
         }
-        catch
+        catch (Exception ex)
         {
+            FailureLog.Write("credential-store.write", ex, correlation);
             return false;
         }
         finally
@@ -161,33 +179,73 @@ internal static class RdpCredentialStore
     }
 
     /// <summary>读一条凭据，同时取回密码与条目里记的账户名（账户名用于旧键的归属校验）。</summary>
-    private static (string? Password, string? UserName) ReadTarget(string target)
+    private static (CredentialReadStatus Status, string? Password, string? UserName) ReadTarget(string target, string? correlation = null)
     {
-        if (!CredReadW(target, CredTypeGeneric, 0, out var handle) || handle == IntPtr.Zero)
-        {
-            return (null, null);
-        }
-
+        var handle = IntPtr.Zero;
+        var stage = "credential-store.read";
         try
         {
-            var credential = Marshal.PtrToStructure<NativeCredential>(handle);
-            if (credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize == 0)
+            if (!CredReadW(target, CredTypeGeneric, 0, out var credentialHandle))
             {
-                return (null, null);
+                var error = Marshal.GetLastPInvokeError();
+                if (error == ErrorNotFound) return (CredentialReadStatus.Missing, null, null);
+                FailureLog.Write(stage, correlation: correlation, code: error);
+                return (CredentialReadStatus.Failed, null, null);
+            }
+            handle = credentialHandle;
+            if (handle == IntPtr.Zero)
+            {
+                FailureLog.Write("credential-store.read-null-handle", correlation: correlation);
+                return (CredentialReadStatus.Failed, null, null);
+            }
+
+            stage = "credential-store.decode";
+            var credential = Marshal.PtrToStructure<NativeCredential>(handle);
+            if (credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize == 0 ||
+                (credential.CredentialBlobSize & 1) != 0 || credential.CredentialBlobSize > int.MaxValue)
+            {
+                FailureLog.Write("credential-store.invalid-blob", correlation: correlation);
+                return (CredentialReadStatus.Failed, null, null);
             }
 
             var password = Marshal.PtrToStringUni(credential.CredentialBlob, (int)credential.CredentialBlobSize / 2);
             var user = credential.UserName == IntPtr.Zero ? null : Marshal.PtrToStringUni(credential.UserName);
-            return (password, user);
+            if (password is null)
+            {
+                FailureLog.Write("credential-store.decode-null", correlation: correlation);
+                return (CredentialReadStatus.Failed, null, null);
+            }
+            return (CredentialReadStatus.Found, password, user);
         }
-        catch
+        catch (Exception ex)
         {
-            return (null, null);
+            FailureLog.Write(stage, ex, correlation);
+            return (CredentialReadStatus.Failed, null, null);
         }
         finally
         {
-            CredFree(handle);
+            if (handle != IntPtr.Zero)
+            {
+                try { CredFree(handle); }
+                catch (Exception error) { FailureLog.Write("credential-store.free", error, correlation); }
+            }
         }
+    }
+
+    private static bool DeleteTarget(string target, string? correlation)
+    {
+        try
+        {
+            if (CredDeleteW(target, CredTypeGeneric, 0)) return true;
+            var error = Marshal.GetLastPInvokeError();
+            if (error == ErrorNotFound) return true;
+            FailureLog.Write("credential-store.delete", correlation: correlation, code: error);
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("credential-store.delete", ex, correlation);
+        }
+        return false;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

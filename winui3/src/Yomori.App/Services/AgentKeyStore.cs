@@ -51,17 +51,22 @@ public static class AgentKeyStore
     /// 原子写入密钥并设置 ACL。失败时返回结果与原因，不抛异常 —— 部署流程要能把原因显示到界面。
     /// </summary>
     public static bool WriteKey(
-        string path, string password, string slug, string targetAccount, bool isLocal, out string error)
+        string path, string password, string slug, string targetAccount, bool isLocal, out string error,
+        string? correlation = null)
     {
+        var attempt = Guid.NewGuid().ToString("N");
+        var id = correlation ?? attempt;
         error = "";
         if (string.IsNullOrEmpty(password))
         {
+            FailureLog.Write("agent-key.empty-password", correlation: id);
             error = "密码为空，不能用于代理认证";
             return false;
         }
 
         string? tmp = null;
         var moved = false;
+        var stage = "agent-key.resolve-account";
         try
         {
             // 裸用户名可能和计算机名相同，显式指定本机才能解析到本地账户。
@@ -71,40 +76,53 @@ public static class AgentKeyStore
                 : new NTAccount(accountName);
             var targetSid = (SecurityIdentifier)account.Translate(typeof(SecurityIdentifier));
 
+            stage = "agent-key.create-directory";
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
+            stage = "agent-key.derive";
             var key = DeriveKey(password, slug);
-            tmp = path + ".tmp";
-            if (File.Exists(tmp)) File.Delete(tmp);
-            File.WriteAllText(tmp, key, new UTF8Encoding(false));
 
-            if (!ApplyAcl(tmp, targetSid, out error))
+            stage = "agent-key.create-private-temporary";
+            var pendingPath = $"{path}.{attempt}.tmp";
+            // Set the same ACL that the final key uses before writing any key material.
+            using (var stream = new FileInfo(pendingPath).Create(FileMode.CreateNew, FileSystemRights.Write,
+                FileShare.None, 4096, FileOptions.None, CreateKeySecurity(targetSid)))
+            {
+                tmp = pendingPath;
+                stage = "agent-key.write-temporary";
+                using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+                writer.Write(key);
+            }
+
+            stage = "agent-key.read-permissions";
+            if (!VerifyAcl(tmp, targetSid, id, out error))
             {
                 return false;
             }
 
-            if (!VerifyAcl(tmp, targetSid, out error))
-            {
-                return false;
-            }
-
+            stage = "agent-key.replace";
             if (!MoveFileEx(tmp, path, MoveFileReplaceExisting))
             {
-                error = $"替换 agent.key 失败：Win32 错误 {Marshal.GetLastWin32Error()}";
+                var native = Marshal.GetLastPInvokeError();
+                FailureLog.Write(stage, correlation: id, code: native);
+                error = $"替换 agent.key 失败：Win32 错误 {native}";
                 return false;
             }
 
             moved = true;
+            FailureLog.Write("agent-key.written", correlation: id, level: FailureLog.Level.Info);
             return true;
         }
-        catch (IdentityNotMappedException)
+        catch (IdentityNotMappedException ex)
         {
+            FailureLog.Write(stage, ex, id);
             error = $"无法解析通道账户「{targetAccount}」的 SID";
             return false;
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, id);
             error = $"写入 agent.key 失败：{ex.GetType().Name}: {ex.Message}";
             return false;
         }
@@ -112,40 +130,22 @@ public static class AgentKeyStore
         {
             if (!moved && tmp is not null)
             {
-                TryDelete(tmp);
+                TryDelete(tmp, id);
             }
         }
     }
 
-    private static bool ApplyAcl(string path, SecurityIdentifier targetSid, out string error)
+    private static FileSecurity CreateKeySecurity(SecurityIdentifier targetSid)
     {
-        error = "";
-        try
-        {
-            var security = new FileSecurity();
-            // 切断继承且不复制父目录 ACE。父目录 BUILTIN\Users 有 Write，
-            // 继承过来就等于把 key 暴露给所有本地用户。
-            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(AdministratorsSid),
-                FileSystemRights.FullControl,
-                AccessControlType.Allow));
-            security.AddAccessRule(new FileSystemAccessRule(
-                targetSid,
-                FileSystemRights.Read,
-                AccessControlType.Allow));
-
-            new FileInfo(path).SetAccessControl(security);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            error = $"设置 agent.key 权限失败：{ex.GetType().Name}: {ex.Message}";
-            return false;
-        }
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(AdministratorsSid),
+            FileSystemRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(targetSid, FileSystemRights.Read, AccessControlType.Allow));
+        return security;
     }
 
-    private static bool VerifyAcl(string path, SecurityIdentifier targetSid, out string error)
+    private static bool VerifyAcl(string path, SecurityIdentifier targetSid, string correlation, out string error)
     {
         error = "";
         try
@@ -155,50 +155,76 @@ public static class AgentKeyStore
             var admins = new SecurityIdentifier(AdministratorsSid);
             var users = new SecurityIdentifier(UsersSid);
 
-            var hasAdmins = false;
-            var hasTarget = false;
-            var usersAllowed = false;
+            var adminRights = (FileSystemRights)0;
+            var targetRights = (FileSystemRights)0;
+            var unexpectedAllow = false;
 
             foreach (FileSystemAccessRule rule in rules)
             {
                 if (rule.AccessControlType != AccessControlType.Allow) continue;
-                if (rule.IdentityReference.Equals(admins)) hasAdmins = true;
-                if (rule.IdentityReference.Equals(targetSid)) hasTarget = true;
-                if (rule.IdentityReference.Equals(users)) usersAllowed = true;
+                if (rule.IdentityReference.Equals(admins)) adminRights |= rule.FileSystemRights;
+                if (rule.IdentityReference.Equals(targetSid)) targetRights |= rule.FileSystemRights;
+                if (rule.IdentityReference.Equals(users) ||
+                    (!rule.IdentityReference.Equals(admins) && !rule.IdentityReference.Equals(targetSid))) unexpectedAllow = true;
             }
 
-            if (!hasAdmins) { error = "agent.key 缺少 Administrators 完全控制"; return false; }
-            if (!hasTarget) { error = $"agent.key 缺少目标账户 {targetSid.Value} 的读取权限"; return false; }
-            if (usersAllowed) { error = "agent.key 意外授予 BUILTIN\\Users 权限"; return false; }
-
-            return true;
+            var issue = (!security.AreAccessRulesProtected, (adminRights & FileSystemRights.FullControl) == FileSystemRights.FullControl,
+                (targetRights & FileSystemRights.Read) == FileSystemRights.Read, unexpectedAllow) switch
+            {
+                (true, _, _, _) => ("agent-key.acl-inherited", "agent.key 未切断继承权限"),
+                (_, false, _, _) => ("agent-key.acl-admin-missing", "agent.key 缺少 Administrators 完全控制"),
+                (_, _, false, _) => ("agent-key.acl-target-missing", "agent.key 缺少目标账户的读取权限"),
+                (_, _, _, true) => ("agent-key.acl-unexpected-access", "agent.key 意外授予其他账户或组权限"),
+                _ => (null, string.Empty),
+            };
+            if (issue.Item1 is not { } operation) return true;
+            FailureLog.Write(operation, correlation: correlation);
+            error = issue.Item2;
+            return false;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-key.read-permissions", ex, correlation);
             error = $"回读 agent.key 权限失败：{ex.GetType().Name}: {ex.Message}";
             return false;
         }
     }
 
     /// <summary>代理启动时读 key。空文件、格式错误、长度不对都视为未配置。</summary>
-    public static string? ReadKey(string path)
+    public static string? ReadKey(string path, string? correlation = null)
     {
         try
         {
-            if (!File.Exists(path)) return null;
-            var text = File.ReadAllText(path).Trim();
-            if (text.Length == 0) return null;
-            var bytes = Convert.FromBase64String(text);
-            return bytes.Length == 32 ? text : null;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (file.Length > 4096)
+            {
+                FailureLog.Write("agent-key.read-oversize", correlation: correlation);
+                return null;
+            }
+            using var reader = new StreamReader(file);
+            var text = reader.ReadToEnd().Trim();
+            if (text.Length == 0)
+            {
+                FailureLog.Write("agent-key.read-empty", correlation: correlation);
+                return null;
+            }
+            Span<byte> key = stackalloc byte[32];
+            if (Convert.TryFromBase64String(text, key, out var decoded) && decoded == key.Length) return text;
+            FailureLog.Write("agent-key.read-invalid", correlation: correlation);
+            return null;
         }
-        catch
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (Exception ex)
         {
+            FailureLog.Write("agent-key.read", ex, correlation);
             return null;
         }
     }
 
-    private static void TryDelete(string path)
+    private static void TryDelete(string path, string correlation)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch { /* 清理失败不覆盖原错误 */ }
+        try { File.Delete(path); }
+        catch (Exception ex) { FailureLog.Write("agent-key.delete-temporary", ex, correlation); }
     }
 }

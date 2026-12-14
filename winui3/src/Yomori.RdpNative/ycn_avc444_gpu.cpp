@@ -448,8 +448,16 @@ BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu)
         gpu->published = true;
         return TRUE;
     }
+    catch (HRESULT result)
+    {
+        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 publish HRESULT=0x%08lX",
+                      static_cast<unsigned long>(result));
+        gpu->enabled = false;
+        return FALSE;
+    }
     catch (...)
     {
+        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "unexpected D3D11 publish failure");
         gpu->enabled = false;
         return FALSE;
     }
@@ -507,8 +515,16 @@ int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swapChain
         *height = surface.height();
         return 1;
     }
+    catch (HRESULT result)
+    {
+        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "D3D11 present HRESULT=0x%08lX",
+                      static_cast<unsigned long>(result));
+        gpu->enabled = false;
+        return -1;
+    }
     catch (...)
     {
+        std::snprintf(gpu->updateError, sizeof(gpu->updateError), "unexpected D3D11 present failure");
         gpu->enabled = false;
         return -1;
     }

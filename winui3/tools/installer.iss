@@ -115,6 +115,7 @@ OutputDir={#OutDir}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\{#MyAppExe}
 SetupLogging=yes
+UninstallLogging=yes
 ; Restart Manager 根据安装文件路径检查占用，包含主控目录里的 Vulkan 运行时。
 CloseApplications=yes
 
@@ -174,7 +175,7 @@ Source: "{#SrcDir}\uu_session_fix.dll"; DestDir: "{tmp}"; Flags: dontcopy
 ; 图标统一指向 exe 自己（ApplicationIcon 编译期嵌入 icon.ico），不再依赖外部 .ico 副本 ——
 ; 升级安装时若换了图标，这里也不会漏改。
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; IconFilename: "{app}\{#MyAppExe}"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"; Parameters: "/LOG"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; IconFilename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 
 ; ⚠️ 必须带 runascurrentuser —— 少了它会报「CreateProcess failed; code 740 请求的操作需要提升」。
@@ -194,17 +195,13 @@ Filename: "{app}\{#MyAppExe}"; Description: "安装完成后启动 {#MyAppName}"
 ; ⚠️ 只删 agent 子目录，**不要**删整个 {commonappdata}\Yomori：那里还有指令桥 rdp\，
 ;    里面是任务状态、耗时统计与日志，属于用户数据，卸载程序不该替用户清。
 ;
-; ⚠️ 这一段是「快速路径」，**不是**唯一保障：Inno 处理 [UninstallDelete] 时遇到被占用的
-;    文件只会静默跳过（日志里记一条失败，界面上什么都不提示），而卸载时代理多半还常驻着。
-;    真正的兜底在 [Code] 的 CurUninstallStepChanged(usPostUninstall)：先结束代理进程、
-;    再 DelTree 一遍，还删不掉就明确弹框告诉用户路径。
+; 代理目录由 [Code] 的 CurUninstallStepChanged(usPostUninstall) 清理，
+; 先结束代理进程和删除自启任务，再处理可能被占用的副本。
 Type: files; Name: "{commonstartup}\Yomori RDP 会话代理.lnk"
 ; 改名前（v2.1.1 及更早）留下的自启项：指向 %ProgramData%\YukinoChan\agent，
 ; 那份副本早就没人创建了，留着只会让每个账户登录时白试一次。
 Type: files; Name: "{commonstartup}\雪乃酱 RDP 会话代理.lnk"
 Type: files; Name: "{commonstartup}\YukinoChan RDP 会话代理.lnk"
-Type: filesandordirs; Name: "{commonappdata}\Yomori\agent"
-Type: filesandordirs; Name: "{commonappdata}\Yomori\agent_b"
 ; GUI 录制 / 回放脚本是安装时落盘的程序文件，不是用户的录制数据 ——
 ; 用户录的 JSON 也在这个目录下，卸载时一并清掉（避免留下一堆指向旧控件的配置）。
 Type: filesandordirs; Name: "{commonappdata}\Yomori\gui"
@@ -220,9 +217,136 @@ Type: files; Name: "{app}\uu_session_fix.dll.new"
 [Code]
 const
   InstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}_is1';
+function CopyPayloadW(ExistingFile, NewFile: String; FailIfExists: LongInt): LongInt;
+  external 'CopyFileW@kernel32.dll stdcall';
+function RemoveEmptyDirectoryW(Directory: String): LongInt;
+  external 'RemoveDirectoryW@kernel32.dll stdcall';
+function GetMaintenanceFileAttributes(Path: String): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function GetMaintenanceProcessID(): DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+procedure OutputMaintenanceDebugString(Text: String);
+  external 'OutputDebugStringW@kernel32.dll stdcall';
+
 var
   AiPage: TInputOptionWizardPage;
   InstallMcp, McpNotSaved: Boolean;
+  MaintenanceFilename, MaintenanceLogPath: String;
+  MaintenanceErrors: Integer;
+
+function AppendMaintenanceLine(const Path, Line: String): Boolean;
+var
+  Lines: TArrayOfString;
+begin
+  Result := False;
+  try
+    if not ForceDirectories(ExtractFileDir(Path)) then
+      Exit;
+    SetArrayLength(Lines, 1);
+    Lines[0] := Line;
+    Result := SaveStringsToUTF8File(Path, Lines, True);
+  except
+    OutputMaintenanceDebugString('[yomori-maintenance] log write failed: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure MaintenanceLog(const Stage, Detail: String);
+var
+  Line, Candidate: String;
+begin
+  Line := Copy(Detail, 1, 768);
+  StringChangeEx(Line, #13, ' ', True);
+  StringChangeEx(Line, #10, ' ', True);
+  Line := '[yomori-maintenance] ' + Stage + ' ' + Line;
+  Log(Line);
+  if ExpandConstant('{log}') <> '' then
+    Exit;
+
+  Line := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + ' ' + Line;
+  if MaintenanceLogPath <> '' then
+    if AppendMaintenanceLine(MaintenanceLogPath, Line) then
+      Exit;
+
+  if MaintenanceFilename = '' then
+    MaintenanceFilename := 'installer-' + GetDateTimeString('yyyymmdd-hhnnss', '-', ':') + '-' +
+      IntToStr(Integer(GetMaintenanceProcessID())) + '.log';
+  Candidate := ExpandConstant('{commonappdata}\Yomori\logs\') + MaintenanceFilename;
+  if AppendMaintenanceLine(Candidate, Line) then
+  begin
+    MaintenanceLogPath := Candidate;
+    Exit;
+  end;
+
+  Candidate := ExpandConstant('{localappdata}\Yomori\diagnostics\') + MaintenanceFilename;
+  if AppendMaintenanceLine(Candidate, Line + ' (ProgramData log unavailable)') then
+  begin
+    MaintenanceLogPath := Candidate;
+    Exit;
+  end;
+  OutputMaintenanceDebugString(Line);
+end;
+
+procedure MaintenanceError(const Stage, Detail: String);
+begin
+  MaintenanceErrors := MaintenanceErrors + 1;
+  MaintenanceLog(Stage, 'error ' + Detail);
+end;
+
+procedure LogCommandLines(const Stage, Stream: String; const Lines: TArrayOfString);
+var
+  Index, Count: Integer;
+begin
+  Count := GetArrayLength(Lines);
+  for Index := 0 to Count - 1 do
+  begin
+    // 留住开头的首个具体错误与末尾的操作合计。
+    if (Index < 20) or (Index >= Count - 4) then
+      MaintenanceLog(Stage, Stream + ' ' + Lines[Index])
+    else if Index = 20 then
+      MaintenanceLog(Stage, Stream + ' omitted_lines=' + IntToStr(Count - 24));
+  end;
+end;
+
+function RunMaintenanceCommand(const Stage, ProgramPath, Arguments: String; var ResultCode: Integer): Boolean;
+var
+  Output: TExecOutput;
+begin
+  Result := False;
+  MaintenanceLog(Stage, 'started');
+  try
+    if not ExecAndCaptureOutput(ProgramPath, Arguments, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+    begin
+      MaintenanceError(Stage, 'start_failed win32=' + IntToStr(ResultCode) + ' ' + SysErrorMessage(ResultCode));
+      Exit;
+    end;
+  except
+    MaintenanceError(Stage, 'exec_exception ' + GetExceptionMessage);
+    Exit;
+  end;
+
+  LogCommandLines(Stage, 'stdout', Output.StdOut);
+  LogCommandLines(Stage, 'stderr', Output.StdErr);
+  if Output.Error then
+    MaintenanceError(Stage, 'output_incomplete');
+  MaintenanceLog(Stage, 'exit=' + IntToStr(ResultCode));
+  Result := True;
+end;
+
+procedure RemoveEmptyMaintenanceDirectory(const Stage, Directory: String);
+var
+  ErrorCode: Integer;
+begin
+  if RemoveEmptyDirectoryW(Directory) <> 0 then
+  begin
+    MaintenanceLog(Stage, 'removed ' + Directory);
+    Exit;
+  end;
+  ErrorCode := DLLGetLastError;
+  if ErrorCode = 145 then
+    MaintenanceLog(Stage, 'kept_nonempty ' + Directory)
+  else if (ErrorCode <> 2) and (ErrorCode <> 3) then
+    MaintenanceError(Stage, 'win32=' + IntToStr(ErrorCode) + ' ' + SysErrorMessage(ErrorCode) + ' ' + Directory);
+end;
 
 function GetCustomSetupExitCode: Integer;
 begin
@@ -261,17 +385,22 @@ end;
 procedure ApplyInstallMcp();
 var
   Code: Integer;
+  Started: Boolean;
 begin
   if not InstallMcp then Exit;
   McpNotSaved := True;
-  if Exec(ExpandConstant('{app}\{#MyAppExe}'), '--install-mcp-defaults',
-          ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+  Started := Exec(ExpandConstant('{app}\{#MyAppExe}'), '--install-mcp-defaults',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code);
+  if Started and (Code = 0) then
   begin
     McpNotSaved := False;
-    Log('已保存新装 MCP 授权；主控启动后按设置和环境变量生效。');
+    MaintenanceLog('install-mcp-defaults', 'exit=0');
   end
   else begin
-    Log('未能写入新装 MCP 授权，请在「设置 → 开发者」核对。');
+    if Started then
+      MaintenanceLog('install-mcp-defaults', 'failed exit=' + IntToStr(Code))
+    else
+      MaintenanceLog('install-mcp-defaults', 'start_failed win32=' + IntToStr(Code) + ' ' + SysErrorMessage(Code));
     if not WizardSilent then
       MsgBox('未能保存 MCP 授权。请启动 Yomori，在「设置 → 开发者」核对。', mbInformation, MB_OK);
   end;
@@ -285,6 +414,7 @@ begin
   Result := True;
   if not IsAdminInstallMode then
   begin
+    MaintenanceError('install.permissions', 'administrator token unavailable');
     MsgBox('本安装程序需要管理员权限，才能把程序装到 Program Files。' + #13#10 + #13#10 +
            '请右键点击安装包，选择「以管理员身份运行」。', mbError, MB_OK);
     Result := False;
@@ -307,22 +437,30 @@ begin
     A := GetSHA256OfFile(Left);
     B := GetSHA256OfFile(Right);
   except
-    // 读不出来（被独占、权限不足）就当「不同」：宁可多写一次，不能少写一次
+    MaintenanceLog('install.uu-payload.hash', 'read_failed ' + GetExceptionMessage);
     Exit;
   end;
 
+  if (A = '') or (B = '') then
+    MaintenanceLog('install.uu-payload.hash', 'empty_hash');
   Result := (A <> '') and (A = B);
 end;
 
 procedure InstallUuFixPayload();
 var
   Temp, Target, Pending: String;
+  ErrorCode: Integer;
 begin
-  ExtractTemporaryFile('uu_session_fix.dll');
+  try
+    ExtractTemporaryFile('uu_session_fix.dll');
+  except
+    MaintenanceError('install.uu-payload.extract', GetExceptionMessage);
+    Exit;
+  end;
   Temp := ExpandConstant('{tmp}\uu_session_fix.dll');
   if not FileExists(Temp) then
   begin
-    Log('取不出 uu_session_fix.dll（安装包不完整？），跳过这一步');
+    MaintenanceError('install.uu-payload.extract', 'extracted_file_missing');
     Exit;
   end;
 
@@ -330,32 +468,35 @@ begin
 
   if IsSameFile(Target, Temp) then
   begin
-    Log('uu_session_fix.dll 内容未变，保留现有文件（不停 UU 服务、不断远控）');
+    MaintenanceLog('install.uu-payload.hash', 'unchanged');
     Exit;
   end;
 
-  if FileCopy(Temp, Target, False) then
+  if CopyPayloadW(Temp, Target, 0) <> 0 then
   begin
-    Log('uu_session_fix.dll 已更新：' + Target);
+    MaintenanceLog('install.uu-payload.copy', 'updated ' + Target);
     Exit;
   end;
+  ErrorCode := DLLGetLastError;
+  MaintenanceLog('install.uu-payload.copy', 'failed win32=' + IntToStr(ErrorCode) + ' ' + SysErrorMessage(ErrorCode));
 
   // 覆盖失败 = 文件正被映像锁定（「UU 远程修复」注入着 GameViewerService）。
   // ⚠️ 这里**不要**去停服务：停 UU 服务 = 断掉用户可能正在用的远控，而这正是修复要治的事。
   // 改为排到下次启动时替换。在那之前旧 DLL 继续用，行为与新版本一致（内容差异只在被替换那一刻生效）。
   Pending := Target + '.new';
-  if not FileCopy(Temp, Pending, True) then
+  if CopyPayloadW(Temp, Pending, 1) = 0 then
   begin
-    Log('uu_session_fix.dll 无法更新，临时件也写不进去：' + Pending);
+    ErrorCode := DLLGetLastError;
+    MaintenanceError('install.uu-payload.stage', 'win32=' + IntToStr(ErrorCode) + ' ' + SysErrorMessage(ErrorCode) + ' ' + Pending);
     Exit;
   end;
 
   try
     RestartReplace(Pending, Target);
-    Log('uu_session_fix.dll 被占用（多半是 UU 服务正在运行），已排到下次启动时替换：' + Pending);
+    MaintenanceLog('install.uu-payload.restart-replace', 'scheduled ' + Pending);
   except
     // 同一个目标已经有挂起的替换操作时会冲突；那就留着 .new 让人看得见
-    Log('uu_session_fix.dll 被占用，登记「重启后替换」失败，保留临时件：' + Pending);
+    MaintenanceError('install.uu-payload.restart-replace', GetExceptionMessage + ' staged=' + Pending);
   end;
 end;
 
@@ -375,11 +516,11 @@ begin
               ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     AgentDeploySummary := '被控端代理部署未能启动。可在「通道管理」重试。';
-    Log('会话代理自动部署没能启动（Exec 失败）：' + SysErrorMessage(ResultCode));
+    MaintenanceError('install.deploy-agent', 'start_failed win32=' + IntToStr(ResultCode) + ' ' + SysErrorMessage(ResultCode));
     Exit;
   end;
 
-  Log('会话代理自动部署结束，退出码 ' + IntToStr(ResultCode));
+  MaintenanceLog('install.deploy-agent', 'exit=' + IntToStr(ResultCode));
   case ResultCode of
     0: AgentDeploySummary := '被控端代理已部署。目标账户下次登录时启动。';
     2: AgentDeploySummary := '无法确认旧代理已退出或副本仍被占用，本次未更新代理。';
@@ -388,7 +529,7 @@ begin
   else
     AgentDeploySummary := '被控端代理未部署成功。可在「通道管理」重试。';
   end;
-  Log(AgentDeploySummary + ' 详情：' + ExpandConstant('{app}\logs\agent_deploy.log'));
+  MaintenanceLog('install.deploy-agent', AgentDeploySummary + ' 详情：' + ExpandConstant('{app}\logs\agent_deploy.log'));
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -417,8 +558,6 @@ end;
 // 但卸载器只删它自己登记过的文件，目录本身会留下一个空壳。
 // 这里在文件全部铺完之后收掉它 —— RemoveDir 只删空目录，里面还有用户放的东西就不动。
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  LegacyDir: String;
 begin
   // 在落盘前识别升级；文件落盘后卸载键和主程序都会存在。
   if CurStep = ssInstall then
@@ -432,14 +571,7 @@ begin
   end;
   if CurStep = ssPostInstall then
   begin
-    LegacyDir := ExpandConstant('{pf}\{#LegacyDirName}');
-    if DirExists(LegacyDir) then
-    begin
-      if RemoveDir(LegacyDir) then
-        Log('已删除旧版遗留的空安装目录：' + LegacyDir)
-      else
-        Log('旧安装目录非空，予以保留：' + LegacyDir);
-    end;
+    RemoveEmptyMaintenanceDirectory('install.legacy-directory', ExpandConstant('{pf}\{#LegacyDirName}'));
 
     // 主程序与载荷落盘后立即部署，先于可选的「安装完成后启动」。
     DeploySessionAgent();
@@ -459,17 +591,42 @@ end;
 procedure KillAgentImage(const ImageName: String);
 var
   ResultCode: Integer;
+  Stage: String;
 begin
-  if not Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "' + ImageName + '" /T',
-              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    Log('结束 ' + ImageName + ' 时没能启动 taskkill：' + SysErrorMessage(ResultCode));
+  Stage := 'uninstall.stop-image.' + ImageName;
+  if not RunMaintenanceCommand(Stage, ExpandConstant('{sys}\taskkill.exe'),
+       '/F /IM "' + ImageName + '" /T', ResultCode) then
     Exit;
-  end;
 
   // 0 = 至少结束了一个；128 = 本来就没有这个进程（正常，不是错误）
   if ResultCode = 0 then
-    Log('已结束会话代理进程：' + ImageName);
+    MaintenanceLog(Stage, 'stopped')
+  else if ResultCode = 128 then
+    MaintenanceLog(Stage, 'not_running')
+  else
+    MaintenanceError(Stage, 'stop_failed exit=' + IntToStr(ResultCode));
+end;
+
+function CleanupPowerShellPrelude(): String;
+begin
+  Result := '$ErrorActionPreference = ''Stop''; '
+    + 'function Report-Failure($phase, $record, $target) { '
+    + '$cause = $record.Exception.GetBaseException(); '
+    + '[Console]::WriteLine((''phase={0} HRESULT=0x{1:X8} category={2} target={3}'' -f '
+    + '$phase, $cause.HResult, $record.CategoryInfo.Category, $target)); '
+    + 'if ($cause -is [System.ComponentModel.Win32Exception]) { '
+    + '[Console]::WriteLine((''phase={0} Win32={1}'' -f $phase, $cause.NativeErrorCode)) } }; ';
+end;
+
+procedure RunPowerShellCleanup(const Stage, Command: String);
+var
+  ResultCode: Integer;
+begin
+  if RunMaintenanceCommand(Stage, ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -Command "'
+       + CleanupPowerShellPrelude() + Command + '"', ResultCode) then
+    if ResultCode <> 0 then
+      MaintenanceError(Stage, 'cleanup_failed exit=' + IntToStr(ResultCode));
 end;
 
 // 旧形态代理（v2.1.x 及更早的部署）：把整个程序目录复制到 ProgramData，
@@ -477,39 +634,71 @@ end;
 // ⚠️ 不能直接 taskkill /IM Yomori.exe —— 那会把用户正开着的主控端界面一起杀掉。
 //    这里按可执行文件路径精确匹配，只结束副本目录里的那些。
 procedure KillLegacyAgentCopy();
-var
-  ResultCode: Integer;
 begin
   if not FileExists(ExpandConstant('{commonappdata}\Yomori\agent\Yomori.exe')) then
     Exit;
 
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-       '-NoProfile -NonInteractive -Command "Get-Process -Name Yomori -ErrorAction SilentlyContinue'
-       + ' | Where-Object { $_.Path -like ''*\Yomori\agent\*'' } | Stop-Process -Force"',
-       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RunPowerShellCleanup('uninstall.stop-legacy-copy',
+    '$root = [IO.Path]::GetFullPath((Join-Path $env:ProgramData ''Yomori\agent'')) + [IO.Path]::DirectorySeparatorChar; '
+    + 'try { $items = @(Get-Process -Name Yomori -ErrorAction Stop) } catch { '
+    + 'if ($_.CategoryInfo.Category -eq ''ObjectNotFound'') { [Console]::WriteLine(''stopped=0 failed=0''); exit 0 }; '
+    + 'Report-Failure ''enumerate-processes'' $_ ''Yomori''; exit 2 }; '
+    + '$stopped = 0; $failed = 0; $unidentified = 0; '
+    + 'foreach ($item in $items) { try { $path = $item.Path; '
+    + 'if (-not $path) { $unidentified++; continue }; '
+    + 'if ($path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { Stop-Process -InputObject $item -Force -ErrorAction Stop; $stopped++ } '
+    + '} catch { $failed++; Report-Failure ''stop-legacy-process'' $_ $item.Id } }; '
+    + '[Console]::WriteLine((''stopped={0} failed={1} unidentified={2}'' -f $stopped, $failed, $unidentified)); '
+    + 'if ($failed -gt 0 -or $unidentified -gt 0) { exit 1 }; exit 0');
+end;
+
+procedure RemoveAgentCopy(const Stage, Directory: String);
+var
+  Attributes: DWORD;
+  ErrorCode: Integer;
+begin
+  Attributes := GetMaintenanceFileAttributes(Directory);
+  if Attributes = $FFFFFFFF then
+  begin
+    ErrorCode := DLLGetLastError;
+    if (ErrorCode <> 2) and (ErrorCode <> 3) then
+      MaintenanceError(Stage, 'inspect_failed win32=' + IntToStr(ErrorCode) + ' ' + Directory);
+    Exit;
+  end;
+  if (Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+  begin
+    MaintenanceError(Stage, 'expected_directory ' + Directory);
+    Exit;
+  end;
+  if DelTree(Directory, True, True, True) then
+    MaintenanceLog(Stage, 'removed ' + Directory)
+  else
+    MaintenanceError(Stage, 'delete_incomplete ' + Directory);
 end;
 
 procedure RemoveAgentCopies();
 var
-  Dir: String;
+  Root: String;
+  Attributes: DWORD;
+  ErrorCode: Integer;
 begin
-  Dir := ExpandConstant('{commonappdata}\Yomori\agent');
-  if DirExists(Dir) then
+  Root := ExpandConstant('{commonappdata}\Yomori');
+  Attributes := GetMaintenanceFileAttributes(Root);
+  if Attributes = $FFFFFFFF then
   begin
-    if DelTree(Dir, True, True, True) then
-      Log('已删除代理副本：' + Dir)
-    else
-      Log('代理副本删不干净（文件仍被占用）：' + Dir);
+    ErrorCode := DLLGetLastError;
+    if (ErrorCode <> 2) and (ErrorCode <> 3) then
+      MaintenanceError('uninstall.agent-copy-root', 'inspect_failed win32=' + IntToStr(ErrorCode) + ' ' + Root);
+    Exit;
   end;
-
-  Dir := ExpandConstant('{commonappdata}\Yomori\agent_b');
-  if DirExists(Dir) then
+  // DelTree 已避开子目录重解析点。先确认公共父目录，避免把目录联接当作安装目录进入。
+  if ((Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) or ((Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) then
   begin
-    if DelTree(Dir, True, True, True) then
-      Log('已删除备用代理副本：' + Dir)
-    else
-      Log('备用代理副本删不干净：' + Dir);
+    MaintenanceError('uninstall.agent-copy-root', 'unexpected_root ' + Root);
+    Exit;
   end;
+  RemoveAgentCopy('uninstall.delete-agent-copy', Root + '\agent');
+  RemoveAgentCopy('uninstall.delete-backup-agent-copy', Root + '\agent_b');
 end;
 
 // ── 卸载：收掉登录自启计划任务 ───────────────────────────────────────────
@@ -523,20 +712,17 @@ end;
 // 顺序固定：先 taskkill（见调用处），再删任务，最后 DelTree 副本 ——
 // 任务还在时删目录，任务计划可能把进程又拉起来。
 procedure DeleteAgentTasks();
-var
-  ResultCode: Integer;
 begin
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
-              + 'Get-ScheduledTask -TaskName ''YomoriAgent_*'' -ErrorAction SilentlyContinue'
-              + ' | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue"',
-              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    Log('删除登录自启任务时没能启动 PowerShell：' + SysErrorMessage(ResultCode));
-    Exit;
-  end;
-
-  Log('已尝试删除登录自启任务（YomoriAgent_*），退出码 ' + IntToStr(ResultCode));
+  RunPowerShellCleanup('uninstall.delete-agent-tasks',
+    'function Get-AgentTasks { Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -like ''YomoriAgent_*'' } }; '
+    + 'try { $tasks = @(Get-AgentTasks) } catch { Report-Failure ''enumerate-tasks'' $_ ''YomoriAgent_*''; exit 2 }; '
+    + '$removed = 0; $failed = 0; foreach ($task in $tasks) { '
+    + 'try { Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop; $removed++ } '
+    + 'catch { $failed++; Report-Failure ''unregister-task'' $_ ($task.TaskPath + $task.TaskName) } }; '
+    + '[Console]::WriteLine((''matched={0} removed={1} failed={2}'' -f $tasks.Count, $removed, $failed)); '
+    + 'try { $remaining = @(Get-AgentTasks) } catch { Report-Failure ''verify-tasks'' $_ ''YomoriAgent_*''; exit 2 }; '
+    + '[Console]::WriteLine((''remaining={0}'' -f $remaining.Count)); '
+    + 'if ($failed -gt 0 -or $remaining.Count -gt 0) { exit 1 }; exit 0');
 end;
 
 // ── 卸载：删掉代理密钥与桥上属于本产品的固定文件 ─────────────────────────
@@ -547,36 +733,44 @@ end;
 // ⚠️ 只删这几个**固定文件名**，绝不 DelTree 整个 rdp\<账户>：
 //    那里还有 screenshots\ 与日志，可能被用户当资料。
 procedure RemoveAgentSecrets();
-var
-  ResultCode: Integer;
 begin
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
-              + '$root = Join-Path $env:ProgramData ''Yomori\rdp''; '
-              + 'if (Test-Path $root) { '
-              + 'Get-ChildItem $root -Directory | ForEach-Object { '
-              + '$d = $_.FullName; '
-              + '@(''agent.key'',''status.json'',''command.json'',''stop.json'',''stats.json'') '
-              + '| ForEach-Object { Remove-Item (Join-Path $d $_) -Force -ErrorAction SilentlyContinue }; '
-              + 'Get-ChildItem $d -Filter ''live-log-*.ndjson'' -ErrorAction SilentlyContinue '
-              + '| Remove-Item -Force -ErrorAction SilentlyContinue } }"',
-              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    Log('清理代理密钥时没能启动 PowerShell：' + SysErrorMessage(ResultCode));
-    Exit;
-  end;
-
-  Log('已清理代理密钥与桥上的固定文件，退出码 ' + IntToStr(ResultCode));
+  RunPowerShellCleanup('uninstall.clean-bridge-files',
+    '$root = Join-Path $env:ProgramData ''Yomori\rdp''; '
+    + 'try { $bridge = Get-Item -LiteralPath $root -Force -ErrorAction Stop } catch { '
+    + 'if ($_.CategoryInfo.Category -eq ''ObjectNotFound'') { [Console]::WriteLine(''bridge_missing''); exit 0 }; '
+    + 'Report-Failure ''read-bridge'' $_ $root; exit 2 }; '
+    + 'if (-not $bridge.PSIsContainer -or ($bridge.Attributes -band [IO.FileAttributes]::ReparsePoint) '
+    + '-or ($bridge.Parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { '
+    + '[Console]::WriteLine(''unsafe_bridge_root''); exit 2 }; '
+    + 'try { $accounts = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop) } catch { '
+    + 'Report-Failure ''enumerate-accounts'' $_ $root; exit 2 }; '
+    + '$script:removed = 0; $script:failed = 0; '
+    + 'function Remove-BridgeFile($path) { try { $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop; '
+    + 'if ($null -eq $file) { return }; '
+    + 'if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { '
+    + '$script:failed++; [Console]::WriteLine((''skip_unexpected_entry {0}'' -f $path)); return }; '
+    + 'Remove-Item -LiteralPath $path -Force -ErrorAction Stop; $script:removed++ '
+    + '} catch { if ($_.CategoryInfo.Category -ne ''ObjectNotFound'') { '
+    + '$script:failed++; Report-Failure ''remove-bridge-file'' $_ $path } } }; '
+    + 'foreach ($account in $accounts) { if ($account.Attributes -band [IO.FileAttributes]::ReparsePoint) { '
+    + '$script:failed++; [Console]::WriteLine((''skip_linked_account {0}'' -f $account.FullName)); continue }; '
+    + 'foreach ($name in @(''agent.key'',''status.json'',''command.json'',''stop.json'',''stats.json'')) { '
+    + 'Remove-BridgeFile (Join-Path $account.FullName $name) }; '
+    + 'try { $live = @(Get-ChildItem -LiteralPath $account.FullName -File -Filter ''live-log-*.ndjson'' -ErrorAction Stop); '
+    + 'foreach ($file in $live) { Remove-BridgeFile $file.FullName } } catch { '
+    + 'if ($_.CategoryInfo.Category -ne ''ObjectNotFound'') { $script:failed++; Report-Failure ''enumerate-live-logs'' $_ $account.FullName } } }; '
+    + '[Console]::WriteLine((''accounts={0} removed={1} failed={2}'' -f $accounts.Count, $script:removed, $script:failed)); '
+    + 'if ($script:failed -gt 0) { exit 1 }; exit 0');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AgentDir: String;
-  BackupDir: String;
+  AgentDir, BackupDir, CleanupLogPath, MessageText: String;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
 
+  MaintenanceLog('uninstall.cleanup', 'started');
   KillAgentImage('Yomori.Agent.exe');
   KillAgentImage('YukinoChan.exe');          // 改名前（v2.1.1 及更早）
   KillAgentImage('YukinoChan.Agent.exe');    // 曾经用过的独立代理名
@@ -592,17 +786,26 @@ begin
 
   // 空目录才收（RemoveDir 语义）：rdp\ 里有任务状态与耗时统计，属于用户数据，
   // 卸载程序不该替用户清 —— 它在就留着整个 Yomori 目录。
-  RemoveDir(ExpandConstant('{commonappdata}\Yomori'));
+  RemoveEmptyMaintenanceDirectory('uninstall.data-directory', ExpandConstant('{commonappdata}\Yomori'));
 
   AgentDir := ExpandConstant('{commonappdata}\Yomori\agent');
   BackupDir := ExpandConstant('{commonappdata}\Yomori\agent_b');
+  if DirExists(AgentDir) or DirExists(BackupDir) then
+    MaintenanceError('uninstall.verify-agent-copies', 'copy_directory_remaining');
 
-  // 静默卸载（升级安装时 Inno 会静默跑一遍旧版卸载器）绝不能弹框 —— 无人值守，弹了就卡死。
-  if (DirExists(AgentDir) or DirExists(BackupDir)) and (UninstallSilent = False) then
-    MsgBox('会话代理的程序副本没能删掉：' + #13#10#13#10
-           + AgentDir + #13#10#13#10
-           + '常见原因是那个目录里的程序还在运行 —— 只要还有账户登录着，代理就会常驻，'
-           + '被占用的文件 Windows 不允许删除。' + #13#10
-           + '注销所有账户（或重启）后手动删掉该目录即可；其余内容已正常卸载。',
-           mbInformation, MB_OK);
+  MaintenanceLog('uninstall.cleanup', 'finished errors=' + IntToStr(MaintenanceErrors));
+  if (MaintenanceErrors > 0) and (UninstallSilent = False) then
+  begin
+    MessageText := '部分卸载回收步骤失败。';
+    if DirExists(AgentDir) then
+      MessageText := MessageText + #13#10 + '代理副本仍在：' + AgentDir;
+    if DirExists(BackupDir) then
+      MessageText := MessageText + #13#10 + '备用代理副本仍在：' + BackupDir;
+    CleanupLogPath := ExpandConstant('{log}');
+    if CleanupLogPath = '' then
+      CleanupLogPath := MaintenanceLogPath;
+    if CleanupLogPath <> '' then
+      MessageText := MessageText + #13#10#13#10 + '卸载日志：' + CleanupLogPath;
+    MsgBox(MessageText, mbInformation, MB_OK);
+  end;
 end;

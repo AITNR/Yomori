@@ -24,10 +24,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 
 namespace Yomori.Watchdog;
 
@@ -40,6 +38,46 @@ public sealed class ThreadSnapshot
     public long UserMs;
     public uint State;
     public uint WaitReason;
+}
+
+/// <summary>同一窗口上的卡顿观测。探测异常不提交结果，窗口消失单独结束观测。</summary>
+internal sealed class HangObservation(int failuresBeforeReport, TimeSpan repeatInterval)
+{
+    private int _failures;
+    private string? _id;
+    private long _started;
+    private long _lastReport;
+
+    internal readonly record struct Change(string Stage, string Id, int Failures, long ElapsedMs, int NativeError);
+
+    internal string? Id => _id;
+    internal TimeSpan Duration(long now) => _id is null ? TimeSpan.Zero : Stopwatch.GetElapsedTime(_started, now);
+
+    internal Change? Observe(HangProbe.ProbeObservation sample, long now)
+    {
+        if (sample.Result != HangProbe.ProbeResult.Hung)
+        {
+            Change? ended = _id is { } id
+                ? new Change(sample.Result == HangProbe.ProbeResult.Alive ? "recovered" : "target-ended",
+                    id, _failures, (long)Duration(now).TotalMilliseconds, sample.NativeError)
+                : null;
+            _failures = 0;
+            _id = null;
+            return ended;
+        }
+
+        if (++_failures < failuresBeforeReport) return null;
+        if (_id is null)
+        {
+            _id = Guid.NewGuid().ToString("N")[..12];
+            _started = _lastReport = now;
+            return new("detected", _id, _failures, 0, sample.NativeError);
+        }
+
+        if (Stopwatch.GetElapsedTime(_lastReport, now) < repeatInterval) return null;
+        _lastReport = now;
+        return new("ongoing", _id, _failures, (long)Duration(now).TotalMilliseconds, sample.NativeError);
+    }
 }
 
 /// <summary>
@@ -63,6 +101,8 @@ public static class HangProbe
     private const uint WmNull = 0x0000;
     private const uint SmtoAbortIfHung = 0x0002;
     private const int SystemProcessInformation = 5;
+    private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+    private const int MaxSnapshotBytes = 1 << 27;
 
     /// <summary>NtQuerySystemInformation 进程块内线程数组的起始偏移（x64）。</summary>
     private const int ThreadArrayOffset = 256;
@@ -100,8 +140,12 @@ public static class HangProbe
         WindowGone,
     }
 
-    /// <summary>对句柄做一次探测。</summary>
-    public static ProbeResult Probe(IntPtr hwnd, int timeoutMs)
+    internal readonly record struct ProbeObservation(ProbeResult Result, int NativeError);
+    internal readonly record struct ThreadCapture(List<ThreadSnapshot>? Threads, string? Failure = null,
+        int? Code = null, int? Count = null);
+
+    /// <summary>按响应和窗口存在性判定，原始 Win32 错误供诊断对照。</summary>
+    internal static ProbeObservation Probe(IntPtr hwnd, int timeoutMs)
     {
         IntPtr result;
         var rc = SendMessageTimeout(
@@ -109,93 +153,85 @@ public static class HangProbe
 
         if (rc != 0)
         {
-            return ProbeResult.Alive;
+            return new(ProbeResult.Alive, 0);
         }
 
-        return IsWindow(hwnd) ? ProbeResult.Hung : ProbeResult.WindowGone;
+        var nativeError = Marshal.GetLastPInvokeError();
+        return new(IsWindow(hwnd) ? ProbeResult.Hung : ProbeResult.WindowGone, nativeError);
     }
 
     /// <summary>
-    /// 抓取指定进程的全部线程状态。失败返回 null（调用方自己决定怎么记）。
+    /// 抓取指定进程的线程状态，返回可区分的查询、格式和进程查找结果。
     /// </summary>
-    public static List<ThreadSnapshot>? CaptureThreads(int pid)
+    internal static ThreadCapture CaptureThreads(int pid)
     {
+        if (IntPtr.Size != 8) return new(null, "unsupported-layout", IntPtr.Size);
         var buffer = IntPtr.Zero;
         try
         {
             var length = 1 << 22;
-            int status;
             while (true)
             {
                 buffer = Marshal.AllocHGlobal(length);
-                status = NtQuerySystemInformation(SystemProcessInformation, buffer, length, out _);
-                if (status == unchecked((int)0xC0000004)) // STATUS_INFO_LENGTH_MISMATCH
-                {
-                    Marshal.FreeHGlobal(buffer);
-                    buffer = IntPtr.Zero;
-                    length = Math.Min(length * 2, 1 << 27);
-                    if (length >= (1 << 27))
-                    {
-                        return null;
-                    }
+                var status = NtQuerySystemInformation(SystemProcessInformation, buffer, length, out var used);
+                if (status == 0)
+                    return used <= length ? ReadThreadSnapshot(buffer, used, pid) : new(null, "invalid-length", used);
+                if (status != StatusInfoLengthMismatch) return new(null, "query", status);
+                if (length == MaxSnapshotBytes || used > MaxSnapshotBytes)
+                    return new(null, "buffer-limit", status, Math.Max(length, used));
 
-                    continue;
-                }
-
-                break;
+                Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
+                length = Math.Min(MaxSnapshotBytes, Math.Max(length * 2, used));
             }
-
-            if (status != 0)
-            {
-                return null;
-            }
-
-            var cursor = buffer.ToInt64();
-            while (true)
-            {
-                var next = Marshal.ReadInt32((IntPtr)cursor, 0);
-                var threadCount = Marshal.ReadInt32((IntPtr)cursor, 4);
-                var processId = Marshal.ReadIntPtr((IntPtr)cursor, 80).ToInt64();
-
-                if (processId == pid)
-                {
-                    var list = new List<ThreadSnapshot>(threadCount);
-                    var threadsBase = cursor + ThreadArrayOffset;
-
-                    for (var i = 0; i < threadCount; i++)
-                    {
-                        var entry = threadsBase + (long)i * ThreadEntrySize;
-                        list.Add(new ThreadSnapshot
-                        {
-                            KernelMs = Marshal.ReadInt64((IntPtr)entry, 0) / 10000,
-                            UserMs = Marshal.ReadInt64((IntPtr)entry, 8) / 10000,
-                            Tid = (uint)Marshal.ReadInt32((IntPtr)entry, 48),
-                            ContextSwitches = (uint)Marshal.ReadInt32((IntPtr)entry, 64),
-                            State = (uint)Marshal.ReadInt32((IntPtr)entry, 68),
-                            WaitReason = (uint)Marshal.ReadInt32((IntPtr)entry, 72),
-                        });
-                    }
-
-                    return list;
-                }
-
-                if (next == 0)
-                {
-                    break;
-                }
-
-                cursor += next;
-            }
-
-            return null;
         }
         finally
         {
-            if (buffer != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    internal static ThreadCapture ReadThreadSnapshot(IntPtr buffer, int length, int pid)
+    {
+        if (buffer == IntPtr.Zero || length < ThreadArrayOffset) return new(null, "invalid-length", length);
+
+        var offset = 0;
+        while (length - offset >= ThreadArrayOffset)
+        {
+            var cursor = IntPtr.Add(buffer, offset);
+            var remaining = length - offset;
+            var next = Marshal.ReadInt32(cursor, 0);
+            if (next != 0 && (next < ThreadArrayOffset || next > remaining - ThreadArrayOffset))
+                return new(null, "invalid-entry-offset", next, offset);
+
+            if (Marshal.ReadIntPtr(cursor, 80).ToInt64() == pid)
+            {
+                var threadCount = Marshal.ReadInt32(cursor, 4);
+                var blockLength = next == 0 ? remaining : next;
+                if (threadCount < 0 || threadCount > (blockLength - ThreadArrayOffset) / ThreadEntrySize)
+                    return new(null, "invalid-thread-count", threadCount, blockLength);
+
+                var list = new List<ThreadSnapshot>(threadCount);
+                for (var i = 0; i < threadCount; i++)
+                {
+                    var entry = IntPtr.Add(cursor, ThreadArrayOffset + i * ThreadEntrySize);
+                    list.Add(new ThreadSnapshot
+                    {
+                        KernelMs = Marshal.ReadInt64(entry, 0) / 10000,
+                        UserMs = Marshal.ReadInt64(entry, 8) / 10000,
+                        Tid = (uint)Marshal.ReadInt32(entry, 48),
+                        ContextSwitches = (uint)Marshal.ReadInt32(entry, 64),
+                        State = (uint)Marshal.ReadInt32(entry, 68),
+                        WaitReason = (uint)Marshal.ReadInt32(entry, 72),
+                    });
+                }
+                return new(list);
+            }
+
+            if (next == 0) return new(null, "process-not-found");
+            offset += next;
+        }
+        return new(null, "invalid-length", length);
     }
 
     /// <summary>把线程快照格式化成可读文本（按 ctxSw 降序，最活跃的排前面）。</summary>

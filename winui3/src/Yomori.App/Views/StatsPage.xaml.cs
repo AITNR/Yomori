@@ -178,6 +178,7 @@ public sealed partial class StatsPage : Page
                 }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("stats-page.open-error-screenshot", ex, item.Run?.ArchiveCorrelation);
                     VM.AppendLog($"无法打开错误截图：{ex.Message}");
                     screenshot = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
                 }
@@ -294,6 +295,7 @@ public sealed partial class StatsPage : Page
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("stats-page.format-screenshot-log", ex, item.Run?.ArchiveCorrelation);
                     VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
                     projectedLog = findingText;
                 }

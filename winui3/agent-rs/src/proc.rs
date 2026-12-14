@@ -5,7 +5,7 @@
 //   ④ 剩下的从叶子往根自己 TerminateProcess → ⑤ 复查② 才给结论。
 // 后代一律按 PID 登记，不按名字（按名字会误伤 conhost）。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -23,8 +23,13 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const SEE_MASK_NOCLOSEPROCESS: u32 = 0x00000040;
 const SW_SHOWNORMAL: i32 = 1;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+const WAIT_FAILED: u32 = u32::MAX;
+const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_CANCELLED: i32 = 1223;
 const ERROR_ELEVATION_REQUIRED: i32 = 740;
+const TASKKILL_WAIT_MS: u32 = 10_000;
+const TASKKILL_STOP_WAIT_MS: u32 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
@@ -47,6 +52,19 @@ impl SnapshotEntry {
 pub struct TerminateResult {
     pub ok: bool,
     pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct ProcessFailure {
+    pub event: &'static str,
+    pub pid: u32,
+    pub code: i32,
+}
+
+impl ProcessFailure {
+    fn last(event: &'static str, pid: u32) -> Self {
+        Self { event, pid, code: std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) }
+    }
 }
 
 #[derive(Debug)]
@@ -125,22 +143,33 @@ pub fn file_time_now() -> u64 {
 }
 
 /// Keep the identity of a process from the snapshot alive, including its PID after exit.
-pub fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64) -> Option<OwnedHandle> {
-    let owned = open_timed_process(item.pid, session, launch_time, observed_at, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    matches_image(owned.as_raw_handle() as isize, &item.name)?.then_some(owned)
+pub(crate) fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, observed_at: u64,
+    report: &mut impl FnMut(ProcessFailure)) -> Option<OwnedHandle> {
+    let owned = open_timed_process(item.pid, session, launch_time, observed_at, PROCESS_QUERY_LIMITED_INFORMATION, report)?;
+    let image = process_image(owned.as_raw_handle() as isize).or_else(|| {
+        report(ProcessFailure::last("agent_proc_query_image", item.pid));
+        None
+    })?;
+    image_name_matches(&image, &item.name).then_some(owned)
 }
 
-fn open_timed_process(pid: u32, session: u32, launch_time: u64, observed_at: u64, access: u32)
+fn open_timed_process(pid: u32, session: u32, launch_time: u64, observed_at: u64, access: u32,
+    report: &mut impl FnMut(ProcessFailure))
     -> Option<OwnedHandle> {
-    if crate::wts::process_session_id(pid) != Some(session) { return None; }
+    if !same_session(pid, session, report).ok()? { return None; }
     unsafe {
         let handle = OpenProcess(access, 0, pid);
-        if handle == 0 { return None; }
+        if handle == 0 {
+            report(ProcessFailure::last("agent_proc_open_candidate", pid));
+            return None;
+        }
         let owned = OwnedHandle::from_raw_handle(handle as _);
         let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
-        if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 ||
-            !(launch_time..=observed_at).contains(&created) ||
-            crate::wts::process_session_id(pid) != Some(session) {
+        if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+            report(ProcessFailure::last("agent_proc_query_times", pid));
+            return None;
+        }
+        if !(launch_time..=observed_at).contains(&created) || !same_session(pid, session, report).ok()? {
             return None;
         }
         Some(owned)
@@ -154,63 +183,89 @@ fn process_image(handle: isize) -> Option<String> {
     Some(String::from_utf16_lossy(&path[..size as usize]))
 }
 
-fn matches_image(handle: isize, expected: &str) -> Option<bool> {
-    let image = process_image(handle)?;
-    let name = Path::new(&image).file_name().and_then(OsStr::to_str)?;
-    Some(name.to_lowercase() == expected.to_lowercase())
+fn image_name_matches(image: &str, expected: &str) -> bool {
+    Path::new(image).file_name().and_then(OsStr::to_str)
+        .is_some_and(|name| name.to_lowercase() == expected.to_lowercase())
 }
 
-pub fn find_started_child(parent_pid: u32, image_path: &Path, launch_time: u64, session: u32) -> Option<ProcessOwner> {
-    let image_path = std::path::absolute(image_path).ok()?;
+pub(crate) fn find_started_child(parent_pid: u32, image_path: &Path, launch_time: u64, session: u32,
+    snapshot: &[SnapshotEntry], report: &mut impl FnMut(ProcessFailure)) -> Option<ProcessOwner> {
+    let image_path = std::path::absolute(image_path).map_err(|error| {
+        report(ProcessFailure { event: "agent_proc_child_path", pid: parent_pid, code: error.raw_os_error().unwrap_or(-1) });
+    }).ok()?;
     let name = image_path.file_name()?.to_str()?;
     let expected = image_path.to_str()?.to_lowercase();
-    let snapshot = snapshot_processes();
     let observed_at = file_time_now();
     snapshot.iter().filter(|item| item.parent_pid == parent_pid && item.name.eq_ignore_ascii_case(name))
         .find_map(|item| open_started_process(item.pid, session, launch_time, observed_at,
-            |image| image.to_lowercase() == expected))
+            |image| image.to_lowercase() == expected, report))
 }
 
-pub fn open_started_process(pid: u32, session: u32, launch_time: u64, observed_at: u64,
-    matches_image: impl FnOnce(&str) -> bool) -> Option<ProcessOwner> {
+pub(crate) fn open_started_process(pid: u32, session: u32, launch_time: u64, observed_at: u64,
+    matches_image: impl FnOnce(&str) -> bool, report: &mut impl FnMut(ProcessFailure)) -> Option<ProcessOwner> {
+    let mut report_live = |failure: ProcessFailure| {
+        // The candidate can exit between enumeration and OpenProcess or the session check.
+        if failure.code != 87 || !matches!(failure.event, "agent_proc_open_candidate" | "agent_proc_target_session") {
+            report(failure);
+        }
+    };
     let handle = open_timed_process(pid, session, launch_time, observed_at,
-        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)?;
-    let image = process_image(handle.as_raw_handle() as isize)?;
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, &mut report_live)?;
+    let image = process_image(handle.as_raw_handle() as isize).or_else(|| {
+        report(ProcessFailure::last("agent_proc_query_image", pid));
+        None
+    })?;
     matches_image(&image).then_some(ProcessOwner::Opened { pid, handle })
 }
 
 pub fn snapshot_processes() -> Vec<SnapshotEntry> {
+    snapshot_processes_with(0, &mut |_| {}).0
+}
+
+pub(crate) fn snapshot_processes_with(pid: u32, report: &mut impl FnMut(ProcessFailure)) -> (Vec<SnapshotEntry>, bool) {
     let mut result = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == 0 || snapshot == INVALID_HANDLE { return result; }
+        if snapshot == 0 || snapshot == INVALID_HANDLE {
+            report(ProcessFailure::last("agent_proc_snapshot_create", pid));
+            return (result, false);
+        }
 
         let mut entry = ProcessEntry32W {
             dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
             ..Default::default()
         };
-        if Process32FirstW(snapshot, &mut entry) == 0 {
-            CloseHandle(snapshot);
-            return result;
-        }
-
-        loop {
-            if entry.th32_process_id > 0 {
-                result.push(SnapshotEntry {
-                    pid: entry.th32_process_id,
-                    parent_pid: entry.th32_parent_process_id,
-                    name: utf16_name(&entry.sz_exe_file),
-                });
+        let complete = if Process32FirstW(snapshot, &mut entry) == 0 {
+            snapshot_end(ProcessFailure::last("agent_proc_snapshot_first", pid), report)
+        } else {
+            loop {
+                if entry.th32_process_id > 0 {
+                    result.push(SnapshotEntry {
+                        pid: entry.th32_process_id,
+                        parent_pid: entry.th32_parent_process_id,
+                        name: utf16_name(&entry.sz_exe_file),
+                    });
+                }
+                entry = ProcessEntry32W {
+                    dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                    ..Default::default()
+                };
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break snapshot_end(ProcessFailure::last("agent_proc_snapshot_next", pid), report);
+                }
             }
-            entry = ProcessEntry32W {
-                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
-                ..Default::default()
-            };
-            if Process32NextW(snapshot, &mut entry) == 0 { break; }
+        };
+        if CloseHandle(snapshot) == 0 {
+            report(ProcessFailure::last("agent_proc_snapshot_close", pid));
         }
-        CloseHandle(snapshot);
+        (result, complete)
     }
-    result
+}
+
+fn snapshot_end(failure: ProcessFailure, report: &mut impl FnMut(ProcessFailure)) -> bool {
+    if failure.code == ERROR_NO_MORE_FILES { return true; }
+    report(failure);
+    false
 }
 
 fn utf16_name(buffer: &[u16; 260]) -> String {
@@ -287,99 +342,198 @@ pub fn is_same_process_alive(pid: u32, image_name: Option<&str>) -> bool {
 // ---------------- 终止 ----------------
 
 /// End only the matching process in this session, leaving its children alone.
-pub fn terminate_game(item: &SnapshotEntry, session: u32) -> Result<bool, String> {
-    if item.pid == std::process::id() || crate::wts::process_session_id(item.pid) != Some(session) {
+pub(crate) fn terminate_game(item: &SnapshotEntry, session: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<bool, String> {
+    if item.pid == std::process::id() || !same_session(item.pid, session, report)? {
         return Ok(false);
     }
 
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, item.pid);
         if handle == 0 {
-            let error = std::io::Error::last_os_error();
-            if !is_same_process_alive(item.pid, Some(&item.name)) { return Ok(false); }
-            return Err(error.to_string());
+            let failure = ProcessFailure::last("agent_proc_open_terminate", item.pid);
+            report(failure);
+            let (snapshot, complete) = snapshot_processes_with(item.pid, report);
+            if complete && alive_targets(std::slice::from_ref(item), &snapshot).is_empty() { return Ok(false); }
+            return Err(format!("OpenProcess 失败（Win32 {}）", failure.code));
         }
 
         let result = (|| {
-            let matches = matches_image(handle, &item.name)
-                .ok_or_else(|| std::io::Error::last_os_error().to_string())?;
-            if !matches ||
-                crate::wts::process_session_id(item.pid) != Some(session) {
+            let image = process_image(handle).ok_or_else(|| {
+                let failure = ProcessFailure::last("agent_proc_query_image", item.pid);
+                report(failure);
+                format!("QueryFullProcessImageNameW 失败（Win32 {}）", failure.code)
+            })?;
+            if !image_name_matches(&image, &item.name) || !same_session(item.pid, session, report)? {
                 return Ok(false);
             }
-            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 { return Ok(false); }
-            if TerminateProcess(handle, 1) == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+            match WaitForSingleObject(handle, 0) {
+                WAIT_OBJECT_0 => return Ok(false),
+                WAIT_TIMEOUT => {},
+                WAIT_FAILED => {
+                    let failure = ProcessFailure::last("agent_proc_wait_terminate", item.pid);
+                    report(failure);
+                    return Err(format!("查询进程退出状态失败（Win32 {}）", failure.code));
+                }
+                wait => {
+                    report(ProcessFailure { event: "agent_proc_wait_result", pid: item.pid, code: wait as i32 });
+                    return Err(format!("查询进程退出状态返回 {wait}"));
+                }
             }
-            if WaitForSingleObject(handle, 2000) != WAIT_OBJECT_0 {
-                return Err("已请求结束，尚未确认退出".to_string());
-            }
+            terminate_and_wait(handle, item.pid, report)?;
             Ok(true)
         })();
-        CloseHandle(handle);
+        if CloseHandle(handle) == 0 { report(ProcessFailure::last("agent_proc_close_terminate", item.pid)); }
         result
     }
 }
 
-fn alive_targets(targets: &[SnapshotEntry]) -> Vec<SnapshotEntry> {
-    targets.iter()
-        .filter(|item| is_same_process_alive(item.pid, Some(&item.name)))
+fn same_session(pid: u32, expected: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<bool, String> {
+    crate::wts::query_process_session_id(pid).map(|session| session == expected).map_err(|code| {
+        report(ProcessFailure { event: "agent_proc_target_session", pid, code: code as i32 });
+        format!("ProcessIdToSessionId 失败（Win32 {code}）")
+    })
+}
+
+fn alive_targets(targets: &[SnapshotEntry], snapshot: &[SnapshotEntry]) -> Vec<SnapshotEntry> {
+    let by_pid: HashMap<_, _> = snapshot.iter().map(|item| (item.pid, item)).collect();
+    targets.iter().filter(|item| by_pid.get(&item.pid).is_some_and(|found| {
+        let name = bare_image_name(&item.name);
+        name.is_empty() || bare_image_name(&found.name).eq_ignore_ascii_case(&name)
+    }))
         .cloned()
         .collect()
 }
 
-fn kill_by_pid(pid: u32) -> Result<(), String> {
+fn kill_by_pid(pid: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<(), String> {
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
         if handle == 0 || handle == INVALID_HANDLE {
-            if !is_same_process_alive(pid, None) { return Ok(()); }
-            return Err(format!("OpenProcess 失败，无法结束 PID {pid}"));
+            let failure = ProcessFailure::last("agent_proc_open_terminate", pid);
+            report(failure);
+            return Err(format!("OpenProcess 失败（Win32 {}）", failure.code));
         }
-        let ok = TerminateProcess(handle, 1);
-        WaitForSingleObject(handle, 2000);
-        CloseHandle(handle);
-        if ok == 0 { Err(format!("TerminateProcess 失败：{}", std::io::Error::last_os_error())) } else { Ok(()) }
+        let result = terminate_and_wait(handle, pid, report);
+        if CloseHandle(handle) == 0 { report(ProcessFailure::last("agent_proc_close_terminate", pid)); }
+        result
     }
 }
 
-fn taskkill_pids(pids: &[u32]) -> Result<(), String> {
-    if pids.is_empty() { return Ok(()); }
-    let mut command = Command::new("taskkill");
-    for pid in pids {
-        command.arg("/PID").arg(pid.to_string());
+fn terminate_and_wait(handle: isize, pid: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<(), String> {
+    unsafe {
+        if TerminateProcess(handle, 1) == 0 {
+            let failure = ProcessFailure::last("agent_proc_terminate", pid);
+            report(failure);
+            return Err(format!("TerminateProcess 失败（Win32 {}）", failure.code));
+        }
+        let wait = WaitForSingleObject(handle, 2000);
+        if wait == WAIT_OBJECT_0 { return Ok(()); }
+        let failure = if wait == WAIT_FAILED {
+            ProcessFailure::last("agent_proc_wait_terminate", pid)
+        } else {
+            ProcessFailure { event: "agent_proc_wait_result", pid, code: wait as i32 }
+        };
+        report(failure);
+        Err(if wait == WAIT_TIMEOUT { "等待进程退出超时".to_string() }
+            else { format!("等待进程退出失败（{}）", failure.code) })
     }
-    command.arg("/T").arg("/F")
+}
+
+fn taskkill_pid(pid: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<(), String> {
+    let mut command = Command::new("taskkill");
+    command.arg("/PID").arg(pid.to_string()).arg("/T").arg("/F")
         .stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    match command.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("taskkill 退出码 {:?}", status.code())),
-        Err(error) => Err(error.to_string()),
+    let mut child = command.spawn().map_err(|error| {
+        report(ProcessFailure { event: "agent_proc_taskkill_spawn", pid, code: error.raw_os_error().unwrap_or(-1) });
+        error.to_string()
+    })?;
+    wait_for_taskkill(&mut child, pid, TASKKILL_WAIT_MS, report)
+}
+
+fn wait_for_taskkill(child: &mut Child, pid: u32, wait_ms: u32, report: &mut impl FnMut(ProcessFailure)) -> Result<(), String> {
+    let handle = child.as_raw_handle() as isize;
+    let wait = unsafe { WaitForSingleObject(handle, wait_ms) };
+    let (failure, message) = match wait {
+        WAIT_OBJECT_0 => {
+            return match read_exit_code(handle) {
+                Ok(0) => Ok(()),
+                Ok(code) => {
+                    report(ProcessFailure { event: "agent_proc_taskkill_exit", pid, code });
+                    Err(format!("taskkill 退出码 {code}"))
+                }
+                Err(error) => {
+                    report(ProcessFailure { event: "agent_proc_taskkill_read_exit", pid, code: error.raw_os_error().unwrap_or(-1) });
+                    Err(format!("无法读取 taskkill 退出码：{error}"))
+                }
+            };
+        }
+        WAIT_TIMEOUT => (
+            ProcessFailure { event: "agent_proc_taskkill_timeout", pid, code: wait_ms as i32 },
+            format!("等待 taskkill 超时（{wait_ms} ms）"),
+        ),
+        WAIT_FAILED => {
+            let failure = ProcessFailure::last("agent_proc_taskkill_wait", pid);
+            (failure, format!("等待 taskkill 失败（Win32 {}）", failure.code))
+        }
+        result => (
+            ProcessFailure { event: "agent_proc_taskkill_wait_result", pid, code: result as i32 },
+            format!("等待 taskkill 返回异常状态（{result}）"),
+        ),
+    };
+    report(failure);
+    let helper_pid = child.id() as i32;
+    report(ProcessFailure { event: "agent_proc_taskkill_helper", pid, code: helper_pid });
+    if let Err(error) = child.kill() {
+        report(ProcessFailure { event: "agent_proc_taskkill_stop_failed", pid, code: error.raw_os_error().unwrap_or(-1) });
     }
+    let stop_wait = unsafe { WaitForSingleObject(handle, TASKKILL_STOP_WAIT_MS) };
+    let stop_result = match stop_wait {
+        WAIT_OBJECT_0 => ProcessFailure { event: "agent_proc_taskkill_stopped", pid, code: helper_pid },
+        WAIT_TIMEOUT => ProcessFailure { event: "agent_proc_taskkill_stop_timeout", pid, code: TASKKILL_STOP_WAIT_MS as i32 },
+        WAIT_FAILED => ProcessFailure::last("agent_proc_taskkill_stop_wait", pid),
+        result => ProcessFailure { event: "agent_proc_taskkill_stop_wait_result", pid, code: result as i32 },
+    };
+    report(stop_result);
+    let cleanup = if stop_wait == WAIT_OBJECT_0 { "已确认辅助进程退出" } else { "无法确认辅助进程退出" };
+    Err(format!("{message}，{cleanup}"))
 }
 
 /// 五步终止整棵树。结论只来自复查，不来自 taskkill 退出码。
 pub fn terminate_process_tree(pid: u32) -> TerminateResult {
+    terminate_process_tree_with(pid, &mut |_| {})
+}
+
+pub(crate) fn terminate_process_tree_with(pid: u32, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
+    terminate_tree_from_snapshots(pid, report, snapshot_processes_with, taskkill_pid)
+}
+
+fn terminate_tree_from_snapshots<R: FnMut(ProcessFailure)>(pid: u32, report: &mut R,
+    mut snapshot_for_pid: impl FnMut(u32, &mut R) -> (Vec<SnapshotEntry>, bool),
+    run_taskkill: impl FnOnce(u32, &mut R) -> Result<(), String>) -> TerminateResult {
     if pid == 0 {
+        report(ProcessFailure { event: "agent_proc_tree_invalid_pid", pid, code: 0 });
         return TerminateResult { ok: false, detail: "PID 无效".to_string() };
     }
 
     // ① 动手前拍快照，父子关系一动手就变
-    let snapshot = snapshot_processes();
+    let (snapshot, complete) = snapshot_for_pid(pid, report);
     let mut targets = descendants_of(pid, &snapshot);
     if let Some(root) = snapshot.iter().find(|item| item.pid == pid) {
         targets.insert(0, root.clone());
     }
     if targets.is_empty() {
+        if !complete { return unverified_cleanup(pid, 0, report); }
         return TerminateResult { ok: true, detail: "进程已不存在".to_string() };
     }
 
     // ② taskkill 便宜，先让它试
-    let via_taskkill = taskkill_pids(&[pid]);
+    let via_taskkill = run_taskkill(pid, report);
 
     // ③ 复查①：不看退出码，看进程还在不在
-    let remaining = alive_targets(&targets);
-    if remaining.is_empty() {
+    let (first_check, first_complete) = snapshot_for_pid(pid, report);
+    let remaining = alive_targets(&targets, &first_check);
+    if remaining.is_empty() && first_complete {
+        if !complete { return unverified_cleanup(pid, targets.len(), report); }
         let how = match via_taskkill {
             Ok(_) => "taskkill 已结束整树".to_string(),
             Err(ref error) => format!("taskkill 报错但复查确认已无残留：{error}"),
@@ -390,24 +544,32 @@ pub fn terminate_process_tree(pid: u32) -> TerminateResult {
     // ④ 从叶子往根：BFS 倒序就是最深优先，先断会自己重启的子进程
     let mut failures = Vec::new();
     for item in remaining.iter().rev() {
-        if let Err(error) = kill_by_pid(item.pid) {
+        if let Err(error) = kill_by_pid(item.pid, report) {
             failures.push(format!("{}：{error}", item.display()));
         }
     }
 
     // ⑤ 复查②：200ms 后再查一遍，结论必须是查出来的
     std::thread::sleep(Duration::from_millis(200));
-    let still = alive_targets(&targets);
+    let (second_check, second_complete) = snapshot_for_pid(pid, report);
+    let still = alive_targets(&targets, &second_check);
     if still.is_empty() {
+        if !complete || !second_complete { return unverified_cleanup(pid, targets.len(), report); }
         return TerminateResult { ok: true, detail: describe_killed(&targets, "逐层结束，复查无残留") };
     }
 
+    report(ProcessFailure { event: "agent_proc_tree_residual", pid, code: still.len() as i32 });
     let names: Vec<String> = still.iter().map(|item| item.display()).collect();
     let prefix = if failures.is_empty() { String::new() } else { format!("{}；", failures.join("；")) };
     TerminateResult {
         ok: false,
-        detail: format!("{prefix}整树 {} 个进程中仍有 {} 个在运行：{}", targets.len(), still.len(), names.join("、")),
+        detail: format!("{prefix}已识别的 {} 个目标中仍有 {} 个在运行：{}", targets.len(), still.len(), names.join("、")),
     }
+}
+
+fn unverified_cleanup(pid: u32, targets: usize, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
+    report(ProcessFailure { event: "agent_proc_tree_unverified", pid, code: targets as i32 });
+    TerminateResult { ok: false, detail: "进程快照不完整，无法确认整棵进程树已结束。".to_string() }
 }
 
 fn describe_killed(targets: &[SnapshotEntry], how: &str) -> String {
@@ -454,7 +616,8 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub fn start_elevated(file: &str, arguments: &str, working_directory: &str) -> Result<ProcessOwner, StartError> {
+pub(crate) fn start_elevated(file: &str, arguments: &str, working_directory: &str,
+    report: &mut impl FnMut(&'static str, i32)) -> Result<ProcessOwner, StartError> {
     let verb = wide("runas");
     let file_wide = wide(file);
     let args_wide = wide(arguments);
@@ -479,19 +642,34 @@ pub fn start_elevated(file: &str, arguments: &str, working_directory: &str) -> R
 
     unsafe {
         if ShellExecuteExW(&mut info) == 0 {
-            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
             return Err(if code == ERROR_CANCELLED {
+                report("script_start_uac_cancelled", code);
                 StartError::Cancelled
             } else {
+                report("script_start_runas_failed", code);
                 StartError::Failed(format!("ShellExecuteEx(runas) 失败：Win32 错误 {code}"))
             });
         }
-        let pid = GetProcessId(info.h_process);
-        if pid == 0 {
-            CloseHandle(info.h_process);
+        if info.h_process == 0 {
+            report("script_start_runas_no_handle", 0);
             return Err(StartError::Failed("提权启动后拿不到 PID".to_string()));
         }
-        Ok(ProcessOwner::Opened { pid, handle: OwnedHandle::from_raw_handle(info.h_process as _) })
+        let pid = GetProcessId(info.h_process);
+        if pid == 0 {
+            let query_failure = ProcessFailure::last("script_start_pid_failed", 0);
+            let cleanup_failure = if CloseHandle(info.h_process) == 0 {
+                Some(ProcessFailure::last("script_start_handle_close_failed", 0))
+            } else { None };
+            report(query_failure.event, query_failure.code);
+            if let Some(failure) = cleanup_failure {
+                report(failure.event, failure.code);
+            }
+            return Err(StartError::Failed("提权启动后拿不到 PID".to_string()));
+        }
+        let owner = ProcessOwner::Opened { pid, handle: OwnedHandle::from_raw_handle(info.h_process as _) };
+        report("script_start_elevated", pid as i32);
+        Ok(owner)
     }
 }
 
@@ -500,15 +678,14 @@ pub enum ProcessOwner {
     Opened { pid: u32, handle: OwnedHandle },
 }
 
-impl ProcessOwner {
-    pub fn has_exited(&self) -> bool {
-        let handle = match self {
-            ProcessOwner::Child(child) => child.as_raw_handle() as isize,
-            ProcessOwner::Opened { handle, .. } => handle.as_raw_handle() as isize,
-        };
-        unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProcessStatus {
+    Running,
+    Exited(Option<i32>),
+    Unknown,
+}
 
+impl ProcessOwner {
     pub fn pid(&self) -> u32 {
         match self {
             ProcessOwner::Child(child) => child.id(),
@@ -516,20 +693,24 @@ impl ProcessOwner {
         }
     }
 
-    /// None = 还在跑；Some(code) = 已退出。
+    /// 返回已确认退出结果。诊断调用方通过 observe 获取查询失败详情。
     pub fn poll(&mut self) -> Option<i32> {
+        match self.observe().0 {
+            ProcessStatus::Exited(code) => Some(code.unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self) -> (ProcessStatus, Option<ProcessFailure>) {
         match self {
             ProcessOwner::Child(child) => match child.try_wait() {
-                Ok(Some(status)) => status.code().or(Some(-1)),
-                Ok(None) => None,
-                Err(_) => Some(-1),
+                Ok(Some(status)) => (ProcessStatus::Exited(status.code()), None),
+                Ok(None) => (ProcessStatus::Running, None),
+                Err(error) => (ProcessStatus::Unknown, Some(ProcessFailure {
+                    event: "agent_proc_child_poll_failed", pid: child.id(), code: error.raw_os_error().unwrap_or(-1),
+                })),
             },
-            ProcessOwner::Opened { handle, .. } => unsafe {
-                let handle = handle.as_raw_handle() as isize;
-                if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 { return None; }
-                let mut code = 0u32;
-                if GetExitCodeProcess(handle, &mut code) == 0 { Some(-1) } else { Some(code as i32) }
-            },
+            ProcessOwner::Opened { handle, pid } => observe_process_handle(handle.as_raw_handle() as isize, *pid),
         }
     }
 
@@ -545,10 +726,42 @@ impl ProcessOwner {
     pub fn terminate_tree(&self) -> TerminateResult {
         terminate_process_tree(self.pid())
     }
+
+    pub(crate) fn terminate_tree_with(&self, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
+        terminate_process_tree_with(self.pid(), report)
+    }
+}
+
+fn read_exit_code(handle: isize) -> std::io::Result<i32> {
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(code as i32)
+    }
+}
+
+fn observe_process_handle(handle: isize, pid: u32) -> (ProcessStatus, Option<ProcessFailure>) {
+    unsafe {
+        match WaitForSingleObject(handle, 0) {
+            WAIT_OBJECT_0 => match read_exit_code(handle) {
+                Ok(code) => (ProcessStatus::Exited(Some(code)), None),
+                Err(error) => (ProcessStatus::Exited(None), Some(ProcessFailure {
+                    event: "agent_proc_read_exit_code_failed", pid, code: error.raw_os_error().unwrap_or(-1),
+                })),
+            },
+            WAIT_TIMEOUT => (ProcessStatus::Running, None),
+            WAIT_FAILED => (ProcessStatus::Unknown, Some(ProcessFailure::last("agent_proc_wait_status_failed", pid))),
+            result => (ProcessStatus::Unknown, Some(ProcessFailure {
+                event: "agent_proc_wait_status_result", pid, code: result as i32,
+            })),
+        }
+    }
 }
 
 /// 启动子进程。740（requireAdministrator）自动走 runas；用户取消要能看出来。
-pub fn start_process(file: &str, arguments: &str, working_directory: &str) -> Result<ProcessOwner, StartError> {
+pub(crate) fn start_process(file: &str, arguments: &str, working_directory: &str,
+    report: &mut impl FnMut(&'static str, i32)) -> Result<ProcessOwner, StartError> {
     let mut command = Command::new(file);
     if file.eq_ignore_ascii_case("cmd.exe") && arguments.starts_with("/d /s /c ") {
         // cmd.exe parses the /c payload itself, so keep the outer quotes intact.
@@ -562,9 +775,14 @@ pub fn start_process(file: &str, arguments: &str, working_directory: &str) -> Re
 
     match command.spawn() {
         Ok(child) => Ok(ProcessOwner::Child(child)),
-        Err(error) if is_elevation_required(&error) =>
-            start_elevated(file, arguments, working_directory),
-        Err(error) => Err(StartError::Failed(format!("启动 {file} 失败：{error}"))),
+        Err(error) if is_elevation_required(&error) => {
+            report("script_start_requires_elevation", ERROR_ELEVATION_REQUIRED);
+            start_elevated(file, arguments, working_directory, report)
+        }
+        Err(error) => {
+            report("script_start_spawn_failed", error.raw_os_error().unwrap_or(-1));
+            Err(StartError::Failed(format!("启动 {file} 失败：{error}")))
+        }
     }
 }
 
@@ -593,6 +811,72 @@ fn split_arguments(arguments: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_initial_snapshot_cannot_prove_process_tree_absent() {
+        let pid = 42;
+        let mut failures = Vec::new();
+        let result = terminate_tree_from_snapshots(pid, &mut |failure| failures.push(failure), |target, report| {
+            assert_eq!(target, pid);
+            assert!(!snapshot_end(ProcessFailure { event: "agent_proc_snapshot_first", pid, code: 5 }, report));
+            (Vec::new(), false)
+        }, |_, _| panic!("an empty initial snapshot has no target"));
+        assert!(!result.ok, "{}", result.detail);
+        assert_eq!(failures, [
+            ProcessFailure { event: "agent_proc_snapshot_first", pid, code: 5 },
+            ProcessFailure { event: "agent_proc_tree_unverified", pid, code: 0 },
+        ]);
+    }
+
+    #[test]
+    fn exhausted_snapshot_is_a_normal_completion() {
+        let result = terminate_tree_from_snapshots(42, &mut |failure| panic!("unexpected failure: {failure:?}"), |pid, report| {
+            let exhausted = snapshot_end(ProcessFailure { event: "agent_proc_snapshot_first", pid, code: ERROR_NO_MORE_FILES }, report);
+            (Vec::new(), exhausted)
+        }, |_, _| panic!("an empty initial snapshot has no target"));
+        assert!(result.ok, "{}", result.detail);
+    }
+
+    #[test]
+    fn taskkill_timeout_reaps_helper_before_target_recheck() {
+        let pid = 42;
+        let mut child = Command::new("cmd.exe").args(["/d", "/q"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let helper_pid = child.id() as i32;
+        let mut failures = Vec::new();
+        let mut snapshots = 0;
+        let helper_exited = std::cell::Cell::new(false);
+        let result = terminate_tree_from_snapshots(pid, &mut |failure| failures.push(failure), |_, _| {
+            snapshots += 1;
+            if snapshots == 1 {
+                return (vec![SnapshotEntry { pid, parent_pid: 1, name: "fixture.exe".into() }], true);
+            }
+            assert!(helper_exited.get());
+            (Vec::new(), true)
+        }, |target, report| {
+            let result = wait_for_taskkill(&mut child, target, 25, report);
+            helper_exited.set(matches!(child.try_wait(), Ok(Some(_))));
+            result
+        });
+        assert!(result.ok && result.detail.contains("等待 taskkill 超时"));
+        assert_eq!(snapshots, 2);
+        assert_eq!(failures, [
+            ProcessFailure { event: "agent_proc_taskkill_timeout", pid, code: 25 },
+            ProcessFailure { event: "agent_proc_taskkill_helper", pid, code: helper_pid },
+            ProcessFailure { event: "agent_proc_taskkill_stopped", pid, code: helper_pid },
+        ]);
+    }
+
+    #[test]
+    fn taskkill_nonzero_exit_preserves_original_code() {
+        let mut child = Command::new("cmd.exe").args(["/d", "/c", "exit", "17"])
+            .stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let mut failures = Vec::new();
+        let result = wait_for_taskkill(&mut child, 42, TASKKILL_WAIT_MS, &mut |failure| failures.push(failure));
+        assert_eq!(result, Err("taskkill 退出码 17".into()));
+        assert_eq!(failures, [ProcessFailure { event: "agent_proc_taskkill_exit", pid: 42, code: 17 }]);
+    }
 
     #[test]
     fn ffi_structs_match_windows_x64() {
@@ -673,10 +957,46 @@ mod tests {
     }
 
     #[test]
+    fn process_observation_preserves_exit_signal_and_native_errors() {
+        use std::io::Write;
+
+        let (status, failure) = observe_process_handle(0, 42);
+        assert_eq!(status, ProcessStatus::Unknown);
+        assert_eq!(failure, Some(ProcessFailure { event: "agent_proc_wait_status_failed", pid: 42, code: 6 }));
+
+        let mut child = Command::new("cmd.exe").args(["/d", "/q"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let pid = child.id();
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        assert_ne!(handle, 0);
+        let wait_only = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+        let handle = wait_only.as_raw_handle() as isize;
+        assert_eq!(observe_process_handle(handle, pid), (ProcessStatus::Running, None));
+        child.stdin.take().unwrap().write_all(b"exit 259\r\n").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert_eq!(observe_process_handle(child.as_raw_handle() as isize, pid), (ProcessStatus::Exited(Some(259)), None));
+        assert_eq!(observe_process_handle(handle, pid), (ProcessStatus::Exited(None), Some(ProcessFailure {
+            event: "agent_proc_read_exit_code_failed", pid, code: 5,
+        })));
+    }
+
+    #[test]
     fn elevation_error_is_recognized() {
         let error = std::io::Error::from_raw_os_error(ERROR_ELEVATION_REQUIRED);
         assert!(is_elevation_required(&error));
         assert!(!is_elevation_required(&std::io::Error::from_raw_os_error(2)));
+    }
+
+    #[test]
+    fn spawn_failure_reports_original_code_without_launch_arguments() {
+        let exe = std::env::temp_dir().join(format!("yomori-missing-process-{}.exe", std::process::id()));
+        assert!(!exe.exists());
+        let mut observed = Vec::new();
+        let result = start_process(&exe.to_string_lossy(), "private-test-argument", "", &mut |stage, code|
+            observed.push((stage, code)));
+        assert!(matches!(result, Err(StartError::Failed(_))));
+        assert_eq!(observed, vec![("script_start_spawn_failed", 2)]);
     }
 
     #[test]

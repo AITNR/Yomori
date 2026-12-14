@@ -207,7 +207,7 @@ internal sealed class WorkingSetTrimScheduler : IDisposable
         var result = WorkingSetTrimmer.TryTrim();
         _log(result is { } r
             ? $"[内存] 已请求回收工作集（当前 {r.Before} MiB），提交量不变；实际常驻值见下一行 [memory] 采样。"
-            : "[内存] 工作集回收失败（EmptyWorkingSet 返回失败），不影响运行。");
+            : "[内存] 工作集回收未完成，失败阶段和系统错误码已写入诊断日志。");
     }
 
     public void Dispose()

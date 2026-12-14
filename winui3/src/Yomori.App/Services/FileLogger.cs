@@ -19,39 +19,70 @@ public sealed class FileLogger
     private readonly object _lock = new();
     private readonly object _bindLock = new();
     private readonly Func<string> _todayProvider;
-    private readonly Action<string>? _onRotated;
+    private readonly Func<string, bool>? _bindLog;
+    private readonly Dictionary<string, int> _waitingForBind = new(StringComparer.OrdinalIgnoreCase);
     private string _currentDate;
-    private string _sessionLabel;
-    private string _logPath;
-    private string _boundPath;
+    private SessionFile? _session;
     private int _bindingThreadId;
+
+    private sealed class SessionFile(string label, string path)
+    {
+        internal string Label { get; } = label;
+        internal string Name { get; } = label + ".log";
+        internal string Path { get; } = path;
+        internal bool IsBound { get; set; }
+    }
+
+    private readonly record struct WriteFailure(string Operation, Exception Error);
 
     public FileLogger(string logDir, Action<string>? onRotated = null) : this(logDir, null, onRotated)
     {
     }
 
     internal FileLogger(string logDir, Func<string>? todayProvider, Action<string>? onRotated = null)
+        : this(logDir, todayProvider, onRotated is null ? null : path => { onRotated(path); return true; }, bindInitial: false)
+    {
+    }
+
+    internal FileLogger(string logDir, Func<string, bool> bindLog, Func<string>? todayProvider = null)
+        : this(logDir, todayProvider, bindLog, bindInitial: true)
+    {
+    }
+
+    private FileLogger(string logDir, Func<string>? todayProvider, Func<string, bool>? bindLog, bool bindInitial)
     {
         LogDir = logDir;
         _todayProvider = todayProvider ?? FormatHelper.TodayText;
-        _onRotated = onRotated;
-        Directory.CreateDirectory(LogDir);
+        _bindLog = bindLog;
+        _currentDate = string.Empty;
+        try
+        {
+            RotateIfDateChangedLocked();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("file-logger.initialize", error);
+            return;
+        }
+        if (_session is { } session)
+        {
+            Exception? bindingError = null;
+            session.IsBound = !bindInitial || TryBindLog(session.Path, out bindingError);
+            if (bindingError is not null) FailureLog.Write("file-logger.bind-session", bindingError);
+        }
         PruneOldSessions();
-        _currentDate = _todayProvider();
-        (_sessionLabel, _logPath) = ClaimSessionFile(_currentDate);
-        _boundPath = _logPath;
     }
 
     public string LogDir { get; }
 
     public string LogPath
     {
-        get { lock (_lock) return _logPath; }
+        get { lock (_lock) return _session?.Path ?? string.Empty; }
     }
 
     public string SessionLabel
     {
-        get { lock (_lock) return _sessionLabel; }
+        get { lock (_lock) return _session?.Label ?? string.Empty; }
     }
 
     public string MakeLine(string message) => $"[{FormatHelper.NowTimeText()}] {message}";
@@ -66,88 +97,106 @@ public sealed class FileLogger
 
     public void WriteLine(string line)
     {
+        var failure = WriteLineCore(line, out var rotated, out var bindingError);
+        if (failure is { } failed)
+        {
+            // Retain the raw line before reporting the failure to potentially redirected stderr.
+            FailureLog.WriteEmergencyBusinessLine(line, reportLastResort: false);
+            FailureLog.Write(failed.Operation, failed.Error);
+        }
+        else FailureLog.FlushPending();
+        if (bindingError is not null) FailureLog.Write("file-logger.bind-session", bindingError);
+        if (rotated) PruneOldSessions();
+    }
+
+    private WriteFailure? WriteLineCore(string line, out bool rotated, out Exception? bindingError)
+    {
+        rotated = false;
+        bindingError = null;
+        SessionFile session;
         lock (_lock)
         {
             try
             {
                 Directory.CreateDirectory(LogDir);
-                RotateIfDateChangedLocked();
-                var needsBind = _onRotated is not null
-                    && !string.Equals(_boundPath, _logPath, StringComparison.Ordinal)
-                    && Volatile.Read(ref _bindingThreadId) != Environment.CurrentManagedThreadId;
-                if (!needsBind)
-                {
-                    File.AppendAllText(_logPath, line.TrimEnd() + Environment.NewLine, new UTF8Encoding(false));
-                    return;
-                }
+                rotated = RotateIfDateChangedLocked();
+                session = _session!;
             }
-            catch
+            catch (Exception error)
             {
-                // 日志写入失败不应影响主流程
-                return;
+                return new WriteFailure("file-logger.prepare", error);
             }
+
+            if (_bindLog is null || session.IsBound ||
+                Volatile.Read(ref _bindingThreadId) == Environment.CurrentManagedThreadId)
+                return AppendLineLocked(session.Path, line);
+            _waitingForBind.TryGetValue(session.Name, out var waiting);
+            _waitingForBind[session.Name] = waiting + 1;
         }
 
-        // 跨日轮转慢路径：先在 _lock 外、_bindLock 内完成诊断绑定，再写入新文件的首行，
-        // 消除「新文件已落盘但尚未绑定诊断记录」期间导出或崩溃漏收日志的窗口。
-        lock (_bindLock)
+        // Try the marker before appending to the selected file. A failed marker write only
+        // defers the binding, and a later append can retry without losing the business line.
+        try
         {
-            string? toBind;
+            lock (_bindLock)
+            {
+                var bound = session.IsBound || TryBindLog(session.Path, out bindingError);
+                lock (_lock)
+                {
+                    session.IsBound = bound;
+                    return AppendLineLocked(session.Path, line);
+                }
+            }
+        }
+        finally
+        {
             lock (_lock)
             {
-                toBind = !string.Equals(_boundPath, _logPath, StringComparison.Ordinal) ? _logPath : null;
-            }
-
-            if (toBind is not null)
-            {
-                Volatile.Write(ref _bindingThreadId, Environment.CurrentManagedThreadId);
-                try
-                {
-                    _onRotated?.Invoke(toBind);
-                }
-                catch
-                {
-                    // 轮转回调失败不影响写日志
-                }
-                finally
-                {
-                    Volatile.Write(ref _bindingThreadId, 0);
-                    lock (_lock)
-                    {
-                        if (string.Equals(_logPath, toBind, StringComparison.Ordinal))
-                        {
-                            _boundPath = toBind;
-                        }
-                    }
-                }
-            }
-        }
-
-        lock (_lock)
-        {
-            try
-            {
-                Directory.CreateDirectory(LogDir);
-                File.AppendAllText(_logPath, line.TrimEnd() + Environment.NewLine, new UTF8Encoding(false));
-            }
-            catch
-            {
-                // 日志写入失败不应影响主流程
+                var waiting = _waitingForBind[session.Name];
+                if (waiting == 1) _waitingForBind.Remove(session.Name);
+                else _waitingForBind[session.Name] = waiting - 1;
             }
         }
     }
 
-    private void RotateIfDateChangedLocked()
+    private bool TryBindLog(string path, out Exception? bindingError)
+    {
+        bindingError = null;
+        Volatile.Write(ref _bindingThreadId, Environment.CurrentManagedThreadId);
+        try { return _bindLog?.Invoke(path) ?? true; }
+        catch (Exception error)
+        {
+            bindingError = error;
+            return false;
+        }
+        finally { Volatile.Write(ref _bindingThreadId, 0); }
+    }
+
+    private static WriteFailure? AppendLineLocked(string path, string line)
+    {
+        try
+        {
+            File.AppendAllText(path, line.TrimEnd() + Environment.NewLine, new UTF8Encoding(false));
+            return null;
+        }
+        catch (Exception error)
+        {
+            return new WriteFailure("file-logger.append", error);
+        }
+    }
+
+    private bool RotateIfDateChangedLocked()
     {
         var today = _todayProvider();
-        if (string.Equals(today, _currentDate, StringComparison.Ordinal))
+        if (_session is not null && string.Equals(today, _currentDate, StringComparison.Ordinal))
         {
-            return;
+            return false;
         }
 
+        var (label, path) = ClaimSessionFile(today);
+        _session = new SessionFile(label, path);
         _currentDate = today;
-        PruneOldSessions();
-        (_sessionLabel, _logPath) = ClaimSessionFile(today);
+        return true;
     }
 
     /// <summary>构造 session 标记，用于日志总结器隔离不同脚本的日志段。</summary>
@@ -169,8 +218,7 @@ public sealed class FileLogger
     ///      <c>last_run.state</c>、<c>agent_boot.log</c> 同理，这里一律不碰。
     ///   ② <b>按最后写入时间排序</b>，不是按文件名：同一天多次启动会生成 (2)(3)(4)…
     ///      文件名字典序与真实新旧不总是一致。
-    ///   ③ <b>只在启动时做一次</b>，且全程 try/catch —— 清理失败绝不能影响记日志本身；
-    ///      日志目录在 OneDrive 下，被同步占用而删不掉是常态，静默跳过即可。
+    ///   ③ <b>只在建立新会话文件时清理</b>。单个文件被占用时保留该文件，继续处理其余文件。
     /// </summary>
     private void PruneOldSessions()
     {
@@ -196,28 +244,30 @@ public sealed class FileLogger
                 return;
             }
 
+            int protectedCount;
+            lock (_lock) protectedCount = sessions.RemoveAll(file => IsInUseLocked(file.Name));
             var stale = sessions
                 .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Skip(MaxSessionLogs)
+                .Skip(Math.Max(0, MaxSessionLogs - protectedCount))
                 .ToList();
 
             foreach (var file in stale)
             {
                 try
                 {
-                    file.Delete();
+                    lock (_lock)
+                    {
+                        if (!IsInUseLocked(file.Name)) file.Delete();
+                    }
                 }
-                catch
-                {
-                    // 单个文件删不掉（被同步/占用）不影响其余清理
-                }
+                catch (Exception error) { FailureLog.Write("file-logger.prune-file", error); }
             }
         }
-        catch
-        {
-            // 清理失败绝不能影响记日志
-        }
+        catch (Exception error) { FailureLog.Write("file-logger.prune-directory", error); }
     }
+
+    private bool IsInUseLocked(string name) => string.Equals(name, _session?.Name, StringComparison.OrdinalIgnoreCase) ||
+        _waitingForBind.ContainsKey(name);
 
     /// <summary>
     /// 使用 <see cref="FileMode.CreateNew"/> 原子占用指定日期的不冲突会话日志文件，
@@ -243,14 +293,8 @@ public sealed class FileLogger
             {
                 // 已被其他实例或同日早先会话原子占用，顺延下一个序号
             }
-            catch
-            {
-                // 目录不可写等异常不阻塞主流程，退回计算出的目标路径
-                return (label, path);
-            }
         }
 
-        var fallbackLabel = $"{baseName}({Environment.ProcessId})";
-        return (fallbackLabel, Path.Combine(LogDir, fallbackLabel + ".log"));
+        throw new IOException("Unable to reserve a unique session log file.");
     }
 }

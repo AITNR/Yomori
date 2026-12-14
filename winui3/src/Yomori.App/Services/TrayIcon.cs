@@ -26,7 +26,6 @@ namespace Yomori.Services;
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
-    private const string WindowClassName = "YomoriTrayWindow";
     private const uint TrayIconId = 1;
 
     private const int CommandShow = 1;
@@ -38,10 +37,15 @@ public sealed class TrayIcon : IDisposable
     private static readonly List<TrayIcon> s_live = new();
 
     private readonly string _iconPath;
+    internal string DiagnosticId { get; } = Guid.NewGuid().ToString("N")[..12];
     private readonly TrayNative.WndProcDelegate _wndProc;
 
+    private string WindowClassName => "YomoriTrayWindow-" + DiagnosticId;
+    private IntPtr _module;
+    private bool _classRegistered;
     private IntPtr _hwnd;
     private IntPtr _hIcon;
+    private bool _ownsIcon;
     private bool _installed;
     private bool _disposed;
 
@@ -89,6 +93,8 @@ public sealed class TrayIcon : IDisposable
 
     public event EventHandler? ExitRequested;
 
+    internal event EventHandler? RegistrationLost;
+
     /// <summary>系统准备关机 / 注销（WM_QUERYENDSESSION）。收到后必须放行关闭，绝不能拦。</summary>
     public event EventHandler? SystemSessionEnding;
 
@@ -100,6 +106,7 @@ public sealed class TrayIcon : IDisposable
     {
         if (_disposed)
         {
+            FailureLog.Write("tray.install-disposed", correlation: DiagnosticId, level: FailureLog.Level.Warning);
             return false;
         }
 
@@ -118,24 +125,25 @@ public sealed class TrayIcon : IDisposable
             if (_hIcon == IntPtr.Zero)
             {
                 _hIcon = LoadTrayIcon();
+                if (_hIcon == IntPtr.Zero)
+                {
+                    LastError = "无法取得可用的托盘图标";
+                    return false;
+                }
             }
 
-            if (!AddIcon())
+            if (!AddIcon("tray.add-icon"))
             {
                 return false;
             }
 
             _installed = true;
 
-            if (!s_live.Contains(this))
-            {
-                s_live.Add(this);
-            }
-
             return true;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("tray.install", ex, DiagnosticId);
             LastError = "托盘图标注册异常：" + ex.Message;
             return false;
         }
@@ -153,7 +161,8 @@ public sealed class TrayIcon : IDisposable
         data.uFlags = TrayNative.NIF_TIP;
         data.szTip = _tip;
 
-        TrayNative.Shell_NotifyIconW(TrayNative.NIM_MODIFY, ref data);
+        if (!TrayNative.Shell_NotifyIconW(TrayNative.NIM_MODIFY, ref data))
+            FailureLog.Write("tray.update-tip", correlation: DiagnosticId);
     }
 
     public void Dispose()
@@ -171,72 +180,80 @@ public sealed class TrayIcon : IDisposable
             {
                 var data = NewData();
                 data.uFlags = 0;
-                TrayNative.Shell_NotifyIconW(TrayNative.NIM_DELETE, ref data);
-                _installed = false;
+                if (!TrayNative.Shell_NotifyIconW(TrayNative.NIM_DELETE, ref data))
+                    FailureLog.Write("tray.delete-icon", correlation: DiagnosticId);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 删不掉也不该阻断退出；进程结束时系统会清掉
+            FailureLog.Write("tray.delete-icon", error, DiagnosticId);
         }
+        finally { _installed = false; }
 
         try
         {
             if (_hwnd != IntPtr.Zero)
             {
-                TrayNative.DestroyWindow(_hwnd);
-                _hwnd = IntPtr.Zero;
+                if (TrayNative.DestroyWindow(_hwnd)) _hwnd = IntPtr.Zero;
+                else FailureLog.Write("tray.destroy-window", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
             }
 
-            TrayNative.UnregisterClassW(WindowClassName, IntPtr.Zero);
+            if (_hwnd == IntPtr.Zero && _classRegistered)
+            {
+                if (TrayNative.UnregisterClassW(WindowClassName, _module)) _classRegistered = false;
+                else FailureLog.Write("tray.unregister-class", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // 同上
+            FailureLog.Write("tray.release-window", error, DiagnosticId);
         }
 
         try
         {
-            if (_hIcon != IntPtr.Zero)
+            if (_hIcon != IntPtr.Zero && _ownsIcon)
             {
-                TrayNative.DestroyIcon(_hIcon);
-                _hIcon = IntPtr.Zero;
+                if (!TrayNative.DestroyIcon(_hIcon))
+                    FailureLog.Write("tray.destroy-icon", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
             }
+            _hIcon = IntPtr.Zero;
         }
-        catch
+        catch (Exception error)
         {
-            // 同上
+            FailureLog.Write("tray.destroy-icon", error, DiagnosticId);
         }
 
-        s_live.Remove(this);
+        // 注册类仍存在时系统仍持有托管回调的函数指针。
+        if (!_classRegistered) s_live.Remove(this);
     }
 
     // ---------------- 内部 ----------------
 
     private bool CreateHiddenWindow()
     {
-        var instance = TrayNative.GetModuleHandleW(null);
-
-        var wndClass = new TrayNative.WNDCLASSW
+        if (!_classRegistered)
         {
-            style = 0,
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
-            hInstance = instance,
-            lpszClassName = WindowClassName,
-        };
+            _module = TrayNative.GetModuleHandleW(null);
+            if (_module == IntPtr.Zero)
+                return NativeInstallFailed("tray.get-module", "无法取得托盘窗口所属模块");
 
-        var atom = TrayNative.RegisterClassW(ref wndClass);
-        if (atom == 0)
-        {
-            // 1410 = 类已存在。同一进程里只该有一个托盘窗口，但重建（先 Dispose 再 Install）
-            // 时可能撞上；此时沿用已有类即可，WndProc 仍是本实例的。
-            var error = Marshal.GetLastWin32Error();
-            if (error != TrayNative.ERROR_CLASS_ALREADY_EXISTS)
+            var wndClass = new TrayNative.WNDCLASSW
             {
-                LastError = $"托盘窗口类注册失败（错误码 {error}）";
-                return false;
-            }
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
+                hInstance = _module,
+                lpszClassName = WindowClassName,
+            };
+            if (TrayNative.RegisterClassW(ref wndClass) == 0)
+                return NativeInstallFailed("tray.register-class", "托盘窗口类注册失败");
+
+            _classRegistered = true;
+            s_live.Add(this);
         }
+
+        // explorer 重启广播在建窗前注册，失败时保留可清理的窗口类。
+        _taskbarCreatedMessage = TrayNative.RegisterWindowMessageW("TaskbarCreated");
+        if (_taskbarCreatedMessage == 0)
+            return NativeInstallFailed("tray.register-taskbar-message", "无法监听通知区域重启");
 
         // 真实顶层窗口，但从不 Show：既能收回调消息，也满足 TrackPopupMenu 对前台窗口的要求
         _hwnd = TrayNative.CreateWindowExW(
@@ -250,18 +267,23 @@ public sealed class TrayIcon : IDisposable
             0,
             IntPtr.Zero,
             IntPtr.Zero,
-            instance,
+            _module,
             IntPtr.Zero);
 
         if (_hwnd == IntPtr.Zero)
         {
-            LastError = $"托盘窗口创建失败（错误码 {Marshal.GetLastWin32Error()}）";
-            return false;
+            return NativeInstallFailed("tray.create-window", "托盘窗口创建失败");
         }
 
-        // explorer 重启广播：注册一次，之后在 WndProc 里比对
-        _taskbarCreatedMessage = TrayNative.RegisterWindowMessageW("TaskbarCreated");
         return true;
+    }
+
+    private bool NativeInstallFailed(string operation, string reason)
+    {
+        var error = Marshal.GetLastPInvokeError();
+        FailureLog.Write(operation, correlation: DiagnosticId, code: error);
+        LastError = $"{reason}（错误码 {error}）";
+        return false;
     }
 
     private IntPtr LoadTrayIcon()
@@ -284,12 +306,18 @@ public sealed class TrayIcon : IDisposable
 
             if (handle != IntPtr.Zero)
             {
+                _ownsIcon = true;
                 return handle;
             }
+            FailureLog.Write("tray.load-custom-icon", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError(),
+                level: FailureLog.Level.Warning);
         }
 
         // ico 丢了 / 读不出来：回落系统默认图标，别让图标位空着
-        return TrayNative.LoadIconW(IntPtr.Zero, TrayNative.IDI_APPLICATION);
+        var fallback = TrayNative.LoadIconW(IntPtr.Zero, TrayNative.IDI_APPLICATION);
+        if (fallback == IntPtr.Zero)
+            FailureLog.Write("tray.load-system-icon", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
+        return fallback;
     }
 
     private TrayNative.NOTIFYICONDATAW NewData() => new()
@@ -304,7 +332,7 @@ public sealed class TrayIcon : IDisposable
         szInfoTitle = string.Empty,
     };
 
-    private bool AddIcon()
+    private bool AddIcon(string operation)
     {
         var data = NewData();
         data.uFlags = TrayNative.NIF_MESSAGE | TrayNative.NIF_ICON | TrayNative.NIF_TIP;
@@ -316,6 +344,7 @@ public sealed class TrayIcon : IDisposable
         }
 
         LastError = "托盘图标注册失败（Shell_NotifyIcon 返回 false，可能是通知区域正忙）";
+        FailureLog.Write(operation, correlation: DiagnosticId);
         return false;
     }
 
@@ -324,14 +353,12 @@ public sealed class TrayIcon : IDisposable
         // 这里绝不能让异常越过托管边界（会直接掀进程），整段兜住
         try
         {
+            if (_disposed) return TrayNative.DefWindowProcW(hwnd, msg, wParam, lParam);
             if (_taskbarCreatedMessage != 0 && msg == _taskbarCreatedMessage)
             {
                 // explorer 重启：旧图标已随通知区域消失，重新挂一次
-                _installed = false;
-                if (AddIcon())
-                {
-                    _installed = true;
-                }
+                _installed = AddIcon("tray.readd-icon");
+                if (!_installed) RegistrationLost?.Invoke(this, EventArgs.Empty);
 
                 return IntPtr.Zero;
             }
@@ -375,9 +402,10 @@ public sealed class TrayIcon : IDisposable
                     return TrayNative.DefWindowProcW(hwnd, msg, wParam, lParam);
             }
         }
-        catch
+        catch (Exception error)
         {
-            return IntPtr.Zero;
+            FailureLog.Write("tray.window-message", error, DiagnosticId, code: unchecked((int)msg));
+            return msg == TrayNative.WM_QUERYENDSESSION ? new IntPtr(1) : IntPtr.Zero;
         }
     }
 
@@ -395,6 +423,7 @@ public sealed class TrayIcon : IDisposable
         var menu = TrayNative.CreatePopupMenu();
         if (menu == IntPtr.Zero)
         {
+            FailureLog.Write("tray.create-menu", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
             _menuOpen = false;
             return;
         }
@@ -410,11 +439,13 @@ public sealed class TrayIcon : IDisposable
 
             if (!TrayNative.GetCursorPos(out var point))
             {
+                FailureLog.Write("tray.menu-cursor", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
                 point = default;
             }
 
             // 经典组合：先把窗口顶到前台再弹菜单，否则点菜单外面菜单不消失
-            TrayNative.SetForegroundWindow(_hwnd);
+            if (!TrayNative.SetForegroundWindow(_hwnd))
+                FailureLog.Write("tray.menu-foreground-denied", correlation: DiagnosticId, level: FailureLog.Level.Warning);
 
             var command = TrayNative.TrackPopupMenu(
                 menu,
@@ -424,9 +455,13 @@ public sealed class TrayIcon : IDisposable
                 0,
                 _hwnd,
                 IntPtr.Zero);
+            var trackError = Marshal.GetLastPInvokeError();
+            if (command == 0 && trackError != 0)
+                FailureLog.Write("tray.track-menu", correlation: DiagnosticId, code: trackError);
 
             // 菜单关掉之后补一条空消息，把前台的"菜单模式"结束掉（同上，缺了菜单会赖着不走）
-            TrayNative.PostMessageW(_hwnd, TrayNative.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+            if (!TrayNative.PostMessageW(_hwnd, TrayNative.WM_NULL, IntPtr.Zero, IntPtr.Zero))
+                FailureLog.Write("tray.release-menu-mode", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
 
             switch (command)
             {
@@ -446,20 +481,25 @@ public sealed class TrayIcon : IDisposable
         }
         finally
         {
-            TrayNative.DestroyMenu(menu);
             _menuOpen = false;
+            if (!TrayNative.DestroyMenu(menu))
+                FailureLog.Write("tray.destroy-menu", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
         }
     }
 
     /// <summary>设置菜单项文案（在弹出菜单之前调用，避免菜单打开后改字）。</summary>
     public void SetStartStopLabel(bool isRunning) => _startStopLabel = isRunning ? "停止执行" : "开始执行";
 
-    private static void AppendMenuItem(IntPtr menu, int command, string text, bool enabled)
+    private void AppendMenuItem(IntPtr menu, int command, string text, bool enabled)
     {
         var flags = TrayNative.MF_STRING | (enabled ? 0u : TrayNative.MF_GRAYED);
-        TrayNative.AppendMenuW(menu, flags, new IntPtr(command), text);
+        if (!TrayNative.AppendMenuW(menu, flags, new IntPtr(command), text))
+            FailureLog.Write("tray.append-menu-item", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
     }
 
-    private static void AppendSeparator(IntPtr menu) =>
-        TrayNative.AppendMenuW(menu, TrayNative.MF_SEPARATOR, IntPtr.Zero, null);
+    private void AppendSeparator(IntPtr menu)
+    {
+        if (!TrayNative.AppendMenuW(menu, TrayNative.MF_SEPARATOR, IntPtr.Zero, null))
+            FailureLog.Write("tray.append-menu-separator", correlation: DiagnosticId, code: Marshal.GetLastPInvokeError());
+    }
 }

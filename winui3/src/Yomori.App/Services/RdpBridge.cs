@@ -57,6 +57,12 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     private readonly object _liveLogWriteGate = new();
     private readonly object _statusWriteGate = new();
+    private readonly object _readFailureGate = new();
+    private readonly FailureLog.RepeatedFailure _readCommandFailure = new("rdp-bridge.read-command");
+    private readonly FailureLog.RepeatedFailure _readStatusFailure = new("rdp-bridge.read-status");
+    private readonly FailureLog.RepeatedFailure _readStopFailure = new("rdp-bridge.read-stop");
+    private readonly FailureLog.RepeatedFailure _readLiveLogFailure = new("rdp-bridge.read-live-log");
+    private readonly FailureLog.RepeatedStatus _liveLogReadLimit = new("rdp-bridge.live-log-no-delimiter");
     private static readonly JsonSerializerOptions LiveLogOptions = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -203,9 +209,9 @@ public sealed class RdpBridge : IRdpChannelGateway
         {
             Directory.CreateDirectory(BridgeDir);
         }
-        catch
+        catch (Exception error)
         {
-            // 目录创建失败会在后续写入时明确报错，这里不阻断启动
+            FailureLog.Write("rdp-bridge.ensure-directory", error);
         }
     }
 
@@ -221,9 +227,9 @@ public sealed class RdpBridge : IRdpChannelGateway
                 UseShellExecute = true,
             });
         }
-        catch
+        catch (Exception error)
         {
-            // 忽略
+            FailureLog.Write("rdp-bridge.open-directory", error);
         }
     }
 
@@ -231,11 +237,11 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     public bool WriteCommand(RdpCommand command)
     {
-        EnsureDirectory();
         try
         {
+            EnsureDirectory();
             LastError = string.Empty;
-            if (!WriteAtomic(CommandPath, JsonSerializer.Serialize(command, WriteOptions)))
+            if (!WriteAtomic(CommandPath, JsonSerializer.Serialize(command, WriteOptions), command.Id))
             {
                 return false;
             }
@@ -243,12 +249,13 @@ public sealed class RdpBridge : IRdpChannelGateway
             // 下发新指令即清场：上一轮没被消费的 stop.json 不该带进新一轮。
             // （不靠 CommandId 兜底就够了的说法是错的 —— 排障时那份残留文件会让人
             //  误判"停止请求压根没写进去"，而且老版本代理的归属校验更弱。）
-            ClearStop();
+            TryDeleteQuietly(StopPath, "rdp-bridge.clear-stop", command.Id);
             return true;
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
+            FailureLog.Write("rdp-bridge.write-command", ex, command?.Id);
             return false;
         }
     }
@@ -256,7 +263,6 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// <summary>清空上一次的状态，并写入一个 idle 占位，让主控端立刻知道 Agent 还没接手。</summary>
     public void ResetStatus(string commandId)
     {
-        EnsureDirectory();
         var status = new RdpStatus
         {
             CommandId = commandId,
@@ -265,12 +271,14 @@ public sealed class RdpBridge : IRdpChannelGateway
         };
         try
         {
+            EnsureDirectory();
             LastError = string.Empty;
-            WriteAtomic(StatusPath, JsonSerializer.Serialize(status, WriteOptions));
+            WriteAtomic(StatusPath, JsonSerializer.Serialize(status, WriteOptions), commandId);
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
+            FailureLog.Write("rdp-bridge.reset-status", ex, commandId);
         }
     }
 
@@ -279,40 +287,23 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// <summary>请求目标会话停止当前指令（Agent 每秒检查一次）。</summary>
     public bool WriteStop(string commandId, bool emergency)
     {
-        EnsureDirectory();
         try
         {
+            EnsureDirectory();
             LastError = string.Empty;
             var request = new RdpStopRequest { CommandId = commandId ?? string.Empty, Emergency = emergency };
-            return WriteAtomic(StopPath, JsonSerializer.Serialize(request, WriteOptions));
+            return WriteAtomic(StopPath, JsonSerializer.Serialize(request, WriteOptions), commandId);
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
+            FailureLog.Write("rdp-bridge.write-stop", ex, commandId);
             return false;
         }
     }
 
     /// <summary>读停止请求（Agent 侧）。读不到或解析失败都返回 null。</summary>
-    public RdpStopRequest? TryReadStop()
-    {
-        try
-        {
-            if (!File.Exists(StopPath))
-            {
-                return null;
-            }
-
-            var text = ReadTextWithRetry(StopPath);
-            return string.IsNullOrWhiteSpace(text)
-                ? null
-                : JsonSerializer.Deserialize<RdpStopRequest>(text, ReadOptions);
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    public RdpStopRequest? TryReadStop() => ReadPollingFile<RdpStopRequest>(StopPath, _readStopFailure);
 
     /// <summary>
     /// Agent 侧判定：是否有人请求停止**当前这条指令**。
@@ -322,7 +313,7 @@ public sealed class RdpBridge : IRdpChannelGateway
     public bool IsStopRequested(string currentCommandId, out bool emergency)
     {
         emergency = false;
-        var request = TryReadStop();
+        var request = ReadPollingFile<RdpStopRequest>(StopPath, _readStopFailure, correlation: currentCommandId);
         if (request is null || string.IsNullOrEmpty(currentCommandId))
         {
             return false;
@@ -340,7 +331,7 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// <summary>处理完停止请求后删掉它，避免重复触发。</summary>
     public void ClearStop()
     {
-        TryDeleteQuietly(StopPath);
+        TryDeleteQuietly(StopPath, "rdp-bridge.clear-stop");
     }
 
     // ---------------- Agent：回写状态 ----------------
@@ -353,33 +344,42 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     private bool UpdateStatusCore(Func<RdpStatus, RdpStatus> mutator)
     {
-        EnsureDirectory();
+        string? commandId = null;
         try
         {
+            EnsureDirectory();
             LastError = string.Empty;
             RdpStatus status;
             try
             {
-                var existing = ReadTextWithRetry(StatusPath, MaxStatusReadBytes);
+                var existing = ReadTextWithRetry(StatusPath, MaxStatusReadBytes, missingIsNormal: true);
                 status = string.IsNullOrWhiteSpace(existing)
                     ? new RdpStatus()
                     : JsonSerializer.Deserialize<RdpStatus>(existing, ReadOptions) ?? new RdpStatus();
             }
-            catch
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
             {
                 status = new RdpStatus();
             }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-bridge.reload-status", error, level: FailureLog.Level.Warning);
+                status = new RdpStatus();
+            }
 
+            commandId = status.CommandId;
             status = mutator(status);
+            commandId = status.CommandId;
 
             status.UpdatedAt = DateTimeOffset.Now.ToString("o");
             status.Events = TrimEvents(status.Events);
 
-            return WriteAtomic(StatusPath, JsonSerializer.Serialize(status, WriteOptions));
+            return WriteAtomic(StatusPath, JsonSerializer.Serialize(status, WriteOptions), status.CommandId);
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
+            FailureLog.Write("rdp-bridge.update-status", ex, commandId);
             return false;
         }
     }
@@ -415,7 +415,7 @@ public sealed class RdpBridge : IRdpChannelGateway
             try
             {
                 var path = LiveLogPath(commandId);
-                GrantUsersFullControl(path);
+                GrantUsersFullControl(path, commandId);
                 // Each record must be a single physical line, including messages with newlines.
                 var buffer = new StringBuilder();
                 foreach (var log in logs)
@@ -438,17 +438,19 @@ public sealed class RdpBridge : IRdpChannelGateway
                     catch
                     {
                         // A retry must not leave a partial JSON row ahead of the next batch.
-                        try { stream.SetLength(start); } catch { }
+                        try { stream.SetLength(start); }
+                        catch (Exception error) { FailureLog.Write("rdp-bridge.rollback-append", error, commandId); }
                         throw;
                     }
                 }
-                GrantUsersFullControl(path);
+                GrantUsersFullControl(path, commandId);
                 LastError = string.Empty;
                 return true;
             }
             catch (Exception ex)
             {
                 LastError = ex.Message;
+                FailureLog.Write("rdp-bridge.append-live-log", ex, commandId);
                 return false;
             }
         }
@@ -464,10 +466,14 @@ public sealed class RdpBridge : IRdpChannelGateway
                 .Where(f => !string.Equals(f, current, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(File.GetLastWriteTimeUtc).Skip(Math.Max(1, keepFiles) - 1))
             {
-                TryDeleteQuietly(file);
+                TryDeleteQuietly(file, "rdp-bridge.delete-old-live-log", currentCommandId);
             }
         }
-        catch { /* Retention failures cannot affect execution. */ }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-bridge.prune-live-logs", error, currentCommandId, level: FailureLog.Level.Warning);
+        }
     }
 
     /// <summary>主控从字节偏移读取完整 NDJSON 行；半行保留到下一次读取。</summary>
@@ -481,13 +487,7 @@ public sealed class RdpBridge : IRdpChannelGateway
 
         try
         {
-            var path = LiveLogPath(commandId);
-            if (!File.Exists(path))
-            {
-                return false;
-            }
-
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var stream = new FileStream(LiveLogPath(commandId), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             if (byteOffset < 0 || byteOffset > stream.Length)
             {
                 byteOffset = 0;
@@ -510,6 +510,8 @@ public sealed class RdpBridge : IRdpChannelGateway
             }
 
             var completeEnd = 0;
+            var invalidRows = 0;
+            JsonException? firstInvalidRow = null;
             for (var i = 0; i < read; i++)
             {
                 if (bytes[i] != (byte)'\n')
@@ -539,9 +541,11 @@ public sealed class RdpBridge : IRdpChannelGateway
                             }
                         }
                     }
-                    catch (JsonException)
+                    catch (JsonException error)
                     {
                         // Consume malformed rows so one bad line cannot block later logs.
+                        firstInvalidRow ??= error;
+                        invalidRows++;
                     }
                 }
 
@@ -549,10 +553,24 @@ public sealed class RdpBridge : IRdpChannelGateway
             }
 
             byteOffset += completeEnd;
+            if (firstInvalidRow is not null)
+            {
+                FailureLog.Write("rdp-bridge.invalid-live-log-rows", firstInvalidRow, commandId,
+                    level: FailureLog.Level.Warning, observations: invalidRows);
+            }
+            _liveLogReadLimit.Observe(completeEnd == 0 && read == MaxLiveLogReadBytes ? read : 0, commandId);
+            lock (_readFailureGate) _readLiveLogFailure.End(recovered: true);
             return true;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            _liveLogReadLimit.End();
+            lock (_readFailureGate) _readLiveLogFailure.End(recovered: false);
+            return false;
+        }
+        catch (Exception error)
+        {
+            lock (_readFailureGate) _readLiveLogFailure.Report(error, commandId);
             return false;
         }
     }
@@ -570,17 +588,18 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// 发布的是**合并后的全量历史**而不是本次会话：这样重发同一份内容的多次写入是幂等的，
     /// 主控端也不必自己去重。
     /// </summary>
-    public bool WriteStatsSnapshot(Dictionary<string, RuntimeHistoryItem> history)
+    public bool WriteStatsSnapshot(Dictionary<string, RuntimeHistoryItem> history, string? commandId = null)
     {
-        EnsureDirectory();
         try
         {
+            EnsureDirectory();
             LastError = string.Empty;
-            return WriteAtomic(StatsPath, JsonSerializer.Serialize(history, WriteOptions));
+            return WriteAtomic(StatsPath, JsonSerializer.Serialize(history, WriteOptions), commandId);
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
+            FailureLog.Write("rdp-bridge.write-stats", ex, commandId);
             return false;
         }
     }
@@ -590,22 +609,31 @@ public sealed class RdpBridge : IRdpChannelGateway
     {
         try
         {
-            if (!File.Exists(StatsPath))
-            {
-                return null;
-            }
-
-            var text = ReadTextWithRetry(StatsPath);
+            var text = ReadTextWithRetry(StatsPath, missingIsNormal: true);
             if (string.IsNullOrWhiteSpace(text))
             {
+                FailureLog.Write("rdp-bridge.stats-file-empty", level: FailureLog.Level.Warning);
                 return null;
             }
 
             var history = JsonSerializer.Deserialize<Dictionary<string, RuntimeHistoryItem>>(text, ReadOptions);
-            return history is { Count: > 0 } ? history : null;
+            if (history is null)
+            {
+                FailureLog.Write("rdp-bridge.stats-content-invalid", level: FailureLog.Level.Warning);
+                return null;
+            }
+            var invalid = history.Where(pair => pair.Value is null).Select(pair => pair.Key).ToArray();
+            if (invalid.Length > 0)
+            {
+                FailureLog.Write("rdp-bridge.invalid-stats-rows", level: FailureLog.Level.Warning, observations: invalid.Length);
+                foreach (var key in invalid) history.Remove(key);
+            }
+            return history.Count > 0 ? history : null;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-bridge.read-stats", error);
             return null;
         }
     }
@@ -632,45 +660,32 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     public bool TryReadCommand(out RdpCommand? command)
     {
-        command = null;
-        try
-        {
-            if (!File.Exists(CommandPath))
-            {
-                return false;
-            }
-
-            var text = ReadTextWithRetry(CommandPath);
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                return false;
-            }
-
-            command = JsonSerializer.Deserialize<RdpCommand>(text, ReadOptions);
-            return command is not null;
-        }
-        catch
-        {
-            return false;
-        }
+        command = ReadPollingFile<RdpCommand>(CommandPath, _readCommandFailure);
+        return command is not null;
     }
 
-    public RdpStatus? TryReadStatus()
+    public RdpStatus? TryReadStatus() => ReadPollingFile<RdpStatus>(StatusPath, _readStatusFailure, MaxStatusReadBytes);
+
+    private T? ReadPollingFile<T>(string path, FailureLog.RepeatedFailure failure, int? maxBytes = null,
+        string? correlation = null) where T : class
     {
         try
         {
-            if (!File.Exists(StatusPath))
-            {
-                return null;
-            }
-
-            var text = ReadTextWithRetry(StatusPath, MaxStatusReadBytes);
-            return string.IsNullOrWhiteSpace(text)
+            var text = ReadTextWithRetry(path, maxBytes, missingIsNormal: true);
+            var record = string.IsNullOrWhiteSpace(text)
                 ? null
-                : JsonSerializer.Deserialize<RdpStatus>(text, ReadOptions);
+                : JsonSerializer.Deserialize<T>(text, ReadOptions) ?? throw new InvalidDataException();
+            lock (_readFailureGate) failure.End(recovered: true);
+            return record;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            lock (_readFailureGate) failure.End(recovered: false);
+            return null;
+        }
+        catch (Exception error)
+        {
+            lock (_readFailureGate) failure.Report(error, correlation);
             return null;
         }
     }
@@ -687,31 +702,23 @@ public sealed class RdpBridge : IRdpChannelGateway
 
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                return;
-            }
+            File.Delete(path);
+            return;
         }
-        catch (UnauthorizedAccessException)
+        catch (DirectoryNotFoundException) { return; }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
         {
-            // 落到下面清空内容
-        }
-        catch (IOException)
-        {
-            // 文件被占用等情况，同样清空内容
+            FailureLog.Write("rdp-bridge.delete-command", error, level: FailureLog.Level.Warning);
         }
 
         try
         {
-            if (File.Exists(path))
-            {
-                File.WriteAllText(path, string.Empty, new UTF8Encoding(false));
-            }
+            using var stream = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.Read);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 彻底没辙就留着，但读取方会因为内容为空而当作"没有指令"
+            FailureLog.Write("rdp-bridge.clear-command-content", error);
         }
     }
 
@@ -725,7 +732,7 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// 跨账户场景下目标文件是另一个账户创建的，ACL 常常不允许删除，
     /// 所以必须有兜底 —— 写不进去会让整个任务链路断掉，比"可能读到半截"严重得多。
     /// </summary>
-    private bool WriteAtomic(string path, string content)
+    private bool WriteAtomic(string path, string content, string? correlation = null)
     {
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
@@ -735,31 +742,31 @@ public sealed class RdpBridge : IRdpChannelGateway
 
         // 先放开目标文件的权限。必须放在替换之前：
         // 否则别的账户创建的文件会一直挡住后续所有写入。
-        GrantUsersFullControl(path);
+        GrantUsersFullControl(path, correlation);
 
         var temp = path + ".tmp";
         try
         {
             File.WriteAllText(temp, content, new UTF8Encoding(false));
-            GrantUsersFullControl(temp);
+            GrantUsersFullControl(temp, correlation);
         }
-        catch
+        catch (Exception error)
         {
-            // 临时文件都写不出来，直接试覆写
-            TryDeleteQuietly(temp);
-            return OverwriteDirectly(path, content);
+            FailureLog.Write("rdp-bridge.write-temp", error, correlation, level: FailureLog.Level.Warning);
+            TryDeleteQuietly(temp, "rdp-bridge.delete-temp", correlation);
+            return OverwriteDirectly(path, content, correlation);
         }
 
         // 方式 1：原子替换
         try
         {
             File.Move(temp, path, overwrite: true);
-            GrantUsersFullControl(path);
+            GrantUsersFullControl(path, correlation);
             return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 落到方式 2
+            FailureLog.Write("rdp-bridge.replace-file", error, correlation, level: FailureLog.Level.Warning);
         }
 
         // 方式 2：先删目标再重命名
@@ -771,26 +778,26 @@ public sealed class RdpBridge : IRdpChannelGateway
             }
 
             File.Move(temp, path);
-            GrantUsersFullControl(path);
+            GrantUsersFullControl(path, correlation);
             return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 落到方式 3
+            FailureLog.Write("rdp-bridge.rename-file", error, correlation, level: FailureLog.Level.Warning);
         }
 
         // 方式 3：直接覆写
-        TryDeleteQuietly(temp);
-        return OverwriteDirectly(path, content);
+        TryDeleteQuietly(temp, "rdp-bridge.delete-temp", correlation);
+        return OverwriteDirectly(path, content, correlation);
     }
 
     /// <summary>兜底写入：直接覆写目标文件。失败时抛异常，由调用方记录 LastError。</summary>
-    private bool OverwriteDirectly(string path, string content)
+    private bool OverwriteDirectly(string path, string content, string? correlation)
     {
         try
         {
             File.WriteAllText(path, content, new UTF8Encoding(false));
-            GrantUsersFullControl(path);
+            GrantUsersFullControl(path, correlation);
             return true;
         }
         catch (Exception ex)
@@ -801,18 +808,16 @@ public sealed class RdpBridge : IRdpChannelGateway
     }
 
     /// <summary>删文件，失败就算了 —— 只是清理临时文件，不该影响主流程。</summary>
-    private static void TryDeleteQuietly(string path)
+    private static void TryDeleteQuietly(string path, string operation, string? correlation = null)
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            File.Delete(path);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 忽略
+            FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
@@ -821,15 +826,11 @@ public sealed class RdpBridge : IRdpChannelGateway
     /// 桥目录是跨账户通信用的，两个账户都要能读写对方的文件，默认 ACL 不够。
     /// 授权失败不抛异常 —— 同账户场景本来就不需要，不该因此阻断写入。
     /// </summary>
-    private static void GrantUsersFullControl(string path)
+    private static void GrantUsersFullControl(string path, string? correlation)
     {
         try
         {
-            if (!File.Exists(path))
-            {
-                return;
-            }
-
+            File.GetAttributes(path);
             var security = new FileSecurity();
             security.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
             security.AddAccessRule(new FileSystemAccessRule(
@@ -839,13 +840,14 @@ public sealed class RdpBridge : IRdpChannelGateway
 
             new FileInfo(path).SetAccessControl(security);
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 权限设置失败不影响函数返回值；跨账户场景会在状态回写时暴露出来
+            FailureLog.Write("rdp-bridge.grant-file-access", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
-    private static string ReadTextWithRetry(string path, int? maxBytes = null)
+    private static string ReadTextWithRetry(string path, int? maxBytes = null, bool missingIsNormal = false)
     {
         for (var attempt = 0; attempt < ReadRetry; attempt++)
         {
@@ -854,12 +856,13 @@ public sealed class RdpBridge : IRdpChannelGateway
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 if (maxBytes is int limit)
                 {
-                    if (stream.Length > limit)
+                    var length = stream.Length;
+                    if (length > limit)
                     {
-                        throw new IOException($"文件超过读取上限（{limit} 字节）：{path}");
+                        throw new InvalidDataException($"文件超过读取上限（{limit} 字节）");
                     }
 
-                    var bytes = new byte[(int)stream.Length];
+                    var bytes = new byte[(int)length];
                     var read = 0;
                     while (read < bytes.Length)
                     {
@@ -874,7 +877,8 @@ public sealed class RdpBridge : IRdpChannelGateway
                 using var reader = new StreamReader(stream, Encoding.UTF8);
                 return reader.ReadToEnd();
             }
-            catch (IOException) when (attempt < ReadRetry - 1)
+            catch (IOException error) when (attempt < ReadRetry - 1 &&
+                !(missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException)))
             {
                 System.Threading.Thread.Sleep(40);
             }

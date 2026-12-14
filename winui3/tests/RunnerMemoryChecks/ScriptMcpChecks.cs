@@ -22,7 +22,7 @@ public sealed partial class YomoriMcpServer
         internal bool CanEditScripts = true;
         internal bool SaveOk = true;
         internal Func<bool> Undo = () => false;
-        internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft) => ScriptSetup.SaveEdit(
+        internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId) => ScriptSetup.SaveEdit(
             Tasks, Config.Rdp.Channels, current, draft, () => SaveOk, out Undo);
     }
     private static void Check(bool ok, string why)
@@ -220,7 +220,7 @@ internal static class UpdateService
     internal static bool BlockDownload;
     internal static int CompareVersions(string a, string b) => string.CompareOrdinal(a, b);
     internal static Task<JsonDocument?> GetLatestGitHubReleaseAsync(string repository,
-        UpdateNetworkSettings network, CancellationToken token)
+        UpdateNetworkSettings network, CancellationToken token, string? correlation = null)
     {
         var name = repository switch
         {
@@ -234,7 +234,7 @@ internal static class UpdateService
     }
     internal static async Task<(bool Ok, string Message)> DownloadAsync(string url, string path,
         UpdateNetworkSettings network, IProgress<double> progress, CancellationToken token, TimeSpan timeout,
-        string? expectedSha256)
+        string? expectedSha256, string? correlation = null)
     {
         if (BlockDownload) await Task.Delay(Timeout.Infinite, token);
         if (url.EndsWith(".exe", StringComparison.Ordinal)) File.Copy(Environment.ProcessPath!, path);

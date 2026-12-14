@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -22,8 +23,10 @@ internal sealed class LocalFramePipe
     private readonly int _pid;
     private readonly long _started;
     private readonly long _created = Environment.TickCount64;
+    private readonly int _handshakeTimeoutMs;
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ReadOnlyFramePump _pump;
+    internal string DiagnosticId { get; }
     private int _connected, _startedOnce;
     private long _returned;
     internal ReadOnlyFrameBuffer.Source? Origin { get; init; }
@@ -34,19 +37,25 @@ internal sealed class LocalFramePipe
     internal long Dropped => _pump.Dropped;
     internal string Result { get; private set; } = "pending";
 
-    [DllImport("kernel32.dll")] private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
-    [DllImport("kernel32.dll")] private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
-    [DllImport("kernel32.dll")] private static extern SafeProcessHandle OpenProcess(uint rights, bool inherit, int pid);
-    [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(SafeProcessHandle process, uint rights, out SafeAccessTokenHandle token);
-    [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint rights, bool inherit, int pid);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint rights, out SafeAccessTokenHandle token);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exit, out long kernel, out long user);
 
-    internal static long VerifyPeer(int pid)
+    internal static long VerifyPeer(int pid, string? diagnosticId = null)
     {
         using var self = Process.GetCurrentProcess();
         using var peer = Process.GetProcessById(pid);
         using var handle = OpenProcess(0x1000, false, pid);
-        if (handle.IsInvalid || peer.SessionId != self.SessionId || !GetProcessTimes(handle, out var created, out var exit, out _, out _) ||
-            created <= 0 || exit != 0 || !OpenProcessToken(handle, 8, out var token)) throw new UnauthorizedAccessException();
+        if (handle.IsInvalid)
+            throw PeerNativeError(Marshal.GetLastPInvokeError(), "frame-pipe.open-peer-process", pid, diagnosticId);
+        if (peer.SessionId != self.SessionId) throw new UnauthorizedAccessException();
+        if (!GetProcessTimes(handle, out var created, out var exit, out _, out _))
+            throw PeerNativeError(Marshal.GetLastPInvokeError(), "frame-pipe.peer-process-times", pid, diagnosticId);
+        if (created <= 0 || exit != 0) throw new UnauthorizedAccessException();
+        if (!OpenProcessToken(handle, 8, out var token))
+            throw PeerNativeError(Marshal.GetLastPInvokeError(), "frame-pipe.open-peer-token", pid, diagnosticId);
         using (token)
         using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
         using (var current = WindowsIdentity.GetCurrent())
@@ -54,11 +63,21 @@ internal sealed class LocalFramePipe
         return created;
     }
 
-    internal LocalFramePipe(int pid, long started, ReadOnlyFramePump pump, CancellationToken lifetime)
+    private static UnauthorizedAccessException PeerNativeError(int code, string stage, int pid, string? diagnosticId)
     {
+        var error = new Win32Exception(code);
+        FailureLog.Write(stage, error, diagnosticId, pid, FailureLog.Level.Warning);
+        return new UnauthorizedAccessException("无法核验同用户、同会话的本机客户端", error);
+    }
+
+    internal LocalFramePipe(int pid, long started, ReadOnlyFramePump pump, CancellationToken lifetime,
+        string? diagnosticId = null, int handshakeTimeoutMs = 5000)
+    {
+        DiagnosticId = diagnosticId ?? Guid.NewGuid().ToString("N")[..12];
         _pid = pid;
         _started = started;
         _pump = pump;
+        _handshakeTimeoutMs = handshakeTimeoutMs;
         using var identity = WindowsIdentity.GetCurrent();
         var sid = identity.User ?? throw new UnauthorizedAccessException();
         var acl = new PipeSecurity();
@@ -77,29 +96,47 @@ internal sealed class LocalFramePipe
     internal void Stop()
     {
         try { _stop.Cancel(); } catch (ObjectDisposedException) { }
+        catch (Exception error) { FailureLog.Write("frame-pipe.request-stop", error, DiagnosticId, _pid); }
     }
 
     internal async Task RunAsync(string first, string second)
     {
         if (Interlocked.Exchange(ref _startedOnce, 1) != 0) throw new InvalidOperationException();
-        var ct = _stop.Token;
+        var stopped = _stop.Token;
+        using var deadline = new CancellationTokenSource();
+        using var io = CancellationTokenSource.CreateLinkedTokenSource(stopped, deadline.Token);
+        var ct = io.Token;
         _ = _pump.Completion.ContinueWith(_ => Stop(), CancellationToken.None,
             TaskContinuationOptions.None, TaskScheduler.Default);
+        var stage = "wait-for-peer";
         try
         {
-            _stop.CancelAfter(5000);
+            deadline.CancelAfter(_handshakeTimeoutMs);
             await _pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+            stage = "verify-peer-pid";
             using var self = Process.GetCurrentProcess();
-            if (!GetNamedPipeClientProcessId(_pipe.SafePipeHandle, out var pid) || pid != _pid ||
-                !GetNamedPipeClientSessionId(_pipe.SafePipeHandle, out var session) || session != self.SessionId ||
-                VerifyPeer(_pid) != _started) throw new UnauthorizedAccessException();
+            if (!GetNamedPipeClientProcessId(_pipe.SafePipeHandle, out var pid))
+                throw PeerNativeError(Marshal.GetLastPInvokeError(), "frame-pipe.query-peer-pid", _pid, DiagnosticId);
+            if (pid != _pid) throw new UnauthorizedAccessException();
+            stage = "verify-peer-session";
+            if (!GetNamedPipeClientSessionId(_pipe.SafePipeHandle, out var session))
+                throw PeerNativeError(Marshal.GetLastPInvokeError(), "frame-pipe.query-peer-session", _pid, DiagnosticId);
+            if (session != self.SessionId) throw new UnauthorizedAccessException();
+            stage = "verify-peer-identity";
+            if (VerifyPeer(_pid, DiagnosticId) != _started) throw new UnauthorizedAccessException();
             var proof = new byte[32];
-            await _pipe.ReadExactlyAsync(proof, ct).ConfigureAwait(false);
-            if (!CryptographicOperations.FixedTimeEquals(proof, _key) || Environment.TickCount64 - _created >= 5000)
-                throw new UnauthorizedAccessException();
-            CryptographicOperations.ZeroMemory(proof);
+            stage = "verify-proof";
+            try
+            {
+                await _pipe.ReadExactlyAsync(proof, ct).ConfigureAwait(false);
+                if (!CryptographicOperations.FixedTimeEquals(proof, _key)) throw new UnauthorizedAccessException();
+            }
+            finally { CryptographicOperations.ZeroMemory(proof); }
+            if (Environment.TickCount64 - _created >= _handshakeTimeoutMs)
+                throw new TimeoutException();
             CryptographicOperations.ZeroMemory(_key);
             Volatile.Write(ref _connected, 1);
+            stage = "publish-slot-names";
             const string prefix = @"Local\YomoriRead_";
             if (first == second || !first.StartsWith(prefix, StringComparison.Ordinal) || !second.StartsWith(prefix, StringComparison.Ordinal) ||
                 first.Length != prefix.Length + 32 || second.Length != first.Length) throw new InvalidDataException();
@@ -109,41 +146,81 @@ internal sealed class LocalFramePipe
             var echo = new byte[25];
             while (true)
             {
-                _stop.CancelAfter(30000);
+                stage = "read-command";
+                deadline.CancelAfter(30000);
                 await _pipe.ReadExactlyAsync(command, ct).ConfigureAwait(false);
+                stage = "validate-command";
                 if (command[0] != 1) throw new InvalidDataException();
-                _stop.CancelAfter(5000);
+                deadline.CancelAfter(5000);
+                stage = "borrow-frame";
                 var ticket = await _pump.BorrowAsync(ct).ConfigureAwait(false);
                 frame[0] = checked((byte)ticket.Index);
                 BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(1), ticket.Version);
                 BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(9), ticket.Image.Sequence);
                 BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(17), ticket.Image.CapturedAtMs);
-                _stop.CancelAfter(5000);
+                deadline.CancelAfter(5000);
+                stage = "deliver-frame";
                 await _pipe.WriteAsync(frame, ct).ConfigureAwait(false);
+                stage = "read-return-receipt";
                 await _pipe.ReadExactlyAsync(echo, ct).ConfigureAwait(false);
+                stage = "validate-return-receipt";
                 if (!echo.AsSpan().SequenceEqual(frame)) throw new InvalidDataException();
+                stage = "return-frame";
                 _pump.Return(ticket);
                 Interlocked.Increment(ref _returned);
+                stage = "acknowledge-return";
                 await _pipe.WriteAsync(command, ct).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) { Result = "stopped"; }
-        catch (UnauthorizedAccessException) { Result = "peer"; }
-        catch (InvalidDataException) { Result = "protocol"; }
-        catch (IOException) { Result = "disconnected"; }
-        catch (Exception) { Result = "capture"; }
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested && !stopped.IsCancellationRequested)
+        {
+            RecordEnd("timeout", error, FailureLog.Level.Warning);
+        }
+        catch (TimeoutException error) { RecordEnd("timeout", error, FailureLog.Level.Warning); }
+        catch (OperationCanceledException error) when (stopped.IsCancellationRequested)
+        {
+            var result = _pump.Completion.IsCompleted ? "source-ended" : "stopped";
+            RecordEnd(result, error, FailureLog.Level.Info);
+        }
+        catch (UnauthorizedAccessException error) { RecordEnd("peer", error, FailureLog.Level.Warning); }
+        catch (InvalidDataException error) { RecordEnd("protocol", error, FailureLog.Level.Warning); }
+        catch (IOException error) { RecordEnd("disconnected", error, FailureLog.Level.Warning); }
+        catch (Exception error) { RecordEnd("capture", error, FailureLog.Level.Error); }
         finally
         {
             Volatile.Write(ref _connected, 0);
             CryptographicOperations.ZeroMemory(_key);
-            try
+            Exception? releaseError = null;
+            try { _pipe.Dispose(); }
+            catch (Exception error)
             {
-                _pipe.Dispose();
-                await _pump.DisposeAsync().ConfigureAwait(false);
-                _done.TrySetResult();
+                releaseError = error;
+                FailureLog.Write("frame-pipe.dispose-pipe", error, DiagnosticId, _pid);
             }
-            catch (Exception) { _done.TrySetException(new InvalidOperationException("双槽流释放失败")); }
-            finally { _stop.Dispose(); }
+            try { await _pump.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                releaseError ??= error;
+                FailureLog.Write("frame-pipe.dispose-source", error, DiagnosticId, _pid);
+            }
+            if (_pump.ReaderFailure is { } failure and not ReadOnlyFrameBuffer.Failure.Closed)
+                FailureLog.Write("frame-pipe.reader-invalidated", correlation: DiagnosticId, code: (int)failure,
+                    level: FailureLog.Level.Warning, elapsedMs: Environment.TickCount64 - _created);
+            try { _stop.Dispose(); }
+            catch (Exception error)
+            {
+                releaseError ??= error;
+                FailureLog.Write("frame-pipe.dispose-stop", error, DiagnosticId, _pid);
+            }
+            if (releaseError is null) _done.TrySetResult();
+            else _done.TrySetException(new InvalidOperationException("双槽流释放失败", releaseError));
+        }
+
+        void RecordEnd(string result, Exception error, FailureLog.Level level)
+        {
+            Result = result;
+            FailureLog.Write("frame-pipe." + stage + "-" + result, error, DiagnosticId, _pid, level,
+                elapsedMs: Environment.TickCount64 - _created);
         }
     }
 }

@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.UI.Dispatching;
@@ -40,7 +41,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string>? _log;
     private IntPtr _sourceHwnd;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     private SwapChainPanel? _panel;
     private IntPtr _panelPtr;
@@ -56,11 +57,25 @@ public sealed class MstscaxCaptureSession : IDisposable
     private GraphicsCaptureItem? _item;
     private Direct3D11CaptureFramePool? _pool;
     private GraphicsCaptureSession? _session;
+    private readonly object _frameGate = new();
     private Direct3D11CaptureFrame? _pendingFrame;
-    private int _presentQueued;
+    private bool _presentQueued;
+    private bool _faultQueued;
+    private bool _resizing;
+    private int _captureRevision;
+    private int _queueDrops;
+    private Exception? _lastQueueError;
     private SizeInt32 _size;
     private long _frames;
     private string? _lastFault;
+    private FailureLog.RepeatedFailure? _textureQueryFailure;
+    private string? _textureQueryFailureStage;
+    private DispatcherQueueTimer? _firstFrameTimer;
+    private long _firstFrameStarted;
+    private bool _firstFrameLate;
+    private int _acquiredSinceSwapChain;
+    private int _mismatchedFrames;
+    private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(10);
 
     public MstscaxCaptureSession(string channelId, IMstscaxSurface surface, DispatcherQueue dispatcher,
         Action<string>? log)
@@ -114,57 +129,68 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// </summary>
     public bool Bind(SwapChainPanel panel)
     {
-        if (_disposed || _sourceHwnd == IntPtr.Zero || panel is null) { return false; }
+        if (_disposed || panel is null) { return false; }
+        if (_sourceHwnd == IntPtr.Zero) return Fault("bind-source-missing", "捕获源窗口尚未就绪。");
 
         if (ReferenceEquals(_panel, panel) && _session is not null) { return true; }
 
         if (_panel is not null) { Unbind(_panel); }
 
         _panel = panel;
-        _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
         _lastFault = null;
         Interlocked.Exchange(ref _frames, 0);
 
+        var stage = "get-panel-interop";
         try
         {
+            _panelPtr = ((IWinRTObject)panel).NativeObject.ThisPtr;
+            stage = "check-support";
             if (!GraphicsCaptureSession.IsSupported())
             {
-                return Fault("本系统不支持窗口捕获（Windows.Graphics.Capture 不可用）。");
+                return Fault(stage, "本系统不支持窗口捕获（Windows.Graphics.Capture 不可用）。");
             }
 
-            if (!CreateDevice())
+            stage = "create-device";
+            if (!CreateDevice(ref stage))
             {
                 return false;
             }
 
-            var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItemInterop
+            stage = "create-item-for-window";
+            var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItem
             var raw = CreateItemForWindow(_sourceHwnd, iid);
-            if (raw == IntPtr.Zero) { return Fault("CreateForWindow 返回空（窗口可能已销毁或不可捕获）。"); }
             try
             {
-                _item = GraphicsCaptureItem.FromAbi(raw);
+                stage = "project-capture-item";
+                _item = GraphicsCaptureItem.FromAbi(raw) ?? throw new CaptureInteropException(stage, 0);
             }
             finally
             {
                 Marshal.Release(raw);
             }
 
+            stage = "subscribe-item-closed";
             _item.Closed += OnItemClosed;
 
             _size = _item.Size;
             if (_size.Width < 1 || _size.Height < 1)
             {
-                return Fault($"捕获源尺寸无效 {_size.Width}x{_size.Height}。");
+                return Fault("invalid-capture-size", $"捕获源尺寸无效 {_size.Width}x{_size.Height}。");
             }
 
-            _pool = Direct3D11CaptureFramePool.Create(
+            stage = "create-frame-pool";
+            var pool = Direct3D11CaptureFramePool.Create(
                 _rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, CaptureBufferCount, _size);
-            if (_pool is null) { return Fault("创建捕获帧池失败。"); }
+            if (pool is null) return Fault(stage, "创建捕获帧池失败。");
+            lock (_frameGate) { _pool = pool; }
 
-            if (!CreateSwapChain(_size.Width, _size.Height)) { return false; }
+            stage = "create-swap-chain";
+            if (!CreateSwapChain(_size.Width, _size.Height, ref stage)) { return false; }
 
-            _pool.FrameArrived += OnFrameArrived;
-            _session = _pool.CreateCaptureSession(_item);
+            stage = "subscribe-frame-arrived";
+            pool.FrameArrived += OnFrameArrived;
+            stage = "create-capture-session";
+            _session = pool.CreateCaptureSession(_item);
 
             // 捕获边框（IsBorderRequired）是 20348+ 才进投影的成员：本工程目标 19041，
             // 直接编译会 CS1061，所以用反射写；属性不存在时静默跳过（画面内容不受影响）。
@@ -172,19 +198,21 @@ public sealed class MstscaxCaptureSession : IDisposable
             {
                 _session.GetType().GetProperty("IsBorderRequired")?.SetValue(_session, false);
             }
-            catch (Exception ex) { Log($"关闭捕获边框失败（可忽略）：{ex.GetType().Name}"); }
+            catch (Exception ex) { Record("disable-capture-border", ex, level: FailureLog.Level.Warning); }
 
             // 远端光标已经画在 mstscax 的画面里，再叠一个本机光标会变成双指针。
             try { _session.IsCursorCaptureEnabled = false; }
-            catch (Exception ex) { Log($"关闭光标捕获失败（可忽略）：{ex.GetType().Name}"); }
+            catch (Exception ex) { Record("disable-capture-cursor", ex, level: FailureLog.Level.Warning); }
 
+            stage = "start-capture";
             _session.StartCapture();
+            ArmFirstFrameTimer();
             Log($"已开始捕获 0x{_sourceHwnd.ToInt64():X} {_size.Width}x{_size.Height}");
             return true;
         }
         catch (Exception ex)
         {
-            return Fault($"启动捕获失败：{ex.GetType().Name}: {ex.Message}");
+            return Fault(stage, $"启动捕获失败：{ex.GetType().Name}: {ex.Message}", ex);
         }
     }
 
@@ -211,8 +239,9 @@ public sealed class MstscaxCaptureSession : IDisposable
         if (panel is not null) Bind(panel);
     }
 
-    private bool CreateDevice()
+    private bool CreateDevice(ref string stage)
     {
+        stage = "create-hardware-device";
         var rc = D3D11.D3D11CreateDevice(
             null,
             DriverType.Hardware,
@@ -221,6 +250,9 @@ public sealed class MstscaxCaptureSession : IDisposable
             out var device);
         if (rc.Failure || device is null)
         {
+            Record("create-hardware-device", code: rc.Code, level: FailureLog.Level.Warning);
+            DisposeResource(device, "dispose-unusable-hardware-device");
+            stage = "create-warp-device";
             rc = D3D11.D3D11CreateDevice(
                 null,
                 DriverType.Warp,
@@ -229,25 +261,31 @@ public sealed class MstscaxCaptureSession : IDisposable
                 out device);
             if (rc.Failure || device is null)
             {
-                return Fault("D3D11CreateDevice 失败（硬件与 WARP 都不可用）。");
+                DisposeResource(device, "dispose-unusable-warp-device");
+                return Fault("create-warp-device", "D3D11CreateDevice 失败（硬件与 WARP 都不可用）。", code: rc.Code);
             }
+            Record("using-warp-device", level: FailureLog.Level.Info);
         }
 
         _device = device;
+        stage = "get-immediate-context";
         _context = device.ImmediateContext;
 
         // WGC 的帧池只认 WinRT 的 IDirect3DDevice：用 d3d11.dll 的桥接导出把 DXGI 设备包一层。
         // 两者必须指向同一个设备，否则帧纹理无法被本设备的上下文直接 CopyResource。
+        stage = "query-dxgi-device";
         using (var dxgiDevice = device.QueryInterface<IDXGIDevice>())
         {
+            stage = "wrap-winrt-device";
             var hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out var inspectable);
             if (hr != 0 || inspectable == IntPtr.Zero)
             {
-                return Fault($"CreateDirect3D11DeviceFromDXGIDevice 失败 0x{hr:X8}。");
+                return Fault("wrap-winrt-device", $"CreateDirect3D11DeviceFromDXGIDevice 失败 0x{hr:X8}。", code: hr);
             }
 
             try
             {
+                stage = "project-winrt-device";
                 _rtDevice = MarshalInterface<IDirect3DDevice>.FromAbi(inspectable);
             }
             finally
@@ -256,12 +294,12 @@ public sealed class MstscaxCaptureSession : IDisposable
             }
         }
 
-        return _rtDevice is not null;
+        return _rtDevice is not null || Fault("project-winrt-device", "D3D11 WinRT 设备为空。");
     }
 
-    private bool CreateSwapChain(int width, int height)
+    private bool CreateSwapChain(int width, int height, ref string stage)
     {
-        if (_device is null || _context is null) return false;
+        if (_device is null || _context is null) return Fault("swap-chain-device-missing", "创建交换链时 D3D11 设备尚未就绪。");
 
         var desc = new SwapChainDescription1
         {
@@ -277,20 +315,24 @@ public sealed class MstscaxCaptureSession : IDisposable
             AlphaMode = AlphaMode.Ignore,
         };
 
+        stage = "query-swap-chain-adapter";
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
         using var factory = adapter.GetParent<IDXGIFactory2>();
 
+        stage = "create-swap-chain";
         _swapChain = factory.CreateSwapChainForComposition(_device, desc);
-        if (_swapChain is null) { return Fault("CreateSwapChainForComposition 返回空。"); }
+        if (_swapChain is null) return Fault("create-swap-chain-empty", "CreateSwapChainForComposition 返回空。");
 
+        stage = "get-back-buffer";
         _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
-        if (_panelPtr == IntPtr.Zero || _panel is null) { return Fault("视图面板已失效。"); }
+        if (_panelPtr == IntPtr.Zero || _panel is null) return Fault("swap-chain-panel-unavailable", "视图面板已失效。");
 
         // 首帧成功 Present 后再挂交换链，避免显示未写入的后台缓冲。
         _swapChainAttached = false;
 
         // 面板 DIP 尺寸 = 捕获像素尺寸，外层 Viewbox(Uniform) 负责等比缩放 + 黑边。
+        stage = "set-panel-dimensions";
         _panel.Width = width;
         _panel.Height = height;
         return true;
@@ -318,7 +360,12 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// <summary>帧到达时只取最新帧，D3D 操作统一排到 UI 调度队列。</summary>
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
-        if (sender != _pool || _disposed) { return; }
+        int revision;
+        lock (_frameGate)
+        {
+            if (_disposed || _resizing || _faultQueued || !ReferenceEquals(sender, _pool)) return;
+            revision = _captureRevision;
+        }
 
         Direct3D11CaptureFrame? frame;
         try
@@ -327,35 +374,66 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
-            PostFault($"取帧失败：{ex.GetType().Name}: {ex.Message}", sender);
+            PostFault("get-next-frame", $"取帧失败：{ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}", sender, ex, revision);
             return;
         }
 
         if (frame is null) { return; }
 
-        // 只保留最新一帧：慢一拍就丢，宁可跳帧也不排队积压（积压会让画面越拖越远）。
-        var replaced = Interlocked.Exchange(ref _pendingFrame, frame);
-        replaced?.Dispose();
-
-        if (Interlocked.Exchange(ref _presentQueued, 1) == 0)
+        Direct3D11CaptureFrame? replaced = frame;
+        var enqueue = false;
+        lock (_frameGate)
         {
-            if (!_dispatcher.TryEnqueue(() => PresentPending(sender)))
+            if (!_disposed && !_resizing && !_faultQueued && ReferenceEquals(sender, _pool) && revision == _captureRevision)
             {
-                Interlocked.Exchange(ref _pendingFrame, null)?.Dispose();
-                Interlocked.Exchange(ref _presentQueued, 0);
+                // Retain only the newest frame for this binding and this pool revision.
+                replaced = _pendingFrame;
+                _pendingFrame = frame;
+                if (_acquiredSinceSwapChain < int.MaxValue) _acquiredSinceSwapChain++;
+                enqueue = !_presentQueued;
+                _presentQueued = true;
             }
         }
+        DisposeResource(replaced, "dispose-replaced-frame");
+        if (!enqueue || TryEnqueue(() => PresentPending(sender, revision), out var enqueueError)) return;
+
+        Direct3D11CaptureFrame? rejected;
+        bool firstRejection;
+        lock (_frameGate)
+        {
+            if (!ReferenceEquals(sender, _pool) || revision != _captureRevision) return;
+            rejected = _pendingFrame;
+            _pendingFrame = null;
+            _presentQueued = false;
+            firstRejection = _queueDrops == 0;
+            _lastQueueError = enqueueError;
+            if (_queueDrops < int.MaxValue) _queueDrops++;
+        }
+        if (firstRejection) Record("enqueue-present", enqueueError, level: FailureLog.Level.Warning);
+        DisposeResource(rejected, "dispose-unpublished-frame");
     }
 
     /// <summary>UI 线程：把最新帧拷进交换链并呈现。</summary>
-    private void PresentPending(Direct3D11CaptureFramePool sender)
+    private void PresentPending(Direct3D11CaptureFramePool sender, int revision)
     {
-        if (_disposed || sender != _pool) return;
-        Interlocked.Exchange(ref _presentQueued, 0);
-
-        var frame = Interlocked.Exchange(ref _pendingFrame, null);
+        Direct3D11CaptureFrame? frame;
+        int queueDrops;
+        Exception? lastQueueError;
+        lock (_frameGate)
+        {
+            if (_disposed || !ReferenceEquals(sender, _pool) || revision != _captureRevision) return;
+            _presentQueued = false;
+            frame = _pendingFrame;
+            _pendingFrame = null;
+            queueDrops = _queueDrops;
+            _queueDrops = 0;
+            lastQueueError = _lastQueueError;
+            _lastQueueError = null;
+        }
+        if (queueDrops != 0) Record("enqueue-present-recovered", lastQueueError, observations: queueDrops, level: FailureLog.Level.Info);
         if (frame is null) return;
 
+        var stage = "read-frame-size";
         try
         {
             var content = frame.ContentSize;
@@ -364,41 +442,67 @@ public sealed class MstscaxCaptureSession : IDisposable
             if (content.Width != _size.Width || content.Height != _size.Height)
             {
                 // Recreate 会回收池中的纹理，本帧必须先归还，且不能继续拷贝旧尺寸表面。
-                frame.Dispose();
+                DisposeResource(frame, "dispose-frame-before-resize");
                 frame = null;
                 Resize(content);
                 return;
             }
 
-            if (_swapChain is null || _context is null || _backBuffer is null) { return; }
+            if (_swapChain is null || _context is null || _backBuffer is null)
+            {
+                DisposeResource(frame, "dispose-frame-without-resources");
+                frame = null;
+                Fault("present-resources-unavailable", "捕获帧已到达，呈现资源未就绪。");
+                return;
+            }
 
-            using var source = GetTexture(frame.Surface);
+            stage = "read-texture";
+            using var source = TryGetFrameTexture(frame.Surface);
             if (source is null) { return; }
 
             // Recreate 后池中可能还有旧尺寸表面，等下一张匹配的帧，避免越界拷贝和呈现残留像素。
+            stage = "read-texture-dimensions";
             var sourceDesc = source.Description;
-            if (sourceDesc.Width != (uint)content.Width || sourceDesc.Height != (uint)content.Height) return;
+            if (sourceDesc.Width != (uint)content.Width || sourceDesc.Height != (uint)content.Height)
+            {
+                if (_mismatchedFrames < int.MaxValue) _mismatchedFrames++;
+                return;
+            }
+            stage = "copy-back-buffer";
             _context.CopyResource(_backBuffer, source);
 
             // 不等待 vsync：UI 线程在这里阻塞会拖慢整个 XAML 树；
             // 帧节奏本来就由捕获源决定，合成器自己会在下一次合成时取最新内容。
+            stage = "present-swap-chain";
             _swapChain.Present(0, PresentFlags.None).CheckError();
             var firstForChain = !_swapChainAttached;
             if (firstForChain)
             {
+                stage = "bind-first-frame-swap-chain";
                 SetPanelSwapChain(_swapChain.NativePointer);
                 _swapChainAttached = true;
             }
             Interlocked.Increment(ref _frames);
-            if (firstForChain) FramePresented?.Invoke();
+            if (firstForChain)
+            {
+                if (_firstFrameLate)
+                    Record("first-frame-recovered", elapsedMs: FirstFrameElapsed(), level: FailureLog.Level.Info);
+                StopFirstFrameTimer();
+                DisposeResource(frame, "dispose-presented-frame");
+                frame = null;
+                Notify(FramePresented, handler => handler(), "frame-presented-subscriber");
+            }
         }
         catch (Exception ex)
         {
-            Fault($"呈现失败：{ex.GetType().Name}: {ex.Message}");
+            // Return this checked-out frame before Fault disposes the pool.
+            DisposeResource(frame, "dispose-frame-after-present-failure");
+            frame = null;
+            Fault(stage, $"呈现失败：{ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}", ex);
         }
         finally
         {
-            frame?.Dispose();
+            DisposeResource(frame, "dispose-presented-frame");
         }
     }
 
@@ -406,40 +510,100 @@ public sealed class MstscaxCaptureSession : IDisposable
     {
         Log($"内容尺寸变化 {_size.Width}x{_size.Height} → {size.Width}x{size.Height}，重建捕获与交换链");
 
+        Direct3D11CaptureFrame? pending;
+        lock (_frameGate)
+        {
+            _resizing = true;
+            _captureRevision++;
+            pending = _pendingFrame;
+            _pendingFrame = null;
+            _presentQueued = false;
+            _acquiredSinceSwapChain = 0;
+        }
+        StopFirstFrameTimer();
+        var stage = "recreate-pool";
         try
         {
-            Interlocked.Exchange(ref _pendingFrame, null)?.Dispose();
+            DisposeResource(pending, "dispose-pending-frame-before-resize");
             _pool?.Recreate(_rtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, CaptureBufferCount, size);
 
+            stage = "release-old-back-buffer";
             _backBuffer?.Dispose();
             _backBuffer = null;
 
             if (_swapChain is not null)
             {
-                SetPanelSwapChain(IntPtr.Zero);
+                stage = "unbind-old-swap-chain";
+                if (_swapChainAttached) SetPanelSwapChain(IntPtr.Zero);
+                _swapChainAttached = false;
+                stage = "release-old-swap-chain";
                 _swapChain.Dispose();
                 _swapChain = null;
             }
 
             _size = size;
-            var ok = CreateSwapChain(size.Width, size.Height);
-            if (ok) { FrameSizeChanged?.Invoke(size.Width, size.Height); }
+            stage = "recreate-swap-chain";
+            var ok = CreateSwapChain(size.Width, size.Height, ref stage);
+            if (ok)
+            {
+                ArmFirstFrameTimer();
+                Notify(FrameSizeChanged, handler => handler(size.Width, size.Height), "frame-size-subscriber");
+            }
             return ok;
         }
         catch (Exception ex)
         {
-            return Fault($"重建捕获缓冲失败：{ex.GetType().Name}: {ex.Message}");
+            return Fault(stage, $"重建捕获缓冲失败：{ex.GetType().Name}: {ex.Message}", ex);
+        }
+        finally
+        {
+            lock (_frameGate) { _resizing = false; }
         }
     }
 
     /// <summary>从捕获帧的 <c>IDirect3DSurface</c> 取出底层 D3D11 纹理（零拷贝）。</summary>
-    private static unsafe ID3D11Texture2D? GetTexture(IDirect3DSurface surface)
+    private sealed class CaptureInteropException(string stage, int hr)
+        : COMException($"{stage}: 0x{hr:X8}", hr)
+    {
+        internal string Stage { get; } = stage;
+    }
+
+    private ID3D11Texture2D? TryGetFrameTexture(IDirect3DSurface surface)
+    {
+        try
+        {
+            var texture = GetTexture(surface);
+            FinishTextureQueryFailure(recovered: true);
+            return texture;
+        }
+        catch (CaptureInteropException ex) when (!IsDeviceLoss(ex.HResult))
+        {
+            // A single unusable frame can be followed by a valid one, especially after a pool resize.
+            if (_textureQueryFailureStage != ex.Stage)
+            {
+                FinishTextureQueryFailure(recovered: false);
+                _textureQueryFailureStage = ex.Stage;
+                _textureQueryFailure = new FailureLog.RepeatedFailure("mstscax-capture." + ex.Stage, correlation: _channelId);
+            }
+            _textureQueryFailure!.Report(ex);
+            return null;
+        }
+    }
+
+    private void FinishTextureQueryFailure(bool recovered)
+    {
+        _textureQueryFailure?.End(recovered);
+        _textureQueryFailure = null;
+        _textureQueryFailureStage = null;
+    }
+
+    private static unsafe ID3D11Texture2D GetTexture(IDirect3DSurface surface)
     {
         var surfacePtr = ((IWinRTObject)surface).NativeObject.ThisPtr;
 
         var accessIid = new Guid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"); // IDirect3DDxgiInterfaceAccess
         var hr = Marshal.QueryInterface(surfacePtr, ref accessIid, out var access);
-        if (hr != 0 || access == IntPtr.Zero) { return null; }
+        RequireInteropObject("query-dxgi-surface-access", hr, access);
 
         try
         {
@@ -448,7 +612,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             var getInterface = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)vtable[3];
             IntPtr texture = IntPtr.Zero;
             var result = getInterface(access, &textureIid, &texture);
-            if (result != 0 || texture == IntPtr.Zero) { return null; }
+            RequireInteropObject("get-d3d-texture-interface", result, texture);
             return new ID3D11Texture2D(texture);
         }
         finally
@@ -463,18 +627,18 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// <para>不走 <c>As&lt;T&gt;</c>：它是非 WinRT 的 [ComImport] 接口，直接按 vtable 调更可控，
     /// 也不用猜投影层对未知 IID 的包装方式。</para>
     /// </summary>
-    private static unsafe IntPtr CreateItemForWindow(IntPtr hwnd, Guid itemIid)
+    private unsafe IntPtr CreateItemForWindow(IntPtr hwnd, Guid itemIid)
     {
         // GraphicsCaptureItem 是「激活工厂」而不是实例：用 RoGetActivationFactory 拿它的静态工厂。
         var className = "Windows.Graphics.Capture.GraphicsCaptureItem";
         var hr = NativeMethods.WindowsCreateString(className, className.Length, out var hstring);
-        if (hr != 0) { return IntPtr.Zero; }
+        RequireInteropObject("create-hstring", hr, hstring);
 
         try
         {
             var interopIid = new Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"); // IGraphicsCaptureItemInterop
             hr = NativeMethods.RoGetActivationFactory(hstring, ref interopIid, out var factory);
-            if (hr != 0 || factory == IntPtr.Zero) { return IntPtr.Zero; }
+            RequireInteropObject("get-capture-activation-factory", hr, factory);
 
             try
             {
@@ -483,7 +647,8 @@ public sealed class MstscaxCaptureSession : IDisposable
                 var createForWindow = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[3];
                 IntPtr item = IntPtr.Zero;
                 var result = createForWindow(factory, hwnd, &itemIid, &item);
-                return result == 0 ? item : IntPtr.Zero;
+                RequireInteropObject("create-item-for-window", result, item);
+                return item;
             }
             finally
             {
@@ -492,74 +657,205 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         finally
         {
-            NativeMethods.WindowsDeleteString(hstring);
+            var deleted = NativeMethods.WindowsDeleteString(hstring);
+            if (deleted != 0) Record("delete-hstring", code: deleted);
         }
     }
 
-    private void OnItemClosed(GraphicsCaptureItem sender, object args)
-        => PostFault("捕获源窗口已关闭（宿主可能已退出）。", sender);
-
-    private void PostFault(string reason, object source)
+    private static void RequireInteropObject(string stage, int hr, IntPtr value)
     {
-        _dispatcher.TryEnqueue(() =>
-        {
-            if (_disposed || (!ReferenceEquals(source, _pool) && !ReferenceEquals(source, _item))) return;
-            Fault(reason);
-        });
+        if (hr != 0 || value == IntPtr.Zero) throw new CaptureInteropException(stage, hr);
     }
 
-    private bool Fault(string reason)
+    private void OnItemClosed(GraphicsCaptureItem sender, object args)
+        => PostFault("source-closed", "捕获源窗口已关闭（宿主可能已退出）。", sender);
+
+    private bool IsCurrentSource(object source, int? revision) =>
+        !_disposed && (ReferenceEquals(source, _pool) || ReferenceEquals(source, _item)) &&
+        (revision is null || revision == _captureRevision);
+
+    private void PostFault(string stage, string reason, object source, Exception? error = null, int? revision = null)
     {
+        lock (_frameGate)
+        {
+            if (_faultQueued || !IsCurrentSource(source, revision)) return;
+            _faultQueued = true;
+        }
+        if (TryEnqueue(() =>
+        {
+            lock (_frameGate)
+            {
+                if (!IsCurrentSource(source, revision))
+                {
+                    if (ReferenceEquals(source, _pool)) _faultQueued = false;
+                    return;
+                }
+            }
+            Fault(stage, reason, error);
+        }, out var enqueueError)) return;
+
+        Record(stage, error);
+        Record("enqueue-fault", enqueueError);
+    }
+
+    private bool TryEnqueue(DispatcherQueueHandler action, out Exception? error)
+    {
+        error = null;
+        try { return _dispatcher.TryEnqueue(action); }
+        catch (Exception ex) { error = ex; return false; }
+    }
+
+    private static bool IsDeviceLoss(int code) => code is unchecked((int)0x887A0005)
+        or unchecked((int)0x887A0006) or unchecked((int)0x887A0007) or unchecked((int)0x887A0020);
+
+    private bool Fault(string stage, string reason, Exception? error = null, int? code = null)
+    {
+        if (error is CaptureInteropException interop) stage = interop.Stage;
+        Record(stage, error, code);
+        if ((code ?? error?.HResult) is { } result && IsDeviceLoss(result) && _device is not null)
+        {
+            try { Record("device-removed-reason", code: _device.DeviceRemovedReason.Code); }
+            catch (Exception ex) { Record("query-device-removed-reason", ex); }
+        }
         _lastFault = reason;
+        StopCapture();
         Log($"!! {reason}");
-        try { Faulted?.Invoke(reason); } catch { }
+        Notify(Faulted, handler => handler(reason), "fault-subscriber");
         return false;
     }
 
     private void StopCapture()
     {
-        var pool = _pool;
-        var item = _item;
+        StopFirstFrameTimer();
+        FinishTextureQueryFailure(recovered: false);
+        Direct3D11CaptureFramePool? pool;
+        GraphicsCaptureItem? item;
+        Direct3D11CaptureFrame? pending;
+        int queueDrops;
+        Exception? lastQueueError;
+        lock (_frameGate)
+        {
+            pool = _pool;
+            item = _item;
+            pending = _pendingFrame;
+            queueDrops = _queueDrops;
+            lastQueueError = _lastQueueError;
+            _pool = null;
+            _item = null;
+            _pendingFrame = null;
+            _presentQueued = false;
+            _faultQueued = false;
+            _queueDrops = 0;
+            _lastQueueError = null;
+            _acquiredSinceSwapChain = 0;
+            _captureRevision++;
+        }
+        if (queueDrops != 0) Record("enqueue-present-ended", lastQueueError, observations: queueDrops, level: FailureLog.Level.Warning);
         var session = _session;
-        _pool = null;
-        _item = null;
         _session = null;
 
         if (pool is not null)
         {
-            try { pool.FrameArrived -= OnFrameArrived; } catch { }
+            try { pool.FrameArrived -= OnFrameArrived; }
+            catch (Exception ex) { Record("remove-frame-handler", ex); }
         }
         if (item is not null)
         {
-            try { item.Closed -= OnItemClosed; } catch { }
+            try { item.Closed -= OnItemClosed; }
+            catch (Exception ex) { Record("remove-closed-handler", ex); }
         }
 
-        try { Interlocked.Exchange(ref _pendingFrame, null)?.Dispose(); } catch { }
-        Interlocked.Exchange(ref _presentQueued, 0);
-        try { session?.Dispose(); } catch { }
-        try { pool?.Dispose(); } catch { }
+        DisposeResource(pending, "dispose-pending-frame");
+        DisposeResource(session, "dispose-session");
+        DisposeResource(pool, "dispose-pool");
 
         // 先摘交换链再释放：面板还引用着它的时候释放会掉进 DComp 的悬空引用
-        if (_panelPtr != IntPtr.Zero)
+        if (_panelPtr != IntPtr.Zero && _swapChainAttached)
         {
-            try { SetPanelSwapChain(IntPtr.Zero); } catch { }
+            try { SetPanelSwapChain(IntPtr.Zero); }
+            catch (Exception ex) { Record("detach-swap-chain", ex); }
         }
 
-        _backBuffer?.Dispose();
+        DisposeResource(_backBuffer, "dispose-back-buffer");
         _backBuffer = null;
-        _swapChain?.Dispose();
+        DisposeResource(_swapChain, "dispose-swap-chain");
         _swapChain = null;
 
         _swapChainAttached = false;
-        (_rtDevice as IDisposable)?.Dispose();
+        DisposeResource(_rtDevice as IDisposable, "dispose-winrt-device");
         _rtDevice = null;
-        _context?.Dispose();
+        DisposeResource(_context, "dispose-context");
         _context = null;
-        _device?.Dispose();
+        DisposeResource(_device, "dispose-device");
         _device = null;
     }
 
-    private void Log(string message) => _log?.Invoke($"{ChannelTag} [{_channelId}] {message}");
+    private void ArmFirstFrameTimer()
+    {
+        _mismatchedFrames = 0;
+        _firstFrameStarted = Stopwatch.GetTimestamp();
+        try
+        {
+            var timer = _dispatcher.CreateTimer();
+            timer.Interval = FirstFrameTimeout;
+            timer.IsRepeating = false;
+            timer.Tick += OnFirstFrameTimeout;
+            _firstFrameTimer = timer;
+            timer.Start();
+        }
+        catch (Exception ex) { Record("start-first-frame-timer", ex); }
+    }
+
+    private long FirstFrameElapsed() => (long)Stopwatch.GetElapsedTime(_firstFrameStarted).TotalMilliseconds;
+
+    private void OnFirstFrameTimeout(DispatcherQueueTimer sender, object args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _firstFrameTimer) || _swapChainAttached || _session is null) return;
+        int acquired;
+        lock (_frameGate) { acquired = _acquiredSinceSwapChain; }
+        _firstFrameLate = true;
+        Record(acquired == 0 ? "first-frame-not-captured" : "first-frame-not-presented", observations: acquired,
+            elapsedMs: FirstFrameElapsed(), level: FailureLog.Level.Warning);
+        if (_mismatchedFrames != 0)
+            Record("first-frame-size-mismatch", observations: _mismatchedFrames,
+                elapsedMs: FirstFrameElapsed(), level: FailureLog.Level.Warning);
+    }
+
+    private void StopFirstFrameTimer()
+    {
+        var timer = _firstFrameTimer;
+        _firstFrameTimer = null;
+        _firstFrameLate = false;
+        if (timer is null) return;
+        try { timer.Stop(); timer.Tick -= OnFirstFrameTimeout; }
+        catch (Exception ex) { Record("stop-first-frame-timer", ex); }
+    }
+
+    private void Record(string stage, Exception? error = null, int? code = null, FailureLog.Level level = FailureLog.Level.Error,
+        int? observations = null, long? elapsedMs = null) =>
+        FailureLog.Write("mstscax-capture." + stage, error, _channelId, code, level, observations, elapsedMs);
+
+    private void DisposeResource(IDisposable? value, string stage)
+    {
+        try { value?.Dispose(); }
+        catch (Exception ex) { Record(stage, ex); }
+    }
+
+    private void Notify<T>(T? subscribers, Action<T> invoke, string stage) where T : Delegate
+    {
+        if (subscribers is null) return;
+        foreach (T handler in subscribers.GetInvocationList())
+        {
+            try { invoke(handler); }
+            catch (Exception ex) { Record(stage, ex); }
+        }
+    }
+
+    private void Log(string message)
+    {
+        try { _log?.Invoke($"{ChannelTag} [{_channelId}] {message}"); }
+        catch (Exception ex) { Record("log-callback", ex); }
+    }
 
     public void Dispose()
     {

@@ -46,23 +46,24 @@ public static class RdpServiceControl
     /// <summary>查当前状态。<c>Error</c> 非空时 <c>State</c> 为 Unknown。</summary>
     public static (RdpServiceState State, uint Raw, string Error) Query(string serviceName)
     {
-        var (state, raw, _, error) = QueryStatus(serviceName);
+        var (state, raw, _, error, _) = QueryStatus(serviceName);
         return (state, raw, error);
     }
 
     internal static (uint ProcessId, string Error) QueryProcess(string serviceName)
     {
-        var (state, _, processId, error) = QueryStatus(serviceName);
+        var (state, _, processId, error, _) = QueryStatus(serviceName);
         return state == RdpServiceState.Running && processId != 0 ? (processId, "")
             : (0, error.Length > 0 ? error : $"{serviceName} 没有运行中的服务进程。");
     }
 
-    private static (RdpServiceState State, uint Raw, uint ProcessId, string Error) QueryStatus(string serviceName)
+    private static (RdpServiceState State, uint Raw, uint ProcessId, string Error, int ErrorCode) QueryStatus(
+        string serviceName, bool reportFailure = true)
     {
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
-            return (RdpServiceState.Unknown, 0, 0, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
+            return QueryFailed("open-manager", "OpenSCManager");
         }
 
         try
@@ -70,7 +71,7 @@ public static class RdpServiceControl
             var service = Native.OpenServiceW(scm, serviceName, Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
             {
-                return (RdpServiceState.Unknown, 0, 0, $"OpenService 失败：Win32 {Marshal.GetLastWin32Error()}");
+                return QueryFailed("open-service", "OpenService");
             }
 
             try
@@ -82,10 +83,10 @@ public static class RdpServiceControl
                         (uint)Marshal.SizeOf<Native.SERVICE_STATUS_PROCESS>(),
                         out _))
                 {
-                    return (RdpServiceState.Unknown, 0, 0, $"QueryServiceStatusEx 失败：Win32 {Marshal.GetLastWin32Error()}");
+                    return QueryFailed("query-status", "QueryServiceStatusEx");
                 }
 
-                return (RdpReadOnlyDetector.MapServiceState(status.dwCurrentState), status.dwCurrentState, status.dwProcessId, "");
+                return (RdpReadOnlyDetector.MapServiceState(status.dwCurrentState), status.dwCurrentState, status.dwProcessId, "", 0);
             }
             finally
             {
@@ -95,6 +96,13 @@ public static class RdpServiceControl
         finally
         {
             Native.CloseServiceHandle(scm);
+        }
+
+        (RdpServiceState, uint, uint, string, int) QueryFailed(string stage, string api)
+        {
+            var code = Marshal.GetLastWin32Error();
+            if (reportFailure) FailureLog.Write("rdp-service." + stage, code: code);
+            return (RdpServiceState.Unknown, 0, 0, $"{api} 失败：Win32 {code}", code);
         }
     }
 
@@ -117,7 +125,8 @@ public static class RdpServiceControl
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
-            return (result, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
+            var code = RecordScmError("rdp-service.open-manager-for-dependents");
+            return (result, $"OpenSCManager 失败：Win32 {code}");
         }
 
         try
@@ -126,7 +135,8 @@ public static class RdpServiceControl
                 scm, serviceName, Native.SERVICE_QUERY_STATUS | Native.SERVICE_ENUMERATE_DEPENDENTS);
             if (service == IntPtr.Zero)
             {
-                return (result, $"OpenService 失败：Win32 {Marshal.GetLastWin32Error()}");
+                var code = RecordScmError("rdp-service.open-service-for-dependents");
+                return (result, $"OpenService 失败：Win32 {code}");
             }
 
             try
@@ -143,6 +153,7 @@ public static class RdpServiceControl
                 if (needed == 0)
                 {
                     // 122 = ERROR_INSUFFICIENT_BUFFER 才是正常路径；别的错误码说明这次查询不可信
+                    if (probe != 122) FailureLog.Write("rdp-service.measure-dependents", code: probe);
                     return probe == 122
                         ? (result, "")
                         : (result, $"{serviceName} 的依赖服务枚举失败：Win32 {probe}");
@@ -154,7 +165,8 @@ public static class RdpServiceControl
                     if (!Native.EnumDependentServicesW(
                             service, Native.SERVICE_STATE_ALL, buffer, needed, out _, out var count))
                     {
-                        return (result, $"{serviceName} 的依赖服务读取失败：Win32 {Marshal.GetLastWin32Error()}");
+                        var code = RecordScmError("rdp-service.read-dependents");
+                        return (result, $"{serviceName} 的依赖服务读取失败：Win32 {code}");
                     }
 
                     var size = Marshal.SizeOf<Native.ENUM_SERVICE_STATUSW>();
@@ -205,6 +217,7 @@ public static class RdpServiceControl
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
+            RecordScmError("rdp-service.open-manager-for-stop-permission");
             return false;
         }
 
@@ -214,6 +227,7 @@ public static class RdpServiceControl
                 scm, serviceName, Native.SERVICE_STOP | Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
             {
+                RecordScmError("rdp-service.check-stop-permission");
                 return false;
             }
 
@@ -245,7 +259,8 @@ public static class RdpServiceControl
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
-            return (false, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
+            var code = RecordScmError("rdp-service.open-manager-for-stop");
+            return (false, $"OpenSCManager 失败：Win32 {code}");
         }
 
         try
@@ -254,7 +269,8 @@ public static class RdpServiceControl
                 scm, serviceName, Native.SERVICE_STOP | Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
             {
-                return (false, $"OpenService(停止) 失败：Win32 {Marshal.GetLastWin32Error()}");
+                var code = RecordScmError("rdp-service.open-service-for-stop");
+                return (false, $"OpenService(停止) 失败：Win32 {code}");
             }
 
             try
@@ -269,6 +285,8 @@ public static class RdpServiceControl
                     {
                         return (true, $"{serviceName} 已经停止");
                     }
+
+                    FailureLog.Write("rdp-service.stop", code: code);
 
                     if (code == 1051)
                     {
@@ -314,7 +332,8 @@ public static class RdpServiceControl
         var scm = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
         if (scm == IntPtr.Zero)
         {
-            return (false, $"OpenSCManager 失败：Win32 {Marshal.GetLastWin32Error()}");
+            var code = RecordScmError("rdp-service.open-manager-for-start");
+            return (false, $"OpenSCManager 失败：Win32 {code}");
         }
 
         try
@@ -323,7 +342,8 @@ public static class RdpServiceControl
                 scm, serviceName, Native.SERVICE_START | Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
             {
-                return (false, $"OpenService(启动) 失败：Win32 {Marshal.GetLastWin32Error()}");
+                var code = RecordScmError("rdp-service.open-service-for-start");
+                return (false, $"OpenService(启动) 失败：Win32 {code}");
             }
 
             try
@@ -335,6 +355,7 @@ public static class RdpServiceControl
                     // 1056 = 已在运行
                     if (code != 1056)
                     {
+                        FailureLog.Write("rdp-service.start", code: code);
                         return (false, $"StartService 失败：Win32 {code}");
                     }
                 }
@@ -399,6 +420,7 @@ public static class RdpServiceControl
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-service.restart-work", ex);
                 workError = ex;
             }
         }, wait, startAfter);
@@ -517,20 +539,37 @@ public static class RdpServiceControl
     /// <summary>轮询直到进入目标状态或超时。不强制杀进程（计划书 6.2：不直接强杀正在写文件的工具）。</summary>
     public static bool WaitForState(string serviceName, RdpServiceState target, TimeSpan timeout)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var deadline = DateTimeOffset.Now + timeout;
+        var starting = target == RdpServiceState.Running;
+        var observation = new FailureLog.RepeatedFailure(starting ? "rdp-service.observe-start" : "rdp-service.observe-stop");
+        uint lastState = 0;
 
         while (DateTimeOffset.Now < deadline)
         {
-            var (state, _, error) = Query(serviceName);
-            if (error.Length == 0 && state == target)
+            var (state, raw, _, error, code) = QueryStatus(serviceName, reportFailure: false);
+            if (error.Length == 0)
             {
-                return true;
+                lastState = raw;
+                observation.End(recovered: true);
+                if (state == target) return true;
             }
+            else observation.Report(new System.ComponentModel.Win32Exception(code));
 
             System.Threading.Thread.Sleep(PollInterval);
         }
 
+        observation.End(recovered: false);
+        FailureLog.Write(starting ? "rdp-service.start-timeout" : "rdp-service.stop-timeout", code: (int)lastState,
+            elapsedMs: (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         return false;
+    }
+
+    private static int RecordScmError(string operation)
+    {
+        var code = Marshal.GetLastWin32Error();
+        FailureLog.Write(operation, code: code);
+        return code;
     }
 
     private static class Native

@@ -2,8 +2,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -113,6 +115,8 @@ public sealed class ExternalLogProjection
 /// </summary>
 public sealed class MaafwDetails
 {
+    internal enum ReadResult { Absent = -1, Valid = 0, Repaired = 1, RecoveredFields = 2, Unreadable = 3 }
+
     private static readonly Regex EntryKey = new(
         "\"entry\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", RegexOptions.Compiled);
 
@@ -162,39 +166,66 @@ public sealed class MaafwDetails
 
     private Dictionary<string, string>? _focusMap;
 
-    /// <summary>解析失败一律返回空对象（调用方按"没有字段"处理，不抛）。</summary>
-    public static MaafwDetails Parse(string rest)
+    /// <summary>读取事件详情，兼容截断的 JSON 并尽量恢复可用字段。</summary>
+    public static MaafwDetails Parse(string rest) => Parse(rest, out _, out _);
+
+    internal static MaafwDetails Parse(string rest, out ReadResult result, out JsonException? originalError)
     {
         var details = new MaafwDetails();
+        result = ReadResult.Absent;
+        originalError = null;
         var match = ExternalLogGrammar.DetailsStart.Match(rest);
         if (!match.Success) { return details; }
 
         var raw = match.Groups[1].Value.Trim().TrimEnd('\u2026');
+        result = ReadResult.Unreadable;
         if (raw.Length == 0) { return details; }
 
-        if (TryReadJson(details, raw)) { return details; }
+        if (TryReadJson(details, raw, out originalError))
+        {
+            result = ReadResult.Valid;
+            return details;
+        }
+
+        var repaired = Repair(raw);
+        if (repaired != raw && TryReadJson(details, repaired, out _))
+        {
+            result = ReadResult.Repaired;
+            return details;
+        }
         ReadByKey(details, raw);
+        if (details.Entry.Length > 0 || details.Node.Length > 0 || details.FocusPlain.Length > 0 || details._focusMap is { Count: > 0 })
+            result = ReadResult.RecoveredFields;
         return details;
     }
 
-    private static bool TryReadJson(MaafwDetails details, string raw)
+    private static bool TryReadJson(MaafwDetails details, string raw, out JsonException? error)
     {
-        foreach (var candidate in new[] { raw, Repair(raw) })
+        error = null;
+        try
         {
-            try
+            // The object is inside [details=...]. Read one value so the closing log bracket and suffix aren't JSON damage.
+            var bytes = Encoding.UTF8.GetBytes(raw);
+            var reader = new Utf8JsonReader(bytes);
+            using var doc = JsonDocument.ParseValue(ref reader);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+            var suffix = (int)reader.BytesConsumed;
+            while (suffix < bytes.Length && bytes[suffix] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+                suffix++;
+            if (suffix < bytes.Length && bytes[suffix] != (byte)']')
             {
-                using var doc = JsonDocument.Parse(candidate);
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
-                Fill(details, doc.RootElement);
-                return true;
+                // Let the normal JSON parser report the location of unexpected trailing data.
+                using var invalid = JsonDocument.Parse(bytes);
+                return false;
             }
-            catch (JsonException)
-            {
-                // 换下一个候选
-            }
+            Fill(details, doc.RootElement);
+            return true;
         }
-
-        return false;
+        catch (JsonException exception)
+        {
+            error = exception;
+            return false;
+        }
     }
 
     private static void Fill(MaafwDetails details, JsonElement root)
@@ -371,10 +402,15 @@ public sealed class ExternalLogProjector
     /// 后者没有 `[msg=…]` 事件，投影规则一条都不适用 —— 必须原样放行，
     /// 否则会把整份日志的行全判成"噪声"丢光。</para>
     /// </param>
-    public ExternalLogProjector(LogLabelMap? labels = null, bool? maafw = null)
+    private readonly FailureLog.RepeatedFailure _projectFailure;
+    private readonly FailureLog.RepeatedStatus _detailsFailure;
+
+    public ExternalLogProjector(LogLabelMap? labels = null, bool? maafw = null, string? correlation = null)
     {
         _labels = labels ?? LogLabelMap.Empty;
         _maafw = maafw;
+        _projectFailure = new("external-log-projector.project", correlation: correlation);
+        _detailsFailure = new("external-log-projector.details", correlation);
     }
 
     /// <summary>已经确定为 MaaFramework 内核日志（界面据此显示/隐藏"视图"选项）。</summary>
@@ -399,6 +435,7 @@ public sealed class ExternalLogProjector
     /// <summary>新一次运行开始：清空全部状态。</summary>
     public void Reset()
     {
+        EndDiagnostics();
         _openTasks.Clear();
         _taskStartedAt.Clear();
         _warnCounts.Clear();
@@ -418,6 +455,12 @@ public sealed class ExternalLogProjector
         _gapNoted = false;
         NodeCount = 0;
         FailedTasks = 0;
+    }
+
+    internal void EndDiagnostics()
+    {
+        _projectFailure.End(recovered: false);
+        _detailsFailure.End();
     }
 
     /// <summary>投影一行。**永不抛异常**；不认识的东西原样放行。</summary>
@@ -461,11 +504,12 @@ public sealed class ExternalLogProjector
                 _gapNoted = false;
             }
 
+            _projectFailure.End(recovered: true);
             return projection;
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // 投影是"锦上添花"：它坏掉时绝不能让整条实时日志停摆。
+            _projectFailure.Report(error);
             return ExternalLogProjection.Pass;
         }
     }
@@ -529,7 +573,8 @@ public sealed class ExternalLogProjector
 
     private ExternalLogProjection ProjectEvent(string eventName, string rest, long nowMs)
     {
-        var details = MaafwDetails.Parse(rest);
+        var details = MaafwDetails.Parse(rest, out var result, out var error);
+        if (result != MaafwDetails.ReadResult.Absent) _detailsFailure.Observe((int)result, error: error);
 
         if (eventName == "Tasker.Task.Starting")
         {

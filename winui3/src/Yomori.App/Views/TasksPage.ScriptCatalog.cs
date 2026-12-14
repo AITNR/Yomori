@@ -217,36 +217,49 @@ public sealed partial class TasksPage
                 : $"脚本适配 v{library.Rev} · {updateResult}";
         }
 
-        void OnLibraryChanged() => queue.TryEnqueue(() =>
+        void OnLibraryChanged(string correlation)
         {
-            if (dialogOpen && _isPageLoaded) RefreshCatalog();
-        });
+            if (!queue.TryEnqueue(() =>
+            {
+                try { if (dialogOpen && _isPageLoaded) RefreshCatalog(); }
+                catch (Exception error) { FailureLog.Write("script-catalog.refresh-library", error, correlation); }
+            })) FailureLog.Write("script-catalog.enqueue-library", correlation: correlation, level: FailureLog.Level.Warning);
+        }
 
         updateAdaptation.Click += async (_, _) =>
         {
             if (!dialogOpen || !updateAdaptation.IsEnabled) return;
-            updateAdaptation.IsEnabled = false;
-            updateResult = "正在检查脚本适配…";
-            RefreshCatalog();
-
+            var correlation = Guid.NewGuid().ToString("N")[..12];
             string result;
             try
             {
-                result = await ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config));
+                updateAdaptation.IsEnabled = false;
+                updateResult = "正在检查脚本适配…";
+                RefreshCatalog();
+                var check = ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config), correlation);
+                correlation = check.Correlation;
+                result = await check.Result;
             }
             catch (Exception ex)
             {
-                result = $"检查脚本适配失败（{ex.GetType().Name}）。";
+                FailureLog.Write("script-catalog.check-adaptation", ex, correlation);
+                result = $"检查脚本适配失败。诊断编号 {correlation}。";
             }
 
-            queue.TryEnqueue(() =>
+            if (!queue.TryEnqueue(() =>
             {
-                VM.AppendLog($"[脚本适配] {result}");
-                if (!dialogOpen || !_isPageLoaded) return;
-                updateResult = result;
-                updateAdaptation.IsEnabled = true;
-                RefreshCatalog();
-            });
+                try
+                {
+                    if (dialogOpen && _isPageLoaded)
+                    {
+                        updateResult = result;
+                        updateAdaptation.IsEnabled = true;
+                        RefreshCatalog();
+                    }
+                    VM.AppendLog($"[脚本适配] {result}");
+                }
+                catch (Exception error) { FailureLog.Write("script-catalog.report-adaptation-result", error, correlation); }
+            })) FailureLog.Write("script-catalog.enqueue-adaptation-result", correlation: correlation, level: FailureLog.Level.Warning);
         };
 
         list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem;
@@ -268,7 +281,7 @@ public sealed partial class TasksPage
         try
         {
             var result = await DialogHelper.ShowAsync(dialog);
-            await DialogHelper.ToUiThreadAsync(window);
+            if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
             var selected = result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
@@ -285,8 +298,9 @@ public sealed partial class TasksPage
         }
         catch (Exception ex)
         {
-            await DialogHelper.ToUiThreadAsync(window);
-            if (_isPageLoaded) await DialogHelper.ShowMessageAsync("无法添加脚本", ex.Message);
+            FailureLog.Write("script-catalog.add-task", ex);
+            if (await DialogHelper.ToUiThreadAsync(window) && _isPageLoaded)
+                await DialogHelper.ShowMessageAsync("无法添加脚本", ex.Message);
         }
         finally
         {
@@ -384,7 +398,7 @@ public sealed partial class TasksPage
                     CloseButtonText = "取消",
                 };
                 var result = await DialogHelper.ShowAsync(dialog);
-                await DialogHelper.ToUiThreadAsync(window);
+                if (!await DialogHelper.ToUiThreadAsync(window)) return;
                 if (result != ContentDialogResult.Primary) return;
                 path = box.Text.Trim().Trim('"');
                 if (!Path.IsPathFullyQualified(path) || !ScriptPackageService.IsSupportedEntry(path))
@@ -400,12 +414,12 @@ public sealed partial class TasksPage
             else
             {
                 var directory = await DialogHelper.PickFolderAsync();
-                await DialogHelper.ToUiThreadAsync(window);
+                if (!await DialogHelper.ToUiThreadAsync(window)) return;
                 if (directory is null || !CanSetScriptPath(task, channelId)) return;
                 var includeSource = !VM.RdpSettings.Enabled || channelId.Length == 0;
                 var entries = await Task.Run(() => ScriptPackageService.FindEntries(project, directory,
                     includeSubdirectories: true, includeOneDragonSource: includeSource, library: library));
-                await DialogHelper.ToUiThreadAsync(window);
+                if (!await DialogHelper.ToUiThreadAsync(window)) return;
                 if (!CanSetScriptPath(task, channelId)) return;
                 if (entries.Count == 0)
                 {
@@ -418,7 +432,7 @@ public sealed partial class TasksPage
                 }
             }
 
-            await DialogHelper.ToUiThreadAsync(window);
+            if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (path is not null && CanSetScriptPath(task, channelId) && task.ScriptPath == originalPath
                 && remote == ScriptRunsOnRemoteHost(task))
             {
@@ -434,14 +448,15 @@ public sealed partial class TasksPage
         }
         catch (Exception ex)
         {
-            await DialogHelper.ToUiThreadAsync(window);
-            if (_isPageLoaded) await DialogHelper.ShowMessageAsync("无法绑定脚本目录", ex.Message);
+            FailureLog.Write("script-catalog.bind-directory", ex, channelId);
+            if (await DialogHelper.ToUiThreadAsync(window) && _isPageLoaded)
+                await DialogHelper.ShowMessageAsync("无法绑定脚本目录", ex.Message);
         }
         finally
         {
-            await DialogHelper.ToUiThreadAsync(window);
+            var onUi = await DialogHelper.ToUiThreadAsync(window);
             _scriptFolderTask = null;
-            if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
+            if (onUi && _isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
         }
     }
 
@@ -459,7 +474,7 @@ public sealed partial class TasksPage
             PrimaryButtonText = "手动选择启动文件",
             CloseButtonText = "取消",
         });
-        await DialogHelper.ToUiThreadAsync(window);
+        if (!await DialogHelper.ToUiThreadAsync(window)) return null;
         if (result != ContentDialogResult.Primary) return null;
         var path = await DialogHelper.PickOpenFileAsync(
             ("脚本入口", ".exe"), ("脚本入口", ".cmd"), ("脚本入口", ".bat"), ("脚本入口", ".py"));
@@ -500,7 +515,7 @@ public sealed partial class TasksPage
             PrimaryButtonText = "绑定入口",
             CloseButtonText = "取消",
         });
-        await DialogHelper.ToUiThreadAsync(window);
+        if (!await DialogHelper.ToUiThreadAsync(window)) return null;
         return result == ContentDialogResult.Primary ? (list.SelectedItem as ListViewItem)?.Tag as string : null;
     }
 
@@ -576,6 +591,7 @@ public sealed partial class TasksPage
         var originalPath = task.ScriptPath;
         var channelId = task.ChannelId;
         var network = UpdateNetworkSettings.FromConfig(VM.Config);
+        var correlation = Guid.NewGuid().ToString("N");
         using var transfer = new CancellationTokenSource(TimeSpan.FromMinutes(60));
         _scriptTransfer = transfer;
         _scriptTransferTask = task;
@@ -583,6 +599,7 @@ public sealed partial class TasksPage
         string? download = null;
         var keepDownload = false;
         var stage = "";
+        var phase = "read-installed-version";
         var installedText = string.Empty;
         bool CanContinue() => !token.IsCancellationRequested && CanSetScriptPath(task, channelId)
             && task.ScriptPath == originalPath && string.Equals(task.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
@@ -595,7 +612,7 @@ public sealed partial class TasksPage
             {
                 ReportScriptTransfer("正在读取已安装版本…");
                 installed = await Task.Run(() => ScriptInstalledVersion.Read(project, originalPath), token);
-                await DialogHelper.ToUiThreadAsync(window);
+                if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 token.ThrowIfCancellationRequested();
                 if (!CanContinue()) return;
                 installedText = installed switch
@@ -606,6 +623,7 @@ public sealed partial class TasksPage
                 };
             }
 
+            phase = "resolve-installation";
             var installedEntry = update ? ScriptPackageService.InstalledEntryPath(originalPath) : null;
             var oneDragon = project.Id == OneDragonInstallation.ProjectId;
             var sourceCheckout = oneDragon && OneDragonInstallation.GetSourceRoot(installedEntry) is not null;
@@ -630,10 +648,11 @@ public sealed partial class TasksPage
             string? mirrorError = null;
             if (tryMirror)
             {
+                phase = "query-mirror-version";
                 ReportScriptTransfer("正在查询 Mirror 酱版本…");
                 (mirror, mirrorError) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network,
-                    cdk: null, token, mirrorPlatform);
-                await DialogHelper.ToUiThreadAsync(window);
+                    cdk: null, token, mirrorPlatform, correlation);
+                if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 token.ThrowIfCancellationRequested();
                 if (!CanContinue()) return;
             }
@@ -655,11 +674,13 @@ public sealed partial class TasksPage
                     if (tryMirror)
                     {
                         mirrorError ??= "Mirror 酱暂无此项目的发布包。";
+                        FailureLog.Write("script-package.fallback-upstream", correlation: correlation, level: FailureLog.Level.Warning);
                         VM.AppendLog($"[脚本] {project.Name} · {mirrorError} 正在查询上游。");
                     }
+                    phase = "query-upstream-version";
                     ReportScriptTransfer("正在查询上游版本…");
-                    var latest = await ScriptPackageService.GetLatestAsync(project, network, token, installedEntry);
-                    await DialogHelper.ToUiThreadAsync(window);
+                    var latest = await ScriptPackageService.GetLatestAsync(project, network, token, installedEntry, correlation);
+                    if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                     token.ThrowIfCancellationRequested();
                     if (!CanContinue()) return;
                     availableVersion = latest?.Version;
@@ -681,12 +702,15 @@ public sealed partial class TasksPage
                 var cdk = viaMirror ? MirrorChyanUpdate.ReadCdk() : null;
                 if (viaMirror && string.IsNullOrEmpty(cdk))
                 {
+                    FailureLog.Write("script-package.mirror-cdk-missing", correlation: correlation, level: FailureLog.Level.Warning);
                     mirrorError = "尚未配置 Mirror 酱 CDK。";
                     continue;
                 }
 
                 if (!viaMirror && package is null)
                 {
+                    FailureLog.Write("script-package.no-matching-upstream-package", correlation: correlation,
+                        level: sourceCheckout ? FailureLog.Level.Info : FailureLog.Level.Warning);
                     var versionLine = availableVersion is null ? "" : $"上游版本 · {availableVersion}\n";
                     var published = versionLine + (sourceCheckout
                         ? "请在源码目录通过 Git 更新，并执行 uv sync。"
@@ -697,6 +721,7 @@ public sealed partial class TasksPage
                     return;
                 }
 
+                phase = "choose-destination";
                 if (installedEntry is not null)
                 {
                     const string archiveDescription = "压缩包会覆盖原目录中的同名文件，任务启动路径保持不变。";
@@ -707,14 +732,14 @@ public sealed partial class TasksPage
                     var confirmation = await ShowScriptPackageDialogAsync($"下载 {project.Name} {availableVersion}",
                         $"{installedText}\n来源 · {sourceDescription}\n{updateDescription}\n现有启动路径 · {installedEntry}",
                         closeText: "取消", primaryText: "下载");
-                    await DialogHelper.ToUiThreadAsync(window);
+                    if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                     if (confirmation != ContentDialogResult.Primary) return;
                 }
                 else if (folder is null)
                 {
                     ReportScriptTransfer("请选择保存目录…");
                     folder = await DialogHelper.PickFolderAsync();
-                    await DialogHelper.ToUiThreadAsync(window);
+                    if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 }
                 if (folder is null || !CanContinue()) return;
                 token.ThrowIfCancellationRequested();
@@ -722,19 +747,22 @@ public sealed partial class TasksPage
                 string? expectedSha256 = null;
                 if (viaMirror && mirror is not null)
                 {
+                    phase = "query-mirror-delivery";
                     ReportScriptTransfer("正在获取 Mirror 酱下载地址…");
                     var (delivery, error) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk,
-                        token, mirror.Platform);
-                    await DialogHelper.ToUiThreadAsync(window);
+                        token, mirror.Platform, correlation);
+                    if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                     token.ThrowIfCancellationRequested();
                     if (!CanContinue()) return;
                     if (delivery is not { Url: { } url, Sha256: { } sha256 })
                     {
+                        FailureLog.Write("script-package.mirror-delivery-unavailable", correlation: correlation, level: FailureLog.Level.Warning);
                         mirrorError = error ?? "无法获取 Mirror 酱下载地址。";
                         continue;
                     }
                     if (!string.Equals(delivery.Version, mirror.Version, StringComparison.OrdinalIgnoreCase))
                     {
+                        FailureLog.Write("script-package.mirror-delivery-version-mismatch", correlation: correlation, level: FailureLog.Level.Warning);
                         mirrorError = "Mirror 酱的下载版本与检查结果不一致。";
                         continue;
                     }
@@ -743,14 +771,17 @@ public sealed partial class TasksPage
                 }
 
                 if (package is null) return;
+                phase = "create-staging-directory";
                 if (stage.Length == 0)
                 {
-                    stage = Path.Combine(folder, ".yomori-script-" + Guid.NewGuid().ToString("N"));
+                    stage = Path.Combine(folder, ".yomori-script-" + correlation);
                     Directory.CreateDirectory(stage);
                 }
                 download = Path.Combine(stage, package.Name);
-                var result = await DownloadScriptCandidateAsync(package, download, network, expectedSha256, transfer, window.DispatcherQueue);
-                await DialogHelper.ToUiThreadAsync(window);
+                phase = "download-package";
+                var result = await DownloadScriptCandidateAsync(package, download, network, expectedSha256, transfer,
+                    window.DispatcherQueue, correlation);
+                if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 token.ThrowIfCancellationRequested();
                 if (!CanContinue()) return;
                 if (!result.Ok)
@@ -762,9 +793,11 @@ public sealed partial class TasksPage
 
                 if (viaMirror)
                 {
+                    phase = "identify-mirror-package";
                     var name = ScriptPackageService.MirrorPackageName(project, package.Version, download);
                     if (name is null)
                     {
+                        FailureLog.Write("script-package.mirror-format-unsupported", correlation: correlation, level: FailureLog.Level.Warning);
                         mirrorError = "Mirror 酱脚本包格式不受支持。";
                         download = null;
                         continue;
@@ -780,32 +813,37 @@ public sealed partial class TasksPage
             VM.AppendLog($"[脚本] {project.Name} · 已从{versionSource}下载 {package.Version}。");
             if (!package.IsArchive)
             {
-                if (!package.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !ScriptPackageService.IsWindowsExecutable(download))
+                phase = "verify-installer";
+                if (!package.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !ScriptPackageService.IsWindowsExecutable(download, correlation))
                     throw new IOException("下载的安装包格式无效。");
+                phase = "save-installer";
                 var target = AvailableDownloadPath(folder, package.Name);
                 File.Move(download, target);
                 download = null;
-                await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue);
+                await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue, correlation);
                 return;
             }
 
             ReportScriptTransfer("正在解压并检查脚本入口…");
             var extracted = Path.Combine(stage, "extracted");
+            phase = "extract-package";
             var entries = await ScriptPackageService.ExtractAsync(project, package, download, extracted, token,
-                writeVersionMarker: !update, library: library);
-            await DialogHelper.ToUiThreadAsync(window);
+                writeVersionMarker: !update, library: library, correlation: correlation);
+            if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             token.ThrowIfCancellationRequested();
             if (!CanContinue()) return;
 
+            phase = "verify-script-entry";
             var singleInstaller = entries.Count == 0
-                ? await Task.Run(() => ScriptPackageService.FindSingleInstaller(project, extracted), token) : null;
-            await DialogHelper.ToUiThreadAsync(window);
+                ? await Task.Run(() => ScriptPackageService.FindSingleInstaller(project, extracted, correlation), token) : null;
+            if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             if (!CanContinue()) return;
             if (singleInstaller is not null)
             {
+                phase = "save-extracted-installer";
                 var target = AvailableDownloadPath(folder, Path.GetFileName(singleInstaller));
                 File.Move(singleInstaller, target);
-                await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue);
+                await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue, correlation);
                 return;
             }
 
@@ -815,8 +853,11 @@ public sealed partial class TasksPage
                         StringComparison.OrdinalIgnoreCase)))
                     throw new IOException($"下载包里没有现有启动器 {installedLauncher}，请从发布页选择对应的安装包。");
                 ReportScriptTransfer("正在覆盖原目录…");
-                await Task.Run(() => ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installedEntry, stage, token), token);
-                await DialogHelper.ToUiThreadAsync(window);
+                phase = "apply-update";
+                await Task.Run(() => ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installedEntry, stage, token,
+                    correlation), token);
+                FailureLog.Write("script-package.update-completed", correlation: correlation, level: FailureLog.Level.Info);
+                if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 VM.AppendLog($"[脚本] {project.Name} 已在原目录更新至 {package.Version}。");
                 if (_isPageLoaded)
                     await ShowScriptPackageDialogAsync("脚本已更新", $"{project.Name} · {package.Version}\n启动路径 · {installedEntry}");
@@ -824,6 +865,7 @@ public sealed partial class TasksPage
             }
 
             if (entries.Count == 0) throw new IOException("发布包中没有找到适配的启动入口。");
+            phase = "publish-extracted-package";
             if (oneDragon && entries.All(entry => string.Equals(Path.GetFileName(entry), OneDragonInstallation.SourceLauncher,
                     StringComparison.OrdinalIgnoreCase)))
             {
@@ -836,12 +878,12 @@ public sealed partial class TasksPage
                 var action = await ShowScriptPackageDialogAsync("一条龙安装包已解压",
                     $"请运行 {OneDragonInstallation.Installer}。安装完成后，在任务中选择实际安装目录。\n{installFolder}",
                     closeText: "关闭", primaryText: "打开保存目录");
-                await DialogHelper.ToUiThreadAsync(window);
+                if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 if (action == ContentDialogResult.Primary) VM.OpenDirectory(installFolder);
                 return;
             }
             var path = await ChooseScriptEntryAsync(project, entries, extracted);
-            await DialogHelper.ToUiThreadAsync(window);
+            if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             if (path is not null && CanContinue() && !token.IsCancellationRequested)
             {
                 if (!File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
@@ -851,20 +893,26 @@ public sealed partial class TasksPage
                 SetCatalogScriptPath(task, library, project, Path.Combine(destination, relativeEntry));
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error)
         {
-            await DialogHelper.ToUiThreadAsync(window);
-            VM.AppendLog($"[脚本] {project.Name} 下载已取消或超时。");
+            FailureLog.Write($"script-package.canceled-{phase}", error, correlation,
+                level: token.IsCancellationRequested ? FailureLog.Level.Info : FailureLog.Level.Warning);
+            if (await DialogHelper.ToUiThreadAsync(window, correlation))
+                VM.AppendLog($"[脚本] {project.Name} 下载已取消或超时。");
         }
         catch (Exception ex)
         {
-            await DialogHelper.ToUiThreadAsync(window);
+            FailureLog.Write($"script-package.{phase}", ex, correlation);
+            if (ex is ScriptPackageService.UpdateRollbackException) keepDownload = true;
+            var onUi = await DialogHelper.ToUiThreadAsync(window, correlation);
             var message = ex.Message;
             if (ex is ScriptPackageService.UpdateRollbackException)
             {
-                keepDownload = true;
-                VM.AppendLog($"[脚本] {project.Name} · {message.Replace('\n', ' ')}");
-                if (_isPageLoaded) await ShowScriptPackageDialogAsync("部分更新文件未能恢复", message);
+                if (onUi)
+                {
+                    VM.AppendLog($"[脚本] {project.Name} · {message.Replace('\n', ' ')}");
+                    if (_isPageLoaded) await ShowScriptPackageDialogAsync("部分更新文件未能恢复", message);
+                }
                 return;
             }
             if (!token.IsCancellationRequested && download is not null && File.Exists(download))
@@ -878,10 +926,11 @@ public sealed partial class TasksPage
                 catch (Exception saveError)
                 {
                     keepDownload = true;
+                    FailureLog.Write("script-package.preserve-failed-download", saveError, correlation);
                     message += $"\n下载包位于 {download}\n{saveError.Message}";
                 }
             }
-            if (!token.IsCancellationRequested)
+            if (onUi && !token.IsCancellationRequested)
                 await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}".TrimStart() : message);
         }
         finally
@@ -889,21 +938,23 @@ public sealed partial class TasksPage
             if (!keepDownload && stage.Length > 0)
             {
                 try { await Task.Run(() => Directory.Delete(stage, recursive: true)); }
+                catch (DirectoryNotFoundException) { }
                 catch (Exception ex)
                 {
-                    await DialogHelper.ToUiThreadAsync(window);
-                    VM.AppendLog($"[脚本] 无法清理下载包：{ex.Message}");
+                    FailureLog.Write("script-package.delete-staging-directory", ex, correlation, level: FailureLog.Level.Warning);
+                    if (await DialogHelper.ToUiThreadAsync(window, correlation))
+                        VM.AppendLog($"[脚本] 无法清理下载包：{ex.Message}");
                 }
             }
-            await DialogHelper.ToUiThreadAsync(window);
+            var onUi = await DialogHelper.ToUiThreadAsync(window, correlation);
             _scriptTransfer = null;
             _scriptTransferTask = null;
-            if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
+            if (onUi && _isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
         }
     }
 
     private async Task ShowManualScriptInstallationAsync(Window window, string installerPath,
-        string directory, bool update, Func<bool> canContinue)
+        string directory, bool update, Func<bool> canContinue, string correlation)
     {
         var instructions = update
             ? "请手动打开安装包，在安装向导中选择原安装目录。如果更换了位置，安装后请重新绑定启动文件。"
@@ -923,6 +974,7 @@ public sealed partial class TasksPage
             }
             catch (Exception ex)
             {
+                FailureLog.Write("script-package.copy-installation-directory", ex, correlation, level: FailureLog.Level.Warning);
                 clipboardStatus.Text = "复制失败，可选中上方路径手动复制。";
                 VM.AppendLog($"[脚本] 无法复制安装目录：{ex.Message}");
             }
@@ -943,21 +995,24 @@ public sealed partial class TasksPage
             DefaultButton = ContentDialogButton.Close,
             Style = (Style)Resources["ScriptCatalogDialogStyle"],
         });
-        await DialogHelper.ToUiThreadAsync(window);
+        if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
         if (action != ContentDialogResult.Primary || !canContinue()) return;
 
         try
         {
             if (!File.Exists(installerPath)) throw new FileNotFoundException("找不到已下载的安装包，文件可能已移动。");
-            if (!ScriptPackageService.IsWindowsExecutable(installerPath)) throw new IOException("安装包无法读取或格式无效。");
+            if (!ScriptPackageService.IsWindowsExecutable(installerPath, correlation)) throw new IOException("安装包无法读取或格式无效。");
             using var process = Process.Start(new ProcessStartInfo(installerPath)
             {
                 UseShellExecute = true,
                 WorkingDirectory = Path.GetDirectoryName(installerPath)!,
-            });
+            }) ?? throw new IOException("Windows 未返回脚本安装程序进程。");
+            FailureLog.Write("script-package.installer-started", correlation: correlation, code: process.Id, level: FailureLog.Level.Info);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-package.open-installer", ex, correlation,
+                level: ex is Win32Exception { NativeErrorCode: 1223 } ? FailureLog.Level.Info : FailureLog.Level.Error);
             var detail = ex is Win32Exception { NativeErrorCode: 1223 } ? "已取消打开安装包。" : ex.Message;
             VM.AppendLog($"[脚本] 未能打开安装包：{detail}");
             await ShowScriptPackageDialogAsync("未能打开安装包", $"{detail}\n安装包路径 · {installerPath}");
@@ -966,7 +1021,7 @@ public sealed partial class TasksPage
 
     private async Task<(bool Ok, string Message)> DownloadScriptCandidateAsync(ScriptPackageService.Package package,
         string path, UpdateNetworkSettings network, string? expectedSha256, CancellationTokenSource transfer,
-        Microsoft.UI.Dispatching.DispatcherQueue dispatcher)
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher, string correlation)
     {
         var viaMirror = expectedSha256 is not null;
         ReportScriptTransfer(viaMirror ? "正在通过 Mirror 酱下载…" : $"正在从上游下载 {package.Name}…");
@@ -987,7 +1042,7 @@ public sealed partial class TasksPage
             });
         });
 
-        var result = await ScriptPackageTransfer.DownloadAsync(package, path, network, expectedSha256, progress, transfer.Token);
+        var result = await ScriptPackageTransfer.DownloadAsync(package, path, network, expectedSha256, progress, transfer.Token, correlation);
         isDownloading = false;
         return result;
     }
@@ -1015,7 +1070,7 @@ public sealed partial class TasksPage
         if (!_isPageLoaded || App.MainWindow is not { } window) return;
         var result = await ShowScriptPackageDialogAsync(title, message,
             closeText: "关闭", primaryText: primaryText);
-        await DialogHelper.ToUiThreadAsync(window);
+        if (!await DialogHelper.ToUiThreadAsync(window)) return;
         if (result == ContentDialogResult.Primary) OpenScriptDownloadPage(page);
     }
 

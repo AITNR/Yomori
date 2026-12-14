@@ -10,11 +10,15 @@ end-to-end acceptance result.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+from threading import Barrier, Event
+import time
 
 
 YCN_DECODE_CAP_AVC = 0x1
@@ -83,6 +87,162 @@ class Rect16(ctypes.Structure):
         ("right", ctypes.c_uint16),
         ("bottom", ctypes.c_uint16),
     ]
+
+
+class DisconnectDiagnostics(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "duplicate_thread_error", "duplicate_stop_error", "signal_stop_error",
+        "wait_result", "wait_error", "close_thread_error", "close_stop_error",
+    )]
+
+
+class ConnectDiagnostics(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "stage", "code", "close_stop_error", "close_input_error", "winsock_cleanup_error",
+    )]
+
+
+class DecodeProbeDiagnostics(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "init_once_error", "module_error", "version_export_error", "capabilities_export_error",
+        "policy_export_error", "diagnostics_export_error", "upstream_version", "upstream_capabilities",
+    )]
+
+
+class ConnectParams(ctypes.Structure):
+    _fields_ = [
+        ("host", ctypes.c_char_p), ("port", ctypes.c_uint16),
+        ("username", ctypes.c_char_p), ("domain", ctypes.c_char_p), ("password", ctypes.c_char_p),
+        ("desktop_width", ctypes.c_uint32), ("desktop_height", ctypes.c_uint32), ("color_depth", ctypes.c_uint32),
+        ("use_nla", ctypes.c_int), ("allow_selfsigned", ctypes.c_int),
+        ("enable_audio", ctypes.c_int), ("use_gfx", ctypes.c_int),
+    ]
+
+
+class TeardownDiagnostics(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "stage", "elapsed_ms", "flags", "abort_error", "disconnect_error",
+        "close_stop_error", "close_input_error", "close_thread_error",
+    )]
+
+
+OnDisconnected = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p)
+
+
+class ConnectCallbacks(ctypes.Structure):
+    _fields_ = [("on_connected", ctypes.c_void_p), ("on_frame_ready", ctypes.c_void_p),
+                ("on_desktop_resize", ctypes.c_void_p), ("on_disconnected", OnDisconnected),
+                ("on_error", ctypes.c_void_p)]
+
+
+# Retain callbacks if an abnormal test run leaves a native event thread alive.
+_teardown_callback_roots: list[ConnectCallbacks] = []
+
+
+def check_teardown_diagnostics(lib, *, loopback):
+    read = lib.ycn_rdp_get_teardown_diagnostics_v1
+    _configure(read, ctypes.c_int, ctypes.c_int, ctypes.POINTER(TeardownDiagnostics))
+    unknown = TeardownDiagnostics(*([0xA5A5A5A5] * len(TeardownDiagnostics._fields_)))
+    assert read(0, ctypes.byref(unknown)) == 0 and not any(bytes(unknown)), "unknown teardown must clear every field"
+    if not loopback:
+        return {"unknown_session": 0}
+
+    connect = lib.ycn_rdp_connect
+    _configure(connect, ctypes.c_int, ctypes.POINTER(ConnectParams), ctypes.POINTER(ConnectCallbacks), ctypes.c_void_p)
+    disconnect = lib.ycn_rdp_disconnect
+    _configure(disconnect, None, ctypes.c_int)
+    notification = Event()
+    rows = []
+
+    @OnDisconnected
+    def on_disconnected(_user, session, _reason, _detail):
+        active = TeardownDiagnostics()
+        rows.append((session, read(session, ctypes.byref(active)), active.stage))
+        notification.set()
+
+    callbacks = ConnectCallbacks(on_disconnected=on_disconnected)
+    with socket.socket() as listener:
+        listener.settimeout(10)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        params = ConnectParams(host=b"127.0.0.1", port=listener.getsockname()[1],
+                               username=b"teardown-check", password=b"loopback-fixture", use_nla=-1)
+        session = connect(ctypes.byref(params), ctypes.byref(callbacks), None)
+        assert session > 0, f"could not start loopback client: {session}"
+        _teardown_callback_roots.append(callbacks)
+        try:
+            peer, _ = listener.accept()
+            peer.close()  # Ends the connection without any RDP login or protocol fixture.
+        except BaseException:
+            disconnect(session)
+            raise
+
+    try:
+        assert notification.wait(12), "teardown notification did not arrive"
+        assert rows == [(session, 1, 1)], f"the terminal callback must precede native cleanup: {rows}"
+        completed = TeardownDiagnostics()
+        deadline = time.monotonic() + 6
+        while read(session, ctypes.byref(completed)) != 2:
+            assert time.monotonic() < deadline, f"teardown still at stage {completed.stage}"
+            time.sleep(0.02)
+        assert completed.stage == 6, completed.stage
+        assert not completed.flags and not completed.close_stop_error and not completed.close_input_error and not completed.close_thread_error
+        _teardown_callback_roots.remove(callbacks)
+        return {"session": session, "callback_stage": 1, "completed_stage": completed.stage, "elapsed_ms": completed.elapsed_ms}
+    except BaseException:
+        disconnect(session)
+        raise
+
+
+def check_disconnect_diagnostics(lib):
+    disconnect = lib.ycn_rdp_disconnect_with_diagnostics_v1
+    _configure(disconnect, None, ctypes.c_int, ctypes.POINTER(DisconnectDiagnostics))
+    diagnostics = DisconnectDiagnostics(*([0xA5A5A5A5] * len(DisconnectDiagnostics._fields_)))
+    disconnect(0, ctypes.byref(diagnostics))  # Session zero can never be a live RDP session.
+    results = {name: getattr(diagnostics, name) for name, _ in DisconnectDiagnostics._fields_}
+    assert not any(results.values()), f"idempotent disconnect returned failure diagnostics: {results}"
+    return results
+
+
+def check_connect_error_isolation(lib):
+    connect = lib.ycn_rdp_connect_ex
+    _configure(connect, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+    connect_ex2 = lib.ycn_rdp_connect_ex2
+    _configure(connect_ex2, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+               ctypes.c_uint32, ctypes.c_uint32)
+    read_error = lib.ycn_rdp_last_error
+    _configure(read_error, None, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+    read_diagnostics = lib.ycn_rdp_get_connect_diagnostics_v1
+    _configure(read_diagnostics, None, ctypes.POINTER(ConnectDiagnostics))
+    ready = Barrier(2, timeout=10)
+
+    def read_failure(result, stage, code, text):
+        assert result == -1, f"invalid connect request returned {result}"
+        diagnostics = ConnectDiagnostics(*([0xA5A5A5A5] * len(ConnectDiagnostics._fields_)))
+        read_diagnostics(ctypes.byref(diagnostics))
+        assert (diagnostics.stage, diagnostics.code) == (stage, code), (diagnostics.stage, diagnostics.code)
+        assert diagnostics.close_stop_error == diagnostics.close_input_error == diagnostics.winsock_cleanup_error == 0
+        message = ctypes.create_string_buffer(512)
+        read_error(0, message, ctypes.sizeof(message))
+        assert text in message.value, message.value
+        return result
+
+    def read_after_other_failure(policy):
+        if policy == 90:
+            result = connect(None, None, None, policy)
+            expected = (2, policy, b"invalid decode_policy: 90")
+        else:
+            params = ConnectParams(use_gfx=2)
+            result = connect_ex2(ctypes.byref(params), None, None, 1, 2)
+            expected = (3, 2, b"direct_gpu cannot present RDP graphics")
+        ready.wait()
+        return read_failure(result, *expected)
+
+    rejected = connect(None, None, None, 0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(read_after_other_failure, (90, 91)))
+    read_failure(rejected, 1, 0, b"invalid argument")
+    return results
 
 
 def _default_dll() -> Path | None:
@@ -248,6 +408,16 @@ def check_bridge_abi(lib: ctypes.CDLL) -> dict[str, object]:
     if api_version != 1:
         raise AssertionError(f"ycn_rdp_decode_api_version()={api_version}, expected 1")
     capabilities = int(lib.ycn_rdp_decode_capabilities())
+    read_probe = lib.ycn_rdp_get_decode_probe_diagnostics_v1
+    _configure(read_probe, None, ctypes.POINTER(DecodeProbeDiagnostics))
+    probe = DecodeProbeDiagnostics(*([0xA5A5A5A5] * len(DecodeProbeDiagnostics._fields_)))
+    read_probe(ctypes.byref(probe))
+    probe_errors = tuple(getattr(probe, name) for name, _ in DecodeProbeDiagnostics._fields_ if name.endswith("_error"))
+    if capabilities & YCN_DECODE_CAP_DIAGNOSTICS:
+        assert not any(probe_errors), probe_errors
+        assert probe.upstream_version == 1 and (probe.upstream_capabilities & 3) == 3
+    else:
+        assert any(probe_errors) or probe.upstream_version != 1 or (probe.upstream_capabilities & 3) != 3
     if capabilities & ~YCN_KNOWN_CAPS:
         raise AssertionError(f"unknown capability bits: 0x{capabilities:x}")
     if (capabilities & YCN_DECODE_CAP_DIAGNOSTICS) and not (
@@ -273,7 +443,36 @@ def check_bridge_abi(lib: ctypes.CDLL) -> dict[str, object]:
             name = f"ycn_rdp_avc444_{operation}_v1"
             assert hasattr(lib, name), f"direct display capability advertised without {name}"
 
-    return {"api_version": api_version, "capabilities": capabilities}
+    return {"api_version": api_version, "capabilities": capabilities,
+            "upstream_probe": {name: getattr(probe, name) for name, _ in DecodeProbeDiagnostics._fields_}}
+
+
+def check_decode_pause(lib):
+    set_global = lib.ycn_rdp_set_decode_paused_v1
+    _configure(set_global, ctypes.c_uint32, ctypes.c_int)
+    set_session = lib.ycn_rdp_set_session_decode_paused_v1
+    _configure(set_session, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_env = kernel.GetEnvironmentVariableW
+    set_env = kernel.SetEnvironmentVariableW
+    _configure(get_env, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+    _configure(set_env, ctypes.c_int, ctypes.c_wchar_p, ctypes.c_wchar_p)
+    name = "YOMORI_DECODE_PAUSED"
+    previous = ctypes.create_unicode_buffer(32768)
+    ctypes.set_last_error(0)
+    previous_length = get_env(name, previous, len(previous))
+    previous_error = ctypes.get_last_error()
+    restore = None if previous_length == 0 and previous_error == 203 else previous.value
+    try:
+        value = ctypes.create_unicode_buffer(2)
+        for paused in (0, 1, 0):
+            assert set_global(paused) == 0, f"setting process decode pause to {paused} failed"
+            assert get_env(name, value, len(value)) == 1 and value.value == str(paused), value.value
+        invalid = set_session(0, 1)
+        assert invalid == -4 and get_env(name, value, len(value)) == 1 and value.value == "0"
+        return {"global_transitions": [0, 1, 0], "missing_session": invalid}
+    finally:
+        assert set_env(name, restore), "failed to restore process pause environment"
 
 
 def check_h264_diagnostics(lib: ctypes.CDLL, freerdp: ctypes.CDLL, policy: int) -> dict[str, object]:
@@ -409,6 +608,10 @@ def main() -> int:
     lib = _load_dll(dll_path)
     result: dict[str, object] = {"dll": str(dll_path), "bridge": check_bridge_abi(lib)}
     result["graphics_settings"] = check_graphics_settings_probe(lib)
+    result["decode_pause"] = check_decode_pause(lib)
+    result["disconnect_diagnostics"] = check_disconnect_diagnostics(lib)
+    result["teardown_diagnostics"] = check_teardown_diagnostics(lib, loopback=args.selftest != "graphics")
+    result["connect_error_isolation"] = check_connect_error_isolation(lib)
     if args.selftest == "graphics":
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

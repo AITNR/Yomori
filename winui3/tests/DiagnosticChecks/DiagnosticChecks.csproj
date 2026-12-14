@@ -4,13 +4,29 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBundle.cs" Link="Production\DiagnosticBundle.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticRun.cs" Link="Production\DiagnosticRun.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CrashDumpSignal.cs" Link="Production\CrashDumpSignal.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CrashLog.cs" Link="Production\CrashLog.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AppPaths.cs" Link="Production\AppPaths.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBuild.cs" Link="Production\DiagnosticBuild.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\FileLogger.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\FailureLog.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ArtifactFileWriter.cs" Link="Production\ArtifactFileWriter.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AgentBridgeCleanup.cs" Link="Production\AgentBridgeCleanup.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\UiDispatch.cs" Link="Production\UiDispatch.cs" />
+    <Compile Include="..\..\src\Yomori.Watchdog\HangProbe.cs" Link="Production\HangProbe.cs" />
+    <Compile Include="..\..\src\Yomori.Watchdog\WatchdogLog.cs" Link="Production\WatchdogLog.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LocalGroupMembershipService.cs" Link="Production\LocalGroupMembershipService.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpAccountModels.cs" Link="Production\RdpAccountModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MstscaxVisibilityGate.cs" Link="Production\MstscaxVisibilityGate.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RdpSingleSessionPolicy.cs" Link="Production\RdpSingleSessionPolicy.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LowLevelKeyboardHook.cs" Link="Production\LowLevelKeyboardHook.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\InitWizardState.cs" Link="Production\InitWizardState.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpInputMapper.cs" Link="Production\RdpInputMapper.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\FormatHelper.cs" />
   </ItemGroup>
 </Project>

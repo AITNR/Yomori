@@ -83,13 +83,15 @@ internal static class RdpHostMain
         }
 
         s_trimmedThisConnection = true;
-        if (WorkingSetTrimmer.TryTrim() is { } trimmed)
+        if (WorkingSetTrimmer.TryTrim(s_channelId) is { } trimmed)
         {
-            Log($"[memory] 工作集回收 {trimmed.Before} → {trimmed.After} MiB（连接后静置 {TrimDelayMs / 1000} 秒）");
+            Log(trimmed.After is { } after
+                ? $"[memory] 工作集回收 {trimmed.Before} → {after} MiB（连接后静置 {TrimDelayMs / 1000} 秒）"
+                : $"[memory] 工作集已回收，回收前为 {trimmed.Before} MiB，后续采样失败。");
         }
         else
         {
-            Log("[memory] 工作集回收失败（EmptyWorkingSet 返回失败），不影响运行。");
+            Log("[memory] 工作集回收未完成，失败阶段和系统错误码已写入诊断日志。");
         }
     }
 
@@ -121,7 +123,9 @@ internal static class RdpHostMain
     /// <summary>IPC 唤醒消息（WM_APP + 1）。由管道读线程 PostThreadMessage 投递到消息泵。</summary>
     private const uint WmIpcWake = 0x8000 + 1;
 
-    private static StreamWriter? s_log;
+    private static string? s_logPath;
+    private static readonly object s_logLock = new();
+    private static readonly FailureLog.RepeatedFailure s_logFailure = new("rdp-host.write-log");
 
     private static string s_channelId = string.Empty;
     private static NamedPipeClientStream? s_pipe;
@@ -129,7 +133,8 @@ internal static class RdpHostMain
     private static readonly object s_pipeLock = new();
     private static readonly ConcurrentQueue<MstscaxHostIpc.Command> s_pending = new();
     private static uint s_mainThreadId;
-    private static bool s_ipcOnline;
+    private static volatile bool s_ipcOnline;
+    private static volatile bool s_closingIpc;
     private static bool s_ownMutedApplied;
     private static MstscaxSurfaceState s_lastState = MstscaxSurfaceState.Idle;
 
@@ -179,27 +184,39 @@ internal static class RdpHostMain
         var channelId = GetOption(args, SwitchName);
         if (string.IsNullOrWhiteSpace(channelId))
         {
-            Console.Error.WriteLine("用法：Yomori.exe --rdp-host <channelId> [--geom x,y,w,h]");
+            FailureLog.Write("rdp-host.missing-channel", code: 2);
+            try { Console.Error.WriteLine("用法：Yomori.exe --rdp-host <channelId> [--geom x,y,w,h]"); }
+            catch (Exception error) { FailureLog.Write("rdp-host.write-usage", error, code: 2); }
             return 2;
         }
 
         s_channelId = channelId;
-        OpenLog(channelId);
-        Log($"=== rdp-host 启动 === channel={channelId} pid={Environment.ProcessId}");
 
         try
         {
-            return RunCore(channelId, args);
+            if (channelId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                FailureLog.Write("rdp-host.invalid-channel", code: 2);
+                return 2;
+            }
+            s_logPath = Path.Combine(AppPaths.LogDir, $"rdp-host-{channelId}.log");
+            Log($"=== rdp-host 启动 === channel={channelId} pid={Environment.ProcessId}");
+            var result = RunCore(channelId, args);
+            if (result != 0) FailureLog.Write("rdp-host.exit", correlation: channelId, code: result);
+            return result;
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-host.run", ex, channelId);
             Log($"!! 未处理异常：{ex.GetType().Name}: {ex.Message}");
             Log(ex.StackTrace ?? string.Empty);
             return 1;
         }
         finally
         {
-            CloseLog();
+            CloseIpc();
+            lock (s_logLock) s_logFailure.End(recovered: false);
+            FailureLog.FlushPending(force: true, waitForWriter: false);
         }
     }
 
@@ -213,13 +230,15 @@ internal static class RdpHostMain
         {
             ownsMutex = single.WaitOne(TimeSpan.FromSeconds(2));
         }
-        catch (AbandonedMutexException)
+        catch (AbandonedMutexException error)
         {
             ownsMutex = true;
+            FailureLog.Write("rdp-host.abandoned-channel-mutex", error, channelId, level: FailureLog.Level.Warning);
         }
 
         if (!ownsMutex)
         {
+            FailureLog.Write("rdp-host.channel-mutex-timeout", correlation: channelId, elapsedMs: 2000);
             Log($"!! 通道 {channelId} 已有宿主进程在运行，本实例退出。");
             return 3;
         }
@@ -230,13 +249,14 @@ internal static class RdpHostMain
         }
         finally
         {
-            try { single.ReleaseMutex(); } catch { }
+            try { single.ReleaseMutex(); }
+            catch (Exception ex) { FailureLog.Write("rdp-host.release-mutex", ex, channelId); }
         }
     }
 
     private static int RunCoreLocked(string channelId, string[] args)
     {
-        var config = new ConfigManager(AppPaths.ConfigPath).Load();
+        var config = new ConfigManager(AppPaths.ConfigPath).LoadExisting(channelId);
         var channel = config.Rdp.Channels.Find(c =>
             string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
         if (channel is null)
@@ -268,7 +288,7 @@ internal static class RdpHostMain
         var domain = slash > 0 ? userName[..slash] : string.Empty;
         if (slash > 0) userName = userName[(slash + 1)..];
 
-        var surface = new MstscaxSurface();
+        var surface = new MstscaxSurface(s_channelId);
         s_surface = surface;
         s_captureMode = HasSwitch(args, PresentationCaptureSwitch);
 
@@ -367,7 +387,7 @@ internal static class RdpHostMain
         {
             // 宿主与主控共用 Yomori.exe 路径；控件销毁后音频流已关闭，此时复位默认会话静音位，
             // 避免 Windows 将 Mute=true 持久化进注册表并污染后续主控 FreeRDP / direct_gpu 会话。
-            if (ProcessAudioMute.SetOwnMute(false, out var restoreError))
+            if (ProcessAudioMute.SetOwnMute(false, out var restoreError, s_channelId))
             {
                 s_ownMutedApplied = false;
                 Log("[audio] 退出前已复原默认音频会话静音位，避免污染主控进程音量合成器。");
@@ -492,13 +512,17 @@ internal static class RdpHostMain
         var timer = HostNative.SetTimer(IntPtr.Zero, (IntPtr)PollTimerId, PollIntervalMs, IntPtr.Zero);
         if (timer == IntPtr.Zero)
         {
-            Log($"!! SetTimer 失败 err={Marshal.GetLastWin32Error()}，状态不会刷新。");
+            var error = Marshal.GetLastWin32Error();
+            FailureLog.Write("rdp-host.set-poll-timer", correlation: s_channelId, code: error);
+            Log($"!! SetTimer 失败 err={error}，状态不会刷新。");
         }
 
         var followTimer = HostNative.SetTimer(IntPtr.Zero, (IntPtr)FollowTimerId, FollowIntervalMs, IntPtr.Zero);
         if (followTimer == IntPtr.Zero)
         {
-            Log($"!! 跟随定时器创建失败 err={Marshal.GetLastWin32Error()}，拖动主控时画面不会跟随。");
+            var error = Marshal.GetLastWin32Error();
+            FailureLog.Write("rdp-host.set-follow-timer", correlation: s_channelId, code: error);
+            Log($"!! 跟随定时器创建失败 err={error}，拖动主控时画面不会跟随。");
         }
 
         try
@@ -514,7 +538,9 @@ internal static class RdpHostMain
 
                 if (r < 0)
                 {
-                    Log($"!! GetMessage 失败 err={Marshal.GetLastWin32Error()}");
+                    var error = Marshal.GetLastWin32Error();
+                    FailureLog.Write("rdp-host.get-message", correlation: s_channelId, code: error);
+                    Log($"!! GetMessage 失败 err={error}");
                     break;
                 }
 
@@ -679,6 +705,8 @@ internal static class RdpHostMain
         var raw = GetOption(args, ParentPidSwitch);
         if (string.IsNullOrWhiteSpace(raw) || !int.TryParse(raw, out var parentPid) || parentPid <= 0)
         {
+            if (Array.Exists(args, arg => string.Equals(arg, ParentPidSwitch, StringComparison.OrdinalIgnoreCase)))
+                FailureLog.Write("rdp-host.invalid-parent-pid", correlation: s_channelId);
             return;
         }
 
@@ -690,15 +718,18 @@ internal static class RdpHostMain
                 parent.WaitForExit();
                 Log($"[ipc] 主控进程 pid={parentPid} 已退出，宿主自动收尾。");
             }
-            catch
+            catch (ArgumentException)
             {
+                FailureLog.Write("rdp-host.parent-already-exited", correlation: s_channelId, code: parentPid, level: FailureLog.Level.Info);
                 Log($"[ipc] 主控进程 pid={parentPid} 已不存在，宿主自动收尾。");
             }
-
-            if (s_mainThreadId != 0)
+            catch (Exception ex)
             {
-                HostNative.PostThreadMessageW(s_mainThreadId, HostNative.WmQuit, IntPtr.Zero, IntPtr.Zero);
+                FailureLog.Write("rdp-host.wait-for-parent", ex, s_channelId, parentPid);
+                Log($"[ipc] 无法等待主控进程 pid={parentPid}（{ex.GetType().Name}），宿主自动收尾。");
             }
+
+            PostIpcMessage(HostNative.WmQuit, "rdp-host.post-parent-exit");
         });
     }
 
@@ -719,8 +750,10 @@ internal static class RdpHostMain
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-host.connect-pipe", ex, s_channelId, level: FailureLog.Level.Warning);
             Log($"[ipc] 主控管道不可用（{ex.GetType().Name}: {ex.Message}），以独立调试模式运行。");
-            try { client?.Dispose(); } catch { }
+            try { client?.Dispose(); }
+            catch (Exception closeError) { FailureLog.Write("rdp-host.close-failed-pipe", closeError, s_channelId); }
             return;
         }
 
@@ -734,7 +767,7 @@ internal static class RdpHostMain
             surface.CaptureHwnd.ToInt64(),
             s_captureMode ? "capture" : "child");
 
-        var reader = new StreamReader(client, Encoding.UTF8);
+        var reader = new AgentFrameReader(client);
         _ = Task.Run(() => ReadLoop(reader));
     }
 
@@ -742,40 +775,46 @@ internal static class RdpHostMain
     /// 管道读线程。只做「入队 + 唤醒消息泵」，不直接碰控件 ——
     /// 所有对 surface 的调用都必须在消息泵线程上执行。
     /// </summary>
-    private static void ReadLoop(StreamReader reader)
+    private static async Task ReadLoop(AgentFrameReader reader)
     {
         try
         {
-            while (true)
+            while (!s_closingIpc)
             {
-                var line = reader.ReadLine();
+                var line = await reader.ReadLineAsync(CancellationToken.None).ConfigureAwait(false);
                 if (line is null) break;
 
-                var cmd = MstscaxHostIpc.Read<MstscaxHostIpc.Command>(line);
+                var cmd = MstscaxHostIpc.Read<MstscaxHostIpc.Command>(line, "rdp-host.parse-command", s_channelId);
                 if (cmd is null)
                 {
-                    Log($"[ipc] 无法解析的指令：{line}");
+                    Log($"[ipc] 无法解析指令，长度 {line.Length} 字符。");
                     continue;
                 }
 
                 s_pending.Enqueue(cmd);
-                if (s_mainThreadId != 0)
-                {
-                    HostNative.PostThreadMessageW(s_mainThreadId, WmIpcWake, IntPtr.Zero, IntPtr.Zero);
-                }
+                PostIpcMessage(WmIpcWake, "rdp-host.post-command");
             }
+        }
+        catch (AgentFrameReadException error)
+        {
+            if (!s_closingIpc) MstscaxHostIpc.ReportFrameFailure("rdp-host.read-command", error, s_channelId);
         }
         catch (Exception ex)
         {
-            Log($"[ipc] 读循环异常：{ex.GetType().Name}: {ex.Message}");
+            if (!s_closingIpc) FailureLog.Write("rdp-host.read-pipe", ex, s_channelId);
         }
 
-        Log("[ipc] 主控连接已断开，宿主准备退出。");
         s_ipcOnline = false;
-        if (s_mainThreadId != 0)
-        {
-            HostNative.PostThreadMessageW(s_mainThreadId, HostNative.WmQuit, IntPtr.Zero, IntPtr.Zero);
-        }
+        if (s_closingIpc) return;
+        FailureLog.Write("rdp-host.pipe-closed", correlation: s_channelId, level: FailureLog.Level.Info);
+        Log("[ipc] 主控连接已断开，宿主准备退出。");
+        PostIpcMessage(HostNative.WmQuit, "rdp-host.post-pipe-closed");
+    }
+
+    private static void PostIpcMessage(uint message, string operation)
+    {
+        if (s_mainThreadId != 0 && !HostNative.PostThreadMessageW(s_mainThreadId, message, IntPtr.Zero, IntPtr.Zero))
+            FailureLog.Write(operation, correlation: s_channelId, code: Marshal.GetLastWin32Error());
     }
 
     /// <summary>在消息泵线程上执行排队中的指令。返回 false 表示要求退出。</summary>
@@ -873,7 +912,7 @@ internal static class RdpHostMain
                 case "mute":
                     // 由宿主施加到**自己的**音频会话：一通道一进程，一份会话，
                     // 静这一路不会影响另一路（进程内形态做不到这点）。
-                    if (ProcessAudioMute.SetOwnMute(cmd.Value, out var muteError))
+                    if (ProcessAudioMute.SetOwnMute(cmd.Value, out var muteError, s_channelId))
                     {
                         s_ownMutedApplied = cmd.Value;
                         Log($"[cmd] 本通道音频已{(cmd.Value ? "静音" : "取消静音")}");
@@ -908,7 +947,8 @@ internal static class RdpHostMain
                     break;
 
                 default:
-                    Log($"[cmd] 未知指令：{cmd.Kind}");
+                    FailureLog.Write("rdp-host.unknown-command", correlation: s_channelId, level: FailureLog.Level.Warning);
+                    Log("[cmd] 收到未知指令。");
                     break;
             }
         }
@@ -919,7 +959,7 @@ internal static class RdpHostMain
     private static void SendEvent(string kind, string? value = null, string? text = null,
         long hostHwnd = 0, long controlHwnd = 0, long captureHwnd = 0, string? presentation = null)
     {
-        if (!s_ipcOnline || s_pipeOut is null) return;
+        if (!s_ipcOnline) return;
 
         try
         {
@@ -936,13 +976,21 @@ internal static class RdpHostMain
 
             lock (s_pipeLock)
             {
-                s_pipeOut.WriteLine(payload);
+                if (s_ipcOnline) s_pipeOut?.WriteLine(payload);
             }
         }
-        catch
+        catch (AgentFrameReadException error)
         {
-            // 管道写失败等同于断开；读线程会收到 EOF 并触发退出
-            s_ipcOnline = false;
+            MstscaxHostIpc.ReportFrameFailure("rdp-host.write-event", error, s_channelId);
+        }
+        catch (Exception ex)
+        {
+            if (!s_closingIpc)
+            {
+                FailureLog.Write("rdp-host.send-ipc", ex, s_channelId);
+                CloseIpc();
+                PostIpcMessage(HostNative.WmQuit, "rdp-host.post-pipe-write-failed");
+            }
         }
     }
 
@@ -956,31 +1004,44 @@ internal static class RdpHostMain
         _ => "idle",
     };
 
-    private static void OpenLog(string channelId)
+    private static void CloseIpc()
     {
-        try
+        s_closingIpc = true;
+        s_ipcOnline = false;
+        var pipe = Interlocked.Exchange(ref s_pipe, null);
+        try { pipe?.Dispose(); }
+        catch (Exception error) { FailureLog.Write("rdp-host.close-pipe", error, s_channelId); }
+        lock (s_pipeLock)
         {
-            Directory.CreateDirectory(AppPaths.LogDir);
-            var path = Path.Combine(AppPaths.LogDir, $"rdp-host-{channelId}.log");
-            s_log = new StreamWriter(path, append: true, new UTF8Encoding(false)) { AutoFlush = true };
+            var writer = s_pipeOut;
+            s_pipeOut = null;
+            try { writer?.Dispose(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception error) { FailureLog.Write("rdp-host.close-pipe-writer", error, s_channelId); }
         }
-        catch
-        {
-            s_log = null;
-        }
-    }
-
-    private static void CloseLog()
-    {
-        try { s_log?.Dispose(); } catch { }
-        s_log = null;
     }
 
     private static void Log(string message)
     {
         var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}";
-        try { Console.WriteLine(line); } catch { }
-        try { s_log?.WriteLine(line); } catch { }
+        lock (s_logLock)
+        {
+            try
+            {
+                if (s_logPath is not { } path) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                s_logFailure.End(recovered: true);
+                FailureLog.FlushPending(waitForWriter: false);
+            }
+            catch (Exception ex)
+            {
+                FailureLog.WriteEmergencyBusinessLine(line, reportLastResort: false);
+                s_logFailure.Report(ex, s_channelId);
+            }
+        }
+        try { Console.WriteLine(line); }
+        catch (Exception error) { FailureLog.Write("rdp-host.write-console", error, s_channelId); }
     }
 
     /// <summary>

@@ -16,6 +16,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading.Channels;
 using Yomori.Models;
 
@@ -28,6 +29,7 @@ public sealed partial class AgentSessionServer : IDisposable
     private readonly int _port;
     private readonly string _slug;
     private readonly string _keyPath;
+    private readonly string? _channelId;
     private readonly Action<string> _log;
     private readonly Channel<StatusFrame> _statuses = Channel.CreateUnbounded<StatusFrame>();
     private readonly Channel<LogFrame> _logs = Channel.CreateUnbounded<LogFrame>();
@@ -39,14 +41,18 @@ public sealed partial class AgentSessionServer : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
     private volatile AgentSession? _session;
+    private int _boundPort;
     private int _authFailures;
-    private DateTime _cooldownUntil = DateTime.MinValue;
+    private long? _cooldownStarted;
+    private bool _disposed;
 
-    public AgentSessionServer(int port, string slug, string keyPath, Action<string> log)
+    public AgentSessionServer(int port, string slug, string keyPath, Action<string> log, string? channelId = null)
     {
         _port = port;
+        _boundPort = port;
         _slug = slug;
         _keyPath = keyPath;
+        _channelId = channelId;
         _log = log;
     }
 
@@ -71,86 +77,105 @@ public sealed partial class AgentSessionServer : IDisposable
     public string? Implementation => _session?.Implementation;
     public StatusFrame? LastStatus => _session?.LastStatus;
     public AckFrame? LastAck => _session?.LastAck;
+    internal int BoundPort => Volatile.Read(ref _boundPort);
+    internal string? ChannelId => _channelId;
 
     public void Start()
     {
-        _cts = new CancellationTokenSource();
-        try
+        lock (_gate)
         {
-            _listener = new TcpListener(IPAddress.Loopback, _port);
-            _listener.Start();
-        }
-        catch (SocketException ex)
-        {
-            throw new InvalidOperationException(
-                $"代理监听端口 {_port}（账户 {_slug}）无法绑定：{ex.SocketErrorCode}。请在通道设置里改端口。", ex);
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_listener is not null) return;
 
-        _acceptTask = Task.Factory.StartNew(
-            () => AcceptLoopAsync(_cts!.Token).GetAwaiter().GetResult(),
-            CancellationToken.None,
-            TaskCreationOptions.LongRunning,
-            TaskScheduler.Default);
+            var listener = new TcpListener(IPAddress.Loopback, _port);
+            try { listener.Start(); }
+            catch (SocketException ex)
+            {
+                FailureLog.Write("agent-server.listen", ex, _channelId, _port);
+                throw new InvalidOperationException(
+                    $"代理监听端口 {_port}（账户 {_slug}）无法绑定：{ex.SocketErrorCode}。请在通道设置里改端口。", ex);
+            }
+
+            Volatile.Write(ref _boundPort, ((IPEndPoint)listener.LocalEndpoint).Port);
+            _listener = listener;
+            _cts = new CancellationTokenSource();
+            var token = _cts.Token;
+            _acceptTask = Task.Run(() => AcceptLoopAsync(listener, token));
+        }
     }
 
-    private async Task AcceptLoopAsync(CancellationToken token)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
             TcpClient? tcp = null;
             try
             {
-                tcp = await _listener!.AcceptTcpClientAsync(token).ConfigureAwait(false);
+                tcp = await listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
                 _ = Task.Run(() => HandleClientAsync(tcp, token));
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                _log($"接受代理连接失败：{ex.GetType().Name}: {ex.Message}");
-                tcp?.Dispose();
+                if (token.IsCancellationRequested) break;
+                FailureLog.Write("agent-server.accept", ex, _channelId, BoundPort);
+                Log($"接受代理连接失败：{ex.GetType().Name}（0x{ex.HResult:X8}）。");
+                try { tcp?.Dispose(); }
+                catch (Exception error) { FailureLog.Write("agent-server.close-accepted-socket", error, _channelId, BoundPort); }
+                await Task.Delay(250).ConfigureAwait(false);
             }
         }
     }
 
     private async Task HandleClientAsync(TcpClient tcp, CancellationToken token)
     {
-        AgentSession? attached = null;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var stage = "agent-server.read-key";
+        AgentSession? activeSession = null;
         try
         {
             // Bound synchronous legacy writes too, including a best-effort bye when replacing a connection.
             tcp.SendTimeout = 3000;
-            var key = AgentKeyStore.ReadKey(_keyPath);
+            token.ThrowIfCancellationRequested();
+            var key = AgentKeyStore.ReadKey(_keyPath, correlation);
             if (key is null)
             {
-                _log($"拒绝代理连接：未配置 {_slug} 的 agent.key。");
-                tcp.Dispose();
+                FailureLog.Write("agent-server.key-unavailable", correlation: correlation, code: BoundPort);
+                Log($"拒绝代理连接：未配置 {_slug} 的 agent.key。诊断编号 {correlation}。", correlation);
                 return;
             }
 
-            if (DateTime.Now < _cooldownUntil)
+            if (IsCoolingDown())
             {
-                _log($"代理认证冷却中，拒绝 {_slug} 的连接。");
-                tcp.Dispose();
+                FailureLog.Write("agent-server.auth-cooldown-rejected", correlation: correlation, code: BoundPort, level: FailureLog.Level.Warning);
+                Log($"代理认证冷却中，拒绝 {_slug} 的连接。", correlation);
                 return;
             }
 
             using var timeout = new CancellationTokenSource(HandshakeTimeoutMs);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
 
+            stage = "agent-server.open-stream";
+            tcp.SendTimeout = HandshakeTimeoutMs;
             var stream = tcp.GetStream();
             var reader = new AgentFrameReader(stream);
             var writer = new AgentFrameWriter(stream);
 
+            stage = "agent-server.send-challenge";
             var nonce = RandomNumberGenerator.GetBytes(32);
             writer.Write(new ChallengeFrame { Nonce = Convert.ToBase64String(nonce) });
 
-            var auth = await Task.Run(() => reader.ReadFrame(), linked.Token).ConfigureAwait(false);
+            stage = "agent-server.read-auth";
+            var auth = await reader.ReadFrameAsync(linked.Token).ConfigureAwait(false);
             if (auth is not AuthFrame authFrame)
             {
+                FailureLog.Write("agent-server.handshake-missing-auth", correlation: correlation, code: BoundPort);
+                stage = "agent-server.send-rejection";
                 await RejectAsync(writer, "握手首帧不是 auth").ConfigureAwait(false);
                 return;
             }
 
+            stage = "agent-server.decode-auth";
             var expected = AgentKeyStore.ComputeMac(
                 key, nonce, Convert.FromBase64String(authFrame.AgentNonce));
             var actual = Convert.FromBase64String(authFrame.Mac);
@@ -158,63 +183,110 @@ public sealed partial class AgentSessionServer : IDisposable
             {
                 // 单次失败也要留痕：连续三次才写冷却日志会让运维在排查「代理连不上」时
                 // 完全看不到真正的拒绝原因。只写原因，不写 nonce / MAC / 密码。
-                _log($"拒绝代理连接：{_slug} 认证失败。");
-                RegisterAuthFailure();
+                Log($"拒绝代理连接：{_slug} 认证失败。诊断编号 {correlation}。", correlation);
+                FailureLog.Write("agent-server.authentication-rejected", correlation: correlation, code: BoundPort);
+                RegisterAuthFailure(correlation);
                 // 代理按协议在 auth 后紧接着发 hello。若不先把在途的 hello 读干净，
                 // 带未读入站数据关闭 socket 会发 RST，客户端还没读到 hello_reject
                 // 就先收到 connection reset，拒绝原因彻底丢失。
-                await DrainPendingFrameAsync(reader, linked.Token).ConfigureAwait(false);
+                await DrainPendingFrameAsync(reader, linked.Token, correlation).ConfigureAwait(false);
+                stage = "agent-server.send-rejection";
                 await RejectAsync(writer, "认证失败").ConfigureAwait(false);
                 return;
             }
 
-            var hello = await Task.Run(() => reader.ReadFrame(), linked.Token).ConfigureAwait(false);
+            stage = "agent-server.read-hello";
+            var hello = await reader.ReadFrameAsync(linked.Token).ConfigureAwait(false);
             if (hello is not HelloFrame helloFrame)
             {
+                FailureLog.Write("agent-server.handshake-missing-hello", correlation: correlation, code: BoundPort);
+                stage = "agent-server.send-rejection";
                 await RejectAsync(writer, "握手第二帧不是 hello").ConfigureAwait(false);
                 return;
             }
 
             if (!string.Equals(helloFrame.User, _slug, StringComparison.OrdinalIgnoreCase))
             {
-                _log($"拒绝代理连接：{_slug} 账户不匹配，收到 {helloFrame.User}。");
-                RegisterAuthFailure();
-                await RejectAsync(writer, $"账户不匹配：期望 {_slug}，收到 {helloFrame.User}").ConfigureAwait(false);
+                FailureLog.Write("agent-server.account-mismatch", correlation: correlation, code: BoundPort);
+                Log($"拒绝代理连接：上报账户与 {_slug} 不匹配。诊断编号 {correlation}。", correlation);
+                RegisterAuthFailure(correlation);
+                stage = "agent-server.send-rejection";
+                await RejectAsync(writer, "代理账户与通道不匹配").ConfigureAwait(false);
                 return;
             }
 
-            _authFailures = 0;
-            var session = new AgentSession(tcp, stream, writer, helloFrame);
+            stage = "agent-server.send-hello-ok";
+            linked.Token.ThrowIfCancellationRequested();
+            var session = new AgentSession(tcp, reader, writer, helloFrame, correlation);
             writer.Write(new HelloOkFrame
             {
                 ServerVersion = "3.0.0",
                 HeartbeatSeconds = 10,
             });
+            activeSession = session;
             AgentSession? old;
             lock (_gate)
             {
+                if (_disposed) return;
+                token.ThrowIfCancellationRequested();
+                _authFailures = 0;
                 old = _session;
-                _session = attached = session;
+                old?.Retire();
+                _session = session;
             }
-            old?.Close("被新连接替换");
+            if (old is not null)
+            {
+                FailureLog.Write("agent-server.connection-replaced", correlation: old.Id, code: old.Pid,
+                    level: FailureLog.Level.Info, observations: BoundPort);
+                CompleteRequests(old);
+                _ = Task.Run(() => old.Close("被新连接替换"));
+            }
 
-            _log($"代理已连接：{_slug} · {helloFrame.AgentVersion} · {helloFrame.Impl} · {helloFrame.Integrity}。");
+            FailureLog.Write("agent-server.connection-authenticated", correlation: correlation, code: session.Pid,
+                level: FailureLog.Level.Info, observations: BoundPort);
+            Log($"代理已连接：{_slug} · {helloFrame.AgentVersion} · {helloFrame.Impl} · {helloFrame.Integrity}。诊断编号 {correlation}。", correlation);
 
+            stage = "agent-server.read-session";
             await ReadLoopAsync(session, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException ex) when (activeSession is null)
+        {
+            FailureLog.Write(stage + "-timeout", ex, correlation, BoundPort);
+        }
+        catch (AgentFrameReadException ex)
+        {
+            FailureLog.Write(stage + "-" + ex.Reason, ex, correlation, BoundPort, observations: ex.ByteCount);
+        }
+        catch (JsonException ex)
+        {
+            FailureLog.Write(stage + "-frame-invalid-json", ex, correlation, BoundPort);
+        }
+        catch (Exception error) when (activeSession?.IsRetired == true && error is (IOException or ObjectDisposedException or SocketException))
+        {
+            // A replacement deliberately closes this reader. The retirement and any close failure are logged separately.
+        }
         catch (Exception ex)
         {
-            _log($"代理会话异常：{ex.GetType().Name}: {ex.Message}");
+            FailureLog.Write(stage, ex, correlation, BoundPort);
+            Log($"代理会话异常：{ex.GetType().Name}（0x{ex.HResult:X8}，端口 {BoundPort}）。诊断编号 {correlation}。", correlation);
         }
         finally
         {
+            bool closeHere;
             lock (_gate)
             {
-                if (_session?.Tcp == tcp) _session = null;
+                // Replacement and shutdown own the close once they retire a session.
+                closeHere = activeSession?.IsRetired != true;
+                activeSession?.Retire();
+                if (ReferenceEquals(_session, activeSession)) _session = null;
             }
-            attached?.FailPendingMcp();
-            tcp.Dispose();
+            if (closeHere)
+            {
+                try { tcp.Dispose(); }
+                catch (Exception error) { FailureLog.Write("agent-server.close-client", error, correlation, BoundPort); }
+            }
+            if (activeSession is not null) CompleteRequests(activeSession);
         }
     }
 
@@ -222,79 +294,131 @@ public sealed partial class AgentSessionServer : IDisposable
     {
         while (!token.IsCancellationRequested)
         {
-            var frame = await Task.Run(() => session.Reader.ReadFrame(), token).ConfigureAwait(false);
-            if (frame is null) return;
+            var frame = await session.Reader.ReadFrameAsync(token).ConfigureAwait(false);
+            if (frame is null)
+            {
+                if (!token.IsCancellationRequested && !session.IsRetired)
+                    FailureLog.Write("agent-server.peer-closed", correlation: session.Id, code: BoundPort, level: FailureLog.Level.Info);
+                return;
+            }
 
-            session.Touch();
+            bool current;
+            bool routed = true;
+            bool replied = false;
+            lock (_gate)
+            {
+                current = ReferenceEquals(_session, session) && !session.IsRetired;
+                if (current)
+                {
+                    session.Touch();
+                    switch (frame)
+                    {
+                        case StatusFrame status:
+                            session.LastStatus = status;
+                            routed = _statuses.Writer.TryWrite(status);
+                            break;
+                        case LogFrame log:
+                            routed = _logs.Writer.TryWrite(log);
+                            break;
+                        case StatsFrame stats:
+                            routed = _stats.Writer.TryWrite(stats);
+                            break;
+                        case ShotFrame shot:
+                            routed = _shots.Writer.TryWrite(shot);
+                            break;
+                        case McpReplyFrame reply:
+                            replied = session.PendingMcp.TryRemove(reply.Id, out var waiter) && waiter.TrySetResult(reply);
+                            break;
+                        case AckFrame ack:
+                            session.LastAck = ack;
+                            break;
+                    }
+                }
+            }
+            if (!current)
+            {
+                FailureLog.Write("agent-server.retired-frame-ignored", correlation: session.Id, code: session.Pid,
+                    level: FailureLog.Level.Info);
+                return;
+            }
+            if (!routed)
+            {
+                FailureLog.Write("agent-server.route-frame", correlation: frame.Id, code: BoundPort);
+                return;
+            }
+
             switch (frame)
             {
-                case StatusFrame status:
-                    session.LastStatus = status;
-                    session.RecordTerminal(status.Id, status.Phase);
-                    await _statuses.Writer.WriteAsync(status, token).ConfigureAwait(false);
-                    break;
-                case LogFrame log:
-                    await _logs.Writer.WriteAsync(log, token).ConfigureAwait(false);
-                    break;
-                case StatsFrame stats:
-                    await _stats.Writer.WriteAsync(stats, token).ConfigureAwait(false);
-                    break;
-                case ShotFrame shot:
-                    await _shots.Writer.WriteAsync(shot, token).ConfigureAwait(false);
+                case StatusFrame or LogFrame or StatsFrame or ShotFrame:
                     break;
                 case McpReplyFrame mcpReply:
-                    if (session.PendingMcp.TryRemove(mcpReply.Id, out var waiter))
-                    {
-                        waiter.TrySetResult(mcpReply);
-                    }
+                    if (!replied) FailureLog.Write("agent-server.request-reply-unmatched", correlation: mcpReply.Id,
+                        code: BoundPort, level: FailureLog.Level.Info);
+                    else if (!mcpReply.Ok) FailureLog.Write("agent-server.request-rejected", correlation: mcpReply.Id, code: BoundPort);
                     break;
                 case PingFrame ping:
                     if (string.Equals(ping.Type, AgentMessageTypes.Ping, StringComparison.Ordinal))
                     {
-                        session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T });
+                        try { session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T }); }
+                        catch (SessionRetiredException) { return; }
+                        catch (Exception error)
+                        {
+                            FailureLog.Write("agent-server.send-pong", error, session.Id, session.Pid);
+                            return;
+                        }
                     }
                     break;
                 case AckFrame ack:
                     Trace("master_ack", ack.Id, 0, ack.Ok ? 1 : 0, 0);
-                    if (_session is not null)
-                    {
-                        _session.LastAck = ack;
-                    }
-
                     if (!ack.Ok)
                     {
-                        // 拒收必须留痕：否则"点了开始但没反应"在两端日志里都查不到原因。
-                        _log($"代理拒收了指令 {ack.Id}（上一轮还没跑完）。");
+                        FailureLog.Write("agent-server.command-rejected", correlation: ack.Id, code: session.Pid);
+                        Log("代理拒收了任务指令，请查看代理对应指令的日志。", session.Id);
                     }
-
+                    break;
+                case ByeFrame:
+                    // The agent announces an intended logoff before Windows accepts it.
+                    // Keep reading the result and any remaining terminal frames until EOF.
+                    FailureLog.Write("agent-server.peer-bye", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Info);
                     break;
                 default:
-                    _log($"忽略来自代理的消息：{frame.Type}");
+                    FailureLog.Write("agent-server.unexpected-frame", correlation: session.Id, code: BoundPort,
+                        level: FailureLog.Level.Warning);
                     break;
             }
         }
     }
 
-    private void RegisterAuthFailure()
+    private bool IsCoolingDown()
     {
-        _authFailures++;
-        if (_authFailures >= 3)
+        lock (_gate)
+            return _cooldownStarted is { } started && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(30);
+    }
+
+    private void RegisterAuthFailure(string correlation)
+    {
+        lock (_gate)
         {
-            _cooldownUntil = DateTime.Now.AddSeconds(30);
+            if (++_authFailures < 3) return;
+            _cooldownStarted = Stopwatch.GetTimestamp();
             _authFailures = 0;
-            _log($"{_slug} 代理认证连续失败 3 次，冷却 30 秒。");
         }
+        FailureLog.Write("agent-server.auth-cooldown-started", correlation: correlation, code: BoundPort, observations: 3);
+        Log($"{_slug} 代理认证连续失败 3 次，冷却 30 秒。诊断编号 {correlation}。", correlation);
     }
 
     /// <summary>读完在途帧再拒绝，避免关闭 socket 时因未读入站数据发 RST。</summary>
-    private static async Task DrainPendingFrameAsync(AgentFrameReader reader, CancellationToken token)
+    private async Task DrainPendingFrameAsync(AgentFrameReader reader, CancellationToken token, string correlation)
     {
         try
         {
-            _ = await Task.Run(() => reader.ReadFrame(), token).ConfigureAwait(false);
+            _ = await reader.ReadFrameAsync(token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { /* 客户端不按协议补发 hello 时也不耽误拒绝 */ }
+        catch (Exception error)
+        {
+            // 客户端不按协议补发 hello 时仍然尝试返回拒绝。
+            FailureLog.Write("agent-server.drain-before-reject", error, correlation, BoundPort, level: FailureLog.Level.Warning);
+        }
     }
 
     private static async Task RejectAsync(AgentFrameWriter writer, string reason)
@@ -314,7 +438,9 @@ public sealed partial class AgentSessionServer : IDisposable
         if (session is null || !session.IsFresh)
         {
             error = $"{_slug} 的代理未连接。";
-            _log($"无法下发指令：{error}");
+            Log($"无法下发指令：{error}", command.Id);
+            FailureLog.Write(session is null ? "agent-server.command-offline" : "agent-server.command-session-stale",
+                correlation: command.Id, code: session?.Pid);
             Trace("master_blocked", command.Id, 0, 1, Elapsed(started));
             return false;
         }
@@ -323,6 +449,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 || !Version.TryParse(session.Version, out var version) || version < new Version(3, 0, 4)))
         {
             error = "目标通道的代理不支持子任务。请部署 Rust 代理 3.0.4 或更高版本后重连。";
+            FailureLog.Write("agent-server.command-subtasks-unsupported", correlation: command.Id, code: session.Pid);
             Trace("master_blocked", command.Id, 0, 2, Elapsed(started));
             return false;
         }
@@ -330,6 +457,7 @@ public sealed partial class AgentSessionServer : IDisposable
         catch (Exception ex)
         {
             Trace("master_write_failed", command.Id, 0, ex.HResult, Elapsed(started));
+            FailureLog.Write("agent-server.send-command", ex, command.Id);
             throw;
         }
         Trace("master_sent", command.Id, 0, session.Pid, Elapsed(started));
@@ -340,18 +468,41 @@ public sealed partial class AgentSessionServer : IDisposable
 
     private void Trace(string stage, string id, int task, long value, long elapsed)
     {
-        if (id.Length != 12 || !id.All(Uri.IsHexDigit)) return;
+        if (id is not { Length: 12 } || !id.All(Uri.IsHexDigit)) return;
         try { _log(FormattableString.Invariant($"[{DateTimeOffset.UtcNow:O}] [diag-v1] {stage} {id} {task} {value} {elapsed} {Environment.ProcessId}")); }
-        catch { /* Diagnostics must not alter the command lifecycle. */ }
+        catch (Exception ex) { FailureLog.Write("agent-server.trace", ex, id); }
+    }
+
+    private void Log(string message, string? correlation = null)
+    {
+        try { _log(message); }
+        catch (Exception error) { FailureLog.Write("agent-server.log-callback", error, correlation ?? _channelId); }
+    }
+
+    private void CompleteRequests(AgentSession session)
+    {
+        foreach (var (id, _) in session.PendingMcp)
+        {
+            if (!session.PendingMcp.TryRemove(id, out var waiter)) continue;
+            FailureLog.Write("agent-server.request-disconnected", correlation: id, code: session.Pid);
+            waiter.TrySetResult(new McpReplyFrame { Id = id, Ok = false, Error = "会话代理连接已断开" });
+        }
     }
 
     public bool SendStop(string id, bool emergency)
     {
         var session = _session;
-        if (session is null || !session.IsFresh) return false;
+        if (session is null || !session.IsFresh)
+        {
+            FailureLog.Write("agent-server.stop-offline", correlation: id);
+            return false;
+        }
         try { session.Send(new StopFrame { Id = id, Emergency = emergency }); }
-        catch (IOException) { return false; }
-        catch (ObjectDisposedException) { return false; }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            FailureLog.Write("agent-server.send-stop", ex, id);
+            return false;
+        }
         Trace("master_stop", id, 0, emergency ? 1 : 0, 0);
         return true;
     }
@@ -361,54 +512,87 @@ public sealed partial class AgentSessionServer : IDisposable
     public bool SendPause(string id, bool paused)
     {
         var session = _session;
-        if (session is not { IsFresh: true, SupportsPause: true }) return false;
+        if (session is not { IsFresh: true, SupportsPause: true })
+        {
+            FailureLog.Write("agent-server.pause-unavailable", correlation: id);
+            return false;
+        }
         try { session.Send(new SetPausedFrame { Id = id, Paused = paused }); }
-        catch (IOException) { return false; }
-        catch (ObjectDisposedException) { return false; }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            FailureLog.Write("agent-server.send-pause", ex, id);
+            return false;
+        }
         return true;
     }
 
     internal void SendLogErrorCapture(string id, string task, string captureId, ulong tailToken)
     {
-        if (_session is not { IsFresh: true } session || tailToken == 0 || session.Implementation != "rust" ||
-            !AgentVersionInfo.IsAtLeast(session.Version, "3.2.4")) return;
+        if (tailToken == 0) return;
+        if (_session is not { IsFresh: true } session)
+        {
+            FailureLog.Write("agent-server.error-capture-offline", correlation: id, level: FailureLog.Level.Warning);
+            return;
+        }
+        if (session.Implementation != "rust" || !AgentVersionInfo.IsAtLeast(session.Version, "3.2.4"))
+        {
+            FailureLog.Write("agent-server.error-capture-unsupported", correlation: id, code: session.Pid, level: FailureLog.Level.Warning);
+            return;
+        }
         try { session.Send(new CaptureLogErrorFrame { Id = id, TaskName = task, CaptureId = captureId, TailToken = tailToken }); }
-        catch (IOException) { }
-        catch (ObjectDisposedException) { }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            FailureLog.Write("agent-server.send-error-capture", ex, id);
+        }
     }
 
     private const string WindowCaptureCapability = "window_capture_v1";
     public bool SupportsMcpDesktop => _session is { IsFresh: true, SupportsMcpDesktop: true };
 
-    public Task<McpReplyFrame> CallMcpAsync(McpCallFrame call, TimeSpan timeout, CancellationToken cancellation) =>
-        _session is { IsFresh: true } session
-            ? CallMcpAsync(session, call, timeout, cancellation)
-            : Task.FromResult(new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理未连接" });
+    public Task<McpReplyFrame> CallMcpAsync(McpCallFrame call, TimeSpan timeout, CancellationToken cancellation)
+    {
+        if (_session is { IsFresh: true } session) return CallMcpAsync(session, call, timeout, cancellation);
+        if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
+        FailureLog.Write("agent-server.request-offline", correlation: call.Id, code: BoundPort);
+        return Task.FromResult(new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理未连接" });
+    }
 
     internal async Task<(McpReplyFrame Reply, string? Generation)> CaptureWindowAsync(string processExe, CancellationToken cancellation)
     {
+        var request = new McpCallFrame { Id = Guid.NewGuid().ToString("N")[..12], Op = "observe_window", ProcessExe = processExe };
         if (_session is not { IsFresh: true } session)
-            return (new McpReplyFrame { Error = $"{_slug} 会话代理未连接" }, null);
+            return Reject("agent-server.window-capture-offline", $"{_slug} 会话代理未连接", request.Id);
         if (!session.SupportsMcpDesktop)
-            return (new McpReplyFrame { Error = "当前代理不支持窗口取帧，请部署新版 Rust 代理" }, null);
-        if (!await session.WindowCaptureGate.WaitAsync(0, cancellation).ConfigureAwait(false))
-            return (new McpReplyFrame { Error = "此通道正在采集窗口，请等待当前请求结束" }, null);
+            return Reject("agent-server.window-capture-unsupported", "当前代理不支持窗口取帧，请部署新版 Rust 代理", request.Id);
+        if (!await TryEnterWindowGateAsync(session.WindowCaptureGate, cancellation, "agent-server.window-capture-cancelled", request.Id).ConfigureAwait(false))
+            return Reject("agent-server.window-capture-busy", "此通道正在采集窗口，请等待当前请求结束", request.Id);
         try
         {
             if (!session.WindowCaptureNegotiated)
             {
                 var capability = await CallMcpAsync(session, new McpCallFrame { Op = "window_capabilities" }, TimeSpan.FromSeconds(5), cancellation).ConfigureAwait(false);
-                if (!IsCurrent(session)) return (Replaced(), null);
+                if (!IsCurrent(session)) return Replaced(capability.Id);
                 if (!capability.Ok || capability.Data != WindowCaptureCapability)
-                    return (new McpReplyFrame { Error = $"未协商到窗口取帧能力（{capability.Error}），请检查连接或部署新版 Rust 代理" }, null);
+                {
+                    if (capability.Ok) FailureLog.Write("agent-server.window-capture-capability-mismatch", correlation: capability.Id,
+                        level: FailureLog.Level.Warning);
+                    return (new McpReplyFrame { Id = capability.Id, Error = $"未协商到窗口取帧能力（{capability.Error}），请检查连接或部署新版 Rust 代理" }, null);
+                }
                 session.WindowCaptureNegotiated = true;
             }
-            var reply = await CallMcpAsync(session, new McpCallFrame { Op = "observe_window", ProcessExe = processExe }, TimeSpan.FromSeconds(5), cancellation).ConfigureAwait(false);
-            return IsCurrent(session) ? (reply, session.Generation) : (Replaced(), null);
+            var reply = await CallMcpAsync(session, request, TimeSpan.FromSeconds(5), cancellation).ConfigureAwait(false);
+            return IsCurrent(session) ? (reply, session.Generation) : Replaced(request.Id);
         }
         finally { session.WindowCaptureGate.Release(); }
 
-        static McpReplyFrame Replaced() => new() { Error = "窗口取帧期间代理连接已更换或已断开" };
+        static (McpReplyFrame, string?) Replaced(string id) =>
+            Reject("agent-server.window-capture-replaced", "窗口取帧期间代理连接已更换或已断开", id);
+
+        static (McpReplyFrame, string?) Reject(string stage, string message, string id)
+        {
+            FailureLog.Write(stage, correlation: id, level: FailureLog.Level.Warning);
+            return (new McpReplyFrame { Id = id, Error = message }, null);
+        }
     }
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
@@ -433,17 +617,26 @@ public sealed partial class AgentSessionServer : IDisposable
     // older screenshot opcode, even when the peer does not recognize this one.
     internal async Task<(McpReplyFrame Reply, string Generation, int Epoch)> CaptureGpuAsync(
         McpCallFrame call, string? expectedGeneration, CancellationToken cancellation, int? expectedEpoch = null,
-        FrameTimings? timings = null)
+        FrameTimings? timings = null, Action<McpReplyFrame>? validateReply = null)
     {
+        if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         if (_session is not { IsFresh: true, SupportsMcpDesktop: true } session ||
             (expectedGeneration is not null && session.Generation != expectedGeneration))
-            throw new InvalidOperationException("显存取帧连接不可用或已换代");
+            throw Reject("agent-server.gpu-unavailable", "显存取帧连接不可用或已换代");
         var epoch = Volatile.Read(ref session.WindowInputStopEpoch);
-        if (expectedEpoch.HasValue && expectedEpoch != epoch) throw new InvalidOperationException("取帧已停止");
+        if (expectedEpoch.HasValue && expectedEpoch != epoch) throw Reject("agent-server.gpu-revoked", "取帧已停止");
         using (new FrameTimings.Span(timings, FrameTimings.Stage.CaptureGate))
         {
-            if (!await session.WindowCaptureGate.WaitAsync(1500, cancellation).ConfigureAwait(false))
-                throw new InvalidOperationException("此通道正在取帧");
+            try
+            {
+                if (!await session.WindowCaptureGate.WaitAsync(1500, cancellation).ConfigureAwait(false))
+                    throw Reject("agent-server.gpu-gate-timeout", "此通道正在取帧");
+            }
+            catch (OperationCanceledException error)
+            {
+                FailureLog.Write("agent-server.gpu-gate-cancelled", error, call.Id, BoundPort, FailureLog.Level.Info);
+                throw;
+            }
         }
         try
         {
@@ -454,33 +647,43 @@ public sealed partial class AgentSessionServer : IDisposable
             using (new FrameTimings.Span(timings, confirm ? FrameTimings.Stage.ConfirmRpc : FrameTimings.Stage.CaptureRpc))
                 reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(4), cancellation, Valid).ConfigureAwait(false);
             timings?.Agent(reply.FrameTimingUs, confirm);
-            if (!Valid()) throw new InvalidOperationException("取帧已取消或代理已换代");
+            if (!Valid()) throw Reject(IsCurrent(session) ? "agent-server.gpu-reply-revoked" : "agent-server.gpu-reply-replaced",
+                "取帧已取消或代理已换代");
             if (!reply.Ok) throw new InvalidOperationException($"显存取帧失败，请核对代理版本和窗口：{reply.Error}");
+            validateReply?.Invoke(reply);
+            if (validateReply is not null && !Valid())
+                throw Reject("agent-server.gpu-validation-retired", "取帧已取消或代理已换代");
             if (confirm) session.V2Binding = call.Op == "gpu_v2_confirm" ? reply.WindowBinding : null;
             if (call.Op == "gpu_v2_info") session.V2Available = true;
             return (reply, session.Generation, epoch);
         }
         finally { session.WindowCaptureGate.Release(); }
+
+        InvalidOperationException Reject(string operation, string message)
+        {
+            FailureLog.Write(operation, correlation: call.Id, code: BoundPort, level: FailureLog.Level.Warning);
+            return new InvalidOperationException(message);
+        }
     }
 
     internal async Task<McpReplyFrame> WindowInputAsync(string generation, McpCallFrame call, CancellationToken cancellation)
     {
+        if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         if (_session is not { IsFresh: true } session || session.Generation != generation)
-            return new McpReplyFrame { Error = "代理连接代次已改变；请重新观察" };
+            return Reject("agent-server.window-input-generation-changed", "代理连接代次已改变；请重新观察");
         var stop = call.Op == "window_input_stop";
         if (stop)
         {
             Interlocked.Increment(ref session.WindowInputStopEpoch);
             if (!session.WindowInputNegotiated && !session.ActivationInFlight && !session.V2Available)
-                return new McpReplyFrame { Error = "此连接尚未协商窗口输入能力；尚未派发的窗口输入已取消" };
+                return Reject("agent-server.window-stop-unnegotiated", "此连接尚未协商窗口输入能力；尚未派发的窗口输入已取消");
             var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation, () => true).ConfigureAwait(false);
-            return IsCurrent(session) ? reply : new McpReplyFrame { Error = "代理连接已换代；原租约释放未确认",
-                DeliveryUncertain = true, CleanupConfirmed = false };
+            return IsCurrent(session) ? reply : Replaced();
         }
 
         var epoch = Volatile.Read(ref session.WindowInputStopEpoch);
-        if (!await session.WindowInputGate.WaitAsync(0, cancellation).ConfigureAwait(false))
-            return new McpReplyFrame { Error = "上一项窗口输入请求尚未结束；不要并发派发" };
+        if (!await TryEnterWindowGateAsync(session.WindowInputGate, cancellation, "agent-server.window-input-cancelled", call.Id).ConfigureAwait(false))
+            return Reject("agent-server.window-input-busy", "上一项窗口输入请求尚未结束；不要并发派发");
         try
         {
             bool StillCurrent() => epoch == Volatile.Read(ref session.WindowInputStopEpoch);
@@ -489,29 +692,56 @@ public sealed partial class AgentSessionServer : IDisposable
                 var capability = await CallMcpAsync(session, new McpCallFrame { Op = "window_input_capabilities" },
                     TimeSpan.FromSeconds(3), cancellation, StillCurrent).ConfigureAwait(false);
                 if (!IsCurrent(session) || !StillCurrent())
-                    return new McpReplyFrame { Error = "代理连接已更换或窗口输入已停止，未派发动作" };
+                    return Reject("agent-server.window-input-negotiation-retired", "代理连接已更换或窗口输入已停止，未派发动作", capability.Id);
                 if (capability.DeliveryUncertain)
-                    return new McpReplyFrame { Error = $"窗口输入能力探测未完成，未派发动作：{capability.Error}" };
+                    return new McpReplyFrame { Id = capability.Id, Error = $"窗口输入能力探测未完成，未派发动作：{capability.Error}" };
                 if (!capability.Ok || capability.Data != "window_input_v1")
-                    return new McpReplyFrame { Error = "当前代理不支持窗口输入，请检查连接或部署新版代理" };
+                {
+                    if (capability.Ok) return Reject("agent-server.window-input-capability-mismatch", "当前代理不支持窗口输入，请检查连接或部署新版代理", capability.Id);
+                    return new McpReplyFrame { Id = capability.Id, Error = "当前代理不支持窗口输入，请检查连接或部署新版代理" };
+                }
                 session.WindowInputNegotiated = true;
             }
             var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation, StillCurrent).ConfigureAwait(false);
-            if (!IsCurrent(session)) return new McpReplyFrame { Error = "代理连接已换代；原租约释放未确认", DeliveryUncertain = true, CleanupConfirmed = false };
+            if (!IsCurrent(session)) return Replaced();
             var missingLease = call.WindowInput?.Action == "acquire" && reply.Ok && string.IsNullOrWhiteSpace(reply.Data);
             if (!reply.DeliveryUncertain && !missingLease)
-                return StillCurrent() || !reply.Ok ? reply : new McpReplyFrame { Error = "动作与停止并发；请确认停止回执并重新观察",
-                    DeliveryUncertain = true };
+                return StillCurrent() || !reply.Ok ? reply : Reject("agent-server.window-input-stopped-in-flight",
+                    "动作与停止并发；请确认停止回执并重新观察", uncertain: true);
+
+            if (missingLease) FailureLog.Write("agent-server.window-input-missing-lease", correlation: call.Id, level: FailureLog.Level.Warning);
 
             // Never replay a down whose reply may have been lost. Cleanup uses only this connection.
             var cleanup = await CallMcpAsync(session, new McpCallFrame { Op = "window_input_stop" },
                 TimeSpan.FromSeconds(2), CancellationToken.None, () => true).ConfigureAwait(false);
             var confirmed = cleanup.Ok && IsCurrent(session);
+            FailureLog.Write(confirmed ? "agent-server.window-input-cleanup-confirmed" : "agent-server.window-input-cleanup-unconfirmed",
+                correlation: call.Id, level: confirmed ? FailureLog.Level.Info : FailureLog.Level.Warning);
             var error = missingLease ? "代理未返回 lease_id" : reply.Error;
-            return new McpReplyFrame { Error = $"{error}；动作结果不确定，{(confirmed ? "已确认清理租约" : "未确认释放，等待代理本地清理")}",
+            return new McpReplyFrame { Id = call.Id, Error = $"{error}；动作结果不确定，{(confirmed ? "已确认清理租约" : "未确认释放，等待代理本地清理")}",
                 DeliveryUncertain = true, CleanupConfirmed = confirmed };
         }
         finally { session.WindowInputGate.Release(); }
+
+        McpReplyFrame Replaced() => Reject("agent-server.window-input-replaced", "代理连接已换代；原租约释放未确认",
+            uncertain: true, cleanupConfirmed: false);
+
+        McpReplyFrame Reject(string stage, string message, string? requestId = null, bool uncertain = false, bool? cleanupConfirmed = null)
+        {
+            var id = requestId ?? call.Id;
+            FailureLog.Write(stage, correlation: id, level: FailureLog.Level.Warning);
+            return new McpReplyFrame { Id = id, Error = message, DeliveryUncertain = uncertain, CleanupConfirmed = cleanupConfirmed };
+        }
+    }
+
+    private static async Task<bool> TryEnterWindowGateAsync(SemaphoreSlim gate, CancellationToken cancellation, string stage, string id)
+    {
+        try { return await gate.WaitAsync(0, cancellation).ConfigureAwait(false); }
+        catch (OperationCanceledException error)
+        {
+            FailureLog.Write(stage, error, id, level: FailureLog.Level.Info);
+            throw;
+        }
     }
 
     private bool IsCurrent(AgentSession session) => ReferenceEquals(_session, session) && session.IsFresh;
@@ -519,62 +749,135 @@ public sealed partial class AgentSessionServer : IDisposable
     private async Task<McpReplyFrame> CallMcpAsync(AgentSession session, McpCallFrame call, TimeSpan timeout,
         CancellationToken cancellation, Func<bool>? canSend = null)
     {
-        if (!IsCurrent(session))
-            return new McpReplyFrame { Id = call.Id, Error = $"{_slug} 会话代理连接已更换或已断开" };
-        if (!session.SupportsMcpDesktop)
-            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理需为默认 Rust 3.1.0+（当前 {session.Implementation} {session.Version}），请在设置页重新部署代理" };
         if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
+        var sent = false;
+        if (cancellation.IsCancellationRequested) return Cancelled();
+        if (!IsCurrent(session))
+        {
+            FailureLog.Write("agent-server.request-connection-changed", correlation: call.Id, code: session.Pid);
+            return new McpReplyFrame { Id = call.Id, Error = $"{_slug} 会话代理连接已更换或已断开" };
+        }
+        if (!session.SupportsMcpDesktop)
+        {
+            FailureLog.Write("agent-server.request-unsupported", correlation: call.Id, code: BoundPort);
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理需为默认 Rust 3.1.0+（当前 {session.Implementation} {session.Version}），请在设置页重新部署代理" };
+        }
         var tcs = new TaskCompletionSource<McpReplyFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!session.PendingMcp.TryAdd(call.Id, tcs))
+        bool current;
+        bool registered;
+        lock (_gate)
+        {
+            current = IsCurrent(session);
+            registered = current && session.PendingMcp.TryAdd(call.Id, tcs);
+        }
+        if (!current)
+        {
+            FailureLog.Write("agent-server.request-connection-changed", correlation: call.Id, code: session.Pid);
+            return new McpReplyFrame { Id = call.Id, Error = "会话代理连接已更换或已断开" };
+        }
+        if (!registered)
+        {
+            FailureLog.Write("agent-server.request-duplicate-id", correlation: call.Id, code: BoundPort);
             return new McpReplyFrame { Id = call.Id, Error = "重复的代理请求 ID" };
+        }
         try
         {
-            if (!IsCurrent(session)) return new McpReplyFrame { Id = call.Id, Error = "会话代理连接已更换或已断开" };
+            if (!IsCurrent(session)) throw new SessionRetiredException();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             cts.CancelAfter(timeout);
-            if (canSend is null) session.Send(call);
+            sent = true;
+            if (canSend is null) session.Send(call, cts.Token);
             else if (!await session.SendAsync(call, () => IsCurrent(session) && canSend(), cts.Token).ConfigureAwait(false))
+            {
+                FailureLog.Write("agent-server.request-cancelled-before-send", correlation: call.Id, code: session.Pid,
+                    level: FailureLog.Level.Info);
                 return new McpReplyFrame { Id = call.Id, Error = "窗口输入已停止或代理连接已更换，未派发动作" };
+            }
             return await tcs.Task.WaitAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return Cancelled(); }
+        catch (OperationCanceledException)
         {
+            FailureLog.Write("agent-server.request-timeout", correlation: call.Id);
             return new McpReplyFrame { Id = call.Id, Error = $"代理调用超时：{call.Op}", DeliveryUncertain = true };
         }
-        catch (Exception ex) { return new McpReplyFrame { Id = call.Id, Error = ex.Message, DeliveryUncertain = true }; }
-        finally { session.PendingMcp.TryRemove(call.Id, out _); }
+        catch (SessionRetiredException)
+        {
+            FailureLog.Write("agent-server.request-connection-changed", correlation: call.Id, code: session.Pid);
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = "会话代理连接已变更" };
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("agent-server.request", ex, call.Id);
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"代理请求失败（诊断编号 {call.Id}）", DeliveryUncertain = true };
+        }
+        finally { session.PendingMcp.TryRemove(KeyValuePair.Create(call.Id, tcs)); }
+
+        McpReplyFrame Cancelled()
+        {
+            FailureLog.Write("agent-server.request-cancelled", correlation: call.Id, level: FailureLog.Level.Info);
+            return new McpReplyFrame { Id = call.Id, Ok = false, Error = "代理请求已取消", DeliveryUncertain = sent };
+        }
     }
 
     public void Dispose()
     {
-        try { _cts?.Cancel(); } catch { /* 忽略 */ }
-        try { _listener?.Stop(); } catch { /* 忽略 */ }
-        _session?.Close("服务端关闭");
-        try { _acceptTask?.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
+        AgentSession? session;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            session = _session;
+            session?.Retire();
+            _session = null;
+        }
+        try { _cts?.Cancel(); } catch (Exception ex) { FailureLog.Write("agent-server.cancel", ex, _channelId, BoundPort); }
+        try { _listener?.Stop(); } catch (Exception ex) { FailureLog.Write("agent-server.stop-listener", ex, _channelId, BoundPort); }
+        if (session is not null)
+        {
+            FailureLog.Write("agent-server.connection-closing", correlation: session.Id, code: session.Pid,
+                level: FailureLog.Level.Info, observations: BoundPort);
+            CompleteRequests(session);
+            session.Close("服务端关闭");
+        }
+        try
+        {
+            if (_acceptTask?.Wait(TimeSpan.FromSeconds(2)) == false) FailureLog.Write("agent-server.accept-stop-timeout");
+        }
+        catch (Exception ex) { FailureLog.Write("agent-server.accept-stop", ex); }
+        _statuses.Writer.TryComplete();
+        _logs.Writer.TryComplete();
+        _stats.Writer.TryComplete();
+        _shots.Writer.TryComplete();
         _cts?.Dispose();
     }
 
+    private sealed class SessionRetiredException() : IOException("会话代理连接已变更");
+
     private sealed class AgentSession
     {
-        private DateTime _lastMessageAt = DateTime.Now;
+        private long _lastMessageAt = Stopwatch.GetTimestamp();
+        private int _retired;
+        private volatile StatusFrame? _lastStatus;
+        private volatile AckFrame? _lastAck;
         private readonly AgentFrameWriter _writer;
 
-        public AgentSession(TcpClient tcp, NetworkStream stream, AgentFrameWriter writer, HelloFrame hello)
+        public AgentSession(TcpClient tcp, AgentFrameReader reader, AgentFrameWriter writer, HelloFrame hello, string id)
         {
+            Id = id;
             Tcp = tcp;
-            Reader = new AgentFrameReader(stream);
+            Reader = reader;
             _writer = writer;
             Version = hello.AgentVersion;
             Implementation = hello.Impl;
             Integrity = hello.Integrity;
             Pid = hello.Pid;
             WindowsSession = hello.SessionId;
-            LastCommandId = hello.LastCommandId;
-            LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
         }
 
         public TcpClient Tcp { get; }
+        public string Id { get; }
         public string Generation { get; } = Guid.NewGuid().ToString("N");
         public int WindowsSession { get; }
         public SemaphoreSlim WindowCaptureGate { get; } = new(1, 1);
@@ -587,59 +890,50 @@ public sealed partial class AgentSessionServer : IDisposable
         public volatile string? V2Binding;
         public volatile bool ActivationInFlight;
         public int WindowInputStopEpoch;
-        private volatile bool _aborted;
-        public ConcurrentDictionary<string, TaskCompletionSource<McpReplyFrame>> PendingMcp { get; } = new(StringComparer.Ordinal);
-
-        public void FailPendingMcp()
-        {
-            foreach (var pair in PendingMcp)
-                if (PendingMcp.TryRemove(pair.Key, out var waiter))
-                    waiter.TrySetResult(new McpReplyFrame { Id = pair.Key, Error = "会话代理连接已断开" });
-        }
         public AgentFrameReader Reader { get; }
+        public ConcurrentDictionary<string, TaskCompletionSource<McpReplyFrame>> PendingMcp { get; } = new(StringComparer.Ordinal);
         public string Version { get; }
         public string Implementation { get; }
         public string Integrity { get; }
         public int Pid { get; }
-        public string LastCommandId { get; }
-        public string LastPhase { get; }
         public bool SupportsPause { get; }
-        public StatusFrame? LastStatus { get; set; }
+        public StatusFrame? LastStatus { get => _lastStatus; set => _lastStatus = value; }
 
         /// <summary>
         /// 最近一条 `ack`。代理拒收（"上一轮还没跑完"）只体现在这里 ——
         /// 不记下来的话，用户看到的是"点了开始但界面一动不动"，而日志里什么都没有。
         /// </summary>
-        public AckFrame? LastAck { get; set; }
+        public AckFrame? LastAck { get => _lastAck; set => _lastAck = value; }
 
-        public bool IsFresh => !_aborted && DateTime.Now - _lastMessageAt <= TimeSpan.FromSeconds(20);
+        public bool IsRetired => Volatile.Read(ref _retired) != 0;
+        public bool IsFresh => !IsRetired && Stopwatch.GetElapsedTime(Volatile.Read(ref _lastMessageAt)) <= TimeSpan.FromSeconds(20);
 
-        public void Touch() => _lastMessageAt = DateTime.Now;
+        public void Touch() => Volatile.Write(ref _lastMessageAt, Stopwatch.GetTimestamp());
+        public void Retire() => Volatile.Write(ref _retired, 1);
 
-        public void Send(AgentFrame frame) => _writer.Write(frame);
+        public void Send(AgentFrame frame, CancellationToken cancellation = default)
+        {
+            _writer.Write(frame, beforeWrite: () =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (IsRetired) throw new SessionRetiredException();
+            });
+        }
+
         public Task<bool> SendAsync(AgentFrame frame, Func<bool> canSend, CancellationToken cancellation) =>
-            _writer.WriteAsync(frame, canSend, Abort, cancellation);
+            _writer.WriteAsync(frame, () => !IsRetired && canSend(), Abort, cancellation);
 
         private void Abort()
         {
-            _aborted = true;
-            try { Tcp.Dispose(); } catch { /* 忽略 */ }
+            Retire();
+            try { Tcp.Dispose(); }
+            catch (Exception error) { FailureLog.Write("agent-server.close-socket", error, Id, Pid); }
         }
-
-        public void RecordTerminal(string id, string phase)
-        {
-            // 只记最近一次终态，用于用户重复下发同一批次时的提示。
-            if (id.Length == 0) return;
-            LastCommandIdField = id;
-            LastPhaseField = phase;
-        }
-
-        public string LastCommandIdField { get; private set; } = "";
-        public string LastPhaseField { get; private set; } = "";
 
         public void Close(string reason)
         {
-            try { _writer.TryWrite(new ByeFrame { Reason = reason }); } catch { /* 忽略 */ }
+            try { _writer.TryWrite(new ByeFrame { Reason = reason }); }
+            catch (Exception error) { FailureLog.Write("agent-server.send-bye", error, Id, Pid, FailureLog.Level.Warning); }
             Abort();
         }
     }

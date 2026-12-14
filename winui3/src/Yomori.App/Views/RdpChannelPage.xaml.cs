@@ -490,7 +490,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 画面宿主是原生窗口，不会随 XAML 页面一起消失。
         // 不显式藏起来它就一直留在原来的屏幕位置，切到别的页面就是一块黑底盖在界面上。
-        if (!string.IsNullOrEmpty(_channelId) && App.MainWindow is { } hostWindow)
+        if (_mstscaxFullScreen?.IsFullScreen != true && !string.IsNullOrEmpty(_channelId) && App.MainWindow is { } hostWindow)
         {
             VM.SetMstscaxBounds(_channelId, hostWindow.NativeHandle, 0, 0, 0, 0, visible: false);
         }
@@ -771,7 +771,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
 
         // 远端分辨率用通道配置的值（不是屏幕尺寸），全屏窗口按这个比例等比放大
-        _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight);
+        _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight, diagnosticId: _channelId);
     }
 
     private void OnMstscaxPopOutClicked(object sender, RoutedEventArgs e)
@@ -801,6 +801,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
 
         VM.CloseMstscaxChannel(_channelId);
+        if (_mstscaxFullScreen?.IsFullScreen == true) _mstscaxFullScreen.Exit();
         UpdateMstscaxChrome();
     }
 

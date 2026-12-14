@@ -10,15 +10,16 @@ namespace Yomori.Views;
 
 /// <summary>
 /// 卡片与浮层亚克力毛玻璃浓度（0..100%）轻量级持久化与实时联动总线（由「设置 → 外观与壁纸」统一调节）。
-/// 独立存于 glass-ui.json，不改动 config.json schema 与会话代理契约；写盘走后台 400ms 去抖，零 UI 阻塞。
+/// 独立存于 glass-ui.json，写盘走后台 400ms 去抖。
 /// </summary>
 internal static class GlassEffectSettings
 {
     public const int DefaultLevel = 72;
 
     private static readonly object SyncGate = new();
-    private static int _level = -1;
+    private static volatile int _level = -1;
     private static Timer? _saveTimer;
+    private static bool _savePending;
 
     public static event Action<int>? LevelChanged;
 
@@ -50,49 +51,37 @@ internal static class GlassEffectSettings
     public static void SetLevel(int level, bool persist = true)
     {
         var clamped = Math.Clamp(level, 0, 100);
-        var current = Level;
-        if (current == clamped)
+        bool changed;
+        lock (SyncGate)
         {
+            changed = Level != clamped;
+            _level = clamped;
             if (persist)
             {
-                ScheduleSave(clamped);
+                _savePending = true;
+                ScheduleSave();
             }
-            return;
         }
-
-        _level = clamped;
-        LevelChanged?.Invoke(clamped);
-
-        if (persist)
-        {
-            ScheduleSave(clamped);
-        }
+        if (changed) LevelChanged?.Invoke(clamped);
     }
 
     public static void FlushSave()
     {
         lock (SyncGate)
         {
-            if (_saveTimer is not null)
-            {
-                _saveTimer.Dispose();
-                _saveTimer = null;
-                WriteToDisk(Math.Clamp(_level < 0 ? DefaultLevel : _level, 0, 100));
-            }
+            _saveTimer?.Dispose();
+            _saveTimer = null;
+            if (_savePending) _savePending = !WriteToDisk(_level);
         }
     }
 
     private static int LoadFromDisk()
     {
+        var stage = "glass-settings.read";
         try
         {
-            var path = SettingsPath;
-            if (!File.Exists(path))
-            {
-                return DefaultLevel;
-            }
-
-            var json = File.ReadAllText(path, Encoding.UTF8);
+            var json = File.ReadAllText(SettingsPath, Encoding.UTF8);
+            stage = "glass-settings.parse";
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind == JsonValueKind.Object &&
                 doc.RootElement.TryGetProperty("level", out var prop) &&
@@ -100,45 +89,44 @@ internal static class GlassEffectSettings
             {
                 return Math.Clamp(val, 0, 100);
             }
+            FailureLog.Write("glass-settings.invalid-level", level: FailureLog.Level.Warning);
         }
-        catch
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 配置损坏或不可读时安全回退默认值
+            FailureLog.Write(stage, error, level: FailureLog.Level.Warning);
         }
 
         return DefaultLevel;
     }
 
-    private static void ScheduleSave(int level)
+    // 调用者已持有 SyncGate。过期回调只能检查自己的计时器，不能拿走新一轮保存。
+    private static void ScheduleSave()
     {
-        lock (SyncGate)
+        _saveTimer?.Dispose();
+        Timer? timer = null;
+        timer = new Timer(_ =>
         {
-            if (_saveTimer is null)
+            lock (SyncGate)
             {
-                _saveTimer = new Timer(_ =>
-                {
-                    int snapshot;
-                    lock (SyncGate)
-                    {
-                        snapshot = _level < 0 ? DefaultLevel : _level;
-                        _saveTimer?.Dispose();
-                        _saveTimer = null;
-                    }
-                    WriteToDisk(snapshot);
-                }, null, 400, Timeout.Infinite);
+                if (!ReferenceEquals(_saveTimer, timer)) return;
+                FlushSave();
             }
-            else
-            {
-                _saveTimer.Change(400, Timeout.Infinite);
-            }
-        }
+        }, null, Timeout.Infinite, Timeout.Infinite);
+        _saveTimer = timer;
+        timer.Change(400, Timeout.Infinite);
     }
 
-    private static void WriteToDisk(int level)
+    private static bool WriteToDisk(int level)
     {
+        var correlation = Guid.NewGuid().ToString("N");
+        var stage = "glass-settings.prepare-save";
+        var path = SettingsPath;
+        var temporary = $"{path}.{correlation}.tmp";
+        var temporaryCreated = false;
         try
         {
-            var path = SettingsPath;
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -146,11 +134,29 @@ internal static class GlassEffectSettings
             }
 
             var payload = $"{{\"level\":{Math.Clamp(level, 0, 100)}}}";
-            File.WriteAllText(path, payload, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            stage = "glass-settings.write-temporary";
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temporaryCreated = true;
+                stream.Write(Encoding.UTF8.GetBytes(payload));
+            }
+            stage = "glass-settings.replace";
+            File.Move(temporary, path, overwrite: true);
+            temporaryCreated = false;
+            return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 外观偏好落盘失败不影响主流程
+            FailureLog.Write(stage, error, correlation);
+            return false;
+        }
+        finally
+        {
+            if (temporaryCreated)
+            {
+                try { File.Delete(temporary); }
+                catch (Exception error) { FailureLog.Write("glass-settings.remove-temporary", error, correlation); }
+            }
         }
     }
 }

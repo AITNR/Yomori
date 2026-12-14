@@ -23,8 +23,10 @@ namespace Yomori.Models;
 /// <c>NodeText</c> 一律传原始行，归档因此逐字等于脚本自身日志。
 /// 绑定适配器后采集侧不再调用投影器的 <c>Tick</c>，心跳与「日志中断」由本类自补。</para>
 /// </summary>
-public sealed class MaaBbbLogAdapter : IExternalLogAdapter
+public sealed class MaaBbbLogAdapter : IExternalLogAdapter, IExternalLogDiagnosticSource
 {
+    private ExternalLogAdapterDiagnostics? _diagnostics;
+    ExternalLogAdapterDiagnostics? IExternalLogDiagnosticSource.Diagnostics { set => _diagnostics = value; }
     /// <summary>第一次心跳的等待时间，随后按运行时长放宽。</summary>
     private const long HeartbeatEarlyMs = 60_000;
     private const long HeartbeatLateMs = 300_000;
@@ -108,9 +110,11 @@ public sealed class MaaBbbLogAdapter : IExternalLogAdapter
             try
             {
                 ProcessLine(line, nowMs);
+                _diagnostics?.Projected();
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                _diagnostics?.ReportProjection(error);
                 // 解析坏掉绝不吞行：原样放行交给粗略链路。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }
             }

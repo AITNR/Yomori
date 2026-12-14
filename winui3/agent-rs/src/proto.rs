@@ -387,7 +387,8 @@ pub fn parse_line(line: &str) -> Result<Frame, String> {
     if bytes.is_empty() {
         return Err("空帧".to_string());
     }
-    serde_json::from_str(line).map_err(|e| format!("协议帧解析失败：{}", e))
+    serde_json::from_str(line).map_err(|e| format!("协议帧解析失败：kind={:?} line={} column={} bytes={}",
+        e.classify(), e.line(), e.column(), bytes.len()))
 }
 
 /// 阻塞读一行帧。read_line 内部处理拆包；粘包靠下一次 read_frame 处理。

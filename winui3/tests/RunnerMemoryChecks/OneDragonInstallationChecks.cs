@@ -63,6 +63,7 @@ internal static class OneDragonInstallationChecks
 
             await CheckOverlayAsync(project, runtimePackage!, runtime, temp.FullName, wrapped: false);
             await CheckOverlayAsync(project, sourcePackage!, sourceLauncher, temp.FullName, wrapped: true);
+            CheckRollback(project, runtimePackage!, temp.FullName);
         }
         finally
         {
@@ -94,6 +95,40 @@ internal static class OneDragonInstallationChecks
 
     private static ScriptPackageService.Package? SelectPackage(LaunchProject project, JsonDocument release, string? installedEntry) =>
         ScriptPackageService.ReadRelease(project, release.RootElement, installedEntry)?.Package;
+
+    private static void CheckRollback(LaunchProject project, ScriptPackageService.Package package, string root)
+    {
+        var install = Path.Combine(root, "locked-update");
+        var installed = Write(install, OneDragonInstallation.RuntimeLauncher, "previous version");
+        var marker = Write(install, ScriptInstalledVersion.Marker, "zzz\nv2.6.2\n");
+        var stage = Path.Combine(root, "rollback-stage");
+        var unpacked = Path.Combine(stage, "unpacked");
+        Write(unpacked, OneDragonInstallation.RuntimeLauncher, "candidate version");
+        var logs = Path.Combine(root, "rollback-logs");
+        const string correlation = "deadbeef1234";
+
+        FailureLog.Configure(logs, logs);
+        try
+        {
+            using (File.Open(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                try
+                {
+                    ScriptPackageService.ApplyArchiveUpdate(project, package, unpacked, installed, stage, CancellationToken.None, correlation);
+                    throw new InvalidOperationException("A locked version marker must prevent the update from completing.");
+                }
+                catch (IOException error) when (error is not ScriptPackageService.UpdateRollbackException) { }
+            }
+
+            Check(File.ReadAllText(installed) == "previous version", "Restored the executable replaced before the locked marker failed.");
+            Check(File.ReadAllText(marker) == "zzz\nv2.6.2\n", "The previous version marker remains valid.");
+            var journal = Directory.GetFiles(Path.Combine(logs, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+            foreach (var name in new[] { "replace-installation", "rollback-completed" })
+                Check(journal.Any(line => line.Contains($"[failure-v1] script-package.{name} ", StringComparison.Ordinal) &&
+                    line.Contains($" {correlation} ", StringComparison.Ordinal)), $"Recorded {name} under the update ID.");
+        }
+        finally { FailureLog.Configure(null); }
+    }
 
     private static JsonDocument Release(params string[] variants)
     {

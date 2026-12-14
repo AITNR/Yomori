@@ -375,7 +375,7 @@ public sealed class RdpTransactionInfo
 /// <summary>修改操作共用的一把锁的持有凭据。Dispose 即释放。</summary>
 public sealed class RdpOperationLease : IDisposable
 {
-    private readonly Action _release;
+    private Action? _release;
 
     public RdpOperationLease(string name, Action release)
     {
@@ -384,6 +384,7 @@ public sealed class RdpOperationLease : IDisposable
     }
 
     public string Name { get; }
+    internal string? DiagnosticId { get; init; }
 
-    public void Dispose() => _release();
+    public void Dispose() => System.Threading.Interlocked.Exchange(ref _release, null)?.Invoke();
 }

@@ -282,6 +282,30 @@ jobs:
           dotnet run --project winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '本地诊断包专项回归失败' }
 
+      - name: 壁纸图库读取和故障恢复回归
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/HomeBannerPickerChecks/HomeBannerPickerChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '壁纸图库回归失败' }
+
+      - name: 验证文件桥和外部日志
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/Yomori.LogChecks/Yomori.LogChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '文件桥或外部日志回归失败' }
+
+      - name: 验证内嵌 RDP 编解码和输入诊断
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/DecodeChecks/DecodeChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '内嵌 RDP 编解码或输入诊断回归失败' }
+
+      - name: 验证进程控制和代理登录自启诊断
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/ProcessHelperChecks/ProcessHelperChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '进程控制或登录自启诊断回归失败' }
+
       - name: 验证通知历史与更新日志
         shell: pwsh
         run: |
@@ -404,8 +428,34 @@ jobs:
       - name: 验证 Rust 显存直传诊断
         shell: pwsh
         run: |
-          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib gpu_direct_capture::tests::
-          if ($LASTEXITCODE -ne 0) { throw 'Rust 显存直传诊断测试失败' }
+          foreach ($suite in @('gpu_direct_capture::tests::', 'wgc_capture::tests::')) {
+            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $suite
+            if ($LASTEXITCODE -ne 0) { throw "Rust 显存直传诊断测试失败：$suite" }
+          }
+
+      - name: 验证 C++ 取帧读者诊断
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsRoot) { throw '未找到 Visual C++ 工具链' }
+          & (Join-Path $vsRoot 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $scratch = Join-Path $env:RUNNER_TEMP ('window-pipe-check-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $obj = Join-Path $scratch 'window_pipe_checks.obj'
+          $exe = Join-Path $scratch 'window_pipe_checks.exe'
+          & cl.exe /nologo /std:c++17 /EHsc /W4 "/Fo$obj" "/Fe$exe" winui3/tests/window_pipe_checks.cpp /link dxgi.lib d3d11.lib
+          if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归编译失败，退出码 $LASTEXITCODE" }
+          & $exe
+          if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归失败，退出码 $LASTEXITCODE" }
+
+      - name: 验证 Rust 外部日志、进程状态、桌面操作和统计诊断
+        shell: pwsh
+        run: |
+          foreach ($suite in @('log::tests::', 'logtail::tests::', 'winfs::tests::', 'proc::tests::', 'integrity::tests::', 'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::', 'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_')) {
+            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $suite
+            if ($LASTEXITCODE -ne 0) { throw "Rust 会话代理测试失败：$suite" }
+          }
 
       - name: 构建 Rust 会话代理
         shell: pwsh

@@ -3,6 +3,7 @@ mod window_capture;
 mod window_input;
 pub mod desktop;
 pub mod gpu_direct_capture;
+mod gui_replay;
 pub mod integrity;
 pub mod log;
 pub mod logtail;

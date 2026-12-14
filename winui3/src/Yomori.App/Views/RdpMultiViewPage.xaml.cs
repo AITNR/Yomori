@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -129,11 +130,15 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>本次冻结开始的时刻，用于 8 秒兜底。</summary>
     private long _freezeWatchStart;
 
-    /// <summary>
-    /// 抓图复用缓冲区。每 750ms 抓一次，如果每次都 new Bitmap 会一直分配几 MB、
-    /// GC 频繁触发 —— 复用同一张（尺寸变了才重建）。
-    /// </summary>
-    private Bitmap? _captureBuffer;
+    private readonly Dictionary<(string Phase, int? Slot), FailureLog.RepeatedFailure> _freezeCacheFailures = new();
+    private readonly Dictionary<int, IntPtr> _freezeCacheWindowBySlot = new();
+    private int _freezeCacheGeneration;
+    private int _cacheBusy;
+
+    private readonly record struct FreezeAttempt(int Generation, string Correlation);
+
+    private sealed record FreezeCell(int Slot, RdpSurfaceCell Cell, string ChannelId, IMstscaxSurface Surface,
+        IntPtr ControlHwnd, Rectangle Content, Rectangle Window);
 
     public RdpMultiViewPage()
     {
@@ -273,15 +278,23 @@ public sealed partial class RdpMultiViewPage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        CloseCellFullScreens();
-        DeactivateSurfaces();
-        base.OnNavigatedFrom(e);
+        try { CloseCellFullScreens(); }
+        catch (Exception error) { FailureLog.Write("surface-freeze.leave-fullscreen", error); }
+        try { DeactivateSurfaces(); }
+        finally { base.OnNavigatedFrom(e); }
     }
 
     private void DeactivateSurfaces()
     {
         if (!_pageAlive) return;
         _pageAlive = false;
+        lock (_freezeCacheFailures)
+        {
+            Interlocked.Increment(ref _freezeCacheGeneration);
+            foreach (var failure in _freezeCacheFailures.Values) failure.End(recovered: false);
+            _freezeCacheFailures.Clear();
+            _freezeCacheWindowBySlot.Clear();
+        }
         _animateNextLayout = false;
         LayoutUpdated -= OnLayoutUpdatedForHosts;
         _hostRectCache.Clear();
@@ -553,14 +566,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         _layoutMode = mode;
         VM.Config.Window.SurfaceLayoutMode = mode;
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 配置写失败不影响当前操作，下次切换再试。
-        }
+        SaveSurfaceLayoutPreference("surface-layout.save-mode");
 
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(mode)}";
         AutomationProperties.SetName(LayoutButton, $"布局，当前{LayoutModeLabel(mode)}");
@@ -666,14 +672,7 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         VM.Config.Window.SurfaceMainChannel = channelId;
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 落盘失败不影响本次切换的观感；下次启动退回旧主画面而已。
-        }
+        SaveSurfaceLayoutPreference("surface-layout.save-main-channel");
 
         // 重排 + FLIP 由 RelayoutWithFlip 统一处理（冻结、记录旧矩形、动画、解冻）。
         _lastLayoutSignature = string.Empty; // 强制重排
@@ -1431,14 +1430,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         (ordered[i], ordered[j]) = (ordered[j], ordered[i]);
         VM.Config.Window.SurfaceSlotOrder = ordered;
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 静默。
-        }
+        SaveSurfaceLayoutPreference("surface-layout.save-slot-order");
 
         _lastLayoutSignature = string.Empty;
         // 交换也走 FLIP：两格互换本身就是位移，动画比淡入更能说明「换到哪了」。
@@ -1797,14 +1789,7 @@ public sealed partial class RdpMultiViewPage : Page
         if (commit && ratio >= 0)
         {
             VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ratio;
-            try
-            {
-                VM.SaveConfig();
-            }
-            catch
-            {
-                // 配置写失败不影响本次比例。
-            }
+            SaveSurfaceLayoutPreference("surface-layout.save-drag-ratio");
 
             ApplyRatios();
         }
@@ -1835,14 +1820,7 @@ public sealed partial class RdpMultiViewPage : Page
         }
 
         VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ClampRatio(axis, step);
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 静默。
-        }
+        SaveSurfaceLayoutPreference("surface-layout.save-keyboard-ratio");
 
         ApplyRatios();
         e.Handled = true;
@@ -1855,16 +1833,19 @@ public sealed partial class RdpMultiViewPage : Page
     {
         var axis = _splitterOrientation == SplitterThumbOrientation.Horizontal ? "horizontal" : "vertical";
         VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = 0.5;
-        try
-        {
-            VM.SaveConfig();
-        }
-        catch
-        {
-            // 静默。
-        }
+        SaveSurfaceLayoutPreference("surface-layout.save-reset-ratio");
 
         ApplyRatios();
+    }
+
+    private void SaveSurfaceLayoutPreference(string operation)
+    {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        try
+        {
+            if (!VM.SaveConfig(correlation)) FailureLog.Write(operation, correlation: correlation);
+        }
+        catch (Exception error) { FailureLog.Write(operation, error, correlation); }
     }
 
     // ---------------- 交互 ----------------
@@ -1999,12 +1980,14 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>「断开」：只释放该通道的内嵌连接，目标会话与代理照常保留。</summary>
     private void OnCellDisconnect(object? sender, string channelId)
     {
-        if (string.Equals(_nativeFullScreenChannel, channelId, StringComparison.OrdinalIgnoreCase))
-            _nativeFullScreen?.Exit();
+        var fullScreen = string.Equals(_nativeFullScreenChannel, channelId, StringComparison.OrdinalIgnoreCase)
+            ? _nativeFullScreen : null;
+        fullScreen?.Exit();
         if (VM.UsesMstscaxMode)
         {
             // mstscax：断开 = 销毁这一路的宿主与控件（远端会话保留）
             VM.CloseMstscaxChannel(channelId);
+            if (fullScreen?.IsFullScreen == true) fullScreen.Exit();
             LayoutSurfaces();
             return;
         }
@@ -2215,8 +2198,7 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>
     /// 刷新一次缓存。
     ///
-    /// <para><b>三段式，全程不用 await 回 UI：</b>UI 抓图（5–15ms）→ 后台缩放/模糊/编码（300ms 级）
-    /// → **显式 enqueue 回 UI** 解码入库。</para>
+    /// <para>UI 线程抓图，后台缩放、模糊和编码。创建位图、发起解码及发布都显式投递到 UI 线程。</para>
     ///
     /// <para>为什么必须显式 enqueue：WinUI 3 桌面版的 <c>await Task.Run(...)</c> 续体
     /// **不保证回到 UI 线程**（实测 <c>RPC_E_WRONG_THREAD / 0x8001010E</c>，
@@ -2238,168 +2220,138 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
+        var attempt = new FreezeAttempt(Volatile.Read(ref _freezeCacheGeneration), Guid.NewGuid().ToString("N")[..12]);
+        Bitmap? screen = null;
+        var handedOff = false;
         try
         {
-            var window = App.MainWindow;
-            if (window is null)
-            {
-                Interlocked.Exchange(ref _cacheBusy, 0);
-                return;
-            }
-
-            var cells = CollectCells();
-            if (cells.Count == 0)
-            {
-                Interlocked.Exchange(ref _cacheBusy, 0);
-                return;
-            }
+            var cells = CollectCells(attempt);
+            if (cells.Count == 0) return;
 
             // 两个矩形不是一回事，别混用：
             //   Window  = 控件窗口的屏幕矩形（PrintWindow 抓的是这个尺寸，用来对齐）
             //   Content = 其中「远端桌面内容」的那块（16:9 等比，裁帧用这个）
             var bounds = Rectangle.Empty;
-            foreach (var (_, _, _, controlRect) in cells)
+            foreach (var cell in cells)
             {
-                bounds = bounds.IsEmpty ? controlRect : Rectangle.Union(bounds, controlRect);
+                bounds = bounds.IsEmpty ? cell.Window : Rectangle.Union(bounds, cell.Window);
             }
 
             if (bounds.Width <= 0 || bounds.Height <= 0)
             {
-                Interlocked.Exchange(ref _cacheBusy, 0);
+                ReportFreezeFailure("prepare", attempt, new InvalidOperationException("缓存抓取区域无效。"));
                 return;
             }
 
-            // PrintWindow 回填的落点是整块控件窗口；裁帧才用内容区。
-            var windowLocals = cells
-                .Select(c => new Rectangle(c.Window.X - bounds.X, c.Window.Y - bounds.Y,
-                    c.Window.Width, c.Window.Height))
-                .ToList();
-
-            var locals = cells
-                .Select(c => new Rectangle(c.Content.X - bounds.X, c.Content.Y - bounds.Y,
-                    c.Content.Width, c.Content.Height))
-                .ToList();
-
-            // ① UI 线程：抓图（必须在这里，后台 CopyFromScreen 拿不到内容）
-            //    逐格带上窗口句柄 —— 抓图函数会优先用 PrintWindow 取窗口内容，
-            //    这样盖在画面上的其他应用不会被拍进来。
-            var targets = cells
-                .Select((c, i) => (
-                    Hwnd: VM.GetMstscaxSurface(c.ChannelId)?.ControlHwnd ?? IntPtr.Zero,
-                    Local: windowLocals[i]))
-                .ToList();
-
-            var screen = CaptureScreenSnapshot(bounds, targets);
-            if (screen is null)
-            {
-                Interlocked.Exchange(ref _cacheBusy, 0);
-                return;
-            }
-
-            // UI 线程的 DispatcherQueue 先抓到局部：后台线程上再访问 DependencyObject.DispatcherQueue 会抛
             var dispatcher = DispatcherQueue;
+            screen = CaptureScreenSnapshot(bounds, cells, attempt);
+            EndFreezeFailure("prepare", attempt);
+            if (screen is null) return;
 
-            // ② 后台：缩放 + 模糊 + 编码
-            // ③ 显式 enqueue 回 UI：解码 + 入库
-            _ = Task.Run(() =>
+            var captured = screen;
+            _ = Task.Run(() => ProcessFreezeFramesAsync(captured, bounds, cells, dispatcher, attempt));
+            handedOff = true;
+        }
+        catch (Exception error) { ReportFreezeFailure("prepare", attempt, error); }
+        finally
+        {
+            if (!handedOff)
             {
-                List<(byte[] Sharp, byte[] Blurred)> encoded;
-                try
-                {
-                    encoded = EncodeFreezeFrames(screen, locals);
-                }
-                catch (Exception ex)
-                {
-                    App.ViewModel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
-                    encoded = new List<(byte[] Sharp, byte[] Blurred)>();
-                }
-                finally
-                {
-                    screen.Dispose();
-                }
+                try { screen?.Dispose(); }
+                catch (Exception error) { ReportFreezeFailure("dispose-bitmap", attempt, error); }
+                finally { Interlocked.Exchange(ref _cacheBusy, 0); }
+            }
+        }
+    }
 
-                if (encoded.Count == 0)
+    private async Task ProcessFreezeFramesAsync(Bitmap screen, Rectangle bounds, List<FreezeCell> cells,
+        DispatcherQueue dispatcher, FreezeAttempt attempt)
+    {
+        try
+        {
+            var encoded = new (byte[] Sharp, byte[] Blurred)?[cells.Count];
+            using (screen)
+            {
+                for (var i = 0; i < cells.Count; i++)
                 {
-                    Interlocked.Exchange(ref _cacheBusy, 0);
-                    return;
-                }
-
-                var queued = dispatcher.TryEnqueue(async () =>
-                {
+                    if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration)) return;
+                    var cell = cells[i];
+                    var content = cell.Content;
+                    content.Offset(-bounds.X, -bounds.Y);
                     try
                     {
-                        await ApplyEncodedFramesAsync(cells, encoded);
+                        encoded[i] = CropAndEncodeFreezePair(screen, content);
+                        if (encoded[i] is not null) EndFreezeFailure("encode", attempt, cell.Slot);
                     }
-                    catch (Exception ex)
-                    {
-                        App.ViewModel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
-                    }
-                    finally
-                    {
-                        Interlocked.Exchange(ref _cacheBusy, 0);
-                    }
-                });
-
-                if (!queued)
-                {
-                    Interlocked.Exchange(ref _cacheBusy, 0);
+                    catch (Exception error) { ReportFreezeFailure("encode", attempt, error, cell.Slot); }
                 }
-            });
+            }
+
+            for (var i = 0; i < encoded.Length; i++)
+            {
+                if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration)) return;
+                if (encoded[i] is not { } pair) continue;
+                var cell = cells[i];
+                var phase = "decode-sharp";
+                try
+                {
+                    var sharp = await DecodeFreezeImageAsync(pair.Sharp, dispatcher, attempt, cell.Slot).ConfigureAwait(false);
+                    EndFreezeFailure(phase, attempt, cell.Slot);
+                    phase = "decode-blurred";
+                    var blurred = await DecodeFreezeImageAsync(pair.Blurred, dispatcher, attempt, cell.Slot).ConfigureAwait(false);
+                    EndFreezeFailure(phase, attempt, cell.Slot);
+                    phase = "publish";
+                    var published = await DispatchFreezeCacheAsync(dispatcher, attempt, cell.Slot, () =>
+                    {
+                        if (!CanPublishFreezeFrame(attempt, cell)) return false;
+                        _sharpCache[cell.ChannelId] = sharp;
+                        _freezeCache[cell.ChannelId] = blurred;
+                        VM.SurfaceFreezeCache[cell.ChannelId] = (sharp, blurred);
+                        return true;
+                    }).ConfigureAwait(false);
+                    if (published) EndFreezeFailure(phase, attempt, cell.Slot);
+                }
+                catch (FreezeDispatchException) { return; }
+                catch (Exception error) { ReportFreezeFailure(phase, attempt, error, cell.Slot); }
+            }
+            EndFreezeFailure("process-frames", attempt);
         }
-        catch (Exception ex)
-        {
-            App.ViewModel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
-            Interlocked.Exchange(ref _cacheBusy, 0);
-        }
+        catch (Exception error) { ReportFreezeFailure("process-frames", attempt, error); }
+        finally { Interlocked.Exchange(ref _cacheBusy, 0); }
     }
 
-    /// <summary>UI 线程：把编码结果解码成 XAML 位图并入库。</summary>
-    private async Task ApplyEncodedFramesAsync(
-        List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Content, Rectangle Window)> cells,
-        List<(byte[] Sharp, byte[] Blurred)> encoded)
+    private bool CanPublishFreezeFrame(FreezeAttempt attempt, FreezeCell cell) =>
+        attempt.Generation == Volatile.Read(ref _freezeCacheGeneration) && _pageAlive && !_hostsFrozen && VM.IsMstscaxMode
+        && !MstscaxVisibilityGate.IsSuspended && cell.Cell.Visibility == Visibility.Visible && cell.Cell.IsMstscaxMode
+        && string.Equals(cell.Cell.ChannelId, cell.ChannelId, StringComparison.OrdinalIgnoreCase)
+        && ReferenceEquals(VM.GetMstscaxSurface(cell.ChannelId), cell.Surface) && cell.Surface.ControlHwnd == cell.ControlHwnd;
+
+    private void ReportFreezeFailure(string phase, FreezeAttempt attempt, Exception error, int? slot = null)
     {
-        for (var i = 0; i < cells.Count && i < encoded.Count; i++)
+        lock (_freezeCacheFailures)
         {
-            if (!_pageAlive || _hostsFrozen)
+            var operation = "surface-freeze." + phase;
+            if (attempt.Generation != _freezeCacheGeneration)
             {
+                FailureLog.Write(operation, error, attempt.Correlation, code: slot);
                 return;
             }
-
-            if (encoded[i].Sharp.Length == 0 || encoded[i].Blurred.Length == 0)
+            if (!_freezeCacheFailures.TryGetValue((phase, slot), out var failure))
             {
-                continue;
+                failure = new FailureLog.RepeatedFailure(operation, code: slot);
+                _freezeCacheFailures.Add((phase, slot), failure);
             }
-
-            var sharp = await DecodeFreezeImageAsync(encoded[i].Sharp);
-            var blurred = await DecodeFreezeImageAsync(encoded[i].Blurred);
-            if (sharp is null || blurred is null)
-            {
-                App.ViewModel.AppendLog($"[缓存] {cells[i].ChannelId} 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
-                continue;
-            }
-
-            _sharpCache[cells[i].ChannelId] = sharp;
-            _freezeCache[cells[i].ChannelId] = blurred;
-            VM.SurfaceFreezeCache[cells[i].ChannelId] = (sharp, blurred);
+            failure.Report(error, attempt.Correlation);
         }
     }
 
-    /// <summary>缓存刷新是否在跑（1 = 在跑），避免每拍堆任务。</summary>
-    private int _cacheBusy;
-
-    /// <summary>后台线程：对每格做「裁 + 缩 + 模糊 + 编码」，返回清晰与模糊两段 PNG。</summary>
-    private static List<(byte[] Sharp, byte[] Blurred)> EncodeFreezeFrames(Bitmap screen, List<Rectangle> locals)
+    private void EndFreezeFailure(string phase, FreezeAttempt attempt, int? slot = null)
     {
-        var results = new List<(byte[] Sharp, byte[] Blurred)>(locals.Count);
-
-        foreach (var local in locals)
+        lock (_freezeCacheFailures)
         {
-            var pair = CropAndEncodeFreezePair(screen, local);
-            // 占位保证下标与 cells 对齐
-            results.Add(pair ?? (Array.Empty<byte>(), Array.Empty<byte>()));
+            if (attempt.Generation == _freezeCacheGeneration && _freezeCacheFailures.Remove((phase, slot), out var failure))
+                failure.End(recovered: true);
         }
-
-        return results;
     }
 
     /// <summary>
@@ -2408,34 +2360,43 @@ public sealed partial class RdpMultiViewPage : Page
     /// <para>返回两个矩形：<c>Window</c> = 控件窗口的屏幕矩形（PrintWindow 抓图对齐用），
     /// <c>Content</c> = 其中远端桌面内容所占的等比子矩形（裁帧用）。</para>
     /// </summary>
-    private List<(RdpSurfaceCell Cell, string ChannelId, Rectangle Content, Rectangle Window)> CollectCells()
+    private List<FreezeCell> CollectCells(FreezeAttempt attempt)
     {
-        var cells = new List<(RdpSurfaceCell, string, Rectangle, Rectangle)>();
+        var cells = new List<FreezeCell>(_cells.Count);
 
-        foreach (var cell in _cells)
+        for (var i = 0; i < _cells.Count; i++)
         {
+            var cell = _cells[i];
+            var slot = i + 1;
             if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
             {
+                UpdateFreezeSlot(slot, IntPtr.Zero);
                 continue;
             }
 
             var channelId = cell.ChannelId;
             if (channelId.Length == 0)
             {
+                UpdateFreezeSlot(slot, IntPtr.Zero);
                 continue;
             }
 
             var surface = VM.GetMstscaxSurface(channelId);
-            if (surface is null || surface.HostHwnd == IntPtr.Zero)
+            var controlHwnd = surface?.ControlHwnd ?? IntPtr.Zero;
+            UpdateFreezeSlot(slot, controlHwnd);
+            if (surface is null || surface.HostHwnd == IntPtr.Zero || controlHwnd == IntPtr.Zero)
             {
                 continue;
             }
 
             // 只抓画面本身（控件窗口的屏幕矩形），不抓格子的留白和黑边。
-            if (!NativeMethods.GetWindowRect(surface.ControlHwnd, out var windowRect))
+            if (!NativeMethods.GetWindowRect(controlHwnd, out var windowRect))
             {
+                var error = Marshal.GetLastPInvokeError();
+                ReportFreezeFailure("get-window-rect", attempt, new Win32Exception(error), slot);
                 continue;
             }
+            EndFreezeFailure("get-window-rect", attempt, slot);
 
             var width = windowRect.Right - windowRect.Left;
             var height = windowRect.Bottom - windowRect.Top;
@@ -2458,10 +2419,24 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             var window = new Rectangle(windowRect.Left, windowRect.Top, width, height);
-            cells.Add((cell, channelId, content, window));
+            cells.Add(new FreezeCell(slot, cell, channelId, surface, controlHwnd, content, window));
         }
 
         return cells;
+    }
+
+    private void UpdateFreezeSlot(int slot, IntPtr controlHwnd)
+    {
+        if (_freezeCacheWindowBySlot.GetValueOrDefault(slot) == controlHwnd) return;
+        _freezeCacheWindowBySlot[slot] = controlHwnd;
+        lock (_freezeCacheFailures)
+        {
+            foreach (var key in _freezeCacheFailures.Keys.Where(key => key.Slot == slot).ToArray())
+            {
+                _freezeCacheFailures[key].End(recovered: false);
+                _freezeCacheFailures.Remove(key);
+            }
+        }
     }
 
     /// <summary>
@@ -2655,92 +2630,50 @@ public sealed partial class RdpMultiViewPage : Page
     /// 抓屏幕上的一块区域成一张**独立**位图（调用方负责 Dispose）。
     /// 给后台线程用时必须走这个，不能复用缓冲。
     /// </summary>
-    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds,
-        IReadOnlyList<(IntPtr Hwnd, Rectangle Local)>? cells = null)
+    private Bitmap? CaptureScreenSnapshot(Rectangle bounds, List<FreezeCell> cells, FreezeAttempt attempt)
     {
+        Bitmap? bitmap = null;
+        var phase = "screen-copy";
         try
         {
-            if (bounds.Width <= 0 || bounds.Height <= 0)
-            {
-                return null;
-            }
-
-            var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-
-            // ① 屏摹像素铺底（永远能拿到东西）
+            bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
             using (var graphics = Graphics.FromImage(bitmap))
             {
                 graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
                     new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
-            }
+                EndFreezeFailure(phase, attempt);
 
-            // ② 逐格用 PrintWindow 覆盖：取的是窗口自己的内容，不会把盖在上面的
-            //    其他应用拍进来。mstscax 是 D3D 渲染，拿不到就保留屏幕像素那份。
-            if (cells is { Count: > 0 })
-            {
-                using var graphics = Graphics.FromImage(bitmap);
-                foreach (var (hwnd, local) in cells)
+                // PrintWindow 取得窗口自身的画面。空白、尺寸变化或失败时沿用屏幕像素。
+                foreach (var cell in cells)
                 {
-                    if (hwnd == IntPtr.Zero) { continue; }
-
-                    var direct = MstscaxFrameProbe.CaptureWindowContent(hwnd);
-                    if (direct is null) { continue; }
-
-                    if (Math.Abs(direct.Width - local.Width) <= 4
-                        && Math.Abs(direct.Height - local.Height) <= 4)
+                    var cellPhase = "window-copy";
+                    try
                     {
+                        using var direct = MstscaxFrameProbe.CaptureWindowContentChecked(cell.ControlHwnd);
+                        EndFreezeFailure(cellPhase, attempt, cell.Slot);
+                        if (direct is null) continue;
+
+                        var local = cell.Window;
+                        local.Offset(-bounds.X, -bounds.Y);
+                        if (Math.Abs(direct.Width - local.Width) > 4 || Math.Abs(direct.Height - local.Height) > 4) continue;
+                        cellPhase = "window-overlay";
                         graphics.DrawImage(direct, local);
+                        EndFreezeFailure(cellPhase, attempt, cell.Slot);
                     }
-
-                    direct.Dispose();
+                    catch (Exception error) { ReportFreezeFailure(cellPhase, attempt, error, cell.Slot); }
                 }
+                phase = "release-graphics";
             }
-
+            EndFreezeFailure(phase, attempt);
             return bitmap;
         }
-        catch
+        catch (Exception error)
         {
+            ReportFreezeFailure(phase, attempt, error);
+            try { bitmap?.Dispose(); }
+            catch (Exception disposeError) { ReportFreezeFailure("dispose-bitmap", attempt, disposeError); }
             return null;
         }
-    }
-
-    /// <summary>
-    /// 抓屏幕上的一块区域到复用缓冲区（一次 BitBlt）。
-    /// 返回的 Bitmap 归本对象所有，调用方**不要** Dispose。
-    /// </summary>
-    private Bitmap? CaptureRegion(Rectangle bounds)
-    {
-        try
-        {
-            if (bounds.Width <= 0 || bounds.Height <= 0)
-            {
-                return null;
-            }
-
-            if (_captureBuffer is null ||
-                _captureBuffer.Width != bounds.Width ||
-                _captureBuffer.Height != bounds.Height)
-            {
-                _captureBuffer?.Dispose();
-                _captureBuffer = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-            }
-
-            using var graphics = Graphics.FromImage(_captureBuffer);
-            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
-                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
-            return _captureBuffer;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static Point GetWindowScreenOrigin(IntPtr windowHwnd)
-    {
-        var point = new NativeMethods.POINT { X = 0, Y = 0 };
-        NativeMethods.ClientToScreen(windowHwnd, ref point);
-        return new Point(point.X, point.Y);
     }
 
     /// <summary>
@@ -2751,45 +2684,34 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private static (byte[] Sharp, byte[] Blurred)? CropAndEncodeFreezePair(Bitmap source, Rectangle rect)
     {
-        try
-        {
-            var sourceRect = Rectangle.Intersect(rect, new Rectangle(0, 0, source.Width, source.Height));
-            if (sourceRect.Width < 8 || sourceRect.Height < 8)
-            {
-                return null;
-            }
-
-            var width = Math.Max(8, sourceRect.Width / 2);
-            var height = Math.Max(8, sourceRect.Height / 2);
-
-            using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-            using (var graphics = Graphics.FromImage(small))
-            {
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                graphics.DrawImage(source, new Rectangle(0, 0, width, height), sourceRect, GraphicsUnit.Pixel);
-            }
-
-            // 清晰版先编码
-            byte[] sharp;
-            using (var stream = new MemoryStream())
-            {
-                small.Save(stream, ImageFormat.Png);
-                sharp = stream.ToArray();
-            }
-
-            // 再在原地模糊，编码模糊版
-            BoxBlur(small, radius: 6, passes: 3);
-            using (var stream = new MemoryStream())
-            {
-                small.Save(stream, ImageFormat.Png);
-                return (sharp, stream.ToArray());
-            }
-        }
-        catch
+        var sourceRect = Rectangle.Intersect(rect, new Rectangle(0, 0, source.Width, source.Height));
+        if (sourceRect.Width < 8 || sourceRect.Height < 8)
         {
             return null;
         }
+
+        var width = Math.Max(8, sourceRect.Width / 2);
+        var height = Math.Max(8, sourceRect.Height / 2);
+
+        using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(small))
+        {
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            graphics.DrawImage(source, new Rectangle(0, 0, width, height), sourceRect, GraphicsUnit.Pixel);
+        }
+
+        byte[] sharp;
+        using (var stream = new MemoryStream())
+        {
+            small.Save(stream, ImageFormat.Png);
+            sharp = stream.ToArray();
+        }
+
+        BoxBlur(small, radius: 6, passes: 3);
+        using var blurred = new MemoryStream();
+        small.Save(blurred, ImageFormat.Png);
+        return (sharp, blurred.ToArray());
     }
 
     /// <summary>
@@ -2891,32 +2813,54 @@ public sealed partial class RdpMultiViewPage : Page
         }
     }
 
-    /// <summary>PNG 字节 → XAML 位图（内存流，不落临时文件）。</summary>
-    private static async Task<BitmapImage?> DecodeFreezeImageAsync(byte[] png)
-    {
-        try
-        {
-            using var stream = new InMemoryRandomAccessStream();
-            using (var writer = new DataWriter(stream))
-            {
-                writer.WriteBytes(png);
-                await writer.StoreAsync();
-                await writer.FlushAsync();
-                writer.DetachStream();
-            }
+    private sealed class FreezeDispatchException() : InvalidOperationException("静止帧缓存的 UI 操作已结束。") { }
 
-            stream.Seek(0);
-            var image = new BitmapImage();
-            await image.SetSourceAsync(stream);
-            return image;
-        }
-        catch (Exception ex)
+    private Task<T> DispatchFreezeCacheAsync<T>(DispatcherQueue dispatcher, FreezeAttempt attempt, int slot, Func<T> action)
+    {
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dispatcher.TryEnqueue(() =>
+            {
+                try
+                {
+                    if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration) || !_pageAlive)
+                    {
+                        completion.TrySetException(new FreezeDispatchException());
+                        return;
+                    }
+                    EndFreezeFailure("ui-dispatch", attempt, slot);
+                    completion.TrySetResult(action());
+                }
+                catch (Exception error) { completion.TrySetException(error); }
+            }))
         {
-            App.ViewModel.AppendLog(
-                $"[缓存诊断] SetSourceAsync 失败 HR=0x{ex.HResult:X8} tid={Environment.CurrentManagedThreadId} " +
-                $"uiThread={Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread() is not null} bytes={png.Length}");
-            return null;
+            var rejected = new FreezeDispatchException();
+            ReportFreezeFailure("ui-dispatch", attempt, rejected, slot);
+            completion.TrySetException(rejected);
         }
+        return completion.Task;
+    }
+
+    /// <summary>后台写内存流，在 UI 线程创建 XAML 位图并发起解码。</summary>
+    private async Task<BitmapImage> DecodeFreezeImageAsync(byte[] png, DispatcherQueue dispatcher, FreezeAttempt attempt, int slot)
+    {
+        using var stream = new InMemoryRandomAccessStream();
+        using (var writer = new DataWriter(stream))
+        {
+            writer.WriteBytes(png);
+            var written = await writer.StoreAsync();
+            if (written != png.Length || !await writer.FlushAsync())
+                throw new IOException("静止帧内存流未完整写入。");
+            writer.DetachStream();
+        }
+
+        stream.Seek(0);
+        var decoding = await DispatchFreezeCacheAsync(dispatcher, attempt, slot, () =>
+        {
+            var image = new BitmapImage();
+            return (Image: image, Action: image.SetSourceAsync(stream));
+        }).ConfigureAwait(false);
+        await decoding.Action;
+        return decoding.Image;
     }
 
     /// <summary>把某路的宿主藏起来（翻页 / 离开页面 / 切回 FreeRDP 后端时）。</summary>

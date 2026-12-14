@@ -11,7 +11,21 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentAutoStartTask.cs" Link="Production\Services\AgentAutoStartTask.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs" Link="Production\Services\AgentKeyStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MonitoredProcess.cs" Link="Production\Services\MonitoredProcess.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\Services\NativeMethods.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RdpToolRunner.cs" Link="Production\Services\RdpToolRunner.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RdpToolProcessTree.cs" Link="Production\Services\RdpToolProcessTree.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RdpOperationLock.cs" Link="Production\Services\RdpOperationLock.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ControllerSessionReturnService.cs" Link="Production\Services\ControllerSessionReturnService.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ControllerSessionReturnCoordinator.cs" Link="Production\Services\ControllerSessionReturnCoordinator.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\ControllerSessionReturnModels.cs" Link="Production\Models\ControllerSessionReturnModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpTransactionModels.cs" Link="Production\Models\RdpTransactionModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RdpCredentialStore.cs" Link="Production\Services\RdpCredentialStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\GitHubTokenStore.cs" Link="Production\Services\GitHubTokenStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\GitHubTokenFormat.cs" Link="Production\Services\GitHubTokenFormat.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\GitHubTokenProbe.cs" Link="Production\Services\GitHubTokenProbe.cs" />
   </ItemGroup>
 </Project>

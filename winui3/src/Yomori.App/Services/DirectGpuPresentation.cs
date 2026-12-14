@@ -25,30 +25,39 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     private Slot? _ready;
     private Slot? _current;
     private int _next;
+    private bool _disposed;
+    private readonly string? _diagnosticChannelId;
     public IntPtr Handle => _handle;
     public ID3D11Texture2D? CurrentTexture => _current?.Texture;
 
-    public DirectGpuPresentation(ID3D11Device device, uint width, uint height, string name, string? sid)
+    public DirectGpuPresentation(ID3D11Device device, uint width, uint height, string name, string? sid,
+        string? diagnosticChannelId)
     {
+        _diagnosticChannelId = diagnosticChannelId;
         IntPtr factory = IntPtr.Zero;
         IntPtr descriptor = IntPtr.Zero;
         try
         {
-            Check(CreatePresentationFactory(device.NativePointer, FactoryId, out factory), "CreatePresentationFactory");
+            Check(CreatePresentationFactory(device.NativePointer, FactoryId, out factory), "create-factory");
+            RequireObject(factory, "create-factory");
             var supported = (delegate* unmanaged[Stdcall]<IntPtr, byte>)Vtbl(factory)[3];
             if (supported(factory) == 0) throw new NotSupportedException("Composition Swapchain");
-            _manager = GetObject(factory, 5, "CreatePresentationManager");
-            _lost = GetObject(_manager, 12, "GetLostEvent");
-            Check(DCompositionCreateSurfaceHandle(3, IntPtr.Zero, out _handle), "DCompositionCreateSurfaceHandle");
-            _surface = GetObject(_manager, 4, _handle, "CreatePresentationSurface");
+            _manager = GetObject(factory, 5, "create-manager");
+            _lost = GetObject(_manager, 12, "get-lost-event");
+            Check(DCompositionCreateSurfaceHandle(3, IntPtr.Zero, out _handle), "create-surface-handle");
+            RequireObject(_handle, "create-surface-handle");
+            _surface = GetObject(_manager, 4, _handle, "create-surface");
             var alpha = (delegate* unmanaged[Stdcall]<IntPtr, uint, int>)Vtbl(_surface)[6];
-            Check(alpha(_surface, 3), "SetAlphaMode"); // DXGI_ALPHA_MODE_IGNORE
+            Check(alpha(_surface, 3), "set-alpha-mode"); // DXGI_ALPHA_MODE_IGNORE
             int* rect = stackalloc int[] { 0, 0, checked((int)width), checked((int)height) };
             var sourceRect = (delegate* unmanaged[Stdcall]<IntPtr, int*, int>)Vtbl(_surface)[7];
-            Check(sourceRect(_surface, rect), "SetSourceRect");
+            Check(sourceRect(_surface, rect), "set-source-rect");
 
             if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(sid, out descriptor, out var error))
-                throw new InvalidOperationException($"共享显存 ACL 创建失败 ({error})");
+            {
+                Report("create-security-descriptor", error);
+                throw new Win32Exception(error, $"共享显存 ACL 创建失败 ({error})");
+            }
             var attributes = new RdpD3DRenderer.Win32SecurityAttributes
             {
                 nLength = (uint)sizeof(RdpD3DRenderer.Win32SecurityAttributes),
@@ -66,8 +75,8 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
                 });
                 slot.Texture.EvictionPriority = unchecked((uint)ResourcePriority.Maximum);
                 slot.Handle = RdpD3DRenderer.CreateNamedTextureHandle(slot.Texture, $"{name}_{i}", descriptor);
-                slot.Buffer = GetObject(_manager, 3, slot.Texture.NativePointer, "AddBufferFromResource");
-                slot.Available = GetObject(slot.Buffer, 3, "GetAvailableEvent");
+                slot.Buffer = GetObject(_manager, 3, slot.Texture.NativePointer, "add-buffer");
+                slot.Available = GetObject(slot.Buffer, 3, "get-available-event");
                 slot.Ready = CreateSlotEvent(&attributes, $"{name}_ready{i}", false);
                 slot.Writable = CreateSlotEvent(&attributes, $"{name}_write{i}", true);
             }
@@ -79,17 +88,21 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         }
         finally
         {
-            Release(factory);
-            DirectGpuControlBlock.FreeSecurityDescriptor(descriptor);
+            Release(factory, "release-factory");
+            DirectGpuControlBlock.FreeSecurityDescriptor(descriptor, _diagnosticChannelId);
         }
     }
 
     public ID3D11Texture2D? TakeReadyTexture()
     {
-        if (Signaled(_lost)) throw new InvalidOperationException("Presentation manager lost");
+        if (Signaled(_lost, "wait-manager-lost"))
+        {
+            Report("manager-lost");
+            throw new InvalidOperationException("Presentation manager lost");
+        }
         foreach (var slot in _slots)
         {
-            if (slot.Submitted && Signaled(slot.Available))
+            if (slot.Submitted && Signaled(slot.Available, "wait-slot-available"))
             {
                 if (ReferenceEquals(_current, slot)) _current = null;
                 Return(slot);
@@ -98,7 +111,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         for (int i = 0; _ready is null && i < _slots.Length; i++)
         {
             int index = (_next + i) % _slots.Length;
-            if (Signaled(_slots[index].Ready))
+            if (Signaled(_slots[index].Ready, "wait-slot-ready"))
             {
                 _ready = _slots[index];
                 _next = (index + 1) % _slots.Length;
@@ -118,77 +131,117 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     {
         var slot = _ready ?? throw new InvalidOperationException("No ready presentation buffer");
         var setBuffer = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Vtbl(_surface)[4];
-        Check(setBuffer(_surface, slot.Buffer), "SetBuffer");
+        Check(setBuffer(_surface, slot.Buffer), "set-buffer");
         var present = (delegate* unmanaged[Stdcall]<IntPtr, int>)Vtbl(_manager)[9];
-        Check(present(_manager), "Present");
+        Check(present(_manager), "present");
         slot.Submitted = true;
         _current = slot;
         _ready = null;
     }
 
-    private static void Return(Slot slot)
+    private void Return(Slot slot)
     {
-        if (!SetEvent(slot.Writable)) throw new Win32Exception();
+        if (!SetEvent(slot.Writable))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            Report("return-slot", error);
+            throw new Win32Exception(error);
+        }
         slot.Submitted = false;
     }
 
-    private static bool Signaled(IntPtr handle) => WaitForSingleObject(handle, 0) switch
+    private bool Signaled(IntPtr handle, string stage)
     {
-        0 => true,
-        258 => false,
-        _ => throw new Win32Exception(),
-    };
+        var result = WaitForSingleObject(handle, 0);
+        if (result == 0) return true;
+        if (result == 258) return false;
+        if (result == uint.MaxValue)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            Report(stage, error);
+            throw new Win32Exception(error);
+        }
+        Report(stage + "-unexpected-status", unchecked((int)result));
+        throw new InvalidOperationException($"Unexpected wait status: 0x{result:X8}");
+    }
 
-    private static IntPtr CreateSlotEvent(RdpD3DRenderer.Win32SecurityAttributes* attributes, string name, bool signaled)
+    private IntPtr CreateSlotEvent(RdpD3DRenderer.Win32SecurityAttributes* attributes, string name, bool signaled)
     {
         var handle = CreateEventW(attributes, false, signaled, name);
         int error = Marshal.GetLastWin32Error();
         if (handle != IntPtr.Zero && error != 183) return handle;
-        Close(handle);
+        Report(signaled ? "create-writable-event" : "create-ready-event", error);
+        Close(handle, "close-rejected-event");
         throw new Win32Exception(error);
     }
 
     private static IntPtr* Vtbl(IntPtr instance) => *(IntPtr**)instance;
-    private static IntPtr GetObject(IntPtr instance, int index, string method)
+    private IntPtr GetObject(IntPtr instance, int index, string method)
     {
         IntPtr result;
         var call = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(instance)[index];
         Check(call(instance, &result), method);
-        return result;
+        return RequireObject(result, method);
     }
 
-    private static IntPtr GetObject(IntPtr instance, int index, IntPtr argument, string method)
+    private IntPtr GetObject(IntPtr instance, int index, IntPtr argument, string method)
     {
         IntPtr result;
         var call = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)Vtbl(instance)[index];
         Check(call(instance, argument, &result), method);
-        return result;
+        return RequireObject(result, method);
     }
 
-    private static void Check(int hr, string method)
+    private IntPtr RequireObject(IntPtr value, string method)
     {
-        if (hr < 0) throw new COMException($"{method}: 0x{hr:X8}", hr);
+        if (value != IntPtr.Zero) return value;
+        Report(method + "-empty");
+        throw new InvalidOperationException($"{method} returned a null pointer.");
+    }
+
+    private void Check(int hr, string method)
+    {
+        if (hr >= 0) return;
+        Report(method, hr);
+        throw new COMException($"{method}: 0x{hr:X8}", hr);
+    }
+
+    private void Report(string stage, int? code = null, Exception? error = null)
+    {
+        FailureLog.Write("direct-presentation." + stage, error, _diagnosticChannelId, code);
     }
 
     public void Dispose()
     {
-        Release(_surface);
-        Release(_manager);
-        Close(_lost);
-        Close(_handle);
+        if (_disposed) return;
+        _disposed = true;
+        Release(_surface, "release-surface");
+        Release(_manager, "release-manager");
+        Close(_lost, "close-lost-event");
+        Close(_handle, "close-surface-handle");
         foreach (var slot in _slots)
         {
-            Release(slot.Buffer);
-            Close(slot.Available);
-            Close(slot.Ready);
-            Close(slot.Writable);
-            Close(slot.Handle);
-            slot.Texture?.Dispose();
+            Release(slot.Buffer, "release-buffer");
+            Close(slot.Available, "close-available-event");
+            Close(slot.Ready, "close-ready-event");
+            Close(slot.Writable, "close-writable-event");
+            Close(slot.Handle, "close-texture-handle");
+            try { slot.Texture?.Dispose(); }
+            catch (Exception ex) { Report("release-texture", error: ex); }
         }
     }
 
-    private static void Release(IntPtr ptr) { if (ptr != IntPtr.Zero) Marshal.Release(ptr); }
-    private static void Close(IntPtr handle) { if (handle != IntPtr.Zero) CloseHandle(handle); }
+    private void Release(IntPtr ptr, string stage)
+    {
+        if (ptr == IntPtr.Zero) return;
+        try { Marshal.Release(ptr); }
+        catch (Exception error) { Report(stage, error: error); }
+    }
+
+    private void Close(IntPtr handle, string stage)
+    {
+        if (handle != IntPtr.Zero && !CloseHandle(handle)) Report(stage, Marshal.GetLastPInvokeError());
+    }
 
     [DllImport("dcomp.dll", ExactSpelling = true)]
     private static extern int CreatePresentationFactory(IntPtr device, in Guid iid, out IntPtr result);
@@ -202,7 +255,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     private static extern bool SetEvent(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
 }

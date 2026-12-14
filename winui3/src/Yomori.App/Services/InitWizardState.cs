@@ -22,6 +22,7 @@ public sealed class InitWizardState
 {
     /// <summary>状态文件里 <c>version</c> 字段的当前值。结构变更时 +1，老文件视为待完成。</summary>
     public const int CurrentVersion = 1;
+    private const int MaxStateBytes = 64 * 1024;
 
     private static readonly JsonSerializerOptions SerializeOptions = new()
     {
@@ -43,31 +44,21 @@ public sealed class InitWizardState
     }
 
     public string StatePath { get; }
+    public string DiagnosticId { get; } = Guid.NewGuid().ToString("N")[..12];
 
     /// <summary>是否需要弹初始化向导：文件缺失 / 读不出来 / 版本不符 / completed != true。</summary>
     public bool IsPending()
     {
-        try
+        var data = Read();
+        if (data is null) return true;
+        if (data.Version != CurrentVersion)
         {
-            if (!File.Exists(StatePath))
-            {
-                return true;
-            }
-
-            var json = File.ReadAllText(StatePath, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                return true;
-            }
-
-            var data = JsonSerializer.Deserialize<InitWizardStateData>(json, DeserializeOptions);
-            return data is null || data.Version != CurrentVersion || data.Completed != true;
-        }
-        catch
-        {
-            // 读不出来 = 状态不可信 = 宁可再弹一次，不能放过初始化
+            FailureLog.Write("init-wizard.marker-version", correlation: DiagnosticId, code: data.Version,
+                level: FailureLog.Level.Info);
             return true;
         }
+
+        return !data.Completed;
     }
 
     /// <summary>
@@ -79,10 +70,12 @@ public sealed class InitWizardState
     /// </remarks>
     public bool MarkCompleted(DateTimeOffset finishedAt)
     {
+        var stage = "init-wizard.marker-create-directory";
+        string? temp = null;
         try
         {
             var dir = Path.GetDirectoryName(StatePath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
             }
@@ -93,15 +86,35 @@ public sealed class InitWizardState
                 Completed = true,
                 FinishedAt = finishedAt.ToString("O"),
             };
-            var json = JsonSerializer.Serialize(data, SerializeOptions);
-            var temp = StatePath + ".tmp";
-            File.WriteAllText(temp, json, new UTF8Encoding(false));
-            File.Move(temp, StatePath, overwrite: true);
+            stage = "init-wizard.marker-write";
+            var temporary = $"{StatePath}.{Guid.NewGuid():N}.tmp";
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temp = temporary;
+                JsonSerializer.Serialize(stream, data, SerializeOptions);
+                stage = "init-wizard.marker-flush";
+                stream.Flush(flushToDisk: true);
+            }
+
+            stage = "init-wizard.marker-publish";
+            File.Move(temporary, StatePath, overwrite: true);
+            temp = null;
+            FailureLog.Write("init-wizard.marker-completed", correlation: DiagnosticId, level: FailureLog.Level.Info);
             return true;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write(stage, error, DiagnosticId);
             return false;
+        }
+        finally
+        {
+            if (temp is not null)
+            {
+                try { File.Delete(temp); }
+                catch (DirectoryNotFoundException) { }
+                catch (Exception error) { FailureLog.Write("init-wizard.marker-delete-temp", error, DiagnosticId); }
+            }
         }
     }
 
@@ -110,16 +123,33 @@ public sealed class InitWizardState
     {
         try
         {
-            if (!File.Exists(StatePath))
+            using var input = new FileStream(StatePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var length = input.Length;
+            if (length > MaxStateBytes)
             {
+                FailureLog.Write("init-wizard.marker-too-large", correlation: DiagnosticId, code: MaxStateBytes,
+                    level: FailureLog.Level.Warning);
                 return null;
             }
 
-            var json = File.ReadAllText(StatePath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<InitWizardStateData>(json, DeserializeOptions);
+            var bytes = new byte[(int)length];
+            input.ReadExactly(bytes);
+            using var text = new StreamReader(new MemoryStream(bytes, writable: false), Encoding.UTF8);
+            var json = text.ReadToEnd();
+            if (!string.IsNullOrWhiteSpace(json) &&
+                JsonSerializer.Deserialize<InitWizardStateData>(json, DeserializeOptions) is { } data)
+                return data;
+            FailureLog.Write("init-wizard.marker-empty", correlation: DiagnosticId, level: FailureLog.Level.Warning);
+            return null;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            return null;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(error is JsonException ? "init-wizard.marker-json" : "init-wizard.marker-read", error,
+                DiagnosticId, level: FailureLog.Level.Warning);
             return null;
         }
     }

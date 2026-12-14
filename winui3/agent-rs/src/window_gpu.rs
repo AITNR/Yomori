@@ -46,7 +46,7 @@ impl WindowFrames {
                 || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
                 || if v2 { gpu.pinned != Some(pending.luid) || gpu.source.as_ref().map(WindowSource::luid) != gpu.pinned
                     || (!pending.lease.is_empty() && (!owns || pending.lease != call.button)) || (leased && pending.owner.is_empty() && pending.lease.is_empty()) }
-                else { active_adapter()? != pending.luid } { return Err("窗口帧确认已过期或不属于当前流".into()); }
+                else { active_adapter(&call.id)? != pending.luid } { return Err("窗口帧确认已过期或不属于当前流".into()); }
             let target = gpu.target.clone();
             let pending = gpu.pending.take().ok_or("窗口帧已确认")?;
             target.verify()?;
@@ -74,6 +74,7 @@ impl WindowFrames {
         let began = Instant::now();
         let independent = matches!(call.op.as_str(), "gpu_window_info" | "gpu_window_read");
         let info = matches!(call.op.as_str(), "gpu_info" | "gpu_window_info");
+        let report = self.capture_report();
         let state = if independent { &mut self.independent } else { &mut self.gpu };
         let result = (|| -> Result<Frame, String> {
             let luid = if independent {
@@ -87,7 +88,7 @@ impl WindowFrames {
                 } else {
                     state.as_ref().and_then(|g| g.pinned).ok_or("独立窗口未绑定显卡")?
                 }
-            } else { active_adapter()? };
+            } else { active_adapter(&call.id)? };
             let _dpi = PhysicalPixels::enter()?;
             let mut binding = None;
             let (width, height) = if let Some(name) = exe {
@@ -108,7 +109,11 @@ impl WindowFrames {
                 binding = state.as_ref().map(|g| g.token.clone());
                 (crop[2] as i32, crop[3] as i32)
             } else {
-                let (_, width, height) = wgc_capture::query_primary_monitor_info().ok_or("主显示器不可用")?;
+                let observation = wgc_capture::query_primary_monitor_info();
+                if let Some(wgc_capture::MonitorProbeFailure::QueryFailed(code)) = observation.failure {
+                    report("monitor_probe_get_info", wgc_capture::WgcNativeCode::Win32(code));
+                }
+                let (_, width, height) = observation.monitor.ok_or("主显示器不可用")?;
                 (width as i32, height as i32)
             };
             if info {
@@ -126,7 +131,7 @@ impl WindowFrames {
                 if gpu.source.as_ref().is_some_and(|s| s.luid() != luid) { return Err("显卡已改变".into()); }
                 let after = wgc_capture::export::ticks()?;
                 if gpu.source.is_none() {
-                    gpu.source = Some(WindowSource::new(gpu.target.window.hwnd, w, h, luid)?);
+                    gpu.source = Some(WindowSource::new(gpu.target.window.hwnd, w, h, luid, report)?);
                 }
                 let result = gpu.source.as_mut().ok_or("采集器未就绪")?
                     .next(after, crop, &call.text, persistent, timing, || gpu.target.verify());
@@ -134,9 +139,9 @@ impl WindowFrames {
                 if result.is_err() { gpu.source = None; }
                 result?
             } else {
-                export_frame(call.text.clone(), width as u32, height as u32, persistent, timing)?
+                export_frame(call.text.clone(), width as u32, height as u32, persistent, &call.id, timing)?
             };
-            if (!independent && active_adapter()? != luid) || began.elapsed() >= Duration::from_secs(5) {
+            if (!independent && active_adapter(&call.id)? != luid) || began.elapsed() >= Duration::from_secs(5) {
                 return Err("采集时显卡变化或帧已过期".into());
             }
             let (ticks, time) = stamp.for_delivery(current)?;

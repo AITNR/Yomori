@@ -58,14 +58,50 @@ internal static class MstscaxHostIpc
     public static NamedPipeClientStream CreateClientByName(string pipeName) =>
         new(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
 
-    public static T? Read<T>(string line) where T : class
+    public static T? Read<T>(string line, string operation, string? correlation) where T : class
     {
-        if (string.IsNullOrWhiteSpace(line)) return null;
-        try { return JsonSerializer.Deserialize<T>(line, Json); }
-        catch { return null; }
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(line) && JsonSerializer.Deserialize<T>(line, Json) is { } message)
+                return message;
+            FailureLog.Write(operation, correlation: correlation, code: line.Length, level: FailureLog.Level.Warning);
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write(operation, ex, correlation, code: line.Length, level: FailureLog.Level.Warning);
+        }
+        return null;
     }
 
-    public static string Write<T>(T message) => JsonSerializer.Serialize(message, Json);
+    internal static Event? ReadReady(string line, bool capture, string correlation, int? peerPid)
+    {
+        var ready = Read<Event>(line, "mstscax-host.parse-ready", correlation);
+        if (ready is null) return null;
+        if (!string.Equals(ready.Kind, "ready", StringComparison.OrdinalIgnoreCase))
+        {
+            FailureLog.Write("mstscax-host.unexpected-ready", correlation: correlation, code: peerPid);
+            return null;
+        }
+        if (ready.HostHwnd == 0 || ready.ControlHwnd == 0 || (capture && ready.CaptureHwnd == 0))
+        {
+            FailureLog.Write("mstscax-host.ready-missing-window", correlation: correlation, code: peerPid);
+            return null;
+        }
+        return ready;
+    }
+
+    internal static void ReportFrameFailure(string operation, AgentFrameReadException error, string? correlation, int? peerPid = null) =>
+        FailureLog.Write(operation + "." + error.Reason, error, correlation, peerPid,
+            FailureLog.Level.Warning, observations: error.ByteCount);
+
+    public static string Write<T>(T message)
+    {
+        var line = JsonSerializer.Serialize(message, Json);
+        var byteCount = Encoding.UTF8.GetByteCount(line);
+        if (byteCount >= AgentProtocol.MaxShotLineBytes) // StreamWriter on Windows adds CRLF.
+            throw new AgentFrameReadException("frame-oversize", byteCount);
+        return line;
+    }
 
     /// <summary>
     /// 主控 → 宿主的指令。用单一 DTO 承载全部字段（<see cref="Kind"/> 决定哪些有效），

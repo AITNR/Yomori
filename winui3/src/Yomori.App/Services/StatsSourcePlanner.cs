@@ -148,8 +148,9 @@ public static class StatsSourcePlanner
                 _ => RuntimeStatsManager.ReadHistoryFile(Path.Combine(source.Path, HistoryFileName)),
             };
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("stats-source.load", error, code: (int)source.Kind);
             return new Dictionary<string, RuntimeHistoryItem>();
         }
     }
@@ -206,15 +207,12 @@ public static class StatsSourcePlanner
         string[] dirs;
         try
         {
-            if (!Directory.Exists(root))
-            {
-                yield break;
-            }
-
             dirs = Directory.GetDirectories(root);
         }
-        catch
+        catch (DirectoryNotFoundException) { yield break; }
+        catch (Exception error)
         {
+            FailureLog.Write("stats-source.enumerate-accounts", error, level: FailureLog.Level.Warning);
             yield break;
         }
 
@@ -225,8 +223,9 @@ public static class StatsSourcePlanner
             {
                 name = Path.GetFileName(dir);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("stats-source.resolve-account-folder", error, level: FailureLog.Level.Warning);
                 continue;
             }
 

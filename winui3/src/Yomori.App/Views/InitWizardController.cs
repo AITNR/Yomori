@@ -23,12 +23,17 @@ internal sealed class InitWizardController
 {
     private readonly DispatcherQueue _queue;
     private readonly AppConfig _config;
-    private CancellationTokenSource? _cts;
+    private readonly string _diagnosticId;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly IProgress<RdpProgressInfo> _progress;
+    private int _detecting;
 
-    public InitWizardController(DispatcherQueue queue, AppConfig config)
+    public InitWizardController(DispatcherQueue queue, AppConfig config, string diagnosticId)
     {
         _queue = queue;
         _config = config;
+        _diagnosticId = diagnosticId;
+        _progress = new DispatcherProgress(info => Fire("progress", () => ProgressChanged?.Invoke(info.Step, info.Total, info.Text)));
     }
 
     // ---- 抛给窗口的事件（都在 UI 线程触发）----
@@ -51,19 +56,27 @@ internal sealed class InitWizardController
     public event Action<string>? IniRejected;
 
     /// <summary>取消（窗口关闭）。</summary>
-    public void Cancel() => _cts?.Cancel();
+    public void Cancel()
+    {
+        try { _lifetime.Cancel(); }
+        catch (Exception error) { FailureLog.Write("init-wizard.cancel", error, _diagnosticId); }
+    }
 
     /// <summary>完成本机预检并按需启用随包组件。</summary>
-    public async Task RunAsync(AppConfig config)
+    public async Task RunAsync()
     {
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
+        if (Interlocked.CompareExchange(ref _detecting, 1, 0) != 0)
+        {
+            FailureLog.Write("init-wizard.detect-already-running", correlation: _diagnosticId, level: FailureLog.Level.Info);
+            return;
+        }
+        var token = _lifetime.Token;
 
         try
         {
             // ---- 1. 精简检测（只读，毫秒级，但同样丢后台保持一律）----
             ReportStatus("正在检测系统 RDP 组件…");
-            var integrity = await Task.Run(() => RdpSystemIntegrity.Check(), token);
+            var integrity = await Task.Run(() => RdpSystemIntegrity.Check(_diagnosticId), token);
             if (integrity.IsStripped)
             {
                 var missingComponents = string.Join(Environment.NewLine, integrity.Reasons);
@@ -74,10 +87,10 @@ internal sealed class InitWizardController
 
             // ---- 2. 四项检测：初始就全绿直接完成 ----
             ReportStatus("正在检测远程桌面解锁状态…");
-            var initial = await Task.Run(() => RdpReadOnlyDetector.Detect(), token);
+            var initial = await Task.Run(() => RdpReadOnlyDetector.Detect(_diagnosticId), token);
             if (initial.AllPass)
             {
-                Fire(() => Succeeded?.Invoke(initial));
+                Fire("succeeded", () => Succeeded?.Invoke(initial));
                 return;
             }
 
@@ -85,10 +98,7 @@ internal sealed class InitWizardController
             var network = UpdateNetworkSettings.FromConfig(_config);
             for (var attempt = 1; attempt <= InitWizardPlan.MaxUnlockAttempts; attempt++)
             {
-                if (token.IsCancellationRequested)
-                {
-                    return;
-                }
+                token.ThrowIfCancellationRequested();
 
                 if (attempt == 1)
                 {
@@ -104,22 +114,23 @@ internal sealed class InitWizardController
                     Acceleration = RdpAccelerationSettings.Disabled,
                 };
 
-                var progress = new DispatcherProgress<RdpProgressInfo>(_queue, info =>
-                    ProgressChanged?.Invoke(info.Step, info.Total, info.Text));
                 var result = await Task.Run(
-                    () => RdpUnlockService.UnlockAsync(request, network, progress, token), token);
-                var snapshot = result.Final ?? await Task.Run(() => RdpReadOnlyDetector.Detect(), token);
+                    () => RdpUnlockService.UnlockAsync(request, network, _progress, token), token);
+                var snapshot = result.Final ?? await Task.Run(() => RdpReadOnlyDetector.Detect(_diagnosticId), token);
 
                 if (snapshot.AllPass)
                 {
-                    Fire(() => Succeeded?.Invoke(snapshot));
+                    Fire("succeeded", () => Succeeded?.Invoke(snapshot));
                     return;
                 }
+
+                FailureLog.Write("init-wizard.unlock-attempt-unconfirmed", correlation: _diagnosticId,
+                    level: FailureLog.Level.Warning, observations: attempt);
 
                 // 仅第四项未过 → 交给 3.5 步
                 if (FirstThreePass(snapshot) || result.Steps.Any(step => step.Key == "ini-required"))
                 {
-                    Fire(() => NeedIni?.Invoke(snapshot));
+                    Fire("ini-required", () => NeedIni?.Invoke(snapshot));
                     return;
                 }
 
@@ -138,63 +149,68 @@ internal sealed class InitWizardController
                 await Task.Delay(InitWizardPlan.RetryDelayMs, token);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            // 窗口关闭 = 退出程序，无需回传
+            FailureLog.Write("init-wizard.detect-cancelled", correlation: _diagnosticId, level: FailureLog.Level.Info);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("init-wizard.execute", ex, _diagnosticId);
             FireFailed(InitWizardFailureReport.Unknown, ex.ToString());
         }
+        finally { Volatile.Write(ref _detecting, 0); }
     }
 
     /// <summary>用户粘贴 INI 后提交：先校验版本，再合并写盘，最后判定。</summary>
     public async Task SubmitIniAsync(string text, RdpUnlockSnapshot snapshot, CancellationToken token)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, token);
+        token = linked.Token;
         try
         {
+            token.ThrowIfCancellationRequested();
             var submission = RdpIniMerge.ValidateSubmitted(text, snapshot.TermsrvVersion);
             if (!submission.Ok)
             {
-                Fire(() => IniRejected?.Invoke(submission.Message));
+                FailureLog.Write("init-wizard.ini-rejected", correlation: _diagnosticId, level: FailureLog.Level.Warning);
+                Fire("ini-rejected", () => IniRejected?.Invoke(submission.Message));
                 return;
             }
 
             ReportStatus("正在写入 INI 配置…");
-            var progress = new DispatcherProgress<RdpProgressInfo>(_queue, info =>
-                ProgressChanged?.Invoke(info.Step, info.Total, info.Text));
             var result = await Task.Run(() => snapshot.WrapperState == RdpWrapperState.NotInstalled
                 ? RdpUnlockService.UnlockAsync(new RdpUnlockRequest { ManualIniText = text },
-                    UpdateNetworkSettings.FromConfig(_config), progress, token)
-                : RdpUnlockService.ApplyManualIniAsync(text, progress, token), token);
-            var final = result.Final ?? await Task.Run(() => RdpReadOnlyDetector.Detect(), token);
+                    UpdateNetworkSettings.FromConfig(_config), _progress, token)
+                : RdpUnlockService.ApplyManualIniAsync(text, _progress, token), token);
+            var final = result.Final ?? await Task.Run(() => RdpReadOnlyDetector.Detect(_diagnosticId), token);
 
             if (final.AllPass)
             {
-                Fire(() => Succeeded?.Invoke(final));
+                Fire("succeeded", () => Succeeded?.Invoke(final));
             }
             else if (FirstThreePass(final) || snapshot.WrapperState == RdpWrapperState.NotInstalled)
             {
                 // 版本对上了但仍没覆盖 —— 留在 3.5 步让用户改文本重试
-                Fire(() => IniRejected?.Invoke(
+                FailureLog.Write("init-wizard.ini-readback-unconfirmed", correlation: _diagnosticId, level: FailureLog.Level.Warning);
+                Fire("ini-rejected", () => IniRejected?.Invoke(
                     "INI 已写入，但检测仍未通过：" + result.Summary + " " + result.Detail));
             }
             else
             {
-                // 前三项变了（不该发生，但要防）：回第三页重走解锁
-                await RunAsyncFromDetect();
+                FailureLog.Write("init-wizard.ini-redetect-required", correlation: _diagnosticId, level: FailureLog.Level.Warning);
+                await RunAsync();
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            FailureLog.Write("init-wizard.submit-cancelled", correlation: _diagnosticId, level: FailureLog.Level.Info);
         }
         catch (Exception ex)
         {
-            Fire(() => IniRejected?.Invoke(ex.GetType().Name + ": " + ex.Message));
+            FailureLog.Write("init-wizard.submit-ini", ex, _diagnosticId);
+            Fire("ini-rejected", () => IniRejected?.Invoke(ex.GetType().Name + ": " + ex.Message));
         }
     }
-
-    private Task RunAsyncFromDetect() => RunAsync(_config);
 
     private static bool FirstThreePass(RdpUnlockSnapshot snapshot) =>
         snapshot.Items.Count >= 3
@@ -208,6 +224,7 @@ internal sealed class InitWizardController
         {
             return false;
         }
+        if (result.Blocker != RdpOperationBlocker.None) return true;
 
         foreach (var step in result.Steps)
         {
@@ -242,60 +259,41 @@ internal sealed class InitWizardController
         FireFailed(report, diagnostic);
     }
 
-    private void ReportStatus(string text) => Fire(() => StatusChanged?.Invoke(text));
+    private void ReportStatus(string text) => Fire("status", () => StatusChanged?.Invoke(text));
 
-    private void Fire(Action action)
+    private void Fire(string stage, Action action)
     {
-        if (_queue.HasThreadAccess)
+        if (_lifetime.IsCancellationRequested) return;
+        try
         {
-            action();
+            if (_queue.HasThreadAccess) Invoke();
+            else if (!_queue.TryEnqueue(Invoke))
+                FailureLog.Write("init-wizard.enqueue-" + stage, correlation: _diagnosticId, level: FailureLog.Level.Warning);
         }
-        else
+        catch (Exception error)
         {
-            _queue.TryEnqueue(() => action());
+            FailureLog.Write("init-wizard.enqueue-" + stage, error, _diagnosticId);
+        }
+
+        void Invoke()
+        {
+            if (_lifetime.IsCancellationRequested) return;
+            try { action(); }
+            catch (Exception error) { FailureLog.Write("init-wizard.callback-" + stage, error, _diagnosticId); }
         }
     }
 
     private void FireFailed(InitWizardFailureReport report, string diagnostic)
     {
-        App.ViewModel.AppendLog($"[初始化向导] {report.Location}失败。{report.Reason}{Environment.NewLine}{diagnostic.TrimEnd()}");
-        Fire(() => Failed?.Invoke(report));
+        FailureLog.Write("init-wizard.failure-reported", correlation: _diagnosticId, observations: report.ExhaustedRetries);
+        Fire("failure-log", () => App.ViewModel.AppendLog(
+            $"[初始化向导] {report.Location}失败。{report.Reason} 诊断编号 {_diagnosticId}。{Environment.NewLine}{diagnostic.TrimEnd()}"));
+        Fire("failed", () => Failed?.Invoke(report));
     }
 
     /// <summary>UI 线程安全的进度接收器（与 SettingsPage 里那套同构，避免 Progress&lt;T&gt; 掀进程）。</summary>
-    private sealed class DispatcherProgress<T> : IProgress<T>
+    private sealed class DispatcherProgress(Action<RdpProgressInfo> report) : IProgress<RdpProgressInfo>
     {
-        private readonly DispatcherQueue _queue;
-        private readonly Action<T> _action;
-
-        public DispatcherProgress(DispatcherQueue queue, Action<T> action)
-        {
-            _queue = queue;
-            _action = action;
-        }
-
-        public void Report(T value)
-        {
-            if (_queue.HasThreadAccess)
-            {
-                SafeInvoke(() => _action(value));
-            }
-            else
-            {
-                _queue.TryEnqueue(() => SafeInvoke(() => _action(value)));
-            }
-        }
-
-        private static void SafeInvoke(Action action)
-        {
-            try
-            {
-                action();
-            }
-            catch
-            {
-                // 一条进度没画出来可忽略，进程消失不行
-            }
-        }
+        public void Report(RdpProgressInfo value) => report(value);
     }
 }

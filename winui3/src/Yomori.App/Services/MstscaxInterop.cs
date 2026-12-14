@@ -57,7 +57,7 @@ internal static class MstscaxInterop
     private const int SlotSendKeys = 14;
 
     /// <summary>通过公开的非脚本接口向当前远程会话投递物理键。</summary>
-    internal static unsafe bool TrySendKey(object ocx, int keyData, bool down, Action<string>? log)
+    internal static unsafe (int InterfaceStatus, int SendStatus) SendPhysicalKey(object ocx, int keyData, bool down, string? correlation)
     {
         IntPtr punk = IntPtr.Zero;
         IntPtr nonScriptable = IntPtr.Zero;
@@ -68,27 +68,32 @@ internal static class MstscaxInterop
             var hr = Marshal.QueryInterface(punk, ref iid, out nonScriptable);
             if (hr != 0 || nonScriptable == IntPtr.Zero)
             {
-                log?.Invoke($"[mstscax] QI IMsRdpClientNonScriptable for SendKeys failed 0x{hr:X8}");
-                return false;
+                return (hr != 0 ? hr : unchecked((int)0x80004003), 0);
             }
 
             short keyUp = down ? (short)0 : (short)-1; // VARIANT_BOOL
             var vtable = *(IntPtr**)nonScriptable;
             var sendKeys = (delegate* unmanaged[Stdcall]<IntPtr, int, short*, int*, int>)vtable[SlotSendKeys];
             hr = sendKeys(nonScriptable, 1, &keyUp, &keyData);
-            if (hr != 0) log?.Invoke($"[mstscax] IMsRdpClientNonScriptable::SendKeys failed 0x{hr:X8}");
-            return hr == 0;
+            return (0, hr);
         }
         catch (Exception ex)
         {
-            log?.Invoke($"[mstscax] SendKeys exception {ex.GetType().Name} 0x{ex.HResult:X8}");
-            return false;
+            FailureLog.Write("mstscax-input.com-send-keys-call", ex, correlation);
+            return (0, ex.HResult == 0 ? -1 : ex.HResult);
         }
         finally
         {
-            if (nonScriptable != IntPtr.Zero) Marshal.Release(nonScriptable);
-            if (punk != IntPtr.Zero) Marshal.Release(punk);
+            ReleaseInputInterface(nonScriptable, "mstscax-input.release-send-keys-interface", correlation);
+            ReleaseInputInterface(punk, "mstscax-input.release-send-keys-unknown", correlation);
         }
+    }
+
+    private static void ReleaseInputInterface(IntPtr pointer, string operation, string? correlation)
+    {
+        if (pointer == IntPtr.Zero) return;
+        try { Marshal.Release(pointer); }
+        catch (Exception ex) { FailureLog.Write(operation, ex, correlation); }
     }
 
     /// <summary>

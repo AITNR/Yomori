@@ -31,43 +31,58 @@ pub fn current_session_id() -> Option<u32> {
 }
 
 pub fn process_session_id(pid: u32) -> Option<u32> {
+    query_process_session_id(pid).ok()
+}
+
+pub(crate) fn query_process_session_id(pid: u32) -> Result<u32, u32> {
     unsafe {
         let mut session_id: u32 = 0;
         // 非管理员查 SYSTEM 进程时这个函数会返回 FALSE 且**不写 out 参数**，
         // 所以必须判返回值，不能只看 session_id 是不是 0。
         if ProcessIdToSessionId(pid, &mut session_id) == 0 {
-            return None;
+            return Err(GetLastError());
         }
-        Some(session_id)
+        Ok(session_id)
     }
 }
 
 pub fn current_process_id() -> u32 { unsafe { GetCurrentProcessId() } }
 
-/// 断开会话（保留会话本身，可再连回来）。返回给日志的说明文本。
-pub fn disconnect() -> Result<String, String> {
-    let session_id = current_session_id()
-        .ok_or_else(|| "找不到当前会话号，跳过断开".to_string())?;
-    unsafe {
-        if WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, session_id, 0) != 0 {
-            Ok(format!("已断开会话 {session_id}（可用远程桌面重新连接）"))
-        } else {
-            Err(format!("断开会话 {session_id} 失败，Win32 错误码 {}", GetLastError()))
-        }
-    }
+#[derive(Debug)]
+pub(crate) struct FinishFailure {
+    pub api: &'static str,
+    pub session: Option<u32>,
+    pub win32: Option<u32>,
 }
 
-/// 注销会话。**调用后本进程会被系统结束**，返回 `Ok` 也只来得及写一行日志。
-pub fn logoff() -> Result<String, String> {
-    let session_id = current_session_id()
-        .ok_or_else(|| "找不到当前会话号，跳过注销".to_string())?;
-    unsafe {
-        if WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, session_id, 0) != 0 {
-            Ok(format!("已注销会话 {session_id}"))
-        } else {
-            Err(format!("注销会话 {session_id} 失败，Win32 错误码 {}", GetLastError()))
-        }
+/// 断开当前会话，返回 Windows 接受请求时的会话号。
+pub(crate) fn disconnect() -> Result<u32, FinishFailure> {
+    finish_current_session(WTSDisconnectSession, "WTSDisconnectSession")
+}
+
+/// 请求注销当前会话。系统接受后可能立即结束代理。
+pub(crate) fn logoff() -> Result<u32, FinishFailure> {
+    finish_current_session(WTSLogoffSession, "WTSLogoffSession")
+}
+
+fn finish_current_session(action: unsafe extern "system" fn(isize, u32, i32) -> i32,
+    api: &'static str) -> Result<u32, FinishFailure> {
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(current_process_id(), &mut session) } == 0 {
+        let win32 = unsafe { GetLastError() };
+        return Err(FinishFailure { api: "ProcessIdToSessionId", session: None, win32: Some(win32) });
     }
+    apply_finish(session, action, api)
+}
+
+fn apply_finish(session: u32, action: unsafe extern "system" fn(isize, u32, i32) -> i32,
+    api: &'static str) -> Result<u32, FinishFailure> {
+    if session == 0 {
+        return Err(FinishFailure { api: "ProcessIdToSessionId", session: Some(session), win32: None });
+    }
+    if unsafe { action(WTS_CURRENT_SERVER_HANDLE, session, 0) } != 0 { return Ok(session); }
+    let win32 = unsafe { GetLastError() };
+    Err(FinishFailure { api, session: Some(session), win32: Some(win32) })
 }
 
 /// 让 `bye` 真正离开本机：注销前必须给写线程一点时间把队列排空。
@@ -87,5 +102,23 @@ mod tests {
             None => eprintln!("当前进程没有会话号（无交互桌面）"),
         }
         assert!(current_process_id() > 0);
+    }
+
+    #[test]
+    fn finish_records_system_errors_and_rejects_service_session() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn SetLastError(code: u32); }
+
+        unsafe extern "system" fn reject(_: isize, _: u32, _: i32) -> i32 {
+            unsafe { SetLastError(5); }
+            0
+        }
+        unsafe extern "system" fn accept(_: isize, _: u32, _: i32) -> i32 { 1 }
+
+        let failure = apply_finish(4, reject, "WTSLogoffSession").unwrap_err();
+        assert_eq!((failure.api, failure.session, failure.win32), ("WTSLogoffSession", Some(4), Some(5)));
+        assert_eq!(apply_finish(19, accept, "WTSDisconnectSession").unwrap(), 19);
+        let blocked = apply_finish(0, accept, "WTSLogoffSession").unwrap_err();
+        assert_eq!((blocked.api, blocked.session, blocked.win32), ("ProcessIdToSessionId", Some(0), None));
     }
 }

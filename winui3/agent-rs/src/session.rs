@@ -12,13 +12,15 @@ use crate::proto::{self, Frame};
 use crate::proto::WindowInput;
 use crate::runner::{Runner, RunnerConfig, StopFlag};
 use crate::secret;
+use crate::shot;
 use crate::stats::StatsRecorder;
 use crate::task;
 use crate::window_capture::WindowFrames;
 use crate::window_input::{self, InputState};
 use crate::wts;
+use std::cell::Cell;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,38 @@ pub struct SessionConfig {
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static WINDOW_WGC_REQUEST: Cell<Option<[u8; 12]>> = const { Cell::new(None) };
+}
+
+struct WindowWgcRequest(Option<[u8; 12]>);
+
+impl WindowWgcRequest {
+    fn enter(id: &str) -> Self {
+        let request = <[u8; 12]>::try_from(id.as_bytes()).ok()
+            .filter(|value| value.iter().all(u8::is_ascii_hexdigit));
+        Self(WINDOW_WGC_REQUEST.with(|slot| slot.replace(request)))
+    }
+}
+
+impl Drop for WindowWgcRequest {
+    fn drop(&mut self) { WINDOW_WGC_REQUEST.with(|slot| slot.set(self.0)); }
+}
+
+fn window_wgc_record(stage: &'static str, code: crate::wgc_capture::WgcNativeCode) -> String {
+    let value = match code {
+        crate::wgc_capture::WgcNativeCode::HResult(hr) => format!("hresult=0x{:08X}", hr as u32),
+        crate::wgc_capture::WgcNativeCode::Win32(code) => format!("win32={code}"),
+    };
+    let request = WINDOW_WGC_REQUEST.with(Cell::get);
+    let request = request.as_ref().and_then(|value| std::str::from_utf8(value).ok());
+    let pid = std::process::id();
+    match request {
+        Some(id) => format!("[window-wgc] pid={pid} request={id} stage={stage} {value}"),
+        None => format!("[window-wgc] pid={pid} stage={stage} {value}"),
+    }
+}
 /// 会话期读 socket 的醒来周期。取 1 秒是为了心跳与"对端已死"都能在一个节拍内发现。
 const IDLE_TICK: Duration = Duration::from_secs(1);
 /// 写超时：对端不读（比如界面卡住）时，写线程不会永远挂着。
@@ -66,12 +100,73 @@ struct Shared {
     /// 现象是"补发逻辑写了但从来不生效"，而两边都不报错。
     last_status: Arc<Mutex<Option<Frame>>>,
     window_input: Mutex<InputState>,
+    output: Arc<SessionOutput>,
+}
+
+/// Task execution outlives a TCP connection and sends to the currently authenticated writer.
+#[derive(Default)]
+pub(crate) struct SessionOutput(Mutex<Option<Sender<Frame>>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputError {
+    Offline,
+    WriterExited,
+    StatePoisoned,
+}
+
+impl OutputError {
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            Self::Offline => 1,
+            Self::WriterExited => 2,
+            Self::StatePoisoned => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for OutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Offline => "当前没有已认证的主控连接",
+            Self::WriterExited => "会话写入线程已退出",
+            Self::StatePoisoned => "会话发送状态锁已损坏",
+        })
+    }
+}
+
+impl SessionOutput {
+    pub(crate) fn send(&self, frame: Frame) -> Result<(), OutputError> {
+        let slot = self.0.lock().map_err(|_| OutputError::StatePoisoned)?;
+        let sender = slot.as_ref().ok_or(OutputError::Offline)?;
+        sender.send(frame).map_err(|_| OutputError::WriterExited)
+    }
+
+    fn attach(&self, sender: &Sender<Frame>, status: &Mutex<Option<Frame>>) -> Result<(), String> {
+        let mut slot = self.0.lock().map_err(|_| "会话发送状态锁已损坏")?;
+        let previous = status.lock().map_err(|_| "读取重连状态缓存失败：锁已损坏")?.clone();
+        if let Some(frame) = previous { send_frame(sender, frame, "重发最近状态")?; }
+        *slot = Some(sender.clone());
+        Ok(())
+    }
+
+    fn detach(&self, log: &AgentLog) {
+        match self.0.lock() {
+            Ok(mut slot) => *slot = None,
+            Err(error) => {
+                let mut slot = error.into_inner();
+                *slot = None;
+                self.0.clear_poison();
+                drop(slot);
+                log.diagnostic("清理当前会话发送端时发现状态锁损坏。");
+            }
+        }
+    }
 }
 
 pub fn run(config: SessionConfig, log: AgentLog) -> ! {
     let log = Arc::new(log);
     let shared = Arc::new(Shared {
-        stats: StatsRecorder::new(&config.user),
+        stats: StatsRecorder::new(&config.user, Arc::clone(&log)),
         shot_dir: log.dir().join("screenshots"),
         log: Arc::clone(&log),
         last_command: Mutex::new((String::new(), String::new())),
@@ -79,6 +174,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         runner: Mutex::new(None),
         busy: AtomicBool::new(false),
         last_status: Arc::new(Mutex::new(None)),
+        output: Arc::new(SessionOutput::default()),
         window_input: Mutex::new(InputState::default()),
     });
     // Runs independently of the capture worker and keeps retrying cleanup across reconnects.
@@ -96,20 +192,19 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
     });
 
     let mut delay_ms = RECONNECT_MIN_MS;
-    let mut retry_logged = 0;
+    let mut attempt = 0u64;
     loop {
+        attempt = attempt.saturating_add(1);
         match once(&config, &shared) {
             Ok(reason) => {
                 shared.log.line(&format!("会话结束：{reason}"));
                 // 正常连上过就清零退避，不能让长跑之后每次断线都等 10 秒。
                 delay_ms = RECONNECT_MIN_MS;
-                retry_logged = 0;
+                attempt = 0;
             }
             Err(error) => {
-                if retry_logged < 5 {
-                    shared.log.line(&format!("连接主控失败：{error}；{} 秒后重试。", delay_ms / 1000));
-                    retry_logged += 1;
-                }
+                shared.log.diagnostic(&format!("连接主控失败：{error}；{} 秒后重试。pid={} attempt={attempt}",
+                    delay_ms / 1000, std::process::id()));
             }
         }
         thread::sleep(Duration::from_millis(delay_ms));
@@ -119,7 +214,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
 
 fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> {
     let key = std::fs::read_to_string(&config.key_path)
-        .map_err(|_| "未配置代理连接密码（agent.key 缺失或格式错误）".to_string())?
+        .map_err(|e| format!("无法读取 agent.key：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?
         .trim()
         .to_string();
     if key.is_empty() {
@@ -130,19 +225,19 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         .map_err(|e| format!("连接地址非法：{e}"))?;
     let stream = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT)
         .map_err(|e| format!("连接 {addr} 失败：{e}"))?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| format!("设置握手读取超时失败：{e}"))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| format!("设置会话写入超时失败：{e}"))?;
 
-    let writer_socket = stream.try_clone().map_err(|e| e.to_string())?;
-    let reader_socket = stream.try_clone().map_err(|e| e.to_string())?;
+    let writer_socket = stream.try_clone().map_err(|e| format!("复制会话写入套接字失败：{e}"))?;
+    let reader_socket = stream.try_clone().map_err(|e| format!("复制会话读取套接字失败：{e}"))?;
     let (tx, rx): (Sender<Frame>, Receiver<Frame>) = mpsc::channel();
-    let writer = thread::spawn({
+    let writer = thread::Builder::new().name("session-writer".into()).spawn({
         // 写线程的诊断必须落文件：Release 编成窗口子系统后 stderr 是无效句柄，
         // 原来那两处 eprintln! 会静默丢掉 —— 现象是"代理还在跑但一个帧都不发了"，
         // 而日志里没有任何解释。
         let log = Arc::clone(&shared.log);
         move || writer_loop(writer_socket, rx, log)
-    });
+    }).map_err(|e| format!("启动会话写线程失败：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?;
 
     let mut reader = LineReader::new(reader_socket);
     let challenge = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?
@@ -150,7 +245,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let nonce_raw = match challenge {
         Frame::Challenge { nonce, .. } => secret::base64_decode(&nonce)
             .ok_or("challenge.nonce 不是合法 base64")?,
-        other => return Err(format!("握手首帧不是 challenge：{:?}", other)),
+        _ => return Err("握手首帧不是 challenge".to_string()),
     };
 
     let agent_nonce = secret::random_bytes(16);
@@ -165,7 +260,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         .last_command
         .lock()
         .map(|pair| pair.clone())
-        .unwrap_or_default();
+        .map_err(|_| "读取最近任务标记失败：锁已损坏")?;
 
     // 协议顺序固定：challenge → auth → hello → hello_ok。
     tx.send(Frame::Hello {
@@ -173,7 +268,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         agent_version: config.version.to_string(),
         implementation: "rust".to_string(),
         user: config.user.clone(),
-        session_id: current_session_id(),
+        session_id: current_session_id(&shared.log),
         integrity: config.integrity.clone(),
         pid: std::process::id() as i32,
         last_command_id,
@@ -184,14 +279,14 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
     let heartbeat_seconds = match reply {
         Frame::HelloOk { heartbeat_seconds, .. } => heartbeat_seconds,
-        Frame::HelloReject { reason, .. } => return Err(format!("主控拒绝代理连接：{reason}")),
-        other => return Err(format!("握手回应不是 hello_ok：{other:?}")),
+        Frame::HelloReject { .. } => return Err("主控拒绝代理连接，请查看主控的握手日志。".to_string()),
+        _ => return Err("握手回应不是 hello_ok".to_string()),
     };
 
     // 会话期改成 1 秒醒一次：读超时只代表"暂时没数据"，不再等于断线。
     // 注意别把它清成 None —— 实测清掉之后读仍会在 5 秒时报 10060，
     // 于是空闲 5 秒就被当成掉线重连（日志里是"已连接 → 5 秒后失败"的死循环）。
-    stream.set_read_timeout(Some(IDLE_TICK)).ok();
+    stream.set_read_timeout(Some(IDLE_TICK)).map_err(|e| format!("设置会话读取超时失败：{e}"))?;
     shared.log.line(&format!(
         "已连接主控 {}:{}（rust {}，{}）。", config.host, config.port, config.version, config.integrity));
 
@@ -209,20 +304,19 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     //
     // 只补发缓存里已有的：进程刚起来还没跑过任务时不编一帧假的"空闲"出去，
     // 那会让主控分不清"没跑过"和"跑过且已结束"。
-    if let Some(frame) = shared.last_status.lock().ok().and_then(|slot| slot.clone()) {
-        let _ = tx.send(frame);
-    }
-
     let mcp_abort = Arc::new(AtomicBool::new(false));
     let (mcp_tx, mcp_rx) = mpsc::channel::<McpWork>();
     let mcp_closed = Arc::new(AtomicBool::new(false));
-    let mcp_worker = thread::spawn({
+    let mcp_worker = thread::Builder::new().name("session-desktop".into()).spawn({
         let tx_mcp = tx.clone();
         let abort_mcp = Arc::clone(&mcp_abort);
         let closed = Arc::clone(&mcp_closed);
         let owner = Arc::clone(shared);
         move || {
-            let mut windows = WindowFrames::default();
+            let capture_log = Arc::clone(&owner.log);
+            let mut windows = WindowFrames::with_capture_report(Arc::new(move |stage, code| {
+                capture_log.diagnostic(&window_wgc_record(stage, code));
+            }));
             let mut observed_epoch = None;
             // Sample the first three clock checks per scope, not every frame.
             let mut clock_samples = [0u8; 2];
@@ -237,9 +331,18 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 abort_mcp.store(false, Ordering::Release);
-                if closed.load(Ordering::Acquire) { break; }
+                if closed.load(Ordering::Acquire) {
+                    owner.log.trace("agent_mcp_request_retired", &call.id, 0, 0, 0);
+                    break;
+                }
+                let _capture_request = WindowWgcRequest::enter(&call.id);
                 let mut clock_sample = None;
                 windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
+                let request_started = Instant::now();
+                let window_operation = matches!(call.op.as_str(), "windows_list" | "window_v2_action"
+                    | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
+                let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
+                    | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm");
                 let reply = match call.op.as_str() {
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
                     "windows_list" | "window_v2_action" => {
@@ -269,9 +372,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         } else { desktop::reply_data(call.id, "window_activate_v1".into()) }
                     }
                     "window_activate" => {
+                        let mut reported = std::collections::BTreeSet::new();
                         let result = windows.activate(process_exe.as_deref(), queued, &owner.window_input,
                             || closed.load(Ordering::Acquire) || abort_mcp.load(Ordering::Acquire)
-                                || owner.busy.load(Ordering::SeqCst));
+                                || owner.busy.load(Ordering::SeqCst),
+                            |stage, code| {
+                                if reported.insert((stage, code)) {
+                                    crate::gpu_direct_capture::trace_desktop_probe(&owner.log, &call.id,
+                                        stage, code, request_started.elapsed().as_millis() as u64);
+                                }
+                            });
                         match result {
                             Ok(status) => desktop::reply_data(call.id, status.to_string()),
                             Err(error) => desktop::fail_reply(&call.id, error),
@@ -369,34 +479,51 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                 };
-                if tx_mcp.send(reply).is_err() {
+                if window_operation && matches!(&reply, Frame::McpReply { ok: false, .. }) {
+                    owner.log.trace("agent_window_request_rejected", reply.id(), 0, 0, request_started.elapsed().as_millis() as u64);
+                }
+                if gpu_operation && matches!(&reply, Frame::McpReply { ok: false, error, .. } if error != "未等到新的窗口 GPU 帧") {
+                    owner.log.trace("agent_gpu_request_rejected", reply.id(), 0, 0, request_started.elapsed().as_millis() as u64);
+                }
+                if let Err(error) = send_mcp_reply(&tx_mcp, reply, &owner.log, "发送桌面操作回执") {
+                    owner.log.diagnostic(&error);
                     break;
                 }
                 if let Some((scope, lead)) = clock_sample {
                     owner.log.line(&format!("WGC 源时间已复核：scope={scope}, lead_100ns={lead}"));
                 }
             }
+            for pending in mcp_rx.try_iter() {
+                owner.log.trace("agent_mcp_request_retired", &pending.call.id, 0, 0, 0);
+            }
         }
-    });
+    }).map_err(|e| format!("启动桌面操作线程失败：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?;
 
-    let result = read_loop(
-        &mut reader,
-        &tx,
-        &mcp_tx,
-        &mcp_abort,
-        shared,
-        config,
-        Duration::from_secs(seconds),
-    );
+    let result = shared.output.attach(&tx, &shared.last_status).and_then(|_| read_loop(
+        &mut reader, &tx, &mcp_tx, &mcp_abort, shared, config, Duration::from_secs(seconds),
+    ));
+    let reason = match result {
+        Ok(reason) => reason,
+        Err(reason) => {
+            shared.log.diagnostic(&format!("已认证会话中断：{reason}"));
+            "已认证会话中断，等待重连".to_string()
+        }
+    };
+    shared.output.detach(&shared.log);
     mcp_closed.store(true, Ordering::Release);
     mcp_abort.store(true, Ordering::Release);
     if let Err(error) = shared.window_input.lock().unwrap().disconnect() { shared.log.line(&error); }
-    crate::gpu_direct_capture::stop_publisher();
     drop(mcp_tx);
-    let _ = mcp_worker.join();
+    if let Err(error) = stream.shutdown(Shutdown::Both) {
+        if error.kind() != std::io::ErrorKind::NotConnected {
+            shared.log.diagnostic(&format!("关闭会话套接字失败：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+        }
+    }
+    crate::gpu_direct_capture::stop_publisher();
+    if mcp_worker.join().is_err() { shared.log.diagnostic("桌面操作线程 panic 后退出。"); }
     drop(tx);
-    let _ = writer.join();
-    result
+    if writer.join().is_err() { shared.log.diagnostic("会话写入线程 panic 后退出。"); }
+    Ok(reason)
 }
 
 /// 会话期的一行：要么读到一条完整行，要么这一拍没数据，要么对端关了。
@@ -416,36 +543,56 @@ enum LineRead {
 struct LineReader<R: Read> {
     inner: R,
     buffer: Vec<u8>,
+    scanned: usize,
 }
 
 impl<R: Read> LineReader<R> {
     fn new(inner: R) -> Self {
-        Self { inner, buffer: Vec::with_capacity(8192) }
+        Self { inner, buffer: Vec::with_capacity(8192), scanned: 0 }
     }
 
     fn next(&mut self) -> Result<LineRead, String> {
+        self.next_before(None)
+    }
+
+    fn next_before(&mut self, deadline: Option<Instant>) -> Result<LineRead, String> {
         loop {
-            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(format!("握手等待回应超时：buffered={}", self.buffer.len()));
+            }
+            if let Some(offset) = self.buffer[self.scanned..].iter().position(|byte| *byte == b'\n') {
+                let position = self.scanned + offset;
+                if position > proto::MAX_SHOT_LINE_BYTES + 1 {
+                    return Err(format!("会话帧超过缓冲上限：bytes={position}"));
+                }
                 let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
+                self.scanned = 0;
                 line.pop();
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
                 return String::from_utf8(line)
                     .map(LineRead::Line)
-                    .map_err(|_| "收到非 UTF-8 的会话帧".to_string());
+                    .map_err(|error| format!("会话帧 UTF-8 无效：bytes={} offset={}",
+                        error.as_bytes().len(), error.utf8_error().valid_up_to()));
             }
+            if self.buffer.len() > proto::MAX_SHOT_LINE_BYTES + 1 {
+                return Err(format!("未终止的会话帧超过缓冲上限：bytes={}", self.buffer.len()));
+            }
+            self.scanned = self.buffer.len();
 
             let mut chunk = [0u8; 8192];
             match self.inner.read(&mut chunk) {
-                Ok(0) => return Ok(LineRead::Closed),
+                Ok(0) if self.buffer.is_empty() => return Ok(LineRead::Closed),
+                Ok(0) => return Err(format!("会话连接关闭时仍有未完成的帧：bytes={}", self.buffer.len())),
                 Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
                 Err(error) => match error.kind() {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
                         return Ok(LineRead::Idle)
                     }
                     std::io::ErrorKind::Interrupted => continue,
-                    _ => return Err(error.to_string()),
+                    _ => return Err(format!("读取会话套接字失败：kind={:?} os={:?} buffered={}",
+                        error.kind(), error.raw_os_error(), self.buffer.len())),
                 },
             }
         }
@@ -456,14 +603,10 @@ impl<R: Read> LineReader<R> {
 fn read_frame_within<R: Read>(reader: &mut LineReader<R>, within: Duration) -> Result<Option<Frame>, String> {
     let deadline = Instant::now() + within;
     loop {
-        match reader.next()? {
+        match reader.next_before(Some(deadline))? {
             LineRead::Closed => return Ok(None),
             LineRead::Line(text) => return proto::parse_line(&text).map(Some),
-            LineRead::Idle => {
-                if Instant::now() >= deadline {
-                    return Err("握手等待回应超时".to_string());
-                }
-            }
+            LineRead::Idle => continue,
         }
     }
 }
@@ -479,13 +622,28 @@ fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>, log: Arc<AgentLog>) {
     while let Ok(frame) = rx.recv() {
         let line = match frame.to_line() {
             Ok(line) => line,
-            Err(error) => { log.line(&format!("帧序列化失败：{error}")); continue; }
+            Err(error) => {
+                if let Frame::Shot { id, stage, data, .. } = &frame {
+                    log.trace("agent_shot_frame_encode", id, shot::phase_code(stage), data.len() as i64, 0);
+                }
+                log.trace("agent_frame_encode_failed", frame.id(), 0, 0, 0);
+                log.diagnostic(&format!("帧序列化失败：{error}"));
+                continue;
+            }
         };
         if let Err(error) = socket.write_all(format!("{line}\n").as_bytes()) {
-            log.line(&format!("写会话帧失败，写线程退出：{error}"));
+            if let Frame::Shot { id, stage, .. } = &frame {
+                log.trace("agent_shot_socket_write", id, shot::phase_code(stage), error.raw_os_error().map_or(-1, i64::from), 0);
+            }
+            log.trace("agent_frame_write_failed", frame.id(), 0, error.raw_os_error().map_or(-1, i64::from), 0);
+            log.diagnostic(&format!("写会话帧失败，写线程退出：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
+            if let Err(shutdown) = socket.shutdown(Shutdown::Both) {
+                if shutdown.kind() != std::io::ErrorKind::NotConnected {
+                    log.diagnostic(&format!("写入失败后无法关闭会话套接字：os={:?}", shutdown.raw_os_error()));
+                }
+            }
             return;
         }
-        let _ = socket.flush();
     }
 }
 
@@ -495,6 +653,17 @@ struct McpWork {
     window_input: Option<WindowInput>,
     queued: Option<(u64, Instant)>,
     timing_start: Option<Instant>,
+}
+
+fn send_frame(tx: &Sender<Frame>, frame: Frame, stage: &str) -> Result<(), String> {
+    tx.send(frame).map_err(|_| format!("{stage}失败：会话写入线程已退出"))
+}
+
+fn send_mcp_reply(tx: &Sender<Frame>, reply: Frame, log: &AgentLog, stage: &str) -> Result<(), String> {
+    tx.send(reply).map_err(|err| {
+        log.trace("agent_mcp_reply_queue_failed", err.0.id(), 0, 0, 0);
+        format!("{stage}失败：会话写入线程已退出")
+    })
 }
 
 fn read_loop<R: std::io::Read>(
@@ -516,7 +685,7 @@ fn read_loop<R: std::io::Read>(
                 // 代理静默的话，主控会把在线通道判成掉线，用户点开跑直接被拒。
                 if last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
-                    let _ = tx.send(Frame::Ping { id: String::new(), t: epoch_seconds() });
+                    send_frame(tx, Frame::Ping { id: String::new(), t: epoch_seconds() }, "发送心跳")?;
                 }
                 continue;
             }
@@ -531,7 +700,7 @@ fn read_loop<R: std::io::Read>(
 
         match frame {
             Frame::Ping { t, .. } => {
-                let _ = tx.send(Frame::Pong { id: String::new(), t });
+                send_frame(tx, Frame::Pong { id: String::new(), t }, "回复心跳")?;
             }
             Frame::Command { id, tasks, shutdown_after_done, shutdown_delay_seconds,
                 enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
@@ -540,7 +709,10 @@ fn read_loop<R: std::io::Read>(
                 if input.blocks_legacy() {
                     if let Err(error) = input.stop() {
                         shared.log.line(&error);
-                        let _ = tx.send(Frame::Ack { id, ok: false });
+                        shared.log.trace("agent_command_window_release_failed", &id, 0, 0, 0);
+                        let reply = send_frame(tx, Frame::Ack { id: id.clone(), ok: false }, "发送窗口租约清理失败回执");
+                        shared.log.trace("agent_ack_queue", &id, 0, i64::from(reply.is_ok()), 0);
+                        reply?;
                         continue;
                     }
                 }
@@ -563,12 +735,22 @@ fn read_loop<R: std::io::Read>(
             Frame::SetPaused { id, paused } => {
                 if let Some(flag) = command_control(shared, &id) {
                     flag.set_paused(paused);
+                } else {
+                    shared.log.trace("agent_control_unavailable", &id, 0, 2, 0);
                 }
             }
             Frame::CaptureLogError { id, task_name, capture_id, tail_token } => {
-                let runner = shared.runner.lock().ok().and_then(|slot| slot.as_ref()?.upgrade());
+                let runner = match shared.runner.lock() {
+                    Ok(slot) => slot.as_ref().and_then(std::sync::Weak::upgrade),
+                    Err(_) => {
+                        shared.log.trace("agent_control_lock_failed", &id, 0, 3, 0);
+                        None
+                    }
+                };
                 if let Some(runner) = runner {
                     runner.request_log_error_shot(&id, tail_token, task_name, capture_id);
+                } else {
+                    shared.log.trace("agent_control_unavailable", &id, 0, 3, 0);
                 }
             }
             Frame::Pong { .. } => {}
@@ -579,36 +761,53 @@ fn read_loop<R: std::io::Read>(
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
                 let requires_window = matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
-                if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png")
-                    || process_exe.is_none() && requires_window
-                    || window_input.is_some() && normalized != "window_input" {
-                    let _ = tx.send(desktop::fail_reply(&id, "窗口参数与操作不匹配"));
+                let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
+                    else if process_exe.is_none() && requires_window { 2 }
+                    else if window_input.is_some() && normalized != "window_input" { 3 }
+                    else { 0 };
+                if invalid != 0 {
+                    shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
+                    send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
                 } else if matches!(normalized.as_str(), "abort" | "release_all" | "window_input_stop") {
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();
-                    if normalized != "window_input_stop" { desktop::release_all(); }
-                    let _ = tx.send(match released {
-                        Ok(()) => desktop::reply_data(id, String::new()),
-                        Err(error) => desktop::fail_reply(&id, error),
-                    });
+                    let mut reply = if normalized != "window_input_stop" {
+                        desktop::release_all(&id, &shared.log)
+                    } else {
+                        desktop::reply_data(id.clone(), String::new())
+                    };
+                    if let Err(error) = released {
+                        shared.log.trace("agent_mcp_window_release_failed", &id, 0, 0, 0);
+                        reply = desktop::fail_reply(&id, error);
+                    }
+                    send_mcp_reply(tx, reply, &shared.log, "回复窗口输入停止")?;
                 } else {
                     let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
-                    let _ = mcp_tx.send(McpWork { call: CallParams {
+                    mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,
                         delta, scancode, extended, hold_ms, button, key, text,
-                    }, process_exe, window_input, queued, timing_start: frame_timing.then(Instant::now) });
+                    }, process_exe, window_input, queued, timing_start: frame_timing.then(Instant::now) }).map_err(|err| {
+                        shared.log.trace("agent_mcp_request_queue_failed", &err.0.call.id, 0, 0, 0);
+                        "投递桌面操作失败：工作线程已退出"
+                    })?;
                 }
             }
-            Frame::Bye { reason, .. } => return Ok(format!("主控结束会话：{reason}")),
-            other => shared.log.line(&format!("忽略未预期的协议消息：{other:?}")),
+            Frame::Bye { .. } => return Ok("主控结束会话".to_string()),
+            _ => shared.log.diagnostic("忽略未预期的协议帧类型。"),
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn command_control(shared: &Shared, id: &str) -> Option<Arc<StopFlag>> {
-    let slot = shared.stop.lock().ok()?;
+    let slot = match shared.stop.lock() {
+        Ok(slot) => slot,
+        Err(_) => {
+            shared.log.trace("agent_control_lock_failed", id, 0, 1, 0);
+            return None;
+        }
+    };
     let (command_id, flag) = slot.as_ref()?;
     (command_id == id).then(|| Arc::clone(flag))
 }
@@ -633,8 +832,10 @@ fn start_command(
         shared.log.trace("agent_reject", &id, 0, 1, began.elapsed().as_millis() as u64);
         // 同一时刻只跑一轮：主控有开跑闸门，正常不会撞上。
         // 真撞上时宁可明确拒绝，也不能让两轮任务抢同一批进程。
-        shared.log.line(&format!("收到指令 {id}，但已有一轮任务在执行，拒绝。"));
-        let _ = tx.send(Frame::Ack { id, ok: false });
+        shared.log.line("收到任务指令，但已有一轮任务在执行，拒绝。");
+        if let Err(error) = send_frame(tx, Frame::Ack { id, ok: false }, "发送忙碌拒绝回执") {
+            shared.log.diagnostic(&error);
+        }
         return;
     }
 
@@ -642,16 +843,23 @@ fn start_command(
         Ok(specs) => specs,
         Err(error) => {
             shared.log.trace("agent_reject", &id, 0, 2, began.elapsed().as_millis() as u64);
-            shared.log.line(&format!("收到指令 {id}，任务表解析失败：{error}"));
+            shared.log.diagnostic(&error);
             shared.busy.store(false, Ordering::SeqCst);
-            let _ = tx.send(Frame::Ack { id, ok: false });
+            if let Err(error) = send_frame(tx, Frame::Ack { id, ok: false }, "发送任务表解析失败回执") {
+                shared.log.diagnostic(&error);
+            }
             return;
         }
     };
 
     let stop = StopFlag::new();
-    if let Ok(mut slot) = shared.stop.lock() {
-        *slot = Some((id.clone(), Arc::clone(&stop)));
+    let registered = match shared.stop.lock() {
+        Ok(mut slot) => { *slot = Some((id.clone(), Arc::clone(&stop))); true }
+        Err(_) => false,
+    };
+    if !registered {
+        reject_before_launch(shared, tx, id, 1);
+        return;
     }
 
     let runner = Runner::new(
@@ -667,24 +875,34 @@ fn start_command(
             pre_wait_done_for_order,
             include_stats_runs,
         },
-        tx.clone(),
+        Arc::clone(&shared.output),
         Arc::clone(&shared.log),
         Arc::clone(&stop),
         Arc::clone(&shared.stats),
         shared.shot_dir.clone(),
         Arc::clone(&shared.last_status),
     );
-    if let Ok(mut slot) = shared.runner.lock() { *slot = Some(Arc::downgrade(&runner)); }
+    let registered = match shared.runner.lock() {
+        Ok(mut slot) => { *slot = Some(Arc::downgrade(&runner)); true }
+        Err(_) => false,
+    };
+    if !registered {
+        reject_before_launch(shared, tx, id, 3);
+        return;
+    }
 
-    shared.log.line(&format!("收到指令 {id}，共 {} 个任务。", specs.len()));
-    let queued = tx.send(Frame::Ack { id: id.clone(), ok: true }).is_ok();
-    shared.log.trace("agent_ack_queue", &id, 0, i64::from(queued), began.elapsed().as_millis() as u64);
-
+    shared.log.line(&format!("收到任务指令，共 {} 个任务。", specs.len()));
+    let (launch, ready) = mpsc::channel();
     let shared_for_task = Arc::clone(shared);
-    let notify = tx.clone();
-
+    let task_id = id.clone();
     // 任务线程：与读线程彻底分开，任务卡住也不会挡住 stop。
-    std::thread::spawn(move || {
+    let worker = thread::Builder::new().name("session-runner".into()).spawn(move || {
+        let id = task_id;
+        if ready.recv().is_err() {
+            shared_for_task.log.trace("agent_runner_start_cancelled", &id, 0, 0, 0);
+            clear_command(&shared_for_task, &id);
+            return;
+        }
         let summary = runner.run(specs);
 
         let phase = match (summary.stopped, summary.had_error) {
@@ -692,51 +910,216 @@ fn start_command(
             (false, true) => "done",
             _ => "done",
         };
-        if let Ok(mut pair) = shared_for_task.last_command.lock() {
-            *pair = (id.clone(), phase.to_string());
+        match shared_for_task.last_command.lock() {
+            Ok(mut pair) => *pair = (id.clone(), phase.to_string()),
+            Err(_) => shared_for_task.log.trace("agent_command_cleanup_failed", &id, 0, 4, 0),
         }
 
         let outcome = if summary.stopped { 2 } else if summary.had_error { 1 } else { 0 };
         shared_for_task.log.trace("agent_finished", &id, 0, outcome, began.elapsed().as_millis() as u64);
-        finish_session(&shared_for_task, &notify, &summary);
-        if let Ok(mut slot) = shared_for_task.stop.lock() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = shared_for_task.runner.lock() { *slot = None; }
-        shared_for_task.busy.store(false, Ordering::SeqCst);
+        finish_session(&shared_for_task, &summary, &id);
+        clear_command(&shared_for_task, &id);
     });
+    if let Err(error) = worker {
+        shared.log.trace("agent_runner_start_failed", &id, 0, error.raw_os_error().map_or(-1, i64::from), 0);
+        clear_command(shared, &id);
+        if let Err(error) = send_frame(tx, Frame::Ack { id, ok: false }, "发送执行线程启动失败回执") {
+            shared.log.diagnostic(&error);
+        }
+        return;
+    }
+    let queued = tx.send(Frame::Ack { id: id.clone(), ok: true }).is_ok();
+    shared.log.trace("agent_ack_queue", &id, 0, i64::from(queued), began.elapsed().as_millis() as u64);
+    if launch.send(()).is_err() {
+        shared.log.trace("agent_runner_start_cancelled", &id, 0, 0, 0);
+        clear_command(shared, &id);
+    }
+}
+
+fn reject_before_launch(shared: &Shared, tx: &Sender<Frame>, id: String, lock: i64) {
+    shared.log.trace("agent_control_lock_failed", &id, 0, lock, 0);
+    clear_command(shared, &id);
+    if let Err(error) = send_frame(tx, Frame::Ack { id, ok: false }, "发送任务控制初始化失败回执") {
+        shared.log.diagnostic(&error);
+    }
+}
+
+fn clear_command(shared: &Shared, id: &str) {
+    match shared.stop.lock() {
+        Ok(mut slot) => *slot = None,
+        Err(_) => shared.log.trace("agent_command_cleanup_failed", id, 0, 1, 0),
+    }
+    match shared.runner.lock() {
+        Ok(mut slot) => *slot = None,
+        Err(_) => shared.log.trace("agent_command_cleanup_failed", id, 0, 3, 0),
+    }
+    shared.busy.store(false, Ordering::SeqCst);
 }
 
 /// 队列收束后才做会话处置：收尾任务只是登记动作，注销/断开在这里落地。
 ///
 /// 顺序不能换：先把终态与 `bye` 排进写队列，再动会话 ——
 /// 注销会立刻结束本进程，晚一步主控看到的就是"代理凭空消失"。
-fn finish_session(shared: &Arc<Shared>, tx: &Sender<Frame>, summary: &crate::runner::RunSummary) {
-    match summary.session_finish {
+fn finish_session(shared: &Arc<Shared>, summary: &crate::runner::RunSummary, command: &str) {
+    let (operation, outcome) = match summary.session_finish {
         task::finish_mode::DISCONNECT => {
-            match wts::disconnect() {
-                Ok(message) => shared.log.line(&format!("会话收尾：{message}。")),
-                Err(message) => shared.log.line(&format!("会话收尾：{message}。")),
-            }
+            shared.log.trace("agent_wts_request", command, 0, 1, 0);
+            (1, wts::disconnect())
         }
         task::finish_mode::LOGOFF => {
-            let _ = tx.send(Frame::Bye {
+            if let Err(error) = shared.output.send(Frame::Bye {
                 id: String::new(),
                 reason: "收尾任务要求注销本会话".to_string(),
-            });
+            }) {
+                shared.log.trace("agent_wts_bye_failed", command, 0, error.code(), 0);
+                shared.log.diagnostic(&error.to_string());
+            }
             // 让写线程把 bye 真正送出去再注销（否则 RST 会把最后一帧吃掉）。
             wts::drain_before_logoff();
             shared.log.line("[收尾] 正在注销本会话，代理进程随会话结束。");
-            match wts::logoff() {
-                Ok(message) => shared.log.line(&format!("会话收尾：{message}。")),
-                Err(message) => shared.log.line(&format!("会话收尾：{message}。")),
-            }
+            shared.log.trace("agent_wts_request", command, 0, 2, 0);
+            (2, wts::logoff())
         }
-        _ => shared.log.line("会话收尾：保持连接，方便随时切回来查看结果。"),
+        _ => {
+            shared.log.line("会话收尾：保持连接，方便随时切回来查看结果。");
+            return;
+        }
+    };
+    match outcome {
+        Ok(session) => {
+            shared.log.trace("agent_wts_accepted", command, session as i32, operation, 0);
+            shared.log.line(&format!("会话收尾：Windows 已接受{}会话 {session} 的请求。",
+                if operation == 1 { "断开" } else { "注销" }));
+        }
+        Err(error) => {
+            let (stage, session) = match (error.api, error.session) {
+                ("ProcessIdToSessionId", _) => ("agent_wts_session_failed", 0),
+                (_, session) if operation == 1 => ("agent_wts_disconnect_err", session.unwrap_or_default()),
+                (_, session) => ("agent_wts_logoff_failed", session.unwrap_or_default()),
+            };
+            shared.log.trace(stage, command, session as i32, error.win32.map_or(-1, i64::from), 0);
+            shared.log.diagnostic(&format!("会话收尾失败：api={} session={:?} win32={:?}",
+                error.api, error.session, error.win32));
+        }
     }
 }
 
-fn current_session_id() -> i32 {
+fn current_session_id(log: &AgentLog) -> i32 {
     // -1 = 未知（协议里 `sessionId` 用它表示"读不到"）。
-    wts::current_session_id().map(|id| id as i32).unwrap_or(-1)
+    match wts::query_process_session_id(wts::current_process_id()) {
+        Ok(id) => id as i32,
+        Err(code) => {
+            log.diagnostic(&format!("代理握手会话查询失败：ProcessIdToSessionId win32={code}"));
+            -1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_capture_reports_only_the_request_on_its_own_thread() {
+        use crate::wgc_capture::WgcNativeCode::Win32;
+        let render = || window_wgc_record("readback_map_texture", Win32(5));
+        assert!(!render().contains("request="));
+        {
+            let _request = WindowWgcRequest::enter("01a26ffa132c");
+            assert!(render().contains(" request=01a26ffa132c stage="));
+            assert!(!std::thread::spawn(render).join().unwrap().contains("request="));
+            {
+                let _invalid = WindowWgcRequest::enter("private-text");
+                assert!(!render().contains("request="));
+            }
+            assert!(render().contains(" request=01a26ffa132c stage="));
+        }
+        assert!(!render().contains("request="));
+    }
+
+    #[test]
+    fn mcp_reply_to_retired_writer_logs_the_request_without_the_reply_body() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-mcp-reply-{id}.log"));
+        let log = AgentLog::for_test(path.clone());
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let reply = desktop::fail_reply(&id, "synthetic-private-reply-content");
+        assert!(send_mcp_reply(&sender, reply, &log, "fixture").is_err());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(contents.contains(&format!("[diag-v1] agent_mcp_reply_queue_failed {id} 0 0 0 ")));
+        assert!(!contents.contains("synthetic-private-reply-content"));
+    }
+
+    #[test]
+    fn reconnect_replays_before_new_task_output_and_releases_the_old_writer() {
+        let output = Arc::new(SessionOutput::default());
+        let running_task = Arc::clone(&output);
+        let status = Mutex::new(None);
+        let (old_tx, old_rx) = mpsc::channel();
+        output.attach(&old_tx, &status).unwrap();
+        drop(old_tx);
+        running_task.send(Frame::Ping { id: String::new(), t: 1 }).unwrap();
+        assert!(matches!(old_rx.recv(), Ok(Frame::Ping { t: 1, .. })));
+
+        let path = std::env::temp_dir().join(format!("yomori-session-test-{}.log", std::process::id()));
+        let log = AgentLog::for_test(path);
+        output.detach(&log);
+        assert_eq!(old_rx.try_recv().unwrap_err(), mpsc::TryRecvError::Disconnected);
+        assert_eq!(running_task.send(Frame::Ping { id: String::new(), t: 2 }), Err(OutputError::Offline));
+
+        *status.lock().unwrap() = Some(Frame::Ping { id: String::new(), t: 3 });
+        let (new_tx, new_rx) = mpsc::channel();
+        output.attach(&new_tx, &status).unwrap();
+        running_task.send(Frame::Ping { id: String::new(), t: 4 }).unwrap();
+        assert!(matches!(new_rx.try_recv(), Ok(Frame::Ping { t: 3, .. })));
+        assert!(matches!(new_rx.try_recv(), Ok(Frame::Ping { t: 4, .. })));
+        drop(new_rx);
+        assert_eq!(running_task.send(Frame::Ping { id: String::new(), t: 5 }), Err(OutputError::WriterExited));
+    }
+
+    #[test]
+    fn output_lock_poisoning_is_distinct_from_connection_loss() {
+        let output = SessionOutput::default();
+        let result = std::panic::catch_unwind(|| {
+            let _locked = output.0.lock().unwrap();
+            panic!("simulate a sender failing while holding the lock");
+        });
+        assert!(result.is_err());
+        let error = output.send(Frame::Ping { id: String::new(), t: 0 }).unwrap_err();
+        assert_eq!(error, OutputError::StatePoisoned);
+        assert_eq!(error.code(), 3);
+
+        let path = std::env::temp_dir().join(format!("yomori-output-recovery-{}.log", std::process::id()));
+        output.detach(&AgentLog::for_test(path.clone()));
+        assert_eq!(output.send(Frame::Ping { id: String::new(), t: 1 }), Err(OutputError::Offline));
+        let (tx, rx) = mpsc::channel();
+        output.attach(&tx, &Mutex::new(None)).unwrap();
+        output.send(Frame::Ping { id: String::new(), t: 2 }).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Frame::Ping { t: 2, .. })));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn line_reader_preserves_frames_and_reports_truncated_eof() {
+        let mut reader = LineReader::new(&b"first\r\nsecond\nunfinished"[..]);
+        assert!(matches!(reader.next(), Ok(LineRead::Line(line)) if line == "first"));
+        assert!(matches!(reader.next(), Ok(LineRead::Line(line)) if line == "second"));
+        assert!(matches!(reader.next(), Err(error) if error.contains("bytes=10") && !error.contains("unfinished")));
+    }
+
+    #[test]
+    fn line_reader_bounds_unterminated_frames_and_respects_handshake_deadline() {
+        let mut reader = LineReader::new(std::io::repeat(b'x'));
+        assert!(matches!(reader.next(), Err(error) if error.contains("缓冲上限")));
+        let mut reader = LineReader::new(&b"late\n"[..]);
+        assert!(matches!(reader.next_before(Some(Instant::now())), Err(error) if error.contains("超时")));
+    }
+
+    #[test]
+    fn json_parse_failure_does_not_include_protocol_payload() {
+        let error = proto::parse_line(r#"{"type":"synthetic_private_message","id":""}"#).unwrap_err();
+        assert!(error.contains("column=") && !error.contains("synthetic_private_message"));
+    }
 }

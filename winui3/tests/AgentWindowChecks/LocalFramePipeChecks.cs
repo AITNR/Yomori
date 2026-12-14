@@ -9,20 +9,38 @@ internal static class LocalFramePipeChecks
         var pid = Environment.ProcessId;
         long started = LocalFramePipe.VerifyPeer(pid);
         var source = new Buffer.Source("channel", "generation", 1, "binding", 1, 320, 180);
-        foreach (var mode in new[] { "ok", "peer", "stamp", "key", "replay", "invalid", "cancel", "disconnect" })
+        var journal = Directory.CreateTempSubdirectory("yomori-frame-pipe-check-").FullName;
+        FailureLog.Configure(journal, journal);
+        try
+        {
+            await CheckModesAsync(pid, started, source, journal);
+        }
+        finally
+        {
+            FailureLog.Configure(null);
+            Directory.Delete(journal, recursive: true);
+        }
+        Console.WriteLine("Local read-only frame pipe checks passed.");
+    }
+
+    private static async Task CheckModesAsync(int pid, long started, Buffer.Source source, string journal)
+    {
+        foreach (var mode in new[] { "ok", "peer", "stamp", "key", "replay", "invalid", "cancel", "disconnect", "timeout" })
         {
             int released = 0, returned = 0, seq = 0;
             using var limit = new CancellationTokenSource(6000);
             var pump = ReadOnlyFrameChecks.Single(source, TimeProvider.System, limit.Token, () => source,
                 async ct => { await Task.Delay(3, ct); return new(source, ++seq, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); },
                 (_, _) => { }, _ => returned++, () => released++);
-            var pipe = new LocalFramePipe(mode == "peer" ? pid + 1 : pid, mode == "stamp" ? started - 1 : started, pump, limit.Token);
+            var expectedPid = mode == "peer" ? pid + 1 : pid;
+            var pipe = new LocalFramePipe(expectedPid, mode == "stamp" ? started - 1 : started,
+                pump, limit.Token, handshakeTimeoutMs: mode == "timeout" ? 80 : 5000);
             var proof = Convert.FromHexString(pipe.Secret);
             string Slot() => @"Local\YomoriRead_" + Guid.NewGuid().ToString("N");
             var run = pipe.RunAsync(Slot(), Slot());
             using var client = new NamedPipeClientStream(".", pipe.Name, PipeDirection.InOut, PipeOptions.Asynchronous);
             if (mode == "cancel") pipe.Stop();
-            else
+            else if (mode != "timeout")
             {
                 await client.ConnectAsync(2000, limit.Token);
                 if (mode is not ("peer" or "stamp"))
@@ -60,7 +78,29 @@ internal static class LocalFramePipeChecks
             if (released != 1 || pipe.Connected || returned != (mode == "ok" ? 2 : mode == "replay" ? 1 : 0) ||
                 pipe.Returned != returned || (mode is "peer" or "stamp" or "key" && (pipe.Result != "peer" || seq != 0)) ||
                 (mode is "invalid" or "replay" && pipe.Result != "protocol")) throw new Exception($"Pipe {mode}: {pipe.Result}");
+            var expected = mode switch
+            {
+                "peer" => "verify-peer-pid-peer",
+                "stamp" => "verify-peer-identity-peer",
+                "key" => "verify-proof-peer",
+                "replay" => "validate-return-receipt-protocol",
+                "invalid" => "validate-command-protocol",
+                "cancel" => "wait-for-peer-stopped",
+                "disconnect" => "read-command-disconnected",
+                "timeout" => "wait-for-peer-timeout",
+                _ => null,
+            };
+            if (expected == null) continue;
+            var rows = Directory.EnumerateFiles(Path.Combine(journal, "failures"), "failures-*.log")
+                .SelectMany(File.ReadAllLines).ToArray();
+            var level = mode == "cancel" ? "info" : "warning";
+            if (!rows.Any(row => row.Contains($"[failure-v1] frame-pipe.{expected} ", StringComparison.Ordinal) &&
+                row.Contains($" {pipe.DiagnosticId} {expectedPid} {level}", StringComparison.Ordinal)))
+                throw new Exception($"Missing frame-pipe diagnostic for {mode}");
+            if (rows.Any(row => row.Contains(pipe.Name, StringComparison.Ordinal) ||
+                row.Contains(Convert.ToHexString(proof), StringComparison.Ordinal)))
+                throw new Exception("Frame-pipe diagnostics exposed handshake data");
+            if (mode == "timeout" && pipe.Result != "timeout") throw new Exception("Handshake deadline was reported as normal close");
         }
-        Console.WriteLine("Local read-only frame pipe checks passed.");
     }
 }

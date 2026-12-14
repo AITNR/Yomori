@@ -22,6 +22,8 @@ var tests = new (string Name, Action Run)[]
     ("release notes parse tables, formatting and links", TestReleaseNotesMarkdown),
     ("download progress starts indeterminate, shows a percentage, and clears", TestDownloadProgress),
     ("corrupt file remains tolerant and next flush repairs it", TestCorruptFileTolerance),
+    ("history write failures coalesce and recovery preserves current notifications", TestHistoryWriteFailure),
+    ("binding and notification observer faults preserve mutations and are correlated", TestNotificationObserverFaults),
     ("process exit flushes a still-pending snapshot", TestProcessExitFlush),
 };
 
@@ -212,6 +214,105 @@ static void TestCorruptFileTolerance()
         TimeSpan.FromSeconds(2),
         "next explicit flush replaces corrupt content");
     center.ResetOnStartup();
+}
+
+static void TestHistoryWriteFailure()
+{
+    using var temp = new TempDirectory();
+    var logRoot = Path.Combine(temp.Path, "logs");
+    var target = Path.Combine(temp.Path, "synthetic-private-notification-path");
+    var center = new NotificationCenter(target, TimeSpan.FromMinutes(1));
+    Directory.CreateDirectory(target);
+    FailureLog.Configure(logRoot, Path.Combine(temp.Path, "emergency"));
+    try
+    {
+        var notification = center.Add("synthetic-private-title", "synthetic-private-body", AppNotificationKinds.Info);
+        center.Flush();
+        center.Flush();
+        Equal(1, center.Items.Count, "a write failure preserves the live notification");
+
+        Directory.Delete(target);
+        center.Flush();
+        Assert(TryLoad(target, out var items) && items.Count == 1, "flush after recovery writes the current snapshot");
+
+        var lines = Directory.GetFiles(Path.Combine(logRoot, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        var first = lines.Single(line => line.Contains("[failure-v1] notification-center.history.publish-json ", StringComparison.Ordinal));
+        var recovered = lines.Single(line => line.Contains("[failure-v1] notification-center.history.publish-json-recovered ", StringComparison.Ordinal));
+        Equal(notification.Id, first.Split(' ')[6], "the initial failure retains the initiating notification ID");
+        Equal(notification.Id, recovered.Split(' ')[6], "failure and recovery share the notification ID");
+        Assert(recovered.Contains(" count=2", StringComparison.Ordinal), "recovery counts both failed attempts");
+        Assert(!lines.Any(line => line.Contains("synthetic-private-", StringComparison.Ordinal)), "diagnostics omit notification content and file names");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var replacement = center.Add("replacement", "current message", AppNotificationKinds.Info);
+            var previous = File.ReadAllText(target);
+            using (File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                center.Flush();
+                Equal(previous, File.ReadAllText(target), "an occupied target retains the previous complete snapshot");
+                Assert(!Directory.EnumerateFiles(temp.Path, "*.tmp").Any(), "an unsuccessful publish cleans its temporary file");
+            }
+            center.Flush();
+            Assert(TryLoad(target, out var current) && current.Count == 2 && current[0].Id == replacement.Id,
+                "the newest snapshot is published after the lock is released");
+        }
+    }
+    finally
+    {
+        center.ResetOnStartup();
+        FailureLog.Configure(null);
+    }
+}
+
+static void TestNotificationObserverFaults()
+{
+    const string sensitive = "synthetic-private-notification-observer";
+    using var temp = new TempDirectory();
+    var logs = Path.Combine(temp.Path, "logs");
+    var target = Path.Combine(temp.Path, "notifications.json");
+    var center = new NotificationCenter(target, TimeSpan.FromMinutes(1));
+    FailureLog.Configure(logs, Path.Combine(temp.Path, "emergency"));
+    try
+    {
+        var added = 0;
+        var changed = 0;
+        center.Items.CollectionChanged += (_, _) => throw new IOException(sensitive);
+        center.Added += (_, _) => throw new InvalidOperationException(sensitive);
+        center.Added += (_, _) => added++;
+        center.Changed += (_, _) => throw new InvalidOperationException(sensitive);
+        center.Changed += (_, _) => changed++;
+
+        var first = center.Add("initial", "body", AppNotificationKinds.Info);
+        var details = new UpdateNotificationDetails("1.0", "1.1", "test", null, "before", "", "");
+        var update = center.UpsertUpdate("before", details);
+        first.PropertyChanged += (_, _) => throw new IOException(sensitive);
+        update.PropertyChanged += (_, _) => throw new IOException(sensitive);
+        center.MarkAllRead();
+        Equal(0, center.UnreadCount, "a failed binding subscriber does not prevent marking other items as read");
+
+        var refreshed = center.UpsertUpdate("after", details with { Notes = "after" });
+        Assert(ReferenceEquals(update, refreshed) && refreshed.Body == "after" && refreshed.Update?.Notes == "after",
+            "an update binding failure preserves both parts of the refreshed notification");
+        Equal(2, added, "a failing Added observer does not prevent later observers from running");
+        Equal(4, changed, "Changed reaches every surviving observer after each completed mutation");
+
+        center.Flush();
+        Assert(TryLoad(target, out var rows) && rows.Count == 2 && rows.All(row => row.IsRead) && rows[0].Body == "after",
+            "mutations are persisted even when collection, property and application observers throw");
+        var journal = Directory.EnumerateFiles(Path.Combine(logs, "failures"), "*.log").SelectMany(File.ReadLines).ToArray();
+        foreach (var stage in new[] { "insert-item", "added-observer", "changed-observer", "apply-read-state" })
+            Assert(journal.Any(line => line.Contains($" notification-center.{stage} ") && line.Contains($" {first.Id} ")),
+                $"{stage} retains the affected notification ID");
+        Assert(journal.Any(line => line.Contains(" notification-center.update-details ") && line.Contains($" {update.Id} ")),
+            "an update binding fault identifies the updated notification");
+        Assert(journal.All(line => !line.Contains(sensitive) && !line.Contains(target)), "fault diagnostics omit callback text and paths");
+    }
+    finally
+    {
+        center.ResetOnStartup();
+        FailureLog.Configure(null);
+    }
 }
 
 static void TestDownloadProgress()

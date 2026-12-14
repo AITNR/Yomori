@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -136,6 +137,7 @@ public sealed class ScriptRunner
     private static int _logErrorShotBusy;
     private static long? _lastLogErrorShotAt;
     private readonly FileLogger _logger;
+    private readonly string _correlation;
     private readonly RuntimeStatsManager _stats;
 
     /// <summary>
@@ -224,7 +226,7 @@ public sealed class ScriptRunner
         bool enableTimeoutScreenshot,
         int preWaitDoneForOrder = 0,
         bool runsInRemoteSession = false,
-        bool enableLogErrorScreenshot = false, bool captureModelErrors = false)
+        bool enableLogErrorScreenshot = false, bool captureModelErrors = false, string? correlation = null)
     {
         _tasks = new List<TaskConfig>(tasks);
         _shutdownAfterDone = shutdownAfterDone;
@@ -233,6 +235,7 @@ public sealed class ScriptRunner
         _enableLogErrorScreenshot = enableLogErrorScreenshot;
         _captureModelErrors = enableLogErrorScreenshot && captureModelErrors;
         _logger = logger;
+        _correlation = correlation ?? Guid.NewGuid().ToString("N")[..12];
         _stats = stats;
         _preWaitDoneForOrder = preWaitDoneForOrder;
         _runsInRemoteSession = runsInRemoteSession;
@@ -334,17 +337,28 @@ public sealed class ScriptRunner
         lock (_sync) { _externalLogTails.Remove(task, out state); }
         if (state is null) { return; }
         state.ScreenshotProcess = null;
-        state.Stop.Cancel();
         try
         {
-            state.Worker?.GetAwaiter().GetResult();
-            state.ScreenshotWorker?.GetAwaiter().GetResult();
+            try { state.Stop.Cancel(); }
+            catch (Exception error) { FailureLog.Write("script-runner.cancel-log-tail", error, _correlation); }
+            WaitForLogWorker(state.Worker, "script-runner.join-log-tail");
+            WaitForLogWorker(state.ScreenshotWorker, "script-runner.join-log-screenshot");
         }
-        catch (Exception ex)
+        finally
         {
-            EmitExternalLogDiagnostic(task, $"日志采集收尾失败：{ex.Message}");
+            try { state.Stop.Dispose(); }
+            catch (Exception error) { FailureLog.Write("script-runner.dispose-log-tail", error, _correlation); }
         }
-        finally { state.Stop.Dispose(); }
+
+        void WaitForLogWorker(Task? worker, string operation)
+        {
+            try { worker?.GetAwaiter().GetResult(); }
+            catch (Exception error)
+            {
+                FailureLog.Write(operation, error, _correlation);
+                EmitExternalLogDiagnostic(task, $"日志采集收尾失败：{error.GetType().Name}（0x{error.HResult:X8}）。");
+            }
+        }
     }
 
     private async Task ExternalLogTailLoopAsync(ExternalLogTailState state)
@@ -459,6 +473,7 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("task-screenshot.error-worker", ex, captureId);
                 Log($"日志报错截图失败：{ex.Message}");
             }
             finally { Volatile.Write(ref _logErrorShotBusy, 0); }
@@ -612,18 +627,12 @@ public sealed class ScriptRunner
 
     private void RunCore()
     {
-        _logAdaptations = LaunchPresetStore.Library;
         var stopped = false;
-
-        // 候选进程按"本轮"重算：上一轮的候选留到新一轮开始前都还能被界面读到
-        // （用户可能跑完才想起来去点「从上次运行填入」），但不能跨轮混。
-        lock (_sync)
-        {
-            _candidateProcesses.Clear();
-        }
 
         try
         {
+            _logAdaptations = LaunchPresetStore.Library;
+            lock (_sync) _candidateProcesses.Clear();
             RaiseStatus("运行中");
 
             var enabledTasks = new List<TaskConfig>();
@@ -766,6 +775,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.execute", ex, _correlation);
             RaiseStatus("异常");
             Log($"执行器发生异常：{ex.Message}");
             MarkTaskError($"执行器发生异常：{ex.Message}");
@@ -776,8 +786,10 @@ public sealed class ScriptRunner
         }
         finally
         {
-            StopAllExternalLogTails();
-            QueueAllTrackedProcessesForDisposeIfFinished(markRunFinished: true);
+            try { StopAllExternalLogTails(); }
+            catch (Exception error) { FailureLog.Write("script-runner.stop-all-log-tails", error, _correlation); }
+            try { QueueAllTrackedProcessesForDisposeIfFinished(markRunFinished: true); }
+            catch (Exception error) { FailureLog.Write("script-runner.dispose-remaining-processes", error, _correlation); }
         }
     }
 
@@ -789,10 +801,11 @@ public sealed class ScriptRunner
         // 「本次运行新出现了哪些进程」的基准：必须在真正起进程**之前**拍。
         // 放在 wrapper 里而不是 Core 里，是因为 Core 有多条 return 路径（正常完成 /
         // 停止 / 超时 / 失败），只有 finally 能一次盖全。
-        var beforePids = CapturePidSnapshot();
         var closeGames = task.UsesScriptExitCleanup;
+        var cleanupId = closeGames ? Guid.NewGuid().ToString("N")[..12] : null;
+        var beforePids = CapturePidSnapshot(cleanupId, out var baselineComplete);
         using var gameTracker = closeGames && KeywordHelper.Normalize(task.GameProcess).Count == 0
-            ? new ScriptGameTracker(beforePids, task.ProcessKeywords) : null;
+            ? new ScriptGameTracker(beforePids, baselineComplete, task.ProcessKeywords, cleanupId!) : null;
         Task? subtasks = null;
         var scriptExited = false;
         using var subtaskStop = CancellationTokenSource.CreateLinkedTokenSource(_stopCancellation.Token);
@@ -827,7 +840,7 @@ public sealed class ScriptRunner
         }
         if (scriptExited && closeGames && !_stopRequested)
         {
-            CloseGamesAfterScriptExit(task, gameTracker);
+            CloseGamesAfterScriptExit(task, gameTracker, cleanupId!);
         }
         return _stopRequested ? RunOutcome.StopRequested : outcome;
     }
@@ -838,6 +851,8 @@ public sealed class ScriptRunner
         foreach (var step in System.Linq.Enumerable.OrderBy(task.Subtasks.FindAll(s => s?.Enabled == true), s => s.DelaySeconds))
         {
             var name = $"{task.DisplayName} / {(string.IsNullOrWhiteSpace(step.Name) ? "子任务" : step.Name)}";
+            var replayId = step.Kind == SubtaskConfig.GuiClickKind ? Guid.NewGuid().ToString("N")[..12] : null;
+            if (replayId is not null) name += $"（回放 {replayId}）";
             try
             {
                 var remaining = TimeSpan.FromSeconds(step.DelaySeconds) - clock.Elapsed;
@@ -845,7 +860,7 @@ public sealed class ScriptRunner
                 while (_pauseRequested) await Task.Delay(100, cancellation).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
                 Log($"[子任务] {name} 开始（父任务已运行 {clock.Elapsed.TotalSeconds:F1} 秒）。");
-                using var process = StartSubtask(step);
+                using var process = StartSubtask(step, replayId, out var replayErrors);
                 try
                 {
                     var timer = Stopwatch.StartNew();
@@ -854,6 +869,10 @@ public sealed class ScriptRunner
                         cancellation.ThrowIfCancellationRequested();
                         if (process.Poll() is int code)
                         {
+                            if (replayId is not null)
+                                FailureLog.Write("gui-replay.exited", correlation: replayId, code: code,
+                                    level: code == 0 ? FailureLog.Level.Info : FailureLog.Level.Error);
+                            else if (code != 0) FailureLog.Write("script-runner.subtask-exit", code: code);
                             Log(code == 0 ? $"[子任务] {name} 已完成。" : $"[子任务] {name} 失败，退出码 {code}。");
                             break;
                         }
@@ -866,6 +885,10 @@ public sealed class ScriptRunner
                     process.Terminate();
                     throw;
                 }
+                finally
+                {
+                    if (replayErrors is not null) await replayErrors.FinishAsync().ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -874,13 +897,15 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("script-runner.subtask", ex, replayId);
                 Log($"[子任务] {name} 失败：{ex.Message}");
             }
         }
     }
 
-    private static IMonitoredProcess StartSubtask(SubtaskConfig step)
+    private static IMonitoredProcess StartSubtask(SubtaskConfig step, string? replayId, out GuiReplayErrorCapture? replayErrors)
     {
+        replayErrors = null;
         if (step.Kind == SubtaskConfig.ScriptKind)
         {
             var path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(step.ScriptPath));
@@ -888,7 +913,7 @@ public sealed class ScriptRunner
             var (file, args) = CommandLine.BuildTaskCommand(path, !string.IsNullOrWhiteSpace(step.Args), step.Args);
             return ProcessLauncher.Start(file, args, Path.GetDirectoryName(path)!);
         }
-        if (step.Kind != SubtaskConfig.GuiClickKind || step.Locator is not ("annotated" or "template" or "uia"))
+        if (replayId is null || step.Locator is not ("annotated" or "template" or "uia"))
             throw new InvalidOperationException("不支持的子任务类型或定位方式。");
 
         var tools = Path.Combine(AppPaths.BaseDir, "gui");
@@ -898,16 +923,30 @@ public sealed class ScriptRunner
         if (!File.Exists(profile)) throw new FileNotFoundException("找不到 GUI 定位配置。", profile);
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
         {
-            WorkingDirectory = tools, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = tools, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
         };
+        info.Environment["YOMORI_GUI_REPLAY_ID"] = replayId;
         // ⚠️ 必须带 -ExecutionPolicy Bypass：本机 LocalMachine 策略是 Restricted
         // （Windows 客户端默认值），只有当前账户在 HKCU 里被改成 RemoteSigned 才跑得动。
         // 通道里的目标账户多半没有这条 HKCU 覆盖 → 脚本被策略拒掉、子任务直接「退出码 1」，
         // 而且**一行日志都不会有**（脚本根本没执行）。2026-12-02 现场：
         // 本地 AITNR 能点、通道 zdh 点了两次都是退出码 1，1 秒内结束。
-        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Mode", step.Locator, "-InputFile", profile })
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", script, "-Mode", step.Locator, "-InputFile", profile })
             info.ArgumentList.Add(argument);
-        return new ManagedProcessAdapter(Process.Start(info) ?? throw new InvalidOperationException("回放进程启动失败。"));
+        var child = Process.Start(info) ?? throw new InvalidOperationException("回放进程启动失败。");
+        var owner = new ManagedProcessAdapter(child);
+        try
+        {
+            replayErrors = new GuiReplayErrorCapture(child, replayId);
+            FailureLog.Write("gui-replay.started", correlation: replayId, code: owner.Pid, level: FailureLog.Level.Info);
+            return owner;
+        }
+        catch
+        {
+            owner.Terminate();
+            owner.Dispose();
+            throw;
+        }
     }
 
     // ---------------- 「本次运行新出现的进程」采集 ----------------
@@ -947,10 +986,10 @@ public sealed class ScriptRunner
         "tasklist.exe",
     };
 
-    private static HashSet<int> CapturePidSnapshot()
+    private static HashSet<int> CapturePidSnapshot(string? correlation, out bool complete)
     {
         var set = new HashSet<int>();
-        foreach (var item in ProcessHelper.SnapshotProcesses())
+        foreach (var item in ProcessHelper.SnapshotProcesses(out complete, correlation))
         {
             if (item.Pid > 0)
             {
@@ -1248,27 +1287,35 @@ public sealed class ScriptRunner
 
         var workingDirectory = sourceRoot ?? Path.GetDirectoryName(scriptPath) ?? AppPaths.BaseDir;
         var workerPath = Path.Combine(workingDirectory, @"data\apps\ok-ap\python\pythonw.exe");
+        using var windowDiagnostics = new MonitorDiagnostics();
         var launchOkAp = (monitorSpec.Kind == MonitorKinds.Direct || monitorOkWindow)
             && task.WaitMode != WaitModes.FireAndContinue
             && Path.GetFileName(scriptPath).Equals("ok-ap.cmd", StringComparison.OrdinalIgnoreCase)
             && (!task.UseArgs || !CommandLine.LooksLikeFullCommand(task.Args))
             && (string.Equals(task.ScriptProjectId, "okap", StringComparison.OrdinalIgnoreCase) || File.Exists(workerPath));
         var trackOkAp = launchOkAp && !monitorOkWindow;
-        if (launchOkAp && (!File.Exists(workerPath) ||
-            !File.Exists(Path.Combine(workingDirectory, @"data\apps\ok-ap\working\main.py"))))
+        if (launchOkAp)
         {
-            var message = $"任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。";
-            Log(message);
-            MarkTaskError(message, name);
-            RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
-            return RunOutcome.Continue;
+            var workerFound = VerifyPortableLaunchFile(workerPath, "script-launch.ok-worker-file", windowDiagnostics.Id);
+            var entryFound = VerifyPortableLaunchFile(Path.Combine(workingDirectory, @"data\apps\ok-ap\working\main.py"),
+                "script-launch.ok-entry-file", windowDiagnostics.Id);
+            if (!workerFound || !entryFound)
+            {
+                var message = $"任务「{name}」无法确认 ok-ap 便携版的运行环境，请完整解压并重新绑定 ok-ap.cmd。诊断编号 {windowDiagnostics.Id}。";
+                Log(message);
+                MarkTaskError(message, name);
+                RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
+                return RunOutcome.Continue;
+            }
         }
 
         uint workerSession = 0;
         if ((launchOkAp || monitorOkWindow) &&
             !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out workerSession))
         {
-            var message = $"任务「{name}」无法确认 OK 脚本的执行会话，已跳过。";
+            var error = new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+            FailureLog.Write("script-launch.ok-session", error, windowDiagnostics.Id);
+            var message = $"任务「{name}」无法确认 OK 脚本的执行会话，已跳过。诊断编号 {windowDiagnostics.Id}。";
             Log(message);
             MarkTaskError(message, name);
             RaiseTaskCompleted(name, index, total, 0, message, abnormal: true);
@@ -1323,7 +1370,9 @@ public sealed class ScriptRunner
             while (stopwatch.Elapsed.TotalSeconds < LaunchRelayGraceSeconds)
             {
                 if (_stopRequested) break;
-                var worker = ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, workerSession);
+                var worker = ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, workerSession,
+                    windowDiagnostics.Id, windowDiagnostics.Report);
+                windowDiagnostics.EndObservation();
                 if (worker is not null)
                 {
                     TrackProcess(worker, processNames, task);
@@ -1339,8 +1388,10 @@ public sealed class ScriptRunner
             }
             if (!confirmed && !_stopRequested)
             {
+                FailureLog.Write("script-launch.ok-worker-timeout", correlation: windowDiagnostics.Id, code: process.Pid,
+                    elapsedMs: stopwatch.ElapsedMilliseconds);
                 TerminateTrackedProcess(process);
-                var message = $"任务「{name}」未检测到本次启动的 ok-ap 工作进程，请检查完整解压、管理员权限及本次启动日志。";
+                var message = $"任务「{name}」未检测到本次启动的 ok-ap 工作进程，请检查完整解压、管理员权限及本次启动日志。诊断编号 {windowDiagnostics.Id}。";
                 Log(message);
                 MarkTaskError(message, name);
             }
@@ -1348,7 +1399,7 @@ public sealed class ScriptRunner
         else
         {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
-            confirmed = monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker);
+            confirmed = monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker, windowDiagnostics);
         }
 
         if (!confirmed)
@@ -1391,6 +1442,7 @@ public sealed class ScriptRunner
         var lastEmitSecond = -1;
 
         var monitorSeen = false;
+        int? knownWindowPid = null;
         double? launcherExitedAt = null;
         double? monitorAbsentSince = null;
 
@@ -1453,14 +1505,19 @@ public sealed class ScriptRunner
             {
                 bool present;
                 string matchedKeyword;
+                bool complete;
                 if (monitorOkWindow)
                 {
-                    var window = ProcessHelper.FindOkScriptWindow(scriptPath, launchedAt, workerSession);
+                    var window = ProcessHelper.FindOkScriptWindow(scriptPath, launchedAt, workerSession,
+                        knownWindowPid, windowDiagnostics.Report);
+                    windowDiagnostics.EndObservation();
                     var owner = window.Process;
                     present = owner is not null;
+                    complete = window.Complete;
                     matchedKeyword = owner is not null ? $"{window.Title}，PID {owner.Pid}" : string.Empty;
                     if (owner is not null)
                     {
+                        knownWindowPid = owner.Pid;
                         if (exitCode.HasValue && owner.Pid != process.Pid)
                         {
                             TrackProcess(owner, processNames, task);
@@ -1476,13 +1533,14 @@ public sealed class ScriptRunner
                 }
                 else
                 {
-                    (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
+                    (present, matchedKeyword, complete) = IsMonitorPresent(monitorSpec, windowDiagnostics);
                 }
                 var label = monitorSpec.Label;
+                var previouslyAbsent = monitorAbsentSince.HasValue;
+                var absenceConfirmed = monitorSeen && ConfirmedMonitorAbsence(ref monitorAbsentSince, present, complete, now);
 
                 if (present)
                 {
-                    monitorAbsentSince = null;
                     if (!monitorSeen)
                     {
                         monitorSeen = true;
@@ -1491,17 +1549,16 @@ public sealed class ScriptRunner
                         // 监控命中 = 目标真的起来了，此刻它的**真实镜像名**是可查的。
                         // 记下来，停止时按它清理和复查，不再依赖窗口标题（见 LearnMonitorImageNames）。
                         if (monitorOkWindow) InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
-                        else LearnMonitorImageNames(task);
+                        else LearnMonitorImageNames(task, windowDiagnostics.Id);
                     }
                 }
                 else if (monitorSeen)
                 {
-                    if (monitorAbsentSince is null)
+                    if (!previouslyAbsent && monitorAbsentSince.HasValue)
                     {
-                        monitorAbsentSince = now;
                         Log($"{label}暂时消失，开始 {(int)MonitorAbsentGraceSeconds} 秒确认，避免更新/闪退造成误判。");
                     }
-                    else if (now - monitorAbsentSince.Value >= MonitorAbsentGraceSeconds)
+                    else if (absenceConfirmed)
                     {
                         return FinishWithLog($"{label}已连续消失 {(int)MonitorAbsentGraceSeconds} 秒");
                     }
@@ -1519,6 +1576,13 @@ public sealed class ScriptRunner
                         (!monitorOkWindow || timeoutSeconds <= 0 || now < timeoutSeconds))
                     {
                         var keywords = string.Join(", ", monitorSpec.Keywords);
+                        if (!complete)
+                        {
+                            var failure = $"未能确认{label}出现，监控查询失败。诊断编号 {windowDiagnostics.Id}。";
+                            FailureLog.Write("script-monitor.appearance-unverified", correlation: windowDiagnostics.Id, code: process.Pid);
+                            MarkTaskError(failure, name);
+                            return FinishWithLog(failure, abnormal: true);
+                        }
                         if (monitorOkWindow)
                         {
                             var failure = $"启动失败：直接进程退出后 {MonitorDetectDeadlineSeconds:0} 秒内未检测到本轮{label}「{keywords}」";
@@ -1603,7 +1667,8 @@ public sealed class ScriptRunner
         string name,
         Stopwatch stopwatch,
         MonitorSpec monitorSpec,
-        ScriptGameTracker? gameTracker)
+        ScriptGameTracker? gameTracker,
+        MonitorDiagnostics windowDiagnostics)
     {
         while (stopwatch.Elapsed.TotalSeconds < LaunchConfirmSeconds)
         {
@@ -1617,7 +1682,7 @@ public sealed class ScriptRunner
             gameTracker?.Observe();
             if (exitCode is not null)
             {
-                var (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
+                var (present, matchedKeyword, _) = IsMonitorPresent(monitorSpec, windowDiagnostics);
                 if (present)
                 {
                     Log($"任务「{name}」直接进程已退出，但已检测到{monitorSpec.Label}「{matchedKeyword}」，判定启动成功。");
@@ -1627,7 +1692,7 @@ public sealed class ScriptRunner
                 // 直接进程秒退 ≠ 启动失败：提权重启（BetterGI 未以管理员运行时会 runas 重启自己并
                 // 用退出码 553 退出）、单实例转发都会让原进程立刻退出、由新进程接手。
                 // 给它一个短窗口确认是否真的被"接力"起来了。
-                if (TryConfirmRelayLaunch(task, name, stopwatch, monitorSpec))
+                if (TryConfirmRelayLaunch(task, name, stopwatch, monitorSpec, windowDiagnostics))
                 {
                     return true;
                 }
@@ -1660,7 +1725,8 @@ public sealed class ScriptRunner
         TaskConfig task,
         string name,
         Stopwatch stopwatch,
-        MonitorSpec monitorSpec)
+        MonitorSpec monitorSpec,
+        MonitorDiagnostics windowDiagnostics)
     {
         if (monitorSpec.Kind == MonitorKinds.Direct)
         {
@@ -1685,7 +1751,7 @@ public sealed class ScriptRunner
                 return false;
             }
 
-            var (present, matchedKeyword) = IsMonitorPresent(monitorSpec);
+            var (present, matchedKeyword, _) = IsMonitorPresent(monitorSpec, windowDiagnostics);
             if (present)
             {
                 Log($"任务「{name}」直接进程已退出，但已检测到{monitorSpec.Label}「{matchedKeyword}」，判定为提权/单实例接力成功。");
@@ -1734,22 +1800,38 @@ public sealed class ScriptRunner
 
     // ---------------- 进程清理 ----------------
 
-    private sealed class ScriptGameTracker(HashSet<int> before, List<string> processKeywords) : IDisposable
+    private sealed class ScriptGameTracker(HashSet<int> before, bool baselineComplete, List<string> processKeywords,
+        string correlation) : IDisposable
     {
         private static readonly TimeSpan NamedProcessLaunchWindow = TimeSpan.FromSeconds(30);
         private readonly HashSet<string> _knownNames = new(
             processKeywords.Select(ProcessHelper.BareImageName).Where(name => name.Length > 0), StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<int, (Process Process, ProcessSnapshotEntry Item, int Depth)> _tracked = new();
+        private readonly Dictionary<int, (string Stage, FailureLog.RepeatedFailure Failure)> _queryFailures = new();
+        private readonly Dictionary<string, FailureLog.RepeatedFailure> _snapshotFailures = new(StringComparer.Ordinal);
         private int _rootPid;
         private uint _session;
         private DateTime _launchTime;
         private long _nextScan;
+        public bool EvidenceIncomplete { get; private set; }
 
         public void MarkLaunch() => _launchTime = DateTime.UtcNow;
 
         public void Begin(int pid)
         {
-            if (before.Count == 0 || !NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out _session)) return;
+            if (!baselineComplete || before.Count == 0)
+            {
+                EvidenceIncomplete = true;
+                FailureLog.Write("script-exit-cleanup.baseline-unavailable", correlation: correlation, code: pid,
+                    observations: before.Count);
+                return;
+            }
+            if (!NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out _session))
+            {
+                EvidenceIncomplete = true;
+                FailureLog.Write("script-exit-cleanup.tracker-session", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()), correlation, pid);
+                return;
+            }
             _rootPid = pid;
             Observe(force: true);
         }
@@ -1760,7 +1842,32 @@ public sealed class ScriptRunner
             if (_rootPid <= 0 || (!force && now < _nextScan)) return;
             _nextScan = now + 500;
             var observedAt = DateTime.UtcNow;
-            var snapshot = ProcessHelper.SnapshotProcesses();
+            HashSet<string>? failedStages = null;
+            var snapshot = ProcessHelper.SnapshotProcesses(out var complete, correlation, (stage, error) =>
+            {
+                (failedStages ??= new(StringComparer.Ordinal)).Add(stage);
+                if (!_snapshotFailures.TryGetValue(stage, out var repeated))
+                {
+                    repeated = new FailureLog.RepeatedFailure(stage, correlation: correlation);
+                    _snapshotFailures.Add(stage, repeated);
+                }
+                repeated.Report(error);
+            });
+            if (_snapshotFailures.Count != 0)
+            {
+                foreach (var stage in _snapshotFailures.Keys.Where(stage => failedStages?.Contains(stage) != true).ToArray())
+                {
+                    _snapshotFailures[stage].End(recovered: failedStages is null);
+                    _snapshotFailures.Remove(stage);
+                }
+            }
+            EvidenceIncomplete |= !complete;
+            if (complete && _queryFailures.Count != 0)
+            {
+                var present = snapshot.Select(item => item.Pid).ToHashSet();
+                foreach (var pid in _queryFailures.Keys.Where(pid => !present.Contains(pid)).ToArray())
+                    EndQueryFailure(pid, recovered: false);
+            }
             foreach (var item in snapshot)
             {
                 if (item.ParentPid == _rootPid) Track(item, 1, observedAt);
@@ -1782,24 +1889,65 @@ public sealed class ScriptRunner
 
         private void Track(ProcessSnapshotEntry item, int depth, DateTime observedAt)
         {
-            if (item.Pid == _rootPid || before.Contains(item.Pid) || _tracked.ContainsKey(item.Pid) ||
-                !NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var session) || session != _session) return;
+            if (item.Pid == _rootPid || before.Contains(item.Pid) || _tracked.ContainsKey(item.Pid)) return;
+            if (!NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var session))
+            {
+                ReportQueryFailure(item.Pid, "candidate-session", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+                return;
+            }
+            if (session != _session)
+            {
+                EndQueryFailure(item.Pid, recovered: true);
+                return;
+            }
 
             Process? process = null;
+            var stage = "resolve-candidate";
             try
             {
                 process = Process.GetProcessById(item.Pid);
                 // An open handle prevents Windows from recycling the PID, even after a launcher exits.
+                stage = "open-candidate";
                 _ = process.SafeHandle;
+                stage = "read-candidate-identity";
                 var created = process.StartTime.ToUniversalTime();
-                if (created < _launchTime || created > observedAt || process.SessionId != _session ||
-                    !string.Equals(process.ProcessName, ProcessHelper.BareImageName(item.Name), StringComparison.OrdinalIgnoreCase)) return;
-                _tracked.Add(item.Pid, (process, item, depth));
-                process = null;
+                if (created >= _launchTime && created <= observedAt && process.SessionId == _session &&
+                    string.Equals(process.ProcessName, ProcessHelper.BareImageName(item.Name), StringComparison.OrdinalIgnoreCase))
+                {
+                    _tracked.Add(item.Pid, (process, item, depth));
+                    process = null;
+                }
+                EndQueryFailure(item.Pid, recovered: true);
             }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            catch (ArgumentException) when (process is null)
+            {
+                // The PID disappeared between the snapshot and GetProcessById.
+                EndQueryFailure(item.Pid, recovered: false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                ReportQueryFailure(item.Pid, stage, ex);
+            }
             finally { process?.Dispose(); }
         }
+
+        private void ReportQueryFailure(int pid, string stage, Exception error)
+        {
+            if (!_queryFailures.TryGetValue(pid, out var entry) || entry.Stage != stage)
+            {
+                EndQueryFailure(pid, recovered: false);
+                entry = (stage, new FailureLog.RepeatedFailure($"script-exit-cleanup.{stage}", pid, correlation));
+                _queryFailures[pid] = entry;
+            }
+            entry.Failure.Report(error);
+        }
+
+        private void EndQueryFailure(int pid, bool recovered)
+        {
+            if (_queryFailures.Remove(pid, out var entry)) entry.Failure.End(recovered);
+        }
+
+        public bool HasUnresolvedCandidates => _queryFailures.Count != 0;
 
         public IEnumerable<ProcessSnapshotEntry> Targets() => _tracked.Values
             .Where(entry => CanClose(entry.Item))
@@ -1811,11 +1959,17 @@ public sealed class ScriptRunner
 
         public void Dispose()
         {
-            foreach (var item in _tracked.Values) item.Process.Dispose();
+            foreach (var failure in _snapshotFailures.Values) failure.End(recovered: false);
+            foreach (var entry in _queryFailures.Values) entry.Failure.End(recovered: false);
+            foreach (var (pid, entry) in _tracked)
+            {
+                try { entry.Process.Dispose(); }
+                catch (Exception error) { FailureLog.Write("script-exit-cleanup.release-candidate", error, correlation, pid); }
+            }
         }
     }
 
-    private void CloseGamesAfterScriptExit(TaskConfig task, ScriptGameTracker? gameTracker)
+    private void CloseGamesAfterScriptExit(TaskConfig task, ScriptGameTracker? gameTracker, string correlation)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in KeywordHelper.Normalize(task.GameProcess))
@@ -1832,41 +1986,68 @@ public sealed class ScriptRunner
         }
         if (!NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out var sessionId))
         {
-            Log($"{scope}：无法确认当前会话，已跳过。");
+            FailureLog.Write("script-exit-cleanup.current-session", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()), correlation);
+            Log($"{scope}：无法确认当前会话，已跳过。诊断编号 {correlation}。");
             return;
         }
 
         var found = false;
-        foreach (var item in gameTracker?.Targets() ?? ProcessHelper.SnapshotProcesses())
+        var complete = true;
+        var targets = gameTracker?.Targets() ?? ProcessHelper.SnapshotProcesses(out complete, correlation);
+        foreach (var item in targets)
         {
             if (_stopRequested) return;
             var name = ProcessHelper.BareImageName(item.Name);
-            if (item.Pid == Environment.ProcessId || (gameTracker is null && !names.Contains(name)) ||
-                !NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var itemSession) || itemSession != sessionId)
+            if (item.Pid == Environment.ProcessId || (gameTracker is null && !names.Contains(name))) continue;
+            if (!NativeMethods.ProcessIdToSessionId((uint)item.Pid, out var itemSession))
             {
+                FailureLog.Write("script-exit-cleanup.target-session", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()), correlation, item.Pid);
+                complete = false;
                 continue;
             }
+            if (itemSession != sessionId) continue;
 
             found = true;
+            var stage = "resolve-target";
             try
             {
                 using var game = Process.GetProcessById(item.Pid);
                 // Keep the handle open across identity checks and termination.
+                stage = "verify-target-identity";
                 _ = game.SafeHandle;
                 if (game.HasExited || game.SessionId != sessionId ||
                     !string.Equals(game.ProcessName, name, StringComparison.OrdinalIgnoreCase)) continue;
+                stage = "terminate-target";
                 game.Kill();
-                Log(game.WaitForExit(2000)
+                stage = "wait-target-exit";
+                var exited = game.WaitForExit(2000);
+                if (!exited)
+                {
+                    complete = false;
+                    FailureLog.Write("script-exit-cleanup.wait-target-timeout", correlation: correlation, code: item.Pid, elapsedMs: 2000);
+                }
+                Log(exited
                     ? $"{scope}：已结束 {item.Name}（PID {item.Pid}）。"
-                    : $"{scope}：已请求结束 {item.Name}（PID {item.Pid}），尚未确认退出。");
+                    : $"{scope}：已请求结束 {item.Name}（PID {item.Pid}），尚未确认退出。诊断编号 {correlation}。");
             }
+            catch (ArgumentException) when (stage == "resolve-target") { }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
-                if (ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
-                    Log($"{scope}：未能结束 {item.Name}（PID {item.Pid}）：{ex.Message}");
+                FailureLog.Write($"script-exit-cleanup.{stage}", ex, correlation, item.Pid);
+                if (ProcessHelper.IsSameProcessAlive(item.Pid, item.Name, correlation))
+                {
+                    complete = false;
+                    Log($"{scope}：未能结束 {item.Name}（PID {item.Pid}）：{ex.Message}。诊断编号 {correlation}。");
+                }
             }
         }
 
+        if (!complete || gameTracker is { EvidenceIncomplete: true } or { HasUnresolvedCandidates: true })
+        {
+            FailureLog.Write("script-exit-cleanup.incomplete", correlation: correlation);
+            Log($"{scope}：进程查询或退出确认未完成。诊断编号 {correlation}。");
+            return;
+        }
         if (!found) Log(gameTracker is null
             ? $"{scope}：当前会话没有匹配的游戏进程。"
             : $"{scope}：未找到本次启动的匹配进程。");
@@ -1908,7 +2089,7 @@ public sealed class ScriptRunner
             Log($"{scopeLabel}：正在清理本轮监控到的实际进程：{string.Join(", ", learned)}");
             foreach (var name in learned)
             {
-                var result = ProcessHelper.TerminateProcessName(name);
+                var result = ProcessHelper.TerminateProcessName(name, _correlation);
                 Log($"{scopeLabel}：结束进程名「{name}」：{result.Summary}");
                 if (!result.Ok)
                 {
@@ -2032,7 +2213,7 @@ public sealed class ScriptRunner
         foreach (var item in knownDescendants)
         {
             if (item.Pid > 0 && !rootPids.Contains(item.Pid)
-                && ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
+                && ProcessHelper.IsSameProcessAlive(item.Pid, item.Name, _correlation))
             {
                 rootPids.Add(item.Pid);
             }
@@ -2043,7 +2224,9 @@ public sealed class ScriptRunner
             return;
         }
 
-        var snapshot = ProcessHelper.SnapshotProcesses();
+        var snapshot = ProcessHelper.SnapshotProcesses(out var complete, _correlation);
+        if (!complete)
+            FailureLog.Write("script-cleanup.descendant-snapshot-incomplete", correlation: _correlation, observations: snapshot.Count);
         if (snapshot.Count == 0)
         {
             Log("停止清理：读不到系统进程表，无法登记脚本进程的后代（只能退回按名字清理，可能漏掉子进程）。");
@@ -2128,7 +2311,7 @@ public sealed class ScriptRunner
         for (var i = descendants.Count - 1; i >= 0; i--)
         {
             var item = descendants[i];
-            if (!ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
+            if (!ProcessHelper.IsSameProcessAlive(item.Pid, item.Name, _correlation))
             {
                 continue;
             }
@@ -2165,7 +2348,7 @@ public sealed class ScriptRunner
         var refused = new List<int>();
         foreach (var item in targets)
         {
-            if (!ProcessHelper.TryKill(item.Pid))
+            if (!ProcessHelper.TryKill(item.Pid, _correlation))
             {
                 refused.Add(item.Pid);
             }
@@ -2175,21 +2358,22 @@ public sealed class ScriptRunner
         //    所以 N 个被拒的进程也只该付一次代价（原先是一个一个来，12 个 = 24 秒）。
         if (refused.Count > 0)
         {
-            var batch = ProcessHelper.TerminatePidTreeBatch(refused);
+            var batch = ProcessHelper.TerminatePidTreeBatch(refused, _correlation);
             Log($"{scopeLabel}：{refused.Count} 个进程直接结束被拒，改用一次批量 taskkill：{batch.Summary}");
         }
 
         // ③ 复查给回执：结论只来自"还在不在"，不看上一步返回了什么。
         foreach (var item in targets)
         {
-            if (!ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
+            var running = ProcessHelper.ObserveSameProcess(item.Pid, item.Name, _correlation);
+            if (running is false)
             {
                 Log($"{scopeLabel}：已结束「{item.Name}」（PID {item.Pid}）");
                 continue;
             }
 
-            var closed = ProcessHelper.CloseMainWindowsByPid(item.Pid);
-            Log($"{scopeLabel}：结束「{item.Name}」（PID {item.Pid}）：未能结束"
+            var closed = ProcessHelper.CloseMainWindowsByPid(item.Pid, _correlation);
+            Log($"{scopeLabel}：结束「{item.Name}」（PID {item.Pid}）：" + (running is null ? "尚无法确认退出状态" : "未能结束")
                 + (closed > 0
                     ? $"；已向其 {closed} 个窗口发送关闭请求（走它自己的退出流程）"
                     : "；也没有可发送关闭请求的窗口"));
@@ -2212,7 +2396,7 @@ public sealed class ScriptRunner
     /// 现在只要任务配了窗口关键词就学，与监控类型无关：学到的名字只进
     /// <c>_learnedImageNames</c>，不改变 <c>BuildMonitorSpec</c> 的任何判定。</para>
     /// </summary>
-    private void LearnMonitorImageNames(TaskConfig task)
+    private void LearnMonitorImageNames(TaskConfig task, string monitorId)
     {
         var keywords = KeywordHelper.Normalize(task.WindowKeywords);
         if (keywords.Count == 0)
@@ -2223,7 +2407,7 @@ public sealed class ScriptRunner
 
         foreach (var keyword in keywords)
         {
-            foreach (var pid in ProcessHelper.WindowPidsByKeyword(keyword))
+            foreach (var pid in ProcessHelper.WindowPidsByKeyword(keyword, out _, monitorId))
             {
                 try
                 {
@@ -2244,9 +2428,9 @@ public sealed class ScriptRunner
 
                     Log($"已记下监控命中的真实进程名：{imageName}（PID {pid}）—— 停止时按它清理与复查，不再依赖窗口标题。");
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 进程已退出或拒绝访问，跳过
+                    FailureLog.Write("script-monitor.learn-image", error, monitorId, pid, FailureLog.Level.Warning);
                 }
             }
         }
@@ -2263,6 +2447,13 @@ public sealed class ScriptRunner
     private void ReportCleanupResult(List<TaskConfig> tasks, bool includeWindowKeywords, string scopeLabel)
     {
         var leftovers = new List<string>();
+        var complete = true;
+        bool StillRunning(string name)
+        {
+            var running = ProcessHelper.ObserveProcessName(name, _correlation);
+            complete &= running.HasValue;
+            return running is true;
+        }
 
         // 本轮"名单里到底有几个名字"。为 0 时不能报 ✓ —— 复查用的是同一份名单，
         // 名单空 → 什么都查不到 → 打出「已确认，相关进程都已结束」，而目标（比如游戏）
@@ -2280,7 +2471,7 @@ public sealed class ScriptRunner
 
         foreach (var name in learned)
         {
-            if (ProcessHelper.IsProcessNameRunning(name))
+            if (StillRunning(name))
             {
                 AddUnique(leftovers, name + "（监控命中的实际进程）");
             }
@@ -2296,7 +2487,9 @@ public sealed class ScriptRunner
         var descendantLeftovers = new List<string>();
         foreach (var item in descendants)
         {
-            if (!ProcessHelper.IsSameProcessAlive(item.Pid, item.Name))
+            var running = ProcessHelper.ObserveSameProcess(item.Pid, item.Name, _correlation);
+            complete &= running.HasValue;
+            if (running is not true)
             {
                 continue;
             }
@@ -2328,7 +2521,7 @@ public sealed class ScriptRunner
                 {
                     foreach (var candidate in ProcessHelper.ProcessNameCandidates(rawName))
                     {
-                        if (ProcessHelper.IsProcessNameRunning(candidate))
+                        if (StillRunning(candidate))
                         {
                             AddUnique(leftovers, $"{candidate}（{stage}）");
                         }
@@ -2343,22 +2536,22 @@ public sealed class ScriptRunner
 
             foreach (var keyword in KeywordHelper.Normalize(task.WindowKeywords))
             {
-                var pids = ProcessHelper.WindowPidsByKeyword(keyword);
-                if (pids.Count == 0)
-                {
-                    var stripped = ProcessHelper.TitleMatchKey(keyword);
-                    if (stripped.Length > 0
-                        && !string.Equals(stripped, keyword.Trim(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        pids = ProcessHelper.WindowPidsByKeyword(stripped);
-                    }
-                }
+                var pids = FindCleanupWindowPids(keyword, out var windowsComplete);
+                complete &= windowsComplete;
 
                 if (pids.Count > 0)
                 {
                     AddUnique(leftovers, $"窗口「{keyword}」仍在（PID {string.Join("/", pids)}）");
                 }
             }
+        }
+
+        if (!complete)
+        {
+            FailureLog.Write("script-cleanup.recheck-incomplete", correlation: _correlation,
+                level: FailureLog.Level.Warning, observations: leftovers.Count);
+            Log($"{scopeLabel}：进程或窗口复查未完成，无法确认是否全部退出。诊断编号 {_correlation}。");
+            if (leftovers.Count == 0) return;
         }
 
         if (leftovers.Count == 0)
@@ -2397,6 +2590,17 @@ public sealed class ScriptRunner
         }
     }
 
+    private List<int> FindCleanupWindowPids(string keyword, out bool complete)
+    {
+        var pids = ProcessHelper.WindowPidsByKeyword(keyword, out complete, _correlation);
+        if (pids.Count != 0) return pids;
+        var stripped = ProcessHelper.TitleMatchKey(keyword);
+        if (stripped.Length == 0 || string.Equals(stripped, keyword.Trim(), StringComparison.OrdinalIgnoreCase)) return pids;
+        pids = ProcessHelper.WindowPidsByKeyword(stripped, out var fallbackComplete, _correlation);
+        complete &= fallbackComplete;
+        return pids;
+    }
+
     private void TerminateProcessesByWindowKeyword(string keyword, string scopeLabel, string taskName)
     {
         var text = keyword.Trim();
@@ -2414,19 +2618,13 @@ public sealed class ScriptRunner
         {
             // 窗口标题里不会出现 .exe：关键词写成「原神.exe」时按原样比标题必然落空，
             // 而这条路正是清掉游戏本体（YuanShen / StarRail）的主要手段。剥掉扩展名再比。
-            var pids = ProcessHelper.WindowPidsByKeyword(text);
-            if (pids.Count == 0)
-            {
-                var stripped = ProcessHelper.TitleMatchKey(text);
-                if (stripped.Length > 0 && !string.Equals(stripped, text.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    pids = ProcessHelper.WindowPidsByKeyword(stripped);
-                }
-            }
+            var pids = FindCleanupWindowPids(text, out var complete);
 
             if (pids.Count == 0)
             {
-                Log($"{scopeLabel}：任务「{taskName}」未发现游戏窗口关键词「{text}」对应的残留窗口。");
+                Log(complete
+                    ? $"{scopeLabel}：任务「{taskName}」未发现游戏窗口关键词「{text}」对应的残留窗口。"
+                    : $"{scopeLabel}：游戏窗口查询未完成。诊断编号 {_correlation}。");
                 return;
             }
 
@@ -2438,6 +2636,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-cleanup.window-keyword", ex, _correlation);
             Log($"{scopeLabel}：按游戏窗口关键词「{text}」清理失败：{ex.Message}");
         }
     }
@@ -2453,7 +2652,7 @@ public sealed class ScriptRunner
     /// </summary>
     private void KillWithFallback(int pid, string label)
     {
-        var result = ProcessHelper.TerminateProcessTree(pid);
+        var result = ProcessHelper.TerminateProcessTree(pid, _correlation);
         Log($"  ↳ {label}：{result.Summary}");
 
         if (result.Ok)
@@ -2461,7 +2660,7 @@ public sealed class ScriptRunner
             return;
         }
 
-        var closed = ProcessHelper.CloseMainWindowsByPid(pid);
+        var closed = ProcessHelper.CloseMainWindowsByPid(pid, _correlation);
         if (closed > 0)
         {
             Log($"  ↳ 强制结束被拒，已向 {label} 的 {closed} 个窗口发送关闭请求（走游戏自己的退出流程，可能需要在目标会话里确认）。");
@@ -2497,22 +2696,24 @@ public sealed class ScriptRunner
         // 而清理名单里绝大多数名字在停止那一刻早就退出了（真机日志里 4 次白等 = 8 秒）。
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var running = new List<string>();
+        var namesComplete = true;
         foreach (var candidate in ProcessHelper.ProcessNameCandidates(text))
         {
-            if (tried.Add(candidate) && ProcessHelper.IsProcessNameRunning(candidate))
-            {
-                running.Add(candidate);
-            }
+            if (!tried.Add(candidate)) continue;
+            var present = ProcessHelper.ObserveProcessName(candidate, _correlation);
+            namesComplete &= present.HasValue;
+            if (present is true) running.Add(candidate);
         }
 
         if (running.Count == 0)
         {
-            Log($"结束进程名「{text}」：未在运行，跳过");
+            Log(namesComplete ? $"结束进程名「{text}」：未在运行，跳过"
+                : $"结束进程名「{text}」：镜像名查询失败，继续按关键词核对。诊断编号 {_correlation}。");
         }
 
         foreach (var candidate in running)
         {
-            var byName = ProcessHelper.TerminateProcessName(candidate);
+            var byName = ProcessHelper.TerminateProcessName(candidate, _correlation);
             Log($"结束进程名「{candidate}」：{byName.Summary}");
         }
 
@@ -2531,14 +2732,17 @@ public sealed class ScriptRunner
             var matched = 0;
             foreach (var proc in Process.GetProcesses())
             {
+                var pid = 0;
                 try
                 {
-                    if (proc.Id == currentPid)
+                    using var candidate = proc;
+                    pid = candidate.Id;
+                    if (pid == currentPid)
                     {
                         continue;
                     }
 
-                    var procName = proc.ProcessName;
+                    var procName = candidate.ProcessName;
 
                     // 【只按镜像名匹配，不再看窗口标题】2026-10-30 真机：关键词「星穹铁道」
                     // 命中的其实是 **StarRail 的窗口标题**（进程名里没有中文）。保留标题匹配的代价是
@@ -2552,12 +2756,12 @@ public sealed class ScriptRunner
                     }
 
                     matched++;
-                    Log($"按目标进程关键词兜底结束：{text} -> PID {proc.Id} ({procName})");
-                    KillWithFallback(proc.Id, procName);
+                    Log($"按目标进程关键词兜底结束：{text} -> PID {pid} ({procName})");
+                    KillWithFallback(pid, procName);
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 进程已退出或拒绝访问
+                    FailureLog.Write("script-cleanup.keyword-candidate", error, _correlation, pid, FailureLog.Level.Warning);
                 }
             }
 
@@ -2571,6 +2775,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-cleanup.process-keyword", ex, _correlation);
             Log($"按目标进程关键词「{text}」兜底清理失败：{ex.Message}");
         }
     }
@@ -2759,8 +2964,107 @@ public sealed class ScriptRunner
         };
     }
 
-    private static (bool Present, string Keyword) IsMonitorPresent(MonitorSpec spec)
+    internal static bool ConfirmedMonitorAbsence(ref double? since, bool present, bool complete, double now)
     {
+        if (present || !complete)
+        {
+            since = null;
+            return false;
+        }
+        return now - (since ??= now) >= MonitorAbsentGraceSeconds;
+    }
+
+    private static bool VerifyPortableLaunchFile(string path, string operation, string correlation)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.Directory) == 0) return true;
+            FailureLog.Write(operation + "-directory", correlation: correlation);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(operation, error, correlation);
+        }
+        return false;
+    }
+
+    private sealed class MonitorDiagnostics : IDisposable
+    {
+        private readonly Dictionary<(string Stage, int Pid), FailureLog.RepeatedFailure> _active = new();
+        private readonly HashSet<(string Stage, int Pid)> _observed = new();
+        private string? _incompleteProbe;
+        private int _incompleteObservations;
+        private long _probeFailureBegan;
+        internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
+
+        internal void Report(string stage, int pid, int error)
+            => Report(stage, pid, new System.ComponentModel.Win32Exception(error));
+
+        internal void Report(string stage, int pid, Exception error)
+        {
+            var key = (stage, pid);
+            if (!_active.TryGetValue(key, out var repeated))
+            {
+                repeated = new FailureLog.RepeatedFailure(stage, pid, Id);
+                _active.Add(key, repeated);
+            }
+            repeated.Report(error);
+            _observed.Add(key);
+        }
+
+        internal void EndObservation()
+        {
+            if (_active.Count == 0) return;
+            foreach (var key in _active.Keys.Where(key => !_observed.Contains(key)).ToArray())
+            {
+                // A candidate can vanish or become irrelevant between scans.
+                _active[key].End(recovered: key.Pid == 0 && _observed.Count == 0);
+                _active.Remove(key);
+            }
+            _observed.Clear();
+        }
+
+        internal void ObserveProbeResult(string probe, bool complete)
+        {
+            if (_incompleteProbe is not null && _incompleteProbe != probe) FinishProbeFailure(recovered: false);
+            if (complete)
+            {
+                FinishProbeFailure(recovered: true);
+                return;
+            }
+            if (_incompleteProbe is null)
+            {
+                _incompleteProbe = probe;
+                _probeFailureBegan = Stopwatch.GetTimestamp();
+                FailureLog.Write($"script-monitor.{probe}-unconfirmed", correlation: Id, level: FailureLog.Level.Warning);
+            }
+            if (_incompleteObservations < int.MaxValue) _incompleteObservations++;
+        }
+
+        private void FinishProbeFailure(bool recovered)
+        {
+            if (_incompleteProbe is not { } probe) return;
+            var result = recovered ? "recovered" : "ended";
+            FailureLog.Write($"script-monitor.{probe}-{result}",
+                correlation: Id, level: recovered ? FailureLog.Level.Info : FailureLog.Level.Warning,
+                observations: _incompleteObservations,
+                elapsedMs: (long)Stopwatch.GetElapsedTime(_probeFailureBegan).TotalMilliseconds);
+            _incompleteProbe = null;
+            _incompleteObservations = 0;
+        }
+
+        public void Dispose()
+        {
+            FinishProbeFailure(recovered: false);
+            foreach (var failure in _active.Values) failure.End(recovered: false);
+        }
+    }
+
+    private static (bool Present, string Keyword, bool Complete) IsMonitorPresent(MonitorSpec spec, MonitorDiagnostics diagnostics)
+    {
+        var complete = true;
+        var matchedKeyword = string.Empty;
+        var titles = spec.Kind == MonitorKinds.Window ? ProcessHelper.VisibleWindowTitles(out complete, diagnostics.Report) : null;
         foreach (var keyword in spec.Keywords)
         {
             var text = keyword.Trim();
@@ -2769,21 +3073,27 @@ public sealed class ScriptRunner
                 continue;
             }
 
-            var hit = spec.Kind switch
+            var lower = titles is null ? string.Empty : text.ToLowerInvariant();
+            bool? hit = spec.Kind switch
             {
-                MonitorKinds.Window => ProcessHelper.IsWindowTitlePresent(text),
-                MonitorKinds.Process => ProcessHelper.IsProcessKeywordPresent(text),
-                MonitorKinds.Cmdline => ProcessHelper.IsCommandlineKeywordRunning(text),
+                MonitorKinds.Window => titles!.Any(title => title.ToLowerInvariant().Contains(lower)),
+                MonitorKinds.Process => ProcessHelper.ObserveProcessKeyword(text, diagnostics.Id, diagnostics.Report),
+                MonitorKinds.Cmdline => ProcessHelper.ObserveCommandlineKeyword(text),
                 _ => false,
             };
 
-            if (hit)
+            if (hit is null) complete = false;
+            if (hit == true)
             {
-                return (true, text);
+                matchedKeyword = text;
+                break;
             }
         }
 
-        return (false, string.Empty);
+        if (spec.Kind is MonitorKinds.Window or MonitorKinds.Process) diagnostics.EndObservation();
+        if (spec.Kind == MonitorKinds.Cmdline) diagnostics.ObserveProbeResult("commandline", complete);
+        if (spec.Kind == MonitorKinds.Process) diagnostics.ObserveProbeResult("process", complete);
+        return (matchedKeyword.Length != 0, matchedKeyword, complete);
     }
 
     // ---------------- 辅助 ----------------
@@ -3035,23 +3345,29 @@ public sealed class ScriptRunner
 
     private string? CaptureTaskScreenshot(string taskName, string stage, string? instance = null)
     {
-        var directory = Path.Combine(_logger.LogDir, "screenshots");
-        var safeName = Regex.Replace(taskName, @"[^0-9A-Za-z_\-一-鿿]+", "_").Trim('_');
-        if (safeName.Length == 0)
+        var diagnosticId = instance ?? Guid.NewGuid().ToString("N")[..12];
+        var label = instance is null ? "超时" : "日志报错";
+        string? path;
+        try
         {
-            safeName = "task";
+            var directory = Path.Combine(_logger.LogDir, "screenshots");
+            var safeName = Regex.Replace(taskName, @"[^0-9A-Za-z_\-一-鿿]+", "_").Trim('_');
+            if (safeName.Length == 0) safeName = "task";
+            var safeStage = Regex.Replace(stage, @"[^0-9A-Za-z_\-]+", "_").Trim('_');
+            var fileName = instance is null
+                ? $"{_logger.SessionLabel}_{DateTime.Now:HHmmss}_{safeName}_timeout_{safeStage}.png"
+                : $"{_logger.SessionLabel}_{DateTime.Now:HHmmssfff}_{safeName}_{instance}_{safeStage}.png";
+            path = ScreenshotService.CaptureFullScreen(directory, fileName, diagnosticId);
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("task-screenshot.prepare", ex, diagnosticId);
+            path = null;
         }
 
-        var safeStage = Regex.Replace(stage, @"[^0-9A-Za-z_\-]+", "_").Trim('_');
-        var label = instance is null ? "超时" : "日志报错";
-        var fileName = instance is null
-            ? $"{_logger.SessionLabel}_{DateTime.Now:HHmmss}_{safeName}_timeout_{safeStage}.png"
-            : $"{_logger.SessionLabel}_{DateTime.Now:HHmmssfff}_{safeName}_{instance}_{safeStage}.png";
-
-        var path = ScreenshotService.CaptureFullScreen(directory, fileName);
         if (path is null)
         {
-            Log($"{label}截图失败：未能完成全屏抓图。");
+            Log($"{label}截图失败（{stage}），诊断编号 {diagnosticId}。");
             return null;
         }
 
@@ -3161,6 +3477,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.save-abnormal-report", ex);
             Log($"保存异常报告失败：{ex.Message}");
         }
     }
@@ -3183,6 +3500,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.save-stats", ex);
             Log($"{label}耗时统计保存失败（不影响任务结果）：{ex.Message}");
         }
     }
@@ -3235,8 +3553,9 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("script-runner.event-" + eventName.ToLowerInvariant(), ex, _correlation);
                 try { _logger.Log($"事件「{eventName}」订阅者异常：{ex.Message}"); }
-                catch { /* 日志设施异常也不能逃出后台 worker。 */ }
+                catch (Exception logError) { FailureLog.Write("script-runner.event-log", logError, _correlation); }
             }
         }
     }

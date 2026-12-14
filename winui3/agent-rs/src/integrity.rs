@@ -9,14 +9,14 @@
 // 是不是完整的"。C# 侧用的是 `Environment.IsPrivilegedProcess`，语义与它一致。
 
 use std::ffi::c_void;
+use crate::log::AgentLog;
 
 /// `TOKEN_QUERY`
 const TOKEN_QUERY: u32 = 0x0008;
 /// `TokenElevation`（TOKEN_INFORMATION_CLASS 枚举序号，别改成别的档）
 const TOKEN_ELEVATION: i32 = 20;
 
-/// `TOKEN_ELEVATION`。x64 下只有一个 DWORD，8 字节（含对齐），
-/// `GetTokenInformation` 会校验长度，多给不会错，少给会失败。
+/// `TOKEN_ELEVATION` 包含一个 DWORD，长度为 4 字节。
 #[repr(C)]
 struct TokenElevation {
     token_is_elevated: u32,
@@ -25,6 +25,8 @@ struct TokenElevation {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -37,39 +39,54 @@ unsafe extern "system" {
         len: u32,
         returned: *mut u32,
     ) -> i32;
-    fn CloseHandle(handle: isize) -> i32;
 }
 
-/// 当前进程是否以提权令牌运行。
-///
-/// 查不到时返回 `None`（而不是猜一个 `false`）：调用方要能把"探测失败"和
-/// "确实没提权"分开写日志 —— 这两件事的排查方向完全不同。
-pub fn is_elevated() -> Option<bool> {
+fn probe(mut report: impl FnMut(&'static str, u32)) -> Option<bool> {
     unsafe {
         let mut token: *mut c_void = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            report("agent_token_open_failed", GetLastError());
             return None;
         }
         if token.is_null() {
+            report("agent_token_handle_missing", 0);
             return None;
         }
 
-        let mut info = TokenElevation { token_is_elevated: 0 };
-        let mut returned: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TOKEN_ELEVATION,
-            &mut info as *mut TokenElevation as *mut c_void,
-            std::mem::size_of::<TokenElevation>() as u32,
-            &mut returned,
-        );
-        let _ = CloseHandle(token as isize);
-
-        if ok == 0 {
-            return None;
+        let elevation = query_token_elevation(token);
+        let cleanup_code = if CloseHandle(token) == 0 { Some(GetLastError()) } else { None };
+        if let Err((stage, code)) = elevation {
+            report(stage, code);
         }
-        Some(info.token_is_elevated != 0)
+        if let Some(code) = cleanup_code {
+            report("agent_token_close_failed", code);
+        }
+        elevation.ok()
     }
+}
+
+unsafe fn query_token_elevation(token: *mut c_void) -> Result<bool, (&'static str, u32)> {
+    let mut info = TokenElevation { token_is_elevated: 0 };
+    let mut returned = 0;
+    let len = std::mem::size_of::<TokenElevation>() as u32;
+    let ok = unsafe {
+        GetTokenInformation(token, TOKEN_ELEVATION, (&mut info as *mut TokenElevation).cast(), len, &mut returned)
+    };
+    if ok == 0 {
+        return Err(("agent_token_query_failed", unsafe { GetLastError() }));
+    }
+    if returned != len {
+        return Err(("agent_token_size_invalid", returned));
+    }
+    Ok(info.token_is_elevated != 0)
+}
+
+/// `None` 表示没有探测结果，`Some(false)` 表示令牌确实未提权。
+pub fn is_elevated() -> Option<bool> { probe(|_, _| {}) }
+
+pub fn probe_with_log(log: &AgentLog, id: &str, task: i32) -> Option<bool> {
+    let started = std::time::Instant::now();
+    probe(|stage, value| log.trace(stage, id, task, i64::from(value), started.elapsed().as_millis() as u64))
 }
 
 /// `high` / `medium`。探测失败按 `medium` 上报 —— 宁可让主控显示"未提权"，
@@ -83,9 +100,14 @@ pub fn label() -> &'static str {
 
 /// 日志里给人看的那一句。
 pub fn describe() -> &'static str {
-    match label() {
-        "high" => "管理员（已提权）",
-        _ => "普通用户（未提权）",
+    describe_elevation(is_elevated())
+}
+
+pub fn describe_elevation(elevated: Option<bool>) -> &'static str {
+    match elevated {
+        Some(true) => "管理员（已提权）",
+        Some(false) => "普通用户（未提权）",
+        None => "权限令牌探测失败",
     }
 }
 
@@ -102,9 +124,10 @@ mod tests {
 
     #[test]
     fn describe_matches_label() {
+        let description = describe();
         match label() {
-            "high" => assert!(describe().contains("已提权")),
-            _ => assert!(describe().contains("未提权")),
+            "high" => assert!(description.contains("已提权")),
+            _ => assert!(description.contains("未提权") || description.contains("探测失败")),
         }
     }
 
@@ -112,5 +135,12 @@ mod tests {
     fn probe_is_consistent_across_calls() {
         // 同一进程内连查两次必须是同一个答案，否则说明句柄没释放或结构体写坏了。
         assert_eq!(is_elevated(), is_elevated());
+    }
+
+    #[test]
+    fn invalid_token_returns_original_query_error() {
+        let error = unsafe { query_token_elevation(std::ptr::null_mut()) }.unwrap_err();
+        assert_eq!(error, ("agent_token_query_failed", 6));
+        assert_ne!(describe_elevation(None), describe_elevation(Some(false)));
     }
 }

@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Microsoft.Win32;
 using Yomori.Models;
@@ -90,7 +91,17 @@ public static class RdpRegistryService
     }
 
     /// <summary>读一个值。值不存在返回 <see cref="RdpRegistryKind.NotFound"/>；读失败抛给调用方处理。</summary>
-    public static RdpRegistryValueState Read(string keyPath, string name)
+    public static RdpRegistryValueState Read(string keyPath, string name, string? correlation = null)
+    {
+        try { return ReadCore(keyPath, name); }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-registry.read-value", error, correlation);
+            throw;
+        }
+    }
+
+    private static RdpRegistryValueState ReadCore(string keyPath, string name)
     {
         var (hive, subKey) = SplitKeyPath(keyPath);
 
@@ -111,6 +122,8 @@ public static class RdpRegistryService
         var raw = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
         if (raw is null)
         {
+            if (key.GetValueNames().Contains(name, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidDataException("注册表值存在，但无法读取其数据。");
             return new RdpRegistryValueState
             {
                 KeyPath = NormalizeKeyPath(keyPath),
@@ -152,10 +165,7 @@ public static class RdpRegistryService
                 KeyPath = normalizedPath, Name = name, Kind = RdpRegistryKind.Binary,
                 BinaryBase64 = Convert.ToBase64String(raw as byte[] ?? Array.Empty<byte>()),
             },
-            _ => new RdpRegistryValueState
-            {
-                KeyPath = normalizedPath, Name = name, Kind = RdpRegistryKind.NotFound,
-            },
+            _ => throw new InvalidDataException("注册表值的类型无法保存到快照。"),
         };
     }
 
@@ -163,16 +173,18 @@ public static class RdpRegistryService
     /// 把一个值写成快照描述的样子。快照是 <see cref="RdpRegistryKind.NotFound"/> 时**删除该值**。
     /// </summary>
     /// <returns>(是否成功, 错误说明)</returns>
-    public static (bool Ok, string Error) Write(RdpRegistryValueState state)
+    public static (bool Ok, string Error) Write(RdpRegistryValueState state, string? correlation = null)
     {
         if (!IsAllowed(state.KeyPath, state.Name))
         {
             // 越界写入在这里断掉：白名单之外一律拒绝，不给「顺手改一下」的机会
+            FailureLog.Write("rdp-registry.write-outside-allowlist", correlation: correlation, level: FailureLog.Level.Warning);
             return (false, $"不在写入白名单内：{state.KeyPath}\\{state.Name}");
         }
 
         if (IsForbidden(state.Name))
         {
+            FailureLog.Write("rdp-registry.write-forbidden-value", correlation: correlation, level: FailureLog.Level.Warning);
             return (false, $"禁止写入的值：{state.Name}");
         }
 
@@ -184,6 +196,7 @@ public static class RdpRegistryService
 
             if (key is null)
             {
+                FailureLog.Write("rdp-registry.write-open-key", correlation: correlation);
                 return (false, $"键不存在或无权写入：{state.KeyPath}");
             }
 
@@ -218,11 +231,13 @@ public static class RdpRegistryService
                     return (true, "");
 
                 default:
+                    FailureLog.Write("rdp-registry.write-unsupported-kind", correlation: correlation, code: (int)state.Kind);
                     return (false, $"不支持的值类型：{state.Kind}");
             }
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-registry.write-value", ex, correlation);
             return (false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }

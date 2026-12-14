@@ -53,8 +53,11 @@ public sealed class NotificationCenter
 
     /// <summary>串行化实际文件写入和启动删除，避免旧快照覆盖新快照。</summary>
     private readonly object _diskGate = new();
+    private FailureLog.RepeatedFailure? _writeFailure;
+    private string? _writeFailureStage;
 
-    private List<AppNotification>? _latestSnapshot;
+    private sealed record Snapshot(string Correlation, List<AppNotification> Items);
+    private Snapshot? _latestSnapshot;
     private long _generation;
     private long _mutationRevision;
     private long _attemptedRevision;
@@ -98,24 +101,16 @@ public sealed class NotificationCenter
     /// <summary>从磁盘读回来。文件不存在 / 内容坏了都当成"没有通知"，不抛。</summary>
     public void Load()
     {
-        Items.Clear();
+        var correlation = NewCorrelation();
         InvalidatePendingPersistence();
+        ApplyChange(Items.Clear, () => Items.Count == 0, "notification-center.clear-for-load", correlation);
 
         try
         {
-            if (!File.Exists(_path))
-            {
-                return;
-            }
-
             string json;
             lock (_diskGate)
             {
-                if (!File.Exists(_path))
-                {
-                    return;
-                }
-
+                EndWriteFailure(recovered: false);
                 json = File.ReadAllText(_path, Encoding.UTF8);
             }
 
@@ -128,20 +123,26 @@ public sealed class NotificationCenter
 
             if (loaded is null)
             {
+                FailureLog.Write("notification-center.invalid-history", correlation: correlation, level: FailureLog.Level.Warning);
                 return;
             }
 
+            var invalid = loaded.Count(item => item is null);
+            if (invalid > 0)
+                FailureLog.Write("notification-center.invalid-history-rows", correlation: correlation, level: FailureLog.Level.Warning,
+                    observations: invalid);
             foreach (var item in loaded
                          .Where(item => item is not null)
                          .OrderByDescending(item => item.CreatedAt)
                          .Take(MaxItems))
             {
-                Items.Add(item);
+                ApplyChange(() => Items.Add(item), () => Items.Contains(item), "notification-center.load-item", item.Id);
             }
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 读坏了就当空的：通知是锦上添花，不能因为它起不来
+            FailureLog.Write("notification-center.load", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
@@ -158,25 +159,25 @@ public sealed class NotificationCenter
     /// </summary>
     public void ResetOnStartup()
     {
-        Items.Clear();
+        var correlation = NewCorrelation();
         InvalidatePendingPersistence();
+        ApplyChange(Items.Clear, () => Items.Count == 0, "notification-center.clear-for-reset", correlation);
 
         try
         {
             lock (_diskGate)
             {
-                if (File.Exists(_path))
-                {
-                    File.Delete(_path);
-                }
+                EndWriteFailure(recovered: false);
+                File.Delete(_path);
             }
         }
-        catch
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 删不掉（只读目录 / 被占用）也不影响本次会话：反正启动不再回读它
+            FailureLog.Write("notification-center.reset-history", error, correlation, level: FailureLog.Level.Warning);
         }
 
-        Changed?.Invoke(this, EventArgs.Empty);
+        NotifyChanged(correlation);
     }
 
     /// <summary>加一条并排队写盘，返回新条目。</summary>
@@ -199,11 +200,19 @@ public sealed class NotificationCenter
 
     private AppNotification Insert(AppNotification item)
     {
-        Items.Insert(0, item);
+        ApplyChange(() => Items.Insert(0, item), () => Items.Contains(item), "notification-center.insert-item", item.Id);
         Trim();
-        QueueSave();
-        Added?.Invoke(this, item);
-        Changed?.Invoke(this, EventArgs.Empty);
+        QueueSave(item.Id);
+        var subscribers = Added;
+        if (subscribers is not null)
+        {
+            foreach (EventHandler<AppNotification> subscriber in subscribers.GetInvocationList())
+            {
+                try { subscriber(this, item); }
+                catch (Exception error) { FailureLog.Write("notification-center.added-observer", error, item.Id); }
+            }
+        }
+        NotifyChanged(item.Id);
         return item;
     }
 
@@ -227,10 +236,11 @@ public sealed class NotificationCenter
 
         if (existing.Update != update || existing.Body != body)
         {
-            existing.Update = update;
-            existing.Body = body;
-            QueueSave();
-            Changed?.Invoke(this, EventArgs.Empty);
+            ApplyChange(() => existing.Update = update, () => existing.Update == update, "notification-center.update-details", existing.Id);
+            var newBody = body ?? string.Empty;
+            ApplyChange(() => existing.Body = newBody, () => existing.Body == newBody, "notification-center.update-body", existing.Id);
+            QueueSave(existing.Id);
+            NotifyChanged(existing.Id);
         }
 
         return existing;
@@ -256,14 +266,16 @@ public sealed class NotificationCenter
             return Add(title, body, kind, actionKind, actionTarget);
         }
 
-        var wasRead = existing.IsRead;
-        Items.Remove(existing);
-
-        var replaced = Add(title, body, kind, actionKind, actionTarget);
-        if (wasRead)
+        ApplyChange(() => Items.Remove(existing), () => !Items.Contains(existing), "notification-center.replace-item", existing.Id);
+        Insert(new AppNotification
         {
-            MarkRead(replaced);
-        }
+            IsRead = existing.IsRead,
+            Title = title ?? string.Empty,
+            Body = body ?? string.Empty,
+            Kind = kind,
+            ActionKind = actionKind,
+            ActionTarget = actionTarget ?? string.Empty,
+        });
 
         return null;
     }
@@ -286,40 +298,34 @@ public sealed class NotificationCenter
             return;
         }
 
-        item.IsRead = isRead;
-        QueueSave();
-        Changed?.Invoke(this, EventArgs.Empty);
+        ApplyReadState(item, isRead);
+        QueueSave(item.Id);
+        NotifyChanged(item.Id);
     }
 
     /// <summary>全部标为已读。</summary>
     public void MarkAllRead()
     {
-        var changed = false;
-        foreach (var item in Items.Where(item => !item.IsRead))
-        {
-            item.IsRead = true;
-            changed = true;
-        }
+        var unread = Items.Where(item => !item.IsRead).ToArray();
+        if (unread.Length == 0) return;
+        foreach (var item in unread) ApplyReadState(item, true);
 
-        if (!changed)
-        {
-            return;
-        }
-
-        QueueSave();
-        Changed?.Invoke(this, EventArgs.Empty);
+        var correlation = NewCorrelation();
+        QueueSave(correlation);
+        NotifyChanged(correlation);
     }
 
     /// <summary>删掉一条。</summary>
     public void Remove(AppNotification? item)
     {
-        if (item is null || !Items.Remove(item))
+        if (item is null || !Items.Contains(item))
         {
             return;
         }
 
-        QueueSave();
-        Changed?.Invoke(this, EventArgs.Empty);
+        ApplyChange(() => Items.Remove(item), () => !Items.Contains(item), "notification-center.remove-item", item.Id);
+        QueueSave(item.Id);
+        NotifyChanged(item.Id);
     }
 
     /// <summary>清空全部（界面上有确认）。</summary>
@@ -330,9 +336,10 @@ public sealed class NotificationCenter
             return;
         }
 
-        Items.Clear();
-        QueueSave();
-        Changed?.Invoke(this, EventArgs.Empty);
+        var correlation = NewCorrelation();
+        ApplyChange(Items.Clear, () => Items.Count == 0, "notification-center.clear-items", correlation);
+        QueueSave(correlation);
+        NotifyChanged(correlation);
     }
 
     /// <summary>
@@ -343,7 +350,7 @@ public sealed class NotificationCenter
     /// </summary>
     public void Flush()
     {
-        List<AppNotification>? snapshot;
+        Snapshot? snapshot;
         long generation;
         long revision;
         lock (_saveStateGate)
@@ -365,17 +372,51 @@ public sealed class NotificationCenter
     {
         while (Items.Count > MaxItems)
         {
-            Items.RemoveAt(Items.Count - 1);
+            var removed = Items[^1];
+            ApplyChange(() => Items.RemoveAt(Items.Count - 1), () => !Items.Contains(removed),
+                "notification-center.trim-item", removed.Id);
         }
     }
+
+    private static void ApplyReadState(AppNotification item, bool isRead) =>
+        ApplyChange(() => item.IsRead = isRead, () => item.IsRead == isRead, "notification-center.apply-read-state", item.Id);
+
+    private static void ApplyChange(Action change, Func<bool> applied, string operation, string correlation)
+    {
+        try { change(); }
+        catch (Exception error)
+        {
+            FailureLog.Write(operation, error, correlation);
+            if (!applied()) throw;
+        }
+    }
+
+    private void NotifyChanged(string correlation)
+    {
+        var subscribers = Changed;
+        if (subscribers is null) return;
+        foreach (EventHandler subscriber in subscribers.GetInvocationList())
+        {
+            try { subscriber(this, EventArgs.Empty); }
+            catch (Exception error) { FailureLog.Write("notification-center.changed-observer", error, correlation); }
+        }
+    }
+
+    private static string NewCorrelation() => Guid.NewGuid().ToString("N")[..12];
 
     /// <summary>
     /// 在 UI 线程取一份不可变（就本类而言）的值快照，随后至多启动一个后台写者。
     /// 后面的变更只替换"最新快照"，不会形成无界队列。
     /// </summary>
-    private void QueueSave()
+    private void QueueSave(string correlation)
     {
-        var snapshot = SnapshotItems();
+        Snapshot snapshot;
+        try { snapshot = new Snapshot(correlation, SnapshotItems()); }
+        catch (Exception error)
+        {
+            FailureLog.Write("notification-center.capture-snapshot", error, correlation);
+            return;
+        }
         lock (_saveStateGate)
         {
             _mutationRevision++;
@@ -392,18 +433,20 @@ public sealed class NotificationCenter
     {
         _writeTaskActive = true;
         var generation = _generation;
+        var correlation = _latestSnapshot?.Correlation;
 
         try
         {
-            _ = Task.Run(() => WriteAfterDelayAsync(generation));
+            _ = Task.Run(() => WriteAfterDelayAsync(generation, correlation));
         }
-        catch
+        catch (Exception error)
         {
             _writeTaskActive = false;
+            FailureLog.Write("notification-center.schedule-write", error, correlation);
         }
     }
 
-    private async Task WriteAfterDelayAsync(long generation)
+    private async Task WriteAfterDelayAsync(long generation, string? initialCorrelation)
     {
         try
         {
@@ -412,7 +455,7 @@ public sealed class NotificationCenter
                 await Task.Delay(_writeDelay).ConfigureAwait(false);
             }
 
-            List<AppNotification>? snapshot;
+            Snapshot? snapshot;
             long revision;
             lock (_saveStateGate)
             {
@@ -441,8 +484,9 @@ public sealed class NotificationCenter
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("notification-center.background-write", error, initialCorrelation);
             lock (_saveStateGate)
             {
                 _writeTaskActive = false;
@@ -466,9 +510,9 @@ public sealed class NotificationCenter
 
     /// <summary>
     /// 写一份快照；修订号与代次检查保证 Reset/Load/Flush 之后旧任务不会把旧内容写回来。
-    /// 失败只吞掉 —— 通知丢了不影响主功能，下次变更或显式 Flush 还会重试最新快照。
+    /// 写入失败时记录原因，下次变更或显式 Flush 重试最新快照。
     /// </summary>
-    private bool TryPersistSnapshot(long generation, long revision, List<AppNotification> snapshot)
+    private bool TryPersistSnapshot(long generation, long revision, Snapshot snapshot)
     {
         lock (_diskGate)
         {
@@ -513,7 +557,7 @@ public sealed class NotificationCenter
         }
     }
 
-    private bool TryWriteSnapshotToDisk(List<AppNotification> snapshot)
+    private bool TryWriteSnapshotToDisk(Snapshot snapshot)
     {
         try
         {
@@ -523,14 +567,35 @@ public sealed class NotificationCenter
                 Directory.CreateDirectory(dir);
             }
 
-            File.WriteAllText(_path, JsonSerializer.Serialize(snapshot, WriteOptions), new UTF8Encoding(false));
+            if (!ArtifactFileWriter.Publish(_path, stream => JsonSerializer.Serialize(stream, snapshot.Items, WriteOptions),
+                    "notification-center.history", "json", snapshot.Correlation, ReportFailure)) return false;
+            EndWriteFailure(recovered: true);
             return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 盘满 / 只读目录 / 文件被占用：都静默；界面上的那份还在
+            ReportFailure("notification-center.history.prepare-directory", error);
             return false;
         }
+
+        void ReportFailure(string stage, Exception error)
+        {
+            if (_writeFailureStage != stage)
+            {
+                EndWriteFailure(recovered: false);
+                _writeFailureStage = stage;
+                _writeFailure = new FailureLog.RepeatedFailure(stage);
+            }
+            _writeFailure!.Report(error, snapshot.Correlation);
+        }
+    }
+
+    // All history writes and failure summaries hold _diskGate.
+    private void EndWriteFailure(bool recovered)
+    {
+        _writeFailure?.End(recovered);
+        _writeFailure = null;
+        _writeFailureStage = null;
     }
 
     private List<AppNotification> SnapshotItems() => Items.Select(CloneForPersistence).ToList();
@@ -610,9 +675,13 @@ public sealed class NotificationCenter
             {
                 center.Flush();
             }
-            catch
+            catch (Exception error)
             {
-                // 退出路径不能让通知落盘失败拖垮进程收尾
+                FailureLog.Write("notification-center.flush-on-exit", error);
+            }
+            finally
+            {
+                lock (center._diskGate) center.EndWriteFailure(recovered: false);
             }
         }
     }

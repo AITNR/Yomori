@@ -12,6 +12,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\DirectGpuReadiness.cs" Link="Production\DirectGpuReadiness.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DirectFrameLayout.cs" Link="Production\DirectFrameLayout.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameCloseReceipts.cs" Link="Production\FrameCloseReceipts.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FrameReplyValidation.cs" Link="Production\FrameReplyValidation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameUseGate.cs" Link="Production\FrameUseGate.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameTimings.cs" Link="Production\FrameTimings.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LocalFramePipe.cs" Link="Production\LocalFramePipe.cs" />
@@ -22,5 +23,6 @@
     <Compile Include="..\..\src\Yomori.App\Services\LocalMcpAccess.cs" Link="Production\LocalMcpAccess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs" Link="Production\AgentKeyStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\AgentVersionInfo.cs" Link="Production\AgentVersionInfo.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" />
   </ItemGroup>
 </Project>

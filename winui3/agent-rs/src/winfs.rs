@@ -9,9 +9,11 @@
 // 边缘字节的映射与主控端逐字节一致，也不需要内嵌两万多码位的表。
 
 use std::ffi::OsStr;
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 
 const INVALID_HANDLE_VALUE: isize = -1;
+const ERROR_NO_MORE_FILES: i32 = 18;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const GET_FILE_EX_INFO_STANDARD: u32 = 0;
 const CODE_PAGE_GBK: u32 = 936;
@@ -103,19 +105,24 @@ fn wide(value: &str) -> Vec<u16> {
 
 /// 文件或目录的元数据。不存在、无权访问都返回 None —— 调用方按"暂时看不到"处理。
 pub fn meta(path: &str) -> Option<Meta> {
+    try_meta(path).ok().flatten()
+}
+
+pub fn try_meta(path: &str) -> std::io::Result<Option<Meta>> {
     let name = wide(path);
     let mut data = Win32FileAttributeData::default();
     unsafe {
         if GetFileAttributesExW(name.as_ptr(), GET_FILE_EX_INFO_STANDARD, &mut data) == 0 {
-            return None;
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(error) };
         }
     }
-    Some(Meta {
+    Ok(Some(Meta {
         length: (data.size_high as u64) << 32 | data.size_low as u64,
         creation: data.creation.value(),
         last_write: data.last_write.value(),
         is_dir: data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-    })
+    }))
 }
 
 fn entry_name(data: &FindDataW) -> String {
@@ -123,8 +130,8 @@ fn entry_name(data: &FindDataW) -> String {
     String::from_utf16_lossy(&data.file_name[..end])
 }
 
-/// 目录里匹配 pattern 的文件（不递归）。等价于 Directory.EnumerateFiles(dir, pattern)。
-fn match_files(directory: &str, pattern: &str) -> Vec<String> {
+fn find_entries(directory: &str, pattern: &str, directories: bool,
+                report_error: &mut impl FnMut(&'static str, io::Error)) -> Vec<String> {
     let mut result = Vec::new();
     let target = join(directory, pattern);
     let target_wide = wide(&target);
@@ -133,50 +140,25 @@ fn match_files(directory: &str, pattern: &str) -> Vec<String> {
     unsafe {
         let handle = FindFirstFileW(target_wide.as_ptr(), &mut data);
         if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound { report_error("FindFirstFileW", error); }
             return result;
         }
 
         loop {
             let name = entry_name(&data);
-            // FindFirstFile 也会返回同名的目录；Directory.EnumerateFiles 只给文件。
-            if data.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 && !name.is_empty() {
+            let is_directory = data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            if is_directory == directories && !name.is_empty() && name != "." && name != ".." {
                 result.push(join(directory, &name));
             }
             data = FindDataW::default();
             if FindNextFileW(handle, &mut data) == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_NO_MORE_FILES) { report_error("FindNextFileW", error); }
                 break;
             }
         }
-        FindClose(handle);
-    }
-
-    result
-}
-
-/// 目录下的子目录名（不含 `.` / `..`）。
-fn sub_directories(directory: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let target = join(directory, "*");
-    let target_wide = wide(&target);
-    let mut data = FindDataW::default();
-
-    unsafe {
-        let handle = FindFirstFileW(target_wide.as_ptr(), &mut data);
-        if handle == INVALID_HANDLE_VALUE || handle == 0 {
-            return result;
-        }
-
-        loop {
-            let name = entry_name(&data);
-            if data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && name != "." && name != ".." {
-                result.push(join(directory, &name));
-            }
-            data = FindDataW::default();
-            if FindNextFileW(handle, &mut data) == 0 {
-                break;
-            }
-        }
-        FindClose(handle);
+        if FindClose(handle) == 0 { report_error("FindClose", io::Error::last_os_error()); }
     }
 
     result
@@ -195,6 +177,11 @@ fn join(directory: &str, name: &str) -> String {
 /// depth_limit 只对递归生效：根目录下的文件按 0 层算，`root\run_id\run.log` 是 1 层。
 /// 顺序不保证与 .NET 一致（NTFS 枚举顺序随索引变化），调用方必须自己排序。
 pub fn enumerate_files(root: &str, pattern: &str, recursive: bool, depth_limit: u32, limit: usize) -> Vec<String> {
+    enumerate_files_with_errors(root, pattern, recursive, depth_limit, limit, |_, _| {})
+}
+
+pub(crate) fn enumerate_files_with_errors(root: &str, pattern: &str, recursive: bool, depth_limit: u32, limit: usize,
+                                         mut report_error: impl FnMut(&'static str, io::Error)) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut overflow = false;
@@ -203,7 +190,7 @@ pub fn enumerate_files(root: &str, pattern: &str, recursive: bool, depth_limit: 
     queue.push_back((root.to_string(), 0u32));
 
     while let Some((directory, depth)) = queue.pop_front() {
-        for file in match_files(&directory, pattern) {
+        for file in find_entries(&directory, pattern, false, &mut report_error) {
             if result.len() >= limit {
                 overflow = true;
                 break;
@@ -217,7 +204,7 @@ pub fn enumerate_files(root: &str, pattern: &str, recursive: bool, depth_limit: 
         }
 
         if recursive && depth < depth_limit {
-            for child in sub_directories(&directory) {
+            for child in find_entries(&directory, "*", true, &mut report_error) {
                 queue.push_back((child, depth + 1));
             }
         }

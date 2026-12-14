@@ -34,6 +34,12 @@ public sealed class ExternalLogPipeline
     private readonly string? _remoteLogPattern;
     private bool _otherViewAnalysisActive;
     private readonly bool _captureModelErrors;
+    private readonly string? _correlation;
+    private readonly FailureLog.RepeatedFailure _projectionFailure;
+    private readonly FailureLog.RepeatedFailure _displayRuleFailure;
+    private readonly FailureLog.RepeatedFailure _analysisPrepareFailure;
+    private readonly FailureLog.RepeatedFailure _tickFailure;
+    private readonly FailureLog.RepeatedStatus _emptyTickLimit;
     private bool AnalyzeOtherViews => _captureModelErrors || TaskLogModel.ErrorsEnabled;
     private TaskLogModel.Session? _modelSession;
     private TaskLogPanel? _modelPanel;
@@ -47,6 +53,7 @@ public sealed class ExternalLogPipeline
     /// 绑定后整份文件生命周期内不再切换 —— 通道里前后两种日志形态混着出现比不精简更难读。</para>
     /// </summary>
     private IExternalLogAdapter? _adapter;
+    private ExternalLogAdapterDiagnostics? _adapterDiagnostics;
 
     /// <summary>内容探针累积的原始行（最多 <see cref="AdapterProbeLimit"/> 条）。</summary>
     private readonly List<string> _adapterProbeLines = new();
@@ -59,22 +66,46 @@ public sealed class ExternalLogPipeline
     /// <param name="adapter">显式线索命中的适配器；<c>null</c> 时靠内容探针。</param>
     public ExternalLogPipeline(string? view, bool? maafw, IExternalLogAdapter? adapter,
         bool analyzeOtherViews = false, ExternalLogAdapterHint? hint = null,
-        IReadOnlyList<LogDisplayRule>? displayRules = null, string? remoteLogPattern = null, bool captureModelErrors = false)
+        IReadOnlyList<LogDisplayRule>? displayRules = null, string? remoteLogPattern = null, bool captureModelErrors = false,
+        string? correlation = null)
     {
+        _correlation = correlation;
+        _projectionFailure = new("external-log-pipeline.append", correlation: correlation);
+        _displayRuleFailure = new("external-log-pipeline.display-rule", correlation: correlation);
+        _analysisPrepareFailure = new("external-log-pipeline.prepare-analysis", correlation: correlation);
+        _tickFailure = new("external-log-pipeline.tick", correlation: correlation);
+        _emptyTickLimit = new("external-log-pipeline.tick-empty-limit", correlation);
         _view = ExternalLogViews.Normalize(view);
         _adapter = adapter;
         _initialAdapter = adapter;
         _adapterProbeDone = adapter is not null;
-        _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw) { View = _view };
+        _projector = new ExternalLogProjector(LogLabelMap.Empty, maafw, correlation) { View = _view };
+        BindAdapterDiagnostics();
         _displayRules = _view == ExternalLogViews.Panel ? displayRules : null;
         _remoteLogPattern = remoteLogPattern;
         _captureModelErrors = captureModelErrors;
         if (analyzeOtherViews && _view != ExternalLogViews.Panel)
-            _analysisPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, maafw, ExternalLogAdapterRegistry.Select(hint));
+            _analysisPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, maafw, ExternalLogAdapterRegistry.Select(hint), correlation: correlation);
     }
 
     internal Task<ExternalLogLine> ClassifyPanel(ExternalLogLine line, string? taskName,
         TaskLogModel.Session? session, string? sourceFile = null)
+    {
+        try
+        {
+            var result = PrepareClassification(line, taskName, session, sourceFile);
+            if (session is not null) _analysisPrepareFailure.End(recovered: true);
+            return result;
+        }
+        catch (Exception error)
+        {
+            _analysisPrepareFailure.Report(error);
+            return Task.FromResult(line);
+        }
+    }
+
+    private Task<ExternalLogLine> PrepareClassification(ExternalLogLine line, string? taskName,
+        TaskLogModel.Session? session, string? sourceFile)
     {
         if (_view != ExternalLogViews.Panel)
             return AnalyzeOtherViews && _analysisPipeline is not null && session is not null && line.AnalysisInputs is { } inputs
@@ -84,7 +115,7 @@ public sealed class ExternalLogPipeline
         if (_modelSession != session)
         {
             _modelSession = session;
-            _modelPanel = session is null ? null : new TaskLogPanel(input => session.ClassifyAsync(input));
+            _modelPanel = session is null ? null : new TaskLogPanel(input => session.ClassifyAsync(input), _correlation);
         }
 
         return _modelPanel is { } panel && session is not null
@@ -123,14 +154,41 @@ public sealed class ExternalLogPipeline
 
     internal void Reset()
     {
+        EndDiagnostics();
         _modelPanel?.Reset();
         _analysisPipeline?.Reset();
         _otherViewAnalysisActive = false;
         _projector.Reset();
-        _adapter?.Reset();
-        _adapter = _initialAdapter;
+        var nextAdapter = _initialAdapter;
+        try { _adapter?.Reset(); }
+        catch (Exception error)
+        {
+            FailureLog.Write("external-log-pipeline.reset-adapter", error, _correlation);
+            if (ReferenceEquals(_adapter, nextAdapter)) nextAdapter = null;
+        }
+        _adapter = nextAdapter;
+        BindAdapterDiagnostics();
         _adapterProbeDone = _adapter is not null;
         _adapterProbeLines.Clear();
+    }
+
+    internal void EndDiagnostics()
+    {
+        _projectionFailure.End(recovered: false);
+        _displayRuleFailure.End(recovered: false);
+        _analysisPrepareFailure.End(recovered: false);
+        _tickFailure.End(recovered: false);
+        _emptyTickLimit.End();
+        _projector.EndDiagnostics();
+        _adapterDiagnostics?.End();
+        _analysisPipeline?.EndDiagnostics();
+    }
+
+    private void BindAdapterDiagnostics()
+    {
+        _adapterDiagnostics = null;
+        if (_adapter is IExternalLogDiagnosticSource source)
+            source.Diagnostics = _adapterDiagnostics = new(_adapter.Id, _correlation);
     }
 
     /// <summary>当前绑定的适配器（<c>null</c> = 走粗略链路）。</summary>
@@ -180,15 +238,20 @@ public sealed class ExternalLogPipeline
             // 多行输出、关键字告警和其他记录继续由原有投影处理。
             if (!projected.KeywordHit && (projected.Raw.Length == 0 || projected.Raw == raw))
             {
-                foreach (var rule in _displayRules)
+                try
                 {
-                    var display = rule.Match(raw, fileName, _remoteLogPattern);
-                    if (display is null) continue;
-                    if (projected.Level is not (ExternalLogLevel.Error or ExternalLogLevel.Warn)
-                        || display.Kind is ExternalLogKind.TaskFail or ExternalLogKind.Warn)
-                        projected.DisplayOverride = display;
-                    break;
+                    foreach (var rule in _displayRules)
+                    {
+                        var display = rule.Match(raw, fileName, _remoteLogPattern);
+                        if (display is null) continue;
+                        if (projected.Level is not (ExternalLogLevel.Error or ExternalLogLevel.Warn)
+                            || display.Kind is ExternalLogKind.TaskFail or ExternalLogKind.Warn)
+                            projected.DisplayOverride = display;
+                        break;
+                    }
+                    _displayRuleFailure.End(recovered: true);
                 }
+                catch (Exception error) { _displayRuleFailure.Report(error); }
             }
         }
         if (_analysisPipeline is null) return;
@@ -211,13 +274,23 @@ public sealed class ExternalLogPipeline
         ExternalLogLine line, string raw, IReadOnlyList<string>? keywords, List<ExternalLogLine> result)
     {
         var count = result.Count;
-        AppendProjected(line, raw, keywords, result);
-        // Some adapters omit the row before the panel gets it. Give well-formed game
-        // evidence a model-only input, not a new unconditional display rule.
-        if (result.Count == count && _view == ExternalLogViews.Panel && TaskLogModel.Enabled &&
-            line.Level is not (ExternalLogLevel.Trace or ExternalLogLevel.Debug) && TaskLogPanel.CanConsiderGameEvidence(raw))
-            result.Add(new ExternalLogLine { Text = line.Text, Raw = raw, NodeText = line.ArchiveText,
-                Level = line.Level, SourceTime = line.SourceTime, ModelOnly = true });
+        try
+        {
+            AppendProjected(line, raw, keywords, result);
+            // Some adapters omit the row before the panel gets it. Give well-formed game
+            // evidence a model-only input, not a new unconditional display rule.
+            if (result.Count == count && _view == ExternalLogViews.Panel && TaskLogModel.Enabled &&
+                line.Level is not (ExternalLogLevel.Trace or ExternalLogLevel.Debug) && TaskLogPanel.CanConsiderGameEvidence(raw))
+                result.Add(new ExternalLogLine { Text = line.Text, Raw = raw, NodeText = line.ArchiveText,
+                    Level = line.Level, SourceTime = line.SourceTime, ModelOnly = true });
+            _projectionFailure.End(recovered: true);
+        }
+        catch (Exception error)
+        {
+            _projectionFailure.Report(error);
+            result.RemoveRange(count, result.Count - count);
+            result.Add(line);
+        }
     }
 
     private void AppendProjected(
@@ -237,6 +310,7 @@ public sealed class ExternalLogPipeline
         {
             _adapterProbeLines.Add(raw);
             _adapter = ExternalLogAdapterRegistry.DetectByContent(_adapterProbeLines);
+            if (_adapter is not null) BindAdapterDiagnostics();
             (_adapter as IExternalLogLabelAware)?.SetLabels(Volatile.Read(ref _labels));
             if (_adapter is not null || _adapterProbeLines.Count >= AdapterProbeLimit)
             {
@@ -368,14 +442,29 @@ public sealed class ExternalLogPipeline
     private List<ExternalLogLine> TickCore()
     {
         var result = new List<ExternalLogLine>();
+        try
+        {
+            CollectTicks(result);
+            _tickFailure.End(recovered: true);
+        }
+        catch (Exception error) { _tickFailure.Report(error); }
+        return result;
+    }
+
+    private void CollectTicks(List<ExternalLogLine> result)
+    {
         var now = Environment.TickCount64;
 
         if (_adapter is not null)
         {
-            while (result.Count < MaxOutputLinesPerPoll)
+            for (var i = 0; i < MaxOutputLinesPerPoll; i++)
             {
                 var projection = _adapter.Tick(now);
-                if (projection is null) { break; }
+                if (projection is null)
+                {
+                    _emptyTickLimit.Observe(0);
+                    return;
+                }
                 if (projection.PanelText.Length == 0 && projection.NodeText.Length == 0) { continue; }
 
                 result.Add(new ExternalLogLine
@@ -388,12 +477,12 @@ public sealed class ExternalLogPipeline
                     SourceTime = projection.SourceTime,
                 });
             }
-
-            return result;
+            _emptyTickLimit.Observe(result.Count == 0 ? MaxOutputLinesPerPoll : 0);
+            return;
         }
 
         var tick = _projector.Tick(now);
-        if (tick is null) { return result; }
+        if (tick is null) { return; }
         result.Add(new ExternalLogLine
         {
             Text = tick.PanelText,
@@ -401,7 +490,6 @@ public sealed class ExternalLogPipeline
             Kind = tick.Kind,
             Level = ExternalLogLevel.Info,
         });
-        return result;
     }
 
     /// <summary>

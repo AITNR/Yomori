@@ -13,16 +13,31 @@ internal sealed class DiagnosticRun
 {
     private const string Marker = "diagnostic-run.json";
     private const string PreviousMarker = "diagnostic-run.previous.json";
+    private const string InvalidMarker = "损坏或无法读取";
     private static readonly Regex LogName = new(@"^\d{4}-\d{2}-\d{2}(?:\(\d{1,7}\))?\.log$", RegexOptions.CultureInvariant);
     private readonly string _directory;
     private readonly object _gate = new();
+    private readonly FailureLog.RepeatedFailure _persistFailure = new("diagnostic-run.persist");
     private RunStamp _stamp;
+    private bool _previousMarkerPending = true;
+    private bool _writePending = true;
+    private bool _invalidPreviousMarker;
 
     private DiagnosticRun(string directory, RunStamp stamp) => (_directory, _stamp) = (directory, stamp);
 
     internal static DiagnosticRun? Current { get; private set; }
     internal RunStamp Snapshot { get { lock (_gate) return _stamp; } }
-    internal string MarkerStatus { get; private set; } = "可用";
+    internal string MarkerStatus
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_writePending) return "进程记录无法写入；重启后可能缺失";
+                return _invalidPreviousMarker ? "上一次运行记录损坏；更早的记录已清除" : "可用";
+            }
+        }
+    }
 
     // AppPaths.LogDir can be shared by different users and the UI mutex is per Windows session.
     // Keep their recent-run pairs separate. The opaque scope stays local and is never exported.
@@ -41,7 +56,7 @@ internal sealed class DiagnosticRun
     internal static void StartForPrimary(string logDirectory)
     {
         try { Start(ScopedDirectory(logDirectory)); }
-        catch { /* Diagnostics cannot prevent primary UI startup. */ }
+        catch (Exception error) { FailureLog.Write("diagnostic-run.scope", error); }
     }
 
     internal static void Start(string directory)
@@ -53,41 +68,34 @@ internal sealed class DiagnosticRun
             var run = new DiagnosticRun(directory, new RunStamp(Guid.NewGuid(), process.Id,
                 process.StartTime.ToUniversalTime(), null, version ?? "unknown", null, null));
             Current = run;
-            Directory.CreateDirectory(directory);
-            var status = ReadMarker(Path.Combine(directory, Marker), out var previous);
-            if (previous is not null)
-                WriteAtomic(Path.Combine(directory, PreviousMarker), previous);
-            else if (status == "损坏或无法读取")
-                run.MarkerStatus = "上一次运行记录损坏或不可读；旧记录不能替代上次运行";
-            if (previous is null && File.Exists(Path.Combine(directory, PreviousMarker)))
-                File.Delete(Path.Combine(directory, PreviousMarker));
-            run.Persist();
+            FailureLog.SetRun(run._stamp.Id);
+            lock (run._gate) run.Persist();
         }
-        catch
+        catch (Exception error)
         {
-            if (Current is { } run) run.MarkerStatus = "进程记录无法写入；重启后可能缺失";
+            FailureLog.Write("diagnostic-run.start", error);
         }
     }
 
     private const int MaxBoundLogFiles = 16;
 
-    internal static void BindLog(string path)
+    internal static bool BindLog(string path)
     {
         var name = Path.GetFileName(path);
-        if (Current is not { } run || !LogName.IsMatch(name)) return;
+        if (Current is not { } run) return true;
+        if (!LogName.IsMatch(name)) return false;
         lock (run._gate)
         {
             if (run._stamp.LogFile is null)
             {
                 run._stamp = run._stamp with { LogFile = name };
-                run.Persist();
-                return;
+                return run.Persist();
             }
 
             var existing = run._stamp.AllLogFiles();
             if (existing.Any(f => string.Equals(f, name, StringComparison.OrdinalIgnoreCase)))
             {
-                return;
+                return !run._writePending || run.Persist();
             }
 
             // 跨午夜按日轮转：保留 LogFile 为首个文件兼容旧解析，将追加轮转文件写入 LogFiles（保留最近 16 份以控大小）。
@@ -97,7 +105,7 @@ internal sealed class DiagnosticRun
                 extras.RemoveRange(0, extras.Count - (MaxBoundLogFiles - 1));
             }
             run._stamp = run._stamp with { LogFiles = extras };
-            run.Persist();
+            return run.Persist();
         }
     }
 
@@ -106,8 +114,9 @@ internal sealed class DiagnosticRun
         if (Current is not { } run) return;
         lock (run._gate)
         {
-            if (run._stamp.EndedUtc is not null) return;
-            run._stamp = run._stamp with { EndedUtc = DateTimeOffset.UtcNow, Exit = startupFailure ? "startup-failure" : "normal" };
+            if (run._stamp.EndedUtc is null)
+                run._stamp = run._stamp with { EndedUtc = DateTimeOffset.UtcNow, Exit = startupFailure ? "startup-failure" : "normal" };
+            else if (!run._writePending) return;
             run.Persist();
         }
     }
@@ -115,18 +124,45 @@ internal sealed class DiagnosticRun
     internal static string ReadPrevious(string directory, out RunStamp? stamp) =>
         ReadMarker(Path.Combine(directory, PreviousMarker), out stamp);
 
-    private static string ReadMarker(string path, out RunStamp? stamp)
+    internal static string ReadPreviousForExport(string directory, RunStamp? current, out RunStamp? stamp)
+    {
+        if (current is not null && Current is { } run &&
+            string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(run._directory)), StringComparison.OrdinalIgnoreCase))
+        {
+            lock (run._gate)
+            {
+                if (run._stamp.Id == current.Id && run._previousMarkerPending)
+                {
+                    // The active marker still belongs to the preceding run. The older marker may
+                    // belong to the run before that, so derive export evidence from the active file.
+                    var status = ReadMarker(Path.Combine(directory, Marker), out stamp);
+                    return status == "可用" ? "从尚未轮换的进程记录读取" : status;
+                }
+            }
+        }
+        return ReadPrevious(directory, out stamp);
+    }
+
+    private static string ReadMarker(string path, out RunStamp? stamp, bool retryUnreadable = false)
     {
         stamp = null;
         try
         {
             using var file = DiagnosticBundle.OpenSource(path);
-            if (file.Length > 4096) return "损坏或无法读取";
+            if (file.Length > 4096)
+            {
+                FailureLog.Write("diagnostic-run.marker-too-large", level: FailureLog.Level.Warning);
+                return InvalidMarker;
+            }
             var value = JsonSerializer.Deserialize<RunStamp>(file);
             if (value is null || value.Id == Guid.Empty || value.Pid <= 0 || value.StartedUtc.Year < 2020
                 || value.EndedUtc < value.StartedUtc
                 || (value.Exit, value.EndedUtc.HasValue) is not ((null, false) or ("normal", true) or ("startup-failure", true)))
-                return "损坏或无法读取";
+            {
+                FailureLog.Write("diagnostic-run.marker-invalid", level: FailureLog.Level.Warning);
+                return InvalidMarker;
+            }
             var validExtras = value.LogFiles?
                 .Where(f => !string.IsNullOrWhiteSpace(f) && LogName.IsMatch(f))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -141,13 +177,46 @@ internal sealed class DiagnosticRun
         }
         catch (FileNotFoundException) { return "无记录（首次运行或来自旧版本）"; }
         catch (DirectoryNotFoundException) { return "无记录（首次运行或来自旧版本）"; }
-        catch { return "损坏或无法读取"; }
+        catch (JsonException error)
+        {
+            FailureLog.Write("diagnostic-run.parse-marker", error, level: FailureLog.Level.Warning);
+            return InvalidMarker;
+        }
+        catch (Exception error)
+        {
+            if (retryUnreadable) throw;
+            FailureLog.Write("diagnostic-run.read-marker", error);
+            return InvalidMarker;
+        }
     }
 
-    private void Persist()
+    private bool Persist()
     {
-        try { WriteAtomic(Path.Combine(_directory, Marker), _stamp); }
-        catch { MarkerStatus = "进程记录无法写入；重启后可能缺失"; }
+        var path = Path.Combine(_directory, Marker);
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            if (_previousMarkerPending)
+            {
+                var previousPath = Path.Combine(_directory, PreviousMarker);
+                var status = ReadMarker(path, out var previous, retryUnreadable: true);
+                if (previous is not null) WriteAtomic(previousPath, previous);
+                else File.Delete(previousPath);
+                _invalidPreviousMarker = status == InvalidMarker;
+                _previousMarkerPending = false;
+            }
+
+            WriteAtomic(path, _stamp);
+            _writePending = false;
+            _persistFailure.End(recovered: true);
+            return true;
+        }
+        catch (Exception error)
+        {
+            _writePending = true;
+            _persistFailure.Report(error);
+            return false;
+        }
     }
 
     private static void WriteAtomic(string path, RunStamp stamp)
@@ -162,7 +231,11 @@ internal sealed class DiagnosticRun
             }
             File.Move(temporary, path, overwrite: true);
         }
-        finally { try { File.Delete(temporary); } catch { } }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception error) { FailureLog.Write("diagnostic-run.delete-temporary", error); }
+        }
     }
 }
 

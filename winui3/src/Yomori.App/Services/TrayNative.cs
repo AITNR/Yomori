@@ -55,7 +55,6 @@ internal static class TrayNative
     public const uint WS_EX_TOOLWINDOW = 0x00000080;
 
     /// <summary>RegisterClassW 失败时 GetLastError 的"类已存在"。</summary>
-    public const int ERROR_CLASS_ALREADY_EXISTS = 1410;
 
     // ---------------- 弹出菜单 ----------------
 

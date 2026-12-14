@@ -24,7 +24,7 @@ internal sealed record InitWizardFailureReport(
         {
             case RdpOperationBlocker.OperationLock:
                 return new("开始 RDP 解锁", "无法取得远程桌面操作锁。",
-                    "确认其他远程桌面操作已结束，再以管理员身份重新打开 Yomori。");
+                    "确认其他远程桌面操作已结束后重试。仍失败时，按诊断编号查看运行日志。", result.Summary);
             case RdpOperationBlocker.PendingRecovery:
                 return new("确认上一次操作的状态", "上一次远程桌面操作尚未收尾。",
                     "查看运行日志，确认上一次操作已收尾后再试。");

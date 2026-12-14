@@ -26,6 +26,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\KeyboardToggleState.cs" Link="Production\Models\KeyboardToggleState.cs" />
 
     <Compile Include="..\..\src\Yomori.App\Services\RdpNativeInterop.cs" Link="Production\Services\RdpNativeInterop.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpEmbeddedClient.cs" Link="Production\Services\RdpEmbeddedClient.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpDirtyPathStats.cs" Link="Production\Services\RdpDirtyPathStats.cs" />
   </ItemGroup>

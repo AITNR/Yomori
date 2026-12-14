@@ -1,9 +1,9 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using Yomori.Services;
 
 namespace Yomori.Helpers;
 
@@ -12,13 +12,17 @@ namespace Yomori.Helpers;
 ///
 /// <para>目录枚举结果只保留一个很小的有界快照：目录新增/删除/重命名文件时，
 /// 目录的 <see cref="Directory.GetLastWriteTimeUtc(string)"/> 会变化，下次调用就重新枚举。
-/// 文件内容是否变化不在这里判断；候选文件真正读取前还会核对长度与最后写入时间。</para>
+/// 此处只缓存文件列表。主窗口打开候选文件后会校验长度并等待解码完成。</para>
 ///
 /// <para>⚠️ 不要在这里引入任何 <c>Microsoft.UI.Xaml</c> 类型 ——
 /// 该类由纯 .NET 的 HomeBannerPickerChecks 直接链接编译。</para>
 /// </summary>
 public static class HomeBannerPicker
 {
+    internal enum CatalogState { Ready, Missing, Failed }
+
+    internal readonly record struct CatalogResult(IReadOnlyList<string> Images, CatalogState State);
+
     /// <summary>
     /// 允许出现在图库里的扩展名。与「更换图片…」的过滤器、以及
     /// <c>BitmapImage.SetSourceAsync</c> 实际能吃下的格式保持一致
@@ -78,32 +82,43 @@ public static class HomeBannerPicker
     /// <para>同一目录且目录时间戳未变时复用上次的快照。返回的是只读包装，
     /// 调用方不能修改缓存内容；快照本身也会在目录新增/删除文件后失效。</para>
     /// </summary>
-    public static IReadOnlyList<string> EnumerateImages(string? directory)
+    public static IReadOnlyList<string> EnumerateImages(string? directory) => ReadCatalog(directory, null).Images;
+
+    internal static CatalogResult ReadCatalog(string? directory, string? correlation)
     {
         if (string.IsNullOrWhiteSpace(directory))
         {
-            return Array.Empty<string>();
+            return new(Array.Empty<string>(), CatalogState.Missing);
         }
 
-        string fullDirectory;
+        string? fullDirectory = null;
         DateTime directoryLastWriteTimeUtc;
+        var stage = "wallpaper-catalog.resolve-directory";
         try
         {
             fullDirectory = Path.GetFullPath(directory);
-            if (!Directory.Exists(fullDirectory))
+            stage = "wallpaper-catalog.read-directory";
+            if ((File.GetAttributes(fullDirectory) & FileAttributes.Directory) == 0)
             {
                 RemoveCachedCatalog(fullDirectory);
-                return Array.Empty<string>();
+                FailureLog.Write("wallpaper-catalog.not-directory", correlation: correlation);
+                return new(Array.Empty<string>(), CatalogState.Failed);
             }
 
             // 先取时间戳再枚举：如果枚举过程中目录刚好变化，这次快照会带着
             // 变化前的时间戳，下一次调用仍会因时间戳不一致而重新枚举。
             directoryLastWriteTimeUtc = Directory.GetLastWriteTimeUtc(fullDirectory);
         }
-        catch (Exception)
+        catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
         {
-            // 目录被删/被占用/没权限：当作没有图处理（有占位提示兜底），不往上抛。
-            return Array.Empty<string>();
+            if (fullDirectory is not null) RemoveCachedCatalog(fullDirectory);
+            return new(Array.Empty<string>(), CatalogState.Missing);
+        }
+        catch (Exception error)
+        {
+            if (fullDirectory is not null) RemoveCachedCatalog(fullDirectory);
+            FailureLog.Write(stage, error, correlation);
+            return new(Array.Empty<string>(), CatalogState.Failed);
         }
 
         lock (CatalogCacheGate)
@@ -112,17 +127,28 @@ public static class HomeBannerPicker
                 && cached.DirectoryLastWriteTimeUtc == directoryLastWriteTimeUtc)
             {
                 cached.LastUse = ++_catalogUseSequence;
-                return cached.Images;
+                return new(cached.Images, CatalogState.Ready);
             }
         }
 
-        var images = EnumerateImagesUncached(fullDirectory);
-        if (images is null)
+        IReadOnlyList<string> images;
+        try
         {
-            // 枚举失败不能被当成“这个目录一直是空的”缓存起来；
-            // 否则一次临时占用/权限抖动会一直显示占位，直到目录时间戳再变化。
+            images = Array.AsReadOnly(Directory.EnumerateFiles(fullDirectory)
+                .Where(IsSupported)
+                .OrderBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)
+                .ToArray());
+        }
+        catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
+        {
             RemoveCachedCatalog(fullDirectory);
-            return Array.Empty<string>();
+            return new(Array.Empty<string>(), CatalogState.Missing);
+        }
+        catch (Exception error)
+        {
+            RemoveCachedCatalog(fullDirectory);
+            FailureLog.Write("wallpaper-catalog.enumerate", error, correlation);
+            return new(Array.Empty<string>(), CatalogState.Failed);
         }
 
         lock (CatalogCacheGate)
@@ -135,7 +161,7 @@ public static class HomeBannerPicker
 
             CatalogCache[fullDirectory] = entry;
             TrimCatalogCache();
-            return entry.Images;
+            return new(entry.Images, CatalogState.Ready);
         }
     }
 
@@ -148,9 +174,11 @@ public static class HomeBannerPicker
     /// </summary>
     /// <param name="random">注入用（测试里给固定种子）；生产传 null 用 <see cref="Random.Shared"/>。</param>
     /// <returns>选中的绝对路径；目录里没有可用图片时返回 null。</returns>
-    public static string? PickRandom(string? directory, string? avoidPath = null, Random? random = null)
+    public static string? PickRandom(string? directory, string? avoidPath = null, Random? random = null) =>
+        PickRandomImage(EnumerateImages(directory), avoidPath, random);
+
+    internal static string? PickRandomImage(IReadOnlyList<string> all, string? avoidPath, Random? random = null)
     {
-        var all = EnumerateImages(directory);
         if (all.Count == 0)
         {
             return null;
@@ -171,23 +199,6 @@ public static class HomeBannerPicker
 
         var rng = random ?? Random.Shared;
         return pool[rng.Next(pool.Count)];
-    }
-
-    private static IReadOnlyList<string>? EnumerateImagesUncached(string directory)
-    {
-        try
-        {
-            var images = Directory.EnumerateFiles(directory)
-                .Where(IsSupported)
-                .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            return Array.AsReadOnly(images);
-        }
-        catch (Exception)
-        {
-            return null;
-        }
     }
 
     private static void RemoveCachedCatalog(string directory)

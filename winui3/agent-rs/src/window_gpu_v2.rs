@@ -56,6 +56,7 @@ impl WindowFrames {
                     .position(|g| g.token == c.key && g.target.exe.eq_ignore_ascii_case(exe))
                     .ok_or("WINDOW_SOURCE_CHANGED")?
             };
+        let report = self.capture_report();
         let g = &mut self.sources[index];
         g.last_use = began;
         let luid = g.pinned.ok_or("WINDOW_ADAPTER_UNKNOWN")?;
@@ -92,7 +93,7 @@ impl WindowFrames {
             g.pending = None;
             let after = wgc_capture::export::ticks()?;
             if g.source.is_none() {
-                g.source = Some(WindowSource::new(g.target.window.hwnd, w, h, luid)?)
+                g.source = Some(WindowSource::new(g.target.window.hwnd, w, h, luid, report)?)
             }
             let source = g.source.as_mut().ok_or("WINDOW_SOURCE_CHANGED")?;
             let stamp = source.next(after, crop, &c.text, !png, None, || {

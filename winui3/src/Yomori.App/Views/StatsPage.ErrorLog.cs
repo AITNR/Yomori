@@ -36,8 +36,12 @@ public sealed partial class StatsPage
         var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
         string? projection = null;
         try { projection = File.ReadAllText(path); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("stats-page.read-projection", error);
+        }
         return new TimelineLogAnalysis(path, projection, model);
     }
 
@@ -55,13 +59,17 @@ public sealed partial class StatsPage
                          .OrderByDescending(file => file.LastWriteTimeUtc).Skip(maxCachedExcerpts))
                 old.Delete();
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("stats-page.write-projection", error);
+        }
         finally
         {
             try { File.Delete(temporary); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("stats-page.delete-projection-temp", error);
+            }
         }
     }
 
@@ -114,6 +122,7 @@ public sealed partial class StatsPage
         var roots = ExternalLogStore.ViewRoots().Select(root => root.Path).ToArray();
         var matches = new List<TimelineLogLine>();
         var readFailed = false;
+        var readId = Guid.NewGuid().ToString("N");
 
         for (var day = from.Date; day <= to.Date; day = day.AddDays(1))
         {
@@ -152,10 +161,13 @@ public sealed partial class StatsPage
                     }
                     if (matches.Count > previousCount) break;
                 }
-                catch (FileNotFoundException) { }
-                catch (DirectoryNotFoundException) { }
-                catch (IOException) { readFailed = true; }
-                catch (UnauthorizedAccessException) { readFailed = true; }
+                catch (Exception error) when (error is (FileNotFoundException or DirectoryNotFoundException) &&
+                    !string.Equals(path, item.Error.ArchivePath, StringComparison.OrdinalIgnoreCase)) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    readFailed = true;
+                    FailureLog.Write("stats-page.read-error-log", error, readId, observations: matches.Count - previousCount);
+                }
             }
         }
 

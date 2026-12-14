@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -128,7 +129,8 @@ public sealed class RuntimeStatsManager
 
         File.WriteAllText(sessionCsv, csv.ToString(), new UTF8Encoding(true));
 
-        var history = LoadHistory();
+        // Preserve unreadable history for repair. The session exports above still contain this run.
+        var history = ReadHistoryFileCore(HistoryPath, updating: true);
         foreach (var record in records)
         {
             var name = string.IsNullOrWhiteSpace(record.TaskName) ? "未命名" : record.TaskName;
@@ -162,9 +164,12 @@ public sealed class RuntimeStatsManager
     /// 统计落在代理副本的 runtime_stats\&lt;账户&gt; 下，主控端要汇总展示就得按路径去读，
     /// 而不是只能读自己那个 RuntimeStatsManager 实例（它还会顺手建目录，不适合拿来做探测）。
     /// </summary>
-    public static Dictionary<string, RuntimeHistoryItem> ReadHistoryFile(string path)
+    public static Dictionary<string, RuntimeHistoryItem> ReadHistoryFile(string path) =>
+        ReadHistoryFileCore(path, updating: false);
+
+    private static Dictionary<string, RuntimeHistoryItem> ReadHistoryFileCore(string path, bool updating)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return new Dictionary<string, RuntimeHistoryItem>();
         }
@@ -172,11 +177,25 @@ public sealed class RuntimeStatsManager
         try
         {
             var text = File.ReadAllText(path, Encoding.UTF8);
-            return JsonSerializer.Deserialize<Dictionary<string, RuntimeHistoryItem>>(text, Options)
-                   ?? new Dictionary<string, RuntimeHistoryItem>();
+            var history = JsonSerializer.Deserialize<Dictionary<string, RuntimeHistoryItem>>(text, Options);
+            if (history is null) throw new InvalidDataException("Runtime history must contain a statistics object.");
+            var invalid = history.Where(pair => pair.Value is null).Select(pair => pair.Key).ToArray();
+            if (invalid.Length > 0)
+            {
+                if (updating) throw new InvalidDataException("Runtime history contains a missing task record.");
+                FailureLog.Write("runtime-stats.invalid-history-rows", level: FailureLog.Level.Warning, observations: invalid.Length);
+                foreach (var key in invalid) history.Remove(key);
+            }
+            return history;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            return new Dictionary<string, RuntimeHistoryItem>();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(updating ? "runtime-stats.read-history-for-update" : "runtime-stats.read-history", error);
+            if (updating) throw;
             return new Dictionary<string, RuntimeHistoryItem>();
         }
     }

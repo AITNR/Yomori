@@ -16,19 +16,50 @@ unsafe extern "system" {
     fn WTSFreeMemory(data: *mut i32);
 }
 
-pub(super) fn interactive(target: &Window) -> bool {
-    if target.session == 0 || !gpu_direct_capture::interactive_desktop() { return false; }
+fn last_win32_error() -> u32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+fn interactive(target: &Window, report: &mut impl FnMut(&'static str, u32)) -> bool {
+    if target.session == 0 || !gpu_direct_capture::interactive_desktop(&mut *report) { return false; }
     unsafe {
         let mut state = std::ptr::null_mut();
         let mut bytes = 0;
         // WTSConnectState / WTSActive. A disconnected session can still have a default desktop.
-        if WTSQuerySessionInformationW(0, target.session, 8, &mut state, &mut bytes) == 0 || state.is_null() { return false; }
-        let active = bytes == 4 && *state == 0;
+        if WTSQuerySessionInformationW(0, target.session, 8, &mut state, &mut bytes) == 0 {
+            let code = last_win32_error();
+            if !state.is_null() { WTSFreeMemory(state); }
+            report("window_probe_session_query", code);
+            return false;
+        }
+        if state.is_null() || bytes != std::mem::size_of::<i32>() as u32 {
+            if !state.is_null() { WTSFreeMemory(state); }
+            report("window_probe_session_size", bytes);
+            return false;
+        }
+        let status = *state;
         WTSFreeMemory(state);
+        if status != 0 {
+            report("window_probe_session_inactive", status as u32);
+            return false;
+        }
         let desk = GetThreadDesktop(target.tid); // borrowed, never CloseDesktop
+        if desk == 0 {
+            report("window_probe_thread_desktop", last_win32_error());
+            return false;
+        }
+        if IsWindowEnabled(target.hwnd) == 0 {
+            report("window_probe_target_disabled", 0);
+            return false;
+        }
         let mut input = 0;
-        active && desk != 0 && IsWindowEnabled(target.hwnd) != 0
-            && GetUserObjectInformationW(desk, 6, (&mut input as *mut i32).cast(), 4, &mut bytes) != 0 && input != 0 // UOI_IO
+        // UOI_IO identifies the thread desktop as the one currently receiving input.
+        if GetUserObjectInformationW(desk, 6, (&mut input as *mut i32).cast(), 4, &mut bytes) == 0 {
+            report("window_probe_input_desktop", last_win32_error());
+            return false;
+        }
+        if input == 0 { report("window_probe_not_input_desktop", 0); }
+        input != 0
     }
 }
 
@@ -52,7 +83,8 @@ fn attempt(target: &Window, original: isize, mut observe: impl FnMut() -> Result
 
 impl WindowFrames {
     pub(crate) fn activate(&mut self, exe: Option<&str>, queued: Option<(u64, Instant)>,
-        input: &Mutex<InputState>, cancelled: impl Fn() -> bool) -> Result<&'static str, String> {
+        input: &Mutex<InputState>, cancelled: impl Fn() -> bool,
+        mut report: impl FnMut(&'static str, u32)) -> Result<&'static str, String> {
         let exe = exe.filter(|e| validate_exe(e)).ok_or("INVALID_PROCESS_EXE")?;
         let (epoch, received) = queued.ok_or("WINDOW_EXPIRED")?;
         let current = std::cell::Cell::new(epoch);
@@ -67,12 +99,12 @@ impl WindowFrames {
         let _dpi = PhysicalPixels::enter()?;
         let original = unsafe { GetForegroundWindow() };
         let target = inspect(exe, None)?;
-        if !interactive(&target) { return Err("WINDOW_NOT_INTERACTIVE".into()); }
+        if !interactive(&target, &mut report) { return Err("WINDOW_NOT_INTERACTIVE".into()); }
         // Drop cached exports outside the input lock. Never recycle a pre-activation binding.
-        *self = Self::default();
+        *self = Self { capture_report: self.capture_report.take(), ..Self::default() };
         attempt(&target, original, || {
             let observed = inspect(exe, None)?;
-            if !interactive(&observed) { return Err("WINDOW_NOT_INTERACTIVE".into()); }
+            if !interactive(&observed, &mut report) { return Err("WINDOW_NOT_INTERACTIVE".into()); }
             check(&input.lock().unwrap())?;
             Ok((observed, unsafe { GetForegroundWindow() }))
         }, || {
@@ -113,7 +145,7 @@ mod tests {
         let input = Mutex::new(InputState::default());
         for (epoch, age, cancelled) in [(1,0,false), (0,3,false), (0,0,true)] {
             let queued = Some((epoch, Instant::now() - Duration::from_secs(age)));
-            assert_eq!(frames.activate(Some("demo.exe"), queued, &input, || cancelled).unwrap_err(), "WINDOW_CANCELLED");
+            assert_eq!(frames.activate(Some("demo.exe"), queued, &input, || cancelled, |_, _| {}).unwrap_err(), "WINDOW_CANCELLED");
         }
     }
 }

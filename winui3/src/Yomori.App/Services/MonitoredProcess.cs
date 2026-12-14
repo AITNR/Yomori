@@ -104,11 +104,11 @@ public sealed class ManagedProcessAdapter : IMonitoredProcess
                 _process.Kill(entireProcessTree: true);
             }
 
-            Wait(5000);
+            if (!Wait(5000)) FailureLog.Write("process.terminate-wait-timeout", code: _pid, elapsedMs: 5000);
         }
-        catch
+        catch (Exception error)
         {
-            // 进程可能已退出或权限不足，忽略
+            FailureLog.Write("process.terminate-managed", error, code: _pid);
         }
     }
 
@@ -129,6 +129,7 @@ public sealed class ManagedProcessAdapter : IMonitoredProcess
 public sealed class ElevatedProcessAdapter : IMonitoredProcess
 {
     private readonly object _gate = new();
+    private readonly FailureLog.RepeatedFailure _waitFailure;
     private IntPtr _handle;
     private int? _exitCode;
 
@@ -136,6 +137,7 @@ public sealed class ElevatedProcessAdapter : IMonitoredProcess
     {
         _handle = handle;
         Pid = pid;
+        _waitFailure = new FailureLog.RepeatedFailure("process.monitor-wait", pid);
     }
 
     public int Pid { get; }
@@ -154,26 +156,7 @@ public sealed class ElevatedProcessAdapter : IMonitoredProcess
                 return null;
             }
 
-            var result = NativeMethods.WaitForSingleObject(_handle, 0);
-            if (result == NativeMethods.WaitTimeout)
-            {
-                return null;
-            }
-
-            if (result != NativeMethods.WaitObject0)
-            {
-                return null;
-            }
-
-            if (NativeMethods.GetExitCodeProcess(_handle, out var code))
-            {
-                _exitCode = (int)code;
-            }
-            else
-            {
-                _exitCode = -1;
-            }
-
+            WaitLocked(0);
             return _exitCode;
         }
     }
@@ -184,50 +167,75 @@ public sealed class ElevatedProcessAdapter : IMonitoredProcess
         var step = 100;
         while (true)
         {
-            if (Poll() is not null)
-            {
-                return true;
-            }
-
-            if (remaining <= 0)
-            {
-                return false;
-            }
-
-            var slice = Math.Min(step, remaining);
+            var slice = Math.Clamp(remaining, 0, step);
             lock (_gate)
             {
-                if (_handle == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                NativeMethods.WaitForSingleObject(_handle, (uint)slice);
+                if (_exitCode is not null) return true;
+                if (_handle == IntPtr.Zero) return false;
+                var result = WaitLocked((uint)slice);
+                if (result == NativeMethods.WaitObject0) return true;
+                if (result != NativeMethods.WaitTimeout || remaining <= 0) return false;
             }
             remaining -= slice;
         }
     }
 
-    public void Terminate()
+    private uint WaitLocked(uint milliseconds)
     {
-        try
+        const uint WaitFailed = uint.MaxValue;
+        var result = NativeMethods.WaitForSingleObject(_handle, milliseconds);
+        if (result == WaitFailed)
         {
-            if (Pid > 0)
+            var error = Marshal.GetLastPInvokeError();
+            _waitFailure.Report(new Win32Exception(error));
+        }
+        else if (result == NativeMethods.WaitTimeout || result == NativeMethods.WaitObject0)
+        {
+            _waitFailure.End(recovered: true);
+            if (result == NativeMethods.WaitObject0)
             {
-                ProcessHelper.TerminatePidTree(Pid);
-                return;
+                if (NativeMethods.GetExitCodeProcess(_handle, out var code)) _exitCode = unchecked((int)code);
+                else
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    FailureLog.Write("process.monitor-exit-code", new Win32Exception(error), code: Pid);
+                    _exitCode = -1;
+                }
             }
         }
-        catch
+        else
         {
-            // 落到 TerminateProcess 兜底
+            _waitFailure.Report(new ExternalException("Unexpected process wait status.", unchecked((int)result)));
+        }
+        return result;
+    }
+
+    public void Terminate()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        try
+        {
+            if (Pid > 0 && Poll() is null)
+            {
+                var result = ProcessHelper.TerminatePidTree(Pid, id);
+                if (result.Ok) return;
+                FailureLog.Write("process.terminate-elevated-tree", correlation: id, code: Pid);
+            }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("process.terminate-elevated-tree", error, id, Pid);
         }
 
         lock (_gate)
         {
-            if (_handle != IntPtr.Zero)
+            if (_handle != IntPtr.Zero && _exitCode is null)
             {
-                NativeMethods.TerminateProcess(_handle, 1);
+                if (!NativeMethods.TerminateProcess(_handle, 1))
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    FailureLog.Write("process.terminate-elevated-handle", new Win32Exception(error), id, Pid);
+                }
             }
         }
     }
@@ -239,16 +247,13 @@ public sealed class ElevatedProcessAdapter : IMonitoredProcess
         {
             handle = _handle;
             _handle = IntPtr.Zero;
+            _waitFailure.End(recovered: false);
         }
 
-        CloseHandle(handle);
-    }
-
-    private static void CloseHandle(IntPtr handle)
-    {
-        if (handle != IntPtr.Zero)
+        if (handle != IntPtr.Zero && !NativeMethods.CloseHandle(handle))
         {
-            NativeMethods.CloseHandle(handle);
+            var error = Marshal.GetLastPInvokeError();
+            FailureLog.Write("process.monitor-close", new Win32Exception(error), code: Pid);
         }
     }
 }
@@ -292,47 +297,83 @@ public static class ProcessLauncher
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 740)
         {
+            FailureLog.Write("process.launch-requires-elevation", ex, level: FailureLog.Level.Warning);
             return StartElevated(fileName, arguments, workingDirectory);
         }
     }
 
-    internal static IMonitoredProcess? FindStartedChild(int parentPid, string imagePath, long launchedAt, uint sessionId)
+    internal static IMonitoredProcess? FindStartedChild(int parentPid, string imagePath, long launchedAt, uint sessionId,
+        string? correlation = null, Action<string, int, int>? report = null)
     {
         var fileName = Path.GetFileName(imagePath);
-        var snapshot = ProcessHelper.SnapshotProcesses();
+        Action<string, Exception>? snapshotReport = report is null ? null : (stage, error) =>
+            report(stage, parentPid, (error as Win32Exception)?.NativeErrorCode ?? error.HResult);
+        var snapshot = ProcessHelper.SnapshotProcesses(out _, correlation, snapshotReport);
         var observedAt = DateTime.UtcNow.ToFileTimeUtc();
         foreach (var item in snapshot)
         {
             if (item.ParentPid != parentPid || !string.Equals(item.Name, fileName, StringComparison.OrdinalIgnoreCase)) continue;
             var child = OpenStartedProcess((uint)item.Pid, launchedAt, observedAt, sessionId,
-                image => string.Equals(image, imagePath, StringComparison.OrdinalIgnoreCase));
+                image => string.Equals(image, imagePath, StringComparison.OrdinalIgnoreCase), expectedChild: true, report: report);
             if (child is not null) return child;
         }
         return null;
     }
 
     internal static IMonitoredProcess? OpenStartedProcess(uint pid, long launchedAt, long observedAt, uint sessionId,
-        Func<string, bool> matchesImage)
+        Func<string, bool> matchesImage, bool expectedChild = false, Action<string, int, int>? report = null)
     {
         const uint queryAndWait = 0x1000 | 0x00100000;
+        const int ErrorInvalidParameter = 87;
         var handle = NativeMethods.OpenProcess(queryAndWait, 0, pid);
-        if (handle == IntPtr.Zero) return null;
+        if (handle == IntPtr.Zero)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if ((expectedChild || report is not null) && error != ErrorInvalidParameter)
+                Report("process.attach-open", error);
+            return null;
+        }
         try
         {
-            if (!NativeMethods.GetProcessTimes(handle, out var created, out _, out _, out _) ||
-                created < launchedAt || created > observedAt ||
-                !NativeMethods.ProcessIdToSessionId(pid, out var session) || session != sessionId) return null;
+            if (!NativeMethods.GetProcessTimes(handle, out var created, out _, out _, out _))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                Report("process.attach-query-time", error);
+                return null;
+            }
+            if (created < launchedAt || created > observedAt) return null;
+            if (!NativeMethods.ProcessIdToSessionId(pid, out var session))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error != ErrorInvalidParameter)
+                    Report("process.attach-query-session", error);
+                return null;
+            }
+            if (session != sessionId) return null;
             var actualImage = new StringBuilder(32768);
             var length = (uint)actualImage.Capacity;
-            if (!NativeMethods.QueryFullProcessImageNameW(handle, 0, actualImage, ref length) ||
-                !matchesImage(actualImage.ToString())) return null;
+            if (!NativeMethods.QueryFullProcessImageNameW(handle, 0, actualImage, ref length))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                Report("process.attach-query-image", error);
+                return null;
+            }
+            if (!matchesImage(actualImage.ToString())) return null;
             var process = new ElevatedProcessAdapter(handle, (int)pid);
             handle = IntPtr.Zero;
             return process;
         }
         finally
         {
-            if (handle != IntPtr.Zero) NativeMethods.CloseHandle(handle);
+            if (handle != IntPtr.Zero && !NativeMethods.CloseHandle(handle))
+                Report("process.attach-close", Marshal.GetLastPInvokeError());
+        }
+
+        void Report(string stage, int error)
+        {
+            var target = unchecked((int)pid);
+            if (report is not null) report(stage, target, error);
+            else FailureLog.Write(stage, new Win32Exception(error), code: target);
         }
     }
 
@@ -354,19 +395,30 @@ public static class ProcessLauncher
         if (!NativeMethods.ShellExecuteExW(ref info))
         {
             var error = Marshal.GetLastWin32Error();
+            var failure = new Win32Exception(error);
             if (error == 1223)
             {
-                throw new InvalidOperationException("用户取消了 UAC 管理员权限确认。");
+                FailureLog.Write("process.launch-elevation-canceled", failure, level: FailureLog.Level.Info);
+                throw new InvalidOperationException("用户取消了 UAC 管理员权限确认。", failure);
             }
 
-            throw new Win32Exception(error);
+            FailureLog.Write("process.launch-elevated", failure);
+            throw failure;
         }
 
+        if (info.hProcess == IntPtr.Zero)
+        {
+            FailureLog.Write("process.launch-elevated-no-handle");
+            throw new InvalidOperationException("提权启动后无法取得可监控的进程句柄。");
+        }
         var pid = NativeMethods.GetProcessId(info.hProcess);
         if (pid == 0)
         {
-            if (info.hProcess != IntPtr.Zero) NativeMethods.CloseHandle(info.hProcess);
-            throw new InvalidOperationException("提权启动后无法取得可监控的进程句柄。");
+            var failure = new Win32Exception(Marshal.GetLastPInvokeError());
+            FailureLog.Write("process.launch-elevated-read-id", failure);
+            if (!NativeMethods.CloseHandle(info.hProcess))
+                FailureLog.Write("process.launch-elevated-close", new Win32Exception(Marshal.GetLastPInvokeError()));
+            throw new InvalidOperationException("提权启动后无法取得可监控的进程 ID。", failure);
         }
         return new ElevatedProcessAdapter(info.hProcess, (int)pid);
     }

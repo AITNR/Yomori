@@ -12,7 +12,7 @@ use crate::text::{self, Level};
 use crate::winfs;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 
 pub const DEFAULT_PATTERN: &str = "*.log";
 pub const DEFAULT_FOLLOW_TAIL: bool = true;
@@ -162,10 +162,13 @@ pub struct LogTail {
     files: Vec<(String, Cursor)>,
     note: String,
     last_error: String,
+    read_error_code: Option<i32>,
     current_file: Option<String>,
     error_watch_start: Option<u64>,
     detect_raw_errors: bool,
 }
+
+type CandidateFiles = (Vec<String>, bool, Option<(&'static str, io::Error)>);
 
 impl LogTail {
     pub fn new(config: TailConfig) -> Self {
@@ -179,6 +182,7 @@ impl LogTail {
             files: Vec::new(),
             note: String::new(),
             last_error: String::new(),
+            read_error_code: None,
             current_file: None,
             detect_raw_errors: config.detect_raw_errors,
             error_watch_start: config.track_capture_baseline.then(|| {
@@ -189,7 +193,7 @@ impl LogTail {
         };
 
         // 构造时建立 baseline：跟尾模式从当前文件末尾开始，只关心本次运行新写的行。
-        if let Ok((candidates, _)) = tail.candidates() {
+        if let Ok((candidates, _, _)) = tail.candidates() {
             for file in candidates {
                 let meta = match winfs::meta(&file) {
                     Some(meta) => meta,
@@ -225,6 +229,8 @@ impl LogTail {
         if self.last_error.is_empty() { &self.note } else { &self.last_error }
     }
 
+    pub(crate) fn read_error_code(&self) -> Option<i32> { self.read_error_code }
+
     /// 是否还有缓存或未读字节 —— 收尾是有界的 drain 循环，靠它决定再来一拍。
     pub fn has_unread_data(&self) -> bool {
         if self
@@ -238,7 +244,7 @@ impl LogTail {
         }
 
         let candidates = match self.candidates() {
-            Ok((list, _)) => list,
+            Ok((list, _, _)) => list,
             Err(_) => return true,
         };
 
@@ -270,11 +276,13 @@ impl LogTail {
 
     fn read(&mut self, final_pass: bool) -> Vec<Line> {
         let mut result = Vec::new();
+        self.read_error_code = None;
 
-        let (mut candidates, overflow) = match self.candidates() {
+        let (mut candidates, overflow, enumeration_error) = match self.candidates() {
             Ok(pair) => pair,
-            Err(message) => {
-                self.last_error = message;
+            Err(error) => {
+                self.read_error_code = Some(error.raw_os_error().unwrap_or(-1));
+                self.last_error = format!("枚举外部日志失败：{error}");
                 return result;
             }
         };
@@ -294,6 +302,7 @@ impl LogTail {
                 self.root,
                 self.patterns.join(";")
             );
+            if let Some((api, error)) = enumeration_error { self.set_read_error(api, error); }
             return result;
         }
 
@@ -313,7 +322,7 @@ impl LogTail {
             .collect();
 
         // 删除的文件直接淘汰；重命名后不再匹配的旧文件最多再收一拍。
-        self.files.retain(|(path, _)| std::path::Path::new(path).exists());
+        self.files.retain(|(path, _)| !matches!(winfs::try_meta(path), Ok(None)));
 
         let mut order: Vec<String> = self.files.iter().map(|(path, _)| path.clone()).collect();
         order.push(candidates[0].clone());
@@ -324,55 +333,67 @@ impl LogTail {
         let ctx = Ctx { encoding: self.encoding, keywords: &self.keywords, detect_raw_errors: self.detect_raw_errors,
             error_watch_start: if final_pass { None } else { self.error_watch_start } };
         let mut bytes_remaining = MAX_READ_BYTES_PER_POLL;
+        let mut read_error = enumeration_error;
 
         for path in order {
             if bytes_remaining == 0 || result.len() >= MAX_OUTPUT_LINES_PER_POLL {
                 break;
             }
-            if std::path::Path::new(&path).exists() {
-                read_file(&mut files, &path, &mut result, ctx, final_pass, &mut bytes_remaining);
+            if let Err(error) = read_file(&mut files, &path, &mut result, ctx, final_pass, &mut bytes_remaining) {
+                read_error.get_or_insert(("read-log-file", error));
             }
-            if retired.contains(&path.to_ascii_lowercase()) || !std::path::Path::new(&path).exists() {
+            if retired.contains(&path.to_ascii_lowercase()) || matches!(winfs::try_meta(&path), Ok(None)) {
                 files.retain(|(tracked, _)| !tracked.eq_ignore_ascii_case(&path));
             }
         }
 
         self.files = files;
-        self.last_error.clear();
+        if let Some((api, error)) = read_error {
+            self.set_read_error(api, error);
+        } else {
+            self.last_error.clear();
+        }
         result
     }
 
-    fn candidates(&self) -> Result<(Vec<String>, bool), String> {
+    fn set_read_error(&mut self, api: &str, error: io::Error) {
+        self.read_error_code = Some(error.raw_os_error().unwrap_or(-1));
+        self.last_error = format!("读取外部日志失败（{api}）：{error}");
+    }
+
+    fn candidates(&self) -> io::Result<CandidateFiles> {
         if self.root.is_empty() {
-            return Err("日志路径为空".to_string());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "日志路径为空"));
         }
 
-        let meta = match winfs::meta(&self.root) {
+        let meta = match winfs::try_meta(&self.root)? {
             Some(meta) => meta,
             // 目录还不存在是常态（脚本启动后才建），按"暂时没有文件"处理。
-            None => return Ok((Vec::new(), false)),
+            None => return Ok((Vec::new(), false, None)),
         };
 
         if !meta.is_dir {
             // 直接指定了文件：模式与递归都不参与。
-            return Ok((vec![self.root.clone()], false));
+            return Ok((vec![self.root.clone()], false, None));
         }
 
         Ok(self.enumerate_matches())
     }
 
-    fn enumerate_matches(&self) -> (Vec<String>, bool) {
+    fn enumerate_matches(&self) -> CandidateFiles {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         let mut overflow = false;
+        let mut first_error = None;
 
         for pattern in &self.patterns {
-            let files = winfs::enumerate_files(
+            let files = winfs::enumerate_files_with_errors(
                 &self.root,
                 pattern,
                 self.recursive,
                 MAX_RECURSIVE_DEPTH,
                 MAX_RECURSIVE_FILES,
+                |api, error| { first_error.get_or_insert((api, error)); },
             );
             for file in files {
                 if result.len() >= MAX_RECURSIVE_FILES {
@@ -391,7 +412,7 @@ impl LogTail {
             }
         }
 
-        (result, overflow)
+        (result, overflow, first_error)
     }
 }
 
@@ -404,14 +425,15 @@ fn read_file(
     ctx: Ctx<'_>,
     final_pass: bool,
     bytes_remaining: &mut usize,
-) {
-    let meta = match winfs::meta(path) {
+) -> io::Result<()> {
+    let meta = match winfs::try_meta(path)? {
         Some(meta) => meta,
-        None => return,
+        None => return Ok(()),
     };
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(_) => return,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
 
     let index = match files.iter().position(|(tracked, _)| tracked.eq_ignore_ascii_case(path)) {
@@ -435,9 +457,7 @@ fn read_file(
     }
 
     let cursor = &mut files[index].1;
-    if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
-        return;
-    }
+    file.seek(SeekFrom::Start(cursor.offset))?;
     let end = meta.length;
 
     // 上一拍可能在输出上限处停下，但完整行已经在 Pending 里 —— 先消费掉，
@@ -445,6 +465,7 @@ fn read_file(
     extract_lines(cursor, result, ctx, false);
 
     let mut buffer = [0u8; 4096];
+    let mut read_error = None;
     while cursor.offset < end && *bytes_remaining > 0 && result.len() < MAX_OUTPUT_LINES_PER_POLL {
         let want = std::cmp::min(
             std::cmp::min(buffer.len(), *bytes_remaining),
@@ -452,7 +473,7 @@ fn read_file(
         );
         let read = match file.read(&mut buffer[..want]) {
             Ok(read) => read,
-            Err(_) => break,
+            Err(error) => { read_error = Some(error); break; }
         };
         if read == 0 {
             break;
@@ -471,6 +492,7 @@ fn read_file(
     if final_pass && cursor.offset >= end && result.len() < MAX_OUTPUT_LINES_PER_POLL {
         flush_final(cursor, result, ctx);
     }
+    read_error.map_or(Ok(()), Err)
 }
 
 fn append_bytes(cursor: &mut Cursor, buffer: &[u8], result: &mut Vec<Line>, ctx: Ctx<'_>) -> usize {

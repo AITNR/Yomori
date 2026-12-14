@@ -85,6 +85,7 @@ internal sealed class WindowFrameFanout : IDisposable
                             try { copy(index, reclaim); }
                             catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException)
                             {
+                                FailureLog.Write("frame-pipe.copy-to-reader", e, _key.Source.Channel, index);
                                 copyFailed = true;
                                 throw;
                             }

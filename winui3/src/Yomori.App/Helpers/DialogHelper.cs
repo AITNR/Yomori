@@ -31,66 +31,49 @@ public static class DialogHelper
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
     /// <summary>直接把续体投递到 UI 队列，避免 Task 在注册续体之前已经完成。</summary>
-    internal static UiThreadAwaiter ToUiThreadAsync(Window window) => new(window.DispatcherQueue);
+    internal static UiThreadAwaiter ToUiThreadAsync(Window window, string? correlation = null) =>
+        new(window.DispatcherQueue, correlation);
 
-    internal readonly struct UiThreadAwaiter(DispatcherQueue queue) : INotifyCompletion
+    internal readonly struct UiThreadAwaiter(DispatcherQueue? queue, string? correlation) : INotifyCompletion
     {
         public UiThreadAwaiter GetAwaiter() => this;
-        public bool IsCompleted => queue.HasThreadAccess;
-        public void GetResult() { }
+        public bool IsCompleted => queue is null || HasThreadAccess();
+        public bool GetResult()
+        {
+            if (queue is null)
+            {
+                FailureLog.Write("dialog.dispatcher-unavailable", correlation: correlation, level: FailureLog.Level.Warning);
+                return false;
+            }
+            return HasThreadAccess();
+        }
 
         public void OnCompleted(Action continuation)
         {
-            if (!queue.TryEnqueue(() => continuation())) continuation();
+            try
+            {
+                if (queue?.TryEnqueue(() => continuation()) == true) return;
+                FailureLog.Write("dialog.dispatcher-rejected", correlation: correlation, level: FailureLog.Level.Warning);
+            }
+            catch (Exception error) { FailureLog.Write("dialog.dispatcher-enqueue", error, correlation); }
+
+            // Let the caller finish cleanup. GetResult will report that UI access is unavailable.
+            continuation();
+        }
+
+        private bool HasThreadAccess()
+        {
+            try { return queue?.HasThreadAccess == true; }
+            catch (Exception error)
+            {
+                FailureLog.Write("dialog.dispatcher-thread-access", error, correlation);
+                return false;
+            }
         }
     }
 
-    /// <summary>
-    /// 在 UI 线程上交付选择器结果。
-    ///
-    /// 【为什么必须有这一句】Windows App SDK 1.8 的 <c>Microsoft.Windows.Storage.Pickers</c>
-    /// 返回的 awaitable **不捕获 SynchronizationContext**，所以 <c>await picker.PickSingleFileAsync()</c>
-    /// 之后的续体**不保证**还在 UI 线程上（实测落在 ThreadPool 上）。而调用方拿到路径第一件事
-    /// 几乎都是写 x:Bind 属性 —— 生成的 setter 就是 <c>TextBlock.set_Text</c> 这类 WinRT 调用，
-    /// 只能在对象所属的 UI 线程上碰，否则 COMException 0x8001010E (RPC_E_WRONG_THREAD)；
-    /// 调用方又多是 <c>async void</c> 事件处理器，异常没人接 → 直接掀进程（无对话框、无日志）。
-    ///
-    /// 2026-10-04 在「导入配置」那一处栽过（栈：ImportConfigAsync → Tasks.Clear() → ClearItems()
-    /// → HomePage.g.cs Update_VM_Tasks_Count → TextBlock.set_Text），当时只在那个调用点包了
-    /// RunOnUiThreadAsync；2026-10-23 任务页「浏览」选脚本时同一个坑又踩一次
-    /// （栈：OnBrowseScript → TaskConfig.set_ScriptPath → TasksPage.g.cs Update_ScriptPath
-    /// → TextBlock.set_Text）。**护栏只护一半最坑**，所以收口在这里：
-    /// 本类所有选择器的返回值一律在 UI 线程上交付，调用方不必自己再包一层。
-    /// </summary>
-    private static Task<T> ReturnToUiThreadAsync<T>(Window window, T value)
-    {
-        var queue = window.DispatcherQueue;
-        if (queue is null || queue.HasThreadAccess)
-        {
-            return Task.FromResult(value);
-        }
-
-        // 故意不用 RunContinuationsAsynchronously：SetResult 是在 UI 线程的排队回调里触发的，
-        // 续体就地跑完（仍在该 UI 线程），调用方 await 之后就是 UI 线程。
-        var tcs = new TaskCompletionSource<T>();
-        if (!queue.TryEnqueue(() => tcs.TrySetResult(value)))
-        {
-            // 队列已关闭（程序正在退出）：退回原线程交付，宁可冒险也别让调用方永远挂着。
-            tcs.TrySetResult(value);
-        }
-
-        return tcs.Task;
-    }
-
-    public static async Task<string?> PickSaveFileAsync(string suggestedName, params (string Label, string Pattern)[] filters)
-    {
-        var window = App.MainWindow;
-        if (window is null)
-        {
-            return null;
-        }
-
-        try
+    public static Task<string?> PickSaveFileAsync(string suggestedName, params (string Label, string Pattern)[] filters) =>
+        RunPickerAsync("save", "无法打开文件选择器", async window =>
         {
             var picker = new FileSavePicker(window.AppWindow.Id)
             {
@@ -100,36 +83,12 @@ public static class DialogHelper
 
             // 不设置 FileTypeChoices 时对话框本身就允许"所有文件 (*.*)"，通配项无需也不能显式添加
             foreach (var (label, pattern) in filters)
-            {
-                if (IsWildcard(pattern))
-                {
-                    continue;
-                }
+                if (!IsWildcard(pattern)) picker.FileTypeChoices.Add(label, new List<string> { pattern });
+            return (await picker.PickSaveFileAsync())?.Path;
+        });
 
-                picker.FileTypeChoices.Add(label, new List<string> { pattern });
-            }
-
-            var file = await picker.PickSaveFileAsync();
-            return await ReturnToUiThreadAsync(window, file?.Path);
-        }
-        catch (Exception ex)
-        {
-            var detail = ex.Message;
-            await ToUiThreadAsync(window);   // ContentDialog 也必须在 UI 线程上开
-            await ShowMessageAsync("无法打开文件选择器", $"保存对话框出错：{detail}");
-            return null;
-        }
-    }
-
-    public static async Task<string?> PickOpenFileAsync(params (string Label, string Pattern)[] filters)
-    {
-        var window = App.MainWindow;
-        if (window is null)
-        {
-            return null;
-        }
-
-        try
+    public static Task<string?> PickOpenFileAsync(params (string Label, string Pattern)[] filters) =>
+        RunPickerAsync("open", "无法打开文件选择器", async window =>
         {
             var picker = new FileOpenPicker(window.AppWindow.Id)
             {
@@ -138,60 +97,55 @@ public static class DialogHelper
 
             // 不设置 FileTypeFilter 时默认显示所有文件 (*.*)；通配项跳过，只保留具体扩展名的过滤
             foreach (var (_, pattern) in filters)
-            {
-                if (IsWildcard(pattern))
-                {
-                    continue;
-                }
-
-                picker.FileTypeFilter.Add(pattern);
-            }
-
-            var file = await picker.PickSingleFileAsync();
-            return await ReturnToUiThreadAsync(window, file?.Path);
-        }
-        catch (Exception ex)
-        {
-            var detail = ex.Message;
-            await ToUiThreadAsync(window);   // ContentDialog 也必须在 UI 线程上开
-            await ShowMessageAsync("无法打开文件选择器", $"打开对话框出错：{detail}");
-            return null;
-        }
-    }
+                if (!IsWildcard(pattern)) picker.FileTypeFilter.Add(pattern);
+            return (await picker.PickSingleFileAsync())?.Path;
+        });
 
     private static bool IsWildcard(string pattern) =>
         pattern is "." or "*" or "*.*";
 
-    public static async Task<string?> PickFolderAsync()
+    public static Task<string?> PickFolderAsync() =>
+        RunPickerAsync("folder", "无法打开目录选择器", async window =>
+            (await new FolderPicker(window.AppWindow.Id).PickSingleFolderAsync())?.Path);
+
+    private static async Task<string?> RunPickerAsync(string operation, string errorTitle, Func<Window, Task<string?>> pick)
     {
         var window = App.MainWindow;
+        var id = Guid.NewGuid().ToString("N");
         if (window is null)
         {
+            FailureLog.Write($"dialog.picker-{operation}-no-window", correlation: id, level: FailureLog.Level.Warning);
             return null;
         }
 
         try
         {
-            var picker = new FolderPicker(window.AppWindow.Id);
-            var folder = await picker.PickSingleFolderAsync();
-            return await ReturnToUiThreadAsync(window, folder?.Path);
+            var dispatcher = ToUiThreadAsync(window, id);
+            if (!await dispatcher || !IsCurrentWindow(window, id)) return null;
+            var path = await pick(window).ConfigureAwait(false);
+            if (!await dispatcher || !IsCurrentWindow(window, id)) return null;
+            if (path is null) FailureLog.Write($"dialog.picker-{operation}-canceled", correlation: id, level: FailureLog.Level.Info);
+            return path;
         }
         catch (Exception ex)
         {
-            await ToUiThreadAsync(window);
-            await ShowMessageAsync("无法打开目录选择器", ex.Message);
+            FailureLog.Write($"dialog.picker-{operation}-failed", ex, id);
+            if (ReferenceEquals(App.MainWindow, window))
+                await ShowCoreAsync(() => CreateMessage(errorTitle, ex.Message, "知道了", null, null), id);
             return null;
         }
     }
 
-    public static async Task<ContentDialogResult> ShowMessageAsync(
+    public static Task<ContentDialogResult> ShowMessageAsync(
         string title,
         string message,
         string closeText = "知道了",
         string? primaryText = null,
-        string? secondaryText = null)
-    {
-        var dialog = new ContentDialog
+        string? secondaryText = null) =>
+        ShowCoreAsync(() => CreateMessage(title, message, closeText, primaryText, secondaryText), Guid.NewGuid().ToString("N"));
+
+    private static ContentDialog CreateMessage(string title, string message, string closeText, string? primaryText, string? secondaryText) =>
+        new()
         {
             Title = title,
             Content = message,
@@ -200,66 +154,76 @@ public static class DialogHelper
             SecondaryButtonText = secondaryText,
         };
 
-        return await ShowAsync(dialog);
-    }
+    /// <summary>串行显示对话框，生成 UI 线程上的结果。窗口关闭或显示失败时返回 None。</summary>
+    public static Task<ContentDialogResult> ShowAsync(ContentDialog dialog) =>
+        ShowCoreAsync(() => dialog, Guid.NewGuid().ToString("N"));
 
-    /// <summary>
-    /// 唯一允许打开 ContentDialog 的入口：补 XamlRoot → 排队 → 显示 → 吞异常。
-    /// 调用方拿到的永远是结果（失败时是 <see cref="ContentDialogResult.None"/>），不会拿到异常。
-    /// </summary>
-    /// <remarks>
-    /// <para>【结果必须在 UI 线程上交付】只有"关掉对话框"这一步天然在 UI 线程，<c>await dialog.ShowAsync()</c>
-    /// 的续体落在线程池（本工程界面线程没有 SynchronizationContext），于是**方法的 Task 在线程池上完成**，
-    /// 调用方的 <c>await ShowAsync(...)</c> 也跟着在线程池上继续 —— 下一句写控件就是 0x8001010E。</para>
-    /// <para>2026-12-04 的致命崩溃正是这条链（<c>OnShuffleWallpaperClicked → ShowWallpaperToast
-    /// → InfoBar.set_Message</c>）；另外三处（指定 INI 读 <c>box.Text</c>、诊断弹窗读剪贴板、
-    /// 清空通知写侧栏）也是同一个形状。选择器那条路早就用 <see cref="ReturnToUiThreadAsync{T}"/>
-    /// 收口了，对话框这条路当时漏了 —— 护栏只护一半最坑，这里补齐。</para>
-    /// </remarks>
-    public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
+    private static async Task<ContentDialogResult> ShowCoreAsync(Func<ContentDialog> create, string id)
     {
         var window = App.MainWindow;
-        if (window is null) return ContentDialogResult.None;
-
-        await ToUiThreadAsync(window);
-        if (dialog.XamlRoot is null && window.Content?.XamlRoot is { } root)
+        if (window is null)
         {
-            dialog.XamlRoot = root;
-        }
-
-        // 窗口还没建好 / 已经关掉：直接放弃，别让调用方因为"没反应"再抛一次
-        if (dialog.XamlRoot is null)
-        {
+            FailureLog.Write("dialog.no-window", correlation: id, level: FailureLog.Level.Warning);
             return ContentDialogResult.None;
         }
 
-        await Gate.WaitAsync();
-        await ToUiThreadAsync(window);
-
-        // 原生子窗口（mstscax 宿主）恒在 XAML 之上，不先藏起来对话框会被画面压住。
-        // 嵌套弹窗由闸门自己按引用计数处理。
-        ContentDialogResult result;
-        MstscaxVisibilityGate.Enter();
+        var result = ContentDialogResult.None;
+        var stage = "dialog.wait-queue";
+        var held = false;
+        var suspended = false;
+        var dispatcher = default(UiThreadAwaiter);
         try
         {
+            await Gate.WaitAsync().ConfigureAwait(false);
+            held = true;
+            stage = "dialog.prepare";
+            dispatcher = ToUiThreadAsync(window, id);
+            if (!await dispatcher || !IsCurrentWindow(window, id)) return ContentDialogResult.None;
+
+            var dialog = create();
+            if (dialog.XamlRoot is null && window.Content?.XamlRoot is { } root) dialog.XamlRoot = root;
+            if (dialog.XamlRoot is null)
+            {
+                FailureLog.Write("dialog.no-xaml-root", correlation: id, level: FailureLog.Level.Warning);
+                return ContentDialogResult.None;
+            }
+
+            suspended = true;
+            MstscaxVisibilityGate.Enter(id);
+            stage = "dialog.show";
             result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.None)
+                FailureLog.Write("dialog.dismissed", correlation: id, level: FailureLog.Level.Info);
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            // 关键：吞掉。调用方多是 fire-and-forget，抛出去就是未观察异常 = 崩溃。
-            AppPaths.WriteStartupError(ex);
-            result = ContentDialogResult.None;
+            FailureLog.Write(stage, error, id);
         }
         finally
         {
-            await ToUiThreadAsync(window);
-            MstscaxVisibilityGate.Exit();
-            // 闸门先放：下一个排队的对话框可以立刻进来，别等调用方跑完
-            Gate.Release();
+            try
+            {
+                if (suspended)
+                {
+                    var canNotify = await dispatcher && IsCurrentWindow(window, id);
+                    MstscaxVisibilityGate.Exit(id, canNotify);
+                    if (!canNotify) result = ContentDialogResult.None;
+                }
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("dialog.release-visibility", error, id);
+                result = ContentDialogResult.None;
+            }
+            finally { if (held) Gate.Release(); }
         }
-
-        // 收口：让本方法的 Task 在 UI 线程上完成，调用方的续体才会回到界面线程。
-        // 拿不到窗口（正在退出）就按原线程交付，宁可冒险也不让调用方永远挂着。
         return result;
+    }
+
+    private static bool IsCurrentWindow(Window window, string correlation)
+    {
+        if (ReferenceEquals(App.MainWindow, window)) return true;
+        FailureLog.Write("dialog.window-changed", correlation: correlation, level: FailureLog.Level.Warning);
+        return false;
     }
 }

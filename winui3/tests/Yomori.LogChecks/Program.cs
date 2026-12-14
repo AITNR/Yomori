@@ -1,4 +1,7 @@
 using System.Collections.ObjectModel;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Yomori.Models;
@@ -21,19 +24,34 @@ if (args.Length > 0 && string.Equals(args[0], "--replay", StringComparison.Ordin
     return ReplayExternalLog(args);
 }
 
+using var failureLogs = new TempDirectory();
+FailureLog.Configure(failureLogs.Path, Path.Combine(failureLogs.Path, "emergency"));
 var tests = new (string Name, Action Run)[]
 {
-    ("Agent payload identity ignores patched EXE timestamp", TestAgentPayloadIdentity),
+    ("Agent payload identity checks current files and logs an unreadable payload", () => TestAgentPayloadIdentity(failureLogs.Path)),
     ("Agent capability placeholder and takeover", TestAgentCapabilities),
+    ("Agent session replacement, pending replies and diagnostic redaction",
+        () => TestAgentSessionReplacement(failureLogs.Path).GetAwaiter().GetResult()),
+    ("Agent listener startup isolates credential and log callback faults", () => TestAgentManagerStartup(failureLogs.Path)),
+    ("Agent gateway continues processing after a statistics sink failure",
+        () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
+    ("Agent statistics publication preserves partial results and earlier artifacts", () => TestAgentStatsArtifacts(failureLogs.Path)),
+    ("Agent screenshot validation and atomic publication", () => TestAgentShotArtifacts(failureLogs.Path)),
+    ("Agent framing distinguishes truncation, invalid UTF-8 and size limits", TestAgentFrameBoundaries),
+    ("Mstscax readiness and following events share a bounded pipe reader",
+        () => TestMstscaxHostPipe(failureLogs.Path).GetAwaiter().GetResult()),
     ("RdpBridge normalized For cache and bounded BOM status", TestRdpBridgeCacheAndStatus),
     ("RdpBridge live-log NDJSON protocol", TestRdpBridgeLiveLogs),
+    ("RdpBridge reports polling failures, recovery and malformed rows", TestRdpBridgeFailureLogs),
     ("RdpChannelSession isolation and bounded collections", TestRdpChannelSession),
     ("ExternalLogFilter normalization and classification", TestExternalLogFilter),
     ("External log screenshot timing and incremental boundary", TestExternalLogErrorScreenshot),
     ("ExternalLogTail incremental, rotation, partial lines and encoding", TestExternalLogTail),
     ("ExternalLogTail large backlog drains in order across polls", TestExternalLogTailLargeBacklog),
+    ("ExternalLogTail oversized lines and bytewise UTF-16/UTF-32", TestExternalLogTailOversizeAndUtf16Utf32),
     ("ExternalLogTail multi-pattern, recursion and carriage-return progress",
         TestExternalLogTailPatternsRecursionAndCarriageReturn),
+    ("ExternalLogTail keeps other matches when a pattern fails", TestExternalLogTailInvalidPattern),
     ("ExternalLogProjector panel projection and label map", TestExternalLogProjector),
     ("ExternalLogTail projects real lines end to end", TestExternalLogTailProjectsRealLines),
 };
@@ -263,6 +281,57 @@ static void TestRdpBridgeCacheAndStatus()
     Assert(new FileInfo(first.StatusPath).Length > 1024 * 1024, "oversized status fixture exceeds the one MiB boundary");
     Assert(first.TryReadStatus() is null, "status over one MiB is rejected");
 }
+
+void TestRdpBridgeFailureLogs()
+{
+    using var temp = new TempDirectory();
+    var bridge = new RdpBridge(temp.Path);
+    const string commandId = "102030405060";
+    const string privatePayload = "private-bridge-payload";
+    string Journal() => string.Concat(Directory.EnumerateFiles(Path.Combine(failureLogs.Path, "failures"), "*.log")
+        .Select(path => File.ReadAllText(path)));
+
+    bridge.ResetStatus(commandId);
+    using (File.Open(bridge.StatusPath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        Assert(bridge.TryReadStatus() is null, "locked status cannot be read");
+        Assert(bridge.TryReadStatus() is null, "a second locked read remains unavailable");
+    }
+    Equal(commandId, bridge.TryReadStatus()?.CommandId, "status read resumes after unlocking");
+
+    var livePath = bridge.LiveLogPath(commandId);
+    File.WriteAllText(livePath, $"{{{privatePayload}}}\n");
+    Assert(bridge.AppendLiveLogBatch(commandId, new[] { new RdpLiveLog { Seq = 1, Message = privatePayload } }),
+        "append to fixture after the malformed line");
+    var offset = 0L;
+    Assert(bridge.TryReadLiveLogs(commandId, ref offset, out var rows), "malformed row does not block reading");
+    Equal(privatePayload, rows.Single().Message, "valid row is delivered after the malformed line");
+
+    var journal = Journal();
+    Assert(journal.Contains("rdp-bridge.read-status-recovered", StringComparison.Ordinal) &&
+        journal.Split('\n').Any(line => line.Contains("rdp-bridge.read-status-recovered", StringComparison.Ordinal) &&
+            line.Contains(" count=2", StringComparison.Ordinal)), "status failure is aggregated and recovery counts both attempts");
+    Assert(journal.Split('\n').Any(line => line.Contains("rdp-bridge.invalid-live-log-rows", StringComparison.Ordinal) &&
+        line.Contains(commandId, StringComparison.Ordinal) && line.Contains(" count=1", StringComparison.Ordinal)),
+        "invalid row is logged with its command ID and count");
+    Assert(!journal.Contains(privatePayload, StringComparison.Ordinal) && !journal.Contains(temp.Path, StringComparison.OrdinalIgnoreCase),
+        "fault journal excludes payload and bridge path");
+}
+
+void TestExternalLogTailInvalidPattern()
+{
+    using var temp = new TempDirectory();
+    File.WriteAllText(Path.Combine(temp.Path, "valid.log"), "retained line\n");
+    const string privatePattern = "private-pattern-\0*.bad";
+    using var tail = new ExternalLogTail(temp.Path, privatePattern + ";*.log", ExternalLogEncodings.Utf8,
+        followTail: false, view: ExternalLogViews.Raw);
+    Equal("retained line", tail.Poll(null).Single().Text, "a valid pattern still produces rows");
+    var journal = string.Concat(Directory.EnumerateFiles(Path.Combine(failureLogs.Path, "failures"), "*.log")
+        .Select(path => File.ReadAllText(path)));
+    Assert(journal.Contains("external-log-tail.enumerate", StringComparison.Ordinal), "failed pattern is logged");
+    Assert(!journal.Contains("private-pattern", StringComparison.Ordinal), "fault journal excludes the pattern");
+}
+
 static void TestRdpChannelSession()
 {
     using var temp = new TempDirectory();
@@ -1080,7 +1149,7 @@ static void AssertEncodingInSingleByteChunks(string directory, string fileName, 
     string firstExpected, string secondExpected)
 {
     var path = Path.Combine(directory, fileName);
-    var bytes = encoding.GetBytes(firstExpected + "\n" + secondExpected + "\n");
+    var bytes = encoding.GetPreamble().Concat(encoding.GetBytes(firstExpected + "\n" + secondExpected + "\n")).ToArray();
     File.WriteAllBytes(path, Array.Empty<byte>());
     using var tail = new ExternalLogTail(path, "*.log", ExternalLogEncodings.Auto, followTail: false);
     var seen = new List<string>();
@@ -1099,7 +1168,7 @@ static void AssertEncodingInSingleByteChunks(string directory, string fileName, 
     Equal(firstExpected, seen[0], $"{fileName} decodes first line");
     Equal(secondExpected, seen[1], $"{fileName} decodes second line");
 }
-static void TestAgentPayloadIdentity()
+static void TestAgentPayloadIdentity(string logDirectory)
 {
     using var temp = new TempDirectory();
     var source = Path.Combine(temp.Path, "source");
@@ -1124,6 +1193,21 @@ static void TestAgentPayloadIdentity()
     Assert(!AgentPayloadIdentity.Matches(sourceExe, targetExe), "stale PRI prevents reuse");
     File.Delete(Path.Combine(target, "Yomori.pri"));
     Assert(!AgentPayloadIdentity.Matches(sourceExe, targetExe), "missing payload prevents reuse");
+    if (!OperatingSystem.IsWindows()) return;
+
+    const string id = "56a1ac004293";
+    const string privateName = "PrivateAgentPayloadPathFixture";
+    var requiredSource = Path.Combine(source, "Yomori.pri");
+    var requiredTarget = Path.Combine(target, "Yomori.pri");
+    File.WriteAllText(requiredSource, privateName);
+    File.WriteAllText(requiredTarget, privateName);
+    using (File.Open(requiredTarget, FileMode.Open, FileAccess.Read, FileShare.None))
+        Assert(!AgentPayloadIdentity.Matches(sourceExe, targetExe, id), "a locked file prevents reuse");
+    Assert(AgentPayloadIdentity.Matches(sourceExe, targetExe, id), "a released file can be verified again");
+    var journal = ReadFailureJournal(logDirectory);
+    Assert(journal.Any(line => line.Contains("agent-payload.compare-identity ") && line.Contains($" {id} ") &&
+        line.Contains("hresult=0x80070020")), "the sharing violation keeps the original HRESULT and deployment ID");
+    Assert(journal.All(line => !line.Contains(privateName)), "the payload contents stay private");
 }
 
 static void TestAgentCapabilities()
@@ -1146,6 +1230,404 @@ static void TestAgentCapabilities()
     Assert(session.LiveLogStatusText.Contains("未声明"), "legacy agent remains distinguishable");
 }
 
+static void TestAgentManagerStartup(string logDirectory)
+{
+    const string firstId = "17a9c001";
+    const string secondId = "17a9c002";
+    const string privateText = "synthetic-credential-reader-private-data";
+    var first = new RdpChannel { Id = firstId, AgentPort = RdpConfig.AgentPortStart, User = "synthetic-first" };
+    var second = new RdpChannel { Id = secondId, AgentPort = RdpConfig.AgentPortStart + 1, User = "synthetic-second" };
+    var attempts = new List<string?>();
+    RdpSessionService.CredentialReader = (_, user) =>
+    {
+        attempts.Add(user);
+        if (user == first.User) throw new IOException(privateText);
+        return null;
+    };
+    try
+    {
+        using var manager = new AgentSessionManager(_ => throw new InvalidOperationException(privateText));
+        manager.StartListeners([first, second]);
+        Assert(attempts.SequenceEqual(new[] { first.User, second.User }), "startup continues to the second channel");
+        Assert(manager.TryGetServer(first) is null && manager.TryGetServer(second) is null, "failed listeners are not published");
+        manager.Dispose();
+        Assert(manager.GetOrCreate(second) is null && attempts.Count == 2, "a disposed manager does not reopen listeners");
+    }
+    finally { RdpSessionService.CredentialReader = null; }
+
+    var journal = ReadFailureJournal(logDirectory);
+    Assert(journal.Any(line => line.Contains("agent-manager.read-credential ") && line.Contains($" {firstId} {first.AgentPort} ")),
+        "the credential exception retains the channel ID and listener port");
+    Assert(journal.Any(line => line.Contains("agent-manager.credential-missing ") && line.Contains($" {secondId} {second.AgentPort} ")),
+        "the following channel records its own credential result");
+    Assert(journal.Any(line => line.Contains("agent-manager.log-callback ") && line.Contains($" {firstId} ")) &&
+        journal.Any(line => line.Contains("agent-manager.log-callback ") && line.Contains($" {secondId} ")),
+        "the throwing observer is reported for each channel");
+    Assert(journal.Any(line => line.Contains("agent-manager.listener-after-dispose ") && line.Contains($" {secondId} ")),
+        "a late listener request has its own diagnostic");
+    Assert(journal.All(line => !line.Contains(privateText)), "credential and observer exception text stays private");
+}
+
+static async Task TestAgentGatewaySinkFailure(string logDirectory)
+{
+    const string account = "synthetic-gateway";
+    const string failedId = "abc123def501";
+    const string nextId = "abc123def502";
+    const string privateText = "synthetic-stats-destination-path";
+    using var temp = new TempDirectory();
+    using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    var token = budget.Token;
+    var key = Convert.ToBase64String(new byte[32]);
+    var keyPath = Path.Combine(temp.Path, "agent.key");
+    File.WriteAllText(keyPath, key);
+    using var server = new AgentSessionServer(0, account, keyPath, _ => { }, "17a9c003");
+    server.Start();
+    var port = server.BoundPort;
+    var saved = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var gateway = new AgentSessionGateway(server, $"127.0.0.1:{port}", port, stats =>
+    {
+        if (stats.Id == failedId) throw new IOException(privateText);
+        saved.TrySetResult(stats.Id);
+    });
+    gateway.ResetStatus(nextId);
+    using var client = new TcpClient();
+    var (reader, writer) = await ConnectAgentAsync(client, port, account, key, 12343, token);
+    Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, "the agent authenticated");
+    writer.Write(new StatsFrame { Id = failedId });
+    writer.Write(new StatsFrame { Id = nextId });
+    writer.Write(new StatusFrame { Id = nextId, Phase = "done", Events = null! });
+    Equal(nextId, await saved.Task.WaitAsync(token), "the sink receives the next frame after a failure");
+    while (gateway.LastStatusPhase != "done") await Task.Delay(20, token);
+    Assert(gateway.TryReadStatus() is { Phase: "done", Events.Count: 0 },
+        "a terminal status is still readable when the wire event list is null");
+    Assert(gateway.DrainStats().Select(frame => frame.Id).SequenceEqual(new[] { failedId, nextId }),
+        "both received frames remain visible in the gateway queue");
+    gateway.Dispose();
+    Assert(!gateway.IsOnline, "the disposed gateway reports unavailable");
+
+    var journal = ReadFailureJournal(logDirectory);
+    Assert(journal.Any(line => line.Contains("agent-gateway.save-stats ") && line.Contains($" {failedId} {port} ")),
+        "a sink failure is correlated with the statistics frame and its port");
+    Assert(journal.Any(line => line.Contains("agent-gateway.null-status-collections ") && line.Contains($" {nextId} 1 ")),
+        "the malformed events list is correlated with the command whose terminal status was preserved");
+    Assert(journal.All(line => !line.Contains(privateText)), "the destination exception text stays private");
+}
+
+static string[] ReadFailureJournal(string logDirectory) =>
+    Directory.EnumerateFiles(Path.Combine(logDirectory, "failures"), "failures-*.log").SelectMany(File.ReadLines).ToArray();
+
+static void TestAgentStatsArtifacts(string logDirectory)
+{
+    const string commandId = "abc123def601";
+    const string privateTask = "synthetic-private-stats-task";
+    using var temp = new TempDirectory();
+    var bridge = RdpBridge.For(temp.Path);
+    var today = new DateTime(2026, 1, 2);
+    const string originalSnapshot = "{\"old\":{\"Count\":1}}";
+    File.WriteAllText(bridge.StatsPath, originalSnapshot);
+    var frame = new StatsFrame
+    {
+        Id = commandId,
+        Records = [null!, new StatsRecord { Name = "bad", Count = -1 },
+            new StatsRecord { Name = privateTask, Count = 1 }, new StatsRecord { Name = privateTask, Count = 2 }],
+        Runs = [new RuntimeRecord { TaskName = privateTask, ElapsedSeconds = 10, Time = "2026-01-02 09:08:07" }],
+    };
+    var archivePath = Path.Combine(temp.Path, $"stats-{commandId}.ndjson");
+    var runPath = Path.Combine(temp.Path, RuntimeStatsTimeline.BridgeRunsDirectory,
+        $"run-{RuntimeStatsTimeline.ArchiveId(commandId)}.json");
+    using (File.Open(bridge.StatsPath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var published = AgentArtifactSink.PublishStats(temp.Path, frame, ThrowObserver);
+        Assert(!published.SnapshotWritten && published.RunWritten && published.HasVisibleChanges,
+            "a locked snapshot still allows the run and archive to publish");
+        Assert(File.Exists(archivePath) && File.Exists(runPath), "both independent outputs were recorded");
+    }
+    Equal(originalSnapshot, File.ReadAllText(bridge.StatsPath), "the locked snapshot was preserved");
+    var originalRun = File.ReadAllText(runPath);
+    var originalArchive = File.ReadAllText(archivePath);
+    Assert(AgentProtocol.Deserialize(originalArchive) is StatsFrame saved && saved.Records.Count == 4,
+        "the raw archive captured all source rows before snapshot filtering");
+
+    frame.Runs[0].ElapsedSeconds = 25;
+    using (File.Open(runPath, FileMode.Open, FileAccess.Read, FileShare.None))
+    using (File.Open(archivePath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var published = AgentArtifactSink.PublishStats(temp.Path, frame, ThrowObserver);
+        Assert(published.SnapshotWritten && !published.RunWritten && published.HasVisibleChanges,
+            "blocked run and archive publication still allows the filtered snapshot to publish");
+    }
+    Equal(originalRun, File.ReadAllText(runPath), "blocked publication preserves the prior run");
+    Equal(originalArchive, File.ReadAllText(archivePath), "blocked publication preserves the prior raw archive");
+    var history = bridge.TryReadStatsSnapshot()!;
+    Assert(history.Count == 1 && history[privateTask].Count == 2, "invalid rows are skipped and the later duplicate wins");
+
+    var recovered = AgentArtifactSink.PublishStats(temp.Path, frame);
+    Assert(recovered.SnapshotWritten && recovered.RunWritten, "retry publishes both visible artifacts after release");
+    Assert(File.ReadAllText(runPath) != originalRun && File.ReadAllText(archivePath) != originalArchive,
+        "retry replaces both previous artifacts with the new version");
+    var timeline = RuntimeStatsTimeline.Load(temp.Path, [new StatsSource("Synthetic", StatsSourceKind.Bridge, temp.Path)], today);
+    Assert(timeline.Count == 1 && timeline[0].Seconds == 25 && timeline[0].TaskName == privateTask,
+        "the refreshed timeline parses the replaced run with its latest duration");
+    Assert(!Directory.EnumerateFiles(temp.Path, "*.tmp", SearchOption.AllDirectories).Any(), "temporary outputs were removed");
+
+    var journal = ReadFailureJournal(logDirectory);
+    foreach (var stage in new[] { "rdp-bridge.write-stats", "runtime-stats.run.publish-json",
+        "agent-artifact.stats-archive.publish-ndjson", "agent-artifact.stats-log-callback",
+        "agent-artifact.run-written", "agent-artifact.stats-snapshot-written", "agent-artifact.stats-archive-written" })
+        Assert(journal.Any(line => line.Contains($" {stage} ") && line.Contains($" {commandId} ")), $"{stage} retained the command ID");
+    Assert(journal.Any(line => line.Contains(" agent-artifact.invalid-stats-records ") && line.EndsWith(" count=2")) &&
+        journal.Any(line => line.Contains(" agent-artifact.duplicate-stats-records ") && line.EndsWith(" count=1")),
+        "invalid and duplicate record counts are visible");
+    Assert(journal.All(line => !line.Contains(privateTask) && !line.Contains(temp.Path)), "structured logs omit task names and paths");
+
+    void ThrowObserver(string _) => throw new IOException(privateTask);
+}
+
+static void TestAgentShotArtifacts(string logDirectory)
+{
+    const string commandId = "abc123def602";
+    const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+    using var temp = new TempDirectory();
+    var shot = new ShotFrame { Id = commandId, TaskName = "synthetic-shot", Stage = "before_kill", Data = "!" };
+    Assert(AgentArtifactSink.SaveShot(temp.Path, shot) is null, "invalid Base64 is rejected");
+    shot.Data = Convert.ToBase64String(new byte[] { 1, 2, 3 });
+    Assert(AgentArtifactSink.SaveShot(temp.Path, shot) is null, "a non-PNG payload is rejected before writing");
+
+    shot.Data = png;
+    var path = AgentArtifactSink.SaveShot(temp.Path, shot, _ => throw new IOException("synthetic-preview-observer"));
+    Assert(path is not null && File.ReadAllBytes(path).SequenceEqual(Convert.FromBase64String(png)),
+        "a throwing log observer does not change the successful PNG publication result");
+    using (File.Open(path!, FileMode.Open, FileAccess.Read, FileShare.None))
+        Assert(AgentArtifactSink.SaveShot(temp.Path, shot) is null, "an occupied PNG destination fails explicitly");
+    Assert(File.ReadAllBytes(path!).SequenceEqual(Convert.FromBase64String(png)), "the previous PNG is preserved on failure");
+    Assert(AgentArtifactSink.SaveShot(temp.Path, shot) == path, "releasing the destination makes retry possible");
+
+    var journal = ReadFailureJournal(logDirectory);
+    foreach (var stage in new[] { "agent-artifact.decode-shot", "agent-artifact.shot-invalid-png",
+        "agent-artifact.shot-log-callback", "agent-shot.publish-png" })
+        Assert(journal.Any(line => line.Contains($" {stage} ") && line.Contains($" {commandId} ")), $"{stage} retained the command ID");
+    Assert(journal.All(line => !line.Contains("synthetic-preview-observer") && !line.Contains(png)), "logs omit observer details and image data");
+}
+
+static async Task TestAgentSessionReplacement(string logDirectory)
+{
+    const string account = "synthetic-agent-account";
+    const string privateText = "synthetic-private-agent-data";
+    const string oldRequestId = "abc123def401";
+    const string newRequestId = "abc123def402";
+    const string cancelledRequestId = "abc123def403";
+    const int oldPid = 12341;
+    const int newPid = 12342;
+    using var temp = new TempDirectory();
+    using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    var token = budget.Token;
+    var keyPath = Path.Combine(temp.Path, "agent.key");
+    var key = Convert.ToBase64String(new byte[32]);
+    File.WriteAllText(keyPath, key);
+    using var server = new AgentSessionServer(0, account, keyPath, _ => { });
+    server.Start();
+    var port = server.BoundPort;
+    Assert(port > 0, "an ephemeral loopback port was assigned");
+    server.Start();
+    Equal(port, server.BoundPort, "the listener starts once");
+
+    using var rejected = new TcpClient();
+    var (rejectedReader, _) = await ConnectAgentAsync(rejected, port, account, key, oldPid, token, validKey: false);
+    Assert(await rejectedReader.ReadFrameAsync(token) is HelloRejectFrame, "invalid MAC was rejected");
+    Assert(!server.IsOnline, "a rejected connection does not publish a session");
+
+    using var first = new TcpClient();
+    var (firstReader, firstWriter) = await ConnectAgentAsync(first, port, account, key, oldPid, token);
+    Assert(await firstReader.ReadFrameAsync(token) is HelloOkFrame, "the first agent authenticated");
+    firstWriter.Write(new StatusFrame { Id = oldRequestId, Phase = "running", StatusText = privateText });
+    Equal(oldRequestId, (await server.Statuses.ReadAsync(token)).Id, "the first agent published status");
+
+    var retired = server.CallMcpAsync(new McpCallFrame { Id = oldRequestId, Op = "synthetic" },
+        Timeout.InfiniteTimeSpan, token);
+    Assert(await firstReader.ReadFrameAsync(token) is McpCallFrame { Id: oldRequestId }, "the first agent received its request");
+
+    using var second = new TcpClient();
+    var (secondReader, secondWriter) = await ConnectAgentAsync(second, port, account, key, newPid, token);
+    Assert(await secondReader.ReadFrameAsync(token) is HelloOkFrame, "the replacement agent authenticated");
+    var disconnected = await retired.WaitAsync(token);
+    Assert(!disconnected.Ok && disconnected.Id == oldRequestId && disconnected.Error.Contains("已断开"),
+        "replacement settles the pending request with its original ID");
+    Assert(await firstReader.ReadFrameAsync(token) is ByeFrame, "the retired connection was sent a bye");
+    Assert(await firstReader.ReadFrameAsync(token) is null, "the retired socket was closed");
+
+    secondWriter.Write(new StatusFrame { Id = newRequestId, Phase = "running" });
+    Equal(newRequestId, (await server.Statuses.ReadAsync(token)).Id, "the new agent owns status delivery");
+    Equal(newRequestId, server.LastStatus?.Id, "the latest status belongs to the active connection");
+    var followUp = server.CallMcpAsync(new McpCallFrame { Id = newRequestId, Op = "synthetic" },
+        TimeSpan.FromSeconds(10), token);
+    Assert(await secondReader.ReadFrameAsync(token) is McpCallFrame { Id: newRequestId }, "the replacement receives new calls");
+    secondWriter.Write(new McpReplyFrame { Id = newRequestId, Ok = false, Error = privateText });
+    var reply = await followUp.WaitAsync(token);
+    Assert(!reply.Ok && reply.Id == newRequestId, "the replacement can resolve its own request");
+
+    var cancelled = await server.CallMcpAsync(new McpCallFrame { Id = cancelledRequestId, Op = "synthetic" },
+        TimeSpan.FromSeconds(10), new CancellationToken(canceled: true));
+    Assert(!cancelled.Ok && cancelled.Id == cancelledRequestId && cancelled.Error.Contains("已取消"),
+        "a cancelled request settles with its own ID");
+    secondWriter.Write(new PingFrame { T = 17 });
+    Assert(await secondReader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 17 },
+        "no cancelled request was transmitted ahead of the pong");
+
+    secondWriter.Write(new ByeFrame { Reason = privateText });
+    secondWriter.Write(new StatusFrame { Id = newRequestId, Phase = "done" });
+    Assert((await server.Statuses.ReadAsync(token)).Phase == "done", "status after the logoff announcement is still delivered");
+    var truncated = Encoding.UTF8.GetBytes(privateText);
+    await second.GetStream().WriteAsync(truncated, token);
+    second.Client.Shutdown(SocketShutdown.Send);
+    Assert(await secondReader.ReadFrameAsync(token) is null, "the listener closes a session with a truncated frame");
+    server.Dispose();
+    Equal(port, server.BoundPort, "the last bound port remains available for shutdown diagnostics");
+
+    var logLines = ReadFailureJournal(logDirectory);
+    var events = logLines.Where(line => line.Contains("[failure-v1] agent-server.", StringComparison.Ordinal)).ToArray();
+    Assert(events.Any(line => line.Contains("agent-server.authentication-rejected ")), "the authentication failure is recorded");
+    var accepted = events.Where(line => line.Contains("agent-server.connection-authenticated ")).ToArray();
+    Equal(2, accepted.Length, "both successful handshakes are recorded");
+    var connectionIds = accepted.Select(line => line.Split(' ')[6]).ToArray();
+    Assert(connectionIds.All(id => id.Length == 12 && id.All(Uri.IsHexDigit)) && connectionIds[0] != connectionIds[1],
+        "each accepted connection has a unique diagnostic ID");
+    Assert(events.Any(line => line.Contains("agent-server.connection-replaced ") && line.Contains($" {connectionIds[0]} {oldPid} ")),
+        "replacement is correlated with the old connection and PID");
+    Assert(events.Any(line => line.Contains("agent-server.request-disconnected ") && line.Contains($" {oldRequestId} ")),
+        "the interrupted request is correlated with its ID");
+    Assert(events.Any(line => line.Contains("agent-server.request-rejected ") && line.Contains($" {newRequestId} ")),
+        "the negative reply is correlated with its ID");
+    Assert(events.Any(line => line.Contains("agent-server.request-cancelled ") && line.Contains($" {cancelledRequestId} ")),
+        "the cancellation is correlated with its ID");
+    Assert(events.Any(line => line.Contains("agent-server.peer-bye ") && line.Contains($" {connectionIds[1]} {newPid} ")),
+        "the logoff announcement is recorded against the active connection");
+    Assert(events.Any(line => line.Contains("agent-server.read-session-frame-truncated ") &&
+        line.Contains($" {connectionIds[1]} {port} ") && line.EndsWith($" count={truncated.Length}")),
+        "truncated frames are recorded with their byte count and connection ID");
+    Assert(logLines.All(line => !line.Contains(privateText) && !line.Contains(account) && !line.Contains(key)),
+        "structured records omit agent payloads, account names and credentials");
+
+}
+
+static async Task<(AgentFrameReader Reader, AgentFrameWriter Writer)> ConnectAgentAsync(
+    TcpClient client, int port, string account, string key, int pid, CancellationToken token, bool validKey = true)
+{
+    await client.ConnectAsync(IPAddress.Loopback, port, token);
+    client.SendTimeout = 5_000;
+    var stream = client.GetStream();
+    var reader = new AgentFrameReader(stream);
+    var writer = new AgentFrameWriter(stream);
+    var challenge = await reader.ReadFrameAsync(token) as ChallengeFrame
+        ?? throw new InvalidOperationException("the listener did not provide a challenge");
+    var nonce = new byte[32];
+    var mac = validKey ? AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce) : new byte[32];
+    writer.Write(new AuthFrame { AgentNonce = Convert.ToBase64String(nonce), Mac = Convert.ToBase64String(mac) });
+    writer.Write(new HelloFrame { User = account, AgentVersion = "3.2.4", Impl = "rust", Pid = pid });
+    return (reader, writer);
+}
+
+static void TestAgentFrameBoundaries()
+{
+    const string adjacentFrame = "{\"type\":\"ping\",\"t\":17}";
+    const string prefix = "{\"type\":\"bye\",\"reason\":\"";
+    var longLine = new string(' ', 16_383 - prefix.Length) + prefix + "中文\"}";
+    using var complete = new MemoryStream(Encoding.UTF8.GetBytes(longLine + "\n" + adjacentFrame + "\n"));
+    var reader = new AgentFrameReader(complete);
+    Assert(reader.ReadFrame() is ByeFrame { Reason: "中文" }, "a fragmented frame keeps its complete UTF-8 content");
+    Assert(reader.ReadFrame() is PingFrame { T: 17 }, "a following frame in the same chunk is preserved");
+    Assert(reader.ReadFrame() is null, "EOF after a complete frame is clean");
+
+    ExpectFrameError([0xf0, 0x28, 0x8c, 0xbc, (byte)'\n'], "frame-invalid-utf8", 4);
+    ExpectFrameError([(byte)'{'], "frame-truncated", 1);
+
+    var limit = AgentProtocol.MaxShotLineBytes;
+    var atLimit = new byte[limit + 1];
+    Array.Fill(atLimit, (byte)' ');
+    atLimit[^1] = (byte)'\n';
+    using var maximum = new MemoryStream(atLimit);
+    Equal(limit, new AgentFrameReader(maximum).ReadLine()?.Length, "the existing maximum frame size is accepted");
+
+    atLimit[^1] = (byte)' ';
+    ExpectFrameError(atLimit, "frame-oversize", limit + 1);
+
+    static void ExpectFrameError(byte[] payload, string reason, int count)
+    {
+        using var stream = new MemoryStream(payload);
+        try { _ = new AgentFrameReader(stream).ReadLine(); }
+        catch (AgentFrameReadException error)
+        {
+            Equal(reason, error.Reason, "the byte framing failure is classified");
+            Equal(count, error.ByteCount, "the diagnostic contains the observed byte count");
+            return;
+        }
+        throw new InvalidOperationException($"expected frame failure {reason}");
+    }
+}
+
+
+static async Task TestMstscaxHostPipe(string logDirectory)
+{
+    const string channel = "a76c8e49";
+    const string privateText = "MstscaxPrivateFixture";
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    using var server = MstscaxHostIpc.CreateServer(channel, out var name);
+    var accept = server.WaitForConnectionAsync(deadline.Token);
+    using var client = MstscaxHostIpc.CreateClientByName(name);
+    await client.ConnectAsync(deadline.Token);
+    await accept;
+
+    var ready = new MstscaxHostIpc.Event { Kind = "ready", HostHwnd = 11, ControlHwnd = 12, CaptureHwnd = 13 };
+    var state = new MstscaxHostIpc.Event { Kind = "state", Value = "connected", Text = "状态回报" };
+    var combined = Encoding.UTF8.GetBytes(MstscaxHostIpc.Write(ready) + "\r\n" + MstscaxHostIpc.Write(state) + "\r\n");
+    await client.WriteAsync(combined, deadline.Token);
+    var reader = new AgentFrameReader(server);
+    var line = await reader.ReadLineAsync(deadline.Token);
+    Assert(MstscaxHostIpc.ReadReady(line!, capture: true, channel, peerPid: 73) is { CaptureHwnd: 13 },
+        "the complete ready frame validates the host, control and capture window");
+    var afterReady = await reader.ReadLineAsync(deadline.Token);
+    Assert(MstscaxHostIpc.Read<MstscaxHostIpc.Event>(afterReady!, "mstscax-host.parse-event", channel)
+        is { Value: "connected", Text: "状态回报" }, "an event in the same byte burst as readiness is preserved");
+    Assert(MstscaxHostIpc.ReadReady(MstscaxHostIpc.Write(state), false, channel, 73) is null,
+        "a state event cannot complete the handshake");
+    ready.CaptureHwnd = 0;
+    Assert(MstscaxHostIpc.ReadReady(MstscaxHostIpc.Write(ready), true, channel, 73) is null,
+        "capture mode requires a capture window");
+    Assert(MstscaxHostIpc.ReadReady(MstscaxHostIpc.Write(ready), false, channel, 73) is not null,
+        "window mode accepts the same frame without a capture handle");
+
+    using var canceledRead = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+    try
+    {
+        _ = await reader.ReadLineAsync(canceledRead.Token);
+        throw new InvalidOperationException("the idle pipe read did not cancel");
+    }
+    catch (OperationCanceledException) when (canceledRead.IsCancellationRequested) { }
+
+    var incomplete = Encoding.UTF8.GetBytes("{\"text\":\"" + privateText);
+    var partialRead = reader.ReadLineAsync(deadline.Token).AsTask();
+    await client.WriteAsync(incomplete, deadline.Token);
+    client.Dispose();
+    try
+    {
+        _ = await partialRead;
+        throw new InvalidOperationException("an unterminated pipe frame was accepted");
+    }
+    catch (AgentFrameReadException error)
+    {
+        Equal("frame-truncated", error.Reason, "EOF after a partial IPC frame is distinct from a clean close");
+        Equal(incomplete.Length, error.ByteCount, "truncation keeps a byte count");
+        MstscaxHostIpc.ReportFrameFailure("mstscax-host.read-event", error, channel, 73);
+    }
+
+    var journal = ReadFailureJournal(logDirectory);
+    Assert(journal.Any(row => row.Contains("mstscax-host.unexpected-ready ") && row.Contains($" {channel} 73 ")),
+        "unexpected readiness is correlated with the channel and child PID");
+    Assert(journal.Any(row => row.Contains("mstscax-host.ready-missing-window ") && row.Contains($" {channel} 73 ")),
+        "missing window evidence is retained");
+    Assert(journal.Any(row => row.Contains("mstscax-host.read-event.frame-truncated ") && row.Contains($"count={incomplete.Length}")),
+        "truncation is visible in the same channel journal");
+    Assert(journal.All(row => !row.Contains(privateText)), "untrusted message content stays out of the diagnostic journal");
+}
 
 sealed class TempDirectory : IDisposable
 {

@@ -142,7 +142,7 @@ public static class RdpUninstallService
 
             if (RdpBundledWrapper.IsManagedPath(before.ServiceDllPath))
             {
-                return UninstallBundled(before, steps, progress, cancellationToken);
+                return UninstallBundled(before, steps, progress, cancellationToken, lease?.DiagnosticId);
             }
 
             steps.Add(new RdpStepRecord
@@ -159,7 +159,7 @@ public static class RdpUninstallService
 
             try
             {
-                manifest = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall);
+                manifest = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall, lease?.DiagnosticId);
             }
             catch (Exception ex)
             {
@@ -177,16 +177,19 @@ public static class RdpUninstallService
                     before, manifest.Id);
             }
 
+            var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
+            var snapshotFailures = 0;
             foreach (var (keyPath, name) in RdpRegistryService.Whitelist)
             {
                 try
                 {
-                    var state = RdpRegistryService.Read(keyPath, name);
+                    var state = RdpRegistryService.Read(keyPath, name, correlation);
                     manifest.Registry.Add(new RdpRegistryDelta { Before = state, After = state });
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 卸载不需要注册表基线也能进行：这里只做记录，失败不阻断
+                    snapshotFailures++;
+                    FailureLog.Write("rdp-uninstall.read-registry-snapshot", error, correlation, level: FailureLog.Level.Warning);
                 }
             }
 
@@ -197,7 +200,17 @@ public static class RdpUninstallService
             }
 
             RdpTransactionStore.AppendStep(manifest,
-                $"卸载前快照：ServiceDll={before.ServiceDllPath}，{manifest.Registry.Count} 个键值");
+                $"卸载前快照：ServiceDll={before.ServiceDllPath}，{manifest.Registry.Count} 个键值，{snapshotFailures} 项未能读取");
+            if (snapshotFailures > 0)
+            {
+                steps.Add(new RdpStepRecord
+                {
+                    Key = "snapshot-partial",
+                    Title = "卸载前快照不完整",
+                    Outcome = RdpStepOutcome.Warn,
+                    Detail = $"{snapshotFailures} 项注册表值未能读取。诊断编号 {correlation}。",
+                });
+            }
 
             steps.Add(new RdpStepRecord
             {
@@ -210,7 +223,7 @@ public static class RdpUninstallService
 
             // ---- 3. 找卸载器 ----
             Report(progress, 3, "定位配套卸载器");
-            var lookup = await FindUninstallerAsync(request, network, before.InstallDirectory, cancellationToken)
+            var lookup = await FindUninstallerAsync(request, network, before.InstallDirectory, cancellationToken, correlation)
                 .ConfigureAwait(false);
 
             if (lookup.Tool is null)
@@ -235,7 +248,7 @@ public static class RdpUninstallService
 
             // ---- 4. 运行卸载器 ----
             Report(progress, 4, "运行官方卸载器");
-            var verify = RdpToolDownloader.VerifyExisting(tool.LocalPath, tool.Sha256, tool.SizeBytes);
+            var verify = RdpToolDownloader.VerifyExisting(tool.LocalPath, tool.Sha256, tool.SizeBytes, correlation);
             if (!verify.Ok)
             {
                 RdpTransactionStore.Finish(manifest, RdpTransactionStatus.Failed, "卸载器二次核对失败：" + verify.Message);
@@ -244,32 +257,37 @@ public static class RdpUninstallService
 
             // ⚠️ 必须带 -u：无参运行是交互式菜单，会一直挂着不退出（与安装器同一个坑）
             var run = await RdpToolRunner
-                .RunAsync(tool.LocalPath, RdpToolRunner.UninstallArguments, ToolTimeout, cancellationToken)
+                .RunAsync(tool.LocalPath, RdpToolRunner.UninstallArguments, ToolTimeout, cancellationToken, correlation,
+                    process => RdpTransactionStore.RecordToolProcess(manifest, process))
                 .ConfigureAwait(false);
 
             RdpTransactionStore.AppendStep(
-                manifest, $"卸载器（{RdpToolRunner.UninstallArguments}）退出码 {run.ExitCode}：{run.OutputTail}");
+                manifest, $"卸载器（{RdpToolRunner.UninstallArguments}）{run.ExitSummary}。{run.OutputTail}");
+            var waitIssue = run.DescribeIncompleteWait(ToolTimeout);
 
             // 退出码只作参考，最终认 ServiceDll；而且只有**明确回到未安装**才算卸掉了
             // （2026-10-26 检查记录 P1：Unknown / ThirdParty 都不等于「接管已解除」）
-            var after = RdpReadOnlyDetector.Detect();
+            var after = RdpReadOnlyDetector.Detect(correlation ?? Guid.NewGuid().ToString("N")[..12]);
             var uninstalledNow = after.WrapperState == RdpWrapperState.NotInstalled;
+            FailureLog.Write(uninstalledNow ? "rdp-uninstall.verify-restored" : "rdp-uninstall.verify-unconfirmed",
+                correlation: correlation, code: (int)after.WrapperState,
+                level: uninstalledNow ? FailureLog.Level.Info : FailureLog.Level.Warning);
 
-            if (run.TimedOut && !uninstalledNow)
+            if (waitIssue is not null && !uninstalledNow)
             {
                 // 不杀进程、不补偿、事务保持未完成，交给下次识别（计划书 6.2）
-                var (toolRunning, toolDetail) = RdpToolRunner.DescribeRunning(run, "卸载器");
+                var (toolRunning, toolDetail) = RdpToolRunner.DescribeRunning(run, "卸载器", correlation);
 
                 steps.Add(new RdpStepRecord
                 {
                     Key = "run",
                     Title = "运行官方卸载器",
                     Outcome = RdpStepOutcome.Fail,
-                    Detail = $"卸载器 {ToolTimeout.TotalSeconds:0} 秒未结束，且 ServiceDll 仍为 {after.ServiceDllPath}。"
-                             + (toolRunning ? $"它还在运行（{toolDetail}），结果不明。" : ""),
+                    Detail = $"{waitIssue}。ServiceDll 仍为 {after.ServiceDllPath}。"
+                             + (toolRunning ? $"它还在运行（{toolDetail}），结果不明。" : toolDetail),
                 });
 
-                return Fail(steps, "卸载器超时，结果不明：",
+                return Fail(steps, "卸载器执行结果未确认。",
                     "没有强制结束卸载器。请等它自行结束后重新检测；在此之前不要再点解锁或卸载。",
                     before, manifest.Id);
             }
@@ -279,11 +297,10 @@ public static class RdpUninstallService
                 Key = "run",
                 Title = "运行官方卸载器",
                 Outcome = uninstalledNow
-                    ? (run.TimedOut ? RdpStepOutcome.Warn : RdpStepOutcome.Ok)
+                    ? (waitIssue is null ? RdpStepOutcome.Ok : RdpStepOutcome.Warn)
                     : RdpStepOutcome.Warn,
-                Detail = run.TimedOut
-                    ? $"卸载器 {ToolTimeout.TotalSeconds:0} 秒未退出，但 ServiceDll 已回到 {after.ServiceDllPath} —— 按状态判定为已卸载。"
-                    : $"退出码 {run.ExitCode}",
+                Detail = waitIssue is null ? run.ExitSummary
+                    : $"{waitIssue}。ServiceDll 已回到 {after.ServiceDllPath}，按状态判定为已卸载。",
             });
 
             // ---- 5. 回读：只看 ServiceDll ----
@@ -291,9 +308,8 @@ public static class RdpUninstallService
             var uninstalled = after.WrapperState == RdpWrapperState.NotInstalled;
 
             // 专业版卸载后原生 RDP 仍在监听 3389，这不算失败；家庭版没有监听器也是正常的
-            var listenerNote = after.Tcp3389Listening
-                ? "3389 仍在监听（专业版属正常）"
-                : "3389 无监听（家庭版属正常）";
+            var listenerNote = !after.Tcp3389QuerySucceeded ? "未能查询 3389 监听状态"
+                : after.Tcp3389Listening ? "3389 仍在监听（专业版属正常）" : "3389 无监听（家庭版属正常）";
 
             steps.Add(new RdpStepRecord
             {
@@ -334,8 +350,16 @@ public static class RdpUninstallService
 
             // 目录里可能还剩东西：卸载那一刻正在运行的程序（最典型是 RDP_CnC.exe）删不掉，
             // 会留在原地。用户看到那个 exe 会以为「还装着」，双击后又报各种错 —— 说清楚。
-            var leftover = LeftoverFiles(after.InstallDirectory);
-            if (leftover.Length > 0)
+            var leftover = LeftoverFiles(after.InstallDirectory, correlation);
+            if (leftover is null)
+            {
+                steps.Add(new RdpStepRecord
+                {
+                    Key = "leftover-unknown", Title = "未能检查目录残留", Outcome = RdpStepOutcome.Warn,
+                    Detail = $"无法枚举安装目录。诊断编号 {correlation}。",
+                });
+            }
+            else if (leftover.Length > 0)
             {
                 steps.Add(new RdpStepRecord
                 {
@@ -373,16 +397,16 @@ public static class RdpUninstallService
         }
     }
 
-    /// <summary>卸载后安装目录里还剩下什么（逗号分隔）；目录不存在或已空返回空串。</summary>
     private static RdpOperationResult UninstallBundled(RdpUnlockSnapshot before, List<RdpStepRecord> steps,
-        IProgress<RdpProgressInfo>? progress, CancellationToken token)
+        IProgress<RdpProgressInfo>? progress, CancellationToken token, string? diagnosticId)
     {
         RdpTransactionManifest? transaction = null;
+        var restoreStarted = false;
         try
         {
             token.ThrowIfCancellationRequested();
             var installation = RdpBundledWrapper.FindInstallation(before.ServiceDllPath);
-            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall);
+            transaction = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall, diagnosticId);
             if (!transaction.BackupAclVerified)
             {
                 throw new IOException("无法保护卸载事务目录。");
@@ -412,6 +436,7 @@ public static class RdpUninstallService
             }
 
             Report(progress, 3, "还原原有远程桌面服务");
+            restoreStarted = true;
             var restored = RdpBundledWrapper.Restore(transaction);
             var final = RdpReadOnlyDetector.Detect();
             var ok = restored.Ok && final.WrapperState == RdpWrapperState.NotInstalled;
@@ -420,11 +445,18 @@ public static class RdpUninstallService
             {
                 RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Completed);
             }
+            else
+            {
+                var reason = restored.Ok ? "服务还原后，组件状态未通过回读核对。" : restored.Message;
+                FailureLog.Write("rdp-uninstall.bundled-restore-unconfirmed",
+                    correlation: RdpTransactionStore.TransactionCorrelation(transaction.Id), code: (int)final.WrapperState);
+                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.CompensationFailed, reason);
+            }
 
             return new RdpOperationResult
             {
                 Success = ok,
-                Summary = restored.Message,
+                Summary = restored.Ok && !ok ? "已尝试恢复远程桌面服务，卸载状态尚未确认。" : restored.Message,
                 Detail = RdpUnlockDiagnostics.FormatDetail(final),
                 Steps = steps,
                 Final = final,
@@ -433,20 +465,25 @@ public static class RdpUninstallService
         }
         catch (Exception ex)
         {
+            var correlation = RdpTransactionStore.TransactionCorrelation(transaction?.Id);
+            FailureLog.Write("rdp-uninstall.bundled", ex, correlation,
+                level: ex is OperationCanceledException && token.IsCancellationRequested ? FailureLog.Level.Info : FailureLog.Level.Error);
             if (transaction is not null)
             {
-                RdpTransactionStore.Finish(transaction, RdpTransactionStatus.Failed, ex.Message);
+                RdpTransactionStore.Finish(transaction,
+                    restoreStarted ? RdpTransactionStatus.CompensationFailed : RdpTransactionStatus.Failed, ex.Message);
             }
 
             return Fail(steps, "卸载随包 RDP Wrapper 失败：", ex.Message, before, transaction?.Id ?? "");
         }
     }
 
-    private static string LeftoverFiles(string installDir)
+    /// <summary>返回目录残留名称。目录不存在或已空返回空串，读取失败返回 null。</summary>
+    private static string? LeftoverFiles(string installDir, string? correlation)
     {
         try
         {
-            if (installDir.Length == 0 || !Directory.Exists(installDir))
+            if (installDir.Length == 0)
             {
                 return "";
             }
@@ -458,9 +495,11 @@ public static class RdpUninstallService
 
             return names.Length == 0 ? "" : string.Join("、", names);
         }
-        catch
+        catch (DirectoryNotFoundException) { return ""; }
+        catch (Exception error)
         {
-            return "";
+            FailureLog.Write("rdp-uninstall.list-leftovers", error, correlation, level: FailureLog.Level.Warning);
+            return null;
         }
     }
 
@@ -479,7 +518,8 @@ public static class RdpUninstallService
         RdpUninstallRequest request,
         UpdateNetworkSettings network,
         string installDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? correlation)
     {
         // 先取「本项目记录的安装版本」：判断本地工具与已装组件是否配套全靠它
         var recorded = FindRecordedUnlockRelease();
@@ -557,6 +597,7 @@ public static class RdpUninstallService
         // 3) 只能重新下载
         if (!request.AllowDownload)
         {
+            FailureLog.Write("rdp-uninstall.tool-download-not-authorized", correlation: correlation, level: FailureLog.Level.Info);
             return new UninstallerLookup(null, false, "",
                 "本机没有可用的卸载器，需要重新下载。请确认是否允许下载。",
                 0, recordedTag);
@@ -564,7 +605,7 @@ public static class RdpUninstallService
 
         var (release, resolveError) = await RdpReleaseResolver
             .ResolveLatestAsync(network, cancellationToken, forceRefresh: true,
-                acceleration: request.Acceleration)
+                acceleration: request.Acceleration, correlation: correlation)
             .ConfigureAwait(false);
 
         if (release is null)
@@ -577,6 +618,7 @@ public static class RdpUninstallService
             && !string.Equals(recordedTag, release.Tag, StringComparison.OrdinalIgnoreCase)
             && !request.AllowMismatchedUninstaller)
         {
+            FailureLog.Write("rdp-uninstall.tool-release-mismatch", correlation: correlation);
             return new UninstallerLookup(null, false, "",
                 $"本机安装的是 {recordedTag}，而官方最新是 {release.Tag}。"
                 + "两者兼容性不明，按计划书不混配。请先用同一版本重装后再卸载，"
@@ -586,12 +628,13 @@ public static class RdpUninstallService
 
         if (!release.TrySelect(out _, out var uninstallerAsset, out var selectError))
         {
+            FailureLog.Write("rdp-uninstall.tool-asset-missing", correlation: correlation);
             return new UninstallerLookup(null, false, "", selectError, release.Id, release.Tag);
         }
 
         var (downloaded, downloadError) = await RdpToolDownloader
             .DownloadAsync(uninstallerAsset, release.Tag, release.Id, network,
-                progress: null, cancellationToken, request.Acceleration)
+                progress: null, cancellationToken, request.Acceleration, correlation)
             .ConfigureAwait(false);
 
         if (downloaded is null)
@@ -713,8 +756,9 @@ public static class RdpUninstallService
                 SizeBytes = new FileInfo(path).Length,
             };
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-uninstall.find-local-console-tool", error, level: FailureLog.Level.Warning);
             return null;
         }
     }
@@ -767,8 +811,9 @@ public static class RdpUninstallService
                 SizeBytes = new FileInfo(chosen).Length,
             };
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-uninstall.find-staged-tool", error, level: FailureLog.Level.Warning);
             return null;
         }
     }

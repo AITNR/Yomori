@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,7 +17,7 @@ namespace Yomori.Services;
 /// </summary>
 /// <remarks>
 /// <para><b>只读边界（计划书 7.1）。</b>本类型只做四件事：读注册表值、读文件版本资源、
-/// 读 INI 文本、查询服务状态与会话枚举。它不写注册表、不写文件、不启动或停止服务、
+/// 读 INI 文本、查询服务状态与会话枚举。它只写诊断日志，不修改注册表或 RDP 文件、不启动或停止服务、
 /// 不下载任何东西、不加载 Wrapper DLL、不申请调试权限。所有 P/Invoke 的入口名由
 /// <see cref="ReadOnlyImports"/> 固定列出，冒烟工程断言这份清单之外没有别的导入 ——
 /// 这条断言的意义是：以后有人往这个文件里塞一个 <c>RegSetValueEx</c>，
@@ -63,19 +64,21 @@ public static class RdpReadOnlyDetector
     /// 跑一次完整检测。<b>不抛异常</b>：任何一项失败都变成该项的 Unknown 加一条错误记录，
     /// 因为调用方是界面上的「重新检测」，抛出去就是一次未观察异常。
     /// </summary>
-    public static RdpUnlockSnapshot Detect()
+    public static RdpUnlockSnapshot Detect() => Detect(Guid.NewGuid().ToString("N")[..12]);
+
+    internal static RdpUnlockSnapshot Detect(string correlation)
     {
         var errors = new List<string>();
         var capturedAt = DateTimeOffset.Now;
-        var elevated = SafeIsElevated();
+        var elevated = SafeIsElevated(correlation);
 
         // ---- 1. Wrapper：只读 ImagePath / ServiceDll ----
-        var imagePath = ReadHklmString(ServiceKeyPath, "ImagePath", errors);
-        var serviceDllRaw = ReadHklmString(ServiceParametersKeyPath, "ServiceDll", errors);
-        var classification = ClassifyServiceDllPath(serviceDllRaw);
+        var imagePath = ReadHklmString(ServiceKeyPath, "ImagePath", errors, correlation, "rdp-probe.read-image-path");
+        var serviceDllRaw = ReadHklmString(ServiceParametersKeyPath, "ServiceDll", errors, correlation, "rdp-probe.read-service-dll");
+        var classification = ClassifyServiceDllPath(serviceDllRaw, correlation);
 
         var installDir = classification.State is RdpWrapperState.Installed or RdpWrapperState.ThirdParty
-            ? SafeDirectoryName(classification.NormalizedPath)
+            ? SafeDirectoryName(classification.NormalizedPath, correlation)
             : "";
 
         // Wrapper 未安装时也把「默认安装目录」算出来：那里面如果留着 rdpwrap.ini，
@@ -84,7 +87,7 @@ public static class RdpReadOnlyDetector
             ? Path.Combine(installDir, IniFileName)
             : Path.Combine(DefaultInstallDirectory(), IniFileName);
 
-        var wrapperLevel = WrapperLevel(classification.State, classification.NormalizedPath, errors);
+        var wrapperLevel = WrapperLevel(classification.State, classification.NormalizedPath, errors, correlation);
         var wrapperItem = new RdpProbeItem
         {
             Key = "wrapper",
@@ -98,7 +101,7 @@ public static class RdpReadOnlyDetector
         };
 
         // ---- 2. Service：SCM 查询 ----
-        var serviceProbe = QueryService(errors);
+        var serviceProbe = QueryService(errors, correlation);
         var serviceLevel = ServiceLevel(serviceProbe.State);
         var serviceItem = new RdpProbeItem
         {
@@ -114,8 +117,8 @@ public static class RdpReadOnlyDetector
         };
 
         // ---- 3. Listener：WinStation 枚举 + TCP 补充 ----
-        var listenerProbe = EnumerateSessions(errors);
-        var tcp = ProbeTcp3389();
+        var listenerProbe = EnumerateSessions(errors, correlation);
+        var tcp = ProbeTcp3389(correlation);
         var listenerLevel = ListenerLevel(listenerProbe.State);
         var listenerItem = new RdpProbeItem
         {
@@ -130,9 +133,11 @@ public static class RdpReadOnlyDetector
         };
 
         // ---- 4. Support：termsrv.dll 版本 × 本机 INI ----
-        var versions = ReadTermsrvVersion(errors);
+        // Wrapper may replace ServiceDll, but the INI still targets the original system DLL.
+        var versions = ReadTermsrvVersion(Path.Combine(SystemRoot(), "System32", NativeDllFileName), errors, correlation);
         var version = versions.Primary;
-        var ini = ReadAndAnalyzeIni(iniPath, versions.Candidates, errors);
+        var ini = ReadAndAnalyzeIni(iniPath, versions.Candidates, errors, correlation,
+            expectFile: classification.State == RdpWrapperState.Installed);
         // INI 静态覆盖 ≠ 运行期生效：监听器没起来时降一档，否则界面说"已覆盖"
         // 而 RDPConf 的 Support level 说 not supported，用户会以为其中一边在骗人。
         var supportState = RdpSupportVerdict.Combine(ini.State, listenerProbe.State);
@@ -145,13 +150,14 @@ public static class RdpReadOnlyDetector
             StateText = RdpProbeText.SupportLabel(supportState),
             ValueText = DescribeSupportValue(version, versions, ini, supportState),
             ExpectedText = "本机 rdpwrap.ini 中存在与该 termsrv.dll 版本一致的补丁段",
-            ErrorCode = ini.Found ? "" : "未找到 rdpwrap.ini",
+            ErrorCode = ini.Found ? "" : ini.Detail,
             Advice = SupportAdvice(supportState),
         };
 
         return new RdpUnlockSnapshot
         {
             CapturedAt = capturedAt,
+            DiagnosticId = correlation,
             IsElevated = elevated,
             WrapperState = classification.State,
             ImagePath = imagePath,
@@ -167,7 +173,8 @@ public static class RdpReadOnlyDetector
             ListenerSessionState = listenerProbe.ListenerSessionState,
             SessionCount = listenerProbe.SessionCount,
             SessionSummary = listenerProbe.Summary,
-            Tcp3389Listening = tcp.Listening,
+            Tcp3389Listening = tcp.Listening == true,
+            Tcp3389QuerySucceeded = tcp.Listening.HasValue,
             TcpDetail = tcp.Detail,
             SupportState = supportState,
             IniState = ini.State,
@@ -196,9 +203,11 @@ public static class RdpReadOnlyDetector
     /// 这里按文件名判定：<c>termsrv.dll</c> 是原版，<c>rdpwrap.dll</c> 是解锁组件，
     /// 其余一律「第三方接管」，不自动覆盖（计划书 7.2 第 1 条）。
     /// </remarks>
-    public static RdpServiceDllClassification ClassifyServiceDllPath(string? raw)
+    public static RdpServiceDllClassification ClassifyServiceDllPath(string? raw) => ClassifyServiceDllPath(raw, null);
+
+    private static RdpServiceDllClassification ClassifyServiceDllPath(string? raw, string? correlation)
     {
-        var normalized = NormalizeServiceDllPath(raw);
+        var normalized = NormalizeServiceDllPath(raw, correlation);
         if (normalized.Length == 0)
         {
             return new RdpServiceDllClassification(RdpWrapperState.Unknown, "", "");
@@ -231,7 +240,9 @@ public static class RdpReadOnlyDetector
     /// 再被判成「组件装了但文件不在」。所以常见安装目录变量一律按已知值兜底替换；
     /// 替换后仍残留 <c>%</c> 的，直接判为不可解析，不猜。</para>
     /// </remarks>
-    public static string NormalizeServiceDllPath(string? raw)
+    public static string NormalizeServiceDllPath(string? raw) => NormalizeServiceDllPath(raw, null);
+
+    private static string NormalizeServiceDllPath(string? raw, string? correlation)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -244,16 +255,15 @@ public static class RdpReadOnlyDetector
             return "";
         }
 
-        text = Environment.ExpandEnvironmentVariables(text);
-        text = ExpandKnownVariables(text);
-
-        if (text.Contains('%'))
-        {
-            return "";
-        }
-
         try
         {
+            text = ExpandKnownVariables(Environment.ExpandEnvironmentVariables(text));
+            if (text.Length == 0 || text.Contains('%'))
+            {
+                if (correlation is not null) FailureLog.Write("rdp-probe.invalid-service-path", correlation: correlation);
+                return "";
+            }
+
             if (!Path.IsPathRooted(text))
             {
                 var system32 = Path.Combine(SystemRoot(), "System32");
@@ -262,9 +272,9 @@ public static class RdpReadOnlyDetector
 
             return Path.GetFullPath(text);
         }
-        catch
+        catch (Exception error)
         {
-            // 非法字符、超长路径：都当读不出来，别抛
+            if (correlation is not null) FailureLog.Write("rdp-probe.normalize-service-path", error, correlation);
             return "";
         }
     }
@@ -496,59 +506,68 @@ public static class RdpReadOnlyDetector
         string Summary,
         string ErrorCode);
 
-    private readonly record struct TcpProbe(bool Listening, string Detail);
+    private readonly record struct TcpProbe(bool? Listening, string Detail);
 
-    private static ServiceProbe QueryService(List<string> errors)
+    private static ServiceProbe QueryService(List<string> errors, string correlation)
     {
-        var handle = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
-        if (handle == IntPtr.Zero)
-        {
-            var code = Marshal.GetLastWin32Error();
-            errors.Add($"OpenSCManager 失败：Win32 {code}");
-            return new ServiceProbe(RdpServiceState.Unknown, 0, 0, 0, $"Win32 {code}");
-        }
-
+        var handle = IntPtr.Zero;
+        var service = IntPtr.Zero;
         try
         {
-            var service = Native.OpenServiceW(handle, ServiceName, Native.SERVICE_QUERY_STATUS);
+            handle = Native.OpenSCManagerW(null, null, Native.SC_MANAGER_CONNECT);
+            if (handle == IntPtr.Zero)
+                return Failed("rdp-probe.open-scm", "OpenSCManagerW", Marshal.GetLastPInvokeError());
+
+            service = Native.OpenServiceW(handle, ServiceName, Native.SERVICE_QUERY_STATUS);
             if (service == IntPtr.Zero)
-            {
-                var code = Marshal.GetLastWin32Error();
-                errors.Add($"OpenService({ServiceName}) 失败：Win32 {code}");
-                return new ServiceProbe(RdpServiceState.Unknown, 0, 0, 0, $"Win32 {code}");
-            }
+                return Failed("rdp-probe.open-service", "OpenServiceW", Marshal.GetLastPInvokeError());
 
-            try
-            {
-                var buffer = new byte[Marshal.SizeOf<Native.SERVICE_STATUS_PROCESS>()];
-                if (!Native.QueryServiceStatusEx(service, Native.SC_STATUS_PROCESS_INFO, buffer, (uint)buffer.Length, out _))
-                {
-                    var code = Marshal.GetLastWin32Error();
-                    errors.Add($"QueryServiceStatusEx({ServiceName}) 失败：Win32 {code}");
-                    return new ServiceProbe(RdpServiceState.Unknown, 0, 0, 0, $"Win32 {code}");
-                }
+            var buffer = new byte[Marshal.SizeOf<Native.SERVICE_STATUS_PROCESS>()];
+            if (!Native.QueryServiceStatusEx(service, Native.SC_STATUS_PROCESS_INFO, buffer, (uint)buffer.Length, out _))
+                return Failed("rdp-probe.query-service", "QueryServiceStatusEx", Marshal.GetLastPInvokeError());
 
-                var status = MemoryMarshal.Read<Native.SERVICE_STATUS_PROCESS>(buffer);
-                return new ServiceProbe(
-                    MapServiceState(status.dwCurrentState),
-                    status.dwCurrentState,
-                    status.dwWin32ExitCode,
-                    status.dwProcessId,
-                    "");
-            }
-            finally
+            var status = MemoryMarshal.Read<Native.SERVICE_STATUS_PROCESS>(buffer);
+            var state = MapServiceState(status.dwCurrentState);
+            if (state == RdpServiceState.Unknown)
+                FailureLog.Write("rdp-probe.unknown-service-state", correlation: correlation, code: unchecked((int)status.dwCurrentState));
+            if (status.dwWin32ExitCode != 0)
             {
-                Native.CloseServiceHandle(service);
+                FailureLog.Write("rdp-probe.service-exit", correlation: correlation,
+                    code: unchecked((int)status.dwWin32ExitCode), level: FailureLog.Level.Warning);
+                if (status.dwWin32ExitCode == 1066)
+                    FailureLog.Write("rdp-probe.service-specific-exit", correlation: correlation,
+                        code: unchecked((int)status.dwServiceSpecificExitCode), level: FailureLog.Level.Warning);
             }
+            return new ServiceProbe(state, status.dwCurrentState,
+                status.dwWin32ExitCode, status.dwProcessId, "");
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-probe.query-service", ex, correlation);
             errors.Add($"查询服务状态异常：{ex.GetType().Name}: {ex.Message}");
             return new ServiceProbe(RdpServiceState.Unknown, 0, 0, 0, ex.GetType().Name);
         }
         finally
         {
-            Native.CloseServiceHandle(handle);
+            CloseHandle(service, "rdp-probe.close-service");
+            CloseHandle(handle, "rdp-probe.close-scm");
+        }
+
+        ServiceProbe Failed(string operation, string api, int code)
+        {
+            FailureLog.Write(operation, correlation: correlation, code: code);
+            errors.Add($"{api} 失败：Win32 {code}");
+            return new ServiceProbe(RdpServiceState.Unknown, 0, 0, 0, $"Win32 {code}");
+        }
+
+        void CloseHandle(IntPtr value, string operation)
+        {
+            if (value == IntPtr.Zero) return;
+            try
+            {
+                if (!Native.CloseServiceHandle(value)) FailureLog.Write(operation, correlation: correlation, code: Marshal.GetLastPInvokeError());
+            }
+            catch (Exception error) { FailureLog.Write(operation, error, correlation); }
         }
     }
 
@@ -560,16 +579,23 @@ public static class RdpReadOnlyDetector
     /// 所以 TCP 只作补充（计划书 7.2 第 3 条）。监听器在 WinStation 里是一条名为
     /// <c>RDP-Tcp</c>、状态 Listen、会话 ID 通常为 65536 的条目。
     /// </remarks>
-    private static SessionProbe EnumerateSessions(List<string> errors)
+    private static SessionProbe EnumerateSessions(List<string> errors, string correlation)
     {
         var pointer = IntPtr.Zero;
         try
         {
             if (!Native.WinStationEnumerateW(IntPtr.Zero, out pointer, out var count))
             {
-                var code = Marshal.GetLastWin32Error();
+                var code = Marshal.GetLastPInvokeError();
+                FailureLog.Write("rdp-probe.enumerate-winstations", correlation: correlation, code: code);
                 errors.Add($"WinStationEnumerateW 失败：Win32 {code}");
                 return new SessionProbe(RdpListenerState.Unknown, 0, 0, 0, "", $"Win32 {code}");
+            }
+            if (count < 0 || (count > 0 && pointer == IntPtr.Zero))
+            {
+                FailureLog.Write("rdp-probe.invalid-winstation-buffer", correlation: correlation, code: count);
+                errors.Add("WinStation 返回了无效的会话缓冲区。");
+                return new SessionProbe(RdpListenerState.Unknown, 0, 0, 0, "", "会话缓冲区无效");
             }
 
             var size = Marshal.SizeOf<Native.SESSIONIDW>();
@@ -601,8 +627,17 @@ public static class RdpReadOnlyDetector
             // （2026-10-26 检查记录 P2：原实现只用 listenerId > 0 就判「正在监听」）
             var state = RdpListenerVerdict.Classify(listenerFound, listenerState);
 
+            if (count > 4096)
+            {
+                FailureLog.Write("rdp-probe.winstation-limit", correlation: correlation, code: count, level: FailureLog.Level.Warning);
+                errors.Add("会话数量超过读取上限，仅检查前 4096 个条目。");
+                if (!listenerFound) state = RdpListenerState.Unknown;
+            }
+
             if (listenerFound && state == RdpListenerState.Unknown)
             {
+                FailureLog.Write("rdp-probe.listener-state-unexpected", correlation: correlation, code: listenerState,
+                    level: FailureLog.Level.Warning);
                 errors.Add($"{ListenerStationName} 存在但会话状态是 {listenerState}"
                            + $"（{RdpProbeText.SessionStateLabel(listenerState)}），不是 Listen，按未知处理");
             }
@@ -612,6 +647,7 @@ public static class RdpReadOnlyDetector
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-probe.enumerate-winstations", ex, correlation);
             errors.Add($"枚举会话异常：{ex.GetType().Name}: {ex.Message}");
             return new SessionProbe(RdpListenerState.Unknown, 0, 0, 0, "", ex.GetType().Name);
         }
@@ -620,12 +656,17 @@ public static class RdpReadOnlyDetector
             if (pointer != IntPtr.Zero)
             {
                 // WinStation 层分配的内存必须用它的对手释放；漏掉就是一次原生泄漏
-                _ = Native.WinStationFreeMemory(pointer);
+                try
+                {
+                    if (!Native.WinStationFreeMemory(pointer))
+                        FailureLog.Write("rdp-probe.free-winstations", correlation: correlation, code: Marshal.GetLastPInvokeError());
+                }
+                catch (Exception error) { FailureLog.Write("rdp-probe.free-winstations", error, correlation); }
             }
         }
     }
 
-    private static TcpProbe ProbeTcp3389()
+    private static TcpProbe ProbeTcp3389(string correlation)
     {
         try
         {
@@ -644,7 +685,8 @@ public static class RdpReadOnlyDetector
         }
         catch (Exception ex)
         {
-            return new TcpProbe(false, $"仅作补充：TCP 表读取失败 {ex.GetType().Name}");
+            FailureLog.Write("rdp-probe.read-tcp-listeners", ex, correlation, level: FailureLog.Level.Warning);
+            return new TcpProbe(null, $"仅作补充：TCP 表读取失败 {ex.GetType().Name}");
         }
     }
 
@@ -668,8 +710,9 @@ public static class RdpReadOnlyDetector
     /// </list>
     /// <para>所以现在**不信 API、只信文件字节**：file 优先，product 次之，字符串兜底。</para>
     /// </remarks>
-    private readonly record struct TermsrvVersions(string File, string Product, string Text, string Raw)
+    internal readonly record struct TermsrvVersions(string File, string Product, string Text, string Raw)
     {
+        public static TermsrvVersions Empty => new("", "", "", "");
         /// <summary>界面与比对用的主版本号。</summary>
         public string Primary
         {
@@ -708,19 +751,10 @@ public static class RdpReadOnlyDetector
         }
     }
 
-    private static TermsrvVersions ReadTermsrvVersion(List<string> errors)
+    internal static TermsrvVersions ReadTermsrvVersion(string path, List<string> errors, string correlation)
     {
         try
         {
-            // 永远读原版 termsrv.dll：Wrapper 装了之后 ServiceDll 指向 rdpwrap.dll，
-            // 但版本比对的依据仍然是真正的服务实现文件。
-            var path = Path.Combine(SystemRoot(), "System32", NativeDllFileName);
-            if (!File.Exists(path))
-            {
-                errors.Add($"找不到 {path}");
-                return default;
-            }
-
             var info = FileVersionInfo.GetVersionInfo(path);
             var raw = info.FileVersion ?? "";
             var textVersion = TryParseFourPartVersion(raw, out var parsed) ? parsed : "";
@@ -731,14 +765,15 @@ public static class RdpReadOnlyDetector
             //    dwProductVersion 没被改写。同一份文件用 python 进程读却是 10.0。
             //    成因未定位（疑与宿主进程的兼容层有关），结论很明确：
             //    不能拿 API 的 file version 字段当判据，否则「已覆盖」会被报成「未覆盖」。
-            if (TryReadFixedInfoFromDisk(path, out var diskFile, out var diskProduct))
+            if (TryReadFixedInfoFromDisk(path, correlation, out var diskFile, out var diskProduct))
             {
-                if (TryReadFixedFileInfo(path, out var api) &&
+                if (TryReadFixedFileInfo(path, correlation, out var api) &&
                     api.FileVersionMs != 0 && diskFile.Length > 0)
                 {
                     var apiFile = FourPart(api.FileVersionMs, api.FileVersionLs);
                     if (!string.Equals(apiFile, diskFile, StringComparison.OrdinalIgnoreCase))
                     {
+                        FailureLog.Write("rdp-probe.version-api-disagrees", correlation: correlation, level: FailureLog.Level.Info);
                         // 不打断检测，只留证：将来别人再看到版本号对不上时，这里能直接指向根因
                         errors.Add($"[环境提示] 版本 API 与文件内容不一致：API 报 {apiFile}，"
                                    + $"文件里写的是 {diskFile}；比对以文件内容为准。"
@@ -751,8 +786,9 @@ public static class RdpReadOnlyDetector
             }
 
             // ② 读不出磁盘结构时才退回 version.dll（正常环境两者一致）
-            if (TryReadFixedFileInfo(path, out var fixedInfo))
+            if (TryReadFixedFileInfo(path, correlation, out var fixedInfo))
             {
+                FailureLog.Write("rdp-probe.version-api-fallback", correlation: correlation, level: FailureLog.Level.Warning);
                 return new TermsrvVersions(
                     FourPart(fixedInfo.FileVersionMs, fixedInfo.FileVersionLs),
                     FourPart(fixedInfo.ProductVersionMs, fixedInfo.ProductVersionLs),
@@ -763,12 +799,15 @@ public static class RdpReadOnlyDetector
             // ③ 最后才用框架的数值字段 —— 它在某些文件上等于资源里的值，但不能当主判据
             var product =
                 $"{info.ProductMajorPart}.{info.ProductMinorPart}.{info.ProductBuildPart}.{info.ProductPrivatePart}";
+            FailureLog.Write("rdp-probe.version-framework-fallback", correlation: correlation, level: FailureLog.Level.Warning);
+            if (product == "0.0.0.0") product = "";
             return new TermsrvVersions("", product, textVersion, raw);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-probe.read-termsrv-version", ex, correlation);
             errors.Add($"读取 termsrv.dll 版本失败：{ex.GetType().Name}: {ex.Message}");
-            return default;
+            return TermsrvVersions.Empty;
         }
     }
 
@@ -783,7 +822,7 @@ public static class RdpReadOnlyDetector
     /// 只认签名会在二进制里撞上偶然相同的四字节，而撞上之后得到的「版本号」看起来完全正常 ——
     /// 那是最坏的一种错。</para>
     /// </remarks>
-    private static bool TryReadFixedInfoFromDisk(string path, out string fileVersion, out string productVersion)
+    private static bool TryReadFixedInfoFromDisk(string path, string correlation, out string fileVersion, out string productVersion)
     {
         fileVersion = "";
         productVersion = "";
@@ -793,8 +832,9 @@ public static class RdpReadOnlyDetector
         {
             bytes = File.ReadAllBytes(path);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-probe.read-version-file", error, correlation, level: FailureLog.Level.Warning);
             return false;
         }
 
@@ -818,6 +858,7 @@ public static class RdpReadOnlyDetector
             return fileVersion.Length > 0;
         }
 
+        FailureLog.Write("rdp-probe.fixed-version-not-found", correlation: correlation, level: FailureLog.Level.Warning);
         return false;
     }
 
@@ -832,7 +873,7 @@ public static class RdpReadOnlyDetector
     /// 取结构时可能已经失效 —— 实测读出 <c>6.2.26100.9549</c>（资源里是 10.0.26100.9549），
     /// 一个不报错、还能通过 signature 校验的假版本号。</para>
     /// </remarks>
-    private static bool TryReadFixedFileInfo(string path, out Native.VS_FIXEDFILEINFO info)
+    private static bool TryReadFixedFileInfo(string path, string correlation, out Native.VS_FIXEDFILEINFO info)
     {
         info = default;
         try
@@ -840,12 +881,14 @@ public static class RdpReadOnlyDetector
             var size = Native.GetFileVersionInfoSizeW(path, out _);
             if (size <= 0)
             {
+                FailureLog.Write("rdp-probe.query-version-size", correlation: correlation, code: Marshal.GetLastPInvokeError(), level: FailureLog.Level.Warning);
                 return false;
             }
 
             var data = new byte[size];
             if (!Native.GetFileVersionInfoW(path, 0, size, data))
             {
+                FailureLog.Write("rdp-probe.load-version-resource", correlation: correlation, code: Marshal.GetLastPInvokeError(), level: FailureLog.Level.Warning);
                 return false;
             }
 
@@ -857,6 +900,7 @@ public static class RdpReadOnlyDetector
                     || buffer == IntPtr.Zero
                     || length < (uint)Marshal.SizeOf<Native.VS_FIXEDFILEINFO>())
                 {
+                    FailureLog.Write("rdp-probe.query-version-resource", correlation: correlation, level: FailureLog.Level.Warning);
                     return false;
                 }
 
@@ -867,10 +911,13 @@ public static class RdpReadOnlyDetector
                 handle.Free();
             }
 
-            return info.Signature == 0xFEEF04BD;
+            if (info.Signature == 0xFEEF04BD) return true;
+            FailureLog.Write("rdp-probe.invalid-version-signature", correlation: correlation, level: FailureLog.Level.Warning);
+            return false;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-probe.read-version-resource", error, correlation, level: FailureLog.Level.Warning);
             return false;
         }
     }
@@ -926,27 +973,39 @@ public static class RdpReadOnlyDetector
         return true;
     }
 
-    private static RdpIniAnalysis ReadAndAnalyzeIni(string path, IReadOnlyList<string> versions, List<string> errors)
+    internal static RdpIniAnalysis ReadAndAnalyzeIni(string path, IReadOnlyList<string> versions, List<string> errors,
+        string correlation, bool expectFile = false)
     {
         try
         {
-            if (!File.Exists(path))
-            {
-                return new RdpIniAnalysis { Found = false, State = RdpSupportState.Unknown, Detail = "未找到 rdpwrap.ini" };
-            }
-
             // 社区版 rdpwrap.ini 常见 UTF-8（含或不含 BOM）；ASCII 兼容的 ANSI 也读得动。
             var text = File.ReadAllText(path, Encoding.UTF8);
-            return AnalyzeIni(text, versions, Environment.Is64BitProcess);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                FailureLog.Write("rdp-probe.ini-empty", correlation: correlation, level: FailureLog.Level.Warning);
+                return new RdpIniAnalysis { Detail = "rdpwrap.ini 内容为空" };
+            }
+
+            var analysis = AnalyzeIni(text, versions, Environment.Is64BitProcess);
+            if (versions.Count > 0 && analysis.State != RdpSupportState.FullySupported)
+                FailureLog.Write("rdp-probe.ini-coverage-incomplete", correlation: correlation, code: (int)analysis.State,
+                    level: FailureLog.Level.Warning, observations: analysis.SectionCount);
+            return analysis;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (expectFile) FailureLog.Write("rdp-probe.ini-missing", error, correlation, level: FailureLog.Level.Warning);
+            return new RdpIniAnalysis { Detail = "未找到 rdpwrap.ini" };
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-probe.read-ini", ex, correlation);
             errors.Add($"读取 rdpwrap.ini 失败：{ex.GetType().Name}: {ex.Message}");
             return new RdpIniAnalysis { Found = false, State = RdpSupportState.Unknown, Detail = "rdpwrap.ini 读取失败" };
         }
     }
 
-    private static string ReadHklmString(string subKey, string valueName, List<string> errors)
+    private static string ReadHklmString(string subKey, string valueName, List<string> errors, string correlation, string operation)
     {
         try
         {
@@ -955,15 +1014,21 @@ public static class RdpReadOnlyDetector
             using var key = baseKey.OpenSubKey(subKey, writable: false);
             if (key is null)
             {
+                FailureLog.Write(operation + "-missing", correlation: correlation, level: FailureLog.Level.Warning);
                 errors.Add($"注册表键不存在：HKLM\\{subKey}");
                 return "";
             }
 
             // REG_EXPAND_SZ 取未展开文本，展开动作自己做 —— 与计划书 5.2 的口径一致
-            return key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? "";
+            var raw = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (raw is string text && !string.IsNullOrWhiteSpace(text)) return text;
+            FailureLog.Write(operation + (raw is null ? "-missing" : "-invalid"), correlation: correlation, level: FailureLog.Level.Warning);
+            errors.Add($"注册表值 {valueName} 缺失、为空或类型不符。");
+            return "";
         }
         catch (Exception ex)
         {
+            FailureLog.Write(operation, ex, correlation);
             errors.Add($"读取 HKLM\\{subKey}\\{valueName} 失败：{ex.GetType().Name}: {ex.Message}");
             return "";
         }
@@ -971,20 +1036,26 @@ public static class RdpReadOnlyDetector
 
     // ==================== 等级与文案 ====================
 
-    private static RdpProbeLevel WrapperLevel(RdpWrapperState state, string normalizedPath, List<string> errors)
+    private static RdpProbeLevel WrapperLevel(RdpWrapperState state, string normalizedPath, List<string> errors, string correlation)
     {
         switch (state)
         {
             case RdpWrapperState.Installed:
                 // ServiceDll 指向 rdpwrap.dll 但文件不在：典型的「卸载不干净」。
                 // 这种情况服务下次启动就会失败，所以不能报「通过」。
-                if (!SafeFileExists(normalizedPath))
+                try
                 {
-                    errors.Add($"ServiceDll 指向的 {normalizedPath} 不存在");
-                    return RdpProbeLevel.Warn;
+                    if ((File.GetAttributes(normalizedPath) & FileAttributes.Directory) == 0) return RdpProbeLevel.Pass;
+                    FailureLog.Write("rdp-probe.wrapper-path-is-directory", correlation: correlation);
+                    errors.Add("ServiceDll 指向目录，无法作为 Wrapper 文件加载。");
                 }
-
-                return RdpProbeLevel.Pass;
+                catch (Exception error)
+                {
+                    var missing = error is FileNotFoundException or DirectoryNotFoundException;
+                    FailureLog.Write(missing ? "rdp-probe.wrapper-file-missing" : "rdp-probe.read-wrapper-file", error, correlation);
+                    errors.Add(missing ? "ServiceDll 指向的 Wrapper 文件不存在。" : $"无法访问 Wrapper 文件：{error.GetType().Name}。");
+                }
+                return RdpProbeLevel.Warn;
             case RdpWrapperState.NotInstalled:
                 return RdpProbeLevel.Fail;
             case RdpWrapperState.ThirdParty:
@@ -1134,10 +1205,15 @@ public static class RdpReadOnlyDetector
         var listener = probe.ListenerSessionId > 0
             ? $"找到 {ListenerStationName}，会话 ID {probe.ListenerSessionId}"
               + $"（{RdpProbeText.SessionStateLabel(probe.ListenerSessionState)}）"
-            : $"WinStation 里没有 {ListenerStationName}";
+            : probe.State == RdpListenerState.Unknown ? "WinStation 监听状态无法确认" : $"WinStation 里没有 {ListenerStationName}";
 
         var count = probe.SessionCount > 0 ? $"，共 {probe.SessionCount} 个会话" : "";
-        var tcpText = tcp.Listening ? "；TCP 3389 有监听（仅补充）" : "；TCP 3389 无监听（仅补充）";
+        var tcpText = tcp.Listening switch
+        {
+            true => "；TCP 3389 有监听（仅补充）",
+            false => "；TCP 3389 无监听（仅补充）",
+            null => "；TCP 3389 查询失败（仅补充）",
+        };
         return listener + count + tcpText;
     }
 
@@ -1149,7 +1225,7 @@ public static class RdpReadOnlyDetector
     /// <c>EnableRemoteDesktop</c> 之类的写操作，只读模块依赖它，等于把「检测」和「修改」
     /// 焊在了同一条调用链上（计划书 7.1 要求两者分离）。
     /// </remarks>
-    private static bool SafeIsElevated()
+    private static bool SafeIsElevated(string correlation)
     {
         try
         {
@@ -1157,33 +1233,23 @@ public static class RdpReadOnlyDetector
             return new System.Security.Principal.WindowsPrincipal(identity)
                 .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-probe.read-elevation", error, correlation);
             return false;
         }
     }
 
-    private static string SafeDirectoryName(string path)
+    private static string SafeDirectoryName(string path, string correlation)
     {
         try
         {
             return path.Length == 0 ? "" : Path.GetDirectoryName(path) ?? "";
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-probe.resolve-wrapper-directory", error, correlation);
             return "";
-        }
-    }
-
-    private static bool SafeFileExists(string path)
-    {
-        try
-        {
-            return path.Length > 0 && File.Exists(path);
-        }
-        catch
-        {
-            return false;
         }
     }
 

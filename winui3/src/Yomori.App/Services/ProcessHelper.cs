@@ -1,10 +1,12 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace Yomori.Services;
@@ -81,6 +83,30 @@ public static class ProcessHelper
     private const int CommandlineQueryTimeoutMs = 8000;
     private const long CommandlineCacheTtlMs = 750;
     private const int CommandlineCacheCapacity = 32;
+    private const int CommandlineOutputLimit = 128;
+    private static readonly Regex TasklistCsvRow = new(
+        @"\A\x22(?<image>[^\x22]+)\x22,\x22(?<pid>[0-9]{1,10})\x22(?:,\x22[^\x22]*\x22){3}\z",
+        RegexOptions.CultureInvariant);
+    private const string CommandlineQueryScript = """
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            $pattern = '*' + $env:YOMORI_CIM_PATTERN + '*'
+            $found = Get-CimInstance Win32_Process -ErrorAction Stop |
+                Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like $pattern } |
+                Select-Object -First 1 -ExpandProperty ProcessId
+            if ($null -eq $found) { [Console]::Out.WriteLine('absent') }
+            else { [Console]::Out.WriteLine('hit') }
+        } catch {
+            $errorCode = [int]$_.Exception.HResult
+            $cimStatus = -1
+            if ($_.Exception -is [Microsoft.Management.Infrastructure.CimException]) {
+                $cimStatus = [int]$_.Exception.NativeErrorCode
+            }
+            [Console]::Out.WriteLine(('error:{0}:{1}' -f $errorCode, $cimStatus))
+            exit 1
+        }
+        """;
+    private static readonly string EncodedCommandlineQuery = Convert.ToBase64String(Encoding.Unicode.GetBytes(CommandlineQueryScript));
 
     /// <summary>
     /// cmdline_keyword 的轮询节拍是 250ms，而一次 CIM 查询本身通常更贵。
@@ -129,8 +155,13 @@ public static class ProcessHelper
     /// 一次 Toolhelp32 快照拿全系统的 PID / 父 PID / 镜像名。
     /// 失败（极少数受限环境）返回空表，调用方按"拿不到父子关系"降级即可。
     /// </summary>
-    public static List<ProcessSnapshotEntry> SnapshotProcesses()
+    public static List<ProcessSnapshotEntry> SnapshotProcesses() => SnapshotProcesses(out _);
+
+    internal static List<ProcessSnapshotEntry> SnapshotProcesses(out bool complete, string? correlation = null,
+        Action<string, Exception>? report = null)
     {
+        const int ErrorNoMoreFiles = 18;
+        complete = false;
         var result = new List<ProcessSnapshotEntry>();
         var snapshot = IntPtr.Zero;
         try
@@ -138,6 +169,7 @@ public static class ProcessHelper
             snapshot = NativeMethods.CreateToolhelp32Snapshot(NativeMethods.Th32csSnapProcess, 0);
             if (snapshot == IntPtr.Zero || snapshot == NativeMethods.InvalidHandleValue)
             {
+                Report("process.snapshot-create", new Win32Exception(Marshal.GetLastPInvokeError()));
                 return result;
             }
 
@@ -145,6 +177,9 @@ public static class ProcessHelper
             var entry = new NativeMethods.ProcessEntry32W { dwSize = size };
             if (!NativeMethods.Process32FirstW(snapshot, ref entry))
             {
+                var error = Marshal.GetLastPInvokeError();
+                complete = error == ErrorNoMoreFiles;
+                if (!complete) Report("process.snapshot-first", new Win32Exception(error));
                 return result;
             }
 
@@ -160,13 +195,16 @@ public static class ProcessHelper
                 entry = new NativeMethods.ProcessEntry32W { dwSize = size };
                 if (!NativeMethods.Process32NextW(snapshot, ref entry))
                 {
+                    var error = Marshal.GetLastPInvokeError();
+                    complete = error == ErrorNoMoreFiles;
+                    if (!complete) Report("process.snapshot-next", new Win32Exception(error), result.Count);
                     break;
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 快照失败不该影响调用方，返回已收集到的部分
+            Report("process.snapshot", error, result.Count);
         }
         finally
         {
@@ -174,16 +212,23 @@ public static class ProcessHelper
             {
                 try
                 {
-                    NativeMethods.CloseHandle(snapshot);
+                    if (!NativeMethods.CloseHandle(snapshot))
+                        Report("process.snapshot-close", new Win32Exception(Marshal.GetLastPInvokeError()));
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 忽略句柄关闭失败
+                    Report("process.snapshot-close", error);
                 }
             }
         }
 
         return result;
+
+        void Report(string operation, Exception error, int? count = null)
+        {
+            if (report is not null) report(operation, error);
+            else FailureLog.Write(operation, error, correlation, (error as Win32Exception)?.NativeErrorCode, observations: count);
+        }
     }
 
     /// <summary>
@@ -232,7 +277,10 @@ public static class ProcessHelper
     /// 指定 PID 是否**还是原来那个进程**（镜像名一致）。
     /// 加名字校验是为了防 PID 被系统复用后把"新来的无关进程"误判成残留。
     /// </summary>
-    public static bool IsSameProcessAlive(int pid, string? imageName)
+    public static bool IsSameProcessAlive(int pid, string? imageName, string? correlation = null)
+        => ObserveSameProcess(pid, imageName, correlation) is not false;
+
+    internal static bool? ObserveSameProcess(int pid, string? imageName, string? correlation = null)
     {
         if (pid <= 0)
         {
@@ -255,10 +303,10 @@ public static class ProcessHelper
             // 查不到 = 已经退出了
             return false;
         }
-        catch
+        catch (Exception error)
         {
-            // 拒绝访问 = 它还在那儿，只是我们读不到细节
-            return true;
+            FailureLog.Write("process.identity-query", error, correlation, pid, level: FailureLog.Level.Warning);
+            return null;
         }
     }
 
@@ -288,25 +336,29 @@ public static class ProcessHelper
     /// 名称可以不带 .exe，也可以写成路径，内部会展开候选名。
     /// </summary>
     public static bool IsProcessNameRunning(string processName)
+        => ObserveProcessName(processName) is true;
+
+    internal static bool? ObserveProcessName(string processName, string? correlation = null,
+        Action<string, int, Exception>? report = null)
     {
         if (string.IsNullOrWhiteSpace(processName))
         {
             return false;
         }
 
+        var complete = true;
         foreach (var candidate in ProcessNameCandidates(processName))
         {
-            if (IsExactImageRunning(candidate))
-            {
-                return true;
-            }
+            var present = ObserveExactImage(candidate, correlation, report);
+            if (present is true) return true;
+            complete &= present.HasValue;
         }
 
-        return false;
+        return complete ? false : null;
     }
 
     /// <summary>单个镜像名（可带 .exe）的检测：托管枚举为主，只有枚举本身失败才回落 tasklist。</summary>
-    private static bool IsExactImageRunning(string imageName)
+    private static bool? ObserveExactImage(string imageName, string? correlation, Action<string, int, Exception>? report)
     {
         var bare = imageName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? imageName[..^4]
@@ -322,62 +374,64 @@ public static class ProcessHelper
             // 原先无论命中与否都会落到 TasklistHasImage —— 而 tasklist 是外部进程，
             // 一次约 2 秒。清理名单里绝大多数名字在停止那一刻早就退出了，
             // 于是每条「未在运行」都要白等 2-3 秒：真机一次停止有 8 次，光这就 20 秒。
-            return Process.GetProcessesByName(bare).Length > 0;
+            var processes = Process.GetProcessesByName(bare);
+            foreach (var process in processes) process.Dispose();
+            return processes.Length != 0;
         }
-        catch
+        catch (Exception error)
         {
-            // 只有枚举本身抛异常（受保护进程 / 权限不足）才回落外部命令确认
-            return TasklistHasImage(imageName);
+            ReportProcessLookup("process-monitor.enumerate-image", 0, error, correlation, report);
+            var result = RunHidden(Path.Combine(Environment.SystemDirectory, "tasklist.exe"),
+                $"/FI \"IMAGENAME eq {imageName}\" /FO CSV /NH", 5000, preserveOutput: true, correlation: correlation,
+                requireEmptyStandardError: true);
+            if (!result.Ok)
+            {
+                FailureLog.Write("process-monitor.tasklist-failed", correlation: correlation, code: result.ExitCode);
+                return null;
+            }
+
+            var observed = ParseTasklistImage(result.Detail, imageName);
+            if (observed is null)
+                FailureLog.Write("process-monitor.tasklist-invalid-output", correlation: correlation, observations: result.Detail.Length);
+            return observed;
         }
     }
 
-    /// <summary>tasklist /FI 兜底检测（对应 Python 版实现）。</summary>
-    private static bool TasklistHasImage(string imageName)
+    internal static bool? ParseTasklistImage(string output, string imageName)
     {
-        try
+        var bare = BareImageName(imageName);
+        var recognized = false;
+        var unexpected = false;
+        foreach (var raw in output.Split('\n'))
         {
-            var startInfo = new ProcessStartInfo("tasklist")
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith("INFO: No tasks are running which match", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith("信息: 没有运行的任务", StringComparison.Ordinal) ||
+                line.StartsWith("没有运行的任务匹配", StringComparison.Ordinal))
             {
-                Arguments = $"/FI \"IMAGENAME eq {imageName}\" /NH",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            startInfo.StandardOutputEncoding = Encoding.Default;
-
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return false;
+                recognized = true;
+                continue;
             }
-
-            var output = process.StandardOutput.ReadToEnd();
-            if (!process.WaitForExit(5000))
+            var row = TasklistCsvRow.Match(line);
+            if (!row.Success || !uint.TryParse(row.Groups["pid"].Value,
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
             {
-                process.Kill(true);
+                unexpected = true;
+                continue;
             }
-
-            var lower = output.ToLowerInvariant();
-            if (lower.Contains("没有运行的任务") || lower.Contains("no tasks"))
-            {
-                return false;
-            }
-
-            // tasklist 命中时会回显镜像名（形如 smoke.exe  1234 Console ...）
-            var bare = imageName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                ? imageName[..^4]
-                : imageName;
-            return lower.Contains(bare.ToLowerInvariant());
+            recognized = true;
+            if (string.Equals(BareImageName(row.Groups["image"].Value), bare, StringComparison.OrdinalIgnoreCase)) return true;
         }
-        catch
-        {
-            return false;
-        }
+        return recognized && !unexpected ? false : null;
     }
 
     /// <summary>兜底：按进程名 / 主窗口标题包含关键词检测。</summary>
     public static bool IsProcessKeywordPresent(string keyword)
+        => ObserveProcessKeyword(keyword) is true;
+
+    internal static bool? ObserveProcessKeyword(string keyword, string? correlation = null,
+        Action<string, int, Exception>? report = null)
     {
         var text = (keyword ?? string.Empty).Trim();
         if (text.Length == 0)
@@ -385,146 +439,205 @@ public static class ProcessHelper
             return false;
         }
 
-        if (IsProcessNameRunning(text))
-        {
-            return true;
-        }
+        if (ObserveProcessName(text, correlation, report) is true) return true;
 
+        Process[] processes;
         try
         {
-            var lower = text.ToLowerInvariant();
-            var currentPid = Environment.ProcessId;
-            foreach (var process in Process.GetProcesses())
+            processes = Process.GetProcesses();
+        }
+        catch (Exception error)
+        {
+            ReportProcessLookup("process-monitor.enumerate-keyword", 0, error, correlation, report);
+            return null;
+        }
+
+        var complete = true;
+        var currentPid = Environment.ProcessId;
+        try
+        {
+            foreach (var process in processes)
             {
+                var pid = 0;
                 try
                 {
-                    if (process.Id == currentPid)
-                    {
-                        continue;
-                    }
-
-                    var name = process.ProcessName;
-                    if (name.ToLowerInvariant().Contains(lower))
-                    {
-                        return true;
-                    }
-
-                    var title = process.MainWindowTitle;
-                    if (!string.IsNullOrEmpty(title) && title.ToLowerInvariant().Contains(lower))
-                    {
-                        return true;
-                    }
+                    pid = process.Id;
+                    if (pid == currentPid) continue;
+                    if (process.ProcessName.Contains(text, StringComparison.OrdinalIgnoreCase) ||
+                        process.MainWindowTitle.Contains(text, StringComparison.OrdinalIgnoreCase)) return true;
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 进程已退出或拒绝访问，跳过
+                    if (pid > 0 && error is (ArgumentException or InvalidOperationException) &&
+                        ObserveSameProcess(pid, null, correlation) is false) continue;
+                    complete = false;
+                    ReportProcessLookup("process-monitor.read-candidate", pid, error, correlation, report);
                 }
             }
         }
-        catch
+        finally
         {
-            // 忽略
+            foreach (var process in processes) process.Dispose();
         }
 
-        return false;
+        return complete ? false : null;
+    }
+
+    private static void ReportProcessLookup(string stage, int pid, Exception error, string? correlation,
+        Action<string, int, Exception>? report)
+    {
+        if (report is not null) report(stage, pid, error);
+        else FailureLog.Write(stage, error, correlation, pid, FailureLog.Level.Warning);
     }
 
     /// <summary>按命令行关键词检测（PowerShell / CIM，沿用 Python 版实现）。</summary>
     public static bool IsCommandlineKeywordRunning(string keyword)
-    {
-        var text = (keyword ?? string.Empty).Trim();
-        if (text.Length == 0)
-        {
-            return false;
-        }
+        => ObserveCommandlineKeyword(keyword) == true;
 
-        return s_commandlineKeywordQueries.Lookup(text);
-    }
+    internal static bool? ObserveCommandlineKeyword(string keyword) => s_commandlineKeywordQueries.Lookup(keyword);
 
     /// <summary>
     /// 执行一次真实的 CIM 查询。输出读取与进程等待并行，确保 8 秒预算覆盖整个调用，
     /// 而不是只覆盖读取结束后的 <see cref="Process.WaitForExit(int)"/>。
     /// </summary>
-    private static bool QueryCommandlineKeyword(string text)
+    private static bool? QueryCommandlineKeyword(string text)
     {
-        var safe = text.Replace("'", "''");
-        var ps = "Get-CimInstance Win32_Process | "
-                 + $"Where-Object {{$_.CommandLine -like '*{safe}*'}} | "
-                 + "Select-Object -First 1 -ExpandProperty ProcessId";
+        var id = Guid.NewGuid().ToString("N");
+        var timer = Stopwatch.StartNew();
+        var stage = "start";
+        Process? process = null;
+        var exited = false;
 
         try
         {
-            var startInfo = new ProcessStartInfo("powershell")
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
             {
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command {ps}",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
+            foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", EncodedCommandlineQuery })
+                startInfo.ArgumentList.Add(argument);
+            startInfo.Environment["YOMORI_CIM_PATTERN"] = text;
 
-            using var process = Process.Start(startInfo);
+            process = Process.Start(startInfo);
             if (process is null)
             {
-                return false;
+                FailureLog.Write("process.commandline-start-empty", correlation: id);
+                return null;
             }
 
-            var timer = Stopwatch.StartNew();
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
+            stage = "read-pipes";
+            var outputTask = ReadProbeOutputAsync(process.StandardOutput, CommandlineOutputLimit);
+            var errorTask = ReadProbeOutputAsync(process.StandardError, 0);
+            ObserveReadFailures("process.commandline-read-pipes", id, outputTask, errorTask);
+            int RemainingMs() => (int)Math.Max(0, CommandlineQueryTimeoutMs - timer.ElapsedMilliseconds);
 
-            if (!process.WaitForExit(CommandlineQueryTimeoutMs))
+            stage = "wait";
+            exited = process.WaitForExit(RemainingMs());
+            if (!exited)
             {
-                try
-                {
-                    process.Kill(true);
-                }
-                catch
-                {
-                    // 查询失败只代表本次无法确认，调用方保持原有的 false 降级。
-                }
-
-                ObserveReadFailures(outputTask, errorTask);
-                return false;
+                FailureLog.Write("process.commandline-query-timeout", correlation: id, code: process.Id,
+                    elapsedMs: timer.ElapsedMilliseconds);
+                return null;
             }
 
-            var remainingMs = Math.Max(0, CommandlineQueryTimeoutMs - (int)Math.Min(timer.ElapsedMilliseconds, int.MaxValue));
-            if (!WaitForReads(outputTask, errorTask, remainingMs))
+            stage = "read-pipes";
+            if (!Task.WaitAll(new Task[] { outputTask, errorTask }, RemainingMs()))
             {
-                ObserveReadFailures(outputTask, errorTask);
-                return false;
+                FailureLog.Write("process.commandline-pipes-timeout", correlation: id, code: process.Id,
+                    elapsedMs: timer.ElapsedMilliseconds);
+                return null;
             }
 
-            return !string.IsNullOrWhiteSpace(outputTask.Result);
+            stage = "result";
+            return ParseCommandlineQueryResult(outputTask.Result.Prefix, outputTask.Result.Length,
+                errorTask.Result.Length, process.ExitCode, id, timer.ElapsedMilliseconds);
         }
-        catch
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write($"process.commandline-{stage}", error, id, elapsedMs: timer.ElapsedMilliseconds);
+            return null;
+        }
+        finally
+        {
+            if (process is not null)
+            {
+                if (!exited) StopCommandlineQuery(process, id, timer);
+                try { process.Dispose(); }
+                catch (Exception error) { FailureLog.Write("process.commandline-release", error, id); }
+            }
         }
     }
 
-    private static bool WaitForReads(Task<string> outputTask, Task<string> errorTask, int timeoutMs)
+    private static void StopCommandlineQuery(Process process, string correlation, Stopwatch timer)
     {
-        var tasks = new Task[] { outputTask, errorTask };
-        if (timeoutMs <= 0)
-        {
-            return outputTask.IsCompleted && errorTask.IsCompleted;
-        }
-
         try
         {
-            return Task.WaitAll(tasks, timeoutMs);
+            if (!process.HasExited) process.Kill(true);
+            if (!process.WaitForExit(500))
+                FailureLog.Write("process.commandline-stop-unconfirmed", correlation: correlation, elapsedMs: timer.ElapsedMilliseconds);
         }
-        catch (AggregateException)
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write("process.commandline-stop-query", error, correlation, elapsedMs: timer.ElapsedMilliseconds);
         }
     }
 
-    private static void ObserveReadFailures(params Task[] tasks)
+    internal static bool? ParseCommandlineQueryResult(string prefix, long stdoutLength, long stderrLength, int exitCode,
+        string correlation, long elapsedMs)
+    {
+        if (stderrLength != 0)
+            FailureLog.Write("process.commandline-stderr", correlation: correlation, observations: (int)Math.Min(int.MaxValue, stderrLength), elapsedMs: elapsedMs);
+        if (exitCode != 0)
+        {
+            FailureLog.Write("process.commandline-query-exit", correlation: correlation, code: exitCode, elapsedMs: elapsedMs);
+            if (stdoutLength == prefix.Length && exitCode == 1)
+            {
+                var fields = prefix.Trim().Split(':');
+                if (fields.Length == 3 && fields[0] == "error" &&
+                    int.TryParse(fields[1], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var hresult) &&
+                    int.TryParse(fields[2], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var status))
+                {
+                    FailureLog.Write("process.commandline-cim-hresult", correlation: correlation, code: hresult, elapsedMs: elapsedMs);
+                    if (status >= 0) FailureLog.Write("process.commandline-cim-status", correlation: correlation, code: status, elapsedMs: elapsedMs);
+                }
+            }
+            return null;
+        }
+        if (stderrLength != 0) return null;
+        if (stdoutLength == prefix.Length)
+        {
+            switch (prefix.Trim())
+            {
+                case "hit": return true;
+                case "absent": return false;
+            }
+        }
+        FailureLog.Write("process.commandline-invalid-output", correlation: correlation, observations: (int)Math.Min(int.MaxValue, stdoutLength), elapsedMs: elapsedMs);
+        return null;
+    }
+
+    private static async Task<(string Prefix, long Length)> ReadProbeOutputAsync(StreamReader reader, int prefixLimit)
+    {
+        var prefix = new StringBuilder(prefixLimit);
+        var buffer = new char[512];
+        long length = 0;
+        while (true)
+        {
+            var read = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
+            if (read == 0) break;
+            length += read;
+            prefix.Append(buffer, 0, Math.Min(read, prefixLimit - prefix.Length));
+        }
+        return (prefix.ToString(), length);
+    }
+
+    private static void ObserveReadFailures(string operation, string? correlation, params Task[] tasks)
     {
         _ = Task.WhenAll(tasks).ContinueWith(
-            static task => _ = task.Exception,
+            task => FailureLog.Write(operation, task.Exception, correlation),
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
@@ -569,35 +682,63 @@ public static class ProcessHelper
         return string.Equals(Path.GetDirectoryName(imagePath), pythonDirectory, StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static (IMonitoredProcess? Process, string Title) FindOkScriptWindow(string scriptPath, long launchedAt, uint sessionId)
+    internal static (IMonitoredProcess? Process, string Title, bool Complete) FindOkScriptWindow(string scriptPath,
+        long launchedAt, uint sessionId, int? knownWindowPid, Action<string, int, int> report)
     {
         IMonitoredProcess? process = null;
         var title = string.Empty;
         var observedAt = DateTime.UtcNow.ToFileTimeUtc();
         var windowClass = new StringBuilder(128);
-        NativeMethods.EnumWindows((hwnd, _) =>
+        var complete = true;
+        var enumerated = NativeMethods.EnumWindows((hwnd, _) =>
         {
             if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.GetWindow(hwnd, NativeMethods.GwOwner) != IntPtr.Zero)
                 return true;
 
             // PyAppify 的更新界面与 ok-script 的 Qt 主窗口是独立的界面。
-            if (NativeMethods.GetClassNameW(hwnd, windowClass, windowClass.Capacity) <= 0) return true;
+            if (NativeMethods.GetClassNameW(hwnd, windowClass, windowClass.Capacity) <= 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error != 1400 && knownWindowPid is { } known &&
+                    NativeMethods.GetWindowThreadProcessId(hwnd, out var failedPid) != 0 && unchecked((int)failedPid) == known)
+                    complete = false;
+                ReportWindowError("window-monitor.class", error, report);
+                return true;
+            }
             var className = windowClass.ToString();
             if (!className.StartsWith("Qt", StringComparison.Ordinal) || !className.Contains("QWindow", StringComparison.Ordinal))
                 return true;
 
-            var windowTitle = GetWindowTitle(hwnd);
+            if (NativeMethods.GetWindowThreadProcessId(hwnd, out var pid) == 0)
+            {
+                ReportWindowError("window-monitor.owner", Marshal.GetLastPInvokeError(), report);
+                return true;
+            }
+            var target = unchecked((int)pid);
+            var windowTitle = GetWindowTitle(hwnd, (stage, _, code) =>
+            {
+                report(stage, target, code);
+                if (knownWindowPid == target) complete = false;
+            });
             if (string.IsNullOrWhiteSpace(windowTitle)) return true;
-            NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
-            if (pid == 0) return true;
 
             process = ProcessLauncher.OpenStartedProcess(pid, launchedAt, observedAt, sessionId,
-                image => IsOkWindowProcess(scriptPath, image));
+                image => IsOkWindowProcess(scriptPath, image), report: (stage, candidate, code) =>
+                {
+                    report(stage, candidate, code);
+                    if (knownWindowPid == candidate && stage != "process.attach-close") complete = false;
+                });
             if (process is null) return true;
             title = windowTitle;
             return false;
         }, IntPtr.Zero);
-        return (process, title);
+        var enumerationError = Marshal.GetLastPInvokeError();
+        if (!enumerated && process is null)
+        {
+            report("window-monitor.enumerate-ok", 0, enumerationError);
+            complete = false;
+        }
+        return (process, title, complete);
     }
 
     /// <summary>
@@ -623,54 +764,72 @@ public static class ProcessHelper
 
     /// <summary>按窗口标题关键词收集窗口所属 PID。</summary>
     public static List<int> WindowPidsByKeyword(string keyword)
+        => WindowPidsByKeyword(keyword, out _);
+
+    internal static List<int> WindowPidsByKeyword(string keyword, out bool complete, string? correlation = null)
     {
-        var result = new List<int>();
-        var text = (keyword ?? string.Empty).Trim();
-        if (text.Length == 0)
-        {
-            return result;
-        }
-
-        var lower = text.ToLowerInvariant();
+        complete = true;
         var pids = new List<int>();
+        var text = (keyword ?? string.Empty).Trim();
+        if (text.Length == 0) return pids;
 
-        NativeMethods.EnumWindows((hwnd, _) =>
+        var queryFailed = false;
+        void Report(string stage, int _, int code)
+        {
+            if (code == 1400) return; // The window closed during the scan.
+            queryFailed = true;
+            ReportWindowError(stage, code, correlation: correlation);
+        }
+        var enumerated = NativeMethods.EnumWindows((hwnd, _) =>
         {
             if (!NativeMethods.IsWindowVisible(hwnd))
             {
                 return true;
             }
 
-            var title = GetWindowTitle(hwnd);
-            if (title is null || !title.ToLowerInvariant().Contains(lower))
+            var title = GetWindowTitle(hwnd, Report);
+            if (title is null || !title.Contains(text, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
 
-            NativeMethods.GetWindowThreadProcessId(hwnd, out var pid);
-            if (pid != 0 && !pids.Contains((int)pid))
+            if (NativeMethods.GetWindowThreadProcessId(hwnd, out var pid) == 0)
+            {
+                Report("window-monitor.owner", 0, Marshal.GetLastPInvokeError());
+            }
+            else if (!pids.Contains((int)pid))
             {
                 pids.Add((int)pid);
             }
 
             return true;
         }, IntPtr.Zero);
+        if (!enumerated) ReportWindowError("window-monitor.enumerate-cleanup", Marshal.GetLastPInvokeError(), correlation: correlation);
+        complete = enumerated && !queryFailed;
 
         return pids;
     }
 
     /// <summary>枚举所有可见窗口标题。</summary>
-    public static List<string> VisibleWindowTitles()
+    public static List<string> VisibleWindowTitles() => VisibleWindowTitles(out _, null);
+
+    internal static List<string> VisibleWindowTitles(out bool complete, Action<string, int, int>? report)
     {
         var titles = new List<string>();
-        NativeMethods.EnumWindows((hwnd, _) =>
+        var titleFailed = false;
+        void ReportTitleError(string stage, int pid, int code)
+        {
+            titleFailed = true;
+            ReportWindowError(stage, code, report);
+        }
+        var enumerated = NativeMethods.EnumWindows((hwnd, _) =>
         {
             if (!NativeMethods.IsWindowVisible(hwnd))
             {
                 return true;
             }
 
-            var title = GetWindowTitle(hwnd);
+            var title = GetWindowTitle(hwnd, ReportTitleError);
             if (title is not null)
             {
                 titles.Add(title);
@@ -678,12 +837,14 @@ public static class ProcessHelper
 
             return true;
         }, IntPtr.Zero);
+        if (!enumerated) ReportWindowError("window-monitor.enumerate-titles", Marshal.GetLastPInvokeError(), report);
+        complete = enumerated && !titleFailed;
 
         return titles;
     }
 
     /// <summary>按镜像名结束进程树：taskkill /IM /T /F。返回结果用于日志回执。</summary>
-    public static ProcessTerminateResult TerminateProcessName(string processName)
+    public static ProcessTerminateResult TerminateProcessName(string processName, string? correlation = null)
     {
         if (string.IsNullOrWhiteSpace(processName))
         {
@@ -693,17 +854,23 @@ public static class ProcessHelper
         // 【先查再杀】taskkill 哪怕目标根本不存在，也要花近 2 秒（实测 1931ms，
         // 它要跟内核做一轮往返）。清理名单里大量名字本来就是"已经不在"的状态，
         // 不先判断的话，每个名字白等 2 秒 —— 一次停止光这一项就能拖掉十几秒。
-        if (!IsProcessNameRunning(processName))
+        var running = ObserveProcessName(processName, correlation);
+        if (running is null)
+        {
+            FailureLog.Write("process.terminate-image-unconfirmed", correlation: correlation);
+            return new ProcessTerminateResult(false, -1, "无法确认目标进程是否在运行");
+        }
+        if (running is false)
         {
             return ProcessTerminateResult.Skip("未在运行");
         }
 
-        var result = RunHidden("taskkill", $"/IM \"{processName}\" /T /F", 10000);
+        var result = RunHidden("taskkill", $"/IM \"{processName}\" /T /F", 10000, correlation: correlation);
         return new ProcessTerminateResult(result.Ok, result.ExitCode, result.Detail);
     }
 
     /// <summary>按 PID 结束进程树：taskkill /PID /T /F。返回结果用于日志回执。</summary>
-    public static ProcessTerminateResult TerminatePidTree(int pid)
+    public static ProcessTerminateResult TerminatePidTree(int pid, string? correlation = null)
     {
         if (pid <= 0)
         {
@@ -711,12 +878,12 @@ public static class ProcessHelper
         }
 
         // 同上：PID 已经被系统回收 / 进程早已退出时，别让 taskkill 白跑 2 秒。
-        if (!IsSameProcessAlive(pid, null))
+        if (!IsSameProcessAlive(pid, null, correlation))
         {
             return ProcessTerminateResult.Skip("进程已不存在");
         }
 
-        var result = RunHidden("taskkill", $"/PID {pid} /T /F", 10000);
+        var result = RunHidden("taskkill", $"/PID {pid} /T /F", 10000, correlation: correlation);
         return new ProcessTerminateResult(result.Ok, result.ExitCode, result.Detail);
     }
 
@@ -729,12 +896,12 @@ public static class ProcessHelper
     ///
     /// <para>只有 1 个时退回单个版本；0 个时直接算成功（本来就没有）。</para>
     /// </summary>
-    public static ProcessTerminateResult TerminatePidTreeBatch(IReadOnlyList<int> pids)
+    public static ProcessTerminateResult TerminatePidTreeBatch(IReadOnlyList<int> pids, string? correlation = null)
     {
         var alive = new List<int>();
         foreach (var pid in pids)
         {
-            if (pid > 0 && !alive.Contains(pid) && IsSameProcessAlive(pid, null))
+            if (pid > 0 && !alive.Contains(pid) && IsSameProcessAlive(pid, null, correlation))
             {
                 alive.Add(pid);
             }
@@ -747,7 +914,7 @@ public static class ProcessHelper
 
         if (alive.Count == 1)
         {
-            return TerminatePidTree(alive[0]);
+            return TerminatePidTree(alive[0], correlation);
         }
 
         var arguments = new StringBuilder();
@@ -757,7 +924,7 @@ public static class ProcessHelper
         }
 
         arguments.Append("/T /F");
-        var result = RunHidden("taskkill", arguments.ToString(), 15000);
+        var result = RunHidden("taskkill", arguments.ToString(), 15000, correlation: correlation);
         return new ProcessTerminateResult(result.Ok, result.ExitCode, result.Detail);
     }
 
@@ -765,7 +932,7 @@ public static class ProcessHelper
     /// 直接结束单个 PID，不走 taskkill（毫秒级）。返回 true = 已结束或本来就不在。
     /// 清理后代时先走这个，只有被拒的才退回批量 taskkill。
     /// </summary>
-    public static bool TryKill(int pid) => pid > 0 && KillByPid(pid).Length == 0;
+    public static bool TryKill(int pid, string? correlation = null) => pid > 0 && KillByPid(pid, correlation).Length == 0;
 
     /// <summary>
     /// 结束**整棵进程树**：taskkill 不成自己按 PPID 逐层收，最后**复查**才给结论。
@@ -783,7 +950,7 @@ public static class ProcessHelper
     /// 顺序也重要：父子关系必须在**动手之前**取（根一死，查询方就只剩孤儿记录），
     /// 结束时**从叶子往根**收（先断掉会自己重启的子进程，最后才收根）。
     /// </summary>
-    public static ProcessTerminateResult TerminateProcessTree(int pid)
+    public static ProcessTerminateResult TerminateProcessTree(int pid, string? correlation = null)
     {
         if (pid <= 0)
         {
@@ -791,7 +958,8 @@ public static class ProcessHelper
         }
 
         // ① 先拍快照，把整棵树记下来 —— 动手之后父子关系就变了
-        var snapshot = SnapshotProcesses();
+        var id = correlation ?? Guid.NewGuid().ToString("N");
+        var snapshot = SnapshotProcesses(out var complete, id);
         var targets = DescendantsOf(pid, snapshot);
         var root = FindById(snapshot, pid);
         if (root is not null)
@@ -801,17 +969,19 @@ public static class ProcessHelper
 
         if (targets.Count == 0)
         {
+            if (!complete) return IncompleteCleanup();
             // 根和后代都查不到 = 本来就不在
             return new ProcessTerminateResult(true, -1, "进程已不存在");
         }
 
         // ② taskkill 便宜且能带上我们枚举不到的层，先让它试一把
-        var viaTaskkill = TerminatePidTree(pid);
+        var viaTaskkill = TerminatePidTree(pid, id);
 
         // ③ 复查①：不看退出码，看进程还在不在
-        var remaining = AliveTargets(targets);
+        var remaining = AliveTargets(targets, id);
         if (remaining.Count == 0)
         {
+            if (!complete) return IncompleteCleanup();
             var how = viaTaskkill.Ok ? viaTaskkill.Detail : "taskkill 报错但复查确认已无残留";
             return new ProcessTerminateResult(true, viaTaskkill.ExitCode, DescribeKilled(targets, how));
         }
@@ -821,7 +991,7 @@ public static class ProcessHelper
         for (var i = remaining.Count - 1; i >= 0; i--)
         {
             var item = remaining[i];
-            var reason = KillByPid(item.Pid);
+            var reason = KillByPid(item.Pid, id);
             if (reason.Length > 0)
             {
                 failures.Add($"{item}：{reason}");
@@ -830,9 +1000,10 @@ public static class ProcessHelper
 
         // ⑤ 复查②：结论必须是查出来的，不是猜出来的
         Thread.Sleep(200);
-        var stillAlive = AliveTargets(targets);
+        var stillAlive = AliveTargets(targets, id);
         if (stillAlive.Count == 0)
         {
+            if (!complete) return IncompleteCleanup();
             var how = viaTaskkill.Ok ? "taskkill 部分生效" : "taskkill 被拒，改用托管 API 逐层结束";
             return new ProcessTerminateResult(true, -1, DescribeKilled(targets, how));
         }
@@ -844,10 +1015,17 @@ public static class ProcessHelper
         }
 
         var prefix = failures.Count > 0 ? string.Join("；", failures) + "；" : string.Empty;
+        FailureLog.Write("process.tree-residual", correlation: id, code: pid, observations: stillAlive.Count);
         return new ProcessTerminateResult(
             false,
             -1,
             $"{prefix}整树 {targets.Count} 个进程中仍有 {stillAlive.Count} 个在运行：{string.Join("、", names)}");
+
+        ProcessTerminateResult IncompleteCleanup()
+        {
+            FailureLog.Write("process.tree-cleanup-unverified", correlation: id, code: pid, observations: targets.Count);
+            return new ProcessTerminateResult(false, -1, "进程快照不完整，无法确认整棵进程树已结束。");
+        }
     }
 
     private static ProcessSnapshotEntry? FindById(List<ProcessSnapshotEntry> snapshot, int pid)
@@ -863,12 +1041,12 @@ public static class ProcessHelper
         return null;
     }
 
-    private static List<ProcessSnapshotEntry> AliveTargets(List<ProcessSnapshotEntry> targets)
+    private static List<ProcessSnapshotEntry> AliveTargets(List<ProcessSnapshotEntry> targets, string correlation)
     {
         var result = new List<ProcessSnapshotEntry>();
         foreach (var item in targets)
         {
-            if (IsSameProcessAlive(item.Pid, item.Name))
+            if (IsSameProcessAlive(item.Pid, item.Name, correlation))
             {
                 result.Add(item);
             }
@@ -878,14 +1056,15 @@ public static class ProcessHelper
     }
 
     /// <summary>结束单个 PID（不管后代 —— 后代由调用方按顺序各自处理）。返回空串 = 成功或本来就不在。</summary>
-    private static string KillByPid(int pid)
+    private static string KillByPid(int pid, string? correlation = null)
     {
         try
         {
             using var process = Process.GetProcessById(pid);
             process.Kill();
-            process.WaitForExit(2000);
-            return string.Empty;
+            if (process.WaitForExit(2000)) return string.Empty;
+            FailureLog.Write("process.kill-wait-timeout", correlation: correlation, code: pid, elapsedMs: 2000);
+            return "等待进程退出超时";
         }
         catch (ArgumentException)
         {
@@ -893,6 +1072,7 @@ public static class ProcessHelper
         }
         catch (Exception ex)
         {
+            FailureLog.Write("process.kill-by-pid", ex, correlation, pid);
             return ex.Message;
         }
     }
@@ -919,7 +1099,7 @@ public static class ProcessHelper
     /// 但"请求窗口关闭"是应用层消息，走的是游戏自己的退出逻辑，反作弊不拦。
     /// 代价是有些游戏会弹一个"确认退出"对话框，需要用户或后续按键确认。
     /// </summary>
-    public static int CloseMainWindowsByPid(int pid)
+    public static int CloseMainWindowsByPid(int pid, string? correlation = null)
     {
         if (pid <= 0)
         {
@@ -929,9 +1109,14 @@ public static class ProcessHelper
         var closed = 0;
         try
         {
-            NativeMethods.EnumWindows((hwnd, _) =>
+            var enumerated = NativeMethods.EnumWindows((hwnd, _) =>
             {
-                NativeMethods.GetWindowThreadProcessId(hwnd, out var owner);
+                if (NativeMethods.GetWindowThreadProcessId(hwnd, out var owner) == 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error != 1400) FailureLog.Write("window-close.query-owner", new Win32Exception(error), correlation, pid);
+                    return true;
+                }
                 if (owner != (uint)pid || !NativeMethods.IsWindowVisible(hwnd))
                 {
                     return true;
@@ -941,13 +1126,20 @@ public static class ProcessHelper
                 {
                     closed++;
                 }
+                else
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    FailureLog.Write("window-close.post-message", new Win32Exception(error), correlation, pid);
+                }
 
                 return true;
             }, IntPtr.Zero);
+            if (!enumerated)
+                FailureLog.Write("window-close.enumerate", new Win32Exception(Marshal.GetLastPInvokeError()), correlation, pid);
         }
-        catch
+        catch (Exception error)
         {
-            // 枚举失败不影响主流程
+            FailureLog.Write("window-close.find-and-post", error, correlation, pid);
         }
 
         return closed;
@@ -960,17 +1152,29 @@ public static class ProcessHelper
         NativeMethods.keybd_event(NativeMethods.VkReturn, 0, NativeMethods.KeyEventFKeyUp, UIntPtr.Zero);
     }
 
-    private static string? GetWindowTitle(IntPtr hwnd)
+    private static string? GetWindowTitle(IntPtr hwnd, Action<string, int, int>? report = null)
     {
         var length = NativeMethods.GetWindowTextLengthW(hwnd);
         if (length <= 0)
         {
+            var error = Marshal.GetLastPInvokeError();
+            if (error != 0) ReportWindowError("window-monitor.title-length", error, report);
             return null;
         }
 
         var builder = new StringBuilder(length + 1);
-        NativeMethods.GetWindowTextW(hwnd, builder, builder.Capacity);
-        return builder.Length > 0 ? builder.ToString() : null;
+        if (NativeMethods.GetWindowTextW(hwnd, builder, builder.Capacity) > 0) return builder.ToString();
+        var copyError = Marshal.GetLastPInvokeError();
+        if (copyError != 0) ReportWindowError("window-monitor.title-read", copyError, report);
+        return null;
+    }
+
+    private static void ReportWindowError(string stage, int code, Action<string, int, int>? report = null, string? correlation = null)
+    {
+        // An enumerated window can disappear before its title or PID is read.
+        if (code == 1400) return;
+        if (report is not null) report(stage, 0, code);
+        else FailureLog.Write(stage, new Win32Exception(code), correlation, code, FailureLog.Level.Warning);
     }
 
     /// <summary>
@@ -988,14 +1192,19 @@ public static class ProcessHelper
     /// 子进程写满缓冲时同步读 `WaitForExit` 会死锁，这是本项目点名过的写法。</para>
     /// </summary>
     public static (bool Ok, int ExitCode, string Detail) RunCommand(
-        string fileName, string arguments, int timeoutMs = 20000, bool preserveOutput = false)
-        => RunHidden(fileName, arguments, timeoutMs, preserveOutput);
+        string fileName, string arguments, int timeoutMs = 20000, bool preserveOutput = false, string? correlation = null)
+        => RunHidden(fileName, arguments, timeoutMs, preserveOutput, correlation);
 
     private static (bool Ok, int ExitCode, string Detail) RunHidden(
-        string fileName, string arguments, int timeoutMs, bool preserveOutput = false)
+        string fileName, string arguments, int timeoutMs, bool preserveOutput = false, string? correlation = null,
+        bool requireEmptyStandardError = false)
     {
+        var timer = Stopwatch.StartNew();
+        var stage = "start-command";
         try
         {
+            if (timeoutMs < Timeout.Infinite) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
+            int RemainingMs() => timeoutMs == Timeout.Infinite ? Timeout.Infinite : (int)Math.Max(0, timeoutMs - timer.ElapsedMilliseconds);
             var startInfo = new ProcessStartInfo(fileName)
             {
                 Arguments = arguments,
@@ -1006,55 +1215,103 @@ public static class ProcessHelper
             };
 
             // taskkill 在中文系统上按 ANSI/OEM 输出，用 UTF-8 读会乱码
-            var encoding = ConsoleTextEncoding();
+            var encoding = ConsoleTextEncoding(correlation);
             startInfo.StandardOutputEncoding = encoding;
             startInfo.StandardErrorEncoding = encoding;
 
             using var process = Process.Start(startInfo);
             if (process is null)
             {
+                FailureLog.Write("process.start-returned-null", correlation: correlation);
                 return (false, -1, $"无法启动 {fileName}");
             }
 
+            stage = "open-command-pipes";
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
+            ObserveReadFailures("process.command-read-pipes", correlation, stdout, stderr);
 
-            if (!process.WaitForExit(timeoutMs))
+            stage = "wait-command";
+            bool exited;
+            try
             {
-                try
-                {
-                    process.Kill(true);
-                }
-                catch
-                {
-                    // 忽略：超时进程杀不掉也不该影响调用方
-                }
+                exited = process.WaitForExit(RemainingMs());
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("process.wait-command", error, correlation, elapsedMs: timer.ElapsedMilliseconds);
+                StopHiddenCommand(process, correlation, timer);
+                return (false, -1, error.Message);
+            }
 
+            if (!exited)
+            {
+                FailureLog.Write("process.wait-timeout", correlation: correlation, code: timeoutMs, elapsedMs: timer.ElapsedMilliseconds);
+                StopHiddenCommand(process, correlation, timer);
                 return (false, -1, $"{fileName} 超时（>{timeoutMs}ms）");
             }
 
-            if (preserveOutput && process.ExitCode == 0)
+            stage = "drain-command-pipes";
+            if (!Task.WaitAll(new Task[] { stdout, stderr }, RemainingMs()))
+            {
+                FailureLog.Write("process.command-pipes-timeout", correlation: correlation, code: process.ExitCode,
+                    elapsedMs: timer.ElapsedMilliseconds);
+                return (false, process.ExitCode, $"{fileName} 已退出，输出读取超时（>{timeoutMs}ms）");
+            }
+
+            var exitCode = process.ExitCode;
+            var standardError = stderr.Result;
+            if (exitCode == 0 && !string.IsNullOrWhiteSpace(standardError))
+            {
+                FailureLog.Write("process.command-stderr", correlation: correlation, code: exitCode,
+                    level: FailureLog.Level.Warning, observations: standardError.Length, elapsedMs: timer.ElapsedMilliseconds);
+                if (requireEmptyStandardError) return (false, exitCode, $"{fileName} 返回了错误输出，结果未确认");
+            }
+            if (preserveOutput && exitCode == 0)
             {
                 return (true, 0, stdout.Result.Trim());
             }
 
-            var text = ((stderr.Result ?? string.Empty) + (stdout.Result ?? string.Empty)).Trim();
+            var text = (standardError + stdout.Result).Trim();
             text = text.Replace("\r", " ").Replace("\n", " ").Trim();
             if (text.Length > 300)
             {
                 text = text[..300];
             }
 
-            return (process.ExitCode == 0, process.ExitCode, text);
+            if (exitCode != 0) FailureLog.Write("process.nonzero-exit", correlation: correlation, code: exitCode);
+            return (exitCode == 0, exitCode, text);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("process." + stage, ex, correlation, elapsedMs: timer.ElapsedMilliseconds);
             return (false, -1, ex.Message);
         }
     }
 
+    private static void StopHiddenCommand(Process process, string? correlation, Stopwatch timer)
+    {
+        var pid = process.Id;
+        try { process.Kill(entireProcessTree: true); }
+        catch (Exception error)
+        {
+            FailureLog.Write("process.command-stop-failed", error, correlation, pid, elapsedMs: timer.ElapsedMilliseconds);
+        }
+
+        try
+        {
+            var exited = process.WaitForExit(1000);
+            FailureLog.Write(exited ? "process.command-root-exited" : "process.command-stop-timeout", correlation: correlation,
+                code: pid, level: exited ? FailureLog.Level.Info : FailureLog.Level.Warning, elapsedMs: timer.ElapsedMilliseconds);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("process.command-stop-wait-failed", error, correlation, pid, elapsedMs: timer.ElapsedMilliseconds);
+        }
+    }
+
     /// <summary>取当前系统控制台命令的 OEM 文本编码（如简体中文 CP936、繁体 CP950）；取不到再退回 CP936 / UTF-8。</summary>
-    private static Encoding ConsoleTextEncoding()
+    private static Encoding ConsoleTextEncoding(string? correlation)
     {
         var oemCp = System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage;
         if (oemCp > 0)
@@ -1063,9 +1320,9 @@ public static class ProcessHelper
             {
                 return Encoding.GetEncoding(oemCp);
             }
-            catch
+            catch (Exception error)
             {
-                // 未注册 CodePagesEncodingProvider 时继续尝试 936 / UTF-8
+                FailureLog.Write("process.command-oem-encoding", error, correlation, oemCp, FailureLog.Level.Warning);
             }
         }
 
@@ -1073,9 +1330,9 @@ public static class ProcessHelper
         {
             return Encoding.GetEncoding(936);
         }
-        catch
+        catch (Exception error)
         {
-            // 未注册 CodePagesEncodingProvider 时 GetEncoding(936) 会抛，退回默认
+            FailureLog.Write("process.command-fallback-encoding", error, correlation, 936, FailureLog.Level.Warning);
             return Encoding.UTF8;
         }
     }
@@ -1112,13 +1369,13 @@ internal sealed class CommandlineKeywordQueryCache
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Func<string, bool> _query;
+    private readonly Func<string, bool?> _query;
     private readonly Func<long> _clock;
     private readonly long _ttlMilliseconds;
     private readonly int _capacity;
 
     internal CommandlineKeywordQueryCache(
-        Func<string, bool> query,
+        Func<string, bool?> query,
         TimeSpan ttl,
         int capacity,
         Func<long>? clock = null)
@@ -1139,7 +1396,7 @@ internal sealed class CommandlineKeywordQueryCache
         _capacity = capacity;
     }
 
-    internal bool Lookup(string keyword)
+    internal bool? Lookup(string keyword)
     {
         var text = (keyword ?? string.Empty).Trim();
         if (text.Length == 0)
@@ -1184,7 +1441,7 @@ internal sealed class CommandlineKeywordQueryCache
         return ownedEntry is null ? ExecuteSafely(text) : ExecuteAndPublish(text, ownedEntry);
     }
 
-    private bool ExecuteAndPublish(string keyword, CacheEntry entry)
+    private bool? ExecuteAndPublish(string keyword, CacheEntry entry)
     {
         var result = ExecuteSafely(keyword);
         lock (_sync)
@@ -1198,16 +1455,16 @@ internal sealed class CommandlineKeywordQueryCache
         return result;
     }
 
-    private bool ExecuteSafely(string keyword)
+    private bool? ExecuteSafely(string keyword)
     {
         try
         {
             return _query(keyword);
         }
-        catch
+        catch (Exception error)
         {
-            // 与旧实现一致：查询异常按“本次未确认”处理，并让同一拍等待者得到同一结果。
-            return false;
+            FailureLog.Write("process.commandline-cache-query", error);
+            return null;
         }
     }
 
@@ -1270,7 +1527,7 @@ internal sealed class CommandlineKeywordQueryCache
     private sealed class CacheEntry
     {
         public bool InFlight { get; set; }
-        public bool Value { get; set; }
+        public bool? Value { get; set; }
         public long ExpiresAtMilliseconds { get; set; }
     }
 }

@@ -130,17 +130,27 @@ public sealed class LogLabelMap
         string? interfaceJson,
         IEnumerable<string>? taskJsonTexts,
         IEnumerable<string>? localeTexts,
-        IEnumerable<string>? pipelineJsonTexts = null)
+        IEnumerable<string>? pipelineJsonTexts = null,
+        Action<string, JsonException?>? invalidResource = null)
     {
         var labels = new Dictionary<string, string>(StringComparer.Ordinal);
         var locale = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        JsonDocument? ParseObject(string? text, string resource)
+        {
+            var document = LenientJson.Parse(text, out var error);
+            if (document is not null && document.RootElement.ValueKind == JsonValueKind.Object) return document;
+            document?.Dispose();
+            if (text is not null) invalidResource?.Invoke(resource, error);
+            return null;
+        }
 
         if (localeTexts is not null)
         {
             foreach (var text in localeTexts)
             {
-                using var doc = LenientJson.Parse(text);
-                if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
+                using var doc = ParseObject(text, "locale");
+                if (doc is null) { continue; }
                 foreach (var property in doc.RootElement.EnumerateObject())
                 {
                     if (property.Value.ValueKind == JsonValueKind.String)
@@ -171,9 +181,9 @@ public sealed class LogLabelMap
             labels[entry] = label;
         }
 
-        using (var doc = LenientJson.Parse(interfaceJson))
+        using (var doc = ParseObject(interfaceJson, "interface"))
         {
-            if (doc is not null && doc.RootElement.ValueKind == JsonValueKind.Object)
+            if (doc is not null)
             {
                 if (doc.RootElement.TryGetProperty("group", out var groups) &&
                     groups.ValueKind == JsonValueKind.Array)
@@ -201,8 +211,8 @@ public sealed class LogLabelMap
         {
             foreach (var text in taskJsonTexts)
             {
-                using var doc = LenientJson.Parse(text);
-                if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
+                using var doc = ParseObject(text, "task");
+                if (doc is null) { continue; }
                 if (!doc.RootElement.TryGetProperty("task", out var tasks) ||
                     tasks.ValueKind != JsonValueKind.Array)
                 {
@@ -218,8 +228,8 @@ public sealed class LogLabelMap
         {
             foreach (var text in pipelineJsonTexts)
             {
-                using var doc = LenientJson.Parse(text);
-                if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
+                using var doc = ParseObject(text, "pipeline");
+                if (doc is null) { continue; }
 
                 // pipeline 文件的顶层就是 `{ "节点名": {…} }`，没有外层容器。
                 foreach (var node in doc.RootElement.EnumerateObject())
@@ -280,19 +290,20 @@ public sealed class LogLabelMap
 public static class LenientJson
 {
     /// <summary>先按原样解析；失败再剥注释与尾逗号重试。都失败返回 null。</summary>
-    public static JsonDocument? Parse(string? text)
+    public static JsonDocument? Parse(string? text) => Parse(text, out _);
+
+    internal static JsonDocument? Parse(string? text, out JsonException? error)
     {
+        error = null;
         if (string.IsNullOrWhiteSpace(text)) { return null; }
-        foreach (var candidate in new[] { text, StripCommentsAndTrailingCommas(text) })
+        try
         {
-            try
-            {
-                return JsonDocument.Parse(candidate);
-            }
-            catch (JsonException)
-            {
-                // 换下一个候选
-            }
+            return JsonDocument.Parse(text);
+        }
+        catch (JsonException sourceError)
+        {
+            try { return JsonDocument.Parse(StripCommentsAndTrailingCommas(text)); }
+            catch (JsonException) { error = sourceError; }
         }
 
         return null;

@@ -35,15 +35,16 @@ internal sealed class ControllerSessionReturnService
     }
 
     /// <summary>主控进程自身的 Windows 会话 ID；取不到时返回 0。</summary>
-    public uint GetControllerSessionId()
+    public uint GetControllerSessionId(string? correlation = null)
     {
         try
         {
             using var process = Process.GetCurrentProcess();
             return (uint)process.SessionId;
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("controller-return.read-process-session", error, correlation);
             return 0;
         }
     }
@@ -52,24 +53,24 @@ internal sealed class ControllerSessionReturnService
     /// 读取当前控制台会话。返回 false 表示「查询不到/暂时没有控制台」，
     /// 调用方不得用返回值去执行命令。
     /// </summary>
-    public bool TryGetConsoleSessionId(out uint sessionId)
+    public bool TryGetConsoleSessionId(out uint sessionId, string? correlation = null)
     {
-        sessionId = 0;
-        try
+        try { return ReadConsoleSession(NativeMethods.WTSGetActiveConsoleSessionId, out sessionId); }
+        catch (Exception error)
         {
-            var raw = NativeMethods.WTSGetActiveConsoleSessionId();
-            if (raw == NativeMethods.WtsNoActiveConsoleSession)
-            {
-                return false;
-            }
-
-            sessionId = raw;
-            return true;
-        }
-        catch (Exception)
-        {
+            sessionId = 0;
+            FailureLog.Write("controller-return.read-console-session", error, correlation);
             return false;
         }
+    }
+
+    private static bool ReadConsoleSession(Func<uint> query, out uint sessionId)
+    {
+        sessionId = 0;
+        var raw = query();
+        if (raw == NativeMethods.WtsNoActiveConsoleSession) return false;
+        sessionId = raw;
+        return true;
     }
 
     /// <summary>
@@ -81,7 +82,8 @@ internal sealed class ControllerSessionReturnService
         uint controllerSessionId,
         bool consoleKnown,
         uint consoleSessionIdBefore,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string correlation)
     {
         var decision = ControllerSessionReturnPolicy.Decide(
             enabled: true,
@@ -105,17 +107,41 @@ internal sealed class ControllerSessionReturnService
 
         if (decision != ControllerSessionReturnOutcome.Needed)
         {
+            FailureLog.Write("controller-return.preflight-unverified", correlation: correlation,
+                code: unchecked((int)controllerSessionId), level: FailureLog.Level.Warning);
             return new ControllerSessionReturnResult
             {
                 Outcome = decision,
                 Source = source,
                 ControllerSessionId = controllerSessionId,
                 ConsoleSessionIdBefore = consoleSessionIdBefore,
-                Detail = "会话状态不满足切回条件，未执行命令。",
+                Detail = controllerSessionId == 0 ? "主控进程会话 ID 不可用。" : "当前控制台会话 ID 不可用。",
             };
         }
 
         if (cancellationToken.IsCancellationRequested)
+        {
+            FailureLog.Write("controller-return.cancelled-before-start", correlation: correlation, level: FailureLog.Level.Info);
+            return new ControllerSessionReturnResult
+            {
+                Outcome = ControllerSessionReturnOutcome.Cancelled,
+                Source = source,
+                ControllerSessionId = controllerSessionId,
+                ConsoleSessionIdBefore = consoleSessionIdBefore,
+                Detail = "请求已取消，未执行命令。",
+            };
+        }
+
+        var exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tscon.exe");
+        var start = new ProcessStartInfo(exe);
+        start.ArgumentList.Add(controllerSessionId.ToString(CultureInfo.InvariantCulture));
+        start.ArgumentList.Add("/dest:console");
+        var run = await RunCommandAsync(start, _commandTimeout, cancellationToken, correlation).ConfigureAwait(false);
+        var exitCode = run.ExitCode;
+        var timedOut = run.TimedOut;
+        var commandError = run.Error;
+
+        if (run.Cancelled && !run.Started)
         {
             return new ControllerSessionReturnResult
             {
@@ -127,12 +153,8 @@ internal sealed class ControllerSessionReturnService
             };
         }
 
-        var run = await RunTsconAsync(controllerSessionId, cancellationToken).ConfigureAwait(false);
-        var exitCode = run.ExitCode;
-        var timedOut = run.TimedOut;
-        var launchError = run.LaunchError;
-
-        var (verified, afterSessionId) = await WaitForConsoleAsync(controllerSessionId, cancellationToken)
+        var (verified, afterSessionId) = await WaitForConsoleAsync(NativeMethods.WTSGetActiveConsoleSessionId,
+                controllerSessionId, _verifyTimeout, cancellationToken, correlation)
             .ConfigureAwait(false);
 
         if (verified)
@@ -143,24 +165,28 @@ internal sealed class ControllerSessionReturnService
                 Source = source,
                 ControllerSessionId = controllerSessionId,
                 ConsoleSessionIdBefore = consoleSessionIdBefore,
-                ConsoleSessionIdAfter = afterSessionId,
+                ConsoleSessionIdAfter = afterSessionId ?? 0,
                 Detail = "控制台已切回主控会话。",
             };
         }
 
         var outcome = timedOut
             ? ControllerSessionReturnOutcome.Timeout
-            : launchError.Length > 0 || exitCode != 0
+            : run.Cancelled ? ControllerSessionReturnOutcome.VerifyFailed
+            : commandError.Length > 0 || exitCode != 0
                 ? ControllerSessionReturnOutcome.CommandFailed
                 : ControllerSessionReturnOutcome.VerifyFailed;
 
-        var detail = timedOut
+        var observed = afterSessionId is { } session ? $"当前控制台会话为 {session}" : "当前控制台会话无法确认";
+        var detail = run.Cancelled
+            ? $"命令已提交，等待已取消。{observed}。"
+            : timedOut
             ? $"tscon 在 {_commandTimeout.TotalSeconds:0} 秒内没有结束，结果未确认，未重复执行。"
-            : launchError.Length > 0
-                ? "tscon 启动失败：" + launchError
+            : commandError.Length > 0
+                ? $"{(run.Started ? "tscon 执行状态读取失败" : "tscon 启动失败")}：{commandError}。{observed}。"
                 : exitCode != 0
-                    ? $"tscon 退出码 {exitCode}（控制台仍为会话 {afterSessionId}）。"
-                    : $"命令已返回，但控制台仍是会话 {afterSessionId}，不是主控会话 {controllerSessionId}。";
+                    ? $"tscon 退出码 {exitCode}。{observed}。"
+                    : $"命令已返回，未确认切回主控会话 {controllerSessionId}。{observed}。";
 
         return new ControllerSessionReturnResult
         {
@@ -168,130 +194,129 @@ internal sealed class ControllerSessionReturnService
             Source = source,
             ControllerSessionId = controllerSessionId,
             ConsoleSessionIdBefore = consoleSessionIdBefore,
-            ConsoleSessionIdAfter = afterSessionId,
+            ConsoleSessionIdAfter = afterSessionId ?? 0,
             Detail = detail,
         };
     }
 
     /// <summary>有限时间轮询控制台归属；不重发命令。</summary>
-    private async Task<(bool Verified, uint SessionId)> WaitForConsoleAsync(
-        uint expected, CancellationToken cancellationToken)
+    internal static async Task<(bool Verified, uint? SessionId)> WaitForConsoleAsync(Func<uint> query,
+        uint expected, TimeSpan timeout, CancellationToken cancellationToken, string correlation)
     {
-        var deadline = DateTimeOffset.UtcNow + _verifyTimeout;
-        uint last = 0;
-
+        var clock = Stopwatch.StartNew();
+        uint? last = null;
+        var noConsole = 0;
+        var readFailure = new FailureLog.RepeatedFailure("controller-return.verify-read-console", correlation: correlation);
         while (true)
         {
-            if (TryGetConsoleSessionId(out var current))
+            try
             {
-                last = current;
-                if (current == expected)
+                var found = ReadConsoleSession(query, out var current);
+                readFailure.End(recovered: true);
+                last = found ? current : null;
+                if (!found) noConsole++;
+                if (last == expected)
                 {
-                    return (true, current);
+                    FailureLog.Write("controller-return.verified", correlation: correlation, code: unchecked((int)expected),
+                        observations: noConsole, elapsedMs: clock.ElapsedMilliseconds, level: FailureLog.Level.Info);
+                    return (true, last);
                 }
             }
-
-            if (DateTimeOffset.UtcNow >= deadline || cancellationToken.IsCancellationRequested)
+            catch (Exception error)
             {
-                return (false, last);
+                last = null;
+                readFailure.Report(error);
             }
+
+            var remaining = timeout - clock.Elapsed;
+            if (remaining <= TimeSpan.Zero || cancellationToken.IsCancellationRequested) break;
 
             try
             {
-                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(remaining < TimeSpan.FromMilliseconds(200) ? remaining : TimeSpan.FromMilliseconds(200),
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                return (false, last);
+                break;
             }
         }
+        readFailure.End(recovered: false);
+        FailureLog.Write(cancellationToken.IsCancellationRequested ? "controller-return.verify-cancelled" : "controller-return.verify-unconfirmed",
+            correlation: correlation, code: last is uint observed ? unchecked((int)observed) : null,
+            observations: noConsole, elapsedMs: clock.ElapsedMilliseconds, level: FailureLog.Level.Warning);
+        return (false, last);
     }
 
-    private async Task<(int ExitCode, bool TimedOut, string LaunchError)> RunTsconAsync(
-        uint sessionId, CancellationToken cancellationToken)
+    internal readonly record struct CommandResult(int ExitCode, bool TimedOut, bool Cancelled, bool Started, string Error);
+
+    internal static async Task<CommandResult> RunCommandAsync(ProcessStartInfo start, TimeSpan timeout,
+        CancellationToken token, string correlation)
     {
-        var exe = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "tscon.exe");
-
-        if (!File.Exists(exe))
-        {
-            return (-1, false, "找不到 " + exe);
-        }
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = exe,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        psi.ArgumentList.Add(sessionId.ToString(CultureInfo.InvariantCulture));
-        psi.ArgumentList.Add("/dest:console");
-
-        Process? process = null;
+        var stage = "controller-return.start-command";
+        var clock = Stopwatch.StartNew();
+        var started = false;
         try
         {
-            process = Process.Start(psi);
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.RedirectStandardOutput = true;
+            start.RedirectStandardError = true;
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(timeout);
+            token.ThrowIfCancellationRequested();
+            using var process = Process.Start(start);
             if (process is null)
             {
-                return (-1, false, "进程没有启动");
+                FailureLog.Write(stage, correlation: correlation, elapsedMs: clock.ElapsedMilliseconds);
+                return new(-1, false, false, false, "进程没有启动");
             }
 
-            // 必须并行读走两个流，否则管道写满会让子进程卡住。
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
+            started = true;
+            FailureLog.Write("controller-return.command-started", correlation: correlation, code: process.Id, level: FailureLog.Level.Info);
+            stage = "controller-return.open-command-output";
+            using var stdout = process.StandardOutput;
+            using var stderr = process.StandardError;
+            var drain = Task.WhenAll(
+                DrainAsync(stdout.BaseStream, budget.Token, "controller-return.read-command-stdout", correlation),
+                DrainAsync(stderr.BaseStream, budget.Token, "controller-return.read-command-stderr", correlation));
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(_commandTimeout);
-
-            try
+            stage = "controller-return.wait-command";
+            await process.WaitForExitAsync(budget.Token).ConfigureAwait(false);
+            var exit = process.ExitCode;
+            FailureLog.Write("controller-return.command-exit", correlation: correlation, code: exit,
+                elapsedMs: clock.ElapsedMilliseconds, level: exit == 0 ? FailureLog.Level.Info : FailureLog.Level.Error);
+            try { await drain.WaitAsync(budget.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException error) when (budget.IsCancellationRequested)
             {
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                FailureLog.Write("controller-return.drain-interrupted", error, correlation, elapsedMs: clock.ElapsedMilliseconds,
+                    level: token.IsCancellationRequested ? FailureLog.Level.Info : FailureLog.Level.Warning);
             }
-            catch (OperationCanceledException)
-            {
-                // 超时不杀进程树：命令可能已经提交，杀掉只会让结果更难判断。
-                var stillRunning = !process.HasExited;
-                if (stillRunning && cancellationToken.IsCancellationRequested)
-                {
-                    return (-1, false, "已取消");
-                }
-
-                return (-1, true, string.Empty);
-            }
-
-            // 进程已退出，把输出读完（有上限，避免异常输出把内存吃光）。
-            var text = await SafeReadAsync(stderr).ConfigureAwait(false)
-                       + await SafeReadAsync(stdout).ConfigureAwait(false);
-            if (process.ExitCode != 0 && text.Trim().Length > 0)
-            {
-                return (process.ExitCode, false, string.Empty);
-            }
-
-            return (process.ExitCode, false, string.Empty);
+            return new(exit, false, false, true, "");
+        }
+        catch (OperationCanceledException error) when (started || token.IsCancellationRequested)
+        {
+            var cancelled = token.IsCancellationRequested;
+            var outcome = cancelled ? started ? "command-wait-cancelled" : "cancelled-before-start" : "command-timeout";
+            FailureLog.Write("controller-return." + outcome, error, correlation, elapsedMs: clock.ElapsedMilliseconds,
+                level: cancelled ? FailureLog.Level.Info : FailureLog.Level.Warning);
+            // The submitted command may still change the console session. Leave it running and verify separately.
+            return new(-1, !cancelled, cancelled, started, "");
         }
         catch (Exception ex)
         {
-            return (-1, false, ex.Message.Length == 0 ? ex.GetType().Name : ex.Message);
-        }
-        finally
-        {
-            process?.Dispose();
+            FailureLog.Write(stage, ex, correlation, elapsedMs: clock.ElapsedMilliseconds);
+            return new(-1, false, false, started, ex.GetType().Name);
         }
     }
 
-    private static async Task<string> SafeReadAsync(Task<string> read)
+    private static async Task DrainAsync(Stream stream, CancellationToken token, string operation, string correlation)
     {
-        try
+        try { await stream.CopyToAsync(Stream.Null, 4096, token).ConfigureAwait(false); }
+        catch (Exception error) when (token.IsCancellationRequested && error is (OperationCanceledException or ObjectDisposedException))
         {
-            var text = await read.ConfigureAwait(false);
-            return text.Length > 2048 ? text[..2048] : text;
+            FailureLog.Write(operation + "-interrupted", correlation: correlation, level: FailureLog.Level.Info);
         }
-        catch (Exception)
-        {
-            return string.Empty;
-        }
+        catch (Exception error) { FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning); }
     }
 }

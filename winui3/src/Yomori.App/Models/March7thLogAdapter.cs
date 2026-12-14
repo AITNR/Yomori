@@ -13,8 +13,10 @@ namespace Yomori.Models;
 ///
 /// <para>状态全部按实例持有：两个通道同时跟同一份日志时，阶段名与节流计数不能互相污染。</para>
 /// </summary>
-public sealed class March7thLogAdapter : IExternalLogAdapter
+public sealed class March7thLogAdapter : IExternalLogAdapter, IExternalLogDiagnosticSource
 {
+    private ExternalLogAdapterDiagnostics? _diagnostics;
+    ExternalLogAdapterDiagnostics? IExternalLogDiagnosticSource.Diagnostics { set => _diagnostics = value; }
     /// <summary>界面状态节流窗口（与 `ExternalLogProjector.NodeThrottleMs` 同量级）。</summary>
     private const long UiWindowMs = 30_000;
 
@@ -139,9 +141,11 @@ public sealed class March7thLogAdapter : IExternalLogAdapter
             try
             {
                 ProcessLine(line, nowMs);
+                _diagnostics?.Projected();
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                _diagnostics?.ReportProjection(error);
                 // 解析永不抛到上层：认不出来的行原样放行（fail-open）。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }
             }

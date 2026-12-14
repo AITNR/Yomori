@@ -34,7 +34,11 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-            catch (Exception e) { Volatile.Write(ref _failure, e); }
+            catch (Exception e)
+            {
+                Volatile.Write(ref _failure, e);
+                FailureLog.Write("frame-pipe.capture-source", e, _key.Source.Channel);
+            }
             finally { _fanout.Dispose(); }
         });
     }
@@ -98,6 +102,7 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
     }
 
     internal long Dropped => _buffer?.Dropped ?? 0;
+    internal Buffer.Failure? ReaderFailure => Volatile.Read(ref _buffer)?.Reason;
     internal Buffer.Source Source => _source.Current();
     internal Task Completion { get; }
 

@@ -278,9 +278,18 @@ pub(crate) struct WindowFrames {
     epoch: u64,
     pick: Option<activation::Pick>,
     input_source: String,
+    capture_report: Option<wgc_capture::WgcReporter>,
 }
 
 impl WindowFrames {
+    pub(crate) fn with_capture_report(report: wgc_capture::WgcReporter) -> Self {
+        Self { capture_report: Some(report), ..Self::default() }
+    }
+
+    fn capture_report(&self) -> wgc_capture::WgcReporter {
+        self.capture_report.clone().unwrap_or_else(|| std::sync::Arc::new(|_, _| {}))
+    }
+
     pub(crate) fn capability(id: String) -> Frame {
         Frame::McpReply { id, ok: true, error: String::new(), width: 0, height: 0,
             source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: desktop::now_ms(),
@@ -329,7 +338,7 @@ impl WindowFrames {
             if same_window(&before, &identify(exe)?) { Ok(()) }
             else { Err("采集期间窗口身份或客户区位置/尺寸已变化".to_string()) }
         };
-        let (mut pixels, time) = wgc_capture::capture_window_bgra(true, before.hwnd, fw, fh, crop, &verify)?;
+        let (mut pixels, time) = wgc_capture::capture_window_bgra(true, before.hwnd, fw, fh, crop, &verify, self.capture_report())?;
         let width = crop[2] as i32;
         let height = crop[3] as i32;
         let png = desktop::encode_bgrx_to_png(width, height, &mut pixels)?;

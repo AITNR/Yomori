@@ -170,8 +170,10 @@ await LocalFramePipeChecks.Run();
 const string user = "window-check";
 const string processExe = "sample.exe";
 var keyPath = Path.GetTempFileName();
+var windowJournal = Directory.CreateTempSubdirectory("yomori-window-check-").FullName;
 var key = AgentKeyStore.DeriveKey("fixture-password", user);
 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+FailureLog.Configure(windowJournal, windowJournal);
 try
 {
     File.WriteAllText(keyPath, key);
@@ -184,6 +186,10 @@ try
     legacy.Reply(capabilities, false, "", "unknown op");
     var (missing, missingGeneration) = await absent;
     Require(!missing.Ok && missingGeneration is null, "Missing capability must not yield a binding");
+    var wrongMarker = server.CaptureWindowAsync(processExe, deadline.Token);
+    var wrongMarkerCall = legacy.Expect("window_capabilities");
+    legacy.Reply(wrongMarkerCall, true, "private-capability-marker");
+    Require((await wrongMarker).Reply.Id == wrongMarkerCall.Id, "Invalid capability lost its request ID");
 
     var gpu = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_info", ProcessExe = processExe }, null, deadline.Token);
     var info = legacy.Expect("gpu_info");
@@ -198,6 +204,7 @@ try
     var (_, pinned, epoch) = await probe;
     legacyTiming.Report();
     Require(traceLines.Last().Contains("CaptureRpc=1:") && !traceLines.Last().Contains("AgentWork="), "Legacy reply");
+    await CheckGpuReplies(server, legacy, pinned, epoch, windowJournal, deadline.Token);
     const string ready = """{"active":true,"gpuShared":true,"adapterLuid":123,"sharedTexture":"present:123:a","fatal":false}""";
     const string settling = """{"active":true,"gpuShared":false,"adapterLuid":0,"sharedTexture":"present:123:a","fatal":false,"desktopState":"settling"}""";
     DirectGpuReadiness Binding() => new(server, pinned, "present:123:a", 123, 0);
@@ -209,6 +216,27 @@ try
     Require(!binding.TryBegin(1150, false) && binding.TryBegin(1200, true), "No bounded retry after settling");
     binding.Complete(1250, ready);
     Require(binding.AdapterLuid == 123 && !binding.TryBegin(4000, true), "Healthy producer kept polling");
+    foreach (var (data, expected) in new (string?, DirectGpuReadiness.StatusIssue)[]
+    {
+        (null, DirectGpuReadiness.StatusIssue.EmptyResponse),
+        ("not-json", DirectGpuReadiness.StatusIssue.MalformedJson),
+        ("[]", DirectGpuReadiness.StatusIssue.InvalidShape),
+        ("{}", DirectGpuReadiness.StatusIssue.InvalidShape),
+        ("""{"active":false}""", DirectGpuReadiness.StatusIssue.None),
+        (settling, DirectGpuReadiness.StatusIssue.None),
+        (ready.Replace(":a", ":b"), DirectGpuReadiness.StatusIssue.StaleTarget),
+        (ready.Replace("123,", "0,"), DirectGpuReadiness.StatusIssue.MissingAdapter),
+        (ready.Replace("123,", "456,"), DirectGpuReadiness.StatusIssue.AdapterMismatch),
+        (ready.Replace("present:123:a", @"\uD800"), DirectGpuReadiness.StatusIssue.MalformedJson),
+    })
+    {
+        var diagnosticBinding = Binding();
+        Require(diagnosticBinding.TryBegin(800, true), "Missing initial diagnostic probe");
+        diagnosticBinding.Complete(900, data, out var issue, out var parseError);
+        Require(issue == expected && (parseError is not null) == (expected == DirectGpuReadiness.StatusIssue.MalformedJson),
+            $"Expected GPU status issue {expected}, observed {issue}");
+        Require(diagnosticBinding.AdapterLuid == 0, "A diagnostic status cannot authorize presentation");
+    }
     foreach (var invalid in new[] { settling, "not-json", "{}", ready.Replace("123,", "456,"), ready.Replace("123,", "0,"),
         ready.Replace(":a", ":b"), ready.Replace("false", "true"), ready.Replace("true", "false") })
     {
@@ -232,8 +260,18 @@ try
     Require(cancelled.AdapterLuid == 0 && !cancelled.TryBegin(1400, true), "Disposed binding revived");
     var late = Binding();
     Require(late.TryBegin(800, true), "Missing delayed response test");
-    late.Complete(26000, ready);
-    Require(late.AdapterLuid == 0, "Accepted GPU status after deadline");
+    late.Complete(26000, ready, out var lateIssue, out _);
+    Require(lateIssue == DirectGpuReadiness.StatusIssue.DeadlineExpired && late.AdapterLuid == 0,
+        "GPU status after the deadline must retain its diagnostic without accepting the adapter");
+    var badReason = Binding();
+    Require(badReason.TryBegin(800, true), "Missing fatal status probe");
+    badReason.Complete(900, ready.Replace("\"fatal\":false", "\"fatal\":true,\"lastError\":\"\\uD800\""),
+        out var badReasonIssue, out _);
+    Require(badReasonIssue == DirectGpuReadiness.StatusIssue.MalformedJson && badReason.TryBegin(1200, true),
+        "An undecodable fatal reason must be reported and allow another status probe");
+    var fatal = Binding();
+    Require(fatal.TryBegin(800, true) && fatal.Complete(900, ready.Replace("\"fatal\":false", "\"fatal\":true")) is not null &&
+        fatal.IsCurrentGeneration && !fatal.Current, "A terminal probe must still be identifiable by connection generation");
     var replacedBinding = Binding();
     Require(replacedBinding.TryBegin(800, true), "Missing connection replacement test");
     var request = new McpCallFrame { Op = "gpu_read", Width = 1920, Height = 1080, Text = "slot", Key = "binding", ProcessExe = processExe };
@@ -257,7 +295,8 @@ try
 
     using var first = await Connect();
     replacedBinding.Complete(900, ready);
-    Require(replacedBinding.AdapterLuid == 0 && binding.AdapterLuid == 0, "GPU identity survived reconnect");
+    Require(replacedBinding.AdapterLuid == 0 && binding.AdapterLuid == 0 && !fatal.IsCurrentGeneration,
+        "GPU identity or a terminal probe survived reconnect");
     Console.WriteLine("Direct GPU startup readiness checks passed.");
     var (frame1, generation1) = await Capture(first, negotiate: true, "first-binding");
     Require(frame1.Ok && frame1.WindowBinding == "first-binding" && server.IsCurrentGeneration(generation1), "First window frame lacked a current generation");
@@ -331,6 +370,14 @@ try
     Require(!uncertain.Ok && uncertain.DeliveryUncertain && uncertain.CleanupConfirmed == true,
         "Timeout must report failure and confirm cleanup separately");
 
+    var acquire = server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input",
+        WindowInput = new WindowInputFrame { Action = "acquire", Binding = "second-binding", FrameSeq = 2 } }, deadline.Token);
+    var acquireCall = second.Expect("window_input");
+    second.Reply(acquireCall, true, "");
+    second.Reply(second.Expect("window_input_stop"), false, "", "private-cleanup-detail");
+    Require(await acquire is { Ok: false, DeliveryUncertain: true, CleanupConfirmed: false } failedAcquire &&
+        failedAcquire.Id == acquireCall.Id, "Missing lease must preserve uncertainty and original request ID");
+
     var release = server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input", Key = "W",
         WindowInput = new WindowInputFrame { Action = "key_up", LeaseId = "mock-lease" } }, deadline.Token);
     var up = second.Expect("window_input");
@@ -359,6 +406,14 @@ try
         "Replacing a connection must report unconfirmed cleanup without retrying its input");
     var (frame3, _) = await Capture(third, negotiate: true, "third-binding");
     Require(frame3.Ok, "Old input or its cleanup leaked into the replacement connection");
+    var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(windowJournal, "failures"), "failures-*.log").Select(File.ReadAllText));
+    RequireRecord(journal, "agent-server.window-capture-capability-mismatch", wrongMarkerCall.Id);
+    RequireRecord(journal, "agent-server.window-capture-replaced", discarded.Id);
+    RequireRecord(journal, "agent-server.window-input-cleanup-confirmed", down.Id);
+    RequireRecord(journal, "agent-server.window-input-missing-lease", acquireCall.Id);
+    RequireRecord(journal, "agent-server.window-input-cleanup-unconfirmed", acquireCall.Id);
+    Require(!journal.Contains("private-capability-marker") && !journal.Contains("private-cleanup-detail") &&
+        !journal.Contains("private-confirmation-binding") && !journal.Contains("private-capture-source"), "Private window data reached the failure journal");
     Console.WriteLine("Window MCP session checks passed.");
 
     async Task<FakeAgent> Connect(AgentSessionServer? target = null)
@@ -387,7 +442,92 @@ try
         return await capture;
     }
 }
-finally { File.Delete(keyPath); }
+finally
+{
+    FailureLog.Configure(null);
+    File.Delete(keyPath);
+    Directory.Delete(windowJournal, recursive: true);
+}
+
+static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, string generation, int epoch,
+    string journalDirectory, CancellationToken token)
+{
+    const int width = 320, height = 180;
+    const long now = 50_000;
+    var source = new McpReplyFrame { Id = "aaa111aaa111", Data = "17", FrameSeq = 17,
+        Width = width, Height = height, SourceWidth = width, SourceHeight = height, CapturedAtMs = now };
+    var reply = new McpReplyFrame { Ok = true, Data = "17", FrameSeq = 19, WindowBinding = "current-binding",
+        Width = width, Height = height, SourceWidth = width, SourceHeight = height, CapturedAtMs = now };
+    var first = Confirm();
+    agent.Reply(agent.Expect("gpu_v2_confirm"), reply);
+    await first;
+    Require(server.IndependentInput(generation, "current-binding"), "Validated confirmation did not publish its binding");
+
+    reply.WindowBinding = "private-confirmation-binding";
+    reply.CapturedAtMs = now + 1;
+    var second = Confirm();
+    var confirmationCall = agent.Expect("gpu_v2_confirm");
+    agent.Reply(confirmationCall, reply);
+    await ExpectFailureAsync(second);
+    Require(server.IndependentInput(generation, "current-binding") && !server.IndependentInput(generation, reply.WindowBinding),
+        "Malformed confirmation replaced an existing binding");
+
+    reply.WindowBinding = "verified-replacement";
+    reply.CapturedAtMs = now;
+    var third = Confirm();
+    agent.Reply(agent.Expect("gpu_v2_confirm"), reply);
+    await third;
+    Require(server.IndependentInput(generation, "verified-replacement"), "Rejected confirmation blocked a later valid request");
+
+    FrameReplyValidation.CheckCapture(source, width, height, 16, "expected-binding", allowMissingBinding: true);
+    source.Data = "private-capture-source";
+    source.SourceWidth++;
+    ExpectFailure(() => FrameReplyValidation.CheckCapture(source, width, height, 17, "expected-binding", allowMissingBinding: false));
+    var probe = new McpReplyFrame { Id = "bbb222bbb222", Data = "123", Width = width, Height = height, SourceWidth = width, SourceHeight = height };
+    Require(FrameReplyValidation.CheckProbe(probe, 123, false, width, height) == 123, "Valid GPU probe rejected");
+    probe.Width = probe.SourceWidth = int.MaxValue;
+    ExpectFailure(() => FrameReplyValidation.CheckProbe(probe, 456, true, 0, 0));
+
+    source.Id = "ccc333ccc333";
+    source.CapturedAtMs = now - 4999;
+    FrameReplyValidation.CheckAge(source, now);
+    foreach (var value in new[] { now - 5000, long.MaxValue, 0L, long.MinValue })
+    {
+        source.CapturedAtMs = value;
+        ExpectFailure(() => FrameReplyValidation.CheckAge(source, now));
+    }
+
+    var journal = string.Join('\n', Directory.EnumerateFiles(Path.Combine(journalDirectory, "failures"), "failures-*.log")
+        .Select(File.ReadAllText));
+    RequireRecord(journal, "mcp-frame.invalid-confirmation-reply", confirmationCall.Id, "16");
+    RequireRecord(journal, "mcp-frame.invalid-capture-reply", "aaa111aaa111", "15");
+    RequireRecord(journal, "mcp-frame.invalid-probe-reply", probe.Id, "41");
+    foreach (var stage in new[] { "timestamp-invalid", "timestamp-expired", "timestamp-future" })
+        RequireRecord(journal, $"mcp-frame.{stage}", source.Id, "-");
+
+    Task<(McpReplyFrame, string, int)> Confirm() => server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_confirm" }, generation, token, epoch,
+        validateReply: candidate =>
+        {
+            FrameReplyValidation.CheckConfirmation(candidate, source, width, height);
+            FrameReplyValidation.CheckAge(candidate, now);
+        });
+
+    static void ExpectFailure(Action action)
+    {
+        try { action(); } catch (InvalidOperationException) { return; }
+        throw new Exception("Malformed GPU reply accepted");
+    }
+
+    static async Task ExpectFailureAsync(Task operation)
+    {
+        try { await operation; } catch (InvalidOperationException) { return; }
+        throw new Exception("Malformed GPU reply accepted");
+    }
+}
+
+static void RequireRecord(string journal, string operation, string request, string? code = null) =>
+    Require(journal.Split('\n').Any(line => line.Contains($"[failure-v1] {operation} ") &&
+        line.Contains(code is null ? $" {request} " : $" {request} {code} ")), $"Missing {operation} for request {request}");
 
 static void Require(bool valid, string message)
 {
@@ -425,6 +565,12 @@ sealed class FakeAgent : IDisposable
 
     public void Reply(McpCallFrame call, bool ok, string data, string error = "", string? binding = null) => _writer.Write(
         new McpReplyFrame { Id = call.Id, Ok = ok, Data = data, Error = error, WindowBinding = binding });
+
+    public void Reply(McpCallFrame call, McpReplyFrame reply)
+    {
+        reply.Id = call.Id;
+        _writer.Write(reply);
+    }
 
     public void Dispose() => _tcp.Dispose();
 }

@@ -291,7 +291,7 @@ pub fn parse_tasks(values: &[Value]) -> Result<Vec<TaskSpec>, String> {
     let mut result = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
         let task: TaskSpec = serde_json::from_value(value.clone())
-            .map_err(|error| format!("第 {} 条任务解析失败：{error}", index + 1))?;
+            .map_err(|error| format!("第 {} 条任务解析失败：kind={:?}", index + 1, error.classify()))?;
         result.push(task);
     }
     Ok(result)

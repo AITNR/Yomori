@@ -50,21 +50,30 @@ public static class RdpTransactionStore
     /// 由调用方在**第一次系统修改之前**决定要不要继续 ——
     /// 「备份放在谁都能改的目录里」不能靠一句注释就算合规。
     /// </remarks>
-    public static RdpTransactionManifest Begin(RdpTransactionKind kind)
+    public static RdpTransactionManifest Begin(RdpTransactionKind kind, string? diagnosticId = null)
     {
+        var suffix = diagnosticId is { Length: 8 } && diagnosticId.All(Uri.IsHexDigit)
+            ? diagnosticId : Guid.NewGuid().ToString("N")[..8];
         var manifest = new RdpTransactionManifest
         {
-            Id = DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+            Id = DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss") + "-" + suffix,
             Kind = kind,
             Status = RdpTransactionStatus.Running,
             StartedAt = DateTimeOffset.Now,
         };
 
         var dir = DirectoryFor(manifest.Id);
-        Directory.CreateDirectory(dir);
-        manifest.BackupAclVerified = TryHardenDirectory(dir);
-
-        Save(manifest);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            manifest.BackupAclVerified = TryHardenDirectory(dir);
+            Save(manifest);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-transaction.begin", error, TransactionCorrelation(manifest.Id));
+            throw;
+        }
         return manifest;
     }
 
@@ -88,6 +97,7 @@ public static class RdpTransactionStore
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-transaction.save-critical", ex, TransactionCorrelation(manifest.Id));
             error = $"{ex.GetType().Name}: {ex.Message}";
             MarkLedgerIncomplete(manifest, error);
             return false;
@@ -104,9 +114,9 @@ public static class RdpTransactionStore
         {
             Save(manifest);
         }
-        catch
+        catch (Exception retryError)
         {
-            // 连标记都写不下去：只能靠内存里的状态把话说给用户听
+            FailureLog.Write("rdp-transaction.mark-incomplete", retryError, TransactionCorrelation(manifest.Id));
         }
     }
 
@@ -115,59 +125,107 @@ public static class RdpTransactionStore
     /// </summary>
     public static void Save(RdpTransactionManifest manifest)
     {
-        var dir = DirectoryFor(manifest.Id);
-        Directory.CreateDirectory(dir);
+        SaveManifest(RootDir, manifest);
+    }
 
-        var path = Path.Combine(dir, ManifestFileName);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(manifest, JsonOptions));
+    internal static void RecordToolProcess(RdpTransactionManifest manifest, RdpToolProcessRecord process)
+    {
+        manifest.ToolProcesses ??= new();
+        manifest.ToolProcesses.Add(process);
+        var saved = TrySaveCritical(manifest, out _);
+        FailureLog.Write(saved ? "rdp-tool.transaction-process-recorded" : "rdp-tool.transaction-process-save-failed",
+            correlation: TransactionCorrelation(manifest.Id), code: process.Pid,
+            level: saved ? FailureLog.Level.Info : FailureLog.Level.Warning);
+    }
 
-        if (File.Exists(path))
+    internal static void SaveManifest(string root, RdpTransactionManifest manifest)
+    {
+        var correlation = TransactionCorrelation(manifest.Id) ?? Guid.NewGuid().ToString("N")[..12];
+        if (!IsValidId(manifest.Id))
         {
-            File.Replace(temp, path, null);
+            FailureLog.Write("rdp-transaction.save-invalid-id", correlation: correlation);
+            throw new ArgumentException("事务编号无效。", nameof(manifest));
         }
-        else
+        var dir = Path.Combine(root, manifest.Id);
+        var path = Path.Combine(dir, ManifestFileName);
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        var tempCreated = false;
+        var stage = "rdp-transaction.prepare-manifest";
+        try
         {
-            File.Move(temp, path);
+            Directory.CreateDirectory(dir);
+            stage = "rdp-transaction.write-manifest-temp";
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                tempCreated = true;
+                JsonSerializer.Serialize(stream, manifest, JsonOptions);
+            }
+            stage = "rdp-transaction.publish-manifest";
+            // 现有事务文件保留自己的 ACL，首次发布也不能覆盖同一刻创建的记录。
+            try { File.Replace(temp, path, null); }
+            catch (FileNotFoundException) { File.Move(temp, path); }
+            tempCreated = false;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, correlation);
+            throw;
+        }
+        finally
+        {
+            if (tempCreated)
+            {
+                try { File.Delete(temp); }
+                catch (Exception error) { FailureLog.Write("rdp-transaction.delete-manifest-temp", error, correlation); }
+            }
         }
     }
 
-    public static RdpTransactionManifest? Load(string id)
+    public static RdpTransactionManifest? Load(string id) => LoadManifest(RootDir, id, auditId: null);
+
+    private static RdpTransactionManifest? LoadManifest(string root, string id, string? auditId)
     {
+        var correlation = TransactionCorrelation(id) ?? auditId;
         if (!IsValidId(id))
         {
-            // 拒绝路径穿越：id 只允许本类自己生成的那种形状
+            FailureLog.Write("rdp-transaction.load-invalid-id", correlation: correlation, level: FailureLog.Level.Warning);
             return null;
         }
 
-        var path = Path.Combine(DirectoryFor(id), ManifestFileName);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-
+        var directory = Path.Combine(root, id);
+        var path = Path.Combine(directory, ManifestFileName);
         try
         {
             var json = File.ReadAllText(path);
             var manifest = JsonSerializer.Deserialize<RdpTransactionManifest>(json, JsonOptions);
-            if (manifest is null || !string.Equals(manifest.Id, id, StringComparison.OrdinalIgnoreCase))
+            if (manifest is null || !string.Equals(manifest.Id, id, StringComparison.OrdinalIgnoreCase)
+                || manifest.Registry is null || manifest.IniBackup is null
+                || manifest.Registry.Any(delta => delta?.Before is null || delta.After is null))
             {
+                FailureLog.Write("rdp-transaction.manifest-invalid", correlation: correlation);
                 return null;
             }
 
             if (manifest.BundledServiceDllBefore is not null
                 && (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)
-                    || File.GetAttributes(DirectoryFor(id)).HasFlag(FileAttributes.ReparsePoint)
-                    || !DirectoryIsRestricted(DirectoryFor(id))))
+                    || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)
+                    || !DirectoryIsRestricted(directory)))
             {
+                FailureLog.Write("rdp-transaction.manifest-rejected", correlation: correlation);
                 return null;
             }
 
             return manifest;
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
-            // 账本损坏：当作不存在，但目录留着（里面可能还有 INI 备份）
+            FailureLog.Write("rdp-transaction.manifest-missing", error, correlation, level: FailureLog.Level.Warning);
+            return null;
+        }
+        catch (Exception error)
+        {
+            // 无效账本不能作为恢复依据。保留目录以便排查或读取其他备份。
+            FailureLog.Write("rdp-transaction.read-manifest", error, correlation);
             return null;
         }
     }
@@ -175,26 +233,61 @@ public static class RdpTransactionStore
     /// <summary>所有事务，新的在前。</summary>
     public static IReadOnlyList<RdpTransactionInfo> List()
     {
+        var catalog = ReadCatalog();
+        if (catalog.EnumerationError is { } error)
+        {
+            throw new IOException($"读取事务目录失败。诊断编号 {catalog.Correlation}。", error);
+        }
+        return catalog.Items;
+    }
+
+    internal sealed record TransactionCatalog(IReadOnlyList<RdpTransactionInfo> Items, RdpTransactionInfo? FirstBaseline,
+        int Failed, string Correlation, Exception? EnumerationError);
+
+    internal static TransactionCatalog ReadCatalog(string? directory = null)
+    {
+        var root = directory ?? RootDir;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         var result = new List<RdpTransactionInfo>();
-
-        if (!Directory.Exists(RootDir))
+        var failures = 0;
+        RdpTransactionInfo? baseline = null;
+        Exception? enumerationError = null;
+        var directoryFound = false;
+        try
         {
-            return result;
-        }
+            if ((File.GetAttributes(root) & FileAttributes.Directory) == 0)
+                throw new IOException("事务账本根路径不是目录。");
+            directoryFound = true;
 
-        foreach (var dir in Directory.GetDirectories(RootDir))
-        {
-            var manifest = Load(Path.GetFileName(dir));
-            if (manifest is null)
+            foreach (var dir in Directory.EnumerateDirectories(root))
             {
-                continue;
-            }
+                var manifest = LoadManifest(root, Path.GetFileName(dir), correlation);
+                if (manifest is null)
+                {
+                    failures++;
+                    continue;
+                }
 
-            result.Add(ToInfo(manifest));
+                var info = ToInfo(manifest, dir, out var backupUnavailable);
+                if (backupUnavailable) failures++;
+                result.Add(info);
+                if (manifest.IsBaselineCandidate && info.RegistryCount > 0 && (baseline is null || info.StartedAt < baseline.StartedAt))
+                    baseline = info;
+            }
         }
+        catch (Exception error) when (!directoryFound && error is (FileNotFoundException or DirectoryNotFoundException)) { }
+        catch (Exception error)
+        {
+            failures++;
+            enumerationError = error;
+            FailureLog.Write("rdp-transaction.enumerate-catalog", error, correlation, observations: result.Count);
+        }
+        if (failures > 0)
+            FailureLog.Write("rdp-transaction.catalog-incomplete", correlation: correlation, observations: failures,
+                level: FailureLog.Level.Warning);
 
         result.Sort((a, b) => b.StartedAt.CompareTo(a.StartedAt));
-        return result;
+        return new(result, baseline, failures, correlation, enumerationError);
     }
 
     /// <summary>上一次没走完的事务（崩溃/强杀留下的）。空表示干净。</summary>
@@ -220,31 +313,7 @@ public static class RdpTransactionStore
     /// 第二次解锁记下的是「第一次解锁后」的状态，拿它还原等于把系统退回到「已解锁」，
     /// 用户会以为自己点了还原却什么都没变。
     /// </remarks>
-    public static RdpTransactionInfo? FindFirstBaseline()
-    {
-        RdpTransactionInfo? found = null;
-
-        if (!Directory.Exists(RootDir))
-        {
-            return null;
-        }
-
-        foreach (var dir in Directory.GetDirectories(RootDir))
-        {
-            var manifest = Load(Path.GetFileName(dir));
-            if (manifest is null || !manifest.IsBaselineCandidate || manifest.Registry.Count == 0)
-            {
-                continue;
-            }
-
-            if (found is null || manifest.StartedAt < found.StartedAt)
-            {
-                found = ToInfo(manifest);
-            }
-        }
-
-        return found;
-    }
+    public static RdpTransactionInfo? FindFirstBaseline() => ReadCatalog().FirstBaseline;
 
     /// <summary>
     /// 处理上一次没走完的事务（崩溃 / 超时 / 强杀留下的 <see cref="RdpTransactionStatus.Running"/>）。
@@ -266,9 +335,8 @@ public static class RdpTransactionStore
     /// </returns>
     public static (bool Blocked, string Message) ResolveStale(RdpUnlockSnapshot current)
     {
-        var incomplete = RdpTransactionStore.ListIncomplete()
-            .Concat(List().Where(info => info.Status == RdpTransactionStatus.CompensationFailed
-                && Load(info.Id)?.BundledServiceDllBefore is not null))
+        var incomplete = List().Where(info => info.Status == RdpTransactionStatus.Running
+            || (info.Status == RdpTransactionStatus.CompensationFailed && Load(info.Id)?.BundledServiceDllBefore is not null))
             .ToArray();
         if (incomplete.Length == 0)
         {
@@ -278,15 +346,19 @@ public static class RdpTransactionStore
         // 唯一的硬拦：安装器/卸载器进程还活着，此时任何回滚都可能与它抢文件（计划书 5.2）。
         // 判据先按**账本记过的 PID + 启动时间**走（能覆盖被改名的副本与子进程），
         // 再退回按固定进程名扫一遍兜底（2026-10-26 检查记录 P0）。
-        var recordedAlive = AnyRecordedToolAlive(incomplete, out var recordedDetail);
-        var toolRunning = recordedAlive || RdpToolRunner.IsToolRunning();
+        var notes = new List<string>();
+        var recordedAlive = AnyRecordedToolAlive(incomplete, notes, out var recordedDetail);
+        var scanId = Guid.NewGuid().ToString("N")[..12];
+        var failedNameQueries = 0;
+        var toolRunning = recordedAlive || RdpToolRunner.IsToolRunning(out failedNameQueries, scanId);
         var gate = DecideStale(RdpTransactionKind.Unlock, current, toolRunning);
         if (gate.Blocked)
         {
             return (true, recordedAlive ? gate.BlockReason + "　正在运行：" + recordedDetail : gate.BlockReason);
         }
 
-        var notes = new List<string>();
+        if (failedNameQueries > 0)
+            notes.Add($"同名工具进程查询未完成（诊断编号 {scanId}）");
 
         foreach (var info in incomplete)
         {
@@ -344,7 +416,7 @@ public static class RdpTransactionStore
     /// <summary>
     /// 未完成事务里记录的**阻塞型**工具进程是否还有活着的。读不出账本的一律不计（放行优先）。
     /// </summary>
-    private static bool AnyRecordedToolAlive(IReadOnlyList<RdpTransactionInfo> incomplete, out string detail)
+    private static bool AnyRecordedToolAlive(IReadOnlyList<RdpTransactionInfo> incomplete, List<string> notes, out string detail)
     {
         var alive = new List<string>();
 
@@ -356,9 +428,22 @@ public static class RdpTransactionStore
                 continue;
             }
 
-            if (RdpToolProcessTree.AnyBlockingAlive(manifest.ToolProcesses, out var text) && text.Length > 0)
+            var correlation = TransactionCorrelation(manifest.Id) ?? Guid.NewGuid().ToString("N")[..12];
+            if (manifest.ToolProcesses is not { } records)
+            {
+                FailureLog.Write("rdp-tool.transaction-process-list-missing", correlation: correlation, level: FailureLog.Level.Warning);
+                notes.Add($"事务 {info.Id} 的工具进程列表缺失（诊断编号 {correlation}）");
+                continue;
+            }
+            if (RdpToolProcessTree.AnyBlockingAlive(records, out var text, out var unverified, correlation))
             {
                 alive.Add($"事务 {info.Id}：{text}");
+            }
+            if (unverified > 0)
+            {
+                FailureLog.Write("rdp-tool.transaction-processes-unverified", correlation: correlation,
+                    level: FailureLog.Level.Warning, observations: unverified);
+                notes.Add($"事务 {info.Id} 有 {unverified} 个工具进程状态未确认（诊断编号 {correlation}）");
             }
         }
 
@@ -421,8 +506,9 @@ public static class RdpTransactionStore
             File.Copy(iniPath, target, overwrite: true);
             return IniBackupFileName;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-transaction.backup-ini", error, TransactionCorrelation(id));
             return "";
         }
     }
@@ -444,10 +530,11 @@ public static class RdpTransactionStore
         try
         {
             var backup = Path.Combine(DirectoryFor(manifest.Id), Path.GetFileName(manifest.IniBackup));
-            return File.Exists(backup) ? File.ReadAllText(backup) : "";
+            return File.ReadAllText(backup);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-transaction.read-ini-backup", error, TransactionCorrelation(manifest.Id));
             return "";
         }
     }
@@ -486,15 +573,16 @@ public static class RdpTransactionStore
                         return backup;
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // 单份读不出来不影响继续找
+                    FailureLog.Write("rdp-transaction.read-historical-ini", error, TransactionCorrelation(Path.GetFileName(dir)),
+                        level: FailureLog.Level.Warning);
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 目录都列不出来就当作没有
+            FailureLog.Write("rdp-transaction.list-ini-backups", error);
         }
 
         return "";
@@ -507,12 +595,14 @@ public static class RdpTransactionStore
     {
         if (manifest.IniBackup.Length == 0 || manifest.IniSourcePath.Length == 0)
         {
+            FailureLog.Write("rdp-transaction.restore-ini-not-recorded", correlation: TransactionCorrelation(manifest.Id));
             return (false, "该事务没有 INI 备份");
         }
 
         var backup = Path.Combine(DirectoryFor(manifest.Id), Path.GetFileName(manifest.IniBackup));
         if (!File.Exists(backup))
         {
+            FailureLog.Write("rdp-transaction.restore-ini-backup-unavailable", correlation: TransactionCorrelation(manifest.Id));
             return (false, $"备份文件不存在：{backup}");
         }
 
@@ -524,6 +614,7 @@ public static class RdpTransactionStore
             var directory = Path.GetDirectoryName(target);
             if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
             {
+                FailureLog.Write("rdp-transaction.restore-ini-target-unavailable", correlation: TransactionCorrelation(manifest.Id));
                 return (false, $"INI 原目录不存在，未写回：{directory}");
             }
 
@@ -532,12 +623,13 @@ public static class RdpTransactionStore
             // 回读比对：写进去的和备份不是同一份就别说恢复成功
             var expected = Sha256File(backup);
             var actual = Sha256File(target);
-            return expected.Length > 0 && expected == actual
-                ? (true, $"已写回 {target}")
-                : (false, "写回后哈希不一致");
+            if (expected.Length > 0 && expected == actual) return (true, $"已写回 {target}");
+            FailureLog.Write("rdp-transaction.restore-ini-hash-unverified", correlation: TransactionCorrelation(manifest.Id));
+            return (false, "写回后哈希不一致");
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-transaction.restore-ini", ex, TransactionCorrelation(manifest.Id));
             return (false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -564,6 +656,7 @@ public static class RdpTransactionStore
         catch (Exception ex)
         {
             // 见上面的说明：账本写不下去也得让流程继续，否则补偿链会被一个 IO 错误掐断
+            FailureLog.Write("rdp-transaction.append-step", ex, TransactionCorrelation(manifest.Id));
             MarkLedgerIncomplete(manifest, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -574,6 +667,9 @@ public static class RdpTransactionStore
         manifest.Status = status;
         manifest.FinishedAt = DateTimeOffset.Now;
         manifest.Failure = failure;
+        var correlation = TransactionCorrelation(manifest.Id);
+        if (status is RdpTransactionStatus.Failed or RdpTransactionStatus.CompensationFailed or RdpTransactionStatus.Abandoned)
+            FailureLog.Write("rdp-transaction.closed-with-errors", correlation: correlation, code: (int)status);
 
         try
         {
@@ -581,12 +677,15 @@ public static class RdpTransactionStore
         }
         catch (Exception ex)
         {
-            // 同上
+            FailureLog.Write("rdp-transaction.finish", ex, correlation, (int)status);
             MarkLedgerIncomplete(manifest, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 
     public static string DirectoryFor(string id) => Path.Combine(RootDir, id);
+
+    internal static string? TransactionCorrelation(string? id) =>
+        id is { Length: 24 } && id[15] == '-' ? id[16..] : null;
 
     /// <summary>
     /// 事务 id 的合法性。只允许「数字 + 字母 + 连字符」，且不含路径分隔符与 <c>..</c>。
@@ -613,32 +712,56 @@ public static class RdpTransactionStore
         return true;
     }
 
-    public static string Sha256File(string path)
+    public static string Sha256File(string path, string? correlation = null)
     {
         try
         {
             using var stream = File.OpenRead(path);
             return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            return "";
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-transaction.hash-file", error, correlation);
             return "";
         }
     }
 
-    private static RdpTransactionInfo ToInfo(RdpTransactionManifest manifest) => new()
+    private static RdpTransactionInfo ToInfo(RdpTransactionManifest manifest, string directory, out bool backupUnavailable)
     {
-        Id = manifest.Id,
-        Kind = manifest.Kind,
-        Status = manifest.Status,
-        StartedAt = manifest.StartedAt,
-        FinishedAt = manifest.FinishedAt,
-        ReleaseTag = manifest.ReleaseTag,
-        RegistryCount = manifest.Registry.Count,
-        HasIniBackup = manifest.IniBackup.Length > 0
-                       && File.Exists(Path.Combine(DirectoryFor(manifest.Id), IniBackupFileName)),
-        Failure = manifest.Failure,
-    };
+        var hasBackup = false;
+        backupUnavailable = false;
+        if (manifest.IniBackup.Length > 0)
+        {
+            try
+            {
+                var attributes = File.GetAttributes(Path.Combine(directory, IniBackupFileName));
+                hasBackup = (attributes & FileAttributes.Directory) == 0;
+                if (!hasBackup)
+                    FailureLog.Write("rdp-transaction.catalog-invalid-ini-backup", correlation: TransactionCorrelation(manifest.Id));
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-transaction.catalog-ini-backup-unavailable", error, TransactionCorrelation(manifest.Id));
+            }
+            backupUnavailable = !hasBackup;
+        }
+        return new RdpTransactionInfo
+        {
+            Id = manifest.Id,
+            Kind = manifest.Kind,
+            Status = manifest.Status,
+            StartedAt = manifest.StartedAt,
+            FinishedAt = manifest.FinishedAt,
+            ReleaseTag = manifest.ReleaseTag ?? "",
+            RegistryCount = manifest.Registry.Count,
+            HasIniBackup = hasBackup,
+            Failure = manifest.Failure ?? "",
+        };
+    }
 
     /// <summary>
     /// 目录权限收紧到「只有 SYSTEM 与 Administrators 可写」（计划书 5.2），并**回读校验**。
@@ -672,9 +795,11 @@ public static class RdpTransactionStore
 
             info.SetAccessControl(security);
         }
-        catch
+        catch (Exception error)
         {
             // 收紧动作本身失败不要紧，下面按「实际 ACL」判定
+            FailureLog.Write("rdp-transaction.set-directory-acl", error, TransactionCorrelation(Path.GetFileName(dir)),
+                level: FailureLog.Level.Warning);
         }
 
         return DirectoryIsRestricted(dir);
@@ -723,9 +848,10 @@ public static class RdpTransactionStore
 
             return true;
         }
-        catch
+        catch (Exception error)
         {
             // 连 ACL 都读不出来：不能证明「只有管理员能写」，按未达标处理
+            FailureLog.Write("rdp-transaction.read-directory-acl", error, TransactionCorrelation(Path.GetFileName(dir)));
             return false;
         }
     }

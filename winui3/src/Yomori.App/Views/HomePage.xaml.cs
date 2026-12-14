@@ -671,17 +671,17 @@ public sealed partial class HomePage : Page
 
     private async void OnShuffleWallpaperClicked(object sender, RoutedEventArgs e) =>
         await RunWallpaperCommandAsync(
-            () => App.MainWindow?.ShuffleWallpaperAsync() ?? Task.CompletedTask,
+            () => App.MainWindow?.ShuffleWallpaperAsync() ?? Task.FromResult(false),
             "已切换全屏壁纸");
 
     private async void OnPinWallpaperClicked(object sender, RoutedEventArgs e) =>
         await RunWallpaperCommandAsync(
-            () => App.MainWindow?.PickPinnedWallpaperAsync() ?? Task.CompletedTask,
+            () => App.MainWindow?.PickPinnedWallpaperAsync() ?? Task.FromResult(false),
             toast: null);
 
     private async void OnRestoreRandomWallpaperClicked(object sender, RoutedEventArgs e) =>
         await RunWallpaperCommandAsync(
-            () => App.MainWindow?.RestoreRandomWallpaperAsync() ?? Task.CompletedTask,
+            () => App.MainWindow?.RestoreRandomWallpaperAsync() ?? Task.FromResult(false),
             "已恢复随机壁纸轮换");
 
     /// <summary>
@@ -690,40 +690,45 @@ public sealed partial class HomePage : Page
     /// （2026-12-04 实测：点「换一张随机壁纸」→ InfoBar 跨线程 → 0x8001010E → 0xE0434352）；
     /// ② 提示由 <see cref="ShowWallpaperToast"/> 自己判断线程，调用方不必关心 await 之后落在哪。</para>
     /// </summary>
-    private async Task RunWallpaperCommandAsync(Func<Task> command, string? toast)
+    private async Task RunWallpaperCommandAsync(Func<Task<bool>> command, string? toast)
     {
+        var queue = DispatcherQueue;
         try
         {
-            await command();
-
-            if (toast is not null)
+            if (await command() && toast is not null)
             {
-                ShowWallpaperToast(toast);
+                ShowWallpaperToast(queue, toast);
             }
         }
         catch (Exception ex)
         {
-            AppPaths.WriteStartupError(ex);
+            FailureLog.Write("home.wallpaper-command", ex);
         }
     }
 
     private void OnOpenBannerFolder(object sender, RoutedEventArgs e) =>
         App.MainWindow?.OpenWallpaperFolder();
 
-    private void ShowWallpaperToast(string message)
+    private void ShowWallpaperToast(Microsoft.UI.Dispatching.DispatcherQueue queue, string message)
     {
         // 续体可能在非 UI 线程（本工程界面线程没有 SynchronizationContext）：
         // InfoBar 是 DependencyObject，跨线程 set_Message 直接 0x8001010E。
-        if (!DispatcherQueue.HasThreadAccess)
+        if (!queue.HasThreadAccess)
         {
-            DispatcherQueue.TryEnqueue(() => ShowWallpaperToast(message));
+            if (!queue.TryEnqueue(() =>
+                {
+                    try { ShowWallpaperToast(queue, message); }
+                    catch (Exception error) { FailureLog.Write("home.wallpaper-toast", error); }
+                }))
+                FailureLog.Write("home.wallpaper-toast-dispatch-rejected", level: FailureLog.Level.Warning);
             return;
         }
 
+        if (!BannerNoticeBar.IsLoaded) return;
         _bannerNoticeTimer?.Stop();
         BannerNoticeBar.Message = message;
         BannerNoticeBar.IsOpen = true;
-        _bannerNoticeTimer = DispatcherQueue.CreateTimer();
+        _bannerNoticeTimer = queue.CreateTimer();
         _bannerNoticeTimer.Interval = TimeSpan.FromSeconds(1.8);
         _bannerNoticeTimer.IsRepeating = false;
         _bannerNoticeTimer.Tick += (timer, _) =>

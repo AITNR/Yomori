@@ -28,7 +28,7 @@ internal sealed class MstscaxCaptureWindow : Window
     {
         _channelId = channelId;
         _returnToPageOnExit = fullScreen;
-        _keyboard = new LowLevelKeyboardHook(InterceptKey, App.ViewModel.AppendLog);
+        _keyboard = new LowLevelKeyboardHook(InterceptKey, App.ViewModel.AppendLog, channelId);
         Activated += (_, args) =>
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
@@ -74,8 +74,9 @@ internal sealed class MstscaxCaptureWindow : Window
                 _exitQueued = false;
                 if (IsFullScreen) SetFullScreen(false);
             });
+            if (!_exitQueued) _keyboard.ReportExitDispatchRejected();
         }
-        return true;
+        return _exitQueued;
     }
 
     private bool IsFullScreen => AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
@@ -102,8 +103,9 @@ internal sealed class MstscaxCaptureWindow : Window
             {
                 AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("mstscax-fullscreen.set-presenter", error, _channelId);
                 StopFullScreenInput();
                 throw;
             }
@@ -179,23 +181,28 @@ internal sealed class MstscaxCaptureWindow : Window
         }
         catch (Exception ex)
         {
-            window?.Close();
+            FailureLog.Write("mstscax-fullscreen.open-window", ex, channelId);
+            try { window?.Close(); }
+            catch (Exception cleanupError) { FailureLog.Write("mstscax-fullscreen.close-failed-window", cleanupError, channelId); }
             vm.AppendLog($"[通道：{vm.ChannelDisplayName(channelId)}] 无法打开纹理画面窗口：{ex.Message}");
         }
     }
 
-    private void Refresh() => DispatcherQueue.TryEnqueue(() =>
+    private void Refresh()
     {
-        if (!OpenWindows.TryGetValue(_channelId, out var window) || !ReferenceEquals(window, this)) return;
-        var vm = App.ViewModel;
-        if (!vm.IsMstscaxCaptureMode || vm.MstscaxState(_channelId) != MstscaxSurfaceState.Connected)
+        if (!DispatcherQueue.TryEnqueue(() =>
         {
-            Close();
-            return;
-        }
+            if (!OpenWindows.TryGetValue(_channelId, out var window) || !ReferenceEquals(window, this)) return;
+            var vm = App.ViewModel;
+            if (!vm.IsMstscaxCaptureMode || vm.MstscaxState(_channelId) != MstscaxSurfaceState.Connected)
+            {
+                Close();
+                return;
+            }
 
-        _view.Attach(_channelId);
-    });
+            _view.Attach(_channelId);
+        })) FailureLog.Write("mstscax-fullscreen.enqueue-refresh", correlation: _channelId, level: FailureLog.Level.Warning);
+    }
 
     internal static void CloseAll()
     {

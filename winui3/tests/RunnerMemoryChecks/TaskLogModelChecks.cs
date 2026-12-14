@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -22,17 +23,80 @@ internal static class TaskLogModelChecks
         Check(TaskLogModelWire.SelectLabel([0, 0, 0, 0, 0, 0]) == 0, "Unconfident results must abstain.");
         Check(TaskLogModelWire.SelectLabel([0, 0, 3, 0, 0, 0]) == 2, "The progress logit was lost.");
         Reject<InvalidDataException>(() => TaskLogModelWire.SelectLabel([0, float.NaN, 1, 2, 3, 4]), "Non-finite logits");
+        CheckRequestHeader();
         await CheckProjection();
 
         var root = Directory.CreateTempSubdirectory("Yomori-model-checks-").FullName;
         try
         {
+            await CheckLateWorkerDiagnostics(root);
             CheckZipRules(root);
             if (Environment.GetEnvironmentVariable("YOMORI_TASK_LOG_PACKAGE_TEST_DIR") is { Length: > 0 } packages)
                 CheckPublishedPackages(root, packages, cases);
             else Console.WriteLine("Published ZIP/Tokenizer parity requires YOMORI_TASK_LOG_PACKAGE_TEST_DIR.");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task CheckLateWorkerDiagnostics(string root)
+    {
+        const string correlation = "56a40e891fca456685bbc320646ad0d9";
+        const string privateText = "model-input-private-fixture";
+        const int brokenPipe = unchecked((int)0x8007006D);
+        var logDir = Directory.CreateDirectory(Path.Combine(root, "worker-logs")).FullName;
+        FailureLog.Configure(logDir, Path.Combine(logDir, "emergency"));
+        try
+        {
+            var request = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timestamp = Stopwatch.GetTimestamp();
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            try
+            {
+                _ = await request.Task.WaitAsync(canceled.Token);
+                throw new InvalidOperationException("Canceled wait completed without a response.");
+            }
+            catch (OperationCanceledException) when (canceled.IsCancellationRequested) { }
+
+            var observe = TaskLogModelProcess.ObserveLateFaultAsync(request.Task, "log-model.exchange-after-cancel",
+                correlation, 17, timestamp);
+            request.SetException(new IOException(privateText, brokenPipe));
+            await observe;
+            await TaskLogModelProcess.ObserveLateFaultAsync(Task.FromCanceled(canceled.Token), "log-model.worker-ready-after-cancel",
+                correlation, 321, timestamp);
+
+            using var stderr = new BrokenStatusWriter(privateText, brokenPipe);
+            TaskLogModelWorker.WriteStatus(stderr, privateText, correlation, 17);
+            var journal = File.ReadAllText(Directory.GetFiles(Path.Combine(logDir, "failures"), "failures-*.log").Single());
+            Check(journal.Contains("log-model.exchange-after-cancel") && journal.Contains($" {correlation} 17 warning hresult=0x8007006D"),
+                "Late pipe failure must retain the session, request and original HRESULT.");
+            Check(journal.Contains("log-model.worker-write-stderr"), "Broken stderr must be recorded without taking the worker down.");
+            Check(!journal.Contains("log-model.worker-ready-after-cancel"), "Cancellation of the underlying operation needs no failure entry.");
+            Check(!journal.Contains(privateText), "Model input and failure messages must stay out of the journal.");
+        }
+        finally { FailureLog.Configure(null); }
+    }
+
+    private sealed class BrokenStatusWriter(string message, int hresult) : StringWriter
+    {
+        public override void WriteLine(string? value) => throw new IOException(message, hresult);
+    }
+
+    private static void CheckRequestHeader()
+    {
+        using var empty = new MemoryStream();
+        Check(!TaskLogModelWire.TryReadRequestId(empty, out _), "EOF between requests must close the worker normally.");
+        for (var count = 1; count < sizeof(int); count++)
+        {
+            using var truncated = new MemoryStream(new byte[count]);
+            Reject<EndOfStreamException>(() => TaskLogModelWire.TryReadRequestId(truncated, out _), "Partial request ID");
+        }
+
+        using var complete = new MemoryStream([0x78, 0x56, 0x34, 0x12, 3, 0, 0, 0]);
+        Check(TaskLogModelWire.TryReadRequestId(complete, out var request) && request == 0x12345678,
+            "The request ID must retain its original wire encoding.");
+        using var reader = new BinaryReader(complete);
+        Check(reader.ReadInt32() == 3, "Reading the request ID must leave the next field intact.");
     }
 
     private static T ReadFixture<T>(string name) where T : class

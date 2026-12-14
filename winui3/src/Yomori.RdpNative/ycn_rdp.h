@@ -44,6 +44,11 @@ extern "C" {
 #define YCN_ERR_CONNECT_FAILED  (-6)   /* freerdp_connect 失败（细节看 last_error） */
 #define YCN_ERR_THREAD_FAILED   (-7)
 #define YCN_ERR_NOT_CONNECTED   (-8)   /* 会话未就绪，操作被拒 */
+#define YCN_ERR_AUDIO_VOLUME    (-9)   /* 已记录静音标志，音频设备拒绝音量更新 */
+#define YCN_ERR_INPUT_QUEUE_FULL (-10)
+#define YCN_ERR_INPUT_WAKE_UNAVAILABLE (-11)
+/* on_error only. Message is a fixed numeric tuple: operation phase code count. */
+#define YCN_DIAG_INPUT_SEND     (-30)
 
 /* ---- on_disconnected 的 reason ---- */
 #define YCN_DISCONNECT_LOCAL    1      /* 本端主动 ycn_rdp_disconnect */
@@ -180,8 +185,103 @@ YCN_API uint32_t ycn_rdp_decode_api_version(void);
 /* 位掩码见 YCN_DECODE_CAP_*；仅在上游 patch 和对应 AVC 解码能力都可用时报告。 */
 YCN_API uint32_t ycn_rdp_decode_capabilities(void);
 
+typedef struct ycn_rdp_decode_probe_diagnostics_v1
+{
+    uint32_t init_once_error;
+    uint32_t module_error;
+    uint32_t version_export_error;
+    uint32_t capabilities_export_error;
+    uint32_t policy_export_error;
+    uint32_t diagnostics_export_error;
+    uint32_t upstream_version;
+    uint32_t upstream_capabilities;
+} ycn_rdp_decode_probe_diagnostics_v1;
+
+YCN_API void ycn_rdp_get_decode_probe_diagnostics_v1(ycn_rdp_decode_probe_diagnostics_v1* diagnostics);
+
+/* Synchronous connect failure on the calling thread. Codes are specific to the failed stage. */
+typedef enum ycn_rdp_connect_stage
+{
+    YCN_CONNECT_STAGE_NONE = 0,
+    YCN_CONNECT_STAGE_ARGUMENTS,
+    YCN_CONNECT_STAGE_DECODE_POLICY,
+    YCN_CONNECT_STAGE_GRAPHICS_OPTIONS,
+    YCN_CONNECT_STAGE_SESSION_CAPACITY,
+    YCN_CONNECT_STAGE_SESSION_IDS,
+    YCN_CONNECT_STAGE_WINSOCK,
+    YCN_CONNECT_STAGE_OPENSSL_MODULE_PATH,
+    YCN_CONNECT_STAGE_OPENSSL_CRT_ENVIRONMENT,
+    YCN_CONNECT_STAGE_OPENSSL_WIN32_ENVIRONMENT,
+    YCN_CONNECT_STAGE_ADDIN_PROVIDER,
+    YCN_CONNECT_STAGE_INIT_ONCE,
+    YCN_CONNECT_STAGE_INSTANCE,
+    YCN_CONNECT_STAGE_CONTEXT,
+    YCN_CONNECT_STAGE_SETTINGS,
+    YCN_CONNECT_STAGE_STOP_EVENT,
+    YCN_CONNECT_STAGE_INPUT_EVENT,
+    YCN_CONNECT_STAGE_WORKER
+} ycn_rdp_connect_stage;
+
+typedef struct ycn_rdp_connect_diagnostics_v1
+{
+    uint32_t stage;
+    uint32_t code;
+    uint32_t close_stop_error;
+    uint32_t close_input_error;
+    uint32_t winsock_cleanup_error;
+} ycn_rdp_connect_diagnostics_v1;
+
+/* Read on the same thread immediately after a rejected connect. Does not consume the record. */
+YCN_API void ycn_rdp_get_connect_diagnostics_v1(ycn_rdp_connect_diagnostics_v1* diagnostics);
+
 /* 断开会话（语义 = mstsc「断开连接」：会话保留、进程存活）。幂等；未知 session 静默返回 */
 YCN_API void ycn_rdp_disconnect(int session);
+
+typedef struct ycn_rdp_disconnect_diagnostics_v1
+{
+    uint32_t duplicate_thread_error;
+    uint32_t duplicate_stop_error;
+    uint32_t signal_stop_error;
+    uint32_t wait_result;
+    uint32_t wait_error;
+    uint32_t close_thread_error;
+    uint32_t close_stop_error;
+} ycn_rdp_disconnect_diagnostics_v1;
+
+/* 与旧入口一样请求断开，同时把同步步骤中可观察到的 Win32 结果返回给调用方。 */
+YCN_API void ycn_rdp_disconnect_with_diagnostics_v1(int session, ycn_rdp_disconnect_diagnostics_v1* diagnostics);
+
+/* Stages 1–6 retain the meanings exposed by ycn_rdp_diag. */
+typedef enum ycn_rdp_teardown_stage
+{
+    YCN_TEARDOWN_CALLBACK = 1,
+    YCN_TEARDOWN_WAIT_REFERENCES,
+    YCN_TEARDOWN_PROTOCOL_DISCONNECT,
+    YCN_TEARDOWN_GDI,
+    YCN_TEARDOWN_INSTANCE,
+    YCN_TEARDOWN_COMPLETE,
+    YCN_TEARDOWN_CONTEXT,
+    YCN_TEARDOWN_CLOSE_HANDLES,
+    YCN_TEARDOWN_GPU
+} ycn_rdp_teardown_stage;
+
+#define YCN_TEARDOWN_ABORT_FAILED      0x1u
+#define YCN_TEARDOWN_DISCONNECT_FAILED 0x2u
+
+typedef struct ycn_rdp_teardown_diagnostics_v1
+{
+    uint32_t stage;
+    uint32_t elapsed_ms;
+    uint32_t flags;
+    uint32_t abort_error;
+    uint32_t disconnect_error;
+    uint32_t close_stop_error;
+    uint32_t close_input_error;
+    uint32_t close_thread_error;
+} ycn_rdp_teardown_diagnostics_v1;
+
+/* Returns 0 for an unknown or expired session, 1 for active teardown, 2 for a completed snapshot. */
+YCN_API int ycn_rdp_get_teardown_diagnostics_v1(int session, ycn_rdp_teardown_diagnostics_v1* diagnostics);
 
 /* 显存直传的 RDP 图形输出方式。三种状态均及时发送 FrameAck。 */
 #define YCN_RDP_OUTPUT_CLIP 0
@@ -195,6 +295,8 @@ YCN_API int ycn_rdp_suppress_output(int session, int mode);
  * 进程级 —— 影响本进程所有会话。托管侧只应在「整个窗口都不可见」时置 1，
  * 否则可见那路的画面会一起冻住。服务端仍会继续推帧，带宽不变。 */
 YCN_API void ycn_rdp_set_decode_paused(int paused);
+/* 0 means the environment and bridge state were updated; otherwise the value is a Win32 error. */
+YCN_API uint32_t ycn_rdp_set_decode_paused_v1(int paused);
 
 /* 按会话暂停解码：paused != 0 时该会话的 AVC444 帧整帧丢弃（不解码、不合成、
  * 不通知上层呈现），为 0 时恢复并在下一个到达帧上请求一次全帧刷新。
@@ -203,6 +305,7 @@ YCN_API void ycn_rdp_set_decode_paused(int paused);
  * 归零时切换。切走页面、摘掉画面各格都会走到这里，因此只影响这一路，
  * 其余可见通道照常。未知 session 静默返回。 */
 YCN_API void ycn_rdp_set_session_decode_paused(int session, int paused);
+YCN_API int ycn_rdp_set_session_decode_paused_v1(int session, int paused);
 
 /* 输入注入。flags = FreeRDP PTR_FLAGS_*（C# 侧定义同名常量） */
 YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t y);
@@ -231,6 +334,7 @@ YCN_API int ycn_rdp_send_keyboard_sync(int session, uint32_t flags);
  * 立即生效、不需要重连：内部对 rdpsnd 设备的 SetVolume 做**链式挂钩**，
  * 静音态下任何音量写入（含服务器下发的 volume PDU）都会被压成 0；取消静音则摘钩子并还原全量。
  * rdpsnd 通道尚未连上时静默成功 —— 连上后会自动装钩子（见 ycn_on_channel_connected）。 */
+/* 无音频设备时保留意图供通道就绪后应用。已就绪的设备拒绝更新时返回 YCN_ERR_AUDIO_VOLUME。 */
 YCN_API int ycn_rdp_set_muted(int session, int muted);
 
 /* 查询本机静音标志（1 = 静音；负值为错误码）。供自检与 C# 侧状态对齐。 */
@@ -335,6 +439,7 @@ YCN_API int ycn_rdp_dirty_copy_pending(int session, uint64_t token,
 YCN_API int ycn_rdp_dirty_ack(int session, uint64_t token, uint64_t seq);
 
 /* 取最近一次错误的可读描述（UTF-8）。session 未知时返回全局最后错误 */
+/* session=0 读取当前调用线程最近一次同步建连失败，其他会话按 ID 读取。 */
 YCN_API void ycn_rdp_last_error(int session, char* buf, size_t buflen);
 
 /* 诊断：GFX 图形管线状态。

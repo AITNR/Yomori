@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -31,6 +32,8 @@ public sealed class ExternalLogFileInfo
 
     public DateTime LastWriteTime { get; init; }
 
+    internal DateTime LastWriteTimeUtc { get; init; }
+
     /// <summary>给人看的体积文本，例如「312 KB」。</summary>
     public string SizeText => ExternalLogStore.FormatBytes(Bytes);
 }
@@ -45,6 +48,28 @@ public sealed class ExternalLogUsage
     public string TotalText => ExternalLogStore.FormatBytes(TotalBytes);
 
     public List<ExternalLogFileInfo> Files { get; init; } = new();
+
+    internal string Correlation { get; init; } = string.Empty;
+
+    internal int ScanFailures { get; init; }
+}
+
+internal sealed record ExternalLogCleanupResult(string Correlation, int Deleted, long FreedBytes,
+    int ScanFailures, int ArchiveFailures, int SidecarFailures)
+{
+    internal bool HasFailures => ScanFailures > 0 || ArchiveFailures > 0 || SidecarFailures > 0;
+
+    internal string Summary()
+    {
+        var removed = $"已删除 {Deleted} 份日志，清理文件大小 {ExternalLogStore.FormatBytes(FreedBytes)}";
+        if (!HasFailures) return Deleted == 0 && FreedBytes == 0 ? "没有需要清理的旧日志或分析文件。" : removed + "。";
+
+        var issues = new List<string>(3);
+        if (ScanFailures > 0) issues.Add($"扫描失败 {ScanFailures} 处");
+        if (ArchiveFailures > 0) issues.Add($"日志删除失败 {ArchiveFailures} 份");
+        if (SidecarFailures > 0) issues.Add($"分析文件扫描或删除失败 {SidecarFailures} 处");
+        return $"{removed}。{string.Join("，", issues)}。请检查权限或文件占用后重试。诊断编号 {Correlation}。";
+    }
 }
 
 /// <summary>一处外部日志落盘位置（主控端查看 / 清理时要覆盖的那些）。</summary>
@@ -58,6 +83,8 @@ public sealed class ExternalLogRoot
 
     /// <summary>是不是「目标账户会话里的代理」写的。</summary>
     public bool IsAgent { get; init; }
+
+    internal string DiagnosticName { get; init; } = "local";
 }
 
 /// <summary>
@@ -109,17 +136,7 @@ public static class ExternalLogStore
     /// </summary>
     public static IReadOnlyList<ExternalLogRoot> ViewRoots()
     {
-        var roots = new List<ExternalLogRoot>
-        {
-            new() { Path = RootDir, Label = "本机执行", IsAgent = false },
-        };
-
-        foreach (var dir in AgentRootDirs())
-        {
-            roots.Add(new ExternalLogRoot { Path = dir, Label = "目标账户", IsAgent = true });
-        }
-
-        return roots;
+        return CandidateRoots().Where(root => !root.IsAgent || Directory.Exists(root.Path)).ToList();
     }
 
     /// <summary>
@@ -135,10 +152,11 @@ public static class ExternalLogStore
     /// </summary>
     public static ExternalLogRoot PreferredRoot()
     {
-        var roots = ViewRoots();
+        var roots = CandidateRoots();
+        var correlation = Guid.NewGuid().ToString("N")[..12];
 
         var withFiles = roots
-            .Select(root => (Root: root, Count: EnumerateLogFiles(root.Path).Count()))
+            .Select(root => (Root: root, Count: ScanArchives(root, correlation).Files.Count))
             .Where(item => item.Count > 0)
             .OrderByDescending(item => item.Count)
             .ToList();
@@ -173,18 +191,20 @@ public static class ExternalLogStore
         yield return RdpSessionService.AgentProgramDirSpare;
     }
 
-    /// <summary>代理那几处日志根（只返回目录确实存在的）。</summary>
-    private static IEnumerable<string> AgentRootDirs()
+    private static ExternalLogRoot[] CandidateRoots() => new[]
     {
-        foreach (var slot in PayloadSlotDirs())
+        new ExternalLogRoot { Path = RootDir, Label = "本机执行" },
+        new ExternalLogRoot
         {
-            var dir = Path.Combine(slot, RootDirName);
-            if (Directory.Exists(dir))
-            {
-                yield return dir;
-            }
-        }
-    }
+            Path = Path.Combine(RdpSessionService.AgentProgramDir, RootDirName),
+            Label = "目标账户", IsAgent = true, DiagnosticName = "agent",
+        },
+        new ExternalLogRoot
+        {
+            Path = Path.Combine(RdpSessionService.AgentProgramDirSpare, RootDirName),
+            Label = "目标账户", IsAgent = true, DiagnosticName = "agent-spare",
+        },
+    };
 
     /// <summary>
     /// 枚举一个根目录下所有通道的日志文件（连通道目录名一起返回）。
@@ -192,40 +212,96 @@ public static class ExternalLogStore
     /// 全程 try/catch：<c>%ProgramData%\Yomori\agent</c> 是多个账户共用的，
     /// 别的账户建的通道目录当前账户可能读不进去 —— 那不该让整份统计变成"暂无"。
     /// </summary>
-    private static List<(FileInfo File, string Tag)> EnumerateLogFiles(string rootDir)
+    private static (List<ExternalLogFileInfo> Files, int Failures, HashSet<string> IncompleteChannels) ScanArchives(
+        ExternalLogRoot root, string correlation, string? filter = null, HashSet<string>? sidecarArchives = null)
     {
-        var files = new List<(FileInfo File, string Tag)>();
-
+        var files = new List<ExternalLogFileInfo>();
+        var failures = 0;
+        var incomplete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var operation = "external-log-store." + root.DiagnosticName;
         try
         {
-            var root = new DirectoryInfo(rootDir);
-            if (!root.Exists)
+            var rootAttributes = File.GetAttributes(root.Path);
+            if ((rootAttributes & FileAttributes.Directory) == 0)
             {
-                return files;
+                FailureLog.Write(operation + "-root-not-directory", correlation: correlation);
+                return (files, 1, incomplete);
+            }
+            if (sidecarArchives is not null && (rootAttributes & FileAttributes.ReparsePoint) != 0)
+            {
+                FailureLog.Write(operation + "-cleanup-skip-linked-root", correlation: correlation, level: FailureLog.Level.Warning);
+                return (files, 1, incomplete);
             }
 
-            // 先物化成列表：懒枚举的异常会在 foreach 里抛，那样连一层 catch 都套不住
-            foreach (var dir in root.EnumerateDirectories().ToList())
+            foreach (var dir in new DirectoryInfo(root.Path).EnumerateDirectories())
             {
+                if (filter is not null && !string.Equals(filter, dir.Name, StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
-                    foreach (var file in dir.EnumerateFiles("*.log"))
+                    if (sidecarArchives is not null && (dir.Attributes & FileAttributes.ReparsePoint) != 0)
                     {
-                        files.Add((file, dir.Name));
+                        failures++;
+                        FailureLog.Write(operation + "-cleanup-skip-linked-channel", correlation: correlation, level: FailureLog.Level.Warning);
+                        continue;
+                    }
+                    foreach (var file in dir.EnumerateFiles(sidecarArchives is null ? "*.log" : "*.log*"))
+                    {
+                        if (!file.Name.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (sidecarArchives is not null && TaskLogFindings.ArchiveNameForSidecar(file.Name) is { } name
+                                && IsManagedArchiveName(name, dir.Name))
+                                sidecarArchives.Add(Path.Combine(dir.FullName, name));
+                            continue;
+                        }
+                        try
+                        {
+                            var writeTime = file.LastWriteTimeUtc;
+                            files.Add(new ExternalLogFileInfo
+                            {
+                                FilePath = file.FullName,
+                                FileName = file.Name,
+                                ChannelTag = dir.Name,
+                                SourceLabel = root.Label,
+                                Bytes = file.Length,
+                                LastWriteTime = writeTime.ToLocalTime(),
+                                LastWriteTimeUtc = writeTime,
+                            });
+                        }
+                        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+                        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                        {
+                            failures++;
+                            incomplete.Add(dir.Name);
+                            FailureLog.Write(operation + "-read-archive-metadata", error, correlation);
+                        }
                     }
                 }
-                catch
+                catch (DirectoryNotFoundException) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
-                    // 单个通道目录读不进去，继续下一个
+                    failures++;
+                    incomplete.Add(dir.Name);
+                    FailureLog.Write(operation + "-enumerate-channel", error, correlation);
                 }
             }
         }
-        catch
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            // 整个根目录访问不了，当空处理
+            failures++;
+            FailureLog.Write(operation + "-enumerate-root", error, correlation);
         }
 
-        return files;
+        return (files, failures, incomplete);
+    }
+
+    private static bool IsManagedArchiveName(string name, string channel)
+    {
+        var prefix = channel + "-";
+        return name.Length == prefix.Length + 14 && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+            && DateOnly.TryParseExact(name.AsSpan(prefix.Length, 10), "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out _);
     }
 
     /// <summary>某通道的目录：<c>&lt;RootDir&gt;\&lt;通道标识&gt;</c>。</summary>
@@ -256,36 +332,32 @@ public static class ExternalLogStore
     /// 跟 <c>FileLogger.PruneOldSessions</c> 同样的三条纪律：只认命名、按写入时间排序、全程 try/catch。
     /// 乱删别的日志文件比不清理严重得多。
     /// </summary>
-    public static ExternalLogUsage GetUsage()
+    public static ExternalLogUsage GetUsage() => GetUsage(Guid.NewGuid().ToString("N")[..12]);
+
+    internal static ExternalLogUsage GetUsage(string correlation)
     {
         var result = new List<ExternalLogFileInfo>();
+        var failures = 0;
 
         // ⚠️ 必须遍历 ViewRoots，不能只看本进程的 RootDir ——
         //    目标账户会话里跑出来的日志躺在 %ProgramData%\Yomori\agent\external_logs，
         //    之前只看本进程根目录，界面永远显示"暂无文件"。
-        foreach (var root in ViewRoots())
+        foreach (var root in CandidateRoots())
         {
-            foreach (var (file, tag) in EnumerateLogFiles(root.Path))
-            {
-                result.Add(new ExternalLogFileInfo
-                {
-                    FilePath = file.FullName,
-                    FileName = file.Name,
-                    ChannelTag = tag,
-                    SourceLabel = root.Label,
-                    Bytes = file.Length,
-                    LastWriteTime = file.LastWriteTime,
-                });
-            }
+            var scan = ScanArchives(root, correlation);
+            result.AddRange(scan.Files);
+            failures += scan.Failures;
         }
 
-        result = result.OrderByDescending(f => f.LastWriteTime).ToList();
+        result = result.OrderByDescending(f => f.LastWriteTimeUtc).ToList();
 
         return new ExternalLogUsage
         {
             FileCount = result.Count,
             TotalBytes = result.Sum(f => f.Bytes),
             Files = result,
+            Correlation = correlation,
+            ScanFailures = failures,
         };
     }
 
@@ -295,82 +367,76 @@ public static class ExternalLogStore
     /// <para>**按通道各自计数**：保留 30 份 = 每条通道各留最近 30 天，
     /// 不是全部通道加起来 30 份 —— 否则通道一多，老通道的记录会先被挤掉。</para>
     ///
-    /// <para>返回（删掉的文件数，释放的字节数）。失败不抛异常。</para>
+    /// <para>返回已删除文件的大小和未完成步骤的计数。</para>
     /// </summary>
     public static (int Deleted, long FreedBytes) Prune(int keepFiles)
     {
-        var keep = Math.Max(1, keepFiles);
-        var deleted = 0;
-        var freed = 0L;
-
-        // 两处落盘都要清。只清本机那份的话，目标账户里代理写的那份会一直涨
-        // （脚本一天几千行），而且用户在界面上根本看不见它有多大 —— 报"占用 0"却占着几个 G。
-        foreach (var root in ViewRoots())
-        {
-            foreach (var group in EnumerateLogFiles(root.Path).GroupBy(item => item.Tag))
-            {
-                var sessions = group.Select(item => item.File).ToList();
-                if (sessions.Count <= keep)
-                {
-                    continue;
-                }
-
-                // 按最后写入时间排序，而不是按文件名：字典序与真实新旧不总是一致
-                foreach (var file in sessions
-                             .OrderByDescending(f => f.LastWriteTimeUtc)
-                             .Skip(keep))
-                {
-                    try
-                    {
-                        var size = file.Length;
-                        freed += TaskLogFindings.DeleteArchive(file.FullName);
-                        deleted++;
-                        freed += size;
-                    }
-                    catch
-                    {
-                        // 单个文件删不掉（被同步 / 占用）不影响其余清理
-                    }
-                }
-            }
-        }
-
-        return (deleted, freed);
+        var result = Prune(keepFiles, Guid.NewGuid().ToString("N")[..12]);
+        return (result.Deleted, result.FreedBytes);
     }
 
-    /// <summary>清空某个通道（或全部通道）的外部日志。返回（删掉文件数，释放字节数）。</summary>
-    /// <param name="channelTag">传 null / 空 = 清空全部通道。</param>
+    internal static ExternalLogCleanupResult Prune(int keepFiles, string correlation) =>
+        CleanArchives(CandidateRoots(), Math.Max(1, keepFiles), filter: null, correlation);
+
+    /// <summary>清空某个通道（或全部通道）的外部日志。返回删掉的日志数和清理的文件大小。</summary>
     public static (int Deleted, long FreedBytes) Clear(string? channelTag)
+    {
+        var filter = string.IsNullOrWhiteSpace(channelTag) ? null : SanitizeTag(channelTag);
+        var result = CleanArchives(CandidateRoots(), 0, filter, Guid.NewGuid().ToString("N")[..12]);
+        return (result.Deleted, result.FreedBytes);
+    }
+
+    internal static ExternalLogCleanupResult CleanArchives(IReadOnlyList<ExternalLogRoot> roots, int keep, string? filter, string correlation)
     {
         var deleted = 0;
         var freed = 0L;
-        var filter = string.IsNullOrWhiteSpace(channelTag) ? null : SanitizeTag(channelTag);
+        var scanFailures = 0;
+        var archiveFailures = 0;
+        var sidecarFailures = 0;
 
-        // 同样要覆盖两处落盘，否则"清空"之后代理那份还在，用户会以为按钮没生效
-        foreach (var root in ViewRoots())
+        // 两处落盘都要清。只清本机那份的话，目标账户里代理写的那份会一直涨
+        // （脚本一天几千行），而且用户在界面上根本看不见它有多大 —— 报"占用 0"却占着几个 G。
+        foreach (var root in roots)
         {
-            foreach (var (file, tag) in EnumerateLogFiles(root.Path))
+            var sidecarArchives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var scanned = ScanArchives(root, correlation, filter, sidecarArchives);
+            scanFailures += scanned.Failures;
+            sidecarArchives.ExceptWith(scanned.Files.Select(file => file.FilePath));
+            foreach (var path in sidecarArchives)
             {
-                if (filter is not null && !string.Equals(tag, filter, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                var result = TaskLogFindings.DeleteOrphanedSidecars(path, correlation);
+                freed += result.FreedBytes;
+                sidecarFailures += result.Failures;
+            }
+            foreach (var group in scanned.Files.GroupBy(item => item.ChannelTag))
+            {
+                if (keep > 0 && scanned.IncompleteChannels.Contains(group.Key)) continue;
 
-                try
+                foreach (var file in group.OrderByDescending(f => f.LastWriteTimeUtc).Skip(keep))
                 {
-                    var size = file.Length;
-                    freed += TaskLogFindings.DeleteArchive(file.FullName);
-                    deleted++;
-                    freed += size;
-                }
-                catch
-                {
-                    // 忽略
+                    try
+                    {
+                        var result = TaskLogFindings.DeleteArchive(file.FilePath, correlation);
+                        if (result.Deleted) deleted++;
+                        freed += result.FreedBytes;
+                        sidecarFailures += result.SidecarFailures;
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        archiveFailures++;
+                        FailureLog.Write("external-log-store." + root.DiagnosticName + "-delete-archive", error, correlation);
+                    }
                 }
             }
         }
 
-        return (deleted, freed);
+        var cleanup = new ExternalLogCleanupResult(correlation, deleted, freed, scanFailures, archiveFailures, sidecarFailures);
+        if (cleanup.HasFailures)
+        {
+            FailureLog.Write("external-log-store.cleanup-incomplete", correlation: correlation,
+                observations: scanFailures + archiveFailures + sidecarFailures, level: FailureLog.Level.Warning);
+        }
+        return cleanup;
     }
 
     /// <summary>

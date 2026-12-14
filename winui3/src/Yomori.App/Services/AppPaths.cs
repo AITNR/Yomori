@@ -81,6 +81,7 @@ public static class AppPaths
 
     public static void WriteStartupError(Exception? exc)
     {
+        FailureLog.Write("app.reported-error", exc);
         try
         {
             var path = Path.Combine(BaseDir, "startup_error.log");
@@ -94,9 +95,6 @@ public static class AppPaths
 
             File.AppendAllText(path, builder.ToString(), Encoding.UTF8);
         }
-        catch
-        {
-            // 忽略：写入失败不应引发二次崩溃
-        }
+        catch (Exception error) { FailureLog.Write("app.startup-error-write", error); }
     }
 }

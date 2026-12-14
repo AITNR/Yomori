@@ -231,6 +231,7 @@ def _is_system(name: str) -> bool:
 def _walk(root: Path, dlls: dict[str, Path], allow_vc_runtime: bool):
     loaded: set[str] = set()
     missing: set[str] = set()
+    missing_from: dict[str, set[str]] = {}
     external: set[str] = set()
     vc_runtime: set[str] = set()
     stack = [root.name.lower()]
@@ -263,8 +264,9 @@ def _walk(root: Path, dlls: dict[str, Path], allow_vc_runtime: bool):
                 vc_runtime.add(module)
             else:
                 missing.add(module)
+                missing_from.setdefault(module, set()).add(name)
 
-    return loaded, missing, external, vc_runtime
+    return loaded, missing, external, vc_runtime, missing_from
 
 
 def _imported_functions(path: Path) -> set[str]:
@@ -300,6 +302,36 @@ def _patch_hashes(patch_dir: Path | None) -> list[dict[str, str]]:
     return result
 
 
+def _read_json_object(path: Path, label: str, problems: list[str]) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        problems.append(f"{label}读取失败：{path}（{type(exc).__name__}: {exc}）")
+        return None
+    if not isinstance(value, dict):
+        problems.append(f"{label}顶层应为 JSON 对象：{path}，实际为 {type(value).__name__}")
+        return None
+    return value
+
+
+def _json_object_field(value, label: str, problems: list[str]) -> dict:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    problems.append(f"{label} 应为对象，实际为 {type(value).__name__}")
+    return {}
+
+
+def _string_list_field(value, label: str, problems: list[str]) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    problems.append(f"{label} 应为字符串数组")
+    return []
+
+
 def _validate_capabilities(
     directory: Path,
     capabilities_path: Path | None,
@@ -309,64 +341,62 @@ def _validate_capabilities(
 ) -> dict | None:
     if capabilities_path is None:
         return None
-    if not capabilities_path.is_file():
-        problems.append("能力信息文件不存在：%s" % capabilities_path)
-        return None
-    try:
-        cap = json.loads(capabilities_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        problems.append("能力信息读不出来：%s（%s）" % (capabilities_path, exc))
+    cap = _read_json_object(capabilities_path, "能力信息", problems)
+    if cap is None:
         return None
 
     if lock_path is not None:
-        if not lock_path.is_file():
-            problems.append("native-deps.lock.json 不存在：%s" % lock_path)
-        else:
-            try:
-                lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError) as exc:
-                problems.append("native-deps.lock.json 读不出来：%s（%s）" % (lock_path, exc))
-                lock = None
-            if lock is not None:
-                checks = [
-                    ("vcpkg_commit", cap.get("vcpkg_commit"), lock.get("vcpkg_commit")),
-                    ("triplet", cap.get("triplet"), lock.get("triplet")),
-                    ("freerdp_version", cap.get("freerdp_version"), (lock.get("freerdp") or {}).get("version")),
-                    ("ffmpeg_version", cap.get("ffmpeg_version"), (lock.get("ffmpeg") or {}).get("version")),
-                    ("ycn_h264_decode_api_version", cap.get("ycn_h264_decode_api_version"), lock.get("ycn_h264_decode_api_version")),
-                    ("ycn_h264_decode_capabilities_mask", cap.get("ycn_h264_decode_capabilities_mask"), lock.get("ycn_h264_decode_capabilities_mask")),
-                ]
-                for label, actual, expected in checks:
-                    if actual != expected:
-                        problems.append("能力信息 %s=%r，与 lock=%r 不一致" % (label, actual, expected))
-                for label, actual, expected in (
-                    ("freerdp_features", cap.get("freerdp_features"), (lock.get("freerdp") or {}).get("features")),
-                    ("ffmpeg_components", cap.get("ffmpeg_components"), (lock.get("ffmpeg") or {}).get("components")),
-                ):
-                    if sorted(actual or []) != sorted(expected or []):
-                        problems.append("能力信息 %s=%r，与 lock=%r 不一致" % (label, actual, expected))
-                expected_options = lock.get("freerdp_options") or {}
-                actual_options = cap.get("build_options") or {}
-                for key, expected in expected_options.items():
-                    if actual_options.get(key) is not expected:
-                        problems.append("能力信息 build_options.%s=%r，lock 要求 %r" % (
-                            key, actual_options.get(key), expected))
+        lock = _read_json_object(lock_path, "依赖锁", problems)
+        if lock is not None:
+            freerdp = _json_object_field(lock.get("freerdp"), "依赖锁 freerdp", problems)
+            ffmpeg = _json_object_field(lock.get("ffmpeg"), "依赖锁 ffmpeg", problems)
+            checks = [
+                ("vcpkg_commit", cap.get("vcpkg_commit"), lock.get("vcpkg_commit")),
+                ("triplet", cap.get("triplet"), lock.get("triplet")),
+                ("freerdp_version", cap.get("freerdp_version"), freerdp.get("version")),
+                ("ffmpeg_version", cap.get("ffmpeg_version"), ffmpeg.get("version")),
+                ("ycn_h264_decode_api_version", cap.get("ycn_h264_decode_api_version"), lock.get("ycn_h264_decode_api_version")),
+                ("ycn_h264_decode_capabilities_mask", cap.get("ycn_h264_decode_capabilities_mask"), lock.get("ycn_h264_decode_capabilities_mask")),
+            ]
+            for label, actual, expected in checks:
+                if actual != expected:
+                    problems.append("能力信息 %s=%r，与 lock=%r 不一致" % (label, actual, expected))
+            for label, observed_value, locked_value in (
+                ("freerdp_features", cap.get("freerdp_features"), freerdp.get("features")),
+                ("ffmpeg_components", cap.get("ffmpeg_components"), ffmpeg.get("components")),
+            ):
+                actual = _string_list_field(observed_value, f"能力信息 {label}", problems)
+                expected = _string_list_field(locked_value, f"依赖锁 {label}", problems)
+                if sorted(actual) != sorted(expected):
+                    problems.append("能力信息 %s=%r，与 lock=%r 不一致" % (label, actual, expected))
+            expected_options = _json_object_field(lock.get("freerdp_options"), "依赖锁 freerdp_options", problems)
+            actual_options = _json_object_field(cap.get("build_options"), "能力信息 build_options", problems)
+            for key, expected in expected_options.items():
+                if actual_options.get(key) is not expected:
+                    problems.append("能力信息 build_options.%s=%r，lock 要求 %r" % (
+                        key, actual_options.get(key), expected))
 
     dlls = {p.name.lower(): p for p in directory.glob("*.dll") if p.is_file()}
-    for name in cap.get("ffmpeg_dlls") or []:
+    for name in _string_list_field(cap.get("ffmpeg_dlls"), "能力信息 ffmpeg_dlls", problems):
         if name.lower() not in dlls:
             problems.append("能力信息列出了 FFmpeg DLL %s，但包内不存在" % name)
 
     expected_patches = cap.get("patches")
     if expected_patches is None:
         problems.append("能力信息缺少 patches 字段（无法证明 DLL 与 native-deps/patches 一致）")
+    elif not isinstance(expected_patches, list) or not all(isinstance(item, dict) for item in expected_patches):
+        problems.append("能力信息 patches 应为对象数组")
     else:
-        actual = _patch_hashes(patch_dir)
+        try:
+            actual = _patch_hashes(patch_dir)
+        except OSError as exc:
+            problems.append(f"原生补丁校验失败：{patch_dir}（{type(exc).__name__}: {exc}）")
+            actual = None
         normalized = [
             {"name": str(p.get("name", "")), "sha256": str(p.get("sha256", "")).lower()}
             for p in expected_patches
         ]
-        if normalized != actual:
+        if actual is not None and normalized != actual:
             problems.append(
                 "能力信息 patches 与当前 native-deps/patches 不一致：cap=%r actual=%r"
                 % (normalized, actual)
@@ -378,27 +408,57 @@ def _validate_capabilities(
     return cap
 
 
-def _clean_load(directory: Path, required_modules: list[str], problems: list[str]) -> dict | None:
+_CLEAN_LOAD_PHASES = {"setup", "bridge-load", "bridge-version", "module-paths", "freerdp-api", "openssl-legacy", "complete"}
+
+
+def _clean_load_phase(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    prefix = "CLEAN_LOAD_PHASE="
+    for line in reversed((output or "").splitlines()):
+        if line.startswith(prefix) and line[len(prefix):] in _CLEAN_LOAD_PHASES:
+            return line[len(prefix):]
+    return "unreported"
+
+
+def _clean_load_detail(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    text = (output or "").strip()
+    if len(text) > 4096:
+        text = "[truncated] " + text[-4096:]
+    return repr(text)
+
+
+def _clean_load(directory: Path, required_modules: list[str], problems: list[str], attempt: dict) -> dict | None:
     if os.name != "nt":
+        attempt["status"] = "unsupported"
         problems.append("--clean-load 只支持 Windows")
         return None
 
     child = r"""
 import ctypes, json, os, sys
+def phase(name):
+    print("CLEAN_LOAD_PHASE=" + name, flush=True)
+
+phase("setup")
 app = os.path.abspath(sys.argv[1])
 required = sys.argv[2:]
 os.environ["PATH"] = os.path.join(os.environ["SystemRoot"], "System32")
 os.environ["OPENSSL_MODULES"] = app
 _keep = os.add_dll_directory(app)
+phase("bridge-load")
 try:
     dll = ctypes.WinDLL(os.path.join(app, "ycn_rdp.dll"))
 except OSError as exc:
     print("LOAD_ERROR=" + repr(exc))
     sys.exit(3)
+phase("bridge-version")
 version = dll.ycn_rdp_version
 version.restype = ctypes.c_char_p
 raw = version()
 version_text = raw.decode("utf-8", "replace") if raw else ""
+phase("module-paths")
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.GetModuleHandleW.restype = ctypes.c_void_p
 k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
@@ -422,6 +482,7 @@ if bad:
     print("CLEAN_LOAD_ERRORS=" + json.dumps(bad))
     sys.exit(2)
 
+phase("freerdp-api")
 # The overlay patch exports a versioned H264 decode API from freerdp3.dll.
 # Calling it proves the patch is really compiled into the loaded binary, not
 # merely declared in capabilities.json.
@@ -457,6 +518,7 @@ if "ycn_h264_decode_capabilities" in info["exports"]:
     fd.ycn_h264_decode_capabilities.restype = ctypes.c_uint32
     info["decode_capabilities"] = int(fd.ycn_h264_decode_capabilities())
 # OpenSSL providers are loaded dynamically and absent from PE imports.
+phase("openssl-legacy")
 crypto = ctypes.CDLL(os.path.join(app, "libcrypto-3-x64.dll"))
 crypto.OSSL_PROVIDER_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 crypto.OSSL_PROVIDER_load.restype = ctypes.c_void_p
@@ -477,30 +539,67 @@ crypto.EVP_CIPHER_free(rc4)
 
 print("YCN_RDP_VERSION=" + version_text)
 print("YCN_H264_API=" + json.dumps(info, sort_keys=True))
+phase("complete")
 """
 
     env = os.environ.copy()
     env["PATH"] = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    cmd = [sys.executable, "-I", "-S", "-c", child, str(directory)] + required_modules
-    proc = subprocess.run(cmd, cwd=str(directory), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    # The child is launched in isolated Python mode. -u and explicit flushes preserve phase evidence if it dies.
+    cmd = [sys.executable, "-I", "-S", "-u", "-c", child, str(directory)] + required_modules
+    timeout_seconds = 30
+    attempt["timeout_seconds"] = timeout_seconds
+    try:
+        proc = subprocess.run(cmd, cwd=str(directory), env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        phase = _clean_load_phase(exc.stdout)
+        attempt.update(status="timeout", phase=phase)
+        problems.append(f"干净加载超时（{timeout_seconds} 秒，阶段 {phase}）；"
+                        f"stdout={_clean_load_detail(exc.stdout)} stderr={_clean_load_detail(exc.stderr)}")
+        return None
+    except OSError as exc:
+        attempt.update(status="start_failed", phase="spawn", errno=exc.errno, winerror=getattr(exc, "winerror", None))
+        problems.append(f"启动干净加载进程失败：{directory}（{type(exc).__name__}: {exc}）")
+        return None
+    phase = _clean_load_phase(proc.stdout)
+    attempt.update(phase=phase, exit_code=proc.returncode)
     if proc.returncode != 0:
-        detail = (proc.stdout or "") + (proc.stderr or "")
-        problems.append("干净加载失败（exit %d）：%s" % (proc.returncode, detail.strip()))
+        attempt["status"] = "failed"
+        problems.append(f"干净加载失败（阶段 {phase}，exit {proc.returncode}，0x{proc.returncode & 0xffffffff:08X}）；"
+                        f"stdout={_clean_load_detail(proc.stdout)} stderr={_clean_load_detail(proc.stderr)}")
         return None
     info = {"version": None, "exports": [], "decode_api_version": None, "decode_capabilities": None}
+    reported_api = False
     for line in proc.stdout.splitlines():
         if line.startswith("YCN_RDP_VERSION="):
             info["version"] = line.split("=", 1)[1]
         elif line.startswith("YCN_H264_API="):
             try:
-                info.update(json.loads(line.split("=", 1)[1]))
+                payload = json.loads(line.split("=", 1)[1])
+                if not isinstance(payload, dict):
+                    raise ValueError("H264 API 报告应为对象")
+                exports = payload.get("exports")
+                avc444_exports = payload.get("avc444_exports", [])
+                if not all(isinstance(names, list) and all(isinstance(name, str) for name in names)
+                           for names in (exports, avc444_exports)):
+                    raise ValueError("H264 API 报告的导出应为字符串数组")
+                numeric = {key: payload.get(key) for key in ("decode_api_version", "decode_capabilities")}
+                numeric["bridge_decode_capabilities"] = payload.get("bridge_decode_capabilities", 0)
+                if any(value is not None and not isinstance(value, int) for value in numeric.values()):
+                    raise ValueError("H264 API 报告的版本与能力位应为整数")
+                if numeric["bridge_decode_capabilities"] is None:
+                    raise ValueError("H264 API 报告的桥接能力位不能为空")
+                info.update(exports=exports, avc444_exports=avc444_exports, **numeric)
+                reported_api = True
             except ValueError as exc:
                 problems.append("干净加载返回的 H264 API 信息读不出来：%s" % exc)
-    if info["version"] is None:
-        problems.append("干净加载没有返回 ycn_rdp_version")
+    if not info["version"] or not reported_api or phase != "complete":
+        attempt["status"] = "incomplete_output"
+        problems.append(f"干净加载返回的信息不完整（阶段 {phase}，版本={bool(info['version'])}，API 报告={reported_api}）")
         return None
+    attempt["status"] = "ok"
     return info
 
 
@@ -549,12 +648,15 @@ def verify(
     required_root = directory / "ycn_rdp.dll"
     loaded: set[str] = set()
     missing: set[str] = set()
+    missing_from: dict[str, set[str]] = {}
     external: set[str] = set()
     vc_runtime: set[str] = set()
     if required_root.is_file():
-        loaded, missing, external, vc_runtime = _walk(required_root, dlls, allow_vc_runtime)
+        loaded, missing, external, vc_runtime, missing_from = _walk(required_root, dlls, allow_vc_runtime)
         for item in sorted(missing):
-            problems.append("PE 传递依赖缺失：%s" % item)
+            importers = ", ".join(sorted(missing_from.get(item, ())))
+            context = f"（导入方：{importers}）" if importers else ""
+            problems.append(f"PE 传递依赖缺失：{item}{context}")
     else:
         problems.append("缺少入口 DLL ycn_rdp.dll")
 
@@ -568,6 +670,7 @@ def verify(
     report["external_system"] = sorted(external)
     report["vc_runtime_external"] = sorted(vc_runtime)
     report["missing"] = sorted(missing)
+    report["missing_from"] = {name: sorted(importers) for name, importers in sorted(missing_from.items())}
 
     freerdp3 = directory / "freerdp3.dll"
     hw_imports: list[str] = []
@@ -613,7 +716,9 @@ def verify(
         required_modules = ["ycn_rdp.dll", "freerdp3.dll", "winpr3.dll"]
         for component in FFMPEG_COMPONENTS:
             required_modules.extend(ffmpeg.get(component) or [])
-        load_info = _clean_load(directory, required_modules, problems)
+        attempt: dict = {}
+        report["clean_load_attempt"] = attempt
+        load_info = _clean_load(directory, required_modules, problems, attempt)
         if load_info is not None:
             report["clean_load"] = load_info
             if expect_ycn_h264_api:
@@ -681,11 +786,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json_out:
-        Path(args.json_out).write_text(
-            json.dumps({"ok": not problems, "problems": problems, "report": report},
-                       ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            Path(args.json_out).write_text(
+                json.dumps({"ok": not problems, "problems": problems, "report": report},
+                           ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            problems.append(f"验证报告写入失败：{args.json_out}（{type(exc).__name__}: {exc}）")
 
     if problems:
         print("原生层验证未通过：", file=sys.stderr)

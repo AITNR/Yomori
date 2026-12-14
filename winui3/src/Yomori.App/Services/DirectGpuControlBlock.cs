@@ -2,6 +2,7 @@
 // 64 字节跨会话显存直传控制块（Direct GPU 专用，零像素槽，仅占 64 字节 / 1 内存页）。
 // 内存布局与 winui3/agent-rs/src/gpu_direct_capture.rs::DirectGpuControlHeader 逐字节一致。
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
@@ -95,18 +96,20 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
     private IntPtr _handle;
     private byte* _basePtr;
     private bool _disposed;
+    private readonly string? _correlation;
 
     public string MappingName { get; }
     public uint Width { get; }
     public uint Height { get; }
 
-    private DirectGpuControlBlock(string mappingName, IntPtr handle, byte* basePtr, uint width, uint height)
+    private DirectGpuControlBlock(string mappingName, IntPtr handle, byte* basePtr, uint width, uint height, string? correlation)
     {
         MappingName = mappingName;
         _handle = handle;
         _basePtr = basePtr;
         Width = width;
         Height = height;
+        _correlation = correlation;
     }
 
     internal static string SanitizeName(string channelSlug)
@@ -135,7 +138,7 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
         return $"{prefix}YomoriGpu_{safe}_{width}x{height}";
     }
 
-    public static string? TryResolveUserSid(string? username)
+    public static string? TryResolveUserSid(string? username, string? correlation = null)
     {
         var u = (username ?? string.Empty).Trim();
         if (u.Length == 0) return null;
@@ -145,8 +148,9 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
             var sid = (SecurityIdentifier)account.Translate(typeof(SecurityIdentifier));
             return sid.Value;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("direct-gpu.resolve-user-sid", error, correlation);
             return null;
         }
     }
@@ -181,15 +185,14 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
         return true;
     }
 
-    internal static void FreeSecurityDescriptor(IntPtr securityDescriptor)
+    internal static void FreeSecurityDescriptor(IntPtr securityDescriptor, string? correlation = null)
     {
-        if (securityDescriptor != IntPtr.Zero)
-        {
-            LocalFree(securityDescriptor);
-        }
+        if (securityDescriptor != IntPtr.Zero && LocalFree(securityDescriptor) != IntPtr.Zero)
+            FailureLog.Write("direct-gpu.free-security-descriptor", correlation: correlation, code: Marshal.GetLastPInvokeError());
     }
 
-    public static DirectGpuControlBlock Create(string mappingName, uint width, uint height, string? targetUserSid)
+    public static DirectGpuControlBlock Create(string mappingName, uint width, uint height, string? targetUserSid,
+        string? correlation = null)
     {
         IntPtr sd = IntPtr.Zero;
         IntPtr saPtr = IntPtr.Zero;
@@ -198,7 +201,8 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
         {
             if (!TryCreateSecurityDescriptorForSid(targetUserSid, out sd, out var sdErr))
             {
-                throw new InvalidOperationException($"构建跨会话显存控制块 ACL 失败：{sdErr}");
+                FailureLog.Write("direct-gpu.control-create-acl", correlation: correlation, code: sdErr);
+                throw new Win32Exception(sdErr, "构建跨会话显存控制块 ACL 失败");
             }
             sa = new SecurityAttributes
             {
@@ -224,16 +228,19 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
 
             if (handle == IntPtr.Zero)
             {
-                throw new InvalidOperationException(
-                    $"CreateFileMappingW({mappingName}) 失败：err={Marshal.GetLastWin32Error()}");
+                var error = new Win32Exception(Marshal.GetLastPInvokeError(), "创建显存控制块映射失败");
+                FailureLog.Write("direct-gpu.control-create-mapping", error, correlation);
+                throw error;
             }
 
             var view = MapViewOfFile(handle, FileMapReadWrite, 0, 0, HeaderBytes);
             if (view == IntPtr.Zero)
             {
-                var err = Marshal.GetLastWin32Error();
-                CloseHandle(handle);
-                throw new InvalidOperationException($"MapViewOfFile({mappingName}) 失败：err={err}");
+                var error = new Win32Exception(Marshal.GetLastPInvokeError(), "映射显存控制块失败");
+                if (!CloseHandle(handle))
+                    FailureLog.Write("direct-gpu.control-close-on-map-failure", correlation: correlation, code: Marshal.GetLastPInvokeError());
+                FailureLog.Write("direct-gpu.control-map-view", error, correlation);
+                throw error;
             }
 
             var basePtr = (byte*)view;
@@ -247,12 +254,12 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
             hdr->SlotCount = 0;
             hdr->SlotBytes = 0;
 
-            return new DirectGpuControlBlock(mappingName, handle, basePtr, width, height);
+            return new DirectGpuControlBlock(mappingName, handle, basePtr, width, height, correlation);
         }
         finally
         {
             if (saPtr != IntPtr.Zero) Marshal.FreeHGlobal(saPtr);
-            if (sd != IntPtr.Zero) FreeSecurityDescriptor(sd);
+            if (sd != IntPtr.Zero) FreeSecurityDescriptor(sd, correlation);
         }
     }
 
@@ -290,12 +297,14 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
         _disposed = true;
         if (_basePtr != null)
         {
-            UnmapViewOfFile((IntPtr)_basePtr);
+            if (!UnmapViewOfFile((IntPtr)_basePtr))
+                FailureLog.Write("direct-gpu.control-unmap-view", correlation: _correlation, code: Marshal.GetLastPInvokeError());
             _basePtr = null;
         }
         if (_handle != IntPtr.Zero)
         {
-            CloseHandle(_handle);
+            if (!CloseHandle(_handle))
+                FailureLog.Write("direct-gpu.control-close-mapping", correlation: _correlation, code: Marshal.GetLastPInvokeError());
             _handle = IntPtr.Zero;
         }
     }

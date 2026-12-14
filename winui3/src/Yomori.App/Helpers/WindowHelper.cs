@@ -2,6 +2,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
+using Yomori.Services;
 
 namespace Yomori.Helpers;
 
@@ -26,10 +27,14 @@ public static class WindowHelper
 
         try
         {
-            return WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            if (hwnd == IntPtr.Zero)
+                FailureLog.Write("window-helper.empty-hwnd", level: FailureLog.Level.Warning);
+            return hwnd;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("window-helper.get-hwnd", error);
             return IntPtr.Zero;
         }
     }
@@ -47,9 +52,9 @@ public static class WindowHelper
         {
             ((IInitializeWithWindow)(object)target).Initialize(hwnd);
         }
-        catch
+        catch (Exception error)
         {
-            // 目标对象不需要句柄时会抛异常，忽略即可
+            FailureLog.Write("window-helper.initialize-with-hwnd", error, level: FailureLog.Level.Warning);
         }
     }
 }

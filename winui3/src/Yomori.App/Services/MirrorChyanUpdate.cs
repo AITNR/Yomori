@@ -85,10 +85,11 @@ internal static class MirrorChyanUpdate
     }
 
     public static async Task<(Release? Release, string? Error)> QueryAsync(
-        UpdateNetworkSettings network, string channel, string? cdk, CancellationToken cancellationToken = default)
+        UpdateNetworkSettings network, string channel, string? cdk, CancellationToken cancellationToken = default,
+        string? correlation = null)
     {
         channel = UpdateChannels.Normalize(channel);
-        var (data, error, _) = await QueryResourceAsync("Yomori", network, channel, cdk, WindowsX64, cancellationToken)
+        var (data, error, _) = await QueryResourceAsync("Yomori", network, channel, cdk, WindowsX64, cancellationToken, correlation)
             .ConfigureAwait(false);
         if (data is not { } release) return (null, error);
 
@@ -96,13 +97,16 @@ internal static class MirrorChyanUpdate
         if (channel == UpdateChannels.Beta && version is not null && IsStableVersion(version))
             return (null, null);
         if (version is null || ReleaseTag(version, channel) is not { } tag)
+        {
+            FailureLog.Write("update.mirror-version-invalid", correlation: correlation, level: FailureLog.Level.Warning);
             return (null, $"Mirror 酱返回了无法识别的{UpdateChannels.Label(channel)}版本号。");
+        }
         if (string.IsNullOrEmpty(cdk))
             return (new Release(version, tag, ReadString(release, "release_note") ?? "", null, null), null);
 
-        return ReadFullPackage(release) is { } package
-            ? (new Release(version, tag, "", package.Url, package.Sha256), null)
-            : (null, "Mirror 酱未返回可校验的完整安装包。");
+        if (ReadFullPackage(release) is { } package) return (new Release(version, tag, "", package.Url, package.Sha256), null);
+        FailureLog.Write("update.mirror-installer-metadata-invalid", correlation: correlation, level: FailureLog.Level.Warning);
+        return (null, "Mirror 酱未返回可校验的完整安装包。");
     }
 
     public static string ScriptPage(string resourceId) =>
@@ -110,26 +114,31 @@ internal static class MirrorChyanUpdate
 
     public static async Task<(ScriptRelease? Release, string? Error)> QueryScriptAsync(
         string resourceId, UpdateNetworkSettings network, string? cdk, CancellationToken cancellationToken,
-        string? platform = null)
+        string? platform = null, string? correlation = null)
     {
         var selectedPlatform = platform ?? WindowsX64;
         var (data, error, code) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk,
-            selectedPlatform, cancellationToken).ConfigureAwait(false);
+            selectedPlatform, cancellationToken, correlation).ConfigureAwait(false);
         // 有些项目把完整 Windows 包注册为不区分平台的资源。
         if (platform is null && code == 8001)
         {
             selectedPlatform = "";
-            (data, error, _) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk, "", cancellationToken)
+            FailureLog.Write("script-package.mirror-platform-fallback", correlation: correlation, code: code, level: FailureLog.Level.Info);
+            (data, error, _) = await QueryResourceAsync(resourceId, network, UpdateChannels.Stable, cdk, "", cancellationToken, correlation)
                 .ConfigureAwait(false);
         }
         if (data is not { } release) return (null, error);
         var version = ReadString(release, "version_name")?.Trim();
-        if (string.IsNullOrEmpty(version)) return (null, "Mirror 酱未返回版本信息。");
+        if (string.IsNullOrEmpty(version))
+        {
+            FailureLog.Write("script-package.mirror-version-missing", correlation: correlation, level: FailureLog.Level.Warning);
+            return (null, "Mirror 酱未返回版本信息。");
+        }
         if (string.IsNullOrEmpty(cdk)) return (new ScriptRelease(version, selectedPlatform, null, null), null);
 
-        return ReadFullPackage(release) is { } package
-            ? (new ScriptRelease(version, selectedPlatform, package.Url, package.Sha256), null)
-            : (null, "Mirror 酱未返回可校验的完整脚本包。");
+        if (ReadFullPackage(release) is { } package) return (new ScriptRelease(version, selectedPlatform, package.Url, package.Sha256), null);
+        FailureLog.Write("script-package.mirror-package-metadata-invalid", correlation: correlation, level: FailureLog.Level.Warning);
+        return (null, "Mirror 酱未返回可校验的完整脚本包。");
     }
 
     private static (string Url, string Sha256)? ReadFullPackage(JsonElement release)
@@ -143,10 +152,11 @@ internal static class MirrorChyanUpdate
 
     private static async Task<(JsonElement? Release, string? Error, int? Code)> QueryResourceAsync(
         string resourceId, UpdateNetworkSettings network, string channel, string? cdk, string platform,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? correlation)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
+        int? httpStatus = null;
         try
         {
             var url = $"{LatestUrl}/{Uri.EscapeDataString(resourceId)}/latest?current_version=&user_agent=yomori_desktop&channel={channel}{platform}";
@@ -158,41 +168,51 @@ internal static class MirrorChyanUpdate
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var response = await UpdateService.NetworkClient(network)
                 .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token).ConfigureAwait(false);
+            httpStatus = (int)response.StatusCode;
             using var data = await ReadJsonAsync(response, budget.Token).ConfigureAwait(false);
             var root = data.RootElement;
             var code = ReadErrorCode(root);
             if (!response.IsSuccessStatusCode || code != 0)
             {
+                FailureLog.Write("update.mirror-response-rejected", correlation: correlation,
+                    code: code is null or 0 ? (int)response.StatusCode : code);
                 return (null, DescribeError(code, (int)response.StatusCode), code);
             }
 
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var release))
             {
+                FailureLog.Write("update.mirror-version-missing", correlation: correlation);
                 return (null, "Mirror 酱未返回版本信息。", null);
             }
 
             return (release.Clone(), null, null);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
+            FailureLog.Write("update.mirror-query-timeout", ex, correlation, httpStatus);
             return (null, "Mirror 酱查询超时。", null);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException)
         {
+            FailureLog.Write("update.mirror-query", ex, correlation, httpStatus);
             return (null, "Mirror 酱暂时无法连接或响应格式异常。", null);
         }
     }
 
     public static async Task<string> DescribeDownloadErrorAsync(
-        HttpResponseMessage response, CancellationToken cancellationToken)
+        HttpResponseMessage response, CancellationToken cancellationToken, string? correlation = null)
     {
         try
         {
             using var data = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
-            return DescribeError(ReadErrorCode(data.RootElement), (int)response.StatusCode);
+            var code = ReadErrorCode(data.RootElement);
+            if (code is not null and not 0)
+                FailureLog.Write("update.mirror-download-response-rejected", correlation: correlation, code: code);
+            return DescribeError(code, (int)response.StatusCode);
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            FailureLog.Write("update.mirror-download-error-body", ex, correlation, (int)response.StatusCode);
             return DescribeError(null, (int)response.StatusCode);
         }
     }

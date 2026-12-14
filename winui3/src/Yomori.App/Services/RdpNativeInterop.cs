@@ -7,6 +7,8 @@
 //   - ycn_rdp_grab_frame 返回的指针必须立即拷贝，下一次 grab / disconnect 后失效。
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Yomori.Services
 {
@@ -141,9 +143,282 @@ namespace Yomori.Services
         [DllImport(Lib, CallingConvention = CC, EntryPoint = "ycn_rdp_decode_capabilities")]
         private static extern uint ycn_rdp_decode_capabilities();
 
-        [DllImport(Lib, CallingConvention = CC)] internal static extern void ycn_rdp_disconnect(int session);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern void ycn_rdp_set_decode_paused(int paused);
-        [DllImport(Lib, CallingConvention = CC)] internal static extern void ycn_rdp_set_session_decode_paused(int session, int paused);
+        [DllImport(Lib, CallingConvention = CC)] private static extern void ycn_rdp_disconnect(int session);
+        [DllImport(Lib, CallingConvention = CC)]
+        private static extern void ycn_rdp_disconnect_with_diagnostics_v1(int session, out DisconnectDiagnostics diagnostics);
+
+        [DllImport(Lib, CallingConvention = CC)]
+        private static extern int ycn_rdp_get_teardown_diagnostics_v1(int session, out TeardownDiagnostics diagnostics);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TeardownDiagnostics
+        {
+            public uint Stage;
+            public uint ElapsedMs;
+            public uint Flags;
+            public uint AbortError;
+            public uint DisconnectError;
+            public uint CloseStopError;
+            public uint CloseInputError;
+            public uint CloseThreadError;
+        }
+
+        [DllImport(Lib, CallingConvention = CC)]
+        private static extern void ycn_rdp_get_connect_diagnostics_v1(out ConnectDiagnostics diagnostics);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct ConnectDiagnostics
+        {
+            public uint Stage;
+            public uint Code;
+            public uint CloseStopError;
+            public uint CloseInputError;
+            public uint WinsockCleanupError;
+        }
+
+        private static int _legacyConnectDiagnostics;
+
+        internal static void ReportConnectFailure(string correlation)
+        {
+            if (Volatile.Read(ref _legacyConnectDiagnostics) != 0) return;
+            try
+            {
+                ycn_rdp_get_connect_diagnostics_v1(out var diagnostics);
+                if (ConnectFailureOperation(diagnostics.Stage) is { } operation)
+                    FailureLog.Write(operation, correlation: correlation, code: unchecked((int)diagnostics.Code));
+                ReportCleanup("rdp-native.connect-close-stop", diagnostics.CloseStopError);
+                ReportCleanup("rdp-native.connect-close-input", diagnostics.CloseInputError);
+                ReportCleanup("rdp-native.connect-winsock-cleanup", diagnostics.WinsockCleanupError);
+            }
+            catch (EntryPointNotFoundException error)
+            {
+                if (Interlocked.Exchange(ref _legacyConnectDiagnostics, 1) == 0)
+                    FailureLog.Write("rdp-native.connect-diagnostics-legacy-abi", error, correlation, level: FailureLog.Level.Info);
+            }
+            catch (Exception error) { FailureLog.Write("rdp-native.read-connect-diagnostics", error, correlation); }
+
+            void ReportCleanup(string operation, uint code)
+            {
+                if (code != 0) FailureLog.Write(operation, correlation: correlation, code: unchecked((int)code));
+            }
+        }
+
+        internal static string? ConnectFailureOperation(uint stage) => stage switch
+        {
+            0 => null,
+            1 => "rdp-native.connect-invalid-arguments",
+            2 => "rdp-native.connect-invalid-decode-policy",
+            3 => "rdp-native.connect-invalid-graphics-options",
+            4 => "rdp-native.connect-session-capacity",
+            5 => "rdp-native.connect-session-ids",
+            6 => "rdp-native.connect-winsock-startup",
+            7 => "rdp-native.connect-openssl-module-path",
+            8 => "rdp-native.connect-openssl-crt-environment",
+            9 => "rdp-native.connect-openssl-win32-environment",
+            10 => "rdp-native.connect-addin-provider",
+            11 => "rdp-native.connect-init-once",
+            12 => "rdp-native.connect-create-instance",
+            13 => "rdp-native.connect-create-context",
+            14 => "rdp-native.connect-setting-rejected",
+            15 => "rdp-native.connect-create-stop-event",
+            16 => "rdp-native.connect-create-input-event",
+            17 => "rdp-native.connect-create-worker",
+            _ => "rdp-native.connect-unknown-stage",
+        };
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DisconnectDiagnostics
+        {
+            public uint DuplicateThreadError;
+            public uint DuplicateStopError;
+            public uint SignalStopError;
+            public uint WaitResult;
+            public uint WaitError;
+            public uint CloseThreadError;
+            public uint CloseStopError;
+        }
+
+        private static int _legacyDisconnect;
+        private static int _legacyTeardownDiagnostics;
+
+        internal static void Disconnect(int session, string? correlation = null)
+        {
+            var id = correlation ?? session.ToString("X8", System.Globalization.CultureInfo.InvariantCulture);
+            try
+            {
+                if (Volatile.Read(ref _legacyDisconnect) == 0)
+                {
+                    try
+                    {
+                        ycn_rdp_disconnect_with_diagnostics_v1(session, out var diagnostics);
+                        Report("rdp-native.disconnect-duplicate-thread", diagnostics.DuplicateThreadError);
+                        Report("rdp-native.disconnect-duplicate-stop", diagnostics.DuplicateStopError);
+                        Report("rdp-native.disconnect-signal-stop", diagnostics.SignalStopError);
+                        if (diagnostics.WaitResult == 258)
+                            Report("rdp-native.disconnect-wait-timeout", diagnostics.WaitResult);
+                        else if (diagnostics.WaitResult != 0)
+                            Report("rdp-native.disconnect-wait-failed", diagnostics.WaitError != 0 ? diagnostics.WaitError : diagnostics.WaitResult);
+                        Report("rdp-native.disconnect-close-thread", diagnostics.CloseThreadError);
+                        Report("rdp-native.disconnect-close-stop", diagnostics.CloseStopError);
+                        return;
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        if (Interlocked.Exchange(ref _legacyDisconnect, 1) == 0)
+                            FailureLog.Write("rdp-native.disconnect-legacy-abi", correlation: id, level: FailureLog.Level.Info);
+                    }
+                }
+                ycn_rdp_disconnect(session);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-native.disconnect-call", error, id);
+                throw;
+            }
+
+            void Report(string operation, uint error)
+            {
+                if (error != 0) FailureLog.Write(operation, correlation: id, code: unchecked((int)error));
+            }
+        }
+
+        internal static void ObserveTeardown(int session, string correlation)
+        {
+            if (session <= 0 || Volatile.Read(ref _legacyTeardownDiagnostics) != 0) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await TrackTeardownAsync(session, correlation, () =>
+                    {
+                        var status = ycn_rdp_get_teardown_diagnostics_v1(session, out var diagnostics);
+                        return (status, diagnostics);
+                    }, Task.Delay).ConfigureAwait(false);
+                }
+                catch (EntryPointNotFoundException error)
+                {
+                    if (Interlocked.Exchange(ref _legacyTeardownDiagnostics, 1) == 0)
+                        FailureLog.Write("rdp-native.teardown-legacy-abi", error, correlation, level: FailureLog.Level.Info);
+                }
+                catch (Exception error) { FailureLog.Write("rdp-native.read-teardown", error, correlation, session); }
+            });
+        }
+
+        internal static async Task TrackTeardownAsync(int session, string correlation,
+            Func<(int Status, TeardownDiagnostics Diagnostics)> read, Func<int, Task> delay)
+        {
+            const uint slowMs = 5_000;
+            const uint repeatMs = 60_000;
+            const uint abortFailed = 1;
+            const uint disconnectFailed = 2;
+            uint seenFlags = 0;
+            uint lastStage = 0;
+            uint lastReportAt = 0;
+            while (true)
+            {
+                var (status, diagnostics) = read();
+                if (status is not (1 or 2))
+                {
+                    FailureLog.Write("rdp-native.teardown-snapshot-unavailable", correlation: correlation,
+                        code: session, level: FailureLog.Level.Warning);
+                    return;
+                }
+
+                var newFlags = diagnostics.Flags & ~seenFlags;
+                seenFlags |= diagnostics.Flags;
+                if ((newFlags & abortFailed) != 0)
+                    Report("rdp-native.teardown-abort-connect", diagnostics.AbortError);
+                if ((newFlags & disconnectFailed) != 0)
+                    Report("rdp-native.teardown-protocol-disconnect", diagnostics.DisconnectError);
+
+                if (status == 2)
+                {
+                    if (diagnostics.CloseStopError != 0) Report("rdp-native.teardown-close-stop", diagnostics.CloseStopError);
+                    if (diagnostics.CloseInputError != 0) Report("rdp-native.teardown-close-input", diagnostics.CloseInputError);
+                    if (diagnostics.CloseThreadError != 0) Report("rdp-native.teardown-close-thread", diagnostics.CloseThreadError);
+                    if (diagnostics.ElapsedMs >= slowMs)
+                        FailureLog.Write("rdp-native.teardown-completed-after-delay", correlation: correlation, code: session,
+                            level: FailureLog.Level.Info, elapsedMs: diagnostics.ElapsedMs);
+                    return;
+                }
+
+                if (diagnostics.ElapsedMs >= slowMs &&
+                    (lastReportAt == 0 || diagnostics.Stage != lastStage || diagnostics.ElapsedMs - lastReportAt >= repeatMs))
+                {
+                    var stage = diagnostics.Stage switch
+                    {
+                        1 => "notify-disconnected",
+                        2 => "wait-references",
+                        3 => "protocol-disconnect",
+                        4 => "free-gdi",
+                        5 => "free-instance",
+                        7 => "free-context",
+                        8 => "close-handles",
+                        9 => "release-gpu",
+                        _ => "unknown-stage",
+                    };
+                    FailureLog.Write("rdp-native.teardown-waiting-" + stage, correlation: correlation, code: session,
+                        level: FailureLog.Level.Warning, elapsedMs: diagnostics.ElapsedMs);
+                    lastStage = diagnostics.Stage;
+                    lastReportAt = diagnostics.ElapsedMs;
+                }
+                await delay(diagnostics.ElapsedMs < slowMs ? 250 : 5_000).ConfigureAwait(false);
+
+                void Report(string operation, uint code) => FailureLog.Write(operation, correlation: correlation,
+                    code: unchecked((int)code), level: FailureLog.Level.Warning, elapsedMs: diagnostics.ElapsedMs);
+            }
+        }
+
+        [DllImport(Lib, CallingConvention = CC)] private static extern void ycn_rdp_set_decode_paused(int paused);
+        [DllImport(Lib, CallingConvention = CC)] private static extern uint ycn_rdp_set_decode_paused_v1(int paused);
+        [DllImport(Lib, CallingConvention = CC)] private static extern void ycn_rdp_set_session_decode_paused(int session, int paused);
+        [DllImport(Lib, CallingConvention = CC)] private static extern int ycn_rdp_set_session_decode_paused_v1(int session, int paused);
+
+        private static int s_legacyDecodePause;
+        private static int s_legacySessionDecodePause;
+        private static readonly FailureLog.RepeatedStatus s_decodePauseFailure = new("rdp-native.global-decode-pause");
+
+        internal static void SetGlobalDecodePaused(bool paused)
+        {
+            var value = paused ? 1 : 0;
+            try
+            {
+                if (Volatile.Read(ref s_legacyDecodePause) == 0)
+                {
+                    try
+                    {
+                        s_decodePauseFailure.Observe(unchecked((int)ycn_rdp_set_decode_paused_v1(value)));
+                        return;
+                    }
+                    catch (EntryPointNotFoundException error)
+                    {
+                        if (Interlocked.Exchange(ref s_legacyDecodePause, 1) == 0)
+                            FailureLog.Write("rdp-native.global-decode-pause-legacy-abi", error, level: FailureLog.Level.Info);
+                    }
+                }
+                ycn_rdp_set_decode_paused(value);
+            }
+            catch (Exception error) when (IsNativeAvailabilityFailure(error))
+            {
+                s_decodePauseFailure.Observe(error.HResult, error: error);
+            }
+        }
+
+        internal static int SetSessionDecodePaused(int session, bool paused, string correlation)
+        {
+            var value = paused ? 1 : 0;
+            if (Volatile.Read(ref s_legacySessionDecodePause) == 0)
+            {
+                try { return ycn_rdp_set_session_decode_paused_v1(session, value); }
+                catch (EntryPointNotFoundException error)
+                {
+                    if (Interlocked.Exchange(ref s_legacySessionDecodePause, 1) == 0)
+                        FailureLog.Write("rdp-native.session-decode-pause-legacy-abi", error, correlation, level: FailureLog.Level.Info);
+                }
+            }
+            ycn_rdp_set_session_decode_paused(session, value);
+            return 0;
+        }
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_mouse(int session, uint flags, ushort x, ushort y);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_key(int session, int down, int extended, ushort scancode);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_keyboard_sync(int session, uint flags);
@@ -203,29 +478,41 @@ namespace Yomori.Services
         private static readonly object s_dirtyProbeGate = new();
         private static bool s_dirtyProbeDone;
         private static bool s_dirtySupported;
-        internal static bool SupportsDirtyApi
-        {
-            get
-            {
-                lock (s_dirtyProbeGate)
-                {
-                    if (!s_dirtyProbeDone)
-                    {
-                        try { s_dirtySupported = ycn_rdp_dirty_api_version() == DirtyApiVersion; }
-                        catch (Exception ex) when (ex is EntryPointNotFoundException || ex is DllNotFoundException || ex is BadImageFormatException)
-                        { s_dirtySupported = false; }
-                        s_dirtyProbeDone = true;
-                    }
-                    return s_dirtySupported;
-                }
-            }
-        }
-        internal static void DisableDirtyApi()
+        internal static bool IsNativeAvailabilityFailure(Exception error) =>
+            error is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException;
+
+        internal static bool SupportsDirtyApi(string correlation)
         {
             lock (s_dirtyProbeGate)
             {
+                if (!s_dirtyProbeDone)
+                {
+                    try
+                    {
+                        var version = ycn_rdp_dirty_api_version();
+                        s_dirtySupported = version == DirtyApiVersion;
+                        if (!s_dirtySupported)
+                            FailureLog.Write("rdp-native.probe-dirty-version", correlation: correlation,
+                                code: unchecked((int)version), level: FailureLog.Level.Warning);
+                    }
+                    catch (Exception error) when (IsNativeAvailabilityFailure(error))
+                    {
+                        s_dirtySupported = false;
+                        FailureLog.Write("rdp-native.probe-dirty-api", error, correlation, level: FailureLog.Level.Warning);
+                    }
+                    s_dirtyProbeDone = true;
+                }
+                return s_dirtySupported;
+            }
+        }
+        internal static void DisableDirtyApi(string operation, Exception error, string correlation)
+        {
+            lock (s_dirtyProbeGate)
+            {
+                if (s_dirtyProbeDone && !s_dirtySupported) return;
                 s_dirtyProbeDone = true;
                 s_dirtySupported = false;
+                FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
             }
         }
         private static readonly object s_mappedCopyProbeGate = new();
@@ -233,45 +520,38 @@ namespace Yomori.Services
         private static bool s_mappedCopySupported;
 
         /// <summary>新 DLL 是否提供直接写入 D3D staging 的受控导出。结果进程级缓存。</summary>
-        internal static bool SupportsMappedFrameCopy
+        internal static bool SupportsMappedFrameCopy(string correlation)
         {
-            get
+            lock (s_mappedCopyProbeGate)
             {
-                lock (s_mappedCopyProbeGate)
+                if (!s_mappedCopyProbeDone)
                 {
-                    if (!s_mappedCopyProbeDone)
+                    var handle = IntPtr.Zero;
+                    try
                     {
-                        var handle = IntPtr.Zero;
-                        try
+                        if (!NativeLibrary.TryLoad(Lib, out handle))
+                            handle = NativeLibrary.Load(Lib, typeof(RdpNativeInterop).Assembly,
+                                DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.SafeDirectories);
+                        s_mappedCopySupported = NativeLibrary.TryGetExport(handle, "ycn_rdp_copy_frame_strided", out _);
+                        if (!s_mappedCopySupported)
+                            FailureLog.Write("rdp-native.probe-mapped-copy-export", correlation: correlation, level: FailureLog.Level.Warning);
+                    }
+                    catch (Exception error) when (IsNativeAvailabilityFailure(error) || error is ArgumentException)
+                    {
+                        s_mappedCopySupported = false;
+                        FailureLog.Write("rdp-native.probe-mapped-copy", error, correlation, level: FailureLog.Level.Warning);
+                    }
+                    finally
+                    {
+                        if (handle != IntPtr.Zero)
                         {
-                            // 先按 P/Invoke 同款默认搜索，再退回程序集目录；打包版与开发版都能命中。
-                            var loaded = NativeLibrary.TryLoad(Lib, out handle)
-                                         || NativeLibrary.TryLoad(
-                                             Lib,
-                                             typeof(RdpNativeInterop).Assembly,
-                                             DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.SafeDirectories,
-                                             out handle);
-                            s_mappedCopySupported = loaded
-                                && NativeLibrary.TryGetExport(handle, "ycn_rdp_copy_frame_strided", out _);
-                        }
-                        catch (Exception ex) when (ex is DllNotFoundException
-                                                   || ex is BadImageFormatException
-                                                   || ex is ArgumentException)
-                        {
-                            s_mappedCopySupported = false;
-                        }
-                        finally
-                        {
-                            // TryLoad 成功会多持一次引用；探测完立刻平衡，避免进程寿命内挂一个句柄。
-                            if (handle != IntPtr.Zero)
-                            {
-                                NativeLibrary.Free(handle);
-                            }
+                            try { NativeLibrary.Free(handle); }
+                            catch (Exception error) { FailureLog.Write("rdp-native.release-mapped-copy-probe", error, correlation); }
                         }
                         s_mappedCopyProbeDone = true;
                     }
-                    return s_mappedCopySupported;
                 }
+                return s_mappedCopySupported;
             }
         }
 
@@ -279,31 +559,70 @@ namespace Yomori.Services
         /// 实调用才发现缺导出（探测与实际加载到的 DLL 不一致）时降级缓存：
         /// 下一拍回到托管 byte[] 拷贝，而不是一直把帧丢掉。
         /// </summary>
-        internal static void MarkMappedFrameCopyUnsupported()
+        internal static void MarkMappedFrameCopyUnsupported(Exception error, string correlation)
         {
             lock (s_mappedCopyProbeGate)
             {
+                if (s_mappedCopyProbeDone && !s_mappedCopySupported) return;
                 s_mappedCopyProbeDone = true;
                 s_mappedCopySupported = false;
+                FailureLog.Write("rdp-native.mapped-copy-abi-rejected", error, correlation, level: FailureLog.Level.Warning);
             }
         }
 
         /// <summary>
-        /// 版本化连接入口是否可用。只有 API == 1 且构建同时声明 AVC 解码与真实硬件
-        /// 诊断补丁时才走 connect_ex；否则退回旧的非 AVC ycn_rdp_connect，包括旧 DLL
-        /// 缺导出、能力不完整的情况。HardwareCompiled 位只表示“编进了硬解”，
-        /// 没有诊断补丁时托管侧也不会把这条路径当成可观测的硬解链路。
+        /// 版本化连接入口要求 API 1、AVC 解码和硬件诊断能力。
         /// </summary>
         internal static bool ShouldUseVersionedConnect(uint apiVersion, uint capabilities) =>
             apiVersion == 1
             && (capabilities & (uint)YcnDecodeCapabilities.AvcDecode) != 0
             && (capabilities & (uint)YcnDecodeCapabilities.HardwareDiagnostics) != 0;
 
+        [DllImport(Lib, CallingConvention = CC)]
+        private static extern void ycn_rdp_get_decode_probe_diagnostics_v1(out DecodeProbeDiagnostics diagnostics);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct DecodeProbeDiagnostics
+        {
+            public uint InitOnceError;
+            public uint ModuleError;
+            public uint VersionExportError;
+            public uint CapabilitiesExportError;
+            public uint PolicyExportError;
+            public uint DiagnosticsExportError;
+            public uint UpstreamVersion;
+            public uint UpstreamCapabilities;
+        }
+
+        internal static void ReportDecodeProbeDiagnostics(DecodeProbeDiagnostics diagnostics, string? correlation)
+        {
+            var failed = false;
+            Report("rdp-native.decode-probe-initialize", diagnostics.InitOnceError);
+            Report("rdp-native.decode-probe-freerdp-module", diagnostics.ModuleError);
+            Report("rdp-native.decode-probe-version-export", diagnostics.VersionExportError);
+            Report("rdp-native.decode-probe-capabilities-export", diagnostics.CapabilitiesExportError);
+            Report("rdp-native.decode-probe-policy-export", diagnostics.PolicyExportError);
+            Report("rdp-native.decode-probe-diagnostics-export", diagnostics.DiagnosticsExportError);
+            if (failed) return;
+            if (diagnostics.UpstreamVersion != 1)
+                FailureLog.Write("rdp-native.decode-probe-upstream-version", correlation: correlation,
+                    code: unchecked((int)diagnostics.UpstreamVersion));
+            else if (!ShouldUseVersionedConnect(diagnostics.UpstreamVersion, diagnostics.UpstreamCapabilities))
+                FailureLog.Write("rdp-native.decode-probe-upstream-capabilities", correlation: correlation,
+                    code: unchecked((int)diagnostics.UpstreamCapabilities));
+
+            void Report(string operation, uint code)
+            {
+                if (code == 0) return;
+                failed = true;
+                FailureLog.Write(operation, correlation: correlation, code: unchecked((int)code));
+            }
+        }
+
         /// <summary>
-        /// 探测新导出。缺导出/旧 DLL/坏镜像都按“不支持版本化入口”处理，随后完整走旧
-        /// ycn_rdp_connect；探测结果进程级缓存，DLL 本身也无法在已加载后安全热替换。
+        /// 探测并记录原生加载异常。结果在进程内缓存，供连接入口决定是否继续。
         /// </summary>
-        internal static bool TryProbeDecodeApi(out uint apiVersion, out uint capabilities)
+        internal static bool TryProbeDecodeApi(out uint apiVersion, out uint capabilities, string? correlation = null)
         {
             lock (s_decodeProbeGate)
             {
@@ -315,13 +634,22 @@ namespace Yomori.Services
                     {
                         version = ycn_rdp_decode_api_version();
                         caps = ycn_rdp_decode_capabilities();
+                        if (version == 1 && !ShouldUseVersionedConnect(version, caps))
+                        {
+                            try
+                            {
+                                ycn_rdp_get_decode_probe_diagnostics_v1(out var diagnostics);
+                                ReportDecodeProbeDiagnostics(diagnostics, correlation);
+                            }
+                            catch (Exception error) when (IsNativeAvailabilityFailure(error))
+                            {
+                                FailureLog.Write("rdp-native.read-decode-probe-diagnostics", error, correlation);
+                            }
+                        }
                     }
-                    catch (Exception ex) when (ex is EntryPointNotFoundException
-                                               || ex is DllNotFoundException
-                                               || ex is BadImageFormatException)
+                    catch (Exception ex) when (IsNativeAvailabilityFailure(ex))
                     {
-                        version = 0;
-                        caps = 0;
+                        FailureLog.Write("rdp-native.probe-decode-exports", ex, correlation);
                     }
 
                     s_decodeApiVersion = version;

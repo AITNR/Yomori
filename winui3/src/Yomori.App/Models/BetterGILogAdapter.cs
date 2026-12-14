@@ -18,8 +18,10 @@ namespace Yomori.Models;
 /// 组续行与折叠计数不能互相污染。规则表与实测统计见
 /// 《外部脚本实时日志深度适配计划书-BetterGI.md》§3.3 / §3.4 / §3.5。</para>
 /// </summary>
-public sealed class BetterGILogAdapter : IExternalLogAdapter
+public sealed class BetterGILogAdapter : IExternalLogAdapter, IExternalLogDiagnosticSource
 {
+    private ExternalLogAdapterDiagnostics? _diagnostics;
+    ExternalLogAdapterDiagnostics? IExternalLogDiagnosticSource.Diagnostics { set => _diagnostics = value; }
     /// <summary>头行等到正文的上限；超时把头行原文放行，绝不静默丢行。</summary>
     private const long HeaderWindowMs = 2_000;
 
@@ -176,9 +178,11 @@ public sealed class BetterGILogAdapter : IExternalLogAdapter
             try
             {
                 ProcessLine(line, nowMs);
+                _diagnostics?.Projected();
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                _diagnostics?.ReportProjection(error);
                 // 解析永不抛到上层：认不出来的行原样放行（fail-open）。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }
             }

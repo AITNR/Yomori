@@ -97,14 +97,7 @@ public static class LaunchPresetStore
                 }
 
                 var jsonPath = Path.Combine(candidate, "interface.json");
-                if (!File.Exists(jsonPath))
-                {
-                    continue;
-                }
-
-                profile.HasInterfaceJson = true;
-                ReadInterfaceJson(jsonPath, profile);
-                break;
+                if (TryReadInterfaceJson(jsonPath, profile)) break;
             }
 
             profile.HasPiConfig = File.Exists(Path.Combine(directory, "config", "maa_pi_config.json"));
@@ -143,9 +136,9 @@ public static class LaunchPresetStore
                 }
             }
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // 目录不可读 / JSON 损坏 / 路径非法：都退化成"什么都没探测到"，让用户手填。
+            FailureLog.Write("launch-preset.build-profile", error, level: FailureLog.Level.Warning);
         }
 
         return profile;
@@ -198,13 +191,17 @@ public static class LaunchPresetStore
         return result;
     }
 
-    private static void ReadInterfaceJson(string jsonPath, LauncherProfile profile)    {
+    private static bool TryReadInterfaceJson(string jsonPath, LauncherProfile profile)
+    {
         try
         {
             var info = new FileInfo(jsonPath);
-            if (info.Length > 256 * 1024)
+            var length = info.Length;
+            profile.HasInterfaceJson = true;
+            if (length > 256 * 1024)
             {
-                return;     // 不对劲就跳过：正常 interface.json 只有几 KB
+                FailureLog.Write("launch-preset.interface-oversize", level: FailureLog.Level.Warning);
+                return true;
             }
 
             using var stream = File.OpenRead(jsonPath);
@@ -212,7 +209,8 @@ public static class LaunchPresetStore
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return;
+                FailureLog.Write("launch-preset.interface-invalid", level: FailureLog.Level.Warning);
+                return true;
             }
 
             if (root.TryGetProperty("mirrorchyan_rid", out var rid) && rid.ValueKind == JsonValueKind.String)
@@ -225,10 +223,15 @@ public static class LaunchPresetStore
                 profile.InterfaceName = (name.GetString() ?? string.Empty).Trim();
             }
         }
-        catch (Exception)
+        catch (Exception error) when (!profile.HasInterfaceJson && error is (FileNotFoundException or DirectoryNotFoundException))
         {
-            // 解析失败 = 当作没有 interface.json
+            return false;
         }
+        catch (Exception error)
+        {
+            FailureLog.Write("launch-preset.read-interface", error, level: FailureLog.Level.Warning);
+        }
+        return profile.HasInterfaceJson;
     }
 
     private static string DirectoryOf(string? scriptPath)
@@ -244,8 +247,9 @@ public static class LaunchPresetStore
             var dir = OneDragonInstallation.GetSourceRoot(path) ?? Path.GetDirectoryName(path);
             return dir is null ? string.Empty : Path.GetFullPath(dir);
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("launch-preset.resolve-directory", error, level: FailureLog.Level.Warning);
             return string.Empty;
         }
     }
@@ -257,6 +261,7 @@ public static class LaunchPresetStore
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName);
             if (stream is null)
             {
+                FailureLog.Write("launch-preset.built-in-missing");
                 return new LaunchPresetLibrary();
             }
 
@@ -269,11 +274,14 @@ public static class LaunchPresetStore
                 foreach (var project in library.Projects)
                 foreach (var rule in project.LogRules)
                     rule.Compile();
+                return library;
             }
-            return library ?? new LaunchPresetLibrary();
+            FailureLog.Write("launch-preset.built-in-empty");
+            return new LaunchPresetLibrary();
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("launch-preset.load-built-in", error);
             return new LaunchPresetLibrary();
         }
     }

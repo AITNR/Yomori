@@ -157,7 +157,7 @@ public static class UpdateService
     /// <summary>代理地址 / 认证改了：让下一次请求用新设置重建 client。见 <see cref="_clientGeneration"/>。</summary>
     public static void InvalidateClients() => Interlocked.Increment(ref _clientGeneration);
 
-    /// <summary>默认请求超时。<c>ResponseHeadersRead</c> 也按整体计时，所以它同时是下载的总预算。</summary>
+    /// <summary>默认 HTTP 请求超时。使用 <c>ResponseHeadersRead</c> 时，读取响应正文另行控制。</summary>
     private static readonly TimeSpan DefaultHttpTimeout = TimeSpan.FromSeconds(20);
 
     /// <param name="timeout">
@@ -255,6 +255,7 @@ public static class UpdateService
 
         /// <summary>需要写进日志的异常情况（目前只有「令牌被拒、已退回匿名」）。</summary>
         public string? Note;
+        public string? Correlation;
     }
 
     /// <summary>
@@ -276,7 +277,7 @@ public static class UpdateService
         CancellationToken cancellationToken)
     {
         // 每发一次读一次：令牌在设置页保存/清除后不需要重启，下一次检查就按新的来。
-        var token = GitHubTokenStore.Read();
+        var token = GitHubTokenStore.Default.Read(call.Correlation);
 
         call.UsedToken = token is not null;
         var response = await SendOnceAsync(client, url, token, cancellationToken).ConfigureAwait(false);
@@ -287,6 +288,7 @@ public static class UpdateService
         }
 
         response.Dispose();
+        FailureLog.Write("update.github-token-rejected", correlation: call.Correlation, code: (int)HttpStatusCode.Unauthorized);
         call.UsedToken = false;
         call.Note = "配置的 GitHub 访问令牌被 GitHub 拒绝（401），本次已退回匿名请求；"
             + "请到「设置 → 开发者工具」重新保存或清除令牌";
@@ -414,8 +416,9 @@ public static class UpdateService
             // 兜底：信息版本属性缺了就用程序集版本（形如 2.0.0.0）
             return assembly.GetName().Version?.ToString() ?? string.Empty;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("update.read-local-build-version", error, level: FailureLog.Level.Warning);
             return string.Empty;
         }
     }
@@ -431,22 +434,34 @@ public static class UpdateService
     {
         var normalized = UpdateChannels.Normalize(channel);
         var channelLabel = UpdateChannels.Label(normalized);
+        var correlation = Guid.NewGuid().ToString("N");
         MirrorChyanUpdate.Release? mirror;
         string? mirrorError;
         try
         {
             (mirror, mirrorError) = await MirrorChyanUpdate.QueryAsync(network, normalized, cdk: null,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken, correlation: correlation).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            FailureLog.Write("update.check-canceled", correlation: correlation, level: FailureLog.Level.Info);
             return Failed(channelLabel, "请求被取消", "检查更新已取消。");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("update.mirror-check", error, correlation);
+            mirror = null;
+            mirrorError = "Mirror 酱检查更新失败。";
         }
 
         if (mirror is null)
         {
-            var github = await CheckGitHubAsync(normalized, network, cancellationToken).ConfigureAwait(false);
+            FailureLog.Write("update.mirror-fallback-github", correlation: correlation,
+                level: mirrorError is null ? FailureLog.Level.Info : FailureLog.Level.Warning);
+            var github = await CheckGitHubAsync(normalized, network, cancellationToken, correlation).ConfigureAwait(false);
+            FailureLog.Write("update.github-check-result", correlation: correlation, code: (int)github.Status,
+                level: github.Status == UpdateCheckStatus.Failed ? FailureLog.Level.Warning : FailureLog.Level.Info);
             return new UpdateCheckResult
             {
                 Status = github.Status,
@@ -490,13 +505,14 @@ public static class UpdateService
     private static async Task<UpdateCheckResult> CheckGitHubAsync(
         string channel,
         UpdateNetworkSettings network,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string correlation)
     {
         var normalized = UpdateChannels.Normalize(channel);
         var channelLabel = UpdateChannels.Label(normalized);
 
         // 这一次请求用没用上令牌、令牌有没有被拒，都记在这里，最后拼进日志行。
-        var call = new GitHubCallContext();
+        var call = new GitHubCallContext { Correlation = correlation };
 
         try
         {
@@ -597,16 +613,19 @@ public static class UpdateService
                 Latest = release,
             };
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
+            if (!cancellationToken.IsCancellationRequested) FailureLog.Write("update.github-check-timeout", ex, correlation);
             return Failed(channelLabel, "请求被取消或超时", "检查更新被取消 / 超时了，稍后再试。", call);
         }
         catch (HttpRequestException ex)
         {
+            FailureLog.Write("update.github-request", ex, correlation, (int?)ex.StatusCode);
             return Failed(channelLabel, ex.Message, $"连不上 GitHub：{ex.Message}", call);
         }
         catch (RateLimitedException ex)
         {
+            FailureLog.Write("update.github-rate-limit", ex, correlation);
             // 带上令牌还撞限流，说明 5000 次/小时也用完了 —— 文案要跟匿名时分开，
             // 否则用户会去配一个本来就已经在用的令牌。
             return Failed(
@@ -623,6 +642,7 @@ public static class UpdateService
         catch (Exception ex)
         {
             // 解析/反序列化之类：如实报出来，别让用户以为"已经是最新"
+            FailureLog.Write("update.github-check", ex, correlation);
             return Failed(
                 channelLabel,
                 $"{ex.GetType().Name}: {ex.Message}",
@@ -1099,9 +1119,10 @@ public static class UpdateService
         {
             body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            // 读不到响应体不影响判断
+            if (!cancellationToken.IsCancellationRequested)
+                FailureLog.Write("update.github-error-body", ex, code: (int)response.StatusCode);
         }
 
         if (response.StatusCode == HttpStatusCode.Forbidden &&
@@ -1120,7 +1141,7 @@ public static class UpdateService
 
         throw new HttpRequestException(
             $"GitHub 接口返回 {(int)response.StatusCode} {response.ReasonPhrase}"
-            + (body.Length > 0 ? $"（{Truncate(body, 200)}）" : string.Empty));
+            + (body.Length > 0 ? $"（{Truncate(body, 200)}）" : string.Empty), null, response.StatusCode);
     }
 
     private static string Truncate(string text, int max)
@@ -1142,8 +1163,9 @@ public static class UpdateService
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             return true;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("update.open-url", error, level: FailureLog.Level.Warning);
             return false;
         }
     }
@@ -1202,8 +1224,9 @@ public static class UpdateService
             var name = Path.GetFileName(new Uri(url).AbsolutePath);
             return string.IsNullOrWhiteSpace(name) ? fallback : name;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("update.resolve-download-name", error, level: FailureLog.Level.Warning);
             return fallback;
         }
     }
@@ -1234,9 +1257,9 @@ public static class UpdateService
         GetClient(network, allowAutoRedirect: allowAutoRedirect);
 
     internal static async Task<JsonDocument?> GetLatestGitHubReleaseAsync(
-        string repository, UpdateNetworkSettings network, CancellationToken cancellationToken)
+        string repository, UpdateNetworkSettings network, CancellationToken cancellationToken, string? correlation = null)
     {
-        var call = new GitHubCallContext();
+        var call = new GitHubCallContext { Correlation = correlation };
         var url = $"https://api.github.com/repos/{repository}/releases/latest";
         using var response = await GetGitHubAsync(GetClient(network), url, call, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -1265,94 +1288,155 @@ public static class UpdateService
         IProgress<double>? progress = null,
         CancellationToken cancellationToken = default,
         TimeSpan? timeout = null,
-        string? expectedSha256 = null)
+        string? expectedSha256 = null,
+        string? correlation = null,
+        TimeSpan? readIdleTimeout = null)
     {
-        var partPath = targetPath + ".part";
+        var attempt = Guid.NewGuid().ToString("N");
+        var id = correlation ?? attempt;
+        var partPath = correlation is null ? targetPath + ".part" : $"{targetPath}.{attempt}.part";
+        var clock = Stopwatch.StartNew();
+        var phase = "connect";
+        var cleanupPartial = correlation is null;
+        var viaMirror = expectedSha256 is not null;
+        long received = 0;
 
         try
         {
+            if (correlation is not null)
+                FailureLog.Write(viaMirror ? "update.download-mirror-started" : "update.download-upstream-started",
+                    correlation: id, level: FailureLog.Level.Info);
             var client = GetClient(network, timeout);
 
             using var response = await client
                 .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
 
-            if (expectedSha256 is not null && !response.IsSuccessStatusCode)
+            phase = "response";
+            if (viaMirror && !response.IsSuccessStatusCode)
             {
-                TryDelete(partPath);
-                var error = await MirrorChyanUpdate.DescribeDownloadErrorAsync(response, cancellationToken)
+                FailureLog.Write("update.mirror-download-http", correlation: id, code: (int)response.StatusCode, elapsedMs: clock.ElapsedMilliseconds);
+                var error = await MirrorChyanUpdate.DescribeDownloadErrorAsync(response, cancellationToken, id)
                     .ConfigureAwait(false);
                 return (false, error);
             }
 
             await ThrowIfNotSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
-            var total = response.Content.Headers.ContentLength ?? 0;
+            var total = response.Content.Headers.ContentLength;
 
+            phase = "create-directory";
             var directory = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(directory))
             {
                 Directory.CreateDirectory(directory);
             }
 
-            using var hash = expectedSha256 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using (var source = await response.Content
-                             .ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-            await using (var sink = new FileStream(
-                             partPath, FileMode.Create, FileAccess.Write, FileShare.None,
-                             81920, useAsync: true))
+            using var hash = viaMirror ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+            using var readDeadline = readIdleTimeout.HasValue ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+            phase = "open-response";
+            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
             {
+                phase = "open-partial";
+                await using var sink = new FileStream(partPath, correlation is null ? FileMode.Create : FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                cleanupPartial = true;
                 var buffer = new byte[81920];
-                long received = 0;
-                int read;
-
-                while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                while (true)
                 {
+                    phase = "read-body";
+                    int read;
+                    if (readDeadline is not null && readIdleTimeout is { } idle)
+                    {
+                        readDeadline.CancelAfter(idle);
+                        try
+                        {
+                            read = await source.ReadAsync(buffer, readDeadline.Token).ConfigureAwait(false);
+                            readDeadline.Token.ThrowIfCancellationRequested();
+                        }
+                        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested && readDeadline.IsCancellationRequested)
+                        {
+                            throw new TimeoutException("服务器长时间未发送下载数据。", error);
+                        }
+                        finally { readDeadline.CancelAfter(Timeout.InfiniteTimeSpan); }
+                    }
+                    else read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    phase = "write-partial";
                     await sink.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                     hash?.AppendData(buffer, 0, read);
                     received += read;
 
-                    if (total > 0)
+                    if (total is > 0)
                     {
-                        progress?.Report((double)received / total);
+                        phase = "report-progress";
+                        progress?.Report((double)received / total.Value);
                     }
                 }
+                phase = "close-partial";
             }
 
+            phase = "verify";
+            if (correlation is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (received == 0 || total.HasValue && total.Value != received)
+                {
+                    FailureLog.Write("update.download-invalid-length", correlation: id,
+                        code: total is >= 0 and <= int.MaxValue ? (int)total.Value : null,
+                        observations: (int)Math.Min(received, int.MaxValue), elapsedMs: clock.ElapsedMilliseconds);
+                    return (false, received == 0 ? "服务器返回了空文件。" : "下载内容不完整，文件大小与服务器声明不一致。");
+                }
+            }
             if (hash is not null && !string.Equals(Convert.ToHexString(hash.GetHashAndReset()),
                     expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
-                TryDelete(partPath);
-                return (false, "Mirror 酱安装包 SHA-256 校验失败，已丢弃。");
+                FailureLog.Write("update.download-hash-mismatch", correlation: id, elapsedMs: clock.ElapsedMilliseconds);
+                return (false, "Mirror 酱安装包 SHA-256 校验失败。");
             }
 
+            phase = "publish-file";
             File.Move(partPath, targetPath, overwrite: true);
+            cleanupPartial = false;
+            if (correlation is not null)
+                FailureLog.Write(viaMirror ? "update.download-mirror-completed" : "update.download-upstream-completed",
+                    correlation: id, level: FailureLog.Level.Info, elapsedMs: clock.ElapsedMilliseconds);
             return (true, $"已下载 {Path.GetFileName(targetPath)}");
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException error) when (phase == "read-body" && readIdleTimeout.HasValue)
         {
-            TryDelete(partPath);
+            FailureLog.Write("update.download-body-idle-timeout", error, id,
+                observations: (int)Math.Min(received, int.MaxValue), elapsedMs: clock.ElapsedMilliseconds);
+            return (false, error.Message);
+        }
+        catch (OperationCanceledException ex)
+        {
+            var canceled = cancellationToken.IsCancellationRequested;
+            FailureLog.Write($"update.download-{(canceled ? "canceled" : "timeout")}-{phase}", ex, id,
+                level: canceled ? FailureLog.Level.Info : FailureLog.Level.Error, elapsedMs: clock.ElapsedMilliseconds);
             return (false, "下载被取消或超时（安装包没有下完）。");
         }
         catch (Exception ex)
         {
-            TryDelete(partPath);
+            FailureLog.Write($"update.download-{phase}", ex, id, elapsedMs: clock.ElapsedMilliseconds);
             return (false, expectedSha256 is null ? $"下载失败：{ex.Message}" : "Mirror 酱下载失败。");
+        }
+        finally
+        {
+            if (cleanupPartial) TryDelete(partPath, id);
         }
     }
 
-    private static void TryDelete(string path)
+    private static void TryDelete(string path, string correlation)
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            File.Delete(path);
         }
-        catch
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex)
         {
-            // 删不掉就留着，反正 .part 不会被当成安装包
+            FailureLog.Write("update.delete-partial", ex, correlation);
         }
     }
 }

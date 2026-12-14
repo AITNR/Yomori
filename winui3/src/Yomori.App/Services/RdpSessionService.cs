@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -280,19 +281,30 @@ public static class RdpSessionService
         return session is not null && session.IsActive;
     }
 
-    internal static List<int> FindMstscProcessIdsForSession(uint sessionId)
+    internal static List<int> FindMstscProcessIdsForSession(uint sessionId, string? channelId)
     {
         var processIds = new HashSet<int>();
-        NativeMethods.EnumWindows((hwnd, _) =>
+        var className = new StringBuilder(64);
+        var completed = NativeMethods.EnumWindows((hwnd, _) =>
         {
             NativeMethods.GetWindowThreadProcessId(hwnd, out var processId);
             if (processId == 0 || !NativeMethods.IsWindowVisible(hwnd)) return true;
-            if (!NativeMethods.ProcessIdToSessionId(processId, out var processSessionId) || processSessionId != sessionId) return true;
-            var className = new StringBuilder(64);
-            if (NativeMethods.GetClassName(hwnd, className, className.Capacity) > 0 && className.ToString() == "TscShellContainerClass")
-                processIds.Add((int)processId);
+            if (NativeMethods.GetClassName(hwnd, className, className.Capacity) == 0 || className.ToString() != "TscShellContainerClass")
+                return true;
+            if (!NativeMethods.ProcessIdToSessionId(processId, out var processSessionId))
+            {
+                FailureLog.Write("mstsc-window.read-process-session", correlation: channelId,
+                    code: Marshal.GetLastPInvokeError(), level: FailureLog.Level.Warning);
+                return true;
+            }
+            if (processSessionId == sessionId) processIds.Add((int)processId);
             return true;
         }, IntPtr.Zero);
+        if (!completed)
+        {
+            FailureLog.Write("mstsc-window.enumerate-for-session", correlation: channelId, code: Marshal.GetLastPInvokeError());
+            return [];
+        }
         return processIds.ToList();
     }
 
@@ -376,9 +388,9 @@ public static class RdpSessionService
                 return true;
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 注册表读不到就退到端口探测
+            FailureLog.Write("rdp-readiness.read-enable-registry", error, level: FailureLog.Level.Warning);
         }
 
         return IsRdpPortListening();
@@ -399,9 +411,9 @@ public static class RdpSessionService
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 拿不到监听表就当作没监听
+            FailureLog.Write("rdp-readiness.query-listeners", error);
         }
 
         return false;
@@ -456,9 +468,9 @@ public static class RdpSessionService
             using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
             readiness.EditionNote = key?.GetValue("ProductName")?.ToString() ?? string.Empty;
         }
-        catch
+        catch (Exception error)
         {
-            // 读不到版本就不显示，不影响连接
+            FailureLog.Write("rdp-readiness.read-edition", error, level: FailureLog.Level.Warning);
         }
     }
 
@@ -472,6 +484,7 @@ public static class RdpSessionService
             return false;
         }
 
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
             var startInfo = new ProcessStartInfo("net")
@@ -488,15 +501,28 @@ public static class RdpSessionService
             using var process = Process.Start(startInfo);
             if (process is null)
             {
+                FailureLog.Write("rdp-readiness.user-query-no-process", correlation: correlation);
                 return false;
             }
 
-            process.StandardOutput.ReadToEnd();
-            process.StandardError.ReadToEnd();
-            return process.WaitForExit(5000) && process.ExitCode == 0;
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            const int timeoutMs = 5000;
+            if (!process.WaitForExit(timeoutMs))
+            {
+                LogCommandTimeout(process, "rdp-readiness.user-query", timeoutMs, stdout, stderr, correlation);
+                return false;
+            }
+            try { Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult(); }
+            catch (Exception error) { FailureLog.Write("rdp-readiness.user-query-output", error, correlation); }
+            if (process.ExitCode == 0) return true;
+            FailureLog.Write("rdp-readiness.user-query-exit", correlation: correlation, code: process.ExitCode,
+                level: FailureLog.Level.Warning);
+            return false;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-readiness.user-query", error, correlation);
             return false;
         }
     }
@@ -505,23 +531,24 @@ public static class RdpSessionService
     /// 把目标账户凭据存入 Windows 凭据管理器。密码不写入 config.json。
     /// 同时存 "目标主机" 与 "TERMSRV/目标主机" 两个条目，覆盖 mstsc 的不同查找顺序。
     /// </summary>
-    public static bool SaveCredential(string? targetHost, string userName, string password, out string message)
+    public static bool SaveCredential(string? targetHost, string userName, string password, out string message, string? channelId = null)
     {
         message = string.Empty;
         var host = RdpTargets.Normalize(targetHost);
+        var correlation = channelId ?? Guid.NewGuid().ToString("N");
 
         if (string.IsNullOrWhiteSpace(userName) || password.Length == 0)
         {
+            FailureLog.Write("rdp-credential.invalid-input", correlation: correlation);
             message = "账户名或密码为空。";
             return false;
         }
 
-        var okA = CmdKey($"/generic:{host}", $"/user:{userName}", $"/pass:{password}");
-        var okB = CmdKey($"/generic:TERMSRV/{host}", $"/user:{userName}", $"/pass:{password}");
+        var (okA, okB) = WriteMstscCredentials(host, userName, password, correlation);
 
         // 内嵌的 ActiveX 控件不会主动去凭据管理器取密码（那是 mstsc 的行为），
         // 所以额外用 CredWrite 写一条 TERMSRV 域名账户，配合 CredRead 在连接时取回来。
-        var okC = RdpCredentialStore.Write(host, userName, password);
+        var okC = RdpCredentialStore.Write(host, userName, password, correlation);
 
         if (okA || okB || okC)
         {
@@ -563,17 +590,17 @@ public static class RdpSessionService
     /// <para>主机在 127.0.0.2 上查不到时回退查 127.0.0.1：旧版本把本机通道配成 127.0.0.1，
     /// 凭据键也跟着是 127.0.0.1，升级后地址被归一化成别名，不回退的话所有老密码都会「凭空消失」。</para>
     /// </summary>
-    public static string? TryLoadPassword(string? targetHost, string? targetUser = null)
+    public static string? TryLoadPassword(string? targetHost, string? targetUser = null, string? correlation = null)
     {
         var host = RdpTargets.Normalize(targetHost);
-        var found = RdpCredentialStore.Read(host, targetUser);
+        var found = RdpCredentialStore.Read(host, targetUser, correlation);
         if (found is not null)
         {
             return found;
         }
 
         var legacyHost = LegacyLoopbackVariant(host);
-        return legacyHost is null ? null : RdpCredentialStore.Read(legacyHost, targetUser);
+        return legacyHost is null ? null : RdpCredentialStore.Read(legacyHost, targetUser, correlation);
     }
 
     /// <summary>
@@ -603,7 +630,7 @@ public static class RdpSessionService
     public static bool HasCredential(string? targetHost, string? targetUser = null) =>
         TryLoadPassword(targetHost, targetUser) is not null;
 
-    private static bool CmdKey(params string[] arguments)
+    private static bool CmdKey(string operation, string? correlation, params string[] arguments)
     {
         try
         {
@@ -621,18 +648,11 @@ public static class RdpSessionService
                 startInfo.ArgumentList.Add(argument);
             }
 
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return false;
-            }
-
-            process.StandardOutput.ReadToEnd();
-            process.StandardError.ReadToEnd();
-            return process.WaitForExit(5000) && process.ExitCode == 0;
+            return RunCore(startInfo, operation, out _, out _, correlation, timeoutMs: 5000);
         }
-        catch
+        catch (Exception ex)
         {
+            FailureLog.Write(operation + ".run", ex, correlation);
             return false;
         }
     }
@@ -692,12 +712,14 @@ public static class RdpSessionService
     {
         client = null;
         message = string.Empty;
-        var host = RdpTargets.Normalize(targetHost);
+        var stage = "mstsc-launch.normalize-target";
         try
         {
+            var host = RdpTargets.Normalize(targetHost);
             var trackClient = user is not null;
             if (user?.IndexOfAny(['\r', '\n', '\0']) >= 0 || host.IndexOfAny(['\r', '\n', '\0']) >= 0)
             {
+                FailureLog.Write("mstsc-launch.invalid-target", correlation: sessionKey);
                 message = "远程桌面目标或账户含有无效字符。";
                 return false;
             }
@@ -723,10 +745,11 @@ public static class RdpSessionService
             var hasSavedCredential = false;
             if (trackClient && !string.IsNullOrWhiteSpace(user))
             {
-                var password = TryLoadPassword(host, user);
+                stage = "mstsc-launch.prepare-credentials";
+                var password = TryLoadPassword(host, user, sessionKey);
                 if (password is not null)
                 {
-                    if (!SetMstscCredential(connectHost, user, password))
+                    if (!WriteMstscCredentials(connectHost, user, password, sessionKey).RemoteDesktop)
                     {
                         message = $"无法为「{user}」更新远程桌面凭据。请检查 Windows 凭据管理器后重试。";
                         return false;
@@ -740,10 +763,12 @@ public static class RdpSessionService
             // 否则沿用 .rdp 文件里的目标用户名并要求用户确认密码，避免静默使用旧账户。
             if (sessionFile is not null && trackClient)
             {
+                stage = "mstsc-launch.update-config";
                 var content = BuildSessionContent(address, port, width, height, user, hasSavedCredential);
                 File.WriteAllText(sessionFile, content, new UTF8Encoding(false));
             }
 
+            stage = "mstsc-launch.start-client";
             var startInfo = new ProcessStartInfo(trackClient ? Path.Combine(Environment.SystemDirectory, "mstsc.exe") : "mstsc")
             {
                 UseShellExecute = !trackClient,
@@ -761,13 +786,14 @@ public static class RdpSessionService
             using var process = Process.Start(startInfo);
             if (process is null)
             {
+                FailureLog.Write("mstsc-launch.no-process", correlation: sessionKey);
                 message = "无法启动远程桌面客户端（mstsc）。";
                 return false;
             }
 
             if (trackClient)
             {
-                client = MstscClientIdentity.TryCapture(process);
+                client = MstscClientIdentity.TryCapture(process, sessionKey);
             }
 
             message = width > 0 && height > 0
@@ -777,6 +803,7 @@ public static class RdpSessionService
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, sessionKey);
             message = $"启动远程桌面失败：{ex.Message}";
             return false;
         }
@@ -877,11 +904,9 @@ public static class RdpSessionService
         return builder.ToString();
     }
 
-    private static bool SetMstscCredential(string host, string user, string password)
-    {
-        CmdKey($"/generic:{host}", $"/user:{user}", $"/pass:{password}");
-        return CmdKey($"/generic:TERMSRV/{host}", $"/user:{user}", $"/pass:{password}");
-    }
+    private static (bool Generic, bool RemoteDesktop) WriteMstscCredentials(string host, string user, string password, string? correlation) =>
+        (CmdKey("rdp-cmdkey.write-generic", correlation, $"/generic:{host}", $"/user:{user}", $"/pass:{password}"),
+         CmdKey("rdp-cmdkey.write-termsrv", correlation, $"/generic:TERMSRV/{host}", $"/user:{user}", $"/pass:{password}"));
 
     /// <summary>
     /// 把 .rdp 配置写到临时文件。
@@ -901,6 +926,7 @@ public static class RdpSessionService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstsc-launch.write-config", ex, sessionKey);
             error = $"生成远程桌面配置文件失败：{ex.Message}";
             return null;
         }
@@ -916,35 +942,43 @@ public static class RdpSessionService
                 File.Delete(SessionFilePath);
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 删不掉就留着，下次连接会覆盖
+            FailureLog.Write("rdp-session.delete-connection-file", error, level: FailureLog.Level.Warning);
         }
     }
 
     public static bool DisconnectSession(uint sessionId, out string message)
     {
-        message = string.Empty;
+        var id = Guid.NewGuid().ToString("N");
+        FailureLog.Write("rdp-session.disconnect-requested", correlation: id, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
         if (NativeMethods.WTSDisconnectSession(NativeMethods.WtsCurrentServerHandle, sessionId, false))
         {
-            message = $"已断开会话 {sessionId}（后台仍在运行）。";
+            FailureLog.Write("rdp-session.disconnect-accepted", correlation: id, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
+            message = $"系统已接受断开会话 {sessionId} 的请求。";
             return true;
         }
 
-        message = $"断开会话 {sessionId} 失败。";
+        var error = Marshal.GetLastPInvokeError();
+        FailureLog.Write("rdp-session.disconnect", new Win32Exception(error), id, unchecked((int)sessionId));
+        message = $"断开会话 {sessionId} 失败，Windows 错误 {error}。";
         return false;
     }
 
     public static bool LogoffSession(uint sessionId, out string message)
     {
-        message = string.Empty;
+        var id = Guid.NewGuid().ToString("N");
+        FailureLog.Write("rdp-session.logoff-requested", correlation: id, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
         if (NativeMethods.WTSLogoffSession(NativeMethods.WtsCurrentServerHandle, sessionId, false))
         {
-            message = $"已注销会话 {sessionId}。";
+            FailureLog.Write("rdp-session.logoff-accepted", correlation: id, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
+            message = $"系统已接受注销会话 {sessionId} 的请求。";
             return true;
         }
 
-        message = $"注销会话 {sessionId} 失败（可能需要管理员权限）。";
+        var error = Marshal.GetLastPInvokeError();
+        FailureLog.Write("rdp-session.logoff", new Win32Exception(error), id, unchecked((int)sessionId));
+        message = $"注销会话 {sessionId} 失败，Windows 错误 {error}。";
         return false;
     }
 
@@ -956,13 +990,27 @@ public static class RdpSessionService
         finally { NativeMethods.WTSFreeMemory(buffer); }
     }
 
-    private static (long Connected, long LoggedOn)? ReadRdpSessionIdentity(IntPtr server, uint id)
+    private static (long Connected, long LoggedOn)? ReadRdpSessionIdentity(IntPtr server, uint id, string correlation)
     {
         if (!NativeMethods.WTSQuerySessionInformationW(server, id, NativeMethods.WtsSessionInformation,
-                out var buffer, out var size) || buffer == IntPtr.Zero) return null;
+                out var buffer, out var size))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            FailureLog.Write("rdp-session.logoff-query-identity", new Win32Exception(error), correlation, unchecked((int)id));
+            return null;
+        }
+        if (buffer == IntPtr.Zero)
+        {
+            FailureLog.Write("rdp-session.logoff-identity-empty", correlation: correlation, code: unchecked((int)id));
+            return null;
+        }
         try
         {
-            if (size < Marshal.SizeOf<NativeMethods.WtsInfo>()) return null;
+            if (size < Marshal.SizeOf<NativeMethods.WtsInfo>())
+            {
+                FailureLog.Write("rdp-session.logoff-identity-short", correlation: correlation, code: unchecked((int)size));
+                return null;
+            }
             var info = Marshal.PtrToStructure<NativeMethods.WtsInfo>(buffer);
             return info.SessionId == id && info.State == (uint)SessionConnectState.Active &&
                 info.ConnectTime > 0 && info.LogonTime > 0
@@ -972,15 +1020,27 @@ public static class RdpSessionService
     }
 
     internal static (bool Success, string Message) LogoffConnectedAccount(
-        string host, string user, long connectStartedAt, long selectedAt)
+        string host, string user, long connectStartedAt, long selectedAt, string correlation)
     {
-        if (string.IsNullOrWhiteSpace(user)) return (false, "当前连接的账户未知，无法注销。");
-        if (connectStartedAt <= 0) return (false, "无法确认现有窗口对应的 Windows 会话，请从通道重新连接后再试。");
+        if (string.IsNullOrWhiteSpace(user))
+        {
+            FailureLog.Write("rdp-session.logoff-unknown-account", correlation: correlation);
+            return (false, "当前连接的账户未知，无法注销。");
+        }
+        if (connectStartedAt <= 0)
+        {
+            FailureLog.Write("rdp-session.logoff-missing-connect-time", correlation: correlation);
+            return (false, "无法确认现有窗口对应的 Windows 会话，请从通道重新连接后再试。");
+        }
         var local = RdpTargets.IsLocal(host);
         var (address, _) = SplitHostPort(host);
         var server = local ? NativeMethods.WtsCurrentServerHandle : NativeMethods.WTSOpenServerW(address);
         if (!local && (server == IntPtr.Zero || server == new IntPtr(-1)))
-            return (false, $"无法访问 {address} 的 Windows 会话，错误 {Marshal.GetLastWin32Error()}。");
+        {
+            var error = Marshal.GetLastPInvokeError();
+            FailureLog.Write("rdp-session.logoff-open-server", new Win32Exception(error), correlation);
+            return (false, $"无法访问 {address} 的 Windows 会话，错误 {error}。");
+        }
 
         try
         {
@@ -990,7 +1050,11 @@ public static class RdpSessionService
             if (domain == ".") domain = local ? Environment.MachineName : address.Split('.')[0];
             using var process = Process.GetCurrentProcess();
             var sessions = EnumerateSessions(server, out var error, connectedRdpOnly: true);
-            if (error != 0) return (false, $"无法查询 {host} 的 Windows 会话，错误 {error}。");
+            if (error != 0)
+            {
+                FailureLog.Write("rdp-session.logoff-enumerate", new Win32Exception(error), correlation);
+                return (false, $"无法查询 {host} 的 Windows 会话，错误 {error}。");
+            }
 
             // 同机名及同账号可能有多个会话，先完整检查，再核对这次连接的时间和会话身份。
             var matches = sessions.Where(session =>
@@ -1000,17 +1064,30 @@ public static class RdpSessionService
                 string.Equals(QuerySessionString(server, session.Id, NativeMethods.WtsClientName),
                     Environment.MachineName, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (matches.Length != 1)
+            {
+                FailureLog.Write("rdp-session.logoff-session-not-unique", correlation: correlation, observations: matches.Length);
                 return (false, $"在 {host} 无法唯一定位本机发起的 {user} 活动 RDP 会话，注销未执行。");
+            }
 
             var sessionId = matches[0].Id;
-            var identity = ReadRdpSessionIdentity(server, sessionId);
+            var identity = ReadRdpSessionIdentity(server, sessionId, correlation);
             var latestConnect = Math.Min(selectedAt, connectStartedAt + TimeSpan.FromMinutes(2).Ticks);
             if (identity is not { } stamp || stamp.Connected < connectStartedAt || stamp.Connected > latestConnect ||
-                ReadRdpSessionIdentity(server, sessionId) != identity)
+                ReadRdpSessionIdentity(server, sessionId, correlation) != identity)
+            {
+                FailureLog.Write("rdp-session.logoff-session-unverified", correlation: correlation, code: unchecked((int)sessionId));
                 return (false, $"在 {host} 无法确认 {user} 当前画面对应的连接，注销未执行。");
+            }
 
-            if (NativeMethods.WTSLogoffSession(server, sessionId, true)) return (true, $"已注销会话 {sessionId}。");
-            return (false, $"注销会话 {sessionId} 失败，Windows 错误 {Marshal.GetLastWin32Error()}。");
+            FailureLog.Write("rdp-session.logoff-connected-requested", correlation: correlation, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
+            if (NativeMethods.WTSLogoffSession(server, sessionId, true))
+            {
+                FailureLog.Write("rdp-session.logoff-connected-completed", correlation: correlation, code: unchecked((int)sessionId), level: FailureLog.Level.Info);
+                return (true, $"已注销会话 {sessionId}。");
+            }
+            var logoffError = Marshal.GetLastPInvokeError();
+            FailureLog.Write("rdp-session.logoff-connected", new Win32Exception(logoffError), correlation, unchecked((int)sessionId));
+            return (false, $"注销会话 {sessionId} 失败，Windows 错误 {logoffError}。");
         }
         finally
         {
@@ -1055,24 +1132,27 @@ public static class RdpSessionService
     // 旧 .NET 副本与 Rust 副本使用相同的 exe 名，升级时用标记识别需要重建的目录。
     private const string AgentImplMarkerName = "agent_impl.txt";
 
-    internal static bool IsRustAgentPayload(string exe)
+    internal static bool IsRustAgentPayload(string exe, string? diagnosticChannel = null)
     {
-        if (!File.Exists(exe))
-        {
-            return false;
-        }
-
         try
         {
+            if ((File.GetAttributes(exe) & FileAttributes.Directory) != 0)
+            {
+                if (diagnosticChannel is not null)
+                    FailureLog.Write("agent-payload.executable-is-directory", correlation: diagnosticChannel);
+                return false;
+            }
             var marker = Path.Combine(Path.GetDirectoryName(exe)!, AgentImplMarkerName);
-            return string.Equals(File.ReadAllText(marker).Trim(), "rust", StringComparison.OrdinalIgnoreCase);
+            var valid = string.Equals(File.ReadAllText(marker).Trim(), "rust", StringComparison.OrdinalIgnoreCase);
+            if (!valid && diagnosticChannel is not null)
+                FailureLog.Write("agent-payload.unexpected-marker", correlation: diagnosticChannel);
+            return valid;
         }
-        catch (IOException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
+            // Missing markers are expected when scanning spare slots and migrating old agents.
+            if (diagnosticChannel is not null || error is not (FileNotFoundException or DirectoryNotFoundException))
+                FailureLog.Write("agent-payload.read-identity", error, diagnosticChannel);
             return false;
         }
     }
@@ -1127,7 +1207,7 @@ public static class RdpSessionService
     /// <param name="note">过程说明（送走了旧代理 / 改用了备用目录）。</param>
     private static bool EnsureAgentPayload(
         string sourceExe, string? targetUser,
-        out string targetExe, out string error, out string note, bool stopRunningAgent = true)
+        out string targetExe, out string error, out string note, string correlation, bool stopRunningAgent = true)
     {
         error = string.Empty;
         note = string.Empty;
@@ -1136,6 +1216,7 @@ public static class RdpSessionService
         var sourceDir = Path.GetDirectoryName(sourceExe);
         if (string.IsNullOrEmpty(sourceDir))
         {
+            FailureLog.Write("agent-payload.source-directory-unavailable", correlation: correlation);
             error = $"无法确定主程序所在目录：{sourceExe}";
             return false;
         }
@@ -1160,7 +1241,7 @@ public static class RdpSessionService
             var exe = Path.Combine(slot, sourceExeName);
 
             // ① 业务 DLL / 配置 / PRI 内容一致才复用；manifest 改写后的 EXE 时间不代表版本。
-            if (IsRustAgentPayload(exe) && AgentPayloadIdentity.Matches(sourceExe, exe))
+            if (IsRustAgentPayload(exe, correlation) && AgentPayloadIdentity.Matches(sourceExe, exe, correlation))
             {
                 chosen = slot;
                 break;
@@ -1169,7 +1250,7 @@ public static class RdpSessionService
             // ② 空槽 → 直接铺一份
             if (!Directory.Exists(slot))
             {
-                if (CopyPayload(sourceDir, slot, out var createError))
+                if (CopyPayload(sourceDir, slot, out var createError, correlation))
                 {
                     chosen = slot;
                     notes.Add(DescribeSlot(slot));
@@ -1182,12 +1263,12 @@ public static class RdpSessionService
             }
 
             // ③ 有旧副本、要更新。先看是不是被运行中的代理锁着。
-            if (IsPayloadLocked(slot))
+            if (IsPayloadLocked(slot, correlation))
             {
                 if (stopRunningAgent && !agentStopped)
                 {
                     agentStopped = true;
-                    if (!StopAgentProcess(targetUser, out var stopNote, out refusal))
+                    if (!StopAgentProcess(targetUser, out var stopNote, out refusal, correlation))
                     {
                         // 代理正在执行任务：不硬来，让用户自己决定什么时候部署
                         break;
@@ -1200,7 +1281,7 @@ public static class RdpSessionService
                 }
 
                 // 还是锁着（多半是跨会话杀不掉）→ 退到下一个槽
-                if (IsPayloadLocked(slot))
+                if (IsPayloadLocked(slot, correlation))
                 {
                     tried.Add(slot);
                     continue;
@@ -1208,16 +1289,16 @@ public static class RdpSessionService
             }
 
             // 旧副本需整目录重建，以清除 Rust 载荷不使用的托管依赖。
-            if (!IsRustAgentPayload(exe))
+            if (!IsRustAgentPayload(exe, correlation))
             {
-                if (!TryDeleteDirectory(slot, out var deleteError))
+                if (!TryDeleteDirectory(slot, out var deleteError, correlation))
                 {
                     failure = deleteError;
                     tried.Add(slot);
                     continue;
                 }
 
-                if (CopyPayload(sourceDir, slot, out var rebuildError))
+                if (CopyPayload(sourceDir, slot, out var rebuildError, correlation))
                 {
                     chosen = slot;
                     var rebuilt = DescribeSlot(slot);
@@ -1233,7 +1314,7 @@ public static class RdpSessionService
             }
 
             // ④ 没被锁 → 原地覆盖
-            if (CopyPayload(sourceDir, slot, out var copyError))
+            if (CopyPayload(sourceDir, slot, out var copyError, correlation))
             {
                 chosen = slot;
                 notes.Add(DescribeSlot(slot));
@@ -1249,7 +1330,8 @@ public static class RdpSessionService
         if (chosen is not null)
         {
             targetExe = Path.Combine(chosen, sourceExeName);
-            OpenAgentDataDirs(chosen);
+            OpenAgentDataDirs(chosen, correlation);
+            FailureLog.Write("agent-payload.ready", correlation: correlation, code: PayloadSlotCode(chosen), level: FailureLog.Level.Info);
             return true;
         }
 
@@ -1259,6 +1341,7 @@ public static class RdpSessionService
             return false;
         }
 
+        FailureLog.Write("agent-payload.slots-exhausted", correlation: correlation, observations: tried.Count);
         error = $"部署代理程序副本失败。已尝试：{string.Join("、", tried)}"
             + (failure.Length > 0 ? $"；最后一次报错：{failure}" : string.Empty)
             + "。若提示文件被占用，注销目标账户（其中的会话代理会随之结束）或重启后再试。";
@@ -1273,15 +1356,17 @@ public static class RdpSessionService
     /// 之类固定名文件，B 账户改不动 → 写统计抛 UnauthorizedAccessException。
     /// 代理本身还会按账户再分子目录（AppPaths.AgentMode），这里只是兜底，失败也不阻断部署。
     /// </summary>
-    internal static void OpenAgentDataDirs(string agentDir)
+    internal static void OpenAgentDataDirs(string agentDir, string? correlation = null)
     {
         foreach (var name in new[] { "logs", "runtime_stats" })
         {
             var dir = Path.Combine(agentDir, name);
+            var stage = "agent-payload.create-" + name.Replace('_', '-');
             try
             {
                 Directory.CreateDirectory(dir);
 
+                stage = "agent-payload.set-acl-" + name.Replace('_', '-');
                 var security = new DirectorySecurity();
                 security.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
                 security.AddAccessRule(new FileSystemAccessRule(
@@ -1293,9 +1378,9 @@ public static class RdpSessionService
 
                 new DirectoryInfo(dir).SetAccessControl(security);
             }
-            catch
+            catch (Exception error)
             {
-                // 权限设置失败不阻断部署：按账户分家后通常已经够用
+                FailureLog.Write(stage, error, correlation, PayloadSlotCode(agentDir), FailureLog.Level.Warning);
             }
         }
     }
@@ -1322,20 +1407,24 @@ public static class RdpSessionService
             : $"首选副本目录被运行中的代理占用，已改用备用目录 {slot}";
 
     /// <summary>复制完成后再标记为 Rust，避免把未铺完的副本当成已部署。</summary>
-    private static bool CopyPayload(string sourceDir, string targetDir, out string error)
+    private static bool CopyPayload(string sourceDir, string targetDir, out string error, string correlation)
     {
         error = string.Empty;
 
+        var stage = "agent-payload.prepare-slot";
         try
         {
             Directory.CreateDirectory(targetDir);
+            stage = "agent-payload.copy";
             CopyDirectory(sourceDir, targetDir);
 
+            stage = "agent-payload.write-marker";
             File.WriteAllText(Path.Combine(targetDir, AgentImplMarkerName), "rust");
             return true;
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, correlation, PayloadSlotCode(targetDir));
             error = ex.Message;
             return false;
         }
@@ -1351,22 +1440,20 @@ public static class RdpSessionService
     /// 两种文件名都要探：旧部署跑的是 <c>Yomori.exe</c>，新部署是 <c>Yomori.Agent.exe</c>，
     /// 升级当口可能正好是旧的那份在跑。
     /// </summary>
-    internal static bool IsPayloadLocked(string dir)
+    internal static bool IsPayloadLocked(string dir, string? correlation = null)
     {
         foreach (var name in new[] { AgentExeName, LegacyAgentExeName })
         {
             var exe = Path.Combine(dir, name);
-            if (!File.Exists(exe))
-            {
-                continue;
-            }
-
             try
             {
                 using var probe = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
             }
-            catch
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (Exception error)
             {
+                FailureLog.Write("agent-payload.check-lock", error, correlation, PayloadSlotCode(dir), FailureLog.Level.Warning);
                 return true;
             }
         }
@@ -1374,11 +1461,14 @@ public static class RdpSessionService
         return false;
     }
 
+    private static int PayloadSlotCode(string directory) =>
+        string.Equals(directory, AgentProgramDirSpare, StringComparison.OrdinalIgnoreCase) ? 2 : 1;
+
     /// <summary>
     /// 递归删除副本目录。先清只读属性：旧代理副本可能被 mt.exe 改写过资源，
     /// 个别文件带只读位，直接 Delete 会半途失败留下不完整的目录。
     /// </summary>
-    private static bool TryDeleteDirectory(string dir, out string error)
+    private static bool TryDeleteDirectory(string dir, out string error, string correlation)
     {
         error = string.Empty;
 
@@ -1399,9 +1489,9 @@ public static class RdpSessionService
                         File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
                     }
                 }
-                catch
+                catch (Exception attributeError)
                 {
-                    // 清不掉属性就让下面的删除自己报错，别在这里吞掉原因
+                    FailureLog.Write("agent-payload.clear-readonly", attributeError, correlation, PayloadSlotCode(dir), FailureLog.Level.Warning);
                 }
             }
 
@@ -1410,6 +1500,7 @@ public static class RdpSessionService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-payload.delete-slot", ex, correlation, PayloadSlotCode(dir));
             error = $"清空旧代理副本失败：{dir}\n{ex.Message}";
             return false;
         }
@@ -1425,7 +1516,7 @@ public static class RdpSessionService
     /// <param name="targetUser">目标账户，用于读它那路桥的状态。</param>
     /// <param name="note">成功时的说明（结束了几个进程）。</param>
     /// <param name="refusal">拒绝部署的原因。</param>
-    private static bool StopAgentProcess(string? targetUser, out string note, out string refusal)
+    private static bool StopAgentProcess(string? targetUser, out string note, out string refusal, string correlation)
     {
         note = string.Empty;
         refusal = string.Empty;
@@ -1446,30 +1537,28 @@ public static class RdpSessionService
                 var busy = status.Phase == "stopping" ? "正在按停止请求收尾" : "正在执行任务";
                 refusal = $"{who} 的会话代理{busy}，现在部署会打断它。"
                     + "请等它彻底空下来，或先点「停止执行」，然后再部署。";
+                FailureLog.Write("agent-deploy.manual-stop-busy", correlation: correlation, level: FailureLog.Level.Warning);
                 return false;
             }
         }
 
         var killed = 0;
-        foreach (var process in EnumerateAgentProcesses())
+        foreach (var process in EnumerateAgentProcesses(correlation))
         {
+            using var candidate = process;
+            var pid = process.Id;
+            if (pid == Environment.ProcessId || !IsAgentProcess(process, correlation)) continue;
+
             try
             {
-                using (process)
-                {
-                    if (process.Id == Environment.ProcessId || !IsAgentProcess(process))
-                    {
-                        continue;
-                    }
-
-                    process.Kill();
-                    process.WaitForExit(3000);
-                    killed++;
-                }
+                if (process.HasExited) continue;
+                process.Kill();
+                if (process.WaitForExit(3000)) killed++;
+                else FailureLog.Write("agent-deploy.manual-stop-timeout", correlation: correlation, code: pid, elapsedMs: 3000);
             }
-            catch
+            catch (Exception error)
             {
-                // 单个进程杀不掉不影响整体：剩下的占用由备用目录兜住
+                FailureLog.Write("agent-deploy.manual-stop-process", error, correlation, pid, FailureLog.Level.Warning);
             }
         }
 
@@ -1482,12 +1571,12 @@ public static class RdpSessionService
     }
 
     /// <summary>安装专用：不检查任务状态，只强停可确认属于本机部署副本的代理。</summary>
-    internal static bool TryStopAgentForInstall(out string message)
+    internal static bool TryStopAgentForInstall(out string message, string? correlation = null)
     {
         var slots = PayloadSlotDirs();
         var failures = new List<string>();
         var stopped = 0;
-        foreach (var process in EnumerateAgentProcesses())
+        foreach (var process in EnumerateAgentProcesses(correlation))
         {
             using (process)
             {
@@ -1501,9 +1590,10 @@ public static class RdpSessionService
                     _ = process.SafeHandle;
                     imagePath = process.MainModule?.FileName;
                 }
-                catch
+                catch (Exception error)
                 {
                     // 无法确认身份就不杀；副本仍被占用时，下面会明确拒绝更新。
+                    FailureLog.Write("agent-deploy.inspect-process", error, correlation, pid, FailureLog.Level.Warning);
                     continue;
                 }
                 if (!IsDeployedAgentImage(imagePath, slots)) continue;
@@ -1513,21 +1603,30 @@ public static class RdpSessionService
                     if (process.HasExited) continue;
                     process.Kill();
                     if (process.WaitForExit(5000)) stopped++;
-                    else failures.Add($"PID {pid} 未在 5 秒内退出");
+                    else
+                    {
+                        FailureLog.Write("agent-deploy.stop-timeout", correlation: correlation, code: pid, elapsedMs: 5000);
+                        failures.Add($"PID {pid} 未在 5 秒内退出");
+                    }
                 }
                 catch (Exception ex)
                 {
                     // 进程可能恰好自行退出；只有不能确认退出才视为失败。
                     var exited = false;
-                    try { exited = process.HasExited; } catch { }
-                    if (!exited) failures.Add($"PID {pid}：{ex.Message}");
+                    try { exited = process.HasExited; }
+                    catch (Exception observationError) { FailureLog.Write("agent-deploy.confirm-exit", observationError, correlation, pid); }
+                    if (!exited)
+                    {
+                        FailureLog.Write("agent-deploy.stop-process", ex, correlation, pid);
+                        failures.Add($"PID {pid}：{ex.Message}");
+                    }
                 }
             }
         }
 
         foreach (var slot in slots)
         {
-            if (IsPayloadLocked(slot)) failures.Add($"代理副本仍被占用或不可写：{slot}");
+            if (IsPayloadLocked(slot, correlation)) failures.Add($"代理副本仍被占用或不可写：{slot}");
         }
 
         message = stopped == 0 ? string.Empty : $"已强制结束 {stopped} 个旧会话代理。";
@@ -1561,7 +1660,7 @@ public static class RdpSessionService
     /// <para>⚠️ 按名字取到的进程**必须**再经 <see cref="IsAgentProcess"/> 按路径过滤：
     /// <c>Yomori</c> 这个名字也匹配用户正开着的主控端窗口，直接 Kill 就是把人家的界面干掉。</para>
     /// </summary>
-    private static IEnumerable<Process> EnumerateAgentProcesses()
+    private static IEnumerable<Process> EnumerateAgentProcesses(string? correlation = null)
     {
         foreach (var name in new[] { "Yomori.Agent", "Yomori" })
         {
@@ -1570,8 +1669,9 @@ public static class RdpSessionService
             {
                 batch = Process.GetProcessesByName(name);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("agent-deploy.enumerate-processes", error, correlation);
                 continue;
             }
 
@@ -1586,17 +1686,21 @@ public static class RdpSessionService
     /// 这个进程是不是从代理副本目录里跑起来的。
     /// 加这道判断是为了别误杀用户另外开着的主控端窗口。
     /// </summary>
-    private static bool IsAgentProcess(Process process)
+    private static bool IsAgentProcess(Process process, string correlation)
     {
         try
         {
+            _ = process.SafeHandle;
             var path = process.MainModule?.FileName;
-            return !string.IsNullOrEmpty(path)
-                && path.StartsWith(AgentPayloadRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(path))
+                return path.StartsWith(AgentPayloadRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            FailureLog.Write("agent-deploy.manual-process-image-missing", correlation: correlation,
+                code: process.Id, level: FailureLog.Level.Warning);
+            return false;
         }
-        catch
+        catch (Exception error)
         {
-            // 读不到模块路径（跨会话且权限不足）时不敢乱杀，交给备用目录方案兜底
+            FailureLog.Write("agent-deploy.manual-inspect-process", error, correlation, process.Id, FailureLog.Level.Warning);
             return false;
         }
     }
@@ -1676,16 +1780,18 @@ public static class RdpSessionService
     internal static bool DeployAgent(out string message, string? bridgePath, string? targetUser, int agentPort,
         List<AgentAutoStartTask.AutoStartTarget>? gateTargets)
     {
-        if (gateTargets is null) CleanupAllStartupShortcuts();
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (gateTargets is null) CleanupAllStartupShortcuts(correlation);
 
         var sourceExe = Path.Combine(ShippedAgentDir, AgentExeName);
         if (!File.Exists(sourceExe))
         {
+            FailureLog.Write("agent-deploy.manual-payload-missing", correlation: correlation, code: agentPort);
             message = $"找不到 Rust 会话代理载荷：{sourceExe}。请重新安装完整安装包。";
             return false;
         }
 
-        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote))
+        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote, correlation))
         {
             message = copyError;
             return false;
@@ -1702,6 +1808,7 @@ public static class RdpSessionService
 
         if (gateTargets is not null && autoStart.Registered.Count == 0)
         {
+            FailureLog.Write("agent-deploy.manual-autostart-unavailable", correlation: correlation, observations: autoStart.Failures.Count);
             message = string.Join("；", autoStart.Failures);
             return false;
         }
@@ -1715,10 +1822,11 @@ public static class RdpSessionService
             var autoStartArguments = RdpTargets.BuildAgentAutoStartArguments(agentPort);
             if (autoStartArguments is null)
             {
+                FailureLog.Write("agent-deploy.manual-invalid-autostart-port", correlation: correlation, code: agentPort, level: FailureLog.Level.Warning);
                 notes.Append("登录自启未写入：拿不到可用的代理端口（Rust 代理必须带 --connect），"
                     + "先在通道页里连接一次通道，再点一次「部署会话代理」");
             }
-            else if (!CreateStartupShortcut(exe, autoStartArguments, out var shortcutError))
+            else if (!CreateStartupShortcut(exe, autoStartArguments, out var shortcutError, correlation))
             {
                 message = shortcutError;
                 return false;
@@ -1738,7 +1846,7 @@ public static class RdpSessionService
         {
             // 任务才是唯一入口：同目录的 .lnk 留着会在每次登录时再拉一个代理抢同一路端口
             // （IgnoreNew 只挡同一个任务，挡不住快捷方式拉起的那一份）。
-            CleanupAllStartupShortcuts();
+            CleanupAllStartupShortcuts(correlation);
             notes.Append($"已注册登录自启计划任务 {autoStart.Registered.Count} 条："
                 + string.Join("、", autoStart.Registered));
             var wake = StartRegisteredTasksForLoggedInSessions(autoStart.RegisteredTargets);
@@ -2128,9 +2236,9 @@ public static class RdpSessionService
                     rdp.TargetUser, rdp.TargetAgentPort, RdpChannel.LegacyDefaultId));
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 配置读不出来就当"没有目标"：调用方会退回单通道老形状或 .lnk
+            FailureLog.Write("agent-deploy.read-autostart-targets", error, observations: targets.Count);
         }
 
         return targets;
@@ -2244,30 +2352,27 @@ public static class RdpSessionService
     /// 登录时两个一起拉起，两个代理抢同一路通道（`IgnoreNew` 只挡同一个任务，
     /// 挡不住快捷方式拉起的另一份）。所以铺任务之前必须把 `.lnk` 一并清掉。</para>
     /// </summary>
-    private static void CleanupAllStartupShortcuts()
+    private static void CleanupAllStartupShortcuts(string? correlation = null)
     {
-        CleanupLegacyStartupShortcuts();
+        CleanupLegacyStartupShortcuts(correlation);
 
         try
         {
-            if (File.Exists(AgentShortcutPath))
-            {
-                File.Delete(AgentShortcutPath);
-            }
+            File.Delete(AgentShortcutPath);
         }
-        catch
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 删不掉（被占用 / 权限不够）：下一条登录最多多空试一次，不该让部署失败
+            FailureLog.Write("agent-shortcut.delete-current", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
     /// <summary>
     /// 删掉改名前留下的旧自启项（见 <see cref="LegacyStartupShortcutNames"/>）。
     ///
-    /// 单文件删除，全程吞异常：删不掉（被占用 / 权限不够）最多让登录时多空试一次，
-    /// 不该让「部署代理」整个失败 —— 那两件事的后果完全不在一个量级。
+    /// 逐个删除并记录失败，清理失败时继续处理剩余启动项。
     /// </summary>
-    private static void CleanupLegacyStartupShortcuts()
+    private static void CleanupLegacyStartupShortcuts(string? correlation)
     {
         var directory = Path.GetDirectoryName(AgentShortcutPath);
         if (string.IsNullOrEmpty(directory))
@@ -2275,19 +2380,16 @@ public static class RdpSessionService
             return;
         }
 
-        foreach (var name in LegacyStartupShortcutNames)
+        for (var index = 0; index < LegacyStartupShortcutNames.Length; index++)
         {
             try
             {
-                var stale = Path.Combine(directory, name);
-                if (File.Exists(stale))
-                {
-                    File.Delete(stale);
-                }
+                File.Delete(Path.Combine(directory, LegacyStartupShortcutNames[index]));
             }
-            catch
+            catch (DirectoryNotFoundException) { }
+            catch (Exception error)
             {
-                // 忽略：见方法注释
+                FailureLog.Write("agent-shortcut.delete-legacy", error, correlation, index + 1, FailureLog.Level.Warning);
             }
         }
     }
@@ -2302,7 +2404,7 @@ public static class RdpSessionService
     /// <param name="exe">代理主程序（已在公共副本目录里）。</param>
     /// <param name="arguments">启动参数，通常是 <c>--rdp-agent [--bridge:...]</c>。</param>
     /// <param name="error">失败原因（成功时为空串）。</param>
-    private static bool CreateStartupShortcut(string exe, string arguments, out string error)
+    private static bool CreateStartupShortcut(string exe, string arguments, out string error, string? correlation = null)
     {
         error = string.Empty;
 
@@ -2318,6 +2420,7 @@ public static class RdpSessionService
             }
             catch (Exception ex)
             {
+                FailureLog.Write("agent-shortcut.prepare-directory", ex, correlation);
                 error = $"无法写入公共启动目录：{directory}\n{ex.Message}";
                 return false;
             }
@@ -2325,6 +2428,7 @@ public static class RdpSessionService
 
         var workDir = Path.GetDirectoryName(exe);
         var script = new StringBuilder()
+            .AppendLine("$ErrorActionPreference = 'Stop'")
             .AppendLine("$ws = New-Object -ComObject WScript.Shell")
             .AppendLine($"$sc = $ws.CreateShortcut('{shortcut.Replace("'", "''")}')")
             .AppendLine($"$sc.TargetPath = '{exe.Replace("'", "''")}'")
@@ -2338,7 +2442,7 @@ public static class RdpSessionService
             .AppendLine("$sc.Save()")
             .ToString();
 
-        if (!RunPowerShell(script, out var shellError))
+        if (!RunPowerShell(script, out var shellError, correlation))
         {
             // 只有「写不进公共启动目录」才和权限有关。以前这里不分青红皂白地
             // 回一句「请以管理员身份运行Yomori后重试」，把文件占用之类的失败
@@ -2375,34 +2479,35 @@ public static class RdpSessionService
     /// </summary>
     public static bool IsAgentPayloadCurrent() => FindCurrentAgentPayload() is not null;
 
-    private static string? FindCurrentAgentPayload()
+    private static string? FindCurrentAgentPayload(string? correlation = null)
     {
         var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
         return PayloadSlotDirs().Select(slot => Path.Combine(slot, AgentExeName)).FirstOrDefault(exe =>
-            IsRustAgentPayload(exe) && AgentPayloadIdentity.Matches(shippedExe, exe));
+            IsRustAgentPayload(exe, correlation) && AgentPayloadIdentity.Matches(shippedExe, exe, correlation));
     }
 
     /// <summary>安装期强停旧代理后准备副本，并为已配置的本机账户登记登录自启。</summary>
-    internal static int AutoDeployForInstall(RdpConfig? config, out string message)
+    internal static int AutoDeployForInstall(RdpConfig? config, out string message, string correlation)
     {
         var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
         if (!File.Exists(shippedExe))
         {
+            FailureLog.Write("agent-deploy.installer-payload-missing", correlation: correlation);
             message = $"安装目录下缺少代理载荷：{shippedExe}。请重新安装完整安装包。";
             return AgentAutoDeploy.ExitFailed;
         }
 
         // 连同载荷相同的覆盖安装也先停进程，防止继续使用旧启动参数。
-        if (!TryStopAgentForInstall(out var stopNote))
+        if (!TryStopAgentForInstall(out var stopNote, correlation))
         {
             message = stopNote;
             return AgentAutoDeploy.ExitAgentStopFailed;
         }
 
-        var exe = FindCurrentAgentPayload();
+        var exe = FindCurrentAgentPayload(correlation);
         var payloadNote = "已有副本可复用";
         if (exe is null && !EnsureAgentPayload(shippedExe, null, out exe, out var copyError, out payloadNote,
-                stopRunningAgent: false))
+                correlation, stopRunningAgent: false))
         {
             message = stopNote.Length == 0 ? copyError : stopNote + "\n" + copyError;
             return AgentAutoDeploy.ExitFailed;
@@ -2438,7 +2543,7 @@ public static class RdpSessionService
         }
 
         // 仅在本机目标全部注册成功后清理旧版的公共启动项，避免破坏现有连接。
-        CleanupAllStartupShortcuts();
+        CleanupAllStartupShortcuts(correlation);
         return AgentAutoDeploy.ExitOk;
     }
 
@@ -2492,8 +2597,9 @@ public static class RdpSessionService
             var port = config.Rdp.TargetAgentPort;
             return port is >= RdpConfig.AgentPortStart and <= RdpConfig.AgentPortEnd ? port : 0;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("agent-deploy.read-configured-port", error);
             return 0;
         }
     }
@@ -2501,12 +2607,14 @@ public static class RdpSessionService
     internal static AppConfig? ReadConfigFile()
     {
         var path = AppPaths.ConfigPath;
-        if (!File.Exists(path))
+        string json;
+        try { json = File.ReadAllText(path, Encoding.UTF8); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException)
         {
             return null;
         }
 
-        var json = File.ReadAllText(path, Encoding.UTF8);
         return System.Text.Json.JsonSerializer.Deserialize<AppConfig>(
             json,
             new System.Text.Json.JsonSerializerOptions
@@ -2527,8 +2635,9 @@ public static class RdpSessionService
                 using var identity = WindowsIdentity.GetCurrent();
                 return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("rdp-readiness.query-elevation", error);
                 return false;
             }
         }
@@ -2553,9 +2662,9 @@ public static class RdpSessionService
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 查不到就算了，这只是给用户的提示信息
+            FailureLog.Write("agent-deploy.query-other-instance", error, level: FailureLog.Level.Warning);
         }
 
         return false;
@@ -2563,6 +2672,7 @@ public static class RdpSessionService
 
     public static bool RemoveAgent(out string message)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         var problems = new List<string>();
 
         // ① 先删计划任务。顺序不能换：任务还在时删副本目录会被"正在运行"顶住，
@@ -2570,42 +2680,42 @@ public static class RdpSessionService
         var taskProblem = AgentAutoStartTask.DeleteAll();
         if (taskProblem.Length > 0)
         {
+            FailureLog.Write("agent-remove.delete-autostart-tasks", correlation: correlation);
             problems.Add($"删除登录自启任务失败：{taskProblem}");
         }
 
         // ② 旧的快捷方式（迁移期可能还留着，P6 之前部署的机器都是它）
         try
         {
-            if (File.Exists(AgentShortcutPath))
-            {
-                File.Delete(AgentShortcutPath);
-            }
+            File.Delete(AgentShortcutPath);
         }
+        catch (DirectoryNotFoundException) { }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-remove.delete-startup-shortcut", ex, correlation);
             problems.Add($"删除启动项快捷方式失败：{ex.Message}");
         }
 
         // ③ 桥目录里**属于我们自己的固定文件**，含 agent.key
-        problems.AddRange(CleanupBridgeArtifacts());
+        try { problems.AddRange(AgentBridgeCleanup.Run(RdpChannelPaths.BridgeRoot(), correlation)); }
+        catch (Exception ex)
+        {
+            FailureLog.Write("agent-remove.resolve-bridge-root", ex, correlation);
+            problems.Add($"定位桥目录失败：{ex.Message}");
+        }
 
         // ④ 程序副本（可能有首选 + 备用两份），免得公共目录里留着旧文件
         foreach (var slot in PayloadSlotDirs())
         {
-            if (!Directory.Exists(slot))
-            {
-                continue;
-            }
-
             try
             {
                 Directory.Delete(slot, recursive: true);
             }
+            catch (DirectoryNotFoundException) { }
             catch (Exception ex)
             {
-                // 代理还常驻着就会这样：文件被占用，删不掉。
-                // 这次先留着（注销目标账户后就能删），不算致命。
-                problems.Add($"{slot} 正被运行的进程占用，未能删除：{ex.Message}");
+                FailureLog.Write("agent-remove.delete-payload-slot", ex, correlation, PayloadSlotCode(slot));
+                problems.Add($"{slot} 未能删除：{ex.Message}");
             }
         }
 
@@ -2615,100 +2725,10 @@ public static class RdpSessionService
             return true;
         }
 
-        message = "已处理；" + string.Join("；", problems)
-            + "。注销目标账户后重试一次即可清干净。";
+        FailureLog.Write("agent-remove.incomplete", correlation: correlation, observations: problems.Count);
+        message = "代理移除未完成；" + string.Join("；", problems)
+            + $"。诊断编号 {correlation}。若提示文件占用，请注销目标账户后重试。";
         return false;
-    }
-
-    /// <summary>
-    /// 删掉桥目录里属于本产品的固定文件。
-    ///
-    /// <para>为什么必须删 <c>agent.key</c>：它是通道密码派生出来的密钥，留在盘上等于把一份
-    /// 长期有效的凭据放在公共目录。ACL 只挡普通用户 —— 管理员和后续任何提权程序都读得到；
-    /// 而卸载之后用户可能已经改了密码，甚至这个账户已经删了。</para>
-    ///
-    /// <para>⚠️ 只删下列**固定文件名**，绝不 `DelTree` 整个 `rdp\&lt;slug&gt;\`：
-    /// 那底下还有 `screenshots\`、运行日志等可能被用户当资料的东西。</para>
-    /// </summary>
-    private static List<string> CleanupBridgeArtifacts()
-    {
-        var problems = new List<string>();
-
-        string root;
-        try
-        {
-            root = RdpChannelPaths.BridgeRoot();
-        }
-        catch (Exception ex)
-        {
-            problems.Add($"定位桥目录失败：{ex.Message}");
-            return problems;
-        }
-
-        if (!Directory.Exists(root))
-        {
-            return problems;
-        }
-
-        var fixedNames = new[]
-        {
-            "agent.key", "agent.key.tmp", "status.json", "command.json", "stop.json", "stats.json",
-        };
-
-        foreach (var directory in SafeEnumerateDirectories(root))
-        {
-            foreach (var name in fixedNames)
-            {
-                TryDeleteBridgeFile(Path.Combine(directory, name), problems);
-            }
-
-            // 实时日志是滚动出来的，名字带序号 —— 按模式清，但**只在桥目录的第一层**
-            foreach (var file in SafeEnumerateFiles(directory, "live-log-*.ndjson"))
-            {
-                TryDeleteBridgeFile(file, problems);
-            }
-        }
-
-        return problems;
-    }
-
-    private static IEnumerable<string> SafeEnumerateDirectories(string root)
-    {
-        try
-        {
-            return Directory.EnumerateDirectories(root);
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    private static IEnumerable<string> SafeEnumerateFiles(string directory, string pattern)
-    {
-        try
-        {
-            return Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly);
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    private static void TryDeleteBridgeFile(string path, List<string> problems)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex)
-        {
-            problems.Add($"{path} 未能删除：{ex.Message}");
-        }
     }
 
     // ---------------- 预检汇总 ----------------
@@ -2940,8 +2960,9 @@ public static class RdpSessionService
 
             return false;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-readiness.enumerate-agent-processes", error);
             return false;
         }
     }
@@ -2956,27 +2977,38 @@ public static class RdpSessionService
     ///   这时只能引导用户注销后重新连接，让登录动作把代理带起来。
     /// </summary>
     public static bool WaitForAgentOnline(
-        string? targetUser, string? bridgePath, int timeoutSeconds, CancellationToken token)
+        string? targetUser, string? bridgePath, int timeoutSeconds, CancellationToken token, string? channelId = null)
     {
-        var bridge = RdpBridge.For(RdpChannelPaths.Resolve(bridgePath, targetUser));
-        var deadline = DateTime.UtcNow.AddSeconds(Math.Max(1, timeoutSeconds));
+        var started = Stopwatch.GetTimestamp();
+        var timeout = TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds));
+        var observations = 0;
 
-        while (DateTime.UtcNow < deadline)
+        try
         {
-            if (token.IsCancellationRequested)
+            var bridge = RdpBridge.For(RdpChannelPaths.Resolve(bridgePath, targetUser));
+            while (!token.IsCancellationRequested)
             {
-                return false;
+                observations++;
+                if (IsAgentOnline(bridge.TryReadStatus(), targetUser, DateTimeOffset.Now)) return true;
+                var remaining = timeout - Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero)
+                {
+                    FailureLog.Write("agent-connect.wait-online-timeout", correlation: channelId,
+                        observations: observations, elapsedMs: (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    return false;
+                }
+
+                token.WaitHandle.WaitOne(remaining < TimeSpan.FromSeconds(1) ? remaining : TimeSpan.FromSeconds(1));
             }
 
-            if (IsAgentOnline(bridge.TryReadStatus(), targetUser, DateTimeOffset.Now))
-            {
-                return true;
-            }
-
-            Thread.Sleep(1000);
+            return false;
         }
-
-        return IsAgentOnline(bridge.TryReadStatus(), targetUser, DateTimeOffset.Now);
+        catch (Exception error)
+        {
+            FailureLog.Write("agent-connect.wait-online", error, channelId, observations: observations,
+                elapsedMs: (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            throw;
+        }
     }
 
     /// <summary>
@@ -2995,9 +3027,9 @@ public static class RdpSessionService
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             return true;
         }
-        catch
+        catch (Exception error)
         {
-            // 注册失败（极罕见）时不抛异常，交给下面的降级链兜底
+            FailureLog.Write("rdp-command.register-output-codepages", error, level: FailureLog.Level.Warning);
             return false;
         }
     });
@@ -3019,16 +3051,17 @@ public static class RdpSessionService
         {
             return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.ANSICodePage);
         }
-        catch
+        catch (Exception ansiError)
         {
+            FailureLog.Write("rdp-command.output-ansi-codepage", ansiError, level: FailureLog.Level.Warning);
             try
             {
                 // 取不到 ANSI 代码页（罕见的区域设置 / 代码页未安装）时退回系统 OEM 代码页
                 return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
             }
-            catch
+            catch (Exception oemError)
             {
-                // 最后兜底：至少不抛异常，让命令本身的结果仍可用
+                FailureLog.Write("rdp-command.output-oem-codepage", oemError, level: FailureLog.Level.Warning);
                 return Encoding.UTF8;
             }
         }
@@ -3048,6 +3081,7 @@ public static class RdpSessionService
     {
         stdout = string.Empty;
         stderr = string.Empty;
+        var operation = fileName switch { "netsh" => "rdp-netsh", "cmdkey" => "rdp-cmdkey", _ => "rdp-command" };
 
         try
         {
@@ -3062,16 +3096,18 @@ public static class RdpSessionService
             startInfo.StandardOutputEncoding = ConsoleOutputEncoding();
             startInfo.StandardErrorEncoding = ConsoleOutputEncoding();
 
-            return RunCore(startInfo, out stdout, out stderr);
+            return RunCore(startInfo, operation, out stdout, out stderr);
         }
         catch (Exception ex)
         {
+            FailureLog.Write(operation + ".run", ex);
             stderr = ex.Message;
             return false;
         }
     }
 
-    private static bool RunCore(ProcessStartInfo startInfo, out string stdout, out string stderr)
+    private static bool RunCore(ProcessStartInfo startInfo, string operation, out string stdout, out string stderr,
+        string? correlation = null, int timeoutMs = 15000)
     {
         stdout = string.Empty;
         stderr = string.Empty;
@@ -3079,6 +3115,7 @@ public static class RdpSessionService
         using var process = Process.Start(startInfo);
         if (process is null)
         {
+            FailureLog.Write(operation + ".start-no-process", correlation: correlation);
             stderr = "进程启动返回空句柄。";
             return false;
         }
@@ -3087,15 +3124,18 @@ public static class RdpSessionService
         var outTask = process.StandardOutput.ReadToEndAsync();
         var errTask = process.StandardError.ReadToEndAsync();
 
-        if (!process.WaitForExit(15000))
+        if (!process.WaitForExit(timeoutMs))
         {
-            try { process.Kill(true); } catch { }
+            LogCommandTimeout(process, operation, timeoutMs, outTask, errTask, correlation);
             stderr = "命令执行超时。";
             return false;
         }
 
         stdout = outTask.GetAwaiter().GetResult();
         stderr = errTask.GetAwaiter().GetResult();
+        if (process.ExitCode != 0)
+            FailureLog.Write(operation + ".nonzero-exit", correlation: correlation, code: process.ExitCode,
+                level: operation.StartsWith("rdp-cmdkey", StringComparison.Ordinal) ? FailureLog.Level.Warning : FailureLog.Level.Error);
         return process.ExitCode == 0;
     }
 
@@ -3104,7 +3144,7 @@ public static class RdpSessionService
     /// 失败时把 stderr / 退出码原样带出来 —— 以前这里无声地返回 false，
     /// 上层只好编一句「请以管理员身份运行」，真实原因全丢，排查直接跑偏。
     /// </summary>
-    private static bool RunPowerShell(string script, out string detail)
+    private static bool RunPowerShell(string script, out string detail, string? correlation)
     {
         detail = string.Empty;
 
@@ -3128,6 +3168,7 @@ public static class RdpSessionService
             using var process = Process.Start(startInfo);
             if (process is null)
             {
+                FailureLog.Write("agent-shortcut.start-powershell-no-process", correlation: correlation);
                 detail = "无法启动 PowerShell 进程。";
                 return false;
             }
@@ -3138,7 +3179,7 @@ public static class RdpSessionService
 
             if (!process.WaitForExit(20000))
             {
-                try { process.Kill(true); } catch { }
+                LogCommandTimeout(process, "agent-shortcut", 20000, stdoutTask, stderrTask, correlation);
                 detail = "PowerShell 执行超时（20 秒）。";
                 return false;
             }
@@ -3150,6 +3191,8 @@ public static class RdpSessionService
             {
                 return true;
             }
+
+            FailureLog.Write("agent-shortcut.nonzero-exit", correlation: correlation, code: process.ExitCode);
 
             var picked = FirstLines(stderr, 4);
             if (picked.Length == 0)
@@ -3163,9 +3206,19 @@ public static class RdpSessionService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("agent-shortcut.run-powershell", ex, correlation);
             detail = ex.Message;
             return false;
         }
+    }
+
+    private static void LogCommandTimeout(Process process, string operation, int timeoutMs, Task stdout, Task stderr, string? correlation = null)
+    {
+        FailureLog.Write(operation + ".timeout", correlation: correlation, code: process.Id, elapsedMs: timeoutMs);
+        try { process.Kill(entireProcessTree: true); }
+        catch (Exception error) { FailureLog.Write(operation + ".kill-after-timeout", error, correlation, code: process.Id); }
+        _ = Task.WhenAll(stdout, stderr).ContinueWith(task => FailureLog.Write(operation + ".read-after-timeout", task.Exception, correlation),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>取前几行拼成一行，避免把一整段堆进对话框。</summary>

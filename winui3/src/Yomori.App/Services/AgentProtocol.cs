@@ -4,6 +4,7 @@
 // 这是**纯 BCL** 传输层：不引用 WinUI、不引用 RdpBridge、不做任何文件 IO。
 // 键名由 [JsonPropertyName] 固定为 camelCase；内层 tasks 沿用 TaskConfig 的 snake_case。
 
+using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -618,7 +619,10 @@ public static class AgentProtocol
     public static AgentFrame Deserialize(string line)
     {
         using var doc = JsonDocument.Parse(line);
-        var type = doc.RootElement.GetProperty("type").GetString() ?? "";
+        if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+            !doc.RootElement.TryGetProperty("type", out var property) || property.ValueKind != JsonValueKind.String)
+            throw new JsonException("协议帧缺少有效的 type 字段");
+        var type = property.GetString();
 
         return type switch
         {
@@ -640,7 +644,7 @@ public static class AgentProtocol
             AgentMessageTypes.Bye => JsonSerializer.Deserialize<ByeFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpCall => JsonSerializer.Deserialize<McpCallFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpReply => JsonSerializer.Deserialize<McpReplyFrame>(line, ReadOptions)!,
-            _ => throw new InvalidDataException($"未知协议消息类型：{type}"),
+            _ => throw new InvalidDataException("未知协议消息类型"),
         };
     }
 
@@ -653,39 +657,71 @@ public static class AgentProtocol
 /// </summary>
 public sealed class AgentFrameReader
 {
+    private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
     private readonly Stream _stream;
-    private readonly List<byte> _pending = new();
+    private readonly ArrayBufferWriter<byte> _pending = new();
+    private readonly byte[] _chunk = new byte[8192];
+    private int _position;
+    private int _length;
 
     public AgentFrameReader(Stream stream) => _stream = stream;
 
     /// <summary>返回 null 表示对端正常关闭；残余字节没有换行则抛异常。</summary>
-    public string? ReadLine()
+    public string? ReadLine() => ReadLineCoreAsync(useAsync: false, CancellationToken.None).GetAwaiter().GetResult();
+
+    internal ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken) =>
+        ReadLineCoreAsync(useAsync: true, cancellationToken);
+
+    private async ValueTask<string?> ReadLineCoreAsync(bool useAsync, CancellationToken cancellationToken)
     {
-        var chunk = new byte[8192];
         while (true)
         {
-            var idx = _pending.IndexOf((byte)'\n');
-            if (idx >= 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_position < _length)
             {
-                if (idx > AgentProtocol.MaxShotLineBytes)
-                    throw new InvalidDataException($"协议帧超过 {AgentProtocol.MaxShotLineBytes} 字节，已断开");
-
-                var bytes = _pending.GetRange(0, idx).ToArray();
-                _pending.RemoveRange(0, idx + 1);
-                return Encoding.UTF8.GetString(bytes);
+                if (ConsumeChunk() is { } line) return line;
             }
 
-            var read = _stream.Read(chunk, 0, chunk.Length);
-            if (read == 0)
+            _length = useAsync
+                ? await _stream.ReadAsync(_chunk.AsMemory(), cancellationToken).ConfigureAwait(false)
+                : _stream.Read(_chunk, 0, _chunk.Length);
+            _position = 0;
+            if (_length == 0)
             {
-                if (_pending.Count == 0) return null;
-                throw new InvalidDataException("连接关闭时残留未以换行结束的字节");
+                if (_pending.WrittenCount == 0) return null;
+                throw new AgentFrameReadException("frame-truncated", _pending.WrittenCount);
             }
-
-            for (var i = 0; i < read; i++) _pending.Add(chunk[i]);
-            if (_pending.Count > AgentProtocol.MaxShotLineBytes + 8192)
-                throw new InvalidDataException("协议缓冲区超过上限，已断开");
         }
+    }
+
+    private string? ConsumeChunk()
+    {
+        var unread = _chunk.AsSpan(_position, _length - _position);
+        var newline = unread.IndexOf((byte)'\n');
+        var part = newline < 0 ? unread : unread[..newline];
+        var count = _pending.WrittenCount + part.Length;
+        if (count > AgentProtocol.MaxShotLineBytes)
+            throw new AgentFrameReadException("frame-oversize", count);
+
+        if (newline < 0)
+        {
+            _pending.Write(part);
+            _position = _length;
+            return null;
+        }
+
+        _position += newline + 1;
+        try
+        {
+            if (_pending.WrittenCount == 0) return Utf8.GetString(part);
+            _pending.Write(part);
+            return Utf8.GetString(_pending.WrittenSpan);
+        }
+        catch (DecoderFallbackException error)
+        {
+            throw new AgentFrameReadException("frame-invalid-utf8", count, error);
+        }
+        finally { _pending.ResetWrittenCount(); }
     }
 
     public AgentFrame? ReadFrame()
@@ -693,6 +729,18 @@ public sealed class AgentFrameReader
         var line = ReadLine();
         return line is null ? null : AgentProtocol.Deserialize(line);
     }
+
+    public async ValueTask<AgentFrame?> ReadFrameAsync(CancellationToken cancellationToken)
+    {
+        var line = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        return line is null ? null : AgentProtocol.Deserialize(line);
+    }
+}
+
+internal sealed class AgentFrameReadException(string reason, int byteCount, Exception? inner = null) : IOException(reason, inner)
+{
+    public string Reason { get; } = reason;
+    public int ByteCount { get; } = byteCount;
 }
 
 /// <summary>写端独占。多线程交叉写会把两行 JSON 拼成一行废帧。</summary>
@@ -703,12 +751,15 @@ public sealed class AgentFrameWriter
 
     public AgentFrameWriter(Stream stream) => _stream = stream;
 
-    public void Write(AgentFrame frame)
+    public void Write(AgentFrame frame) => Write(frame, null);
+
+    internal void Write(AgentFrame frame, Action? beforeWrite)
     {
         var bytes = Encoding.UTF8.GetBytes(AgentProtocol.Serialize(frame) + "\n");
         _gate.Wait();
         try
         {
+            beforeWrite?.Invoke();
             _stream.Write(bytes, 0, bytes.Length);
             _stream.Flush();
         }

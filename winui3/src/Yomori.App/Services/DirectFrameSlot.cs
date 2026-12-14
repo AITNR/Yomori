@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
@@ -23,6 +25,7 @@ internal sealed class DirectFrameSlot : IDisposable
     private readonly SafeFileHandle _inputHandle;
     private readonly SafeFileHandle? _outputHandle;
     private readonly bool _buffered;
+    private readonly string _channel;
     private readonly IntPtr _pixels;
     private readonly int _width, _height;
     internal DirectFrameLayout Layout { get; }
@@ -32,8 +35,9 @@ internal sealed class DirectFrameSlot : IDisposable
     internal string Target { get; } = @"Global\YomoriFrame_" + Guid.NewGuid().ToString("N");
     internal string Resource { get; } = @"Local\YomoriRead_" + Guid.NewGuid().ToString("N");
 
-    internal DirectFrameSlot(long luid, int width, int height, string user, string format, int[]? crop)
+    internal DirectFrameSlot(long luid, int width, int height, string user, string format, int[]? crop, string channel)
     {
+        _channel = channel;
         bool buffered = format == "buffered-d3d11";
         Layout = DirectFrameLayout.Create(width, height, buffered ? "d3d11" : format, crop);
         _buffered = buffered;
@@ -43,9 +47,11 @@ internal sealed class DirectFrameSlot : IDisposable
             _sourceBox = new Vortice.Mathematics.Box(Layout.X, Layout.Y, 0, Layout.X + _width, Layout.Y + _height, 1);
         var bytes = checked(width * height * 4);
         var total = Interlocked.Add(ref _reserved, Layout.Budget);
+        var stage = "frame-slot.reserve";
         try
         {
             if (total > 256L * 1024 * 1024) throw new InvalidOperationException("显存取帧缓冲区预算已满");
+            stage = "frame-slot.create-device";
             _device = CreateDevice(luid);
             _context = _device.ImmediateContext;
             var desc = new Texture2DDescription
@@ -55,16 +61,23 @@ internal sealed class DirectFrameSlot : IDisposable
                 Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource,
                 MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
             };
+            stage = "frame-slot.create-input-texture";
             _input = _device.CreateTexture2D(desc);
+            stage = "frame-slot.query-input-mutex";
             _writer = _input.QueryInterface<IDXGIKeyedMutex>();
-            _inputHandle = Share(_input, Target, DirectGpuControlBlock.TryResolveUserSid(user), false);
+            stage = "frame-slot.share-input";
+            _inputHandle = Share(_input, Target, DirectGpuControlBlock.TryResolveUserSid(user, _channel), false);
             if (buffered) { _output = _input; return; }
+            stage = "frame-slot.read-controller-identity";
             using var me = WindowsIdentity.GetCurrent();
             if (format == "d3d11")
             {
                 // Expose only the validated copy, never the producer's writable handle.
+                stage = "frame-slot.create-output-texture";
                 _output = _device.CreateTexture2D(desc);
+                stage = "frame-slot.query-output-mutex";
                 _reader = _output.QueryInterface<IDXGIKeyedMutex>();
+                stage = "frame-slot.share-output";
                 _outputHandle = Share(_output, Resource, me.User?.Value, true);
             }
             else
@@ -75,57 +88,72 @@ internal sealed class DirectFrameSlot : IDisposable
                 desc.BindFlags = 0;
                 desc.Usage = ResourceUsage.Staging;
                 desc.CPUAccessFlags = CpuAccessFlags.Read;
+                stage = "frame-slot.create-staging-texture";
                 _output = _device.CreateTexture2D(desc);
                 if (format == "bgra8")
                 {
-                    if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(me.User?.Value, out var sd, out _, true))
-                        throw new InvalidOperationException("无法建立只读帧 ACL");
+                    stage = "frame-slot.create-mapping-acl";
+                    if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(me.User?.Value, out var sd, out var aclError, true))
+                        throw new Win32Exception(aclError, "无法建立只读帧 ACL");
                     try
                     {
                         var sa = new RdpD3DRenderer.Win32SecurityAttributes {
                             nLength = (uint)Marshal.SizeOf<RdpD3DRenderer.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
+                        stage = "frame-slot.create-file-mapping";
                         _outputHandle = CreateFileMappingW(new IntPtr(-1), ref sa, 4, 0, (uint)bytes + 16, Resource);
-                        if (_outputHandle.IsInvalid || Marshal.GetLastWin32Error() == 183)
-                            throw new InvalidOperationException("无法独占创建只读帧映射");
+                        var mappingError = Marshal.GetLastPInvokeError();
+                        if (_outputHandle.IsInvalid || mappingError == 183) // ERROR_ALREADY_EXISTS
+                            throw new Win32Exception(mappingError, "无法独占创建只读帧映射");
+                        stage = "frame-slot.map-view";
                         _pixels = MapViewOfFile(_outputHandle, 2, 0, 0, (nuint)(bytes + 16));
-                        if (_pixels == IntPtr.Zero) throw new InvalidOperationException("帧映射失败");
+                        if (_pixels == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastPInvokeError(), "帧映射失败");
                     }
-                    finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd); }
+                    finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd, _channel); }
                 }
             }
         }
-        catch { Dispose(); throw; }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, _channel);
+            ReleaseResources();
+            throw;
+        }
     }
 
-    private static ID3D11Device CreateDevice(long luid)
+    private ID3D11Device CreateDevice(long luid)
     {
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
-        for (uint i = 0; factory.EnumAdapters1(i, out var candidate).Success; i++)
-        using (candidate)
+        for (uint i = 0; ; i++)
         {
-            var adapter = candidate.Description1;
+            var enumerate = factory.EnumAdapters1(i, out var candidate);
+            if (enumerate.Code == unchecked((int)0x887A0002)) break; // DXGI_ERROR_NOT_FOUND
+            if (enumerate.Failure) throw new COMException("DXGI 枚举适配器失败", enumerate.Code);
+            using var candidateLease = candidate;
+            var adapter = candidateLease.Description1;
             if ((((long)adapter.Luid.HighPart << 32) | (uint)adapter.Luid.LowPart) != luid ||
                 ((uint)adapter.Flags & 2) != 0) continue;
-            var hr = D3D11.D3D11CreateDevice(candidate, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+            var hr = D3D11.D3D11CreateDevice(candidateLease, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out ID3D11Device? device);
             if (hr.Success && device != null) return device;
-            device?.Dispose();
-            break;
+            Exception? cleanup = null;
+            DisposeResource(device, "frame-slot.dispose-rejected-device", ref cleanup);
+            if (hr.Failure) throw new COMException("D3D11 创建设备失败", hr.Code);
+            throw new InvalidOperationException("D3D11 未返回设备");
         }
         throw new InvalidOperationException("找不到与代理匹配的硬件显卡");
     }
 
-    private static SafeFileHandle Share(ID3D11Texture2D texture, string name, string? sid, bool readOnly)
+    private SafeFileHandle Share(ID3D11Texture2D texture, string name, string? sid, bool readOnly)
     {
-        if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(sid, out var sd, out _, readOnly))
-            throw new InvalidOperationException("无法建立共享纹理 ACL");
+        if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(sid, out var sd, out var error, readOnly))
+            throw new Win32Exception(error, "无法建立共享纹理 ACL");
         try { return new SafeFileHandle(RdpD3DRenderer.CreateNamedTextureHandle(texture, name, sd, readOnly), true); }
-        finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd); }
+        finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd, _channel); }
     }
 
     internal FrameTimings? Timings { get; set; }
 
-    private unsafe void Transfer(IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
+    private unsafe void Transfer(string stage, IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
     {
         var obj = mutex.NativePointer;
         var table = *(IntPtr**)obj;
@@ -133,16 +161,29 @@ internal sealed class DirectFrameSlot : IDisposable
         var release = (delegate* unmanaged[Stdcall]<IntPtr, ulong, int>)table[9];
         // Buffered return checks run concurrently with the producer. The timing
         // accumulator is per-producer, so don't mutate it from the reader thread.
+        int acquired;
         using (new FrameTimings.Span(_buffered ? null : Timings, FrameTimings.Stage.Mutex))
-            if (acquire(obj, from, timeout) != 0) throw new InvalidOperationException("显存槽超时或所有者异常退出");
+            acquired = acquire(obj, from, timeout);
+        if (acquired != 0)
+        {
+            FailureLog.Write(stage + ".acquire", correlation: _channel, code: acquired);
+            throw new COMException("显存槽超时或所有者异常退出", acquired);
+        }
+        var completed = false;
         try
         {
             action();
+            completed = true;
         }
         finally
         {
-            if (release(obj, to) != 0) throw new InvalidOperationException("无法归还显存槽");
+            var released = release(obj, to);
             GC.KeepAlive(mutex);
+            if (released != 0)
+            {
+                FailureLog.Write(stage + ".release", correlation: _channel, code: released);
+                if (completed) throw new COMException("无法归还显存槽", released);
+            }
         }
     }
 
@@ -150,7 +191,7 @@ internal sealed class DirectFrameSlot : IDisposable
     internal void WithInput(Action publish)
     {
         if (!_buffered) throw new InvalidOperationException();
-        Transfer(_writer, 1, 0, () =>
+        Transfer("frame-slot.buffered-input", _writer, 1, 0, () =>
         {
             _publishingThread = Environment.CurrentManagedThreadId;
             try { publish(); }
@@ -175,50 +216,69 @@ internal sealed class DirectFrameSlot : IDisposable
             _owner = owner;
             _bytes = checked(2 * owner.Layout.Budget);
             var total = Interlocked.Add(ref _reserved, _bytes);
+            var stage = "frame-slot.reserve-reader-pair";
             try
             {
                 if (total > 256L * 1024 * 1024) throw new InvalidOperationException("显存取帧缓冲区预算已满");
+                stage = "frame-slot.read-pair-identity";
                 using var me = WindowsIdentity.GetCurrent();
                 for (int i = 0; i < 2; i++)
                 {
                     _names[i] = @"Local\YomoriRead_" + Guid.NewGuid().ToString("N");
+                    stage = "frame-slot.create-pair-texture";
                     _textures[i] = owner._device.CreateTexture2D(owner._input.Description);
+                    stage = "frame-slot.query-pair-mutex";
                     _mutexes[i] = _textures[i].QueryInterface<IDXGIKeyedMutex>();
-                    _handles[i] = Share(_textures[i], _names[i], me.User?.Value, true);
+                    stage = "frame-slot.share-pair-texture";
+                    _handles[i] = owner.Share(_textures[i], _names[i], me.User?.Value, true);
                 }
             }
-            catch { Dispose(); throw; }
+            catch (Exception error)
+            {
+                FailureLog.Write(stage, error, owner._channel);
+                ReleaseResources();
+                throw;
+            }
         }
 
         internal string Resource(int index) => _names[index];
         internal void Copy(int index, bool reclaim)
         {
             if (_owner._publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
-            _owner.Transfer(_mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
+            _owner.Transfer("frame-slot.copy-to-pair", _mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
             {
                 _owner._context.CopyResource(_textures[index], _owner._input);
                 _owner._context.Flush();
             }, 5);
         }
 
-        internal void Returned(int index) => _owner.Transfer(_mutexes[index], 0, 0, static () => { });
+        internal void Returned(int index) => _owner.Transfer("frame-slot.return-pair", _mutexes[index], 0, 0, static () => { });
 
         public void Dispose()
         {
+            if (ReleaseResources() is { } error) ExceptionDispatchInfo.Throw(error);
+        }
+
+        private Exception? ReleaseResources()
+        {
             var bytes = Interlocked.Exchange(ref _bytes, 0);
-            if (bytes == 0) return;
+            if (bytes == 0) return null;
+            Exception? first = null;
             for (int i = 0; i < 2; i++)
             {
-                _handles[i]?.Dispose(); _mutexes[i]?.Dispose(); _textures[i]?.Dispose();
+                _owner.DisposeResource(_handles[i], "frame-slot.close-pair-handle", ref first);
+                _owner.DisposeResource(_mutexes[i], "frame-slot.dispose-pair-mutex", ref first);
+                _owner.DisposeResource(_textures[i], "frame-slot.dispose-pair-texture", ref first);
             }
             Interlocked.Add(ref _reserved, -bytes);
+            return first;
         }
     }
 
     internal void CheckReturned()
     {
         // A control-plane acknowledgement alone cannot prove GPU work finished.
-        if (_reader != null) Transfer(_reader, 0, 0, static () => { });
+        if (_reader != null) Transfer("frame-slot.return-output", _reader, 0, 0, static () => { });
     }
 
     internal unsafe string Deliver(long sourceSeq, int maxWidth)
@@ -233,19 +293,30 @@ internal sealed class DirectFrameSlot : IDisposable
         }
         if (_reader != null)
         {
-            Transfer(_reader, 0, 1, () => Transfer(_writer, 1, 0, Copy));
+            Transfer("frame-slot.deliver-output", _reader, 0, 1, () => Transfer("frame-slot.copy-input", _writer, 1, 0, Copy));
             return string.Empty;
         }
-        Transfer(_writer, 1, 0, Copy);
+        Transfer("frame-slot.copy-input", _writer, 1, 0, Copy);
         Vortice.Direct3D11.MappedSubresource mapped;
-        using (new FrameTimings.Span(Timings, FrameTimings.Stage.Map))
+        try
+        {
+            using var timing = new FrameTimings.Span(Timings, FrameTimings.Stage.Map);
             mapped = _context.Map(_output, 0, MapMode.Read, MapFlags.None);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("frame-slot.map-staging-texture", error, _channel);
+            throw;
+        }
+        var stage = "frame-slot.readback-geometry";
+        var readbackFailed = false;
         try
         {
             int stride = checked((int)mapped.RowPitch), rowBytes = _width * 4;
             if (mapped.DataPointer == IntPtr.Zero || stride < rowBytes) throw new InvalidOperationException("无效的显存行距");
             if (_pixels != IntPtr.Zero)
             {
+                stage = "frame-slot.readback-shared-rows";
                 using var rows = new FrameTimings.Span(Timings, FrameTimings.Stage.Rows);
                 var start = (byte*)_pixels;
                 var end = start + 8 + checked(rowBytes * _height);
@@ -257,6 +328,7 @@ internal sealed class DirectFrameSlot : IDisposable
                 Volatile.Write(ref *(long*)start, sourceSeq);
                 return string.Empty;
             }
+            stage = "frame-slot.encode-png";
             using var image = new Bitmap(_width, _height, stride, PixelFormat.Format32bppRgb, mapped.DataPointer);
             var (width, height) = Layout.Scaled(maxWidth);
             using var scaled = width == _width ? null : new Bitmap(image, width, height);
@@ -266,18 +338,54 @@ internal sealed class DirectFrameSlot : IDisposable
                 throw new InvalidOperationException("PNG 超过协议上限，请缩小截取区域");
             return Convert.ToBase64String(png.GetBuffer(), 0, checked((int)png.Length));
         }
-        finally { _context.Unmap(_output, 0); }
+        catch (Exception error)
+        {
+            readbackFailed = true;
+            FailureLog.Write(stage, error, _channel);
+            throw;
+        }
+        finally
+        {
+            try { _context.Unmap(_output, 0); }
+            catch (Exception error)
+            {
+                FailureLog.Write("frame-slot.unmap-staging-texture", error, _channel);
+                if (!readbackFailed) throw;
+            }
+        }
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        if (_pixels != IntPtr.Zero) UnmapViewOfFile(_pixels);
-        _outputHandle?.Dispose(); _inputHandle?.Dispose();
-        _reader?.Dispose(); _writer?.Dispose();
-        if (!_buffered) _output?.Dispose();
-        _input?.Dispose(); _context?.Dispose(); _device?.Dispose();
+        if (ReleaseResources() is { } error) ExceptionDispatchInfo.Throw(error);
+    }
+
+    private Exception? ReleaseResources()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return null;
+        Exception? first = null;
+        if (_pixels != IntPtr.Zero && !UnmapViewOfFile(_pixels))
+            FailureLog.Write("frame-slot.unmap-view", correlation: _channel, code: Marshal.GetLastPInvokeError());
+        DisposeResource(_outputHandle, "frame-slot.close-output-handle", ref first);
+        DisposeResource(_inputHandle, "frame-slot.close-input-handle", ref first);
+        DisposeResource(_reader, "frame-slot.dispose-output-mutex", ref first);
+        DisposeResource(_writer, "frame-slot.dispose-input-mutex", ref first);
+        if (!_buffered) DisposeResource(_output, "frame-slot.dispose-output-texture", ref first);
+        DisposeResource(_input, "frame-slot.dispose-input-texture", ref first);
+        DisposeResource(_context, "frame-slot.dispose-context", ref first);
+        DisposeResource(_device, "frame-slot.dispose-device", ref first);
         Interlocked.Add(ref _reserved, -Layout.Budget);
+        return first;
+    }
+
+    private void DisposeResource(IDisposable? resource, string stage, ref Exception? first)
+    {
+        try { resource?.Dispose(); }
+        catch (Exception error)
+        {
+            first ??= error;
+            FailureLog.Write(stage, error, _channel);
+        }
     }
 
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
@@ -285,6 +393,6 @@ internal sealed class DirectFrameSlot : IDisposable
         uint protect, uint high, uint low, string name);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr MapViewOfFile(SafeFileHandle handle, uint access, uint high, uint low, nuint bytes);
-    [DllImport("kernel32")]
+    [DllImport("kernel32", SetLastError = true)]
     private static extern bool UnmapViewOfFile(IntPtr address);
 }

@@ -44,9 +44,9 @@ public static class LocalGroupMembershipService
                 productName = key.GetValue("ProductName") as string ?? "";
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 读不到就是 Unknown，交给 Plan 拒绝
+            FailureLog.Write("local-account.read-windows-edition", error);
         }
 
         return (RdpEditions.Classify(editionId, productName), editionId, productName);
@@ -55,7 +55,7 @@ public static class LocalGroupMembershipService
     /// <summary>
     /// 由内置组的 SID 取本机上的**本地化组名**；组不存在返回 null。
     /// </summary>
-    public static string? ResolveGroupName(string groupSid)
+    public static string? ResolveGroupName(string groupSid, string? correlation = null)
     {
         try
         {
@@ -66,14 +66,22 @@ public static class LocalGroupMembershipService
             var slash = account.IndexOf('\\');
             return slash > 0 ? account.Substring(slash + 1) : account;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write(GroupDiagnosticPrefix(groupSid) + ".resolve-name", error, correlation, level: FailureLog.Level.Warning);
             return null;
         }
     }
 
+    internal static string GroupDiagnosticPrefix(string groupSid) => groupSid switch
+    {
+        RdpEditions.AdministratorsSid => "local-group.administrators",
+        RdpEditions.RemoteDesktopUsersSid => "local-group.remote-desktop",
+        _ => "local-group",
+    };
+
     /// <summary>把本机账户名解析成 SID。账户不存在返回 null。</summary>
-    public static string? ResolveAccountSid(string? accountName)
+    public static string? ResolveAccountSid(string? accountName, string? correlation = null)
     {
         var bare = RdpGrantPlanner.BareAccountName(accountName);
         if (bare.Length == 0)
@@ -87,12 +95,15 @@ public static class LocalGroupMembershipService
                 .Translate(typeof(SecurityIdentifier));
             return sid.Value;
         }
-        catch (IdentityNotMappedException)
+        catch (IdentityNotMappedException error)
         {
+            if (correlation is not null)
+                FailureLog.Write("local-account.sid-not-mapped", error, correlation, level: FailureLog.Level.Warning);
             return null;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("local-account.resolve-sid", error, correlation);
             return null;
         }
     }
@@ -106,92 +117,109 @@ public static class LocalGroupMembershipService
     /// <c>NetLocalGroupGetMembers</c> 在成员多到一次给不全时返回 <c>ERROR_MORE_DATA</c>(234)，
     /// 此时必须带 <c>resume_handle</c> 继续读，读全了才能断言"不在组里"。
     /// </remarks>
-    public static bool? IsMember(string groupName, string accountSid)
+    public static bool? IsMember(string groupName, string accountSid, string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         if (string.IsNullOrEmpty(groupName) || string.IsNullOrEmpty(accountSid))
         {
+            FailureLog.Write("local-group.member-query-rejected", correlation: correlation, level: FailureLog.Level.Warning);
             return null;
         }
 
-        var resumeHandle = IntPtr.Zero;
+        var (members, complete) = ReadMemberSids(groupName, correlation);
+        if (members.Contains(accountSid)) return true;
+        return complete ? false : null;
+    }
+
+    internal static (HashSet<string> Members, bool Complete) ReadMemberSids(
+        string groupName, string correlation, string operation = "local-group")
+    {
+        var members = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        nuint resume = 0;
+        var complete = true;
         var size = Marshal.SizeOf<Native.LOCALGROUP_MEMBERS_INFO_0>();
-        var examined = 0;
 
         try
         {
-            while (true)
+            for (var page = 0; page < 256; page++)
             {
                 var buffer = IntPtr.Zero;
                 try
                 {
                     var code = Native.NetLocalGroupGetMembers(
-                        null, groupName, 0, out buffer, -1, out var read, out var total, ref resumeHandle);
+                        null, groupName, 0, out buffer, -1, out var read, out _, ref resume);
 
                     if (code != 0 && code != Native.ErrorMoreData)
                     {
-                        return null;
+                        FailureLog.Write(operation + ".enumerate-members", correlation: correlation, code: code,
+                            observations: members.Count);
+                        return (members, false);
+                    }
+                    if (read < 0 || (read > 0 && buffer == IntPtr.Zero))
+                    {
+                        FailureLog.Write(operation + ".invalid-member-page", correlation: correlation, code: code,
+                            observations: members.Count);
+                        return (members, false);
                     }
 
                     for (var i = 0; i < read; i++)
                     {
-                        var item = Marshal.PtrToStructure<Native.LOCALGROUP_MEMBERS_INFO_0>(buffer + (i * size));
-                        if (item.pSid == IntPtr.Zero)
+                        try
                         {
-                            continue;
+                            var item = Marshal.PtrToStructure<Native.LOCALGROUP_MEMBERS_INFO_0>(buffer + (i * size));
+                            if (item.pSid == IntPtr.Zero)
+                            {
+                                complete = false;
+                                FailureLog.Write(operation + ".empty-member-sid", correlation: correlation, level: FailureLog.Level.Warning);
+                                continue;
+                            }
+                            members.Add(new SecurityIdentifier(item.pSid).Value);
                         }
-
-                        var sid = new SecurityIdentifier(item.pSid);
-                        if (string.Equals(sid.Value, accountSid, StringComparison.OrdinalIgnoreCase))
+                        catch (Exception error)
                         {
-                            return true;
+                            complete = false;
+                            FailureLog.Write(operation + ".decode-member", error, correlation, level: FailureLog.Level.Warning);
                         }
                     }
 
-                    examined += read;
-
-                    if (code != Native.ErrorMoreData)
+                    if (code == 0) return (members, complete);
+                    if (read == 0 || resume == 0)
                     {
-                        // 读完了：到这里才能断言"不在组里"
-                        return false;
-                    }
-
-                    // 说要继续却一条没给 / 已经数满却还没拿到结束信号 → 读取不完整
-                    if (read <= 0)
-                    {
-                        return null;
-                    }
-
-                    if (total > 0 && examined >= total)
-                    {
-                        return false;
+                        FailureLog.Write(operation + ".member-pagination-stalled", correlation: correlation,
+                            code: code, observations: members.Count);
+                        return (members, false);
                     }
                 }
                 finally
                 {
-                    if (buffer != IntPtr.Zero)
-                    {
-                        _ = Native.NetApiBufferFree(buffer);
-                    }
+                    FreeNetApiBuffer(buffer, operation + ".release-members", correlation);
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            return null;
+            FailureLog.Write(operation + ".enumerate-members", error, correlation, observations: members.Count);
+            return (members, false);
         }
-        finally
+        FailureLog.Write(operation + ".member-page-limit", correlation: correlation, observations: members.Count);
+        return (members, false);
+    }
+
+    internal static void FreeNetApiBuffer(IntPtr buffer, string operation, string correlation)
+    {
+        if (buffer == IntPtr.Zero) return;
+        try
         {
-            // 续读句柄由调用方负责释放（MSDN：resume_handle 用完要交给 NetApiBufferFree）
-            if (resumeHandle != IntPtr.Zero)
-            {
-                _ = Native.NetApiBufferFree(resumeHandle);
-            }
+            var code = Native.NetApiBufferFree(buffer);
+            if (code != 0) FailureLog.Write(operation, correlation: correlation, code: code);
         }
+        catch (Exception error) { FailureLog.Write(operation, error, correlation); }
     }
 
     /// <summary>把账户加入组。已存在返回 (true, 1378, ...)，按幂等处理。</summary>
-    public static (bool Ok, int Code, string Error) AddMember(string groupName, string accountSid)
+    public static (bool Ok, int Code, string Error) AddMember(string groupName, string accountSid, string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         try
         {
             var sid = new SecurityIdentifier(accountSid);
@@ -205,6 +233,8 @@ public static class LocalGroupMembershipService
             {
                 var info = new Native.LOCALGROUP_MEMBERS_INFO_0 { pSid = pinned.AddrOfPinnedObject() };
                 var code = Native.NetLocalGroupAddMembers(null, groupName, 0, ref info, 1);
+                if (code is not (0 or 1378))
+                    FailureLog.Write("local-group.add-member", correlation: correlation, code: code);
                 return code switch
                 {
                     0 => (true, 0, ""),
@@ -219,6 +249,7 @@ public static class LocalGroupMembershipService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("local-group.add-member", ex, correlation);
             return (false, -1, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -229,6 +260,7 @@ public static class LocalGroupMembershipService
     /// </summary>
     public static (bool Ok, int Code, string Error) RemoveMember(string groupName, string accountSid)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
             var sid = new SecurityIdentifier(accountSid);
@@ -240,6 +272,8 @@ public static class LocalGroupMembershipService
             {
                 var info = new Native.LOCALGROUP_MEMBERS_INFO_0 { pSid = pinned.AddrOfPinnedObject() };
                 var code = Native.NetLocalGroupDelMembers(null, groupName, 0, ref info, 1);
+                if (code is not (0 or 1377))
+                    FailureLog.Write("local-group.remove-member", correlation: correlation, code: code);
                 return code switch
                 {
                     0 => (true, 0, ""),
@@ -254,6 +288,7 @@ public static class LocalGroupMembershipService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("local-group.remove-member", ex, correlation);
             return (false, -1, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -268,11 +303,13 @@ public static class LocalGroupMembershipService
     /// </remarks>
     public static RdpGrantPrecheck Inspect(string? accountName)
     {
-        var adminGroupName = ResolveGroupName(RdpEditions.AdministratorsSid);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var adminGroupName = ResolveGroupName(RdpEditions.AdministratorsSid, correlation);
         var plan = RdpGrantPlanner.Plan(accountName, Environment.MachineName, adminGroupName is not null);
 
         if (!plan.Allowed)
         {
+            FailureLog.Write("local-group.grant-precheck-rejected", correlation: correlation, level: FailureLog.Level.Warning);
             return new RdpGrantPrecheck
             {
                 Plan = plan,
@@ -281,7 +318,7 @@ public static class LocalGroupMembershipService
             };
         }
 
-        var accountSid = ResolveAccountSid(plan.AccountName);
+        var accountSid = ResolveAccountSid(plan.AccountName, correlation);
         if (accountSid is null)
         {
             // 授权链路本身不建账户 —— 建账户是「通道管理 → 新建用户」那个显式入口的事
@@ -289,13 +326,11 @@ public static class LocalGroupMembershipService
             {
                 Plan = plan,
                 GroupName = adminGroupName!,
-                Failure = $"本机没有账户「{plan.AccountName}」。"
-                          + "可以在「通道管理」页点「新建」→「还没有，先建账户」建一个，"
-                          + "或用 Windows 设置的「账户 → 其他用户」添加。",
+                Failure = $"未能确认本机账户「{plan.AccountName}」的 SID。请核对账户后重试。诊断编号 {correlation}。",
             };
         }
 
-        var member = IsMember(adminGroupName!, accountSid);
+        var member = IsMember(adminGroupName!, accountSid, correlation);
         return new RdpGrantPrecheck
         {
             Plan = plan,
@@ -303,7 +338,7 @@ public static class LocalGroupMembershipService
             AccountSid = accountSid,
             IsAlreadyMember = member,
             Failure = member is null
-                ? $"查不出「{plan.AccountName}」在「{adminGroupName}」里的现有成员关系，未做任何修改。"
+                ? $"无法确认「{plan.AccountName}」在「{adminGroupName}」里的成员关系。诊断编号 {correlation}。"
                 : "",
         };
     }
@@ -320,25 +355,27 @@ public static class LocalGroupMembershipService
     /// </param>
     public static RdpGrantResult AuthorizeAsAdministrator(string? accountName, string? confirmedAccountSid = null)
     {
-        var adminGroupName = ResolveGroupName(RdpEditions.AdministratorsSid);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var adminGroupName = ResolveGroupName(RdpEditions.AdministratorsSid, correlation);
         var plan = RdpGrantPlanner.Plan(accountName, Environment.MachineName, adminGroupName is not null);
 
         if (!plan.Allowed)
         {
+            FailureLog.Write("local-group.grant-rejected", correlation: correlation, level: FailureLog.Level.Warning);
             return RdpGrantResult.Refused(plan.Reason);
         }
 
-        var accountSid = ResolveAccountSid(plan.AccountName);
+        var accountSid = ResolveAccountSid(plan.AccountName, correlation);
         if (accountSid is null)
         {
             return RdpGrantResult.Failed(
-                $"本机已经找不到账户「{plan.AccountName}」（可能在确认后被删除）。"
-                + "要重建的话用「通道管理」页的「新建」→「还没有，先建账户」。");
+                $"未能重新确认本机账户「{plan.AccountName}」的 SID。请核对账户后重试。诊断编号 {correlation}。");
         }
 
         if (confirmedAccountSid is { Length: > 0 }
             && !string.Equals(confirmedAccountSid, accountSid, StringComparison.OrdinalIgnoreCase))
         {
+            FailureLog.Write("local-group.grant-account-changed", correlation: correlation, level: FailureLog.Level.Warning);
             return RdpGrantResult.Refused(
                 $"账户「{plan.AccountName}」的身份在确认之后变了（{confirmedAccountSid} → {accountSid}），未做任何修改。",
                 "确认时解析到的 SID 与执行前复解析的 SID 不一致，按计划书 §4.1 停止授权。");
@@ -348,10 +385,10 @@ public static class LocalGroupMembershipService
         var groupSid = plan.GroupSid;
         var bare = plan.AccountName;
 
-        var before = IsMember(groupName, accountSid);
+        var before = IsMember(groupName, accountSid, correlation);
         if (before is null)
         {
-            return RdpGrantResult.Failed($"查不出「{bare}」在「{groupName}」里的现有成员关系，未做修改。");
+            return RdpGrantResult.Failed($"无法确认「{bare}」在「{groupName}」里的成员关系。诊断编号 {correlation}。");
         }
 
         if (before == true)
@@ -370,9 +407,9 @@ public static class LocalGroupMembershipService
         }
 
         // 先落盘 intent 再改权限：进程在写的中间被崩溃/强杀时，仍能分辨"打算做什么"（计划书 §6）
-        var (opId, intentSaved) = RdpGrantStore.AppendIntent(bare, accountSid, groupSid, groupName, "false");
+        var (opId, intentSaved) = RdpGrantStore.AppendIntent(bare, accountSid, groupSid, groupName, "false", correlation);
 
-        var (ok, code, error) = AddMember(groupName, accountSid);
+        var (ok, code, error) = AddMember(groupName, accountSid, correlation);
         if (!ok)
         {
             _ = RdpGrantStore.AppendOutcome(
@@ -384,9 +421,11 @@ public static class LocalGroupMembershipService
         }
 
         // 回读：加了不等于加上了
-        var after = IsMember(groupName, accountSid);
+        var after = IsMember(groupName, accountSid, correlation);
         if (after != true)
         {
+            FailureLog.Write(after is null ? "local-group.grant-readback-unavailable" : "local-group.grant-readback-absent",
+                correlation: correlation, code: code);
             _ = RdpGrantStore.AppendOutcome(
                 bare, opId, accountSid, groupSid, groupName,
                 before: "false", request: code == 0 ? "ok" : code.ToString(CultureInfo.InvariantCulture),
@@ -482,7 +521,7 @@ public static class LocalGroupMembershipService
             int preferredMaximumLength,
             out int entriesRead,
             out int totalEntries,
-            ref IntPtr resumeHandle);
+            ref nuint resumeHandle);
 
         [DllImport("netapi32.dll")]
         public static extern int NetApiBufferFree(IntPtr buffer);
@@ -560,9 +599,9 @@ public static class RdpGrantStore
     /// 执行前写下"打算做什么"。返回操作 ID 与是否真的落盘。
     /// </summary>
     public static (string OpId, bool Saved) AppendIntent(
-        string accountName, string accountSid, string groupSid, string groupName, string beforeMember)
+        string accountName, string accountSid, string groupSid, string groupName, string beforeMember, string? correlation = null)
     {
-        var opId = Guid.NewGuid().ToString("N")[..12];
+        var opId = correlation ?? Guid.NewGuid().ToString("N")[..12];
 
         var saved = Write(new GrantRecord
         {
@@ -642,6 +681,7 @@ public static class RdpGrantStore
     /// <summary>追加一行。失败返回 false —— 记账失败不能吞掉，调用方要把"记录保存失败"讲给用户。</summary>
     private static bool Write(GrantRecord record)
     {
+        var correlation = string.IsNullOrEmpty(record.OpId) ? Guid.NewGuid().ToString("N")[..12] : record.OpId;
         try
         {
             var directory = Path.GetDirectoryName(FilePath);
@@ -659,25 +699,33 @@ public static class RdpGrantStore
 
             return true;
         }
-        catch
+        catch (Exception error)
         {
+            var stage = record.Action switch
+            {
+                "intent" => "local-group.ledger-append-intent",
+                "result" => "local-group.ledger-append-outcome",
+                _ => "local-group.ledger-append",
+            };
+            FailureLog.Write(stage, error, correlation);
             return false;
         }
     }
 
     /// <summary>读出全部记录（供后续的核销/展示用）。</summary>
-    public static IReadOnlyList<GrantRecord> List()
+    public static IReadOnlyList<GrantRecord> List() => ReadLedger().Records;
+
+    internal static (IReadOnlyList<GrantRecord> Records, bool Complete, string Correlation) ReadLedger(string? path = null)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         var records = new List<GrantRecord>();
+        var malformed = 0;
+        var readFailed = false;
+        JsonException? firstParseFailure = null;
 
         try
         {
-            if (!File.Exists(FilePath))
-            {
-                return records;
-            }
-
-            foreach (var line in File.ReadLines(FilePath))
+            foreach (var line in File.ReadLines(path ?? FilePath))
             {
                 var text = line.Trim();
                 if (text.Length == 0)
@@ -692,18 +740,26 @@ public static class RdpGrantStore
                     {
                         records.Add(record);
                     }
+                    else malformed++;
                 }
-                catch
+                catch (JsonException error)
                 {
-                    // 单行损坏不影响其它行
+                    firstParseFailure ??= error;
+                    malformed++;
                 }
             }
         }
-        catch
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            // 读不出来就当没有
+            readFailed = true;
+            FailureLog.Write("local-group.ledger-read", error, correlation, observations: records.Count);
         }
+        if (malformed > 0)
+            FailureLog.Write("local-group.ledger-invalid-rows", firstParseFailure, correlation,
+                observations: malformed, level: FailureLog.Level.Warning);
 
-        return records;
+        return (records, !readFailed && malformed == 0, correlation);
     }
 }

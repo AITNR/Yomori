@@ -7,7 +7,10 @@
 //   - 消费方若要碰 UI，必须自行切 DispatcherQueue；
 //   - 回调里禁止调用 Disconnect()（原生侧死锁保护，见 ycn_rdp.h）。
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -59,16 +62,41 @@ namespace Yomori.Services
     {
         // ---- P/Invoke 回调必须保活，否则 GC 回收后原生回调野指针 ----
         private YcnRdpCallbacks? _nativeCallbacks;
-        private YcnCallbacks.OnConnected? _onConnected;
-        private YcnCallbacks.OnFrameReady? _onFrameReady;
-        private YcnCallbacks.OnDesktopResize? _onResize;
-        private YcnCallbacks.OnDisconnected? _onDisconnected;
-        private YcnCallbacks.OnError? _onError;
 
         private readonly object _gate = new();
         private readonly RdpDirtyPathStats _dirtyStats = new();
         private RdpClientState _state = RdpClientState.Idle;
         private int _session;
+        private readonly FailureLog.RepeatedStatus _mouseEnqueue = new("rdp-input.enqueue-pointer");
+        private readonly FailureLog.RepeatedStatus _keyDownEnqueue = new("rdp-input.enqueue-key-down");
+        private readonly FailureLog.RepeatedStatus _keyUpEnqueue = new("rdp-input.enqueue-key-up");
+        private readonly FailureLog.RepeatedStatus _syncEnqueue = new("rdp-input.enqueue-keyboard-sync");
+        private readonly FailureLog.RepeatedStatus _outputModeEnqueue = new("rdp-graphics.enqueue-output-mode");
+        private readonly object _nativeLogGate = new();
+        private readonly Queue<NativeLogEntry> _nativeLog = new();
+        private bool _nativeLogScheduled;
+        private int _nativeLogOverflow;
+        private const int NativeSendDiagnostic = -30;
+        private const int NativeLogCapacity = 128;
+        private const string FrameCallbackOperation = "rdp-native.callback-frame-ready";
+        private EventHandler<RdpFrameEventArgs>? _frameArrived;
+        private FrameSubscription[] _frameSubscriptions = Array.Empty<FrameSubscription>();
+
+        private readonly record struct NativeLogEntry(string Operation, int Code, int Count, FailureLog.Level Level, Exception? Error)
+        {
+            public DateTimeOffset At { get; } = DateTimeOffset.Now;
+        }
+
+        private sealed class FrameSubscription(EventHandler<RdpFrameEventArgs> handler)
+        {
+            public EventHandler<RdpFrameEventArgs> Handler { get; } = handler;
+            // Mutated under _nativeLogGate. A zero count is also read on the successful frame path.
+            public int FailureCount;
+            public int FailureSession;
+            public Exception? LastError;
+            public int? LastNativeCode;
+            public bool Retired;
+        }
         private bool _disconnectRequested;
         private string _decodeBackend = DecodeBackends.Auto;
         private string _renderBackend = RenderBackends.Auto;
@@ -162,7 +190,11 @@ namespace Yomori.Services
         /// <summary>会话建立（画面尺寸已定）。可能在原生线程触发。</summary>
         public event EventHandler<(int Session, uint Width, uint Height)>? Connected;
         /// <summary>有新帧可取。高频、可能在原生线程触发；用 TryGrabFrame 拷贝。</summary>
-        public event EventHandler<RdpFrameEventArgs>? FrameArrived;
+        public event EventHandler<RdpFrameEventArgs>? FrameArrived
+        {
+            add => ChangeFrameSubscription(value, add: true);
+            remove => ChangeFrameSubscription(value, add: false);
+        }
         /// <summary>远端桌面分辨率变更（M4：D3D 交换链需要跟着 Resize）。</summary>
         public event EventHandler<(int Session, uint Width, uint Height)>? DesktopResized;
         /// <summary>断开（每会话恰好一次）。reason 见 YcnDisconnectReason。</summary>
@@ -171,105 +203,28 @@ namespace Yomori.Services
         public event EventHandler<(int Session, int Code, string Message)>? ErrorOccurred;
 
         internal Action<bool>? SurfaceLifecycle { get; set; }
+        private readonly string _diagnosticChannelId = Guid.NewGuid().ToString("N")[..8];
+        internal string DiagnosticChannelId
+        {
+            get => _diagnosticChannelId;
+            init
+            {
+                if (value is { Length: 8 or 12 or 32 } && Array.TrueForAll(value.ToCharArray(), Uri.IsHexDigit))
+                    _diagnosticChannelId = value;
+            }
+        }
 
         /// <summary>发起连接。成功返回 true 并进入 Connecting；失败返回 false 并进入 Failed。</summary>
         public bool Connect(RdpConnectInfo info)
         {
             if (info is null)
             {
+                FailureLog.Write("rdp-native.connect-missing-parameters", correlation: DiagnosticChannelId, level: FailureLog.Level.Warning);
                 return false;
             }
 
-            lock (_gate)
-            {
-                var next = RdpClientStateMachine.Transition(_state, RdpClientEvent.ConnectRequested);
-                if (next == _state)
-                {
-                    return false; // 非法迁移（如重复 Connect）
-                }
-                if (!_completion.Task.IsCompleted) { return false; }
-                _disconnectRequested = false;
-                _completion = new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
-                _callbackRoot = System.Runtime.InteropServices.GCHandle.Alloc(this);
-                _state = next;
-            }
-
-            _onConnected = (user, session, w, h) =>
-            {
-                lock (_gate)
-                {
-                    _session = session;
-                    _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeConnected);
-                }
-
-                // 建连前挂上的消费者要在这里补一次：_session 为 0 时原生侧无从定位连接，
-                // 那时的暂停/恢复只记在托管侧。补发是幂等的。
-                ApplyDecodePause();
-
-                // 补发「建连之前」就记下的静音意图。
-                //
-                // 为什么必须有这一步（2026-10-22 用户报「首次启动任务时按钮显示已静音、实际仍有声，
-                // 必须关一次再开」的根因）：
-                //   ycn_rdp_set_muted 要求 state == YCN_STATE_RUNNING，否则返回 NOT_CONNECTED
-                //   且**不改** s->muted；而 UI 侧三处调用（VM 发起连接前、画面 SetClient、
-                //   按钮在 CONNECTING 期间被点）全都可能发生在 RUNNING 之前 → 全部静默失败。
-                //   UI 只认自己的 VM 标志（IsSurfaceMuted）去画图标，于是图标说静音、原生说没静音。
-                //   用户手动关一次（此时已 RUNNING，成功写 0）再开一次（成功写 1）才对上。
-                //
-                // 交给线程池而不是在原生回调线程里直接调：这里正处在 FreeRDP 的 PostConnect 里，
-                // 就地抢 g_lock 并调设备 SetVolume 属于在别人回调里做副作用；
-                // 线程池只多一跳（微秒级），而此时音频通道通常还没开始送数据。
-                // 任务体里重新读 _requestedMuted：以「最新意图」为准，避免补发把用户刚做的取消静音盖回去。
-                if (_requestedMuted)
-                {
-                    _ = System.Threading.Tasks.Task.Run(() =>
-                    {
-                        // 只对「本实例现在这条会话」补发：会话号存在复用可能，
-                        // 补发跑晚了就宁可不动，也绝不能把静音送到别的通道上去。
-                        if (_session != session)
-                        {
-                            return;
-                        }
-                        RdpNativeInterop.ycn_rdp_set_muted(session, _requestedMuted ? 1 : 0);
-                    });
-                }
-
-                Connected?.Invoke(this, (session, w, h));
-            };
-            _onFrameReady = (user, session, w, h, stride) =>
-                FrameArrived?.Invoke(this, new RdpFrameEventArgs { Session = session, Width = w, Height = h, Stride = stride });
-            _onResize = (user, session, w, h) =>
-                DesktopResized?.Invoke(this, (session, w, h));
-            _onDisconnected = (user, session, reason, detail) =>
-            {
-                lock (_gate)
-                {
-                    _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeDisconnected);
-                    _session = 0;
-                    SetFrameBuffer(Array.Empty<byte>());
-                }
-                try { Disconnected?.Invoke(this, (session, reason, detail ?? string.Empty)); }
-                finally
-                {
-                    // The native terminal callback occurs after all native resource teardown.
-                    lock (_gate)
-                    {
-                        ReleaseCallbackRoot();
-                        _completion.TrySetResult();
-                    }
-                }
-            };
-            _onError = (user, session, code, message) =>
-                ErrorOccurred?.Invoke(this, (session, code, message ?? string.Empty));
-
-            _nativeCallbacks = new YcnRdpCallbacks
-            {
-                Connected = _onConnected,
-                FrameReady = _onFrameReady,
-                DesktopResize = _onResize,
-                Disconnected = _onDisconnected,
-                Error = _onError,
-            };
+            if (!TryBeginConnection()) return false;
+            var connection = _completion;
 
             var p = new YcnRdpParams
             {
@@ -287,14 +242,15 @@ namespace Yomori.Services
                 UseGfx = info.DirectGpuGfx ? 2 : (info.UseGfx ? 1 : 0),
             };
 
-            var cb = _nativeCallbacks.Value;
             int session;
             try
             {
+                _nativeCallbacks = CreateNativeCallbacks();
+                var cb = _nativeCallbacks.Value;
                 var requestedPolicy = RdpDecodePolicy.Resolve(
                     info.DecodeBackend, info.RenderBackend, s_forceSoftwareFromCommandLine);
                 var useVersionedEntry = RdpNativeInterop.TryProbeDecodeApi(
-                    out var decodeApiVersion, out var decodeCapabilities);
+                    out var decodeApiVersion, out var decodeCapabilities, DiagnosticChannelId);
 
                 // AVC444 GPU 直显默认开启，但必须确认 native 能力、硬件解码策略和 GFX 管线。
                 // 显存直传（direct_gpu）由 WGC + Composition Swapchain 独占呈现，不静默回退 RDP 渲染。
@@ -331,12 +287,15 @@ namespace Yomori.Services
                 }
                 else
                 {
+                    FailureLog.Write("rdp-native.decode-api-version", correlation: DiagnosticChannelId, code: unchecked((int)decodeApiVersion));
+                    FailureLog.Write("rdp-native.decode-capabilities", correlation: DiagnosticChannelId, code: unchecked((int)decodeCapabilities));
                     throw new InvalidOperationException(
                         $"原生桥接 ycn_rdp.dll 不满足版本化解码 ABI（api={decodeApiVersion}, caps=0x{decodeCapabilities:X}）；拒绝静默降级旧入口。");
                 }
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("rdp-native.connect-call", error, DiagnosticChannelId);
                 lock (_gate)
                 {
                     _state = RdpClientState.Failed;
@@ -347,6 +306,9 @@ namespace Yomori.Services
             }
             if (session <= 0)
             {
+                // The native reason is thread-local and can be overwritten by another native call.
+                RdpNativeInterop.ReportConnectFailure(DiagnosticChannelId);
+                FailureLog.Write("rdp-native.connect-rejected", correlation: DiagnosticChannelId, code: session);
                 lock (_gate)
                 {
                     _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.ConnectRejected);
@@ -354,7 +316,8 @@ namespace Yomori.Services
                     _completion.TrySetResult();
                 }
                 var buf = new byte[512];
-                RdpNativeInterop.ycn_rdp_last_error(0, buf, (UIntPtr)buf.Length);
+                try { RdpNativeInterop.ycn_rdp_last_error(0, buf, (UIntPtr)buf.Length); }
+                catch (Exception error) { FailureLog.Write("rdp-native.read-connect-error", error, DiagnosticChannelId); }
                 throw new InvalidOperationException(
                     $"ycn_rdp_connect 失败（{session}）：{System.Text.Encoding.UTF8.GetString(buf).TrimEnd('\0')}");
             }
@@ -362,11 +325,242 @@ namespace Yomori.Services
             bool disconnect;
             lock (_gate)
             {
-                if (!_completion.Task.IsCompleted) { _session = session; }
-                disconnect = _disconnectRequested && !_completion.Task.IsCompleted;
+                var active = ReferenceEquals(connection, _completion) &&
+                    _state is RdpClientState.Connecting or RdpClientState.Connected;
+                if (active) { _session = session; }
+                disconnect = _disconnectRequested && active;
             }
-            if (disconnect) { RdpNativeInterop.ycn_rdp_disconnect(session); }
+            if (disconnect) { RdpNativeInterop.Disconnect(session, DiagnosticChannelId); }
             return true;
+        }
+
+        internal bool TryBeginConnection()
+        {
+            RdpClientState state;
+            try
+            {
+                lock (_gate)
+                {
+                    state = _state;
+                    var next = RdpClientStateMachine.Transition(state, RdpClientEvent.ConnectRequested);
+                    if (next != state && _completion.Task.IsCompleted)
+                    {
+                        var completion = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                        _callbackRoot = GCHandle.Alloc(this);
+                        _completion = completion;
+                        _disconnectRequested = false;
+                        _state = next;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-native.prepare-connection", error, DiagnosticChannelId);
+                throw;
+            }
+            QueueNativeLog("rdp-native.connect-already-active", (int)state, 1, FailureLog.Level.Warning);
+            return false;
+        }
+
+        internal YcnRdpCallbacks CreateNativeCallbacks() => new()
+        {
+            Connected = OnNativeConnected,
+            FrameReady = OnNativeFrameReady,
+            DesktopResize = (_, session, w, h) => NotifyCallbacks(DesktopResized, (session, w, h), "rdp-native.callback-desktop-resize", session),
+            Disconnected = OnNativeDisconnected,
+            Error = OnNativeError,
+        };
+
+        private void OnNativeConnected(IntPtr user, int session, uint width, uint height)
+        {
+            System.Threading.Tasks.TaskCompletionSource connection;
+            lock (_gate)
+            {
+                _session = session;
+                _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeConnected);
+                connection = _completion;
+            }
+
+            try { ApplyDecodePause(); }
+            catch (Exception error) { QueueNativeLog("rdp-native.callback-apply-decode-pause", session, 1, FailureLog.Level.Error, error); }
+
+            if (_requestedMuted)
+            {
+                // Reapply the latest intent off the FreeRDP PostConnect thread.
+                _ = System.Threading.Tasks.Task.Run(() =>
+                {
+                    try
+                    {
+                        lock (_gate)
+                        {
+                            if (_session != session || !ReferenceEquals(connection, _completion)) return;
+                        }
+                        ApplyNativeMute(session, _requestedMuted, "rdp-native.reapply-mute");
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("rdp-native.reapply-mute", error, DiagnosticChannelId, session);
+                    }
+                });
+            }
+
+            NotifyCallbacks(Connected, (session, width, height), "rdp-native.callback-connected", session);
+        }
+
+        private void OnNativeDisconnected(IntPtr user, int session, int reason, string detail)
+        {
+            try
+            {
+                lock (_gate)
+                {
+                    _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeDisconnected);
+                    _session = 0;
+                    SetFrameBuffer(Array.Empty<byte>());
+                }
+                RdpNativeInterop.ObserveTeardown(session, DiagnosticChannelId);
+                EndFrameFailures(Volatile.Read(ref _frameSubscriptions), retire: false, session: session);
+                QueueEnqueueDiagnosticsEnd();
+                if (reason == YcnDisconnectReason.Error)
+                    QueueNativeLog("rdp-native.disconnected-error", reason, 1, FailureLog.Level.Error);
+                NotifyCallbacks(Disconnected, (session, reason, detail ?? string.Empty), "rdp-native.callback-disconnected", session);
+            }
+            catch (Exception error)
+            {
+                QueueNativeLog("rdp-native.callback-disconnect-cleanup", session, 1, FailureLog.Level.Error, error);
+            }
+            finally
+            {
+                // Native detaches the callbacks before reporting disconnect and freeing the session.
+                lock (_gate)
+                {
+                    try { ReleaseCallbackRoot(); }
+                    catch (Exception error) { QueueNativeLog("rdp-native.callback-release-root", session, 1, FailureLog.Level.Error, error); }
+                    finally
+                    {
+                        _session = 0;
+                        _completion.TrySetResult();
+                    }
+                }
+            }
+        }
+
+        private void OnNativeError(IntPtr user, int session, int code, string message)
+        {
+            if (code != NativeSendDiagnostic)
+            {
+                QueueNativeLog("rdp-native.error-callback", code, 1, FailureLog.Level.Error);
+                NotifyCallbacks(ErrorOccurred, (session, code, message ?? string.Empty), "rdp-native.callback-error", session);
+            }
+            else if (TryParseNativeSendDiagnostic(message, out var operation, out var nativeCode, out var count, out var recovered))
+            {
+                var terminal = operation.StartsWith("rdp-native.event-loop-", StringComparison.Ordinal) ||
+                    operation.StartsWith("rdp-native.connect-setup-", StringComparison.Ordinal);
+                QueueNativeLog(operation, nativeCode, count,
+                    recovered ? FailureLog.Level.Info : terminal ? FailureLog.Level.Error : FailureLog.Level.Warning);
+            }
+            else QueueNativeLog("rdp-native.invalid-send-diagnostic", code, 1, FailureLog.Level.Warning);
+        }
+
+        private void NotifyCallbacks<T>(EventHandler<T>? handlers, T args, string operation, int session)
+        {
+            if (handlers is null) return;
+            foreach (EventHandler<T> handler in handlers.GetInvocationList())
+            {
+                try { handler(this, args); }
+                catch (Exception error) { QueueNativeLog(operation, session, 1, FailureLog.Level.Error, error); }
+            }
+        }
+
+        private void ChangeFrameSubscription(EventHandler<RdpFrameEventArgs>? handler, bool add)
+        {
+            FrameSubscription[] previous;
+            lock (_gate)
+            {
+                var next = add ? _frameArrived + handler : _frameArrived - handler;
+                if (ReferenceEquals(next, _frameArrived)) return;
+                var subscriptions = next is null ? Array.Empty<FrameSubscription>() :
+                    Array.ConvertAll(next.GetInvocationList(), static item => new FrameSubscription((EventHandler<RdpFrameEventArgs>)item));
+                _frameArrived = next;
+                previous = Interlocked.Exchange(ref _frameSubscriptions, subscriptions);
+            }
+            EndFrameFailures(previous, retire: true);
+        }
+
+        private void OnNativeFrameReady(IntPtr user, int session, uint width, uint height, uint stride)
+        {
+            var subscribers = Volatile.Read(ref _frameSubscriptions);
+            if (subscribers.Length == 0) return;
+            var args = new RdpFrameEventArgs { Session = session, Width = width, Height = height, Stride = stride };
+            foreach (var subscriber in subscribers)
+            {
+                try { subscriber.Handler(this, args); }
+                catch (Exception error)
+                {
+                    ObserveFrameCallback(subscriber, session, error);
+                    continue;
+                }
+                if (Volatile.Read(ref subscriber.FailureCount) != 0) ObserveFrameCallback(subscriber, session, error: null);
+            }
+        }
+
+        private void ObserveFrameCallback(FrameSubscription subscriber, int session, Exception? error)
+        {
+            var nativeCode = FailureLog.FindNativeCode(error);
+            bool schedule = false;
+            lock (_nativeLogGate)
+            {
+                if (subscriber.LastError is { } previous &&
+                    (subscriber.FailureSession != session || error is null || error.GetType() != previous.GetType() ||
+                     error.HResult != previous.HResult || nativeCode != subscriber.LastNativeCode))
+                    schedule = EndFrameFailureLocked(subscriber, recovered: error is null && subscriber.FailureSession == session);
+                if (error is not null)
+                {
+                    if (subscriber.FailureCount == 0)
+                    {
+                        schedule |= EnqueueNativeLogLocked(new(FrameCallbackOperation, session, 1, FailureLog.Level.Error, error));
+                        if (!subscriber.Retired && Volatile.Read(ref _session) == session)
+                        {
+                            subscriber.FailureSession = session;
+                            subscriber.LastNativeCode = nativeCode;
+                            subscriber.LastError = error;
+                            Volatile.Write(ref subscriber.FailureCount, 1);
+                        }
+                    }
+                    else
+                    {
+                        subscriber.LastError = error;
+                        if (subscriber.FailureCount < int.MaxValue) subscriber.FailureCount++;
+                    }
+                }
+            }
+            ScheduleNativeLog(schedule);
+        }
+
+        private void EndFrameFailures(FrameSubscription[] subscribers, bool retire, int? session = null)
+        {
+            bool schedule = false;
+            lock (_nativeLogGate)
+            {
+                foreach (var subscriber in subscribers)
+                {
+                    if (retire) subscriber.Retired = true;
+                    if (session is null || subscriber.FailureSession == session)
+                        schedule |= EndFrameFailureLocked(subscriber, recovered: false);
+                }
+            }
+            ScheduleNativeLog(schedule);
+        }
+
+        private bool EndFrameFailureLocked(FrameSubscription subscriber, bool recovered)
+        {
+            if (subscriber.FailureCount == 0) return false;
+            var schedule = EnqueueNativeLogLocked(new(FrameCallbackOperation + (recovered ? "-recovered" : "-ended"),
+                subscriber.FailureSession, subscriber.FailureCount, recovered ? FailureLog.Level.Info : FailureLog.Level.Warning,
+                subscriber.LastError));
+            subscriber.LastError = null;
+            Volatile.Write(ref subscriber.FailureCount, 0);
+            return schedule;
         }
 
         /// <summary>断开会话（语义 = mstsc「断开连接」）。幂等。</summary>
@@ -379,7 +573,7 @@ namespace Yomori.Services
                 session = _session;
                 if (session <= 0) { return; }
             }
-            RdpNativeInterop.ycn_rdp_disconnect(session);
+            RdpNativeInterop.Disconnect(session, DiagnosticChannelId);
         }
 
         /// <summary>拷贝当前帧到托管数组。返回 false 表示当前无帧/未连接。</summary>
@@ -436,21 +630,37 @@ namespace Yomori.Services
 
         internal void DisableAvc444Direct() => RdpNativeInterop.ycn_rdp_avc444_disable_v1(_session);
 
-        internal bool SupportsDirtyFrameCopy => RdpNativeInterop.SupportsDirtyApi;
+        internal bool SupportsDirtyFrameCopy => RdpNativeInterop.SupportsDirtyApi(DiagnosticChannelId);
 
         internal bool AttachDirtyRenderer(ulong token)
         {
             if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return false; }
-            if (token == 0) { _dirtyStats.RecordAttach(false); return false; }
-            var ok = RdpNativeInterop.ycn_rdp_dirty_attach(_session, token) == 0;
+            int code;
+            try { code = token == 0 ? -1 : RdpNativeInterop.ycn_rdp_dirty_attach(_session, token); }
+            catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
+            {
+                RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-attach-abi-rejected", error, DiagnosticChannelId);
+                _dirtyStats.RecordUnsupported();
+                return false;
+            }
+            var ok = code == 0;
             _dirtyStats.RecordAttach(ok);
+            if (!ok) FailureLog.Write("rdp-renderer.dirty-attach-native", correlation: DiagnosticChannelId, code: code);
             return ok;
         }
 
         internal void DetachDirtyRenderer(ulong token)
         {
-            if (token == 0 || !SupportsDirtyFrameCopy) return;
-            RdpNativeInterop.ycn_rdp_dirty_detach(_session, token);
+            if (token == 0) return;
+            int code;
+            try { code = RdpNativeInterop.ycn_rdp_dirty_detach(_session, token); }
+            catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
+            {
+                FailureLog.Write("rdp-native.dirty-detach-abi-rejected", error, DiagnosticChannelId, level: FailureLog.Level.Warning);
+                return;
+            }
+            if (code != 0 && !(code == -4 && State is (RdpClientState.Disconnected or RdpClientState.Failed)))
+                FailureLog.Write("rdp-renderer.dirty-detach-native", correlation: DiagnosticChannelId, code: code, level: FailureLog.Level.Warning);
         }
 
         /// <summary>dirty 路径累计计数（5 秒日志用；watchdog 走完整帧 API，不会计入）。</summary>
@@ -470,11 +680,20 @@ namespace Yomori.Services
             }
 
             int rc;
-            fixed (RdpNativeInterop.YcnDirtyRect* rectPtr = rects)
+            try
             {
-                rc = RdpNativeInterop.ycn_rdp_dirty_copy_pending(
-                    _session, token, (byte*)destination, destinationSize,
-                    destinationStride, out info, rectPtr, (uint)rects.Length);
+                fixed (RdpNativeInterop.YcnDirtyRect* rectPtr = rects)
+                {
+                    rc = RdpNativeInterop.ycn_rdp_dirty_copy_pending(
+                        _session, token, (byte*)destination, destinationSize,
+                        destinationStride, out info, rectPtr, (uint)rects.Length);
+                }
+            }
+            catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
+            {
+                RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-copy-abi-rejected", error, DiagnosticChannelId);
+                _dirtyStats.RecordUnsupported();
+                return -1;
             }
 
             long bytes = 0;
@@ -521,11 +740,18 @@ namespace Yomori.Services
         {
             if (token == 0) { _dirtyStats.RecordAck(false); return -1; }
             if (!SupportsDirtyFrameCopy) { _dirtyStats.RecordUnsupported(); return -1; }
-            var rc = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence);
+            int rc;
+            try { rc = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence); }
+            catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
+            {
+                RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-ack-abi-rejected", error, DiagnosticChannelId);
+                _dirtyStats.RecordUnsupported();
+                return -1;
+            }
             _dirtyStats.RecordAck(rc == 0);
             return rc;
         }
-        internal bool SupportsMappedFrameCopy => RdpNativeInterop.SupportsMappedFrameCopy;
+        internal bool SupportsMappedFrameCopy => RdpNativeInterop.SupportsMappedFrameCopy(DiagnosticChannelId);
 
         /// <summary>只读取当前帧元数据，不复制像素。供 D3D 首次初始化与旧路径降级使用。</summary>
         internal bool TryGetFrameInfo(out uint width, out uint height, out uint stride)
@@ -559,18 +785,29 @@ namespace Yomori.Services
             }
 
             int rc;
-            unsafe
+            try
             {
-                rc = RdpNativeInterop.ycn_rdp_copy_frame_strided(
-                    _session,
-                    (byte*)destination,
-                    destinationSize,
-                    destinationStride,
-                    out width,
-                    out height,
-                    out stride);
+                unsafe
+                {
+                    rc = RdpNativeInterop.ycn_rdp_copy_frame_strided(
+                        _session,
+                        (byte*)destination,
+                        destinationSize,
+                        destinationStride,
+                        out width,
+                        out height,
+                        out stride);
+                }
             }
-            return ClassifyMappedFrameCopyResult(rc);
+            catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
+            {
+                RdpNativeInterop.MarkMappedFrameCopyUnsupported(error, DiagnosticChannelId);
+                return RdpMappedFrameCopyResult.Unsupported;
+            }
+            var outcome = ClassifyMappedFrameCopyResult(rc);
+            if (outcome == RdpMappedFrameCopyResult.Error)
+                FailureLog.Write("rdp-renderer.mapped-copy-native", correlation: DiagnosticChannelId, code: rc);
+            return outcome;
         }
 
         internal static RdpMappedFrameCopyResult ClassifyMappedFrameCopyResult(int rc) => rc switch
@@ -684,14 +921,15 @@ namespace Yomori.Services
 
         /// <summary>注入鼠标事件（flags 取 YcnPtrFlags）。</summary>
         public bool SendMouse(uint flags, ushort x, ushort y)
-            => RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y) == 0;
+            => CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
 
         /// <summary>注入键盘事件（VSC 扫描码；扩展键如方向键/Right Ctrl 传 extended=true）。</summary>
         public bool SendKey(bool down, bool extended, ushort scancode) => SendKeyRc(down, extended, scancode) == 0;
 
         /// <summary>注入键盘事件并返回原生返回码（诊断用）。</summary>
         public int SendKeyRc(bool down, bool extended, ushort scancode)
-            => RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode);
+            => CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
+                down ? _keyDownEnqueue : _keyUpEnqueue);
 
         /// <summary>
         /// 把本机键盘 toggle 状态（NumLock/CapsLock/ScrollLock）同步给服务器。
@@ -708,7 +946,140 @@ namespace Yomori.Services
 
         /// <summary>按给定锁状态同步（测试/重连复用；未连接时返回 false）。</summary>
         public bool SyncKeyboardState(KeyboardToggleState state)
-            => _session > 0 && RdpNativeInterop.ycn_rdp_send_keyboard_sync(_session, state.ToWireFlags()) == 0;
+            => _session > 0 && CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_keyboard_sync(_session, state.ToWireFlags()), _syncEnqueue) == 0;
+
+        private int CheckNativeEnqueue(int code, FailureLog.RepeatedStatus diagnostics)
+        {
+            if (code == 0 || code is not (-4 or -8) || State == RdpClientState.Connected)
+                diagnostics.Observe(code, DiagnosticChannelId);
+            return code;
+        }
+
+        private void QueueEnqueueDiagnosticsEnd() => ThreadPool.UnsafeQueueUserWorkItem(static client =>
+        {
+            client._mouseEnqueue.End();
+            client._keyDownEnqueue.End();
+            client._keyUpEnqueue.End();
+            client._syncEnqueue.End();
+            client._outputModeEnqueue.End();
+        }, this, preferLocal: false);
+
+        internal static bool TryParseNativeSendDiagnostic(string? text, out string operation, out int code, out int count, out bool recovered)
+        {
+            operation = string.Empty;
+            code = count = 0;
+            recovered = false;
+            if (text is not { Length: > 0 and <= 40 }) return false;
+            var fields = text.Split(' ');
+            if (fields.Length != 4 || fields[1] is not ("0" or "1" or "2") ||
+                !uint.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out var raw) ||
+                !int.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out count) || count <= 0) return false;
+            if (fields[0] == "4" && fields[1] == "2" && raw == 0)
+            {
+                operation = "rdp-input.discarded-on-disconnect";
+                return true;
+            }
+            if (fields[0] == "19" && fields[1] == "2" && raw == 0)
+            {
+                operation = "rdp-native.deferred-send-diagnostic-overflow";
+                return true;
+            }
+            var singleFailure = fields[1] == "0" && count == 1;
+            var stage = fields[0] switch
+            {
+                "0" => "rdp-input.send-keyboard-sync",
+                "1" => "rdp-input.send-pointer",
+                "2" => "rdp-input.send-key-down",
+                "3" => "rdp-input.send-key-up",
+                "5" => "rdp-graphics.send-output-clip",
+                "6" => "rdp-graphics.send-output-stop",
+                "7" => "rdp-graphics.send-output-full",
+                "8" => "rdp-graphics.send-idr-suppress",
+                "9" => "rdp-graphics.send-idr-resume",
+                "10" => "rdp-graphics.send-refresh",
+                "11" => "rdp-graphics.send-idr-refresh",
+                "12" => "rdp-graphics.send-initial-refresh",
+                "13" => "rdp-graphics.send-frame-ack",
+                "14" => "rdp-graphics.send-released-frame-ack",
+                "15" => "rdp-graphics.send-heartbeat-frame-ack",
+                "16" => "rdp-graphics.wake-refresh",
+                "17" => "rdp-graphics.wake-output-mode",
+                "18" => "rdp-graphics.wake-fault",
+                "20" when singleFailure => "rdp-native.event-loop-connect",
+                "21" when singleFailure => "rdp-native.event-loop-event-handles",
+                "22" when singleFailure => "rdp-native.event-loop-wait",
+                "23" when singleFailure => "rdp-native.event-loop-graphics-fault",
+                "24" when singleFailure => "rdp-native.event-loop-keyframe-timeout",
+                "25" when singleFailure => "rdp-native.event-loop-transport",
+                "26" when singleFailure => "rdp-native.connect-setup-pre-context",
+                "27" when singleFailure => "rdp-native.connect-setup-pre-setting",
+                "28" when singleFailure => "rdp-native.connect-setup-channel-context",
+                "29" when singleFailure => "rdp-native.connect-setup-channel-setting",
+                "30" when singleFailure => "rdp-native.connect-setup-subscribe-channels",
+                "31" when singleFailure => "rdp-native.connect-setup-load-addins",
+                "32" when singleFailure => "rdp-native.connect-setup-post-context",
+                "33" when singleFailure => "rdp-native.connect-setup-gdi",
+                "34" when singleFailure => "rdp-graphics.attach-missing-interface",
+                "35" when singleFailure => "rdp-graphics.attach-missing-gdi",
+                "36" when singleFailure => "rdp-graphics.attach-initialize-pipeline",
+                "37" when singleFailure => "rdp-graphics.attach-allocate-avc444-gpu",
+                "38" when singleFailure => "rdp-graphics.probe-rdpgfx-entry",
+                "39" when singleFailure => "rdp-graphics.probe-drdynvc-entry",
+                "40" when singleFailure => "rdp-native.connect-setup-credential-arguments",
+                "41" when singleFailure => "rdp-native.connect-setup-credential-allocation",
+                "42" when singleFailure => "rdp-native.connect-setup-certificate-rejected",
+                _ => null,
+            };
+            if (stage is null) return false;
+            code = unchecked((int)raw);
+            recovered = fields[1] == "1";
+            operation = stage + (recovered ? "-recovered" : fields[1] == "2" ? "-ended" : string.Empty);
+            return true;
+        }
+
+        private void QueueNativeLog(string operation, int code, int count, FailureLog.Level level, Exception? error = null)
+        {
+            bool schedule;
+            lock (_nativeLogGate)
+                schedule = EnqueueNativeLogLocked(new(operation, code, count, level, error));
+            ScheduleNativeLog(schedule);
+        }
+
+        private bool EnqueueNativeLogLocked(NativeLogEntry record)
+        {
+            if (_nativeLog.Count == NativeLogCapacity)
+            {
+                _nativeLog.Dequeue();
+                if (_nativeLogOverflow < int.MaxValue) _nativeLogOverflow++;
+            }
+            _nativeLog.Enqueue(record);
+            if (_nativeLogScheduled) return false;
+            _nativeLogScheduled = true;
+            return true;
+        }
+
+        private void ScheduleNativeLog(bool schedule)
+        {
+            if (schedule) ThreadPool.UnsafeQueueUserWorkItem(static client => client.FlushNativeLog(), this, preferLocal: false);
+        }
+
+        private void FlushNativeLog()
+        {
+            while (true)
+            {
+                NativeLogEntry record;
+                int dropped;
+                lock (_nativeLogGate)
+                {
+                    if (!_nativeLog.TryDequeue(out record)) { _nativeLogScheduled = false; return; }
+                    dropped = _nativeLogOverflow;
+                    _nativeLogOverflow = 0;
+                }
+                if (dropped != 0) FailureLog.Write("rdp-native.callback-diagnostic-overflow", correlation: DiagnosticChannelId, observations: dropped);
+                FailureLog.WriteAt(record.At, record.Operation, record.Error, correlation: DiagnosticChannelId, code: record.Code,
+                    level: record.Level, observations: record.Count);
+            }
+        }
 
         /// <summary>
         /// 本机静音 / 取消静音（远端照常发声，只是本机不放）。
@@ -731,7 +1102,22 @@ namespace Yomori.Services
                 return true; // 会话还没建立：记下意图，连上后补发（见 _onConnected）
             }
 
-            return RdpNativeInterop.ycn_rdp_set_muted(session, muted ? 1 : 0) == 0;
+            return ApplyNativeMute(session, muted, muted ? "rdp-native.set-mute" : "rdp-native.clear-mute");
+        }
+
+        private bool ApplyNativeMute(int session, bool muted, string operation)
+        {
+            try
+            {
+                var result = RdpNativeInterop.ycn_rdp_set_muted(session, muted ? 1 : 0);
+                if (result == 0) return true;
+                FailureLog.Write(operation, correlation: DiagnosticChannelId, code: result);
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                FailureLog.Write(operation, ex, DiagnosticChannelId);
+            }
+            return false;
         }
 
         /// <summary>
@@ -813,21 +1199,29 @@ namespace Yomori.Services
         /// <para>会话还没建起来时只记状态：<c>_session == 0</c> 时原生侧无从定位连接，
         /// 建连回调里会再调一次本方法。</para>
         ///
-        /// <para>旧版本 dll 没有这个导出，调用失败只意味着「照旧解码」，不影响可见性，
-        /// 所以静默吞掉查找异常，避免升级错配时把整条会话拖崩。</para>
+        /// <para>优先读取原生应用结果，并记录调用失败。</para>
         /// </summary>
         private void ApplyDecodePause()
         {
             var paused = System.Threading.Volatile.Read(ref _frameConsumers) == 0;
-            _decodePaused = paused;
-
             var session = System.Threading.Volatile.Read(ref _session);
             if (session == 0)
             {
+                _decodePaused = paused;
                 return;
             }
 
-            RdpNativeInterop.ycn_rdp_set_session_decode_paused(session, paused ? 1 : 0);
+            try
+            {
+                var result = RdpNativeInterop.SetSessionDecodePaused(session, paused, DiagnosticChannelId);
+                if (result == 0 && System.Threading.Volatile.Read(ref _session) == session) _decodePaused = paused;
+                else if (result != 0 && (result is not (-4 or -8) || State == RdpClientState.Connected))
+                    QueueNativeLog("rdp-native.session-decode-pause-rejected", result, 1, FailureLog.Level.Warning);
+            }
+            catch (Exception error)
+            {
+                QueueNativeLog("rdp-native.session-decode-pause-call", session, 1, FailureLog.Level.Error, error);
+            }
         }
 
         /// <summary>
@@ -843,7 +1237,7 @@ namespace Yomori.Services
             if (session == 0) return false;
             // CLIP keeps remote desktop updates available to WGC while the native client skips decode.
             int mode = suppress ? 0 : 1;
-            return RdpNativeInterop.ycn_rdp_suppress_output(session, mode) == 0;
+            return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_suppress_output(session, mode), _outputModeEnqueue) == 0;
         }
 
         public void Dispose()

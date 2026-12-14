@@ -39,9 +39,13 @@ public static class LocalUserVisibility
     /// <remarks>
     /// 一次读全，供扫描时给每个账户标"是不是藏起来了"——逐账户 OpenSubKey 会多花几十次注册表调用。
     /// </remarks>
-    public static IReadOnlyDictionary<string, int> ReadUserList()
+    public static IReadOnlyDictionary<string, int> ReadUserList() =>
+        ReadUserList(Guid.NewGuid().ToString("N")[..12], out _);
+
+    internal static IReadOnlyDictionary<string, int> ReadUserList(string correlation, out bool complete)
     {
         var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        complete = true;
 
         try
         {
@@ -56,15 +60,21 @@ public static class LocalUserVisibility
             foreach (var name in key.GetValueNames())
             {
                 // 非 DWORD 的值一律忽略：那不是我们写的，也不该按我们的语义解释
-                if (key.GetValue(name) is int value)
+                try
                 {
-                    result[name] = value;
+                    if (key.GetValue(name) is int value) result[name] = value;
+                }
+                catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    complete = false;
+                    FailureLog.Write("local-account.read-visibility-value", error, correlation, level: FailureLog.Level.Warning);
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 读不出来就当"没隐藏任何人"：这只影响显示，不该让整轮扫描失败
+            complete = false;
+            FailureLog.Write("local-account.read-visibility-list", error, correlation, level: FailureLog.Level.Warning);
         }
 
         return result;
@@ -86,15 +96,18 @@ public static class LocalUserVisibility
     /// 设置账户在登录界面的可见性。<b>需要管理员权限</b>，写后读回校验。
     /// </summary>
     /// <param name="hidden">true = 隐藏（写 0）；false = 显示（写 1）。</param>
-    public static (bool Ok, string Detail) SetHidden(string? account, bool hidden)
+    public static (bool Ok, string Detail) SetHidden(string? account, bool hidden, string? correlation = null)
     {
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
         var name = (account ?? string.Empty).Trim();
         if (name.Length == 0)
         {
+            FailureLog.Write("local-account.visibility-missing-account", correlation: correlation, level: FailureLog.Level.Warning);
             return (false, "账户名为空，未做任何修改。");
         }
 
         var target = hidden ? 0 : 1;
+        var stage = "local-account.open-visibility-key";
 
         try
         {
@@ -102,20 +115,25 @@ public static class LocalUserVisibility
             using var key = baseKey.CreateSubKey(UserListSubKey, writable: true);
             if (key is null)
             {
+                FailureLog.Write(stage, correlation: correlation);
                 return (false, $"打不开注册表键「{UserListSubKey}」（可能需要管理员权限）。");
             }
 
+            stage = "local-account.write-visibility";
             key.SetValue(name, target, RegistryValueKind.DWord);
 
             // 写完必须读回：SetValue 不抛异常不代表值真的落下了（权限/重定向都可能静默失败）
+            stage = "local-account.readback-visibility";
             var readback = key.GetValue(name);
             if (readback is not int actual)
             {
+                FailureLog.Write(stage, correlation: correlation);
                 return (false, $"写入后读回失败（取到的是 {readback?.GetType().Name ?? "空值"}）。");
             }
 
             if (actual != target)
             {
+                FailureLog.Write("local-account.visibility-readback-mismatch", correlation: correlation);
                 return (false,
                     $"写入后读回不一致：期望 {target.ToString(CultureInfo.InvariantCulture)}，"
                     + $"实得 {actual.ToString(CultureInfo.InvariantCulture)}。");
@@ -127,6 +145,7 @@ public static class LocalUserVisibility
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, correlation);
             return (false, $"{ex.GetType().Name}：{ex.Message}");
         }
     }

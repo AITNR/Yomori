@@ -19,10 +19,10 @@ internal static class TaskLogModel
     internal static long Generation => Interlocked.Read(ref _generation);
     internal static Action<string>? DiagnosticLog { get; set; }
 
-    internal static void Report(string message)
+    internal static void Report(string message, string? correlation = null)
     {
         try { DiagnosticLog?.Invoke(message); }
-        catch { /* Diagnostics must not stop log classification. */ }
+        catch (Exception ex) { FailureLog.Write("log-model.diagnostic-callback", ex, correlation, level: FailureLog.Level.Warning); }
     }
 
     public static void SetEnabled(bool enabled, bool errorsEnabled = false)
@@ -100,10 +100,16 @@ internal static class TaskLogModel
         private readonly object _gate = new();
         private readonly SemaphoreSlim _slots = new(1);
         private readonly CancellationTokenSource _stop = new();
+        private readonly string _correlation = Guid.NewGuid().ToString("N");
         private Task? _previousStop = previousStop;
         private Task<TaskLogModelProcess?>? _worker;
         private Task? _shutdown;
         private int _queued;
+        private int _queueFull;
+        private int _workerUnavailable;
+        private int _workerWaitTimeout;
+        private int _slotWaitTimeout;
+        private int _missTotalsWritten;
         internal string Identity => manifest?.Identity ?? "no-model";
         internal long Generation => generation;
 
@@ -117,15 +123,18 @@ internal static class TaskLogModel
                 _previousStop = null;
                 return _worker = Task.Run(async () =>
                 {
+                    var waitingForPredecessor = true;
                     try
                     {
                         await predecessor.ConfigureAwait(false);
+                        waitingForPredecessor = false;
                         return _stop.IsCancellationRequested || manifest is null ? null :
-                            await TaskLogModelProcess.StartAsync(manifest, _stop.Token).ConfigureAwait(false);
+                            await TaskLogModelProcess.StartAsync(manifest, _correlation, _stop.Token).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (TaskLogModelProcess.IsRuntimeFailure(ex))
                     {
-                        if (!_stop.IsCancellationRequested) Report($"GPU 日志模型未能启动（{ex.GetType().Name}），已回退到原有日志显示。");
+                        if (waitingForPredecessor) FailureLog.Write("log-model.worker-predecessor-stop", ex, _correlation);
+                        if (!_stop.IsCancellationRequested) Report($"GPU 日志模型未能启动（{ex.GetType().Name}），已回退到原有日志显示。", _correlation);
                         return null;
                     }
                 });
@@ -141,6 +150,7 @@ internal static class TaskLogModel
             {
                 if (_shutdown is not null) return _shutdown;
                 _stop.Cancel();
+                if (Volatile.Read(ref _queued) == 0) ReportMissTotals();
                 var worker = _worker;
                 _worker = null;
                 if (worker is null) return _shutdown = _previousStop ?? Task.CompletedTask;
@@ -159,26 +169,88 @@ internal static class TaskLogModel
         public async Task<int?> ClassifyAsync(TaskLogModelInput input, CancellationToken cancellation = default)
         {
             if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
-            if (Interlocked.Increment(ref _queued) > 64)
-            {
-                Interlocked.Decrement(ref _queued);
-                return null;
-            }
+            var queued = Interlocked.Increment(ref _queued);
+            var stage = "log-model.worker-wait";
             try
             {
+                if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
+                if (queued > 64)
+                {
+                    ReportMiss("log-model.queue-full", ref _queueFull);
+                    return null;
+                }
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellation);
                 deadline.CancelAfter(TimeSpan.FromSeconds(2));
-                if (await GetWorkerAsync().WaitAsync(deadline.Token).ConfigureAwait(false) is not { IsAlive: true } worker) return null;
+                if (await GetWorkerAsync().WaitAsync(deadline.Token).ConfigureAwait(false) is not { IsAlive: true } worker)
+                {
+                    if (!_stop.IsCancellationRequested && !cancellation.IsCancellationRequested)
+                        ReportMiss("log-model.worker-unavailable", ref _workerUnavailable);
+                    return null;
+                }
+                stage = "log-model.slot-wait";
                 await _slots.WaitAsync(deadline.Token).ConfigureAwait(false);
                 try
                 {
-                    var result = await worker.ScoreAsync(input, deadline.Token).ConfigureAwait(false);
+                    stage = "log-model.score";
+                    if (!worker.IsAlive)
+                    {
+                        if (!_stop.IsCancellationRequested && !cancellation.IsCancellationRequested)
+                            ReportMiss("log-model.worker-unavailable", ref _workerUnavailable);
+                        return null;
+                    }
+                    var result = await worker.ScoreAsync(input, deadline.Token, _stop.Token, cancellation).ConfigureAwait(false);
                     return deadline.IsCancellationRequested ? null : result;
                 }
                 finally { _slots.Release(); }
             }
-            catch (Exception ex) when (TaskLogModelProcess.IsRuntimeFailure(ex)) { return null; }
-            finally { Interlocked.Decrement(ref _queued); }
+            catch (OperationCanceledException ex)
+            {
+                if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
+                switch (stage)
+                {
+                    case "log-model.worker-wait":
+                        ReportMiss("log-model.worker-wait-timeout", ref _workerWaitTimeout, ex);
+                        break;
+                    case "log-model.slot-wait":
+                        ReportMiss("log-model.slot-wait-timeout", ref _slotWaitTimeout, ex);
+                        break;
+                    default:
+                        FailureLog.Write("log-model.score-deadline", ex, _correlation);
+                        break;
+                }
+                return null;
+            }
+            catch (Exception ex) when (TaskLogModelProcess.IsRuntimeFailure(ex))
+            {
+                FailureLog.Write(stage, ex, _correlation);
+                return null;
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _queued) == 0 && _stop.IsCancellationRequested) ReportMissTotals();
+            }
+        }
+
+        private void ReportMiss(string operation, ref int total, Exception? error = null)
+        {
+            var count = Interlocked.Increment(ref total);
+            // Log the first miss and exponentially spaced totals while the display is busy.
+            if ((count & (count - 1)) == 0)
+                FailureLog.Write(operation, error, _correlation, level: FailureLog.Level.Warning, observations: count);
+        }
+
+        private void ReportMissTotals()
+        {
+            if (Interlocked.Exchange(ref _missTotalsWritten, 1) != 0) return;
+            WriteTotal("log-model.queue-full-total", _queueFull);
+            WriteTotal("log-model.worker-unavailable-total", _workerUnavailable);
+            WriteTotal("log-model.worker-wait-timeout-total", _workerWaitTimeout);
+            WriteTotal("log-model.slot-wait-timeout-total", _slotWaitTimeout);
+
+            void WriteTotal(string operation, int count)
+            {
+                if (count > 0) FailureLog.Write(operation, correlation: _correlation, level: FailureLog.Level.Info, observations: count);
+            }
         }
     }
 }

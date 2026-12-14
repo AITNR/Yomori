@@ -35,25 +35,30 @@ extern "system" {
 
 pub(crate) fn ticks() -> Result<i64, String> {
     let (mut count, mut rate) = (0i64, 0i64);
-    if unsafe { QueryPerformanceCounter(&mut count) } == 0
-        || unsafe { QueryPerformanceFrequency(&mut rate) } == 0 {
-        return Err("WGC 时钟不可用".into());
+    if unsafe { QueryPerformanceCounter(&mut count) } == 0 {
+        return Err("QueryPerformanceCounter 失败，WGC 时钟不可用".into());
+    }
+    if unsafe { QueryPerformanceFrequency(&mut rate) } == 0 {
+        return Err("QueryPerformanceFrequency 失败，WGC 时钟不可用".into());
     }
     clock::normalize(count, rate)
 }
 
-fn source_time(frame: *mut c_void, after: i64) -> Result<Option<Candidate>, String> {
+fn source_time(capture: &WgcCapturer, frame: *mut c_void, after: i64) -> Result<Option<Candidate>, String> {
     let mut time = 0i64;
     let get: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
         unsafe { std::mem::transmute(*com_vtbl(frame).add(7)) };
-    if unsafe { get(frame, &mut time) } < 0 { return Err("缺少 WGC 源时间".into()); }
+    let hr = unsafe { get(frame, &mut time) };
+    if hr < 0 { return Err(capture.native_error("export_source_time", hr, "缺少 WGC 源时间")); }
     Candidate::new(time, after, ticks()?)
 }
 
 struct Com(*mut c_void);
 impl Drop for Com { fn drop(&mut self) { unsafe { com_release(self.0); } } }
-struct Frame(*mut c_void);
-impl Drop for Frame { fn drop(&mut self) { unsafe { com_close_and_release(self.0); } } }
+struct Frame(*mut c_void, WgcReporter);
+impl Drop for Frame {
+    fn drop(&mut self) { unsafe { close_capture_object(self.0, "close_export_frame", &self.1) }; }
+}
 
 // The trusted controller creates a distinct, unpredictable output texture. The
 // app cannot supply a resource name through the public interface.
@@ -69,19 +74,44 @@ pub(crate) struct Export {
     pub after: i64,
     pub deadline: Instant,
     pub done: std::sync::mpsc::SyncSender<Result<Candidate, String>>,
+    pub request_id: String,
+    pub log: Arc<crate::log::AgentLog>,
 }
 
 impl Export {
+    pub(crate) fn complete(&self, result: Result<Candidate, String>) -> bool {
+        match self.done.try_send(result) {
+            Ok(()) => true,
+            Err(error) => {
+                let code = match error {
+                    std::sync::mpsc::TrySendError::Full(_) => 1,
+                    std::sync::mpsc::TrySendError::Disconnected(_) => 2,
+                };
+                self.log.trace("agent_gpu_export_reply_failed", &self.request_id, 0, code, 0);
+                false
+            }
+        }
+    }
+
     // Never sleep on the preview producer. Only the RPC worker can finalize this copy.
     pub(super) fn try_frame(&self, capture: &mut WgcCapturer, frame: *mut c_void, texture: *mut c_void) -> Result<Option<Candidate>,String> {
-        let Some(candidate) = source_time(frame, self.after)? else { return Ok(None) };
-        if Instant::now() >= self.deadline || !crate::gpu_direct_capture::interactive_desktop() {
+        let Some(candidate) = source_time(capture, frame, self.after)? else { return Ok(None) };
+        if Instant::now() >= self.deadline {
+            return Err("桌面已切换或取帧过期".into());
+        }
+        let mut desktop_failures = Vec::new();
+        if !crate::gpu_direct_capture::interactive_desktop(|stage, code| desktop_failures.push((stage, code))) {
+            for (stage, code) in desktop_failures {
+                crate::gpu_direct_capture::trace_desktop_probe(&self.log, &self.request_id, stage, code, 0);
+            }
             return Err("桌面已切换或取帧过期".into());
         }
         let size = SizeInt32 { width: self.width as i32, height: self.height as i32 };
         let mut actual = SizeInt32::default();
         let get: unsafe extern "system" fn(*mut c_void, *mut SizeInt32) -> i32 = unsafe { std::mem::transmute(*com_vtbl(frame).add(8)) };
-        if unsafe { get(frame, &mut actual) } < 0 || actual != size { return Err("通道源尺寸变化".into()); }
+        let hr = unsafe { get(frame, &mut actual) };
+        if hr < 0 { return Err(capture.native_error("export_content_size", hr, "无法读取通道源尺寸")); }
+        if actual != size { return Err("通道源尺寸变化".into()); }
         copy_to_slot(capture, texture, size, [0,0,self.width as usize,self.height as usize], &self.name, self.persistent)?;
         Ok(Some(candidate))
     }
@@ -108,7 +138,8 @@ fn copy_to_slot(capture: &mut WgcCapturer, source: *mut c_void, expected: SizeIn
     let mut cached = capture.destination.0.take();
     slot::Slot::write(&mut cached, name, [crop[2], crop[3]], persistent, || {
         let target = Com(capture.open_shared_texture(name).map_err(|_| "无法打开主控显存槽")?);
-        let mutex = Com(unsafe { com_qi(target.0, &IID_IDXGIKEYEDMUTEX) }.map_err(|_| "导出槽缺少互斥锁")?);
+        let mutex = Com(unsafe { com_qi(target.0, &IID_IDXGIKEYEDMUTEX) }
+            .map_err(|hr| capture.native_error("export_query_mutex", hr, "导出槽缺少互斥锁"))?);
         Ok(Writer { mutex, target })
     }, |writer| copy_checked(capture, source, expected, crop, writer))?;
     capture.destination.0 = cached;
@@ -129,7 +160,10 @@ fn copy_checked(capture: &WgcCapturer, source: *mut c_void, expected: SizeInt32,
     unsafe {
         let acquire: unsafe extern "system" fn(*mut c_void, u64, u32) -> i32 = std::mem::transmute(*com_vtbl(mutex.0).add(8));
         let release: unsafe extern "system" fn(*mut c_void, u64) -> i32 = std::mem::transmute(*com_vtbl(mutex.0).add(9));
-        if acquire(mutex.0, 0, 0) != S_OK { return Err("显存槽仍被占用或已失效".into()); }
+        let acquired = acquire(mutex.0, 0, 0);
+        if acquired != S_OK {
+            return Err(capture.native_error("export_acquire_mutex", acquired, "显存槽仍被占用或已失效"));
+        }
         let ctx = capture.context;
         let copy: unsafe extern "system" fn(*mut c_void,*mut c_void,u32,u32,u32,u32,*mut c_void,u32,*const u32) =
             std::mem::transmute(*com_vtbl(ctx).add(46));
@@ -137,7 +171,10 @@ fn copy_checked(capture: &WgcCapturer, source: *mut c_void, expected: SizeInt32,
         copy(ctx, target.0, 0, 0, 0, 0, source, 0, rect.as_ptr());
         let flush: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(*com_vtbl(ctx).add(111));
         flush(ctx);
-        if release(mutex.0, 1) != S_OK { return Err("显存槽交付失败".into()); }
+        let released = release(mutex.0, 1);
+        if released != S_OK {
+            return Err(capture.native_error("export_release_mutex", released, "显存槽交付失败"));
+        }
     }
     Ok(())
 }
@@ -152,12 +189,16 @@ pub(crate) struct WindowSource {
     _apartment: Apartment,
 }
 impl WindowSource {
-    pub(crate) fn new(hwnd: isize, width: i32, height: i32, luid: i64) -> Result<Self,String> {
-        if luid == 0 || unsafe { RoInitialize(RO_INIT_MULTITHREADED) } < 0 { return Err("无法初始化窗口 GPU 采集".into()); }
+    pub(crate) fn new(hwnd: isize, width: i32, height: i32, luid: i64, report: WgcReporter) -> Result<Self,String> {
+        if luid == 0 { return Err("窗口 GPU 适配器标识无效".into()); }
+        let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        if hr < 0 {
+            return Err(native_failure(&report, "export_initialize_winrt", hr, "无法初始化窗口 GPU 采集"));
+        }
         let apartment = Apartment;
         let wake = Arc::new((Mutex::new(0),Condvar::new()));
         let size = SizeInt32 { width, height };
-        let capture = WgcCapturer::new_for_target(Arc::clone(&wake),Some(luid),hwnd,Some(size))?;
+        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), hwnd, Some(size), false, report)?;
         if capture.adapter_luid() != luid { return Err("窗口显卡发生变化".into()); }
         Ok(Self { capture, wake, size, _apartment: apartment })
     }
@@ -169,15 +210,16 @@ impl WindowSource {
             unsafe {
                 let pool = self.capture.frame_pool;
                 let next: unsafe extern "system" fn(*mut c_void,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(pool).add(7));
-                if next(pool, &mut raw) < 0 { return Err("无法读取窗口帧".into()); }
+                let hr = next(pool, &mut raw);
+                if hr < 0 { return Err(self.capture.native_error("export_next_frame", hr, "无法读取窗口帧")); }
             }
             if raw.is_null() {
                 let lock = self.wake.0.lock().map_err(|_| "帧通知失败")?;
                 let _wait = self.wake.1.wait_timeout_while(lock,deadline.saturating_duration_since(Instant::now()),|v| *v == generation).map_err(|_| "帧通知失败")?;
                 continue;
             }
-            let frame = Frame(raw);
-            let Some(candidate) = source_time(frame.0, after)? else { continue };
+            let frame = Frame(raw, Arc::clone(&self.capture.report));
+            let Some(candidate) = source_time(&self.capture, frame.0, after)? else { continue };
             return Ok((frame, candidate));
         }
         Err("未等到新的窗口 GPU 帧".into())
@@ -195,15 +237,24 @@ impl WindowSource {
             unsafe {
                 let mut size = SizeInt32::default();
                 let get: unsafe extern "system" fn(*mut c_void,*mut SizeInt32) -> i32 = std::mem::transmute(*com_vtbl(frame.0).add(8));
-                if get(frame.0,&mut size) < 0 || size != self.size { return Err("窗口尺寸变化".into()); }
+                let hr = get(frame.0, &mut size);
+                if hr < 0 { return Err(self.capture.native_error("export_content_size", hr, "无法读取窗口源尺寸")); }
+                if size != self.size { return Err("窗口尺寸变化".into()); }
                 let mut surface = std::ptr::null_mut();
                 let get: unsafe extern "system" fn(*mut c_void,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(frame.0).add(6));
-                if get(frame.0,&mut surface) < 0 || surface.is_null() { return Err("缺少窗口表面".into()); }
+                let hr = get(frame.0, &mut surface);
+                if hr < 0 || surface.is_null() {
+                    return Err(self.capture.native_error("export_get_surface", hr, "缺少窗口表面"));
+                }
                 let surface = Com(surface);
-                let access = Com(com_qi(surface.0,&IID_IDIRECT3D_DXGI_INTERFACE_ACCESS).map_err(|_| "缺少窗口纹理接口")?);
+                let access = Com(com_qi(surface.0, &IID_IDIRECT3D_DXGI_INTERFACE_ACCESS)
+                    .map_err(|hr| self.capture.native_error("export_query_texture_access", hr, "缺少窗口纹理接口"))?);
                 let get: unsafe extern "system" fn(*mut c_void,*const Guid,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(access.0).add(3));
                 let mut tex = std::ptr::null_mut();
-                if get(access.0,&IID_ID3D11TEXTURE2D,&mut tex) < 0 || tex.is_null() { return Err("缺少窗口纹理".into()); }
+                let hr = get(access.0, &IID_ID3D11TEXTURE2D, &mut tex);
+                if hr < 0 || tex.is_null() {
+                    return Err(self.capture.native_error("export_get_texture", hr, "缺少窗口纹理"));
+                }
                 let texture = Com(tex);
                 if Instant::now() >= deadline { return Err("窗口 GPU 帧复制前已超时".into()); }
                 measured(timing.as_deref_mut().map(|t| &mut t.export), ||

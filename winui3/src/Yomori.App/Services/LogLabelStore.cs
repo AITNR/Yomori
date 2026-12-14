@@ -78,8 +78,9 @@ public static class LogLabelStore
             if (File.Exists(text)) { return Path.GetDirectoryName(text) ?? string.Empty; }
             return Directory.Exists(text) ? text : string.Empty;
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("log-label.resolve-directory", error, level: FailureLog.Level.Warning);
             return string.Empty;
         }
     }
@@ -94,8 +95,9 @@ public static class LogLabelStore
                 if (File.Exists(path)) { return File.GetLastWriteTimeUtc(path).Ticks; }
                 return Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path).Ticks : 0;
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                FailureLog.Write("log-label.resource-stamp", error, level: FailureLog.Level.Warning);
                 return 0;
             }
         }
@@ -108,15 +110,14 @@ public static class LogLabelStore
 
     private static LogLabelMap Load(string directory)
     {
+        var loadId = Guid.NewGuid().ToString("N");
         var watch = Stopwatch.StartNew();
         long bytes = 0;
 
         try
         {
             var interfacePath = Path.Combine(directory, "interface.json");
-            if (!File.Exists(interfacePath)) { return LogLabelMap.Empty; }
-
-            var interfaceText = ReadText(interfacePath, ref bytes, watch);
+            var interfaceText = ReadText(interfacePath, ref bytes, loadId, "interface", missingIsNormal: true);
             if (interfaceText is null) { return LogLabelMap.Empty; }
 
             // import[] 指向的任务文件；没有 import 就退化为扫 tasks 目录
@@ -125,44 +126,49 @@ public static class LogLabelStore
             {
                 if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes) { break; }
                 var full = Path.Combine(directory, relative.Replace('/', Path.DirectorySeparatorChar));
-                if (!File.Exists(full)) { continue; }
-                var text = ReadText(full, ref bytes, watch);
+                var text = ReadText(full, ref bytes, loadId, "import");
                 if (text is not null) { taskTexts.Add(text); }
             }
 
             if (taskTexts.Count == 0)
             {
-                foreach (var full in Enumerate(directory, "tasks", "*.json"))
+                foreach (var full in Enumerate(directory, "tasks", "*.json", loadId))
                 {
                     if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes) { break; }
-                    var text = ReadText(full, ref bytes, watch);
+                    var text = ReadText(full, ref bytes, loadId, "task");
                     if (text is not null) { taskTexts.Add(text); }
                 }
             }
 
             var localeTexts = new List<string>();
-            foreach (var full in Enumerate(directory, "locales", "zh_cn.json"))
+            foreach (var full in Enumerate(directory, "locales", "zh_cn.json", loadId))
             {
                 if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes) { break; }
-                var text = ReadText(full, ref bytes, watch);
+                var text = ReadText(full, ref bytes, loadId, "locale");
                 if (text is not null) { localeTexts.Add(text); }
             }
 
             // pipeline：节点名的唯一中文来源。MaaEnd 的 nodes.json 单个 4.3 MB，
             // 所以在 tasks 之后读，超预算就停（任务名比节点名更关键）。
             var pipelineTexts = new List<string>();
-            foreach (var full in EnumeratePipelines(directory, interfaceText))
+            foreach (var full in EnumeratePipelines(directory, interfaceText, loadId))
             {
                 if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes) { break; }
-                var text = ReadText(full, ref bytes, watch);
+                var text = ReadText(full, ref bytes, loadId, "pipeline");
                 if (text is not null) { pipelineTexts.Add(text); }
             }
 
-            return LogLabelMap.Build(interfaceText, taskTexts, localeTexts, pipelineTexts);
+            if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes)
+            {
+                FailureLog.Write("log-label.scan-budget-reached", correlation: loadId, code: (int)bytes,
+                    level: FailureLog.Level.Warning, elapsedMs: watch.ElapsedMilliseconds);
+            }
+            return LogLabelMap.Build(interfaceText, taskTexts, localeTexts, pipelineTexts,
+                (resource, error) => FailureLog.Write($"log-label.invalid-{resource}", error, loadId, level: FailureLog.Level.Warning));
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // 读项目资源失败不该影响日志采集本身：退回 entry 名即可。
+            FailureLog.Write("log-label.load", error, loadId, level: FailureLog.Level.Warning);
             return LogLabelMap.Empty;
         }
     }
@@ -193,13 +199,12 @@ public static class LogLabelStore
     /// **只取第一个 resource**：MaaEnd 有 resource / resource_adb / resource_linux 等 7 套，
     /// 内容相同，全读一次就是 30 MB。</para>
     /// </summary>
-    private static IEnumerable<string> EnumeratePipelines(string directory, string interfaceText)
+    private static IEnumerable<string> EnumeratePipelines(string directory, string interfaceText, string loadId)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in ResourceRoots(directory, interfaceText))
+        foreach (var root in ResourceRoots(directory, interfaceText, loadId))
         {
             var pipeline = Path.Combine(root, "pipeline");
-            if (!Directory.Exists(pipeline)) { continue; }
             if (!seen.Add(pipeline)) { continue; }
 
             string[] files;
@@ -207,8 +212,10 @@ public static class LogLabelStore
             {
                 files = Directory.GetFiles(pipeline, "*.json", SearchOption.TopDirectoryOnly);
             }
-            catch (Exception)
+            catch (DirectoryNotFoundException) { continue; }
+            catch (Exception error)
             {
+                FailureLog.Write("log-label.list-pipeline", error, loadId, level: FailureLog.Level.Warning);
                 continue;
             }
 
@@ -218,7 +225,7 @@ public static class LogLabelStore
         }
     }
 
-    private static IEnumerable<string> ResourceRoots(string directory, string interfaceText)
+    private static IEnumerable<string> ResourceRoots(string directory, string interfaceText, string loadId)
     {
         using var doc = LenientJson.Parse(interfaceText);
         if (doc is not null && doc.RootElement.ValueKind == JsonValueKind.Object &&
@@ -231,7 +238,7 @@ public static class LogLabelStore
                 if (!resource.TryGetProperty("path", out var paths)) { continue; }
                 foreach (var relative in Flatten(paths))
                 {
-                    var full = FullPath(directory, relative);
+                    var full = FullPath(directory, relative, loadId);
                     if (full.Length > 0) { yield return full; }
                 }
             }
@@ -260,7 +267,7 @@ public static class LogLabelStore
         }
     }
 
-    private static string FullPath(string baseDirectory, string relative)
+    private static string FullPath(string baseDirectory, string relative, string loadId)
     {
         try
         {
@@ -270,47 +277,58 @@ public static class LogLabelStore
             // 不允许跑到项目目录外面去（项目文件里写 `../..` 的情况不是没有）
             if (!full.StartsWith(Path.GetFullPath(baseDirectory), StringComparison.OrdinalIgnoreCase))
             {
+                FailureLog.Write("log-label.resource-path-rejected", correlation: loadId, level: FailureLog.Level.Warning);
                 return string.Empty;
             }
 
             return Directory.Exists(full) ? full : string.Empty;
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("log-label.resolve-resource-path", error, loadId, level: FailureLog.Level.Warning);
             return string.Empty;
         }
     }
 
-    private static IEnumerable<string> Enumerate(string directory, string sub, string pattern)
+    private static IEnumerable<string> Enumerate(string directory, string sub, string pattern, string loadId)
     {
         var root = Path.Combine(directory, sub);
-        if (!Directory.Exists(root)) { yield break; }
-
         string[] files;
         try
         {
             files = Directory.GetFiles(root, pattern, SearchOption.AllDirectories);
         }
-        catch (Exception)
+        catch (DirectoryNotFoundException) { yield break; }
+        catch (Exception error)
         {
+            FailureLog.Write($"log-label.list-{sub}", error, loadId, level: FailureLog.Level.Warning);
             yield break;
         }
 
         foreach (var file in files) { yield return file; }
     }
 
-    private static string? ReadText(string path, ref long bytes, Stopwatch watch)
+    private static string? ReadText(string path, ref long bytes, string loadId, string resource, bool missingIsNormal = false)
     {
         try
         {
-            if (watch.ElapsedMilliseconds > MaxElapsedMs || bytes > MaxTotalBytes) { return null; }
             var info = new FileInfo(path);
-            if (info.Length > MaxTotalBytes) { return null; }
-            bytes += info.Length;
+            var length = info.Length;
+            if (length > MaxTotalBytes)
+            {
+                FailureLog.Write($"log-label.oversize-{resource}", correlation: loadId, level: FailureLog.Level.Warning);
+                return null;
+            }
+            bytes += length;
             return File.ReadAllText(path);
         }
-        catch (Exception)
+        catch (Exception error) when (missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException))
         {
+            return null;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write($"log-label.read-{resource}", error, loadId, level: FailureLog.Level.Warning);
             return null;
         }
     }

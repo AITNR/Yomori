@@ -29,7 +29,7 @@ namespace Yomori.Views;
 public sealed partial class TasksPage : Page
 {
     private const int MaxUndoSteps = 20;
-    private readonly List<Func<bool>> _undoActions = new(MaxUndoSteps);
+    private readonly List<(string Operation, int Revision, Func<string, bool> Undo)> _undoActions = new(MaxUndoSteps);
     private bool _syncing;
     private bool _isPageLoaded;
     private bool _syncingExpander;
@@ -98,7 +98,7 @@ public sealed partial class TasksPage : Page
             SyncRunFocus();
             _isPageLoaded = true;
             VM.ScriptEditor = this;
-            foreach (var undo in VM.PendingScriptUndo) RecordUndo(undo);
+            foreach (var undo in VM.PendingScriptUndo) RecordUndo("script-setup", _ => undo());
             VM.PendingScriptUndo.Clear();
         };
         Unloaded += (_, _) =>
@@ -122,7 +122,8 @@ public sealed partial class TasksPage : Page
     {
         if (!DispatcherQueue.HasThreadAccess)
         {
-            DispatcherQueue.TryEnqueue(OnViewModelConfigSaved);
+            if (!DispatcherQueue.TryEnqueue(OnViewModelConfigSaved))
+                FailureLog.Write("task-edit.saved-status-dispatch-rejected");
             return;
         }
 
@@ -138,9 +139,9 @@ public sealed partial class TasksPage : Page
 
     private void OnManualSaveClicked(object sender, RoutedEventArgs e)
     {
-        CommitPendingFormEdits();
-        VM.SaveConfig();
-        OnViewModelConfigSaved();
+        if (CommitPendingFormEdits() && VM.SaveConfig()) return;
+        SaveStatusText.Text = "保存失败";
+        SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
     }
 
     /// <summary>
@@ -150,7 +151,7 @@ public sealed partial class TasksPage : Page
     {
         CommitPendingFormEdits();
         FlushScopeToggles();
-        FlushPendingTaskTogglesSync();
+        FlushTaskToggles();
         VM.FlushAutoSave();
     }
 
@@ -179,11 +180,11 @@ public sealed partial class TasksPage : Page
         }
     }
 
-    private void CommitPendingFormEdits()
+    private bool CommitPendingFormEdits()
     {
         if (!_isPageLoaded)
         {
-            return;
+            return true;
         }
 
         if (FormHost is not null && FormHost.DataContext is TaskConfig task)
@@ -220,8 +221,9 @@ public sealed partial class TasksPage : Page
                 box.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
             }
             CommitNumberBoxText(SubtaskDelayBox, v => _editingSubtaskDraft.DelaySeconds = (int)Math.Clamp(Math.Round(v), 0, 3600));
-            CommitSubtaskEditor();
+            return TryCommitSubtaskEditor();
         }
+        return true;
     }
 
     private static bool IsInsideNumberBox(DependencyObject element)
@@ -257,30 +259,6 @@ public sealed partial class TasksPage : Page
         {
             apply(numberBox.Value);
         }
-    }
-
-    private void FlushPendingTaskTogglesSync()
-    {
-        if (_pendingTaskToggles.Count == 0)
-        {
-            return;
-        }
-
-        var batch = _pendingTaskToggles.ToArray();
-        _pendingTaskToggles.Clear();
-        _taskToggleFlushQueued = false;
-
-        if (VM.IsRunning)
-        {
-            return;
-        }
-
-        foreach (var (task, requested) in batch)
-        {
-            SetTaskEnabledWithUndo(task, requested);
-            task.TogglePending = false;
-        }
-        VM.SaveConfig();
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
@@ -385,7 +363,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        if (scope.Enabled == toggle.IsOn)
+        if (scope.Enabled == toggle.IsOn && !_pendingScopeToggles.ContainsKey(scope))
         {
             return;
         }
@@ -394,7 +372,7 @@ public sealed partial class TasksPage : Page
 
         // 连拨（快速来回拨）合并成一次：同一行只保留最后一次的值，避免排队执行一串过时的写回，
         // 也避免每拨一下都写一次 config.json。
-        _pendingScopeToggles[scope] = toggle.IsOn;
+        _pendingScopeToggles[scope] = (toggle.IsOn, toggle);
 
         if (_scopeToggleFlushQueued)
         {
@@ -404,13 +382,12 @@ public sealed partial class TasksPage : Page
         _scopeToggleFlushQueued = true;
         if (!DispatcherQueue.TryEnqueue(FlushScopeToggles))
         {
-            // 排不进队列（正在关窗等极端情况）：当场做，别留下「看着开了、其实没落盘」的假状态。
-            FlushScopeToggles();
+            FailToggleDispatch(_pendingScopeToggles, "scope-toggle", scope => scope.Enabled);
+            _scopeToggleFlushQueued = false;
         }
     }
 
-    /// <summary>待写回的通道开关：<see cref="ChannelScope"/> → 用户刚拨到的值。</summary>
-    private readonly Dictionary<ChannelScope, bool> _pendingScopeToggles = new();
+    private readonly Dictionary<ChannelScope, (bool Enabled, ToggleSwitch Control)> _pendingScopeToggles = new();
 
     /// <summary>是否已经排过一次 <see cref="FlushScopeToggles"/>，避免连拨时排一长串。</summary>
     private bool _scopeToggleFlushQueued;
@@ -427,20 +404,19 @@ public sealed partial class TasksPage : Page
         var batch = _pendingScopeToggles.ToArray();
         _pendingScopeToggles.Clear();
 
-        foreach (var (scope, enabled) in batch)
+        foreach (var (scope, (enabled, control)) in batch)
         {
+            var correlation = NewEditId();
             try
             {
-                VM.SetScopeEnabled(scope, enabled);
+                if (VM.SetScopeEnabled(scope, enabled, correlation)) continue;
             }
             catch (Exception ex)
             {
-                // UI 线程同步路径：把这一行的绑定值拨回原值，同时给原因与下一步。
-                scope.Enabled = !enabled;
-                var reason = ex.GetType().Name
-                             + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
-                ShowToggleNotice($"通道开关未能保存：{reason}", "查看日志", () => VM.Navigate("logs"));
+                FailureLog.Write("task-edit.scope-toggle-apply", ex, correlation);
             }
+            RestoreToggle(control, scope, scope.Enabled, correlation);
+            ShowEditFailure("通道开关操作未完成", correlation);
         }
     }
 
@@ -474,8 +450,8 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        RecordUndo(() => !VM.Tasks.Contains(parent) || VM.TrySaveSubtasks(parent,
-            parent.Subtasks.Where(step => step.Id != created.Id).ToList()));
+        RecordUndo("subtask-add", correlation => VM.TrySaveSubtasks(parent,
+            parent.Subtasks.Where(step => step.Id != created.Id).ToList(), correlation));
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, created.Id, StringComparison.Ordinal));
         BeginSubtaskEdit(parent, created, index);
     }
@@ -495,10 +471,10 @@ public sealed partial class TasksPage : Page
 
     private void RecordAddedTask(TaskConfig task)
     {
-        RecordUndo(() =>
+        RecordUndo("task-add", _ =>
         {
             VM.RemoveTaskForUndo(task);
-            return true;
+            return !VM.Tasks.Contains(task);
         });
     }
 
@@ -544,7 +520,6 @@ public sealed partial class TasksPage : Page
     private TaskConfig? _editingSubtaskParent;
     private SubtaskConfig? _editingSubtaskDraft;
     private int _editingSubtaskIndex = -1;
-    private bool _syncingSubtaskToggle;
 
     private void BeginSubtaskEdit(TaskConfig parent, SubtaskConfig source, int index)
     {
@@ -583,9 +558,9 @@ public sealed partial class TasksPage : Page
         });
     }
 
-    private void EndSubtaskEdit()
+    private void EndSubtaskEdit(bool commit = true)
     {
-        if (_editingSubtaskParent is not null && _editingSubtaskDraft is not null)
+        if (commit && _editingSubtaskParent is not null && _editingSubtaskDraft is not null)
         {
             CommitSubtaskEditor();
         }
@@ -601,26 +576,49 @@ public sealed partial class TasksPage : Page
         PlayDetailTransition();
     }
 
-    private void CommitSubtaskEditor()
+    private void CommitSubtaskEditor() => TryCommitSubtaskEditor();
+
+    private bool TryCommitSubtaskEditor()
     {
         if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
         {
-            return;
+            return true;
         }
 
         draft.Sanitize();
+        return SaveSubtaskDraft(parent, draft, expected: null);
+    }
+
+    private bool SaveSubtaskDraft(TaskConfig parent, SubtaskConfig draft, SubtaskConfig? expected)
+    {
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
-        if (index < 0 || SameSubtask(parent.Subtasks[index], draft))
+        var correlation = NewEditId();
+        if (!VM.Tasks.Contains(parent) || index < 0)
         {
-            return;
+            FailureLog.Write("task-edit.subtask-editor-target-missing", correlation: correlation, level: FailureLog.Level.Warning);
+            ShowEditFailure("子任务已不存在，无法保存草稿", correlation);
+            return false;
         }
 
+        var current = parent.Subtasks[index];
+        if (SameSubtask(current, draft)) return true;
+        if (expected is not null && !SameSubtask(current, expected))
+        {
+            FailureLog.Write("task-edit.subtask-editor-retry-conflict", correlation: correlation, level: FailureLog.Level.Warning);
+            ShowEditFailure("子任务配置已更新，无法重试旧草稿", correlation);
+            return false;
+        }
         var updated = parent.Subtasks.ToList();
         updated[index] = draft.Clone();
-        if (!SaveSubtasksWithUndo(parent, updated))
+        if (!SaveSubtasksWithUndo(parent, updated, correlation))
         {
-            ShowToggleNotice("子任务未能保存，原配置未更改。", "重试", CommitSubtaskEditor);
+            var retryDraft = draft.Clone();
+            var retryBase = current.Clone();
+            ShowToggleNotice($"子任务未能保存。诊断编号 {correlation}", "重试",
+                () => SaveSubtaskDraft(parent, retryDraft, retryBase));
+            return false;
         }
+        return true;
     }
 
     private static bool SameSubtask(SubtaskConfig left, SubtaskConfig right)
@@ -629,15 +627,15 @@ public sealed partial class TasksPage : Page
            && left.Locator == right.Locator && left.ProfilePath == right.ProfilePath
            && left.ScriptPath == right.ScriptPath && left.Args == right.Args;
 
-    private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated)
+    private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated, string? correlation = null)
     {
         var previous = parent.Subtasks.Select(step => step.Clone()).ToList();
-        if (!VM.TrySaveSubtasks(parent, updated))
+        if (!VM.TrySaveSubtasks(parent, updated, correlation))
         {
             return false;
         }
 
-        RecordUndo(() => !VM.Tasks.Contains(parent) || VM.TrySaveSubtasks(parent, previous));
+        RecordUndo("subtask-edit", id => VM.TrySaveSubtasks(parent, previous, id));
         return true;
     }
 
@@ -764,6 +762,7 @@ public sealed partial class TasksPage : Page
             task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
         if (parent is null)
         {
+            FailureLog.Write("task-edit.subtask-open-missing-parent", level: FailureLog.Level.Warning);
             return;
         }
 
@@ -778,7 +777,6 @@ public sealed partial class TasksPage : Page
     private void OnSubtaskEnabledToggled(object sender, RoutedEventArgs e)
     {
         if (!_isPageLoaded
-            || _syncingSubtaskToggle
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
             || Controls.SafeToggle.ResolveModel<SubtaskConfig>(toggle) is not { } step)
@@ -790,6 +788,10 @@ public sealed partial class TasksPage : Page
             task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
         if (parent is null)
         {
+            var id = NewEditId();
+            FailureLog.Write("task-edit.subtask-toggle-missing-parent", correlation: id, level: FailureLog.Level.Warning);
+            RestoreToggle(toggle, step, step.Enabled, id);
+            ShowEditFailure("子任务已不存在，无法更改开关", id);
             return;
         }
 
@@ -799,22 +801,22 @@ public sealed partial class TasksPage : Page
             return;
         }
 
+        var enabled = toggle.IsOn;
         var draft = parent.Subtasks.Select(item => item.Clone()).ToList();
-        draft[index].Enabled = toggle.IsOn;
-        if (SaveSubtasksWithUndo(parent, draft))
+        draft[index].Enabled = enabled;
+        var correlation = NewEditId();
+        if (SaveSubtasksWithUndo(parent, draft, correlation))
         {
             if (ReferenceEquals(_editingSubtaskParent, parent) && _editingSubtaskDraft?.Id == step.Id)
             {
-                _editingSubtaskDraft.Enabled = toggle.IsOn;
+                _editingSubtaskDraft.Enabled = enabled;
             }
             Controls.SafeToggle.SyncFromControl(toggle);
             return;
         }
 
-        _syncingSubtaskToggle = true;
-        Controls.SafeToggle.SetSilently(toggle, parent.Subtasks[index].Enabled);
-        _syncingSubtaskToggle = false;
-        ShowToggleNotice("子任务开关未能保存，已恢复原状态。", "知道了", null);
+        RestoreToggle(toggle, step, parent.Subtasks[index].Enabled, correlation);
+        ShowEditFailure("子任务开关未能保存", correlation);
     }
 
     private void OnDeleteSubtaskClick(object sender, RoutedEventArgs e)
@@ -838,7 +840,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        EndSubtaskEdit();
+        EndSubtaskEdit(commit: false);
     }
 
     private void OnBreadcrumbParentClick(object sender, RoutedEventArgs e) => EndSubtaskEdit();
@@ -916,11 +918,7 @@ public sealed partial class TasksPage : Page
             && (focused is ListViewItem || ReferenceEquals(focused, TaskList))
             && VM.SelectedTask is { IsFinishTask: false } selected)
         {
-            if (!VM.IsRunning)
-            {
-                SetTaskEnabledWithUndo(selected, !selected.Enabled);
-                VM.SaveConfig();
-            }
+            ApplyTaskToggles(new[] { (selected, !selected.Enabled, selected.Enabled) }, NewEditId());
             e.Handled = true;
             return;
         }
@@ -1028,30 +1026,38 @@ public sealed partial class TasksPage : Page
 
     internal void ScriptEditSaved(Func<bool>? undo)
     {
-        if (undo is not null) RecordUndo(undo);
+        if (undo is not null) RecordUndo("script-setup", _ => undo());
         SyncForm();
     }
 
-    private void RecordUndo(Func<bool> undo)
+    private static string NewEditId() => Guid.NewGuid().ToString("N")[..12];
+
+    private void ShowEditFailure(string message, string correlation) =>
+        ShowToggleNotice($"{message}。诊断编号 {correlation}", "查看日志", () => VM.Navigate("logs"));
+
+    private void RecordUndo(string operation, Func<string, bool> undo)
     {
         if (_undoActions.Count == MaxUndoSteps)
         {
             _undoActions.RemoveAt(0);
         }
-        _undoActions.Add(undo);
+        _undoActions.Add((operation, VM.TaskListRevision, undo));
     }
 
     private void UndoLastTaskEdit()
     {
         if (VM.IsRunning || _dragTask is not null || _dragSubtaskParent is not null)
         {
+            FailureLog.Write(VM.IsRunning ? "task-edit.undo-running" : "task-edit.undo-drag-in-progress",
+                level: FailureLog.Level.Warning);
             return;
         }
 
-        FlushPendingTaskTogglesSync();
+        FlushTaskToggles();
         if (_editingSubtaskDraft is not null)
         {
-            EndSubtaskEdit();
+            if (!TryCommitSubtaskEditor()) return;
+            EndSubtaskEdit(commit: false);
         }
         if (_undoActions.Count == 0)
         {
@@ -1059,14 +1065,27 @@ public sealed partial class TasksPage : Page
         }
 
         var index = _undoActions.Count - 1;
-        if (_undoActions[index]())
+        var (operation, revision, undo) = _undoActions[index];
+        var correlation = NewEditId();
+        if (revision != VM.TaskListRevision)
         {
-            _undoActions.RemoveAt(index);
+            FailureLog.Write("task-edit.undo-replaced-task-list", correlation: correlation, observations: _undoActions.Count,
+                level: FailureLog.Level.Warning);
+            _undoActions.Clear();
+            ShowEditFailure("任务清单已替换，旧改动无法撤回", correlation);
+            return;
         }
-        else
+        try
         {
-            ShowToggleNotice("未能撤回任务改动，按 Ctrl+Z 可重试。", "知道了", null);
+            if (undo(correlation))
+            {
+                _undoActions.RemoveAt(index);
+                return;
+            }
+            FailureLog.Write("task-edit.undo-" + operation + "-rejected", correlation: correlation, level: FailureLog.Level.Warning);
         }
+        catch (Exception error) { FailureLog.Write("task-edit.undo-" + operation, error, correlation); }
+        ShowEditFailure("未能撤回任务改动，按 Ctrl+Z 可重试", correlation);
     }
 
     private void MoveSelectedTaskWithUndo(int delta)
@@ -1090,58 +1109,50 @@ public sealed partial class TasksPage : Page
         if (!string.Equals(scopeId, TaskScopePlanner.NormalizeId(task.ChannelId), StringComparison.OrdinalIgnoreCase)
             || TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task) != previousIndex)
         {
-            RecordUndo(() => RestoreTaskPosition(task, scopeId, previousIndex));
+            RecordUndo("task-move", correlation => RestoreTaskPosition(task, scopeId, previousIndex, correlation));
         }
     }
 
-    private bool RestoreTaskPosition(TaskConfig task, string scopeId, int index)
+    private bool RestoreTaskPosition(TaskConfig task, string scopeId, int index, string correlation)
     {
         if (!VM.Tasks.Contains(task))
         {
-            return true;
+            FailureLog.Write("task-edit.undo-position-missing-task", correlation: correlation);
+            return false;
         }
 
-        if (!string.Equals(task.ChannelId, scopeId, StringComparison.OrdinalIgnoreCase))
+        if (!VM.TryMoveTaskToScope(task, scopeId, correlation, restoreMissingScope: true))
         {
-            VM.MoveTaskToScope(task, scopeId);
+            return false;
         }
 
         var scope = VM.ChannelScopes.FirstOrDefault(item => string.Equals(item.Id, scopeId, StringComparison.OrdinalIgnoreCase));
-        if (scope is not null)
+        if (scope is null)
         {
-            VM.SelectedScope = scope;
-            VM.MoveTaskInScopeTo(task, index);
-            VM.SelectedTask = task;
+            FailureLog.Write("task-edit.undo-position-missing-channel", correlation: correlation);
+            return false;
         }
+        VM.SelectedScope = scope;
+        var expected = TaskScopePlanner.ClampInsertIndex(VM.ScopeTasks, Math.Clamp(index, 0, Math.Max(0, VM.ScopeTasks.Count - 1)));
+        VM.MoveTaskInScopeTo(task, expected);
+        if (!string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), scopeId, StringComparison.OrdinalIgnoreCase)
+            || TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task) != expected)
+        {
+            FailureLog.Write("task-edit.undo-position-mismatch", correlation: correlation);
+            return false;
+        }
+        VM.SelectedTask = task;
         return true;
-    }
-
-    private void SetTaskEnabledWithUndo(TaskConfig task, bool enabled)
-    {
-        var previous = task.Enabled;
-        if (previous == enabled)
-        {
-            return;
-        }
-
-        task.Enabled = enabled;
-        RecordUndo(() =>
-        {
-            task.Enabled = previous;
-            return true;
-        });
     }
 
     // ---------------- 队列行内开关：UI 线程合并落盘（与通道开关一致，绝不跨线程改绑定属性） ----------------
 
-    private readonly Dictionary<TaskConfig, bool> _pendingTaskToggles = new();
+    private readonly Dictionary<TaskConfig, (bool Enabled, ToggleSwitch Control)> _pendingTaskToggles = new();
     private bool _taskToggleFlushQueued;
-    private bool _syncingTaskToggle;
 
     private void OnTaskEnabledToggled(object sender, RoutedEventArgs e)
     {
         if (!_isPageLoaded
-            || _syncingTaskToggle
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
             || Controls.SafeToggle.ResolveModel<TaskConfig>(toggle) is not { } task)
@@ -1149,22 +1160,22 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        if (task.Enabled == toggle.IsOn)
+        if (task.Enabled == toggle.IsOn && !_pendingTaskToggles.ContainsKey(task))
         {
             return;
         }
 
         if (VM.IsRunning)
         {
-            _syncingTaskToggle = true;
-            Controls.SafeToggle.SetSilently(toggle, task.Enabled);
-            _syncingTaskToggle = false;
-            ShowToggleNotice("执行中不能修改任务开关；请先停止执行。", "查看日志", () => VM.Navigate("logs"));
+            var correlation = NewEditId();
+            FailureLog.Write("task-edit.task-toggle-running", correlation: correlation, level: FailureLog.Level.Warning);
+            RestoreToggle(toggle, task, task.Enabled, correlation);
+            ShowEditFailure("执行中不能修改任务开关，请先停止执行", correlation);
             return;
         }
 
         Controls.SafeToggle.SyncFromControl(toggle);
-        _pendingTaskToggles[task] = toggle.IsOn;
+        _pendingTaskToggles[task] = (toggle.IsOn, toggle);
         if (_taskToggleFlushQueued)
         {
             return;
@@ -1173,7 +1184,8 @@ public sealed partial class TasksPage : Page
         _taskToggleFlushQueued = true;
         if (!DispatcherQueue.TryEnqueue(FlushTaskToggles))
         {
-            FlushTaskToggles();
+            FailToggleDispatch(_pendingTaskToggles, "task-toggle", task => task.Enabled);
+            _taskToggleFlushQueued = false;
         }
     }
 
@@ -1188,51 +1200,82 @@ public sealed partial class TasksPage : Page
         var batch = _pendingTaskToggles.ToArray();
         _pendingTaskToggles.Clear();
 
-        if (VM.IsRunning)
+        var correlation = NewEditId();
+        var changes = batch.Where(item => item.Key.Enabled != item.Value.Enabled)
+            .Select(item => (Task: item.Key, Enabled: item.Value.Enabled, Previous: item.Key.Enabled)).ToArray();
+        var saved = false;
+        try { saved = ApplyTaskToggles(changes, correlation); }
+        finally
         {
-            return;
+            foreach (var (task, (_, control)) in batch)
+            {
+                if (!saved) RestoreToggle(control, task, task.Enabled, correlation);
+                try { task.TogglePending = false; }
+                catch (Exception error) { FailureLog.Write("task-edit.task-toggle-clear-pending", error, correlation); }
+            }
         }
+    }
 
-        foreach (var (task, requested) in batch)
+    private bool ApplyTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)
+    {
+        if (!VM.TrySaveTaskToggles(changes, correlation))
         {
-            task.TogglePending = false;
-            SetTaskEnabledWithUndo(task, requested);
+            ShowEditFailure(VM.IsRunning ? "执行中不能修改任务开关，请先停止执行" : "任务开关未能保存", correlation);
+            return false;
         }
+        foreach (var (task, _, previous) in changes)
+            RecordUndo("task-toggle", id => VM.TrySaveTaskToggles(new[] { (task, previous, task.Enabled) }, id));
+        return true;
+    }
 
+    private static void RestoreToggle<T>(ToggleSwitch control, T model, bool enabled, string correlation) where T : class
+    {
         try
         {
-            VM.SaveConfig();
+            if (ReferenceEquals(Controls.SafeToggle.ResolveModel<T>(control), model))
+                Controls.SafeToggle.SetSilently(control, enabled);
         }
-        catch (Exception ex)
-        {
-            var reason = ex.GetType().Name
-                         + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
-            ShowToggleNotice($"开关未能保存：{reason}", "查看日志", () => VM.Navigate("logs"));
-        }
+        catch (Exception error) { FailureLog.Write("task-edit.toggle-restore-control", error, correlation); }
+    }
+
+    private static void FailToggleDispatch<T>(Dictionary<T, (bool Enabled, ToggleSwitch Control)> pending,
+        string operation, Func<T, bool> getEnabled) where T : class
+    {
+        var correlation = NewEditId();
+        FailureLog.Write("task-edit." + operation + "-dispatch-rejected", correlation: correlation, observations: pending.Count);
+        foreach (var (model, (_, control)) in pending)
+            RestoreToggle(control, model, getEnabled(model), correlation);
+        pending.Clear();
     }
 
     /// <summary>
     /// 把 UI 动作投递回主窗口的 UI 线程（fire-and-forget）。
     /// <para>WinUI 3 没有 SynchronizationContext：<c>await File.WriteAllTextAsync</c> 之类
     /// 不捕获上下文的 await 之后续体可能落到 ThreadPool，直接访问控件会抛 COMException 0x8001010E。</para>
-    /// <para>队列已关（窗口退出中）时静默丢弃；UI 回调里万一抛异常也落盘吞掉，
-    /// 绝不让 fire-and-forget 变成未观察异常。</para>
+    /// <para>记录队列拒绝和回调异常，避免 fire-and-forget 产生未观察异常。</para>
     /// </summary>
     private static void DispatchToUi(Action action)
     {
         var queue = App.MainWindow?.DispatcherQueue;
-        if (queue is null) return;
+        if (queue is null)
+        {
+            FailureLog.Write("task-edit.ui-queue-missing", level: FailureLog.Level.Warning);
+            return;
+        }
         if (queue.HasThreadAccess)
         {
-            action();
+            Invoke();
             return;
         }
 
-        queue.TryEnqueue(() =>
+        if (!queue.TryEnqueue(Invoke))
+            FailureLog.Write("task-edit.ui-dispatch-rejected", level: FailureLog.Level.Warning);
+
+        void Invoke()
         {
             try { action(); }
-            catch (Exception ex) { AppPaths.WriteStartupError(ex); }
-        });
+            catch (Exception ex) { FailureLog.Write("task-edit.ui-callback", ex); }
+        }
     }
 
     /// <summary>
@@ -1465,7 +1508,11 @@ public sealed partial class TasksPage : Page
                     feedback.Text = "";
                 });
             }
-            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"无法读取图片：{ex.Message}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("task-edit.gui-image-read", ex);
+                DispatchToUi(() => feedback.Text = $"无法读取图片：{ex.Message}");
+            }
             finally { busy = false; DispatchToUi(Refresh); }
         };
         preview.PointerPressed += (_, e) =>
@@ -1523,7 +1570,11 @@ public sealed partial class TasksPage : Page
                             : $"已把 {snapped} 个标记吸附到红圈中心，其余 {marks.Count - snapped} 个保持原样。";
                 });
             }
-            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"无法识别红圈：{ex.Message}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("task-edit.gui-image-find-red-marks", ex);
+                DispatchToUi(() => feedback.Text = $"无法识别红圈：{ex.Message}");
+            }
             finally { busy = false; DispatchToUi(Refresh); }
         };
         undo.Click += (_, _) => { if (marks.Count > 0) marks.RemoveAt(marks.Count - 1); Refresh(); };
@@ -1570,7 +1621,11 @@ public sealed partial class TasksPage : Page
                     feedback.Text = "定位配置已导出。远程执行时，目标账户需要能读取配置和模板图。";
                 });
             }
-            catch (Exception ex) { DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("task-edit.gui-image-profile-export", ex);
+                DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}");
+            }
             finally { busy = false; DispatchToUi(Refresh); }
         };
         foreach (var child in new UIElement[] { help, process, title, rowActions, rowMarks, rowSave, rowZoom, previewHost, feedback }) editor.Children.Add(child);
@@ -1602,11 +1657,12 @@ public sealed partial class TasksPage : Page
         var scopeId = TaskScopePlanner.NormalizeId(task.ChannelId);
         var scopeIndex = TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task);
         VM.DeleteSelectedTask();
-        RecordUndo(() =>
+        if (VM.Tasks.Contains(task)) return;
+        RecordUndo("task-delete", correlation =>
         {
             // 恢复原实例，让更早的排序、开关和子任务记录仍能找到这条任务。
             VM.RestoreTask(task, index);
-            return RestoreTaskPosition(task, scopeId, scopeIndex);
+            return RestoreTaskPosition(task, scopeId, scopeIndex, correlation);
         });
     }
 
@@ -2431,10 +2487,6 @@ public sealed partial class TasksPage : Page
 
     private void ClearSubtaskEditState()
     {
-        if (_editingSubtaskParent is not null && _editingSubtaskDraft is not null)
-        {
-            CommitSubtaskEditor();
-        }
         _editingSubtaskParent = null;
         _editingSubtaskDraft = null;
         _editingSubtaskIndex = -1;
@@ -3291,7 +3343,14 @@ public sealed partial class TasksPage : Page
     /// 那两个控件的候选列表开合由它们内部决定（AutoSuggestBox 在文本为空时会主动关掉列表，
     /// 点箭头也弹不出来）；这里只有几项，开合完全该由我们说了算。
     /// </summary>
-    private void OnScriptAdaptationLibraryChanged() => DispatcherQueue.TryEnqueue(RefreshScriptAdaptationLibrary);
+    private void OnScriptAdaptationLibraryChanged(string correlation)
+    {
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            try { RefreshScriptAdaptationLibrary(); }
+            catch (Exception error) { FailureLog.Write("task-edit.refresh-adaptation-library", error, correlation); }
+        })) FailureLog.Write("task-edit.enqueue-adaptation-library", correlation: correlation, level: FailureLog.Level.Warning);
+    }
 
     private void RefreshScriptAdaptationLibrary()
     {
@@ -3922,9 +3981,9 @@ public sealed partial class TasksPage : Page
                 directory = directory.Substring(exeDirectory.Length).TrimStart('\\', '/');
             }
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // 路径非法就用原样，显示层不该抛
+            FailureLog.Write("task-edit.log-target-preview", error, level: FailureLog.Level.Warning);
         }
 
         return directory.Length == 0 ? plan.Pattern : $"{directory} · 模式 {plan.Pattern}";
@@ -4038,8 +4097,9 @@ public sealed partial class TasksPage : Page
                 ? $"完整命令：\"{exe}\" {arguments}"
                 : $"完整命令：\"{exe}\"（无参数）";
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("task-edit.command-preview", error, level: FailureLog.Level.Warning);
             ArgsCommandText.Text = string.Empty;
         }
     }
