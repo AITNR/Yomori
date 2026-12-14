@@ -237,7 +237,7 @@ public sealed class AgentSessionManager : IDisposable
         changed = !string.Equals(AgentKeyStore.ReadKey(path, channel.Id), derived, StringComparison.Ordinal);
         error = string.Empty;
         return !changed || AgentKeyStore.WriteKey(path, password, slug, channel.User,
-            RdpTargets.IsLocal(channel.Host), out error, channel.Id);
+            RdpTargets.IsLocal(channel.Host, channel.Id), out error, channel.Id);
     }
 
     /// <summary>该通道当前是否在线（没建过监听就是离线）。</summary>

@@ -113,7 +113,9 @@ impl WindowFrames {
             state.stop()?; // no lease, advances the epoch without emitting input
             current.set(state.epoch());
             if cancelled() || unsafe { GetForegroundWindow() } != original { return Err("WINDOW_CHANGED".into()); }
-            Ok(unsafe { SetForegroundWindow(target.hwnd) } != 0)
+            let dispatched = unsafe { SetForegroundWindow(target.hwnd) } != 0;
+            if !dispatched { report_window_check_result("window_foreground_dispatch", 0); }
+            Ok(dispatched)
         })
     }
 }

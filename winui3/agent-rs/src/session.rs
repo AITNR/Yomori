@@ -44,10 +44,10 @@ thread_local! {
     static WINDOW_PROBE_LOG: OnceCell<Arc<AgentLog>> = const { OnceCell::new() };
 }
 
-struct WindowWgcRequest(Option<[u8; 12]>);
+pub(crate) struct WindowWgcRequest(Option<[u8; 12]>);
 
 impl WindowWgcRequest {
-    fn enter(id: &str) -> Self {
+    pub(crate) fn enter(id: &str) -> Self {
         let request = <[u8; 12]>::try_from(id.as_bytes()).ok()
             .filter(|value| value.iter().all(u8::is_ascii_hexdigit));
         Self(WINDOW_WGC_REQUEST.with(|slot| slot.replace(request)))
@@ -58,14 +58,22 @@ impl Drop for WindowWgcRequest {
     fn drop(&mut self) { WINDOW_WGC_REQUEST.with(|slot| slot.set(self.0)); }
 }
 
-pub(crate) fn report_window_probe(stage: &'static str, code: u32) {
+fn with_window_request_log(report: impl FnOnce(&AgentLog, &str)) {
     let request = WINDOW_WGC_REQUEST.with(Cell::get);
     let Some(id) = request.as_ref().and_then(|value| std::str::from_utf8(value).ok()) else { return; };
     WINDOW_PROBE_LOG.with(|slot| {
         if let Some(log) = slot.get() {
-            crate::gpu_direct_capture::trace_desktop_probe(log, id, stage, code, 0);
+            report(log, id);
         }
     });
+}
+
+pub(crate) fn report_window_probe(stage: &'static str, code: u32) {
+    with_window_request_log(|log, id| crate::gpu_direct_capture::trace_desktop_probe(log, id, stage, code, 0));
+}
+
+pub(crate) fn report_window_input_send(sent: u32, code: u32) {
+    with_window_request_log(|log, id| log.trace("agent_window_send_input", id, sent as i32, i64::from(code), 0));
 }
 
 fn window_wgc_record(stage: &'static str, code: crate::wgc_capture::WgcNativeCode) -> String {
@@ -73,6 +81,10 @@ fn window_wgc_record(stage: &'static str, code: crate::wgc_capture::WgcNativeCod
         crate::wgc_capture::WgcNativeCode::HResult(hr) => format!("hresult=0x{:08X}", hr as u32),
         crate::wgc_capture::WgcNativeCode::Win32(code) => format!("win32={code}"),
     };
+    window_check_record(stage, &value)
+}
+
+fn window_check_record(stage: &'static str, value: &str) -> String {
     let request = WINDOW_WGC_REQUEST.with(Cell::get);
     let request = request.as_ref().and_then(|value| std::str::from_utf8(value).ok());
     let pid = std::process::id();
@@ -80,6 +92,18 @@ fn window_wgc_record(stage: &'static str, code: crate::wgc_capture::WgcNativeCod
         Some(id) => format!("[window-wgc] pid={pid} request={id} stage={stage} {value}"),
         None => format!("[window-wgc] pid={pid} stage={stage} {value}"),
     }
+}
+
+pub(crate) fn report_window_native_check(stage: &'static str, code: crate::wgc_capture::WgcNativeCode) {
+    WINDOW_PROBE_LOG.with(|slot| {
+        if let Some(log) = slot.get() { log.diagnostic(&window_wgc_record(stage, code)); }
+    });
+}
+
+pub(crate) fn report_window_check_result(stage: &'static str, result: u32) {
+    WINDOW_PROBE_LOG.with(|slot| {
+        if let Some(log) = slot.get() { log.diagnostic(&window_check_record(stage, &format!("result={result}"))); }
+    });
 }
 /// 会话期读 socket 的醒来周期。取 1 秒是为了心跳与"对端已死"都能在一个节拍内发现。
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -186,12 +210,13 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         busy: AtomicBool::new(false),
         last_status: Arc::new(Mutex::new(None)),
         output: Arc::new(SessionOutput::default()),
-        window_input: Mutex::new(InputState::default()),
+        window_input: Mutex::new(InputState::with_log(Arc::clone(&log))),
     });
     // Runs independently of the capture worker and keeps retrying cleanup across reconnects.
     thread::spawn({
         let shared = Arc::clone(&shared);
         move || {
+            WINDOW_PROBE_LOG.with(|slot| { slot.get_or_init(|| Arc::clone(&shared.log)); });
             let mut was_pending = false;
             loop {
                 thread::sleep(Duration::from_millis(100));
@@ -1047,6 +1072,28 @@ mod tests {
             assert!(render().contains(" request=01a26ffa132c stage="));
         }
         assert!(!render().contains("request="));
+    }
+
+    #[test]
+    fn window_checks_log_system_codes_and_unscoped_cleanup_results() {
+        let suffix = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-window-check-{suffix}.log"));
+        let log = Arc::new(AgentLog::for_test(path.clone()));
+        let pid = std::thread::spawn(move || {
+            assert!(WINDOW_PROBE_LOG.with(|slot| slot.set(log)).is_ok());
+            {
+                let _request = WindowWgcRequest::enter("01a26ffa132c");
+                report_window_native_check("window_enum_owner", crate::wgc_capture::WgcNativeCode::Win32(1400));
+                report_window_native_check("window_query_dwm_bounds", crate::wgc_capture::WgcNativeCode::HResult(0x80070006u32 as i32));
+            }
+            report_window_check_result("window_remove_event_hook", 0);
+            std::process::id()
+        }).join().unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(contents.contains(&format!("pid={pid} request=01a26ffa132c stage=window_enum_owner win32=1400")));
+        assert!(contents.contains(&format!("pid={pid} request=01a26ffa132c stage=window_query_dwm_bounds hresult=0x80070006")));
+        assert!(contents.contains(&format!("pid={pid} stage=window_remove_event_hook result=0")));
     }
 
     #[test]

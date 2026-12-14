@@ -178,7 +178,7 @@ public sealed partial class YomoriMcpServer
         try
         {
             if (FrameTimings.Enabled && format != "png")
-                timing = new FrameTimings(_log, exe != null, control, format == "bgra8");
+                timing = new FrameTimings(_log, exe != null, control, format == "bgra8", id);
             using var elapsed = new FrameTimings.Span(timing, FrameTimings.Stage.Open);
             var (channel, active) = await ResolveExactChannelAsync(id).ConfigureAwait(false);
             if (channel == null || active != server || !LocalMcpAccess.CanOpen(exe != null, control, _vm.Config.McpAllowControl))
@@ -227,7 +227,7 @@ public sealed partial class YomoriMcpServer
         var slot = new DirectFrameSlot(identity.AdapterLuid, identity.Width, identity.Height, user, "buffered-d3d11", null, identity.Channel);
         try
         {
-            if (FrameTimings.Enabled) slot.Timings = new FrameTimings(_log, true, false, false);
+            if (FrameTimings.Enabled) slot.Timings = new FrameTimings(_log, true, false, false, identity.Channel);
             var s = new FrameStream { Server = key.Server, Bridge = key.Bridge, Generation = identity.Generation,
                 Lifetime = key.Listener, Epoch = identity.Epoch, Luid = identity.AdapterLuid, Width = identity.Width,
                 Height = identity.Height, Channel = identity.Channel, Independent = true, Slot = slot, Format = "d3d11",

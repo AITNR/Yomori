@@ -462,9 +462,28 @@ internal static class DiagnosticChecks
                 + $"[{at.AddMilliseconds(113):O}] [diag-v1] agent_log_pump_start_failed {id} 0 8 0 912\n"
                 + $"[{at.AddMilliseconds(114):O}] [diag-v1] agent_log_delivery_failed {id} 0 2 0 912\n"
                 + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_tail_drain_limit {id} 6 64 0 912\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_tail_check_anchor {id} 6 32 4 912\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_tail_detect_encoding {id} 6 32 5 912\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_stats_json_bad_value {id} 13 10 3 912\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_stats_replace_history {id} 2 32 50 912\r\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_stats_history_not_saved {id} 0 2 77 912\n"
+                + $"[{at.AddMilliseconds(115):O}] [diag-v1] agent_stats_history_saved {id} 1 3 80 912\n"
+                + $"[{at.AddMilliseconds(115):O}] agent-stats.delete-temporary: fixture path {Sensitive}\n"
+                + $"[{at.AddMilliseconds(115):O}] [tail-failure-v1] FindFirstFileW {id} 6 first 123 1 0 912\r\n"
+                + $"[{at.AddMilliseconds(115):O}] [tail-failure-v1] open-log-file {id} 6 first 32 2 0 912\r\n"
+                + $"[{at.AddMilliseconds(116):O}] [tail-failure-v1] open-log-file {id} 6 cleared 32 5 67000 912\n"
+                + $"[{at.AddMilliseconds(117):O}] [tail-failure-v1] FindFirstFileW {id} 6 ended 123 3 68000 912\n"
+                + $"[{at.AddMilliseconds(117):O}] [tail-failure-v1] unknown-api {id} 6 first 5 1 0 912\n"
+                + $"[{at.AddMilliseconds(117):O}] [tail-failure-v1] read-log-file {id} 6 first 5 1 0 912 {Sensitive}\n"
                 + $"[{at.AddMilliseconds(116):O}] [diag-v1] agent_shot_process_poll {id} 456 6 0 912\n"
                 + $"[{at.AddMilliseconds(117):O}] [diag-v1] agent_log_dropped {id} 0 1 0 912\n"
                 + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_command_window_release_failed {id} 0 0 0 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_send_input {id} 0 87 0 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_native {id} 2 0 0 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_retry {id} 3 5 61235 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_recovered {id} 4 5 62344 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_target_lost {id} 1 0 0 912\n"
+                + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_native {id} 4 32 0 912 {Sensitive}\n"
                 + $"[{at.AddMilliseconds(119):O}] [diag-v1] agent_ack_queue {id} 0 0 0 912\n"
                 + $"[{at.AddMilliseconds(120):O}] [diag-v1] agent_gpu_status_lock_failed {id} 0 6 0 912\n"
                 + $"[{at.AddMilliseconds(121):O}] [diag-v1] agent_token_query_failed {id} 1 6 1 912\n"
@@ -517,9 +536,28 @@ internal static class DiagnosticChecks
             Has(timeline, "912\t代理无法启动日志抽水线程（值为系统错误码）\t任务=0；值=8；耗时毫秒=0\t" + id);
             Has(timeline, "912\t代理日志帧投递失败（1=离线，2=写线程退出，3=发送状态锁，4=日志序号锁）\t任务=0；值=2；耗时毫秒=0\t" + id);
             Has(timeline, "912\t代理达到外部日志收尾上限，未能确认已经读完（值为最大读取批次）\t日志采集令牌=6；值=64；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理读取外部日志跟尾边界失败（值为系统错误码）\t日志采集令牌=6；值=32；耗时毫秒=4\t" + id);
+            Has(timeline, "912\t代理探测外部日志编码失败（值为系统错误码）\t日志采集令牌=6；值=32；耗时毫秒=5\t" + id);
+            Has(timeline, "912\t代理统计历史 JSON 的值不符合格式\t行=13；列=10；耗时毫秒=3\t" + id);
+            Has(timeline, "912\t代理替换统计历史失败\t尝试=2；原始错误码=32；耗时毫秒=50\t" + id);
+            Has(timeline, "912\t代理未保存本轮统计历史\t本轮记录数=2；耗时毫秒=77\t" + id);
+            Has(timeline, "912\t代理已保存统计历史\t尝试=1；统计项数=3；耗时毫秒=80\t" + id);
+            Has(timeline, "代理删除统计临时文件失败");
+            Has(timeline, "912\t代理开始枚举日志文件：失败\t日志采集令牌=6；原始错误码=123；次数=1；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理打开日志文件：失败\t日志采集令牌=6；原始错误码=32；次数=2；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理打开日志文件：未再观察到故障\t日志采集令牌=6；原始错误码=32；次数=5；耗时毫秒=67000\t" + id);
+            Has(timeline, "912\t代理开始枚举日志文件：采集结束时仍有故障\t日志采集令牌=6；原始错误码=123；次数=3；耗时毫秒=68000\t" + id);
+            Missing(timeline, "unknown-api");
+            Missing(timeline, "代理读取日志文件：失败\t日志采集令牌=6；原始错误码=5");
             Has(timeline, "912\t代理复核截图进程状态失败（值为系统错误码）\t目标进程PID=456；值=6；耗时毫秒=0\t" + id);
             Has(timeline, "912\t代理日志帧投递失败\t任务=0；值=1；耗时毫秒=0\t" + id);
             Has(timeline, "912\tRust 代理未能释放窗口输入，拒绝任务\t任务=0；值=0；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理窗口输入未完全投递（值为 Win32 错误码）\t已投递输入数=0；值=87；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理窗口输入释放失败（值为 Win32 错误码）\t失败次数=2；值=0；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理仍在重试释放窗口输入（值为 Win32 错误码）\t失败次数=3；值=5；耗时毫秒=61235\t" + id);
+            Has(timeline, "912\t代理已完成窗口输入释放（值为此前 Win32 错误码）\t失败次数=4；值=5；耗时毫秒=62344\t" + id);
+            Has(timeline, "912\t代理无法继续核验窗口，开始释放输入\t待释放输入数=1；值=0；耗时毫秒=0\t" + id);
+            Missing(timeline, "失败次数=4；值=32");
             Has(timeline, "912\tRust 代理回执入队（1=成功）\t任务=0；值=0；耗时毫秒=0\t" + id);
             Has(timeline, "912\t代理读取显存状态失败（值为字段位掩码）\t任务=0；值=6；耗时毫秒=0\t" + id);
             Missing(timeline, "代理无法编码会话帧");
@@ -605,6 +643,14 @@ internal static class DiagnosticChecks
                     level: FailureLog.Level.Warning, observations: 2);
                 FailureLog.Write("rdp-tool.output-drain-timeout", new OperationCanceledException(Sensitive),
                     command, 17, FailureLog.Level.Warning, observations: 3, elapsedMs: 2000);
+                FailureLog.Write("rdp-unlock.manual-ini-replace-retry", new IOException(Sensitive, unchecked((int)0x80070020)),
+                    command, 32, FailureLog.Level.Warning, observations: 2);
+                FailureLog.Write("rdp-unlock.ini-source-invalid-format", correlation: command,
+                    level: FailureLog.Level.Warning, observations: 3);
+                FailureLog.Write("rdp-session.query-wts-attribute", new System.ComponentModel.Win32Exception(7022, Sensitive),
+                    command, 41, FailureLog.Level.Warning, observations: 5);
+                FailureLog.Write("rdp-session.wts-protocol-buffer-invalid", correlation: command,
+                    code: 41, level: FailureLog.Level.Warning, observations: 1);
                 var file = Directory.GetFiles(Path.Combine(logs, "failures"), "*.log").Single();
                 var journal = File.ReadAllText(file);
                 Has(journal, "external-log-tail.read-recovered");
@@ -645,6 +691,10 @@ internal static class DiagnosticChecks
                 Has(timeline, "状态待确认数=2\t" + command);
                 Has(timeline, "退出码=17；级别=warning");
                 Has(timeline, "未完成输出流（1=stdout，2=stderr）=3；耗时毫秒=2000\t" + command);
+                Has(timeline, "Win32=32；级别=warning；HRESULT=0x80070020；替换尝试序号=2\t" + command);
+                Has(timeline, "来源尝试序号=3\t" + command);
+                Has(timeline, "会话 ID=41；级别=warning；HRESULT=0x80004005；原始错误码=7022；WTS 属性编号=5\t" + command);
+                Has(timeline, "会话 ID=41；级别=warning；缓冲字节数=1\t" + command);
                 Has(timeline, "dispatch.clone-task-configuration");
                 Has(timeline, "值=12；级别=error；HRESULT=0x80131509；原始错误码=1314");
                 Has(timeline, "原始错误码=32；次数=2");
@@ -1596,6 +1646,12 @@ internal static class DiagnosticChecks
                 $"[{at.AddSeconds(24):O}] [diag-v1] agent_window_probe_session_query {request} 0 7022 9 71",
                 $"[{at.AddSeconds(25):O}] [window-wgc] pid=71 request={request} stage=readback_map_texture hresult=0x887A0005",
                 $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={Sensitive} stage=readback_get_surface hresult=0x80004005",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={request} stage=window_enum_owner win32=1400",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={request} stage=window_query_dwm_bounds hresult=0x80070006",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 stage=window_remove_event_hook result=0",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={request} stage=window_process_wait_status result=0",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={request} stage=window_verify_owner win32=4294967296",
+                $"[{at.AddSeconds(26):O}] [window-wgc] pid=71 request={request} stage=window_get_cursor_position win32=5 hwnd={Sensitive}",
                 $"[{at.AddSeconds(27):O}] [diag-v1] agent_mcp_reply_queue_failed {request} 0 0 0 71",
                 $"[{at.AddSeconds(28):O}] [diag-v1] agent_gpu_export_wait_failed {request} 0 1 1200 71",
                 $"[{at.AddSeconds(29):O}] [diag-v1] agent_gpu_export_reply_failed {request} 0 2 0 71",
@@ -1624,6 +1680,12 @@ internal static class DiagnosticChecks
             Has(timeline, $"代理关闭输入桌面句柄失败（Win32）\t值=6；耗时毫秒=7\t{request}");
             Has(timeline, $"代理读取目标会话连接状态失败（Win32）\t值=7022；耗时毫秒=9\t{request}");
             Has(timeline, $"WGC 映射回读纹理失败\tHRESULT=0x887A0005\t{request}");
+            Has(timeline, $"71\t枚举窗口时无法取得进程或线程，已中止枚举\tWin32=1400\t{request}");
+            Has(timeline, $"71\t读取 DWM 窗口边界失败（属性 9）\tHRESULT=0x80070006\t{request}");
+            Has(timeline, "71\t移除窗口事件监视失败\t返回值=0\t");
+            Has(timeline, $"71\t窗口进程存活检查未通过\t等待结果=0\t{request}");
+            Missing(timeline, "复查窗口所属进程或线程失败");
+            Missing(timeline, "复查鼠标指针位置失败");
             Has(timeline, $"代理写入线程已退出，无法投递桌面回执\t值=0；耗时毫秒=0\t{request}");
             Has(timeline, $"代理等待桌面显存帧失败（1=超时，2=发布线程退出）\t值=1；耗时毫秒=1200\t{request}");
             Has(timeline, $"代理未能向请求线程交付显存帧结果（1=回执队列已满，2=请求线程已离开）\t值=2；耗时毫秒=0\t{request}");

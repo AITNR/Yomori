@@ -16,6 +16,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\MonitoredProcess.cs" Link="Production\Services\MonitoredProcess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\Services\NativeMethods.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\WtsSessionQuery.cs" Link="Production\Services\WtsSessionQuery.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpToolRunner.cs" Link="Production\Services\RdpToolRunner.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpToolProcessTree.cs" Link="Production\Services\RdpToolProcessTree.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpOperationLock.cs" Link="Production\Services\RdpOperationLock.cs" />

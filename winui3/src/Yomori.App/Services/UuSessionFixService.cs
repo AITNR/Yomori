@@ -96,40 +96,49 @@ internal static class UuSessionFixService
 
     public static string PayloadPath => Path.Combine(AppContext.BaseDirectory, PayloadFileName);
 
-    /// <summary>载荷是否随程序一起发布。</summary>
-    public static bool PayloadExists => File.Exists(PayloadPath);
-
-    /// <summary>UU 服务是否在运行；返回其 PID。</summary>
-    public static bool TryGetServicePid(out int pid)
+    private static bool HasPayload(string correlation)
     {
-        pid = 0;
         try
         {
-            var process = Process.GetProcessesByName(ServiceProcessName).FirstOrDefault();
-            if (process is null)
-            {
-                return false;
-            }
-
-            pid = process.Id;
-            return true;
+            if (!File.GetAttributes(PayloadPath).HasFlag(FileAttributes.Directory)) return true;
+            FailureLog.Write("uu-fix.payload-not-file", correlation: correlation);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            return false;
+            FailureLog.Write("uu-fix.payload-unavailable", error, correlation);
         }
+        return false;
+    }
+
+    /// <summary>UU 服务是否在运行；返回其 PID。</summary>
+    private static int? TryGetServicePid(string correlation, out bool observed)
+    {
+        var processes = QueryProcesses(ServiceProcessName, "uu-fix.enumerate-service", correlation);
+        observed = processes is not null;
+        if (processes is null) return null;
+        try
+        {
+            return processes.FirstOrDefault()?.Id;
+        }
+        catch (Exception error)
+        {
+            observed = false;
+            FailureLog.Write("uu-fix.read-service-pid", error, correlation);
+            return null;
+        }
+        finally { DisposeProcesses(processes, correlation); }
     }
 
     /// <summary>
     /// 本机控制台会话 ID。不使用 WTSGetActiveConsoleSessionId（本机该导出不存在），
     /// 而是枚举后按窗口站名判定。
     /// </summary>
-    public static bool TryGetConsoleSessionId(out int sessionId)
+    private static bool TryGetConsoleSessionId(string correlation, out int sessionId)
     {
         sessionId = -1;
         try
         {
-            foreach (var session in RdpSessionService.EnumerateSessions())
+            foreach (var session in RdpSessionService.EnumerateSessions(out _, correlation))
             {
                 if (string.Equals(session.WinStationName, ConsoleWinStation, StringComparison.OrdinalIgnoreCase))
                 {
@@ -138,33 +147,47 @@ internal static class UuSessionFixService
                 }
             }
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // 枚举失败按「未知」处理，调用方不得据此做判断
+            FailureLog.Write("uu-fix.query-console-session", error, correlation, level: FailureLog.Level.Warning);
         }
 
         return false;
     }
 
     /// <summary>当前投屏进程所在会话；没有进程时返回 null。</summary>
-    public static int? TryGetServerSessionId()
+    private static int? TryGetServerSessionId(string correlation)
     {
+        var processes = QueryProcesses(ServerProcessName, "uu-fix.enumerate-server", correlation);
+        if (processes is null) return null;
         try
         {
-            var process = Process.GetProcessesByName(ServerProcessName).FirstOrDefault();
-            if (process is null)
-            {
-                return null;
-            }
-
-            using (process)
-            {
-                return process.SessionId;
-            }
+            return processes.FirstOrDefault()?.SessionId;
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("uu-fix.read-server-session", error, correlation, level: FailureLog.Level.Warning);
             return null;
+        }
+        finally { DisposeProcesses(processes, correlation); }
+    }
+
+    private static Process[]? QueryProcesses(string name, string operation, string correlation)
+    {
+        try { return Process.GetProcessesByName(name); }
+        catch (Exception error)
+        {
+            FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
+            return null;
+        }
+    }
+
+    private static void DisposeProcesses(Process[] processes, string correlation)
+    {
+        foreach (var process in processes)
+        {
+            try { process.Dispose(); }
+            catch (Exception error) { FailureLog.Write("uu-fix.dispose-process-probe", error, correlation, level: FailureLog.Level.Warning); }
         }
     }
 
@@ -175,9 +198,10 @@ internal static class UuSessionFixService
     /// 不会再跑去占通道会话。而 18 秒的延迟只用于「把已经连错的投屏进程迁回来」，
     /// 不适合用来决定要不要装 hook —— 那个窗口正好够 UU 把会话抢走。</para>
     /// </summary>
-    public static async Task<UuFixResult> InjectOnlyAsync(CancellationToken cancellationToken)
+    public static async Task<UuFixResult> InjectOnlyAsync(CancellationToken cancellationToken, string? correlation = null)
     {
-        if (!PayloadExists)
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        if (!HasPayload(correlation))
         {
             return new UuFixResult
             {
@@ -186,25 +210,23 @@ internal static class UuSessionFixService
             };
         }
 
-        if (!TryGetServicePid(out var pid))
+        if (TryGetServicePid(correlation, out var observed) is not { } pid)
         {
-            return new UuFixResult
-            {
-                Outcome = UuFixOutcome.ServiceNotRunning,
-                Detail = "UU 服务未运行，等它启动后连接通道时会自动补装。",
-            };
+            return ServiceUnavailable(observed, correlation, "UU 服务未运行，等它启动后连接通道时会自动补装。");
         }
 
         var result = await Task.Run(() => Inject(pid, cancellationToken), cancellationToken).ConfigureAwait(false);
+        ReportLoadOutcome(result, pid, correlation);
         return result with { ServicePid = pid };
     }
 
     /// <summary>
     /// 执行修复：注入载荷 → 结束当前投屏进程，让服务按修正后的枚举结果重新拉起。
     /// </summary>
-    public static async Task<UuFixResult> ApplyAsync(CancellationToken cancellationToken)
+    public static async Task<UuFixResult> ApplyAsync(CancellationToken cancellationToken, string? correlation = null)
     {
-        if (!PayloadExists)
+        correlation ??= Guid.NewGuid().ToString("N")[..12];
+        if (!HasPayload(correlation))
         {
             return new UuFixResult
             {
@@ -213,18 +235,16 @@ internal static class UuSessionFixService
             };
         }
 
-        if (!TryGetServicePid(out var pid))
+        if (TryGetServicePid(correlation, out var observed) is not { } pid)
         {
-            return new UuFixResult
-            {
-                Outcome = UuFixOutcome.ServiceNotRunning,
-                Detail = "没有找到 " + ServiceName + " 进程（UU 远程未安装或服务未启动）。",
-            };
+            return ServiceUnavailable(observed, correlation, "没有找到 " + ServiceName + " 进程（UU 远程未安装或服务未启动）。");
         }
 
-        var consoleKnown = TryGetConsoleSessionId(out var consoleId);
+        var consoleKnown = TryGetConsoleSessionId(correlation, out var consoleId);
+        if (!consoleKnown) FailureLog.Write("uu-fix.console-session-unconfirmed", correlation: correlation, level: FailureLog.Level.Warning);
 
         var inject = await Task.Run(() => Inject(pid, cancellationToken), cancellationToken).ConfigureAwait(false);
+        ReportLoadOutcome(inject, pid, correlation);
         if (inject.Outcome != UuFixOutcome.Success && inject.Outcome != UuFixOutcome.AlreadyInstalled)
         {
             return inject with { ServicePid = pid, ConsoleSessionId = consoleKnown ? consoleId : null };
@@ -232,9 +252,10 @@ internal static class UuSessionFixService
 
         // 注入只改变量：现有投屏进程仍绑在旧会话上，必须让它重启一次。
         // 但若它本来就在控制台会话，重启只会白断一次远控 —— 此时保留进程，只装上 hook 即可。
-        var currentServerSession = TryGetServerSessionId();
+        var currentServerSession = TryGetServerSessionId(correlation);
         if (consoleKnown && currentServerSession == consoleId)
         {
+            FailureLog.Write("uu-fix.server-already-in-console", correlation: correlation, code: consoleId, level: FailureLog.Level.Info);
             return new UuFixResult
             {
                 Outcome = UuFixOutcome.Success,
@@ -245,8 +266,18 @@ internal static class UuSessionFixService
             };
         }
 
-        KillServers();
-        var serverSession = await WaitForServerSessionAsync(cancellationToken).ConfigureAwait(false);
+        KillServers(correlation);
+        var (serverSession, completed) = await WaitForServerSessionAsync(cancellationToken, correlation).ConfigureAwait(false);
+        if (!completed)
+        {
+            return new UuFixResult
+            {
+                Outcome = UuFixOutcome.Unknown,
+                ServicePid = pid,
+                ConsoleSessionId = consoleKnown ? consoleId : null,
+                Detail = $"修正已装载，投屏进程所在会话未能确认。诊断编号 {correlation}。",
+            };
+        }
 
         // 投屏进程是**按需拉起**的：没有连接请求时它根本不常驻。
         // 杀完等不到新进程，只说明「现在没人连」，不代表修正失效 ——
@@ -264,6 +295,8 @@ internal static class UuSessionFixService
         }
 
         var effective = consoleKnown && serverSession == consoleId;
+        FailureLog.Write(effective ? "uu-fix.server-console-confirmed" : "uu-fix.server-console-unconfirmed",
+            correlation: correlation, code: serverSession, level: effective ? FailureLog.Level.Info : FailureLog.Level.Warning);
 
         return new UuFixResult
         {
@@ -278,6 +311,21 @@ internal static class UuSessionFixService
                     : $"注入成功，但未能确认控制台会话；投屏进程在会话 {(serverSession?.ToString() ?? "未知")}。",
         };
     }
+
+    private static UuFixResult ServiceUnavailable(bool observed, string correlation, string notRunning)
+    {
+        FailureLog.Write(observed ? "uu-fix.service-not-running" : "uu-fix.service-state-unconfirmed",
+            correlation: correlation, level: FailureLog.Level.Warning);
+        return new UuFixResult
+        {
+            Outcome = observed ? UuFixOutcome.ServiceNotRunning : UuFixOutcome.Unknown,
+            Detail = observed ? notRunning : $"无法查询 UU 服务进程，未能确认服务状态。诊断编号 {correlation}。",
+        };
+    }
+
+    private static void ReportLoadOutcome(UuFixResult result, int pid, string correlation) =>
+        FailureLog.Write("uu-fix.load-outcome", correlation: correlation, code: (int)result.Outcome,
+            level: result.IsSuccess ? FailureLog.Level.Info : FailureLog.Level.Warning, observations: pid);
 
     /// <summary>撤销：重启 UU 服务，进程内 hook 随进程消失。</summary>
     public static UuFixResult Restore()
@@ -662,68 +710,91 @@ internal static class UuSessionFixService
         }
     }
 
-    private static void KillServers()
+    private static void KillServers(string correlation)
     {
+        var processes = QueryProcesses(ServerProcessName, "uu-fix.enumerate-server-for-stop", correlation);
+        if (processes is null) return;
         try
         {
-            foreach (var process in Process.GetProcessesByName(ServerProcessName))
+            foreach (var process in processes)
             {
+                int? pid = null;
                 try
                 {
+                    pid = process.Id;
                     process.Kill();
+                    FailureLog.Write("uu-fix.server-stop-requested", correlation: correlation, code: pid, level: FailureLog.Level.Info);
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    // 单个失败不影响后续判断：真正的判据是等不到新进程
-                }
-                finally
-                {
-                    process.Dispose();
+                    FailureLog.Write("uu-fix.stop-server", error, correlation, code: pid, level: FailureLog.Level.Warning);
                 }
             }
         }
-        catch (Exception)
-        {
-            // 枚举失败按「没有可结束的」处理
-        }
+        finally { DisposeProcesses(processes, correlation); }
     }
 
     /// <summary>等服务重新拉起投屏进程，并返回它所在的会话 ID。</summary>
-    private static async Task<int?> WaitForServerSessionAsync(CancellationToken cancellationToken)
+    private static async Task<(int? Session, bool Observed)> WaitForServerSessionAsync(CancellationToken cancellationToken, string correlation)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(20);
-
-        while (DateTime.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
+        var clock = Stopwatch.StartNew();
+        var budget = TimeSpan.FromSeconds(20);
+        var enumerateFailure = new FailureLog.RepeatedFailure("uu-fix.wait-server-enumeration", correlation: correlation);
+        var sessionFailure = new FailureLog.RepeatedFailure("uu-fix.wait-server-session", correlation: correlation);
+        var observed = false;
+        try
         {
-            try
+            while (clock.Elapsed < budget)
             {
-                var process = Process.GetProcessesByName(ServerProcessName).FirstOrDefault();
-                if (process is not null)
+                cancellationToken.ThrowIfCancellationRequested();
+                Process[]? processes = null;
+                observed = false;
+                try
                 {
-                    using (process)
-                    {
-                        // 给它一点时间完成会话附着，避免读到刚创建时的临时状态
-                        await Task.Delay(700, cancellationToken).ConfigureAwait(false);
-                        return process.SessionId;
-                    }
+                    processes = Process.GetProcessesByName(ServerProcessName);
+                    enumerateFailure.End(recovered: true);
                 }
-            }
-            catch (Exception)
-            {
-                // 进程在枚举与取属性之间退出：继续等
-            }
+                catch (Exception error) { enumerateFailure.Report(error); }
 
-            try
-            {
+                if (processes is not null)
+                {
+                    try
+                    {
+                        if (processes.FirstOrDefault() is { } process)
+                        {
+                            await Task.Delay(700, cancellationToken).ConfigureAwait(false);
+                            var session = process.SessionId;
+                            sessionFailure.End(recovered: true);
+                            FailureLog.Write("uu-fix.wait-server-observed", correlation: correlation, code: session,
+                                level: FailureLog.Level.Info, elapsedMs: clock.ElapsedMilliseconds);
+                            return (session, true);
+                        }
+                        observed = true;
+                    }
+                    catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    {
+                        sessionFailure.Report(error);
+                    }
+                    finally { DisposeProcesses(processes, correlation); }
+                }
                 await Task.Delay(500, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
+            FailureLog.Write(observed ? "uu-fix.wait-server-not-running" : "uu-fix.wait-server-unconfirmed",
+                correlation: correlation, level: observed ? FailureLog.Level.Info : FailureLog.Level.Warning,
+                elapsedMs: clock.ElapsedMilliseconds);
+            return (null, observed);
         }
-
-        return null;
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested)
+        {
+            FailureLog.Write("uu-fix.wait-server-cancelled", error, correlation, level: FailureLog.Level.Info,
+                elapsedMs: clock.ElapsedMilliseconds);
+            return (null, false);
+        }
+        finally
+        {
+            enumerateFailure.End(recovered: false);
+            sessionFailure.End(recovered: false);
+        }
     }
 
     private static bool EnableDebugPrivilege()

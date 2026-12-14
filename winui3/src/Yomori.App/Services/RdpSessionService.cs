@@ -187,41 +187,74 @@ public static class RdpSessionService
 
     // ---------------- 会话查询（WTS API） ----------------
 
-    public static List<RdpSessionInfo> EnumerateSessions() => EnumerateSessions(NativeMethods.WtsCurrentServerHandle, out _);
+    public static List<RdpSessionInfo> EnumerateSessions() => EnumerateSessions(out _);
 
-    private static List<RdpSessionInfo> EnumerateSessions(IntPtr server, out int error, bool connectedRdpOnly = false)
+    internal static List<RdpSessionInfo> EnumerateSessions(out bool complete, string? correlation = null) =>
+        EnumerateSessions(NativeMethods.WtsCurrentServerHandle, out _, out complete,
+            correlation: correlation ?? Guid.NewGuid().ToString("N")[..12]);
+
+    private static List<RdpSessionInfo> EnumerateSessions(IntPtr server, out int error, out bool complete,
+        bool connectedRdpOnly = false, string? correlation = null)
     {
         var result = new List<RdpSessionInfo>();
         error = 0;
+        complete = false;
+        var operation = connectedRdpOnly ? "rdp-session.logoff-enumerate" : "rdp-session.enumerate-local";
 
         if (!NativeMethods.WTSEnumerateSessionsW(server, 0, 1, out var pInfo, out var count))
         {
-            error = Marshal.GetLastWin32Error();
+            error = Marshal.GetLastPInvokeError();
+            FailureLog.Write(operation, new Win32Exception(error), correlation, level: FailureLog.Level.Warning);
             return result;
         }
-        if (pInfo == IntPtr.Zero) return result;
+        if (pInfo == IntPtr.Zero && count == 0)
+        {
+            complete = true;
+            return result;
+        }
 
         try
         {
             var size = Marshal.SizeOf<NativeMethods.WtsSessionInfo>();
+            if (pInfo == IntPtr.Zero || count > (uint)(int.MaxValue / size))
+            {
+                error = 13; // ERROR_INVALID_DATA for an inconsistent successful result.
+                FailureLog.Write(operation + "-invalid-buffer", correlation: correlation,
+                    observations: (int)Math.Min(count, int.MaxValue));
+                return result;
+            }
+            complete = true;
             for (var i = 0; i < (int)count; i++)
             {
                 var raw = Marshal.PtrToStructure<NativeMethods.WtsSessionInfo>(pInfo + (i * size));
-                if (connectedRdpOnly && ((SessionConnectState)raw.State != SessionConnectState.Active ||
-                    !IsRdpSession(server, raw.SessionId))) continue;
+                if (connectedRdpOnly)
+                {
+                    if ((SessionConnectState)raw.State != SessionConnectState.Active) continue;
+                    var protocol = WtsSessionQuery.ReadProtocol(server, raw.SessionId, correlation);
+                    if (protocol is null) complete = false;
+                    if (protocol != 2) continue;
+                }
+                var userName = WtsSessionQuery.ReadString(server, raw.SessionId, NativeMethods.WtsUserName, correlation);
+                var domain = WtsSessionQuery.ReadString(server, raw.SessionId, NativeMethods.WtsDomainName, correlation);
+                if (userName is null || domain is null) complete = false;
                 result.Add(new RdpSessionInfo
                 {
                     Id = raw.SessionId,
-                    UserName = QuerySessionString(server, raw.SessionId, NativeMethods.WtsUserName),
-                    Domain = QuerySessionString(server, raw.SessionId, NativeMethods.WtsDomainName),
+                    UserName = userName ?? string.Empty,
+                    Domain = domain ?? string.Empty,
                     WinStationName = Marshal.PtrToStringUni(raw.WinStationName) ?? string.Empty,
                     State = (SessionConnectState)raw.State,
                 });
             }
         }
+        catch (Exception exception)
+        {
+            FailureLog.Write(operation + "-decode", exception, correlation, observations: result.Count);
+            throw;
+        }
         finally
         {
-            NativeMethods.WTSFreeMemory(pInfo);
+            if (pInfo != IntPtr.Zero) NativeMethods.WTSFreeMemory(pInfo);
         }
 
         return result;
@@ -346,25 +379,6 @@ public static class RdpSessionService
         }
 
         return IsSessionActive(userName);
-    }
-
-    private static string QuerySessionString(IntPtr server, uint sessionId, int infoClass)
-    {
-        if (!NativeMethods.WTSQuerySessionInformationW(
-                server, sessionId, infoClass, out var buffer, out _)
-            || buffer == IntPtr.Zero)
-        {
-            return string.Empty;
-        }
-
-        try
-        {
-            return Marshal.PtrToStringUni(buffer) ?? string.Empty;
-        }
-        finally
-        {
-            NativeMethods.WTSFreeMemory(buffer);
-        }
     }
 
     // ---------------- 远程桌面开关 ----------------
@@ -982,14 +996,6 @@ public static class RdpSessionService
         return false;
     }
 
-    private static bool IsRdpSession(IntPtr server, uint sessionId)
-    {
-        if (!NativeMethods.WTSQuerySessionInformationW(server, sessionId, NativeMethods.WtsClientProtocolType,
-                out var buffer, out var size) || buffer == IntPtr.Zero) return false;
-        try { return size >= sizeof(ushort) && Marshal.ReadInt16(buffer) == 2; }
-        finally { NativeMethods.WTSFreeMemory(buffer); }
-    }
-
     private static (long Connected, long LoggedOn)? ReadRdpSessionIdentity(IntPtr server, uint id, string correlation)
     {
         if (!NativeMethods.WTSQuerySessionInformationW(server, id, NativeMethods.WtsSessionInformation,
@@ -1032,7 +1038,7 @@ public static class RdpSessionService
             FailureLog.Write("rdp-session.logoff-missing-connect-time", correlation: correlation);
             return (false, "无法确认现有窗口对应的 Windows 会话，请从通道重新连接后再试。");
         }
-        var local = RdpTargets.IsLocal(host);
+        var local = RdpTargets.IsLocal(host, correlation);
         var (address, _) = SplitHostPort(host);
         var server = local ? NativeMethods.WtsCurrentServerHandle : NativeMethods.WTSOpenServerW(address);
         if (!local && (server == IntPtr.Zero || server == new IntPtr(-1)))
@@ -1049,23 +1055,32 @@ public static class RdpSessionService
             var domain = separator < 0 ? string.Empty : user[..separator];
             if (domain == ".") domain = local ? Environment.MachineName : address.Split('.')[0];
             using var process = Process.GetCurrentProcess();
-            var sessions = EnumerateSessions(server, out var error, connectedRdpOnly: true);
+            var sessions = EnumerateSessions(server, out var error, out var complete, connectedRdpOnly: true, correlation: correlation);
             if (error != 0)
             {
-                FailureLog.Write("rdp-session.logoff-enumerate", new Win32Exception(error), correlation);
                 return (false, $"无法查询 {host} 的 Windows 会话，错误 {error}。");
             }
 
             // 同机名及同账号可能有多个会话，先完整检查，再核对这次连接的时间和会话身份。
-            var matches = sessions.Where(session =>
+            var candidates = sessions.Where(session =>
                 (!local || session.Id != (uint)process.SessionId) &&
                 string.Equals(session.UserName, account, StringComparison.OrdinalIgnoreCase) &&
-                (domain.Length == 0 || string.Equals(session.Domain, domain, StringComparison.OrdinalIgnoreCase)) &&
-                string.Equals(QuerySessionString(server, session.Id, NativeMethods.WtsClientName),
-                    Environment.MachineName, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (matches.Length != 1)
+                (domain.Length == 0 || string.Equals(session.Domain, domain, StringComparison.OrdinalIgnoreCase)));
+            var matches = new List<RdpSessionInfo>();
+            foreach (var candidate in candidates)
             {
-                FailureLog.Write("rdp-session.logoff-session-not-unique", correlation: correlation, observations: matches.Length);
+                var client = WtsSessionQuery.ReadString(server, candidate.Id, NativeMethods.WtsClientName, correlation);
+                if (client is null) complete = false;
+                if (string.Equals(client, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) matches.Add(candidate);
+            }
+            if (!complete)
+            {
+                FailureLog.Write("rdp-session.logoff-session-query-incomplete", correlation: correlation, observations: matches.Count);
+                return (false, $"无法完整核验 {host} 上的 RDP 会话，注销未执行。诊断编号 {correlation}。");
+            }
+            if (matches.Count != 1)
+            {
+                FailureLog.Write("rdp-session.logoff-session-not-unique", correlation: correlation, observations: matches.Count);
                 return (false, $"在 {host} 无法唯一定位本机发起的 {user} 活动 RDP 会话，注销未执行。");
             }
 

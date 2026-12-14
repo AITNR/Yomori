@@ -39,7 +39,7 @@ internal sealed class UuSessionFixScheduler : IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string> _log;
     private readonly Func<bool> _isEnabled;
-    private readonly Func<Task<UuFixResult>> _apply;
+    private readonly Func<string, Task<UuFixResult>> _apply;
 
     /// <summary>必须挂字段保活：局部变量的 DispatcherQueueTimer 会被 GC，Tick 从此不再来。</summary>
     private DispatcherQueueTimer? _timer;
@@ -58,7 +58,7 @@ internal sealed class UuSessionFixScheduler : IDisposable
         DispatcherQueue dispatcher,
         Action<string> log,
         Func<bool> isEnabled,
-        Func<Task<UuFixResult>> apply)
+        Func<string, Task<UuFixResult>> apply)
     {
         _dispatcher = dispatcher;
         _log = log;
@@ -82,7 +82,7 @@ internal sealed class UuSessionFixScheduler : IDisposable
 
         if (!_dispatcher.HasThreadAccess)
         {
-            _dispatcher.TryEnqueue(() => Notify(source));
+            Post(() => Notify(source), "uu-fix.schedule-notify");
             return;
         }
 
@@ -150,7 +150,7 @@ internal sealed class UuSessionFixScheduler : IDisposable
         }
         else
         {
-            _dispatcher.TryEnqueue(Apply);
+            Post(Apply, "uu-fix.schedule-cancel");
         }
     }
 
@@ -213,27 +213,43 @@ internal sealed class UuSessionFixScheduler : IDisposable
             return;
         }
 
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var stage = "uu-fix.execute-scheduled";
         _running = true;
         try
         {
-            var result = await _apply().ConfigureAwait(false);
+            var result = await _apply(correlation).ConfigureAwait(false);
+            stage = "uu-fix.log-scheduled-result";
             _log("[UU 修复] 自动执行：" + result.Detail);
         }
         catch (Exception ex)
         {
+            FailureLog.Write(stage, ex, correlation);
             var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
-            _log("[UU 修复] 自动执行异常：" + detail);
+            try { _log("[UU 修复] 自动执行异常：" + detail); }
+            catch (Exception error) { FailureLog.Write("uu-fix.log-scheduled-error", error, correlation); }
         }
         finally
         {
             _running = false;
 
             // 回到 UI 线程处理排队的那一次，避免和 Tick 抢状态
-            if (!_dispatcher.TryEnqueue(AfterExecute))
-            {
-                // 队列已关（程序正在退出）：放弃排队，不做任何补救
-            }
+            Post(AfterExecute, "uu-fix.schedule-after-execute", correlation);
         }
+    }
+
+    private void Post(Action action, string operation, string? correlation = null)
+    {
+        try
+        {
+            if (_dispatcher.TryEnqueue(() =>
+            {
+                try { action(); }
+                catch (Exception error) { FailureLog.Write(operation + "-callback", error, correlation); }
+            })) return;
+            FailureLog.Write(operation + "-rejected", correlation: correlation, level: FailureLog.Level.Warning);
+        }
+        catch (Exception error) { FailureLog.Write(operation + "-enqueue", error, correlation); }
     }
 
     private void AfterExecute()

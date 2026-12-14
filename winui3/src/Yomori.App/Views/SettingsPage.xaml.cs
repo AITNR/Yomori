@@ -874,7 +874,7 @@ public sealed partial class SettingsPage : Page
     {
         try
         {
-            var result = await UuSessionFixService.InjectOnlyAsync(CancellationToken.None);
+            var result = await UuSessionFixService.InjectOnlyAsync(CancellationToken.None, correlation);
             if (!result.IsSuccess)
                 FailureLog.Write("settings.uu-fix-load-failed", correlation: correlation, code: (int)result.Outcome);
             ApplyUuFixStatus(result.IsSuccess

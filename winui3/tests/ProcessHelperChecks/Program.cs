@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using Yomori.Services;
 
 var tests = new (string Name, Func<Task> Run)[]
@@ -19,6 +20,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("RDP tool process evidence distinguishes absence, partial snapshots and reused PIDs", TestRdpToolProcessEvidence),
     ("GitHub token verification preserves current credentials and omits secrets", TestGitHubTokenDiagnostics),
     ("RDP operation lock distinguishes contention, fallback and release errors", TestRdpOperationLockDiagnostics),
+    ("WTS query logs the original session error and decodes strings within the returned buffer", TestWtsQueryDiagnostics),
     ("Controller return distinguishes command failures, cancellation and console readback", TestControllerReturnDiagnostics),
 };
 
@@ -45,6 +47,54 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static Task TestWtsQueryDiagnostics()
+{
+    const string id = "812df207b3a1";
+    const string privateUser = "private-wts-fixture-user";
+    var empty = Marshal.StringToHGlobalUni("");
+    var name = Marshal.StringToHGlobalUni(privateUser);
+    try
+    {
+        Assert(WtsSessionQuery.ReadTerminatedString(empty, sizeof(char)) == "", "a terminated empty WTS field is a valid observation");
+        Assert(WtsSessionQuery.ReadTerminatedString(name, (uint)(privateUser.Length * sizeof(char))) is null,
+            "reading an unterminated result must stop at the reported size");
+        Assert(WtsSessionQuery.ReadTerminatedString(name, 3) is null, "an odd byte count is invalid UTF-16");
+        Assert(WtsSessionQuery.ReadTerminatedString(name, (uint)((privateUser.Length + 1) * sizeof(char))) == privateUser,
+            "a valid WTS string retains its contents");
+    }
+    finally
+    {
+        Marshal.FreeHGlobal(empty);
+        Marshal.FreeHGlobal(name);
+    }
+
+    if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+    var directory = Directory.CreateTempSubdirectory("yomori-wts-diagnostics-");
+    FailureLog.Configure(directory.FullName, directory.FullName);
+    try
+    {
+        const uint missingSession = 0x7FFFFFFF;
+        var queried = NativeMethods.WTSQuerySessionInformationW(IntPtr.Zero, missingSession, NativeMethods.WtsUserName, out var buffer, out _);
+        var nativeCode = Marshal.GetLastPInvokeError();
+        if (queried && buffer != IntPtr.Zero) NativeMethods.WTSFreeMemory(buffer);
+        Assert(!queried && nativeCode != 0, "the invalid session must fail the native WTS query");
+        Assert(WtsSessionQuery.ReadString(IntPtr.Zero, missingSession, NativeMethods.WtsUserName, id) is null,
+            "an unknown session cannot be treated as a valid empty user name");
+        var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "*.log")
+            .SelectMany(File.ReadAllLines).ToArray();
+        Assert(journal.Any(line => line.Contains("rdp-session.query-wts-attribute ") &&
+            line.Contains($" {id} {missingSession} warning ") && line.Contains($"native={nativeCode} count=5")),
+            "WTS reports the session, invalid-session Win32 code and user-name attribute");
+        Assert(journal.All(line => !line.Contains(privateUser)), "the diagnostic journal contains no WTS string payload");
+    }
+    finally
+    {
+        FailureLog.Configure(null);
+        directory.Delete(recursive: true);
+    }
+    return Task.CompletedTask;
+}
 
 static Task TestAgentKeyDiagnostics()
 {

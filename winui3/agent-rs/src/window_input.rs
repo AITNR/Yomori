@@ -1,27 +1,31 @@
 //! One exclusive MCP input owner in the agent's Windows session.
-use crate::desktop::{self, CallParams, WindowPointer};
+use crate::desktop::{self, CallParams, InputSendFailure, WindowButton, WindowPointer};
+use crate::log::AgentLog;
 use crate::proto::WindowInput;
 use crate::secret;
 use crate::window_capture::{BoundWindow, WindowFrames};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LEASE_TERM: Duration = Duration::from_secs(5);
+const RELEASE_PENDING: &str = "未确认释放全部租约输入；代理正在重试，拒绝新输入";
 pub(crate) const CAPABILITY: &str = "window_input_v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
     Key(u16, bool),
-    Button(&'static str),
+    Button(WindowButton),
 }
 
 impl Held {
     #[cfg(test)]
-    fn dispatch(self, _up: bool) -> Result<(), String> {
+    fn dispatch(self, _up: bool) -> Result<(), InputSendFailure> {
         panic!("unit tests must inject a fake input sink");
     }
 
     #[cfg(not(test))]
-    fn dispatch(self, up: bool) -> Result<(), String> {
+    fn dispatch(self, up: bool) -> Result<(), InputSendFailure> {
         match self {
             Self::Key(sc, ex) => desktop::send_key(sc, ex, up),
             Self::Button(button) => desktop::send_button(button, up),
@@ -31,7 +35,7 @@ impl Held {
     fn parse(action: &str, call: &CallParams) -> Result<Self, String> {
         if action.starts_with("mouse_") {
             return Ok(Self::Button(match call.button.as_str() {
-                "left" => "left", "right" => "right", "middle" => "middle",
+                "left" => WindowButton::Left, "right" => WindowButton::Right, "middle" => WindowButton::Middle,
                 _ => return Err("需要 left、right 或 middle 鼠标键".to_string()),
             }));
         }
@@ -60,14 +64,22 @@ impl HeldInputs {
         Ok(())
     }
 
-    fn clear(&mut self, mut send: impl FnMut(Held, bool) -> Result<(), String>) -> Result<(), String> {
+    fn clear(&mut self, mut send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Vec<InputSendFailure> {
+        let mut failures = Vec::new();
         for index in (0..self.0.len()).rev() {
-            let input = self.0[index];
-            if send(input, true).is_ok() { self.0.remove(index); }
+            match send(self.0[index], true) {
+                Ok(()) => { self.0.remove(index); }
+                Err(failure) => failures.push(failure),
+            }
         }
-        if self.0.is_empty() { Ok(()) }
-        else { Err("未确认释放全部租约输入；代理正在重试，拒绝新输入".to_string()) }
+        failures
     }
+}
+
+struct ReleaseFailure {
+    count: i32,
+    first: Instant,
+    reported: Instant,
 }
 
 struct Lease {
@@ -78,6 +90,43 @@ struct Lease {
     releasing: bool,
     held: HeldInputs,
     detached: bool,
+    origin_request: String,
+    release_failures: BTreeMap<u32, ReleaseFailure>,
+}
+
+impl Lease {
+    fn report_release_failures(&mut self, log: Option<&AgentLog>, failures: &[InputSendFailure], now: Instant) {
+        let Some(log) = log else { return; };
+        let mut counts = BTreeMap::<u32, i32>::new();
+        for failure in failures { *counts.entry(failure.code).or_default() += 1; }
+        for (code, count) in counts {
+            use std::collections::btree_map::Entry;
+            match self.release_failures.entry(code) {
+                Entry::Vacant(entry) => {
+                    entry.insert(ReleaseFailure { count, first: now, reported: now });
+                    log.trace("agent_window_release_native", &self.origin_request, count, i64::from(code), 0);
+                }
+                Entry::Occupied(mut entry) => {
+                    let failure = entry.get_mut();
+                    failure.count = failure.count.saturating_add(count);
+                    if now.duration_since(failure.reported) >= Duration::from_secs(60) {
+                        failure.reported = now;
+                        log.trace("agent_window_release_retry", &self.origin_request, failure.count, i64::from(code),
+                            now.duration_since(failure.first).as_millis() as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    fn report_released(&self, log: Option<&AgentLog>, now: Instant) {
+        if let Some(log) = log {
+            for (&code, failure) in &self.release_failures {
+                log.trace("agent_window_release_recovered", &self.origin_request, failure.count, i64::from(code),
+                    now.duration_since(failure.first).as_millis() as u64);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -85,19 +134,29 @@ pub(crate) struct InputState {
     lease: Option<Lease>,
     epoch: u64,
     last_closed: Option<String>,
+    log: Option<Arc<AgentLog>>,
 }
 
 impl InputState {
-    pub(crate) fn click_once(&mut self, target: BoundWindow) -> Result<(), String> {
-        self.click_with(target, Held::dispatch)
+    pub(crate) fn with_log(log: Arc<AgentLog>) -> Self {
+        Self { log: Some(log), ..Self::default() }
     }
-    fn click_with(&mut self, target: BoundWindow, mut send: impl FnMut(Held,bool)->Result<(),String>) -> Result<(),String> {
+
+    pub(crate) fn click_once(&mut self, target: BoundWindow, request: &str) -> Result<(), String> {
+        self.click_with(target, request, Held::dispatch)
+    }
+    fn click_with(&mut self, target: BoundWindow, request: &str, mut send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
         if self.blocks_legacy() { return Err("WINDOW_BUSY".into()); }
         let mut held = HeldInputs::default();
-        held.press(Held::Button("left"), &mut send)?;
-        if held.clear(send).is_err() {
-            self.lease = Some(Lease { id: secret::base64_encode(&secret::random_bytes(24)), binding:String::new(),
-                target, expires:Instant::now(), releasing:true, held, detached:true });
+        held.press(Held::Button(WindowButton::Left), |input, up| send_logged(input, up, &mut send))?;
+        let failures = held.clear(send);
+        if !failures.is_empty() {
+            let now = Instant::now();
+            let mut lease = Lease { id: secret::base64_encode(&secret::random_bytes(24)), binding: String::new(),
+                target, expires: now, releasing: true, held, detached: true,
+                origin_request: request.to_owned(), release_failures: BTreeMap::new() };
+            lease.report_release_failures(self.log.as_deref(), &failures, now);
+            self.lease = Some(lease);
             return Err("POINTER_DISPATCHED_RELEASE_PENDING".into());
         }
         Ok(())
@@ -115,16 +174,29 @@ impl InputState {
     // The watchdog can finish a failed release after reconnect. The old
     // connection must not leave a receipt in the new connection in that case.
     pub(crate) fn disconnect(&mut self) -> Result<(), String> {
-        self.last_closed = None;
-        if let Some(lease) = &mut self.lease { lease.detached = true; }
-        self.stop()
+        self.disconnect_with(Held::dispatch)
     }
 
-    fn stop_with(&mut self, send: impl FnMut(Held, bool) -> Result<(), String>) -> Result<(), String> {
+    fn disconnect_with(&mut self, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+        self.last_closed = None;
+        if let Some(lease) = &mut self.lease { lease.detached = true; }
+        self.stop_with(send)
+    }
+
+    fn stop_with(&mut self, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+        self.stop_at(Instant::now(), send)
+    }
+
+    fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(lease) = &mut self.lease {
             lease.releasing = true;
-            lease.held.clear(send)?;
+            let failures = lease.held.clear(send);
+            if !failures.is_empty() {
+                lease.report_release_failures(self.log.as_deref(), &failures, now);
+                return Err(RELEASE_PENDING.to_owned());
+            }
+            lease.report_released(self.log.as_deref(), now);
             self.last_closed = self.lease.take().filter(|l| !l.detached).map(|l| l.id);
         }
         Ok(())
@@ -136,11 +208,17 @@ impl InputState {
 
     fn tick_with(
         &mut self, now: Instant, verify: impl FnOnce(&BoundWindow) -> Result<(), String>,
-        send: impl FnMut(Held, bool) -> Result<(), String>,
+        send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>,
     ) -> Result<(), String> {
-        if self.lease.as_ref().is_some_and(|lease| lease.releasing || lease.expires <= now
-            || (!lease.held.0.is_empty() && verify(&lease.target).is_err())) {
-            self.stop_with(send)?;
+        let Some(lease) = &self.lease else { return Ok(()); };
+        if lease.releasing || lease.expires <= now { return self.stop_at(now, send); }
+        if lease.held.0.is_empty() { return Ok(()); }
+        let _request = crate::session::WindowWgcRequest::enter(&lease.origin_request);
+        if verify(&lease.target).is_err() {
+            if let Some(log) = &self.log {
+                log.trace("agent_window_release_target_lost", &lease.origin_request, lease.held.0.len() as i32, 0, 0);
+            }
+            return self.stop_at(now, send);
         }
         Ok(())
     }
@@ -166,8 +244,16 @@ impl InputState {
             if matches!(action, "key_up" | "mouse_up") {
                 let key = Held::parse(action, call)?;
                 let lease = self.lease.as_mut().unwrap();
-                if let Err(err) = lease.held.release(key, Held::dispatch) {
-                    if lease.held.0.contains(&key) { lease.releasing = true; }
+                let mut failure = None;
+                if let Err(err) = lease.held.release(key, |input, up| input.dispatch(up).map_err(|error| {
+                    failure = Some(error);
+                    crate::session::report_window_input_send(error.sent, error.code);
+                    error.to_string()
+                })) {
+                    if let Some(error) = failure {
+                        lease.releasing = true;
+                        lease.report_release_failures(self.log.as_deref(), &[error], Instant::now());
+                    }
                     return Err(err);
                 }
                 crate::gpu_direct_capture::notify_input_activity();
@@ -188,7 +274,8 @@ impl InputState {
             let id = secret::base64_encode(&secret::random_bytes(24));
             self.last_closed = None;
             self.lease = Some(Lease { id: id.clone(), binding: binding.unwrap().to_owned(), target: target.clone(),
-                expires: Instant::now() + LEASE_TERM, releasing: false, held: HeldInputs::default(), detached: false });
+                expires: Instant::now() + LEASE_TERM, releasing: false, held: HeldInputs::default(), detached: false,
+                origin_request: call.id.clone(), release_failures: BTreeMap::new() });
             return Ok(id);
         }
         let lease = self.lease.as_mut().unwrap();
@@ -202,7 +289,7 @@ impl InputState {
                 let key = Held::parse(action, call)?;
                 lease.held.press(key, |key, _| match key {
                     Held::Button(button) => target.pointer(call.x, call.y, WindowPointer::Down(button)),
-                    Held::Key(..) => key.dispatch(false),
+                    Held::Key(..) => send_logged(key, false, Held::dispatch),
                 })?;
             }
             "move" => target.pointer(call.x, call.y, WindowPointer::Move)?,
@@ -214,9 +301,20 @@ impl InputState {
     }
 }
 
+fn send_logged(input: Held, up: bool, send: impl FnOnce(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+    send(input, up).map_err(|error| {
+        crate::session::report_window_input_send(error.sent, error.code);
+        error.to_string()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUEST: &str = "6f01a102b303";
+
+    fn failed(code: u32) -> InputSendFailure { InputSendFailure { sent: 0, expected: 1, code } }
 
     #[test]
     fn tracks_only_successful_down_and_does_not_repeat() {
@@ -232,17 +330,19 @@ mod tests {
 
     #[test]
     fn cleanup_releases_arbitrary_keys_in_reverse_and_retries_only_failures() {
-        let mut inputs = HeldInputs(vec![Held::Key(0x1e, false), Held::Button("left"), Held::Key(0x53, true)]);
+        let button = Held::Button(WindowButton::Left);
+        let mut inputs = HeldInputs(vec![Held::Key(0x1e, false), button, Held::Key(0x53, true)]);
         let key = Held::Key(0x53, true);
         let mut sent = Vec::new();
-        assert!(inputs.clear(|input, up| {
+        let failures = inputs.clear(|input, up| {
             assert!(up);
             sent.push(input);
-            if input == key { Err("not released".to_string()) } else { Ok(()) }
-        }).is_err());
-        assert_eq!(sent, [key, Held::Button("left"), Held::Key(0x1e, false)]);
+            if input == key { Err(failed(5)) } else { Ok(()) }
+        });
+        assert_eq!(failures.iter().map(|failure| failure.code).collect::<Vec<_>>(), [5]);
+        assert_eq!(sent, [key, button, Held::Key(0x1e, false)]);
         assert_eq!(inputs.0, [key]);
-        inputs.clear(|input, up| { assert_eq!((input, up), (key, true)); Ok(()) }).unwrap();
+        assert!(inputs.clear(|input, up| { assert_eq!((input, up), (key, true)); Ok(()) }).is_empty());
         assert!(inputs.0.is_empty());
     }
 
@@ -251,8 +351,9 @@ mod tests {
             lease: Some(Lease {
                 id: "lease".into(), binding: "binding".into(), target: BoundWindow::fixture(),
                 expires, releasing: false, held: HeldInputs(vec![Held::Key(0x11, false)]), detached: false,
+                origin_request: REQUEST.to_owned(), release_failures: BTreeMap::new(),
             }),
-            epoch: 0, last_closed: None,
+            ..InputState::default()
         }
     }
 
@@ -286,7 +387,7 @@ mod tests {
     #[test]
     fn close_receipt_requires_success_and_does_not_survive_disconnect() {
         let mut state = holding(Instant::now());
-        assert!(state.stop_with(|_, _| Err("blocked".into())).is_err());
+        assert!(state.stop_with(|_, _| Err(failed(5))).is_err());
         assert!(state.last_closed.is_none());
         state.stop_with(|_, up| { assert!(up); Ok(()) }).unwrap();
         assert_eq!(request(&mut state, "close", "lease", 2), Ok(String::new()));
@@ -319,7 +420,7 @@ mod tests {
         let now = Instant::now();
         let mut a = holding(now + LEASE_TERM);
         let mut b = holding(now + LEASE_TERM);
-        assert!(a.stop_with(|_, _| Err("not released".into())).is_err());
+        assert!(a.stop_with(|_, _| Err(failed(0))).is_err());
         assert!(a.blocks_legacy());
         assert_eq!(a.epoch(), 1);
         a.tick_with(now, |_| panic!("cleanup must not revalidate target"), |key, up| {
@@ -331,13 +432,56 @@ mod tests {
         assert!(b.blocks_legacy());
         assert_eq!(b.epoch(), 0);
     }
-}
-#[test]
-fn click_failure_retains_cleanup_without_replaying_down() {
-    let mut s=InputState::default(); let mut calls=vec![];
-    assert!(s.click_with(BoundWindow::fixture(),|_,up| {calls.push(up);if up {Err("fail".into())}else{Ok(())}}).is_err());
-    assert!(s.blocks_legacy());
-    assert!(s.click_with(BoundWindow::fixture(),|_,_|panic!()).is_err());
-    s.stop_with(|_,up|{calls.push(up);Ok(())}).unwrap();
-    assert_eq!(calls,[false,true,true]); assert!(!s.blocks_legacy());
+
+    #[test]
+    fn release_failures_keep_request_after_disconnect_without_leaking_lease() {
+        let folder = std::env::temp_dir().join(format!("yomori-window-release-log-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = Arc::new(AgentLog::for_test(folder.join("agent-test.log")));
+        let now = Instant::now();
+        let mut state = holding(now + LEASE_TERM);
+        state.log = Some(log.clone());
+        let button = Held::Button(WindowButton::Left);
+        let lease = state.lease.as_mut().unwrap();
+        lease.id = "private-lease".into();
+        lease.binding = "private-binding".into();
+        lease.held.0.push(button);
+        assert!(state.disconnect_with(|input, up| {
+            assert!(up);
+            Err(failed(if input == button { 0 } else { 5 }))
+        }).is_err());
+        let later = Instant::now() + Duration::from_secs(61);
+        assert!(state.tick_with(later, |_| panic!("retries must not verify a retired target"), |input, up| {
+            assert!(up);
+            if input == button { Ok(()) } else { Err(failed(5)) }
+        }).is_err());
+        state.tick_with(later + Duration::from_secs(1), |_| panic!("retries must not verify a retired target"), |input, up| {
+            assert!(up);
+            assert_ne!(input, button);
+            Ok(())
+        }).unwrap();
+        assert!(!state.blocks_legacy());
+        assert!(state.last_closed.is_none());
+        let lines = std::fs::read_to_string(log.path()).unwrap();
+        for (stage, count, code) in [("native", 1, 0), ("native", 1, 5), ("retry", 2, 5), ("recovered", 1, 0), ("recovered", 2, 5)] {
+            assert_eq!(lines.matches(&format!("agent_window_release_{stage} {REQUEST} {count} {code} ")).count(), 1);
+        }
+        assert!(!lines.contains("private-lease") && !lines.contains("private-binding"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn click_failure_retains_cleanup_without_replaying_down() {
+        let mut state = InputState::default();
+        let mut calls = Vec::new();
+        assert!(state.click_with(BoundWindow::fixture(), REQUEST, |_, up| {
+            calls.push(up);
+            if up { Err(failed(0)) } else { Ok(()) }
+        }).is_err());
+        assert!(state.blocks_legacy());
+        assert!(state.click_with(BoundWindow::fixture(), REQUEST, |_, _| panic!()).is_err());
+        state.stop_with(|_, up| { calls.push(up); Ok(()) }).unwrap();
+        assert_eq!(calls, [false, true, true]);
+        assert!(!state.blocks_legacy());
+    }
 }

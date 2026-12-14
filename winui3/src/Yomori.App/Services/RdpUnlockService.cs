@@ -64,10 +64,12 @@ public static class RdpUnlockService
         CancellationToken cancellationToken,
         RdpUnlockSnapshot? expectedTarget = null)
     {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
         cancellationToken.ThrowIfCancellationRequested();
         var current = RdpReadOnlyDetector.Detect();
         if (expectedTarget is not null && !current.MatchesIniTarget(expectedTarget))
         {
+            FailureLog.Write("rdp-unlock.manual-ini-target-changed", correlation: correlation, level: FailureLog.Level.Warning);
             return Task.FromResult(IniTargetChanged(current));
         }
 
@@ -84,10 +86,11 @@ public static class RdpUnlockService
 
         if (current.WrapperState != RdpWrapperState.Installed)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-wrapper-unavailable", correlation: correlation, level: FailureLog.Level.Warning);
             return Task.FromResult(Fail(new List<RdpStepRecord>(), "请先启用随包 RDP Wrapper。", "", current));
         }
 
-        if (!RdpOperationLock.TryAcquire(LockTimeout, out var lease, out var reason))
+        if (!RdpOperationLock.TryAcquire(LockTimeout, out var lease, out var reason, correlation))
         {
             return Task.FromResult(RdpOperationResult.Fail("无法开始：" + reason));
         }
@@ -95,14 +98,15 @@ public static class RdpUnlockService
         using (lease)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(ApplyManualIni(submittedText, progress, expectedTarget ?? current));
+            return Task.FromResult(ApplyManualIni(submittedText, progress, expectedTarget ?? current, correlation));
         }
     }
 
     private static RdpOperationResult ApplyManualIni(
         string submittedText,
         IProgress<RdpProgressInfo>? progress,
-        RdpUnlockSnapshot expectedTarget)
+        RdpUnlockSnapshot expectedTarget,
+        string correlation)
     {
         const int total = 4;
         void Step(int n, string text) => progress?.Report(new RdpProgressInfo(n, total, text));
@@ -113,6 +117,7 @@ public static class RdpUnlockService
         var before = RdpReadOnlyDetector.Detect();
         if (!before.MatchesIniTarget(expectedTarget))
         {
+            FailureLog.Write("rdp-unlock.manual-ini-target-changed", correlation: correlation, level: FailureLog.Level.Warning);
             return IniTargetChanged(before);
         }
 
@@ -122,12 +127,14 @@ public static class RdpUnlockService
         var submission = RdpIniMerge.ValidateSubmitted(submittedText, version);
         if (!submission.Ok)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-invalid-submission", correlation: correlation, level: FailureLog.Level.Warning);
             Add(steps, "ini-validate", "校验配置文本", RdpStepOutcome.Fail, submission.Message);
             return Fail(steps, "没有写入：", submission.Message, before);
         }
 
         if (iniPath.Length == 0)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-path-unavailable", correlation: correlation);
             Add(steps, "ini-path", "定位 INI 文件", RdpStepOutcome.Fail, "检测没给出 rdpwrap.ini 路径。");
             return Fail(steps, "没有写入：", "找不到 rdpwrap.ini 的位置，请先安装解锁组件或点「指定安装包」。", before);
         }
@@ -136,10 +143,11 @@ public static class RdpUnlockService
         string existing;
         try
         {
-            existing = File.Exists(iniPath) ? File.ReadAllText(iniPath) : "";
+            existing = ReadOptionalIni(iniPath);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-read-existing", ex, correlation);
             Add(steps, "ini-read", "读取现有 INI", RdpStepOutcome.Fail, $"{ex.GetType().Name}: {ex.Message}");
             return Fail(steps, "没有写入：", $"读不了现有的 rdpwrap.ini：{ex.GetType().Name}: {ex.Message}", before);
         }
@@ -147,11 +155,12 @@ public static class RdpUnlockService
         var merge = RdpIniMerge.Merge(existing, submittedText);
         if (!merge.Ok)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-invalid-merge", correlation: correlation);
             Add(steps, "ini-merge", "合并配置段", RdpStepOutcome.Fail, merge.Message);
             return Fail(steps, "没有写入：", merge.Message, before);
         }
 
-        var (backupOk, backupMessage) = BackupManualIni(iniPath);
+        var (backupOk, backupMessage) = BackupManualIni(iniPath, correlation);
         if (!backupOk)
         {
             Add(steps, "ini-backup", "备份原 INI", RdpStepOutcome.Fail, backupMessage);
@@ -175,7 +184,7 @@ public static class RdpUnlockService
             Step(3, "停服务 → 写 INI → 起服务");
             var (restart, workError, workInvoked) = RdpServiceControl.RestartWithWork(
                 RdpServiceControl.TermServiceName,
-                () => WriteIniAtomically(iniPath, merge.MergedText));
+                () => WriteIniAtomically(iniPath, merge.MergedText, correlation));
             restarted = restart.CoreOk;
             restartNote = restart.Message;
             writeError = workError;
@@ -183,14 +192,19 @@ public static class RdpUnlockService
             // 宿主没停下来 → 覆写窗口压根没打开，work 没跑。WorkError 为 null 不代表写过。
             if (!workInvoked && writeError is null)
             {
+                FailureLog.Write("rdp-unlock.manual-ini-write-not-invoked", correlation: correlation);
                 writeBlockedReason = "TermService 没能停下来，覆写窗口没有打开，INI 未改动。";
             }
+
+            if (!restart.CoreOk)
+                FailureLog.Write("rdp-unlock.manual-ini-restart-failed", correlation: correlation, code: workInvoked ? 1 : 0);
 
             Add(steps, "service", "重启远程桌面服务",
                 restart.CoreOk ? RdpStepOutcome.Ok : RdpStepOutcome.Fail, restart.Message);
 
             if (restart.CoreOk && !restart.DependentsOk)
             {
+                FailureLog.Write("rdp-unlock.manual-ini-dependents-failed", correlation: correlation, level: FailureLog.Level.Warning);
                 Add(steps, "service-deps", "依赖服务恢复", RdpStepOutcome.Warn,
                     "依赖服务未能恢复；设备/驱动器重定向可能失效，重启电脑可恢复。");
             }
@@ -201,7 +215,7 @@ public static class RdpUnlockService
             Step(3, "写入 INI（不重启服务）");
             try
             {
-                WriteIniAtomically(iniPath, merge.MergedText);
+                WriteIniAtomically(iniPath, merge.MergedText, correlation);
             }
             catch (Exception ex)
             {
@@ -236,6 +250,7 @@ public static class RdpUnlockService
         }
 
         Add(steps, "ini-write", "写入 INI 配置", RdpStepOutcome.Ok, writeDetail);
+        FailureLog.Write("rdp-unlock.manual-ini-written", correlation: correlation, level: FailureLog.Level.Info);
 
         Step(4, "复核检测结果");
         var final = RdpReadOnlyDetector.Detect();
@@ -259,24 +274,25 @@ public static class RdpUnlockService
     /// 原子写入 rdpwrap.ini：先写同目录临时文件，再替换目标。
     /// 被占用时短暂重试，最后降级成覆盖复制；无论哪条路失败都清掉临时文件。
     /// </summary>
-    private static void WriteIniAtomically(string iniPath, string content)
+    private static void WriteIniAtomically(string iniPath, string content, string correlation)
     {
-        var dir = Path.GetDirectoryName(iniPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        var temp = iniPath + ".yomori.tmp";
-        File.WriteAllText(temp, content);
-
+        string? temp = null;
+        var stage = "rdp-unlock.manual-ini-prepare";
         try
         {
+            var dir = Path.GetDirectoryName(iniPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            stage = "rdp-unlock.manual-ini-stage";
+            temp = iniPath + ".yomori.tmp";
+            File.WriteAllText(temp, content);
+
             IOException? last = null;
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
+                    stage = "rdp-unlock.manual-ini-replace";
                     if (File.Exists(iniPath))
                     {
                         File.Replace(temp, iniPath, null);
@@ -286,10 +302,13 @@ public static class RdpUnlockService
                         File.Move(temp, iniPath);
                     }
 
+                    temp = null;
                     return;
                 }
                 catch (IOException ex) when (IsSharingViolation(ex))
                 {
+                    FailureLog.Write("rdp-unlock.manual-ini-replace-retry", ex, correlation,
+                        code: ex.HResult & 0xFFFF, level: FailureLog.Level.Warning, observations: attempt + 1);
                     last = ex;
                     Thread.Sleep(200);
                 }
@@ -297,38 +316,27 @@ public static class RdpUnlockService
 
             // ReplaceFileW 要求能删除/重命名目标；占用方只放了读共享时也过不去。
             // 覆盖复制只要写句柄，条件更松，作为最后一条路再试一次。
+            stage = "rdp-unlock.manual-ini-copy-fallback";
             try
             {
                 File.Copy(temp, iniPath, overwrite: true);
+                FailureLog.Write("rdp-unlock.manual-ini-copy-recovered", correlation: correlation, level: FailureLog.Level.Info);
             }
-            catch
+            catch (Exception error) when (last is not null)
             {
-                if (last is not null)
-                {
-                    throw last;
-                }
-
-                throw;
+                FailureLog.Write(stage, error, correlation);
+                stage = "rdp-unlock.manual-ini-replace-exhausted";
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(last);
             }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write(stage, error, correlation);
+            throw;
         }
         finally
         {
-            TryDeleteTempIni(temp);
-        }
-    }
-
-    private static void TryDeleteTempIni(string temp)
-    {
-        try
-        {
-            if (File.Exists(temp))
-            {
-                File.Delete(temp);
-            }
-        }
-        catch
-        {
-            // 临时文件留在安装目录不影响 rdpwrap（它只读 rdpwrap.ini），别为清理再抛一次
+            if (temp is not null) TryDeleteFile(temp, correlation);
         }
     }
 
@@ -337,11 +345,20 @@ public static class RdpUnlockService
         ex is IOException && (ex.HResult & 0xFFFF) is 32 or 33;
 
     /// <summary>写之前把原 INI 单独备份一份；备份不成功就停手，不带着无回滚的修改往前走。</summary>
-    private static (bool Ok, string Message) BackupManualIni(string iniPath)
+    private static (bool Ok, string Message) BackupManualIni(string iniPath, string correlation)
     {
-        if (!File.Exists(iniPath))
+        try
+        {
+            File.GetAttributes(iniPath);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
             return (true, "本机原本没有 rdpwrap.ini，无需备份");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-unlock.manual-ini-inspect-backup-source", error, correlation);
+            return (false, $"读取原 INI 状态失败（{error.GetType().Name}: {error.Message}），已停手没有改盘。");
         }
 
         try
@@ -355,6 +372,7 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-unlock.manual-ini-backup", ex, correlation);
             return (false, $"备份原 INI 失败（{ex.GetType().Name}: {ex.Message}），已停手没有改盘。");
         }
     }
@@ -925,32 +943,40 @@ public static class RdpUnlockService
             && value.Contains("[PatchCodes]", StringComparison.Ordinal)
             && RdpReadOnlyDetector.AnalyzeIni(value, version, is64BitProcess: true).StrictSectionMatch;
 
-        var existing = ReadText(before.IniPath);
+        var correlation = RdpTransactionStore.TransactionCorrelation(transaction.Id);
+        var existing = ReadText(before.IniPath, correlation);
         if (request.ManualIniText.Length > 0)
         {
             var validation = RdpIniMerge.ValidateSubmitted(request.ManualIniText, version);
             if (!validation.Ok)
             {
+                FailureLog.Write("rdp-unlock.bundled-ini-invalid-submission", correlation: correlation, level: FailureLog.Level.Warning);
                 return ("", validation.Message);
             }
 
             var merge = RdpIniMerge.Merge(existing.Length > 0 ? existing : bundledIni, request.ManualIniText);
-            return merge.Ok && Covers(merge.MergedText)
-                ? (merge.MergedText, $"提交的配置已覆盖 [{version}]。")
-                : ("", $"请提交覆盖 [{version}] 的完整 INI 或对应配置段。{merge.Message}");
+            if (merge.Ok && Covers(merge.MergedText)) return (merge.MergedText, $"提交的配置已覆盖 [{version}]。");
+
+            FailureLog.Write("rdp-unlock.bundled-ini-invalid-merge", correlation: correlation, level: FailureLog.Level.Warning);
+            return ("", $"请提交覆盖 [{version}] 的完整 INI 或对应配置段。{merge.Message}");
         }
 
         if (Covers(existing)) return (existing, $"使用本机已有的 [{version}] 配置。");
         if (Covers(bundledIni)) return (bundledIni, $"使用随包的 [{version}] 配置。");
-        if (!request.UpdateIni) return ("", $"本机和随包 INI 均缺少 [{version}] 配置。");
+        if (!request.UpdateIni)
+        {
+            FailureLog.Write("rdp-unlock.bundled-ini-no-matching-section", correlation: correlation, level: FailureLog.Level.Warning);
+            return ("", $"本机和随包 INI 均缺少 [{version}] 配置。");
+        }
 
         var staging = Path.Combine(RdpTransactionStore.DirectoryFor(transaction.Id), "candidate.ini");
         var (ok, message, notAdapted) = await DownloadIniAsync(transaction, staging, version, network, RdpAccelerationSettings.Disabled, token)
             .ConfigureAwait(false);
-        var text = ok ? ReadText(staging) : "";
-        TryDeleteFile(staging);
+        var text = ok ? ReadText(staging, correlation, reportMissing: true) : "";
+        TryDeleteFile(staging, correlation);
         if (Covers(text)) return (text, $"已同步 [{version}] 配置。{message}");
 
+        if (ok) FailureLog.Write("rdp-unlock.bundled-ini-candidate-rejected", correlation: correlation, level: FailureLog.Level.Warning);
         return ok || notAdapted
             ? ("", $"在线 INI 缺少适用于本机的 [{version}] 配置。请补充匹配版本的 INI。")
             : ("", $"本机和随包 INI 均缺少 [{version}]，在线同步失败。{message}");
@@ -1542,6 +1568,8 @@ public static class RdpUnlockService
         }
 
         var failures = new List<string>();
+        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id) ?? Guid.NewGuid().ToString("N")[..12];
+        var attempt = 0;
 
         // ---- 1. 界面粘贴的补丁段 ----
         if (manualIniText.Length > 0)
@@ -1625,7 +1653,12 @@ public static class RdpUnlockService
         {
             foreach (var candidate in RdpAcceleration.IniCandidates(IniDownloadUrl, acceleration))
             {
-                TryDeleteFile(stagingPath);
+                cancellationToken.ThrowIfCancellationRequested();
+                attempt++;
+                TryDeleteFile(stagingPath, correlation);
+                var sourceKind = candidate.Accelerated ? 2 : candidate.Url == RdpAcceleration.IniCdnUrl ? 1 : 3;
+                FailureLog.Write("rdp-unlock.ini-source-attempt", correlation: correlation, code: sourceKind, observations: attempt,
+                    level: FailureLog.Level.Info);
 
                 var (downloaded, message) = await UpdateService
                     .DownloadAsync(
@@ -1634,29 +1667,51 @@ public static class RdpUnlockService
                         network,
                         progress: null,
                         cancellationToken,
-                        IniDownloadTimeout)
+                        IniDownloadTimeout,
+                        correlation: correlation)
                     .ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (!downloaded)
                 {
+                    FailureLog.Write("rdp-unlock.ini-source-download-failed", correlation: correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
                     failures.Add($"[{candidate.Source}] {message}");
                     continue;
                 }
 
-                var info = new FileInfo(stagingPath);
-                if (!info.Exists || info.Length == 0)
+                string text;
+                long bytes;
+                try
                 {
-                    failures.Add($"[{candidate.Source}] 得到的是空文件");
+                    using var candidateFile = new FileStream(stagingPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    bytes = candidateFile.Length;
+                    using var reader = new StreamReader(candidateFile);
+                    text = reader.ReadToEnd();
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("rdp-unlock.ini-source-read-failed", error, correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
+                    failures.Add($"[{candidate.Source}] 下载文件无法读取：{error.GetType().Name}: {error.Message}");
                     continue;
                 }
 
-                var text = ReadText(stagingPath);
+                if (bytes == 0)
+                {
+                    FailureLog.Write("rdp-unlock.ini-source-empty", correlation: correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
+                    failures.Add($"[{candidate.Source}] 得到的是空文件");
+                    continue;
+                }
 
                 // 先自己判一次再交给 WriteIni：反代塞了网页、或给了不含当前版本的旧 INI 时，
                 // 不能让脏内容进入原子替换流程。
                 if (!text.Contains("[Main]", StringComparison.Ordinal)
                     || !text.Contains("Updated=", StringComparison.Ordinal))
                 {
+                    FailureLog.Write("rdp-unlock.ini-source-invalid-format", correlation: correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
                     failures.Add($"[{candidate.Source}] 响应缺少 [Main] 或 Updated=，格式不符合 INI 要求");
                     continue;
                 }
@@ -1664,6 +1719,8 @@ public static class RdpUnlockService
                 if (!IniCovers(text, version))
                 {
                     notAdapted = true;
+                    FailureLog.Write("rdp-unlock.ini-source-no-matching-section", correlation: correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
                     failures.Add($"[{candidate.Source}] INI 缺少 [{version}] 配置段");
                     continue;
                 }
@@ -1671,48 +1728,52 @@ public static class RdpUnlockService
                 var (written, writeMessage) = WriteIni(manifest, iniPath, text, version);
                 if (!written)
                 {
+                    FailureLog.Write("rdp-unlock.ini-source-write-failed", correlation: correlation, observations: attempt,
+                        level: FailureLog.Level.Warning);
                     failures.Add($"[{candidate.Source}] {writeMessage}");
                     continue;
                 }
 
-                var updated = ReadIniUpdated(iniPath, RdpTransactionStore.TransactionCorrelation(manifest.Id));
+                var updated = ReadIniUpdated(iniPath, correlation);
+                FailureLog.Write("rdp-unlock.ini-source-applied", correlation: correlation, observations: attempt,
+                    level: FailureLog.Level.Info);
 
-                return (true, $"已从 {candidate.Source} 下载 INI 并写入（{info.Length} 字节，"
+                return (true, $"已从 {candidate.Source} 下载 INI 并写入（{bytes} 字节，"
                               + $"{IniSectionCount(text)} 个段"
                               + (updated.Length > 0 ? $"，Updated={updated}" : "")
                               + "；来源为社区维护的纯文本配置，无签名与摘要可比对）", false);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested)
         {
+            FailureLog.Write("rdp-unlock.ini-download-cancelled", error, correlation, observations: attempt,
+                level: FailureLog.Level.Info);
             return (false, "在线下载 rdpwrap.ini 被取消。", false);
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-unlock.ini-download-failed", ex, correlation, observations: attempt);
             return (false, $"在线下载 rdpwrap.ini 失败：{ex.GetType().Name}: {ex.Message}", false);
         }
         finally
         {
             // 下载用的临时文件不该留在事务目录里：它看起来像一份 INI 备份，会误导后面的「历史备份」排查
-            TryDeleteFile(stagingPath);
+            TryDeleteFile(stagingPath, correlation);
         }
 
+        FailureLog.Write("rdp-unlock.ini-sources-exhausted", correlation: correlation, observations: attempt,
+            level: FailureLog.Level.Warning);
         var reason = failures.Count > 0 ? string.Join("；", failures) : "没有可用的 INI 来源";
         return (false, notAdapted ? reason : "在线下载 rdpwrap.ini 失败：" + reason, notAdapted);
     }
 
-    private static void TryDeleteFile(string path)
+    private static void TryDeleteFile(string path, string? correlation)
     {
-        try
+        try { File.Delete(path); }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error)
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch
-        {
-            // 删不掉就留着：扩展名是 .download，不会被当成 INI 用
+            FailureLog.Write("rdp-unlock.delete-ini-temporary", error, correlation, level: FailureLog.Level.Warning);
         }
     }
 
@@ -1738,12 +1799,16 @@ public static class RdpUnlockService
         string submittedText,
         string version)
     {
+        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
+        var stage = "rdp-unlock.read-ini-for-merge";
         try
         {
-            var existing = ReadText(iniPath);
+            var existing = ReadOptionalIni(iniPath);
+            stage = "rdp-unlock.merge-ini";
             var merge = RdpIniMerge.Merge(existing, submittedText);
             if (!merge.Ok)
             {
+                FailureLog.Write("rdp-unlock.ini-merge-rejected", correlation: correlation);
                 return (false, merge.Message);
             }
 
@@ -1751,7 +1816,7 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
-            FailureLog.Write("rdp-unlock.merge-ini", ex, RdpTransactionStore.TransactionCorrelation(manifest.Id));
+            FailureLog.Write(stage, ex, correlation);
             return (false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -1765,19 +1830,25 @@ public static class RdpUnlockService
         string content,
         string version)
     {
+        var correlation = RdpTransactionStore.TransactionCorrelation(manifest.Id);
+        string? temp = null;
+        var stage = "rdp-unlock.prepare-ini";
         try
         {
             if (version.Length > 0 && !content.Contains($"[{version}]", StringComparison.Ordinal))
             {
+                FailureLog.Write("rdp-unlock.ini-section-missing-before-write", correlation: correlation);
                 return (false, $"这份 INI 里没有 [{version}] 段，换上去也不会生效。");
             }
 
+            stage = "rdp-unlock.backup-ini-before-write";
             if (manifest.IniBackup.Length == 0 && File.Exists(iniPath))
             {
                 manifest.IniSourcePath = iniPath;
                 manifest.IniBackup = RdpTransactionStore.BackupIni(manifest.Id, iniPath);
             }
 
+            stage = "rdp-unlock.prepare-ini-directory";
             var dir = Path.GetDirectoryName(iniPath);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -1785,9 +1856,11 @@ public static class RdpUnlockService
             }
 
             // 先写临时文件再替换：半截的 INI 会让服务加载失败，比没有更糟
-            var temp = iniPath + ".yomori.tmp";
+            stage = "rdp-unlock.stage-ini";
+            temp = iniPath + ".yomori.tmp";
             File.WriteAllText(temp, content);
 
+            stage = "rdp-unlock.publish-ini";
             if (File.Exists(iniPath))
             {
                 File.Replace(temp, iniPath, null);
@@ -1796,7 +1869,9 @@ public static class RdpUnlockService
             {
                 File.Move(temp, iniPath);
             }
+            temp = null;
 
+            stage = "rdp-unlock.summarize-ini-write";
             var updated = "";
             foreach (var line in content.Split('\n'))
             {
@@ -1812,8 +1887,12 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
-            FailureLog.Write("rdp-unlock.write-ini", ex, RdpTransactionStore.TransactionCorrelation(manifest.Id));
+            FailureLog.Write(stage, ex, correlation);
             return (false, $"{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            if (temp is not null) TryDeleteFile(temp, correlation);
         }
     }
 
@@ -2025,6 +2104,12 @@ public static class RdpUnlockService
             allOk ? summary : summary + "　补偿未完成：系统可能仍处于接管状态，请按诊断人工处理。");
 
         return allOk;
+    }
+
+    private static string ReadOptionalIni(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return ""; }
     }
 
     /// <summary>读文本文件；读不出来返回空串。</summary>

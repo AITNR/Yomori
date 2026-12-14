@@ -5,7 +5,7 @@ namespace Yomori.Services;
 
 // Owned by the stream gate. The last 512 observations per stage bound both
 // memory and the cost of a summary. No capability or user-supplied text here.
-internal sealed class FrameTimings(Action<string> log, bool window, bool control, bool bgra)
+internal sealed class FrameTimings(Action<string> log, bool window, bool control, bool bgra, string? correlation = null)
 {
     internal enum Stage
     {
@@ -105,6 +105,9 @@ internal sealed class FrameTimings(Action<string> log, bool window, bool control
             }
             log(text.ToString());
         }
-        catch (Exception) { /* Diagnostics must not affect stream cleanup. */ }
+        catch (Exception error)
+        {
+            FailureLog.Write("mcp-frame.timing-report-failed", error, correlation, level: FailureLog.Level.Warning);
+        }
     }
 }

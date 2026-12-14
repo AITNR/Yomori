@@ -7,7 +7,7 @@
 //   4. 异常 ≠ 停止：停止路径不能把整轮写成"异常"。
 
 use crate::log::AgentLog;
-use crate::logtail::{EncodingMode, LogTail, TailConfig};
+use crate::logtail::{EncodingMode, LogTail, TailConfig, TailFailure};
 use crate::monitor::{self, MonitorSpec};
 use crate::proc::{self, ProcessFailure, ProcessOwner, ProcessStatus, SnapshotEntry};
 use crate::proto::{CandidateProcess, Frame, TaskEvent};
@@ -16,7 +16,7 @@ use crate::stats::StatsRecorder;
 use crate::task::{self, finish_mode, timeout_action, wait_mode, TaskSpec};
 use crate::text::{archive_verbose, should_archive, Level};
 use crate::time;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -466,7 +466,52 @@ struct TailEntry {
     awaiting_process: bool,
     screenshot_worker: Option<std::thread::JoinHandle<()>>,
     last_log_error: Option<Instant>,
-    read_failure: Option<(i32, u32)>,
+    read_failures: TailReadFailures,
+}
+
+#[derive(Default)]
+struct TailReadFailures(BTreeMap<TailFailure, TailFailureRun>);
+
+struct TailFailureRun {
+    count: u32,
+    started: Instant,
+    last_report: Instant,
+}
+
+impl TailReadFailures {
+    fn observe(&mut self, current: &BTreeMap<TailFailure, u32>, complete: bool, now: Instant,
+        mut report: impl FnMut(&'static str, TailFailure, u32, Duration)) {
+        if complete {
+            self.0.retain(|failure, run| {
+                if current.contains_key(failure) { return true; }
+                report("cleared", *failure, run.count, now.duration_since(run.started));
+                false
+            });
+        }
+        for (&failure, &observations) in current {
+            use std::collections::btree_map::Entry;
+            match self.0.entry(failure) {
+                Entry::Vacant(entry) => {
+                    entry.insert(TailFailureRun { count: observations, started: now, last_report: now });
+                    report("first", failure, observations, Duration::ZERO);
+                }
+                Entry::Occupied(mut entry) => {
+                    let run = entry.get_mut();
+                    run.count = run.count.saturating_add(observations);
+                    if now.duration_since(run.last_report) >= Duration::from_secs(60) {
+                        run.last_report = now;
+                        report("repeated", failure, run.count, now.duration_since(run.started));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, now: Instant, mut report: impl FnMut(&'static str, TailFailure, u32, Duration)) {
+        for (failure, run) in self.0 {
+            report("ended", failure, run.count, now.duration_since(run.started));
+        }
+    }
 }
 
 pub struct Runner {
@@ -556,20 +601,26 @@ impl Runner {
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
         let task_name = task.display_name();
         let started_message = format!("实时日志：开始跟踪 {root}（任务「{task_name}」）。");
+        let started = Instant::now();
         {
             let mut tails = self.lock_tails("agent_tail_start_lock", token)?;
+            let mut tail = LogTail::new(config);
+            for (failure, count) in tail.take_initial_failures() {
+                self.log_tail_failure(token, "baseline", failure, count, started.elapsed());
+            }
+            self.log_tail_limit(token, &mut tail);
             tails.push(TailEntry {
                 token,
                 task: task_name,
                 root: root.to_string(),
-                tail: LogTail::new(config),
-                started: Instant::now(),
+                tail,
+                started,
                 warned: false,
                 screenshot_pid: None,
                 awaiting_process: self.config.log_error_screenshot_enabled() && !task.is_wait(),
                 screenshot_worker: None,
                 last_log_error: None,
-                read_failure: None,
+                read_failures: TailReadFailures::default(),
             });
         }
 
@@ -593,16 +644,17 @@ impl Runner {
             for line in entry.tail.drain() {
                 self.send_external_log_line(&entry.task, line, 0, String::new());
             }
+            unread = entry.tail.verify_drain();
             self.trace_tail_read(&mut entry);
-            unread = entry.tail.has_unread_data();
             if !unread { break; }
         }
         if unread {
             self.log.trace("agent_tail_drain_limit", &self.config.command_id, entry.token as i32, 64, 0);
         }
-        if let Some((_, count)) = entry.read_failure {
-            self.log.trace("agent_tail_read_end", &self.config.command_id, entry.token as i32, i64::from(count), 0);
-        }
+        let token = entry.token;
+        entry.read_failures.finish(Instant::now(), |state, failure, count, duration| {
+            self.log_tail_failure(token, state, failure, count, duration);
+        });
         if let Some(worker) = entry.screenshot_worker {
             if worker.join().is_err() {
                 self.log.trace("agent_shot_worker_panic", &self.config.command_id, entry.token as i32, 1, 0);
@@ -612,24 +664,25 @@ impl Runner {
     }
 
     fn trace_tail_read(&self, entry: &mut TailEntry) {
-        let current = entry.tail.read_error_code();
-        let token = entry.token as i32;
-        match (entry.read_failure, current) {
-            (Some((previous, count)), Some(code)) if previous == code => {
-                entry.read_failure = Some((previous, count.saturating_add(1)));
-            }
-            (previous, current) => {
-                if let Some((_, count)) = previous {
-                    let stage = if current.is_none() { "agent_tail_read_recover" } else { "agent_tail_read_end" };
-                    self.log.trace(stage, &self.config.command_id, token, i64::from(count), 0);
-                }
-                if let Some(code) = current {
-                    self.log.trace("agent_tail_read_error", &self.config.command_id, token, i64::from(code), 0);
-                    self.log.diagnostic(&format!("agent-tail.read: tail={token} {}", entry.tail.last_error()));
-                }
-                entry.read_failure = current.map(|code| (code, 1));
-            }
+        let token = entry.token;
+        self.log_tail_limit(token, &mut entry.tail);
+        let (current, complete) = entry.tail.take_read_failures();
+        entry.read_failures.observe(&current, complete, Instant::now(), |state, failure, count, duration| {
+            self.log_tail_failure(token, state, failure, count, duration);
+        });
+    }
+
+    fn log_tail_limit(&self, token: u64, tail: &mut LogTail) {
+        if let Some(limit) = tail.take_limit_notice() {
+            self.log.trace("agent_tail_file_limit", &self.config.command_id, token as i32, limit as i64, 0);
         }
+    }
+
+    fn log_tail_failure(&self, token: u64, state: &str, failure: TailFailure, count: u32, duration: Duration) {
+        let command = &self.config.command_id;
+        if command.len() != 12 || !command.bytes().all(|byte| byte.is_ascii_hexdigit()) { return; }
+        self.log.diagnostic(&format!("[tail-failure-v1] {} {command} {token} {state} {} {count} {} {}",
+            failure.stage, failure.code, duration.as_millis(), std::process::id()));
     }
 
     /// 把本轮所有抽水器的新行转成 `log` 帧发出去。**只有这一处**能发 `log` 帧。
@@ -1028,7 +1081,7 @@ impl Runner {
     }
 
     fn publish_stats(&self) {
-        let (records, runs) = self.stats.publish();
+        let (records, runs) = self.stats.publish(&self.config.command_id);
         if records.is_empty() {
             return;
         }
@@ -1501,7 +1554,7 @@ impl Runner {
                 // 是我们主动放弃等待，不是进程自己退了：既不解除登记、也不记异常，
                 // 登记信息留给统一收尾去清（提权接力起来的新实例也在范围内）。
                 self.log(&format!("任务「{name}」在启动确认阶段被停止请求打断，交给统一收尾清理。"));
-                self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
+                self.stats.add(&self.config.command_id, &name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
                 return RunOutcome::StopRequested;
             }
 
@@ -1511,7 +1564,7 @@ impl Runner {
             } else { "启动失败或提前退出" };
             self.untrack(pid);
             let elapsed = self.stop.elapsed(started).as_secs() as i32;
-            self.stats.add(&name, elapsed as i64, status, &task.wait_mode);
+            self.stats.add(&self.config.command_id, &name, elapsed as i64, status, &task.wait_mode);
             self.raise_task_completed(&name, index, total, elapsed, status, true);
             return RunOutcome::Continue;
         }
@@ -1523,7 +1576,7 @@ impl Runner {
             self.set_log_shot_process(log_token, None);
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
             self.untrack(pid);
-            self.stats.add(&name, 0, "启动后不等待", &task.wait_mode);
+            self.stats.add(&self.config.command_id, &name, 0, "启动后不等待", &task.wait_mode);
             self.raise_task_completed(&name, index, total, 0, "已启动（启动后不等待）", false);
             return RunOutcome::Continue;
         }
@@ -1542,7 +1595,7 @@ impl Runner {
         loop {
             if self.stop.wait_while_paused() {
                 self.log(&format!("任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。"));
-                self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
+                self.stats.add(&self.config.command_id, &name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
                 self.cleanup_for_stop();
                 return RunOutcome::StopRequested;
             }
@@ -1707,7 +1760,7 @@ impl Runner {
                     timeout_message = format!("{timeout_message} 已保存现场截图：{}", shot_names.join(", "));
                 }
 
-                self.stats.add(&name, elapsed as i64, "超时处理", &task.wait_mode);
+                self.stats.add(&self.config.command_id, &name, elapsed as i64, "超时处理", &task.wait_mode);
                 self.mark_task_error(&timeout_message);
                 self.raise_task_completed(&name, index, total, elapsed,
                     &format!("超时处理：{}", timeout_action::label(&task.timeout_action)), true);
@@ -1735,7 +1788,7 @@ impl Runner {
         self.log(&session_marker(name, "END"));
         self.log(&format!("任务「{name}」{status}，耗时：{}。", time::format_seconds(elapsed as i64)));
         self.untrack(pid);
-        self.stats.add(name, elapsed as i64, status, &task.wait_mode);
+        self.stats.add(&self.config.command_id, name, elapsed as i64, status, &task.wait_mode);
         self.raise_task_completed(name, index, total, elapsed, status, abnormal);
         RunOutcome::Continue
     }
@@ -1930,13 +1983,13 @@ impl Runner {
 
         if self.stop.is_stopped() {
             self.log("[等待] 等待被停止请求打断。");
-            self.stats.add(&name, self.stop.elapsed(started).as_secs() as i64, "已停止", "");
+            self.stats.add(&self.config.command_id, &name, self.stop.elapsed(started).as_secs() as i64, "已停止", "");
             return RunOutcome::StopRequested;
         }
 
         let elapsed = self.stop.elapsed(started).as_secs() as i32;
         self.log(&format!("[等待] 等待结束，用时 {elapsed} 秒。"));
-        self.stats.add(&name, elapsed as i64, "等待完成", "");
+        self.stats.add(&self.config.command_id, &name, elapsed as i64, "等待完成", "");
         self.raise_task_completed(&name, index, total, elapsed, "等待完成", false);
         RunOutcome::Continue
     }
@@ -3046,6 +3099,35 @@ mod tests {
         let mut polls = 0;
         pump_until_stopped(stopping, || { polls += 1; true });
         assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn log_pump_keeps_independent_failure_counts_until_complete_checks() {
+        let denied = TailFailure { stage: "log-file-metadata", code: 5 };
+        let locked = TailFailure { stage: "open-log-file", code: 32 };
+        let changed = TailFailure { stage: "open-log-file", code: 5 };
+        let started = Instant::now();
+        let mut failures = TailReadFailures::default();
+        let mut events = Vec::new();
+        {
+            let mut record = |state, failure, count, duration: Duration| {
+                events.push((state, failure, count, duration.as_secs()));
+            };
+            failures.observe(&[(denied, 1), (locked, 2)].into(), true, started, &mut record);
+            failures.observe(&[(locked, 1)].into(), false, started + Duration::from_secs(1), &mut record);
+            failures.observe(&[(locked, 2)].into(), true, started + Duration::from_secs(61), &mut record);
+            failures.observe(&[(changed, 1)].into(), true, started + Duration::from_secs(62), &mut record);
+            failures.finish(started + Duration::from_secs(63), record);
+        }
+        assert_eq!(events, [
+            ("first", denied, 1, 0),
+            ("first", locked, 2, 0),
+            ("cleared", denied, 1, 61),
+            ("repeated", locked, 5, 61),
+            ("cleared", locked, 5, 62),
+            ("first", changed, 1, 0),
+            ("ended", changed, 1, 1),
+        ]);
     }
 
     #[test]

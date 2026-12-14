@@ -750,6 +750,26 @@ fn send_inputs(inputs: &[NativeInput], diagnostics: &DesktopCallLog<'_>, stage: 
 }
 
 fn submit_inputs(inputs: &[NativeInput], on_failure: impl FnOnce(u32, u32)) -> Result<(), String> {
+    submit_native_inputs(inputs).map_err(|failure| {
+        on_failure(failure.sent, failure.code);
+        failure.to_string()
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InputSendFailure {
+    pub sent: u32,
+    pub expected: u32,
+    pub code: u32,
+}
+
+impl std::fmt::Display for InputSendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SendInput 失败（已投递 {}/{}，err={}）", self.sent, self.expected, self.code)
+    }
+}
+
+fn submit_native_inputs(inputs: &[NativeInput]) -> Result<(), InputSendFailure> {
     if inputs.is_empty() { return Ok(()); }
     let expected = inputs.len() as u32;
     let (sent, code) = unsafe {
@@ -758,24 +778,36 @@ fn submit_inputs(inputs: &[NativeInput], on_failure: impl FnOnce(u32, u32)) -> R
         (sent, GetLastError())
     };
     if sent == expected { return Ok(()); }
-    on_failure(sent, code);
-    Err(format!("SendInput 失败（已投递 {sent}/{expected}，err={code}）"))
+    Err(InputSendFailure { sent, expected, code })
 }
 
-pub(crate) fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), String> {
-    send_window_inputs(&[key_in(sc, ext, up)])
+pub(crate) fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), InputSendFailure> {
+    submit_native_inputs(&[key_in(sc, ext, up)])
 }
 
 fn send_window_inputs(inputs: &[NativeInput]) -> Result<(), String> {
-    submit_inputs(inputs, |_, _| {})
+    submit_inputs(inputs, crate::session::report_window_input_send)
 }
 
-pub(crate) fn send_button(button: &str, up: bool) -> Result<(), String> {
-    let (down_flag, up_flag) = mouse_flags(button)?;
-    send_window_inputs(&[mouse_in(0, 0, 0, if up { up_flag } else { down_flag })])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowButton { Left, Right, Middle }
+
+impl WindowButton {
+    fn flags(self) -> (u32, u32) {
+        match self {
+            Self::Left => (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP),
+            Self::Right => (MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP),
+            Self::Middle => (MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP),
+        }
+    }
 }
 
-pub(crate) enum WindowPointer { Move, Down(&'static str), Wheel(i32) }
+pub(crate) fn send_button(button: WindowButton, up: bool) -> Result<(), InputSendFailure> {
+    let (down_flag, up_flag) = button.flags();
+    submit_native_inputs(&[mouse_in(0, 0, 0, if up { up_flag } else { down_flag })])
+}
+
+pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32) }
 
 pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<(), String> {
     let (left, top, width, height) = get_bounds()?;
@@ -785,7 +817,7 @@ pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<()
     match action {
         WindowPointer::Move => send_window_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK)]),
         WindowPointer::Down(button) => {
-            let (down, _) = mouse_flags(button)?;
+            let (down, _) = button.flags();
             send_window_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK | down)])
         }
         WindowPointer::Wheel(delta) if (-24..=24).contains(&delta) && delta != 0 =>

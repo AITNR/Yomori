@@ -14,14 +14,16 @@
 // 主控读的是它自己那份 `stats.json`（决策 10：主控落盘），代理这份只服务于
 // 「同一台机器多次跑同一个脚本要算平均」这一件事。
 
-use crate::{log::AgentLog, time};
+use crate::{log::AgentLog, secret, time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// 历史里的一项（落盘形状与 C# `RuntimeHistoryItem` 逐字段一致）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -37,15 +39,22 @@ pub struct HistoryItem {
 }
 
 impl HistoryItem {
-    fn absorb(&mut self, seconds: i64, when: &str) {
-        self.count += 1;
-        self.total_seconds += seconds;
-        self.average_seconds = round2(self.total_seconds as f64 / self.count.max(1) as f64);
+    fn absorb(&mut self, seconds: i64, when: &str) -> Option<()> {
+        self.merge(1, seconds, seconds, when)
+    }
+
+    fn merge(&mut self, count: i64, seconds: i64, last_seconds: i64, when: &str) -> Option<()> {
+        let count = self.count.checked_add(count)?;
+        let total = self.total_seconds.checked_add(seconds)?;
+        self.count = count;
+        self.total_seconds = total;
+        self.average_seconds = round2(total as f64 / count.max(1) as f64);
         // C# 用 `(long)AverageSeconds` 截断，不是四舍五入。
         self.average_text = time::format_seconds(self.average_seconds as i64);
-        self.last_seconds = seconds;
-        self.last_text = time::format_seconds(seconds);
+        self.last_seconds = last_seconds;
+        self.last_text = time::format_seconds(last_seconds);
         self.last_time = when.to_string();
+        Some(())
     }
 
     /// `stats.records[]` 的一条。手写有序 Map 是为了两件事：
@@ -86,9 +95,6 @@ impl StatsRecorder {
             .join("Yomori")
             .join("runtime_stats")
             .join(account_tag(user));
-        if let Err(error) = fs::create_dir_all(&dir) {
-            log.diagnostic(&format!("agent-stats.create-directory: {error}"));
-        }
         Arc::new(Self { dir, log, records: Mutex::new(Vec::new()) })
     }
 
@@ -96,15 +102,16 @@ impl StatsRecorder {
 
     /// 记一次任务耗时。`status` 是收尾文案（"正常结束，退出码：0" / "超时处理" 等），
     /// `wait_mode` 只对脚本任务有意义（等待任务传空串，与 C# 一致）。
-    pub fn add(&self, name: &str, elapsed_seconds: i64, status: &str, wait_mode: &str) {
-        if let Ok(mut list) = self.records.lock() {
-            list.push(RawRecord {
+    pub fn add(&self, command: &str, name: &str, elapsed_seconds: i64, status: &str, wait_mode: &str) {
+        match self.records.lock() {
+            Ok(mut list) => list.push(RawRecord {
                 name: name.trim().to_string(),
                 time: time::now_date_time(),
                 elapsed_seconds: elapsed_seconds.max(0),
                 status: status.to_string(),
                 wait_mode: wait_mode.to_string(),
-            });
+            }),
+            Err(_) => self.log.trace("agent_stats_record_lock", command, 0, 0, 0),
         }
     }
 
@@ -112,24 +119,29 @@ impl StatsRecorder {
     ///
     /// 取走本轮记录（drain）：同一个 recorder 被第二轮复用时不至于把上一轮再算一遍。
     /// 落盘失败只影响"下次的平均值不含这一轮"，绝不能让它把任务结果带成异常。
-    pub fn publish(&self) -> (Vec<Value>, Vec<Value>) {
+    pub fn publish(&self, command: &str) -> (Vec<Value>, Vec<Value>) {
+        let started = Instant::now();
         let records = {
             let mut list = match self.records.lock() {
                 Ok(list) => list,
                 Err(_) => {
-                    self.log.diagnostic("agent-stats.publish: 统计记录锁已损坏");
+                    self.log.trace("agent_stats_publish_lock", command, 0, 0, 0);
                     return (Vec::new(), Vec::new());
                 }
             };
             std::mem::take(&mut *list)
         };
 
-        let mut history = self.load();
+        let mut current = BTreeMap::<String, HistoryItem>::new();
         let mut runs = Vec::with_capacity(records.len());
-        for record in &records {
+        let mut complete = true;
+        for (index, record) in records.iter().enumerate() {
             let key = if record.name.is_empty() { "未命名".to_string() } else { record.name.clone() };
-            let item = history.entry(key.clone()).or_default();
-            item.absorb(record.elapsed_seconds, &record.time);
+            let item = current.entry(key.clone()).or_default();
+            if item.absorb(record.elapsed_seconds, &record.time).is_none() {
+                self.log.trace("agent_stats_round_overflow", command, (index + 1) as i32, 0, 0);
+                complete = false;
+            }
             runs.push(serde_json::json!({
                 "TaskName": key,
                 "Time": record.time,
@@ -139,59 +151,117 @@ impl StatsRecorder {
             }));
         }
 
-        self.save(&history);
-        (history.iter().map(|(name, item)| item.to_value(name)).collect(), runs)
+        let history = if complete {
+            self.load(command, started).and_then(|mut history| {
+                if current.iter().all(|(name, item)| {
+                    history.entry(name.clone()).or_default()
+                        .merge(item.count, item.total_seconds, item.last_seconds, &item.last_time).is_some()
+                }) { return Some(history); }
+                self.log.trace("agent_stats_merge_overflow", command, 0, 0, elapsed_ms(started));
+                None
+            })
+        } else { None };
+        let persisted = history.as_ref().is_some_and(|history| current.is_empty() || self.save(history, command, started));
+        if !persisted {
+            self.log.trace("agent_stats_history_not_saved", command, 0, runs.len() as i64, elapsed_ms(started));
+        }
+        let snapshot = history.as_ref().unwrap_or(&current);
+        (snapshot.iter().map(|(name, item)| item.to_value(name)).collect(), runs)
     }
 
-    fn load(&self) -> BTreeMap<String, HistoryItem> {
-        let text = match fs::read_to_string(self.history_path()) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+    fn load(&self, command: &str, started: Instant) -> Option<BTreeMap<String, HistoryItem>> {
+        let bytes = match fs::read(self.history_path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(BTreeMap::new()),
             Err(error) => {
-                self.log.diagnostic(&format!("agent-stats.read-history: {error}"));
-                return BTreeMap::new();
+                self.log_io("agent_stats_read_history", command, 0, error, started);
+                return None;
             }
         };
-        serde_json::from_str(&text).unwrap_or_else(|error| {
-            self.log.diagnostic(&format!("agent-stats.parse-history: line={} column={}", error.line(), error.column()));
-            BTreeMap::new()
-        })
+        let history: BTreeMap<String, HistoryItem> = match serde_json::from_slice(&bytes) {
+            Ok(history) => history,
+            Err(error) => {
+                let stage = match error.classify() {
+                    serde_json::error::Category::Eof => "agent_stats_json_truncated",
+                    serde_json::error::Category::Data => "agent_stats_json_bad_value",
+                    _ => "agent_stats_json_invalid",
+                };
+                self.log.trace(stage, command, error.line().min(9_999_999) as i32, error.column() as i64, elapsed_ms(started));
+                return None;
+            }
+        };
+        if history.values().any(|item| item.count < 0 || item.total_seconds < 0 || item.last_seconds < 0) {
+            self.log.trace("agent_stats_history_invalid", command, 0, 0, elapsed_ms(started));
+            return None;
+        }
+        Some(history)
     }
 
-    fn save(&self, history: &BTreeMap<String, HistoryItem>) {
+    fn save(&self, history: &BTreeMap<String, HistoryItem>, command: &str, started: Instant) -> bool {
         let text = match serde_json::to_string_pretty(history) {
             Ok(text) => text,
-            Err(error) => {
-                self.log.diagnostic(&format!("agent-stats.serialize-history: {:?}", error.classify()));
-                return;
+            Err(_) => {
+                self.log.trace("agent_stats_serialize_history", command, 0, 0, elapsed_ms(started));
+                return false;
             }
         };
+        if let Err(error) = fs::create_dir_all(&self.dir) {
+            self.log_io("agent_stats_create_directory", command, 0, error, started);
+            return false;
+        }
         // 先写临时文件再改名：写到一半掉电不会留下半个 JSON，读回来至少还是上一版。
-        let temp = self.dir.join("runtime_history.json.tmp");
-        if let Err(error) = fs::write(&temp, text.as_bytes()) {
-            self.log.diagnostic(&format!("agent-stats.write-history: {error}"));
-            return;
+        let nonce: String = secret::random_bytes(8).iter().map(|byte| format!("{byte:02x}")).collect();
+        let temp = self.dir.join(format!("runtime_history.{}.{}.tmp", std::process::id(), nonce));
+        let mut file = match OpenOptions::new().create_new(true).write(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) => {
+                self.log_io("agent_stats_open_temporary", command, 0, error, started);
+                return false;
+            }
+        };
+        let written = file.write_all(text.as_bytes()).map_err(|error| ("agent_stats_write_history", error))
+            .and_then(|_| file.sync_all().map_err(|error| ("agent_stats_flush_history", error)));
+        drop(file);
+        if let Err((stage, error)) = written {
+            self.log_io(stage, command, 0, error, started);
+            self.delete_temporary(&temp, command, started);
+            return false;
         }
 
         // Windows 上 rename 会被"目标文件正被占用"咬住（杀毒扫描、搜索索引、
         // 主控读盘撞在同一毫秒），失败一次就丢掉**整轮**累计 —— 现场表现是
         // "平均时长莫名其妙少了一次"，而任务本身一切正常。退一步重试：
         // 这个占用窗口通常只有几毫秒。
-        for attempt in 0..3 {
+        for attempt in 1..=3 {
             match fs::rename(&temp, self.history_path()) {
-                Ok(()) => return,
-                Err(error) => self.log.diagnostic(&format!("agent-stats.replace-history: attempt={} {error}", attempt + 1)),
+                Ok(()) => {
+                    self.log.trace("agent_stats_history_saved", command, attempt, history.len() as i64, elapsed_ms(started));
+                    return true;
+                }
+                Err(error) => self.log_io("agent_stats_replace_history", command, attempt, error, started),
             }
-            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+            if attempt < 3 { std::thread::sleep(Duration::from_millis(50 * attempt as u64)); }
         }
 
-        // 三次都没成：把临时文件清掉，别在目录里留半份数据误导下次排障。
-        if let Err(error) = fs::remove_file(&temp) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                self.log.diagnostic(&format!("agent-stats.delete-temporary: {error}"));
+        self.delete_temporary(&temp, command, started);
+        false
+    }
+
+    fn delete_temporary(&self, path: &std::path::Path, command: &str, started: Instant) {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                self.log_io("agent_stats_delete_temporary", command, 0, error, started);
             }
         }
     }
+
+    fn log_io(&self, stage: &str, command: &str, attempt: i32, error: io::Error, started: Instant) {
+        self.log.trace(stage, command, attempt, i64::from(error.raw_os_error().unwrap_or(-1)), elapsed_ms(started));
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
 }
 
 /// 同 `Math.Round(x, 2)`：Rust 的 `round()` 是"五远离零"，.NET 默认"五取偶"。
@@ -227,17 +297,26 @@ fn account_tag(user: &str) -> String {
 mod tests {
     use super::*;
 
+    const COMMAND: &str = "122334455667";
+
+    fn fixture(name: &str) -> StatsRecorder {
+        let dir = std::env::temp_dir().join(format!("yomori-stats-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(AgentLog::for_test(dir.join("agent-test.log")));
+        StatsRecorder { dir, log, records: Mutex::new(Vec::new()) }
+    }
+
     #[test]
     fn absorb_matches_csharp_rounding() {
         let mut item = HistoryItem::default();
-        item.absorb(175, "2026-11-30 22:00:00");
+        item.absorb(175, "2026-11-30 22:00:00").unwrap();
         assert_eq!(item.count, 1);
         assert_eq!(item.total_seconds, 175);
         assert_eq!(item.average_seconds, 175.0);
         assert_eq!(item.average_text, "02:55");
         assert_eq!(item.last_text, "02:55");
 
-        item.absorb(185, "2026-11-30 23:00:00");
+        item.absorb(185, "2026-11-30 23:00:00").unwrap();
         assert_eq!(item.count, 2);
         assert_eq!(item.total_seconds, 360);
         assert_eq!(item.average_seconds, 180.0);
@@ -286,14 +365,10 @@ mod tests {
 
     #[test]
     fn publish_merges_into_history_and_drains() {
-        let dir = std::env::temp_dir().join(format!("yomori-stats-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let recorder = Arc::new(StatsRecorder { dir: dir.clone(), log: Arc::new(AgentLog::for_test(dir.join("agent-test.log"))), records: Mutex::new(Vec::new()) });
-        recorder.add("脚本甲", 60, "正常结束，退出码：0", "direct_process");
-        recorder.add("脚本甲", 120, "正常结束，退出码：0", "direct_process");
-        let (first, first_runs) = recorder.publish();
+        let recorder = fixture("merge");
+        recorder.add(COMMAND, "脚本甲", 60, "正常结束，退出码：0", "direct_process");
+        recorder.add(COMMAND, "脚本甲", 120, "正常结束，退出码：0", "direct_process");
+        let (first, first_runs) = recorder.publish(COMMAND);
         assert_eq!(first_runs.len(), 2);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["Name"], "脚本甲");
@@ -301,16 +376,88 @@ mod tests {
         assert_eq!(first[0]["AverageSeconds"], 90);
 
         // 第二轮：历史要接上，不能从 1 重新数。
-        recorder.add("脚本甲", 30, "正常结束，退出码：0", "direct_process");
-        let (second, second_runs) = recorder.publish();
+        recorder.add(COMMAND, "脚本甲", 30, "正常结束，退出码：0", "direct_process");
+        let (second, second_runs) = recorder.publish(COMMAND);
         assert_eq!(second_runs.len(), 1);
         assert_eq!(second[0]["Count"], 3, "跨轮累计丢了：{second:?}");
         assert_eq!(second[0]["TotalSeconds"], 210);
 
         // 读回来必须与写下去的一致（主控读的是它自己那份，但格式必须同源）。
-        let reloaded = recorder.load();
+        let reloaded = recorder.load(COMMAND, Instant::now()).unwrap();
         assert_eq!(reloaded.get("脚本甲").map(|i| i.count), Some(3));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&recorder.dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_history_stays_intact_and_current_runs_are_returned() {
+        let recorder = fixture("invalid");
+        let history = recorder.history_path();
+        let malformed = r#"{"private-task": {"Count": 1,"#;
+        fs::write(&history, malformed).unwrap();
+        recorder.add(COMMAND, "private-task", 40, "private-status", "");
+        let (stats, runs) = recorder.publish(COMMAND);
+        assert_eq!(stats[0]["Count"], 1);
+        assert_eq!(runs[0]["ElapsedSeconds"], 40);
+        assert_eq!(fs::read_to_string(&history).unwrap(), malformed);
+
+        let overflow = r#"{"private-task":{"Count":9223372036854775807,"TotalSeconds":100}}"#;
+        fs::write(&history, overflow).unwrap();
+        recorder.add(COMMAND, "private-task", 17, "private-status", "");
+        let (stats, runs) = recorder.publish(COMMAND);
+        assert_eq!(stats[0]["Count"], 1);
+        assert_eq!(runs[0]["ElapsedSeconds"], 17);
+        assert_eq!(fs::read_to_string(&history).unwrap(), overflow);
+
+        let log = fs::read_to_string(recorder.log.path()).unwrap();
+        assert!(log.contains(&format!("agent_stats_json_truncated {COMMAND} 1 ")));
+        assert!(log.contains(&format!("agent_stats_merge_overflow {COMMAND} 0 0 ")));
+        assert_eq!(log.matches(&format!("agent_stats_history_not_saved {COMMAND} 0 1 ")).count(), 2);
+        for private in ["private-task", "private-status", "runtime_history.json"] { assert!(!log.contains(private)); }
+        fs::remove_dir_all(&recorder.dir).unwrap();
+    }
+
+    #[test]
+    fn read_and_replace_failures_have_distinct_evidence() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let recorder = fixture("sharing");
+        let history = recorder.history_path();
+        let original = r#"{"Example":{"Count":3,"TotalSeconds":90}}"#;
+        fs::write(&history, original).unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&history).unwrap();
+        recorder.add(COMMAND, "Example", 30, "done", "");
+        let (stats, runs) = recorder.publish(COMMAND);
+        assert_eq!(stats[0]["Count"], 1);
+        assert_eq!(runs.len(), 1);
+        drop(locked);
+        assert_eq!(fs::read_to_string(&history).unwrap(), original);
+        let backup = history.with_extension("bak");
+        fs::rename(&history, &backup).unwrap();
+        // A nonempty directory arriving after the read cannot be replaced by the staged file.
+        fs::create_dir(&history).unwrap();
+        fs::write(history.join("sentinel"), b"keep").unwrap();
+        let snapshot = [("Example".into(), HistoryItem::default())].into();
+        assert!(!recorder.save(&snapshot, COMMAND, Instant::now()));
+        assert_eq!(fs::read(history.join("sentinel")).unwrap(), b"keep");
+        assert!(!fs::read_dir(&recorder.dir).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "tmp")));
+        fs::remove_file(history.join("sentinel")).unwrap();
+        fs::remove_dir(&history).unwrap();
+        fs::rename(&backup, &history).unwrap();
+
+        recorder.add(COMMAND, "Example", 60, "done", "");
+        let (stats, _) = recorder.publish(COMMAND);
+        assert_eq!(stats[0]["Count"], 4);
+        assert_eq!(stats[0]["TotalSeconds"], 150);
+        let log = fs::read_to_string(recorder.log.path()).unwrap();
+        assert!(log.contains(&format!("agent_stats_read_history {COMMAND} 0 32 ")));
+        for attempt in 1..=3 {
+            let prefix = format!("agent_stats_replace_history {COMMAND} {attempt} ");
+            let code = log.lines().find_map(|line| line.split_once(&prefix).map(|(_, details)| details.split_whitespace().next().unwrap()));
+            assert!(matches!(code, Some("5" | "145")), "attempt {attempt}: {code:?}");
+        }
+        assert_eq!(log.matches(&format!("agent_stats_history_not_saved {COMMAND} 0 1 ")).count(), 1);
+        assert!(log.contains(&format!("agent_stats_history_saved {COMMAND} 1 1 ")));
+        fs::remove_dir_all(&recorder.dir).unwrap();
     }
 }

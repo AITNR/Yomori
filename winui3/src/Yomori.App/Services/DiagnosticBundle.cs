@@ -62,6 +62,9 @@ internal static class DiagnosticBundle
     internal sealed record SystemEvidence(string Status, IReadOnlyList<SystemEvent> Events);
     private sealed record Point(DateTimeOffset At, string Source, string Label, int? Pid = null, string? Detail = null, string? Correlation = null);
     private static readonly Regex TraceLine = new(@"\A(?:\[\d\d:\d\d:\d\d\] )?\[(?<utc>[^\]]{20,40})\] \[diag-v1\] (?<stage>[a-z_]{3,40}) (?<id>[a-fA-F0-9]{8}|[a-fA-F0-9]{12}) (?<task>[0-9]{1,7}) (?<value>-?[0-9]{1,19}) (?<ms>[0-9]{1,12}) (?<pid>[0-9]{1,10})\s*\z", RegexOptions.CultureInvariant);
+    private static readonly Regex TailFailureLine = new(
+        @"\A\[tail-failure-v1\] (?<stage>[a-zA-Z-]{3,40}) (?<id>[a-fA-F0-9]{12}) (?<token>[0-9]{1,20}) (?<state>baseline|first|repeated|cleared|ended) (?<code>-?[0-9]{1,10}) (?<count>[0-9]{1,10}) (?<ms>[0-9]{1,18}) (?<pid>[0-9]{1,10})\r?\z",
+        RegexOptions.CultureInvariant);
     private static readonly Regex FailureFile = new(@"\Afailures-\d{4}-\d{2}-\d{2}-(?<pid>[0-9]{1,10})\.log(?:\.1)?\z", RegexOptions.CultureInvariant);
     private static readonly Regex AgentFallbackFile = new(@"\Aagent-fallback-(?<day>\d{4}-\d{2}-\d{2})-[0-9]{1,10}\.log(?:\.1)?\z", RegexOptions.CultureInvariant);
     private static readonly Regex AgentLogWriteCode = new(@"\bos=Some\((?<code>-?[0-9]{1,10})\)\s*\z", RegexOptions.CultureInvariant);
@@ -73,7 +76,7 @@ internal static class DiagnosticBundle
         RegexOptions.CultureInvariant);
     private static readonly Regex DirectGpuCode = new(@"(?:\bhresult=|失败：)0x(?<code>[0-9a-fA-F]{8})(?![0-9a-fA-F])", RegexOptions.CultureInvariant);
     private static readonly Regex WindowGpuLine = new(
-        @"\A\[window-wgc\] pid=(?<pid>[0-9]{1,10})(?: request=(?<request>[0-9a-fA-F]{12}))? stage=(?<stage>[a-z_]{3,40}) (?:hresult=0x(?<hresult>[0-9a-fA-F]{8})|win32=(?<win32>[0-9]{1,10}))\z",
+        @"\A\[window-wgc\] pid=(?<pid>[0-9]{1,10})(?: request=(?<request>[0-9a-fA-F]{12}))? stage=(?<stage>[a-z_]{3,40}) (?:hresult=0x(?<hresult>[0-9a-fA-F]{8})|win32=(?<win32>[0-9]{1,10})|result=(?<result>[0-9]{1,10}))\z",
         RegexOptions.CultureInvariant);
     private const string NativeDiagnosticPrefix = "[native-crash-diag] ";
     private static readonly Regex NativeCrashDiagnostic = new(
@@ -134,6 +137,11 @@ internal static class DiagnosticBundle
             (true, "agent_mcp_reply_queue_failed") => "代理写入线程已退出，无法投递桌面回执",
             (true, "agent_mcp_window_release_failed") => "代理未能释放窗口输入",
             (true, "agent_window_request_rejected") => "代理拒绝窗口操作请求",
+            (true, "agent_window_send_input") => "代理窗口输入未完全投递（值为 Win32 错误码）",
+            (true, "agent_window_release_native") => "代理窗口输入释放失败（值为 Win32 错误码）",
+            (true, "agent_window_release_retry") => "代理仍在重试释放窗口输入（值为 Win32 错误码）",
+            (true, "agent_window_release_recovered") => "代理已完成窗口输入释放（值为此前 Win32 错误码）",
+            (true, "agent_window_release_target_lost") => "代理无法继续核验窗口，开始释放输入",
             (true, "agent_gpu_request_rejected") => "代理未能交付显存请求结果",
             (true, "agent_gpu_export_queue_failed") => "代理未能排队导出显存帧（1=队列已满，2=发布线程退出）",
             (true, "agent_gpu_export_wake_failed") => "代理未能唤醒显存发布线程（状态锁不可用）",
@@ -165,6 +173,24 @@ internal static class DiagnosticBundle
             (true, "agent_cache_failed") => "代理状态缓存写入失败",
             (true, "agent_stats_dropped") => "代理统计帧投递失败",
             (true, "agent_stats_delivery_failed") => "代理统计帧投递失败（1=离线，2=写线程退出，3=发送状态锁）",
+            (true, "agent_stats_record_lock") => "代理无法登记任务耗时（状态锁故障）",
+            (true, "agent_stats_publish_lock") => "代理无法取出本轮统计（状态锁故障）",
+            (true, "agent_stats_round_overflow") => "代理本轮统计累计溢出",
+            (true, "agent_stats_merge_overflow") => "代理合并统计历史时累计溢出",
+            (true, "agent_stats_read_history") => "代理读取统计历史失败",
+            (true, "agent_stats_json_truncated") => "代理统计历史 JSON 意外结束",
+            (true, "agent_stats_json_bad_value") => "代理统计历史 JSON 的值不符合格式",
+            (true, "agent_stats_json_invalid") => "代理统计历史 JSON 格式错误",
+            (true, "agent_stats_history_invalid") => "代理统计历史累计值不合法",
+            (true, "agent_stats_serialize_history") => "代理无法序列化统计历史",
+            (true, "agent_stats_create_directory") => "代理创建统计目录失败",
+            (true, "agent_stats_open_temporary") => "代理无法打开统计临时文件",
+            (true, "agent_stats_write_history") => "代理写入统计历史失败",
+            (true, "agent_stats_flush_history") => "代理刷新统计文件到磁盘失败",
+            (true, "agent_stats_replace_history") => "代理替换统计历史失败",
+            (true, "agent_stats_delete_temporary") => "代理删除统计临时文件失败",
+            (true, "agent_stats_history_saved") => "代理已保存统计历史",
+            (true, "agent_stats_history_not_saved") => "代理未保存本轮统计历史",
             (true, "agent_delayed_enter_start") => "代理无法启动延迟回车线程（值为系统错误码）",
             (true, "agent_subtask_panic") => "代理子任务线程异常退出",
             (true, "agent_subtask_terminate_failed") => "代理未能确认子任务进程已结束",
@@ -203,6 +229,13 @@ internal static class DiagnosticBundle
             (true, "agent_wts_disconnect_err") => "代理断开会话失败（值为系统错误码）",
             (true, "agent_wts_logoff_failed") => "代理注销会话失败（值为系统错误码）",
             (true, "agent_tail_read_error") => "代理外部日志读取失败（值为系统错误码）",
+            (true, "agent_tail_root_metadata") => "代理读取外部日志根目录属性失败（值为系统错误码）",
+            (true, "agent_tail_list_directory") => "代理枚举外部日志目录失败（值为系统错误码）",
+            (true, "agent_tail_file_metadata") => "代理读取外部日志文件属性失败（值为系统错误码）",
+            (true, "agent_tail_check_anchor") => "代理读取外部日志跟尾边界失败（值为系统错误码）",
+            (true, "agent_tail_detect_encoding") => "代理探测外部日志编码失败（值为系统错误码）",
+            (true, "agent_tail_open_file") => "代理打开外部日志失败（值为系统错误码）",
+            (true, "agent_tail_seek_file") => "代理定位外部日志读取位置失败（值为系统错误码）",
             (true, "agent_tail_read_recover") => "代理外部日志恢复读取（值为故障次数）",
             (true, "agent_tail_read_end") => "代理外部日志故障结束（值为故障次数）",
             (true, "agent_tail_missing_path") => "代理外部日志已启用但未配置采集路径",
@@ -211,6 +244,7 @@ internal static class DiagnosticBundle
             (true, "agent_tail_pump_lock") => "代理停止轮询外部日志（状态锁故障）",
             (true, "agent_tail_set_process_lock") => "代理无法绑定外部日志截图进程（状态锁故障）",
             (true, "agent_tail_drain_limit") => "代理达到外部日志收尾上限，未能确认已经读完（值为最大读取批次）",
+            (true, "agent_tail_file_limit") => "代理达到外部日志文件上限（值为文件数上限）",
             (true, "agent_shot_worker_panic") => "代理截图线程异常退出",
             (true, "agent_shot_worker_start") => "代理无法启动截图线程（系统错误码）",
             (true, "agent_shot_queue_tail_lock") => "代理无法查找截图请求的日志采集器（状态锁故障）",
@@ -390,14 +424,22 @@ internal static class DiagnosticBundle
         if (label is null) return false;
         var id = row.Groups["id"].Value.ToLowerInvariant();
         if (id.Length != (stage.StartsWith("rdp_", StringComparison.Ordinal) ? 8 : 12)) return false;
-        var subject = stage is "agent_proc_ok_worker_file" or "agent_proc_ok_entry_file" ? "任务" :
+        if (agent && StatsHistoryDetail(stage, row) is { } statsDetail)
+        {
+            points.Add(new(time, source, label, pid, statsDetail, id));
+            return true;
+        }
+        var subject = stage is "agent_window_release_native" or "agent_window_release_retry" or "agent_window_release_recovered" ? "失败次数" :
+            stage == "agent_window_release_target_lost" ? "待释放输入数" :
+            stage == "agent_window_send_input" ? "已投递输入数" :
+            stage is "agent_proc_ok_worker_file" or "agent_proc_ok_entry_file" ? "任务" :
             stage.StartsWith("agent_proc_", StringComparison.Ordinal) || stage.StartsWith("agent_window_", StringComparison.Ordinal) ||
             stage.StartsWith("agent_gui_", StringComparison.Ordinal) ||
             stage is "agent_subtask_terminate_failed" or "agent_subtask_exit_unreadable" or
                 "agent_shot_process_lock" or "agent_shot_process_poll" ? "目标进程PID" :
             stage.StartsWith("agent_wts_", StringComparison.Ordinal) ? "会话ID" :
-            stage.StartsWith("agent_shot_worker_", StringComparison.Ordinal) ||
-            stage is "agent_shot_rate_lock" or "agent_shot_queue_tail_lock" or "agent_tail_drain_limit" or "agent_tail_start_lock" or "agent_tail_stop_lock" or "agent_tail_set_process_lock" ? "日志采集令牌" :
+            stage.StartsWith("agent_shot_worker_", StringComparison.Ordinal) || stage.StartsWith("agent_tail_", StringComparison.Ordinal) ||
+            stage is "agent_shot_rate_lock" or "agent_shot_queue_tail_lock" ? "日志采集令牌" :
             stage.StartsWith("agent_shot_", StringComparison.Ordinal) ? "截图阶段（1=清理前，2=清理后，3=日志报错）" :
             stage.StartsWith("agent_desktop_send_", StringComparison.Ordinal) ? "已投递输入数" : "任务";
         var detail = $"值={row.Groups["value"].Value}；耗时毫秒={row.Groups["ms"].Value}";
@@ -409,6 +451,24 @@ internal static class DiagnosticBundle
             detail = $"{subject}={row.Groups["task"].Value}；{detail}";
         points.Add(new(time, source, label, pid, detail, id));
         return true;
+    }
+
+    private static string? StatsHistoryDetail(string stage, Match row)
+    {
+        var subject = row.Groups["task"].Value;
+        var value = row.Groups["value"].Value;
+        var detail = stage switch
+        {
+            "agent_stats_json_truncated" or "agent_stats_json_bad_value" or "agent_stats_json_invalid" => $"行={subject}；列={value}",
+            "agent_stats_replace_history" => $"尝试={subject}；原始错误码={value}",
+            "agent_stats_read_history" or "agent_stats_create_directory" or "agent_stats_open_temporary" or "agent_stats_write_history" or
+                "agent_stats_flush_history" or "agent_stats_delete_temporary" => $"原始错误码={value}",
+            "agent_stats_round_overflow" => $"本轮记录序号={subject}",
+            "agent_stats_history_saved" => $"尝试={subject}；统计项数={value}",
+            "agent_stats_history_not_saved" => $"本轮记录数={value}",
+            _ => null,
+        };
+        return detail is null ? null : $"{detail}；耗时毫秒={row.Groups["ms"].Value}";
     }
 
     internal static async Task ExportAsync(string destination, string logDir, string dataDir, RunStamp? current, string markerStatus, string? dumpDir = null)
@@ -845,6 +905,11 @@ internal static class DiagnosticBundle
                 !DateTimeOffset.TryParseExact(line.AsSpan(1, close - 1), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var at) ||
                 at < earliest || at > end) continue;
             var body = line[(close + 1)..].TrimStart();
+            if (body.StartsWith("[tail-failure-v1] ", StringComparison.Ordinal))
+            {
+                ReadTailFailure(body, at, label, points);
+                continue;
+            }
             if (body.StartsWith("[direct-gpu] ", StringComparison.Ordinal))
             {
                 ReadDirectGpu(body, at, label, points);
@@ -852,18 +917,7 @@ internal static class DiagnosticBundle
             }
             if (body.StartsWith("[window-wgc] ", StringComparison.Ordinal))
             {
-                var match = WindowGpuLine.Match(body.TrimEnd('\r'));
-                if (match.Success && DirectGpuStage(match.Groups["stage"].Value) is { } operation &&
-                    int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var windowPid) && windowPid > 0)
-                {
-                    var hresult = match.Groups["hresult"];
-                    var request = match.Groups["request"];
-                    var correlation = request.Success ? request.Value.ToLowerInvariant() : null;
-                    if (hresult.Success)
-                        points.Add(new(at, label + " / 窗口捕获", operation, windowPid, "HRESULT=0x" + hresult.Value.ToUpperInvariant(), correlation));
-                    else if (uint.TryParse(match.Groups["win32"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var win32))
-                        points.Add(new(at, label + " / 窗口捕获", operation, windowPid, FormattableString.Invariant($"Win32={win32}"), correlation));
-                }
+                ReadWindowCheck(body, at, label, points);
                 continue;
             }
             var recovery = AgentLogRecovery.Match(body);
@@ -884,8 +938,11 @@ internal static class DiagnosticBundle
                 _ when body.StartsWith("agent-stats.create-directory:", StringComparison.Ordinal) => "代理统计目录创建失败",
                 _ when body.StartsWith("agent-stats.read-history:", StringComparison.Ordinal) => "代理读取统计历史失败",
                 _ when body.StartsWith("agent-stats.parse-history:", StringComparison.Ordinal) => "代理统计历史格式错误",
+                _ when body.StartsWith("agent-stats.serialize-history:", StringComparison.Ordinal) => "代理无法序列化统计历史",
                 _ when body.StartsWith("agent-stats.write-history:", StringComparison.Ordinal) => "代理写入统计历史失败",
                 _ when body.StartsWith("agent-stats.replace-history:", StringComparison.Ordinal) => "代理替换统计历史失败",
+                _ when body.StartsWith("agent-stats.delete-temporary:", StringComparison.Ordinal) => "代理删除统计临时文件失败",
+                _ when body.StartsWith("agent-stats.publish:", StringComparison.Ordinal) => "代理无法取出本轮统计",
                 _ => null,
             };
             if (description is null)
@@ -901,6 +958,127 @@ internal static class DiagnosticBundle
             if (at.LocalDateTime.Date < day || at < earliest || at > end) continue;
             ReadAgentClockEvent(body, at, label, points);
         }
+    }
+
+    private static void ReadWindowCheck(string body, DateTimeOffset at, string source, List<Point> points)
+    {
+        var match = WindowGpuLine.Match(body.TrimEnd('\r'));
+        if (!match.Success || !int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) || pid <= 0)
+            return;
+
+        var stage = match.Groups["stage"].Value;
+        var check = WindowIdentityStage(stage);
+        var operation = check ?? DirectGpuStage(stage);
+        if (operation is null) return;
+
+        var hresult = match.Groups["hresult"];
+        var request = match.Groups["request"];
+        var correlation = request.Success ? request.Value.ToLowerInvariant() : null;
+        string detail;
+        if (hresult.Success) detail = "HRESULT=0x" + hresult.Value.ToUpperInvariant();
+        else if (uint.TryParse(match.Groups["win32"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var win32))
+            detail = FormattableString.Invariant($"Win32={win32}");
+        else if (check is not null && uint.TryParse(match.Groups["result"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var result))
+        {
+            var field = stage switch
+            {
+                "window_no_foreground" or "window_no_match" => "匹配窗口数",
+                "window_ambiguous" => "匹配窗口数下限",
+                "window_target_session_changed" => "实际会话 ID",
+                "window_dpi_changed" => "当前 DPI",
+                "window_process_wait_status" => "等待结果",
+                "window_process_image_no_name" or "window_process_image_encoding" => "字符数",
+                _ => "返回值",
+            };
+            detail = FormattableString.Invariant($"{field}={result}");
+        }
+        else return;
+        points.Add(new(at, source + (check is null ? " / 窗口捕获" : " / 窗口核验"), operation, pid, detail, correlation));
+    }
+
+    private static string? WindowIdentityStage(string stage) => stage switch
+    {
+        "window_enum_windows" => "枚举代理会话窗口失败",
+        "window_enum_owner" => "枚举窗口时无法取得进程或线程，已中止枚举",
+        "window_verify_owner" => "复查窗口所属进程或线程失败",
+        "window_enter_dpi_context" => "切换到物理像素 DPI 上下文失败",
+        "window_restore_dpi_context" => "还原窗口线程 DPI 上下文失败",
+        "window_query_dpi" => "读取窗口 DPI 失败",
+        "window_dpi_changed" => "核验期间窗口 DPI 已改变",
+        "window_query_dwm_bounds" => "读取 DWM 窗口边界失败（属性 9）",
+        "window_query_dwm_cloaked" => "读取 DWM 窗口隐藏状态失败（属性 14）",
+        "window_query_dwm_attribute" => "读取 DWM 窗口属性失败",
+        "window_query_agent_session" => "无法查询代理所在 Windows 会话",
+        "window_query_target_session" => "无法查询目标进程所在 Windows 会话",
+        "window_target_session_changed" => "窗口进程不在代理所在的 Windows 会话",
+        "window_open_candidate_process" => "打开候选窗口进程失败",
+        "window_open_target_process" => "打开已选窗口进程失败",
+        "window_close_process_handle" => "关闭窗口进程句柄失败",
+        "window_query_process_times" => "读取窗口进程创建时间失败",
+        "window_process_creation_unknown" => "窗口进程的创建时间不可用",
+        "window_query_process_image" => "读取窗口进程映像失败",
+        "window_process_image_encoding" => "窗口进程映像路径编码无效",
+        "window_process_image_no_name" => "窗口进程映像路径中没有文件名",
+        "window_wait_process" => "读取窗口进程存活状态失败",
+        "window_process_wait_status" => "窗口进程存活检查未通过",
+        "window_get_client_rect" => "读取窗口客户区失败",
+        "window_client_top_left" => "转换窗口客户区左上角坐标失败",
+        "window_client_bottom_right" => "转换窗口客户区右下角坐标失败",
+        "window_install_event_hook" => "注册窗口事件监视失败",
+        "window_remove_event_hook" => "移除窗口事件监视失败",
+        "window_no_match" => "会话中没有匹配的可见窗口",
+        "window_no_foreground" => "会话中没有前台窗口",
+        "window_ambiguous" => "匹配的窗口不唯一",
+        "window_foreground_mismatch" => "匹配窗口不在前台",
+        "window_get_cursor_position" => "复查鼠标指针位置失败",
+        "window_foreground_dispatch" => "Windows 未接受窗口前台请求",
+        "window_restore_dispatch" => "Windows 未接受窗口还原请求",
+        _ => null,
+    };
+
+    private static void ReadTailFailure(string body, DateTimeOffset at, string source, List<Point> points)
+    {
+        var match = TailFailureLine.Match(body);
+        if (!match.Success ||
+            !int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) || pid <= 0)
+            return;
+
+        var stage = match.Groups["stage"].Value;
+        var operation = stage switch
+        {
+            "log-root-metadata" => "读取日志根目录属性",
+            "FindFirstFileW" => "开始枚举日志文件",
+            "FindNextFileW" => "继续枚举日志文件",
+            "FindClose" => "关闭日志枚举句柄",
+            "log-file-metadata" => "读取日志文件属性",
+            "sort-log-file-metadata" => "读取排序所需的日志文件属性",
+            "inspect-tracked-log-metadata" => "查询正在跟踪的日志文件",
+            "retire-log-file-metadata" => "复查已读取的日志文件",
+            "open-log-anchor" => "打开日志续读锚点",
+            "seek-log-anchor" => "定位日志续读锚点",
+            "read-log-anchor" => "读取日志续读锚点",
+            "open-log-encoding" => "打开日志编码探测文件",
+            "read-log-encoding" => "读取日志编码标记",
+            "open-log-file" => "打开日志文件",
+            "seek-log-file" => "定位日志读取位置",
+            "read-log-file" => "读取日志文件",
+            "verify-log-root-metadata" => "收尾时复查日志根目录属性",
+            "verify-log-file-metadata" => "收尾时复查日志文件属性",
+            "verify-log-anchor" => "收尾时复查日志续读锚点",
+            _ => null,
+        };
+        if (operation is null) return;
+
+        var state = match.Groups["state"].Value switch
+        {
+            "baseline" => "建立跟尾基线时失败",
+            "first" => "失败",
+            "repeated" => "持续失败",
+            "cleared" => "未再观察到故障",
+            _ => "采集结束时仍有故障",
+        };
+        var detail = $"日志采集令牌={match.Groups["token"].Value}；原始错误码={match.Groups["code"].Value}；次数={match.Groups["count"].Value}；耗时毫秒={match.Groups["ms"].Value}";
+        points.Add(new(at, source + " / 外部日志", $"代理{operation}：{state}", pid, detail, match.Groups["id"].Value.ToLowerInvariant()));
     }
 
     private static void ReadAgentClockEvent(string body, DateTimeOffset at, string label, List<Point> points)
@@ -1091,6 +1269,19 @@ internal static class DiagnosticBundle
                 "rdp-tool.output-drain-timeout" or "rdp-tool.output-drain-cancelled" => ("退出码", "未完成输出流（1=stdout，2=stderr）"),
                 "rdp-tool.started" or "rdp-tool.read-stdout" or "rdp-tool.read-stderr" or "rdp-tool.cancel-output-read" or
                     "rdp-tool.cancelled" or "rdp-tool.timed-out" => ("工具进程 PID", "次数"),
+                "rdp-unlock.manual-ini-replace-retry" => ("Win32", "替换尝试序号"),
+                "rdp-unlock.manual-ini-restart-failed" => ("已执行写入（0=否，1=是）", "次数"),
+                "rdp-unlock.ini-source-attempt" => ("来源（1=CDN，2=加速前缀，3=官方直连）", "来源尝试序号"),
+                "rdp-unlock.ini-source-download-failed" or "rdp-unlock.ini-source-read-failed" or
+                    "rdp-unlock.ini-source-empty" or "rdp-unlock.ini-source-invalid-format" or "rdp-unlock.ini-source-no-matching-section" or
+                    "rdp-unlock.ini-source-write-failed" or "rdp-unlock.ini-source-applied" => ("值", "来源尝试序号"),
+                "rdp-session.query-wts-attribute" or "rdp-session.decode-wts-attribute" => ("会话 ID", "WTS 属性编号"),
+                "rdp-session.wts-user-buffer-invalid" or "rdp-session.wts-domain-buffer-invalid" or
+                    "rdp-session.wts-client-buffer-invalid" or "rdp-session.wts-protocol-buffer-invalid" => ("会话 ID", "缓冲字节数"),
+                "uu-fix.load-outcome" => ("载荷装载结果", "服务进程 PID"),
+                "uu-fix.server-stop-requested" or "uu-fix.stop-server" => ("投屏进程 PID", "次数"),
+                "uu-fix.wait-server-observed" or "uu-fix.server-already-in-console" or "uu-fix.server-console-confirmed" or
+                    "uu-fix.server-console-unconfirmed" => ("会话 ID", "次数"),
                 _ => ("值", "次数"),
             };
             if (code != "-") detail.Append('；').Append(valueTitle).Append('=').Append(code);

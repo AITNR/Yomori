@@ -170,7 +170,7 @@ public sealed partial class MainViewModel : ObservableObject
             _dispatcher,
             AppendLog,
             () => RdpSettings.UuSessionFixEnabled,
-            () => UuSessionFixService.ApplyAsync(CancellationToken.None));
+            correlation => UuSessionFixService.ApplyAsync(CancellationToken.None, correlation));
         _workingSetTrimScheduler = new WorkingSetTrimScheduler(
             _dispatcher,
             AppendLog,

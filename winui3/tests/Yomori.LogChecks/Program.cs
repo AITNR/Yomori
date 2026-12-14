@@ -40,7 +40,9 @@ var tests = new (string Name, Action Run)[]
     ("Agent framing distinguishes truncation, invalid UTF-8 and size limits", TestAgentFrameBoundaries),
     ("Mstscax readiness and following events share a bounded pipe reader",
         () => TestMstscaxHostPipe(failureLogs.Path).GetAwaiter().GetResult()),
+    ("Frame timing reports isolate and journal a failed callback", () => TestFrameTimingReportFailure(failureLogs.Path)),
     ("RdpBridge normalized For cache and bounded BOM status", TestRdpBridgeCacheAndStatus),
+    ("RDP local address lookup retains DNS failures, repeated count and recovery", () => TestLocalAddressFailureLogs(failureLogs.Path)),
     ("RdpBridge live-log NDJSON protocol", TestRdpBridgeLiveLogs),
     ("RdpBridge reports polling failures, recovery and malformed rows", TestRdpBridgeFailureLogs),
     ("RdpChannelSession isolation and bounded collections", TestRdpChannelSession),
@@ -253,6 +255,29 @@ static void TestRdpBridgeLiveLogs()
 
     Assert(!bridge.TryReadLiveLogs("missing", ref offset, out var missing), "missing command file reports unavailable input");
     Equal(0, missing.Count, "missing command file yields no rows");
+}
+
+static void TestLocalAddressFailureLogs(string logDirectory)
+{
+    const string id = "18db25c092e1";
+    const string privateHost = "private-dns-fixture-host";
+    IPAddress[] Fail(string name)
+    {
+        Equal(privateHost, name, "the lookup receives the local machine name");
+        throw new SocketException(11001);
+    }
+
+    for (var attempt = 0; attempt < 2; attempt++)
+        Assert(RdpTargets.EnumerateLocalAddresses(() => privateHost, Fail, id).Count == 0, "a failed lookup yields an empty address list");
+    var addresses = RdpTargets.EnumerateLocalAddresses(() => privateHost, _ => [IPAddress.Parse("192.0.2.27")], id);
+    Assert(RdpTargets.IsLocal("127.0.0.2:3390", privateHost, Array.Empty<string>()), "loopback remains local without a DNS result");
+    Assert(RdpTargets.IsLocal("192.0.2.27:3390", privateHost, addresses), "a recovered lookup supplies verified local addresses");
+    var journal = ReadFailureJournal(logDirectory);
+    Equal(1, journal.Count(line => line.Contains($"rdp-target.local-addresses ") && line.Contains($" {id} ") &&
+        line.Contains("native=11001")), "the first failed DNS call logs the original Winsock error");
+    Assert(journal.Any(line => line.Contains("rdp-target.local-addresses-recovered ") && line.Contains($" {id} ") &&
+        line.Contains("native=11001 count=2")), "recovery preserves the original code and repeat count");
+    Assert(journal.All(line => !line.Contains(privateHost)), "the DNS name is excluded from the failure log");
 }
 
 static void TestRdpBridgeCacheAndStatus()
@@ -1628,6 +1653,27 @@ static async Task TestMstscaxHostPipe(string logDirectory)
     Assert(journal.Any(row => row.Contains("mstscax-host.read-event.frame-truncated ") && row.Contains($"count={incomplete.Length}")),
         "truncation is visible in the same channel journal");
     Assert(journal.All(row => !row.Contains(privateText)), "untrusted message content stays out of the diagnostic journal");
+}
+
+static void TestFrameTimingReportFailure(string logDirectory)
+{
+    const string channel = "25caf118";
+    const string privateText = "private-frame-timing-callback-message";
+    var calls = 0;
+    var timings = new FrameTimings(_ =>
+    {
+        calls++;
+        throw new IOException(privateText);
+    }, window: true, control: false, bgra: false, correlation: channel);
+    timings.Add(FrameTimings.Stage.Open, 25);
+    timings.Report();
+    timings.Report();
+
+    Equal(1, calls, "a failed observer is called once and cannot throw through stream cleanup");
+    var journal = ReadFailureJournal(logDirectory);
+    Equal(1, journal.Count(row => row.Contains("mcp-frame.timing-report-failed ") && row.Contains($" {channel} ")),
+        "the callback failure is recorded once with its channel");
+    Assert(journal.All(row => !row.Contains(privateText)), "exception messages are omitted from the journal");
 }
 
 sealed class TempDirectory : IDisposable

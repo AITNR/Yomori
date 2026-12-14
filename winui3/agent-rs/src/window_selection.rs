@@ -72,6 +72,7 @@ impl Life {
         });
         let dpi = unsafe { GetDpiForWindow(h) };
         if dpi == 0 {
+            report_window_check_result("window_query_dpi", dpi);
             return Err("WINDOW_DPI_UNKNOWN".into());
         }
         Ok(Self {
@@ -82,7 +83,11 @@ impl Life {
     }
     fn check(&self, h: isize) -> Result<(), String> {
         pump();
-        if !self.valid.load(Ordering::Acquire) || unsafe { GetDpiForWindow(h) } != self.dpi {
+        if !self.valid.load(Ordering::Acquire) { return Err("WINDOW_LIFETIME_CHANGED".into()); }
+        let dpi = unsafe { GetDpiForWindow(h) };
+        if dpi != self.dpi {
+            let stage = if dpi == 0 { "window_query_dpi" } else { "window_dpi_changed" };
+            report_window_check_result(stage, dpi);
             return Err("WINDOW_LIFETIME_CHANGED".into());
         }
         Ok(())
@@ -95,31 +100,17 @@ pub(super) struct Registry {
 }
 impl Drop for Registry {
     fn drop(&mut self) {
-        if self.hook != 0 {
-            unsafe {
-                UnhookWinEvent(self.hook);
-            }
+        if self.hook != 0 && unsafe { UnhookWinEvent(self.hook) } == 0 {
+            report_window_check_result("window_remove_event_hook", 0);
         }
     }
-}
-extern "system" fn collect(h: isize, arg: isize) -> i32 {
-    if unsafe { IsWindowVisible(h) } != 0 {
-        let mut pid = 0;
-        let tid = unsafe { GetWindowThreadProcessId(h, &mut pid) };
-        if tid == 0 || pid == 0 {
-            return 0;
-        }
-        unsafe {
-            (&mut *(arg as *mut Vec<CandidateWindow>)).push((h, pid, tid));
-        }
-    }
-    1
 }
 impl Registry {
     fn prepare(&mut self) -> Result<(), String> {
         if self.hook == 0 {
             self.hook = unsafe { SetWinEventHook(0x8001, 0x8001, 0, destroyed, 0, 0, 0) };
             if self.hook == 0 {
+                report_window_check_result("window_install_event_hook", 0);
                 return Err("WINDOW_TRACKING_UNAVAILABLE".into());
             }
         }
@@ -137,11 +128,8 @@ impl Registry {
         if !validate_exe(exe) {
             return Err("INVALID_PROCESS_EXE".into());
         }
-        let mut rows: Vec<CandidateWindow> = vec![];
-        if unsafe { EnumWindows(collect, (&mut rows as *mut Vec<_>) as isize) } == 0 {
-            return Err("WINDOW_ENUM_FAILED".into());
-        }
-        let session = wts::current_session_id().ok_or("WINDOW_SESSION_UNKNOWN")?;
+        let rows = enumerate_visible(true).ok_or("WINDOW_ENUM_FAILED")?;
+        let session = current_window_session().map_err(|_| "WINDOW_SESSION_UNKNOWN")?;
         let mut path = vec![0; 32768];
         let mut result = vec![];
         for (hwnd, pid, tid) in rows {
@@ -150,18 +138,15 @@ impl Registry {
             }
             let life = Life::new(hwnd, explicit)?;
             let started_at = process_start(pid, exe, session, &mut path)?;
-            let mut window = Window {
+            let window = Window {
                 hwnd,
                 pid,
                 tid,
                 started_at,
                 session,
-                client: Rect::default(),
+                client: read_client_rect(hwnd).ok_or("WINDOW_CHANGED")?,
                 frame: Rect::default(),
             };
-            if unsafe { GetClientRect(hwnd, &mut window.client) } == 0 {
-                return Err("WINDOW_CHANGED".into());
-            }
             let b = BoundWindow {
                 window,
                 exe: exe.to_ascii_lowercase(),
@@ -180,6 +165,8 @@ impl Registry {
         let b = if key.is_empty() {
             let mut rows = self.candidates(exe, false)?;
             if rows.len() != 1 {
+                let stage = if rows.is_empty() { "window_no_match" } else { "window_ambiguous" };
+                report_window_check_result(stage, rows.len() as u32);
                 return Err("WINDOW_NOT_UNIQUE".into());
             }
             rows.remove(0)
@@ -198,13 +185,11 @@ impl Registry {
 impl BoundWindow {
     pub(super) fn identity(&self) -> Result<(), String> {
         let w = &self.window;
-        let mut pid = 0;
-        if unsafe { GetWindowThreadProcessId(w.hwnd, &mut pid) } != w.tid
-            || pid != w.pid
+        if !owner_matches(w.hwnd, w.pid, w.tid)
             || unsafe { IsWindowVisible(w.hwnd) } == 0
             || dwm_attr::<u32>(w.hwnd, 14)? != 0
             || !activation::interactive(w, &mut crate::session::report_window_probe)
-            || process_start(pid, &self.exe, w.session, &mut vec![0; 32768])? != w.started_at
+            || process_start(w.pid, &self.exe, w.session, &mut vec![0; 32768])? != w.started_at
         {
             return Err("WINDOW_CHANGED_OR_UNAVAILABLE".into());
         }

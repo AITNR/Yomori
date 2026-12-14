@@ -2,9 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -520,8 +522,14 @@ public static class RdpTargets
     }
 
     /// <summary>目标是否指向本机（决定预检能不能查账户 / 会话 / Agent）。</summary>
-    public static bool IsLocal(string? host) =>
-        IsLocal(host, Environment.MachineName, EnumerateLocalAddresses());
+    public static bool IsLocal(string? host) => IsLocal(host, correlation: null);
+
+    internal static bool IsLocal(string? host, string? correlation)
+    {
+        var machine = Environment.MachineName;
+        return IsLocal(host, machine, Array.Empty<string>()) ||
+            IsLocal(host, machine, EnumerateLocalAddresses(Dns.GetHostName, Dns.GetHostAddresses, correlation));
+    }
 
     /// <summary>
     /// 纯逻辑判定：把 host 与本机名、本机 IP 列表比对。
@@ -583,20 +591,27 @@ public static class RdpTargets
         return false;
     }
 
+    private static readonly object LocalAddressDiagnosticGate = new();
+    private static readonly FailureLog.RepeatedFailure LocalAddressFailure = new("rdp-target.local-addresses");
+
     /// <summary>本机所有 IPv4 / IPv6 地址（含环回），用于判断目标是否本机。</summary>
-    public static List<string> EnumerateLocalAddresses()
+    public static List<string> EnumerateLocalAddresses() => EnumerateLocalAddresses(Dns.GetHostName, Dns.GetHostAddresses);
+
+    internal static List<string> EnumerateLocalAddresses(Func<string> getHostName, Func<string, IPAddress[]> getAddresses,
+        string? correlation = null)
     {
         var result = new List<string>();
         try
         {
-            foreach (var entry in System.Net.Dns.GetHostAddresses(System.Net.Dns.GetHostName()))
+            foreach (var entry in getAddresses(getHostName()))
             {
                 result.Add(entry.ToString());
             }
+            lock (LocalAddressDiagnosticGate) LocalAddressFailure.End(recovered: true);
         }
-        catch
+        catch (Exception error)
         {
-            // 拿不到就算了，退化为只认 127.* / localhost / 机器名
+            lock (LocalAddressDiagnosticGate) LocalAddressFailure.Report(error, correlation);
         }
 
         return result;

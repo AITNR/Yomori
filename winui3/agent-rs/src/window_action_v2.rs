@@ -137,22 +137,30 @@ impl WindowFrames {
             desktop::window_pointer(x, y, desktop::WindowPointer::Move)?;
             stable()?;
             let mut pos = Point::default();
-            if unsafe { GetCursorPos(&mut pos) } == 0
-                || (pos.x, pos.y) != (x, y)
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                window_error("window_get_cursor_position");
+                return Err("POINTER_CHANGED".into());
+            }
+            if (pos.x, pos.y) != (x, y)
                 || unsafe { GetAsyncKeyState(1) } < 0
                 || !valid()
                 || !p.matches(&target, focus, point, &c.text, &c.key)
             {
                 return Err("POINTER_CHANGED".into());
             }
-            state.click_once(target.clone())?;
+            state.click_once(target.clone(), &c.id)?;
         } else if method == "restore" {
-            if unsafe { IsIconic(h) } == 0 || unsafe { ShowWindowAsync(h, 9) } == 0 {
+            if unsafe { IsIconic(h) } == 0 {
+                return Err("RESTORE_DENIED".into());
+            }
+            if unsafe { ShowWindowAsync(h, 9) } == 0 {
+                report_window_check_result("window_restore_dispatch", 0);
                 return Err("RESTORE_DENIED".into());
             }
         } else {
             target.verify_mode(true)?;
             if focus != h && unsafe { SetForegroundWindow(h) } == 0 {
+                report_window_check_result("window_foreground_dispatch", 0);
                 return Err("FOREGROUND_DENIED".into());
             }
         }

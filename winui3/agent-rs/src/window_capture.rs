@@ -1,8 +1,8 @@
 //! Window identity and geometry are verified in the agent's own Windows session.
+use crate::session::{report_window_check_result, report_window_native_check};
 use crate::{desktop, proto, secret, wgc_capture, wts};
 use std::collections::hash_map::{Entry, HashMap};
 use proto::Frame;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -53,43 +53,131 @@ unsafe extern "system" {
     fn GetProcessTimes(handle: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn QueryFullProcessImageNameW(handle: isize, flags: u32, path: *mut u16, len: *mut u32) -> i32;
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn SetLastError(code: u32);
+}
+
+fn report_win32(stage: &'static str, code: u32) {
+    if code == 0 { report_window_check_result(stage, 0); }
+    else { report_window_native_check(stage, wgc_capture::WgcNativeCode::Win32(code)); }
+}
+
+fn window_error(stage: &'static str) -> std::io::Error {
+    let error = std::io::Error::last_os_error();
+    report_win32(stage, error.raw_os_error().unwrap_or(0) as u32);
+    error
 }
 
 struct PhysicalPixels(isize);
 impl PhysicalPixels {
     fn enter() -> Result<Self, String> {
         let previous = unsafe { SetThreadDpiAwarenessContext(-4) }; // per-monitor V2
-        if previous == 0 { return Err("无法切换到物理像素坐标".to_string()); }
+        if previous == 0 {
+            window_error("window_enter_dpi_context");
+            return Err("无法切换到物理像素坐标".to_string());
+        }
         Ok(Self(previous))
     }
 }
 impl Drop for PhysicalPixels {
-    fn drop(&mut self) { unsafe { SetThreadDpiAwarenessContext(self.0) }; }
+    fn drop(&mut self) {
+        if unsafe { SetThreadDpiAwarenessContext(self.0) } == 0 { window_error("window_restore_dpi_context"); }
+    }
+}
+
+#[derive(Default)]
+struct WindowEnumeration {
+    include_minimized: bool,
+    windows: Vec<CandidateWindow>,
+    owner_error: Option<u32>,
 }
 
 extern "system" fn collect_visible(hwnd: isize, arg: isize) -> i32 {
-    unsafe {
-        if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-            let mut pid = 0;
-            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
-            if tid == 0 || pid == 0 { return 0; }
-            (&mut *(arg as *mut Vec<(isize, u32, u32)>)).push((hwnd, pid, tid));
+    let result = unsafe { &mut *(arg as *mut WindowEnumeration) };
+    if unsafe { IsWindowVisible(hwnd) } == 0 || (!result.include_minimized && unsafe { IsIconic(hwnd) } != 0) {
+        return 1;
+    }
+    result.add(hwnd, window_owner(hwnd))
+}
+
+impl WindowEnumeration {
+    fn add(&mut self, hwnd: isize, owner: Result<(u32, u32), u32>) -> i32 {
+        match owner {
+            Ok((pid, tid)) => { self.windows.push((hwnd, pid, tid)); 1 }
+            Err(code) => { self.owner_error = Some(code); 0 }
         }
     }
-    1
+
+    fn finish(self, ok: bool, code: u32, mut report: impl FnMut(&'static str, u32)) -> Option<Vec<CandidateWindow>> {
+        if let Some(code) = self.owner_error {
+            report("window_enum_owner", code);
+            return None;
+        }
+        if !ok {
+            report("window_enum_windows", code);
+            return None;
+        }
+        Some(self.windows)
+    }
+}
+
+fn enumerate_visible(include_minimized: bool) -> Option<Vec<CandidateWindow>> {
+    let mut result = WindowEnumeration { include_minimized, ..WindowEnumeration::default() };
+    let ok = unsafe {
+        SetLastError(0);
+        EnumWindows(collect_visible, (&mut result as *mut WindowEnumeration) as isize) != 0
+    };
+    let code = if ok { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32 };
+    result.finish(ok, code, report_win32)
+}
+
+fn window_owner(hwnd: isize) -> Result<(u32, u32), u32> {
+    let mut pid = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if tid == 0 { return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32); }
+    if pid == 0 { return Err(0); }
+    Ok((pid, tid))
+}
+
+fn owner_matches(hwnd: isize, pid: u32, tid: u32) -> bool {
+    match window_owner(hwnd) {
+        Ok(actual) => actual == (pid, tid),
+        Err(code) => { report_win32("window_verify_owner", code); false }
+    }
+}
+
+fn current_window_session() -> Result<u32, u32> {
+    wts::query_process_session_id(wts::current_process_id()).inspect_err(|&code| report_win32("window_query_agent_session", code))
 }
 
 fn dwm_attr<T: Default>(hwnd: isize, attr: u32) -> Result<T, String> {
     let mut value = T::default();
     let hr = unsafe { DwmGetWindowAttribute(hwnd, attr, (&mut value as *mut T).cast(), std::mem::size_of::<T>() as u32) };
-    if hr < 0 { return Err(format!("无法核验窗口显示属性：0x{:08X}", hr as u32)); }
+    if hr < 0 {
+        let stage = match attr {
+            9 => "window_query_dwm_bounds",
+            14 => "window_query_dwm_cloaked",
+            _ => "window_query_dwm_attribute",
+        };
+        report_window_native_check(stage, wgc_capture::WgcNativeCode::HResult(hr));
+        return Err(format!("无法核验窗口显示属性：0x{:08X}", hr as u32));
+    }
     Ok(value)
 }
 
 fn select_unique(mut candidates: impl Iterator<Item = CandidateWindow>, foreground: impl Into<Option<isize>>) -> Result<CandidateWindow, String> {
-    let candidate = candidates.next().ok_or("本会话未找到匹配的可见窗口")?;
-    if candidates.next().is_some() { return Err("匹配窗口不唯一".into()); }
-    if foreground.into().is_some_and(|f| candidate.0 != f) { return Err("目标不是前台窗口".into()); }
+    let candidate = candidates.next().ok_or_else(|| {
+        report_window_check_result("window_no_match", 0);
+        "本会话未找到匹配的可见窗口"
+    })?;
+    if candidates.next().is_some() {
+        report_window_check_result("window_ambiguous", 2);
+        return Err("匹配窗口不唯一".into());
+    }
+    if foreground.into().is_some_and(|f| candidate.0 != f) {
+        report_window_check_result("window_foreground_mismatch", 0);
+        return Err("目标不是前台窗口".into());
+    }
     Ok(candidate)
 }
 
@@ -113,6 +201,7 @@ fn resolve_visible(
     }
     let foreground = foreground.into();
     if foreground == Some(0) {
+        report_window_check_result("window_no_foreground", matches.len() as u32);
         let reason = match matches.len() {
             0 => "无匹配窗口", 1 => "唯一匹配窗口可见", _ => "多个匹配窗口可见",
         };
@@ -124,20 +213,34 @@ fn resolve_visible(
 fn image_matches(raw: isize, expected: &str, path: &mut [u16]) -> Result<bool, String> {
     let mut len = path.len() as u32;
     if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut len) } == 0 {
-        return Err(format!("无法查询可见窗口进程映像：{}", std::io::Error::last_os_error()));
+        return Err(format!("无法查询可见窗口进程映像：{}", window_error("window_query_process_image")));
     }
-    let image = String::from_utf16(&path[..len as usize]).map_err(|_| "进程映像路径编码无效")?;
-    let name = Path::new(&image).file_name().and_then(|n| n.to_str()).ok_or("进程映像缺少文件名")?;
+    let image = String::from_utf16(&path[..len as usize]).map_err(|_| {
+        report_window_check_result("window_process_image_encoding", len);
+        "进程映像路径编码无效"
+    })?;
+    let name = Path::new(&image).file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        report_window_check_result("window_process_image_no_name", len);
+        "进程映像缺少文件名"
+    })?;
     Ok(name.eq_ignore_ascii_case(expected))
 }
 
 fn candidate_matches(pid: u32, expected: &str, path: &mut [u16]) -> Result<bool, String> {
     let handle = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
     if handle == 0 {
-        return Err(format!("无法排除其他可见窗口所属进程：{}", std::io::Error::last_os_error()));
+        return Err(format!("无法排除其他可见窗口所属进程：{}", window_error("window_open_candidate_process")));
     }
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
-    image_matches(owned.as_raw_handle() as isize, expected, path)
+    let owned = WindowProcess(handle);
+    image_matches(owned.0, expected, path)
+}
+
+struct WindowProcess(isize);
+
+impl Drop for WindowProcess {
+    fn drop(&mut self) {
+        if unsafe { CloseHandle(self.0) } == 0 { window_error("window_close_process_handle"); }
+    }
 }
 
 fn identify(expected: &str) -> Result<Window, String> {
@@ -149,29 +252,43 @@ mod selection;
 fn inspect(expected: &str, foreground: Option<isize>) -> Result<Window, String> {
     inspect_selected(expected, foreground, None)
 }
-fn inspect_selected(expected: &str, foreground: Option<isize>, selected: Option<isize>) -> Result<Window, String> {
-    let session = wts::current_session_id().ok_or("无法识别代理的 Windows 会话")?;
-    let mut windows = Vec::new();
-    if unsafe { EnumWindows(collect_visible, (&mut windows as *mut Vec<_>) as isize) } == 0 {
-        return Err("枚举会话窗口失败".to_string());
+
+fn read_client_rect(hwnd: isize) -> Option<Rect> {
+    let mut rect = Rect::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        window_error("window_get_client_rect");
+        return None;
     }
+    Some(rect)
+}
+
+fn client_point_to_screen(hwnd: isize, point: &mut Point, stage: &'static str) -> Result<(), String> {
+    let ok = unsafe {
+        SetLastError(0);
+        ClientToScreen(hwnd, point) != 0
+    };
+    if ok { return Ok(()); }
+    window_error(stage);
+    Err("无法读取客户区的物理像素坐标".to_string())
+}
+
+fn inspect_selected(expected: &str, foreground: Option<isize>, selected: Option<isize>) -> Result<Window, String> {
+    let session = current_window_session().map_err(|_| "无法识别代理的 Windows 会话")?;
+    let mut windows = enumerate_visible(false).ok_or("枚举会话窗口失败")?;
     let mut path = vec![0u16; 32768];
     if let Some(id) = selected { windows.retain(|w: &CandidateWindow| w.0 == id); }
     let (hwnd, pid, tid) = resolve_visible(windows, foreground,
         |hwnd| dwm_attr::<u32>(hwnd, 14).map(|v| v != 0), // DWMWA_CLOAKED
         |pid| candidate_matches(pid, expected, &mut path))?;
     let started_at = process_start(pid, expected, session, &mut path)?;
-    let mut local = Rect::default();
-    if unsafe { GetClientRect(hwnd, &mut local) } == 0 { return Err("无法读取窗口客户区".to_string()); }
+    let local = read_client_rect(hwnd).ok_or("无法读取窗口客户区")?;
     let mut top_left = Point { x: local.left, y: local.top };
     let mut bottom_right = Point { x: local.right, y: local.bottom };
-    if unsafe { ClientToScreen(hwnd, &mut top_left) } == 0 || unsafe { ClientToScreen(hwnd, &mut bottom_right) } == 0 {
-        return Err("无法读取客户区的物理像素坐标".to_string());
-    }
+    client_point_to_screen(hwnd, &mut top_left, "window_client_top_left")?;
+    client_point_to_screen(hwnd, &mut bottom_right, "window_client_bottom_right")?;
     let client = Rect { left: top_left.x, top: top_left.y, right: bottom_right.x, bottom: bottom_right.y };
-    let mut observed_pid = 0;
     let frame = dwm_attr::<Rect>(hwnd, 9)?; // DWMWA_EXTENDED_FRAME_BOUNDS (physical pixels)
-    if unsafe { GetWindowThreadProcessId(hwnd, &mut observed_pid) } != tid || observed_pid != pid
+    if !owner_matches(hwnd, pid, tid)
         || (foreground.is_some() && unsafe { GetForegroundWindow() } != hwnd) || unsafe { IsWindowVisible(hwnd) } == 0
         || unsafe { IsIconic(hwnd) } != 0 || dwm_attr::<u32>(hwnd, 14)? != 0
         || process_start(pid, expected, session, &mut path)? != started_at
@@ -185,16 +302,40 @@ fn inspect_selected(expected: &str, foreground: Option<isize>, selected: Option<
 
 fn process_start(pid: u32, expected: &str, session: u32, path: &mut [u16]) -> Result<u64, String> {
     let handle = unsafe { OpenProcess(0x0010_1000, 0, pid) }; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-    if handle == 0 { return Err("无法核验窗口所属进程".to_string()); }
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
-    let raw = owned.as_raw_handle() as isize;
+    if handle == 0 {
+        window_error("window_open_target_process");
+        return Err("无法核验窗口所属进程".to_string());
+    }
+    let owned = WindowProcess(handle);
+    let raw = owned.0;
+    const TARGET_UNAVAILABLE: &str = "目标进程已退出或不在代理所在会话";
+    let actual_session = wts::query_process_session_id(pid).map_err(|code| {
+        report_win32("window_query_target_session", code);
+        TARGET_UNAVAILABLE
+    })?;
+    if actual_session != session {
+        report_window_check_result("window_target_session_changed", actual_session);
+        return Err(TARGET_UNAVAILABLE.into());
+    }
     let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
-    if wts::process_session_id(pid) != Some(session)
-        || unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) } == 0
-        || created == 0
-        || unsafe { WaitForSingleObject(raw, 0) } != 258 // WAIT_TIMEOUT: process remains live
-    {
-        return Err("目标进程已退出或不在代理所在会话".to_string());
+    if unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        window_error("window_query_process_times");
+        return Err(TARGET_UNAVAILABLE.into());
+    }
+    if created == 0 {
+        report_window_check_result("window_process_creation_unknown", 0);
+        return Err(TARGET_UNAVAILABLE.into());
+    }
+    match unsafe { WaitForSingleObject(raw, 0) } {
+        258 => (), // WAIT_TIMEOUT: process remains live
+        u32::MAX => {
+            window_error("window_wait_process");
+            return Err(TARGET_UNAVAILABLE.into());
+        }
+        status => {
+            report_window_check_result("window_process_wait_status", status);
+            return Err(TARGET_UNAVAILABLE.into());
+        }
     }
     if !image_matches(raw, expected, path)? {
         return Err("窗口所属进程与指定可执行文件不符".to_string());
@@ -418,6 +559,24 @@ mod tests {
             if h == 2 { Err("gone".into()) } else { Ok(false) }
         }, |_| Ok(true));
         assert_eq!(gone.unwrap_err(), "gone");
+    }
+
+    #[test]
+    fn enumeration_reports_callback_abort_without_attributing_a_second_error_to_enum_windows() {
+        let mut enumeration = WindowEnumeration::default();
+        assert_eq!(enumeration.add(5, Ok((10, 20))), 1);
+        assert_eq!(enumeration.add(6, Err(1400)), 0);
+        let mut errors = Vec::new();
+        assert!(enumeration.finish(false, 5, |stage, code| errors.push((stage, code))).is_none());
+        assert_eq!(errors, [("window_enum_owner", 1400)]);
+
+        errors.clear();
+        assert!(WindowEnumeration::default().finish(false, 5, |stage, code| errors.push((stage, code))).is_none());
+        assert_eq!(errors, [("window_enum_windows", 5)]);
+
+        let mut enumeration = WindowEnumeration::default();
+        assert_eq!(enumeration.add(5, Ok((10, 20))), 1);
+        assert_eq!(enumeration.finish(true, 0, |_, _| panic!("successful scan cannot report failure")), Some(vec![(5, 10, 20)]));
     }
 
     #[test]
