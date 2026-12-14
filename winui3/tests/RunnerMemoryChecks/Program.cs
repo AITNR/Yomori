@@ -1734,18 +1734,18 @@ static Task TestWindowPlacement()
     Equal(new WindowPlacement.Placement(300, 86, 1320, 860),
         WindowPlacement.Resolve(null, null, 0, 0, primary),
         "fresh window is centered above the taskbar");
-    Equal(new WindowPlacement.Placement(300, 86, 1920, 1032),
+    Equal(new WindowPlacement.Placement(0, 0, 1920, 1032),
         WindowPlacement.Resolve(66, 635, 2567, 1205, primary),
-        "normal startup recenters a saved window that does not fit");
+        "normal startup puts a full-work-area window at the work area origin");
     Equal(new WindowPlacement.Placement(66, 100, 1320, 860),
         WindowPlacement.Resolve(66, 100, 1320, 860, primary),
         "normal startup keeps a saved position that fits fully inside the work area");
     Equal(new WindowPlacement.Placement(0, 0, 960, 640),
         WindowPlacement.Resolve(0, 0, 400, 300, primary),
         "restore a tiny saved window to the normal minimum size");
-    Equal(new WindowPlacement.Placement(300, 86, 1920, 1032),
+    Equal(new WindowPlacement.Placement(0, 0, 1920, 1032),
         WindowPlacement.Resolve(1000, 300, 1920, 1032, primary),
-        "normal startup recenters a saved window that crosses the right edge");
+        "normal startup returns an off-work-area full-size window to the origin");
 
     var secondary = new WindowPlacement.Bounds(-1880, 32, 1880, 1048);
     Equal(new WindowPlacement.Placement(-1600, 126, 1320, 860),
@@ -1762,9 +1762,9 @@ static Task TestWindowPlacement()
     Equal(new WindowPlacement.Placement(120, 80, 800, 600),
         WindowPlacement.Resolve(140, 100, 1920, 1080, small),
         "shrink an oversized window to the small work area");
-    Equal(new WindowPlacement.Placement(120, 80, 700, 600),
-        WindowPlacement.Resolve(140, 100, 700, 1080, small),
-        "allow a saved window narrower than the normal minimum when the screen requires it");
+    Equal(new WindowPlacement.Placement(120, 80, 800, 600),
+        WindowPlacement.Resolve(300, 200, 700, 500, small),
+        "return a saved window outside the small work area to its origin");
     return Task.CompletedTask;
 }
 
