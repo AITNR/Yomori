@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
@@ -108,7 +109,7 @@ public sealed partial class MainWindow : Window
 
         // 记忆上次窗口大小：先把上次记下的位置/尺寸恢复到当前显示器工作区内，
         // 之后再监听变化持续记录（恢复过程本身不触发写盘，注册顺序即是这个意思）。
-        try { RestoreWindowPlacement(requireFullyVisible: needsInitialization); }
+        try { RestoreWindowPlacement(); }
         catch (Exception error) { FailureLog.Write("window.restore-placement", error); }
 
         _placementSaveTimer = DispatcherQueue.CreateTimer();
@@ -722,7 +723,7 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// 按 config.json 里记录的几何恢复窗口；首次运行（没记录过）则用默认尺寸并在主屏居中。
     /// </summary>
-    private void RestoreWindowPlacement(bool requireFullyVisible)
+    private void RestoreWindowPlacement()
     {
         var saved = VM.Config.Window;
 
@@ -736,6 +737,11 @@ public sealed partial class MainWindow : Window
         }
 
         var work = GetScreenWorkArea(area);
+        if ((work.Width <= 0 || work.Height <= 0) && saved.X is not null && saved.Y is not null)
+        {
+            work = GetNearestScreenWorkArea(saved.X.Value, saved.Y.Value);
+        }
+
         if (work.Width <= 0 || work.Height <= 0)
         {
             work = GetScreenWorkArea(DisplayArea.Primary);
@@ -744,8 +750,12 @@ public sealed partial class MainWindow : Window
         if (work.Width > 0 && work.Height > 0)
         {
             var placement = WindowPlacement.Resolve(
-                saved.X, saved.Y, saved.Width, saved.Height, work, requireFullyVisible);
+                saved.X, saved.Y, saved.Width, saved.Height, work);
             AppWindow.MoveAndResize(new RectInt32(placement.X, placement.Y, placement.Width, placement.Height));
+        }
+        else
+        {
+            FailureLog.Write("window.restore-no-work-area", level: FailureLog.Level.Warning);
         }
 
         if (AppWindow.Presenter is not OverlappedPresenter presenter)
@@ -784,6 +794,61 @@ public sealed partial class MainWindow : Window
         return new WindowPlacement.Bounds(outer.X + work.X, outer.Y + work.Y, work.Width, work.Height);
     }
 
+    private static WindowPlacement.Bounds GetNearestScreenWorkArea(int x, int y)
+    {
+        var monitor = MonitorFromPoint(new POINT { X = x, Y = y }, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero)
+        {
+            return default;
+        }
+
+        var info = new MONITORINFO { Size = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfoW(monitor, ref info))
+        {
+            return default;
+        }
+
+        var work = info.Work;
+        return new WindowPlacement.Bounds(
+            work.Left,
+            work.Top,
+            work.Right - work.Left,
+            work.Bottom - work.Top);
+    }
+
+    private const uint MonitorDefaultToNearest = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int Size;
+        public RECT Monitor;
+        public RECT Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFO info);
+
     /// <summary>
     /// 按窗口当前实际状态同步内嵌画面的遮挡闸门。幂等，所有窗口状态入口都调它。
     ///
@@ -814,6 +879,12 @@ public sealed partial class MainWindow : Window
         // 焦点变化不等于窗口隐藏，也不等于会话锁定 —— Deactivated 绝不能拿来置暂停。
         if (args.WindowActivationState != WindowActivationState.Deactivated)
         {
+            var presenter = AppWindow.Presenter as OverlappedPresenter;
+            if (presenter?.State != OverlappedPresenterState.Maximized)
+            {
+                ClampWindowIntoView();
+            }
+
             SyncOcclusionGate();
         }
     }
@@ -1218,7 +1289,7 @@ public sealed partial class MainWindow : Window
         SyncOcclusionGate();
     }
 
-    /// <summary>把窗口钳制回某个显示器的可见区域内（复用 WindowPlacement 的"标题栏至少露出"规则）。</summary>
+    /// <summary>把窗口完整钳制回某个显示器的工作区内。</summary>
     private void ClampWindowIntoView()
     {
         try
@@ -1231,6 +1302,11 @@ public sealed partial class MainWindow : Window
                 DisplayAreaFallback.Primary);
 
             var work = GetScreenWorkArea(area);
+            if (work.Width <= 0 || work.Height <= 0)
+            {
+                work = GetNearestScreenWorkArea(position.X, position.Y);
+            }
+
             if (work.Width <= 0 || work.Height <= 0)
             {
                 FailureLog.Write("window.clamp-no-work-area", correlation: _tray?.DiagnosticId, level: FailureLog.Level.Warning);

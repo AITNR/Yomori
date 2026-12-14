@@ -42,7 +42,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Config recovery preserves failed writes and original invalid data", TestConfigWriteRecovery),
     ("RDP transaction catalog reports damaged records and preserves a locked manifest", TestRdpLedgerRecovery),
     ("External log cleanup reports partial results and retries orphaned analysis", TestExternalLogCleanupFailures),
-    ("First-run wizard fits inside the display work area", TestWizardWindowPlacement),
+    ("Windows always start fully inside the display work area", TestWindowPlacement),
     ("First-run failures retain key RDP evidence and the actual failed step", TestWizardFailureReport),
     ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
@@ -1728,29 +1728,43 @@ static Task TestWizardFailureReport()
     return Task.CompletedTask;
 }
 
-static Task TestWizardWindowPlacement()
+static Task TestWindowPlacement()
 {
     var primary = new WindowPlacement.Bounds(0, 0, 1920, 1032);
     Equal(new WindowPlacement.Placement(300, 86, 1320, 860),
-        WindowPlacement.Resolve(null, null, 0, 0, primary, requireFullyVisible: true),
+        WindowPlacement.Resolve(null, null, 0, 0, primary),
         "fresh window is centered above the taskbar");
-    Equal(new WindowPlacement.Placement(0, 0, 1920, 1032),
-        WindowPlacement.Resolve(66, 635, 2567, 1205, primary, requireFullyVisible: true),
-        "unfinished wizard recovers the window left below the screen by the old preset");
-    Equal(new WindowPlacement.Placement(66, 635, 1920, 1032),
+    Equal(new WindowPlacement.Placement(300, 86, 1920, 1032),
         WindowPlacement.Resolve(66, 635, 2567, 1205, primary),
-        "normal startup retains a saved position with a visible title bar");
+        "normal startup recenters a saved window that does not fit");
+    Equal(new WindowPlacement.Placement(66, 100, 1320, 860),
+        WindowPlacement.Resolve(66, 100, 1320, 860, primary),
+        "normal startup keeps a saved position that fits fully inside the work area");
+    Equal(new WindowPlacement.Placement(0, 0, 960, 640),
+        WindowPlacement.Resolve(0, 0, 400, 300, primary),
+        "restore a tiny saved window to the normal minimum size");
+    Equal(new WindowPlacement.Placement(300, 86, 1920, 1032),
+        WindowPlacement.Resolve(1000, 300, 1920, 1032, primary),
+        "normal startup recenters a saved window that crosses the right edge");
 
     var secondary = new WindowPlacement.Bounds(-1880, 32, 1880, 1048);
     Equal(new WindowPlacement.Placement(-1600, 126, 1320, 860),
-        WindowPlacement.Resolve(null, null, 0, 0, secondary, requireFullyVisible: true),
+        WindowPlacement.Resolve(null, null, 0, 0, secondary),
         "centering includes the secondary screen origin and work area offset");
     Equal(new WindowPlacement.Placement(-1100, 300, 1100, 780),
-        WindowPlacement.Resolve(-1100, 300, 1100, 780, secondary, requireFullyVisible: true),
+        WindowPlacement.Resolve(-1100, 300, 1100, 780, secondary),
         "preserve a saved window that fits exactly at the work area edges");
     Equal(new WindowPlacement.Placement(-1490, 166, 1100, 780),
-        WindowPlacement.Resolve(-1099, 300, 1100, 780, secondary, requireFullyVisible: true),
+        WindowPlacement.Resolve(-1099, 300, 1100, 780, secondary),
         "recenter a saved window that crosses the right edge of the work area");
+
+    var small = new WindowPlacement.Bounds(120, 80, 800, 600);
+    Equal(new WindowPlacement.Placement(120, 80, 800, 600),
+        WindowPlacement.Resolve(140, 100, 1920, 1080, small),
+        "shrink an oversized window to the small work area");
+    Equal(new WindowPlacement.Placement(120, 80, 700, 600),
+        WindowPlacement.Resolve(140, 100, 700, 1080, small),
+        "allow a saved window narrower than the normal minimum when the screen requires it");
     return Task.CompletedTask;
 }
 

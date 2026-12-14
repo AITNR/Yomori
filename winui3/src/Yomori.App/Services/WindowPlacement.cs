@@ -25,9 +25,6 @@ public static class WindowPlacement
     /// <summary>窗口最小高度：再小控制栏与页面内容会被压扁。</summary>
     public const int MinHeight = 640;
 
-    /// <summary>标题栏至少要露出这么多像素，否则窗口没法拖动/关闭。</summary>
-    public const int MinVisibleTitleStrip = 80;
-
     /// <summary>显示器工作区（物理像素，已排除任务栏）。Width/Height 为 0 表示未知。</summary>
     public readonly record struct Bounds(int X, int Y, int Width, int Height);
 
@@ -39,13 +36,11 @@ public static class WindowPlacement
     ///
     /// 规则（顺序即优先级）：
     ///  1. 工作区未知 → 原样返回记录值（缺失部分用默认值），交给系统决定；
-    ///  2. 尺寸缺失/非法 → 用默认尺寸；尺寸超界 → 钳到 [最小值, 工作区]，
-    ///     工作区比最小值还小时以工作区为准（小屏上不该出现比屏幕还大的窗口）；
-    ///  3. 位置缺失或标题栏越界时，在工作区内居中。
-    ///     首次初始化期间要求整个窗口都在工作区内，以便操作模态向导的底部按钮。
+    ///  2. 尺寸缺失/非法 → 用默认尺寸；尺寸超界 → 钳到 [建议最小值, 工作区]；
+    ///  3. 位置缺失或整个窗口无法放入工作区时，在工作区内居中。
     /// </summary>
     public static Placement Resolve(
-        int? x, int? y, int width, int height, Bounds workArea, bool requireFullyVisible = false)
+        int? x, int? y, int width, int height, Bounds workArea)
     {
         if (workArea.Width <= 0 || workArea.Height <= 0)
         {
@@ -61,12 +56,8 @@ public static class WindowPlacement
         var minWidth = Math.Min(MinWidth, maxWidth);
         var minHeight = Math.Min(MinHeight, maxHeight);
 
-        var resolvedWidth = width > 0
-            ? Math.Clamp(width, minWidth, maxWidth)
-            : Math.Clamp(DefaultWidth, minWidth, maxWidth);
-        var resolvedHeight = height > 0
-            ? Math.Clamp(height, minHeight, maxHeight)
-            : Math.Clamp(DefaultHeight, minHeight, maxHeight);
+        var resolvedWidth = Math.Clamp(width > 0 ? width : DefaultWidth, minWidth, maxWidth);
+        var resolvedHeight = Math.Clamp(height > 0 ? height : DefaultHeight, minHeight, maxHeight);
 
         var centerX = workArea.X + Math.Max(0, (workArea.Width - resolvedWidth) / 2);
         var centerY = workArea.Y + Math.Max(0, (workArea.Height - resolvedHeight) / 2);
@@ -79,10 +70,10 @@ public static class WindowPlacement
         var posX = x.Value;
         var posY = y.Value;
 
-        var minX = requireFullyVisible ? workArea.X : workArea.X - resolvedWidth + MinVisibleTitleStrip;
-        var maxX = workArea.X + workArea.Width - (requireFullyVisible ? resolvedWidth : MinVisibleTitleStrip);
+        var minX = workArea.X;
+        var maxX = workArea.X + workArea.Width - resolvedWidth;
         var minY = workArea.Y;
-        var maxY = workArea.Y + workArea.Height - (requireFullyVisible ? resolvedHeight : MinVisibleTitleStrip);
+        var maxY = workArea.Y + workArea.Height - resolvedHeight;
 
         if (posX < minX || posX > maxX || posY < minY || posY > maxY)
         {
