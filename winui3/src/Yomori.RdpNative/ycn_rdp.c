@@ -871,7 +871,7 @@ typedef struct
 	uint32_t size;
 	uint32_t version;
 	uint32_t policy;
-	ycn_rdp_decode_probe_diagnostics_v1 diagnostic;
+	uint32_t capabilities;
 	uint32_t hardwareRequested;
 	uint32_t hardwareInitialized;
 	uint32_t activeBackend;
@@ -899,7 +899,7 @@ typedef struct
 	YcnFn_U32Void getCapabilities;
 	YcnFn_SetThreadPolicy setThreadPolicy;
 	YcnFn_GetGdiDiag getGdiDiag;
-	uint32_t capabilities;
+	ycn_rdp_decode_probe_diagnostics_v1 diagnostic;
 	BOOL ready;
 } YcnFreeRdpDecodeProbe;
 
