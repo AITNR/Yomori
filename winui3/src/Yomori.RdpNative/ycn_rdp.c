@@ -2219,7 +2219,7 @@ static UINT ycn_gfx_on_open(RdpgfxClientContext* ctx, BOOL* do_caps_advertise, B
 static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_PDU* pdu)
 {
 	UINT rc = CHANNEL_RC_OK;
-	UINT32 exception_code = 0;
+	UINT32 gfx_seh_code = 0;
 	YcnSession* s = ycn_find_session_for_gfx(ctx);
 	pcRdpgfxEndFrame orig = NULL;
 	pcRdpgfxFrameAcknowledge send_ack = NULL;
@@ -2248,15 +2248,15 @@ static UINT ycn_gfx_end_frame(RdpgfxClientContext* ctx, const RDPGFX_END_FRAME_P
 		              ? EXCEPTION_EXECUTE_HANDLER
 		              : EXCEPTION_CONTINUE_SEARCH)
 		{
-			exception_code = GetExceptionCode();
+			gfx_seh_code = GetExceptionCode();
 			ycn_note_av("EndFrame-AV(0xC0000005)");
 			ycn_set_fatal_detail(s, "GFX EndFrame 发生内存访问违例（0xC0000005）");
 			rc = ERROR_INTERNAL_ERROR;
 		}
 	}
 	if (s && rc != CHANNEL_RC_OK)
-		report_graphics_failure(s, exception_code ? YCN_GFX_END_FRAME_EXCEPTION : YCN_GFX_END_FRAME_FAILED,
-		                        exception_code ? exception_code : rc);
+		report_graphics_failure(s, gfx_seh_code ? YCN_GFX_END_FRAME_EXCEPTION : YCN_GFX_END_FRAME_FAILED,
+		                        gfx_seh_code ? gfx_seh_code : rc);
 	if (s && s->avc444_gpu)
 	{
 		EnterCriticalSection(&ctx->mux);
