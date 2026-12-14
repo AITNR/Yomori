@@ -293,13 +293,13 @@ try
     recovery.RequestRetry();
     Require(!recovery.TryBegin(3_000, 43) && !recovery.Expired(12_999) && recovery.Expired(13_000),
         "Repeated failure reset the recovery budget");
-    var uncertain = new DirectGpuRecovery(Binding(), 1_000, 41);
-    Require(uncertain.TryBegin(1_000, 41), "Missing recovery attempt");
-    uncertain.SetUncertain();
-    uncertain.RequestRetry();
-    Require(!uncertain.TryBegin(2_000, 41), "An uncertain rebind must not enqueue another one");
-    uncertain.ReportFault("device lost", terminal: true);
-    Require(uncertain.TerminalFault && uncertain.ReportedFault == "device lost", "Terminal recovery failure was lost");
+    var uncertainRecovery = new DirectGpuRecovery(Binding(), 1_000, 41);
+    Require(uncertainRecovery.TryBegin(1_000, 41), "Missing recovery attempt");
+    uncertainRecovery.SetUncertain();
+    uncertainRecovery.RequestRetry();
+    Require(!uncertainRecovery.TryBegin(2_000, 41), "An uncertain rebind must not enqueue another one");
+    uncertainRecovery.ReportFault("device lost", terminal: true);
+    Require(uncertainRecovery.TerminalFault && uncertainRecovery.ReportedFault == "device lost", "Terminal recovery failure was lost");
     var replacedBinding = Binding();
     Require(replacedBinding.TryBegin(800, true), "Missing connection replacement test");
     var request = new McpCallFrame { Op = "gpu_read", Width = 1920, Height = 1080, Text = "slot", Key = "binding", ProcessExe = processExe };
