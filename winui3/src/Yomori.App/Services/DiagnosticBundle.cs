@@ -161,6 +161,18 @@ internal static class DiagnosticBundle
             (true, "agent_gpu_start_worker") => "代理创建显存发布线程失败（值为系统错误码）",
             (true, "agent_gpu_rebind_failed") => "代理未能换绑显存直传纹理",
             (true, "agent_gpu_reset_failed") => "代理未能重建 WGC 捕获",
+            (true, "agent_gpu_command_publisher_lock") => "代理无法锁定显存发布器状态",
+            (true, "agent_gpu_command_publisher_missing") => "代理找不到请求使用的显存发布器",
+            (true, "agent_gpu_command_stale") => "代理收到旧显存发布器的命令",
+            (true, "agent_gpu_command_invalid_texture") => "代理拒绝空的换绑纹理名",
+            (true, "agent_gpu_command_caller_lock") => "代理无法串行提交显存命令",
+            (true, "agent_gpu_command_pending_lock") => "代理无法访问待执行显存命令（1=提交，2=超时后尝试撤回）",
+            (true, "agent_gpu_command_wake_failed") => "代理未能唤醒显存命令线程",
+            (true, "agent_gpu_command_timeout") => "代理等待显存命令超时（1=已撤回，2=工作线程已领取）",
+            (true, "agent_gpu_command_reply_disconnected") => "代理显存命令回执断开（1=初次等待，2=超时后继续等待）",
+            (true, "agent_gpu_command_reply_lost") => "代理未能交付显存命令回执（1=执行成功，2=执行失败）",
+            (true, "agent_gpu_command_worker_rejected") => "显存命令执行失败（1=恢复时仍用旧纹理，2=纹理挂载失败，3=换绑期间不能重建）",
+            (true, "agent_gpu_command_worker_panicked") => "代理停止显存发布器时发现工作线程异常退出",
             (true, "agent_gpu_status_lock_failed") => "代理读取显存状态失败（值为字段位掩码）",
             (true, "agent_gpu_control_open") => "代理打开显存控制块失败（值为 Win32 错误码）",
             (true, "agent_gpu_control_map") => "代理映射显存控制块失败（值为 Win32 错误码）",
@@ -441,7 +453,8 @@ internal static class DiagnosticBundle
             stage.StartsWith("agent_shot_worker_", StringComparison.Ordinal) || stage.StartsWith("agent_tail_", StringComparison.Ordinal) ||
             stage is "agent_shot_rate_lock" or "agent_shot_queue_tail_lock" ? "日志采集令牌" :
             stage.StartsWith("agent_shot_", StringComparison.Ordinal) ? "截图阶段（1=清理前，2=清理后，3=日志报错）" :
-            stage.StartsWith("agent_desktop_send_", StringComparison.Ordinal) ? "已投递输入数" : "任务";
+            stage.StartsWith("agent_desktop_send_", StringComparison.Ordinal) ? "已投递输入数" :
+            stage.StartsWith("agent_gpu_command_", StringComparison.Ordinal) ? "显存命令（1=换绑，2=重建，3=停止）" : "任务";
         var detail = $"值={row.Groups["value"].Value}；耗时毫秒={row.Groups["ms"].Value}";
         if (!stage.StartsWith("agent_desktop_probe_", StringComparison.Ordinal) &&
             !stage.StartsWith("agent_window_probe_", StringComparison.Ordinal) &&

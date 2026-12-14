@@ -556,7 +556,9 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
             shared.log.diagnostic(&format!("关闭会话套接字失败：kind={:?} os={:?}", error.kind(), error.raw_os_error()));
         }
     }
-    crate::gpu_direct_capture::stop_publisher();
+    if let Err(error) = crate::gpu_direct_capture::stop_matching_publisher("", &shared.log, None) {
+        shared.log.diagnostic(&format!("断开会话时清理显存发布器失败：{error}"));
+    }
     if mcp_worker.join().is_err() { shared.log.diagnostic("桌面操作线程 panic 后退出。"); }
     drop(tx);
     if writer.join().is_err() { shared.log.diagnostic("会话写入线程 panic 后退出。"); }

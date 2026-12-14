@@ -538,9 +538,33 @@ enum GpuCmd {
     ResetWgc,
 }
 
+impl GpuCmd {
+    fn kind(&self) -> i32 {
+        match self {
+            Self::Rebind(_) => 1,
+            Self::ResetWgc => 2,
+        }
+    }
+}
+
+struct GpuCommandTrace<'a> {
+    log: &'a AgentLog,
+    id: &'a str,
+    kind: i32,
+    started: Instant,
+}
+
+impl GpuCommandTrace<'_> {
+    fn record(&self, stage: &'static str, value: i64) {
+        self.log.trace(stage, self.id, self.kind, value, self.started.elapsed().as_millis() as u64);
+    }
+}
+
 struct RebindRequest {
     cmd: GpuCmd,
     reply: Sender<Result<String, String>>,
+    id: String,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -902,6 +926,13 @@ pub fn notify_input_activity() {
     }
 }
 
+fn wake_publisher(wake: &(Mutex<u64>, Condvar)) -> bool {
+    let Ok(mut generation) = wake.0.lock() else { return false };
+    *generation = generation.wrapping_add(1);
+    wake.1.notify_all();
+    true
+}
+
 fn wait_or_wake(wake: &(Mutex<u64>, Condvar), seen_gen: &mut u64, dur: Duration) -> bool {
     if dur.is_zero() {
         return false;
@@ -950,7 +981,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
         log.trace("agent_gpu_start_invalid_payload", request_id, 0, 0, 0);
         error
     })?;
-    stop_publisher();
+    stop_matching_publisher("", &log, Some(request_id))?;
 
     let ctrl = Arc::new(DirectGpuControlBlock::open(&ctrl_name, Some((Arc::clone(&log), request_id.to_owned())))?);
     let fps = target_fps.clamp(1, 60);
@@ -1049,10 +1080,12 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     break;
                 }
             };
-            if let Some(RebindRequest { cmd, reply }) = request {
+            if let Some(RebindRequest { cmd, reply, id, started }) = request {
+                let trace = GpuCommandTrace { log: &log_bg, id: &id, kind: cmd.kind(), started };
                 let res = match cmd {
                     GpuCmd::Rebind(new_name) if recovery != 0 => {
                         if current_tex_name == new_name {
+                            trace.record("agent_gpu_command_worker_rejected", 1);
                             Err("恢复需要新一代共享纹理".to_string())
                         } else {
                             current_tex_name = new_name.clone();
@@ -1127,6 +1160,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                     Ok(msg)
                                 }
                                 Err(err) => {
+                                    trace.record("agent_gpu_command_worker_rejected", 2);
                                     diagnostics.failed("rebind_texture", &err, "next=fatal", true);
                                     gpu_shared_bg.store(false, Ordering::Relaxed);
                                     fatal_bg.store(true, Ordering::Relaxed);
@@ -1142,7 +1176,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             Ok(format!("已更新待挂载显存纹理名 {new_name}（等待 WGC 就绪）"))
                         }
                     }
-                    GpuCmd::ResetWgc if recovery != 0 => Err("显存写入恢复正在换绑纹理".to_string()),
+                    GpuCmd::ResetWgc if recovery != 0 => {
+                        trace.record("agent_gpu_command_worker_rejected", 3);
+                        Err("显存写入恢复正在换绑纹理".to_string())
+                    }
                     GpuCmd::ResetWgc => {
                         // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
                         diagnostics.failed("reset_wgc", "gpu_direct_reset_wgc", "next=rebuild_wgc", false);
@@ -1162,7 +1199,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                         Ok("已重建 WGC 采集器并重新绑定当前显示拓扑".to_string())
                     }
                 };
-                if reply.send(res).is_err() { diagnostics.record("stage=rebind_reply_lost"); }
+                if let Err(error) = reply.send(res) {
+                    trace.record("agent_gpu_command_reply_lost", if error.0.is_ok() { 1 } else { 2 });
+                    diagnostics.record("stage=rebind_reply_lost");
+                }
             }
 
             // 1.5 运行期监测桌面切换（Winlogon/UAC/LockApp）与主显示器句柄/拓扑变更：
@@ -1440,87 +1480,114 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
     Ok(format!("纯显存直传推流已启动：{ctrl_name} ({fps} fps)"))
 }
 
-fn send_gpu_cmd(cmd: GpuCmd, timeout_msg: &str, start_request: &str) -> Result<String, String> {
-    let (rebind, wake) = {
-        let guard = publisher_slot()
-            .lock()
-            .map_err(|_| "gpu publisher 锁异常".to_string())?;
-        let p = guard
-            .as_ref()
-            .ok_or_else(|| "纯显存直传推流尚未启动".to_string())?;
-        if !start_request.is_empty() && p.start_request != start_request {
-            return Err("显存直传推流已更换".to_string());
-        }
-        (Arc::clone(&p.rebind), Arc::clone(&p.wake))
+fn send_gpu_cmd(cmd: GpuCmd, timeout_msg: &str, start_request: &str, trace: &GpuCommandTrace<'_>) -> Result<String, String> {
+    let guard = publisher_slot().lock().map_err(|error| {
+        drop(error);
+        trace.record("agent_gpu_command_publisher_lock", 0);
+        "gpu publisher 锁异常"
+    })?;
+    let Some(p) = guard.as_ref() else {
+        drop(guard);
+        trace.record("agent_gpu_command_publisher_missing", 0);
+        return Err("纯显存直传推流尚未启动".to_string());
     };
-
-    let _caller = rebind
-        .caller
-        .lock()
-        .map_err(|_| "rebind 调用锁异常".to_string())?;
-    let (reply, result) = mpsc::channel();
-    *rebind
-        .pending
-        .lock()
-        .map_err(|_| "rebind 请求锁异常".to_string())? = Some(RebindRequest { cmd, reply });
-    if let Ok(mut gen) = wake.0.lock() {
-        *gen = gen.wrapping_add(1);
-        wake.1.notify_all();
+    if !start_request.is_empty() && p.start_request != start_request {
+        drop(guard);
+        trace.record("agent_gpu_command_stale", 0);
+        return Err("显存直传推流已更换".to_string());
     }
-    match result.recv_timeout(Duration::from_millis(2500)) {
+    let (rebind, wake) = (Arc::clone(&p.rebind), Arc::clone(&p.wake));
+    drop(guard);
+    submit_gpu_cmd(&rebind, &wake, cmd, Duration::from_millis(2500), timeout_msg, trace)
+}
+
+fn submit_gpu_cmd(rebind: &RebindChannel, wake: &(Mutex<u64>, Condvar), cmd: GpuCmd, timeout: Duration,
+                  timeout_msg: &str, trace: &GpuCommandTrace<'_>) -> Result<String, String> {
+    let _caller = rebind.caller.lock().map_err(|error| {
+        drop(error);
+        trace.record("agent_gpu_command_caller_lock", 0);
+        "rebind 调用锁异常"
+    })?;
+    let pending_lock_failed = |error, step| {
+        drop(error);
+        trace.record("agent_gpu_command_pending_lock", step);
+        "rebind 请求锁异常"
+    };
+    let (reply, result) = mpsc::channel();
+    *rebind.pending.lock().map_err(|error| pending_lock_failed(error, 1))? = Some(RebindRequest {
+        cmd, reply, id: trace.id.to_owned(), started: trace.started,
+    });
+    if !wake_publisher(wake) {
+        trace.record("agent_gpu_command_wake_failed", 0);
+    }
+    let reply_disconnected = |step| {
+        trace.record("agent_gpu_command_reply_disconnected", step);
+        "WGC 工作线程未返回命令结果".to_string()
+    };
+    match result.recv_timeout(timeout) {
         Ok(reply) => reply,
-        Err(RecvTimeoutError::Disconnected) => Err("WGC 工作线程未返回命令结果".to_string()),
+        Err(RecvTimeoutError::Disconnected) => Err(reply_disconnected(1)),
         Err(RecvTimeoutError::Timeout) => {
-            if rebind
-                .pending
-                .lock()
-                .map_err(|_| "rebind 请求锁异常".to_string())?
-                .take()
-                .is_some()
-            {
+            let withdrawn = rebind.pending.lock().map_err(|error| pending_lock_failed(error, 2))?.take().is_some();
+            trace.record("agent_gpu_command_timeout", if withdrawn { 1 } else { 2 });
+            if withdrawn {
                 return Err(timeout_msg.to_string());
             }
             // 已领取的原生命令仍在执行，等待它完成后再回包。
-            result
-                .recv()
-                .map_err(|_| "WGC 工作线程未返回命令结果".to_string())?
+            result.recv().map_err(|_| reply_disconnected(2))?
         }
     }
 }
 
-pub fn rebind_shared_texture(new_shared_tex_name: String, start_request: &str) -> Result<String, String> {
-    let trimmed = new_shared_tex_name.trim().to_string();
+pub(crate) fn rebind_shared_texture(new_shared_tex_name: String, start_request: &str, log: &AgentLog, id: &str) -> Result<String, String> {
+    let trimmed = new_shared_tex_name.trim();
+    let cmd = GpuCmd::Rebind(trimmed.to_owned());
+    let trace = GpuCommandTrace { log, id, kind: cmd.kind(), started: Instant::now() };
     if trimmed.is_empty() {
+        trace.record("agent_gpu_command_invalid_texture", 0);
         return Err("共享纹理名为空".to_string());
     }
-    send_gpu_cmd(GpuCmd::Rebind(trimmed), "显存共享纹理换绑超时（WGC 工作线程未响应）", start_request)
+    send_gpu_cmd(cmd, "显存共享纹理换绑超时（WGC 工作线程未响应）", start_request, &trace)
 }
 
-pub fn reset_wgc(start_request: &str) -> Result<String, String> {
-    send_gpu_cmd(GpuCmd::ResetWgc, "重建 WGC 采集器超时（WGC 工作线程未响应）", start_request)
+pub(crate) fn reset_wgc(start_request: &str, log: &AgentLog, id: &str) -> Result<String, String> {
+    let cmd = GpuCmd::ResetWgc;
+    let trace = GpuCommandTrace { log, id, kind: cmd.kind(), started: Instant::now() };
+    send_gpu_cmd(cmd, "重建 WGC 采集器超时（WGC 工作线程未响应）", start_request, &trace)
 }
 
-pub fn stop_publisher() {
-    stop_matching_publisher("");
+pub(crate) fn stop_matching_publisher(start_request: &str, log: &AgentLog, request_id: Option<&str>) -> Result<(), String> {
+    stop_publisher_in(publisher_slot(), start_request, log, request_id)
 }
 
-pub(crate) fn stop_matching_publisher(start_request: &str) {
-    let old = publisher_slot().lock().ok().and_then(|mut slot| {
-        if !start_request.is_empty() && slot.as_ref().is_some_and(|active| active.start_request != start_request) {
-            return None;
-        }
-        slot.take()
-    });
-    if let Some(mut active) = old {
-        active.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut gen) = active.wake.0.lock() {
-            *gen = gen.wrapping_add(1);
-            active.wake.1.notify_all();
-        }
-        if let Some(handle) = active.worker.take() {
-            if handle.join().is_err() { active.log.diagnostic("direct-gpu.join-worker: WGC 工作线程发生 panic"); }
+fn stop_publisher_in(slot: &Mutex<Option<ActiveGpuPublisher>>, start_request: &str,
+                     log: &AgentLog, request_id: Option<&str>) -> Result<(), String> {
+    let started = Instant::now();
+    let mut slot = slot.lock().map_err(|error| {
+        drop(error);
+        let id = request_id.map_or_else(crate::gui_replay::run_id, str::to_owned);
+        GpuCommandTrace { log, id: &id, kind: 3, started }.record("agent_gpu_command_publisher_lock", 0);
+        "显存发布器状态锁不可用，无法确认停止"
+    })?;
+    if !start_request.is_empty() && slot.as_ref().is_some_and(|active| active.start_request != start_request) {
+        drop(slot);
+        GpuCommandTrace { log, id: request_id.unwrap_or(start_request), kind: 3, started }
+            .record("agent_gpu_command_stale", 0);
+        return Ok(());
+    }
+    let Some(mut active) = slot.take() else { return Ok(()) };
+    drop(slot);
+    let trace = GpuCommandTrace { log, id: request_id.unwrap_or(&active.start_request), kind: 3, started };
+    active.stop.store(true, Ordering::Relaxed);
+    if !wake_publisher(&active.wake) {
+        trace.record("agent_gpu_command_wake_failed", 0);
+    }
+    if let Some(handle) = active.worker.take() {
+        if handle.join().is_err() {
+            trace.record("agent_gpu_command_worker_panicked", 0);
         }
     }
+    Ok(())
 }
 
 pub fn publisher_status_json(log: &AgentLog, request_id: &str) -> String {
@@ -1755,6 +1822,72 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(content.contains(&format!("[diag-v1] agent_gpu_control_open {id} 0 2 0 ")));
         assert!(!content.contains(&name));
+    }
+
+    #[test]
+    fn gpu_command_withdraws_unclaimed_work_even_if_wake_lock_is_poisoned() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-gpu-command-timeout-{id}.log"));
+        let log = AgentLog::for_test(path.clone());
+        let rebind = RebindChannel::default();
+        let wake = (Mutex::new(0), Condvar::new());
+        assert!(std::panic::catch_unwind(|| {
+            let _held = wake.0.lock().unwrap();
+            panic!("synthetic wake lock panic");
+        }).is_err());
+        let cmd = GpuCmd::Rebind("private-texture-fixture".into());
+        let trace = GpuCommandTrace { log: &log, id: &id, kind: cmd.kind(), started: Instant::now() };
+        let result = submit_gpu_cmd(&rebind, &wake, cmd, Duration::ZERO, "synthetic timeout", &trace);
+        assert_eq!(result.unwrap_err(), "synthetic timeout");
+        assert!(rebind.pending.lock().unwrap().is_none());
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(content.contains(&format!("[diag-v1] agent_gpu_command_wake_failed {id} 1 0 ")));
+        assert!(content.contains(&format!("[diag-v1] agent_gpu_command_timeout {id} 1 1 ")));
+        assert!(!content.contains("private-texture-fixture"));
+    }
+
+    #[test]
+    fn gpu_command_reports_disconnection_after_worker_claims_request() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-gpu-command-disconnect-{id}.log"));
+        let log = AgentLog::for_test(path.clone());
+        let rebind = RebindChannel::default();
+        let wake = (Mutex::new(0), Condvar::new());
+        let trace = GpuCommandTrace { log: &log, id: &id, kind: GpuCmd::ResetWgc.kind(), started: Instant::now() };
+        thread::scope(|scope| {
+            let generation = wake.0.lock().unwrap();
+            let caller = scope.spawn(|| submit_gpu_cmd(&rebind, &wake, GpuCmd::ResetWgc,
+                Duration::from_secs(5), "synthetic timeout", &trace));
+            let (generation, _) = wake.1.wait_timeout_while(generation, Duration::from_secs(5), |value| *value == 0).unwrap();
+            assert_ne!(*generation, 0);
+            drop(generation);
+            let request = rebind.pending.lock().unwrap().take().expect("request queued before wake");
+            assert_eq!(request.id, id);
+            drop(request);
+            assert_eq!(caller.join().unwrap().unwrap_err(), "WGC 工作线程未返回命令结果");
+        });
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(content.contains(&format!("[diag-v1] agent_gpu_command_reply_disconnected {id} 2 1 ")));
+    }
+
+    #[test]
+    fn gpu_stop_is_idempotent_until_state_cannot_be_verified() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-gpu-stop-lock-{id}.log"));
+        let log = AgentLog::for_test(path.clone());
+        let slot = Mutex::new(None);
+        assert!(stop_publisher_in(&slot, "", &log, Some(&id)).is_ok());
+        assert!(!path.exists());
+        assert!(std::panic::catch_unwind(|| {
+            let _held = slot.lock().unwrap();
+            panic!("synthetic publisher lock panic");
+        }).is_err());
+        assert!(stop_publisher_in(&slot, "", &log, Some(&id)).is_err());
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(content.contains(&format!("[diag-v1] agent_gpu_command_publisher_lock {id} 3 0 ")));
     }
 
     #[test]

@@ -1063,13 +1063,28 @@ public sealed class DirectGpuBridge : IDisposable
             if (publisher is { } owner && onlyScoped && !AgentVersionInfo.IsAtLeast(owner.Server.AgentVersion, RecoveryAgentVersion)) return;
             _publisher = null;
         }
-        if (publisher is not { } active || !active.Server.IsCurrentGeneration(active.Generation)) return;
+        if (publisher is not { } active) return;
+        if (!active.Server.IsCurrentGeneration(active.Generation))
+        {
+            FailureLog.Write("direct-gpu.stop-connection-retired", correlation: active.StartRequest, level: FailureLog.Level.Info);
+            return;
+        }
+        var call = new McpCallFrame { Id = Guid.NewGuid().ToString("N")[..12], Op = "gpu_direct_stop", Text = active.StartRequest };
         _ = Task.Run(async () =>
         {
-            var reply = await active.Server.CallMcpAsync(active.Generation,
-                new McpCallFrame { Op = "gpu_direct_stop", Text = active.StartRequest },
-                TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
-            if (!reply.Ok) FailureLog.Write("direct-gpu.stop-rejected", correlation: reply.Id);
+            var started = Environment.TickCount64;
+            try
+            {
+                var reply = await active.Server.CallMcpAsync(active.Generation, call,
+                    TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+                if (!reply.Ok)
+                    FailureLog.Write(reply.DeliveryUncertain ? "direct-gpu.stop-unconfirmed" : "direct-gpu.stop-rejected",
+                        correlation: call.Id, elapsedMs: Environment.TickCount64 - started);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("direct-gpu.stop-background", error, call.Id, elapsedMs: Environment.TickCount64 - started);
+            }
         });
     }
 }

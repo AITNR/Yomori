@@ -486,6 +486,10 @@ internal static class DiagnosticChecks
                 + $"[{at.AddMilliseconds(118):O}] [diag-v1] agent_window_release_native {id} 4 32 0 912 {Sensitive}\n"
                 + $"[{at.AddMilliseconds(119):O}] [diag-v1] agent_ack_queue {id} 0 0 0 912\n"
                 + $"[{at.AddMilliseconds(120):O}] [diag-v1] agent_gpu_status_lock_failed {id} 0 6 0 912\n"
+                + $"[{at.AddMilliseconds(120):O}] [diag-v1] agent_gpu_command_timeout {id} 1 2 2500 912\n"
+                + $"[{at.AddMilliseconds(121):O}] [diag-v1] agent_gpu_command_reply_disconnected {id} 2 1 20 912\n"
+                + $"[{at.AddMilliseconds(121):O}] [diag-v1] agent_gpu_command_publisher_lock {id} 3 0 4 912\n"
+                + $"[{at.AddMilliseconds(121):O}] [diag-v1] agent_gpu_command_reply_lost {id} 1 2 15 912 {Sensitive}\n"
                 + $"[{at.AddMilliseconds(121):O}] [diag-v1] agent_token_query_failed {id} 1 6 1 912\n"
                 + $"[{at.AddMilliseconds(122):O}] [diag-v1] script_start_requires_elevation {id} 1 740 2 912\n"
                 + $"[{at.AddMilliseconds(123):O}] [diag-v1] script_start_uac_cancelled {id} 1 1223 120 912\n"
@@ -503,6 +507,10 @@ internal static class DiagnosticChecks
             var (_, timeline) = Export(logs, data, run, NoEvents);
             Has(timeline, "312\t主控尝试下发\t任务=0；值=912；耗时毫秒=0\t" + id);
             Has(timeline, "912\tRust 代理收到命令\t任务=0；值=1；耗时毫秒=0\t" + id);
+            Has(timeline, "912\t代理等待显存命令超时（1=已撤回，2=工作线程已领取）\t显存命令（1=换绑，2=重建，3=停止）=1；值=2；耗时毫秒=2500\t" + id);
+            Has(timeline, "912\t代理显存命令回执断开（1=初次等待，2=超时后继续等待）\t显存命令（1=换绑，2=重建，3=停止）=2；值=1；耗时毫秒=20\t" + id);
+            Has(timeline, "912\t代理无法锁定显存发布器状态\t显存命令（1=换绑，2=重建，3=停止）=3；值=0；耗时毫秒=4\t" + id);
+            Missing(timeline, "代理未能交付显存命令回执");
             Has(timeline, "912\t脚本进程已退出（值为退出码）\t任务=1；值=-3；耗时毫秒=70\t" + id);
             Has(timeline, "912\t代理查询令牌提权状态失败（Win32 错误码）\t任务=1；值=6；耗时毫秒=1\t" + id);
             Has(timeline, "912\t普通启动要求管理员权限，代理尝试提权（Win32 错误码）\t任务=1；值=740；耗时毫秒=2\t" + id);
