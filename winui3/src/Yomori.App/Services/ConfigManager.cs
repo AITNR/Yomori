@@ -244,6 +244,13 @@ public sealed class ConfigManager
                 return json;
             }
 
+            // 旧配置没有 telemetry_consented：视为已通过引导并同意默认开启；
+            // 显式写 false 的不覆盖。
+            if (obj["telemetry_consented"] is null)
+            {
+                obj["telemetry_consented"] = true;
+            }
+
             if (obj["tasks"] is JsonArray tasks)
             {
                 foreach (var node in tasks)
