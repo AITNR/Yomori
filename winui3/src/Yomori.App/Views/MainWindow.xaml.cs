@@ -175,6 +175,7 @@ public sealed partial class MainWindow : Window
             Interlocked.Increment(ref _wallpaperRequestVersion);
             var correlation = Guid.NewGuid().ToString("N")[..12];
             TryFlushAutoSave();
+            StopNotificationBell(correlation);
             GlassEffectSettings.LevelChanged -= OnGlassLevelChanged;
             RunWindowCleanup("window.save-glass-settings", GlassEffectSettings.FlushSave, correlation);
 
@@ -1003,6 +1004,7 @@ public sealed partial class MainWindow : Window
     {
         if (_exiting || _systemShuttingDown)
         {
+            StopNotificationBell(Guid.NewGuid().ToString("N")[..12]);
             if (ContentFrame.Content is RdpMultiViewPage multiView)
                 multiView.CloseCellFullScreens();
             // 系统关机/注销不会再走 RequestExit，自动保存的去抖窗口里的改动只能在这里落盘
@@ -1380,6 +1382,7 @@ public sealed partial class MainWindow : Window
 
         _exiting = true;
         var correlation = diagnosticCorrelation ?? Guid.NewGuid().ToString("N")[..12];
+        StopNotificationBell(correlation);
 
         // 自动保存走 600 毫秒去抖，这个窗口期内关程序会把最近的改动一起带走 —— 先落盘。
         // 放在最前面：后面几步（摘托盘、关窗口）任何一步抛异常都不该让改动留在内存里。
@@ -1545,6 +1548,8 @@ public sealed partial class MainWindow : Window
     /// <summary>铃铛的 2 秒计时器。<b>必须是字段</b>，局部变量会被 GC 回收且不报错。</summary>
     private DispatcherQueueTimer? _bellTimer;
 
+    private bool _notificationBellStopped;
+
     /// <summary>摇动动画。<b>必须是字段</b>：Storyboard 只存局部变量时可能播到一半被回收。</summary>
     private Storyboard? _bellShake;
 
@@ -1560,7 +1565,7 @@ public sealed partial class MainWindow : Window
         _bellTimer.IsRepeating = true;
         _bellTimer.Tick += (_, _) =>
         {
-            if (VM.HasUnreadNotifications && !_notifyFlyoutOpen)
+            if (!_notificationBellStopped && VM.HasUnreadNotifications && !_notifyFlyoutOpen)
             {
                 PlayBellShake();
             }
@@ -1597,7 +1602,7 @@ public sealed partial class MainWindow : Window
 
     private void PlayBellShake()
     {
-        if (_bellShake is null)
+        if (_notificationBellStopped || _exiting || _systemShuttingDown || _bellShake is null)
         {
             return;
         }
@@ -1615,6 +1620,19 @@ public sealed partial class MainWindow : Window
         {
             _bellAnimationFailures.Report(error);
         }
+    }
+
+    private void StopNotificationBell(string correlation)
+    {
+        _notificationBellStopped = true;
+
+        var timer = _bellTimer;
+        _bellTimer = null;
+        RunWindowCleanup("window.stop-notification-bell-timer", () => timer?.Stop(), correlation);
+
+        var animation = _bellShake;
+        _bellShake = null;
+        RunWindowCleanup("window.stop-notification-bell-animation", () => animation?.Stop(), correlation);
     }
 
     /// <summary>刷新红点、空列表提示与 tooltip；未读清零时立刻停止摇动并归零。</summary>
@@ -1636,7 +1654,7 @@ public sealed partial class MainWindow : Window
             ? $"通知（{VM.Notifications.UnreadCount} 条未读）"
             : "通知");
 
-        if (!unread || _notifyFlyoutOpen)
+        if (!_notificationBellStopped && (!unread || _notifyFlyoutOpen))
         {
             _bellShake?.Stop();
             NotifyRotate.Angle = 0;

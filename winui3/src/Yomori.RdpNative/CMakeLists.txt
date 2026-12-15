@@ -128,6 +128,11 @@ target_link_libraries(ycn_rdp PRIVATE
   "${VCPKG_INST}/lib/winpr3.lib"
   ws2_32.lib d3dcompiler.lib)
 
+add_executable(ycn_teardown_policy_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/ycn_teardown_policy_tests.c")
+target_include_directories(ycn_teardown_policy_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_custom_command(TARGET ycn_teardown_policy_tests POST_BUILD
+  COMMAND "$<TARGET_FILE:ycn_teardown_policy_tests>")
+
 # Pure tests for the read-only dirty-rectangle aggregator.  They do not link
 # FreeRDP and do not exercise the render or frame-copy behaviour.
 option(YCN_BUILD_DIRTY_DIAG_TESTS "Build pure dirty-rectangle diagnostic tests" ON)

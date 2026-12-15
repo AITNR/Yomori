@@ -18,6 +18,7 @@
 #include "ycn_dirty_snapshot.h"
 #include "ycn_dirty_pending.h"
 #include "ycn_dirty_stats.h"
+#include "ycn_teardown_policy.h"
 
 /* WIN32_LEAN_AND_MEAN 必须定义：否则 windows.h 引入 shellapi.h，其 NIIF_* 宏
  * 会与 freerdp rail.h 的 NIIF 枚举冲突（C2059）。spike 已踩过 */
@@ -3963,6 +3964,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 	int callback_id = 0;
 	uint8_t* frame = NULL;
 	BOOL connected = FALSE;
+	BOOL graphics_failure = FALSE;
 	int fail_reason = YCN_DISCONNECT_ERROR;
 	char detail[YCN_ERRBUF_LEN];
 	YcnSendFailure send_failures[YCN_SEND_FRAME_ACK] = WINPR_C_ARRAY_INIT;
@@ -4075,6 +4077,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			report_deferred_sends(&s->cb, s->user, s->id, &deferred_batch);
 			if (hasFatal)
 			{
+				graphics_failure = TRUE;
 				set_session_error(s, "%s", detail);
 				report_event_loop_failure(s, YCN_LOOP_GRAPHICS_FAULT, 0);
 				fail_reason = YCN_DISCONNECT_ERROR;
@@ -4377,6 +4380,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				}
 				set_session_error(s, "%s", detail);
 				report_event_loop_failure(s, hadFatal ? YCN_LOOP_GRAPHICS_FAULT : YCN_LOOP_TRANSPORT_FAILED, err);
+				graphics_failure = hadFatal;
 				fail_reason = YCN_DISCONNECT_ERROR;
 				break;
 			}
@@ -4537,7 +4541,8 @@ teardown:
 	 * 服务器已注销会话 / 传输已断（REMOTE、ERROR）时这一步没有意义，
 	 * 而且正是上面那次 teardown 卡死的嫌疑点。 */
 	InterlockedExchange(&s->teardown_stage, YCN_TEARDOWN_PROTOCOL_DISCONNECT);
-	if (connected && fail_reason == YCN_DISCONNECT_LOCAL && !freerdp_disconnect(instance))
+	if (ycn_teardown_should_disconnect_orderly(connected, fail_reason == YCN_DISCONNECT_LOCAL,
+				graphics_failure) && !freerdp_disconnect(instance))
 	{
 		const UINT32 error = instance->context ? freerdp_get_last_error(instance->context) : 0;
 		EnterCriticalSection(&g_lock);
