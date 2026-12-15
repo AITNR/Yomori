@@ -4884,16 +4884,14 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 		return YCN_ERR_NO_MEMORY;
 	}
 
-	if (s->use_gfx == 2)
+	/* 鼠标、键盘和键盘状态同步在所有内嵌模式下都需要唤醒事件循环。 */
+	s->input_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!s->input_event)
 	{
-		s->input_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-		if (!s->input_event)
-		{
-			const DWORD error = GetLastError();
-			set_connect_failure(YCN_CONNECT_STAGE_INPUT_EVENT, error, "CreateEventW(input) failed (win32=0x%08lX)", error);
-			ycn_abandon_connect(s, instance);
-			return YCN_ERR_NO_MEMORY;
-		}
+		const DWORD error = GetLastError();
+		set_connect_failure(YCN_CONNECT_STAGE_INPUT_EVENT, error, "CreateEventW(input) failed (win32=0x%08lX)", error);
+		ycn_abandon_connect(s, instance);
+		return YCN_ERR_NO_MEMORY;
 	}
 
 	/* 创建线程时持有 g_lock：event_loop 会先取得同一把锁，直到 thread
