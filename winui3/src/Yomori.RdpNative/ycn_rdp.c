@@ -4088,8 +4088,7 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			if (ycn_avc444_gpu_take_refresh(gpu))
 				ycn_request_full_refresh(s);
 
-			/* 恢复解码后若服务端超过 5s 仍未下发新 IDR 关键帧，明确报错断开（不静默放行花屏或切软解）。
-			 * direct_gpu（use_gfx == 2）画面走 WGC Composition Swapchain，不依赖 RDP 视频帧，不在此触发断开。 */
+			/* No decoded output is not a transport failure. Warn once; the codec owns the frame budget. */
 			BOOL keyframeWaitExpired = FALSE;
 			EnterCriticalSection(&g_lock);
 			const BOOL pausedNow =
@@ -4099,19 +4098,13 @@ static DWORD WINAPI event_loop(LPVOID arg)
 			if (s->use_gfx != 2 && s->wait_keyframe_started != 0 && !pausedNow &&
 			    GetTickCount64() - s->wait_keyframe_started >= YCN_WAIT_KEYFRAME_TIMEOUT_MS)
 			{
+				s->wait_keyframe_started = 0;
 				keyframeWaitExpired = TRUE;
 			}
 			LeaveCriticalSection(&g_lock);
 			if (keyframeWaitExpired)
-			{
-				_snprintf_s(detail, sizeof(detail), _TRUNCATE,
-				            "恢复解码等待关键帧（IDR）超时（%llums），服务端未返回关键帧",
-				            (unsigned long long)YCN_WAIT_KEYFRAME_TIMEOUT_MS);
-				set_session_error(s, "%s", detail);
-				report_event_loop_failure(s, YCN_LOOP_KEYFRAME_TIMEOUT, WAIT_TIMEOUT);
-				fail_reason = YCN_DISCONNECT_ERROR;
-				break;
-			}
+				WLog_WARN(TAG, "No decoded frame after resume for %llums; keeping RDP connected",
+				          (unsigned long long)YCN_WAIT_KEYFRAME_TIMEOUT_MS);
 
 			/* 消费输入队列（必须在本线程发送，见 YcnMouseReq 注释） */
 			for (;;)

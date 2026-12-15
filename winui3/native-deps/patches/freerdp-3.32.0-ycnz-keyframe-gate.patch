@@ -1,5 +1,5 @@
 diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
-index 3b691d9..813db75 100644
+index 3b691d9..8623303 100644
 --- a/libfreerdp/codec/h264.c
 +++ b/libfreerdp/codec/h264.c
 @@ -171,7 +171,10 @@ static UINT32 ycn_h264_backend_from_name(const char* name, BOOL hardware)
@@ -13,19 +13,21 @@ index 3b691d9..813db75 100644
  }
  
  void ycn_h264_diag_mark_frame(H264_CONTEXT* h264, BOOL hardware, const char* backendName)
-@@ -278,6 +281,84 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
+@@ -278,6 +281,91 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
  	return status;
  }
  
-+/* Yomori: 恢复解码时严格等待主码流 SPS/PPS/IDR 关键帧。
++/* Yomori: 恢复解码时优先等待主码流关键帧。
 + *
 + * 暂停或首连丢帧期间，服务端可能已在途发送了多个 P 帧；如果在解码器尚无
 + * SPS/PPS 或 DPB 断裂时直接把这些 P 帧送进 FFmpeg，会立刻返回 -1 解码错误或
 + * 污染参考链。因此在调用 log_decompress 之前先扫描 Annex-B NAL 头：
 + *   - 等待关键帧期间，不含 IDR(5)/SPS(7)/PPS(8) 的在途 P 帧与辅助流直接跳过；
-+ *   - 含 SPS/PPS/IDR 的包正常送入解码器，直到主码流真正解出 I 帧才解除闸门；
-+ *   - 不设“超 N 帧静默放行花屏”兜底；若服务端超时不发 IDR，由 ycn_rdp.c 显式报错断开。
++ *   - 含 SPS/PPS/IDR 的包正常送入解码器，主码流解出 I 帧即可提前放行；
++ *   - 等待 90 个主码流输入后放行，可能短暂花屏；辅助流不消耗等待额度。
 + */
++#define YCN_WAIT_KEYFRAME_MAX_FRAMES 90u
++
 +static BOOL ycn_h264_annexb_has_idr_or_param(const BYTE* data, UINT32 size)
 +{
 +	if (!data || size < 4)
@@ -68,9 +70,15 @@ index 3b691d9..813db75 100644
 +	if (!h264 || (h264->ycnWaitKeyframe == 0))
 +		return FALSE;
 +
++	/* Count once before decode, including packets filtered before FFmpeg. */
++	if (mainStream && ++h264->ycnWaitKeyframeFrames > YCN_WAIT_KEYFRAME_MAX_FRAMES)
++	{
++		ycn_h264_set_wait_keyframe(h264, FALSE);
++		return FALSE;
++	}
++
 +	if (!mainStream || !ycn_h264_annexb_has_idr_or_param(data, size))
 +	{
-+		h264->ycnWaitKeyframeFrames++;
 +		h264->ycnFrameSkipped = TRUE;
 +		return TRUE;
 +	}
@@ -90,7 +98,6 @@ index 3b691d9..813db75 100644
 +		return FALSE;
 +	}
 +
-+	h264->ycnWaitKeyframeFrames++;
 +	h264->ycnFrameSkipped = TRUE;
 +	return TRUE;
 +}
@@ -98,7 +105,7 @@ index 3b691d9..813db75 100644
  INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize, BYTE* pDstData,
                          DWORD DstFormat, UINT32 nDstStep, WINPR_ATTR_UNUSED UINT32 nDstWidth,
                          WINPR_ATTR_UNUSED UINT32 nDstHeight, const RECTANGLE_16* regionRects,
-@@ -289,12 +370,17 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
+@@ -289,12 +377,17 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
  	if (!h264 || h264->Compressor)
  		return -1001;
  
@@ -116,7 +123,7 @@ index 3b691d9..813db75 100644
  	status = log_decompress(h264, pSrcData, SrcSize, regionRects, numRegionRects);
  
  	if (status == 0)
-@@ -306,6 +392,9 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
+@@ -306,6 +399,9 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
  		return status;
  	}
  
@@ -126,7 +133,7 @@ index 3b691d9..813db75 100644
  	pYUVData[0] = h264->pYUVData[0];
  	pYUVData[1] = h264->pYUVData[1];
  	pYUVData[2] = h264->pYUVData[2];
-@@ -721,9 +810,15 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+@@ -721,9 +817,15 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
  	BYTE** ppYUVDstData = h264->pYUV444Data;
  	const UINT32* piStride = h264->iStride;
  
@@ -142,7 +149,7 @@ index 3b691d9..813db75 100644
  	pYUVData[0] = h264->pYUVData[0];
  	pYUVData[1] = h264->pYUVData[1];
  	pYUVData[2] = h264->pYUVData[2];
-@@ -772,12 +867,16 @@ static BOOL ycn_avc444_low_chroma_rects(H264_CONTEXT* h264, const BYTE* pSrcData
+@@ -772,12 +874,16 @@ static BOOL ycn_avc444_low_chroma_rects(H264_CONTEXT* h264, const BYTE* pSrcData
                                         const RECTANGLE_16* rects, UINT32 nrRects, BOOL decodeOnly)
  {
  	const BYTE* pYUVData[3];
@@ -159,7 +166,7 @@ index 3b691d9..813db75 100644
  	if (decodeOnly)
  		return TRUE;
  
-@@ -802,6 +901,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+@@ -802,6 +908,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
  	if (!h264 || !regionRects || !pSrcData || !pDstData || h264->Compressor)
  		return -1001;
  
@@ -168,7 +175,7 @@ index 3b691d9..813db75 100644
  	if (!areRectsValid(h264->log, nDstWidth, nDstHeight, regionRects, numRegionRects))
  	{
  		ycn_h264_diag_frame_failure(h264, -1013, "avc444-region-main");
-@@ -840,7 +941,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+@@ -840,7 +948,8 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
  		/* 与上游 avc444_decompress 的成功返回保持一致：成功是 0，只有负值才
  		 * 表示失败（gfx.c 只判 rc < 0）。这里返回正数会让按上游契约写的
  		 * 调用方/测试把成功当异常。 */
@@ -178,7 +185,7 @@ index 3b691d9..813db75 100644
  		return 0;
  	}
  
-@@ -917,7 +1019,7 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+@@ -917,7 +1026,7 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
  #endif
  	if (status < 0)
  		ycn_h264_diag_frame_failure(h264, status, "avc444-decode");
