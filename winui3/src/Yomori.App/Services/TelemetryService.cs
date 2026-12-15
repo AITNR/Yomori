@@ -84,7 +84,7 @@ public sealed class TelemetryService
     }
 
     /// <summary>记录一次失败操作，只保留 operation、级别与错误码，不保留消息。</summary>
-    public static void RecordFailure(string operation, FailureLog.Level level, int? code = null)
+    internal static void RecordFailure(string operation, FailureLog.Level level, int? code = null)
     {
         try
         {
