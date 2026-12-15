@@ -79,7 +79,7 @@ public sealed class TelemetryEvent
     [JsonPropertyName("type")] public string Type { get; set; } = string.Empty;
     [JsonPropertyName("client_version")] public string? ClientVersion { get; set; }
     [JsonPropertyName("occurred_at")] public string OccurredAt { get; set; } = string.Empty;
-    [JsonPropertyName("payload")] public string Payload { get; set; } = "{}";
+    [JsonPropertyName("payload")] public object Payload { get; set; } = new object();
 }
 
 /// <summary>本地会话状态（state.json）。</summary>

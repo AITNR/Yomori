@@ -246,7 +246,7 @@ public sealed class TelemetryService
     private void EnqueueProfileEvent()
     {
         var payload = SystemProfileCollector.Collect();
-        Enqueue("profile", JsonSerializer.Serialize(payload, JsonOptions));
+        Enqueue("profile", payload);
     }
 
     private void EnqueueSessionEvent(string startedAt, string endedAt, long durationSeconds, bool abnormalClose)
@@ -265,7 +265,7 @@ public sealed class TelemetryService
                 TotalDays = _state.TotalDays,
             },
         };
-        Enqueue("session", JsonSerializer.Serialize(payload, JsonOptions));
+        Enqueue("session", payload);
     }
 
     private void EnqueueFeatureEvent()
@@ -276,7 +276,7 @@ public sealed class TelemetryService
             TaskRuns = _state.TaskRuns,
             RdpConnects = _state.RdpConnects,
         };
-        Enqueue("feature_usage", JsonSerializer.Serialize(payload, JsonOptions));
+        Enqueue("feature_usage", payload);
     }
 
     private void RecordPageCore(string tag)
@@ -292,7 +292,7 @@ public sealed class TelemetryService
 
     private void RecordRdpConnectCore() => _state.RdpConnects++;
 
-    private void Enqueue(string type, string payloadJson)
+    private void Enqueue(string type, object payload)
     {
         var item = new TelemetryEvent
         {
@@ -302,7 +302,7 @@ public sealed class TelemetryService
             Type = type,
             ClientVersion = _clientVersion(),
             OccurredAt = UtcNow(),
-            Payload = payloadJson,
+            Payload = payload,
         };
 
         try

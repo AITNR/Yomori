@@ -210,8 +210,7 @@ public static class SystemProfileCollector
                     using var sub = root.OpenSubKey(name);
                     if (sub?.GetValue("DriverDesc") is string desc &&
                         !string.IsNullOrWhiteSpace(desc) &&
-                        !desc.Contains("Basic Render", StringComparison.OrdinalIgnoreCase) &&
-                        !desc.Contains("Remote Display", StringComparison.OrdinalIgnoreCase) &&
+                        !IsVirtualAdapter(desc) &&
                         !gpus.Contains(desc))
                     {
                         gpus.Add(desc);
@@ -232,6 +231,26 @@ public static class SystemProfileCollector
         }
 
         return gpus;
+    }
+
+    /// <summary>过滤虚拟显示适配器（远程桌面、GameViewer、Virtual Display 等），只保留物理显卡。</summary>
+    private static bool IsVirtualAdapter(string description)
+    {
+        string[] markers =
+        {
+            "Basic Render", "Remote Display", "Virtual Display", "Virtual Desktop",
+            "GameViewer", "Parsec", "Sunshine", "Moonlight", "IDD", "Indirect Display",
+            "Meta Virtual", "VDD", "RDPDD", "Citrix", "VMware SVGA", "Hyper-V Video",
+        };
+        foreach (var marker in markers)
+        {
+            if (description.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static TelemetryScreenProfile CollectScreen()
