@@ -36,7 +36,7 @@ if [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; then
 fi
 
 # 统一用 python3 处理 JSON 与表单，避免 jq / 引号转义问题。
-API_URL="$API" REPO="$REPO" TOKEN="$TOKEN" TAG="$TAG" TITLE="$TITLE" \
+if ! API_URL="$API" REPO="$REPO" TOKEN="$TOKEN" TAG="$TAG" TITLE="$TITLE" \
   BODY="$BODY" PRERELEASE="$PRERELEASE" RECREATE="$RECREATE" \
   TARGET_COMMITISH="$TARGET_COMMITISH" \
   ASSETS="${ASSETS:-}" python3 <<'PY'
@@ -82,7 +82,7 @@ def api_call(method, path, form=None, retries=2):
         if form:
             for key, value in form.items():
                 args += ["--data-urlencode", f"{key}={value}"]
-    proc = curl(*args, url, timeout=300)
+        proc = curl(*args, url, timeout=300)
         if proc.returncode != 0:
             if attempt < retries:
                 time.sleep(5)
@@ -174,5 +174,8 @@ if summary:
         else:
             fh.write("- 已创建/更新 Release 并上传附件\n")
 PY
+then
+  echo "::warning::Gitee 同步脚本执行失败，详见上方日志"
+fi
 
 exit 0
