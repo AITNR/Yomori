@@ -86,6 +86,37 @@ public partial class App : Application
         // 看门狗只监视本窗口，自动开启失败只写 crash.log，不影响启动流程。
         Services.DiagnosticWatchdog.StartForCurrentRun(Helpers.WindowHelper.GetHwnd(MainWindow));
 
+        // 首次启动的使用数据告知（计划书 §7.1）：弹窗只显示一次，关闭即视为不同意。
+        if (Services.TelemetryService.ShouldRun() && !ViewModel.Config.TelemetryConsented)
+        {
+            if (!MainWindow.DispatcherQueue.TryEnqueue(
+                    Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
+                    {
+                        try
+                        {
+                            var dialog = new Views.TelemetryConsentDialog();
+                            var result = await Helpers.DialogHelper.ShowAsync(dialog);
+                            ViewModel.Config.TelemetryConsented = true;
+                            if (result == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary)
+                            {
+                                ViewModel.Config.TelemetryEnabled = true;
+                                Services.TelemetryService.Start(ViewModel.Config);
+                            }
+                            else
+                            {
+                                ViewModel.Config.TelemetryEnabled = false;
+                            }
+                        }
+                        catch (Exception error)
+                        {
+                            Services.FailureLog.Write("app.telemetry-consent", error);
+                        }
+                    }))
+            {
+                Services.FailureLog.Write("app.telemetry-consent-queue-rejected");
+            }
+        }
+
         // 通知注册一直是静默降级的，出问题时"没收到通知"和"发不出去"分不清。
         // 这里把状态直接写进运行日志（失败时附带原因与 HResult）。
         ViewModel.AppendLog(NotificationService.DescribeStatus());

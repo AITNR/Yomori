@@ -1038,6 +1038,31 @@ public sealed partial class SettingsPage : Page
 
     private void OnOpenStatsFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 
+    /// <summary>使用数据统计开关（计划书 §7.2）：关闭时停止心跳并清空待发队列，保留安装标识。</summary>
+    private void OnTelemetryEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryEnabled == toggle.IsOn)
+        {
+            return;
+        }
+
+        var on = toggle.IsOn;
+        if (!TrySaveToggle(toggle, "settings.telemetry", VM.Config.TelemetryEnabled,
+                value => VM.Config.TelemetryEnabled = value))
+        {
+            return;
+        }
+
+        if (on)
+        {
+            TelemetryService.Start(VM.Config);
+        }
+        else
+        {
+            TelemetryService.Stop();
+        }
+    }
+
     private bool _syncingHangDump;
 
     private async void OnHangDumpToggled(object sender, RoutedEventArgs e)

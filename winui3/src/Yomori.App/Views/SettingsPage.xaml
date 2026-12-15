@@ -897,6 +897,20 @@
 
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+                                        <TextBlock Text="使用数据统计" Style="{StaticResource YomoriBodyStyle}" />
+                                        <TextBlock Text="匿名上报系统版本、硬件配置与使用时长，用于改进兼容性与功能。不含任何可识别个人身份的信息。关闭后将删除尚未发送的本地记录。"
+                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="TelemetryEnabledSwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计"
+                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  IsOn="{x:Bind VM.Config.TelemetryEnabled, Mode=OneWay}"
+                                                  Toggled="OnTelemetryEnabledToggled" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="外部日志保留份数" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                         <yc:HelpTip Title="脚本外部日志归档" Body="每通道每天归档一份 INFO+ 日志，超出保留天数的旧文件会在启动时或点清理时移除。" />

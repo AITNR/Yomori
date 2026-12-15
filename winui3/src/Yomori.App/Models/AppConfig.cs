@@ -52,6 +52,8 @@ public sealed class AppConfig : ObservableObject
     private string _updateProxyUrl = string.Empty;
     private bool _rdpAccelerationEnabled;
     private string _rdpAccelerationPrefix = string.Empty;
+    private bool _telemetryEnabled = true;
+    private bool _telemetryConsented;
 
     public AppConfig()
     {
@@ -176,6 +178,22 @@ public sealed class AppConfig : ObservableObject
     {
         get => _mcpEnabled;
         set => SetProperty(ref _mcpEnabled, value);
+    }
+
+    /// <summary>使用数据统计总开关（计划书 §7.2），默认开启。</summary>
+    [JsonPropertyName("telemetry_enabled")]
+    public bool TelemetryEnabled
+    {
+        get => _telemetryEnabled;
+        set => SetProperty(ref _telemetryEnabled, value);
+    }
+
+    /// <summary>是否已通过首次启动的告知弹窗（计划书 §7.1）。</summary>
+    [JsonPropertyName("telemetry_consented")]
+    public bool TelemetryConsented
+    {
+        get => _telemetryConsented;
+        set => SetProperty(ref _telemetryConsented, value);
     }
 
     [JsonPropertyName("mcp_allow_control")]

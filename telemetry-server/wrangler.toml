@@ -1,0 +1,17 @@
+name = "yomori-telemetry"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "yomori-telemetry"
+database_id = "135156f7-8a04-4770-96f0-f4a4290e5cb8"
+
+# 自定义域名（计划书 §6.8）：绑定后国内可达；workers.dev 默认域名不可用
+[[routes]]
+pattern = "t.aitnr.top"
+custom_domain = true
+
+[triggers]
+crons = ["0 3 1 * *"]
+

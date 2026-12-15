@@ -1058,6 +1058,9 @@ public sealed partial class MainViewModel : ObservableObject
         // 自动保存从这里开始生效：此前的一切赋值都是程序自己的加载与规整，不该写盘。
         EnableAutoSave();
 
+        // 遥测只在主控端运行；代理模式/自检会话由 ShouldRun 单入口拦截。
+        Services.TelemetryService.Start(Config);
+
         // 默认勾选「通道账户密码永不过期」：错开几秒，把已添加进 Yomori 的本机本地
         // 通道账户幂等补一次标志位。账户快照此刻（UI 线程）取好，后面整段在线程池跑，
         // 不碰绑定属性；失败只写运行日志，不阻塞启动、也不动凭据管理器里的密码。
@@ -5502,6 +5505,7 @@ public sealed partial class MainViewModel : ObservableObject
                 // 空 channelId = 设置页这条不属于任何会话通道的入口
                 if (TryStartEmbeddedConnect(string.Empty, host, user, embedWidth, embedHeight, out var embedMessage))
                 {
+                    Services.TelemetryService.RecordRdpConnect();
                     AppendLog("内嵌模式下画面显示在下方「内嵌画面」卡片里，不需要打开独立远程桌面窗口。");
                     RefreshRdpReadiness();
                     return;

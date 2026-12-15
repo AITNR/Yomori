@@ -1387,6 +1387,7 @@ public sealed partial class MainWindow : Window
 
         _exiting = true;
         var correlation = diagnosticCorrelation ?? Guid.NewGuid().ToString("N")[..12];
+        Services.TelemetryService.FinalizeSession();
         StopNotificationBell(correlation);
 
         // 自动保存走 600 毫秒去抖，这个窗口期内关程序会把最近的改动一起带走 —— 先落盘。
@@ -3034,6 +3035,7 @@ public sealed partial class MainWindow : Window
         TryFlushAutoSave();
 
         _currentTag = tag;
+        Services.TelemetryService.RecordPage(tag);
         SyncWallpaperVeilAndRunBar();
         UpdateCurrentChannelButton();
 
