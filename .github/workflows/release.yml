@@ -135,6 +135,13 @@ jobs:
           echo "✅ 已发布 v$VER" >> "$GITHUB_STEP_SUMMARY"
           echo "资产：$SETUP（安装版）、$ZIP（绿色版，自包含：${{ inputs.self_contained }}）" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 保存发布说明供 Gitee 同步
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
+          retention-days: 1
+
       - name: Trigger MirrorChyanUploading
         if: ${{ !inputs.draft && !contains(needs.build.outputs.version, 'dev') }}
         env:
@@ -143,3 +150,57 @@ jobs:
         run: |
           gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release.yml -f "tag=v$VER"
           gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f "tag=v$VER"
+
+  sync-gitee:
+    name: 同步到 Gitee
+    needs: [build, release]
+    if: ${{ !inputs.draft }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 取回发布包
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: 取回发布说明
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: 推送代码与 tag 到 Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::warning::未配置 GITEE_TOKEN，跳过代码推送"
+            exit 0
+          fi
+          git remote add gitee "https://oauth2:${GITEE_TOKEN}@gitee.com/AITNR/Yomori.git"
+          git push gitee HEAD:refs/heads/main --tags || echo "::warning::推送代码或 tag 到 Gitee 失败，继续同步 Release"
+
+      - name: 创建 Gitee Release 并上传附件
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: v${{ needs.build.outputs.version }}
+          TITLE: Yomori WinUI 3 版 v${{ needs.build.outputs.version }}
+          ZIP: ${{ needs.build.outputs.zip_name }}
+          SETUP: ${{ needs.build.outputs.setup_name }}
+          BODY_FILE: release-notes/notes.md
+          TARGET_COMMITISH: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          assets=("dist/$ZIP")
+          if [ -n "$SETUP" ] && [ -f "dist/$SETUP" ]; then
+            assets=("dist/$SETUP" "dist/$ZIP")
+          fi
+          export ASSETS="${assets[*]}"
+          bash .github/scripts/sync_gitee_release.sh
