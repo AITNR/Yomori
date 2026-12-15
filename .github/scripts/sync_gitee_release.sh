@@ -155,7 +155,7 @@ for asset in assets:
         "-H", f"Authorization: token {token}",
         "-F", f"file=@{asset}",
     ]
-    proc = curl(*args, url, timeout=300)
+    proc = curl(*args, url, timeout=900)
     raw = proc.stdout
     idx = raw.rfind("\n")
     code = raw[idx + 1 :].strip() if idx >= 0 else ""
