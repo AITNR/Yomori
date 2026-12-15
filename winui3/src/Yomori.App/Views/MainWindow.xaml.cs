@@ -883,12 +883,6 @@ public sealed partial class MainWindow : Window
         // 焦点变化不等于窗口隐藏，也不等于会话锁定 —— Deactivated 绝不能拿来置暂停。
         if (args.WindowActivationState != WindowActivationState.Deactivated)
         {
-            var presenter = AppWindow.Presenter as OverlappedPresenter;
-            if (presenter?.State != OverlappedPresenterState.Maximized)
-            {
-                ClampWindowIntoView();
-            }
-
             SyncOcclusionGate();
         }
     }
