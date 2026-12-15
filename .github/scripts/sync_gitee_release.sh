@@ -66,9 +66,10 @@ def warn(msg):
     warnings.append(msg)
 
 
-def curl(*args):
+def curl(*args, timeout=120):
     return subprocess.run(
-        ["curl", "-sS", "-w", "\n%{http_code}", *args],
+        ["curl", "-sS", "--connect-timeout", "30", "--max-time", str(timeout),
+         "-w", "\n%{http_code}", *args],
         capture_output=True,
         text=True,
     )
@@ -81,7 +82,7 @@ def api_call(method, path, form=None, retries=2):
         if form:
             for key, value in form.items():
                 args += ["--data-urlencode", f"{key}={value}"]
-        proc = curl(*args, url)
+    proc = curl(*args, url, timeout=300)
         if proc.returncode != 0:
             if attempt < retries:
                 time.sleep(5)
@@ -154,7 +155,7 @@ for asset in assets:
         "-H", f"Authorization: token {token}",
         "-F", f"file=@{asset}",
     ]
-    proc = curl(*args, url)
+    proc = curl(*args, url, timeout=300)
     raw = proc.stdout
     idx = raw.rfind("\n")
     code = raw[idx + 1 :].strip() if idx >= 0 else ""
