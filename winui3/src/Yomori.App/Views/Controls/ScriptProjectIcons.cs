@@ -27,15 +27,7 @@ internal static class ScriptProjectIcons
         {
             try
             {
-                var image = new BitmapImage();
-                using var stream = new InMemoryRandomAccessStream();
-                using var writer = new DataWriter(stream);
-                writer.WriteBytes(png);
-                await writer.StoreAsync();
-                writer.DetachStream();
-                stream.Seek(0);
-                await image.SetSourceAsync(stream);
-                return image;
+                return await DecodeAsync(png);
             }
             catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ArgumentException or IOException)
             {
@@ -46,11 +38,8 @@ internal static class ScriptProjectIcons
         try
         {
             var path = Path.Combine(IconDirectory, id.ToLowerInvariant() + ".png");
-            var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(path);
-            using var stream = await file.OpenReadAsync();
-            var image = new BitmapImage();
-            await image.SetSourceAsync(stream);
-            return image;
+            var bundledPng = await File.ReadAllBytesAsync(path);
+            return await DecodeAsync(bundledPng);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
         catch (Exception error)
@@ -58,6 +47,19 @@ internal static class ScriptProjectIcons
             FailureLog.Write("script-icon.decode-bundled", error, correlation, level: FailureLog.Level.Warning);
             return null;
         }
+    }
+
+    private static async Task<BitmapImage> DecodeAsync(byte[] png)
+    {
+        var image = new BitmapImage();
+        using var stream = new InMemoryRandomAccessStream();
+        using var writer = new DataWriter(stream);
+        writer.WriteBytes(png);
+        await writer.StoreAsync();
+        writer.DetachStream();
+        stream.Seek(0);
+        await image.SetSourceAsync(stream);
+        return image;
     }
 
     internal static string? ResolveProjectId(string? projectId, string? name, string? scriptPath)
