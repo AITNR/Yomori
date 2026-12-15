@@ -75,10 +75,7 @@ public sealed class TelemetryService
         {
             _current?.RecordPageCore(tag);
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.page", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     public static void RecordRdpConnect()
@@ -87,10 +84,7 @@ public sealed class TelemetryService
         {
             _current?.RecordRdpConnectCore();
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.rdp-connect", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     /// <summary>主控端会话启动后调用。配置为关闭或未同意时不启动。</summary>
@@ -117,10 +111,7 @@ public sealed class TelemetryService
                 service.Initialize();
                 _current = service;
             }
-            catch (Exception error)
-            {
-                FailureLog.Write("telemetry.start", error, level: FailureLog.Level.Debug);
-            }
+            catch { }
         }
     }
 
@@ -144,10 +135,7 @@ public sealed class TelemetryService
             {
                 _current?.FinalizeCore();
             }
-            catch (Exception error)
-            {
-                FailureLog.Write("telemetry.finalize", error, level: FailureLog.Level.Debug);
-            }
+            catch { }
         }
     }
 
@@ -235,10 +223,7 @@ public sealed class TelemetryService
             active.LastBeatAt = now;
             SaveState();
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.beat", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     private void FinalizeCore()
@@ -343,10 +328,7 @@ public sealed class TelemetryService
 
             WriteAtomic(path, string.Join("\n", lines) + "\n");
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.enqueue", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     private async Task TryUploadAsync()
@@ -404,10 +386,7 @@ public sealed class TelemetryService
             _state.LastUploadAt = UtcNow();
             SaveState();
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.upload", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     private string LoadOrCreateInstallId()
@@ -482,10 +461,7 @@ public sealed class TelemetryService
             _uploadTimer = null;
             _http.Dispose();
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.stop-timers", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 
     /// <summary>关闭开关：停止心跳、清空待发队列，保留 install.json（计划书 §7.2）。</summary>
@@ -501,9 +477,6 @@ public sealed class TelemetryService
                 File.WriteAllText(queue, string.Empty, new UTF8Encoding(false));
             }
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("telemetry.dispose", error, level: FailureLog.Level.Debug);
-        }
+        catch { }
     }
 }
