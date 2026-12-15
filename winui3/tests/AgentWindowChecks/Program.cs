@@ -60,6 +60,16 @@ var timingProbe = new McpCallFrame { Op = "gpu_read" };
 Require(!AgentProtocol.Serialize(timingProbe).Contains("frameTiming"), "Unexpected timing by default");
 timingProbe.FrameTiming = true;
 Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(timingProbe)) is McpCallFrame { FrameTiming: true }, "Timing flag");
+Require(RdpResizePolicy.IsNoOp(true, false, false, 1920, 1080, 1920, 1080),
+    "Duplicate size notification must not retire a direct-only presentation");
+Require(!RdpResizePolicy.IsNoOp(true, false, false, 1920, 1080, 1280, 720),
+    "Genuine direct-only size change still follows resize/rebind");
+Require(RdpResizePolicy.IsNoOp(true, true, true, 1920, 1080, 1920, 1080),
+    "Ordinary renderer with a valid buffer keeps its same-size swap chain");
+Require(!RdpResizePolicy.IsNoOp(true, true, false, 1920, 1080, 1920, 1080),
+    "Ordinary renderer must recover a missing back buffer even at the same size");
+Require(RdpResizePolicy.IsNoOp(false, false, false, 1920, 1080, 1280, 720),
+    "Uninitialized renderer must not touch resources");
 var measured = new McpReplyFrame { FrameTimingUs = [1, 2, 3, 4, null] };
 Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(measured)) is McpReplyFrame { FrameTimingUs: [1, 2, 3, 4, null] }, "Timing reply");
 Require(!AgentProtocol.Serialize(new McpReplyFrame()).Contains("frameTiming"), "Unexpected reply timing");
