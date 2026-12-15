@@ -94,6 +94,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         _config = config;
         _replay = replay;
+        TelemetrySwitch.IsOn = config.TelemetryEnabled;
         ExitButton.Content = replay ? "关闭引导" : "退出 Yomori";
         CloseHintText.Visibility = replay ? Visibility.Collapsed : Visibility.Visible;
         ApplyBackdropPreference();
@@ -283,6 +284,16 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         if (PageWelcome.Visibility == Visibility.Visible)
         {
+            if (_config is not null)
+            {
+                _config.TelemetryEnabled = TelemetrySwitch.IsOn;
+                _config.TelemetryConsented = true;
+                App.ViewModel?.SaveConfig();
+                if (TelemetrySwitch.IsOn)
+                {
+                    TelemetryService.Start(_config);
+                }
+            }
             ShowStep(InitWizardPlan.RdpConfirmId);
             return;
         }

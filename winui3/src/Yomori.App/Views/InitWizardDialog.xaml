@@ -108,6 +108,19 @@
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <TextBlock Text="初始化会检查远程桌面环境，并在你确认后按需启用随包 RDP Wrapper。"
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
+                        <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+                                <TextBlock Text="使用数据统计" Style="{StaticResource YomoriBodyStyle}" />
+                                <TextBlock Text="匿名上报系统版本、硬件配置、使用时长、页面与任务使用次数，以及崩溃和失败操作分布，用于改进兼容性与功能。不采集用户名、文件路径等身份信息，可在设置中随时关闭。"
+                                           FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="TelemetrySwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计"
+                                          OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                          IsOn="True" />
+                        </Grid>
+                    </Border>
                 </StackPanel>
 
                 <!-- ===== 步骤 2：确认远程桌面变更 ===== -->
