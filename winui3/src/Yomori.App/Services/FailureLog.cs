@@ -77,6 +77,8 @@ internal static class FailureLog
         // Operation names are source-defined. Correlation IDs accept only hexadecimal identifiers.
         // Exception messages can contain passwords, command lines, HTTP bodies or other user data.
         if (!IsOperation(operation)) return;
+        // 只把 operation、级别与错误码交给遥测做分布统计，不传消息与堆栈。
+        TelemetryService.RecordFailure(operation, level, code);
         try
         {
             var details = error is null ? null : DescribeSafely(error);

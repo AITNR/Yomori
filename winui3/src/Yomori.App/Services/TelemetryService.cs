@@ -68,6 +68,33 @@ public sealed class TelemetryService
 
     public static TelemetryService? Current => _current;
 
+    private const int MaxCrashKeys = 50;
+    private const int MaxFailureKeys = 200;
+
+    /// <summary>记录一次崩溃/异常退出（计划书 崩溃与失败操作统计采集计划书 §3.1）。</summary>
+    public static void RecordCrash(string kind, string? exceptionType = null, string? module = null)
+    {
+        try
+        {
+            _current?.RecordCrashCore(kind, exceptionType, module);
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>记录一次失败操作，只保留 operation、级别与错误码，不保留消息。</summary>
+    public static void RecordFailure(string operation, FailureLog.Level level, int? code = null)
+    {
+        try
+        {
+            _current?.RecordFailureCore(operation, level, code);
+        }
+        catch
+        {
+        }
+    }
+
     /// <summary>页面访问计数（计划书 §3.4），只记本地，随退出汇总上报。</summary>
     public static void RecordPage(string tag)
     {
@@ -156,6 +183,7 @@ public sealed class TelemetryService
             _state.TotalSeconds += Math.Max(0, duration - active.AccumulatedSeconds);
             _state.TotalSessions++;
             EnqueueSessionEvent(active.StartedAt, active.LastBeatAt, duration, abnormalClose: true);
+            RecordCrashCore("abnormal_exit", null, null);
             _state.ActiveSession = null;
         }
 
@@ -239,6 +267,11 @@ public sealed class TelemetryService
         }
 
         EnqueueFeatureEvent();
+        EnqueueCrashEvent();
+        EnqueueFailureOpsEvent();
+        _state.CrashCounts = null;
+        _state.FailureCounts = null;
+        _state.FailureCodes = null;
         SaveState();
         StopTimers();
     }
@@ -277,6 +310,129 @@ public sealed class TelemetryService
             RdpConnects = _state.RdpConnects,
         };
         Enqueue("feature_usage", payload);
+    }
+
+    private void RecordCrashCore(string kind, string? exceptionType, string? module)
+    {
+        var safeType = SanitizeToken(exceptionType, 80) ?? "unknown";
+        var safeModule = SanitizeModule(module);
+        var key = $"{SanitizeToken(kind, 24) ?? "unknown"}|{safeType}|{safeModule}";
+        _state.CrashCounts ??= new Dictionary<string, int>(StringComparer.Ordinal);
+        if (_state.CrashCounts.ContainsKey(key) || _state.CrashCounts.Count < MaxCrashKeys)
+        {
+            _state.CrashCounts[key] = _state.CrashCounts.TryGetValue(key, out var count) ? count + 1 : 1;
+        }
+        else
+        {
+            var other = $"{SanitizeToken(kind, 24) ?? "unknown"}|other|other";
+            _state.CrashCounts[other] = _state.CrashCounts.TryGetValue(other, out var n) ? n + 1 : 1;
+        }
+    }
+
+    private void RecordFailureCore(string operation, FailureLog.Level level, int? code)
+    {
+        var safeOperation = SanitizeToken(operation, 80);
+        if (safeOperation is null)
+        {
+            return;
+        }
+
+        var levelText = level switch
+        {
+            FailureLog.Level.Warning => "warning",
+            FailureLog.Level.Info => "info",
+            _ => "error",
+        };
+        var key = $"{safeOperation}|{levelText}";
+        _state.FailureCounts ??= new Dictionary<string, int>(StringComparer.Ordinal);
+        if (_state.FailureCounts.ContainsKey(key) || _state.FailureCounts.Count < MaxFailureKeys)
+        {
+            _state.FailureCounts[key] = _state.FailureCounts.TryGetValue(key, out var count) ? count + 1 : 1;
+            if (code is not null)
+            {
+                _state.FailureCodes ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                _state.FailureCodes.TryAdd(key, code.Value);
+            }
+        }
+        else
+        {
+            const string other = "other|error";
+            _state.FailureCounts[other] = _state.FailureCounts.TryGetValue(other, out var n) ? n + 1 : 1;
+        }
+    }
+
+    private void EnqueueCrashEvent()
+    {
+        foreach (var pair in _state.CrashCounts ?? new Dictionary<string, int>())
+        {
+            var parts = pair.Key.Split('|');
+            if (parts.Length != 3)
+            {
+                continue;
+            }
+
+            var payload = new TelemetryCrashPayload
+            {
+                Kind = parts[0],
+                ExceptionType = parts[1],
+                Module = parts[2],
+                Count = pair.Value,
+            };
+            Enqueue("crash", payload);
+        }
+    }
+
+    private void EnqueueFailureOpsEvent()
+    {
+        var operations = new List<TelemetryFailureOperation>();
+        foreach (var pair in _state.FailureCounts ?? new Dictionary<string, int>())
+        {
+            var parts = pair.Key.Split('|');
+            if (parts.Length != 2)
+            {
+                continue;
+            }
+
+            _state.FailureCodes ??= new Dictionary<string, int>(StringComparer.Ordinal);
+            operations.Add(new TelemetryFailureOperation
+            {
+                Operation = parts[0],
+                Level = parts[1],
+                Code = _state.FailureCodes.TryGetValue(pair.Key, out var code) ? code : null,
+                Count = pair.Value,
+            });
+        }
+
+        Enqueue("failure_ops", new TelemetryFailureOpsPayload { Operations = operations });
+    }
+
+    private static string? SanitizeToken(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
+
+    private static string SanitizeModule(string? module)
+    {
+        if (string.IsNullOrWhiteSpace(module))
+        {
+            return "unknown";
+        }
+
+        try
+        {
+            var name = Path.GetFileNameWithoutExtension(module.Trim());
+            return string.IsNullOrWhiteSpace(name) ? "unknown" : SanitizeToken(name, 64) ?? "unknown";
+        }
+        catch
+        {
+            return "unknown";
+        }
     }
 
     private void RecordPageCore(string tag)

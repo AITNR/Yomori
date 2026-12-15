@@ -158,6 +158,7 @@ public static class CrashLog
     /// <summary>写一条带完整异常栈的记录。</summary>
     public static void WriteManaged(string title, Exception? exc)
     {
+        TelemetryService.RecordCrash("managed", exc?.GetType().Name, exc?.TargetSite?.Module.Name);
         try
         {
             var builder = new StringBuilder();

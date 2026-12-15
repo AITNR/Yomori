@@ -25,7 +25,7 @@ function validateEvent(event) {
   if (!event || typeof event !== "object") return "not-object";
   if (!isSafeString(event.event_id, 64)) return "event_id";
   if (!isSafeString(event.install_id, 64)) return "install_id";
-  if (!["session", "profile", "feature_usage"].includes(event.type)) return "type";
+  if (!["session", "profile", "feature_usage", "crash", "failure_ops"].includes(event.type)) return "type";
   const occurredAt = normalizeUtc(event.occurred_at);
   if (!occurredAt) return "occurred_at";
   const payload = JSON.stringify(normalizePayload(event.payload));
@@ -151,7 +151,7 @@ async function handleAdmin(request, env) {
 
   const days = 14;
   const since = `-${days} days`;
-  const [daily, totals, versions, osDist, recent, devices] = await Promise.all([
+  const [daily, totals, versions, osDist, recent, devices, crashes, failures] = await Promise.all([
     env.DB.prepare(
       "SELECT substr(occurred_at, 1, 10) d, COUNT(DISTINCT install_id) dau FROM events " +
         "WHERE type = 'session' AND occurred_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) GROUP BY d ORDER BY d"
@@ -171,6 +171,23 @@ async function handleAdmin(request, env) {
     env.DB.prepare(
       "SELECT install_id, client_ver, os_name, os_build, cpu, ram_mb, gpu, last_seen FROM installs ORDER BY last_seen DESC LIMIT 20"
     ).all(),
+    env.DB.prepare(
+      "SELECT COALESCE(json_extract(payload, '$.kind'), 'unknown') kind, " +
+        "COALESCE(json_extract(payload, '$.exception_type'), 'unknown') exception_type, " +
+        "COALESCE(json_extract(payload, '$.module'), 'unknown') module, " +
+        "SUM(COALESCE(json_extract(payload, '$.count'), 1)) n " +
+        "FROM events WHERE type = 'crash' AND occurred_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) " +
+        "GROUP BY kind, exception_type, module ORDER BY n DESC LIMIT 50"
+    ).bind(since).all(),
+    env.DB.prepare(
+      "SELECT COALESCE(json_extract(j.value, '$.operation'), 'unknown') operation, " +
+        "COALESCE(json_extract(j.value, '$.level'), 'unknown') level, " +
+        "json_extract(j.value, '$.code') code, " +
+        "SUM(COALESCE(json_extract(j.value, '$.count'), 1)) n " +
+        "FROM events e, json_each(e.payload, '$.operations') j " +
+        "WHERE e.type = 'failure_ops' AND e.occurred_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) " +
+        "GROUP BY operation, level, code ORDER BY n DESC LIMIT 50"
+    ).bind(since).all(),
   ]);
 
   const esc = (value) =>
@@ -195,6 +212,8 @@ async function handleAdmin(request, env) {
     r.gpu,
     r.last_seen,
   ]);
+  const crashRows = crashes.results.map((r) => [r.kind, r.exception_type, r.module, r.n]);
+  const failureRows = failures.results.map((r) => [r.operation, r.level, r.code, r.n]);
 
   const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -229,6 +248,10 @@ ${osRows.length ? `<div class="wrap">${table(["系统", "安装数"], osRows)}</
 ${recentRows.length ? `<div class="wrap">${table(["日期 (UTC)", "类型", "数量"], recentRows)}</div>` : `<div class="empty">暂无数据</div>`}
 <h2>最近上报的设备</h2>
 ${deviceRows.length ? `<div class="wrap">${table(["安装 ID", "版本", "系统", "Build", "CPU", "内存 MB", "GPU", "最后上报"], deviceRows)}</div>` : `<div class="empty">暂无数据</div>`}
+<h2>崩溃与异常退出（近 ${days} 天）</h2>
+${crashRows.length ? `<div class="wrap">${table(["类型", "异常类型", "模块", "次数"], crashRows)}</div>` : `<div class="empty">暂无崩溃事件</div>`}
+<h2>失败操作分布（近 ${days} 天）</h2>
+${failureRows.length ? `<div class="wrap">${table(["操作", "级别", "错误码", "次数"], failureRows)}</div>` : `<div class="empty">暂无失败操作事件</div>`}
 </html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }

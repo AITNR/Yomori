@@ -70,6 +70,27 @@ public sealed class TelemetryFeaturePayload
     [JsonPropertyName("rdp_connects")] public int RdpConnects { get; set; }
 }
 
+public sealed class TelemetryCrashPayload
+{
+    [JsonPropertyName("kind")] public string? Kind { get; set; }
+    [JsonPropertyName("exception_type")] public string? ExceptionType { get; set; }
+    [JsonPropertyName("module")] public string? Module { get; set; }
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class TelemetryFailureOperation
+{
+    [JsonPropertyName("operation")] public string? Operation { get; set; }
+    [JsonPropertyName("level")] public string? Level { get; set; }
+    [JsonPropertyName("code")] public int? Code { get; set; }
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class TelemetryFailureOpsPayload
+{
+    [JsonPropertyName("operations")] public List<TelemetryFailureOperation>? Operations { get; set; }
+}
+
 /// <summary>事件信封（计划书 §4.1）。payload 保持原始 JSON 文本，避免再序列化时丢字段。</summary>
 public sealed class TelemetryEvent
 {
@@ -97,6 +118,9 @@ public sealed class TelemetryState
     [JsonPropertyName("task_runs")] public int TaskRuns { get; set; }
     [JsonPropertyName("rdp_connects")] public int RdpConnects { get; set; }
     [JsonPropertyName("feature_baseline")] public int FeatureBaseline { get; set; }
+    [JsonPropertyName("crash_counts")] public Dictionary<string, int>? CrashCounts { get; set; }
+    [JsonPropertyName("failure_counts")] public Dictionary<string, int>? FailureCounts { get; set; }
+    [JsonPropertyName("failure_codes")] public Dictionary<string, int>? FailureCodes { get; set; }
 }
 
 public sealed class TelemetryActiveSession

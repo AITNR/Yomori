@@ -166,6 +166,7 @@ public partial class App : Application
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
         e.Handled = true;
+        Services.TelemetryService.RecordCrash("managed", e.Exception?.GetType().Name, e.Exception?.TargetSite?.Module.Name);
         try
         {
             Services.CrashLog.WriteManaged("UI 线程未处理异常（已标记 Handled，进程继续）", e.Exception);
