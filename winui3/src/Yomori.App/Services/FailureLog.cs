@@ -14,6 +14,12 @@ namespace Yomori.Services;
 internal static class FailureLog
 {
     internal enum Level { Error, Warning, Info }
+
+    /// <summary>
+    /// 遥测计数器钩子：由主程序在启动时注册。测试工程只链接本文件，
+    /// 不包含遥测服务，因此不能直接引用 <c>TelemetryService</c>。
+    /// </summary>
+    internal static Action<string, Level, int?>? FailureObserver { get; set; }
     private const int MaxFileBytes = 2 * 1024 * 1024;
     private const int MaxStackChars = 8192;
     private const int MaxPendingFailures = 128;
@@ -78,7 +84,7 @@ internal static class FailureLog
         // Exception messages can contain passwords, command lines, HTTP bodies or other user data.
         if (!IsOperation(operation)) return;
         // 只把 operation、级别与错误码交给遥测做分布统计，不传消息与堆栈。
-        TelemetryService.RecordFailure(operation, level, code);
+        try { FailureObserver?.Invoke(operation, level, code); } catch { }
         try
         {
             var details = error is null ? null : DescribeSafely(error);

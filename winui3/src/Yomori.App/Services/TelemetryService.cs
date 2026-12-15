@@ -168,6 +168,8 @@ public sealed class TelemetryService
 
     private void Initialize()
     {
+        FailureLog.FailureObserver = (operation, level, code) => RecordFailure(operation, level, code);
+        CrashLog.CrashObserver = (kind, type, module) => RecordCrash(kind, type, module);
         Directory.CreateDirectory(_dir);
         _installId = LoadOrCreateInstallId();
         _state = LoadState();
