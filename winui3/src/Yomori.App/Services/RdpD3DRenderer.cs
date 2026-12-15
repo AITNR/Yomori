@@ -1141,7 +1141,8 @@ namespace Yomori.Services
 
         private bool ResizeRemoteLocked(uint width, uint height)
         {
-            if (!Initialized || (_backBuffer is not null && _remoteWidth == width && _remoteHeight == height))
+            if (RdpResizePolicy.IsNoOp(Initialized, _swapChain is not null, _backBuffer is not null,
+                _remoteWidth, _remoteHeight, width, height))
             {
                 return true;
             }
