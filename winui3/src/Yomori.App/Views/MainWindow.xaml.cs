@@ -845,6 +845,9 @@ public sealed partial class MainWindow : Window
     }
 
     [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -1296,6 +1299,14 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            // 最小化窗口的 AppWindow.Position 是任务栏按钮处的伪坐标（约 -32000）。
+            // 此时钳制会把还原位置改到屏幕中央，还会覆盖系统自己的还原过程。
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                (presenter.State == OverlappedPresenterState.Minimized || IsIconic(NativeHandle)))
+            {
+                return;
+            }
+
             var position = AppWindow.Position;
             var size = AppWindow.Size;
 
