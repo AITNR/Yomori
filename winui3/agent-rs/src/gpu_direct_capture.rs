@@ -13,7 +13,8 @@ use crate::desktop::now_ms;
 use crate::log::AgentLog;
 use crate::wgc_capture::{
     presentation_adapter_luid, query_primary_monitor_info, FramePoolResults, WgcCaptureStatus,
-    MonitorProbeFailure, WgcCapturer, WgcNativeCode, WgcReporter,
+    MonitorProbeFailure, WgcCapturer, WgcLifecycleReporter, WgcNativeCode, WgcReporter,
+    WinRtApartment,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -818,6 +819,12 @@ fn record_wgc_diagnostic(log: &AgentLog, context: &str, seq: u64, luid: u64, req
     log.diagnostic(&line.replace(['\r', '\n'], " "));
 }
 
+fn close_wgc(capture: &mut Option<WgcCapturer>, reason: &'static str) {
+    if let Some(capture) = capture.take() {
+        capture.shutdown(reason);
+    }
+}
+
 struct ActiveGpuPublisher {
     ctrl_name: String,
     start_request: String,
@@ -1039,23 +1046,32 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
 
         ctrl.set_online(true, 0);
         let mut diagnostics = WgcDiagnostics::new(&log_bg, &ctrl, &ctrl_name_bg, &adapter_luid_bg, request_bg);
-        let native_report: WgcReporter = {
+        let lifecycle: WgcLifecycleReporter = {
             let context = diagnostics.context.clone();
             let request = diagnostics.request_id.clone();
             let log = Arc::clone(&log_bg);
             let ctrl = Arc::clone(&ctrl);
             let luid = Arc::clone(&adapter_luid_bg);
+            Arc::new(move |message| {
+                record_wgc_diagnostic(&log, &context, ctrl.published_seq(), luid.load(Ordering::Relaxed),
+                    request.as_deref(), message);
+            })
+        };
+        let native_report: WgcReporter = {
+            let lifecycle = Arc::clone(&lifecycle);
             Arc::new(move |stage, code| {
                 let value = match code {
                     WgcNativeCode::HResult(hr) => format!("hresult=0x{:08X}", hr as u32),
                     WgcNativeCode::Win32(code) => format!("win32={code}"),
                 };
-                record_wgc_diagnostic(&log, &context, ctrl.published_seq(), luid.load(Ordering::Relaxed),
-                    request.as_deref(), &format!("stage={stage} {value}"));
+                lifecycle(&format!("stage={stage} {value}"));
             })
         };
         let target_size = ctrl.dimensions();
+        // Keep the apartment alive between captures and drop it after WGC on thread exit.
+        let mut apartment = None;
         let mut wgc: Option<WgcCapturer> = None;
+        let mut wgc_first_frame_pending = false;
         let mut wgc_attempts: u32 = 0;
         let mut wgc_retry_after = Instant::now();
         let mut desktop_gate = DesktopReadyGate::new();
@@ -1094,7 +1110,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             fatal_bg.store(false, Ordering::Relaxed);
                             ctrl.set_online(true, recovery);
-                            wgc = None;
+                            close_wgc(&mut wgc, "recovery_rebind");
                             wgc_attempts = 0;
                             wgc_retry_after = Instant::now();
                             desktop_gate.reset();
@@ -1113,11 +1129,11 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                 diagnostics.failed("rebind_adapter", &format!(
                                     "previous_luid=0x{previous_luid:016X} requested_luid=0x{luid:016X}"
                                 ), "next=rebuild_wgc", false);
-                                wgc = None;
-                                wgc_attempts = 0;
-                                wgc_retry_after = Instant::now();
                                 gpu_shared_bg.store(false, Ordering::Relaxed);
                                 ctrl.set_producer_flags(0);
+                                close_wgc(&mut wgc, "adapter_changed");
+                                wgc_attempts = 0;
+                                wgc_retry_after = Instant::now();
                             }
                         }
                         if let Some(capturer) = wgc.as_mut() {
@@ -1141,7 +1157,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                             ctrl.set_online(true, recovery);
                                             if let Ok(mut e) = err_bg.lock() { *e = WRITE_TIMEOUT.to_string(); }
                                             if let Ok(mut ds) = desktop_state_bg.lock() { *ds = "rebuilding_after_error".to_string(); }
-                                            wgc = None;
+                                            close_wgc(&mut wgc, "shared_write_timeout");
                                         }
                                         Ok(WgcCaptureStatus::DeviceLost(hr)) => {
                                             let error = format!("D3D11 GetData: 0x{hr:08X}");
@@ -1150,7 +1166,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                             gpu_shared_bg.store(false, Ordering::Relaxed);
                                             fatal_bg.store(true, Ordering::Relaxed);
                                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
-                                            wgc = None;
+                                            close_wgc(&mut wgc, "device_lost");
                                         }
                                         Err(err) => {
                                             diagnostics.failed("reblit_cached_frame", &err, "next=capture", false);
@@ -1183,13 +1199,13 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     GpuCmd::ResetWgc => {
                         // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
                         diagnostics.failed("reset_wgc", "gpu_direct_reset_wgc", "next=rebuild_wgc", false);
-                        wgc = None;
                         gpu_shared_bg.store(false, Ordering::Relaxed);
                         fatal_bg.store(false, Ordering::Relaxed);
+                        ctrl.set_producer_flags(recovery);
+                        close_wgc(&mut wgc, "reset_requested");
                         wgc_attempts = 0;
                         wgc_retry_after = Instant::now();
                         desktop_gate.reset();
-                        ctrl.set_producer_flags(recovery);
                         if let Ok(mut ds) = desktop_state_bg.lock() {
                             *ds = "resetting_wgc".to_string();
                         }
@@ -1214,12 +1230,12 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     let cur_mon = diagnostics.primary_monitor();
                     if let Some((state, reason)) = desktop_invalidation(&desktop, lock_process, capturer.bound_monitor(), cur_mon) {
                         diagnostics.failed(state, &reason, "next=rebuild_wgc", false);
-                        wgc = None;
                         gpu_shared_bg.store(false, Ordering::Relaxed);
+                        ctrl.set_producer_flags(recovery);
+                        close_wgc(&mut wgc, state);
                         wgc_attempts = 0;
                         desktop_gate.reset();
                         desktop_switches_bg.fetch_add(1, Ordering::Relaxed);
-                        ctrl.set_producer_flags(recovery);
                         if let Ok(mut ds) = desktop_state_bg.lock() {
                             *ds = state.to_string();
                         }
@@ -1256,12 +1272,20 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, Duration::from_millis(100));
                     continue;
                 }
-                match WgcCapturer::new(Arc::clone(&wake_bg), presentation_adapter_luid(&current_tex_name), Arc::clone(&native_report)) {
+                diagnostics.record(&format!("stage=wgc_create_begin attempt={} recovering={}",
+                    wgc_attempts + 1, recovery != 0));
+                let create_started = Instant::now();
+                let capture = WinRtApartment::ensure_initialized(&mut apartment, &native_report, &lifecycle)
+                    .and_then(|()| WgcCapturer::new(Arc::clone(&wake_bg),
+                        presentation_adapter_luid(&current_tex_name), Arc::clone(&native_report), Arc::clone(&lifecycle)));
+                match capture {
                     Ok(mut inst) => {
                         if let Ok(mut an) = adapter_name_bg.lock() {
                             *an = inst.adapter_name().to_string();
                         }
                         adapter_luid_bg.store(inst.adapter_luid() as u64, Ordering::Relaxed);
+                        diagnostics.record(&format!("stage=wgc_create_end elapsed_ms={}", create_started.elapsed().as_millis()));
+                        wgc_first_frame_pending = true;
                         match inst.attach_shared_texture(&current_tex_name) {
                             Ok(_) => {
                                 gpu_shared_bg.store(true, Ordering::Relaxed);
@@ -1379,6 +1403,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             frames_bg.fetch_add(1, Ordering::Relaxed);
                             last_hb = Instant::now();
                             diagnostics.frame_published();
+                            if wgc_first_frame_pending {
+                                wgc_first_frame_pending = false;
+                                diagnostics.record("stage=wgc_first_frame_published");
+                            }
                             let elapsed = loop_start.elapsed();
                             if elapsed < frame_interval {
                                 let _ = wait_or_wake(&wake_bg, &mut seen_wake_gen, frame_interval - elapsed);
@@ -1400,7 +1428,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             ctrl.set_online(true, recovery);
                             if let Ok(mut e) = err_bg.lock() { *e = WRITE_TIMEOUT.to_string(); }
                             if let Ok(mut ds) = desktop_state_bg.lock() { *ds = "rebuilding_after_error".to_string(); }
-                            wgc = None;
+                            close_wgc(&mut wgc, "shared_write_timeout");
                         }
                         Ok(WgcCaptureStatus::DeviceLost(hr)) => {
                             let error = format!("D3D11 GetData: 0x{hr:08X}");
@@ -1410,7 +1438,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             fatal_bg.store(true, Ordering::Relaxed);
                             recovery = 0;
                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
-                            wgc = None;
+                            close_wgc(&mut wgc, "device_lost");
                         }
                         Err(err) => {
                             diagnostics.failed("capture_frame", &err, "next=rebuild_wgc", false);
@@ -1421,11 +1449,11 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             if let Ok(mut ds) = desktop_state_bg.lock() {
                                 *ds = "rebuilding_after_error".to_string();
                             }
-                            wgc = None;
+                            ctrl.set_producer_flags(recovery);
+                            close_wgc(&mut wgc, "capture_error");
                             wgc_attempts = 0;
                             desktop_gate.reset();
                             wgc_retry_after = Instant::now() + Duration::from_secs(1);
-                            ctrl.set_producer_flags(recovery);
                             continue;
                         }
                     }
@@ -1442,7 +1470,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
         for request in export.into_iter().chain(requests.try_iter()) {
             request.log.trace("agent_gpu_export_source_failed", &request.request_id, 0, 4, 0);
         }
-        drop(wgc);
+        gpu_shared_bg.store(false, Ordering::Relaxed);
+        ctrl.set_producer_flags(0);
+        close_wgc(&mut wgc, "publisher_exit");
+        drop(apartment);
         diagnostics.flush_monitor_repeats();
         diagnostics.flush_desktop_repeats();
         diagnostics.flush_frame_pool_repeats();

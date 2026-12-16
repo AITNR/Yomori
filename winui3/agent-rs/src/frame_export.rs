@@ -198,7 +198,7 @@ impl WindowSource {
         let apartment = Apartment;
         let wake = Arc::new((Mutex::new(0),Condvar::new()));
         let size = SizeInt32 { width, height };
-        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), hwnd, Some(size), false, report)?;
+        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), hwnd, Some(size), false, report, None)?;
         if capture.adapter_luid() != luid { return Err("窗口显卡发生变化".into()); }
         Ok(Self { capture, wake, size, _apartment: apartment })
     }
