@@ -16,6 +16,8 @@ namespace Yomori.Services;
 public sealed partial class TelemetryService
 {
     private static readonly DateOnly StartupDay = DateOnly.FromDateTime(DateTime.Now);
+    // Keep the client connected for the origin's full fifteen-minute streaming window.
+    private static readonly TimeSpan AttachmentTimeout = TimeSpan.FromMinutes(16);
     private readonly CancellationTokenSource _dailyStop = new();
     private readonly CancellationTokenSource _attachmentStop = new();
     private FileStream? _owner;
@@ -232,7 +234,7 @@ public sealed partial class TelemetryService
                 request.Headers.Add("X-Report-Part", part.Number.ToString(CultureInfo.InvariantCulture));
                 request.Headers.Add("X-Content-SHA256", part.Sha256);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-                timeout.CancelAfter(TimeSpan.FromMinutes(5));
+                timeout.CancelAfter(AttachmentTimeout);
                 using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
