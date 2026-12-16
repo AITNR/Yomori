@@ -108,6 +108,25 @@
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <TextBlock Text="初始化会检查远程桌面环境，并在你确认后按需启用随包 RDP Wrapper。"
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    <StackPanel Spacing="4">
+                        <Expander x:Name="PrivacyPolicyExpander" Header="隐私政策"
+                                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="8">
+                                <StackPanel x:Name="PrivacyPolicyContent" Spacing="8" />
+                                <StackPanel x:Name="PrivacyPolicyFallback" Visibility="Collapsed">
+                                    <TextBlock x:Name="PrivacyPolicyErrorText" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    <HyperlinkButton Content="在线查看隐私政策"
+                                                     NavigateUri="https://github.com/AITNR/Yomori/blob/main/PRIVACY.md" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Expander>
+                        <CheckBox x:Name="PrivacyConsentCheckBox"
+                                  AutomationProperties.Name="我同意按隐私政策处理上报数据"
+                                  Checked="OnPrivacyConsentChanged" Unchecked="OnPrivacyConsentChanged">
+                            <TextBlock Text="我同意按隐私政策处理上报数据" TextWrapping="Wrap" />
+                        </CheckBox>
+                    </StackPanel>
                     <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                         <Grid Style="{StaticResource YomoriSettingRowStyle}">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
