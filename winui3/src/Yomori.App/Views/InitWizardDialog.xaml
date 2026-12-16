@@ -113,7 +113,7 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                 <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
-                                <TextBlock Text="开启后，每天首次启动时发送系统版本、硬件配置、使用情况和故障统计，以及已添加脚本前一天匹配到的原始日志。维护者可用安装标识关联两类数据。原始日志可能包含账号、路径或凭据，服务器保存 7 天。"
+                                <TextBlock Text="每天首次启动时上报使用统计和前一天的脚本原始日志。日志可能含账号、路径或凭据，在服务器保存 7 天。"
                                            FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <TextBlock x:Name="TelemetrySaveErrorText" Visibility="Collapsed" FontSize="12"
                                            TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
