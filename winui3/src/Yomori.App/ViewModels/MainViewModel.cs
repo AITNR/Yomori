@@ -162,7 +162,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     private int _runTaskErrorCount;
 
-    public MainViewModel()
+    public MainViewModel(bool initializationCompleted)
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         _uiDispatch = new UiDispatch(() => _dispatcher.HasThreadAccess, action => _dispatcher.TryEnqueue(() => action()));
@@ -225,7 +225,7 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Suspended += SuspendAllMstscaxHosts;
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
-        Config = _configManager.Load();
+        Config = _configManager.LoadForStartup(initializationCompleted);
         TaskLogModel.SetEnabled(Config.UseTaskLogModel, Config.UseTaskLogModelForErrors);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）

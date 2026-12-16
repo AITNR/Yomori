@@ -39,7 +39,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Installer MCP consent is create-only", TestInstallMcp),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
-    ("Telemetry migration only preserves consent to both statistics and raw logs", TestTelemetryUploadChoice),
+    ("Telemetry defaults on for initialized upgrades without a prior choice", TestTelemetryUploadChoice),
     ("Config recovery preserves failed writes and original invalid data", TestConfigWriteRecovery),
     ("RDP transaction catalog reports damaged records and preserves a locked manifest", TestRdpLedgerRecovery),
     ("External log cleanup reports partial results and retries orphaned analysis", TestExternalLogCleanupFailures),
@@ -1576,15 +1576,31 @@ static Task TestTelemetryUploadChoice()
     using var fixture = new RunnerFixture();
     var path = Path.Combine(fixture.Path, "config.json");
     var manager = new ConfigManager(path);
-    Assert(manager.Load().TelemetryUploadChoice is null, "fresh config still awaits welcome-page confirmation");
-    var reopened = manager.Load();
+    Assert(manager.LoadForStartup(initializationCompleted: false).TelemetryUploadChoice is null,
+        "fresh config still awaits welcome-page confirmation");
+    var reopened = manager.LoadForStartup(initializationCompleted: false);
     Assert(reopened.TelemetryUploadChoice is null && !reopened.TelemetryUploadEnabled, "unconfirmed choice survives restart without authorizing upload");
 
-    var legacyCases = new (string Json, bool Enabled)[]
+    const string configWithoutUploadChoice = """{"tasks":[]}""";
+    File.WriteAllText(path, configWithoutUploadChoice);
+    Assert(manager.LoadForStartup(initializationCompleted: false).TelemetryUploadChoice is null,
+        "a config without upload fields and without completed onboarding still awaits confirmation");
+    Assert(!manager.LoadExisting().TelemetryUploadEnabled, "read-only callers do not apply the startup default");
+    var upgraded = manager.LoadForStartup(initializationCompleted: true);
+    Assert(upgraded.TelemetryUploadChoice == true && upgraded.TelemetryUploadEnabled,
+        "an initialized upgrade without upload fields defaults on");
+    Assert(File.ReadAllText(path) == configWithoutUploadChoice, "loading the startup default leaves the config file untouched");
+    upgraded.TelemetryUploadChoice = false;
+    manager.Save(upgraded);
+    Assert(manager.LoadForStartup(initializationCompleted: true).TelemetryUploadChoice == false,
+        "turning the upgrade default off remains effective on restart");
+
+    var savedChoices = new (string Json, bool? Choice)[]
     {
         ("""{"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", true),
         ("""{"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":false}""", false),
         ("""{"telemetry_enabled":true,"telemetry_script_logs":true}""", false),
+        ("""{"TELEMETRY_CONSENTED":null}""", false),
         ("""{"telemetry_enabled":true,"telemetry_script_logs":false,"telemetry_consented":true}""", false),
         ("""{"telemetry_enabled":false,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
         ("""{"telemetry_enabled":false,"telemetry_script_logs":false,"telemetry_consented":true}""", false),
@@ -1592,16 +1608,23 @@ static Task TestTelemetryUploadChoice()
         ("""{"telemetry_enabled":true,"telemetry_script_logs":"true","telemetry_consented":true}""", false),
         ("""{"telemetry_upload_enabled":true,"telemetry_enabled":false}""", true),
         ("""{"TELEMETRY_UPLOAD_ENABLED":false,"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
+        ("""{"telemetry_upload_enabled":null,"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", null),
         ("""{"telemetry_upload_enabled":"yes","telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
     };
-    foreach (var (json, enabled) in legacyCases)
+    foreach (var (json, choice) in savedChoices)
     {
         File.WriteAllText(path, json);
-        var config = manager.Load();
-        Assert(config.TelemetryUploadChoice == enabled && config.TelemetryUploadEnabled == enabled, $"read {json}");
+        var config = manager.LoadForStartup(initializationCompleted: true);
+        Assert(config.TelemetryUploadChoice == choice && config.TelemetryUploadEnabled == (choice == true), $"read {json}");
         manager.Save(config);
-        Assert(manager.Load().TelemetryUploadChoice == enabled, $"reload normalized choice for {json}");
+        Assert(manager.LoadForStartup(initializationCompleted: true).TelemetryUploadChoice == choice, $"reload normalized choice for {json}");
     }
+
+    File.WriteAllText(path, "{ broken");
+    var recovered = manager.LoadForStartup(initializationCompleted: true);
+    Assert(recovered.TelemetryUploadChoice is null && !recovered.TelemetryUploadEnabled,
+        "a config recovered after corruption does not receive the upgrade default");
+    Assert(File.Exists(Path.ChangeExtension(path, ".broken.json")), "recovery backs up the invalid config");
 
     return Task.CompletedTask;
 }

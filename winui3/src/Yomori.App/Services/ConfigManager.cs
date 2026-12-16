@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -36,9 +37,13 @@ public sealed class ConfigManager
 
     public AppConfig Load() => LoadCore(Guid.NewGuid().ToString("N"), recover: true);
 
+    internal AppConfig LoadForStartup(bool initializationCompleted) =>
+        LoadCore(Guid.NewGuid().ToString("N"), recover: true,
+            defaultTelemetryUploadChoice: initializationCompleted ? true : null);
+
     internal AppConfig LoadExisting(string? correlation = null) => LoadCore(correlation ?? Guid.NewGuid().ToString("N"), recover: false);
 
-    private AppConfig LoadCore(string correlation, bool recover)
+    private AppConfig LoadCore(string correlation, bool recover, bool? defaultTelemetryUploadChoice = false)
     {
         byte[] snapshot;
         try { snapshot = File.ReadAllBytes(ConfigPath); }
@@ -46,7 +51,10 @@ public sealed class ConfigManager
         {
             var created = CreateDefaultConfig();
             try { SaveCore(created, correlation, overwrite: false); }
-            catch (IOException collision) when (IsFileCollision(collision)) { return LoadCore(correlation, recover: false); }
+            catch (IOException collision) when (IsFileCollision(collision))
+            {
+                return LoadCore(correlation, recover: false, defaultTelemetryUploadChoice: defaultTelemetryUploadChoice);
+            }
             FailureLog.Write("config.created-default", correlation: correlation, level: FailureLog.Level.Info);
             return created;
         }
@@ -61,7 +69,7 @@ public sealed class ConfigManager
         {
             using var reader = new StreamReader(new MemoryStream(snapshot, writable: false), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             var json = reader.ReadToEnd();
-            var normalized = NormalizeLegacyKeys(json, correlation);
+            var normalized = NormalizeLegacyKeys(json, correlation, defaultTelemetryUploadChoice);
             config = JsonSerializer.Deserialize<AppConfig>(normalized, DeserializeOptions)
                 ?? throw new InvalidDataException("config.json 顶层结构不是对象");
         }
@@ -231,7 +239,7 @@ public sealed class ConfigManager
     }
 
     /// <summary>把历史配置键迁移到当前键名，保证旧配置文件可直接沿用。</summary>
-    private static string NormalizeLegacyKeys(string json, string correlation)
+    private static string NormalizeLegacyKeys(string json, string correlation, bool? defaultTelemetryUploadChoice)
     {
         try
         {
@@ -246,12 +254,22 @@ public sealed class ConfigManager
             }
 
             const string uploadKey = "telemetry_upload_enabled";
-            var upload = obj.LastOrDefault(property => property.Key.Equals(uploadKey, StringComparison.OrdinalIgnoreCase));
+            var upload = FindProperty(uploadKey);
             if (upload.Key is null)
             {
-                // 旧版只同意统计时，不能把同意扩大到脚本原始日志。
-                obj[uploadKey] = ReadLegacyFlag("telemetry_enabled") && ReadLegacyFlag("telemetry_script_logs")
-                    && ReadLegacyFlag("telemetry_consented");
+                var legacyStats = FindProperty("telemetry_enabled");
+                var legacyLogs = FindProperty("telemetry_script_logs");
+                var legacyConsent = FindProperty("telemetry_consented");
+                if (legacyStats.Key is not null || legacyLogs.Key is not null || legacyConsent.Key is not null)
+                {
+                    // 有旧选择时，沿用统计、脚本原始日志及同意状态的联合判定。
+                    obj[uploadKey] = ReadLegacyFlag(legacyStats.Value) && ReadLegacyFlag(legacyLogs.Value)
+                        && ReadLegacyFlag(legacyConsent.Value);
+                }
+                else if (defaultTelemetryUploadChoice is { } defaultChoice)
+                {
+                    obj[uploadKey] = defaultChoice;
+                }
             }
             else if (upload.Value is { } choice &&
                      (choice is not JsonValue value || !value.TryGetValue<bool>(out _)))
@@ -282,9 +300,11 @@ public sealed class ConfigManager
 
             return root.ToJsonString();
 
-            bool ReadLegacyFlag(string key) =>
-                obj.LastOrDefault(property => property.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value is JsonValue flag
-                && flag.TryGetValue<bool>(out var enabled) && enabled;
+            KeyValuePair<string, JsonNode?> FindProperty(string key) =>
+                obj.LastOrDefault(property => property.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+            static bool ReadLegacyFlag(JsonNode? node) =>
+                node is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
         }
         catch (Exception error) when (error is InvalidOperationException or ArgumentException)
         {

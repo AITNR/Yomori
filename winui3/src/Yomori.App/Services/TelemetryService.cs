@@ -113,7 +113,7 @@ public sealed partial class TelemetryService
         catch { }
     }
 
-    /// <summary>主控端会话启动后调用。配置为关闭或未同意时不启动。</summary>
+    /// <summary>主控端会话启动后调用。有效配置开启时启动上报服务。</summary>
     public static void Start(AppConfig config, string? endpoint = null, bool uploadOnStartup = true)
     {
         if (!ShouldRun()) return;

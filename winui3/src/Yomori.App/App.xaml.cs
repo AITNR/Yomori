@@ -35,10 +35,10 @@ public partial class App : Application
     /// </summary>
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        ViewModel = new ViewModels.MainViewModel();
         // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。
         var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
         var needsInitialization = wizardState.IsPending();
+        ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization);
         MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
         MainWindow.Activate();

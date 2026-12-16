@@ -180,7 +180,7 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _mcpEnabled, value);
     }
 
-    /// <summary>空值表示尚未在欢迎页确认。向导预选开启，服务只接受已保存的 true。</summary>
+    /// <summary>空值表示尚未确认。启动迁移和已保存的选择决定生效状态。</summary>
     [JsonPropertyName("telemetry_upload_enabled")]
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public bool? TelemetryUploadChoice
