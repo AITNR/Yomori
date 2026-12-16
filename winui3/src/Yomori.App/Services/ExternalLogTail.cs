@@ -374,7 +374,7 @@ public sealed class ExternalLogTail : IDisposable
     }
 
     /// <summary>把 <c>a.log;b.log</c> 拆成模式列表；空项丢弃，全空时回落默认 <c>*.log</c>。</summary>
-    private static List<string> ParsePatterns(string? pattern)
+    internal static List<string> ParsePatterns(string? pattern)
     {
         var result = new List<string>();
         foreach (var part in (pattern ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))

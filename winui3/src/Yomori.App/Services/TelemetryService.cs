@@ -18,7 +18,7 @@ namespace Yomori.Services;
 /// <para>只在主控端运行。代理模式、自检会话完全不上报也不写文件。
 /// 所有入口包 try/catch，遥测自身失败不得影响主程序。</para>
 /// </summary>
-public sealed class TelemetryService
+public sealed partial class TelemetryService
 {
     /// <summary>上报端点。部署 Worker 后替换为真实自定义子域。</summary>
     public const string DefaultEndpoint = "https://t.aitnr.top/v1/events";
@@ -29,7 +29,6 @@ public sealed class TelemetryService
     public const int SchemaVersion = 1;
     public const int MaxQueueLines = 2000;
     public const long MaxQueueBytes = 5 * 1024 * 1024;
-    private static readonly TimeSpan UploadInterval = TimeSpan.FromHours(24);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromMinutes(5);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -46,7 +45,6 @@ public sealed class TelemetryService
     private readonly HttpClient _http;
     private readonly Func<string> _clientVersion;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _heartbeatTimer;
-    private Timer? _uploadTimer;
     private TelemetryState _state = new();
     private string _installId = string.Empty;
     private bool _started;
@@ -56,7 +54,7 @@ public sealed class TelemetryService
         _dir = dir;
         _endpoint = endpoint;
         _clientVersion = clientVersion;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     /// <summary>单入口判断：代理模式/自检会话不得启动遥测（计划书 §2.2）。</summary>
@@ -115,10 +113,12 @@ public sealed class TelemetryService
     }
 
     /// <summary>主控端会话启动后调用。配置为关闭或未同意时不启动。</summary>
-    public static void Start(AppConfig config, string? endpoint = null)
+    public static void Start(AppConfig config, string? endpoint = null, bool uploadOnStartup = true)
     {
-        if (!ShouldRun() || !config.TelemetryEnabled || !config.TelemetryConsented)
+        if (!ShouldRun()) return;
+        if (!config.TelemetryEnabled || !config.TelemetryConsented)
         {
+            if (uploadOnStartup) _ = Task.Run(ClearAttachmentFiles);
             return;
         }
 
@@ -135,8 +135,17 @@ public sealed class TelemetryService
                     TelemetryDir,
                     string.IsNullOrWhiteSpace(endpoint) ? DefaultEndpoint : endpoint,
                     () => UpdateService.CurrentVersion);
-                service.Initialize();
-                _current = service;
+                try
+                {
+                    service.Initialize();
+                    _current = service;
+                    if (uploadOnStartup) service.StartDailyUpload(config);
+                }
+                catch
+                {
+                    service.StopTimers();
+                    _current = null;
+                }
             }
             catch { }
         }
@@ -149,7 +158,8 @@ public sealed class TelemetryService
         {
             var service = _current;
             _current = null;
-            service?.Dispose();
+            if (service is not null) service.Dispose();
+            else ClearAttachmentFiles();
         }
     }
 
@@ -171,6 +181,8 @@ public sealed class TelemetryService
         FailureLog.FailureObserver = (operation, level, code) => RecordFailure(operation, level, code);
         CrashLog.CrashObserver = (kind, type, module) => RecordCrash(kind, type, module);
         Directory.CreateDirectory(_dir);
+        _owner = new FileStream(Path.Combine(_dir, "owner.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
         _installId = LoadOrCreateInstallId();
         _state = LoadState();
         if (string.IsNullOrEmpty(_state.InstallId))
@@ -211,8 +223,6 @@ public sealed class TelemetryService
         EnqueueProfileEvent();
         SaveState();
         StartHeartbeat();
-        StartUploadTimer();
-        _ = TryUploadAsync();
     }
 
     private void StartHeartbeat()
@@ -228,11 +238,6 @@ public sealed class TelemetryService
         _heartbeatTimer.IsRepeating = true;
         _heartbeatTimer.Tick += (_, _) => Beat();
         _heartbeatTimer.Start();
-    }
-
-    private void StartUploadTimer()
-    {
-        _uploadTimer = new Timer(_ => _ = TryUploadAsync(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(60));
     }
 
     /// <summary>5 分钟心跳：刷新 last_beat_at 并累加本地时长。</summary>
@@ -489,63 +494,8 @@ public sealed class TelemetryService
         catch { }
     }
 
-    private async Task TryUploadAsync()
-    {
-        try
-        {
-            var last = ParseUtc(_state.LastUploadAt);
-            if (_state.LastUploadAt is not null && DateTimeOffset.UtcNow - last < UploadInterval)
-            {
-                return;
-            }
-
-            var path = QueuePath;
-            if (!File.Exists(path))
-            {
-                return;
-            }
-
-            var lines = await File.ReadAllLinesAsync(path).ConfigureAwait(false);
-            if (lines.Length == 0)
-            {
-                return;
-            }
-
-            var batch = new List<string>();
-            var size = 0;
-            foreach (var line in lines)
-            {
-                if (batch.Count >= 50 || size + line.Length > 64 * 1024)
-                {
-                    break;
-                }
-
-                batch.Add(line);
-                size += line.Length;
-            }
-
-            using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
-            {
-                Content = new StringContent(
-                    "[" + string.Join(",", batch) + "]",
-                    Encoding.UTF8,
-                    "application/json"),
-            };
-            request.Headers.Add(AppKeyHeader, "ef40610c9296883d4552b815efcba6e4e9d64dabd67745c0");
-            using var response = await _http.SendAsync(request).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                return;
-            }
-
-            // 发送成功后移除已确认的批次
-            var remaining = lines[batch.Count..];
-            WriteAtomic(path, remaining.Length == 0 ? string.Empty : string.Join("\n", remaining) + "\n");
-            _state.LastUploadAt = UtcNow();
-            SaveState();
-        }
-        catch { }
-    }
+    private static void ApplyAppKey(HttpRequestMessage request) =>
+        request.Headers.Add(AppKeyHeader, "ef40610c9296883d4552b815efcba6e4e9d64dabd67745c0");
 
     private string LoadOrCreateInstallId()
     {
@@ -615,8 +565,10 @@ public sealed class TelemetryService
         {
             _heartbeatTimer?.Stop();
             _heartbeatTimer = null;
-            _uploadTimer?.Dispose();
-            _uploadTimer = null;
+            _dailyStop.Cancel();
+            if (_dailyTask is { IsCompleted: false })
+                _ = _dailyTask.ContinueWith(_ => _owner?.Dispose(), TaskScheduler.Default);
+            else _owner?.Dispose();
             _http.Dispose();
         }
         catch { }
@@ -627,6 +579,7 @@ public sealed class TelemetryService
     {
         try
         {
+            DisableAttachments();
             StopTimers();
 
             var queue = QueuePath;

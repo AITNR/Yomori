@@ -1,4 +1,6 @@
 // Yomori 使用数据统计 Worker（计划书 §6.3 / §6.4 / §6.5）
+import { adminReport, adminReports, pruneReports, uploadReport } from './script-log-reports.js';
+
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS = 50;
 const MAX_PAYLOAD_BYTES = 8 * 1024;
@@ -25,6 +27,7 @@ function validateEvent(event) {
   if (!event || typeof event !== "object") return "not-object";
   if (!isSafeString(event.event_id, 64)) return "event_id";
   if (!isSafeString(event.install_id, 64)) return "install_id";
+  if (event.batch_id != null && (typeof event.batch_id !== 'string' || !/^[a-f0-9]{32}$/.test(event.batch_id))) return "batch_id";
   if (!["session", "profile", "feature_usage", "crash", "failure_ops"].includes(event.type)) return "type";
   const occurredAt = normalizeUtc(event.occurred_at);
   if (!occurredAt) return "occurred_at";
@@ -80,7 +83,7 @@ async function handleEvents(request, env) {
 
     const occurredAt = normalizeUtc(event.occurred_at);
     const normalized = normalizePayload(event.payload);
-    const payload = JSON.stringify(normalized);
+    const payload = JSON.stringify(event.batch_id ? { ...normalized, batch_id: event.batch_id } : normalized);
     statements.push(
       env.DB.prepare(
         "INSERT OR IGNORE INTO events (event_id, install_id, type, schema_ver, client_ver, occurred_at, payload, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
@@ -143,11 +146,13 @@ function unauthorized() {
   });
 }
 
-async function handleAdmin(request, env) {
+function isAdmin(request, env) {
   const expected = "Basic " + btoa(`${env.ADMIN_USER}:${env.ADMIN_PASS}`);
-  if (!env.ADMIN_USER || !env.ADMIN_PASS || request.headers.get("authorization") !== expected) {
-    return unauthorized();
-  }
+  return Boolean(env.ADMIN_USER && env.ADMIN_PASS && request.headers.get("authorization") === expected);
+}
+
+async function handleAdmin(request, env) {
+  if (!isAdmin(request, env)) return unauthorized();
 
   const days = 14;
   const since = `-${days} days`;
@@ -214,6 +219,7 @@ async function handleAdmin(request, env) {
   ]);
   const crashRows = crashes.results.map((r) => [r.kind, r.exception_type, r.module, r.n]);
   const failureRows = failures.results.map((r) => [r.operation, r.level, r.code, r.n]);
+  const reports = env.LOG_ORIGIN_TOKEN ? await adminReports(env) : [];
 
   const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -252,6 +258,8 @@ ${deviceRows.length ? `<div class="wrap">${table(["安装 ID", "版本", "系统
 ${crashRows.length ? `<div class="wrap">${table(["类型", "异常类型", "模块", "次数"], crashRows)}</div>` : `<div class="empty">暂无崩溃事件</div>`}
 <h2>失败操作分布（近 ${days} 天）</h2>
 ${failureRows.length ? `<div class="wrap">${table(["操作", "级别", "错误码", "次数"], failureRows)}</div>` : `<div class="empty">暂无失败操作事件</div>`}
+<h2>外部脚本日志（最近 7 天）</h2>
+${reports.length ? `<div class="wrap"><table><thead><tr><th>日期</th><th>安装 ID</th><th>批次</th><th>包序号</th><th>字节数</th><th>下载</th></tr></thead><tbody>${reports.map(r => `<tr><td>${esc(r.report_day)}</td><td>${esc(r.install_id)}</td><td>${esc(r.batch_id)}</td><td>${esc(r.part)}</td><td>${esc(r.bytes)}</td><td><a href="/admin/script-log-reports/${encodeURIComponent(r.report_id)}">${esc(r.report_id)}</a></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无日志包。</div>'}
 </html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
@@ -270,11 +278,18 @@ export default {
       if (request.method === "POST" && url.pathname === "/v1/events") {
         return await handleEvents(request, env);
       }
+      if (request.method === "POST" && url.pathname === "/v1/script-log-reports") {
+        return await uploadReport(request, env);
+      }
       if (request.method === "GET" && url.pathname === "/v1/health") {
         return await handleHealth();
       }
       if (request.method === "GET" && url.pathname === "/admin") {
         return await handleAdmin(request, env);
+      }
+      const report = /^\/admin\/script-log-reports\/([a-f0-9]{32})$/.exec(url.pathname);
+      if (report && (request.method === 'GET' || request.method === 'DELETE')) {
+        return isAdmin(request, env) ? await adminReport(request, env, report[1]) : unauthorized();
       }
       return json({ error: "not-found" }, 404);
     } catch (error) {
@@ -283,6 +298,7 @@ export default {
   },
 
   async scheduled(event, env) {
-    await handleScheduled(env);
+    if (event.cron === '0 3 1 * *') await handleScheduled(env);
+    if (env.LOG_ORIGIN_TOKEN) await pruneReports(env);
   },
 };

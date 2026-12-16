@@ -1055,12 +1055,24 @@ public sealed partial class SettingsPage : Page
 
         if (on)
         {
-            TelemetryService.Start(VM.Config);
+            TelemetryService.Start(VM.Config, uploadOnStartup: false);
         }
         else
         {
             TelemetryService.Stop();
+            VM.Config.TelemetryScriptLogStatus = "使用数据统计已关闭。";
         }
+    }
+
+    private void OnTelemetryScriptLogsToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryScriptLogs == toggle.IsOn) return;
+        if (!TrySaveToggle(toggle, "settings.telemetry-script-logs", VM.Config.TelemetryScriptLogs,
+                value => VM.Config.TelemetryScriptLogs = value)) return;
+
+        if (!toggle.IsOn) TelemetryService.StopScriptLogUploads();
+        VM.Config.TelemetryScriptLogStatus = toggle.IsOn
+            ? "将在下次符合条件的每日首次启动时上报。" : "脚本日志上报已关闭。";
     }
 
     private bool _syncingHangDump;

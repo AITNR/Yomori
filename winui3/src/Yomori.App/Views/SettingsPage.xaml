@@ -899,13 +899,30 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="使用数据统计" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="匿名上报系统版本、硬件配置与使用时长，用于改进兼容性与功能。不含任何可识别个人身份的信息。关闭后将删除尚未发送的本地记录。"
+                                        <TextBlock Text="每天首次启动后上报系统版本、硬件配置与使用时长。关闭后将删除尚未发送的本地统计和待发日志包。"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TelemetryEnabledSwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.TelemetryEnabled, Mode=OneWay}"
                                                   Toggled="OnTelemetryEnabledToggled" />
+                                </Grid>
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
+                                <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+                                        <TextBlock Text="同时上报脚本原始日志" Style="{StaticResource YomoriBodyStyle}" />
+                                        <TextBlock Text="开启后，每天首次启动时会自动发送所有已添加脚本前一天的原始日志，维护者可通过安装标识关联使用统计。原文可能包含账号、路径或凭据，服务器保存 7 天。"
+                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
+                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    </StackPanel>
+                                    <ToggleSwitch Grid.Column="1" AutomationProperties.Name="同时上报脚本原始日志"
+                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  IsEnabled="{x:Bind VM.Config.TelemetryEnabled, Mode=OneWay}"
+                                                  IsOn="{x:Bind VM.Config.TelemetryScriptLogs, Mode=OneWay}"
+                                                  Toggled="OnTelemetryScriptLogsToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 

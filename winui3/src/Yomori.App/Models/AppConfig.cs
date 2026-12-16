@@ -53,6 +53,8 @@ public sealed class AppConfig : ObservableObject
     private bool _rdpAccelerationEnabled;
     private string _rdpAccelerationPrefix = string.Empty;
     private bool _telemetryEnabled = true;
+    private bool _telemetryScriptLogs;
+    private string _telemetryScriptLogStatus = "开启后从下次符合条件的每日首次启动开始。";
     private bool _telemetryConsented;
 
     public AppConfig()
@@ -186,6 +188,20 @@ public sealed class AppConfig : ObservableObject
     {
         get => _telemetryEnabled;
         set => SetProperty(ref _telemetryEnabled, value);
+    }
+
+    [JsonPropertyName("telemetry_script_logs")]
+    public bool TelemetryScriptLogs
+    {
+        get => _telemetryScriptLogs;
+        set => SetProperty(ref _telemetryScriptLogs, value);
+    }
+
+    [JsonIgnore]
+    public string TelemetryScriptLogStatus
+    {
+        get => _telemetryScriptLogStatus;
+        set => SetProperty(ref _telemetryScriptLogStatus, value);
     }
 
     /// <summary>是否已通过首次启动的告知弹窗（计划书 §7.1）。</summary>
