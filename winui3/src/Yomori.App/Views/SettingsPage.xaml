@@ -1047,6 +1047,7 @@
                                 <HyperlinkButton x:Name="OpenSourceNoticesButton" Content="开源许可" Click="OnOpenThirdPartyNotices" />
                                 <Button Content="☕ 赞赏" CornerRadius="14" Click="OnSponsor" />
                             </StackPanel>
+                            <HyperlinkButton Content="隐私政策" Click="OnOpenPrivacyPolicy" />
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -1,6 +1,5 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.IO;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -99,7 +98,8 @@ public sealed partial class InitWizardDialog : ContentDialog
         ExitButton.Content = replay ? "关闭引导" : "退出 Yomori";
         CloseHintText.Visibility = replay ? Visibility.Collapsed : Visibility.Visible;
         ApplyBackdropPreference();
-        _privacyPolicyLoaded = LoadPrivacyPolicy();
+        PrivacyPolicyExpander.Content = PrivacyPolicyView.CreateContent(out _privacyPolicyLoaded, _state.DiagnosticId);
+        PrivacyPolicyExpander.IsExpanded = !_privacyPolicyLoaded;
         // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
         var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
                     ?? throw new InvalidOperationException("初始化向导必须在 UI 线程 Start。");
@@ -131,49 +131,6 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         ShowStep(InitWizardPlan.WelcomeId);
         // 检测链只在用户真正走到第三页时才启动（欢迎页不能提前跑）
-    }
-
-    private bool LoadPrivacyPolicy()
-    {
-        PrivacyPolicyContent.Children.Clear();
-        try
-        {
-            using var stream = typeof(InitWizardDialog).Assembly.GetManifestResourceStream("Yomori.PrivacyPolicy.md")
-                ?? throw new InvalidDataException("找不到内嵌的隐私政策。");
-            using var reader = new StreamReader(stream);
-
-            while (reader.ReadLine() is { } line)
-            {
-                line = line.Trim();
-                if (line.Length == 0) continue;
-
-                // 仓库正文使用标题、段落和列表，按行在引导里展示。
-                var heading = line.StartsWith('#');
-                var text = line.TrimStart('#', ' ').Replace("**", string.Empty, StringComparison.Ordinal);
-                if (text.StartsWith("- ", StringComparison.Ordinal)) text = "• " + text[2..];
-                PrivacyPolicyContent.Children.Add(new TextBlock
-                {
-                    Text = text,
-                    TextWrapping = TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true,
-                    FontWeight = heading ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-                });
-            }
-
-            if (PrivacyPolicyContent.Children.Count == 0) throw new InvalidDataException("内嵌的隐私政策为空。");
-            PrivacyPolicyFallback.Visibility = Visibility.Collapsed;
-            PrivacyPolicyExpander.IsExpanded = false;
-            return true;
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("init-wizard.load-privacy-policy", error, _state.DiagnosticId, level: FailureLog.Level.Warning);
-            PrivacyPolicyContent.Children.Clear();
-            PrivacyPolicyErrorText.Text = $"无法读取本地隐私政策。诊断编号 {_state.DiagnosticId}";
-            PrivacyPolicyFallback.Visibility = Visibility.Visible;
-            PrivacyPolicyExpander.IsExpanded = true;
-            return false;
-        }
     }
 
     // ---- 进度条与背景 ----
@@ -244,7 +201,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         // 跳过按钮只在「重新观看」模式显示；首次启动坚决不给跳过的入口
         SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
 
-        // 欢迎页可直接下一步，远程桌面变更页须明确确认。
+        // 欢迎页检查政策同意状态，下一页检查远程桌面变更确认状态。
         NextButton.Visibility = step == InitWizardPlan.WelcomeId || step == InitWizardPlan.RdpConfirmId
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -252,12 +209,13 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         if (step == InitWizardPlan.WelcomeId)
         {
-            NextButton.IsEnabled = true;
+            UpdateWelcomeConsent();
         }
         else if (step == InitWizardPlan.RdpConfirmId)
         {
             NextButton.IsEnabled = RdpChangeConfirm.IsOn;
         }
+        if (step != InitWizardPlan.WelcomeId) SkipButton.IsEnabled = true;
     }
 
     private void ShowDone()
@@ -302,6 +260,7 @@ public sealed partial class InitWizardDialog : ContentDialog
 
         if (PageWelcome.Visibility == Visibility.Visible)
         {
+            if (PrivacyConsentCheckBox.IsChecked != true) return;
             ShowStep(InitWizardPlan.RdpConfirmId);
         }
         else if (PageRdpConfirm.Visibility == Visibility.Visible)
@@ -324,16 +283,21 @@ public sealed partial class InitWizardDialog : ContentDialog
     // ---- 事件 ----
     private void RestoreWelcomeUploadChoice()
     {
-        PrivacyConsentCheckBox.IsEnabled = _privacyPolicyLoaded;
         PrivacyConsentCheckBox.IsChecked = _privacyPolicyLoaded;
-        TelemetrySwitch.IsEnabled = _privacyPolicyLoaded;
         TelemetrySwitch.IsOn = _privacyPolicyLoaded && (_config?.TelemetryUploadChoice ?? !_replay);
     }
 
     private void OnPrivacyConsentChanged(object sender, RoutedEventArgs e)
     {
-        if (TelemetrySwitch is null) return;
-        TelemetrySwitch.IsEnabled = _privacyPolicyLoaded && PrivacyConsentCheckBox.IsChecked == true;
+        if (NextButton is not null && PageWelcome.Visibility == Visibility.Visible) UpdateWelcomeConsent();
+    }
+
+    private void UpdateWelcomeConsent()
+    {
+        var agreed = PrivacyConsentCheckBox.IsChecked == true;
+        NextButton.IsEnabled = agreed;
+        SkipButton.IsEnabled = agreed;
+        TelemetrySwitch.IsEnabled = _privacyPolicyLoaded && agreed;
         if (!TelemetrySwitch.IsEnabled) TelemetrySwitch.IsOn = false;
     }
 
@@ -349,11 +313,12 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         if (PageWelcome.Visibility == Visibility.Visible)
         {
-            var upload = _privacyPolicyLoaded && PrivacyConsentCheckBox.IsChecked == true && TelemetrySwitch.IsOn;
+            if (PrivacyConsentCheckBox.IsChecked != true) return;
+            var upload = _privacyPolicyLoaded && TelemetrySwitch.IsOn;
             if (App.ViewModel?.TrySetTelemetryUpload(upload, uploadOnStartup: !_replay,
                     correlation: _state.DiagnosticId) != true)
             {
-                RestoreWelcomeUploadChoice();
+                TelemetrySwitch.IsOn = _privacyPolicyLoaded && (_config?.TelemetryUploadChoice ?? !_replay);
                 TelemetrySaveErrorText.Text = $"保存上报设置失败，请重试。诊断编号 {_state.DiagnosticId}";
                 TelemetrySaveErrorText.Visibility = Visibility.Visible;
                 return;

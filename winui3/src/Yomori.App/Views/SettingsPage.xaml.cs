@@ -2070,6 +2070,24 @@ public sealed partial class SettingsPage : Page
         await DialogHelper.ShowAsync(new ThirdPartyNoticesDialog());
     }
 
+    private async void OnOpenPrivacyPolicy(object sender, RoutedEventArgs e)
+    {
+        await DialogHelper.ShowAsync(new ContentDialog
+        {
+            Title = "隐私政策",
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Close,
+            Content = new ScrollViewer
+            {
+                Content = PrivacyPolicyView.CreateContent(out _),
+                MaxHeight = 420,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            },
+        });
+    }
+
     // ---------------- 远程桌面解锁：只读检测（计划书 M1） ----------------
 
     /// <summary>

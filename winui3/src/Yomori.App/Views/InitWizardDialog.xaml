@@ -110,17 +110,7 @@
                                TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <StackPanel Spacing="4">
                         <Expander x:Name="PrivacyPolicyExpander" Header="隐私政策"
-                                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                            <StackPanel Spacing="8">
-                                <StackPanel x:Name="PrivacyPolicyContent" Spacing="8" />
-                                <StackPanel x:Name="PrivacyPolicyFallback" Visibility="Collapsed">
-                                    <TextBlock x:Name="PrivacyPolicyErrorText" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                    <HyperlinkButton Content="在线查看隐私政策"
-                                                     NavigateUri="https://github.com/AITNR/Yomori/blob/main/PRIVACY.md" />
-                                </StackPanel>
-                            </StackPanel>
-                        </Expander>
+                                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" />
                         <CheckBox x:Name="PrivacyConsentCheckBox"
                                   AutomationProperties.Name="我同意按隐私政策处理上报数据"
                                   Checked="OnPrivacyConsentChanged" Unchecked="OnPrivacyConsentChanged">
