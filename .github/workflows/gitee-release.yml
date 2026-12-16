@@ -1,0 +1,68 @@
+name: Gitee 正式版分发
+
+on:
+  workflow_run:
+    workflows: ['正式版发布']
+    types: [completed]
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已公开的正式版标签，如 v2.6.5'
+        required: true
+        type: string
+      mode:
+        description: 'check 只读预检；publish 分发已公开的原件'
+        type: choice
+        options: [check, publish]
+        default: check
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: yomori-gitee-release
+  cancel-in-progress: false
+
+jobs:
+  distribute:
+    if: >-
+      github.repository == 'AITNR/Yomori' && github.event.repository.default_branch == 'main' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/release.yml') ||
+       (github.event_name == 'release' && !github.event.release.draft &&
+        !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 优化临时执行机传输
+        if: runner.environment == 'github-hosted'
+        run: |
+          if ! sudo -n modprobe tcp_bbr || ! sudo -n sysctl -w net.ipv4.tcp_congestion_control=bbr; then
+            echo 'Using default TCP settings.'
+          fi
+      - name: 核对正式版、原件和目标仓库（只读）
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/gitee_release.py check
+      - name: 仅同步正式标签和发行附件
+        if: steps.check.outputs.ready == 'true' && (github.event_name != 'workflow_dispatch' || inputs.mode == 'publish')
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 -I .github/scripts/gitee_release.py publish
+      - name: 匿名完整下载并核对 SHA-256
+        if: steps.check.outputs.ready == 'true' && (github.event_name != 'workflow_dispatch' || inputs.mode == 'publish')
+        run: python3 -I .github/scripts/gitee_release.py verify
