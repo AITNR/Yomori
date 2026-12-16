@@ -899,15 +899,18 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="每天首次启动时上报使用统计和前一天的脚本原始日志。日志可能含账号、路径或凭据，在服务器保存 7 天。"
+                                        <TextBlock Text="开启后将会上报使用统计和脚本原始日志，这将会帮助我们更好的改进软件"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                         <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
-                                    <ToggleSwitch Grid.Column="1" AutomationProperties.Name="使用数据统计与脚本日志上报"
-                                                  OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.TelemetryUploadEnabled, Mode=OneWay}"
-                                                  Toggled="OnTelemetryUploadToggled" />
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <ContentControl Template="{StaticResource YomoriTelemetryDetailsTemplate}" IsTabStop="False" VerticalAlignment="Center" />
+                                        <ToggleSwitch AutomationProperties.Name="使用数据统计与脚本日志上报"
+                                                      OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                      IsOn="{x:Bind VM.Config.TelemetryUploadEnabled, Mode=OneWay}"
+                                                      Toggled="OnTelemetryUploadToggled" />
+                                    </StackPanel>
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 

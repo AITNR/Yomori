@@ -253,6 +253,26 @@
         <Setter Property="Padding" Value="18,8" />
     </Style>
 
+    <ControlTemplate x:Key="YomoriTelemetryDetailsTemplate" TargetType="ContentControl">
+        <Button Content="了解详情" FontSize="12" Padding="6,4" Background="Transparent" BorderThickness="0"
+                Foreground="{ThemeResource YomoriUiAccentBrush}">
+            <Button.Flyout>
+                <Flyout Placement="Bottom">
+                    <StackPanel Spacing="6" MaxWidth="320">
+                        <TextBlock Text="使用统计" FontWeight="SemiBold" />
+                        <TextBlock Text="Windows 和 Yomori 版本、CPU、内存、物理显卡、屏幕和系统盘容量。也会上报使用时长、页面访问和远程桌面连接次数，以及崩溃和失败操作统计。"
+                                   TextWrapping="Wrap" />
+                        <TextBlock Text="脚本原始日志" FontWeight="SemiBold" Margin="0,4,0,0" />
+                        <TextBlock Text="发送已添加脚本前一天匹配到的原始日志文件。原文可能含账号、路径或凭据，日志在服务器保存 7 天。"
+                                   TextWrapping="Wrap" />
+                        <TextBlock Text="每天首次启动时上报，两类数据通过安装标识关联。可在设置中关闭。"
+                                   TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" Margin="0,4,0,0" />
+                    </StackPanel>
+                </Flyout>
+            </Button.Flyout>
+        </Button>
+    </ControlTemplate>
+
     <Style x:Key="YomoriRowDividerStyle" TargetType="Border">
         <Setter Property="Height" Value="1" />
         <Setter Property="Margin" Value="18,0" />

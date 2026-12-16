@@ -113,13 +113,16 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                 <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
-                                <TextBlock Text="每天首次启动时上报使用统计和前一天的脚本原始日志。日志可能含账号、路径或凭据，在服务器保存 7 天。"
+                                <TextBlock Text="开启后将会上报使用统计和脚本原始日志，这将会帮助我们更好的改进软件"
                                            FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <TextBlock x:Name="TelemetrySaveErrorText" Visibility="Collapsed" FontSize="12"
                                            TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             </StackPanel>
-                            <ToggleSwitch x:Name="TelemetrySwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计与脚本日志上报"
-                                          OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ContentControl Template="{StaticResource YomoriTelemetryDetailsTemplate}" IsTabStop="False" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="TelemetrySwitch" AutomationProperties.Name="使用数据统计与脚本日志上报"
+                                              OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" />
+                            </StackPanel>
                         </Grid>
                     </Border>
                 </StackPanel>
