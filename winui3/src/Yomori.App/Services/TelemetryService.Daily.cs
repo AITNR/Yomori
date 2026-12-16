@@ -19,7 +19,6 @@ public sealed partial class TelemetryService
     // Keep the client connected for the origin's full fifteen-minute streaming window.
     private static readonly TimeSpan AttachmentTimeout = TimeSpan.FromMinutes(16);
     private readonly CancellationTokenSource _dailyStop = new();
-    private readonly CancellationTokenSource _attachmentStop = new();
     private FileStream? _owner;
     private Task? _dailyTask;
 
@@ -33,6 +32,7 @@ public sealed partial class TelemetryService
         public string Id { get; init; } = string.Empty;
         public HashSet<string> EventIds { get; init; } = [];
         public bool AttachmentsPrepared { get; set; }
+        public bool Suppressed { get; set; }
         public List<TelemetryScriptLogs.Part> Pending { get; set; } = [];
         public int Uploaded { get; set; }
         public int Skipped { get; set; }
@@ -41,52 +41,38 @@ public sealed partial class TelemetryService
 
     private void StartDailyUpload(AppConfig config)
     {
-        var sources = config.TelemetryScriptLogs ? TelemetryScriptLogs.CaptureSources(config) : null;
+        var sources = TelemetryScriptLogs.CaptureSources(config);
         var dispatcher = App.MainWindow?.DispatcherQueue;
         void ShowStatus(string text)
         {
             dispatcher?.TryEnqueue(() =>
             {
-                if (config.TelemetryEnabled && config.TelemetryScriptLogs) config.TelemetryScriptLogStatus = text;
+                if (ReferenceEquals(_current, this) && config.TelemetryUploadEnabled) config.TelemetryScriptLogStatus = text;
             });
         }
         _dailyTask = Task.Run(() => RunDailyUploadAsync(sources, ShowStatus));
     }
 
-    internal static void StopScriptLogUploads()
-    {
-        lock (Gate)
-        {
-            if (_current is { } service) service.DisableAttachments();
-            else ClearAttachmentFiles();
-        }
-    }
-
-    private void DisableAttachments()
-    {
-        _attachmentStop.Cancel();
-        if (_dailyTask is not { IsCompleted: false }) ClearAttachmentFiles();
-    }
-
-    private async Task RunDailyUploadAsync(TelemetryScriptLogs.Source[]? sources, Action<string> showStatus)
+    private async Task RunDailyUploadAsync(TelemetryScriptLogs.Source[] sources, Action<string> showStatus)
     {
         var cancel = _dailyStop.Token;
-        using var logStop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _attachmentStop.Token);
         try
         {
-            var batch = LoadDailyBatch(sources is not null);
-            if (sources is null)
-                SuppressAttachments(batch);
-            else
-                showStatus($"{batch.Day:yyyy-MM-dd} · 正在准备每日上报");
+            cancel.ThrowIfCancellationRequested();
+            var batch = LoadDailyBatch();
+            if (batch.Suppressed)
+            {
+                showStatus($"{batch.Day:yyyy-MM-dd} · 今日不再上报日志 · {DescribeReceipts(batch)}");
+                return;
+            }
+            showStatus($"{batch.Day:yyyy-MM-dd} · 正在准备每日上报");
 
             // Both uploads use the same durable date and ID. A failure on either side leaves the other runnable.
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 cancel.ThrowIfCancellationRequested();
                 var statsDone = await TryUploadEventsAsync(batch, cancel).ConfigureAwait(false);
-                var logsDone = sources is null || await TryUploadAttachmentsAsync(batch, sources, showStatus, logStop.Token)
-                    .ConfigureAwait(false);
+                var logsDone = await TryUploadAttachmentsAsync(batch, sources, showStatus, cancel).ConfigureAwait(false);
                 if (statsDone && logsDone) break;
                 if (attempt < 2) await Task.Delay(TimeSpan.FromSeconds(20 * (attempt + 1)), cancel).ConfigureAwait(false);
             }
@@ -95,30 +81,30 @@ public sealed partial class TelemetryService
         catch (Exception error)
         {
             FailureLog.Write("telemetry.daily", code: error.HResult, level: FailureLog.Level.Warning);
-            if (sources is not null) showStatus("每日上报未准备完成，今天再次启动时会重试。");
-        }
-        finally
-        {
-            if (_attachmentStop.IsCancellationRequested) ClearAttachmentFiles();
+            showStatus("每日上报未准备完成，今天再次启动时会重试。");
         }
     }
 
-    private DailyBatch LoadDailyBatch(bool attachmentsEnabled)
+    private static DailyBatch? ReadDailyBatch(string path)
     {
-        DailyBatch? saved = null;
-        if (File.Exists(DailyPath))
+        if (!File.Exists(path)) return null;
+        try
         {
-            try { saved = JsonSerializer.Deserialize<DailyBatch>(File.ReadAllText(DailyPath), JsonOptions); }
-            catch (JsonException) { }
+            var saved = JsonSerializer.Deserialize<DailyBatch>(File.ReadAllText(path), JsonOptions);
+            return Guid.TryParseExact(saved?.Id, "N", out _) ? saved : null;
         }
-        if (saved?.Day == StartupDay && Guid.TryParseExact(saved.Id, "N", out _)) return saved;
+        catch (JsonException) { return null; }
+    }
 
+    private DailyBatch LoadDailyBatch()
+    {
+        var saved = ReadDailyBatch(DailyPath);
+        if (saved?.Day == StartupDay) return saved;
         ClearAttachmentFiles();
         var batch = new DailyBatch
         {
             Day = StartupDay,
             Id = Guid.NewGuid().ToString("N"),
-            AttachmentsPrepared = !attachmentsEnabled,
         };
         lock (Gate)
         {
@@ -253,15 +239,13 @@ public sealed partial class TelemetryService
                 request.Content.Dispose();
                 FinishPart(batch, part, path, uploaded: true);
             }
-            var receiptText = batch.LastReceipt is null ? string.Empty : $" · 最近回执 {batch.LastReceipt}";
-            showStatus($"{batch.Day:yyyy-MM-dd} · 已上报 {batch.Uploaded} 份，跳过 {batch.Skipped} 项{receiptText}");
+            var summary = batch.Uploaded == 0 && batch.Skipped == 0
+                ? "未找到匹配的脚本原始日志 · 已上报 0 份"
+                : $"{DescribeReceipts(batch)}，跳过 {batch.Skipped} 项";
+            showStatus($"{batch.Day:yyyy-MM-dd} · {summary}");
             return true;
         }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        {
-            if (_attachmentStop.IsCancellationRequested) SuppressAttachments(batch);
-            return true;
-        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
             FailureLog.Write("telemetry.daily.script-logs", code: error.HResult, level: FailureLog.Level.Warning);
@@ -281,12 +265,67 @@ public sealed partial class TelemetryService
         catch (UnauthorizedAccessException) { }
     }
 
-    private void SuppressAttachments(DailyBatch batch)
+    private static string DescribeReceipts(DailyBatch batch) => batch.LastReceipt is null
+        ? $"已上报 {batch.Uploaded} 份"
+        : $"已上报 {batch.Uploaded} 份 · 最近回执 {batch.LastReceipt}";
+
+    private static void DiscardInactiveUploads(DateOnly? suppressDay)
     {
-        batch.AttachmentsPrepared = true;
-        batch.Pending.Clear();
-        SaveDaily(batch);
-        ClearAttachmentFiles();
+        var directory = TelemetryDir;
+        try
+        {
+            if (!Directory.Exists(directory))
+            {
+                ClearAttachmentFiles();
+                return;
+            }
+            using var owner = new FileStream(Path.Combine(directory, "owner.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+            DiscardPendingUploads(directory, suppressDay);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("telemetry.daily.cleanup-owner", code: error.HResult, level: FailureLog.Level.Warning);
+        }
+    }
+
+    private static void DiscardPendingUploads(string directory, DateOnly? suppressDay)
+    {
+        try
+        {
+            File.Delete(Path.Combine(directory, "queue.ndjson"));
+            var dailyPath = Path.Combine(directory, "daily.json");
+            var batch = ReadDailyBatch(dailyPath);
+            if (suppressDay is { } day && batch?.Day != day)
+                batch = new DailyBatch { Day = day, Id = Guid.NewGuid().ToString("N") };
+            if (batch is { Suppressed: false })
+            {
+                batch.Suppressed = true;
+                batch.EventIds.Clear();
+                batch.Pending.Clear();
+                WriteAtomic(dailyPath, JsonSerializer.Serialize(batch, JsonOptions));
+            }
+            var statePath = Path.Combine(directory, "state.json");
+            if (File.Exists(statePath) && JsonSerializer.Deserialize<TelemetryState>(File.ReadAllText(statePath), JsonOptions) is { } state)
+            {
+                state.ActiveSession = null;
+                state.Pages = null;
+                state.TaskRuns = 0;
+                state.RdpConnects = 0;
+                state.CrashCounts = null;
+                state.FailureCounts = null;
+                state.FailureCodes = null;
+                WriteAtomic(statePath, JsonSerializer.Serialize(state, JsonOptions));
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            FailureLog.Write("telemetry.daily.discard", code: error.HResult, level: FailureLog.Level.Warning);
+        }
+        finally
+        {
+            ClearAttachmentFiles();
+        }
     }
 
     private static void ClearAttachmentFiles()

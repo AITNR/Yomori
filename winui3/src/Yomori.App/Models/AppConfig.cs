@@ -52,10 +52,8 @@ public sealed class AppConfig : ObservableObject
     private string _updateProxyUrl = string.Empty;
     private bool _rdpAccelerationEnabled;
     private string _rdpAccelerationPrefix = string.Empty;
-    private bool _telemetryEnabled = true;
-    private bool _telemetryScriptLogs;
-    private string _telemetryScriptLogStatus = "开启后从下次符合条件的每日首次启动开始。";
-    private bool _telemetryConsented;
+    private bool? _telemetryUploadChoice;
+    private string _telemetryScriptLogStatus = "关闭后会清理本机尚未发送的统计和日志包。";
 
     public AppConfig()
     {
@@ -182,34 +180,26 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _mcpEnabled, value);
     }
 
-    /// <summary>使用数据统计总开关（计划书 §7.2），默认开启。</summary>
-    [JsonPropertyName("telemetry_enabled")]
-    public bool TelemetryEnabled
+    /// <summary>空值表示尚未在欢迎页确认。向导预选开启，服务只接受已保存的 true。</summary>
+    [JsonPropertyName("telemetry_upload_enabled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public bool? TelemetryUploadChoice
     {
-        get => _telemetryEnabled;
-        set => SetProperty(ref _telemetryEnabled, value);
+        get => _telemetryUploadChoice;
+        set
+        {
+            if (SetProperty(ref _telemetryUploadChoice, value)) OnPropertyChanged(nameof(TelemetryUploadEnabled));
+        }
     }
 
-    [JsonPropertyName("telemetry_script_logs")]
-    public bool TelemetryScriptLogs
-    {
-        get => _telemetryScriptLogs;
-        set => SetProperty(ref _telemetryScriptLogs, value);
-    }
+    [JsonIgnore]
+    public bool TelemetryUploadEnabled => TelemetryUploadChoice == true;
 
     [JsonIgnore]
     public string TelemetryScriptLogStatus
     {
         get => _telemetryScriptLogStatus;
         set => SetProperty(ref _telemetryScriptLogStatus, value);
-    }
-
-    /// <summary>是否已通过首次启动的告知弹窗（计划书 §7.1）。</summary>
-    [JsonPropertyName("telemetry_consented")]
-    public bool TelemetryConsented
-    {
-        get => _telemetryConsented;
-        set => SetProperty(ref _telemetryConsented, value);
     }
 
     [JsonPropertyName("mcp_allow_control")]

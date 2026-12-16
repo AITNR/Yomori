@@ -39,6 +39,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Installer MCP consent is create-only", TestInstallMcp),
     ("Fresh config uses the installed preset without channel data", TestDefaultConfig),
     ("Existing configs are not replaced by the installed preset", TestExistingConfig),
+    ("Telemetry migration only preserves consent to both statistics and raw logs", TestTelemetryUploadChoice),
     ("Config recovery preserves failed writes and original invalid data", TestConfigWriteRecovery),
     ("RDP transaction catalog reports damaged records and preserves a locked manifest", TestRdpLedgerRecovery),
     ("External log cleanup reports partial results and retries orphaned analysis", TestExternalLogCleanupFailures),
@@ -1567,6 +1568,41 @@ static Task TestExistingConfig()
     Assert(legacy.WindowKeywords.SequenceEqual(new[] { "fixture-game" }) && legacy.LauncherProcess == "fixture.exe",
         "legacy fields migrate even with comments and trailing commas");
     Equal(legacyWithComments, File.ReadAllText(path), "legacy migration does not rewrite the existing file");
+    return Task.CompletedTask;
+}
+
+static Task TestTelemetryUploadChoice()
+{
+    using var fixture = new RunnerFixture();
+    var path = Path.Combine(fixture.Path, "config.json");
+    var manager = new ConfigManager(path);
+    Assert(manager.Load().TelemetryUploadChoice is null, "fresh config still awaits welcome-page confirmation");
+    var reopened = manager.Load();
+    Assert(reopened.TelemetryUploadChoice is null && !reopened.TelemetryUploadEnabled, "unconfirmed choice survives restart without authorizing upload");
+
+    var legacyCases = new (string Json, bool Enabled)[]
+    {
+        ("""{"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", true),
+        ("""{"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":false}""", false),
+        ("""{"telemetry_enabled":true,"telemetry_script_logs":true}""", false),
+        ("""{"telemetry_enabled":true,"telemetry_script_logs":false,"telemetry_consented":true}""", false),
+        ("""{"telemetry_enabled":false,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
+        ("""{"telemetry_enabled":false,"telemetry_script_logs":false,"telemetry_consented":true}""", false),
+        ("""{"telemetry_enabled":true,"telemetry_consented":true}""", false),
+        ("""{"telemetry_enabled":true,"telemetry_script_logs":"true","telemetry_consented":true}""", false),
+        ("""{"telemetry_upload_enabled":true,"telemetry_enabled":false}""", true),
+        ("""{"TELEMETRY_UPLOAD_ENABLED":false,"telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
+        ("""{"telemetry_upload_enabled":"yes","telemetry_enabled":true,"telemetry_script_logs":true,"telemetry_consented":true}""", false),
+    };
+    foreach (var (json, enabled) in legacyCases)
+    {
+        File.WriteAllText(path, json);
+        var config = manager.Load();
+        Assert(config.TelemetryUploadChoice == enabled && config.TelemetryUploadEnabled == enabled, $"read {json}");
+        manager.Save(config);
+        Assert(manager.Load().TelemetryUploadChoice == enabled, $"reload normalized choice for {json}");
+    }
+
     return Task.CompletedTask;
 }
 

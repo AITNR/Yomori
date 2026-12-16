@@ -1520,6 +1520,26 @@ public sealed partial class MainViewModel : ObservableObject
     internal string? SetTaskLogModelEnabled(bool enabled) => SaveTaskLogModelSettings(enabled,
         enabled && Config.UseTaskLogModelForErrors);
 
+    internal bool TrySetTelemetryUpload(bool enabled, bool uploadOnStartup, string correlation)
+    {
+        var previous = Config.TelemetryUploadChoice;
+        if (previous == enabled) return true;
+        if (!TrySaveEdit("settings.telemetry-upload", correlation, () => Config.TelemetryUploadChoice = enabled,
+                () => Config.TelemetryUploadChoice = previous)) return false;
+
+        if (enabled)
+        {
+            Config.TelemetryScriptLogStatus = "将在下次符合条件的每日启动时上报。";
+            Services.TelemetryService.Start(Config, uploadOnStartup: uploadOnStartup);
+        }
+        else
+        {
+            Services.TelemetryService.Stop();
+            Config.TelemetryScriptLogStatus = "使用数据统计与脚本日志上报已关闭。";
+        }
+        return true;
+    }
+
     internal string? SetTaskLogModelErrorsEnabled(bool enabled) => SaveTaskLogModelSettings(Config.UseTaskLogModel, enabled);
 
     private string? SaveTaskLogModelSettings(bool enabled, bool errorsEnabled)

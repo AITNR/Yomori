@@ -1038,41 +1038,19 @@ public sealed partial class SettingsPage : Page
 
     private void OnOpenStatsFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 
-    /// <summary>使用数据统计开关（计划书 §7.2）：关闭时停止心跳并清空待发队列，保留安装标识。</summary>
-    private void OnTelemetryEnabledToggled(object sender, RoutedEventArgs e)
+    private void OnTelemetryUploadToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryEnabled == toggle.IsOn)
+        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryUploadEnabled == toggle.IsOn)
         {
             return;
         }
 
-        var on = toggle.IsOn;
-        if (!TrySaveToggle(toggle, "settings.telemetry", VM.Config.TelemetryEnabled,
-                value => VM.Config.TelemetryEnabled = value))
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (!VM.TrySetTelemetryUpload(toggle.IsOn, uploadOnStartup: false, correlation: correlation))
         {
-            return;
+            RestoreSettingToggle(toggle, VM.Config.TelemetryUploadEnabled, correlation);
+            ShowSaveStatus(false, correlation);
         }
-
-        if (on)
-        {
-            TelemetryService.Start(VM.Config, uploadOnStartup: false);
-        }
-        else
-        {
-            TelemetryService.Stop();
-            VM.Config.TelemetryScriptLogStatus = "使用数据统计已关闭。";
-        }
-    }
-
-    private void OnTelemetryScriptLogsToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryScriptLogs == toggle.IsOn) return;
-        if (!TrySaveToggle(toggle, "settings.telemetry-script-logs", VM.Config.TelemetryScriptLogs,
-                value => VM.Config.TelemetryScriptLogs = value)) return;
-
-        if (!toggle.IsOn) TelemetryService.StopScriptLogUploads();
-        VM.Config.TelemetryScriptLogStatus = toggle.IsOn
-            ? "将在下次符合条件的每日首次启动时上报。" : "脚本日志上报已关闭。";
     }
 
     private bool _syncingHangDump;

@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -244,11 +245,18 @@ public sealed class ConfigManager
                 return json;
             }
 
-            // 旧配置没有 telemetry_consented：视为已通过引导并同意默认开启；
-            // 显式写 false 的不覆盖。
-            if (obj["telemetry_consented"] is null)
+            const string uploadKey = "telemetry_upload_enabled";
+            var upload = obj.LastOrDefault(property => property.Key.Equals(uploadKey, StringComparison.OrdinalIgnoreCase));
+            if (upload.Key is null)
             {
-                obj["telemetry_consented"] = true;
+                // 旧版只同意统计时，不能把同意扩大到脚本原始日志。
+                obj[uploadKey] = ReadLegacyFlag("telemetry_enabled") && ReadLegacyFlag("telemetry_script_logs")
+                    && ReadLegacyFlag("telemetry_consented");
+            }
+            else if (upload.Value is { } choice &&
+                     (choice is not JsonValue value || !value.TryGetValue<bool>(out _)))
+            {
+                obj[upload.Key] = false;
             }
 
             if (obj["tasks"] is JsonArray tasks)
@@ -273,6 +281,10 @@ public sealed class ConfigManager
             }
 
             return root.ToJsonString();
+
+            bool ReadLegacyFlag(string key) =>
+                obj.LastOrDefault(property => property.Key.Equals(key, StringComparison.OrdinalIgnoreCase)).Value is JsonValue flag
+                && flag.TryGetValue<bool>(out var enabled) && enabled;
         }
         catch (Exception error) when (error is InvalidOperationException or ArgumentException)
         {

@@ -112,13 +112,14 @@
                         <Grid Style="{StaticResource YomoriSettingRowStyle}">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-                                <TextBlock Text="使用数据统计" Style="{StaticResource YomoriBodyStyle}" />
-                                <TextBlock Text="匿名上报系统版本、硬件配置、使用时长、页面与任务使用次数，以及崩溃和失败操作分布，用于改进兼容性与功能。不采集用户名、文件路径等身份信息，可在设置中随时关闭。"
+                                <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
+                                <TextBlock Text="开启后，每天首次启动时发送系统版本、硬件配置、使用情况和故障统计，以及已添加脚本前一天匹配到的原始日志。维护者可用安装标识关联两类数据。原始日志可能包含账号、路径或凭据，服务器保存 7 天。"
                                            FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                <TextBlock x:Name="TelemetrySaveErrorText" Visibility="Collapsed" FontSize="12"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             </StackPanel>
-                            <ToggleSwitch x:Name="TelemetrySwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计"
-                                          OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                          IsOn="True" />
+                            <ToggleSwitch x:Name="TelemetrySwitch" Grid.Column="1" AutomationProperties.Name="使用数据统计与脚本日志上报"
+                                          OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" />
                         </Grid>
                     </Border>
                 </StackPanel>

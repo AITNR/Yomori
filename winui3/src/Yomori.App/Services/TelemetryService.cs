@@ -39,6 +39,8 @@ public sealed partial class TelemetryService
 
     private static readonly object Gate = new();
     private static TelemetryService? _current;
+    private static Task _stopping = Task.CompletedTask;
+    private static int _stopVersion;
 
     private readonly string _dir;
     private readonly string _endpoint;
@@ -47,7 +49,6 @@ public sealed partial class TelemetryService
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _heartbeatTimer;
     private TelemetryState _state = new();
     private string _installId = string.Empty;
-    private bool _started;
 
     private TelemetryService(string dir, string endpoint, Func<string> clientVersion)
     {
@@ -116,9 +117,9 @@ public sealed partial class TelemetryService
     public static void Start(AppConfig config, string? endpoint = null, bool uploadOnStartup = true)
     {
         if (!ShouldRun()) return;
-        if (!config.TelemetryEnabled || !config.TelemetryConsented)
+        if (!config.TelemetryUploadEnabled)
         {
-            if (uploadOnStartup) _ = Task.Run(ClearAttachmentFiles);
+            if (uploadOnStartup && config.TelemetryUploadChoice == false) Stop(suppressToday: false);
             return;
         }
 
@@ -128,38 +129,58 @@ public sealed partial class TelemetryService
             {
                 return;
             }
+            if (!_stopping.IsCompleted)
+            {
+                var dispatcher = App.MainWindow?.DispatcherQueue;
+                var version = _stopVersion;
+                _ = _stopping.ContinueWith(_ => dispatcher?.TryEnqueue(() =>
+                {
+                    if (version == _stopVersion && config.TelemetryUploadEnabled)
+                        Start(config, endpoint, uploadOnStartup);
+                }), TaskScheduler.Default);
+                return;
+            }
 
+            TelemetryService? service = null;
             try
             {
-                var service = new TelemetryService(
-                    TelemetryDir,
+                service = new TelemetryService(TelemetryDir,
                     string.IsNullOrWhiteSpace(endpoint) ? DefaultEndpoint : endpoint,
                     () => UpdateService.CurrentVersion);
-                try
-                {
-                    service.Initialize();
-                    _current = service;
-                    if (uploadOnStartup) service.StartDailyUpload(config);
-                }
-                catch
-                {
-                    service.StopTimers();
-                    _current = null;
-                }
+                service.Initialize();
+                _current = service;
+                if (uploadOnStartup) service.StartDailyUpload(config);
             }
-            catch { }
+            catch (Exception error)
+            {
+                _current = null;
+                if (service is not null) _stopping = service.StopTimers();
+                FailureLog.Write("telemetry.start", code: error.HResult, level: FailureLog.Level.Warning);
+                config.TelemetryScriptLogStatus = "未能启动上报服务，下次启动时会重试。";
+            }
         }
     }
 
     /// <summary>开关关闭时停止心跳并清空待发队列，保留安装标识。</summary>
-    public static void Stop()
+    public static void Stop() => Stop(suppressToday: true);
+
+    private static void Stop(bool suppressToday)
     {
+        if (!ShouldRun()) return;
         lock (Gate)
         {
+            _stopVersion++;
+            DateOnly? day = suppressToday ? DateOnly.FromDateTime(DateTime.Now) : null;
             var service = _current;
             _current = null;
-            if (service is not null) service.Dispose();
-            else ClearAttachmentFiles();
+            if (service is not null)
+            {
+                _stopping = service.StopTimers(discardPending: true, suppressDay: day);
+            }
+            else
+            {
+                _stopping = _stopping.ContinueWith(_ => DiscardInactiveUploads(day), TaskScheduler.Default);
+            }
         }
     }
 
@@ -280,7 +301,7 @@ public sealed partial class TelemetryService
         _state.FailureCounts = null;
         _state.FailureCodes = null;
         SaveState();
-        StopTimers();
+        _ = StopTimers();
     }
 
     private void EnqueueProfileEvent()
@@ -558,36 +579,35 @@ public sealed partial class TelemetryService
     private string StatePath => Path.Combine(_dir, "state.json");
     private string QueuePath => Path.Combine(_dir, "queue.ndjson");
 
-    /// <summary>退出收尾：只停定时器与 HttpClient，保留队列待下次上报。</summary>
-    private void StopTimers()
+    /// <summary>退出时保留队列。撤回上报许可时，等当前请求退出后清理再释放目录所有权。</summary>
+    private Task StopTimers(bool discardPending = false, DateOnly? suppressDay = null)
     {
         try
         {
             _heartbeatTimer?.Stop();
             _heartbeatTimer = null;
             _dailyStop.Cancel();
-            if (_dailyTask is { IsCompleted: false })
-                _ = _dailyTask.ContinueWith(_ => _owner?.Dispose(), TaskScheduler.Default);
-            else _owner?.Dispose();
             _http.Dispose();
         }
-        catch { }
-    }
-
-    /// <summary>关闭开关：停止心跳、清空待发队列，保留 install.json（计划书 §7.2）。</summary>
-    public void Dispose()
-    {
-        try
+        catch (Exception error)
         {
-            DisableAttachments();
-            StopTimers();
-
-            var queue = QueuePath;
-            if (File.Exists(queue))
-            {
-                File.WriteAllText(queue, string.Empty, new UTF8Encoding(false));
-            }
+            FailureLog.Write("telemetry.stop", code: error.HResult, level: FailureLog.Level.Warning);
         }
-        catch { }
+
+        var owner = _owner;
+        _owner = null;
+        if (!discardPending && _dailyTask is not { IsCompleted: false })
+        {
+            owner?.Dispose();
+            return Task.CompletedTask;
+        }
+
+        return (_dailyTask ?? Task.CompletedTask).ContinueWith(_ =>
+        {
+            using (owner)
+            {
+                if (discardPending && owner is not null) DiscardPendingUploads(_dir, suppressDay);
+            }
+        }, TaskScheduler.Default);
     }
 }

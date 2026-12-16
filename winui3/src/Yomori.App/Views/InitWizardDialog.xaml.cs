@@ -94,7 +94,6 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         _config = config;
         _replay = replay;
-        TelemetrySwitch.IsOn = config.TelemetryEnabled;
         ExitButton.Content = replay ? "关闭引导" : "退出 Yomori";
         CloseHintText.Visibility = replay ? Visibility.Collapsed : Visibility.Visible;
         ApplyBackdropPreference();
@@ -173,6 +172,11 @@ public sealed partial class InitWizardDialog : ContentDialog
     // ---- 步骤切换 ----
     private void ShowStep(string step)
     {
+        if (step == InitWizardPlan.WelcomeId)
+        {
+            TelemetrySwitch.IsOn = _config?.TelemetryUploadChoice ?? !_replay;
+            TelemetrySaveErrorText.Visibility = Visibility.Collapsed;
+        }
         UpdateStepBar(step);
         PageWelcome.Visibility = step == InitWizardPlan.WelcomeId ? Visibility.Visible : Visibility.Collapsed;
         PageRdpConfirm.Visibility = step == InitWizardPlan.RdpConfirmId ? Visibility.Visible : Visibility.Collapsed;
@@ -194,7 +198,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         // 跳过按钮只在「重新观看」模式显示；首次启动坚决不给跳过的入口
         SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
 
-        // 底部按钮：欢迎页「下一步」由勾选状态决定；检测页禁用；完成页「完成」；其余隐藏
+        // 欢迎页可直接下一步，远程桌面变更页须明确确认。
         NextButton.Visibility = step == InitWizardPlan.WelcomeId || step == InitWizardPlan.RdpConfirmId
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -284,15 +288,13 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         if (PageWelcome.Visibility == Visibility.Visible)
         {
-            if (_config is not null)
+            if (App.ViewModel?.TrySetTelemetryUpload(TelemetrySwitch.IsOn, uploadOnStartup: !_replay,
+                    correlation: _state.DiagnosticId) != true)
             {
-                _config.TelemetryEnabled = TelemetrySwitch.IsOn;
-                _config.TelemetryConsented = true;
-                App.ViewModel?.SaveConfig();
-                if (TelemetrySwitch.IsOn)
-                {
-                    TelemetryService.Start(_config);
-                }
+                TelemetrySwitch.IsOn = _config?.TelemetryUploadChoice ?? !_replay;
+                TelemetrySaveErrorText.Text = $"保存上报设置失败，请重试。诊断编号 {_state.DiagnosticId}";
+                TelemetrySaveErrorText.Visibility = Visibility.Visible;
+                return;
             }
             ShowStep(InitWizardPlan.RdpConfirmId);
             return;
