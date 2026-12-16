@@ -5,6 +5,7 @@
   "source": "https://github.com/longer-sausage/ok-ap/releases",
   "mirrorChyanRid": "OK-AzurPromilia",
   "checkedOn": "2026-12-11",
+  "frontend": "oks",
   "commands": [
     {
       "id": "task1-exit",
@@ -18,7 +19,7 @@
   ],
   "manualHint": "Mirror 酱提供国服安装版。国际服安装版及两种区服的便携版请从上游发布页选择。安装版绑定 ok-ap.exe，便携版完整解压后绑定 ok-ap.cmd。-t 的数字对应一次性任务列表，版本升级后请复核序号。",
   "log": {
-    "dirs": ["logs", "data/apps/ok-ap/working/logs"],
+    "dirs": ["data/apps/ok-ap/working/logs"],
     "pattern": "ok-script.log",
     "encoding": "auto",
     "followTail": true,
