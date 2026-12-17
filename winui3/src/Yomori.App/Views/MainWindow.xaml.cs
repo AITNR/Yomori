@@ -3078,6 +3078,9 @@ public sealed partial class MainWindow : Window
                     tasksPage.SetNarrowLayout(_isNarrowLayout);
                 }
                 break;
+            case "script-settings":
+                ContentFrame.Navigate(typeof(Views.ScriptSettingsPage));
+                break;
             case "stats":
                 ContentFrame.Navigate(typeof(Views.StatsPage));
                 break;

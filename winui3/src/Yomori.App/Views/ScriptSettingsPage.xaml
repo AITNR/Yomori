@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page x:Class="Yomori.Views.ScriptSettingsPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      NavigationCacheMode="Required">
+
+    <Grid Padding="22,8,22,12" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <StackPanel Spacing="4">
+            <TextBlock Text="脚本设置" Style="{StaticResource YomoriPageTitleStyle}" />
+            <TextBlock Text="选择项目、安装和配置实例。这里修改的是脚本自己的设置，不是 Yomori 的启动参数。"
+                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <Grid x:Name="Columns" Grid.Row="1" ColumnSpacing="12" SizeChanged="OnColumnsSizeChanged">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="CatalogColumn" Width="226" />
+                <ColumnDefinition x:Name="EditorColumn" Width="*" />
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition x:Name="CatalogRow" Height="*" />
+                <RowDefinition x:Name="EditorRow" Height="0" />
+            </Grid.RowDefinitions>
+
+            <Border x:Name="CatalogPane"
+                    Padding="10" CornerRadius="12" BorderThickness="1"
+                    Background="{ThemeResource YomoriSurface1TranslucentBrush}"
+                    BorderBrush="{ThemeResource YomoriSemanticBorderBrush}">
+                <Grid RowSpacing="6">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBox x:Name="ProjectSearch" PlaceholderText="搜索脚本或游戏"
+                             TextChanged="OnProjectSearch"
+                             AutomationProperties.Name="搜索脚本或游戏"
+                             AutomationProperties.AutomationId="ScriptSettings.ProjectSearch" />
+                    <TextBlock x:Name="ProjectCount" Grid.Row="1" FontSize="12"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    <ListView x:Name="ProjectList" Grid.Row="2" SelectionMode="Single"
+                              SelectionChanged="OnProjectSelection" AutomationProperties.Name="适配脚本目录"
+                              AutomationProperties.AutomationId="ScriptSettings.ProjectList" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="EditorPane" Grid.Column="1"
+                    Padding="12" CornerRadius="12" BorderThickness="1"
+                    Background="{ThemeResource YomoriSurface1TranslucentBrush}"
+                    BorderBrush="{ThemeResource YomoriSemanticBorderBrush}">
+                <Grid RowSpacing="7">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <ScrollViewer x:Name="SettingsScroll" HorizontalScrollBarVisibility="Disabled"
+                                  HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto"
+                                  HorizontalContentAlignment="Stretch" Padding="2,0,8,4">
+                        <StackPanel Spacing="10">
+                            <TextBlock x:Name="SelectedProjectTitle" Text="请选择脚本" FontSize="20"
+                                       FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ContextText" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+                            <ComboBox x:Name="InstallPicker" Header="脚本安装"
+                                      PlaceholderText="选择已找到的安装" HorizontalAlignment="Stretch"
+                                      SelectionChanged="OnInstallationSelection"
+                                      AutomationProperties.AutomationId="ScriptSettings.Installation" IsEnabled="False" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="SelectInstallButton" Content="选择脚本入口" Click="OnPickInstallation"
+                                        AutomationProperties.AutomationId="ScriptSettings.PickInstallation" IsEnabled="False" />
+                                <Button x:Name="ScanButton" Content="重新查找" Click="OnRescan"
+                                        AutomationProperties.AutomationId="ScriptSettings.Rescan" IsEnabled="False" />
+                            </StackPanel>
+                            <ComboBox x:Name="ConfigPicker" Header="配置文件或实例"
+                                      PlaceholderText="选择配置文件" HorizontalAlignment="Stretch"
+                                      SelectionChanged="OnConfigSelection"
+                                      AutomationProperties.AutomationId="ScriptSettings.Configuration" IsEnabled="False" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="SelectFileButton" Content="选择配置文件" Click="OnPickConfig"
+                                        AutomationProperties.AutomationId="ScriptSettings.PickConfiguration" IsEnabled="False" />
+                                <Button x:Name="ReloadButton" Content="重新读取" Click="OnReload"
+                                        AutomationProperties.AutomationId="ScriptSettings.Reload" IsEnabled="False" />
+                            </StackPanel>
+                            <InfoBar x:Name="StatusBar" IsOpen="False" IsClosable="False"
+                                     AutomationProperties.AutomationId="ScriptSettings.Status" />
+                            <StackPanel x:Name="FieldsPanel" Spacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="FileDetails" IsTextSelectionEnabled="True" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                <ComboBox x:Name="FieldGroupPicker" Header="分组"
+                                          HorizontalAlignment="Stretch" SelectionChanged="OnFieldGroup"
+                                          AutomationProperties.AutomationId="ScriptSettings.Groups" />
+                                <TextBox x:Name="FieldSearch" PlaceholderText="搜索设置项"
+                                         TextChanged="OnFieldSearch" AutomationProperties.Name="搜索设置项"
+                                         AutomationProperties.AutomationId="ScriptSettings.FieldSearch" />
+                                <StackPanel x:Name="Form" Spacing="10" />
+                                <TextBlock x:Name="NoFields" TextWrapping="Wrap" Visibility="Collapsed"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                <Button x:Name="MoreButton" Content="显示更多设置" Click="OnMore"
+                                        Visibility="Collapsed" AutomationProperties.AutomationId="ScriptSettings.More" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <Grid Grid.Row="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="SaveButton" Content="保存修改" Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSave" AutomationProperties.AutomationId="ScriptSettings.Save" IsEnabled="False" />
+                            <Button x:Name="BackupButton" Content="恢复上一份" Click="OnRestore"
+                                    AutomationProperties.AutomationId="ScriptSettings.Restore" IsEnabled="False" />
+                        </StackPanel>
+                        <ProgressRing x:Name="BusyRing" Grid.Column="1" Width="20" Height="20" IsActive="False"
+                                      AutomationProperties.Name="正在读取脚本配置" />
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</Page>

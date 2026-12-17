@@ -1,0 +1,86 @@
+name: Script settings preview build
+on:
+  push:
+    branches: [feat/script-settings-20261217]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: script-settings-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  settings-checks:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Check catalog, adapters and coverage
+        shell: pwsh
+        run: |
+          python winui3/tests/verify_script_settings_catalog.py
+          if ($LASTEXITCODE -ne 0) { throw 'Catalog verification failed' }
+          dotnet run --project winui3/tests/ScriptSettingsChecks/ScriptSettingsChecks.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Script settings tests failed' }
+          ./winui3/tools/Test-WinUiLogCoverageFixtures.ps1
+          ./winui3/tools/Test-WinUiLogCoverage.ps1 -Check -RequireDirectTarget
+
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify pinned native input matches this commit
+        shell: pwsh
+        run: |
+          git diff --quiet 5ca949ffe9cd500c57946075d4c695e581a7dd6e HEAD -- winui3/native-deps winui3/src/Yomori.RdpNative winui3/tools/build_native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Native source differs from the verified build input' }
+      - name: Get existing x64 FreeRDP binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-dlls
+          path: winui3/src/Yomori.RdpNative/build/Release
+          github-token: ${{ github.token }}
+          repository: AITNR/Yomori
+          run-id: 49762473719
+      - name: Compile and verify isolated WinUI preview
+        shell: pwsh
+        env:
+          YomoriAdaptationPublicKey: ${{ vars.YOMORI_ADAPTATION_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'settings-preview'
+          dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 "-p:Version=2.6.6-dev.$env:GITHUB_RUN_NUMBER" -o $out
+          if ($LASTEXITCODE -ne 0) { throw 'WinUI x64 build failed' }
+          foreach ($name in 'Yomori.exe','Yomori.dll','Yomori.pri','coreclr.dll','Microsoft.UI.Xaml.dll','ycn_rdp.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $out $name) -PathType Leaf)) { throw "Missing preview file: $name" }
+          }
+          if (!(Get-ChildItem -LiteralPath $out -Filter ScriptSettingsPage.xbf -Recurse -File)) { throw 'Compiled settings page missing' }
+          if (!(Test-Path -LiteralPath (Join-Path $out 'assets'))) { New-Item -ItemType Directory -Path (Join-Path $out 'assets') | Out-Null }
+          "$env:GITHUB_SHA" | Set-Content -LiteralPath (Join-Path $out 'source-commit.txt') -Encoding ascii
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath 'Yomori-script-settings-preview-win-x64.zip'
+          (Get-FileHash -LiteralPath 'Yomori-script-settings-preview-win-x64.zip' -Algorithm SHA256).Hash | Set-Content -LiteralPath 'SHA256SUMS.txt' -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yomori-script-settings-preview-win-x64
+          path: |
+            Yomori-script-settings-preview-win-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

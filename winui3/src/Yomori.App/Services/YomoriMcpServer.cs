@@ -665,7 +665,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         var act = (args.Action ?? "list").Trim().ToLowerInvariant();
         if (act == "start")
         {
-            if (ScriptTransferGate.BlocksStart) return Err("脚本正在下载或更新，请稍后再启动");
+            if (ScriptTransferGate.BlocksStart) return Err("脚本正在下载、更新或保存设置，请稍后再启动");
             if (_vm.IsRunning) return Ok(new { started = false, isRunning = true, message = "任务队列已在运行中" });
             _vm.Start();
             return Ok(new { started = true, isRunning = _vm.IsRunning, statusText = _vm.PanelStatusText });

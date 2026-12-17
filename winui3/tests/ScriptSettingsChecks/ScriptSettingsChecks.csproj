@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.App/Services/ScriptSettings/ScriptSetting*.cs"
+             Exclude="../../src/Yomori.App/Services/ScriptSettings/ScriptSettingsCatalog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ScriptSettings/ScriptProjectInterface.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ScriptSettings/ScriptMaaSettings.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ScriptSettings/ScriptRepresentative*.cs" />
+  </ItemGroup>
+</Project>

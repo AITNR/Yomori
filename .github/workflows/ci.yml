@@ -93,6 +93,15 @@ jobs:
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: 校验脚本设置目录和持久化
+        if: steps.changes.outputs.data_only != 'true'
+        shell: pwsh
+        run: |
+          python winui3/tests/verify_script_settings_catalog.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project winui3/tests/ScriptSettingsChecks/ScriptSettingsChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   build:
     name: 编译
     needs: adaptations

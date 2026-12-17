@@ -395,6 +395,13 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
+                <NavigationViewItem Tag="script-settings" Content="脚本设置" ToolTipService.ToolTip="编辑第三方脚本的设置"
+                                    AutomationProperties.AutomationId="Navigation.ScriptSettings">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9F5;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
                 <NavigationViewItem Tag="channel-mgmt" Content="通道" ToolTipService.ToolTip="后台通道与账户">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE77B;" />

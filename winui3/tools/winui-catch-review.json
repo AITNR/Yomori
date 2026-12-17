@@ -5,6 +5,7 @@
   "requireTraceTarget": true,
   "directBaseline": {"count": 988, "total": 1332},
   "groups": [
+    {"id": "G79", "kind": "normal", "reason": "FAT 系文件系统不支持 ReplaceFile 时，尝试同目录的有界回退；确实保存失败才由上层按保存阶段记录。", "evidence": []},
     {"id": "G01", "kind": "normal", "reason": "不存在即空值、初始化或幂等清理；文件访问和解析故障由相邻异常分支处理。", "evidence": []},
     {"id": "G02", "kind": "normal", "reason": "调用方取消、会话退役或重复释放。用户主动结束不作为异常。", "evidence": []},
     {"id": "G03", "kind": "normal", "reason": "按 PID 查询时目标已经退出。不存在是正常竞态；身份核对和权限错误另行记录。", "evidence": []},
@@ -85,6 +86,10 @@
     {"id": "G78", "kind": "structured", "reason": "帧捕获工作者退出时分别记录取消、等待、资源释放阶段，不遗漏最终抛出的首个错误。", "evidence": [{"file": "Services/ReadOnlyFramePump.cs", "marker": "void Record"}, {"file": "Services/ReadOnlyFramePump.cs", "marker": "FailureLog.Write(stage, error, Channel)"}]}
   ],
   "catches": [
+    {"hash": "65916ed62ad9c31c6b0d", "file": "winui3/src/Yomori.App/Services/ScriptSettings/ScriptSettingFiles.cs", "member": "Replace", "group": "G79", "count": 1},
+    {"hash": "b3b4c5dd761c78bbed33", "file": "winui3/src/Yomori.App/Services/ScriptSettings/ScriptSettingFiles.cs", "member": "CheckBackup", "group": "G01", "count": 1},
+    {"hash": "af7d82c24c02cfeb39dd", "file": "winui3/src/Yomori.App/Services/ScriptSettings/ScriptSettingLines.cs", "member": "SplitScalar", "group": "G06", "count": 1},
+    {"hash": "f48e470ba300f7a8d5a0", "file": "winui3/src/Yomori.App/Views/ScriptSettingsPage.xaml.cs", "member": "RunAsync", "group": "G02", "count": 1},
     {"hash": "85afafa58a0d307f4210", "file": "winui3/src/Yomori.App/Helpers/HomeBannerPicker.cs", "member": "ReadCatalog", "group": "G01", "count": 1},
     {"hash": "ea5419a2cdaaa868d6d4", "file": "winui3/src/Yomori.App/Helpers/HomeBannerPicker.cs", "member": "ReadCatalog", "group": "G01", "count": 1},
     {"hash": "94a3cbec502a94868f8b", "file": "winui3/src/Yomori.App/Helpers/RelayCommand.cs", "member": "Execute", "group": "G10", "count": 1},
@@ -427,6 +432,10 @@
     {"hash": "941db1b9f7903f2bcbe2", "file": "winui3/src/Yomori.App/Views/TasksPage.xaml.cs", "member": "RunOnUiThreadAsync", "group": "G76", "count": 1}
   ],
   "routes": [
+    {"operation": "catch-route.normal.script-settings.fat-replace-fallback", "original": "65916ed62ad9c31c6b0d", "instrumented": "e27f036a5efa457b92da"},
+    {"operation": "catch-route.normal.script-settings.first-save-no-backup", "original": "b3b4c5dd761c78bbed33", "instrumented": "87478e5f9a28ce35f041"},
+    {"operation": "catch-route.normal.script-settings.yaml-escaped-scalar-skipped", "original": "af7d82c24c02cfeb39dd", "instrumented": "d1cc7ab21bdb132c3a26"},
+    {"operation": "catch-route.normal.script-settings.navigation-cancelled", "original": "f48e470ba300f7a8d5a0", "instrumented": "3c9a49f61521543c84f0"},
     {"operation": "catch-route.delegated.agent-bridge-cleanup.delete.83f21b50", "original": "83f21b5027d6004d773e", "instrumented": "86ff998a10e2bb9b9720"},
     {"operation": "catch-route.delegated.agent-bridge-cleanup.run.39e0641e", "original": "39e0641e956452ddbb76", "instrumented": "70ba892e5870e5406f1e"},
     {"operation": "catch-route.delegated.agent-bridge-cleanup.run.acbc7351", "original": "acbc73513bcf1e604007", "instrumented": "1608a014197f0b3201ae"},
