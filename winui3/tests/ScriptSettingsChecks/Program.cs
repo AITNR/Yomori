@@ -201,9 +201,23 @@ try
     using var mfwRoot = JsonDocument.Parse(mfw);
     var mfwDoc = ScriptSettingDocument.Parse(Encoding.UTF8.GetBytes(mfw), ".json");
     var (mfwName, mfwFields) = new ScriptMaaSettings(mfwDoc, schema).Project(mfwRoot.RootElement, "mfw")!.Value;
-    Check(mfwName == "MFW-PyQt6" && mfwFields.Count == 3 &&
-        !mfwFields.Any(f => f.Id.Contains("/flag", StringComparison.Ordinal) || f.Id.EndsWith("/login", StringComparison.Ordinal)),
-        "MFW exposed an unresolved branch or a private input.");
+    // The PI defines both a stored input and an absent, editable default. Neither
+    // unresolved branch controls nor password inputs belong in the result.
+    string[] expectedMfwFields =
+    [
+        "/tasks/0/is_checked",
+        "/tasks/0/task_option/count/value/comment",
+        "/tasks/0/task_option/count/value/times",
+        "/tasks/0/task_option/mode/value",
+    ];
+    Check(mfwName == "MFW-PyQt6" && mfwFields.Select(f => f.Id).Order(StringComparer.Ordinal)
+        .SequenceEqual(expectedMfwFields), "Unexpected MFW settings paths: " + string.Join(", ", mfwFields.Select(f => f.Id)));
+    var comment = mfwFields.Single(f => f.Id.EndsWith("/comment", StringComparison.Ordinal));
+    Check(comment.Insertion is not null && comment.Value == "", "Optional MFW input default is not safe to insert.");
+    using var mfwAfter = JsonDocument.Parse(mfwDoc.Apply(mfwFields, new Dictionary<string, string> { [comment.Id] = "note" }));
+    var savedMfwInputs = mfwAfter.RootElement.GetProperty("tasks")[0].GetProperty("task_option").GetProperty("count").GetProperty("value");
+    Check(savedMfwInputs.GetProperty("comment").GetString() == "note" &&
+        savedMfwInputs.GetProperty("login").GetString() == "masked", "MFW input insertion changed an unrelated private value.");
     RepresentativeChecks.Run(folder);
 }
 finally

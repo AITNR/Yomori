@@ -223,7 +223,7 @@ internal static class ScriptSettingsCatalog
         // The dropdown needs a label, not the contents of every instance in the installation.
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         Span<byte> data = stackalloc byte[4096];
-        var total = stream.ReadAtLeast(data, Math.Min(data.Length, (int)Math.Min(stream.Length, data.Length)), throwIfEndOfStream: false);
+        var total = stream.ReadAtLeast(data, data.Length, false);
         var bytes = data[..total];
         if (bytes.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) bytes = bytes[3..];
         var reader = new Utf8JsonReader(bytes, isFinalBlock: total < data.Length, new JsonReaderState(new JsonReaderOptions
