@@ -31,7 +31,7 @@ internal sealed class ExportOptionsDialog
         // ⚠️ WinUI 3 的 CheckBox 只有 Checked / Unchecked 两个事件 ——
         // 既没有 UWP 那个 Toggled，也没有 IsCheckedChanged。
         // 写错事件名会报 CS1061，并**连带**带出一串 XamlCompiler WMC 错误
-        // （RdpView / RdpChannel / ChannelOverviewItem 全都"解析不到"），
+        // （RdpView / RdpChannel 全都"解析不到"），
         // 那些 WMC 报错全是这一个 CS 错误的下游症状，别顺着去查 XAML。
         HookToggle(_appSettings, () => Refresh());
         HookToggle(_tasks, () => Refresh());

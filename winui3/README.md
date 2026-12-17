@@ -299,10 +299,8 @@ winui3/
    │  ├─ RdpChannelPaths.cs        # 桥目录规则（按账户名分目录，纯函数）
    │  ├─ RdpChannelPlanner.cs      # 分组 + 启动计划 + 并发上限（纯函数）
    │  ├─ RunSummary.cs             # 整轮汇总（纯函数）
-   │  ├─ ChannelOverviewItem.cs    # 主页通道概览快照行
    │  ├─ RdpClientStateMachine.cs  # 内嵌客户端连接状态机
    │  ├─ RdpInputMapper.cs         # 鼠标 / 键盘 → RDP 输入事件
-   │  ├─ RdpErrorText.cs           # RDP 错误码 → 中文说明
    │  ├─ TaskConfig.cs             # 单条任务配置（含 channel_id，键名与 config.json 完全一致）
    │  ├─ TaskScopePlanner.cs       # 【按通道编排任务】分组读取 / 通道内移动 / 改派 / 序号重编（纯函数）
    │  ├─ ChannelScope.cs           # 任务页左侧「执行通道」列表的一项（本地 / 通道 / 未知通道）
