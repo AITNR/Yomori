@@ -84,7 +84,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private readonly UuSessionFixScheduler _uuFixScheduler;
 
-    /// <summary>连接后延迟回收工作集（结构照 UuSessionFixScheduler：静置再执行）。</summary>
+    /// <summary>连接成功后延迟整理一次主进程的常驻工作集。</summary>
     private readonly WorkingSetTrimScheduler _workingSetTrimScheduler;
 
     private ScriptRunner? _runner;
@@ -135,8 +135,7 @@ public sealed partial class MainViewModel : ObservableObject
         _workingSetTrimScheduler = new WorkingSetTrimScheduler(
             _dispatcher,
             AppendLog,
-            () => Config.TrimWorkingSetOnIdle,
-            () => IsRunning);
+            () => Config.TrimWorkingSetOnIdle);
         _configManager = new ConfigManager(AppPaths.ConfigPath);
         _logger = new FileLogger(AppPaths.LogDir, bindLog: DiagnosticRun.BindLog);
         var modelLogger = _logger;
@@ -675,14 +674,6 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 FailureLog.Write("memory.sample-embedded", ex, connection.Key, code: client.Session);
             }
-        }
-
-        // 长时间挂着时工作集会被零散触碰慢慢拉回去，隔 30 分钟补清一次。
-        // 只有「有连接且没有任务在跑」才做；调度器内部还有最小间隔闸门。
-        if (connections.Any(c => c.Client is not null))
-        {
-            try { _workingSetTrimScheduler.NotifyIdle(30); }
-            catch (Exception ex) { FailureLog.Write("memory.schedule-idle-trim", ex); }
         }
     }
 
@@ -3253,25 +3244,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>关闭 UU 修复开关：取消尚未开始的等待。</summary>
     public void CancelUuFixSchedule() => _uuFixScheduler.Cancel();
 
-    /// <summary>
-    /// 报告一次「连接状态变化」，由调度器在静置 10 秒后回收一次工作集。
-    ///
-    /// <para>为什么不立刻回收：连接时 D3D 设备、交换链、staging、解码表面正在分配并上首帧，
-    /// 此刻刷工作集会把刚写热的页赶走，下一帧全硬缺页。规则与 UU 修复一致 ——
-    /// 「最后一次连接动作之后静置再执行」，两路先后连上只清一次。</para>
-    /// </summary>
-    public void NotifyWorkingSetTrim(string source)
-    {
-        if (!Config.TrimWorkingSetOnIdle)
-        {
-            return;
-        }
-
-        _workingSetTrimScheduler.Notify(source);
-    }
-
-    /// <summary>取消尚未执行的工作集回收（退出时用）。</summary>
-    public void CancelWorkingSetTrim() => _workingSetTrimScheduler.Cancel();
+    /// <summary>退出时永久停止连接后的工作集回收。</summary>
+    internal void DisposeWorkingSetTrim() => _workingSetTrimScheduler.Dispose();
 
     /// <summary>
     /// 请求一次「把控制台切回主控会话」。调用点必须是连接批次收敛之后，
@@ -3551,12 +3525,18 @@ public sealed partial class MainViewModel : ObservableObject
             && !line.Contains(MemoryLogTag, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// 配置里会直接影响界面的开关（当前只有开发者模式）改完要立刻重排日志页。
+    /// 开发者模式即时更新日志可见性，关闭内存回收立即取消当前计时。
     /// 设置页那边 <c>x:Bind</c> 改的就是这同一个 <see cref="Config"/> 实例，钩在这里最省事
     /// （也顺带覆盖了以后任何一处程序化改动）。
     /// </summary>
     private void OnConfigPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(AppConfig.TrimWorkingSetOnIdle) && !Config.TrimWorkingSetOnIdle)
+        {
+            _workingSetTrimScheduler.Cancel();
+            return;
+        }
+
         if (e.PropertyName != nameof(AppConfig.DeveloperMode))
         {
             return;
@@ -5146,7 +5126,6 @@ public sealed partial class MainViewModel : ObservableObject
         // 独立窗口模式会在下面再进 ConnectSurfaceNow，那里也会通知一次 ——
         // 调度器按状态机合并，重复通知只会重置 18 秒，不会叠加执行。
         NotifyUuFixRelevantAction("连接通道");
-        NotifyWorkingSetTrim("连接通道");
 
         if (UsesMstscaxMode)
         {
@@ -5368,7 +5347,6 @@ public sealed partial class MainViewModel : ObservableObject
         RdpSessionInfo? reusable, bool singleActive)
     {
         NotifyUuFixRelevantAction("连接通道");
-        NotifyWorkingSetTrim("连接通道");
 
         IsRdpBusy = true;
         RdpStatusText = "正在连接目标会话…";
@@ -5547,7 +5525,11 @@ public sealed partial class MainViewModel : ObservableObject
         // 连上之后补一次静音：音频会话要等媒体流建立才存在，
         // 连接前无法施加，配置里的静音状态只能在这时候补。
         surface.Connected += () =>
+        {
+            _workingSetTrimScheduler.NotifyConnected("内嵌 ActiveX 已连接",
+                () => ReferenceEquals(GetMstscaxSurface(channelId), surface));
             EnqueueUi(() => ApplyPendingMute(channelId), channelId, "apply-surface-mute");
+        };
 
         surface.LoginCompleted += () =>
             EnqueueUi(() =>
@@ -5917,7 +5899,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         NotifyUuFixRelevantAction("MCP 连接通道");
-        NotifyWorkingSetTrim("MCP 连接通道");
 
         if (UsesMstscaxMode)
         {
@@ -6958,7 +6939,7 @@ public sealed partial class MainViewModel : ObservableObject
         conn.OnConnected = (_, e) =>
         {
             WriteRdpTrace(key, "rdp_connected", 0, (long)Stopwatch.GetElapsedTime(connectAt).TotalMilliseconds);
-            OnEmbedConnected(conn, e);
+            OnEmbedConnected(conn, client, e);
         };
         conn.OnDisconnected = (_, e) =>
         {
@@ -7067,16 +7048,14 @@ public sealed partial class MainViewModel : ObservableObject
         return created;
     }
 
-    private void OnEmbedConnected(EmbedConnection conn, (int Session, uint Width, uint Height) e)
+    private void OnEmbedConnected(EmbedConnection conn, RdpEmbeddedClient client, (int Session, uint Width, uint Height) e)
     {
+        // 手动、任务自动和 MCP 连接共用真实成功事件。调度器在 UI 线程复核实例仍有效。
+        _workingSetTrimScheduler.NotifyConnected("内嵌已连接", () => ReferenceEquals(conn.Client, client));
+
         // 原生事件循环线程回调：AppendLog 自带编组；UI 属性必须 Post 到 UI 线程
         // （直接设 RdpStatusText 会触发 x:Bind 跨线程 set_Text → RPC_E_WRONG_THREAD 崩溃）
         AppendSurfaceLog(conn.Key, $"连接建立：桌面 {e.Width}×{e.Height}，画面已嵌入窗口。");
-
-        // 回收工作集必须挂在「真正连上」这里，不能只挂在「连接通道」按钮上：
-        // 任务批次会自动连接通道（2026-11-04 实测：整批自动连接一次都没触发回收，
-        // 因为那条路径不经过按钮入口）。重复写只会重置 10 秒等待，不会多清一次。
-        NotifyWorkingSetTrim("内嵌已连接");
 
         // 手动连接走这里：只有真正连上了才请求切回。
         // 任务批次期间不在这里动手 —— RunChannelsAsync 会在所有通道收敛后统一切一次。
@@ -7085,9 +7064,6 @@ public sealed partial class MainViewModel : ObservableObject
             _ = TriggerControllerSessionReturnAsync("手动连接", true);
         }
 
-        // 刻意不在这里通知：本回调跑在原生渲染线程上，且正处在 D3D/SwapChain 建立的关键路径里。
-        // 用户点「连接通道」时已经通知过一次，这里再插一次只会把 18 秒的等待重置一遍，
-        // 收益为零，却多一次跨线程入队。
         Post(() =>
         {
             if (RdpStatusText.Contains("内嵌连接中", StringComparison.Ordinal))

@@ -208,6 +208,7 @@ public sealed partial class MainWindow : Window
             _bellAnimationFailures.End(recovered: false);
             RunWindowCleanup("window.dispose-mcp", () => App.McpServer?.Dispose(), correlation);
             RunWindowCleanup("window.close-mstscax-capture", MstscaxCaptureWindow.CloseAll, correlation);
+            RunWindowCleanup("window.dispose-working-set-trim", VM.DisposeWorkingSetTrim, correlation);
             RunWindowCleanup("window.dispose-embedded-client", VM.DisposeEmbedClient, correlation);
             RunWindowCleanup("window.dispose-mstscax-surfaces", VM.DisposeAllMstscaxSurfaces, correlation);
             RunWindowCleanup("window.dispose-agent-sessions", VM.DisposeAgentSessions, correlation);
@@ -1410,6 +1411,7 @@ public sealed partial class MainWindow : Window
         // 退出流程一开始就掐掉「切回主控会话」的排队请求：再等窗口 Closed 才处理，
         // 切换命令可能已经和关闭时序抢在一起了。
         RunWindowCleanup("window.cancel-controller-return", () => App.ViewModel?.SuppressControllerSessionReturn(), correlation);
+        RunWindowCleanup("window.dispose-working-set-trim", VM.DisposeWorkingSetTrim, correlation);
 
         RunWindowCleanup("window.stop-auto-exit-timer", () => _autoExitTimer?.Stop(), correlation);
         _autoExitTimer = null;

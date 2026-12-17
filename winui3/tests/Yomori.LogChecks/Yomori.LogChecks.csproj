@@ -13,6 +13,9 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="PerformanceRegressionChecks.cs" />
+    <Compile Include="WorkingSetTrimChecks.cs" />
+    <Compile Include="WorkingSetTrimDispatchStubs.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\WorkingSetTrimScheduler.cs;..\..\src\Yomori.App\Services\WorkingSetTrimmer.cs" />
     <Compile Include="AgentTestStubs.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentPayloadIdentity.cs" Link="Production\Services\AgentPayloadIdentity.cs" />
 
@@ -21,6 +24,7 @@
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\Helpers\FormatHelper.cs" />
 
     <Compile Include="..\..\src\Yomori.App\Models\AgentVersionInfo.cs" Link="Production\Models\AgentVersionInfo.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\AppConfig.cs;..\..\src\Yomori.App\Models\WindowConfig.cs;..\..\src\Yomori.App\Models\WindowBackdrops.cs;..\..\src\Yomori.App\Models\ExportOptions.cs;..\..\src\Yomori.App\Models\TaskScopePlanner.cs;..\..\src\Yomori.App\Models\ChannelScope.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" Link="Production\Models\TaskTypeModels.cs" />

@@ -450,13 +450,14 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBlock Text="空闲自动压缩内存" FontSize="13" VerticalAlignment="Center"
+                                <TextBlock Text="连接后自动回收多余内存" FontSize="13" VerticalAlignment="Center"
                                            Foreground="{ThemeResource YomoriTextPrimaryBrush}" />
-                                <yc:HelpTip Title="低内存驻留优化"
-                                            Body="开启后在连接稳定或空闲阶段自动回收后台工作集，降低挂机期间的物理内存占用。" />
+                                <yc:HelpTip Title="工作集内存整理"
+                                            Body="连接成功后 18 秒整理一次应用的常驻物理内存，不中断任务，也不清空显存。" />
                             </StackPanel>
                             <ToggleSwitch x:Name="DrawerTrimRamSwitch"
                                           Grid.Column="1" MinWidth="0" OnContent="" OffContent=""
+                                          AutomationProperties.Name="连接后自动回收多余内存"
                                           Toggled="OnDrawerTrimRamToggled" />
                         </Grid>
                     </StackPanel>

@@ -646,8 +646,8 @@ public sealed partial class HomePage : Page
     private void OnDrawerTrimRamToggled(object sender, RoutedEventArgs e)
     {
         if (_syncingDrawerSwitches || sender is not ToggleSwitch sw) return;
-        var val = sw.IsOn;
-        DispatcherQueue.TryEnqueue(() => VM.Config.TrimWorkingSetOnIdle = val);
+        // Toggled 已经在 UI 线程：先取消待执行回收，不把开关变更排到可能已到期的 Tick 后面。
+        VM.Config.TrimWorkingSetOnIdle = sw.IsOn;
     }
 
     // ---------------- 页面导航与壁纸右键菜单 ----------------

@@ -118,10 +118,8 @@ public sealed class AppConfig : ObservableObject
     }
 
     /// <summary>
-    /// 连接建立后空闲时回收一次工作集（等价于 Mem Reduct 的"清内存"）。
-    ///
-    /// <para>只影响常驻页，不改变提交量；用于把"连接期一次性提交、之后不再访问"的
-    /// 冷页从物理内存里放掉。任务执行中不做，避免给正在跑的脚本添缺页。</para>
+    /// 连接成功 18 秒后整理一次主进程的常驻工作集，不以任务空闲为前提。
+    /// 保留原字段名和 JSON 键，沿用用户已保存的设置。
     /// </summary>
     [JsonPropertyName("trim_working_set_on_idle")]
     public bool TrimWorkingSetOnIdle
