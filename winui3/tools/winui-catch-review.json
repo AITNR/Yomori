@@ -3,7 +3,7 @@
   "minimumObservedPercent": 98,
   "directTargetPercent": 98,
   "requireTraceTarget": true,
-  "directBaseline": {"count": 988, "total": 1332},
+  "directBaseline": {"count": 986, "total": 1330},
   "groups": [
     {"id": "G01", "kind": "normal", "reason": "不存在即空值、初始化或幂等清理；文件访问和解析故障由相邻异常分支处理。", "evidence": []},
     {"id": "G02", "kind": "normal", "reason": "调用方取消、会话退役或重复释放。用户主动结束不作为异常。", "evidence": []},

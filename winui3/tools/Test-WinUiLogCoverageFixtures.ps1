@@ -60,6 +60,17 @@ static class Handler
     Save-Catalog
     $reviewed = Inspect -Verify
     Assert-Case ($reviewed.eligible -eq 4 -and $reviewed.observed -eq 4 -and $reviewed.counts.direct -eq 3) 'direct and reviewed counts remain separate'
+    Set-Content -LiteralPath $program -Value ($code.Replace('static void Direct() { try {} catch { FailureLog.Write("fixture.direct"); } }', 'static void Direct() {}')) -Encoding utf8NoBOM
+    $blocked = $false
+    try { Inspect -Verify | Out-Null } catch { $blocked = $_.Exception.Message -like 'WinUI catch review failed*' }
+    Assert-Case $blocked 'removing a direct catch requires explicit baseline review'
+    $ledger.directBaseline = @{count=2;total=7}
+    Save-Catalog
+    $updated = Inspect -Verify
+    Assert-Case ($updated.total -eq 7 -and $updated.counts.direct -eq 2) 'reviewed baseline accepts removal of a direct catch'
+    $ledger.directBaseline = @{count=3;total=8}
+    Save-Catalog
+    Set-Content -LiteralPath $program -Value $code -Encoding utf8NoBOM
     $blocked = $false
     try { & $gate -Root $fixture -RequireDirectTarget @checks }
     catch { $blocked = $_.Exception.Message -like 'Direct log target not met*' }
