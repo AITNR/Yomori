@@ -322,7 +322,71 @@ struct Presenter
     ComPtr<ID3D11Device> device;
     ComPtr<IDXGISwapChain1> chain;
     UINT width, height;
+    ComPtr<ID3D11Texture2D> observation;
+    UINT64 observationTicket = 0, observationTick = 0;
+    bool observationTaken = false;
 };
+
+constexpr UINT observationGrid = 4;
+constexpr UINT observationTile = 16;
+constexpr UINT observationSide = observationGrid * observationTile;
+
+bool queuePreviewObservation(const Avc444Surface& surface, Presenter& presenter) noexcept
+{
+    if (surface.width() < 100 || surface.height() < 100)
+        return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = observationSide;
+    desc.Height = observationSide;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(surface.device()->CreateTexture2D(&desc, nullptr, &presenter.observation)))
+        return false;
+
+    for (UINT row = 0; row < observationGrid; ++row)
+    for (UINT col = 0; col < observationGrid; ++col)
+    {
+        const UINT x = surface.width() * (col + 1) / 5 - observationTile / 2;
+        const UINT y = surface.height() * (row + 1) / 5 - observationTile / 2;
+        const D3D11_BOX box{x, y, 0, x + observationTile, y + observationTile, 1};
+        surface.context()->CopySubresourceRegion(presenter.observation.Get(), 0, col * observationTile,
+            row * observationTile, 0, surface.published(), 0, &box);
+    }
+    return true;
+}
+
+bool tryReadPreviewObservation(const Avc444Surface& surface, Presenter& presenter, BYTE* luma) noexcept
+{
+    if (!presenter.observation)
+        return false;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT result = surface.context()->Map(presenter.observation.Get(), 0,
+        D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (FAILED(result))
+    {
+        if (result != DXGI_ERROR_WAS_STILL_DRAWING)
+            presenter.observation.Reset();
+        return false;
+    }
+    const bool valid = mapped.pData && mapped.RowPitch >= observationSide * 4;
+    if (valid)
+    {
+        const auto* pixels = static_cast<const BYTE*>(mapped.pData);
+        for (UINT y = 0; y < observationSide; ++y)
+        for (UINT x = 0; x < observationSide; ++x)
+        {
+            const auto* bgra = pixels + size_t(y) * mapped.RowPitch + x * 4;
+            luma[y * observationSide + x] = BYTE((29 * bgra[0] + 150 * bgra[1] + 77 * bgra[2]) >> 8);
+        }
+    }
+    surface.context()->Unmap(presenter.observation.Get(), 0);
+    presenter.observation.Reset();
+    return valid;
+}
 }
 
 struct YcnAvc444Gpu
@@ -332,6 +396,7 @@ struct YcnAvc444Gpu
     std::unique_ptr<Avc444Surface> surface;
     bool enabled = true;
     bool published = false;
+    UINT64 publishedTick = 0;
     bool refreshRequested = false;
 };
 
@@ -460,6 +525,7 @@ BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu, YcnAvc444Error* error)
     try
     {
         gpu->surface->publish();
+        gpu->publishedTick = GetTickCount64();
         gpu->published = true;
         return TRUE;
     }
@@ -489,8 +555,12 @@ BOOL ycn_avc444_gpu_copy(YcnAvc444Gpu* gpu, BYTE* pixels, UINT32 stride, UINT32 
 }
 
 int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swapChain,
-                           UINT32* width, UINT32* height, YcnAvc444Error* error)
+                           UINT32* width, UINT32* height, YcnAvc444Error* error,
+                           UINT64 sampleTicket, UINT64 sampleAfter, BYTE* sampleLuma,
+                           UINT32 sampleCapacity, UINT64* sampleTick)
 {
+    if (sampleTick)
+        *sampleTick = 0;
     const std::unique_lock lock(gpu->mutex, std::try_to_lock);
     if (!lock.owns_lock())
         return 2;
@@ -514,10 +584,33 @@ int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swapChain
         ComPtr<ID3D11Texture2D> backBuffer;
         check(current->chain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)));
         surface.context()->CopyResource(backBuffer.Get(), surface.published());
+        if (current->observationTicket != sampleTicket)
+        {
+            current->observation.Reset();
+            current->observationTicket = sampleTicket;
+            current->observationTaken = false;
+        }
+        bool queuedObservation = false;
+        const bool observing = sampleTicket && sampleTick && sampleLuma &&
+            sampleCapacity >= observationSide * observationSide;
+        if (observing && !current->observation && !current->observationTaken &&
+            gpu->publishedTick > sampleAfter && queuePreviewObservation(surface, *current))
+        {
+            current->observationTick = gpu->publishedTick;
+            queuedObservation = true;
+        }
         const HRESULT result = current->chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (result != S_OK && queuedObservation)
+            current->observation.Reset(); // Not an observed preview frame unless Present succeeded.
         if (result == DXGI_ERROR_WAS_STILL_DRAWING)
             return 2;
         check(result);
+        if (result == S_OK && observing && !queuedObservation &&
+            tryReadPreviewObservation(surface, *current, sampleLuma))
+        {
+            *sampleTick = current->observationTick;
+            current->observationTaken = true;
+        }
         *swapChain = current->chain.Get();
         *width = surface.width();
         *height = surface.height();

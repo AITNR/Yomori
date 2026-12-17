@@ -23,7 +23,8 @@ namespace Yomori.Services;
 ///
 /// <para><b>为什么不是截图 + 编码</b>：计划书 §4 明确禁止 CPU 像素回读 / 图片编码 / 管道传图 ——
 /// 那套做法在 60fps 下会把主控和内存都拖垮。这里全程 GPU：捕获帧给的是 ID3D11Texture2D，
-/// 直接 <c>CopyResource</c> 到交换链后台缓冲，<c>Present</c> 后由 DWM 合进 XAML 树。</para>
+/// 直接 <c>CopyResource</c> 到交换链后台缓冲，<c>Present</c> 后由 DWM 合进 XAML 树。
+/// 默认关闭的卡关提醒仅从这些现成帧中低频抽样小块，不改变呈现链路。</para>
 ///
 /// <para><b>线程纪律</b>：D3D 设备与交换链只在 UI 线程碰（与 <see cref="RdpD3DRenderer"/> 同一纪律，
 /// 那条链上曾因跨线程调用导致整窗假死）。<c>FrameArrived</c> 在捕获线程回调，
@@ -67,6 +68,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     private Exception? _lastQueueError;
     private SizeInt32 _size;
     private long _frames;
+    private PreviewStallTextureProbe? _stallProbe;
     private string? _lastFault;
     private FailureLog.RepeatedFailure? _textureQueryFailure;
     private string? _textureQueryFailureStage;
@@ -107,6 +109,23 @@ public sealed class MstscaxCaptureSession : IDisposable
     public SwapChainPanel? BoundPanel => _panel;
 
     internal bool IsForSurface(IMstscaxSurface surface) => ReferenceEquals(_surface, surface);
+
+    // Same UI dispatcher as PresentPending; never creates or binds a preview.
+    internal bool RequestStallSample(object owner, long nowMs)
+    {
+        if (_disposed || !IsRunning || _panel is not { IsLoaded: true } ||
+            !_swapChainAttached || _surface.State != MstscaxSurfaceState.Connected) return false;
+        (_stallProbe ??= new(_channelId)).Request(owner, _captureRevision, nowMs);
+        return true;
+    }
+
+    internal PreviewStallSample? TakeStallSample(object owner, long nowMs)
+        => _context is null || !IsRunning || _panel is not { IsLoaded: true } ||
+            _surface.State != MstscaxSurfaceState.Connected
+                ? null : _stallProbe?.TryTake(owner, _context, _captureRevision, nowMs);
+
+    internal void CancelStallSample(object owner) => _stallProbe?.Cancel(owner);
+    internal int StallPreviewRevision => _captureRevision;
 
     /// <summary>最近一次致命错误（源窗口关闭 / 设备丢失 / 启动失败）。</summary>
     public string LastError => _lastFault ?? string.Empty;
@@ -482,11 +501,17 @@ public sealed class MstscaxCaptureSession : IDisposable
             }
             stage = "copy-back-buffer";
             _context.CopyResource(_backBuffer, source);
+            // Stage the actual frame going to the swap chain. A failed Present goes through
+            // Fault/StopCapture and drops the pending sample before the UI can consume it.
+            if (_stallProbe is { } probe && _device is { } device)
+                probe.QueueForPresent(frame, device, _context, source, revision);
 
             // 不等待 vsync：UI 线程在这里阻塞会拖慢整个 XAML 树；
             // 帧节奏本来就由捕获源决定，合成器自己会在下一次合成时取最新内容。
             stage = "present-swap-chain";
-            _swapChain.Present(0, PresentFlags.None).CheckError();
+            var result = _swapChain.Present(0, PresentFlags.None);
+            result.CheckError();
+            if (result.Code != 0) _stallProbe?.Dispose();
             var firstForChain = !_swapChainAttached;
             if (firstForChain)
             {
@@ -523,6 +548,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     private bool Resize(SizeInt32 size)
     {
         Log($"内容尺寸变化 {_size.Width}x{_size.Height} → {size.Width}x{size.Height}，重建捕获与交换链");
+        _stallProbe?.Dispose();
 
         Direct3D11CaptureFrame? pending;
         lock (_frameGate)
@@ -752,6 +778,8 @@ public sealed class MstscaxCaptureSession : IDisposable
 
     private void StopCapture()
     {
+        _stallProbe?.Dispose();
+        _stallProbe = null;
         StopFirstFrameTimer();
         FinishTextureQueryFailure(recovered: false);
         Direct3D11CaptureFramePool? pool;

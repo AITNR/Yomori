@@ -760,7 +760,7 @@ public sealed class DirectGpuBridge : IDisposable
     /// 纯显存直呈渲染拍：仅走 Composition Swapchain 直呈；启动中返回 Starting，失败直接返回 Fatal，
     /// 绝不静默回退到底层 RDP 渲染或旧 KeyedMutex 路径。
     /// </summary>
-    internal DirectTickOutcome Tick(RdpD3DRenderer renderer, out bool presented)
+    internal DirectTickOutcome Tick(RdpD3DRenderer renderer, out bool presented, RdpPreviewStallTap? stall = null, object? stallView = null)
     {
         presented = false;
         if (_disposed != 0)
@@ -875,7 +875,10 @@ public sealed class DirectGpuBridge : IDisposable
             };
         }
 
-        if (!renderer.TryPresentDirect(warmup, out var error))
+        if (stall is not null && stallView is not null)
+            stall.Bind(stallView, PreviewStallRoute.DirectGpu, Interlocked.Read(ref _gpuSharedGeneration));
+        var directSample = warmup is null && stall?.IsFreshDirect(ctrl.PublishedSeq) == true ? stall : null;
+        if (!renderer.TryPresentDirect(warmup, out var error, directSample))
         {
             if (error is not null)
             {
@@ -892,6 +895,7 @@ public sealed class DirectGpuBridge : IDisposable
             return _warmupVerified ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.Starting;
         }
 
+        stall?.NoteDirectPresent();
         _hasPresented = true;
         if (recovery is not null)
         {

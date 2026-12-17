@@ -261,8 +261,10 @@ namespace Yomori.Views
         private long _maxArrivalGapMs;         // 统计窗口内最大帧间隔（原生线程写）
         private long _statsWindowStart;        // 统计窗口起点（UI 线程写）
         private int _frameSeq;                 // 帧到达序号（原生线程递增）
+        private int _stallPaintSeq;            // 只标记仍属于当前原生 session 的预览更新
         private IntPtr _avc444Presenter;
         private IntPtr _avc444SwapChain;
+        private byte[]? _avc444StallBuffer;
         private int _presentedSeq;             // 已呈现到的序号（UI 线程写）
         private long _windowStartFrames;       // 统计窗口起点时的 FramesRendered（算呈现帧率用）
         private long _directFramesInWindow;
@@ -434,6 +436,7 @@ namespace Yomori.Views
             var oldClient = _client;
             if (oldClient is not null)
             {
+                oldClient.StallPreview?.Invalidate(this);
                 (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
                 _renderer?.DetachDirtyClient(oldClient);
                 oldClient.Connected -= OnClientConnected;
@@ -477,6 +480,7 @@ namespace Yomori.Views
             _endingOverlayShown = false;
             _lastFrameArrivedTick = 0;
             _frameSeq = 0;
+            _stallPaintSeq = 0;
             _presentedSeq = 0;
             _windowStartFrames = 0;
             _directFramesInWindow = 0;
@@ -500,6 +504,7 @@ namespace Yomori.Views
                 return;
             }
             var oldClient = _client;
+            oldClient.StallPreview?.Invalidate(this);
             (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
             UnhookClient(oldClient);
             _renderer?.DetachDirtyClient(oldClient);
@@ -532,6 +537,7 @@ namespace Yomori.Views
             _endingOverlayShown = false;
             _lastFrameArrivedTick = 0;
             _frameSeq = 0;
+            _stallPaintSeq = 0;
             _presentedSeq = 0;
             _windowStartFrames = 0;
             _directFramesInWindow = 0;
@@ -550,6 +556,7 @@ namespace Yomori.Views
         public void SuspendRendering()
         {
             _renderSuspended = true;
+            _client?.StallPreview?.Invalidate(this);
             PartFpsOverlay.Reset();
             SyncDirectPreviewConsumer();
         }
@@ -561,7 +568,11 @@ namespace Yomori.Views
             SyncDirectPreviewConsumer();
         }
 
-        private void OnWindowOcclusionChanged() => SyncDirectPreviewConsumer();
+        private void OnWindowOcclusionChanged()
+        {
+            if (IsWindowOccluded) _client?.StallPreview?.Invalidate(this);
+            SyncDirectPreviewConsumer();
+        }
 
         private void SyncDirectPreviewConsumer()
         {
@@ -853,6 +864,7 @@ namespace Yomori.Views
 
                 _remoteWidth = e.Width;
                 _remoteHeight = e.Height;
+                client.StallPreview?.Invalidate(this);
                 _renderer?.ResizeRemote(e.Width, e.Height);
                 UpdatePanelLayout();
             });
@@ -890,7 +902,9 @@ namespace Yomori.Views
             System.Threading.Volatile.Write(ref _lastFrameArrivedTick, arrival);
             // 用序号而不是 bool：bool 的「读-清」之间有竞争窗口，会丢掉正好落在那里的帧
             // （实测：服务器 37 帧/秒 → 呈现只有 31 帧/秒，就是被这个窗口吃掉的）
-            System.Threading.Interlocked.Increment(ref _frameSeq);
+            var sequence = System.Threading.Interlocked.Increment(ref _frameSeq);
+            if (client.StallPreview is not null && e.Session == client.Session)
+                System.Threading.Volatile.Write(ref _stallPaintSeq, sequence);
 
             // 🔑 远端尺寸只在 UI 线程写（本回调与 OnDesktopResized 都排到 dispatcher 上），
             // 原生线程**只读不写**。原代码在这里直接赋值，等于两个线程同时写同一组字段，
@@ -1013,6 +1027,7 @@ namespace Yomori.Views
             if (occluded)
             {
                 _resumeNeedsFirstFrame = true;
+                _client?.StallPreview?.Invalidate(this);
                 PartFpsOverlay.Reset();
                 return;
             }
@@ -1037,6 +1052,9 @@ namespace Yomori.Views
                 return;
             }
 
+            var stall = client.StallPreview;
+            // Complete optional reads before the presenter can retire a shared texture slot.
+            stall?.CollectGpu(this);
             UpdateFpsOverlay(now, client);
 
             // 跨会话共享显存直传（direct_gpu）：严格纯 GPU Composition Swapchain 直呈，
@@ -1069,9 +1087,10 @@ namespace Yomori.Views
                     return;
                 }
 
-                var gpuOutcome = gpuBridge.Tick(activeRenderer, out var gpuPresented);
+                var gpuOutcome = gpuBridge.Tick(activeRenderer, out var gpuPresented, stall, this);
                 if (gpuOutcome == DirectTickOutcome.Fatal)
                 {
+                    stall?.Invalidate(this);
                     var msg = $"显存直传失败：{gpuBridge.FatalError ?? "未知错误"}\n（已禁用静默回退 RDP）";
                     if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
                     {
@@ -1082,6 +1101,7 @@ namespace Yomori.Views
                 }
                 if (gpuOutcome == DirectTickOutcome.Starting)
                 {
+                    stall?.Invalidate(this);
                     var msg = gpuBridge.StatusMessage;
                     if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
                     {
@@ -1164,8 +1184,12 @@ namespace Yomori.Views
                         }
 
                         var dirtyStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                        stall?.Bind(this, PreviewStallRoute.Dirty, System.Threading.Volatile.Read(ref _renderGeneration));
+                        var stallSource = stall?.FreshPaintSource(seq == System.Threading.Volatile.Read(ref _stallPaintSeq) ? seq : _presentedSeq, _presentedSeq,
+                            System.Threading.Volatile.Read(ref _lastFrameArrivedTick)) ?? 0;
                         var dirtyResult = dirtyRenderer.TryPresentDirty(
-                            client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks);
+                            client, out var dw, out var dh, out var ds, out var dirtyCopyTicks, out var dirtyPresentTicks,
+                            stall, stallSource);
                         if (dirtyResult == RdpDirtyPresentResult.Presented)
                         {
                             _phaseStats.RecordGrab(dirtyCopyTicks, dw, dh, ds);
@@ -1217,7 +1241,10 @@ namespace Yomori.Views
                 if (_softRenderState is { IsRetired: false } state && state.TryBeginRender())
                 {
                     LogRenderPathOnce("SoftwareBitmap（显式软件渲染）");
-                    if (!BeginSoftRender(state, _renderGeneration, seq, pixels, mw, mh, mstride))
+                    stall?.Bind(this, PreviewStallRoute.Software, _renderGeneration);
+                    var stallSource = stall?.FreshPaintSource(seq == System.Threading.Volatile.Read(ref _stallPaintSeq) ? seq : _presentedSeq, _presentedSeq,
+                        System.Threading.Volatile.Read(ref _lastFrameArrivedTick)) ?? 0;
+                    if (!BeginSoftRender(state, _renderGeneration, seq, pixels, mw, mh, mstride, stall, stallSource))
                     {
                         MarkFrameUnavailable();
                     }
@@ -1238,7 +1265,24 @@ namespace Yomori.Views
             }
 
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
-            var result = client.PresentAvc444(ref _avc444Presenter, out var chain, out var width, out var height);
+            var stall = client.StallPreview;
+            var ticket = 0L;
+            var nativeSampleTick = 0L;
+            IntPtr chain;
+            uint width, height;
+            int result;
+            if (stall is not null && client.Avc444DirectActive)
+            {
+                stall.Bind(this, PreviewStallRoute.Avc444, _renderGeneration);
+                ticket = stall.Ticket;
+            }
+            if (ticket != 0)
+            {
+                var buffer = _avc444StallBuffer ??= new byte[PreviewStallDetector.Side * PreviewStallDetector.Side];
+                result = client.PresentAvc444WithSample(ref _avc444Presenter, out chain, out width, out height,
+                    ticket, stall!.NativeRequestAfter, buffer, out nativeSampleTick);
+            }
+            else result = client.PresentAvc444(ref _avc444Presenter, out chain, out width, out height);
             if (result == 0)
             {
                 var wasDirect = _avc444SwapChain != IntPtr.Zero;
@@ -1297,6 +1341,8 @@ namespace Yomori.Views
                 DiagnosticLog?.Invoke($"[embed] AVC444 / D3D11VA 直显（{width}×{height}）");
             }
 
+            if (nativeSampleTick > 0 && _avc444StallBuffer is { } pixels && IsLoaded && !_renderSuspended && !IsWindowOccluded)
+                stall?.DeliverNative(ticket, nativeSampleTick, (int)width, (int)height, (byte[])pixels.Clone());
             _phaseStats.RecordD3D(System.Diagnostics.Stopwatch.GetTimestamp() - start,
                 width, height, width * 4, uploaded: false);
             _presentedSeq = seq;
@@ -1314,6 +1360,8 @@ namespace Yomori.Views
             }
 
             channelId ??= _client?.DiagnosticChannelId;
+            _client?.StallPreview?.Invalidate(this);
+            _avc444StallBuffer = null;
             try
             {
                 if (_avc444SwapChain != IntPtr.Zero)
@@ -1507,8 +1555,11 @@ namespace Yomori.Views
         /// 之后只 await SetBitmapAsync。pixels（客户端复用缓冲）不会跨 await 被读取，
         /// 因此不会出现复用数组被下一拍覆盖导致的撕裂，客户端生命周期也与旧实现一致。
         /// </summary>
-        private bool BeginSoftRender(SoftRenderState state, int generation, int sequence, byte[] pixels, uint width, uint height, uint stride)
+        private bool BeginSoftRender(SoftRenderState state, int generation, int sequence, byte[] pixels, uint width, uint height, uint stride,
+            RdpPreviewStallTap? stall, long stallSource)
         {
+            PreviewStallSample? stallSample = null;
+            var stallTicket = stallSource > 0 ? stall?.Ticket ?? 0 : 0;
             System.Threading.Interlocked.Increment(ref _renderInFlight);
             state.Enter();
             Windows.Foundation.IAsyncAction? operation = null;
@@ -1544,6 +1595,8 @@ namespace Yomori.Views
                     // SetBitmapAsync 接收的是 SoftwareBitmap 本身。上面的同步拷贝已经完成；
                     // 从这里开始不再读取 pixels，所以复用帧缓冲不会跨 await。
                     operation = state.Source.SetBitmapAsync(state.Bitmap);
+                    if (operation is not null && stallTicket != 0 && PreviewStallDetector.SampleCpu(pixels, width, height, stride) is { } luma)
+                        stallSample = new(stall!.Revision, (int)width, (int)height, stallSource, luma);
                     if (operation is not null) state.CommitFailure.End(recovered: true);
                     else state.CommitFailure.Report(new InvalidOperationException("SetBitmapAsync returned null."));
                     _phaseStats.RecordSoftCommit(
@@ -1567,13 +1620,14 @@ namespace Yomori.Views
             }
 
             // operation 非空后由 AwaitSoftRenderAsync 的 finally 接管收尾（Exit/EndRender 仍各一次）。
-            _ = AwaitSoftRenderAsync(state, generation, sequence, operation);
+            _ = AwaitSoftRenderAsync(state, generation, sequence, operation, stall, stallTicket, stallSample);
             return true;
         }
 
         /// <summary>等待 SetBitmapAsync 完成并收尾软渲染生命周期（与旧 RenderFrameAsync 一致）。</summary>
         private async System.Threading.Tasks.Task AwaitSoftRenderAsync(
-            SoftRenderState state, int generation, int sequence, Windows.Foundation.IAsyncAction operation)
+            SoftRenderState state, int generation, int sequence, Windows.Foundation.IAsyncAction operation,
+            RdpPreviewStallTap? stall, long stallTicket, PreviewStallSample? stallSample)
         {
             var awaitStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
@@ -1595,6 +1649,8 @@ namespace Yomori.Views
                 // 否则会把没上屏的帧永久跳过（旧实现就在抓帧后无条件推进）。
                 _presentedSeq = sequence;
                 _pendingFirstFrame = false;
+                if (stallSample is not null && IsLoaded && !_renderSuspended && !IsWindowOccluded)
+                    stall?.DeliverCpu(stallTicket, stallSample);
                 FramesRendered++;
                 ClearEndingOverlay();
             }

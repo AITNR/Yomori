@@ -18,6 +18,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         public ID3D11Texture2D? Texture;
         public IntPtr Handle, Buffer, Available, Ready, Writable;
         public bool Submitted;
+        public long OwnershipEpoch;
     }
 
     private readonly Slot[] _slots = { new(), new() };
@@ -122,6 +123,15 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         return _ready?.Texture;
     }
 
+    // If an opportunistic readback was not ready before the slot was returned, discard it.
+    internal Func<bool>? CaptureReadyOwnership()
+    {
+        if (_ready is not { } slot) return null;
+        var epoch = slot.OwnershipEpoch;
+        return () => !_disposed && epoch == slot.OwnershipEpoch &&
+            (slot.Submitted || ReferenceEquals(_ready, slot));
+    }
+
     public void RejectReadyTexture()
     {
         if (_ready is null) return;
@@ -143,6 +153,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
 
     private void Return(Slot slot)
     {
+        slot.OwnershipEpoch++;
         if (!SetEvent(slot.Writable))
         {
             var error = Marshal.GetLastPInvokeError();

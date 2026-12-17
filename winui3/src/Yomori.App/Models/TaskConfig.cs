@@ -106,6 +106,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _concurrentGroup = string.Empty;
     private string _concurrentPolicy = ConcurrentPolicies.WaitAll;
     private bool _enableWatchdog;
+    private bool _previewStallEnabled;
     private List<string> _processKeywords = new();
     private List<string> _windowKeywords = new();
     private string _launcherProcess = string.Empty;
@@ -246,6 +247,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasKindTag));
                 OnPropertyChanged(nameof(RowSummary));
                 OnPropertyChanged(nameof(IsScriptTask));
+                OnPropertyChanged(nameof(CanConfigurePreviewStall));
                 OnPropertyChanged(nameof(BadgeText));
                 OnPropertyChanged(nameof(IsWaitTask));
                 OnPropertyChanged(nameof(IsFinishTask));
@@ -419,7 +421,11 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public string WaitMode
     {
         get => _waitMode;
-        set => SetProperty(ref _waitMode, WaitModes.Normalize(value));
+        set
+        {
+            if (SetProperty(ref _waitMode, WaitModes.Normalize(value)))
+                OnPropertyChanged(nameof(CanConfigurePreviewStall));
+        }
     }
 
     [JsonPropertyName("wait_process_name")]
@@ -455,7 +461,11 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public string ChannelId
     {
         get => _channelId;
-        set => SetProperty(ref _channelId, (value ?? string.Empty).Trim());
+        set
+        {
+            if (SetProperty(ref _channelId, (value ?? string.Empty).Trim()))
+                OnPropertyChanged(nameof(CanConfigurePreviewStall));
+        }
     }
 
     /// <summary>
@@ -489,6 +499,17 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         get => _enableWatchdog;
         set => SetProperty(ref _enableWatchdog, value);
     }
+
+    [JsonPropertyName("preview_stall_enabled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PreviewStallEnabled
+    {
+        get => _previewStallEnabled;
+        set => SetProperty(ref _previewStallEnabled, value);
+    }
+
+    [JsonIgnore]
+    public bool CanConfigurePreviewStall => IsScriptTask && ChannelId.Length > 0 && WaitMode != WaitModes.FireAndContinue;
 
     [JsonPropertyName("process_keywords")]
     public List<string> ProcessKeywords

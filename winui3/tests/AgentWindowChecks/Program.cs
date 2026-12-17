@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Sockets;
 using Yomori.Services;
 
+PreviewStallChecks.Run();
+
 {
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");

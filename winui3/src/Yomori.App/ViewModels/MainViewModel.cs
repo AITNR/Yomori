@@ -1875,6 +1875,7 @@ public sealed partial class MainViewModel : ObservableObject
             case nameof(TaskConfig.ChannelDisplay):
             case nameof(TaskConfig.ScopeOrder):
             case nameof(TaskConfig.ScopeOrderText):
+            case nameof(TaskConfig.CanConfigurePreviewStall):
             case nameof(TaskConfig.AccessibleName):
                 return;
         }
@@ -2778,6 +2779,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
         run.PausedByController = paused;
+        InterruptStallPreview(run);
         RaisePanelChanged();
     }
 
@@ -8491,6 +8493,8 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             commandTasks = tasks.Select(t => t.Clone()).ToList();
+            // Preview observation is controller-only. Do not put the feature into the wire config.
+            foreach (var task in commandTasks) task.PreviewStallEnabled = false;
         }
         catch (Exception ex)
         {
@@ -8596,6 +8600,7 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 if (!_runBatch.IsPending(session)) return;
                 session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot);
+                TrackStallPreview(session, command.Id, orderedEnabled);
                 trackingCommand = true;
             }, commandId, "track-dispatched-command");
         }
@@ -8903,6 +8908,8 @@ public sealed partial class MainViewModel : ObservableObject
         var timer = _rdpPollTimer;
         _rdpPollTimer = null;
         timer?.Stop();
+        foreach (var run in _previewStalls.Values) run.Interrupt();
+        _previewStalls.Clear();
     }
 
     /// <summary>
@@ -8985,8 +8992,16 @@ public sealed partial class MainViewModel : ObservableObject
             if (snapshot.Status is { } status)
             {
                 var tick = session.Tick(status, now, timeout);
-                try { ApplyChannelTick(session, tick); }
+                try
+                {
+                    ApplyChannelTick(session, tick);
+                    UpdateStallPreview(session, tick);
+                }
                 finally { if (tick.CompletionSignaled) ReportSessionCompletion(session, tick); }
+            }
+            else
+            {
+                UpdateStallPreview(session, null);
             }
         });
     }
@@ -9444,6 +9459,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var batch = _runBatch;
         if (!batch.TryComplete(session, result)) return;
+        EndStallPreview(session);
         _runStoppedOrError |= result.Abnormal || result.Stopped;
         FailureLog.Write(result.Stopped ? "run.part-stopped" : result.Abnormal ? "run.part-failed" : "run.part-completed",
             correlation: correlation, level: result.Abnormal ? FailureLog.Level.Error : FailureLog.Level.Info,

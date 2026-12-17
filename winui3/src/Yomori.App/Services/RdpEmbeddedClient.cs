@@ -630,6 +630,34 @@ namespace Yomori.Services
         internal int PresentAvc444(ref IntPtr presenter, out IntPtr chain, out uint width, out uint height) =>
             RdpNativeInterop.ycn_rdp_avc444_present_v1(_session, ref presenter, out chain, out width, out height);
 
+        private bool _avc444SampleApiUnavailable;
+
+        internal unsafe int PresentAvc444WithSample(ref IntPtr presenter, out IntPtr chain,
+            out uint width, out uint height, long ticket, long after, byte[] buffer, out long sampleTick)
+        {
+            sampleTick = 0;
+            if (!_avc444SampleApiUnavailable)
+            {
+                try
+                {
+                    fixed (byte* p = buffer)
+                    {
+                        var result = RdpNativeInterop.ycn_rdp_avc444_present_sample_v1(_session, ref presenter, out chain,
+                            out width, out height, (ulong)ticket, (ulong)after, p, (uint)buffer.Length, out var raw);
+                        sampleTick = (long)raw;
+                        return result;
+                    }
+                }
+                catch (EntryPointNotFoundException error)
+                {
+                    _avc444SampleApiUnavailable = true;
+                    FailureLog.Write("preview-stall.avc444-sample-export-missing", error, DiagnosticChannelId,
+                        level: FailureLog.Level.Info, localOnly: true);
+                }
+            }
+            return PresentAvc444(ref presenter, out chain, out width, out height);
+        }
+
         internal void DisableAvc444Direct() => RdpNativeInterop.ycn_rdp_avc444_disable_v1(_session);
 
         internal bool SupportsDirtyFrameCopy => RdpNativeInterop.SupportsDirtyApi(DiagnosticChannelId);
@@ -1177,6 +1205,21 @@ namespace Yomori.Services
         /// 中间那一瞬被误判成「没人看」而白停一次。</para>
         /// </summary>
         private int _frameConsumers;
+        internal RdpPreviewStallTap? StallPreview { get; private set; }
+
+        // Observation doesn't attach a view, subscribe, resume decoding, or request a refresh.
+        internal bool RequestStallSample(object owner, long now)
+        {
+            if (Volatile.Read(ref _frameConsumers) <= 0 || DecodePaused || State != RdpClientState.Connected) return false;
+            (StallPreview ??= new(DiagnosticChannelId ?? string.Empty)).Request(owner, now);
+            return true;
+        }
+
+        internal PreviewStallSample? TakeStallSample(object owner, long now) =>
+            State == RdpClientState.Connected && !DecodePaused ? StallPreview?.Take(owner, now) : null;
+
+        internal void CancelStallSample(object owner) => StallPreview?.Cancel(owner);
+        internal int StallPreviewRevision => StallPreview?.Revision ?? 0;
 
         /// <summary>最近一次下发给原生层的暂停状态（诊断用）。</summary>
         private volatile bool _decodePaused;

@@ -424,7 +424,7 @@ namespace Yomori.Services
             }
         }
 
-        internal unsafe bool TryPresentDirect(DirectBgraSpanConsumer? warmup, out string? error)
+        internal unsafe bool TryPresentDirect(DirectBgraSpanConsumer? warmup, out string? error, RdpPreviewStallTap? stall = null)
         {
             lock (_gate)
             {
@@ -432,6 +432,7 @@ namespace Yomori.Services
                 var presentation = _directPresentation;
                 if (presentation is null) return false;
                 var stage = "direct-take-ready-texture";
+                var queuedStall = false;
                 try
                 {
                     var texture = presentation.TakeReadyTexture();
@@ -444,6 +445,9 @@ namespace Yomori.Services
                         return false;
                     }
                     stage = "direct-present";
+                    if (stall is not null && _device is { } device && _context is { } context &&
+                        presentation.CaptureReadyOwnership() is { } ownsSlot)
+                        queuedStall = stall.QueueGpu(device, context, texture, PreviewStallDetector.NowMs(), ownsSlot);
                     presentation.PresentReadyTexture();
                     if (!_directSurfaceBound || _boundDirectSurfaceHandle != presentation.Handle)
                     {
@@ -459,6 +463,11 @@ namespace Yomori.Services
                         }
                         finally { Marshal.Release(native); }
                     }
+                    if (queuedStall)
+                    {
+                        stall!.CommitGpu();
+                        queuedStall = false;
+                    }
                     return true;
                 }
                 catch (Exception ex)
@@ -468,6 +477,10 @@ namespace Yomori.Services
                     ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
+                }
+                finally
+                {
+                    if (queuedStall) stall!.DropGpu();
                 }
             }
         }
@@ -991,12 +1004,14 @@ namespace Yomori.Services
             }
         }
 
-        internal RdpDirtyPresentResult TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        internal RdpDirtyPresentResult TryPresentDirty(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks,
+            RdpPreviewStallTap? stall = null, long stallSource = 0)
         {
-            lock (_gate) return TryPresentDirtyLocked(client, out width, out height, out stride, out copyTicks, out presentTicks);
+            lock (_gate) return TryPresentDirtyLocked(client, out width, out height, out stride, out copyTicks, out presentTicks, stall, stallSource);
         }
 
-        private RdpDirtyPresentResult TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks)
+        private RdpDirtyPresentResult TryPresentDirtyLocked(RdpEmbeddedClient client, out uint width, out uint height, out uint stride, out long copyTicks, out long presentTicks,
+            RdpPreviewStallTap? stall, long stallSource)
         {
             width = height = stride = 0; copyTicks = presentTicks = 0;
             if (!_dirtyAttached || !Initialized || _backBuffer is null || _context is null)
@@ -1007,6 +1022,7 @@ namespace Yomori.Services
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             var mapped = false;
             var stage = "dirty-create-staging";
+            var queuedStall = false;
             try
             {
                 EnsureStagingLocked();
@@ -1105,6 +1121,8 @@ namespace Yomori.Services
                 stage = "dirty-copy-back-buffer";
                 _context.CopyResource(_backBuffer, _frameTexture);
                 stage = "dirty-present";
+                if (stall is not null && stallSource != 0 && _device is { } device)
+                    queuedStall = stall.QueueGpu(device, _context, _frameTexture, stallSource);
                 var presentResult = _swapChain!.Present(0, 0);
                 if (presentResult.Failure)
                 {
@@ -1117,6 +1135,11 @@ namespace Yomori.Services
                 var ackOutcome = RdpEmbeddedClient.ClassifyDirtyAckResult(ackRc);
                 if (ackOutcome == RdpEmbeddedClient.RdpDirtyAckOutcome.Ok)
                 {
+                    if (queuedStall && presentResult.Code == 0)
+                    {
+                        stall!.CommitGpu();
+                        queuedStall = false;
+                    }
                     presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
                     return RdpDirtyPresentResult.Presented;
                 }
@@ -1142,6 +1165,7 @@ namespace Yomori.Services
             }
             finally
             {
+                if (queuedStall) stall!.DropGpu();
                 if (mapped)
                 {
                     try { _context.Unmap(_staging, 0); }

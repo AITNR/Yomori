@@ -118,6 +118,10 @@ typedef struct ycn_rdp_callbacks
  * or -1 on GPU failure. Initialize *presenter to NULL. */
 YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap_chain,
                                      uint32_t* width, uint32_t* height);
+YCN_API int ycn_rdp_avc444_present_sample_v1(int session, void** presenter, void** swap_chain,
+                                            uint32_t* width, uint32_t* height, uint64_t sample_ticket,
+                                            uint64_t sample_after, uint8_t* sample_luma,
+                                            uint32_t sample_capacity, uint64_t* sample_tick);
 YCN_API void ycn_rdp_avc444_release_v1(void* presenter);
 YCN_API void ycn_rdp_avc444_disable_v1(int session);
 YCN_API int ycn_rdp_avc444_active_v1(int session);

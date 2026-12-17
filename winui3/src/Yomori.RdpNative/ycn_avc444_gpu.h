@@ -30,7 +30,9 @@ BOOL ycn_avc444_gpu_update(YcnAvc444Gpu* gpu, void* texture, UINT32 slice,
 BOOL ycn_avc444_gpu_publish(YcnAvc444Gpu* gpu, YcnAvc444Error* error);
 BOOL ycn_avc444_gpu_copy(YcnAvc444Gpu* gpu, BYTE* pixels, UINT32 stride, UINT32 width, UINT32 height);
 int ycn_avc444_gpu_present(YcnAvc444Gpu* gpu, void** presenter, void** swap_chain,
-                            UINT32* width, UINT32* height, YcnAvc444Error* error);
+                            UINT32* width, UINT32* height, YcnAvc444Error* error,
+                            UINT64 sample_ticket, UINT64 sample_after, BYTE* sample_luma,
+                            UINT32 sample_capacity, UINT64* sample_tick);
 void ycn_avc444_gpu_free_presenter(void* presenter);
 
 #ifdef __cplusplus

@@ -5064,9 +5064,13 @@ static YcnAvc444Gpu* ycn_avc444_acquire(int session)
 	return gpu;
 }
 
-YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap_chain,
-                                     uint32_t* width, uint32_t* height)
+static int ycn_rdp_avc444_present_internal(int session, void** presenter, void** swap_chain,
+                                          uint32_t* width, uint32_t* height,
+                                          uint64_t sample_ticket, uint64_t sample_after, uint8_t* sample_luma,
+                                          uint32_t sample_capacity, uint64_t* sample_tick)
 {
+	if (sample_tick)
+		*sample_tick = 0;
 	if (!presenter || !swap_chain || !width || !height)
 		return 0;
 	*swap_chain = NULL;
@@ -5076,7 +5080,8 @@ YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap
 	if (!gpu)
 		return 0;
 	YcnAvc444Error error = { 0 };
-	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height, &error);
+	const int result = ycn_avc444_gpu_present(gpu, presenter, swap_chain, width, height, &error,
+	                                           sample_ticket, sample_after, sample_luma, sample_capacity, sample_tick);
 	if (result < 0)
 	{
 		const char* detail = error.detail[0] ? error.detail : "AVC444 D3D11 present failed";
@@ -5092,6 +5097,21 @@ YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap
 	}
 	ycn_avc444_gpu_release(gpu);
 	return result;
+}
+
+YCN_API int ycn_rdp_avc444_present_v1(int session, void** presenter, void** swap_chain,
+                                     uint32_t* width, uint32_t* height)
+{
+	return ycn_rdp_avc444_present_internal(session, presenter, swap_chain, width, height, 0, 0, NULL, 0, NULL);
+}
+
+YCN_API int ycn_rdp_avc444_present_sample_v1(int session, void** presenter, void** swap_chain,
+                                            uint32_t* width, uint32_t* height, uint64_t sample_ticket,
+                                            uint64_t sample_after, uint8_t* sample_luma,
+                                            uint32_t sample_capacity, uint64_t* sample_tick)
+{
+	return ycn_rdp_avc444_present_internal(session, presenter, swap_chain, width, height,
+	                                       sample_ticket, sample_after, sample_luma, sample_capacity, sample_tick);
 }
 
 YCN_API void ycn_rdp_avc444_release_v1(void* presenter)

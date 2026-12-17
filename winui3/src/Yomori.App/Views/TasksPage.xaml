@@ -1015,6 +1015,19 @@
                             </StackPanel>
                         </Expander>
 
+                        <Expander Header="预览画面卡关提醒（试用）"
+                                  HorizontalAlignment="Stretch"
+                                  HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="8">
+                                <ToggleSwitch Header="在脚本运行中监测通道预览"
+                                              IsEnabled="{Binding CanConfigurePreviewStall}"
+                                              IsOn="{Binding PreviewStallEnabled, Mode=TwoWay}"
+                                              OnContent="开启" OffContent="关闭" />
+                                <TextBlock Text="支持主控中已打开并持续出帧的 mstscax 纹理、FreeRDP 内嵌与显存直传预览。每 5 秒观察一次，连续 60 秒变化很小才提醒。请让游戏占据该通道的大部分画面。预览不更新、关闭或任务暂停时不计时。不会打开预览、按键或重启。"
+                                           Opacity="0.7" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Expander>
+
                         <!-- 外部脚本实时日志：独立设置项，与进阶设置平级 -->
                         <Expander Header="外部脚本实时日志"
                                   HorizontalAlignment="Stretch"
