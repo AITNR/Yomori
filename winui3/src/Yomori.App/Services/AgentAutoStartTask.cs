@@ -19,9 +19,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 
 namespace Yomori.Services;
@@ -473,38 +476,144 @@ public static class AgentAutoStartTask
             || detail.Contains("0x80070003", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal readonly record struct TaskXmlQueryResult(TaskXmlQueryStatus Status, string Xml = "", string Error = "");
+
+    private const string TaskXmlNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+    private const int ExactTaskMissing = unchecked((int)0x80070002);
+    private static int s_schedulerReadInFlight;
+
+    private static bool IsLocalRootAgentTask(string? name) =>
+        name is { Length: > 0 and <= 240 } &&
+        name.StartsWith(TaskPrefix, StringComparison.OrdinalIgnoreCase) &&
+        name.Length > TaskPrefix.Length &&
+        name.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-');
+
     /// <summary>
-    /// 按完整任务名查询 XML 定义，严格区分「已找到」「确认不存在」「查询失败/超时」三态：
-    /// 必须传 <c>preserveOutput: true</c> 避免 <see cref="ProcessHelper.RunCommand"/> 在 300 字符处截断 XML。
+    /// 本机归属预检。schtasks 的退出码 1 不能区分缺失、权限不足或其它错误，且错误文本可能被 OEM 编码损坏。
+    /// 对于无法解释的退出码 1，只相信 Windows 对同一根目录任务的结构化读取；该回退不改变任何任务。
     /// </summary>
-    internal static TaskXmlQueryStatus QueryTaskXml(string taskName, out string xml, out string error, string? correlation = null)
+    internal static TaskXmlQueryStatus QueryTaskXml(string taskName, out string xml, out string error,
+        string? correlation = null, int timeoutMs = 15000)
     {
-        xml = string.Empty;
-        error = string.Empty;
-        if (string.IsNullOrWhiteSpace(taskName))
+        if (!IsLocalRootAgentTask(taskName))
         {
-            error = "任务名为空";
+            xml = string.Empty;
+            error = "本机自启任务名无效";
             return TaskXmlQueryStatus.Error;
         }
 
-        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{taskName}\" /xml", 15000,
+        var result = ProcessHelper.RunCommand("schtasks", $"/query /tn \"{taskName}\" /xml", timeoutMs,
             preserveOutput: true, correlation: correlation);
-        var status = ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
-        if (status == TaskXmlQueryStatus.Found)
-        {
-            xml = result.Detail;
-            return status;
-        }
-
-        if (status == TaskXmlQueryStatus.Error)
-        {
+        var state = ResolveLocalTaskXmlQuery(taskName, result, ReadLocalTaskXml);
+        if (state.Status == TaskXmlQueryStatus.Error)
             FailureLog.Write("agent-autostart.query-task-xml", correlation: correlation, code: result.ExitCode);
-            error = string.IsNullOrWhiteSpace(result.Detail)
-                ? $"schtasks /query /xml 返回异常（退出码 {result.ExitCode}，输出为空）"
-                : $"schtasks /query /xml 失败（退出码 {result.ExitCode}）：{result.Detail}";
+        xml = state.Xml;
+        error = state.Error;
+        return state.Status;
+    }
+
+    internal static TaskXmlQueryResult ResolveLocalTaskXmlQuery(string taskName,
+        (bool Ok, int ExitCode, string Detail) process, Func<string, TaskXmlQueryResult> readScheduler)
+    {
+        if (!IsLocalRootAgentTask(taskName))
+            return new(TaskXmlQueryStatus.Error, Error: "本机自启任务名无效");
+
+        var status = ClassifyTaskXmlQuery(process.Ok, process.ExitCode, process.Detail);
+        if (status == TaskXmlQueryStatus.Found)
+            return ValidateTaskXml(process.Detail);
+        if (status == TaskXmlQueryStatus.NotFound)
+            return new(TaskXmlQueryStatus.NotFound);
+
+        var explicitDenial = process.Detail?.Contains("0x80070005", StringComparison.OrdinalIgnoreCase) == true
+            || process.Detail?.Contains("access is denied", StringComparison.OrdinalIgnoreCase) == true
+            || process.Detail?.Contains("拒绝访问", StringComparison.Ordinal) == true
+            || process.Detail?.Contains("拒絕存取", StringComparison.Ordinal) == true;
+        if (!process.Ok && process.ExitCode == 1 && !explicitDenial)
+        {
+            var fallback = readScheduler(taskName);
+            // Keep caller behavior fail-closed for an empty or malformed successful reply.
+            if (fallback.Status == TaskXmlQueryStatus.Found) return ValidateTaskXml(fallback.Xml);
+            if (fallback.Status == TaskXmlQueryStatus.NotFound) return new(TaskXmlQueryStatus.NotFound);
+            return new(TaskXmlQueryStatus.Error, Error: $"schtasks /query /xml 无法核验，任务计划服务复核失败：{fallback.Error}");
         }
 
-        return status;
+        return new(TaskXmlQueryStatus.Error, Error: string.IsNullOrWhiteSpace(process.Detail)
+            ? $"schtasks /query /xml 返回异常（退出码 {process.ExitCode}，输出为空）"
+            : $"schtasks /query /xml 失败（退出码 {process.ExitCode}）：{process.Detail}");
+    }
+
+    private static TaskXmlQueryResult ValidateTaskXml(string? xml)
+    {
+        if (!string.IsNullOrWhiteSpace(xml))
+        {
+            try
+            {
+                var root = XDocument.Parse(xml.Trim().TrimStart('\uFEFF')).Root;
+                if (root?.Name == XName.Get("Task", TaskXmlNamespace))
+                    return new(TaskXmlQueryStatus.Found, xml);
+            }
+            catch (System.Xml.XmlException) { }
+        }
+
+        return new(TaskXmlQueryStatus.Error, Error: "登录自启任务返回的 XML 无效");
+    }
+
+    internal static TaskXmlQueryResult ReadLocalTaskXml(string taskName)
+    {
+        if (!OperatingSystem.IsWindows() || !IsLocalRootAgentTask(taskName))
+            return new(TaskXmlQueryStatus.Error, Error: "仅支持读取 Windows 本机根目录的代理自启任务");
+        // A watchdog cannot cancel a hung scheduler RPC. Keep one in-flight worker so
+        // rapid repeated preflights cannot accumulate abandoned calls.
+        if (Interlocked.Exchange(ref s_schedulerReadInFlight, 1) != 0)
+            return new(TaskXmlQueryStatus.Error, Error: "上一次任务计划服务的读取尚未返回");
+
+        var operation = Task.Run(() =>
+        {
+            try { return ReadTaskService(taskName); }
+            finally { Volatile.Write(ref s_schedulerReadInFlight, 0); }
+        });
+        return operation.Wait(TimeSpan.FromSeconds(5)) ? operation.GetAwaiter().GetResult()
+            : new(TaskXmlQueryStatus.Error, Error: "读取任务计划服务超时");
+    }
+
+    private static TaskXmlQueryResult ReadTaskService(string taskName)
+    {
+        object? service = null, folder = null, task = null;
+        try
+        {
+            var cls = Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!;
+            service = Activator.CreateInstance(cls)!;
+            ((dynamic)service).Connect();
+            folder = ((dynamic)service).GetFolder(@"\");
+            try { task = ((dynamic)folder).GetTask(taskName); }
+            // The same HRESULT from activation, Connect, GetFolder or reading Xml
+            // says nothing about whether the requested task exists.
+            catch (Exception error) when (error.HResult == ExactTaskMissing)
+            {
+                return new(TaskXmlQueryStatus.NotFound);
+            }
+
+            return ValidateTaskXml((string?)((dynamic)task).Xml);
+        }
+        catch (Exception error)
+        {
+            return new(TaskXmlQueryStatus.Error, Error: $"{error.GetType().Name} (0x{error.HResult:X8})");
+        }
+        finally
+        {
+            Release(task);
+            Release(folder);
+            Release(service);
+        }
+
+        static void Release(object? value)
+        {
+            if (value is not null && Marshal.IsComObject(value))
+            {
+                try { Marshal.FinalReleaseComObject(value); }
+                catch (Exception error) { FailureLog.Write("agent-autostart.release-task-service", error); }
+            }
+        }
     }
 
     /// <summary>按完整任务名读取 XML 定义（仅在明确查到非空 XML 时返回 true）。</summary>

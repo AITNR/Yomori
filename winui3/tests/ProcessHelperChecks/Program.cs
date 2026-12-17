@@ -2,6 +2,15 @@ using System.Net;
 using System.Runtime.InteropServices;
 using Yomori.Services;
 
+if (args is ["--task-scheduler-readonly"])
+{
+    var name = "YomoriAgent_DiagnosticAbsent_" + Guid.NewGuid().ToString("N");
+    var check = AgentAutoStartTask.ReadLocalTaskXml(name);
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound, check.Status, $"Win32 GetTask: {check.Error}");
+    Console.WriteLine("PASS Task Scheduler read-only probe for an inert random name");
+    return 0;
+}
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("TTL and normalized keys", TestTtlAndNormalizedKeys),
@@ -11,6 +20,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Process image fallback distinguishes confirmed misses and malformed output", TestTasklistImageResults),
     ("Bounded capacity eviction", TestCapacityEviction),
     ("AgentAutoStartTask CSV parsing and user scoping", TestAutoStartTaskParsingAndScoping),
+    ("Ambiguous local autostart query uses a read-only scheduler result and fails closed", TestLocalAutostartQueryFallback),
     ("Agent key diagnostics preserve existing keys and omit file contents", TestAgentKeyDiagnostics),
     ("Nonzero command results retain the original correlation and exit code", TestCommandResultCorrelation),
     ("Command timeouts record the root process cleanup separately", TestCommandTimeoutCleanup),
@@ -748,6 +758,63 @@ static Task TestCapacityEviction()
 
     cache.Lookup("a");
     Equal(4, queries, "the evicted entry must be queried again");
+    return Task.CompletedTask;
+}
+
+static Task TestLocalAutostartQueryFallback()
+{
+    const string name = "YomoriAgent_DiagnosticCleanInstall_test";
+    const string brokenChinese = "┤φ╬≤: ╧╡═│╒╥▓╗╡╜╓╕╢¿╡─╬─╝■íú";
+    var reply = (false, 1, brokenChinese);
+    var reads = 0;
+    var owner = AgentAutoStartTask.OwnerTagForConfigPath(@"C:\\synthetic\\A\\config.json");
+    var other = AgentAutoStartTask.OwnerTagForConfigPath(@"C:\\synthetic\\B\\config.json");
+    var foreignXml = AgentAutoStartTask.BuildXml("synthetic", @"C:\\synthetic\\agent.exe", "", @"C:\\synthetic",
+        "test", other);
+
+    AgentAutoStartTask.TaskXmlQueryResult Probe(string n)
+    {
+        Equal(name, n, "fallback must query the exact root task");
+        reads++;
+        return new(AgentAutoStartTask.TaskXmlQueryStatus.NotFound);
+    }
+
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error, AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, brokenChinese),
+        "old OEM mismatch is ambiguous");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound, AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply, Probe).Status,
+        "an explicit scheduler absence resolves the mixed-codepage clean-install case");
+    Equal(1, reads, "read exact task once");
+    var exists = AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
+        _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Found, foreignXml));
+    Assert(exists.Status == AgentAutoStartTask.TaskXmlQueryStatus.Found
+        && AgentAutoStartTask.HasConflictingOwner(exists.Xml, owner, out _), "foreign owned task remains protected");
+
+    foreach (var error in new[] { "0x80070005", "0x800706BA", "timeout" })
+    {
+        var state = AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
+            _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Error, Error: error));
+        Assert(state.Status == AgentAutoStartTask.TaskXmlQueryStatus.Error && state.Error.Contains(error),
+            "no confirmed absence on denied, unavailable, or timeout");
+    }
+
+    foreach (var bad in new[] { "", "<", "<Task/>", "<Injected/>" })
+    {
+        Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+            AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
+                _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Found, bad)).Status,
+            "a malformed fallback reply must never permit update");
+    }
+
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ResolveLocalTaskXmlQuery(@"\\Other\\YomoriAgent_X", reply, Probe).Status,
+        "no nested or non-root fallback");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, (false, -1, "timed out"), Probe).Status,
+        "no fallback after a process timeout");
+    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, (false, 1, "ERROR: Access is denied."), Probe).Status,
+        "known permission denial must not enter the fallback");
+    Equal(1, reads, "all invalid examples did zero extra scheduler reads");
     return Task.CompletedTask;
 }
 

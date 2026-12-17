@@ -208,6 +208,13 @@ public static class AgentStartGate
 
         (AgentAutoStartTask.TaskXmlQueryStatus Status, AgentAutoStartTask.LogonTaskCheck Definition) ReadTask(string name)
         {
+            if (local)
+            {
+                var localStatus = AgentAutoStartTask.QueryTaskXml(name, out var xml, out _, target.TaskChannelId, timeoutMs: 8000);
+                return (localStatus, localStatus == AgentAutoStartTask.TaskXmlQueryStatus.Found
+                    ? AgentAutoStartTask.ReadLogonTask(xml, target.AgentPort, RdpSessionService.AgentConnectHost)
+                    : default);
+            }
             var result = ProcessHelper.RunCommand("schtasks", $"/query{remoteOption} /tn \"{name}\" /xml",
                 8000, preserveOutput: true, correlation: target.TaskChannelId);
             var status = AgentAutoStartTask.ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
