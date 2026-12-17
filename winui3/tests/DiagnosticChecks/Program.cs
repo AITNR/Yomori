@@ -24,6 +24,8 @@ var checks = new (string Name, Action Run)[]
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
     ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
     ("Handled failures reach the journal and safe support timeline", DiagnosticChecks.HandledFailures),
+    ("Failing or reentrant observers preserve the original journal and recover", DiagnosticChecks.ObserverIsolation),
+    ("Telemetry diagnostics aggregate malformed rows and retain no payload", DiagnosticChecks.TelemetryFailures),
     ("Group query and grant ledger distinguish missing, unreadable and partial results", DiagnosticChecks.LocalGroupEvidence),
     ("Temporarily unavailable failure logs replay with original correlation", DiagnosticChecks.FailureBufferRecovers),
     ("A blocked journal date does not block later records or business fallback", DiagnosticChecks.IndependentFailureReplay),
@@ -576,6 +578,125 @@ internal static class DiagnosticChecks
             Missing(timeline, Sensitive);
             Missing(timeline, "999\t主控已写入 TCP");
             Missing(timeline, "912\t主控尝试下发");
+        });
+    }
+
+    internal static void ObserverIsolation()
+    {
+        InSandbox((logs, data) =>
+        {
+            var observer = FailureLog.FailureObserver;
+            var crashObserver = CrashLog.CrashObserver;
+            var run = Run(Environment.ProcessId, DateTimeOffset.UtcNow.AddMinutes(-1), null);
+            FailureLog.Configure(logs, Path.Combine(data, "emergency"));
+            FailureLog.SetRun(run.Id);
+            try
+            {
+                var observed = new List<(string Stage, FailureLog.Level Level, int? Code)>();
+                FailureLog.FailureObserver = (stage, level, code) =>
+                {
+                    observed.Add((stage, level, code));
+                    if (observed.Count != 1) return; // Bound the test even if the recursion guard regresses.
+                    FailureLog.Write("test.nested-diagnostic", new IOException(Sensitive));
+                    throw new InvalidOperationException(Sensitive + "\n[failure-v1] forged");
+                };
+                FailureLog.Write("test.primary-failure", code: 7);
+                FailureLog.Write("telemetry.local-test", new Exception(Sensitive), localOnly: true);
+                FailureLog.Write("test.after-observer", code: 8, level: FailureLog.Level.Warning);
+                var crashes = 0;
+                CrashLog.CrashObserver = (_, _, _) =>
+                {
+                    if (++crashes != 1) return;
+                    CrashLog.NotifyManagedObserver(null);
+                    throw new IOException(Sensitive);
+                };
+                CrashLog.NotifyManagedObserver(new Exception(Sensitive));
+                CrashLog.NotifyManagedObserver(null);
+                Equal(2, crashes);
+                Equal(2, observed.Count);
+                Equal(("test.primary-failure", FailureLog.Level.Error, (int?)7), observed[0]);
+                Equal(("test.after-observer", FailureLog.Level.Warning, (int?)8), observed[1]);
+
+                var journal = string.Join("\n", Directory.GetFiles(Path.Combine(logs, "failures"), "*.log").Select(File.ReadAllText));
+                var (summary, timeline) = Export(logs, data, run, NoEvents, DateTimeOffset.UtcNow);
+                foreach (var stage in new[] { "test.primary-failure", "test.nested-diagnostic", "failure-log.notify-observer",
+                    "telemetry.local-test", "test.after-observer", "crash-log.notify-observer" })
+                {
+                    Has(journal, "[failure-v1] " + stage + " ");
+                    Has(timeline, stage);
+                }
+                Missing(journal + timeline + summary, Sensitive);
+                Missing(journal + timeline + summary, "forged");
+            }
+            finally
+            {
+                CrashLog.CrashObserver = crashObserver;
+                FailureLog.FailureObserver = observer;
+                FailureLog.SetRun(Guid.Empty);
+                FailureLog.Configure(null);
+            }
+        });
+    }
+
+    internal static void TelemetryFailures()
+    {
+        InSandbox((logs, data) =>
+        {
+            var observer = FailureLog.FailureObserver;
+            var run = Run(Environment.ProcessId, DateTimeOffset.UtcNow.AddMinutes(-1), null);
+            FailureLog.Configure(logs, Path.Combine(data, "emergency"));
+            FailureLog.SetRun(run.Id);
+            try
+            {
+                var callbacks = 0;
+                FailureLog.FailureObserver = (_, _, _) => callbacks++;
+                var diagnostics = new TelemetryDiagnostics();
+                var good = JsonSerializer.Serialize(new { event_id = Sensitive, payload = Sensitive });
+                var rows = Enumerable.Repeat("{" + Sensitive, 1_000).Concat(new[] { "null", "[]", "{}", good }).ToArray();
+                Equal(Sensitive, diagnostics.ReadEvents(rows).Single().Id);
+                diagnostics.Flush();
+                Equal(Sensitive, diagnostics.ReadEvents(rows).Single().Id);
+                Equal(null, TelemetryDiagnostics.ParseEvent(rows[0]));
+                Equal(Sensitive, TelemetryDiagnostics.ParseEvent(good)?["event_id"]?.GetValue<string>());
+
+                using var ack = JsonDocument.Parse("""{"accepted":1,"duplicate":1,"rejected":1}""");
+                Equal(true, diagnostics.CheckEventReceipt(ack.RootElement, 3));
+                Equal(false, diagnostics.CheckEventReceipt(ack.RootElement, 4));
+                using var receipt = JsonDocument.Parse(JsonSerializer.Serialize(new { report_id = Sensitive, bytes = 13, sha256 = Sensitive }));
+                Equal(true, diagnostics.CheckAttachmentReceipt(receipt.RootElement, Sensitive, 13, Sensitive));
+                Equal(false, diagnostics.CheckAttachmentReceipt(receipt.RootElement, "different", 13, Sensitive));
+                Equal(false, diagnostics.CheckAttachmentReceipt(receipt.RootElement, Sensitive, 14, Sensitive));
+                Equal(false, diagnostics.CheckAttachmentReceipt(receipt.RootElement, Sensitive, 13, "different"));
+                diagnostics.Count("telemetry.daily.attachment-http", 503);
+                diagnostics.Count("telemetry.daily.attachment-http", 503);
+                diagnostics.Count("telemetry.daily.attachment-http", 429);
+                diagnostics.Count("telemetry.sources.snapshot", -1);
+                diagnostics.Flush();
+                diagnostics.Flush();
+                Equal(0, callbacks);
+
+                var headers = Directory.GetFiles(Path.Combine(logs, "failures"), "*.log")
+                    .SelectMany(File.ReadLines).Where(row => row.Contains("[failure-v1] ")).ToArray();
+                Equal(8, headers.Length);
+                foreach (var header in headers) Has(header, " " + diagnostics.TraceId + " ");
+                Has(headers.Single(row => row.Contains("telemetry.queue.invalid-json ")), " count=1000");
+                Has(headers.Single(row => row.Contains("telemetry.queue.invalid-row ")), " count=3");
+                Has(headers.Single(row => row.Contains("telemetry.daily.attachment-mismatch ")), " count=3");
+                Has(headers.Single(row => row.Contains(" 503 warning")), " count=2");
+                Has(headers.Single(row => row.Contains(" 429 warning")), " count=1");
+
+                var (summary, timeline) = Export(logs, data, run, NoEvents, DateTimeOffset.UtcNow);
+                foreach (var field in new[] { diagnostics.TraceId, "记录条数=1000", "HTTP 状态码=503", "回执总数=3",
+                    "发送条数=4", "拒绝条数=1", "文件数=1", "telemetry.daily.attachment-mismatch" })
+                    Has(timeline, field);
+                Missing(string.Join("\n", headers) + timeline + summary, Sensitive);
+            }
+            finally
+            {
+                FailureLog.FailureObserver = observer;
+                FailureLog.SetRun(Guid.Empty);
+                FailureLog.Configure(null);
+            }
         });
     }
 

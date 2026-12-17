@@ -1,6 +1,7 @@
 using System.IO.Enumeration;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -8,6 +9,7 @@ public sealed class LogDisplayRule
 {
     private static readonly Regex CaptureReference = new(@"\$\{([A-Za-z][A-Za-z0-9_]*)\}", RegexOptions.NonBacktracking);
     private Regex? _matcher;
+    private FailureLog.RepeatedStatus? _timeouts;
     private ExternalLogKind _kind;
 
     [JsonPropertyName("file")]
@@ -69,12 +71,16 @@ public sealed class LogDisplayRule
         try
         {
             var match = _matcher.Match(raw);
+            _timeouts?.Observe(0);
             if (!match.Success) return null;
             var display = CaptureReference.Replace(Text, reference => match.Groups[reference.Groups[1].Value].Value);
             return new LogDisplay(display.Length <= 240 ? display : display[..239] + "…", _kind);
         }
-        catch (RegexMatchTimeoutException)
+        catch (RegexMatchTimeoutException error)
         {
+            // The exception holds the original line and pattern. Retain only its numeric status.
+            LazyInitializer.EnsureInitialized(ref _timeouts, static () =>
+                new FailureLog.RepeatedStatus("log-display.match-timeout")).Observe(error.HResult);
             return null;
         }
     }

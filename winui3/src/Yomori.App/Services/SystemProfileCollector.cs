@@ -90,15 +90,20 @@ public static class SystemProfileCollector
         try
         {
             var info = new OsVersionInfo { Size = Marshal.SizeOf<OsVersionInfo>() };
-            if (RtlGetVersion(ref info) == 0)
+            var status = RtlGetVersion(ref info);
+            if (status == 0)
             {
                 profile.Build = info.Build;
                 profile.Name = info.Build >= 22000 ? "Windows 11" : "Windows 10";
             }
+            else
+            {
+                FailureLog.Write("telemetry.profile.os-status", code: status, level: FailureLog.Level.Warning, localOnly: true);
+            }
         }
-        catch
+        catch (Exception error)
         {
-            // 保留默认值，不阻断其它字段
+            FailureLog.Write("telemetry.profile.os-version", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         try
@@ -119,9 +124,9 @@ public static class SystemProfileCollector
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            // 单项失败忽略
+            FailureLog.Write("telemetry.profile.os-registry", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         return profile;
@@ -143,8 +148,9 @@ public static class SystemProfileCollector
                 hardware.Cpu = Regex.Replace(raw.Trim(), @"\s+", " ");
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.cpu", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         try
@@ -155,17 +161,24 @@ public static class SystemProfileCollector
                 var mb = (int)(info.TotalPhys / (1024 * 1024));
                 hardware.RamMb = mb - (mb % 4);
             }
+            else
+            {
+                FailureLog.Write("telemetry.profile.memory-status", code: Marshal.GetLastPInvokeError(),
+                    level: FailureLog.Level.Warning, localOnly: true);
+            }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.memory", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         try
         {
             hardware.Screen = CollectScreen();
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.screen", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         try
@@ -180,8 +193,9 @@ public static class SystemProfileCollector
                 };
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.system-drive", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         return hardware;
@@ -216,8 +230,9 @@ public static class SystemProfileCollector
                         gpus.Add(desc);
                     }
                 }
-                catch
+                catch (Exception error)
                 {
+                    FailureLog.Write("telemetry.profile.gpu-adapter", error, level: FailureLog.Level.Warning, localOnly: true);
                 }
 
                 if (gpus.Count >= 2)
@@ -226,8 +241,9 @@ public static class SystemProfileCollector
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.gpu-registry", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         return gpus;
@@ -256,11 +272,13 @@ public static class SystemProfileCollector
     private static TelemetryScreenProfile CollectScreen()
     {
         var count = 0;
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMonitor, IntPtr hdc, ref RECT rect, IntPtr data) =>
+        var enumerated = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMonitor, IntPtr hdc, ref RECT rect, IntPtr data) =>
         {
             count++;
             return true;
         }, IntPtr.Zero);
+        if (!enumerated)
+            FailureLog.Write("telemetry.profile.monitors", level: FailureLog.Level.Warning, localOnly: true);
 
         var width = GetSystemMetrics(0);
         var height = GetSystemMetrics(1);
@@ -273,8 +291,9 @@ public static class SystemProfileCollector
                 scale = (int)Math.Round(dpi / 96.0 * 100);
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.profile.screen-dpi", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         return new TelemetryScreenProfile

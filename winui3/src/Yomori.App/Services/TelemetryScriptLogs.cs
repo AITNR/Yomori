@@ -35,7 +35,7 @@ internal static partial class TelemetryScriptLogs
         .ToArray();
 
     internal static IReadOnlyList<Part> Build(string directory, IReadOnlyList<Source> sources, DateOnly day,
-        CancellationToken cancel, out int skipped)
+        TelemetryDiagnostics diagnostics, CancellationToken cancel, out int skipped)
     {
         Directory.CreateDirectory(directory);
         if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
@@ -51,7 +51,12 @@ internal static partial class TelemetryScriptLogs
             cancel.ThrowIfCancellationRequested();
             string[] files;
             try { files = FindFiles(source, day, cancel); }
-            catch (Exception error) when (IsSourceError(error)) { skipped++; continue; }
+            catch (Exception error) when (IsSourceError(error))
+            {
+                diagnostics.Count("telemetry.sources.enumerate", error.HResult);
+                skipped++;
+                continue;
+            }
             if (files.Length == 0) { skipped++; continue; }
 
             foreach (var file in files)
@@ -61,10 +66,15 @@ internal static partial class TelemetryScriptLogs
                 try
                 {
                     var size = new FileInfo(file).Length;
-                    if (size <= 0 || size > MaxSourceBytes) { skipped++; continue; }
+                    if (size <= 0 || size > MaxSourceBytes)
+                    {
+                        if (size > MaxSourceBytes) diagnostics.Count("telemetry.sources.oversized");
+                        skipped++;
+                        continue;
+                    }
                     if (snapshots.Count >= MaxEntries || snapshots.Sum(item => item.Bytes) + size > MaxSourceBytes)
                     {
-                        Pack(directory, snapshots, day, parts, cancel, ref skipped);
+                        Pack(directory, snapshots, day, parts, diagnostics, cancel, ref skipped);
                         foreach (var snapshot in snapshots) File.Delete(snapshot.File);
                         snapshots.Clear();
                     }
@@ -80,10 +90,14 @@ internal static partial class TelemetryScriptLogs
                         if (snapshots.Count == 0 || snapshots[^1].File != snapshotFile) File.Delete(snapshotFile);
                     }
                 }
-                catch (Exception error) when (IsSourceError(error)) { skipped++; }
+                catch (Exception error) when (IsSourceError(error))
+                {
+                    diagnostics.Count("telemetry.sources.snapshot", error.HResult);
+                    skipped++;
+                }
             }
         }
-        Pack(directory, snapshots, day, parts, cancel, ref skipped);
+        Pack(directory, snapshots, day, parts, diagnostics, cancel, ref skipped);
         foreach (var snapshot in snapshots) File.Delete(snapshot.File);
         return parts;
     }
@@ -185,7 +199,7 @@ internal static partial class TelemetryScriptLogs
     }
 
     private static void Pack(string directory, IReadOnlyList<Snapshot> snapshots, DateOnly day, List<Part> parts,
-        CancellationToken cancel, ref int skipped)
+        TelemetryDiagnostics diagnostics, CancellationToken cancel, ref int skipped)
     {
         if (snapshots.Count == 0) return;
         cancel.ThrowIfCancellationRequested();
@@ -214,10 +228,15 @@ internal static partial class TelemetryScriptLogs
             }
         }
         File.Delete(zipPath);
-        if (snapshots.Count == 1) { skipped++; return; }
+        if (snapshots.Count == 1)
+        {
+            diagnostics.Count("telemetry.sources.archive-oversized");
+            skipped++;
+            return;
+        }
         var half = snapshots.Count / 2;
-        Pack(directory, snapshots.Take(half).ToArray(), day, parts, cancel, ref skipped);
-        Pack(directory, snapshots.Skip(half).ToArray(), day, parts, cancel, ref skipped);
+        Pack(directory, snapshots.Take(half).ToArray(), day, parts, diagnostics, cancel, ref skipped);
+        Pack(directory, snapshots.Skip(half).ToArray(), day, parts, diagnostics, cancel, ref skipped);
     }
 
     private static bool IsSourceError(Exception error) => error is IOException or UnauthorizedAccessException

@@ -57,6 +57,7 @@ var tests = new (string Name, Action Run)[]
     ("ExternalLogTail multi-pattern, recursion and carriage-return progress",
         TestExternalLogTailPatternsRecursionAndCarriageReturn),
     ("ExternalLogTail keeps other matches when a pattern fails", TestExternalLogTailInvalidPattern),
+    ("ExternalLogTail reports a locked final probe once and records recovery", TestExternalLogUnreadProbe),
     ("ExternalLogProjector panel projection and label map", TestExternalLogProjector),
     ("ExternalLogTail projects real lines end to end", TestExternalLogTailProjectsRealLines),
     ("Log projection filters and restores the full bounded queue", PerformanceRegressionChecks.CheckLogWindow),
@@ -366,6 +367,29 @@ void TestRdpBridgeFailureLogs()
     Assert(!journal.Contains(privatePayload, StringComparison.Ordinal) && !journal.Contains(wrongCommandId, StringComparison.Ordinal) &&
         !journal.Contains(temp.Path, StringComparison.OrdinalIgnoreCase),
         "fault journal excludes payload and bridge path");
+}
+
+void TestExternalLogUnreadProbe()
+{
+    using var temp = new TempDirectory();
+    var file = Path.Combine(temp.Path, "private-probe-name.log");
+    File.WriteAllText(file, "private-probe-payload\n");
+    using var tail = new ExternalLogTail(file, null, ExternalLogEncodings.Utf8,
+        followTail: false, view: ExternalLogViews.Raw);
+    Equal(1, tail.Poll(null).Count, "consume the complete line");
+    Assert(!tail.HasUnreadData, "initial probe is at end of file");
+    using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        Assert(tail.HasUnreadData && tail.HasUnreadData, "locked probes conservatively request another bounded drain");
+    }
+    Assert(!tail.HasUnreadData, "the probe recovers when the lock goes away");
+    var journal = Directory.EnumerateFiles(Path.Combine(failureLogs.Path, "failures"), "*.log")
+        .SelectMany(File.ReadLines).ToArray();
+    Equal(1, journal.Count(line => line.Contains("[failure-v1] external-log-tail.probe-unread ")), "first probe failure only");
+    var recovered = journal.Single(line => line.Contains("[failure-v1] external-log-tail.probe-unread-recovered "));
+    Assert(recovered.Contains(" count=2 "), "recovery summarizes both attempts");
+    Assert(!journal.Any(line => line.Contains("private-probe-") || line.Contains(temp.Path, StringComparison.OrdinalIgnoreCase)),
+        "diagnostics exclude file name, directory and original text");
 }
 
 void TestExternalLogTailInvalidPattern()

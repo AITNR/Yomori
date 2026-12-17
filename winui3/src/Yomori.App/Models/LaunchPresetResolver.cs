@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -480,8 +481,9 @@ public static class LaunchPresetResolver
         {
             return Path.GetFullPath(Path.Combine(exeDirectory, normalized));
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("launch-preset.resolve-directory", error, level: FailureLog.Level.Warning);
             return string.Empty;
         }
     }
@@ -738,8 +740,9 @@ public static class LaunchPresetResolver
         {
             return Path.GetFileName(text);
         }
-        catch (ArgumentException)
+        catch (ArgumentException error)
         {
+            FailureLog.Write("launch-preset.read-name", error, level: FailureLog.Level.Warning);
             return text;
         }
     }

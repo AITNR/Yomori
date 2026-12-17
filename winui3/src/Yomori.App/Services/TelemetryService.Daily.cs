@@ -6,7 +6,6 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -45,10 +44,19 @@ public sealed partial class TelemetryService
         var dispatcher = App.MainWindow?.DispatcherQueue;
         void ShowStatus(string text)
         {
-            dispatcher?.TryEnqueue(() =>
+            try
             {
-                if (ReferenceEquals(_current, this) && config.TelemetryUploadEnabled) config.TelemetryScriptLogStatus = text;
-            });
+                var queued = dispatcher?.TryEnqueue(() =>
+                {
+                    if (ReferenceEquals(_current, this) && config.TelemetryUploadEnabled) config.TelemetryScriptLogStatus = text;
+                });
+                if (queued != true && !_dailyStop.IsCancellationRequested)
+                    FailureLog.Write("telemetry.daily.status-rejected", level: FailureLog.Level.Warning, localOnly: true);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("telemetry.daily.status-enqueue", error, level: FailureLog.Level.Warning, localOnly: true);
+            }
         }
         _dailyTask = Task.Run(() => RunDailyUploadAsync(sources, ShowStatus));
     }
@@ -56,10 +64,11 @@ public sealed partial class TelemetryService
     private async Task RunDailyUploadAsync(TelemetryScriptLogs.Source[] sources, Action<string> showStatus)
     {
         var cancel = _dailyStop.Token;
+        var diagnostics = new TelemetryDiagnostics();
         try
         {
             cancel.ThrowIfCancellationRequested();
-            var batch = LoadDailyBatch();
+            var batch = LoadDailyBatch(diagnostics);
             if (batch.Suppressed)
             {
                 showStatus($"{batch.Day:yyyy-MM-dd} · 今日不再上报日志 · {DescribeReceipts(batch)}");
@@ -71,8 +80,10 @@ public sealed partial class TelemetryService
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 cancel.ThrowIfCancellationRequested();
-                var statsDone = await TryUploadEventsAsync(batch, cancel).ConfigureAwait(false);
-                var logsDone = await TryUploadAttachmentsAsync(batch, sources, showStatus, cancel).ConfigureAwait(false);
+                var statsDone = await TryUploadEventsAsync(batch, diagnostics, cancel).ConfigureAwait(false);
+                diagnostics.Flush();
+                var logsDone = await TryUploadAttachmentsAsync(batch, sources, showStatus, diagnostics, cancel).ConfigureAwait(false);
+                diagnostics.Flush();
                 if (statsDone && logsDone) break;
                 if (attempt < 2) await Task.Delay(TimeSpan.FromSeconds(20 * (attempt + 1)), cancel).ConfigureAwait(false);
             }
@@ -80,25 +91,32 @@ public sealed partial class TelemetryService
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (Exception error)
         {
-            FailureLog.Write("telemetry.daily", code: error.HResult, level: FailureLog.Level.Warning);
+            FailureLog.Write("telemetry.daily", correlation: diagnostics.TraceId,
+                code: error.HResult, level: FailureLog.Level.Warning);
             showStatus("每日上报未准备完成，今天再次启动时会重试。");
         }
+        finally { diagnostics.Flush(); }
     }
 
-    private static DailyBatch? ReadDailyBatch(string path)
+    private static DailyBatch? ReadDailyBatch(string path, string? traceId = null)
     {
         if (!File.Exists(path)) return null;
         try
         {
             var saved = JsonSerializer.Deserialize<DailyBatch>(File.ReadAllText(path), JsonOptions);
-            return Guid.TryParseExact(saved?.Id, "N", out _) ? saved : null;
+            if (Guid.TryParseExact(saved?.Id, "N", out _)) return saved;
+            FailureLog.Write("telemetry.daily.invalid-state", correlation: traceId, level: FailureLog.Level.Warning, localOnly: true);
         }
-        catch (JsonException) { return null; }
+        catch (JsonException error)
+        {
+            FailureLog.Write("telemetry.daily.read-state", error, traceId, level: FailureLog.Level.Warning, localOnly: true);
+        }
+        return null;
     }
 
-    private DailyBatch LoadDailyBatch()
+    private DailyBatch LoadDailyBatch(TelemetryDiagnostics diagnostics)
     {
-        var saved = ReadDailyBatch(DailyPath);
+        var saved = ReadDailyBatch(DailyPath, diagnostics.TraceId);
         if (saved?.Day == StartupDay) return saved;
         ClearAttachmentFiles();
         var batch = new DailyBatch
@@ -111,14 +129,13 @@ public sealed partial class TelemetryService
             var sentThisDay = saved is null && DateTimeOffset.TryParse(_state.LastUploadAt, out var last) &&
                 DateOnly.FromDateTime(last.LocalDateTime) == StartupDay;
             if (!sentThisDay)
-                foreach (var line in ReadQueue())
-                    if (ParseEvent(line)?["event_id"]?.GetValue<string>() is { } id) batch.EventIds.Add(id);
+                foreach (var item in diagnostics.ReadEvents(ReadQueue())) batch.EventIds.Add(item.Id);
         }
         SaveDaily(batch);
         return batch;
     }
 
-    private async Task<bool> TryUploadEventsAsync(DailyBatch batch, CancellationToken cancel)
+    private async Task<bool> TryUploadEventsAsync(DailyBatch batch, TelemetryDiagnostics diagnostics, CancellationToken cancel)
     {
         if (batch.EventIds.Count == 0) return true;
         try
@@ -126,15 +143,14 @@ public sealed partial class TelemetryService
             List<(string Id, string Json)> events = [];
             lock (Gate)
             {
-                foreach (var line in ReadQueue())
+                foreach (var (id, item) in diagnostics.ReadEvents(ReadQueue()))
                 {
-                    var item = ParseEvent(line);
-                    if (item?["event_id"]?.GetValue<string>() is not { } id || !batch.EventIds.Contains(id)) continue;
+                    if (!batch.EventIds.Contains(id)) continue;
                     item["batch_id"] = batch.Id;
                     events.Add((id, item.ToJsonString(JsonOptions)));
                 }
             }
-            foreach (var block in SplitEvents(events))
+            foreach (var block in SplitEvents(events, diagnostics))
             {
                 cancel.ThrowIfCancellationRequested();
                 using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint)
@@ -146,18 +162,19 @@ public sealed partial class TelemetryService
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                 timeout.CancelAfter(TimeSpan.FromSeconds(15));
                 using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode) return false;
+                if (!response.IsSuccessStatusCode)
+                {
+                    diagnostics.Count("telemetry.daily.events-http", (int)response.StatusCode);
+                    return false;
+                }
                 using var ack = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
-                var root = ack.RootElement;
-                var consumed = root.GetProperty("accepted").GetInt32() + root.GetProperty("duplicate").GetInt32()
-                    + root.GetProperty("rejected").GetInt32();
-                if (consumed != block.Count) return false;
+                if (!diagnostics.CheckEventReceipt(ack.RootElement, block.Count)) return false;
                 lock (Gate)
                 {
                     cancel.ThrowIfCancellationRequested();
                     var ids = block.Select(item => item.Id).ToHashSet();
-                    var keep = ReadQueue().Where(line => ParseEvent(line)?["event_id"]?.GetValue<string>() is not { } id ||
-                        !ids.Contains(id)).ToArray();
+                    var keep = ReadQueue().Where(line =>
+                        TelemetryDiagnostics.ParseEvent(line)?["event_id"]?.GetValue<string>() is not { } id || !ids.Contains(id)).ToArray();
                     WriteAtomic(QueuePath, keep.Length == 0 ? string.Empty : string.Join('\n', keep) + "\n");
                     batch.EventIds.ExceptWith(ids);
                     SaveDaily(batch);
@@ -170,13 +187,14 @@ public sealed partial class TelemetryService
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
-            FailureLog.Write("telemetry.daily.events", code: error.HResult, level: FailureLog.Level.Warning);
+            FailureLog.Write("telemetry.daily.events", correlation: diagnostics.TraceId,
+                code: error.HResult, level: FailureLog.Level.Warning);
             return false;
         }
     }
 
     private async Task<bool> TryUploadAttachmentsAsync(DailyBatch batch, TelemetryScriptLogs.Source[] sources,
-        Action<string> showStatus, CancellationToken cancel)
+        Action<string> showStatus, TelemetryDiagnostics diagnostics, CancellationToken cancel)
     {
         try
         {
@@ -184,8 +202,9 @@ public sealed partial class TelemetryService
             if (!batch.AttachmentsPrepared)
             {
                 ClearAttachmentFiles();
-                batch.Pending = TelemetryScriptLogs.Build(AttachmentDirectory, sources, batch.Day.AddDays(-1), cancel,
-                    out var skipped).ToList();
+                batch.Pending = TelemetryScriptLogs.Build(AttachmentDirectory, sources, batch.Day.AddDays(-1),
+                    diagnostics, cancel, out var skipped).ToList();
+                diagnostics.Flush();
                 batch.Skipped = skipped;
                 batch.AttachmentsPrepared = true;
                 SaveDaily(batch);
@@ -197,8 +216,10 @@ public sealed partial class TelemetryService
                 cancel.ThrowIfCancellationRequested();
                 if (!Guid.TryParseExact(part.Id, "N", out _)) throw new IOException("Invalid stored report ID");
                 var path = Path.Combine(AttachmentDirectory, part.Id + ".zip");
-                if (!File.Exists(path) || new FileInfo(path).Length != part.Bytes)
+                var exists = File.Exists(path);
+                if (!exists || new FileInfo(path).Length != part.Bytes)
                 {
+                    diagnostics.Count(exists ? "telemetry.daily.attachment-size" : "telemetry.daily.attachment-missing");
                     batch.Skipped++;
                     batch.Pending.Remove(part);
                     SaveDaily(batch);
@@ -226,18 +247,18 @@ public sealed partial class TelemetryService
                 {
                     if ((int)response.StatusCode is 400 or 410 or 413 or 422)
                     {
-                        FinishPart(batch, part, path, uploaded: false);
+                        diagnostics.Count("telemetry.daily.attachment-refused", (int)response.StatusCode);
+                        FinishPart(batch, part, path, diagnostics, uploaded: false);
                         continue;
                     }
+                    diagnostics.Count("telemetry.daily.attachment-http", (int)response.StatusCode);
                     showStatus($"{batch.Day:yyyy-MM-dd} · 有 {batch.Pending.Count} 份待上报（HTTP {(int)response.StatusCode}）");
                     return false;
                 }
                 using var receipt = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
-                var root = receipt.RootElement;
-                if (root.GetProperty("report_id").GetString() != part.Id || root.GetProperty("bytes").GetInt64() != part.Bytes ||
-                    root.GetProperty("sha256").GetString() != part.Sha256) return false;
+                if (!diagnostics.CheckAttachmentReceipt(receipt.RootElement, part.Id, part.Bytes, part.Sha256)) return false;
                 request.Content.Dispose();
-                FinishPart(batch, part, path, uploaded: true);
+                FinishPart(batch, part, path, diagnostics, uploaded: true);
             }
             var summary = batch.Uploaded == 0 && batch.Skipped == 0
                 ? "未找到匹配的脚本原始日志 · 已上报 0 份"
@@ -248,21 +269,25 @@ public sealed partial class TelemetryService
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
-            FailureLog.Write("telemetry.daily.script-logs", code: error.HResult, level: FailureLog.Level.Warning);
+            FailureLog.Write("telemetry.daily.script-logs", correlation: diagnostics.TraceId,
+                code: error.HResult, level: FailureLog.Level.Warning);
             showStatus($"{batch.Day:yyyy-MM-dd} · 脚本日志上报失败，今天再次启动时会重试。");
             return false;
         }
     }
 
-    private void FinishPart(DailyBatch batch, TelemetryScriptLogs.Part part, string path, bool uploaded)
+    private void FinishPart(DailyBatch batch, TelemetryScriptLogs.Part part, string path,
+        TelemetryDiagnostics diagnostics, bool uploaded)
     {
         batch.Pending.Remove(part);
         if (uploaded) { batch.Uploaded++; batch.LastReceipt = part.Id; }
         else batch.Skipped++;
         SaveDaily(batch);
         try { File.Delete(path); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            diagnostics.Count("telemetry.daily.attachment-delete", error.HResult);
+        }
     }
 
     private static string DescribeReceipts(DailyBatch batch) => batch.LastReceipt is null
@@ -351,20 +376,19 @@ public sealed partial class TelemetryService
     private void SaveDaily(DailyBatch batch) => WriteAtomic(DailyPath, JsonSerializer.Serialize(batch, JsonOptions));
     private string[] ReadQueue() => File.Exists(QueuePath) ? File.ReadAllLines(QueuePath) : [];
 
-    private static JsonObject? ParseEvent(string line)
-    {
-        try { return JsonNode.Parse(line) as JsonObject; }
-        catch (JsonException) { return null; }
-    }
-
-    private static IEnumerable<List<(string Id, string Json)>> SplitEvents(List<(string Id, string Json)> events)
+    private static IEnumerable<List<(string Id, string Json)>> SplitEvents(List<(string Id, string Json)> events,
+        TelemetryDiagnostics diagnostics)
     {
         List<(string Id, string Json)> block = [];
         var size = 2;
         foreach (var item in events)
         {
             var bytes = Encoding.UTF8.GetByteCount(item.Json) + 1;
-            if (bytes + 2 > 64 * 1024) continue;
+            if (bytes + 2 > 64 * 1024)
+            {
+                diagnostics.Count("telemetry.queue.oversized");
+                continue;
+            }
             if (block.Count >= 50 || size + bytes > 64 * 1024)
             {
                 yield return block;

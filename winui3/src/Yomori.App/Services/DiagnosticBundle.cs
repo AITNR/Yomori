@@ -1255,6 +1255,19 @@ internal static class DiagnosticBundle
             var detail = new StringBuilder($"线程={row.Groups["thread"].Value}");
             var (valueTitle, countTitle) = stage switch
             {
+                "telemetry.profile.os-status" => ("NTSTATUS", "次数"),
+                "telemetry.profile.memory-status" => ("Win32 错误码", "次数"),
+                "telemetry.daily.events-http" or "telemetry.daily.attachment-http" or
+                    "telemetry.daily.attachment-refused" => ("HTTP 状态码", "次数"),
+                "telemetry.daily.events-mismatch" => ("回执总数", "发送条数"),
+                "telemetry.daily.events-rejected" => ("值", "拒绝条数"),
+                "telemetry.queue.evicted" => ("值", "淘汰条数"),
+                "telemetry.queue.invalid-json" or "telemetry.queue.invalid-row" or
+                    "telemetry.queue.oversized" => ("HRESULT", "记录条数"),
+                "telemetry.sources.enumerate" => ("HRESULT", "来源数"),
+                "telemetry.sources.snapshot" or "telemetry.sources.oversized" or "telemetry.sources.archive-oversized" or
+                    "telemetry.daily.attachment-size" or "telemetry.daily.attachment-missing" or
+                    "telemetry.daily.attachment-delete" => ("HRESULT", "文件数"),
                 "log-model.worker-unexpected-exit" or "log-model.worker-stopped" => ("退出码", "工作进程 PID"),
                 "log-model.worker-ready-marker" => ("实际就绪标记", "工作进程 PID"),
                 "log-model.worker-ready-after-cancel" or "log-model.worker-stop-timeout" => ("工作进程 PID", "次数"),

@@ -173,6 +173,8 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            if (ex is not (FileNotFoundException or DirectoryNotFoundException))
+                FailureLog.Write("script-version.read-executable", ex, level: FailureLog.Level.Warning);
             return null;
         }
     }
@@ -236,8 +238,9 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
             });
             return document.RootElement.ValueKind == JsonValueKind.Object ? read(document.RootElement) : null;
         }
-        catch (JsonException)
+        catch (JsonException error)
         {
+            FailureLog.Write("script-version.parse-manifest", error, level: FailureLog.Level.Warning);
             return null;
         }
     }
@@ -249,14 +252,22 @@ internal sealed record ScriptInstalledVersion(string Value, string Origin, bool 
         {
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var size = stream.Length;
-            if (size > limit) return null;
+            if (size > limit)
+            {
+                FailureLog.Write("script-version.file-limit", level: FailureLog.Level.Warning);
+                return null;
+            }
             using var reader = new StreamReader(stream);
             var buffer = new char[(int)size + 1];
             var count = reader.ReadBlock(buffer);
-            return count < buffer.Length ? new string(buffer, 0, count) : null;
+            if (count < buffer.Length) return new string(buffer, 0, count);
+            FailureLog.Write("script-version.file-grew", level: FailureLog.Level.Warning);
+            return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            if (ex is not (FileNotFoundException or DirectoryNotFoundException))
+                FailureLog.Write("script-version.read-file", ex, level: FailureLog.Level.Warning);
             return null;
         }
     }

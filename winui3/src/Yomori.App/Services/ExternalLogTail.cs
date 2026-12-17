@@ -88,6 +88,7 @@ public sealed class ExternalLogTail : IDisposable
     private readonly string _diagnosticId = Guid.NewGuid().ToString("N")[..12];
     private readonly FailureLog.RepeatedFailure _readFailure;
     private readonly FailureLog.RepeatedFailure _enumerationFailure;
+    private readonly FailureLog.RepeatedFailure _unreadProbeFailure;
     private string _note = string.Empty;
     private bool _disposed;
 
@@ -113,6 +114,7 @@ public sealed class ExternalLogTail : IDisposable
         _captureModelErrors = captureModelErrors;
         _readFailure = new("external-log-tail.read", correlation: _diagnosticId);
         _enumerationFailure = new("external-log-tail.enumerate", correlation: _diagnosticId);
+        _unreadProbeFailure = new("external-log-tail.probe-unread", correlation: _diagnosticId);
         _errorWatchStart = trackCaptureBaseline ? DateTime.UtcNow.Ticks : 0;
         var expanded = Environment.ExpandEnvironmentVariables((path ?? string.Empty).Trim());
         _rootPath = expanded.Length == 0 ? string.Empty : Path.GetFullPath(expanded,
@@ -193,30 +195,30 @@ public sealed class ExternalLogTail : IDisposable
 
                 try
                 {
-                    foreach (var file in Candidates())
-                    {
-                        if (!_files.TryGetValue(file, out var cursor))
-                        {
-                            return true;
-                        }
-
-                        using var stream = Open(file);
-                        if (stream.Length != cursor.Offset ||
-                            !AnchorMatches(stream, cursor))
-                        {
-                            return true;
-                        }
-                    }
-
-                    return false;
+                    var unread = ProbeUnreadData();
+                    _unreadProbeFailure.End(recovered: true);
+                    return unread;
                 }
-                catch
+                catch (Exception error)
                 {
+                    // Rotation can remove a file between listing and opening it.
+                    if (error is not FileNotFoundException) _unreadProbeFailure.Report(error);
                     // 无法可靠检查时保守地要求调用方再做一次有界 drain。
                     return true;
                 }
             }
         }
+    }
+
+    private bool ProbeUnreadData()
+    {
+        foreach (var file in Candidates())
+        {
+            if (!_files.TryGetValue(file, out var cursor)) return true;
+            using var stream = Open(file);
+            if (stream.Length != cursor.Offset || !AnchorMatches(stream, cursor)) return true;
+        }
+        return false;
     }
 
     public IReadOnlyList<ExternalLogLine> Poll(IReadOnlyList<string>? keywords) => Read(keywords, false);
@@ -862,6 +864,7 @@ public sealed class ExternalLogTail : IDisposable
             _disposed = true;
             _readFailure.End(recovered: false);
             _enumerationFailure.End(recovered: false);
+            _unreadProbeFailure.End(recovered: false);
             _pipeline.EndDiagnostics();
             _panelQueue.Clear();
             _files.Clear(); // FileStream 只在每拍读取期间持有，均由 using 释放。

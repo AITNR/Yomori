@@ -77,8 +77,9 @@ public sealed partial class TelemetryService
         {
             _current?.RecordCrashCore(kind, exceptionType, module);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.record-crash", error, level: FailureLog.Level.Warning, localOnly: true);
         }
     }
 
@@ -89,8 +90,9 @@ public sealed partial class TelemetryService
         {
             _current?.RecordFailureCore(operation, level, code);
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.record-failure", error, level: FailureLog.Level.Warning, localOnly: true);
         }
     }
 
@@ -101,7 +103,10 @@ public sealed partial class TelemetryService
         {
             _current?.RecordPageCore(tag);
         }
-        catch { }
+        catch (Exception error)
+        {
+            FailureLog.Write("telemetry.record-page", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
     }
 
     public static void RecordRdpConnect()
@@ -110,7 +115,10 @@ public sealed partial class TelemetryService
         {
             _current?.RecordRdpConnectCore();
         }
-        catch { }
+        catch (Exception error)
+        {
+            FailureLog.Write("telemetry.record-connect", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
     }
 
     /// <summary>主控端会话启动后调用。有效配置开启时启动上报服务。</summary>
@@ -133,11 +141,23 @@ public sealed partial class TelemetryService
             {
                 var dispatcher = App.MainWindow?.DispatcherQueue;
                 var version = _stopVersion;
-                _ = _stopping.ContinueWith(_ => dispatcher?.TryEnqueue(() =>
+                _ = _stopping.ContinueWith(_ =>
                 {
-                    if (version == _stopVersion && config.TelemetryUploadEnabled)
-                        Start(config, endpoint, uploadOnStartup);
-                }), TaskScheduler.Default);
+                    try
+                    {
+                        var queued = dispatcher?.TryEnqueue(() =>
+                        {
+                            if (version == _stopVersion && config.TelemetryUploadEnabled)
+                                Start(config, endpoint, uploadOnStartup);
+                        });
+                        if (queued != true && version == _stopVersion)
+                            FailureLog.Write("telemetry.restart-rejected", level: FailureLog.Level.Warning, localOnly: true);
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("telemetry.restart-enqueue", error, level: FailureLog.Level.Warning, localOnly: true);
+                    }
+                }, TaskScheduler.Default);
                 return;
             }
 
@@ -193,7 +213,10 @@ public sealed partial class TelemetryService
             {
                 _current?.FinalizeCore();
             }
-            catch { }
+            catch (Exception error)
+            {
+                FailureLog.Write("telemetry.finalize", error, level: FailureLog.Level.Warning, localOnly: true);
+            }
         }
     }
 
@@ -251,6 +274,7 @@ public sealed partial class TelemetryService
         var queue = App.MainWindow?.DispatcherQueue;
         if (queue is null)
         {
+            FailureLog.Write("telemetry.heartbeat-unavailable", level: FailureLog.Level.Warning, localOnly: true);
             return;
         }
 
@@ -279,7 +303,10 @@ public sealed partial class TelemetryService
             active.LastBeatAt = now;
             SaveState();
         }
-        catch { }
+        catch (Exception error)
+        {
+            FailureLog.Write("telemetry.heartbeat", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
     }
 
     private void FinalizeCore()
@@ -457,8 +484,9 @@ public sealed partial class TelemetryService
             var name = Path.GetFileNameWithoutExtension(module.Trim());
             return string.IsNullOrWhiteSpace(name) ? "unknown" : SanitizeToken(name, 64) ?? "unknown";
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.sanitize-module", error, level: FailureLog.Level.Warning, localOnly: true);
             return "unknown";
         }
     }
@@ -500,6 +528,7 @@ public sealed partial class TelemetryService
             }
 
             lines.Add(line);
+            var beforeTrim = lines.Count;
             if (lines.Count > MaxQueueLines)
             {
                 lines.RemoveRange(0, lines.Count - MaxQueueLines);
@@ -511,8 +540,14 @@ public sealed partial class TelemetryService
             }
 
             WriteAtomic(path, string.Join("\n", lines) + "\n");
+            if (lines.Count < beforeTrim)
+                FailureLog.Write("telemetry.queue.evicted", level: FailureLog.Level.Warning,
+                    observations: beforeTrim - lines.Count, localOnly: true);
         }
-        catch { }
+        catch (Exception error)
+        {
+            FailureLog.Write("telemetry.queue.append", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
     }
 
     private static void ApplyAppKey(HttpRequestMessage request) =>
@@ -530,10 +565,12 @@ public sealed partial class TelemetryService
                 {
                     return install.InstallId;
                 }
+                FailureLog.Write("telemetry.install.invalid", level: FailureLog.Level.Warning, localOnly: true);
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.install.read", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         var created = new TelemetryInstall
@@ -552,11 +589,14 @@ public sealed partial class TelemetryService
         {
             if (File.Exists(path))
             {
-                return JsonSerializer.Deserialize<TelemetryState>(File.ReadAllText(path), JsonOptions) ?? new TelemetryState();
+                var state = JsonSerializer.Deserialize<TelemetryState>(File.ReadAllText(path), JsonOptions);
+                if (state is not null) return state;
+                FailureLog.Write("telemetry.state.invalid", level: FailureLog.Level.Warning, localOnly: true);
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("telemetry.state.read", error, level: FailureLog.Level.Warning, localOnly: true);
         }
 
         return new TelemetryState();

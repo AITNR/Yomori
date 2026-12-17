@@ -210,6 +210,7 @@ public sealed class ThirdPartyNoticesDialog : ContentDialog
         }
         catch (Exception ex)
         {
+            FailureLog.Write("third-party-notices.open", ex, level: FailureLog.Level.Warning);
             // 打不开就当没点过？不行 —— 用户点这个就是为了看原文，必须给个反馈。
             // 但这是一个已经 ShowAsync 的 ContentDialog，不能再弹一个；
             // 把提示写进按钮自身的 ToolTip 里，同时让按钮文字说明失败。

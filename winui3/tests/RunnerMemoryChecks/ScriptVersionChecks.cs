@@ -15,6 +15,7 @@ internal static class ScriptVersionChecks
         };
         const string version = "v2.8.1-rc.1";
         var temp = Directory.CreateTempSubdirectory("yomori-script-version-");
+        FailureLog.Configure(temp.FullName, Path.Combine(temp.FullName, "emergency"));
         try
         {
             foreach (var project in catalog.Projects)
@@ -45,8 +46,18 @@ internal static class ScriptVersionChecks
             var manifest = Path.Combine(maaRoot, "assets/interface.jsonc");
             Write(manifest, """{"name":"M9A","version":"9.9.0","controller":[],"resource":[]}""");
             Check(ScriptInstalledVersion.Read(maaend, maaEntry)?.Value == "v1.1.0", "Reject mismatched project manifest");
-            Write(manifest, "{ broken");
+            const string privateText = "never-include-this-invalid-manifest";
+            Write(manifest, "{" + privateText);
             Check(ScriptInstalledVersion.Read(maaend, maaEntry)?.Value == "v1.1.0", "Fall back from malformed JSON");
+            Write(manifest, new string('x', 512 * 1024 + 1));
+            Check(ScriptInstalledVersion.Read(maaend, maaEntry)?.Value == "v1.1.0", "Fall back from oversized manifest");
+            var rows = Directory.GetFiles(Path.Combine(temp.FullName, "failures"), "*.log").SelectMany(File.ReadLines).ToArray();
+            Check(rows.Count(row => row.Contains("[failure-v1] script-version.parse-manifest ")) == 1,
+                "Record corrupt manifest once");
+            Check(rows.Count(row => row.Contains("[failure-v1] script-version.file-limit ")) == 1,
+                "Record oversized manifest once");
+            Check(!rows.Any(row => row.Contains("script-version.read-file ") || row.Contains(privateText) ||
+                row.Contains(maaRoot, StringComparison.OrdinalIgnoreCase)), "Optional missing files stay quiet; no paths or JSON");
 
             var ok = catalog.Projects.Single(project => project.Id == "okww");
             var okRoot = Path.Combine(temp.FullName, "okww");
@@ -70,6 +81,7 @@ internal static class ScriptVersionChecks
         }
         finally
         {
+            FailureLog.Configure(null);
             temp.Delete(recursive: true);
         }
         return Task.CompletedTask;

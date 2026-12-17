@@ -65,12 +65,14 @@ public static class ThirdPartyNotices
             using var stream = assembly.GetManifestResourceStream(ResourceName);
             if (stream is null)
             {
+                FailureLog.Write("third-party-notices.missing", level: FailureLog.Level.Warning);
                 return (native, managed, $"嵌入资源 {ResourceName} 不存在（csproj 的 EmbeddedResource 配错了？）");
             }
 
             var payload = JsonSerializer.Deserialize<ComponentsPayload>(stream, Options);
             if (payload is null)
             {
+                FailureLog.Write("third-party-notices.empty", level: FailureLog.Level.Warning);
                 return (native, managed, "components.json 解析结果为空");
             }
 
@@ -81,6 +83,7 @@ public static class ThirdPartyNotices
         catch (Exception ex)
         {
             // 清单坏了不该连带把「关于」页面弄崩，但也绝不能装作没事
+            FailureLog.Write("third-party-notices.load", ex, level: FailureLog.Level.Warning);
             return (native, managed, $"{ex.GetType().Name}：{ex.Message}");
         }
     }

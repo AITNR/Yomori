@@ -4,6 +4,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Yomori.Services;
 
 namespace Yomori.Views;
 
@@ -28,6 +29,7 @@ namespace Yomori.Views;
 public sealed class CloseConfirmDialog : ContentDialog
 {
     private readonly Func<bool> _isRunning;
+    private readonly FailureLog.RepeatedFailure _runningProbe = new("close-dialog.read-running-state");
     private readonly CheckBox _remember;
     private readonly CheckBox _smart;
     private DispatcherQueueTimer? _stateTimer;
@@ -106,6 +108,7 @@ public sealed class CloseConfirmDialog : ContentDialog
         {
             _stateTimer?.Stop();
             _stateTimer = null;
+            _runningProbe.End(recovered: false);
         };
     }
 
@@ -146,6 +149,7 @@ public sealed class CloseConfirmDialog : ContentDialog
     {
         if (!SmartMode)
         {
+            _runningProbe.End(recovered: false);
             if (PrimaryButtonText != "最小化到状态栏")
             {
                 PrimaryButtonText = "最小化到状态栏";
@@ -173,10 +177,13 @@ public sealed class CloseConfirmDialog : ContentDialog
     {
         try
         {
-            return _isRunning();
+            var running = _isRunning();
+            _runningProbe.End(recovered: true);
+            return running;
         }
-        catch
+        catch (Exception error)
         {
+            _runningProbe.Report(error);
             return false;
         }
     }

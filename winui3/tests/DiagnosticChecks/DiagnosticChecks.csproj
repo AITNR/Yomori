@@ -15,6 +15,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBuild.cs" Link="Production\DiagnosticBuild.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\FileLogger.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\FailureLog.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\TelemetryDiagnostics.cs" Link="Production\TelemetryDiagnostics.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ArtifactFileWriter.cs" Link="Production\ArtifactFileWriter.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentBridgeCleanup.cs" Link="Production\AgentBridgeCleanup.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\UiDispatch.cs" Link="Production\UiDispatch.cs" />

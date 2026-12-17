@@ -40,6 +40,7 @@ internal static class FailureLog
     private static int _hasPending;
     private static long _lastPendingRetry;
     [ThreadStatic] private static bool _writingLastResort;
+    [ThreadStatic] private static bool _notifyingObserver;
 
     private readonly record struct PendingFailure(string Name, string Record);
     private readonly record struct PendingBusinessLine(string Name, string Line);
@@ -74,17 +75,27 @@ internal static class FailureLog
     }
 
     internal static void Write(string operation, Exception? error = null, string? correlation = null, int? code = null,
-        Level level = Level.Error, int? observations = null, long? elapsedMs = null) =>
-        WriteAt(DateTimeOffset.Now, operation, error, correlation, code, level, observations, elapsedMs);
+        Level level = Level.Error, int? observations = null, long? elapsedMs = null, bool localOnly = false) =>
+        WriteAt(DateTimeOffset.Now, operation, error, correlation, code, level, observations, elapsedMs, localOnly);
 
     internal static void WriteAt(DateTimeOffset now, string operation, Exception? error = null, string? correlation = null,
-        int? code = null, Level level = Level.Error, int? observations = null, long? elapsedMs = null)
+        int? code = null, Level level = Level.Error, int? observations = null, long? elapsedMs = null,
+        bool localOnly = false)
     {
         // Operation names are source-defined. Correlation IDs accept only hexadecimal identifiers.
         // Exception messages can contain passwords, command lines, HTTP bodies or other user data.
         if (!IsOperation(operation)) return;
-        // 只把 operation、级别与错误码交给遥测做分布统计，不传消息与堆栈。
-        try { FailureObserver?.Invoke(operation, level, code); } catch { }
+        // 本地诊断不回流到统计队列。观察器同步重入时仍写原始日志，但不再次调用观察器。
+        if (!localOnly && !_notifyingObserver && FailureObserver is { } observer)
+        {
+            _notifyingObserver = true;
+            try { observer(operation, level, code); }
+            catch (Exception observerError)
+            {
+                WriteAt(now, "failure-log.notify-observer", observerError, level: Level.Warning, localOnly: true);
+            }
+            finally { _notifyingObserver = false; }
+        }
         try
         {
             var details = error is null ? null : DescribeSafely(error);
