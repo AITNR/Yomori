@@ -34,7 +34,10 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                         token.ThrowIfCancellationRequested();
                 }
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.read-only-frame-pump.window-frame-produc.16331232", handledRoute: true);
+            }
             catch (Exception e)
             {
                 Volatile.Write(ref _failure, e);
@@ -69,13 +72,29 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
         }
 
         try { _stop.Cancel(); }
-        catch (Exception error) { Record("frame-pipe.cancel-capture-worker", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.read-only-frame-pump.dispose-async.c2b83ec0", handledRoute: true);
+            Record("frame-pipe.cancel-capture-worker", error);
+        }
         try { await _worker.ConfigureAwait(false); }
-        catch (Exception error) { Record("frame-pipe.join-capture-worker", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.read-only-frame-pump.dispose-async.a995a63e", handledRoute: true);
+            Record("frame-pipe.join-capture-worker", error);
+        }
         try { _stop.Dispose(); }
-        catch (Exception error) { Record("frame-pipe.dispose-capture-cancellation", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.read-only-frame-pump.dispose-async.7b82552a", handledRoute: true);
+            Record("frame-pipe.dispose-capture-cancellation", error);
+        }
         try { _wake.Dispose(); }
-        catch (Exception error) { Record("frame-pipe.dispose-capture-wake", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.read-only-frame-pump.dispose-async.8d7667a9", handledRoute: true);
+            Record("frame-pipe.dispose-capture-wake", error);
+        }
         if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 }
@@ -158,7 +177,11 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
                 if (reader.Reason != null) throw new InvalidOperationException("窗口帧已失效");
             }
         }
-        catch { Stop(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.read-only-frame-pump.borrow-async.2f247a5b", handledRoute: true);
+            Stop(); throw;
+        }
     }
 
     internal void Return(Buffer.Ticket ticket)
@@ -168,7 +191,11 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
             if (_buffer?.Return(ticket, index => { _returned(index); return Source; }) != true)
                 throw new InvalidOperationException("窗口帧归还失败");
         }
-        catch { Stop(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.read-only-frame-pump.return.750f5047", handledRoute: true);
+            Stop(); throw;
+        }
     }
 
     private void Stop()

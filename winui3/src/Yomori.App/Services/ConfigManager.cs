@@ -53,6 +53,8 @@ public sealed class ConfigManager
             try { SaveCore(created, correlation, overwrite: false); }
             catch (IOException collision) when (IsFileCollision(collision))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.config-manager.load-core.fc885c4d", handledRoute: true);
                 return LoadCore(correlation, recover: false, defaultTelemetryUploadChoice: defaultTelemetryUploadChoice);
             }
             FailureLog.Write("config.created-default", correlation: correlation, level: FailureLog.Level.Info);
@@ -133,6 +135,8 @@ public sealed class ConfigManager
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.config-manager.preserve-invalid-sn.14bc27fd", handledRoute: true);
             try { File.Delete(backup); }
             catch (Exception error) { FailureLog.Write("config.remove-incomplete-backup", error, correlation); }
             throw;
@@ -171,6 +175,8 @@ public sealed class ConfigManager
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.config-manager.try-install-mcp-def.bacdf2c5", handledRoute: true);
             return false;
         }
     }

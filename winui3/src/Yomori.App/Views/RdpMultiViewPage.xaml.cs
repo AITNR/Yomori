@@ -1951,6 +1951,8 @@ public sealed partial class RdpMultiViewPage : Page
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.on-connect-all-clic.7e1496d1", handledRoute: true);
             AppPaths.WriteStartupError(ex);
         }
     }
@@ -2252,13 +2254,21 @@ public sealed partial class RdpMultiViewPage : Page
             _ = Task.Run(() => ProcessFreezeFramesAsync(captured, bounds, cells, dispatcher, attempt));
             handedOff = true;
         }
-        catch (Exception error) { ReportFreezeFailure("prepare", attempt, error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.refresh-freeze-cach.4b73aec8", handledRoute: true);
+            ReportFreezeFailure("prepare", attempt, error);
+        }
         finally
         {
             if (!handedOff)
             {
                 try { screen?.Dispose(); }
-                catch (Exception error) { ReportFreezeFailure("dispose-bitmap", attempt, error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.refresh-freeze-cach.744a400d", handledRoute: true);
+                    ReportFreezeFailure("dispose-bitmap", attempt, error);
+                }
                 finally { Interlocked.Exchange(ref _cacheBusy, 0); }
             }
         }
@@ -2283,7 +2293,11 @@ public sealed partial class RdpMultiViewPage : Page
                         encoded[i] = CropAndEncodeFreezePair(screen, content);
                         if (encoded[i] is not null) EndFreezeFailure("encode", attempt, cell.Slot);
                     }
-                    catch (Exception error) { ReportFreezeFailure("encode", attempt, error, cell.Slot); }
+                    catch (Exception error) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.7c9c1e71", handledRoute: true);
+                        ReportFreezeFailure("encode", attempt, error, cell.Slot);
+                    }
                 }
             }
 
@@ -2311,12 +2325,24 @@ public sealed partial class RdpMultiViewPage : Page
                     }).ConfigureAwait(false);
                     if (published) EndFreezeFailure(phase, attempt, cell.Slot);
                 }
-                catch (FreezeDispatchException) { return; }
-                catch (Exception error) { ReportFreezeFailure(phase, attempt, error, cell.Slot); }
+                catch (FreezeDispatchException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.rdp-multi-view-page-xa.process-freeze-fram.0ae6dcfb", handledRoute: true);
+                    return;
+                }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.8c032efe", handledRoute: true);
+                    ReportFreezeFailure(phase, attempt, error, cell.Slot);
+                }
             }
             EndFreezeFailure("process-frames", attempt);
         }
-        catch (Exception error) { ReportFreezeFailure("process-frames", attempt, error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.72663ffe", handledRoute: true);
+            ReportFreezeFailure("process-frames", attempt, error);
+        }
         finally { Interlocked.Exchange(ref _cacheBusy, 0); }
     }
 
@@ -2660,7 +2686,11 @@ public sealed partial class RdpMultiViewPage : Page
                         graphics.DrawImage(direct, local);
                         EndFreezeFailure(cellPhase, attempt, cell.Slot);
                     }
-                    catch (Exception error) { ReportFreezeFailure(cellPhase, attempt, error, cell.Slot); }
+                    catch (Exception error) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.019743fd", handledRoute: true);
+                        ReportFreezeFailure(cellPhase, attempt, error, cell.Slot);
+                    }
                 }
                 phase = "release-graphics";
             }
@@ -2669,9 +2699,15 @@ public sealed partial class RdpMultiViewPage : Page
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.4305095d", handledRoute: true);
             ReportFreezeFailure(phase, attempt, error);
             try { bitmap?.Dispose(); }
-            catch (Exception disposeError) { ReportFreezeFailure("dispose-bitmap", attempt, disposeError); }
+            catch (Exception disposeError) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.550f3298", handledRoute: true);
+                ReportFreezeFailure("dispose-bitmap", attempt, disposeError);
+            }
             return null;
         }
     }
@@ -2830,7 +2866,11 @@ public sealed partial class RdpMultiViewPage : Page
                     EndFreezeFailure("ui-dispatch", attempt, slot);
                     completion.TrySetResult(action());
                 }
-                catch (Exception error) { completion.TrySetException(error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.rdp-multi-view-page-xa.dispatch-freeze-cac.be7e359d", handledRoute: true);
+                    completion.TrySetException(error);
+                }
             }))
         {
             var rejected = new FreezeDispatchException();

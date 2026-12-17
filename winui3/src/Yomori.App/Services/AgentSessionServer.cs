@@ -114,7 +114,11 @@ public sealed partial class AgentSessionServer : IDisposable
                 tcp = await listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
                 _ = Task.Run(() => HandleClientAsync(tcp, token));
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.agent-session-server.accept-loop-async.ee0ff834", handledRoute: true);
+                break;
+            }
             catch (Exception ex)
             {
                 if (token.IsCancellationRequested) break;
@@ -249,7 +253,10 @@ public sealed partial class AgentSessionServer : IDisposable
             stage = "agent-server.read-session";
             await ReadLoopAsync(session, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-session-server.handle-client-async.f5624160", handledRoute: true);
+        }
         catch (OperationCanceledException ex) when (activeSession is null)
         {
             FailureLog.Write(stage + "-timeout", ex, correlation, BoundPort);
@@ -264,6 +271,8 @@ public sealed partial class AgentSessionServer : IDisposable
         }
         catch (Exception error) when (activeSession?.IsRetired == true && error is (IOException or ObjectDisposedException or SocketException))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-session-server.handle-client-async.fe3a0272", handledRoute: true);
             // A replacement deliberately closes this reader. The retirement and any close failure are logged separately.
         }
         catch (Exception ex)
@@ -361,7 +370,11 @@ public sealed partial class AgentSessionServer : IDisposable
                     if (string.Equals(ping.Type, AgentMessageTypes.Ping, StringComparison.Ordinal))
                     {
                         try { session.Send(new PingFrame { Type = AgentMessageTypes.Pong, T = ping.T }); }
-                        catch (SessionRetiredException) { return; }
+                        catch (SessionRetiredException) {
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.normal.agent-session-server.read-loop-async.c57cf1e8", handledRoute: true);
+                            return;
+                        }
                         catch (Exception error)
                         {
                             FailureLog.Write("agent-server.send-pong", error, session.Id, session.Pid);
@@ -814,7 +827,11 @@ public sealed partial class AgentSessionServer : IDisposable
             }
             return await tcs.Task.WaitAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return Cancelled(); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-session-server.call-mcp-async.c4e31ede", handledRoute: true);
+            return Cancelled();
+        }
         catch (OperationCanceledException)
         {
             FailureLog.Write("agent-server.request-timeout", correlation: call.Id);

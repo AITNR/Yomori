@@ -225,6 +225,8 @@ public static class LaunchPresetStore
         }
         catch (Exception error) when (!profile.HasInterfaceJson && error is (FileNotFoundException or DirectoryNotFoundException))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.launch-preset-store.try-read-interface.b10ee4ad", handledRoute: true);
             return false;
         }
         catch (Exception error)

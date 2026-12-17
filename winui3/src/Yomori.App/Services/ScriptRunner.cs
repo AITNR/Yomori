@@ -299,6 +299,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.start-external-log", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             EmitExternalLogDiagnostic(task, $"日志采集无法启动：{ex.Message}");
             return null;
         }
@@ -377,12 +378,15 @@ public sealed class ScriptRunner
                 }
                 catch (OperationCanceledException) when (state.Stop.IsCancellationRequested)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.script-runner.external-log-tail-l.ecda9a92", handledRoute: true);
                     break;
                 }
             }
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.external-log-loop", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             EmitExternalLogDiagnostic(state.Task, $"日志采集停止：{ex.Message}");
         }
         finally
@@ -701,6 +705,7 @@ public sealed class ScriptRunner
                 }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("script-runner.execute-task", ex, level: FailureLog.Level.Warning, localOnly: true);
                     var message = $"任务「{task.DisplayName}」执行异常：{ex.Message}";
                     Log(message);
                     MarkTaskError(message, task.DisplayName);
@@ -1009,6 +1014,8 @@ public sealed class ScriptRunner
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.script-runner.start-subtask.7a268cc1", handledRoute: true);
             StopSubtaskProcess(owner, correlation);
             DisposeSubtaskProcess(owner, correlation);
             throw;
@@ -1344,6 +1351,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.build-launch", ex, level: FailureLog.Level.Warning, localOnly: true);
             var message = $"任务「{name}」构建启动命令失败，已跳过：{ex.Message}";
             Log(message);
             MarkTaskError(message, name);
@@ -1399,6 +1407,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex)
         {
+            FailureLog.Write("script-runner.launch-process", ex, level: FailureLog.Level.Warning, localOnly: true);
             StopExternalLogTail(task);
             var detail = sourceRoot is not null && ex is System.ComponentModel.Win32Exception { NativeErrorCode: 2 }
                 ? "找不到 uv.exe。请安装 uv，确保它在 PATH 中，然后在一条龙源码目录执行 uv sync。"
@@ -1987,11 +1996,15 @@ public sealed class ScriptRunner
             }
             catch (ArgumentException) when (process is null)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.script-runner.track.12edb869", handledRoute: true);
                 // The PID disappeared between the snapshot and GetProcessById.
                 EndQueryFailure(item.Pid, recovered: false);
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.script-runner.track.ffcf95d8", handledRoute: true);
                 ReportQueryFailure(item.Pid, stage, ex);
             }
             finally { process?.Dispose(); }
@@ -2096,7 +2109,10 @@ public sealed class ScriptRunner
                     ? $"{scope}：已结束 {item.Name}（PID {item.Pid}）。"
                     : $"{scope}：已请求结束 {item.Name}（PID {item.Pid}），尚未确认退出。诊断编号 {correlation}。");
             }
-            catch (ArgumentException) when (stage == "resolve-target") { }
+            catch (ArgumentException) when (stage == "resolve-target") {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.script-runner.close-games-after-s.72f5dc89", handledRoute: true);
+            }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 FailureLog.Write($"script-exit-cleanup.{stage}", ex, correlation, item.Pid);
@@ -3301,6 +3317,8 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("script-runner.dispose-process-handle", ex,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 Log($"释放脚本进程 PID：{process.Pid} 的句柄失败：{ex.Message}");
             }
         }
@@ -3398,11 +3416,14 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("script-runner.send-enter", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 Log($"任务「{taskName}」发送 Enter 失败：{ex.Message}");
             }
         }
         catch (OperationCanceledException) when (_stopCancellation.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-runner.schedule-press-ente.1aaf6e87", handledRoute: true);
             // 延迟 Enter 到期前队列已停止。
         }
     }

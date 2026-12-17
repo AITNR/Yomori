@@ -165,6 +165,8 @@ internal sealed class RdpNodePickerDialog
         catch (Exception ex)
         {
             if (!cts.IsCancellationRequested)
+                FailureLog.Write("rdp-node.measure", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            if (!cts.IsCancellationRequested)
             {
                 _queue.TryEnqueue(() => _status.Text = "测速失败：" + ex.GetType().Name);
             }

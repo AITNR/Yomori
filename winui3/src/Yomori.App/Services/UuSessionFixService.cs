@@ -830,7 +830,11 @@ internal static class UuSessionFixService
                     processes = Process.GetProcessesByName(ServerProcessName);
                     enumerateFailure.End(recovered: true);
                 }
-                catch (Exception error) { enumerateFailure.Report(error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.uu-session-fix-service.wait-for-server-ses.db0a42ed", handledRoute: true);
+                    enumerateFailure.Report(error);
+                }
 
                 if (processes is not null)
                 {
@@ -849,6 +853,8 @@ internal static class UuSessionFixService
                     }
                     catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.uu-session-fix-service.wait-for-server-ses.ae97c28d", handledRoute: true);
                         sessionFailure.Report(error);
                     }
                     finally { DisposeProcesses(processes, correlation); }

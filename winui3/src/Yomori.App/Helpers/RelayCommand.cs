@@ -67,6 +67,8 @@ public sealed class AsyncRelayCommand : ICommand
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.relay-command.execute.94a3cbec", handledRoute: true);
             // 🔑 async void 里的异常没有 Task 可以承载，会直接冒到 UI 同步上下文，
             //    表现为"进程无日志地消失"——崩在哪条命令全靠猜。
             //    这里是全项目所有异步命令的统一出口，异常必须就地接住并落盘：

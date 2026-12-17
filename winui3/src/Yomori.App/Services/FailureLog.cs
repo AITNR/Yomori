@@ -26,6 +26,11 @@ internal static class FailureLog
     private const int MaxPendingBusinessLines = 128;
     private const int MaxPendingBusinessChars = 8192;
     private static readonly object Gate = new();
+    private static readonly BurstWindow Bursts = new(128, TimeSpan.FromSeconds(10));
+    private const int HandledRouteTraceCapacity = 512;
+    private static readonly HandledRouteBuffer? HandledRoutes =
+        Environment.GetEnvironmentVariable("YOMORI_TRACE_HANDLED_ROUTES") == "1" ? new(HandledRouteTraceCapacity) : null;
+    internal static bool HandledRouteTraceEnabled => HandledRoutes is not null;
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly Queue<PendingFailure> Pending = new();
     private static readonly Queue<PendingBusinessLine> PendingBusiness = new();
@@ -75,34 +80,52 @@ internal static class FailureLog
     }
 
     internal static void Write(string operation, Exception? error = null, string? correlation = null, int? code = null,
-        Level level = Level.Error, int? observations = null, long? elapsedMs = null, bool localOnly = false) =>
-        WriteAt(DateTimeOffset.Now, operation, error, correlation, code, level, observations, elapsedMs, localOnly);
+        Level level = Level.Error, int? observations = null, long? elapsedMs = null, bool localOnly = false,
+        bool coalesce = false, bool handledRoute = false) =>
+        WriteAt(DateTimeOffset.Now, operation, error, correlation, code, level, observations, elapsedMs, localOnly,
+            coalesce, handledRoute);
 
     internal static void WriteAt(DateTimeOffset now, string operation, Exception? error = null, string? correlation = null,
         int? code = null, Level level = Level.Error, int? observations = null, long? elapsedMs = null,
-        bool localOnly = false)
+        bool localOnly = false, bool coalesce = false, bool handledRoute = false)
     {
         // Operation names are source-defined. Correlation IDs accept only hexadecimal identifiers.
         // Exception messages can contain passwords, command lines, HTTP bodies or other user data.
         if (!IsOperation(operation)) return;
-        // 本地诊断不回流到统计队列。观察器同步重入时仍写原始日志，但不再次调用观察器。
-        if (!localOnly && !_notifyingObserver && FailureObserver is { } observer)
-        {
-            _notifyingObserver = true;
-            try { observer(operation, level, code); }
-            catch (Exception observerError)
-            {
-                WriteAt(now, "failure-log.notify-observer", observerError, level: Level.Warning, localOnly: true);
-            }
-            finally { _notifyingObserver = false; }
-        }
         try
         {
+            if (handledRoute)
+            {
+                // On a catch thread, only reserve the source-defined stage. No exception object or I/O travels
+                // through the queue. Reserving once per handler also bounds work under a persistent failure.
+                if (operation.StartsWith("catch-route.", StringComparison.Ordinal) && HandledRoutes is { } routes &&
+                    routes.Enqueue(now, operation) &&
+                    !ThreadPool.UnsafeQueueUserWorkItem(static buffer => buffer.Drain(WriteHandledRoute), routes, preferLocal: false))
+                    routes.ResetSchedule();
+                return;
+            }
+            var id = SafeCorrelation(correlation);
+            var effectiveCode = code ?? (error is HttpRequestException { StatusCode: { } status } ? (int)status : error?.HResult);
+            if (coalesce)
+            {
+                var occurrences = Bursts.Observe(operation, id, effectiveCode, Stopwatch.GetTimestamp());
+                if (occurrences == 0) return;
+                if (observations is null && occurrences > 1) observations = occurrences;
+            }
+            // 本地诊断不回流到统计队列。观察器同步重入时仍写原始日志，但不再次调用观察器。
+            if (!localOnly && !_notifyingObserver && FailureObserver is { } observer)
+            {
+                _notifyingObserver = true;
+                try { observer(operation, level, code); }
+                catch (Exception observerError)
+                {
+                    WriteAt(now, "failure-log.notify-observer", observerError, level: Level.Warning, localOnly: true);
+                }
+                finally { _notifyingObserver = false; }
+            }
             var details = error is null ? null : DescribeSafely(error);
             var nativeCode = FindNativeCode(error);
-            code ??= error is HttpRequestException { StatusCode: { } status } ? (int)status : error?.HResult;
-            var id = correlation is { Length: 8 or 12 or 32 } && Array.TrueForAll(correlation.ToCharArray(), Uri.IsHexDigit)
-                ? correlation : "-";
+            code = effectiveCode;
             var severity = level switch { Level.Warning => "warning", Level.Info => "info", _ => "error" };
             string? failedRecord = null;
             string? prunePrimary = null;
@@ -293,6 +316,103 @@ internal static class FailureLog
         }
         error ??= emergencyError;
         return false;
+    }
+
+    internal static void FlushHandledRoutes() => HandledRoutes?.Drain(WriteHandledRoute);
+
+    private static void WriteHandledRoute(DateTimeOffset at, string operation) =>
+        WriteAt(at, operation, level: Level.Info, localOnly: true);
+
+    internal sealed class HandledRouteBuffer(int maxRoutes)
+    {
+        private readonly object _gate = new();
+        private readonly object _drainGate = new();
+        private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+        private readonly Queue<(DateTimeOffset At, string Operation)> _queue = new();
+        private bool _scheduled;
+
+        // True means this caller is responsible for scheduling a drain. Duplicates are never requeued.
+        internal bool Enqueue(DateTimeOffset at, string operation)
+        {
+            lock (_gate)
+            {
+                if (_seen.Count < maxRoutes && _seen.Add(operation)) _queue.Enqueue((at, operation));
+                if (_scheduled || _queue.Count == 0) return false;
+                return _scheduled = true;
+            }
+        }
+
+        internal void ResetSchedule()
+        {
+            lock (_gate) _scheduled = false;
+        }
+
+        internal void Drain(Action<DateTimeOffset, string> record)
+        {
+            lock (_drainGate)
+            {
+                while (TryTake(out var next)) record(next.At, next.Operation);
+            }
+        }
+
+        private bool TryTake(out (DateTimeOffset At, string Operation) next)
+        {
+            lock (_gate)
+            {
+                if (_queue.TryDequeue(out next)) return true;
+                _scheduled = false;
+                return false;
+            }
+        }
+    }
+
+    private static string SafeCorrelation(string? value)
+    {
+        if (value is not { Length: 8 or 12 or 32 }) return "-";
+        foreach (var character in value)
+            if (!Uri.IsHexDigit(character)) return "-";
+        return value;
+    }
+
+    // A bounded opt-in guard for hot catch sites. The first observation is immediate;
+    // repeats do not walk exception stacks or touch disk until the next log window.
+    internal sealed class BurstWindow(int capacity, TimeSpan minimumInterval)
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<(string Stage, string Correlation, int? Code), (long Emitted, int Skipped)> _entries = new();
+
+        internal int Observe(string stage, string correlation, int? code, long now)
+        {
+            lock (_gate)
+            {
+                var key = (stage, correlation, code);
+                if (_entries.TryGetValue(key, out var entry))
+                {
+                    if (Stopwatch.GetElapsedTime(entry.Emitted, now) >= minimumInterval)
+                    {
+                        _entries[key] = (now, 0);
+                        return entry.Skipped == int.MaxValue ? int.MaxValue : entry.Skipped + 1;
+                    }
+                    if (entry.Skipped < int.MaxValue) _entries[key] = (entry.Emitted, entry.Skipped + 1);
+                    return 0;
+                }
+
+                if (_entries.Count >= capacity)
+                {
+                    (string Stage, string Correlation, int? Code) oldest = key;
+                    var time = long.MaxValue;
+                    foreach (var (candidate, value) in _entries)
+                    {
+                        if (value.Emitted >= time) continue;
+                        oldest = candidate;
+                        time = value.Emitted;
+                    }
+                    _entries.Remove(oldest);
+                }
+                _entries.Add(key, (now, 0));
+                return 1;
+            }
+        }
     }
 
     internal static bool IsOperation(string value)

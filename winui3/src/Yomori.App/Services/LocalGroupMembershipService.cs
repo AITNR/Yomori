@@ -744,13 +744,21 @@ public static class RdpGrantStore
                 }
                 catch (JsonException error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.local-group-membership.read-ledger.ef868433", handledRoute: true);
                     firstParseFailure ??= error;
                     malformed++;
                 }
             }
         }
-        catch (FileNotFoundException) { }
-        catch (DirectoryNotFoundException) { }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.local-group-membership.read-ledger.7bccdac5", handledRoute: true);
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.local-group-membership.read-ledger.ac372eb6", handledRoute: true);
+        }
         catch (Exception error)
         {
             readFailed = true;

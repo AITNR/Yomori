@@ -99,6 +99,8 @@ public sealed class ExternalLogPipeline
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.external-log-pipeline.classify-panel.6ad84908", handledRoute: true);
             _analysisPrepareFailure.Report(error);
             return Task.FromResult(line);
         }
@@ -251,7 +253,11 @@ public sealed class ExternalLogPipeline
                     }
                     _displayRuleFailure.End(recovered: true);
                 }
-                catch (Exception error) { _displayRuleFailure.Report(error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.external-log-pipeline.append.b7e8e6d8", handledRoute: true);
+                    _displayRuleFailure.Report(error);
+                }
             }
         }
         if (_analysisPipeline is null) return;
@@ -287,6 +293,8 @@ public sealed class ExternalLogPipeline
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.external-log-pipeline.append-core.f3ee96c1", handledRoute: true);
             _projectionFailure.Report(error);
             result.RemoveRange(count, result.Count - count);
             result.Add(line);
@@ -447,7 +455,11 @@ public sealed class ExternalLogPipeline
             CollectTicks(result);
             _tickFailure.End(recovered: true);
         }
-        catch (Exception error) { _tickFailure.Report(error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.external-log-pipeline.tick-core.ee662122", handledRoute: true);
+            _tickFailure.Report(error);
+        }
         return result;
     }
 

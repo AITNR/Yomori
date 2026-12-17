@@ -1287,21 +1287,33 @@ public sealed partial class TasksPage : Page
     {
         var queue = App.MainWindow?.DispatcherQueue;
         if (queue is null)
+        {
+            FailureLog.Write("tasks-page.dispatch-unavailable", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return Task.FromException<T>(new InvalidOperationException("UI 线程队列不可用。"));
+        }
 
         if (queue.HasThreadAccess)
         {
             try { return Task.FromResult(action()); }
-            catch (Exception ex) { return Task.FromException<T>(ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.tasks-page-xaml.run-on-ui-thread-as.23b4c42b", handledRoute: true);
+                return Task.FromException<T>(ex);
+            }
         }
 
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!queue.TryEnqueue(() =>
             {
                 try { completion.TrySetResult(action()); }
-                catch (Exception ex) { completion.TrySetException(ex); }
+                catch (Exception ex) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.tasks-page-xaml.run-on-ui-thread-as.941db1b9", handledRoute: true);
+                    completion.TrySetException(ex);
+                }
             }))
         {
+            FailureLog.Write("tasks-page.dispatch-rejected", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             completion.TrySetException(new InvalidOperationException("UI 线程队列已关闭。"));
         }
         return completion.Task;

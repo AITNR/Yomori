@@ -43,7 +43,10 @@ internal static class TaskLogArchiveReplay
                         model: identity, correlation: replayId).ToArray();
                     archives.Add(new Archive(path, source.Channel, source.Label, day, creation, length, scan, live, replayId));
                 }
-                catch (Exception error) when (replayId is null && error is (FileNotFoundException or DirectoryNotFoundException)) { }
+                catch (Exception error) when (replayId is null && error is (FileNotFoundException or DirectoryNotFoundException)) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.task-log-archive-repla.load.da34e973", handledRoute: true);
+                }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     FailureLog.Write("task-log-replay.open-archive", error, replayId ?? source.Channel);

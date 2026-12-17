@@ -1007,6 +1007,8 @@ public sealed partial class MainViewModel : ObservableObject
                 }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("account-policy.startup-check", ex,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                     var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
                     AppendLog("[账户策略] 启动巡检失败：" + detail);
                 }
@@ -1074,6 +1076,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
             catch (Exception ex)
             {
+                FailureLog.Write("account-policy.maintain", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
                 AppendLog($"[账户策略] {source} 失败：{detail}");
             }
@@ -4776,6 +4779,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("local-account.authorize-flow", ex, level: FailureLog.Level.Warning, localOnly: true);
             // fire-and-forget：异常绝不能放出去，否则就是未观察异常
             SetChannelGrantText(channelId, "管理员授权过程出错，详见运行日志。");
             AppendLog($"[账户授权] 异常：{ex.GetType().Name}: {ex.Message}");
@@ -4897,8 +4901,9 @@ public sealed partial class MainViewModel : ObservableObject
             var (edition, editionId, productName) = LocalGroupMembershipService.DetectEdition();
             return $"（诊断：{RdpEditions.Label(edition)}，EditionID={editionId}，ProductName={productName}）";
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("local-account.format-edition", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return "";
         }
     }
@@ -5341,6 +5346,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.before-connect", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             // 检查失败不拦连接：后续连接步骤会报出真实错误，假拦只会让用户卡在原地。
             AppendLog($"[远程桌面] 连接前检查失败：{ex.Message}");
         }
@@ -5940,7 +5946,11 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var surface in _channelMstscax.Values)
         {
             try { surface.SuspendForDialog(); }
-            catch (Exception ex) { AppendLog($"[mstscax] 隐藏画面失败：{ex.GetType().Name}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mstscax-host.hide-surface", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                AppendLog($"[mstscax] 隐藏画面失败：{ex.GetType().Name}");
+            }
         }
 
         // 让页面把缓存帧铺上去：原生窗口已藏，XAML 这时才露得出来
@@ -5953,7 +5963,11 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var surface in _channelMstscax.Values)
         {
             try { surface.ResumeFromDialog(); }
-            catch (Exception ex) { AppendLog($"[mstscax] 恢复画面失败：{ex.GetType().Name}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mstscax-host.resume-surface", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                AppendLog($"[mstscax] 恢复画面失败：{ex.GetType().Name}");
+            }
         }
 
         SurfaceRefreshRequested?.Invoke();
@@ -6355,6 +6369,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.disconnect-target", ex, level: FailureLog.Level.Warning, localOnly: true);
             AppendLog($"[远程桌面] 断开会话失败：{ex.Message}");
         }
     }
@@ -6637,6 +6652,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-surface.save-toggle", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             // 开关本身已经生效，不让落盘失败回滚用户刚做的选择；只把问题写进运行日志。
             AppendSurfaceLog(key, $"保存画面开关失败：{ex.Message}");
         }
@@ -6864,6 +6880,8 @@ public sealed partial class MainViewModel : ObservableObject
                 try { await teardown.ConfigureAwait(false); }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("rdp-surface.await-teardown", ex,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                     AppendSurfaceLog(key, "旧连接释放失败：" + ex.Message);
                     return;
                 }
@@ -6988,6 +7006,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-surface.begin-connect", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             var errDetail = $"连接发起失败：{ex.Message}";
             AppendSurfaceLog(key, errDetail);
             Post(() => RdpStatusText = errDetail);
@@ -7950,6 +7969,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.find-logoff-target", ex, level: FailureLog.Level.Warning, localOnly: true);
             AppendLog($"[远程桌面] 查找目标会话失败：{ex.Message}");
             return;
         }
@@ -7989,6 +8009,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.logoff-target", ex, level: FailureLog.Level.Warning, localOnly: true);
             AppendLog($"[远程桌面] 注销会话失败：{ex.Message}");
         }
     }
@@ -8020,6 +8041,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.confirm-logoff", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             AppendLog($"注销确认对话框失败：{ex.Message}");
         }
     }
@@ -8883,6 +8905,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.reconnect-prompt", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             AppendLog($"注销引导对话框失败：{ex.Message}");
         }
     }

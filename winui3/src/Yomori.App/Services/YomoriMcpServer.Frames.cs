@@ -245,6 +245,8 @@ public sealed partial class YomoriMcpServer
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.yomori-mcp-server-fram.create-group.35614c7a", handledRoute: true);
             try { slot.Dispose(); }
             catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-create-group", cleanup, diagnosticId); }
             throw;
@@ -263,7 +265,11 @@ public sealed partial class YomoriMcpServer
         try
         {
             try { pair?.Dispose(); }
-            catch (Exception error) { Record("mcp-frame.release-reader-pair", error); }
+            catch (Exception error) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.yomori-mcp-server-fram.release-reader-asyn.06c2d8d5", handledRoute: true);
+                Record("mcp-frame.release-reader-pair", error);
+            }
             bool last;
             lock (_groupGate)
             {
@@ -273,16 +279,32 @@ public sealed partial class YomoriMcpServer
             if (last)
             {
                 try { await group.Producer.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) { Record("mcp-frame.release-group-producer", error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.yomori-mcp-server-fram.release-reader-asyn.c63a4455", handledRoute: true);
+                    Record("mcp-frame.release-group-producer", error);
+                }
                 try { group.Stream.Dispose(); }
-                catch (Exception error) { Record("mcp-frame.release-group-slot", error); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.yomori-mcp-server-fram.release-reader-asyn.21d21319", handledRoute: true);
+                    Record("mcp-frame.release-group-slot", error);
+                }
             }
         }
-        catch (Exception error) { Record("mcp-frame.detach-reader-group", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.yomori-mcp-server-fram.release-reader-asyn.5a300b57", handledRoute: true);
+            Record("mcp-frame.detach-reader-group", error);
+        }
         finally
         {
             try { _frameLimit.Release(); }
-            catch (Exception error) { Record("mcp-frame.release-reader-capacity", error); }
+            catch (Exception error) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.yomori-mcp-server-fram.release-reader-asyn.f9b12151", handledRoute: true);
+                Record("mcp-frame.release-reader-capacity", error);
+            }
         }
         if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
@@ -453,6 +475,8 @@ public sealed partial class YomoriMcpServer
             try { (source, _) = await ReadFrameAsync(s, deadline.Token).ConfigureAwait(false); }
             catch (OperationCanceledException)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.yomori-mcp-server-fram.frames-async.936ab430", handledRoute: true);
                 timedOut = deadline.IsCancellationRequested && !s.Lifetime.IsCancellationRequested;
                 throw;
             }

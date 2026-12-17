@@ -213,8 +213,16 @@ public static class AgentKeyStore
             FailureLog.Write("agent-key.read-invalid", correlation: correlation);
             return null;
         }
-        catch (FileNotFoundException) { return null; }
-        catch (DirectoryNotFoundException) { return null; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-key-store.read-key.2f5aa53d", handledRoute: true);
+            return null;
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-key-store.read-key.50a3075f", handledRoute: true);
+            return null;
+        }
         catch (Exception ex)
         {
             FailureLog.Write("agent-key.read", ex, correlation);

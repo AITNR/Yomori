@@ -91,8 +91,14 @@ internal static class GlassEffectSettings
             }
             FailureLog.Write("glass-settings.invalid-level", level: FailureLog.Level.Warning);
         }
-        catch (FileNotFoundException) { }
-        catch (DirectoryNotFoundException) { }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.glass-effect-settings.load-from-disk.29e5b88d", handledRoute: true);
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.glass-effect-settings.load-from-disk.a1e67a29", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write(stage, error, level: FailureLog.Level.Warning);

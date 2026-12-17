@@ -145,6 +145,8 @@ public static class RdpAccelerationProbe
 
             if (!response.IsSuccessStatusCode)
             {
+                FailureLog.Write("rdp-node.probe-http", code: (int)response.StatusCode,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 return Fail(node, $"HTTP {(int)response.StatusCode}");
             }
 
@@ -153,12 +155,15 @@ public static class RdpAccelerationProbe
             progress?.Report(ok);
             return ok;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error)
         {
+            if (!cancellationToken.IsCancellationRequested)
+                FailureLog.Write("rdp-node.probe-timeout", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return Fail(node, cancellationToken.IsCancellationRequested ? "测速已取消" : "测速超时");
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-node.probe", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return Fail(node, ex.GetType().Name);
         }
     }

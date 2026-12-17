@@ -345,6 +345,7 @@ namespace Yomori.Views
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-view.connect", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 ShowOverlay($"连接失败：{ex.Message}", progress: false);
                 return false;
             }
@@ -1551,6 +1552,8 @@ namespace Yomori.Views
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-view-xaml.begin-soft-render.faebac5e", handledRoute: true);
                 state.CommitFailure.Report(ex);
             }
 
@@ -1597,9 +1600,13 @@ namespace Yomori.Views
             }
             catch (OperationCanceledException) when (state.IsRetired)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-view-xaml.await-soft-render-a.43b77dcf", handledRoute: true);
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-view-xaml.await-soft-render-a.e0306c0f", handledRoute: true);
                 state.PresentFailure.Report(ex);
                 if (!state.IsRetired
                     && generation == System.Threading.Volatile.Read(ref _renderGeneration))

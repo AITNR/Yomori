@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -140,6 +141,8 @@ public sealed class MaaEndLogAdapter : IExternalLogAdapter, IExternalLogLabelAwa
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.maa-end-log-adapter.drain.c65803f8", handledRoute: true);
                 _diagnostics?.ReportProjection(error);
                 // 解析坏掉绝不吞行：原样放行交给粗略链路。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }

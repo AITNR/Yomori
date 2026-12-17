@@ -222,6 +222,7 @@ internal static class RdpBundledWrapper
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-service.restore-original-ini", ex, level: FailureLog.Level.Warning, localOnly: true);
             return (false, ex.Message);
         }
     }
@@ -301,11 +302,13 @@ internal static class RdpBundledWrapper
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                FailureLog.Write("rdp-service.cleanup-after-restore", ex, level: FailureLog.Level.Warning, localOnly: true);
                 return (true, $"已恢复原远程桌面服务配置，部署目录有残留：{ex.Message}");
             }
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-service.restore-original-config", ex, level: FailureLog.Level.Warning, localOnly: true);
             return (false, ex.Message);
         }
     }
@@ -386,6 +389,8 @@ internal static class RdpBundledWrapper
         }
         catch (FileNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bundled-wrapper.prepare-directory.8eea3b02", handledRoute: true);
             security.CreateDirectory(path);
             return;
         }

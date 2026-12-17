@@ -968,6 +968,8 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("rdp-freeze.encode-cache-background", ex,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                     App.ViewModel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
                     pair = null;
                 }
@@ -1006,6 +1008,8 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                     }
                     catch (Exception ex)
                     {
+                        FailureLog.Write("rdp-freeze.apply-cache", ex,
+                            level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                         App.ViewModel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
                     }
                     finally
@@ -1022,6 +1026,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-freeze.refresh-cache", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             App.ViewModel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
             Interlocked.Exchange(ref _cacheBusy, 0);
         }
@@ -1062,8 +1067,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
             return bitmap;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-freeze.capture-screen", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
         }
     }
@@ -1182,6 +1188,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-freeze.clear-still", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             App.ViewModel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
         }
 
@@ -1194,6 +1201,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-freeze.resume-host", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             App.ViewModel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -1303,8 +1311,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
             return _captureBuffer;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-freeze.capture-region", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
         }
     }
@@ -1345,8 +1354,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 return (sharp, stream.ToArray());
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-freeze.crop-encode", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
         }
     }
@@ -1464,8 +1474,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             await image.SetSourceAsync(stream);
             return image;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("rdp-freeze.decode-image", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
         }
     }

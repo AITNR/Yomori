@@ -938,7 +938,10 @@ public sealed partial class TasksPage
             if (!keepDownload && stage.Length > 0)
             {
                 try { await Task.Run(() => Directory.Delete(stage, recursive: true)); }
-                catch (DirectoryNotFoundException) { }
+                catch (DirectoryNotFoundException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.tasks-page-script-cata.transfer-script-asy.6e395f55", handledRoute: true);
+                }
                 catch (Exception ex)
                 {
                     FailureLog.Write("script-package.delete-staging-directory", ex, correlation, level: FailureLog.Level.Warning);

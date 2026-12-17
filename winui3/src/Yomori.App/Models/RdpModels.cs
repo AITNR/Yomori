@@ -611,6 +611,8 @@ public static class RdpTargets
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-models.enumerate-local-add.966d75fb", handledRoute: true);
             lock (LocalAddressDiagnosticGate) LocalAddressFailure.Report(error, correlation);
         }
 

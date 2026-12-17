@@ -80,7 +80,11 @@ internal static class ScriptPackageInstall
             Directory.Move(extracted, folder);
             return "installed";
         }
-        catch (ScriptPackageService.UpdateRollbackException) { keep = true; throw; }
+        catch (ScriptPackageService.UpdateRollbackException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.script-package-install.stage-async.6d7b9f09", handledRoute: true);
+            keep = true; throw;
+        }
         finally
         {
             if (!keep && Directory.Exists(stage))

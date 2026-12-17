@@ -427,7 +427,11 @@ public sealed partial class MainWindow : Window
         void Run()
         {
             try { completion.TrySetResult(action()); }
-            catch (Exception error) { completion.TrySetException(error); }
+            catch (Exception error) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.main-window-xaml.run.fdc07809", handledRoute: true);
+                completion.TrySetException(error);
+            }
         }
     }
 
@@ -509,6 +513,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.main-window-xaml.update-title-bar-ca.3268806a", handledRoute: true);
             _captionColorFailures.Report(error);
         }
     }
@@ -538,6 +544,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.main-window-xaml.refresh-title-bar-p.bdc33a3f", handledRoute: true);
             _passthroughFailures.Report(error);
         }
     }
@@ -1629,6 +1637,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.main-window-xaml.play-bell-shake.c3794bdd", handledRoute: true);
             _bellAnimationFailures.Report(error);
         }
     }
@@ -3326,6 +3336,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            FailureLog.Write("main-window.stop-tasks", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             var reason = ex.GetType().Name
                          + (string.IsNullOrWhiteSpace(ex.Message) ? "（无错误消息，详见运行日志）" : ex.Message);
             EndStop($"停止失败：{reason}");

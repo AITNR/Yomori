@@ -78,6 +78,8 @@ public sealed class LogDisplayRule
         }
         catch (RegexMatchTimeoutException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.log-display-rule.match.e0938c8c", handledRoute: true);
             // The exception holds the original line and pattern. Retain only its numeric status.
             LazyInitializer.EnsureInitialized(ref _timeouts, static () =>
                 new FailureLog.RepeatedStatus("log-display.match-timeout")).Observe(error.HResult);

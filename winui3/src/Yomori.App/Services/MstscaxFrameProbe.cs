@@ -102,6 +102,7 @@ public static class MstscaxFrameProbe
         try { return CaptureBitmapCore(controlHwnd); }
         catch (Exception error)
         {
+            FailureLog.Write("mstscax-frame.capture-bitmap", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[frame] 抓帧异常: {error.GetType().Name}: {error.Message}");
             return null;
         }
@@ -138,6 +139,8 @@ public static class MstscaxFrameProbe
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.mstscax-frame-probe.capture-bitmap-core.790b80bb", handledRoute: true);
             bmp.Dispose();
             throw;
         }
@@ -157,6 +160,7 @@ public static class MstscaxFrameProbe
         try { return CaptureWindowContentChecked(hwnd); }
         catch (Exception error)
         {
+            FailureLog.Write("mstscax-frame.capture-window", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[frame] 抓帧异常: {error.GetType().Name}: {error.Message}");
             return null;
         }
@@ -226,6 +230,7 @@ public static class MstscaxFrameProbe
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-frame.capture-screen", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[frame] 屏幕抓取异常: {ex.GetType().Name}: {ex.Message}");
             return null;
         }

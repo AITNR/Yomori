@@ -214,7 +214,11 @@ public static class StatsSourcePlanner
         {
             dirs = Directory.GetDirectories(root);
         }
-        catch (DirectoryNotFoundException) { yield break; }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.stats-source-planner.enumerate-account-s.5d4deca7", handledRoute: true);
+            yield break;
+        }
         catch (Exception error)
         {
             FailureLog.Write("stats-source.enumerate-accounts", error, level: FailureLog.Level.Warning);

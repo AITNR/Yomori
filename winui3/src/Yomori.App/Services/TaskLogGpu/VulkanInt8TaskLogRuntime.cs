@@ -106,7 +106,11 @@ internal sealed unsafe class VulkanInt8TaskLogRuntime : ITaskLogGpuRuntime
                 PipelineStageFlags.HostBit, AccessFlags.HostReadBit);
             Check(_vk.EndCommandBuffer(_dispatch));
         }
-        catch { Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.vulkan-int8-task-log-r.vulkan-int8-task-lo.0d01ea7b", handledRoute: true);
+            Dispose(); throw;
+        }
     }
 
     private (PhysicalDevice Adapter, uint Family, string Name) SelectAdapter()
@@ -219,7 +223,11 @@ internal sealed unsafe class VulkanInt8TaskLogRuntime : ITaskLogGpuRuntime
             }
             return result;
         }
-        catch { result.Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.vulkan-int8-task-log-r.create-buffer.4b50e6a6", handledRoute: true);
+            result.Dispose(); throw;
+        }
     }
 
     public float[] Evaluate(TaskLogModelInput input) => ScorePacked(TaskLogInt8Features.Encode(input));

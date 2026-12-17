@@ -392,6 +392,8 @@ public static class RdpReleaseResolver
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-release-resolver.try-read-cache.bfdace6b", handledRoute: true);
             return new CachedRelease("", TimeSpan.MaxValue);
         }
         catch (Exception error)
@@ -424,7 +426,10 @@ public static class RdpReleaseResolver
         {
             FailureLog.Write(stage, error, correlation, level: FailureLog.Level.Warning);
             try { File.Delete(temporary); }
-            catch (DirectoryNotFoundException) { }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-release-resolver.write-cache.4c3a6d88", handledRoute: true);
+            }
             catch (Exception cleanupError)
             {
                 FailureLog.Write("rdp-release.delete-cache-temp", cleanupError, correlation, level: FailureLog.Level.Warning);

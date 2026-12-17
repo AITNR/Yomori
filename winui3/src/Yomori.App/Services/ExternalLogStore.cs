@@ -267,7 +267,10 @@ public static class ExternalLogStore
                                 LastWriteTimeUtc = writeTime,
                             });
                         }
-                        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+                        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.normal.external-log-store.scan-archives.c2ac262b", handledRoute: true);
+                        }
                         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                         {
                             failures++;
@@ -276,7 +279,10 @@ public static class ExternalLogStore
                         }
                     }
                 }
-                catch (DirectoryNotFoundException) { }
+                catch (DirectoryNotFoundException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.external-log-store.scan-archives.7833c7fd", handledRoute: true);
+                }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     failures++;
@@ -285,7 +291,10 @@ public static class ExternalLogStore
                 }
             }
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.external-log-store.scan-archives.c2ac262b-2", handledRoute: true);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             failures++;

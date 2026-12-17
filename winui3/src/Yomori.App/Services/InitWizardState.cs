@@ -112,7 +112,10 @@ public sealed class InitWizardState
             if (temp is not null)
             {
                 try { File.Delete(temp); }
-                catch (DirectoryNotFoundException) { }
+                catch (DirectoryNotFoundException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.init-wizard-state.mark-completed.8faf3009", handledRoute: true);
+                }
                 catch (Exception error) { FailureLog.Write("init-wizard.marker-delete-temp", error, DiagnosticId); }
             }
         }
@@ -144,6 +147,8 @@ public sealed class InitWizardState
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.init-wizard-state.read.1a50237a", handledRoute: true);
             return null;
         }
         catch (Exception error)

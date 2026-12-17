@@ -641,6 +641,8 @@ namespace Yomori.Services
             try { code = token == 0 ? -1 : RdpNativeInterop.ycn_rdp_dirty_attach(_session, token); }
             catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-embedded-client.attach-dirty-render.05890b87", handledRoute: true);
                 RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-attach-abi-rejected", error, DiagnosticChannelId);
                 _dirtyStats.RecordUnsupported();
                 return false;
@@ -693,6 +695,8 @@ namespace Yomori.Services
             }
             catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-embedded-client.copy-pending-dirty.9b286e2d", handledRoute: true);
                 RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-copy-abi-rejected", error, DiagnosticChannelId);
                 _dirtyStats.RecordUnsupported();
                 return -1;
@@ -746,6 +750,8 @@ namespace Yomori.Services
             try { rc = RdpNativeInterop.ycn_rdp_dirty_ack(_session, token, sequence); }
             catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-embedded-client.ack-dirty-frame.2565876b", handledRoute: true);
                 RdpNativeInterop.DisableDirtyApi("rdp-native.dirty-ack-abi-rejected", error, DiagnosticChannelId);
                 _dirtyStats.RecordUnsupported();
                 return -1;
@@ -803,6 +809,8 @@ namespace Yomori.Services
             }
             catch (Exception error) when (RdpNativeInterop.IsNativeAvailabilityFailure(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-embedded-client.try-copy-frame-to-m.496ff760", handledRoute: true);
                 RdpNativeInterop.MarkMappedFrameCopyUnsupported(error, DiagnosticChannelId);
                 return RdpMappedFrameCopyResult.Unsupported;
             }

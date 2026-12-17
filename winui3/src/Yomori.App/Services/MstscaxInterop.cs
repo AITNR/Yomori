@@ -149,6 +149,8 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.set-extended-property", ex,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 写扩展属性 {name} 异常: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return false;
         }
@@ -218,6 +220,7 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.activate-control", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 就地激活异常: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return false;
         }
@@ -278,6 +281,8 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.set-credential", code: ex.HResult,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 下发密码异常: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return false;
         }
@@ -323,6 +328,8 @@ internal static class MstscaxInterop
             }
             catch (Exception ex)
             {
+                FailureLog.Write("mstscax-interop.create-control", ex,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 // 常见：CLASS_E_CLASSNOTAVAILABLE(0x80040111)——该版本不在本机注册
                 log?.Invoke($"[mstscax] {progId} 创建失败 0x{ex.HResult:X8}");
             }
@@ -341,6 +348,7 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.set-member", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 设 {member} 失败: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return false;
         }
@@ -355,6 +363,7 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.get-member", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 读 {member} 失败: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return null;
         }
@@ -371,6 +380,7 @@ internal static class MstscaxInterop
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-interop.call-member", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             log?.Invoke($"[mstscax] 调 {method} 失败: {ex.GetType().Name} 0x{ex.HResult:X8}");
             return false;
         }

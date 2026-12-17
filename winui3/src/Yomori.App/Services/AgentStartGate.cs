@@ -107,7 +107,11 @@ public static class AgentStartGate
     private static bool CheckFile(string path)
     {
         try { return (File.GetAttributes(path) & FileAttributes.Directory) == 0; }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-start-gate.check-file.f89e54e1", handledRoute: true);
+            return false;
+        }
     }
 
     public static Result EvaluateDefault() => Evaluate(

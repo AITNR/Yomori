@@ -456,6 +456,7 @@ public static class RdpSessionService
         }
         catch (Exception ex)
         {
+            FailureLog.Write("rdp-session.enable-os-setting", ex, level: FailureLog.Level.Warning, localOnly: true);
             message = $"写入注册表失败（需要管理员权限）：{ex.Message}";
             return false;
         }
@@ -1464,8 +1465,14 @@ public static class RdpSessionService
             {
                 using var probe = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-session-service.is-payload-locked.4e59051f", handledRoute: true);
+            }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-session-service.is-payload-locked.dbd847ea", handledRoute: true);
+            }
             catch (Exception error)
             {
                 FailureLog.Write("agent-payload.check-lock", error, correlation, PayloadSlotCode(dir), FailureLog.Level.Warning);
@@ -2375,7 +2382,10 @@ public static class RdpSessionService
         {
             File.Delete(AgentShortcutPath);
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-session-service.cleanup-all-startup.78c1a9ae", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("agent-shortcut.delete-current", error, correlation, level: FailureLog.Level.Warning);
@@ -2401,7 +2411,10 @@ public static class RdpSessionService
             {
                 File.Delete(Path.Combine(directory, LegacyStartupShortcutNames[index]));
             }
-            catch (DirectoryNotFoundException) { }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-session-service.cleanup-legacy-star.31167cb4", handledRoute: true);
+            }
             catch (Exception error)
             {
                 FailureLog.Write("agent-shortcut.delete-legacy", error, correlation, index + 1, FailureLog.Level.Warning);
@@ -2624,9 +2637,15 @@ public static class RdpSessionService
         var path = AppPaths.ConfigPath;
         string json;
         try { json = File.ReadAllText(path, Encoding.UTF8); }
-        catch (FileNotFoundException) { return null; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-session-service.read-config-file.59e576d2", handledRoute: true);
+            return null;
+        }
         catch (DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-session-service.read-config-file.f89931e5", handledRoute: true);
             return null;
         }
 
@@ -2704,7 +2723,10 @@ public static class RdpSessionService
         {
             File.Delete(AgentShortcutPath);
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-session-service.remove-agent.c1fec02a", handledRoute: true);
+        }
         catch (Exception ex)
         {
             FailureLog.Write("agent-remove.delete-startup-shortcut", ex, correlation);
@@ -2726,7 +2748,10 @@ public static class RdpSessionService
             {
                 Directory.Delete(slot, recursive: true);
             }
-            catch (DirectoryNotFoundException) { }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-session-service.remove-agent.c1fec02a-2", handledRoute: true);
+            }
             catch (Exception ex)
             {
                 FailureLog.Write("agent-remove.delete-payload-slot", ex, correlation, PayloadSlotCode(slot));

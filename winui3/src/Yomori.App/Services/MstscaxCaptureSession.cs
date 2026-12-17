@@ -198,11 +198,19 @@ public sealed class MstscaxCaptureSession : IDisposable
             {
                 _session.GetType().GetProperty("IsBorderRequired")?.SetValue(_session, false);
             }
-            catch (Exception ex) { Record("disable-capture-border", ex, level: FailureLog.Level.Warning); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.bind.bc0370f0", handledRoute: true);
+                Record("disable-capture-border", ex, level: FailureLog.Level.Warning);
+            }
 
             // 远端光标已经画在 mstscax 的画面里，再叠一个本机光标会变成双指针。
             try { _session.IsCursorCaptureEnabled = false; }
-            catch (Exception ex) { Record("disable-capture-cursor", ex, level: FailureLog.Level.Warning); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.bind.aee68faf", handledRoute: true);
+                Record("disable-capture-cursor", ex, level: FailureLog.Level.Warning);
+            }
 
             stage = "start-capture";
             _session.StartCapture();
@@ -212,6 +220,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.bind.a0c2c0be", handledRoute: true);
             return Fault(stage, $"启动捕获失败：{ex.GetType().Name}: {ex.Message}", ex);
         }
     }
@@ -374,6 +384,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.on-frame-arrived.cfe035f4", handledRoute: true);
             PostFault("get-next-frame", $"取帧失败：{ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}", sender, ex, revision);
             return;
         }
@@ -495,6 +507,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.present-pending.6baed5fe", handledRoute: true);
             // Return this checked-out frame before Fault disposes the pool.
             DisposeResource(frame, "dispose-frame-after-present-failure");
             frame = null;
@@ -553,6 +567,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.resize.2daf635a", handledRoute: true);
             return Fault(stage, $"重建捕获缓冲失败：{ex.GetType().Name}: {ex.Message}", ex);
         }
         finally
@@ -578,6 +594,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         }
         catch (CaptureInteropException ex) when (!IsDeviceLoss(ex.HResult))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.try-get-frame-textu.57af06d2", handledRoute: true);
             // A single unusable frame can be followed by a valid one, especially after a pool resize.
             if (_textureQueryFailureStage != ex.Stage)
             {
@@ -702,7 +720,11 @@ public sealed class MstscaxCaptureSession : IDisposable
     {
         error = null;
         try { return _dispatcher.TryEnqueue(action); }
-        catch (Exception ex) { error = ex; return false; }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.try-enqueue.970dca05", handledRoute: true);
+            error = ex; return false;
+        }
     }
 
     private static bool IsDeviceLoss(int code) => code is unchecked((int)0x887A0005)
@@ -715,7 +737,11 @@ public sealed class MstscaxCaptureSession : IDisposable
         if ((code ?? error?.HResult) is { } result && IsDeviceLoss(result) && _device is not null)
         {
             try { Record("device-removed-reason", code: _device.DeviceRemovedReason.Code); }
-            catch (Exception ex) { Record("query-device-removed-reason", ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.fault.f19cae5a", handledRoute: true);
+                Record("query-device-removed-reason", ex);
+            }
         }
         _lastFault = reason;
         StopCapture();
@@ -757,12 +783,20 @@ public sealed class MstscaxCaptureSession : IDisposable
         if (pool is not null)
         {
             try { pool.FrameArrived -= OnFrameArrived; }
-            catch (Exception ex) { Record("remove-frame-handler", ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.a5e4edeb", handledRoute: true);
+                Record("remove-frame-handler", ex);
+            }
         }
         if (item is not null)
         {
             try { item.Closed -= OnItemClosed; }
-            catch (Exception ex) { Record("remove-closed-handler", ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.a70dc688", handledRoute: true);
+                Record("remove-closed-handler", ex);
+            }
         }
 
         DisposeResource(pending, "dispose-pending-frame");
@@ -773,7 +807,11 @@ public sealed class MstscaxCaptureSession : IDisposable
         if (_panelPtr != IntPtr.Zero && _swapChainAttached)
         {
             try { SetPanelSwapChain(IntPtr.Zero); }
-            catch (Exception ex) { Record("detach-swap-chain", ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.2282925a", handledRoute: true);
+                Record("detach-swap-chain", ex);
+            }
         }
 
         DisposeResource(_backBuffer, "dispose-back-buffer");
@@ -803,7 +841,11 @@ public sealed class MstscaxCaptureSession : IDisposable
             _firstFrameTimer = timer;
             timer.Start();
         }
-        catch (Exception ex) { Record("start-first-frame-timer", ex); }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.arm-first-frame-tim.f048b3f9", handledRoute: true);
+            Record("start-first-frame-timer", ex);
+        }
     }
 
     private long FirstFrameElapsed() => (long)Stopwatch.GetElapsedTime(_firstFrameStarted).TotalMilliseconds;
@@ -828,7 +870,11 @@ public sealed class MstscaxCaptureSession : IDisposable
         _firstFrameLate = false;
         if (timer is null) return;
         try { timer.Stop(); timer.Tick -= OnFirstFrameTimeout; }
-        catch (Exception ex) { Record("stop-first-frame-timer", ex); }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-first-frame-ti.8b4e8cbc", handledRoute: true);
+            Record("stop-first-frame-timer", ex);
+        }
     }
 
     private void Record(string stage, Exception? error = null, int? code = null, FailureLog.Level level = FailureLog.Level.Error,
@@ -838,7 +884,11 @@ public sealed class MstscaxCaptureSession : IDisposable
     private void DisposeResource(IDisposable? value, string stage)
     {
         try { value?.Dispose(); }
-        catch (Exception ex) { Record(stage, ex); }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.dispose-resource.136818f2", handledRoute: true);
+            Record(stage, ex);
+        }
     }
 
     private void Notify<T>(T? subscribers, Action<T> invoke, string stage) where T : Delegate
@@ -847,14 +897,22 @@ public sealed class MstscaxCaptureSession : IDisposable
         foreach (T handler in subscribers.GetInvocationList())
         {
             try { invoke(handler); }
-            catch (Exception ex) { Record(stage, ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.notify.78fb68e0", handledRoute: true);
+                Record(stage, ex);
+            }
         }
     }
 
     private void Log(string message)
     {
         try { _log?.Invoke($"{ChannelTag} [{_channelId}] {message}"); }
-        catch (Exception ex) { Record("log-callback", ex); }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.log.8101d1de", handledRoute: true);
+            Record("log-callback", ex);
+        }
     }
 
     public void Dispose()

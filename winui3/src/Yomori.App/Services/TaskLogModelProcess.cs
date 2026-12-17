@@ -98,6 +98,8 @@ internal sealed class TaskLogModelProcess : IDisposable
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.task-log-model-process.start-async.d45ab343", handledRoute: true);
                 stage = stop.IsCancellationRequested ? "log-model.worker-ready-cancelled" : "log-model.worker-ready-timeout";
                 _ = ObserveLateFaultAsync(startup, "log-model.worker-ready-after-cancel", correlation, worker._pid, startedAt);
                 throw;
@@ -233,7 +235,10 @@ internal sealed class TaskLogModelProcess : IDisposable
     internal static async Task ObserveLateFaultAsync(Task task, string operation, string correlation, int subject, long startedAt)
     {
         try { await task.ConfigureAwait(false); }
-        catch (OperationCanceledException) when (task.IsCanceled) { }
+        catch (OperationCanceledException) when (task.IsCanceled) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-model-process.observe-late-fault.bea14783", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write(operation, error, correlation, subject, FailureLog.Level.Warning, elapsedMs: Elapsed(startedAt));

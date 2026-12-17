@@ -83,6 +83,8 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.direct-gpu-presentatio.direct-gpu-presenta.1a8401f6", handledRoute: true);
             Dispose();
             throw;
         }
@@ -227,7 +229,11 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
             Close(slot.Writable, "close-writable-event");
             Close(slot.Handle, "close-texture-handle");
             try { slot.Texture?.Dispose(); }
-            catch (Exception ex) { Report("release-texture", error: ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.direct-gpu-presentatio.dispose.0ef6722d", handledRoute: true);
+                Report("release-texture", error: ex);
+            }
         }
     }
 
@@ -235,7 +241,11 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     {
         if (ptr == IntPtr.Zero) return;
         try { Marshal.Release(ptr); }
-        catch (Exception error) { Report(stage, error: error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.direct-gpu-presentatio.release.72d187dc", handledRoute: true);
+            Report(stage, error: error);
+        }
     }
 
     private void Close(IntPtr handle, string stage)

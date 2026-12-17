@@ -212,7 +212,11 @@ public static class LogLabelStore
             {
                 files = Directory.GetFiles(pipeline, "*.json", SearchOption.TopDirectoryOnly);
             }
-            catch (DirectoryNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.log-label-store.enumerate-pipelines.e767a1b9", handledRoute: true);
+                continue;
+            }
             catch (Exception error)
             {
                 FailureLog.Write("log-label.list-pipeline", error, loadId, level: FailureLog.Level.Warning);
@@ -298,7 +302,11 @@ public static class LogLabelStore
         {
             files = Directory.GetFiles(root, pattern, SearchOption.AllDirectories);
         }
-        catch (DirectoryNotFoundException) { yield break; }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.log-label-store.enumerate.c13fb9c9", handledRoute: true);
+            yield break;
+        }
         catch (Exception error)
         {
             FailureLog.Write($"log-label.list-{sub}", error, loadId, level: FailureLog.Level.Warning);
@@ -324,6 +332,8 @@ public static class LogLabelStore
         }
         catch (Exception error) when (missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.log-label-store.read-text.96d98086", handledRoute: true);
             return null;
         }
         catch (Exception error)

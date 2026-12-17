@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -145,6 +146,8 @@ public sealed class March7thLogAdapter : IExternalLogAdapter, IExternalLogDiagno
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.march7th-log-adapter.drain.bf469c52", handledRoute: true);
                 _diagnostics?.ReportProjection(error);
                 // 解析永不抛到上层：认不出来的行原样放行（fail-open）。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }

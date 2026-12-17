@@ -111,6 +111,8 @@ public static class HomeBannerPicker
         }
         catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.home-banner-picker.read-catalog.ea5419a2", handledRoute: true);
             if (fullDirectory is not null) RemoveCachedCatalog(fullDirectory);
             return new(Array.Empty<string>(), CatalogState.Missing);
         }
@@ -141,6 +143,8 @@ public static class HomeBannerPicker
         }
         catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.home-banner-picker.read-catalog.85afafa5", handledRoute: true);
             RemoveCachedCatalog(fullDirectory);
             return new(Array.Empty<string>(), CatalogState.Missing);
         }

@@ -98,6 +98,8 @@ internal sealed class ReadOnlyFrameBuffer
         try { after = copy(write.Index, reclaim); }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.read-only-frame-buffer.publish.f1b26a1d", handledRoute: true);
             lock (_gate) { _writing = null; Stop(Failure.Transfer); }
             throw;
         }
@@ -155,6 +157,8 @@ internal sealed class ReadOnlyFrameBuffer
         try { after = checkReturned(ticket.Index); }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.read-only-frame-buffer.return.c53c4c4a", handledRoute: true);
             lock (_gate) { _returning = false; Stop(Failure.Transfer); }
             throw;
         }

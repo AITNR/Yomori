@@ -711,6 +711,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
             }
             catch (Exception ex)
             {
+                FailureLog.Write("mstscax-surface.create-atl-control", ex,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 Log(log, $"[mstscax] AtlAxCreateControlEx({windowText}) 异常: {ex.GetType().Name} 0x{ex.HResult:X8}");
             }
         }
@@ -864,6 +866,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-surface.subscribe-connected", ex,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             _connectedDispatchSink = null;
             Log(log, $"[mstscax] OnConnected 事件订阅失败 0x{ex.HResult:X8}");
         }
@@ -875,6 +879,7 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-surface.subscribe-login", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             _loginCompleteDispatchSink = null;
             Log(log, $"[mstscax] OnLoginComplete 事件订阅失败 0x{ex.HResult:X8}");
         }
@@ -886,6 +891,8 @@ public sealed class MstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-surface.subscribe-disconnected", ex,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             _disconnectedDispatchSink = null;
             Log(log, $"[mstscax] OnDisconnected 事件订阅失败 0x{ex.HResult:X8}");
         }

@@ -219,6 +219,8 @@ public static class RdpUnlockService
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.rdp-unlock-service.apply-manual-ini.50191d58", handledRoute: true);
                 writeError = ex;
             }
 
@@ -353,6 +355,8 @@ public static class RdpUnlockService
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-unlock-service.backup-manual-ini.af26a2ea", handledRoute: true);
             return (true, "本机原本没有 rdpwrap.ini，无需备份");
         }
         catch (Exception error)
@@ -488,6 +492,8 @@ public static class RdpUnlockService
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.rdp-unlock-service.unlock-async.c018e73b", handledRoute: true);
                 // 计划书 §0：备份失败不得开始系统变更
                 return Fail(steps, "无法创建事务账本，未做任何修改：",
                     $"{ex.GetType().Name}: {ex.Message}（{RdpTransactionStore.RootDir}）", before,
@@ -516,6 +522,8 @@ public static class RdpUnlockService
                 }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.rdp-unlock-service.unlock-async.abb5f9a1", handledRoute: true);
                     Add(steps, "snapshot", "注册表快照", RdpStepOutcome.Fail, $"{keyPath}\\{name}：{ex.Message}");
                     RdpTransactionStore.Finish(manifest, RdpTransactionStatus.Failed, "注册表快照读取失败");
                     return Fail(steps, "读取注册表失败，未做任何修改：", $"{keyPath}\\{name}：{ex.Message}", before, manifest.Id);
@@ -914,6 +922,9 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
+            if (!token.IsCancellationRequested || ex is not OperationCanceledException)
+                FailureLog.Write("rdp-service.operation-failed", ex, correlation: diagnosticId,
+                    level: FailureLog.Level.Warning, localOnly: true);
             var restored = false;
             if (transaction is not null)
             {
@@ -1082,6 +1093,9 @@ public static class RdpUnlockService
         }
         catch (Exception ex)
         {
+            if (!token.IsCancellationRequested || ex is not OperationCanceledException)
+                FailureLog.Write("rdp-service.config-update-failed", ex, correlation: diagnosticId,
+                    level: FailureLog.Level.Warning, localOnly: true);
             var restored = false;
             if (transaction is { ServiceTouched: true })
             {
@@ -1205,6 +1219,7 @@ public static class RdpUnlockService
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-service.restore-journal", ex, level: FailureLog.Level.Warning, localOnly: true);
                 // 不记账就不恢复：否则"已恢复但查不到记录"，之后的一致性检查全部失真
                 return Fail(steps, "无法创建事务账本，未做任何修改：",
                     $"{ex.GetType().Name}: {ex.Message}", before);
@@ -1236,6 +1251,7 @@ public static class RdpUnlockService
                 }
                 catch (Exception ex)
                 {
+                    FailureLog.Write("rdp-service.restore-read", ex, level: FailureLog.Level.Warning, localOnly: true);
                     Add(steps, "read", "读取当前值", RdpStepOutcome.Fail,
                         $"{delta.Label}：{ex.GetType().Name}: {ex.Message}");
                     continue;
@@ -1770,7 +1786,10 @@ public static class RdpUnlockService
     private static void TryDeleteFile(string path, string? correlation)
     {
         try { File.Delete(path); }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-unlock-service.try-delete-file.64accc17", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-unlock.delete-ini-temporary", error, correlation, level: FailureLog.Level.Warning);
@@ -2109,7 +2128,11 @@ public static class RdpUnlockService
     private static string ReadOptionalIni(string path)
     {
         try { return File.ReadAllText(path); }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return ""; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-unlock-service.read-optional-ini.0ddf2b19", handledRoute: true);
+            return "";
+        }
     }
 
     /// <summary>读文本文件；读不出来返回空串。</summary>
@@ -2121,6 +2144,8 @@ public static class RdpUnlockService
         }
         catch (Exception error) when (!reportMissing && error is (FileNotFoundException or DirectoryNotFoundException))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-unlock-service.read-text.a867da6c", handledRoute: true);
             return "";
         }
         catch (Exception error)

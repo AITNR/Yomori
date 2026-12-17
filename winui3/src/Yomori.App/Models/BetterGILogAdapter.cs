@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -182,6 +183,8 @@ public sealed class BetterGILogAdapter : IExternalLogAdapter, IExternalLogDiagno
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.better-gilog-adapter.drain.df7be919", handledRoute: true);
                 _diagnostics?.ReportProjection(error);
                 // 解析永不抛到上层：认不出来的行原样放行（fail-open）。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }

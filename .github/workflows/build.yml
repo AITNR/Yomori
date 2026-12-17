@@ -208,6 +208,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: 检查 WinUI 日志路径覆盖
+        shell: pwsh
+        run: |
+          ./winui3/tools/Test-WinUiLogCoverageFixtures.ps1
+          ./winui3/tools/Test-WinUiLogCoverage.ps1 -Check
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

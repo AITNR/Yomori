@@ -51,6 +51,8 @@ public static class RdpToolProcessTree
         }
         catch (ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-tool-process-tree.capture.2bb7b34b", handledRoute: true);
             return null;
         }
         catch (Exception error)
@@ -116,6 +118,8 @@ public static class RdpToolProcessTree
                 }
                 catch (Exception error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-tool-process-tree.observe.51e522fa", handledRoute: true);
                     identityUnknown = true;
                     Record("rdp-tool.read-process-start-time", FailureLog.Level.Warning, error);
                 }
@@ -267,6 +271,8 @@ public static class RdpToolProcessTree
         }
         catch (ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-tool-process-tree.read-process-start.728607f6", handledRoute: true);
             return null;
         }
         using (process)

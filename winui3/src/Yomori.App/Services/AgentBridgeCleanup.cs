@@ -18,10 +18,20 @@ internal static class AgentBridgeCleanup
             CheckDirectory(root);
             directories = Directory.GetDirectories(root);
         }
-        catch (FileNotFoundException) { return problems; }
-        catch (DirectoryNotFoundException) { return problems; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-bridge-cleanup.run.d4c14122", handledRoute: true);
+            return problems;
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-bridge-cleanup.run.6fcfecd5", handledRoute: true);
+            return problems;
+        }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.agent-bridge-cleanup.run.39e0641e", handledRoute: true);
             Record("list-bridge-directories", error, "无法枚举代理桥目录", correlation, problems);
             return problems;
         }
@@ -29,10 +39,20 @@ internal static class AgentBridgeCleanup
         foreach (var directory in directories)
         {
             try { CheckDirectory(directory); }
-            catch (FileNotFoundException) { continue; }
-            catch (DirectoryNotFoundException) { continue; }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.agent-bridge-cleanup.run.91df0d0b", handledRoute: true);
+                continue;
+            }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.agent-bridge-cleanup.run.f734768d", handledRoute: true);
+                continue;
+            }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.agent-bridge-cleanup.run.acbc7351", handledRoute: true);
                 Record("inspect-bridge-directory", error, "无法确认通道桥目录", correlation, problems);
                 continue;
             }
@@ -45,9 +65,14 @@ internal static class AgentBridgeCleanup
                 foreach (var file in Directory.EnumerateFiles(directory, "live-log-*.ndjson", SearchOption.TopDirectoryOnly))
                     Delete(file, correlation, FixedFiles.Length + 1, problems);
             }
-            catch (DirectoryNotFoundException) { }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.agent-bridge-cleanup.run.b091fa8d", handledRoute: true);
+            }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.agent-bridge-cleanup.run.f4b51d63", handledRoute: true);
                 Record("list-bridge-live-logs", error, "无法枚举通道实时日志", correlation, problems);
             }
         }
@@ -64,9 +89,14 @@ internal static class AgentBridgeCleanup
     private static void Delete(string path, string correlation, int fileKind, List<string> problems)
     {
         try { File.Delete(path); }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-bridge-cleanup.delete.0dc84304", handledRoute: true);
+        }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.agent-bridge-cleanup.delete.83f21b50", handledRoute: true);
             Record("delete-bridge-file", error, $"{path} 未能删除", correlation, problems, fileKind);
         }
     }

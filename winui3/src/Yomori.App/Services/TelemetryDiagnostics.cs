@@ -54,6 +54,8 @@ internal sealed class TelemetryDiagnostics
         }
         catch (JsonException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.telemetry-diagnostics.parse-event.77ad886c", handledRoute: true);
             report?.Count("telemetry.queue.invalid-json", error.HResult);
             return null;
         }

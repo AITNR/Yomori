@@ -90,12 +90,19 @@ internal sealed class LocalFramePipe
             _pipe = NamedPipeServerStreamAcl.Create(Name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 4096, 4096, acl);
         }
-        catch { _stop.Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.local-frame-pipe.local-frame-pipe.5448fc7a", handledRoute: true);
+            _stop.Dispose(); throw;
+        }
     }
 
     internal void Stop()
     {
-        try { _stop.Cancel(); } catch (ObjectDisposedException) { }
+        try { _stop.Cancel(); } catch (ObjectDisposedException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.local-frame-pipe.stop.f3b7e56c", handledRoute: true);
+        }
         catch (Exception error) { FailureLog.Write("frame-pipe.request-stop", error, DiagnosticId, _pid); }
     }
 
@@ -174,18 +181,42 @@ internal sealed class LocalFramePipe
         }
         catch (OperationCanceledException error) when (deadline.IsCancellationRequested && !stopped.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.62d37766", handledRoute: true);
             RecordEnd("timeout", error, FailureLog.Level.Warning);
         }
-        catch (TimeoutException error) { RecordEnd("timeout", error, FailureLog.Level.Warning); }
+        catch (TimeoutException error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.804c4d8f", handledRoute: true);
+            RecordEnd("timeout", error, FailureLog.Level.Warning);
+        }
         catch (OperationCanceledException error) when (stopped.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.8e5a37ae", handledRoute: true);
             var result = _pump.Completion.IsCompleted ? "source-ended" : "stopped";
             RecordEnd(result, error, FailureLog.Level.Info);
         }
-        catch (UnauthorizedAccessException error) { RecordEnd("peer", error, FailureLog.Level.Warning); }
-        catch (InvalidDataException error) { RecordEnd("protocol", error, FailureLog.Level.Warning); }
-        catch (IOException error) { RecordEnd("disconnected", error, FailureLog.Level.Warning); }
-        catch (Exception error) { RecordEnd("capture", error, FailureLog.Level.Error); }
+        catch (UnauthorizedAccessException error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.1158a3ce", handledRoute: true);
+            RecordEnd("peer", error, FailureLog.Level.Warning);
+        }
+        catch (InvalidDataException error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.dd12bf9d", handledRoute: true);
+            RecordEnd("protocol", error, FailureLog.Level.Warning);
+        }
+        catch (IOException error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.5c4f069d", handledRoute: true);
+            RecordEnd("disconnected", error, FailureLog.Level.Warning);
+        }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.local-frame-pipe.run-async.a138cb19", handledRoute: true);
+            RecordEnd("capture", error, FailureLog.Level.Error);
+        }
         finally
         {
             Volatile.Write(ref _connected, 0);

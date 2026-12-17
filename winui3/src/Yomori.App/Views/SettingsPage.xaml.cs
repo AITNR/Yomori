@@ -702,6 +702,8 @@ public sealed partial class SettingsPage : Page
         }
         catch (TaskCanceledException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.settings-page-xaml.hide-theme-hint-lat.284ebe98", handledRoute: true);
             // 已被下一次切换取代
         }
     }

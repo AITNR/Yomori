@@ -53,6 +53,8 @@ internal static partial class TelemetryScriptLogs
             try { files = FindFiles(source, day, cancel); }
             catch (Exception error) when (IsSourceError(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.telemetry-script-logs.build.824e3c36", handledRoute: true);
                 diagnostics.Count("telemetry.sources.enumerate", error.HResult);
                 skipped++;
                 continue;
@@ -92,6 +94,8 @@ internal static partial class TelemetryScriptLogs
                 }
                 catch (Exception error) when (IsSourceError(error))
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.telemetry-script-logs.build.51158c17", handledRoute: true);
                     diagnostics.Count("telemetry.sources.snapshot", error.HResult);
                     skipped++;
                 }

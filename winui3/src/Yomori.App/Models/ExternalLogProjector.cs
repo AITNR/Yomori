@@ -223,6 +223,8 @@ public sealed class MaafwDetails
         }
         catch (JsonException exception)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.external-log-projector.try-read-json.7b2240cc", handledRoute: true);
             error = exception;
             return false;
         }
@@ -509,6 +511,8 @@ public sealed class ExternalLogProjector
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.external-log-projector.project.104b1472", handledRoute: true);
             _projectFailure.Report(error);
             return ExternalLogProjection.Pass;
         }

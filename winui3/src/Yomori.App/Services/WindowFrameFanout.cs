@@ -96,7 +96,11 @@ internal sealed class WindowFrameFanout : IDisposable
                             return Verify();
                         })) published++;
                     }
-                    catch when (copyFailed) { Verify(); } // Publish marked this output as Transfer.
+                    catch when (copyFailed) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.window-frame-fanout.publish.29134f0e", handledRoute: true);
+                        Verify();
+                    } // Publish marked this output as Transfer.
                     // Only the resource owner awaits Drained. Never stall sibling readers here.
                     if (reader.Reason != null) _ = LeaveAsync(reader);
                 }
@@ -104,7 +108,11 @@ internal sealed class WindowFrameFanout : IDisposable
             if (withInput == null) Publish(); else withInput(Publish);
             return published;
         }
-        catch { Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.window-frame-fanout.tick-async.b6b87ee4", handledRoute: true);
+            Dispose(); throw;
+        }
         finally { lock (_gate) _capturing = false; }
     }
 

@@ -224,6 +224,8 @@ internal sealed class ControllerSessionReturnService
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.controller-session-ret.wait-for-console-as.702b9544", handledRoute: true);
                 last = null;
                 readFailure.Report(error);
             }
@@ -238,6 +240,8 @@ internal sealed class ControllerSessionReturnService
             }
             catch (OperationCanceledException)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.controller-session-ret.wait-for-console-as.49b8d090", handledRoute: true);
                 break;
             }
         }

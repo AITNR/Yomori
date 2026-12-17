@@ -797,6 +797,8 @@ internal static class RdpHostMain
         }
         catch (AgentFrameReadException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-host-main.read-loop.bfe14328", handledRoute: true);
             if (!s_closingIpc) MstscaxHostIpc.ReportFrameFailure("rdp-host.read-command", error, s_channelId);
         }
         catch (Exception ex)
@@ -981,6 +983,8 @@ internal static class RdpHostMain
         }
         catch (AgentFrameReadException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-host-main.send-event.d2f06684", handledRoute: true);
             MstscaxHostIpc.ReportFrameFailure("rdp-host.write-event", error, s_channelId);
         }
         catch (Exception ex)
@@ -1016,7 +1020,10 @@ internal static class RdpHostMain
             var writer = s_pipeOut;
             s_pipeOut = null;
             try { writer?.Dispose(); }
-            catch (ObjectDisposedException) { }
+            catch (ObjectDisposedException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-host-main.close-ipc.16d5388c", handledRoute: true);
+            }
             catch (Exception error) { FailureLog.Write("rdp-host.close-pipe-writer", error, s_channelId); }
         }
     }

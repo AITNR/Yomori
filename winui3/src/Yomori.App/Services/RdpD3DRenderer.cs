@@ -347,6 +347,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.initialize-locked.96387925", handledRoute: true);
                 SetFailure(stage, ex.Message, error: ex);
                 return false;
             }
@@ -413,6 +415,8 @@ namespace Yomori.Services
                 }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-create-direct-p.8d2d2075", handledRoute: true);
                     ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
@@ -459,6 +463,8 @@ namespace Yomori.Services
                 }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-direct.529a2166", handledRoute: true);
                     ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
@@ -474,6 +480,8 @@ namespace Yomori.Services
                 try { SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero); }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.restore-rdp-surface.71d2de38", handledRoute: true);
                     ReportFailure("direct-restore-rdp-surface", error: ex);
                     throw;
                 }
@@ -648,6 +656,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-create-shared-t.527a7511", handledRoute: true);
                 ReportFailure(stage, error: ex);
                 error = $"创建跨会话共享纹理异常：{ex.Message}";
                 return false;
@@ -717,7 +727,11 @@ namespace Yomori.Services
         {
             if (resource is null) return;
             try { resource.Dispose(); }
-            catch (Exception error) { ReportFailure(stage, error: error); }
+            catch (Exception error) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.dispose-resource.dcd69db8", handledRoute: true);
+                ReportFailure(stage, error: error);
+            }
         }
 
         /// <summary>
@@ -772,6 +786,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-from-sh.f2926fd4", handledRoute: true);
                 SetFailure("shared-present", "TryPresentFromSharedTexture: " + ex.Message, error: ex);
                 return false;
             }
@@ -791,6 +807,8 @@ namespace Yomori.Services
                     try { return CaptureTextureBgraLocked(current, consumer); }
                     catch (Exception ex)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-capture-shared.9396652d", handledRoute: true);
                         SetFailure("direct-preview-readback", "CaptureTextureBgra: " + ex.Message, error: ex);
                         return false;
                     }
@@ -879,6 +897,8 @@ namespace Yomori.Services
                 }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-capture-shared.6bb0487a", handledRoute: true);
                     SetFailure("shared-preview-readback", "TryCaptureSharedTextureBgra: " + ex.Message, error: ex);
                     return false;
                 }
@@ -1114,6 +1134,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-dirty-l.a0cf74e2", handledRoute: true);
                 SetFailure(stage, "dirty D3D failure: " + ex.Message, error: ex);
                 _frameTextureValid = false;
                 return RdpDirtyPresentResult.FatalFailure;
@@ -1123,7 +1145,11 @@ namespace Yomori.Services
                 if (mapped)
                 {
                     try { _context.Unmap(_staging, 0); }
-                    catch (Exception ex) { ReportFailure("dirty-unmap-cleanup", error: ex); }
+                    catch (Exception ex) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-dirty-l.359fbdd9", handledRoute: true);
+                        ReportFailure("dirty-unmap-cleanup", error: ex);
+                    }
                 }
             }
         }
@@ -1177,6 +1203,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.resize-remote-locke.d2a9a8f3", handledRoute: true);
                 SetFailure(stage, "ResizeRemote: " + ex.Message, error: ex);
                 TryRecoverBackBuffer();
                 return false;
@@ -1187,7 +1215,11 @@ namespace Yomori.Services
         {
             if (_backBuffer is not null || _swapChain is null) return;
             try { _backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0); }
-            catch (Exception ex) { ReportFailure("resize-reacquire-back-buffer", error: ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-recover-back-bu.15cdb982", handledRoute: true);
+                ReportFailure("resize-reacquire-back-buffer", error: ex);
+            }
         }
 
         /// <summary>
@@ -1312,6 +1344,8 @@ namespace Yomori.Services
                 }
                 catch (Exception ex)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-from-cl.ab2b3118", handledRoute: true);
                     SetFailure(stage, ex.Message, error: ex);
                     presentTicks = System.Diagnostics.Stopwatch.GetTimestamp() - totalStart;
                     return RdpD3DPresentResult.FatalFailure;
@@ -1321,7 +1355,11 @@ namespace Yomori.Services
                     if (mapped)
                     {
                         try { _context.Unmap(_staging, 0); }
-                        catch (Exception ex) { ReportFailure("mapped-unmap-cleanup", error: ex); }
+                        catch (Exception ex) {
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-present-from-cl.c6e968d8", handledRoute: true);
+                            ReportFailure("mapped-unmap-cleanup", error: ex);
+                        }
                     }
                 }
 
@@ -1415,6 +1453,8 @@ namespace Yomori.Services
                     try { _context.Unmap(_staging, 0); }
                     catch (Exception ex)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.present-locked.e27ee653", handledRoute: true);
                         unmapped = false;
                         SetFailure("upload-unmap-staging", ex.Message, error: ex);
                     }
@@ -1427,6 +1467,8 @@ namespace Yomori.Services
             }
             catch (Exception ex)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.present-locked.03996470", handledRoute: true);
                 SetFailure(stage, ex.Message, error: ex);
                 return false;
             }
@@ -1442,7 +1484,11 @@ namespace Yomori.Services
                 _directSurfaceBound = false;
                 _boundDirectSurfaceHandle = IntPtr.Zero;
                 try { SetPanelSwapChain(IntPtr.Zero); }
-                catch (Exception ex) { ReportFailure("dispose-unbind-swap-chain", error: ex); }
+                catch (Exception ex) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.dispose.9a6d762a", handledRoute: true);
+                    ReportFailure("dispose-unbind-swap-chain", error: ex);
+                }
                 finally
                 {
                     _panelPtr = IntPtr.Zero;

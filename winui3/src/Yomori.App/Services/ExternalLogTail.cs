@@ -143,7 +143,11 @@ public sealed class ExternalLogTail : IDisposable
                 _files[file] = cursor;
             }
         }
-        catch (Exception ex) { SetError(ex); }
+        catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.external-log-tail.external-log-tail.b3ccb3fe", handledRoute: true);
+            SetError(ex);
+        }
         if (analyzePanel) _modelUsage = TaskLogModel.Acquire();
     }
 
@@ -165,7 +169,10 @@ public sealed class ExternalLogTail : IDisposable
                 if (detected is not null) { return detected; }
             }
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.external-log-tail.probe-maafw.d6a18ad2", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("external-log-tail.probe-format", error, _diagnosticId, level: FailureLog.Level.Warning);
@@ -201,6 +208,8 @@ public sealed class ExternalLogTail : IDisposable
                 }
                 catch (Exception error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.external-log-tail.has-unread-data.6b0aceac", handledRoute: true);
                     // Rotation can remove a file between listing and opening it.
                     if (error is not FileNotFoundException) _unreadProbeFailure.Report(error);
                     // 无法可靠检查时保守地要求调用方再做一次有界 drain。
@@ -287,7 +296,11 @@ public sealed class ExternalLogTail : IDisposable
                     _readFailure.End(recovered: true);
                 }
             }
-            catch (Exception ex) { SetError(ex); }
+            catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.external-log-tail.read.2740ad0a", handledRoute: true);
+                SetError(ex);
+            }
             if (final)
             {
                 RawErrorCaptureId = string.Empty;
@@ -307,8 +320,16 @@ public sealed class ExternalLogTail : IDisposable
         // GetAttributes 保留权限错误；File.Exists/Directory.Exists 会把它们掩盖为不存在。
         FileAttributes attributes;
         try { attributes = File.GetAttributes(_rootPath); }
-        catch (FileNotFoundException) { return Array.Empty<string>(); }
-        catch (DirectoryNotFoundException) { throw new DirectoryNotFoundException($"日志目录不存在：{_rootPath}"); }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.external-log-tail.candidates.ec337ae2", handledRoute: true);
+            return Array.Empty<string>();
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.external-log-tail.candidates.68cc0c81", handledRoute: true);
+            throw new DirectoryNotFoundException($"日志目录不存在：{_rootPath}");
+        }
         if ((attributes & FileAttributes.Directory) == 0)
         {
             // 直接指定了文件：模式与递归都不参与（用户已经说清楚要哪一份）
@@ -347,6 +368,8 @@ public sealed class ExternalLogTail : IDisposable
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.external-log-tail.enumerate-matches.6cbc22ad", handledRoute: true);
                 firstError ??= error;
             }
 
@@ -689,7 +712,11 @@ public sealed class ExternalLogTail : IDisposable
         else
         {
             try { text = StrictUtf8.GetString(bytes); }
-            catch (DecoderFallbackException) { text = Encoding.GetEncoding(936).GetString(bytes); }
+            catch (DecoderFallbackException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.external-log-tail.add-line.7ede6a9a", handledRoute: true);
+                text = Encoding.GetEncoding(936).GetString(bytes);
+            }
         }
 
         var raw = text.TrimEnd('\r');

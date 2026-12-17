@@ -36,8 +36,14 @@ public sealed partial class StatsPage
         var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
         string? projection = null;
         try { projection = File.ReadAllText(path); }
-        catch (FileNotFoundException) { }
-        catch (DirectoryNotFoundException) { }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-log-a.8d7af439", handledRoute: true);
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-log-a.efa026fa", handledRoute: true);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             FailureLog.Write("stats-page.read-projection", error);
@@ -162,7 +168,10 @@ public sealed partial class StatsPage
                     if (matches.Count > previousCount) break;
                 }
                 catch (Exception error) when (error is (FileNotFoundException or DirectoryNotFoundException) &&
-                    !string.Equals(path, item.Error.ArchivePath, StringComparison.OrdinalIgnoreCase)) { }
+                    !string.Equals(path, item.Error.ArchivePath, StringComparison.OrdinalIgnoreCase)) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-error.401c4eac", handledRoute: true);
+                }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     readFailed = true;

@@ -357,10 +357,14 @@ public static class RdpToolDownloader
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-tool-downloader.verify-existing.e086dc28", handledRoute: true);
             return Reject("rdp-tool.verify-file-missing", "文件不存在", error);
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-tool-downloader.verify-existing.5af94fc7", handledRoute: true);
             return Reject("rdp-tool.verify-file-access", $"无法读取文件：{error.Message}", error);
         }
 
@@ -533,7 +537,10 @@ public static class RdpToolDownloader
         {
             File.Delete(path);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-tool-downloader.try-delete.69c12445", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-tool.delete-staging", error, correlation, level: FailureLog.Level.Warning);

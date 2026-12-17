@@ -288,7 +288,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     foreach (var tick in _logProjector.Tick(source, _maxLogSeq + 1, CurrentRunIsTerminal)) EnqueueProjected(tick);
                     _tickFailure.End(recovered: true);
                 }
-                catch (Exception error) { _tickFailure.Report(error, _currentId); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.agent-session-gateway.try-read-live-logs.5a1223b1", handledRoute: true);
+                    _tickFailure.Report(error, _currentId);
+                }
                 // The remote run may continue during a disconnect. Resume only when new logs arrive.
                 if (!_server.IsOnline) ReleaseLogModel(_logProjector);
             }
@@ -403,7 +407,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 HandleIncomingFrame(frame);
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-session-gateway.read-all-async.0fa202c9", handledRoute: true);
+        }
         catch (Exception error) { FailureLog.Write(stage, error, _server.ChannelId, _port); }
     }
 
@@ -429,7 +436,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                                 projector.ModelUsage = TaskLogModel.Acquire();
                                 _modelAcquireFailure.End(recovered: true);
                             }
-                            catch (Exception error) { _modelAcquireFailure.Report(error, log.Id); }
+                            catch (Exception error) {
+                                if (FailureLog.HandledRouteTraceEnabled)
+                                    FailureLog.Write("catch-route.delegated.agent-session-gateway.handle-incoming-fra.9f6d20cf", handledRoute: true);
+                                _modelAcquireFailure.Report(error, log.Id);
+                            }
                         }
                         foreach (var projected in ProjectIncomingLog(log)) EnqueueProjected(projected);
                         break;

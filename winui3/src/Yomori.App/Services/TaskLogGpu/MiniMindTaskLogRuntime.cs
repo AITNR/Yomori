@@ -99,7 +99,11 @@ internal sealed unsafe class MiniMindTaskLogRuntime : ITaskLogGpuRuntime
                     Export(_llama, "llama_log_set"))(&Observe, 0);
             }
         }
-        catch { Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.mini-mind-task-log-run.mini-mind-task-log.c8ff445c", handledRoute: true);
+            Dispose(); throw;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

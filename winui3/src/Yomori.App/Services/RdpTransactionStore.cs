@@ -163,7 +163,11 @@ public static class RdpTransactionStore
             stage = "rdp-transaction.publish-manifest";
             // 现有事务文件保留自己的 ACL，首次发布也不能覆盖同一刻创建的记录。
             try { File.Replace(temp, path, null); }
-            catch (FileNotFoundException) { File.Move(temp, path); }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.rdp-transaction-store.save-manifest.bf52d229", handledRoute: true);
+                File.Move(temp, path);
+            }
             tempCreated = false;
         }
         catch (Exception error)
@@ -275,7 +279,10 @@ public static class RdpTransactionStore
                     baseline = info;
             }
         }
-        catch (Exception error) when (!directoryFound && error is (FileNotFoundException or DirectoryNotFoundException)) { }
+        catch (Exception error) when (!directoryFound && error is (FileNotFoundException or DirectoryNotFoundException)) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-transaction-store.read-catalog.18369866", handledRoute: true);
+        }
         catch (Exception error)
         {
             failures++;
@@ -721,6 +728,8 @@ public static class RdpTransactionStore
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-transaction-store.sha256-file.b2b7ad34", handledRoute: true);
             return "";
         }
         catch (Exception error)

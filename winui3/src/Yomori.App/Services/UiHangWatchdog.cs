@@ -77,6 +77,8 @@ public static class UiHangWatchdog
                 }
                 catch (Exception error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.ui-hang-watchdog.loop.6475154a", handledRoute: true);
                     probeFailure.Report(error, observation.Id);
                     continue;
                 }

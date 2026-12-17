@@ -183,6 +183,8 @@ public sealed class CloseConfirmDialog : ContentDialog
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.close-confirm-dialog.safe-is-running.8c4075c1", handledRoute: true);
             _runningProbe.Report(error);
             return false;
         }

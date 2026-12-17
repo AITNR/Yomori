@@ -196,7 +196,11 @@ public static class UpdatePackageCleanup
         {
             files = Directory.GetFiles(directory);
         }
-        catch (DirectoryNotFoundException) { return 0; }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.update-package-cleanup.sweep-stale.ed165447", handledRoute: true);
+            return 0;
+        }
         catch (Exception error)
         {
             FailureLog.Write("update.cleanup-list-stale-packages", error, correlation, level: FailureLog.Level.Warning);
@@ -252,7 +256,11 @@ public static class UpdatePackageCleanup
             if (marker?.Paths is null || marker.InstallIds is null) throw new InvalidDataException("The pending update cleanup list is missing.");
             return marker;
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.update-package-cleanup.read-marker.d63326d0", handledRoute: true);
+            return null;
+        }
     }
 
     private static bool WriteMarker(string path, MarkerFile marker, string correlation) =>

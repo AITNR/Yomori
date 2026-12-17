@@ -319,7 +319,11 @@ public sealed partial class StatsPage : Page
                 {
                     projectedLog = WithFinding(await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, request, cancellation), cancellation));
                 }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.stats-page-xaml.project-async.0a51b118", handledRoute: true);
+                    return;
+                }
                 catch (Exception ex)
                 {
                     FailureLog.Write("stats-page.format-screenshot-log", ex, item.Run?.ArchiveCorrelation);

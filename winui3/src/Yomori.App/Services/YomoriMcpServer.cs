@@ -154,7 +154,11 @@ public sealed partial class YomoriMcpServer : IDisposable
                 _ = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
                 _log($"[MCP] 已监听 {Endpoint}（{(_vm.Config.McpAllowControl ? "允许控制" : "只读模式")}）");
             }
-            catch (Exception ex) { _log($"[MCP] 监听 {Endpoint} 失败：{ex.Message}"); }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mcp-server.start-listener", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                _log($"[MCP] 监听 {Endpoint} 失败：{ex.Message}");
+            }
         }
     }
 
@@ -175,8 +179,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             dual.Start();
             return dual;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("mcp-server.listen-fallback", error, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
             var v4Only = new HttpListener();
             v4Only.Prefixes.Add($"http://127.0.0.1:{port}/mcp/");
             v4Only.Start();
@@ -268,7 +273,12 @@ public sealed partial class YomoriMcpServer : IDisposable
             if (reply is null) { ctx.Response.StatusCode = 202; return; }
             await WriteJsonAsync(ctx, 200, reply).ConfigureAwait(false);
         }
-        catch (JsonException jex) { await WriteJsonAsync(ctx, 200, RpcErr(null, -32700, $"JSON 解析失败：{jex.Message}")).ConfigureAwait(false); }
+        catch (JsonException jex)
+        {
+            FailureLog.Write("mcp-server.invalid-json", code: jex.HResult,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            await WriteJsonAsync(ctx, 200, RpcErr(null, -32700, $"JSON 解析失败：{jex.Message}")).ConfigureAwait(false);
+        }
         catch (Exception ex)
         {
             FailureLog.Write("mcp-server.handle-request", ex);
@@ -501,7 +511,12 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (input.ValueKind != JsonValueKind.Object) return Err("缺少窗口输入参数");
         WindowInputArgs args;
         try { args = input.Deserialize<WindowInputArgs>()!; }
-        catch (JsonException) { throw new McpRpcException(-32602, "窗口输入字段或类型无效"); }
+        catch (JsonException error)
+        {
+            FailureLog.Write("mcp-server.invalid-input-json", code: error.HResult,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            throw new McpRpcException(-32602, "窗口输入字段或类型无效");
+        }
         var id = args.ChannelId?.Trim();
         var generation = args.Generation;
         var action = args.Action;
@@ -763,7 +778,11 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         if (_dispatcher.HasThreadAccess) return Task.FromResult(fn());
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_dispatcher.TryEnqueue(() => { try { tcs.SetResult(fn()); } catch (Exception ex) { tcs.SetException(ex); } }))
+        if (!_dispatcher.TryEnqueue(() => { try { tcs.SetResult(fn()); } catch (Exception ex) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.yomori-mcp-server.on-ui-async.7229f0fc", handledRoute: true);
+            tcs.SetException(ex);
+        } }))
             tcs.SetException(new InvalidOperationException("UI 线程不可用"));
         return tcs.Task;
     }

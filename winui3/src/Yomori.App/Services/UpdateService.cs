@@ -1273,6 +1273,8 @@ public static class UpdateService
         }
         catch (RateLimitedException ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.update-service.get-latest-git-hub.33c3dbe6", handledRoute: true);
             var hint = call.UsedToken ? string.Empty : "。可在「设置 → 开发者工具」配置 GitHub 访问令牌";
             throw new HttpRequestException(WithTokenNote($"GitHub API 请求达上限（{ex.ResetHint}）{hint}", call), ex);
         }
@@ -1356,6 +1358,8 @@ public static class UpdateService
                         }
                         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested && readDeadline.IsCancellationRequested)
                         {
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.forwarded.update-service.download-async.dd6757c8", handledRoute: true);
                             throw new TimeoutException("服务器长时间未发送下载数据。", error);
                         }
                         finally { readDeadline.CancelAfter(Timeout.InfiniteTimeSpan); }
@@ -1433,7 +1437,10 @@ public static class UpdateService
         {
             File.Delete(path);
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.update-service.try-delete.0e741237", handledRoute: true);
+        }
         catch (Exception ex)
         {
             FailureLog.Write("update.delete-partial", ex, correlation);

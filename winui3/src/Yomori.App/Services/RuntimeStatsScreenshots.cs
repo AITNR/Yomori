@@ -144,7 +144,10 @@ internal static class RuntimeStatsScreenshots
                 shots.Add(new Shot(file.FullName, id, match.Groups["task"].Value, time, archive, match.Groups["stage"].Value, model, raw));
             }
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.runtime-stats-screensh.read.c0d129eb", handledRoute: true);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             FailureLog.Write("runtime-stats.enumerate-screenshots", error, channel, bridge ? 1 : 0, observations: shots.Count);

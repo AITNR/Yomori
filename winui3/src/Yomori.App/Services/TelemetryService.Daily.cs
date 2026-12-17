@@ -88,7 +88,10 @@ public sealed partial class TelemetryService
                 if (attempt < 2) await Task.Delay(TimeSpan.FromSeconds(20 * (attempt + 1)), cancel).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.telemetry-service-dail.run-daily-upload-as.4dc6cbae", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("telemetry.daily", correlation: diagnostics.TraceId,
@@ -184,7 +187,11 @@ public sealed partial class TelemetryService
             SaveDaily(batch);
             return true;
         }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.telemetry-service-dail.try-upload-events-a.44717ec1", handledRoute: true);
+            throw;
+        }
         catch (Exception error)
         {
             FailureLog.Write("telemetry.daily.events", correlation: diagnostics.TraceId,
@@ -266,7 +273,11 @@ public sealed partial class TelemetryService
             showStatus($"{batch.Day:yyyy-MM-dd} · {summary}");
             return true;
         }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.telemetry-service-dail.try-upload-attachme.2e2be10f", handledRoute: true);
+            throw;
+        }
         catch (Exception error)
         {
             FailureLog.Write("telemetry.daily.script-logs", correlation: diagnostics.TraceId,
@@ -286,6 +297,8 @@ public sealed partial class TelemetryService
         try { File.Delete(path); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.telemetry-service-dail.finish-part.00964716", handledRoute: true);
             diagnostics.Count("telemetry.daily.attachment-delete", error.HResult);
         }
     }

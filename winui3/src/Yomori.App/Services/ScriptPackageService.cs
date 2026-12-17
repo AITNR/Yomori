@@ -246,6 +246,8 @@ internal static class ScriptPackageService
             }
             catch (OperationCanceledException)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.script-package-service.extract-async.609966f3", handledRoute: true);
                 try
                 {
                     if (!process.HasExited) process.Kill();
@@ -448,7 +450,15 @@ internal static class ScriptPackageService
                 throw new IOException($"更新路径包含链接或目录联接：{path}");
             return attributes;
         }
-        catch (FileNotFoundException) { return null; }
-        catch (DirectoryNotFoundException) { return null; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-package-service.update-attributes.92758891", handledRoute: true);
+            return null;
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-package-service.update-attributes.0ac0de2a", handledRoute: true);
+            return null;
+        }
     }
 }

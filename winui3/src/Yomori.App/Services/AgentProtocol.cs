@@ -721,6 +721,8 @@ public sealed class AgentFrameReader
         }
         catch (DecoderFallbackException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.agent-protocol.consume-chunk.73b3fad1", handledRoute: true);
             throw new AgentFrameReadException("frame-invalid-utf8", count, error);
         }
         finally { _pending.ResetWrittenCount(); }
@@ -784,6 +786,8 @@ public sealed class AgentFrameWriter
             }
             catch
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.agent-protocol.write-async.cf3bae8a", handledRoute: true);
                 // An interrupted write may have left half of a JSON line on this connection.
                 abort();
                 throw;

@@ -112,8 +112,9 @@ public sealed class RdpBridge : IRdpChannelGateway
                 var name = new DirectoryInfo(BridgeDir).Name;
                 return string.IsNullOrWhiteSpace(name) ? "default" : name;
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("rdp-bridge.channel-tag", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 return "default";
             }
         }
@@ -423,6 +424,8 @@ public sealed class RdpBridge : IRdpChannelGateway
                     }
                     catch
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.forwarded.rdp-bridge.append-live-log-bat.40c8a19d", handledRoute: true);
                         // A retry must not leave a partial JSON row ahead of the next batch.
                         try { stream.SetLength(start); }
                         catch (Exception error) { FailureLog.Write("rdp-bridge.rollback-append", error, commandId); }
@@ -455,7 +458,10 @@ public sealed class RdpBridge : IRdpChannelGateway
                 TryDeleteQuietly(file, "rdp-bridge.delete-old-live-log", currentCommandId);
             }
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.prune-live-logs.60d7b875", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-bridge.prune-live-logs", error, currentCommandId, level: FailureLog.Level.Warning);
@@ -538,11 +544,15 @@ public sealed class RdpBridge : IRdpChannelGateway
                     }
                     catch (DecoderFallbackException error)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-bridge.try-read-live-logs.0bd2cb3d", handledRoute: true);
                         firstEncodingError ??= error;
                         invalidEncodingRows++;
                     }
                     catch (JsonException error)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-bridge.try-read-live-logs.b62229dc", handledRoute: true);
                         // Consume malformed rows so one bad line cannot block later logs.
                         firstInvalidRow ??= error;
                         invalidRows++;
@@ -573,12 +583,16 @@ public sealed class RdpBridge : IRdpChannelGateway
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.try-read-live-logs.005a1e0b", handledRoute: true);
             _liveLogReadLimit.End();
             lock (_readFailureGate) _readLiveLogFailure.End(recovered: false);
             return false;
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-bridge.try-read-live-logs.5ebdeeb9", handledRoute: true);
             lock (_readFailureGate) _readLiveLogFailure.Report(error, commandId);
             return false;
         }
@@ -717,11 +731,15 @@ public sealed class RdpBridge : IRdpChannelGateway
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.read-polling-file.e30979a6", handledRoute: true);
             lock (_readFailureGate) failure.End(recovered: false);
             return null;
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-bridge.read-polling-file.57256566", handledRoute: true);
             lock (_readFailureGate) failure.Report(error, correlation);
             return null;
         }
@@ -742,7 +760,11 @@ public sealed class RdpBridge : IRdpChannelGateway
             File.Delete(path);
             return;
         }
-        catch (DirectoryNotFoundException) { return; }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.consume-command.5fc105ef", handledRoute: true);
+            return;
+        }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException)
         {
             FailureLog.Write("rdp-bridge.delete-command", error, level: FailureLog.Level.Warning);
@@ -752,7 +774,10 @@ public sealed class RdpBridge : IRdpChannelGateway
         {
             using var stream = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.Read);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.consume-command.5ef96c4a", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-bridge.clear-command-content", error);
@@ -839,6 +864,8 @@ public sealed class RdpBridge : IRdpChannelGateway
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.rdp-bridge.overwrite-directly.ad9c5638", handledRoute: true);
             LastError = ex.Message;
             throw;
         }
@@ -851,7 +878,10 @@ public sealed class RdpBridge : IRdpChannelGateway
         {
             File.Delete(path);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.try-delete-quietly.5c6093b8", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
@@ -877,7 +907,10 @@ public sealed class RdpBridge : IRdpChannelGateway
 
             new FileInfo(path).SetAccessControl(security);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-bridge.grant-users-full-co.6efcc495", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-bridge.grant-file-access", error, correlation, level: FailureLog.Level.Warning);
@@ -918,6 +951,8 @@ public sealed class RdpBridge : IRdpChannelGateway
             catch (IOException error) when (attempt < ReadRetry - 1 &&
                 !(missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException)))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-bridge.read-text-with-retr.66d02e8b", handledRoute: true);
                 onRetry?.Invoke(attempt + 1, error);
                 System.Threading.Thread.Sleep(40);
             }

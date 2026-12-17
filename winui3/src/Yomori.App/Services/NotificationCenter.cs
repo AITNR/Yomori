@@ -139,7 +139,10 @@ public sealed class NotificationCenter
                 ApplyChange(() => Items.Add(item), () => Items.Contains(item), "notification-center.load-item", item.Id);
             }
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.notification-center.load.aeff3e7b", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("notification-center.load", error, correlation, level: FailureLog.Level.Warning);
@@ -171,7 +174,10 @@ public sealed class NotificationCenter
                 File.Delete(_path);
             }
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.notification-center.reset-on-startup.c5c15b76", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("notification-center.reset-history", error, correlation, level: FailureLog.Level.Warning);
@@ -574,6 +580,8 @@ public sealed class NotificationCenter
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.notification-center.try-write-snapshot.c519d17d", handledRoute: true);
             ReportFailure("notification-center.history.prepare-directory", error);
             return false;
         }

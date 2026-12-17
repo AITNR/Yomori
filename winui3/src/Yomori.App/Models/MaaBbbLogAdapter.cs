@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -114,6 +115,8 @@ public sealed class MaaBbbLogAdapter : IExternalLogAdapter, IExternalLogDiagnost
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.maa-bbb-log-adapter.drain.dea51045", handledRoute: true);
                 _diagnostics?.ReportProjection(error);
                 // 解析坏掉绝不吞行：原样放行交给粗略链路。
                 if (_outputs.Count == produced) { _outputs.Enqueue(ExternalLogProjection.Pass); }

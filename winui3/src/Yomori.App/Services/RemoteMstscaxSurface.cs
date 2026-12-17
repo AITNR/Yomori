@@ -196,6 +196,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (AgentFrameReadException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.remote-mstscax-surface.create-host.03f05bfb", handledRoute: true);
             MstscaxHostIpc.ReportFrameFailure(stage, error, _channelId, _hostPid);
             Fail("宿主就绪报文读取不完整或编码无效。");
             CleanupFailedStart();
@@ -552,6 +554,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (Exception ex)
         {
+            FailureLog.Write("mstscax-host.attach-child", ex, correlation: _channelId,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             _log?.Invoke($"[mstscax-host] 嵌入主控窗口失败：{ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -701,6 +705,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (AgentFrameReadException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.remote-mstscax-surface.read-loop.a2823850", handledRoute: true);
             if (!_disposed) MstscaxHostIpc.ReportFrameFailure("mstscax-host.read-event", error, _channelId, _hostPid);
         }
         catch (Exception ex)
@@ -797,6 +803,8 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         }
         catch (AgentFrameReadException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.remote-mstscax-surface.send.e964218e", handledRoute: true);
             MstscaxHostIpc.ReportFrameFailure("mstscax-host.write-command", error, _channelId, _hostPid);
             return false;
         }
@@ -824,7 +832,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
         lock (_writeLock)
         {
             try { writer.Dispose(); }
-            catch (ObjectDisposedException) { }
+            catch (ObjectDisposedException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.remote-mstscax-surface.close-transport.d0219a59", handledRoute: true);
+            }
             catch (Exception error) { FailureLog.Write("mstscax-host.close-writer", error, _channelId, _hostPid); }
         }
     }
@@ -897,7 +908,10 @@ public sealed class RemoteMstscaxSurface : IMstscaxSurface, IDisposable
     {
         if (sender is not Process process) return;
         try { RecordHostExit(process.ExitCode); }
-        catch (Exception error) when (error is InvalidOperationException && _disposed) { }
+        catch (Exception error) when (error is InvalidOperationException && _disposed) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.remote-mstscax-surface.on-host-exited.967f24b1", handledRoute: true);
+        }
         catch (Exception error) { FailureLog.Write("mstscax-host.observe-process-exit", error, _channelId, _hostPid); }
     }
 

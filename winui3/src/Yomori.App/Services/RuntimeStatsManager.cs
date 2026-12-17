@@ -223,6 +223,8 @@ public sealed class RuntimeStatsManager
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.runtime-stats-manager.read-history-file-c.11105847", handledRoute: true);
             return new Dictionary<string, RuntimeHistoryItem>();
         }
         catch (Exception error)

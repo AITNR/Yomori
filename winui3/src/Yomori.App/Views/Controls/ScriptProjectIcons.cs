@@ -41,7 +41,11 @@ internal static class ScriptProjectIcons
             var bundledPng = await File.ReadAllBytesAsync(path);
             return await DecodeAsync(bundledPng);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-project-icons.load-async.85b0504e", handledRoute: true);
+            return null;
+        }
         catch (Exception error)
         {
             FailureLog.Write("script-icon.decode-bundled", error, correlation, level: FailureLog.Level.Warning);

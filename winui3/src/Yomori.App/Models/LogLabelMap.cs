@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -302,8 +303,14 @@ public static class LenientJson
         }
         catch (JsonException sourceError)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.log-label-map.parse.daed46f3", handledRoute: true);
             try { return JsonDocument.Parse(StripCommentsAndTrailingCommas(text)); }
-            catch (JsonException) { error = sourceError; }
+            catch (JsonException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.log-label-map.parse.4d5970cc", handledRoute: true);
+                error = sourceError;
+            }
         }
 
         return null;

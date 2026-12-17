@@ -165,6 +165,8 @@ public static class RdpToolRunner
                 }
                 catch (Exception error) when (token.IsCancellationRequested && error is (OperationCanceledException or ObjectDisposedException))
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.rdp-tool-runner.drain-async.7c63b75e", handledRoute: true);
                     throw new OperationCanceledException(null, error, token);
                 }
                 catch (Exception error)

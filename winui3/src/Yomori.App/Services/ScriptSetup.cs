@@ -103,8 +103,14 @@ internal static class ScriptSetup
         for (string? p = full; p is not null; p = Path.GetDirectoryName(p))
         {
             try { if (File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) return false; }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.script-setup.local-path.951a01ea", handledRoute: true);
+            }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.script-setup.local-path.b96a1b31", handledRoute: true);
+            }
         }
         return true;
     }

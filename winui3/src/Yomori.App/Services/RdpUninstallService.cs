@@ -163,6 +163,7 @@ public static class RdpUninstallService
             }
             catch (Exception ex)
             {
+                FailureLog.Write("rdp-service.uninstall-journal", ex, level: FailureLog.Level.Warning, localOnly: true);
                 return Fail(steps, "无法创建事务账本，未做任何修改：",
                     $"{ex.GetType().Name}: {ex.Message}", before);
             }
@@ -495,7 +496,11 @@ public static class RdpUninstallService
 
             return names.Length == 0 ? "" : string.Join("、", names);
         }
-        catch (DirectoryNotFoundException) { return ""; }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.rdp-uninstall-service.leftover-files.a3bcb49b", handledRoute: true);
+            return "";
+        }
         catch (Exception error)
         {
             FailureLog.Write("rdp-uninstall.list-leftovers", error, correlation, level: FailureLog.Level.Warning);

@@ -204,6 +204,8 @@ public static class ProcessHelper
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.process-helper.snapshot-processes.e0c538dd", handledRoute: true);
             Report("process.snapshot", error, result.Count);
         }
         finally
@@ -217,6 +219,8 @@ public static class ProcessHelper
                 }
                 catch (Exception error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.process-helper.snapshot-processes.a13caac7", handledRoute: true);
                     Report("process.snapshot-close", error);
                 }
             }
@@ -300,6 +304,8 @@ public static class ProcessHelper
         }
         catch (ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.process-helper.observe-same-proces.6ee27da2", handledRoute: true);
             // 查不到 = 已经退出了
             return false;
         }
@@ -448,6 +454,8 @@ public static class ProcessHelper
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.process-helper.observe-process-key.3d3387de", handledRoute: true);
             ReportProcessLookup("process-monitor.enumerate-keyword", 0, error, correlation, report);
             return null;
         }
@@ -468,6 +476,8 @@ public static class ProcessHelper
                 }
                 catch (Exception error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.process-helper.observe-process-key.2dc1f372", handledRoute: true);
                     if (pid > 0 && error is (ArgumentException or InvalidOperationException) &&
                         ObserveSameProcess(pid, null, correlation) is false) continue;
                     complete = false;
@@ -1068,6 +1078,8 @@ public static class ProcessHelper
         }
         catch (ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.process-helper.kill-by-pid.9980f137", handledRoute: true);
             return string.Empty;
         }
         catch (Exception ex)

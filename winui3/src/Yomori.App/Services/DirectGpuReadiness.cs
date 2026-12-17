@@ -125,6 +125,8 @@ internal sealed class DirectGpuReadiness(
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.direct-gpu-readiness.complete.0713365d", handledRoute: true);
             issue = StatusIssue.MalformedJson;
             parseError = error;
         }
@@ -149,6 +151,8 @@ internal sealed class DirectGpuReadiness(
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.direct-gpu-readiness.is-legacy-write-tim.7c7ecc8d", handledRoute: true);
             return false;
         }
     }

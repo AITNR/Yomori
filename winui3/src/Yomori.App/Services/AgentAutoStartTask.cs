@@ -113,8 +113,10 @@ public static class AgentAutoStartTask
         {
             normalized = Path.GetFullPath(configPath).Trim().ToLowerInvariant();
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("agent-autostart.normalize-owner", error,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             normalized = configPath.Trim().ToLowerInvariant();
         }
 
@@ -147,8 +149,10 @@ public static class AgentAutoStartTask
             var match = OwnerTagPattern.Match(description);
             return match.Success ? match.Groups[1].Value.ToLowerInvariant() : null;
         }
-        catch (System.Xml.XmlException)
+        catch (System.Xml.XmlException error)
         {
+            FailureLog.Write("agent-autostart.parse-owner-xml", error,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
         }
     }
@@ -546,6 +550,8 @@ public static class AgentAutoStartTask
         }
         catch (System.Xml.XmlException error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.agent-auto-start-task.read-logon-task.acd60878", handledRoute: true);
             return new(LogonTaskProblem.InvalidXml, null, error);
         }
 

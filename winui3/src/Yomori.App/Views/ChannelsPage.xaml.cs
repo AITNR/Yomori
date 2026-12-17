@@ -302,6 +302,8 @@ public sealed partial class ChannelsPage : Page
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.channels-page-xaml.on-create.1f3a15dc", handledRoute: true);
             // async void 里漏出去的异常会直接掀掉进程 —— 就地收口并落盘
             AppPaths.WriteStartupError(ex);
             VM.AppendLog($"[会话通道] 新建流程出错：{ex.GetType().Name}：{ex.Message}");

@@ -46,7 +46,11 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
         if (root.GetProperty("keyId").GetString() != keyId) throw new CryptographicException("适配包签名密钥不匹配。");
         byte[] signature;
         try { signature = Convert.FromBase64String(root.GetProperty("signature").GetString() ?? ""); }
-        catch (FormatException error) { throw new CryptographicException("适配包签名格式无效。", error); }
+        catch (FormatException error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.script-adaptation-pack.verify-payload.0d608b1c", handledRoute: true);
+            throw new CryptographicException("适配包签名格式无效。", error);
+        }
         var payload = root.GetProperty("payload");
         Require(payload.ValueKind == JsonValueKind.Object, "适配包数据结构无效。");
 

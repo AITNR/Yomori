@@ -143,6 +143,8 @@ internal static class ScriptAdaptationUpdates
         }
         catch (Exception ex) when (IsUpdateError(ex))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.script-adaptation-upda.check-core-async.dd331934", handledRoute: true);
             RecordFailure(stage, ex, correlation);
             return $"适配检查失败（{DescribeFailure(stage, ex)}），继续使用 v{LaunchPresetStore.Library.Rev}。诊断编号 {correlation}。";
         }
@@ -219,6 +221,8 @@ internal static class ScriptAdaptationUpdates
         }
         catch (Exception ex) when (IsUpdateError(ex))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.script-adaptation-upda.check-icons-async.60485e86", handledRoute: true);
             RecordFailure(stage, ex, correlation);
             return $"图标检查失败（{DescribeFailure(stage, ex)}），继续使用当前图标。诊断编号 {correlation}。";
         }
@@ -326,10 +330,14 @@ internal static class ScriptAdaptationUpdates
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-adaptation-upda.read-cache.0501be43", handledRoute: true);
             return null;
         }
         catch (Exception ex) when (IsUpdateError(ex))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.script-adaptation-upda.read-cache.7ca5ee12", handledRoute: true);
             RecordFailure(stage, ex, correlation);
             return null;
         }
@@ -358,6 +366,8 @@ internal static class ScriptAdaptationUpdates
         }
         catch (Exception error) when (IsUpdateError(error))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.script-adaptation-upda.write-cache-async.65f220b6", handledRoute: true);
             RecordFailure(stage, error, correlation);
             throw;
         }
@@ -368,6 +378,8 @@ internal static class ScriptAdaptationUpdates
                 try { File.Delete(temporary); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.script-adaptation-upda.write-cache-async.8487dcca", handledRoute: true);
                     RecordFailure(operation + "-delete-temporary", error, correlation);
                 }
             }

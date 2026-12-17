@@ -400,6 +400,8 @@ namespace Yomori.Services
             }
             catch (Exception error) when (IsNativeAvailabilityFailure(error))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-native-interop.set-global-decode-p.83cd54c4", handledRoute: true);
                 s_decodePauseFailure.Observe(error.HResult, error: error);
             }
         }

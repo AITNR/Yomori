@@ -159,6 +159,7 @@ public sealed partial class NotificationDetailsView : UserControl
         }
         catch (Exception ex)
         {
+            FailureLog.Write("release-notes.render-markdown", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             App.ViewModel.AppendLog($"[更新检查] Markdown 显示失败：{ex.Message}");
             BodyContent.Content = ReleaseNotesRenderer.PlainText(notes);
         }

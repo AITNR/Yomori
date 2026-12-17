@@ -124,6 +124,8 @@ public sealed class FileLogger
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.file-logger.write-line-core.3a867969", handledRoute: true);
                 return new WriteFailure("file-logger.prepare", error);
             }
 
@@ -166,6 +168,8 @@ public sealed class FileLogger
         try { return _bindLog?.Invoke(path) ?? true; }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.file-logger.try-bind-log.a221acdc", handledRoute: true);
             bindingError = error;
             return false;
         }
@@ -181,6 +185,8 @@ public sealed class FileLogger
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.file-logger.append-line-locked.7b4db46c", handledRoute: true);
             return new WriteFailure("file-logger.append", error);
         }
     }
@@ -291,6 +297,8 @@ public sealed class FileLogger
             }
             catch (IOException) when (File.Exists(path))
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.file-logger.claim-session-file.cf342b2b", handledRoute: true);
                 // 已被其他实例或同日早先会话原子占用，顺延下一个序号
             }
         }

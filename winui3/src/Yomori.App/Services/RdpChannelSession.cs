@@ -485,7 +485,11 @@ public sealed class RdpChannelSession
     {
         RdpStatus? status = null;
         try { status = _gateway.TryReadStatus(commandId); }
-        catch (Exception error) { onError("dispatch.read-status", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.rdp-channel-session.read-poll-snapshot.8d8dffca", handledRoute: true);
+            onError("dispatch.read-status", error);
+        }
 
         var logs = new List<RdpLiveLog>();
         var logsRead = false;
@@ -510,7 +514,11 @@ public sealed class RdpChannelSession
                 }
             }
         }
-        catch (Exception error) { onError("dispatch.read-live-logs", error); }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.rdp-channel-session.read-poll-snapshot.195c1a25", handledRoute: true);
+            onError("dispatch.read-live-logs", error);
+        }
         return (status, logs, offset, logsRead);
 
         bool TryReadLogBatch(out List<RdpLiveLog> batch)

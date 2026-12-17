@@ -83,11 +83,15 @@ internal static class TaskLogModelPackage
         }
         catch (Exception ex) when (stage == "log-model.read-install-marker" && ex is (FileNotFoundException or DirectoryNotFoundException))
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-model-package.read-installed.edf1b87b", handledRoute: true);
             ReportProbe(directory, stage, null);
             return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.task-log-model-package.read-installed.d00c5831", handledRoute: true);
             ReportProbe(directory, stage, ex);
             return null;
         }
@@ -248,7 +252,11 @@ internal static class TaskLogModelPackage
             }
             return lease;
         }
-        catch { lease.Dispose(); throw; }
+        catch {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.task-log-model-package.lock-verified-files.07876be8", handledRoute: true);
+            lease.Dispose(); throw;
+        }
     }
 
     private sealed class FileLease : IDisposable
@@ -263,7 +271,10 @@ internal static class TaskLogModelPackage
     private static void DeleteTemporary(string path, string operation, string correlation)
     {
         try { Directory.Delete(path, recursive: true); }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-model-package.delete-temporary.103814c6", handledRoute: true);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             FailureLog.Write(operation, ex, correlation, level: FailureLog.Level.Warning);

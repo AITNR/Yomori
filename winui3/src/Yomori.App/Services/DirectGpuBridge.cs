@@ -269,6 +269,9 @@ public sealed class DirectGpuBridge : IDisposable
             }
             catch (Exception ex)
             {
+                if (_disposed == 0)
+                    FailureLog.Write("direct-gpu.wake-agent", ex, correlation: _client.DiagnosticChannelId,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 if (_disposed != 0) return;
                 _log?.Invoke($"[direct-gpu] 拉起副会话代理计划任务异常：{ex.Message}（继续等待至超时）");
                 lock (_gate)
@@ -958,6 +961,8 @@ public sealed class DirectGpuBridge : IDisposable
             }
             catch (Exception ex)
             {
+                FailureLog.Write("direct-gpu.trigger-wgc-reset", ex, correlation: _client.DiagnosticChannelId,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 _log?.Invoke($"[direct-gpu] WGC 重建异常：{ex.Message}");
             }
             finally

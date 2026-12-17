@@ -924,7 +924,10 @@ public static class CrashLog
             if (token is CleanExitToken or ActiveToken or StartupFailureToken) return token;
             FailureLog.Write("crash-log.invalid-exit-marker", level: FailureLog.Level.Warning);
         }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.crash-log.read-exit-marker.8e1ee5a6", handledRoute: true);
+        }
         catch (Exception error)
         {
             FailureLog.Write("crash-log.read-exit-marker", error, level: FailureLog.Level.Warning);

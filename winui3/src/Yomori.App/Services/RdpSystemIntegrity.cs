@@ -132,6 +132,8 @@ public static class RdpSystemIntegrity
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-system-integrity.read-signals.cff7e7f5", handledRoute: true);
             Missing("rdp-integrity.dll-missing", error);
         }
         catch (Exception ex)

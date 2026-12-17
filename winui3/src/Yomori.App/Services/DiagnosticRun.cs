@@ -175,8 +175,16 @@ internal sealed class DiagnosticRun
             };
             return "可用";
         }
-        catch (FileNotFoundException) { return "无记录（首次运行或来自旧版本）"; }
-        catch (DirectoryNotFoundException) { return "无记录（首次运行或来自旧版本）"; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.diagnostic-run.read-marker.1bf917ab", handledRoute: true);
+            return "无记录（首次运行或来自旧版本）";
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.diagnostic-run.read-marker.fe59ce0c", handledRoute: true);
+            return "无记录（首次运行或来自旧版本）";
+        }
         catch (JsonException error)
         {
             FailureLog.Write("diagnostic-run.parse-marker", error, level: FailureLog.Level.Warning);
@@ -213,6 +221,8 @@ internal sealed class DiagnosticRun
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.diagnostic-run.persist.4fd17269", handledRoute: true);
             _writePending = true;
             _persistFailure.Report(error);
             return false;

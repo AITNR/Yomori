@@ -73,8 +73,16 @@ public static class AgentPayloadIdentity
 
             return true;
         }
-        catch (FileNotFoundException) { return false; }
-        catch (DirectoryNotFoundException) { return false; }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-payload-identity.matches.c6fd3264", handledRoute: true);
+            return false;
+        }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.agent-payload-identity.matches.a0365216", handledRoute: true);
+            return false;
+        }
         catch (Exception error)
         {
             FailureLog.Write("agent-payload.compare-identity", error, correlation, level: FailureLog.Level.Warning);

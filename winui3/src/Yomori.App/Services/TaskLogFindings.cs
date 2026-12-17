@@ -85,8 +85,16 @@ internal static class TaskLogFindings
                 freed = new FileInfo(path).Length;
                 File.Delete(path);
             }
-            catch (FileNotFoundException) { return default; }
-            catch (DirectoryNotFoundException) { return default; }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.task-log-findings.delete-archive.9ba56c6f", handledRoute: true);
+                return default;
+            }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.task-log-findings.delete-archive.9d0de3fe", handledRoute: true);
+                return default;
+            }
 
             var sidecars = DeleteSidecars(path, correlation);
             return (true, freed + sidecars.FreedBytes, sidecars.Failures);
@@ -103,8 +111,16 @@ internal static class TaskLogFindings
                 File.GetAttributes(path);
                 return default;
             }
-            catch (FileNotFoundException) { return DeleteSidecars(path, correlation); }
-            catch (DirectoryNotFoundException) { return default; }
+            catch (FileNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.task-log-findings.delete-orphaned-sid.0a1630f7", handledRoute: true);
+                return DeleteSidecars(path, correlation);
+            }
+            catch (DirectoryNotFoundException) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.task-log-findings.delete-orphaned-sid.a094024d", handledRoute: true);
+                return default;
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 FailureLog.Write("task-log-findings.check-orphan-archive", error, correlation);
@@ -130,8 +146,14 @@ internal static class TaskLogFindings
                     sidecar.Delete();
                     freed += length;
                 }
-                catch (FileNotFoundException) { }
-                catch (DirectoryNotFoundException) { }
+                catch (FileNotFoundException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.task-log-findings.delete-sidecars.979a45f1", handledRoute: true);
+                }
+                catch (DirectoryNotFoundException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.task-log-findings.delete-sidecars.b59cd1c4", handledRoute: true);
+                }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     failures++;
@@ -139,7 +161,10 @@ internal static class TaskLogFindings
                 }
             }
         }
-        catch (DirectoryNotFoundException) { }
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-findings.delete-sidecars.b59cd1c4-2", handledRoute: true);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             failures++;
@@ -174,8 +199,14 @@ internal static class TaskLogFindings
                 FailureLog.Write("task-log-findings.cache-anchor-mismatch", correlation: correlation, level: FailureLog.Level.Warning);
             }
         }
-        catch (FileNotFoundException) { } // No replay cache has been created yet.
-        catch (DirectoryNotFoundException) { }
+        catch (FileNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-findings.read-scan.f4201d83", handledRoute: true);
+        } // No replay cache has been created yet.
+        catch (DirectoryNotFoundException) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-findings.read-scan.ff78db25", handledRoute: true);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
             FailureLog.Write("task-log-findings.read-cache", error, correlation);
@@ -261,6 +292,8 @@ internal static class TaskLogFindings
                 try { entry = JsonSerializer.Deserialize<LiveRow>(row); }
                 catch (JsonException error)
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.task-log-findings.read-live.c5d9c396", handledRoute: true);
                     firstParseError ??= error;
                     malformedRows++;
                     continue;
@@ -301,7 +334,11 @@ internal static class TaskLogFindings
     private static FileStream? OpenArchive(string path, string operation, string? correlation, bool missingIsNormal = false)
     {
         try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
-        catch (Exception error) when (missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException)) { return null; }
+        catch (Exception error) when (missingIsNormal && error is (FileNotFoundException or DirectoryNotFoundException)) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.task-log-findings.open-archive.07e297e9", handledRoute: true);
+            return null;
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             FailureLog.Write(operation, error, correlation);
