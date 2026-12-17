@@ -13,6 +13,25 @@ static void Throws<T>(Action test, string message) where T : Exception
     throw new Exception(message);
 }
 
+var knownProjects = new[] { "maaend", "m7a", "maa-bbb", "ok-ap", "maaend-alt" };
+var configuredProjects = ScriptSettingsTaskProjects.Collect(knownProjects, new (bool, string?, string?)[]
+{
+    (true, " MaaEnd ", "m7a:daily"), // An explicit project takes precedence over an old preset.
+    (true, "maaend", null), // A second task for the same project.
+    (true, null, "M7A:daily"), // Legacy task with a valid project key.
+    (true, null, "maaend-other:daily"), // A prefix alone is not a match.
+    (true, null, "maaend-alt:"), // The legacy identifier must include a preset.
+    (true, "unknown", "ok-ap:daily"), // Do not guess when explicitly bound to another project.
+    (true, null, null), // A manually added task cannot identify a catalog project.
+    (false, "maa-bbb", null),
+});
+Check(configuredProjects.SetEquals(["maaend", "m7a"]), "Only catalog projects used by script tasks should be listed once.");
+Check(ScriptSettingsTaskProjects.Collect(knownProjects, Array.Empty<(bool, string?, string?)>()).Count == 0,
+    "Unconfigured script projects should not be shown when the task list is empty.");
+Check(ScriptSettingsTaskProjects.Matches("m7a", null, "M7A:daily") &&
+      !ScriptSettingsTaskProjects.Matches("m7a", "maaend", "m7a:daily"),
+    "Installation scanning and visibility must resolve the same task project.");
+
 const string json = """
     {
       // the script keeps this comment

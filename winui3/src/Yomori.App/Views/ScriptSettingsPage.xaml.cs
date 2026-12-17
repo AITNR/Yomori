@@ -24,7 +24,7 @@ public sealed partial class ScriptSettingsPage : Page
     private ScriptSettingsCandidate? _candidate;
     private ScriptSettingSnapshot? _document;
     private CancellationTokenSource? _operation;
-    private bool _syncing, _loaded, _busy, _hasRemote, _changing;
+    private bool _syncing, _loaded, _busy, _hasRemote, _changing, _hasScriptTasks, _projectRemoved;
     private int _displayLimit = PageSize;
 
     public ScriptSettingsPage()
@@ -40,15 +40,11 @@ public sealed partial class ScriptSettingsPage : Page
         App.ViewModel.PropertyChanged += OnVmChanged;
         var latest = LaunchPresetStore.Library;
         if (!ReferenceEquals(latest, _library) && _draft.Count == 0)
-        {
             _library = latest;
-            _projects = ScriptSettingsCatalog.Projects(latest).OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
-            _project = _projects.FirstOrDefault(p => p.Id == _project?.Id);
-        }
-        FilterProjects();
-        RenderForm();
+        RefreshProjects();
+        if (ProjectInTaskScope) RenderForm();
         SyncButtons();
-        if (_candidate is { } file && _document is null && !_busy)
+        if (ProjectInTaskScope && _candidate is { } file && _document is null && !_busy)
             _ = RunAsync(cancellation => ReadConfigAsync(file, cancellation));
     }
 
@@ -90,6 +86,70 @@ public sealed partial class ScriptSettingsPage : Page
         if (_loaded) FilterProjects();
     }
 
+    private bool ProjectInTaskScope => _project is { } project &&
+        _projects.Any(p => string.Equals(p.Id, project.Id, StringComparison.OrdinalIgnoreCase));
+
+    private static bool TaskUsesProject(TaskConfig task, LaunchProject project) => task.IsScriptTask &&
+        ScriptSettingsTaskProjects.Matches(project.Id, task.ScriptProjectId, task.LaunchPresetId);
+
+    private void RefreshProjects()
+    {
+        var catalog = ScriptSettingsCatalog.Projects(_library ?? LaunchPresetStore.Library);
+        var tasks = App.ViewModel.Tasks;
+        _hasScriptTasks = tasks.Any(t => t.IsScriptTask);
+        var configured = ScriptSettingsTaskProjects.Collect(catalog.Select(p => p.Id),
+            tasks.Select(t => (t.IsScriptTask, t.ScriptProjectId, t.LaunchPresetId)));
+        _projects = catalog.Where(p => configured.Contains(p.Id))
+            .DistinctBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+
+        var selected = _projects.FirstOrDefault(p => string.Equals(p.Id, _project?.Id, StringComparison.OrdinalIgnoreCase));
+        if (selected is not null)
+        {
+            _project = selected;
+            SelectedProjectTitle.Text = selected.Name;
+            if (_projectRemoved)
+            {
+                UpdateProjectContext();
+                FieldsPanel.Visibility = _document is null ? Visibility.Collapsed : Visibility.Visible;
+                Status("");
+            }
+            _projectRemoved = false;
+        }
+        else if (_project is not null)
+        {
+            _operation?.Cancel();
+            _projectRemoved = _draft.Count > 0;
+            SelectedProjectTitle.Text = "请选择脚本";
+            if (_projectRemoved)
+            {
+                FieldsPanel.Visibility = Visibility.Collapsed;
+                ContextText.Text = "上次编辑的脚本已不在任务编排中。草稿不会写入。";
+            }
+            else
+            {
+                _project = null;
+                _installation = null;
+                _candidate = null;
+                _hasRemote = false;
+                ContextText.Text = "";
+                Sync(() =>
+                {
+                    InstallPicker.Items.Clear();
+                    ConfigPicker.Items.Clear();
+                });
+                EmptyEditor();
+            }
+            Status("");
+        }
+
+        FilterProjects();
+    }
+
+    private void UpdateProjectContext() =>
+        ContextText.Text = _hasRemote ? "包含远程通道任务。本页只修改明确选中的本机安装或本机配置文件。"
+            : "保存前请先关闭脚本及其后台进程。多个任务若使用同一份配置，都会读取修改。";
+
     private void FilterProjects()
     {
         var words = ProjectSearch.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -109,40 +169,49 @@ public sealed partial class ScriptSettingsPage : Page
                 AutomationProperties.SetName(row, $"{project.Name}，{project.Game}");
                 AutomationProperties.SetAutomationId(row, "ScriptSettings.Project." + project.Id);
                 ProjectList.Items.Add(row);
-                if (project.Id == _project?.Id) match = row;
+                if (string.Equals(project.Id, _project?.Id, StringComparison.OrdinalIgnoreCase)) match = row;
             }
             ProjectList.SelectedItem = match;
-            ProjectCount.Text = hits.Length == 0 ? $"没有匹配项目（共 {_projects.Count} 项）" : $"{hits.Length} / {_projects.Count} 个适配项目";
+            ProjectCount.Text = _projects.Count == 0
+                ? (_hasScriptTasks ? "已编排的脚本暂无可识别的适配项目" : "任务编排中还没有添加脚本")
+                : hits.Length == 0 ? $"没有匹配项目（共 {_projects.Count} 项）" : $"{hits.Length} / {_projects.Count} 个已编排脚本";
         });
     }
 
     private async void OnProjectSelection(object sender, SelectionChangedEventArgs e)
     {
         if (_syncing || _busy || _changing || ProjectList.SelectedItem is not ListViewItem { Tag: LaunchProject project }
-            || project.Id == _project?.Id) return;
+            || string.Equals(project.Id, _project?.Id, StringComparison.OrdinalIgnoreCase)) return;
         await ChangeAsync(() => ScanAsync(project), FilterProjects);
     }
 
     private async void OnRescan(object sender, RoutedEventArgs e)
     {
-        if (_project is { } project && !_busy && !_changing)
+        if (ProjectInTaskScope && _project is { } project && !_busy && !_changing)
             await ChangeAsync(() => ScanAsync(project));
     }
 
     private Task ScanAsync(LaunchProject project) => RunAsync(async cancellation =>
     {
+        var vm = App.ViewModel;
+        var tasks = vm.Tasks.Where(t => TaskUsesProject(t, project)).ToArray();
+        if (tasks.Length == 0)
+        {
+            RefreshProjects();
+            Status("该脚本已不在任务编排中。", InfoBarSeverity.Warning);
+            return;
+        }
+
         _project = project;
+        _projectRemoved = false;
         _installation = null;
         _candidate = null;
         EmptyEditor();
         SelectedProjectTitle.Text = project.Name;
 
-        var vm = App.ViewModel;
         var localChannels = vm.Config.Rdp.Channels.GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() == 1 && RdpTargets.IsLocal(g.Single().Host))
             .Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var tasks = vm.Tasks.Where(t => t.IsScriptTask && (string.Equals(t.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
-            || t.LaunchPresetId.StartsWith(project.Id + ":", StringComparison.OrdinalIgnoreCase))).ToArray();
         var paths = tasks.Where(t => string.IsNullOrEmpty(t.ChannelId) || localChannels.Contains(t.ChannelId))
             .Select(t => t.ScriptPath).ToArray();
         _hasRemote = tasks.Any(t => !string.IsNullOrEmpty(t.ChannelId) && !localChannels.Contains(t.ChannelId));
@@ -152,8 +221,7 @@ public sealed partial class ScriptSettingsPage : Page
             InstallPicker.Items.Clear();
             ConfigPicker.Items.Clear();
         });
-        ContextText.Text = _hasRemote ? "包含远程通道任务。本页只修改明确选中的本机安装或本机配置文件。"
-            : "保存前请先关闭脚本及其后台进程。多个任务若使用同一份配置，都会读取修改。";
+        UpdateProjectContext();
         Status("正在查找本机安装……");
         var found = await Task.Run(() => ScriptSettingsCatalog.Installations(library, project, paths, cancellation), cancellation);
         if (!Alive(cancellation)) return;
@@ -177,7 +245,7 @@ public sealed partial class ScriptSettingsPage : Page
 
     private async void OnPickInstallation(object sender, RoutedEventArgs e)
     {
-        if (_project is not { } project || _busy || _changing) return;
+        if (!ProjectInTaskScope || _project is not { } project || _busy || _changing) return;
         _changing = true;
         try
         {
@@ -232,7 +300,7 @@ public sealed partial class ScriptSettingsPage : Page
 
     private async void OnPickConfig(object sender, RoutedEventArgs e)
     {
-        if (_project is not { } project || _busy || _changing) return;
+        if (!ProjectInTaskScope || _project is not { } project || _busy || _changing) return;
         _changing = true;
         try
         {
@@ -277,7 +345,7 @@ public sealed partial class ScriptSettingsPage : Page
 
     private async void OnReload(object sender, RoutedEventArgs e)
     {
-        if (_candidate is { } file && !_changing && !_busy)
+        if (ProjectInTaskScope && _candidate is { } file && !_changing && !_busy)
             await ChangeAsync(() => RunAsync(cancellation => ReadConfigAsync(file, cancellation)));
     }
 
@@ -498,7 +566,7 @@ public sealed partial class ScriptSettingsPage : Page
 
     private async void OnRestore(object sender, RoutedEventArgs e)
     {
-        if (_busy || _changing || _document is null) return;
+        if (!ProjectInTaskScope || _busy || _changing || _document is null) return;
         _changing = true;
         try
         {
@@ -513,6 +581,13 @@ public sealed partial class ScriptSettingsPage : Page
     private Task WriteAsync(bool restore) => RunAsync(async cancellation =>
     {
         if (_project is not { } project || _candidate is not { } candidate || _document is not { } doc) return;
+        if (!ProjectInTaskScope || !App.ViewModel.Tasks.Any(t => TaskUsesProject(t, project)))
+        {
+            RefreshProjects();
+            Status("该脚本已不在任务编排中，未写入配置。", InfoBarSeverity.Warning);
+            return;
+        }
+
         if (!App.ViewModel.CanEditScripts)
         {
             Status("任务正在运行或脚本正在更新，请等它结束再保存。", InfoBarSeverity.Warning);
@@ -615,12 +690,13 @@ public sealed partial class ScriptSettingsPage : Page
     {
         ProjectList.IsEnabled = !_busy;
         ProjectSearch.IsEnabled = !_busy;
-        SelectInstallButton.IsEnabled = ScanButton.IsEnabled = SelectFileButton.IsEnabled = !_busy && _project is not null;
-        InstallPicker.IsEnabled = !_busy && InstallPicker.Items.Count > 0;
-        ConfigPicker.IsEnabled = !_busy && ConfigPicker.Items.Count > 0;
-        ReloadButton.IsEnabled = !_busy && _candidate is not null;
-        FieldGroupPicker.IsEnabled = FieldSearch.IsEnabled = MoreButton.IsEnabled = Form.IsHitTestVisible = !_busy;
-        var writable = !_busy && _document is not null && App.ViewModel.CanEditScripts && !ScriptTransferGate.Busy;
+        var canUseProject = !_busy && ProjectInTaskScope;
+        SelectInstallButton.IsEnabled = ScanButton.IsEnabled = SelectFileButton.IsEnabled = canUseProject;
+        InstallPicker.IsEnabled = canUseProject && InstallPicker.Items.Count > 0;
+        ConfigPicker.IsEnabled = canUseProject && ConfigPicker.Items.Count > 0;
+        ReloadButton.IsEnabled = canUseProject && _candidate is not null;
+        FieldGroupPicker.IsEnabled = FieldSearch.IsEnabled = MoreButton.IsEnabled = Form.IsHitTestVisible = canUseProject;
+        var writable = canUseProject && _document is not null && App.ViewModel.CanEditScripts && !ScriptTransferGate.Busy;
         SaveButton.IsEnabled = writable && _draft.Keys.Any(k => _fieldMap.TryGetValue(k, out var field) && Applicable(field));
         BackupButton.IsEnabled = writable && _document!.HasBackup;
         BusyRing.IsActive = _busy;

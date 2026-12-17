@@ -11,7 +11,7 @@
         </Grid.RowDefinitions>
         <StackPanel Spacing="4">
             <TextBlock Text="脚本设置" Style="{StaticResource YomoriPageTitleStyle}" />
-            <TextBlock Text="选择项目、安装和配置实例。这里修改的是脚本自己的设置，不是 Yomori 的启动参数。"
+            <TextBlock Text="只显示已添加到任务编排的脚本。这里修改的是脚本自己的设置，不是 Yomori 的启动参数。"
                        Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
         </StackPanel>
 
@@ -42,7 +42,7 @@
                     <TextBlock x:Name="ProjectCount" Grid.Row="1" FontSize="12"
                                Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     <ListView x:Name="ProjectList" Grid.Row="2" SelectionMode="Single"
-                              SelectionChanged="OnProjectSelection" AutomationProperties.Name="适配脚本目录"
+                              SelectionChanged="OnProjectSelection" AutomationProperties.Name="任务编排中的脚本"
                               AutomationProperties.AutomationId="ScriptSettings.ProjectList" />
                 </Grid>
             </Border>
