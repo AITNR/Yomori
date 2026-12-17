@@ -59,6 +59,11 @@ var tests = new (string Name, Action Run)[]
     ("ExternalLogTail keeps other matches when a pattern fails", TestExternalLogTailInvalidPattern),
     ("ExternalLogProjector panel projection and label map", TestExternalLogProjector),
     ("ExternalLogTail projects real lines end to end", TestExternalLogTailProjectsRealLines),
+    ("Log projection filters and restores the full bounded queue", PerformanceRegressionChecks.CheckLogWindow),
+    ("History run matching preserves identity, ambiguity and time tolerances", PerformanceRegressionChecks.CheckRunMatching),
+    ("History snapshots load only on demand and preserve trend counts", () => PerformanceRegressionChecks.CheckLazyTimeline(failureLogs.Path)),
+    ("Archive framing preserves byte offsets and partial records", PerformanceRegressionChecks.CheckArchiveReader),
+    ("Log format probe honors block and prefix boundaries", PerformanceRegressionChecks.CheckProbe),
 };
 
 var failures = new List<string>();

@@ -47,6 +47,9 @@
             </StackPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <TextBlock x:Name="LoadStatusText" Text="正在读取记录…" VerticalAlignment="Center"
+                           FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}"
+                           Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
                 <TextBlock x:Name="RefreshStatusText" Text="" VerticalAlignment="Center"
                            FontSize="12" Foreground="{ThemeResource YomoriSuccessBrush}"
                            Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
@@ -57,11 +60,11 @@
                     </StackPanel>
                 </Button>
                 <Button Width="32" Height="32" Padding="0" Style="{StaticResource YomoriIconButtonStyle}"
-                        Click="OnOpenFolder" ToolTipService.ToolTip="本机统计目录">
+                        Click="OnOpenFolder" AutomationProperties.Name="打开本机统计目录" ToolTipService.ToolTip="本机统计目录">
                     <FontIcon Glyph="&#xE838;" FontSize="14" />
                 </Button>
                 <Button Width="32" Height="32" Padding="0" Style="{StaticResource YomoriIconButtonStyle}"
-                        Click="OnOpenBridgeFolder" ToolTipService.ToolTip="远程指令桥目录">
+                        Click="OnOpenBridgeFolder" AutomationProperties.Name="打开远程指令桥目录" ToolTipService.ToolTip="远程指令桥目录">
                     <FontIcon Glyph="&#xE8A5;" FontSize="14" />
                 </Button>
             </StackPanel>

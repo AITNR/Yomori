@@ -57,7 +57,7 @@ public sealed partial class StatsPage
 
     private void RefreshTimelineFindings()
     {
-        if (!_active) return;
+        if (!_active || !VM.HasStatsTimeline) return;
         var analyze = TaskLogModel.ErrorsEnabled;
         var model = analyze ? TaskLogModel.Identity : string.Empty;
         var modeChanged = _modelFindingsEnabled != analyze || _analysisModel != model;
@@ -207,6 +207,7 @@ public sealed partial class StatsPage
         IReadOnlyList<RuntimeStatsRun> runs, IReadOnlyDictionary<string, List<RuntimeStatsScreenshots.Shot>> shots,
         CancellationToken cancellation)
     {
+        RuntimeRunIndex? runIndex = null;
         var events = new List<TimelineEvent>();
         foreach (var channel in archives.GroupBy(archive => archive.Channel, StringComparer.OrdinalIgnoreCase))
         {
@@ -228,7 +229,8 @@ public sealed partial class StatsPage
                     foreach (var finding in group.OrderBy(finding => finding.Offset).ThenBy(finding => finding.Index))
                     {
                         if (!seen.Add((finding.Time, finding.Task, finding.Error, occurrence++))) continue;
-                        var run = TaskLogArchiveReplay.FindRun(runs, archive.Channel, finding);
+                        runIndex ??= new RuntimeRunIndex(runs, archive.Day, cancellation);
+                        var run = runIndex.Find(archive.Channel, finding);
                         points.Add((archive, new RuntimeStatsScreenshots.Context(finding, run)));
                     }
                 }

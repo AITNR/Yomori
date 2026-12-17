@@ -1,6 +1,8 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Yomori.Models;
@@ -161,14 +163,36 @@ public static class ExternalLogGrammar
     public static bool? DetectMaafw(string? text)
     {
         if (string.IsNullOrEmpty(text)) { return null; }
-        if (text.Contains("!!!OnEventNotify!!!", StringComparison.Ordinal) ||
-            text.Contains("[msg=Tasker.", StringComparison.Ordinal) ||
-            text.Contains("MaaNS::", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
+        foreach (var marker in MaaMarkers)
+            if (text.Contains(marker, StringComparison.Ordinal)) return true;
         return false;
+    }
+
+    private static readonly string[] MaaMarkers = { "!!!OnEventNotify!!!", "[msg=Tasker.", "MaaNS::" };
+    private static readonly byte[][] MaaBytes = Array.ConvertAll(MaaMarkers, marker => Encoding.ASCII.GetBytes(marker));
+
+    // 只查 ASCII 标记，不需要先把 512 KiB 探针整体展开成 UTF-16 字符串。
+    // 保留最长标记长度减一的尾部，避免跨块漏识别；第一个非空文件的判定顺序不变。
+    internal static bool? ProbeMaafw(Stream stream)
+    {
+        const int limit = 512 * 1024, block = 4096;
+        var overlap = 0;
+        foreach (var marker in MaaBytes) overlap = Math.Max(overlap, marker.Length - 1);
+        Span<byte> buffer = stackalloc byte[block + overlap];
+        var total = 0;
+        var carry = 0;
+        while (total < limit)
+        {
+            var read = stream.Read(buffer.Slice(carry, Math.Min(block, limit - total)));
+            if (read == 0) break;
+            total += read;
+            var chunk = buffer[..(carry + read)];
+            foreach (var marker in MaaBytes)
+                if (chunk.IndexOf(marker.AsSpan()) >= 0) return true;
+            carry = Math.Min(overlap, chunk.Length);
+            chunk[^carry..].CopyTo(buffer);
+        }
+        return total == 0 ? null : false;
     }
 
     /// <summary>

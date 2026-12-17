@@ -57,6 +57,11 @@ internal static class RuntimeStatsTimeline
         }
     }
 
+    // null = 没有订阅者，不是“统计页已加载，但记录数为 0”。
+    internal static IReadOnlyList<RuntimeStatsRun>? LoadIfObserved(bool observed, string localDirectory,
+        IReadOnlyList<StatsSource> sources, DateTime today, string? correlation = null) =>
+        observed ? Load(localDirectory, sources, today, correlation) : null;
+
     public static IReadOnlyList<RuntimeStatsRun> Load(string localDirectory, IReadOnlyList<StatsSource> sources, DateTime today,
         string? correlation = null)
     {

@@ -856,7 +856,7 @@
                                              TextChanged="OnArgsTextChanged"
                                              Loaded="OnArgsBoxLoaded" />
 
-                                    <Button x:Name="ArgsDropButton" Grid.Column="1"
+                                    <Button x:Name="ArgsDropButton" Grid.Column="1" AutomationProperties.Name="选择启动参数"
                                             VerticalAlignment="Bottom"
                                             Padding="10,6"
                                             Click="OnArgsDropClick">

@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="PerformanceRegressionChecks.cs" />
     <Compile Include="AgentTestStubs.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentPayloadIdentity.cs" Link="Production\Services\AgentPayloadIdentity.cs" />
 
@@ -53,6 +54,10 @@
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogPanel.cs" Link="Production\Services\TaskLogPanel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" Link="Production\Services\TaskLogTokenizer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogTail.cs" Link="Production\Services\ExternalLogTail.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LogDisplayWindow.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RuntimeRunIndex.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsTrend.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ArchiveRowReader.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogFilter.cs" Link="Production\Services\ExternalLogFilter.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LogLabelStore.cs" Link="Production\Services\LogLabelStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FrameTimings.cs" />

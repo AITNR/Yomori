@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.Collections.Generic;
-using System.Linq;
+using System.Collections.Specialized;
 using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -14,19 +13,49 @@ namespace Yomori.Views;
 public sealed partial class LogsPage : Page
 {
     private DispatcherQueueTimer? _clearNoticeTimer;
-    private List<string> _clearedLines = new();
+    private string[] _clearedLines = Array.Empty<string>();
+    private bool _active;
+    private bool _scrollQueued;
+    private bool _compactHeader;
 
     public LogsPage()
     {
         InitializeComponent();
         Loaded += (_, _) =>
         {
+            if (_active) return;
+            _active = true;
             SyncLevelSegmentedSelection();
-            ScrollToBottom();
+            VM.AttachLogPage();
+            VM.FilteredLogLines.CollectionChanged += OnRowsChanged;
+            FollowTailSwitch.Toggled += OnFollowChanged;
+            QueueScroll();
+        };
+        Unloaded += (_, _) =>
+        {
+            if (!_active) return;
+            _active = false;
+            FollowTailSwitch.Toggled -= OnFollowChanged;
+            VM.FilteredLogLines.CollectionChanged -= OnRowsChanged;
+            VM.DetachLogPage();
         };
     }
 
     public MainViewModel VM => App.ViewModel;
+
+    private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (LevelSegmented is null || FollowTailLabel is null) return;
+        var width = e.NewSize.Width;
+        FollowTailLabel.Visibility = width < 400 ? Visibility.Collapsed : Visibility.Visible;
+        var compact = width < 600;
+        if (_compactHeader == compact) return;
+        _compactHeader = compact;
+        Grid.SetColumn(LevelSegmented, compact ? 0 : 1);
+        Grid.SetColumnSpan(LevelSegmented, compact ? 3 : 1);
+        Grid.SetRow(LevelSegmented, compact ? 1 : 0);
+        LevelSegmented.Margin = compact ? new Thickness(0, 8, 0, 0) : new Thickness(8, 0, 0, 0);
+    }
 
     private void SyncLevelSegmentedSelection()
     {
@@ -48,24 +77,31 @@ public sealed partial class LogsPage : Page
 
     private void OnLevelSegmentedChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (LevelSegmented?.SelectedItem is SegmentedItem item && item.Tag is string filter)
+        if (_active && LevelSegmented?.SelectedItem is SegmentedItem item && item.Tag is string filter)
         {
             VM.LogLevelFilter = filter;
         }
     }
 
-    /// <summary>新日志进来时保持吸附在底部；关掉跟随就停。</summary>
-    private void OnLogItemRendering(ListViewBase sender, ContainerContentChangingEventArgs args)
+    private void OnRowsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (FollowTailSwitch.IsOn && args.ItemIndex >= VM.FilteredLogLines.Count - 1)
-        {
-            _ = DispatcherQueue.TryEnqueue(ScrollToBottom);
-        }
+        if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Reset) QueueScroll();
+    }
+
+    private void OnFollowChanged(object sender, RoutedEventArgs e) => QueueScroll();
+
+    // 按数据变化而不是容器实现触发，避免虚拟化列表末项不在视口时停止跟随。
+    private void QueueScroll()
+    {
+        if (!_active || !FollowTailSwitch.IsOn || _scrollQueued) return;
+        _scrollQueued = true;
+        if (!DispatcherQueue.TryEnqueue(ScrollToBottom)) _scrollQueued = false;
     }
 
     private void ScrollToBottom()
     {
-        if (!FollowTailSwitch.IsOn || LogList.Items.Count == 0)
+        _scrollQueued = false;
+        if (!_active || !FollowTailSwitch.IsOn || LogList.Items.Count == 0)
         {
             return;
         }
@@ -75,8 +111,9 @@ public sealed partial class LogsPage : Page
 
     private void OnClear(object sender, RoutedEventArgs e)
     {
-        _clearedLines = VM.FilteredLogLines.Select(row => row.Text).ToList();
-        VM.ClearLogs();
+        var saved = VM.ClearLogsWithUndo();
+        if (saved.Length == 0) return; // 连点一次空列表不应丢失上一次撤销。
+        _clearedLines = saved;
         _clearNoticeTimer?.Stop();
         ClearNoticeBar.IsOpen = true;
         _clearNoticeTimer = DispatcherQueue.CreateTimer();
@@ -85,6 +122,9 @@ public sealed partial class LogsPage : Page
         _clearNoticeTimer.Tick += (timer, _) =>
         {
             timer.Stop();
+            if (!ReferenceEquals(timer, _clearNoticeTimer)) return;
+            _clearNoticeTimer = null;
+            _clearedLines = Array.Empty<string>();
             ClearNoticeBar.IsOpen = false;
         };
         _clearNoticeTimer.Start();
@@ -94,11 +134,10 @@ public sealed partial class LogsPage : Page
     {
         _clearNoticeTimer?.Stop();
         ClearNoticeBar.IsOpen = false;
-        if (_clearedLines.Count > 0)
-        {
-            VM.RestoreClearedLogs(_clearedLines);
-            _clearedLines.Clear();
-        }
+        _clearNoticeTimer = null;
+        var saved = _clearedLines;
+        _clearedLines = Array.Empty<string>();
+        if (saved.Length > 0) VM.RestoreClearedLogs(saved);
     }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.LogDir);

@@ -25,45 +25,6 @@ using Yomori.Views;
 
 namespace Yomori.ViewModels;
 
-/// <summary>日志页展示用的一行：原字符串只读解析成级别徽章 + 时间 + 正文，不改 LogLines 数据源。</summary>
-public sealed class LogLineView
-{
-    public LogLineView(string text)
-    {
-        Text = text ?? string.Empty;
-        var end = Text.IndexOf(']');
-        Time = end > 0 ? Text[1..end] : string.Empty;
-        Message = end > 0 && end + 2 <= Text.Length ? Text[(end + 2)..] : Text;
-        Level = DetectLevel(Text);
-        (BadgeText, Glyph, LevelBrush) = Level switch
-        {
-            "Error" => ("错误", "\uE711", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x5B, 0x5B))),
-            "Warning" => ("警告", "\uE814", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3A))),
-            "Success" => ("完成", "\uE73E", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x6C, 0xCB, 0x8C))),
-            _ => ("信息", "\uF138", new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x7A, 0x7A, 0x85))),
-        };
-    }
-
-    public string Text { get; }
-    public string Time { get; }
-    public string Message { get; }
-    public string Level { get; }
-    public string BadgeText { get; }
-    public string Glyph { get; }
-    public Brush LevelBrush { get; }
-
-    private static string DetectLevel(string text) =>
-        text.Contains("错误", StringComparison.Ordinal) || text.Contains("失败", StringComparison.Ordinal)
-        || text.Contains("异常", StringComparison.Ordinal) || text.Contains("error", StringComparison.OrdinalIgnoreCase)
-            ? "Error"
-            : text.Contains("警告", StringComparison.Ordinal) || text.Contains("warn", StringComparison.OrdinalIgnoreCase)
-                ? "Warning"
-                : text.Contains("完成", StringComparison.Ordinal) || text.Contains("成功", StringComparison.Ordinal)
-                  || text.Contains("已保存", StringComparison.Ordinal)
-                    ? "Success"
-                    : "Info";
-}
-
 /// <summary>
 /// 全局视图模型：配置、任务队列、运行状态、日志、统计。
 /// 所有来自执行器线程的回调都会先切回 UI 线程再更新绑定属性。
@@ -236,8 +197,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 日志与统计集合必须在 StartListeners 之前就位：StartListeners 内部遇到端口或
         // agent.key 权限问题会立即同步调用 AppendLog，若集合尚未创建会直接抛 NullReferenceException
         // 中断 MainViewModel 构造并导致后续 XAML 绑定空指针崩溃。
-        LogLines = new ObservableCollection<string>();
-        FilteredLogLines = new ObservableCollection<LogLineView>();
+        _displayLogs = new(MaxLogLines, ShouldShowLogLine, static (line, level) => new LogLineView(line, level));
 
         // 通知中心：每次启动都从空列表开始（历史通知只对当时那一刻有意义，
         // 见 NotificationCenter.ResetOnStartup 的说明）。挂变更回调之后
@@ -906,10 +866,13 @@ public sealed partial class MainViewModel : ObservableObject
         private set => SetProperty(ref _progressText, value);
     }
 
-    public ObservableCollection<string> LogLines { get; }
+    private readonly LogDisplayWindow<LogLineView> _displayLogs;
+    public ObservableCollection<string> LogLines => _displayLogs.Visible;
 
     /// <summary>O2：按级别筛选后的只读展示集合；原始 <see cref="LogLines"/> / 磁盘日志不变。</summary>
-    public ObservableCollection<LogLineView> FilteredLogLines { get; }
+    public ObservableCollection<LogLineView> FilteredLogLines => _displayLogs.Filtered;
+    internal void AttachLogPage() => _displayLogs.Attach();
+    internal void DetachLogPage() => _displayLogs.Detach();
 
     private string _logLevelFilter = "all";
 
@@ -928,24 +891,6 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    private bool MatchesLogFilter(string line)
-    {
-        var text = line ?? string.Empty;
-        return _logLevelFilter switch
-        {
-            "errors" => text.Contains("错误", StringComparison.Ordinal)
-                        || text.Contains("失败", StringComparison.Ordinal)
-                        || text.Contains("异常", StringComparison.Ordinal)
-                        || text.Contains("error", StringComparison.OrdinalIgnoreCase),
-            "warnings" => text.Contains("错误", StringComparison.Ordinal)
-                          || text.Contains("失败", StringComparison.Ordinal)
-                          || text.Contains("异常", StringComparison.Ordinal)
-                          || text.Contains("警告", StringComparison.Ordinal)
-                          || text.Contains("warn", StringComparison.OrdinalIgnoreCase),
-            _ => true,
-        };
-    }
-
     private void ApplyLogFilter()
     {
         if (!_dispatcher.HasThreadAccess)
@@ -953,39 +898,24 @@ public sealed partial class MainViewModel : ObservableObject
             Post(ApplyLogFilter);
             return;
         }
-
-        FilteredLogLines.Clear();
-        foreach (var line in _logBacklog)
-        {
-            if (ShouldShowLogLine(line) && MatchesLogFilter(line))
-            {
-                FilteredLogLines.Add(new LogLineView(line));
-            }
-        }
+        _displayLogs.Filter(_logLevelFilter);
     }
-
-    /// <summary>
-    /// 本次会话产生过的全部日志行（不按开发者模式过滤，上限同样是 <see cref="MaxLogLines"/>）。
-    ///
-    /// 留着它是为了让「开发者模式」开关一拨动就能**立刻**重排日志页：只按新开关决定
-    /// 往后收不收诊断行（<c>[embed]</c> / <c>[memory]</c>）的话，用户拨开开关后要等下一行
-    /// 诊断（内存探针最长十几秒、内嵌画面最长 5 秒，还得正好挂着画面）才看出变化，
-    /// 会以为开关坏了。
-    /// </summary>
-    private readonly Queue<string> _logBacklog = new();
 
     internal IReadOnlyList<RuntimeStatsRun> StatsRuns { get; private set; } = Array.Empty<RuntimeStatsRun>();
     internal DateTime StatsThrough { get; private set; } = DateTime.Today;
     internal event Action? StatsUpdated;
+    internal event Action? StatsRefreshFailed;
+    internal bool HasStatsTimeline { get; private set; }
+
+    internal void ReleaseUnusedTimeline()
+    {
+        if (StatsUpdated is not null) return;
+        HasStatsTimeline = false;
+        StatsRuns = Array.Empty<RuntimeStatsRun>();
+    }
 
     /// <summary>首页展示的累计平均耗时，按任务执行次数加权。</summary>
     public string StatsAverageText { get; private set; } = "00:00";
-
-    /// <summary>
-    /// 本次会话里是不是**真的**藏起过诊断行（<c>[embed]</c> / <c>[memory]</c>）。
-    /// 只在 false → true 那一刻发一次变更通知，不用每条日志都刷一遍绑定。
-    /// </summary>
-    private bool _hasHiddenDiagnosticLine;
 
     /// <summary>
     /// 「运行日志」页上那句提示：开发者模式关着、并且确实藏过诊断行时才显示，
@@ -995,7 +925,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 页面上凭空多一行提示只是噪声。
     /// </summary>
     public Visibility DiagnosticLogHintVisibility =>
-        !Config.DeveloperMode && _hasHiddenDiagnosticLine ? Visibility.Visible : Visibility.Collapsed;
+        !Config.DeveloperMode && _displayLogs.HasHidden ? Visibility.Visible : Visibility.Collapsed;
 
     public event EventHandler<int>? ShutdownPromptRequested;
     public event EventHandler<string>? StopNoticeRequested;
@@ -3593,38 +3523,9 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        _logBacklog.Enqueue(line);
-        while (_logBacklog.Count > MaxLogLines)
-        {
-            _logBacklog.Dequeue();
-        }
-
-        if (!ShouldShowLogLine(line))
-        {
-            // 第一次藏东西时才通知界面 —— 见 _hasHiddenDiagnosticLine 的注释
-            if (!_hasHiddenDiagnosticLine)
-            {
-                _hasHiddenDiagnosticLine = true;
-                OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
-            }
-
-            return;
-        }
-
-        LogLines.Add(line);
-        while (LogLines.Count > MaxLogLines)
-        {
-            LogLines.RemoveAt(0);
-        }
-
-        if (MatchesLogFilter(line))
-        {
-            FilteredLogLines.Add(new LogLineView(line));
-            while (FilteredLogLines.Count > MaxLogLines)
-            {
-                FilteredLogLines.RemoveAt(0);
-            }
-        }
+        var wasHidden = _displayLogs.HasHidden;
+        _displayLogs.Append(line);
+        if (wasHidden != _displayLogs.HasHidden) OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
     }
 
     /// <summary>
@@ -3647,41 +3548,6 @@ public sealed partial class MainViewModel : ObservableObject
             && !line.Contains(MemoryLogTag, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// 开发者模式拨动后重排日志页：打开时把攒着的 <c>[embed]</c> 行补回来，
-    /// 关闭时把已经显示在页面上的那些收掉。
-    ///
-    /// 只改数据与 <see cref="_hasHiddenDiagnosticLine"/>，属性变更通知交给调用方发
-    /// （<see cref="DiagnosticLogHintVisibility"/> 同时取决于这个字段和配置开关，
-    /// 分开发容易漏掉一边）。
-    /// </summary>
-    private void RefreshLogFilter()
-    {
-        if (!_dispatcher.HasThreadAccess)
-        {
-            Post(RefreshLogFilter);
-            return;
-        }
-
-        LogLines.Clear();
-        var hidden = false;
-        foreach (var line in _logBacklog)
-        {
-            // LogLines 与 _logBacklog 各自受 MaxLogLines 约束，筛完的行数只会更少
-            if (ShouldShowLogLine(line))
-            {
-                LogLines.Add(line);
-            }
-            else
-            {
-                hidden = true;
-            }
-        }
-
-        _hasHiddenDiagnosticLine = hidden;
-        ApplyLogFilter();
-    }
-
-    /// <summary>
     /// 配置里会直接影响界面的开关（当前只有开发者模式）改完要立刻重排日志页。
     /// 设置页那边 <c>x:Bind</c> 改的就是这同一个 <see cref="Config"/> 实例，钩在这里最省事
     /// （也顺带覆盖了以后任何一处程序化改动）。
@@ -3702,21 +3568,18 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        RefreshLogFilter();
+        _displayLogs.RefreshVisibility();
         OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
     }
 
-    public void ClearLogs()
-    {
-        _logBacklog.Clear();
-        LogLines.Clear();
-        FilteredLogLines.Clear();
+    public void ClearLogs() => ClearLogsWithUndo();
 
-        if (_hasHiddenDiagnosticLine)
-        {
-            _hasHiddenDiagnosticLine = false;
-            OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
-        }
+    internal string[] ClearLogsWithUndo()
+    {
+        var wasHidden = _displayLogs.HasHidden;
+        var saved = _displayLogs.ClearWithUndo();
+        if (wasHidden) OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
+        return saved;
     }
 
     /// <summary>撤销「清空显示」：只恢复内存中的展示行，不写磁盘。</summary>
@@ -3724,32 +3587,13 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (!_dispatcher.HasThreadAccess)
         {
-            Post(() => RestoreClearedLogs(lines.ToList()));
+            var snapshot = lines.ToArray();
+            Post(() => RestoreClearedLogs(snapshot));
             return;
         }
-
-        foreach (var line in lines)
-        {
-            if (string.IsNullOrEmpty(line))
-            {
-                continue;
-            }
-
-            _logBacklog.Enqueue(line);
-            while (_logBacklog.Count > MaxLogLines)
-            {
-                _logBacklog.Dequeue();
-            }
-
-            if (ShouldShowLogLine(line))
-            {
-                LogLines.Add(line);
-                if (MatchesLogFilter(line))
-                {
-                    FilteredLogLines.Add(new LogLineView(line));
-                }
-            }
-        }
+        var wasHidden = _displayLogs.HasHidden;
+        _displayLogs.Restore(lines);
+        if (wasHidden != _displayLogs.HasHidden) OnPropertyChanged(nameof(DiagnosticLogHintVisibility));
     }
 
     // ---------------- 统计 ----------------
@@ -3783,6 +3627,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     private async Task RefreshStatsAsync(int request, DateTime today, RdpConfig rdp, string correlation)
     {
+        // 在 UI 线程读取需求，不把页面的事件委托带到后台线程。
+        var includeTimeline = StatsUpdated is not null;
         var stage = "runtime-stats.plan-sources";
         try
         {
@@ -3790,28 +3636,34 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 var sources = StatsSourcePlanner.Plan(rdp, RdpSessionService.PayloadSlotDirs());
                 stage = "runtime-stats.load-timeline";
-                var loadedTimeline = RuntimeStatsTimeline.Load(_statsManager.StatsDir, sources, today, correlation);
+                var loadedTimeline = RuntimeStatsTimeline.LoadIfObserved(includeTimeline, _statsManager.StatsDir, sources, today, correlation);
                 stage = "runtime-stats.load-summary";
                 var history = _statsManager.LoadHistory(correlation).Values
-                    .Concat(StatsSourcePlanner.Collect(sources, correlation).SelectMany(source => source.History.Values))
-                    .ToArray();
-                var count = history.Sum(item => (long)item.Count);
-                var averageText = count > 0
-                    ? FormatHelper.FormatSeconds(history.Sum(item => item.TotalSeconds) / count)
-                    : "00:00";
+                    .Concat(StatsSourcePlanner.Collect(sources, correlation).SelectMany(source => source.History.Values));
+                long count = 0, total = 0;
+                foreach (var item in history)
+                {
+                    count = checked(count + item.Count);
+                    total = checked(total + item.TotalSeconds);
+                }
+                var averageText = count > 0 ? FormatHelper.FormatSeconds(total / count) : "00:00";
                 return (loadedTimeline, averageText);
             });
             stage = "runtime-stats.publish-refresh";
             await RunOnUiThreadAsync(() =>
             {
                 if (request != _statsRequestSeq) return;
-                StatsRuns = timeline;
-                StatsThrough = today;
+                if (timeline is not null && StatsUpdated is not null)
+                {
+                    StatsRuns = timeline;
+                    StatsThrough = today;
+                    HasStatsTimeline = true;
+                }
                 StatsAverageText = average;
                 try { OnPropertyChanged(nameof(StatsAverageText)); }
                 catch (Exception error) { FailureLog.Write("runtime-stats.notify-average", error, correlation, request); }
                 var observers = StatsUpdated;
-                if (observers is null) return;
+                if (observers is null || timeline is null || request != _statsRequestSeq) return;
                 foreach (Action observer in observers.GetInvocationList())
                 {
                     try { observer(); }
@@ -3822,6 +3674,17 @@ public sealed partial class MainViewModel : ObservableObject
         catch (Exception ex)
         {
             FailureLog.Write(stage, ex, correlation, request);
+            if (includeTimeline)
+            {
+                try
+                {
+                    await RunOnUiThreadAsync(() =>
+                    {
+                        if (request == _statsRequestSeq) StatsRefreshFailed?.Invoke();
+                    }, correlation);
+                }
+                catch (Exception notifyError) { FailureLog.Write("runtime-stats.notify-failure", notifyError, correlation, request); }
+            }
             try { AppendLog($"刷新统计失败，诊断编号 {correlation}。"); }
             catch (Exception error) { FailureLog.Write("runtime-stats.refresh-log-callback", error, correlation, request); }
         }

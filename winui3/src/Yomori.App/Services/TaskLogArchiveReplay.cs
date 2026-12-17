@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -55,20 +54,7 @@ internal static class TaskLogArchiveReplay
     }
 
     internal static RuntimeStatsRun? FindRun(IEnumerable<RuntimeStatsRun> runs, string channel,
-        TaskLogFindings.Finding finding)
-    {
-        var candidates = runs.Where(run => string.Equals(channel, run.Channel, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(finding.Task, run.TaskName, StringComparison.OrdinalIgnoreCase) &&
-            finding.Time >= run.StartedAt.AddSeconds(-1) && finding.Time < run.CompletedAt.AddSeconds(1));
-        if (finding.RunId.Length > 0)
-        {
-            var id = channel == ExternalLogStore.LocalChannelTag
-                ? finding.RunId : RuntimeStatsTimeline.ArchiveId(finding.RunId);
-            candidates = candidates.Where(run => string.Equals(run.ArchiveId, id, StringComparison.OrdinalIgnoreCase));
-        }
-        var matches = candidates.Take(2).ToArray();
-        return matches.Length == 1 ? matches[0] : null;
-    }
+        TaskLogFindings.Finding finding) => RuntimeRunIndex.FindUnique(runs, channel, finding);
 
     internal static async Task<bool> ReplayAsync(IReadOnlyList<Archive> archives, IReadOnlyList<Source> sources,
         IReadOnlyList<RuntimeStatsRun> runs, CancellationToken cancellation)
@@ -137,33 +123,14 @@ internal static class TaskLogArchiveReplay
         }
         using var file = new FileStream(archive.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         file.Position = offset;
-        using var stream = new BufferedStream(file, 32 * 1024);
-        using var row = new MemoryStream();
+        var reader = new ArchiveRowReader(file, offset, archive.Length);
         var count = 0;
         var invalidRows = 0;
         try
         {
-            for (var position = offset; position < archive.Length;)
+            while (reader.Next(static () => TaskLogModel.ErrorsEnabled, cancellation, out var text))
             {
-                cancellation.ThrowIfCancellationRequested();
-                if (!TaskLogModel.ErrorsEnabled) return false;
-                var value = stream.ReadByte();
-                if (value < 0)
-                {
-                    FailureLog.Write("task-log-replay.archive-short-read", correlation: archive.ReplayId, level: FailureLog.Level.Warning);
-                    return false;
-                }
-                position++;
-                if (value != '\n')
-                {
-                    // Captured lines are bounded before archive, including legacy lines.
-                    if (row.Length < 64 * 1024) row.WriteByte((byte)value);
-                    continue;
-                }
-
-                var text = Encoding.UTF8.GetString(row.GetBuffer(), 0, (int)row.Length).TrimEnd('\r');
-                if (offset == 0) text = text.TrimStart('\uFEFF');
-                row.SetLength(0);
+                var position = reader.Position;
                 if (TaskLogFindings.TryParseRow(text, archive.Day, offset, position, out var entry))
                 {
                     if (live.ContainsKey(offset)) entry = entry with { Signature = TaskLogFindings.RowSignature(text) };
@@ -184,6 +151,8 @@ internal static class TaskLogArchiveReplay
                 Save();
                 await Task.Yield();
             }
+            if (reader.ShortRead)
+                FailureLog.Write("task-log-replay.archive-short-read", correlation: archive.ReplayId, level: FailureLog.Level.Warning);
             return offset == archive.Length;
         }
         finally

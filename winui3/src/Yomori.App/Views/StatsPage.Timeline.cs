@@ -51,7 +51,7 @@ public sealed partial class StatsPage
         var wasFitted = _viewSpan >= previousEnd - previousStart;
         _timelineDay = _selectedDate;
         var tomorrow = _timelineDay.AddDays(1);
-        _dayRuns = _filteredRuns.Where(run => run.StartedAt < tomorrow && run.CompletedAt >= _timelineDay)
+        _dayRuns = _trend.Runs.Where(run => run.CompletedAt >= _timelineDay && run.StartedAt < tomorrow)
             .OrderBy(run => run.StartedAt).ThenBy(run => run.CompletedAt).ToArray();
         var source = SourcePicker.SelectedIndex > 0 ? SourcePicker.SelectedItem as string : null;
         var events = _modelFindingsEnabled == TaskLogModel.ErrorsEnabled ? _findings : Array.Empty<TimelineEvent>();

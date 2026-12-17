@@ -24,8 +24,7 @@ public sealed partial class StatsPage : Page
 {
     public MainViewModel VM => App.ViewModel;
 
-    private RuntimeStatsRun[] _filteredRuns = Array.Empty<RuntimeStatsRun>();
-    private ILookup<DateTime, RuntimeStatsRun> _runsByDay = Array.Empty<RuntimeStatsRun>().ToLookup(run => run.CompletedAt.Date);
+    private RuntimeStatsTrend _trend = new(Array.Empty<RuntimeStatsRun>());
     private DateTime _selectedDate = DateTime.Today;
     private const string AllSources = "全部";
     private const double PlotHeight = 104;
@@ -56,8 +55,14 @@ public sealed partial class StatsPage : Page
         if (_active) return;
         _active = true;
         VM.StatsUpdated += OnStatsUpdated;
+        VM.StatsRefreshFailed += OnStatsRefreshFailed;
         StartTimelineAnalysis();
-        OnStatsUpdated();
+        if (VM.HasStatsTimeline) OnStatsUpdated();
+        else
+        {
+            CountText.Text = AverageText.Text = TotalText.Text = "—";
+            ShowLoading();
+        }
         RevealStatsElement(StatsMetrics, 180, offset: 5, opacity: 0);
         RevealStatsElement(StatsTimelineCard, 180, offset: 5, opacity: 0, delay: 20);
         RevealStatsElement(StatsTrendCard, 180, offset: 5, opacity: 0, delay: 40);
@@ -69,6 +74,9 @@ public sealed partial class StatsPage : Page
         CloseErrorPreview();
         EndTimelinePan();
         VM.StatsUpdated -= OnStatsUpdated;
+        VM.StatsRefreshFailed -= OnStatsRefreshFailed;
+        VM.ReleaseUnusedTimeline();
+        LoadStatusText.Visibility = Visibility.Collapsed;
         _active = false;
         StopTimelineAnalysis();
         StopAllStatsMotion();
@@ -78,9 +86,27 @@ public sealed partial class StatsPage : Page
         RefreshStatusText.Visibility = Visibility.Collapsed;
     }
 
+    private void ShowLoading()
+    {
+        _refreshStatusTimer?.Stop();
+        RefreshStatusText.Visibility = Visibility.Collapsed;
+        LoadStatusText.Text = "正在读取记录…";
+        LoadStatusText.Visibility = Visibility.Visible;
+    }
+
+    private void OnStatsRefreshFailed()
+    {
+        if (!_active) return;
+        _manualRefresh = false;
+        RefreshStatusText.Visibility = Visibility.Collapsed;
+        LoadStatusText.Text = "读取失败，请刷新";
+        LoadStatusText.Visibility = Visibility.Visible;
+    }
+
     private void OnRefresh(object sender, RoutedEventArgs e)
     {
         _manualRefresh = true;
+        ShowLoading();
         _analysisRetryAt = default;
         SpinStatsRefreshIcon();
         VM.RefreshStats();
@@ -89,6 +115,7 @@ public sealed partial class StatsPage : Page
     private void OnStatsUpdated()
     {
         if (!_active) return;
+        LoadStatusText.Visibility = Visibility.Collapsed;
         if (_panPointer is not null)
         {
             _statsRefreshDeferred = true;
@@ -125,12 +152,12 @@ public sealed partial class StatsPage : Page
 
     private void OnSourceChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_active && !_updatingSources) RenderHistory(animateTimeline: true);
+        if (_active && VM.HasStatsTimeline && !_updatingSources) RenderHistory(animateTimeline: true);
     }
 
     private void OnThemeChanged(FrameworkElement sender, object args)
     {
-        if (_active) RenderHistory();
+        if (_active && VM.HasStatsTimeline) RenderHistory();
     }
 
     private void OnToday(object sender, RoutedEventArgs e)
@@ -311,13 +338,12 @@ public sealed partial class StatsPage : Page
 
     private void RenderHistory(bool animateTimeline = false)
     {
-        var source = SourcePicker.SelectedItem as string;
-        var runs = VM.StatsRuns.Where(run => source is null || SourcePicker.SelectedIndex == 0 || run.Source == source).ToArray();
-        _filteredRuns = runs;
-        _runsByDay = runs.ToLookup(run => run.CompletedAt.Date);
-        var total = runs.Sum(run => run.Seconds);
-        UpdateMetric(CountText, $"{runs.Length:N0} 次");
-        UpdateMetric(AverageText, runs.Length == 0 ? "—" : FormatHelper.FormatSeconds(total / runs.Length));
+        var source = SourcePicker.SelectedIndex == 0 ? null : SourcePicker.SelectedItem as string;
+        _trend = new RuntimeStatsTrend(VM.StatsRuns, source);
+        var count = _trend.Runs.Count;
+        var total = _trend.TotalSeconds;
+        UpdateMetric(CountText, $"{count:N0} 次");
+        UpdateMetric(AverageText, count == 0 ? "—" : FormatHelper.FormatSeconds(total / count));
         UpdateMetric(TotalText, FormatHelper.FormatSeconds(total));
 
         var today = VM.StatsThrough;
@@ -327,11 +353,11 @@ public sealed partial class StatsPage : Page
         UpdateSelectedDate(animateTimeline);
     }
 
-    private long SecondsOn(DateTime date) => _runsByDay[date].Sum(run => run.Seconds);
+    private long SecondsOn(DateTime date) => _trend.On(date).Seconds;
 
     private string DescribeDate(DateTime date)
     {
-        var count = _runsByDay[date].Count();
+        var count = _trend.On(date).Count;
         return count == 0 ? $"{date:MM/dd} · 暂无执行记录"
             : $"{date:MM/dd} · {count} 次 · 累计 {FormatHelper.FormatSeconds(SecondsOn(date))}";
     }
@@ -464,7 +490,7 @@ public sealed partial class StatsPage : Page
         {
             var selected = date == _selectedDate;
             button.Background = transparent;
-            ((Border)button.Content).Background = selected ? accent : _runsByDay.Contains(date) ? barBrush : empty;
+            ((Border)button.Content).Background = selected ? accent : _trend.On(date).Count != 0 ? barBrush : empty;
         }
         TrendSelectedText.Text = DescribeDate(_selectedDate);
         _trendSelection.Background = tint;
