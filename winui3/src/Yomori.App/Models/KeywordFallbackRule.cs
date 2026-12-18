@@ -97,6 +97,7 @@ public sealed class KeywordFallbackRequest
     public KeywordFallbackRule? Rule { get; set; }
     public string Id { get; set; } = "";
     public string AttemptPath { get; set; } = "";
+    public string CancelPath { get; set; } = "";
 }
 
 public sealed class KeywordFallbackResult

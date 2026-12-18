@@ -102,7 +102,7 @@ internal static class Program
         var watch = Stopwatch.StartNew();
         IntPtr hwnd = IntPtr.Zero;
         // Do not activate any window. Wait briefly for the exact new program to show its own main UI.
-        while (watch.ElapsedMilliseconds < 8000 && !owner.HasExited && !target.HasExited)
+        while (watch.ElapsedMilliseconds < 8000 && !owner.HasExited && !target.HasExited && !File.Exists(request.CancelPath))
         {
             target.Refresh();
             var candidate = target.MainWindowHandle;
@@ -111,7 +111,7 @@ internal static class Program
         }
         if (hwnd == IntPtr.Zero) { result.Code = "foreground-unavailable"; return; }
         // An early loading response is not evidence that the app is idle. Retry observation only.
-        while (watch.ElapsedMilliseconds < 8000)
+        while (watch.ElapsedMilliseconds < 8000 && !File.Exists(request.CancelPath))
         {
             var nodes = ReadTree(hwnd, request.TargetPid, out var windowClass, out var windowName, out var elements);
             if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
@@ -140,6 +140,7 @@ internal static class Program
             if (!elements[index].TryGetCurrentPattern(InvokePattern.Pattern, out var invoke) || !(invoke is InvokePattern button))
             { result.Code = "button-unavailable"; return; }
 
+            if (File.Exists(request.CancelPath)) { result.Code = "cancelled"; return; }
             // FileMode.CreateNew is an independent second gate. Flush the record before Invoke.
             using (var marker = new FileStream(request.AttemptPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
             {
@@ -148,14 +149,14 @@ internal static class Program
                 marker.Flush(true);
             }
             attempted = true;
-            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid))
+            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath))
             { result.Code = "invoked-unconfirmed"; return; }
             button.Invoke();
 
             watch.Restart();
             while (watch.ElapsedMilliseconds < 10000)
             {
-                if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid)) break;
+                if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath)) break;
                 nodes = ReadTree(hwnd, request.TargetPid, out windowClass, out _, out _);
                 if (windowClass != rule.WindowClass || !ValidWindow(hwnd, request.TargetPid)) break;
                 if (KeywordFallbackMatch.Started(rule, nodes)) { result.Code = "confirmed"; return; }

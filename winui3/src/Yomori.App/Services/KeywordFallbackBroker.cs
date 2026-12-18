@@ -189,12 +189,19 @@ internal static class KeywordFallbackBroker
         Directory.CreateDirectory(dir);
         var input = Path.Combine(dir, "request.json");
         var output = Path.Combine(dir, "reply.json");
+        request.CancelPath = Path.Combine(dir, "cancel");
         using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timer.CancelAfter(preview ? 6500 : 22500);
 
+        using var cancellationMarker = cancellation.Register(() =>
+        {
+            try { File.WriteAllText(request.CancelPath, string.Empty); }
+            catch (Exception error) { FailureLog.Write("keyword-fallback.write-cancel-marker", error, localOnly: true); }
+        });
         try
         {
             await File.WriteAllTextAsync(input, JsonSerializer.Serialize(request), timer.Token).ConfigureAwait(false);
+            timer.Token.ThrowIfCancellationRequested();
             using var child = StartVerifiedHelper(preview, input, output);
             try { await child.WaitForExitAsync(timer.Token).ConfigureAwait(false); }
             catch (OperationCanceledException error)
@@ -213,7 +220,9 @@ internal static class KeywordFallbackBroker
         }
         finally
         {
-            try { File.Delete(input); File.Delete(output); Directory.Delete(dir); }
+            // Unregister before removal; an in-flight revocation may still be publishing the marker.
+            cancellationMarker.Dispose();
+            try { File.Delete(input); File.Delete(output); File.Delete(request.CancelPath); Directory.Delete(dir); }
             catch (Exception error) { FailureLog.Write("keyword-fallback.probe-cleanup", error, localOnly: true); }
         }
     }
@@ -240,7 +249,7 @@ internal static class KeywordFallbackBroker
     internal static IMonitoredProcess StartScript(string exe, string workingDirectory) =>
         new ManagedProcessAdapter(StartStandard(exe, Array.Empty<string>(), workingDirectory));
 
-    private static Process StartStandard(string exe, string[] args, string workingDirectory)
+    internal static Process StartStandard(string exe, string[] args, string workingDirectory)
     {
         using var identity = WindowsIdentity.GetCurrent();
         // The packaged main app already has requireAdministrator. For this feature only, ask

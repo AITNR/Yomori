@@ -26,6 +26,18 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - name: Test the actual UIA worker against a controlled Windows window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build winui3/src/Yomori.KeywordUia/Yomori.KeywordUia.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword UIA worker build failed' }
+          dotnet build winui3/tests/KeywordFallbackFixture/KeywordFallbackFixture.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword fixture build failed' }
+          $helper = (Resolve-Path 'winui3/src/Yomori.KeywordUia/bin/Release/net472/Yomori.KeywordUia.exe').Path
+          $fixture = (Resolve-Path 'winui3/tests/KeywordFallbackFixture/bin/Release/net472/KeywordFallbackFixture.exe').Path
+          dotnet run --project winui3/tests/KeywordFallbackDesktopChecks/KeywordFallbackDesktopChecks.csproj -c Release "-p:KeywordFixtureHelper=$helper" -- $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword desktop smoke failed' }
       - name: Check catalog, adapters and coverage
         shell: pwsh
         run: |
@@ -75,6 +87,9 @@ jobs:
           foreach ($name in 'Yomori.exe','Yomori.dll','Yomori.pri','coreclr.dll','Microsoft.UI.Xaml.dll','ycn_rdp.dll','keyword-uia/Yomori.KeywordUia.exe') {
             if (!(Test-Path -LiteralPath (Join-Path $out $name) -PathType Leaf)) { throw "Missing preview file: $name" }
           }
+          $helperHash = (Get-FileHash -LiteralPath (Join-Path $out 'keyword-uia/Yomori.KeywordUia.exe') -Algorithm SHA256).Hash
+          $sourceHash = (Get-FileHash -LiteralPath 'winui3/src/Yomori.KeywordUia/bin/Release/net472/Yomori.KeywordUia.exe' -Algorithm SHA256).Hash
+          if ($helperHash -ne $sourceHash) { throw 'Packaged keyword helper did not match the built binary' }
           if (!(Get-ChildItem -LiteralPath $out -Filter ScriptSettingsPage.xbf -Recurse -File)) { throw 'Compiled settings page missing' }
           if (!(Test-Path -LiteralPath (Join-Path $out 'assets'))) { New-Item -ItemType Directory -Path (Join-Path $out 'assets') | Out-Null }
           "$env:GITHUB_SHA" | Set-Content -LiteralPath (Join-Path $out 'source-commit.txt') -Encoding ascii
