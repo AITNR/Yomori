@@ -99,6 +99,8 @@ internal static class KeywordFallbackBroker
             if (Disabled.ContainsKey(_rule.Key)) throw new OperationCanceledException();
         }
 
+        internal string LastDiagnostic { get; private set; } = "";
+
         internal string Trigger(int pid)
         {
             CheckStop();
@@ -109,6 +111,7 @@ internal static class KeywordFallbackBroker
                 TargetStarted = target.StartTime.ToUniversalTime().Ticks, Rule = _rule, AttemptPath = _pending,
             }, preview: false, _stop.Token).GetAwaiter().GetResult();
 
+            LastDiagnostic = response.Diagnostic;
             if (response.Code == "confirmed") File.Delete(_pending);
             return response.Code;
         }
@@ -213,7 +216,8 @@ internal static class KeywordFallbackBroker
                 return new() { Code = !preview && File.Exists(request.AttemptPath) ? "invoked-unconfirmed" : "timeout" };
             }
             if (child.ExitCode != 0 || !File.Exists(output) || new FileInfo(output).Length > 4 * 1024 * 1024)
-                return new() { Code = !preview && File.Exists(request.AttemptPath) ? "invoked-unconfirmed" : "probe-unavailable" };
+                return new() { Code = !preview && File.Exists(request.AttemptPath) ? "invoked-unconfirmed" : "probe-unavailable",
+                    Diagnostic = "worker-exit-" + child.ExitCode };
             var reply = JsonSerializer.Deserialize<KeywordFallbackResult>(
                 await File.ReadAllTextAsync(output, timer.Token).ConfigureAwait(false));
             return reply?.Id == key ? reply : new() { Code = "probe-unavailable" };
@@ -399,7 +403,7 @@ internal static class KeywordFallbackBroker
         "requires-standard-permissions" => "此脚本需要管理员权限；此版本只允许读取，不会自动点击。",
         "foreground-unavailable" or "not-main-window" or "inactive-window" or "blocking-popup" =>
             "目标主窗口不在前台、被弹窗挡住或已经关闭；未点击。",
-        "identity-unavailable" => "无法确认窗口属于当前用户和当前会话；未点击。",
+        "identity-unavailable" or "owner-unavailable" => "无法确认主控或窗口身份；未点击。",
         "wrong-window" => "前台窗口不是设置中的脚本；没有读取其他窗口。",
         "no-controls" => "该窗口没有可读的内部控件；未点击。",
         "ambiguous-state" => "状态标记不唯一或同时存在；未点击。",

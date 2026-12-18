@@ -9,6 +9,7 @@ using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Threading;
+using System.Text;
 using System.Windows.Automation;
 using Yomori.Models;
 
@@ -29,15 +30,17 @@ internal static class Program
         {
             using var input = File.OpenRead(args[1]);
             if (input.Length > 262144) return 1;
+            result.Diagnostic = "request";
             var request = (KeywordFallbackRequest)new DataContractJsonSerializer(typeof(KeywordFallbackRequest)).ReadObject(input);
             if (!Guid.TryParseExact(request.Id, "N", out _)) return 1;
             result.Id = request.Id;
             if (args[0] == "preview") Preview(request, result);
             else Execute(request, result, ref attempted);
         }
-        catch (Exception)
+        catch (Exception exception)
         {
-            // Intentionally serialize only the reason category, never UI values, paths or exceptions from the target.
+            // Fixed stage, exception type and HRESULT only; never messages, UI values or paths.
+            result.Diagnostic += ":" + exception.GetType().Name + ":" + exception.HResult.ToString("x");
             result.Code = attempted ? "invoked-unconfirmed" : "probe-unavailable";
         }
 
@@ -60,8 +63,7 @@ internal static class Program
         if (!SameUserAndSession(pid, out var integrity, out var admin))
         { result.Code = "identity-unavailable"; return; }
 
-        using var process = Process.GetProcessById(pid);
-        if (!string.Equals(process.MainModule.FileName, request.ImagePath, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(ImageOf(pid), request.ImagePath, StringComparison.OrdinalIgnoreCase))
         {
             result.Code = "wrong-window";
             return;
@@ -88,20 +90,33 @@ internal static class Program
         { result.Code = "invalid-rule"; return; }
 
         using var current = Process.GetCurrentProcess();
+        result.Diagnostic = "privilege";
         if (!SameUserAndSession(current.Id, out var selfIntegrity, out var selfAdmin) || selfIntegrity != 0x2000 || selfAdmin ||
             !SameUserAndSession(request.TargetPid, out var targetIntegrity, out var targetAdmin) || targetIntegrity != 0x2000 || targetAdmin)
         { result.Code = "requires-standard-permissions"; return; }
-        using var owner = Process.GetProcessById(request.OwnerPid);
+        result.Diagnostic = "owner";
+        var owner = OpenProcess(0x100000 /* SYNCHRONIZE */, false, request.OwnerPid);
+        if (owner == IntPtr.Zero) { result.Code = "owner-unavailable"; return; }
+        try { RunWithOwner(owner, request, result, rule, ref attempted); }
+        finally { CloseHandle(owner); }
+    }
+
+    private static void RunWithOwner(IntPtr owner, KeywordFallbackRequest request, KeywordFallbackResult result,
+        KeywordFallbackRule rule, ref bool attempted)
+    {
+        result.Diagnostic = "target-image";
+        bool OwnerAlive() => WaitForSingleObject(owner, 0) == 258;
         using var target = Process.GetProcessById(request.TargetPid);
-        if (owner.HasExited || target.HasExited || target.StartTime.ToUniversalTime().Ticks != request.TargetStarted ||
-            !string.Equals(target.MainModule.FileName, rule.ImagePath, StringComparison.OrdinalIgnoreCase) ||
+        if (!OwnerAlive() || target.HasExited || target.StartTime.ToUniversalTime().Ticks != request.TargetStarted ||
+            !string.Equals(ImageOf(target.Id), rule.ImagePath, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(rule.ImageSha256, ComputeHash(rule.ImagePath), StringComparison.OrdinalIgnoreCase))
         { result.Code = "identity-changed"; return; }
 
+        result.Diagnostic = "desktop";
         var watch = Stopwatch.StartNew();
         IntPtr hwnd = IntPtr.Zero;
         // Do not activate any window. Wait briefly for the exact new program to show its own main UI.
-        while (watch.ElapsedMilliseconds < 8000 && !owner.HasExited && !target.HasExited && !File.Exists(request.CancelPath))
+        while (watch.ElapsedMilliseconds < 8000 && OwnerAlive() && !target.HasExited && !File.Exists(request.CancelPath))
         {
             target.Refresh();
             var candidate = target.MainWindowHandle;
@@ -112,8 +127,9 @@ internal static class Program
         // An early loading response is not evidence that the app is idle. Retry observation only.
         while (watch.ElapsedMilliseconds < 8000 && !File.Exists(request.CancelPath))
         {
+            result.Diagnostic = "uia-tree";
             var nodes = ReadTree(hwnd, request.TargetPid, out var windowClass, out var windowName, out var elements);
-            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
+            if (!OwnerAlive() || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
                 !string.Equals(windowClass, rule.WindowClass, StringComparison.Ordinal))
             { result.Code = "foreground-unavailable"; return; }
 
@@ -131,7 +147,7 @@ internal static class Program
             // Fully re-enumerate immediately before attempting so stale elements, changed state,
             // duplicates and activation changes never nominate another control.
             nodes = ReadTree(hwnd, request.TargetPid, out windowClass, out windowName, out elements);
-            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
+            if (!OwnerAlive() || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
                 windowClass != rule.WindowClass || windowName != rule.WindowName)
             { result.Code = "foreground-unavailable"; return; }
             decision = KeywordFallbackMatch.Initial(rule, nodes, out var index);
@@ -141,6 +157,7 @@ internal static class Program
 
             if (File.Exists(request.CancelPath)) { result.Code = "cancelled"; return; }
             // FileMode.CreateNew is an independent second gate. Flush the record before Invoke.
+            result.Diagnostic = "attempt-record";
             using (var marker = new FileStream(request.AttemptPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
             {
                 var bytes = System.Text.Encoding.ASCII.GetBytes(request.Id);
@@ -148,14 +165,16 @@ internal static class Program
                 marker.Flush(true);
             }
             attempted = true;
-            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath))
+            if (!OwnerAlive() || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath))
             { result.Code = "invoked-unconfirmed"; return; }
+            result.Diagnostic = "invoke";
             button.Invoke();
+            result.Diagnostic = "verify-running";
 
             watch.Restart();
             while (watch.ElapsedMilliseconds < 10000)
             {
-                if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath)) break;
+                if (!OwnerAlive() || target.HasExited || !ValidWindow(hwnd, request.TargetPid) || File.Exists(request.CancelPath)) break;
                 nodes = ReadTree(hwnd, request.TargetPid, out windowClass, out _, out _);
                 if (windowClass != rule.WindowClass || !ValidWindow(hwnd, request.TargetPid)) break;
                 if (KeywordFallbackMatch.Started(rule, nodes)) { result.Code = "confirmed"; return; }
@@ -213,6 +232,19 @@ internal static class Program
         using var stream = File.OpenRead(path);
         using var sha = SHA256.Create();
         return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+    }
+
+    private static string ImageOf(int pid)
+    {
+        var process = OpenProcess(0x1000, false, pid);
+        if (process == IntPtr.Zero) return "";
+        try
+        {
+            var image = new StringBuilder(32768);
+            var length = image.Capacity;
+            return QueryFullProcessImageNameW(process, 0, image, ref length) ? image.ToString() : "";
+        }
+        finally { CloseHandle(process); }
     }
 
     private static IntPtr Foreground() => GetForegroundWindow();
@@ -293,6 +325,9 @@ internal static class Program
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder name, ref int length);
     [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int length, out int written);
     [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);

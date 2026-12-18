@@ -103,6 +103,7 @@ public sealed class KeywordFallbackRequest
 public sealed class KeywordFallbackResult
 {
     public string Code { get; set; } = "";
+    public string Diagnostic { get; set; } = "";
     public string Id { get; set; } = "";
     public string ImageSha256 { get; set; } = "";
     public string WindowClass { get; set; } = "";

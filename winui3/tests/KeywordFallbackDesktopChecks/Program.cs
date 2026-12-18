@@ -91,7 +91,7 @@ try
                 var expectedClicks = item.Mode is "idle" or "timeout" ? "1" : null;
                 var actualClicks = File.Exists(countFile) ? File.ReadAllText(countFile) : null;
                 Verify(result == item.Result && actualClicks == expectedClicks,
-                    $"{item.Mode}: result={result}, recorded clicks={actualClicks ?? "0"}");
+                    $"{item.Mode}: result={result}, recorded clicks={actualClicks ?? "0"}, diagnostic={session.LastDiagnostic}");
             }
             finally { Close(child); }
         }
