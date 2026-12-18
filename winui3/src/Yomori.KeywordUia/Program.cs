@@ -55,11 +55,10 @@ internal static class Program
     {
         var hwnd = Foreground();
         var pid = WindowPid(hwnd);
-        if (!ValidWindow(hwnd, pid) || !SameUserAndSession(pid, out var integrity, out var admin))
-        {
-            result.Code = "foreground-unavailable";
-            return;
-        }
+        var windowStatus = WindowStatus(hwnd, pid);
+        if (windowStatus != "OK") { result.Code = windowStatus; return; }
+        if (!SameUserAndSession(pid, out var integrity, out var admin))
+        { result.Code = "identity-unavailable"; return; }
 
         using var process = Process.GetProcessById(pid);
         if (!string.Equals(process.MainModule.FileName, request.ImagePath, StringComparison.OrdinalIgnoreCase))
@@ -223,10 +222,26 @@ internal static class Program
         return pid;
     }
 
-    private static bool ValidWindow(IntPtr hwnd, int pid) =>
-        Environment.UserInteractive && hwnd != IntPtr.Zero && pid > 0 && WindowPid(hwnd) == pid &&
-        GetAncestor(hwnd, 2) == hwnd && GetWindow(hwnd, 4) == IntPtr.Zero && Foreground() == hwnd &&
-        IsWindowVisible(hwnd) && IsWindowEnabled(hwnd) && !IsIconic(hwnd) && GetWindow(hwnd, 6) == hwnd;
+    private static bool ValidWindow(IntPtr hwnd, int pid) => WindowStatus(hwnd, pid) == "OK";
+
+    private static string WindowStatus(IntPtr hwnd, int pid)
+    {
+        if (!Environment.UserInteractive || hwnd == IntPtr.Zero || pid <= 0 || WindowPid(hwnd) != pid || Foreground() != hwnd)
+            return "foreground-unavailable";
+        if (GetAncestor(hwnd, 2) != hwnd || GetWindow(hwnd, 4) != IntPtr.Zero) return "not-main-window";
+        if (!IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsIconic(hwnd)) return "inactive-window";
+        // Accessibility frameworks can own enabled, hidden utility HWNDs that are not blockers.
+        // Refuse every visible owned top-level window, even when a hidden one appears first in Z order.
+        var blocked = false;
+        var scan = EnumWindows((other, _) =>
+        {
+            if (other == hwnd || !IsWindowVisible(other) || GetAncestor(other, 3 /* GA_ROOTOWNER */) != hwnd)
+                return true;
+            blocked = true;
+            return false;
+        }, IntPtr.Zero);
+        return blocked || !scan ? "blocking-popup" : "OK";
+    }
 
     private static bool SameUserAndSession(int pid, out int integrity, out bool administrator)
     {
@@ -239,7 +254,9 @@ internal static class Program
         if (handle == IntPtr.Zero) return false;
         try
         {
-            if (!OpenProcessToken(handle, 8, out var token)) return false;
+            // WindowsPrincipal may need to duplicate a primary token to check group membership;
+            // this access is only used for identity and the administrator deny gate, never to launch.
+            if (!OpenProcessToken(handle, 0x0A /* TOKEN_QUERY | TOKEN_DUPLICATE */, out var token)) return false;
             try
             {
                 using var caller = WindowsIdentity.GetCurrent();
@@ -265,6 +282,8 @@ internal static class Program
         finally { CloseHandle(handle); }
     }
 
+    private delegate bool EnumerateWindow(IntPtr window, IntPtr payload);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumerateWindow callback, IntPtr payload);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);

@@ -397,7 +397,9 @@ internal static class KeywordFallbackBroker
     internal static string Explain(string code) => code switch
     {
         "requires-standard-permissions" => "此脚本需要管理员权限；此版本只允许读取，不会自动点击。",
-        "foreground-unavailable" => "目标窗口不在前台、被弹窗挡住或已经关闭；未点击。",
+        "foreground-unavailable" or "not-main-window" or "inactive-window" or "blocking-popup" =>
+            "目标主窗口不在前台、被弹窗挡住或已经关闭；未点击。",
+        "identity-unavailable" => "无法确认窗口属于当前用户和当前会话；未点击。",
         "wrong-window" => "前台窗口不是设置中的脚本；没有读取其他窗口。",
         "no-controls" => "该窗口没有可读的内部控件；未点击。",
         "ambiguous-state" => "状态标记不唯一或同时存在；未点击。",
