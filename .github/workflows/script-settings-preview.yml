@@ -1,5 +1,6 @@
 name: Script settings preview build
 on:
+  workflow_call:
   push:
     branches: [feat/script-settings-20261217]
 
@@ -46,19 +47,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Verify pinned native input matches this commit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Stage the locked shared RDP runtime
         shell: pwsh
         run: |
-          git diff --quiet 5ca949ffe9cd500c57946075d4c695e581a7dd6e HEAD -- winui3/native-deps winui3/src/Yomori.RdpNative winui3/tools/build_native.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Native source differs from the verified build input' }
-      - name: Get existing x64 FreeRDP binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: native-dlls
-          path: winui3/src/Yomori.RdpNative/build/Release
-          github-token: ${{ github.token }}
-          repository: AITNR/Yomori
-          run-id: 49762473719
+          ./winui3/tools/stage_shared_rdp.ps1 -OutDir 'winui3/src/Yomori.RdpNative/build/Release'
       - name: Compile and verify isolated WinUI preview
         shell: pwsh
         env:
@@ -74,6 +69,7 @@ jobs:
           if (!(Get-ChildItem -LiteralPath $out -Filter ScriptSettingsPage.xbf -Recurse -File)) { throw 'Compiled settings page missing' }
           if (!(Test-Path -LiteralPath (Join-Path $out 'assets'))) { New-Item -ItemType Directory -Path (Join-Path $out 'assets') | Out-Null }
           "$env:GITHUB_SHA" | Set-Content -LiteralPath (Join-Path $out 'source-commit.txt') -Encoding ascii
+          ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $out -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
           Compress-Archive -Path (Join-Path $out '*') -DestinationPath 'Yomori-script-settings-preview-win-x64.zip'
           (Get-FileHash -LiteralPath 'Yomori-script-settings-preview-win-x64.zip' -Algorithm SHA256).Hash | Set-Content -LiteralPath 'SHA256SUMS.txt' -Encoding ascii
       - uses: actions/upload-artifact@v4

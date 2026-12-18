@@ -725,9 +725,12 @@ internal static class DiagnosticChecks
         var journal = Path.Combine(logs, "failures");
         if (enabled)
         {
-            var lines = Directory.EnumerateFiles(journal, "*.log").SelectMany(File.ReadLines).ToArray();
+            // FailureLog separates records with a blank line to recover from partial writes.
+            var lines = Directory.EnumerateFiles(journal, "*.log").SelectMany(File.ReadLines)
+                .Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
             Equal(2, lines.Length);
             Equal(1, lines.Count(line => line.Contains(" " + route + " ", StringComparison.Ordinal)));
+            Equal(1, lines.Count(line => line.Contains(" catch-route.forwarded.fixture.fallthrough.87654321 ", StringComparison.Ordinal)));
             foreach (var line in lines)
             {
                 Has(line, " - - info");
