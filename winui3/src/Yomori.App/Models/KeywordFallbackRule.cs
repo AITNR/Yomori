@@ -39,7 +39,7 @@ public sealed class KeywordFallbackRule
     // Do not match substrings: e.g. "未开始", "开始游戏", "停止执行" and "打开任务页" are not starts.
     public static int KeywordRank(string? name)
     {
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 100) return 0;
+        if (name is null || string.IsNullOrWhiteSpace(name) || name.Length > 100) return 0;
         var clean = new string(name.Normalize(NormalizationForm.FormKC)
             .Where(c => !char.IsWhiteSpace(c) && !char.IsPunctuation(c)).ToArray()).ToLowerInvariant();
         return clean switch

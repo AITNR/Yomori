@@ -55,7 +55,7 @@ internal static class Program
     {
         var hwnd = Foreground();
         var pid = WindowPid(hwnd);
-        if (!ValidWindow(hwnd, pid) || !SameUserAndSession(pid, out var integrity))
+        if (!ValidWindow(hwnd, pid) || !SameUserAndSession(pid, out var integrity, out var admin))
         {
             result.Code = "foreground-unavailable";
             return;
@@ -72,7 +72,7 @@ internal static class Program
         result.ImageSha256 = ComputeHash(request.ImagePath);
         result.WindowClass = windowClass;
         result.WindowName = windowName;
-        result.LimitedTarget = integrity == 0x2000;
+        result.LimitedTarget = integrity == 0x2000 && !admin;
         result.Buttons = Enumerable.Range(0, nodes.Length).Where(i => KeywordFallbackRule.MatchesButton(nodes[i])
             && KeywordFallbackMatch.Unique(nodes[i], nodes) == i).Select(i => nodes[i])
             .OrderByDescending(n => KeywordFallbackRule.KeywordRank(n.Name)).Take(40).ToArray();
@@ -89,8 +89,8 @@ internal static class Program
         { result.Code = "invalid-rule"; return; }
 
         using var current = Process.GetCurrentProcess();
-        if (!SameUserAndSession(current.Id, out var selfIntegrity) || selfIntegrity != 0x2000 ||
-            !SameUserAndSession(request.TargetPid, out var targetIntegrity) || targetIntegrity != 0x2000)
+        if (!SameUserAndSession(current.Id, out var selfIntegrity, out var selfAdmin) || selfIntegrity != 0x2000 || selfAdmin ||
+            !SameUserAndSession(request.TargetPid, out var targetIntegrity, out var targetAdmin) || targetIntegrity != 0x2000 || targetAdmin)
         { result.Code = "requires-standard-permissions"; return; }
         using var owner = Process.GetProcessById(request.OwnerPid);
         using var target = Process.GetProcessById(request.TargetPid);
@@ -228,9 +228,10 @@ internal static class Program
         GetAncestor(hwnd, 2) == hwnd && GetWindow(hwnd, 4) == IntPtr.Zero && Foreground() == hwnd &&
         IsWindowVisible(hwnd) && IsWindowEnabled(hwnd) && !IsIconic(hwnd) && GetWindow(hwnd, 6) == hwnd;
 
-    private static bool SameUserAndSession(int pid, out int integrity)
+    private static bool SameUserAndSession(int pid, out int integrity, out bool administrator)
     {
         integrity = -1;
+        administrator = true;
         using var process = Process.GetProcessById(pid);
         using var current = Process.GetCurrentProcess();
         if (current.SessionId == 0 || current.SessionId != process.SessionId) return false;
@@ -253,6 +254,7 @@ internal static class Program
                     var sid = Marshal.ReadIntPtr(data);
                     var count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
                     if (count < 1) return false;
+                    administrator = new WindowsPrincipal(target).IsInRole(WindowsBuiltInRole.Administrator);
                     integrity = Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1));
                     return true;
                 }
