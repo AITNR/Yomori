@@ -1,0 +1,16 @@
+name: Verify shared FreeRDP (artifact only)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['test/shared-rdp-rollout/**']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/build.yml
+    with:
+      self_contained: true
+      retention_days: 7

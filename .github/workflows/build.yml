@@ -1,12 +1,8 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 # 可复用构建流程（被 ci.yml / release.yml 调用，自身不直接触发）
 #
-# 为什么要分「原生层」和「打包」两个 job：
-#   1) 应用依赖 Yomori.RdpNative 编出来的 ycn_rdp.dll（FreeRDP 桥接层），
-#      而那是**构建产物、没有入库**（.gitignore 掉了），GitHub 上必须自己编；
-#   2) 它走 vcpkg 源码编译 FreeRDP，首次约 20-40 分钟 —— 所以做了两级缓存：
-#        · 原生源码（CMakeLists / C/C++ 源码 / shader）没变 → 直接复用 DLL，跳过 vcpkg；
-#        · 源码变了 → vcpkg 依赖仍在缓存里，只需要重新编译链接（分钟级）。
+# 原生层从锁定的公开版本准备 FreeRDP DLL，校验后给独立的 WinUI 打包 job。
+# 拉取、校验或装载失败直接阻断，不回退旧缓存或源码编译。
 #
 # 打包为什么不直接用 `dotnet publish` 的输出：
 #   WinUI 3 的 Yomori.pri 与各页面的 *.xbf（Views/、Themes/、embed/）只在 **build**
@@ -55,10 +51,6 @@ permissions:
   contents: read
 
 env:
-  # 本机开发环境用的 vcpkg 就钉在这个提交上，它的 freerdp port 正是 3.32.0
-  # （Yomori.RdpNative 是对着这个版本开发与真机验证的）。
-  # 换提交 = 换 FreeRDP 版本，必须重新真机验收内嵌画面。
-  VCPKG_COMMIT: 10541e317a660f4165ba4ac2851ab54a8d4577b1
   PYTHONIOENCODING: utf-8
   PYTHONUTF8: '1'
   NUGET_PACKAGES: ${{ github.workspace }}\.nuget
@@ -66,9 +58,9 @@ env:
 jobs:
   # ────────────────────────────────────────────────────────────── 原生层
   native:
-    name: 原生层（FreeRDP 桥接 DLL）
+    name: 准备锁定的共享 FreeRDP
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -76,71 +68,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 还原原生层产物缓存
-        id: native-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: native-out
-          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cpp', 'winui3/src/Yomori.RdpNative/*.hlsl', 'winui3/src/Yomori.RdpNative/*.h.in', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
-
-      - name: 还原固定依赖缓存
-        id: vcpkg-cache
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .native-work/vcpkg-installed
-            .native-work/vcpkg-downloads
-          key: ycn-deps-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**') }}
-
-      - name: 构建 FreeRDP FFmpeg 硬解依赖与桥接
-        if: steps.native-cache.outputs.cache-hit != 'true'
+      - name: 下载并验证共享 FreeRDP 桥接
         shell: pwsh
         run: |
-          ./winui3/tools/build_native.ps1 `
-            -VcpkgRoot "$env:GITHUB_WORKSPACE/.vcpkg" `
-            -WorkRoot "$env:GITHUB_WORKSPACE/.native-work" `
-            -InstallRoot "$env:GITHUB_WORKSPACE/.native-work/vcpkg-installed" `
-            -OutDir "$env:GITHUB_WORKSPACE/native-out"
-
-      - name: 校验原生层（含缓存命中产物）
-        shell: pwsh
-        run: |
-          python winui3/tools/verify_native_runtime.py --dir native-out `
-            --require-ffmpeg --expect-hwaccel --expect-ycn-h264-api `
-            --forbid-system-gpu --allow-vc-runtime-external --clean-load `
-            --capabilities native-out/ycn_rdp.capabilities.json `
-            --lock winui3/native-deps/native-deps.lock.json `
-            --patches-dir winui3/native-deps/patches
-          if ($LASTEXITCODE -ne 0) { throw '原生运行库验证失败' }
-          python winui3/tests/native_decode_checks.py --dll native-out/ycn_rdp.dll --policy 2
-          if ($LASTEXITCODE -ne 0) { throw '原生解码 ABI 验证失败' }
-          python winui3/tests/h264_decode_probe.py --dll native-out/freerdp3.dll
-          if ($LASTEXITCODE -ne 0) { throw '软件解码输出验证失败' }
-
-      - name: 验证真实 GFX 能力包
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          ./winui3/tests/gfx_caps_probe.ps1 -SdkRoot "$env:GITHUB_WORKSPACE/.native-work/vcpkg-installed/x64-windows"
-
-      - name: 保存固定依赖缓存
-        if: ${{ !cancelled() && steps.native-cache.outputs.cache-hit != 'true' && steps.vcpkg-cache.outputs.cache-hit != 'true' && hashFiles('.native-work/vcpkg-installed/vcpkg/status') != '' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .native-work/vcpkg-installed
-            .native-work/vcpkg-downloads
-          key: ycn-deps-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**') }}
-
-      - name: 保存原生层产物缓存
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: native-out
-          key: ycn-native-v2-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('winui3/native-deps/**', 'winui3/src/Yomori.RdpNative/CMakeLists.txt', 'winui3/src/Yomori.RdpNative/*.c', 'winui3/src/Yomori.RdpNative/*.h', 'winui3/src/Yomori.RdpNative/*.cpp', 'winui3/src/Yomori.RdpNative/*.hlsl', 'winui3/src/Yomori.RdpNative/*.h.in', 'winui3/src/Yomori.RdpNative/*.cmake', 'winui3/tests/fixtures/*', 'winui3/tests/*decode*.py', 'winui3/tests/gfx_caps_probe.*', 'winui3/tools/build_native.ps1', 'winui3/tools/verify_native_runtime.py', 'winui3/tools/package_release.py') }}
+          ./winui3/tools/stage_shared_rdp.ps1 -OutDir native-out
 
       - name: 上传原生层产物
         uses: actions/upload-artifact@v4
@@ -150,6 +81,7 @@ jobs:
             native-out/*.dll
             native-out/ycn_rdp.pdb
             native-out/ycn_rdp.capabilities.json
+            native-out/shared-rdp-files.json
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
 
@@ -232,6 +164,12 @@ jobs:
         with:
           name: native-dlls
           path: winui3/src/Yomori.RdpNative/build/Release
+
+      - name: 校验打包作业使用的共享 DLL
+        shell: pwsh
+        run: |
+          $native = 'winui3/src/Yomori.RdpNative/build/Release'
+          ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $native -Manifest "$native/shared-rdp-files.json"
 
       # UU 修复载荷：一个零依赖的 C 文件，每次现编。
       # 不进缓存，避免改了源码但缓存里还是旧 DLL（这个 DLL 会注入到别人进程里，
@@ -556,10 +494,7 @@ jobs:
             '--agent-rust-dir', 'winui3/agent-rs/target/release',
             '--out', 'dist',
             '--name', $name,
-            # 第三方组件（FreeRDP / WinPR / OpenSSL 等）的许可证原文从 CI 自己的
-            # vcpkg 安装目录抓，生成 THIRD-PARTY-NOTICES.txt 打进包 —— Apache-2.0 §4
-            # 要求分发时随附许可证副本。不传这个参数它会去啃本机路径然后失败。
-            '--vcpkg-inst', '.vcpkg/installed/x64-windows',
+            # 用仓库锁定依赖的许可证原文生成随包 THIRD-PARTY-NOTICES.txt。
             '--version', '${{ steps.ver.outputs.version }}'
           )
           if ('${{ inputs.self_contained }}' -eq 'true') { $argv += @('--publish-dir', 'ci-publish') }
@@ -756,6 +691,7 @@ jobs:
             }
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
+            ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
           }
 
           if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
@@ -793,6 +729,11 @@ jobs:
             }
           }
           if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
+
+      - name: 验证便携包内的 13 个共享 FreeRDP DLL
+        shell: pwsh
+        run: |
+          ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4
