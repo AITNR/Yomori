@@ -267,6 +267,15 @@ jobs:
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
+      - name: 编译本地控件助手并运行关键词兜底专项验证
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build winui3/src/Yomori.KeywordUia/Yomori.KeywordUia.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword UIA worker build failed' }
+          dotnet run --project winui3/tests/KeywordFallbackChecks/KeywordFallbackChecks.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword fallback checks failed' }
+
       - name: 编译（Release / x64）
         shell: pwsh
         run: |

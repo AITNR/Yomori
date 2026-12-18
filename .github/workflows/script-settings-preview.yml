@@ -54,6 +54,15 @@ jobs:
         shell: pwsh
         run: |
           ./winui3/tools/stage_shared_rdp.ps1 -OutDir 'winui3/src/Yomori.RdpNative/build/Release'
+      - name: 编译本地控件助手并运行关键词兜底专项验证
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build winui3/src/Yomori.KeywordUia/Yomori.KeywordUia.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword UIA worker build failed' }
+          dotnet run --project winui3/tests/KeywordFallbackChecks/KeywordFallbackChecks.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword fallback checks failed' }
+
       - name: Compile and verify isolated WinUI preview
         shell: pwsh
         env:
@@ -63,7 +72,7 @@ jobs:
           $out = Join-Path $env:GITHUB_WORKSPACE 'settings-preview'
           dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 "-p:Version=2.6.6-dev.$env:GITHUB_RUN_NUMBER" -o $out
           if ($LASTEXITCODE -ne 0) { throw 'WinUI x64 build failed' }
-          foreach ($name in 'Yomori.exe','Yomori.dll','Yomori.pri','coreclr.dll','Microsoft.UI.Xaml.dll','ycn_rdp.dll') {
+          foreach ($name in 'Yomori.exe','Yomori.dll','Yomori.pri','coreclr.dll','Microsoft.UI.Xaml.dll','ycn_rdp.dll','keyword-uia/Yomori.KeywordUia.exe') {
             if (!(Test-Path -LiteralPath (Join-Path $out $name) -PathType Leaf)) { throw "Missing preview file: $name" }
           }
           if (!(Get-ChildItem -LiteralPath $out -Filter ScriptSettingsPage.xbf -Recurse -File)) { throw 'Compiled settings page missing' }

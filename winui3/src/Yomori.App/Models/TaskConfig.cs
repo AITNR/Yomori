@@ -97,6 +97,8 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _timeoutAction = TimeoutActions.KillAndContinue;
     private bool _useArgs;
     private string _args = string.Empty;
+    private bool _keywordFallbackEnabled;
+    private KeywordFallbackRule? _keywordFallback;
     private string _waitMode = WaitModes.DirectProcess;
     private string _waitProcessName = string.Empty;
     private string? _windowProcessKeyword;
@@ -414,6 +416,14 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         get => _args;
         set => SetProperty(ref _args, value);
     }
+
+    [JsonPropertyName("keyword_fallback_enabled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool KeywordFallbackEnabled { get => _keywordFallbackEnabled; set => SetProperty(ref _keywordFallbackEnabled, value); }
+
+    [JsonPropertyName("keyword_fallback")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public KeywordFallbackRule? KeywordFallback { get => _keywordFallback; set => SetProperty(ref _keywordFallback, value); }
 
     [JsonPropertyName("wait_mode")]
     public string WaitMode
@@ -848,6 +858,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         copy._processKeywords = new List<string>(_processKeywords);
         copy._windowKeywords = new List<string>(_windowKeywords);
         copy._externalLogKeywords = new List<string>(_externalLogKeywords);
+        copy._keywordFallback = _keywordFallback?.Clone();
         return copy;
     }
 
@@ -877,6 +888,12 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 step.Sanitize();
                 while (!ids.Add(step.Id)) step.Id = Guid.NewGuid().ToString("N");
             }
+        }
+
+        if (!IsScriptTask || KeywordFallback?.IsComplete() != true)
+        {
+            KeywordFallbackEnabled = false;
+            KeywordFallback = null;
         }
 
         WaitSeconds = Math.Clamp(WaitSeconds, 0, 3600);

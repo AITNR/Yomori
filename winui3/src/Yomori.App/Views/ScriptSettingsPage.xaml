@@ -11,7 +11,7 @@
         </Grid.RowDefinitions>
         <StackPanel Spacing="4">
             <TextBlock Text="脚本设置" Style="{StaticResource YomoriPageTitleStyle}" />
-            <TextBlock Text="只显示已添加到任务编排的脚本。这里修改的是脚本自己的设置，不是 Yomori 的启动参数。"
+            <TextBlock Text="只显示任务编排里的脚本。可修改脚本自己的配置，或为单个本地脚本校准启动任务兜底。"
                        Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
         </StackPanel>
 
@@ -61,6 +61,36 @@
                                   HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto"
                                   HorizontalContentAlignment="Stretch" Padding="2,0,8,4">
                         <StackPanel Spacing="10">
+                            <Expander x:Name="KeywordSection" Header="启动任务兜底（每个脚本单独设置）"
+                                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                      AutomationProperties.AutomationId="ScriptSettings.KeywordSection">
+                                <StackPanel Spacing="7">
+                                    <ComboBox x:Name="KeywordTaskPicker" Header="脚本任务"
+                                              HorizontalAlignment="Stretch" SelectionChanged="KeywordTaskChanged"
+                                              AutomationProperties.AutomationId="ScriptSettings.KeywordTask" />
+                                    <ToggleSwitch x:Name="KeywordToggle" Header="关键词点击兜底" Toggled="KeywordToggled"
+                                                  AutomationProperties.AutomationId="ScriptSettings.KeywordEnabled" />
+                                    <TextBlock x:Name="KeywordSummary" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    <Button x:Name="KeywordCaptureIdle" Content="只读预览空闲页" Click="KeywordCaptureIdleClicked"
+                                            AutomationProperties.AutomationId="ScriptSettings.KeywordPreviewIdle" />
+                                    <ComboBox x:Name="KeywordButtonPicker" Header="已人工验证的启动按钮" HorizontalAlignment="Stretch"
+                                              AutomationProperties.AutomationId="ScriptSettings.KeywordButton" />
+                                    <ComboBox x:Name="KeywordIdlePicker" Header="空闲状态的文字标记" HorizontalAlignment="Stretch"
+                                              AutomationProperties.AutomationId="ScriptSettings.KeywordIdle" />
+                                    <Button x:Name="KeywordCaptureRunning" Content="只读预览运行页" Click="KeywordCaptureRunningClicked"
+                                            AutomationProperties.AutomationId="ScriptSettings.KeywordPreviewRunning" />
+                                    <ComboBox x:Name="KeywordRunningPicker" Header="仅运行时出现的文字标记" HorizontalAlignment="Stretch"
+                                              AutomationProperties.AutomationId="ScriptSettings.KeywordRunning" />
+                                    <Button x:Name="KeywordSaveBinding" Content="保存校准" Click="KeywordSaveBindingClicked"
+                                            AutomationProperties.AutomationId="ScriptSettings.KeywordSave" />
+                                    <Button x:Name="KeywordReset" Content="清除未确认记录" Click="KeywordResetClicked"
+                                            AutomationProperties.AutomationId="ScriptSettings.KeywordReset" />
+                                    <TextBlock x:Name="KeywordStatus" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite"
+                                               AutomationProperties.AutomationId="ScriptSettings.KeywordStatus" />
+                                </StackPanel>
+                            </Expander>
                             <TextBlock x:Name="SelectedProjectTitle" Text="请选择脚本" FontSize="20"
                                        FontWeight="SemiBold" TextWrapping="Wrap" />
                             <TextBlock x:Name="ContextText" Foreground="{ThemeResource YomoriTextSecondaryBrush}"

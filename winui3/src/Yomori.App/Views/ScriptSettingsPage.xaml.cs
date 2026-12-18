@@ -42,6 +42,7 @@ public sealed partial class ScriptSettingsPage : Page
         if (!ReferenceEquals(latest, _library) && _draft.Count == 0)
             _library = latest;
         RefreshProjects();
+        RefreshKeywordTasks(_project);
         if (ProjectInTaskScope) RenderForm();
         SyncButtons();
         if (ProjectInTaskScope && _candidate is { } file && _document is null && !_busy)
@@ -203,6 +204,7 @@ public sealed partial class ScriptSettingsPage : Page
         }
 
         _project = project;
+        RefreshKeywordTasks(project);
         _projectRemoved = false;
         _installation = null;
         _candidate = null;
@@ -699,6 +701,7 @@ public sealed partial class ScriptSettingsPage : Page
         var writable = canUseProject && _document is not null && App.ViewModel.CanEditScripts && !ScriptTransferGate.Busy;
         SaveButton.IsEnabled = writable && _draft.Keys.Any(k => _fieldMap.TryGetValue(k, out var field) && Applicable(field));
         BackupButton.IsEnabled = writable && _document!.HasBackup;
+        SyncKeywordControls();
         BusyRing.IsActive = _busy;
         SaveButton.Content = _draft.Count == 0 ? "保存修改" : $"保存修改 ({_draft.Count})";
     }

@@ -1,0 +1,279 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Threading;
+using System.Windows.Automation;
+using Yomori.Models;
+
+namespace Yomori.KeywordUia;
+
+internal static class Program
+{
+    private const int MaxNodes = 500;
+    private const int MaximumDepth = 24;
+
+    [MTAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length != 3 || args[0] is not ("preview" or "execute")) return 1;
+        var result = new KeywordFallbackResult();
+        var attempted = false;
+        try
+        {
+            using var input = File.OpenRead(args[1]);
+            if (input.Length > 262144) return 1;
+            var request = (KeywordFallbackRequest)new DataContractJsonSerializer(typeof(KeywordFallbackRequest)).ReadObject(input);
+            if (!Guid.TryParseExact(request.Id, "N", out _)) return 1;
+            result.Id = request.Id;
+            if (args[0] == "preview") Preview(request, result);
+            else Execute(request, result, ref attempted);
+        }
+        catch (Exception)
+        {
+            // Intentionally serialize only the reason category, never UI values, paths or exceptions from the target.
+            result.Code = attempted ? "invoked-unconfirmed" : "probe-unavailable";
+        }
+
+        try
+        {
+            using var output = new FileStream(args[2], FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            new DataContractJsonSerializer(typeof(KeywordFallbackResult)).WriteObject(output, result);
+            return 0;
+        }
+        catch (IOException) { return 2; }
+        catch (UnauthorizedAccessException) { return 2; }
+    }
+
+    private static void Preview(KeywordFallbackRequest request, KeywordFallbackResult result)
+    {
+        var hwnd = Foreground();
+        var pid = WindowPid(hwnd);
+        if (!ValidWindow(hwnd, pid) || !SameUserAndSession(pid, out var integrity))
+        {
+            result.Code = "foreground-unavailable";
+            return;
+        }
+
+        using var process = Process.GetProcessById(pid);
+        if (!string.Equals(process.MainModule.FileName, request.ImagePath, StringComparison.OrdinalIgnoreCase))
+        {
+            result.Code = "wrong-window";
+            return;
+        }
+        var nodes = ReadTree(hwnd, pid, out var windowClass, out var windowName, out _);
+        if (!ValidWindow(hwnd, pid)) { result.Code = "foreground-unavailable"; return; }
+        result.ImageSha256 = ComputeHash(request.ImagePath);
+        result.WindowClass = windowClass;
+        result.WindowName = windowName;
+        result.LimitedTarget = integrity == 0x2000;
+        result.Buttons = Enumerable.Range(0, nodes.Length).Where(i => KeywordFallbackRule.MatchesButton(nodes[i])
+            && KeywordFallbackMatch.Unique(nodes[i], nodes) == i).Select(i => nodes[i])
+            .OrderByDescending(n => KeywordFallbackRule.KeywordRank(n.Name)).Take(40).ToArray();
+        result.Markers = Enumerable.Range(0, nodes.Length).Where(i => KeywordFallbackRule.IsMarker(nodes[i])
+            && KeywordFallbackMatch.Unique(nodes[i], nodes) == i).Select(i => nodes[i]).Take(120).ToArray();
+        result.Code = nodes.Length == 0 ? "no-controls" : "preview";
+    }
+
+    private static void Execute(KeywordFallbackRequest request, KeywordFallbackResult result, ref bool attempted)
+    {
+        var rule = request.Rule;
+        if (rule == null || !rule.IsComplete() || request.TargetPid <= 0 || request.OwnerPid <= 0 ||
+            !string.Equals(rule.ImagePath, request.ImagePath, StringComparison.OrdinalIgnoreCase))
+        { result.Code = "invalid-rule"; return; }
+
+        using var current = Process.GetCurrentProcess();
+        if (!SameUserAndSession(current.Id, out var selfIntegrity) || selfIntegrity != 0x2000 ||
+            !SameUserAndSession(request.TargetPid, out var targetIntegrity) || targetIntegrity != 0x2000)
+        { result.Code = "requires-standard-permissions"; return; }
+        using var owner = Process.GetProcessById(request.OwnerPid);
+        using var target = Process.GetProcessById(request.TargetPid);
+        if (owner.HasExited || target.HasExited || target.StartTime.ToUniversalTime().Ticks != request.TargetStarted ||
+            !string.Equals(target.MainModule.FileName, rule.ImagePath, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(rule.ImageSha256, ComputeHash(rule.ImagePath), StringComparison.OrdinalIgnoreCase))
+        { result.Code = "identity-changed"; return; }
+
+        var watch = Stopwatch.StartNew();
+        IntPtr hwnd = IntPtr.Zero;
+        // Do not activate any window. Wait briefly for the exact new program to show its own main UI.
+        while (watch.ElapsedMilliseconds < 8000 && !owner.HasExited && !target.HasExited)
+        {
+            target.Refresh();
+            var candidate = target.MainWindowHandle;
+            if (ValidWindow(candidate, request.TargetPid)) { hwnd = candidate; break; }
+            Thread.Sleep(100);
+        }
+        if (hwnd == IntPtr.Zero) { result.Code = "foreground-unavailable"; return; }
+        // An early loading response is not evidence that the app is idle. Retry observation only.
+        while (watch.ElapsedMilliseconds < 8000)
+        {
+            var nodes = ReadTree(hwnd, request.TargetPid, out var windowClass, out var windowName, out var elements);
+            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
+                !string.Equals(windowClass, rule.WindowClass, StringComparison.Ordinal))
+            { result.Code = "foreground-unavailable"; return; }
+
+            var decision = windowName == rule.WindowName
+                ? KeywordFallbackMatch.Initial(rule, nodes, out _)
+                : "wrong-window";
+            if (decision == "already-running") { result.Code = decision; return; }
+            if (decision is "wrong-window" or "not-idle" or "button-unavailable")
+            {
+                Thread.Sleep(120);
+                continue;
+            }
+            if (decision != "ready") { result.Code = decision; return; }
+
+            // Fully re-enumerate immediately before attempting so stale elements, changed state,
+            // duplicates and activation changes never nominate another control.
+            nodes = ReadTree(hwnd, request.TargetPid, out windowClass, out windowName, out elements);
+            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid) ||
+                windowClass != rule.WindowClass || windowName != rule.WindowName)
+            { result.Code = "foreground-unavailable"; return; }
+            decision = KeywordFallbackMatch.Initial(rule, nodes, out var index);
+            if (decision != "ready") { result.Code = decision; return; }
+            if (!elements[index].TryGetCurrentPattern(InvokePattern.Pattern, out var invoke) || !(invoke is InvokePattern button))
+            { result.Code = "button-unavailable"; return; }
+
+            // FileMode.CreateNew is an independent second gate. Flush the record before Invoke.
+            using (var marker = new FileStream(request.AttemptPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+            {
+                var bytes = System.Text.Encoding.ASCII.GetBytes(request.Id);
+                marker.Write(bytes, 0, bytes.Length);
+                marker.Flush(true);
+            }
+            attempted = true;
+            if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid))
+            { result.Code = "invoked-unconfirmed"; return; }
+            button.Invoke();
+
+            watch.Restart();
+            while (watch.ElapsedMilliseconds < 10000)
+            {
+                if (owner.HasExited || target.HasExited || !ValidWindow(hwnd, request.TargetPid)) break;
+                nodes = ReadTree(hwnd, request.TargetPid, out windowClass, out _, out _);
+                if (windowClass != rule.WindowClass || !ValidWindow(hwnd, request.TargetPid)) break;
+                if (KeywordFallbackMatch.Started(rule, nodes)) { result.Code = "confirmed"; return; }
+                Thread.Sleep(180);
+            }
+            result.Code = "invoked-unconfirmed";
+            return;
+        }
+        result.Code = "idle-not-confirmed";
+    }
+
+    private static KeywordFallbackNode[] ReadTree(IntPtr hwnd, int pid, out string windowClass, out string windowName,
+        out AutomationElement[] elements)
+    {
+        var root = AutomationElement.FromHandle(hwnd);
+        var info = root.Current;
+        if (info.ProcessId != pid) throw new InvalidOperationException();
+        windowClass = info.ClassName;
+        windowName = info.Name;
+        var walker = TreeWalker.ControlViewWalker;
+        var nodes = new List<KeywordFallbackNode>();
+        var refs = new List<AutomationElement>();
+        for (var child = walker.GetFirstChild(root); child != null; child = walker.GetNextSibling(child))
+            Visit(child, Array.Empty<KeywordFallbackPart>());
+        elements = refs.ToArray();
+        return nodes.ToArray();
+
+        void Visit(AutomationElement node, KeywordFallbackPart[] parent)
+        {
+            if (nodes.Count >= MaxNodes || parent.Length >= MaximumDepth) throw new InvalidOperationException();
+            var item = node.Current;
+            if (item.ProcessId != pid) return;
+            var type = item.ControlType.ProgrammaticName.Replace("ControlType.", "");
+            // Do not read any values, document content or editable text; exclude shell title-bar controls.
+            if (type == "TitleBar" || type == "MenuBar" || type == "Edit" || type == "Document" || type == "List" ||
+                type == "DataGrid" || item.IsPassword) return;
+            var name = item.Name;
+            if (type != "Button" && new[] { "日志", "console", "log viewer", "账号", "password" }
+                .Any(needle => name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)) return;
+            var path = parent.Concat(new[] { new KeywordFallbackPart
+                { Type = type, Id = item.AutomationId, Name = name, Class = item.ClassName } }).ToArray();
+            nodes.Add(new KeywordFallbackNode
+            {
+                Name = item.Name, Type = type, Path = path, Enabled = item.IsEnabled, Visible = !item.IsOffscreen,
+                Invokable = type == "Button" && node.TryGetCurrentPattern(InvokePattern.Pattern, out _),
+            });
+            refs.Add(node);
+            for (var next = walker.GetFirstChild(node); next != null; next = walker.GetNextSibling(next))
+                Visit(next, path);
+        }
+    }
+
+    private static string ComputeHash(string path)
+    {
+        using var stream = File.OpenRead(path);
+        using var sha = SHA256.Create();
+        return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+    }
+
+    private static IntPtr Foreground() => GetForegroundWindow();
+    private static int WindowPid(IntPtr hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out var pid);
+        return pid;
+    }
+
+    private static bool ValidWindow(IntPtr hwnd, int pid) =>
+        Environment.UserInteractive && hwnd != IntPtr.Zero && pid > 0 && WindowPid(hwnd) == pid &&
+        GetAncestor(hwnd, 2) == hwnd && GetWindow(hwnd, 4) == IntPtr.Zero && Foreground() == hwnd &&
+        IsWindowVisible(hwnd) && IsWindowEnabled(hwnd) && !IsIconic(hwnd) && GetWindow(hwnd, 6) == hwnd;
+
+    private static bool SameUserAndSession(int pid, out int integrity)
+    {
+        integrity = -1;
+        using var process = Process.GetProcessById(pid);
+        using var current = Process.GetCurrentProcess();
+        if (current.SessionId == 0 || current.SessionId != process.SessionId) return false;
+        var handle = OpenProcess(0x1000, false, pid);
+        if (handle == IntPtr.Zero) return false;
+        try
+        {
+            if (!OpenProcessToken(handle, 8, out var token)) return false;
+            try
+            {
+                using var caller = WindowsIdentity.GetCurrent();
+                using var target = new WindowsIdentity(token);
+                if (caller.User == null || !caller.User.Equals(target.User)) return false;
+                GetTokenInformation(token, 25, IntPtr.Zero, 0, out var size);
+                if (size <= 0 || size > 1024) return false;
+                var data = Marshal.AllocHGlobal(size);
+                try
+                {
+                    if (!GetTokenInformation(token, 25, data, size, out _)) return false;
+                    var sid = Marshal.ReadIntPtr(data);
+                    var count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                    if (count < 1) return false;
+                    integrity = Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1));
+                    return true;
+                }
+                finally { Marshal.FreeHGlobal(data); }
+            }
+            finally { CloseHandle(token); }
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int length, out int written);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
+}
+
