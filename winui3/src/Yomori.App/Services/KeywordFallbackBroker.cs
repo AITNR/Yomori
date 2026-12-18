@@ -314,7 +314,7 @@ internal static class KeywordFallbackBroker
         {
             if (limited is null || limited.IsInvalid) throw new InvalidOperationException("无法取得普通权限令牌。");
             using var user = new WindowsIdentity(limited.DangerousGetHandle());
-            if (!callerSid.Equals(user.User) || new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
+            if (user.User is not { } tokenSid || !callerSid.Equals(tokenSid) || new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
                 throw new InvalidOperationException("受限令牌不是当前账号的普通权限令牌。");
             var integrity = Integrity(limited);
             if (!isLinked && integrity > 0x2000)

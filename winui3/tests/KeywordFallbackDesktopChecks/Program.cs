@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -21,12 +22,24 @@ async Task<KeywordFallbackResult> Preview(Process fixtureProcess)
     for (var pass = 0; pass < 12; pass++)
     {
         if (fixtureProcess.HasExited) throw new InvalidOperationException("Fixture exited before preview");
+        FocusFixture(fixtureProcess);
         last = await KeywordFallbackBroker.PreviewAsync(fixture, CancellationToken.None);
         if (last.Code == "preview") return last;
         await Task.Delay(250);
     }
-    throw new InvalidOperationException("Windows UIA did not reach fixture: " + last?.Code);
+    fixtureProcess.Refresh();
+    throw new InvalidOperationException($"Windows UIA did not reach fixture: {last?.Code}; "
+        + $"fixtureHwnd={fixtureProcess.MainWindowHandle.ToInt64():x}; foreground={FixtureFocus.Foreground.ToInt64():x}; "
+        + $"fixtureSession={fixtureProcess.SessionId}; driverSession={Process.GetCurrentProcess().SessionId}");
 }
+bool FocusFixture(Process p)
+{
+    p.Refresh();
+    var h = p.MainWindowHandle;
+    if (h == IntPtr.Zero || FixtureFocus.Pid(h) != p.Id) return false;
+    return FixtureFocus.ActivateOwnedFixture(h);
+}
+
 void Close(Process p)
 {
     if (!p.HasExited) p.Kill(entireProcessTree: false);
@@ -73,6 +86,7 @@ try
         {
             try
             {
+                for (var pass = 0; pass < 30 && !FocusFixture(child); pass++) await Task.Delay(100);
                 var result = session.Trigger(child.Id);
                 var expectedClicks = item.Mode is "idle" or "timeout" ? "1" : null;
                 var actualClicks = File.Exists(countFile) ? File.ReadAllText(countFile) : null;
@@ -93,4 +107,29 @@ finally
 {
     if (File.Exists(countFile)) File.Delete(countFile);
     Directory.Delete(scratch);
+}
+
+internal static class FixtureFocus
+{
+    // Test harness only: place its own inert window in front. Production never grabs focus.
+    internal static IntPtr Foreground => GetForegroundWindow();
+    internal static int Pid(IntPtr h) { GetWindowThreadProcessId(h, out var pid); return pid; }
+    internal static bool ActivateOwnedFixture(IntPtr h)
+    {
+        if (Foreground == h) return true;
+        if (SetForegroundWindow(h)) return Foreground == h;
+        var foregroundThread = GetWindowThreadProcessId(Foreground, out _);
+        var currentThread = GetCurrentThreadId();
+        _ = GetQueueStatus(0x04FF);
+        var attached = foregroundThread != 0 && foregroundThread != currentThread &&
+            AttachThreadInput(currentThread, foregroundThread, true);
+        try { return SetForegroundWindow(h) && Foreground == h; }
+        finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
+    }
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 }
