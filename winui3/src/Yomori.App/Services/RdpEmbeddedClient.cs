@@ -58,7 +58,7 @@ namespace Yomori.Services
     /// <summary>
     /// 内嵌 RDP 客户端。一次实例对应一条会话；Disconnected/Failed 后可重用实例再次 Connect。
     /// </summary>
-    public sealed class RdpEmbeddedClient : IDisposable
+    public sealed partial class RdpEmbeddedClient : IDisposable
     {
         // ---- P/Invoke 回调必须保活，否则 GC 回收后原生回调野指针 ----
         private YcnRdpCallbacks? _nativeCallbacks;
@@ -1205,21 +1205,6 @@ namespace Yomori.Services
         /// 中间那一瞬被误判成「没人看」而白停一次。</para>
         /// </summary>
         private int _frameConsumers;
-        internal RdpPreviewStallTap? StallPreview { get; private set; }
-
-        // Observation doesn't attach a view, subscribe, resume decoding, or request a refresh.
-        internal bool RequestStallSample(object owner, long now)
-        {
-            if (Volatile.Read(ref _frameConsumers) <= 0 || DecodePaused || State != RdpClientState.Connected) return false;
-            (StallPreview ??= new(DiagnosticChannelId ?? string.Empty)).Request(owner, now);
-            return true;
-        }
-
-        internal PreviewStallSample? TakeStallSample(object owner, long now) =>
-            State == RdpClientState.Connected && !DecodePaused ? StallPreview?.Take(owner, now) : null;
-
-        internal void CancelStallSample(object owner) => StallPreview?.Cancel(owner);
-        internal int StallPreviewRevision => StallPreview?.Revision ?? 0;
 
         /// <summary>最近一次下发给原生层的暂停状态（诊断用）。</summary>
         private volatile bool _decodePaused;

@@ -99,6 +99,7 @@
     {"hash": "bf469c52a0fea4c290cf", "file": "winui3/src/Yomori.App/Models/March7thLogAdapter.cs", "member": "Drain", "group": "G11", "count": 1},
     {"hash": "966d75fbc32c3f065e6b", "file": "winui3/src/Yomori.App/Models/RdpModels.cs", "member": "EnumerateLocalAddresses", "group": "G15", "count": 1},
     {"hash": "acd6087834d2af5c8d9e", "file": "winui3/src/Yomori.App/Services/AgentAutoStartTask.cs", "member": "ReadLogonTask", "group": "G16", "count": 1},
+    {"hash": "7408de10f46676a88401", "file": "winui3/src/Yomori.App/Services/AgentAutoStartTask.cs", "member": "ReadTaskService", "group": "G01", "count": 1},
     {"hash": "0dc843043ee2a503d815", "file": "winui3/src/Yomori.App/Services/AgentBridgeCleanup.cs", "member": "Delete", "group": "G01", "count": 1},
     {"hash": "83f21b5027d6004d773e", "file": "winui3/src/Yomori.App/Services/AgentBridgeCleanup.cs", "member": "Delete", "group": "G17", "count": 1},
     {"hash": "39e0641e956452ddbb76", "file": "winui3/src/Yomori.App/Services/AgentBridgeCleanup.cs", "member": "Run", "group": "G17", "count": 1},

@@ -552,7 +552,11 @@ public static class AgentAutoStartTask
                 if (root?.Name == XName.Get("Task", TaskXmlNamespace))
                     return new(TaskXmlQueryStatus.Found, xml);
             }
-            catch (System.Xml.XmlException) { }
+            catch (System.Xml.XmlException error)
+            {
+                FailureLog.Write("agent-autostart.validate-task-xml", code: error.HResult,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            }
         }
 
         return new(TaskXmlQueryStatus.Error, Error: "登录自启任务返回的 XML 无效");
@@ -597,6 +601,8 @@ public static class AgentAutoStartTask
         }
         catch (Exception error)
         {
+            FailureLog.Write("agent-autostart.read-task-service", code: error.HResult,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return new(TaskXmlQueryStatus.Error, Error: $"{error.GetType().Name} (0x{error.HResult:X8})");
         }
         finally
