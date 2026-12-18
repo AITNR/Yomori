@@ -395,6 +395,12 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
+                <NavigationViewItem Tag="daily-orchestration" Content="编排" ToolTipService.ToolTip="每日循环、每周循环与指定日期">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE787;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
                 <NavigationViewItem Tag="channel-mgmt" Content="通道" ToolTipService.ToolTip="后台通道与账户">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE77B;" />

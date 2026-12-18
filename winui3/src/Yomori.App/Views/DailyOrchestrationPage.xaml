@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page x:Class="Yomori.Views.DailyOrchestrationPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:views="using:Yomori.Views"
+      xmlns:yc="using:Yomori.Views.Controls"
+      xmlns:controls="using:CommunityToolkit.WinUI.Controls"
+      Loaded="OnLoaded" Unloaded="OnUnloaded" PreviewKeyDown="OnShortcut">
+    <Page.Resources>
+        <Style x:Key="SelectedDayStyle" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}" />
+        <Style x:Key="OtherDayStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}" />
+        <Style x:Key="QuietAction" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Foreground" Value="{ThemeResource YomoriTextSecondaryBrush}" />
+        </Style>
+        <Style x:Key="PlanDialog" TargetType="ContentDialog" BasedOn="{StaticResource DefaultContentDialogStyle}">
+            <Setter Property="CornerRadius" Value="16" />
+            <Setter Property="BorderBrush" Value="{ThemeResource YomoriGlassBorderBrush}" />
+            <Setter Property="Background">
+                <Setter.Value>
+                    <AcrylicBrush TintColor="{ThemeResource SystemChromeMediumColor}" TintOpacity="0.78"
+                                  FallbackColor="{ThemeResource SystemChromeMediumColor}" />
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <DataTemplate x:Key="ScriptLine" x:DataType="views:PlanScriptRow">
+            <Grid Padding="6,4" ColumnSpacing="8" MinHeight="44" Tag="{x:Bind Row}" Background="Transparent"
+                  BorderThickness="0,1,0,1" BorderBrush="Transparent" PreviewKeyDown="OnRowKey">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="28" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border Width="28" Background="Transparent" CornerRadius="6"
+                        Visibility="{x:Bind Actions}" Tag="{x:Bind Row}"
+                        ToolTipService.ToolTip="拖动调整顺序，或用 Alt + ↑ / ↓"
+                        PointerPressed="OnGripPressed" PointerMoved="OnGripMoved"
+                        PointerReleased="OnGripReleased" PointerCaptureLost="OnGripLost">
+                    <FontIcon Glyph="&#xE700;" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
+                </Border>
+                <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="13" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                <yc:ScriptProjectIcon Grid.Column="2" Width="28" Height="28" ProjectId="{x:Bind Project}"
+                                      TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
+                <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                    <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
+                    <TextBlock Text="{x:Bind Reason}" Visibility="{x:Bind Warning}" FontSize="12"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                </StackPanel>
+                <StackPanel Grid.Column="4" Orientation="Horizontal" Visibility="{x:Bind Actions}">
+                    <Button Style="{StaticResource QuietAction}" Click="OnMoveUp" Loaded="OnUpLoaded" Tag="{x:Bind Row}"
+                            AutomationProperties.Name="{x:Bind UpLabel}" AutomationProperties.AutomationId="{x:Bind UpId}"
+                            ToolTipService.ToolTip="上移 (Alt + ↑)" IsEnabled="{x:Bind CanMoveUp}">
+                        <FontIcon Glyph="&#xE74A;" FontSize="12" />
+                    </Button>
+                    <Button Style="{StaticResource QuietAction}" Click="OnMoveDown" Tag="{x:Bind Row}"
+                            AutomationProperties.Name="{x:Bind DownLabel}" ToolTipService.ToolTip="下移 (Alt + ↓)"
+                            IsEnabled="{x:Bind CanMoveDown}">
+                        <FontIcon Glyph="&#xE74B;" FontSize="12" />
+                    </Button>
+                    <Button Style="{StaticResource QuietAction}" Click="OnRemove" Tag="{x:Bind Row}"
+                            AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
+                        <FontIcon Glyph="&#xE711;" FontSize="11" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ChannelCard" x:DataType="views:PlanChannelRow">
+            <Border Style="{StaticResource YomoriCardStyle}" Padding="10,8,14,8" Margin="0,0,0,10">
+                <StackPanel>
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button Click="OnExpand" Tag="{x:Bind Id}" Style="{StaticResource SubtleButtonStyle}"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" CornerRadius="10"
+                                Padding="6,5" AutomationProperties.Name="{x:Bind ExpandLabel}">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="14" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="{x:Bind Chevron}" FontSize="11" Opacity="0.72" />
+                                <Border Grid.Column="1" Style="{StaticResource YomoriIconSquircleStyle}">
+                                    <FontIcon Glyph="{x:Bind Icon}" FontSize="18" Foreground="{ThemeResource YomoriUiAccentBrush}" />
+                                </Border>
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2">
+                                    <TextBlock Text="{x:Bind Name}" Style="{StaticResource YomoriGroupTitleStyle}"
+                                               TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
+                                    <TextBlock Text="{x:Bind Summary}" TextTrimming="CharacterEllipsis"
+                                               ToolTipService.ToolTip="{x:Bind Summary}" Style="{StaticResource YomoriCaptionStyle}" />
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+                        <Button Grid.Column="1" Click="OnAdd" Tag="{x:Bind Id}" Visibility="{x:Bind AddVisibility}"
+                                IsEnabled="{x:Bind CanAdd}" CornerRadius="16" Padding="12,0" Height="32"
+                                AutomationProperties.AutomationId="{x:Bind AddId}" AutomationProperties.Name="{x:Bind AddLabel}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                <TextBlock Text="添加脚本" FontSize="13" />
+                            </StackPanel>
+                        </Button>
+                        <ToggleSwitch Grid.Column="2" MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center"
+                                      Tag="{x:Bind Id}" IsOn="{x:Bind Enabled}" IsEnabled="{x:Bind Editable}"
+                                      Toggled="OnToggled" AutomationProperties.Name="{x:Bind ToggleLabel}"
+                                      ToolTipService.ToolTip="是否在这份安排中运行此通道" />
+                    </Grid>
+                    <StackPanel Visibility="{x:Bind QueueVisibility}" Margin="0,4,0,0">
+                        <Border Style="{StaticResource YomoriRowDividerStyle}" Margin="6,0" />
+                        <ItemsControl ItemsSource="{x:Bind Scripts}" ItemTemplate="{StaticResource ScriptLine}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </Page.Resources>
+
+    <Grid x:Name="LayoutRoot" Padding="22,8,22,16" RowSpacing="10" SizeChanged="OnLayoutChanged">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Grid ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel x:Name="TitleGroup" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <TextBlock Text="编排" Style="{StaticResource YomoriPageTitleStyle}" />
+                <yc:HelpTip Title="通道编排" Body="每日循环让七天共用同一安排。每周循环可单改某个星期。指定日期优先，恢复后重新跟随模板。只在手动确认预检后启动今天的安排。" />
+            </StackPanel>
+            <controls:Segmented x:Name="Scope" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                SelectedIndex="0" SelectionChanged="OnScopeChanged" AutomationProperties.Name="编辑范围">
+                <controls:SegmentedItem Content="指定日期" AutomationProperties.AutomationId="BoardDateMode" />
+                <controls:SegmentedItem Content="每周循环" AutomationProperties.AutomationId="BoardWeekMode" />
+                <controls:SegmentedItem Content="每日循环" AutomationProperties.AutomationId="BoardDailyMode" />
+            </controls:Segmented>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                <Button x:Name="UndoButton" Style="{StaticResource YomoriIconButtonStyle}" Click="OnUndo"
+                        ToolTipService.ToolTip="撤销 (Ctrl + Z)" AutomationProperties.Name="撤销" AutomationProperties.AutomationId="BoardUndo">
+                    <FontIcon Glyph="&#xE7A7;" FontSize="14" />
+                </Button>
+                <Button Style="{StaticResource YomoriIconButtonStyle}" Click="OnRefresh"
+                        ToolTipService.ToolTip="重新读取编排和脚本" AutomationProperties.Name="重新读取">
+                    <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <Border Grid.Row="1" x:Name="WeekPanel" Style="{StaticResource YomoriCardStyle}" Padding="5">
+            <Grid x:Name="WeekStrip" ColumnSpacing="4" />
+        </Border>
+
+        <Grid Grid.Row="2" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel x:Name="DateTools" Orientation="Horizontal" Spacing="4">
+                <Button Click="OnPrevious" Style="{StaticResource QuietAction}" AutomationProperties.Name="上一周" ToolTipService.ToolTip="上一周">
+                    <FontIcon Glyph="&#xE76B;" FontSize="12" />
+                </Button>
+                <CalendarDatePicker x:Name="Calendar" MinWidth="0" Width="146"
+                                    FirstDayOfWeek="Monday" DateChanged="OnCalendarChanged" AutomationProperties.Name="跳到日期" />
+                <Button Click="OnNext" Style="{StaticResource QuietAction}" AutomationProperties.Name="下一周" ToolTipService.ToolTip="下一周">
+                    <FontIcon Glyph="&#xE76C;" FontSize="12" />
+                </Button>
+                <Button Content="今天" Click="OnToday" CornerRadius="16" Padding="12,0" Height="32" />
+            </StackPanel>
+            <ComboBox x:Name="BaseDay" Visibility="Collapsed" SelectionChanged="OnBaseChanged"
+                      AutomationProperties.Name="选择每日循环的起始模板" />
+            <TextBlock x:Name="SourceLabel" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.AutomationId="BoardSource"
+                       FontSize="13" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+            <Button x:Name="RestoreButton" Grid.Column="2" Visibility="Collapsed" Click="OnRestore" Content="恢复继承"
+                    CornerRadius="16" Padding="12,0" Height="32" AutomationProperties.AutomationId="BoardRestore" />
+        </Grid>
+
+        <Grid Grid.Row="3">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <InfoBar x:Name="Notice" CornerRadius="10" IsOpen="False" IsClosable="True" Margin="0,0,0,6" />
+            <ScrollViewer x:Name="BoardScroll" Grid.Row="1" HorizontalScrollMode="Disabled"
+                          AutomationProperties.AutomationId="BoardScroll" HorizontalScrollBarVisibility="Disabled">
+                <ItemsControl x:Name="ChannelCards" ItemTemplate="{StaticResource ChannelCard}" Padding="0,0,6,0" />
+            </ScrollViewer>
+        </Grid>
+
+        <Grid Grid.Row="4" ColumnSpacing="10" BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+              BorderThickness="0,1,0,0" Padding="0,10,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="Counts" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="SaveState" Style="{StaticResource YomoriCaptionStyle}"
+                           AutomationProperties.LiveSetting="Polite" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <Button Grid.Column="1" x:Name="RunButton" Click="OnPreview" Height="36" CornerRadius="18"
+                    AutomationProperties.AutomationId="BoardPreview" Padding="14,0">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon Glyph="&#xE768;" FontSize="13" />
+                    <TextBlock Text="预检并运行" />
+                </StackPanel>
+            </Button>
+            <Button Grid.Column="2" x:Name="SaveButton" Click="OnSave" Style="{StaticResource AccentButtonStyle}"
+                    Height="36" CornerRadius="18" Padding="18,0" ToolTipService.ToolTip="保存 (Ctrl + S)"
+                    AutomationProperties.AutomationId="BoardSave">
+                <StackPanel Orientation="Horizontal" Spacing="7">
+                    <FontIcon Glyph="&#xE74E;" FontSize="14" />
+                    <TextBlock x:Name="SaveLabel" FontWeight="SemiBold" />
+                </StackPanel>
+            </Button>
+        </Grid>
+    </Grid>
+</Page>

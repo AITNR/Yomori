@@ -140,6 +140,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: 验证每日与每周编排（无真实脚本）
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/DailyOrchestrationChecks/DailyOrchestrationChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '每日与每周编排回归未通过' }
+
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh
         run: |

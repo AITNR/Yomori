@@ -247,6 +247,13 @@ public sealed class AgentSessionManager : IDisposable
         return key is not null && _gateways.TryGetValue(key, out var gateway) && gateway.IsOnline;
     }
 
+    internal bool IsBusyForDailyPlan(RdpChannel channel)
+    {
+        var key = TryEndpointKey(channel);
+        return key is not null && _gateways.TryGetValue(key, out var gateway) && gateway.IsOnline &&
+            gateway.LastStatusPhase is "running" or "paused" or "stopping" or "starting";
+    }
+
     /// <summary>
     /// 该账户通道「最后看到的 phase」（会话断开也保留，没有网关就是空串）。
     ///

@@ -115,6 +115,12 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private bool _closeGameOnScriptExit = true;
     private int _scopeOrder;
 
+    /// <summary>主控编排文件使用的稳定引用。旧任务在首次进入编排时补齐。</summary>
+    [JsonPropertyName("daily_plan_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DailyPlanId { get; set; }
+
+
     // ---------- 启动方式来源（仅用于展示与追溯，**不参与执行**） ----------
 
     private string _launchPresetId = string.Empty;

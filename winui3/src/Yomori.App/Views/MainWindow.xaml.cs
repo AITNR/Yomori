@@ -481,9 +481,21 @@ public sealed partial class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        var showHeaderRun = !isHome || VM.IsRunning || VM.CanStop || VM.Config.ShutdownAfterDone;
-        HeaderSubpageRunGroup.Visibility = showHeaderRun ? Visibility.Visible : Visibility.Collapsed;
+        SyncHeaderRunVisibility();
         UpdateTitleBarCaptionColors(RootGrid.ActualTheme == ElementTheme.Dark);
+    }
+
+    private bool IsPlanPage => string.Equals(_currentTag, "daily-orchestration", StringComparison.Ordinal);
+
+    private void SyncHeaderRunVisibility()
+    {
+        // 编排页的运行必须经过当天预检。普通任务的快切和开始不代表正在编辑的安排。
+        var home = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
+        var active = VM.IsRunning || VM.CanStop || VM.Config.ShutdownAfterDone;
+        HeaderCenterCapsule.Visibility = IsPlanPage && !active ? Visibility.Collapsed : Visibility.Visible;
+        HeaderSubpageRunGroup.Visibility = (!home && !IsPlanPage) || active ? Visibility.Visible : Visibility.Collapsed;
+        CurrentChannelButton.Visibility = IsPlanPage ? Visibility.Collapsed : Visibility.Visible;
+        StartButton.Visibility = IsPlanPage || VM.IsRunning ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void UpdateTitleBarCaptionColors(bool dark)
@@ -1863,8 +1875,6 @@ public sealed partial class MainWindow : Window
         _isNarrowLayout = narrow;
         SideStatusPanel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
         BottomStatusStrip.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-        CurrentChannelButton.Visibility = Visibility.Visible;
-
         if (ContentFrame.Content is Views.TasksPage page)
         {
             page.SetNarrowLayout(narrow);
@@ -1895,7 +1905,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        CurrentChannelButton.Visibility = Visibility.Visible;
+        CurrentChannelButton.Visibility = IsPlanPage ? Visibility.Collapsed : Visibility.Visible;
         var owner = (VM.ScopeOwnerText ?? string.Empty).Trim();
         string label;
         if (VM.Channels.Count == 0 && string.IsNullOrEmpty(owner))
@@ -3080,6 +3090,9 @@ public sealed partial class MainWindow : Window
                     tasksPage.SetNarrowLayout(_isNarrowLayout);
                 }
                 break;
+            case "daily-orchestration":
+                ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage));
+                break;
             case "stats":
                 ContentFrame.Navigate(typeof(Views.StatsPage));
                 break;
@@ -3555,17 +3568,12 @@ public sealed partial class MainWindow : Window
         var running = VM.IsRunning;
         var localAction = VM.GetChannelRunControls(TaskScopePlanner.LocalScopeId).Action;
         var isPaused = running && localAction == ChannelRunAction.Resume;
-        StartButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
         PauseButton.Visibility = running && localAction == ChannelRunAction.Pause ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
         StopButton.Visibility = running || VM.CanStop ? Visibility.Visible : Visibility.Collapsed;
         CancelShutdownButton.Visibility = VM.Config.ShutdownAfterDone ? Visibility.Visible : Visibility.Collapsed;
 
-        var isHome = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
-        HeaderSubpageRunGroup.Visibility = (!isHome || running || VM.CanStop || VM.Config.ShutdownAfterDone)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
+        SyncHeaderRunVisibility();
         UpdateCurrentChannelButton();
     }
 
