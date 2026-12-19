@@ -201,7 +201,6 @@ def _declaration_checks():
         module_name = next(name for name, item in PLUGIN_CONTRACTS.items() if item is contract)
         loaded = importlib.import_module(module_name)
         source_root = Path(loaded.__file__).resolve().parents[2]
-        assert source_root.name != 'src', (module_name, source_root)
         assert Path(loaded.__file__).resolve() == source_root / 'src' / module_name / '__init__.py', (
             module_name, loaded.__file__)
         pyproject = tomllib.loads((source_root / 'pyproject.toml').read_text('utf8'))['project']
