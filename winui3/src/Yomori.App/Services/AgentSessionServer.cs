@@ -741,7 +741,12 @@ public sealed partial class AgentSessionServer : IDisposable
     {
         if (string.IsNullOrEmpty(data) || data.Length > 2048) return null;
         try { return JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(data); }
-        catch (JsonException) { return null; }
+        catch (JsonException error)
+        {
+            FailureLog.Write("agent-server.invalid-input-receipt", code: error.HResult,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return null;
+        }
     }
 
     private static InputRelease? ValidateClick(McpCallFrame call, string data, int epoch)
