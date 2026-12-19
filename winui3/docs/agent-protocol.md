@@ -440,3 +440,9 @@ YomoriAgent_<账户名>_<通道 id>
 `fullscreen_capabilities` 仅在返回 `fullscreen_v1` 时可用。`fullscreen_inspect` 以 `text` 和 `key` 分别传可选进程文件名和窗口引用，返回 `windows` 与 `partial`。引用不授予控制。`fullscreen_bind` 在无租约、无任务时核对引用、前台、几何及桌面物理像素命中，返回内部窗口绑定、序号和客户区坐标，不发送输入。
 
 主控只在最新一次观察后 5 秒内使用该绑定，按原 `window_input` 协议申请独占租约。`fullscreen_key` 是租约内单键定时按放，复用点击的释放定时器和清理路径，不把键盘动作当作鼠标命中。超时、回执不全或清理未确认时不得重放。旧代理不降级派发。
+
+### 条件队列重启核查（Rust 3.2.18）
+
+在同一认证连接代次用 `mcp_call` 的 `queue_capabilities` 探测 `queue_recovery_v1`。`queue_inspect` 的 `text` 是原命令号，未绑定为空。桌面串行工作线程在先前输入退出后采样，返回 `session / command / idle / released / epoch / phase / sample / guarded`。`phase` 仅在最近结束的命令号相符时返回；`sample` 是 `[存在关联进程, [[PID, 父PID, 映像名], ...]]`，不完整返回 null。进程数据只供主控本地核查，不透传外部 MCP。
+
+本地确认后 `queue_guard` 携带随机 `key` 再采样，短时阻止新指令和桌面请求。主控复核证据与行版本后原子写入，最后用相同 `key` 发送 `queue_release`；保护最多 10 秒，释放的是核查保护而非按键或租约。失败保持未决。`task_done` 沿用严格旧帧：主控仅按异常标记、固定状态及对应耗时后缀映射脱敏原因，不解析自由日志。

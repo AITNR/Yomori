@@ -21,6 +21,7 @@ public sealed partial class MainViewModel
     {
         internal string? CommandId { get; set; }
         internal QueueTaskReceipt[] Progress { get; set; } = [];
+        internal bool ProgressDirty { get; set; }
     }
 
     private readonly string _conditionalOwner = Guid.NewGuid().ToString("N");
@@ -33,7 +34,7 @@ public sealed partial class MainViewModel
 
     private bool BlocksManualQueueStart()
     {
-        try { return _boundQueues is not null || QueueJournal.IsPending(); }
+        try { return _resolvingQueue || _boundQueues is not null || QueueJournal.IsPending(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             FailureLog.Write("mcp.conditional-queue.pending-check", code: ex.HResult,
@@ -261,17 +262,17 @@ public sealed partial class MainViewModel
         var result = plan.Issues.ToList();
         if (blocked || sameSession) result.Add(new { code = blocked ? "unresolved_operation" : "group_session_not_distinct",
             message = blocked ? "请先核对已有操作的回执" : "请使用不同副会话", retryable = false, user_action_required = true,
-            suggested_action = blocked ? "receipt" : "group_snapshot", next_tool = "yomori_conditional_queue" });
+            suggested_action = blocked ? "recovery_list" : "group_snapshot", next_tool = "yomori_conditional_queue" });
         return result.ToArray();
     }
 
     internal object? ConditionalStart(QueueRequest request, bool selected = false)
     {
-        if (!ValidQueueRequest(request)) return null;
+        if (_resolvingQueue || !ValidQueueRequest(request)) return null;
         var snap = BuildConditionalPlan(request.scope_channel, selected ? request.tasks.Select(t => t.task_id).ToArray() : null);
         var eligible = _boundQueues is null && MatchesPlan(request, snap);
         var (op, run) = QueueJournal.Reserve(request.controller_id, request.operation_id,
-            ConditionalQueueJournal.Digest(request), _conditionalOwner, eligible);
+            ConditionalQueueJournal.Digest(request), _conditionalOwner, eligible, FreezeRecovery(snap));
         if (!run || op is null) return op?.Public(_conditionalOwner);
         var plan = snap.Frozen!;
         var id = plan.ToLaunch[0].Channel.Id;
@@ -316,15 +317,15 @@ public sealed partial class MainViewModel
 
     internal object? ConditionalGroupStart(QueueRequest[] requests)
     {
-        if (requests.Length != ConditionalQueueJournal.GroupChannels || requests.Any(r => r is null || !ValidQueueRequest(r))
+        if (_resolvingQueue || requests.Length != ConditionalQueueJournal.GroupChannels || requests.Any(r => r is null || !ValidQueueRequest(r))
             || !ConditionalQueueScope.ValidGroup(requests.Select(r => r.scope_channel).ToArray())
             || requests.Select(r => r.controller_id).Distinct(StringComparer.Ordinal).Count() != 1
             || requests.Select(r => r.operation_id).Distinct(StringComparer.Ordinal).Count() != requests.Length)
             return null;
         var drafts = requests.Select(r => BuildConditionalPlan(r.scope_channel)).ToArray();
         var groupSignature = ConditionalQueueJournal.Digest(new { group = requests });
-        var members = requests.Select(r => new ConditionalQueueJournal.GroupMember(r.operation_id,
-            ConditionalQueueJournal.Digest(new { groupSignature, operation = r.operation_id }))).ToArray();
+        var members = requests.Select((r, i) => new ConditionalQueueJournal.GroupMember(r.operation_id,
+            ConditionalQueueJournal.Digest(new { groupSignature, operation = r.operation_id }), FreezeRecovery(drafts[i]))).ToArray();
         var controller = requests[0].controller_id;
         var eligible = _boundQueues is null &&
             requests.Zip(drafts, (r, draft) => MatchesPlan(r, draft)).All(ok => ok) &&
@@ -473,10 +474,31 @@ public sealed partial class MainViewModel
         {
             var index = status.Progress - 1;
             if (rows[index].stage is "unknown" or "running")
+            {
+                run.ProgressDirty |= rows[index].stage == "unknown";
                 rows[index] = rows[index] with { stage = "running", elapsed_seconds = status.ElapsedSeconds };
+            }
         }
+        // RdpChannelTick already deduplicates by event sequence. Never reopen a finished slot.
         foreach (var item in tick.NewEvents.Where(e => e.Kind == RdpEventKinds.TaskDone && e.Index > 0 && e.Index <= rows.Length))
-            rows[item.Index - 1] = rows[item.Index - 1] with { stage = item.IsAbnormal ? "abnormal" : "ended", elapsed_seconds = item.ElapsedSeconds };
+        {
+            var index = item.Index - 1;
+            if (rows[index].stage is not ("unknown" or "running")) continue;
+            var result = item.Result;
+            rows[index] = rows[index] with { stage = result.Stage, elapsed_seconds = item.ElapsedSeconds,
+                reason_code = result.Code, reason = result.Reason, is_abnormal = item.IsAbnormal };
+            run.ProgressDirty = true;
+        }
+        if (!run.ProgressDirty) return;
+        try
+        {
+            run.ProgressDirty = !QueueJournal.Set(run.Operation.Controller, run.Operation.OperationId, _conditionalOwner,
+                row => row.CommandId == run.CommandId ? row with { TaskReceipts = rows.ToArray() } : null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            FailureLog.Write("mcp.conditional-queue.progress", code: ex.HResult, localOnly: true, coalesce: true);
+        }
     }
 
     private bool UpdateConditionalReceipt(RdpChannelSession session, string? commandId, RdpChannelTick tick)
@@ -489,12 +511,12 @@ public sealed partial class MainViewModel
             || !run.Gateway.Server.IsCurrentGeneration(run.Generation)) return false;
         var final = ConditionalQueueJournal.TerminalFromAgent(status.Phase, status.TerminalOutcome);
         if (final is null) return false;
+        if (final == "completed" && run.Progress.Any(t => t.is_abnormal == true)) final = "failed";
         try
         {
-            QueueJournal.Set(run.Operation.Controller, run.Operation.OperationId, _conditionalOwner,
+            return QueueJournal.Set(run.Operation.Controller, run.Operation.OperationId, _conditionalOwner,
                 row => row.CommandId == commandId ? row with { Status = final, Running = false,
                     TaskReceipts = run.Progress.Select(t => t.stage == "running" ? t with { stage = "unknown" } : t).ToArray() } : null);
-            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {

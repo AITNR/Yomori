@@ -77,6 +77,10 @@
 
 启动响应丢失用第一条找回，不换号重发。`reserved`、`sent`、`agent_accepted`、`agent_terminal` 分别代表预留、已写入、代理接收和终态。`send_unconfirmed`、`unknown` 或未找到不能当作未执行。取消仅在用户授权时使用；继续查同一命令终态。任务 `running` 是代理进度，`ended` / `abnormal` 来自结束事件，不证明业务成功；没有证据时不要推断进程退出、每日完成或奖励领取。
 
+主控重启且 `terminal=false` 时，先用 `recovery_list` 找到旧 Owner，再用 `recovery_inspect` 核对三个 ID。`is_running=false` 不代表代理空闲。仅在用户要求结案且 `can_resolve=true` 时提交 `recovery_resolve`，仍须主控本地人工确认。不要自动重试、代选成功或绕过阻塞。按 [恢复步骤](mcp-conditional-queue.md#重启后的人工核查) 处理。
+
+`tasks[]` 逐项检查 `stage / reason_code / reason / is_abnormal`。`skipped / script_not_found` 表示脚本不存在，未执行该项；不能用后续任务的 `ended` 覆盖它。旧记录缺少事件时保持 `unknown`。
+
 | 诊断 | 恢复 |
 | --- | --- |
 | `unsupported_side_effect` | 看 `blockers[]`。`rdp_disabled` 检查通道；`finish_not_keep` 核对收尾；`unsupported_task_kind` 不跳过依赖；`uu_fix_pending/running` 等独立连接修正完成再预检。 |

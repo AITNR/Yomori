@@ -153,6 +153,15 @@ pub(crate) fn pin_process(item: &SnapshotEntry, session: u32, launch_time: u64, 
     image_name_matches(&image, &item.name).then_some(owned)
 }
 
+// Keep a query-only handle for the most recent command, independent of runner cleanup.
+// Windows cannot recycle this process object while the handle is held.
+pub(crate) fn pin_recovery_root(pid: u32) -> Option<OwnedHandle> {
+    let session = crate::wts::query_process_session_id(pid).ok()?;
+    let handle = open_timed_process(pid, session, 0, file_time_now(), PROCESS_QUERY_LIMITED_INFORMATION, &mut |_| {})?;
+    process_image(handle.as_raw_handle() as isize)?;
+    Some(handle)
+}
+
 fn open_timed_process(pid: u32, session: u32, launch_time: u64, observed_at: u64, access: u32,
     report: &mut impl FnMut(ProcessFailure))
     -> Option<OwnedHandle> {

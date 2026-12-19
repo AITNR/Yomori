@@ -171,6 +171,7 @@ impl InputState {
     }
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
     pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() }
+    pub(crate) fn recovery_clear(&self) -> bool { self.lease.is_none() && self.click.is_none() }
     pub(crate) fn owns_lease(&self, id: &str) -> bool {
         self.lease.as_ref().is_some_and(|l| !l.releasing && l.id == id && l.expires > Instant::now())
     }
@@ -515,12 +516,14 @@ mod tests {
         let mut b = holding(now + LEASE_TERM);
         assert!(a.stop_with(|_, _| Err(failed(0))).is_err());
         assert!(a.blocks_legacy());
+        assert!(!a.recovery_clear(), "pending cleanup must block queue resolution");
         assert_eq!(a.epoch(), 1);
         a.tick_with(now, |_| panic!("cleanup must not revalidate target"), |key, up| {
             assert_eq!((key, up), (Held::Key(0x11, false), true));
             Ok(())
         }).unwrap();
         assert!(!a.blocks_legacy());
+        assert!(a.recovery_clear() && !b.recovery_clear());
         b.tick_with(now, |_| Ok(()), |_, _| panic!("other session must not release")).unwrap();
         assert!(b.blocks_legacy());
         assert_eq!(b.epoch(), 0);

@@ -1329,13 +1329,25 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        var scriptPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(scriptText));
-        if (!File.Exists(scriptPath))
+        string scriptPath;
+        try
         {
-            var message = $"任务「{name}」脚本不存在，已跳过：{scriptPath}";
+            scriptPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(scriptText));
+            if ((File.GetAttributes(scriptPath) & FileAttributes.Directory) != 0)
+                throw new ArgumentException("脚本入口不能是目录");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            var cause = ex switch
+            {
+                FileNotFoundException or DirectoryNotFoundException => "脚本不存在",
+                ArgumentException or NotSupportedException or PathTooLongException => "脚本路径非法",
+                _ => "无法访问脚本",
+            };
+            var message = $"任务「{name}」{cause}，已跳过：{scriptText}";
             Log(message);
             MarkTaskError(message, name);
-            RaiseTaskCompleted(name, index, total, 0, "脚本不存在，已跳过", abnormal: true);
+            RaiseTaskCompleted(name, index, total, 0, $"{cause}，已跳过", abnormal: true);
             return RunOutcome.Continue;
         }
 

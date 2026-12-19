@@ -135,6 +135,8 @@ struct Shared {
     /// 现象是"补发逻辑写了但从来不生效"，而两边都不报错。
     last_status: Arc<Mutex<Option<Frame>>>,
     window_input: Mutex<InputState>,
+    recovery: Mutex<Option<(String, Instant)>>,
+    legacy_uncertain: AtomicBool,
     input_wake: std::sync::Condvar,
     output: Arc<SessionOutput>,
 }
@@ -212,6 +214,8 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         last_status: Arc::new(Mutex::new(None)),
         output: Arc::new(SessionOutput::default()),
         window_input: Mutex::new(InputState::with_log(Arc::clone(&log))),
+        recovery: Mutex::new(None),
+        legacy_uncertain: AtomicBool::new(false),
         input_wake: std::sync::Condvar::new(),
     });
     // Runs independently of the capture worker and keeps retrying cleanup across reconnects.
@@ -385,6 +389,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     break;
                 }
                 let _capture_request = WindowWgcRequest::enter(&call.id);
+                if call.op == "queue_release" {
+                    let mut gate = owner.recovery.lock().unwrap();
+                    if gate.as_ref().is_some_and(|(key, _)| key == &call.key) { *gate = None; }
+                    let _ = tx_mcp.send(desktop::reply_data(call.id, "released".into()));
+                    continue;
+                }
+                if owner.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) {
+                    let _ = tx_mcp.send(desktop::fail_reply(&call.id, "QUEUE_RECOVERY_BUSY"));
+                    continue;
+                }
                 let mut clock_sample = None;
                 windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
                 let request_started = Instant::now();
@@ -410,6 +424,8 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 let timed_frame = diagnostics && matches!(call.op.as_str(), "gpu_control" | "gpu_v2_read");
                 let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
                 let mut reply = match call.op.as_str() {
+                    "queue_capabilities" => desktop::reply_data(call.id, "queue_recovery_v1".into()),
+                    "queue_inspect" | "queue_guard" => queue_evidence(&owner, &call),
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
                     "fullscreen_capabilities" => desktop::reply_data(call.id, "fullscreen_v1".into()),
                     "fullscreen_inspect" | "fullscreen_bind" => {
@@ -586,7 +602,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         if is_input && owner.window_input.lock().unwrap().blocks_legacy() {
                             desktop::fail_reply(&call.id, "该会话的窗口输入被租约占用或尚未确认释放")
                         } else {
-                            desktop::execute(call, &abort_mcp, &owner.log)
+                            let reply = desktop::execute(call, &abort_mcp, &owner.log);
+                            if is_input && !matches!(&reply, Frame::McpReply { ok: true, .. }) {
+                                owner.legacy_uncertain.store(true, Ordering::SeqCst);
+                            }
+                            reply
                         }
                     }
                 };
@@ -830,6 +850,10 @@ fn read_loop<R: std::io::Read>(
                 enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
                 pre_wait_done_for_order, include_stats_runs, .. } => {
                 let mut input = shared.window_input.lock().unwrap();
+                if shared.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) {
+                    send_frame(tx, Frame::Ack { id, ok: false }, "结案核查期间拒绝启动")?;
+                    continue;
+                }
                 if input.blocks_legacy() {
                     if let Err(error) = input.stop() {
                         shared.log.line(&error);
@@ -898,7 +922,9 @@ fn read_loop<R: std::io::Read>(
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();
                     let mut reply = if normalized != "window_input_stop" {
-                        desktop::release_all(&id, &shared.log)
+                        let result = desktop::release_all(&id, &shared.log);
+                        shared.legacy_uncertain.store(!matches!(&result, Frame::McpReply { ok: true, .. }), Ordering::SeqCst);
+                        result
                     } else {
                         desktop::reply_data(id.clone(), String::new())
                     };
@@ -1271,4 +1297,26 @@ mod tests {
         let error = proto::parse_line(r#"{"type":"synthetic_private_message","id":""}"#).unwrap_err();
         assert!(error.contains("column=") && !error.contains("synthetic_private_message"));
     }
+}
+
+// Runs on the serial desktop worker, after all older legacy input. Same lock order as Command.
+fn queue_evidence(shared: &Shared, call: &CallParams) -> Frame {
+    let session = current_session_id(&shared.log);
+    let sample = crate::recovery::sample(&call.text, session.max(0) as u32);
+    let input = shared.window_input.lock().unwrap();
+    let idle = !shared.busy.load(Ordering::SeqCst)
+        && shared.stop.lock().is_ok_and(|slot| slot.is_none())
+        && shared.runner.lock().is_ok_and(|slot| slot.is_none());
+    let released = input.recovery_clear() && !shared.legacy_uncertain.load(Ordering::SeqCst);
+    let Ok(last) = shared.last_command.lock() else { return desktop::fail_reply(&call.id, "QUEUE_STATE_UNKNOWN"); };
+    let phase = if !call.text.is_empty() && last.0 == call.text { last.1.as_str() } else { "" };
+    let guarded = call.op == "queue_guard" && !call.key.is_empty() && idle && released
+        && matches!(sample, Some((false, _)));
+    if guarded {
+        *shared.recovery.lock().unwrap() = Some((call.key.clone(), Instant::now() + Duration::from_secs(10)));
+    }
+    desktop::reply_data(call.id.clone(), serde_json::json!({
+        "session":session, "command":call.text, "idle":idle, "released":released,
+        "sample":sample, "phase":phase, "guarded":guarded, "epoch":input.epoch()
+    }).to_string())
 }

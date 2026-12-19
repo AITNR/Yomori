@@ -30,6 +30,21 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("Conditional queue requires bound ACK and explicit terminal", () => { ConditionalQueueCases.Run(); return Task.CompletedTask; }),
+    ("Missing scripts are skipped, not completed", () =>
+    {
+        var ev = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = "fixture", IsAbnormal = true,
+            Message = "脚本不存在，已跳过（00:00）" };
+        if (ev.Result != ("skipped", "script_not_found", "脚本不存在，已跳过") || ev.Headline != "已跳过：fixture（脚本不存在）")
+            throw new InvalidOperationException(ev.Headline);
+        ev.Message = "无法访问脚本，已跳过";
+        if (ev.Result.Code != "script_inaccessible") throw new InvalidOperationException("access denied != missing");
+        ev.Message = "脚本不存在，已跳过：private path";
+        if (ev.Result.Code != "task_abnormal" || ev.Result.Reason!.Contains("private")) throw new InvalidOperationException("raw event leak");
+        ev.IsAbnormal = false;
+        ev.Message = "正常结束";
+        if (ev.Result.Stage != "ended" || ev.Headline != "已完成：fixture") throw new InvalidOperationException("next task");
+        return Task.CompletedTask;
+    }),
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
     ("Agent frame reads honor cancellation and preserve buffered frames", TestAgentFrameReadCancellation),
     ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),

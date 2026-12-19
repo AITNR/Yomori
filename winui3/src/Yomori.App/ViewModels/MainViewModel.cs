@@ -9327,6 +9327,11 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     var title = NotificationService.TaskDoneTitle(ev.Index, ev.Total, ev.IsAbnormal);
                     var body = NotificationService.TaskDoneBody(ev.TaskName, ev.ElapsedSeconds);
+                    if (ev.Result.Stage == "skipped")
+                    {
+                        title = $"任务已跳过（{ev.Index}/{ev.Total}）";
+                        body = ev.Headline;
+                    }
                     if (!NotificationService.Show(title, body, session.CommandId, ev.Index))
                     {
                         FailureLog.Write("dispatch.task-notification-rejected", correlation: session.CommandId, code: ev.Index);
@@ -9761,7 +9766,9 @@ public sealed partial class MainViewModel : ObservableObject
     private void OnRunnerTaskCompleted(object? sender, TaskCompletedInfo info) => Post(() =>
     {
         if (!ReferenceEquals(_runner, sender)) return;
-        AppendLog($"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
+        var done = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = info.Name, Message = info.Status ?? "",
+            IsAbnormal = info.IsAbnormal, ElapsedSeconds = info.ElapsedSeconds };
+        AppendLog(info.IsAbnormal ? done.Headline : $"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
 
         // 异常任务的结束原因就地留一份：本地组收尾时并进整轮汇总，
         // 让状态栏的「有异常」能说出是哪个任务、为什么（原来只剩一个计数）。
@@ -9772,7 +9779,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         if (RdpSettings.NotifyLocalTaskDone &&
-            !NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal, _runBatch.Id))
+            !(done.Result.Stage == "skipped"
+                ? NotificationService.Show($"任务已跳过（{info.Index}/{info.Total}）", done.Headline, _runBatch.Id, info.Index)
+                : NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal, _runBatch.Id)))
         {
             FailureLog.Write("run.local-task-notification-rejected", correlation: _runBatch.Id, code: info.Index);
         }

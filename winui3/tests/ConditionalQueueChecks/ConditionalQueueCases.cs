@@ -123,6 +123,54 @@ internal static class ConditionalQueueCases
                 [new("stale-a", "stale-a"), new("stale-b", "stale-b")], "owner", false);
             Check(!badDispatch && failedBoth?.All(op => op.Terminal && op.NeverDispatched) == true,
                 "cannot reserve or dispatch just one valid channel in a stale group");
+            var old = store.Reserve(controller, "restart", "same-request", "owner", true).Record!;
+            Check(store.Set(controller, old.OperationId, "owner", r => r with { Sent = true, Running = true,
+                CommandId = "old-command", TaskReceipts = Enumerable.Range(1, 4).Select(i => new QueueTaskReceipt($"t{i}", null)).ToArray() }), "old owner dispatched");
+            var pending = restarted.Pending().Single();
+            Check(pending.LastDispatch == "agent_accepted" && pending.Binding is null &&
+                restarted.Cancel(controller, pending.OperationId, pending.RunId, "new") is { Terminal: false }
+                && !restarted.Reserve(controller, "blocked", "other", "new", true).Created, "restart cannot cancel or bypass old command");
+            QueueOperation? Resolve(string ownerId = "new", string outcome = "outcome_unknown", bool safe = true,
+                string? revision = null, string? runId = null) => restarted.ResolveStale(controller, old.OperationId,
+                    runId ?? old.RunId!, ownerId, revision ?? pending.Revision, outcome, "terminal_evidence_lost",
+                    ConditionalQueueJournal.Digest("evidence"), "channel", null, () => safe);
+            Check(Resolve("owner") is null && Resolve(outcome: "completed") is null && Resolve(outcome: "interrupted") is null
+                && Resolve(safe: false) is null && Resolve(revision: "stale") is null && Resolve(runId: "wrong") is null
+                && store.IsPending(), "reject unsupported outcome, unsafe guard or stale identity");
+            var originalBytes = File.ReadAllBytes(path);
+            var checks = 0;
+            try
+            {
+                restarted.ResolveStale(controller, old.OperationId, old.RunId!, "new", pending.Revision, "outcome_unknown",
+                    "terminal_evidence_lost", ConditionalQueueJournal.Digest("evidence"), "channel", null, () => ++checks == 1);
+                throw new InvalidOperationException("expired guard must abort atomic replace");
+            }
+            catch (IOException) { Check(checks == 2 && File.ReadAllBytes(path).SequenceEqual(originalBytes), "original store preserved"); }
+            Check(Resolve() is { Terminal: true, Status: "outcome_unknown", Running: false, Sent: true, Owner: "owner",
+                Audit: { WasRunning: true, Source: "human" }, TaskReceipts.Length: 4 } && !store.IsPending(), "audited unknown terminal");
+            Check(Resolve() is null && !store.Set(controller, old.OperationId, "owner", r => r with { Status = "completed" })
+                && !store.Reserve(controller, old.OperationId, "same-request", "new", true).Created
+                && store.Reserve(controller, old.OperationId, "wrong", "new", true).Record is null, "no replay or late overwrite");
+            for (int i = 0; i < 34; i++)
+            {
+                var next = store.Reserve(controller, $"next-{i}", "fresh", "new", true);
+                Check(next.Created && store.Set(controller, next.Record!.OperationId, "new", r => r with
+                    { Status = "failed", TaskReceipts = [new("missing", null, "skipped", 0, "script_not_found", "脚本不存在，已跳过", true)] }), "fresh request");
+            }
+            var retained = restarted.Read(controller, old.OperationId)!;
+            var resolvedWire = ConditionalQueueScope.WireValue(retained.Public("another"));
+            Check(retained.TaskReceipts?.Length == 4 && resolvedWire.GetProperty("dispatch_stage").GetString() == "manual_resolution"
+                && resolvedWire.GetProperty("business_result").GetString() == "unknown" && resolvedWire.GetProperty("terminal").GetBoolean()
+                && restarted.Read(controller, "next-33")!.TaskReceipts![0].reason_code == "script_not_found", "history survives trimming and restart");
+            var (two, started) = store.ReserveGroup(controller, [new("left", "L"), new("right", "R")], "old", true);
+            Check(started, "new pair reserved");
+            foreach (var member in two!)
+            {
+                Check(store.ResolveStale(controller, member.OperationId, member.RunId!, "new", member.Revision,
+                    "interrupted", "dispatch_interrupted", ConditionalQueueJournal.Digest("guard"), "channel", null, () => true)
+                    is { Terminal: true, NeverDispatched: true }, "reserved-only interruption");
+                Check(store.IsPending() == (member.OperationId == "left"), "remaining sibling still blocks");
+            }
             Console.WriteLine("Conditional queue journal checks passed.");
         }
         finally

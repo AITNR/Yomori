@@ -1406,10 +1406,10 @@ impl Runner {
             }
         };
 
-        if let Err(error) = std::fs::metadata(&script_path) {
+        if let Err(error) = check_script_entry(&script_path) {
             self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
                 i64::from(error.raw_os_error().unwrap_or(-1)), 0);
-            let cause = if error.kind() == std::io::ErrorKind::NotFound { "脚本不存在" } else { "无法访问脚本" };
+            let cause = script_entry_cause(error.kind());
             let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
             self.log(&message);
             self.mark_task_error(&message);
@@ -2092,6 +2092,7 @@ impl Runner {
     // ---------------- 进程登记与清理 ----------------
 
     fn track(&self, owner: ProcessOwner, pid: u32, names: Vec<String>, task: &str) {
+        crate::recovery::track(&self.config.command_id, pid, &names);
         self.state.lock().unwrap().tracked.push(TrackedProcess {
             owner,
             pid,
@@ -3268,4 +3269,31 @@ fn conditional_terminal_outcomes_do_not_infer_completion_on_stop() {
     assert_eq!(terminal_phase(true, true), ("stopped", "cancelled"));
     assert_eq!(terminal_phase(false, true), ("error", "failed"));
     assert_eq!(terminal_phase(false, false), ("done", "completed"));
+}
+
+fn check_script_entry(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() { Ok(()) }
+    else { Err(std::io::ErrorKind::InvalidInput.into()) }
+}
+
+fn script_entry_cause(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound => "脚本不存在",
+        std::io::ErrorKind::InvalidInput => "脚本路径非法",
+        _ => "无法访问脚本",
+    }
+}
+
+#[test]
+fn missing_entry_is_not_access_denied_or_a_successful_task() {
+    let missing = std::env::temp_dir().join(format!("yomori-absent-{}-{}.cmd", std::process::id(), proc::file_time_now()));
+    let cause = script_entry_cause(check_script_entry(missing).unwrap_err().kind());
+    assert_eq!(cause, "脚本不存在");
+    assert_eq!(script_entry_cause(std::io::ErrorKind::PermissionDenied), "无法访问脚本");
+    assert_eq!(script_entry_cause(check_script_entry(std::env::temp_dir()).unwrap_err().kind()), "脚本路径非法");
+    let mut state = ExecState::default();
+    push_event(&mut state, "task_done", &format!("{cause}，已跳过（00:00）"), "same", 1, 2, 0, true);
+    push_event(&mut state, "task_done", "正常结束", "same", 2, 2, 1, false);
+    assert!(state.status.events[0].is_abnormal && !state.status.events[1].is_abnormal);
+    assert_eq!(state.status.events[0].message, "脚本不存在，已跳过（00:00）");
 }

@@ -366,6 +366,15 @@ try
     var retiredRebind = await server.CallMcpAsync(pinned, new McpCallFrame { Op = "gpu_direct_rebind" },
         TimeSpan.FromSeconds(1), deadline.Token);
     Require(!retiredRebind.Ok && !retiredRebind.DeliveryUncertain, "A stale rebind must never reach the replacement agent");
+    var retiredGuard = await server.CallMcpAsync(pinned, new McpCallFrame { Op = "queue_guard", Text = "old-command" },
+        TimeSpan.FromSeconds(1), deadline.Token);
+    Require(!retiredGuard.Ok && !retiredGuard.DeliveryUncertain, "Do not acquire a recovery guard on a replacement connection");
+    var inspection = server.CallMcpAsync(originalGeneration, new McpCallFrame { Op = "queue_inspect", Text = "old-command" },
+        TimeSpan.FromSeconds(3), deadline.Token);
+    var probeRequest = first.Expect("queue_inspect");
+    Require(probeRequest.Text == "old-command" && string.IsNullOrEmpty(probeRequest.Key), "Inspection must not request an input lease");
+    first.Reply(probeRequest, true, "{\"idle\":false,\"released\":false}");
+    Require((await inspection).Data == "{\"idle\":false,\"released\":false}", "Preserve negative recovery evidence");
     Console.WriteLine("Direct GPU startup readiness checks passed.");
     var (frame1, generation1) = await Capture(first, negotiate: true, "first-binding");
     Require(frame1.Ok && frame1.WindowBinding == "first-binding" && server.IsCurrentGeneration(generation1), "First window frame lacked a current generation");

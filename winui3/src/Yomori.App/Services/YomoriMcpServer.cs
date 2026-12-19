@@ -135,9 +135,12 @@ public sealed partial class YomoriMcpServer : IDisposable
     };
 
     private static readonly object ConditionalQueueTool = Tool("yomori_conditional_queue", "预览、按版本启动、查询与取消队列",
-            "单通道 snapshot/start；snapshot_selected 需 scope_channel 和 task_ids，start_selected 按快照有序 tasks 提交。group_snapshot/group_start 双通道；receipt/cancel 查停。prepare 可按通道保存任务 ID。",
+            "单通道 snapshot/start；snapshot_selected 需 scope_channel 和 task_ids，start_selected 按快照有序 tasks 提交。group_snapshot/group_start 双通道；receipt/cancel 查停。prepare 可按通道保存任务 ID。重启后 recovery_list 列未决，recovery_inspect 核查三个 ID，recovery_resolve 需一次性凭据和主控人工确认。",
             """
-            {"type":"object","properties":{"action":{"enum":["snapshot","snapshot_selected","prepare","identity","start","start_selected","receipt","cancel","group_snapshot","group_start"]},"task_ids":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"scope_channels":{"type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":{"$ref":"#/$defs/channel"}},"operations":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/member"}},"run_id":{"type":["string","null"]},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["action"],"additionalProperties":false,
+            {"type":"object","properties":{"action":{"enum":["snapshot","snapshot_selected","prepare","identity","start","start_selected","receipt","cancel","group_snapshot","group_start","recovery_list","recovery_inspect","recovery_resolve"]},
+             "expected_revision":{"type":"string","minLength":64,"maxLength":64},"confirmation":{"type":"string"},"confirm_resolution":{"const":true},
+             "outcome":{"enum":["interrupted","outcome_unknown","reconcile_agent"]},"reason_code":{"enum":["dispatch_interrupted","terminal_evidence_lost","verified_agent_terminal"]},
+             "task_ids":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"scope_channels":{"type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":{"$ref":"#/$defs/channel"}},"operations":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/member"}},"run_id":{"type":["string","null"]},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["action"],"additionalProperties":false,
              "$defs":{"channel":{"type":"string","minLength":1,"maxLength":128},
                        "tasks":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","properties":{"task_id":{"type":"string"},"channel_id":{"type":"string"},"binding_digest":{"type":"string"}},"required":["task_id","channel_id","binding_digest"],"additionalProperties":false}},
                        "member":{"type":"object","properties":{"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["contract","controller_id","operation_id","scope_channel","revision","finish_digest","tasks"],"additionalProperties":false}}}
@@ -439,6 +442,23 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (tool is "yomori_conditional_queue" or "yomori_channel_agent" or "yomori_config_edit")
         {
             if (_access.ControlError(tool, hasArgs, http.Headers["Authorization"]) is { } error) return Err(error);
+            if (tool == "yomori_conditional_queue" && a.ValueKind == JsonValueKind.Object
+                && a.EnumerateObject().Any(p => p.Name == "action" && p.Value.ValueKind == JsonValueKind.String
+                    && p.Value.GetString()?.StartsWith("recovery_", StringComparison.Ordinal) == true))
+            {
+                var auth = http.Headers["Authorization"];
+                try
+                {
+                    var value = await OnUiAsync(() => _vm.RecoverQueueAsync(a,
+                        () => _enabled && _access.ControlError(tool, true, auth) is null)).Unwrap().ConfigureAwait(false);
+                    return value is null ? Err("CONDITIONAL_QUEUE_RECOVERY_UNVERIFIED") : Ok(ConditionalQueueScope.WireValue(value));
+                }
+                catch (Exception ex)
+                {
+                    FailureLog.Write("mcp.conditional-queue.recovery", code: ex.HResult, localOnly: true);
+                    return Err("CONDITIONAL_QUEUE_RECOVERY_UNAVAILABLE");
+                }
+            }
             return await (tool switch
             {
                 "yomori_conditional_queue" => ConditionalQueueAsync(a),

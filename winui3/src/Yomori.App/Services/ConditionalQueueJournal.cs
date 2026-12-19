@@ -4,7 +4,8 @@ using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
 
-internal sealed record QueueTaskReceipt(string task_id, string? project_id, string stage = "unknown", int? elapsed_seconds = null)
+internal sealed record QueueTaskReceipt(string task_id, string? project_id, string stage = "unknown", int? elapsed_seconds = null,
+    string? reason_code = null, string? reason = null, bool? is_abnormal = null)
 {
     // No window identity is carried by a task event. Never infer ownership from the current foreground.
     public string current_phase => stage;
@@ -12,22 +13,33 @@ internal sealed record QueueTaskReceipt(string task_id, string? project_id, stri
     public string script_window => "unknown";
 }
 
+internal sealed record QueueBinding(string Channel, string Target, string Generation, string[] Scripts, int? Session);
+internal sealed record QueueAudit(string PreviousStatus, bool WasRunning, string Revision, string Reason,
+    string Evidence, string VerifiedChannel, DateTimeOffset At, string Source);
+
 internal sealed record QueueOperation(string Controller, string OperationId, string? RequestDigest, string? RunId,
     string Status, string Owner, string? CommandId = null, bool Running = false, bool NeverDispatched = false, bool Sent = false,
-    QueueTaskReceipt[]? TaskReceipts = null)
+    QueueTaskReceipt[]? TaskReceipts = null, QueueBinding? Binding = null, QueueAudit? Audit = null)
 {
     internal bool MatchesRun(string? expectedRun) => expectedRun is null || RunId == expectedRun;
-    public bool Terminal => Status is "completed" or "failed" or "cancelled" or "conflict" or "rejected";
+    public bool Terminal => Status is "completed" or "failed" or "cancelled" or "conflict" or "rejected" or "interrupted" or "outcome_unknown";
+    internal string Revision => ConditionalQueueJournal.Digest(this);
+    internal string LastDispatch => NeverDispatched ? "not_dispatched" : (Audit?.WasRunning ?? Running) ? "agent_accepted"
+        : Sent ? "sent" : CommandId is null ? "reserved" : "send_unconfirmed";
     public object Public(string owner) => new
     {
         controller_id = Controller, operation_id = OperationId, run_id = RunId,
         status = !Terminal && Owner != owner ? "unknown" : Status,
-        tasks = TaskReceipts ?? [], process_running = "unknown", business_result = "unknown",
+        tasks = Audit is null ? TaskReceipts ?? [] : (TaskReceipts ?? []).Select(t =>
+            t.stage == "running" ? t with { stage = "unknown" } : t).ToArray(),
+        process_running = "unknown", business_result = "unknown",
         safe_to_continue = NeverDispatched ? "yes" : "unknown", user_action_required = !Terminal && Owner != owner,
         terminal = Terminal, is_running = !Terminal && Owner == owner && Running, never_dispatched = NeverDispatched,
-        dispatch_stage = NeverDispatched ? "not_dispatched" : Terminal ? "agent_terminal"
-            : Owner != owner ? "send_unconfirmed" : Running ? "agent_accepted"
-            : Sent ? "sent" : CommandId is null ? "reserved" : "send_unconfirmed",
+        last_known_dispatch_stage = LastDispatch, resolution_source = Audit?.Source, reason_code = Audit?.Reason,
+        resolved_at = Audit?.At, channel_id = Binding?.Channel ?? Audit?.VerifiedChannel,
+        recovery_action = !Terminal && Owner != owner ? "recovery_inspect" : null,
+        dispatch_stage = Audit?.Source == "human" ? "manual_resolution" : NeverDispatched ? "not_dispatched"
+            : Terminal ? "agent_terminal" : Owner != owner ? "send_unconfirmed" : LastDispatch,
     };
 }
 
@@ -38,7 +50,7 @@ internal sealed class ConditionalQueueJournal(string path)
     internal const string Contract = "conditional-queue-v1";
     internal const int MaxOperations = 2048;
     internal const int GroupChannels = 2;
-    internal sealed record GroupMember(string OperationId, string Digest);
+    internal sealed record GroupMember(string OperationId, string Digest, QueueBinding? Binding = null);
     internal static bool Token(string? value) => value is not null && Regex.IsMatch(value, @"\A[A-Za-z0-9_-]{1,128}\z");
     internal static string Digest(object value) => Convert.ToHexString(
         SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value))).ToLowerInvariant();
@@ -78,10 +90,10 @@ internal sealed class ConditionalQueueJournal(string path)
         return action(state);
     }
 
-    private void Save(Store state)
+    private void Save(Store state, Func<bool>? beforeReplace = null)
     {
         // Keep every operation key and terminal result; detailed telemetry is bounded independently.
-        foreach (var old in state.Operations.Values.Where(x => x.Terminal && x.TaskReceipts is not null).Reverse().Skip(32).ToArray())
+        foreach (var old in state.Operations.Values.Where(x => x.Terminal && x.Audit is null && x.TaskReceipts is not null).Reverse().Skip(32).ToArray())
             state.Operations[old.OperationId] = old with { TaskReceipts = null };
         var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -89,8 +101,10 @@ internal sealed class ConditionalQueueJournal(string path)
             using (var writer = new FileStream(tmp, FileMode.CreateNew))
             {
                 JsonSerializer.Serialize(writer, state);
+                if (writer.Length > 4 * 1024 * 1024) throw new IOException("Conditional queue journal capacity exceeded");
                 writer.Flush(flushToDisk: true);
             }
+            if (beforeReplace is not null && !beforeReplace()) throw new IOException("Queue recovery evidence expired");
             if (File.Exists(path)) File.Replace(tmp, path, null);
             else File.Move(tmp, path);
         }
@@ -102,8 +116,36 @@ internal sealed class ConditionalQueueJournal(string path)
     internal QueueOperation? Read(string controller, string id) => WithStore(s => s.Controller == controller
         ? s.Operations.GetValueOrDefault(id) : null);
 
+    internal QueueOperation[] Pending() => File.Exists(path)
+        ? WithStore(s => s.Operations.Values.Where(x => !x.Terminal).ToArray()) : [];
+
+    internal QueueOperation? ResolveStale(string controller, string id, string run, string owner, string revision,
+        string outcome, string reason, string evidence, string channel, string? verifiedPhase, Func<bool> stillSafe)
+        => WithStore<QueueOperation?>(s =>
+    {
+        if (controller != s.Controller || !Token(run) || !s.Operations.TryGetValue(id, out var old)
+            || old.Terminal || old.Owner == owner || !Token(old.Owner) || old.RunId != run || old.Revision != revision
+            || old.Status != "accepted" || evidence.Length != 64 || old.Binding is { } b && b.Channel != channel) return null;
+        var reserved = old.CommandId is null && !old.Sent && !old.Running;
+        var original = verifiedPhase is "done" or "error" or "stopped";
+        if (old.CommandId is null && !reserved || !((outcome, reason, verifiedPhase) switch
+        {
+            ("interrupted", "dispatch_interrupted", null) => reserved,
+            ("outcome_unknown", "terminal_evidence_lost", null) => !reserved,
+            ("completed", "verified_agent_terminal", "done") or ("failed", "verified_agent_terminal", "error")
+                or ("cancelled", "verified_agent_terminal", "stopped") => !reserved,
+            _ => false,
+        }) || !stillSafe()) return null;
+        var resolved = old with { Status = outcome, Running = false, NeverDispatched = reserved,
+            Audit = new(old.Status, old.Running, revision, reason, evidence, channel, DateTimeOffset.UtcNow,
+                original ? "agent" : "human") };
+        s.Operations[id] = resolved;
+        Save(s, stillSafe);
+        return resolved;
+    });
+
     internal (QueueOperation? Record, bool Created) Reserve(string controller, string id, string digest, string owner,
-        bool eligible) => WithStore<(QueueOperation?, bool)>(s =>
+        bool eligible, QueueBinding? binding = null) => WithStore<(QueueOperation?, bool)>(s =>
     {
         if (s.Controller != controller || !Token(id)) return (null, false);
         if (s.Operations.TryGetValue(id, out var old))
@@ -111,7 +153,7 @@ internal sealed class ConditionalQueueJournal(string path)
         if (s.Operations.Count >= MaxOperations) return (null, false); // Never evict an idempotency key
         var accept = eligible && !s.Operations.Values.Any(x => !x.Terminal);
         var item = new QueueOperation(s.Controller, id, digest, accept ? Guid.NewGuid().ToString("N") : null,
-            accept ? "accepted" : "conflict", owner, NeverDispatched: !accept);
+            accept ? "accepted" : "conflict", owner, NeverDispatched: !accept, Binding: accept ? binding : null);
         s.Operations.Add(id, item);
         Save(s);
         return (item, accept);
@@ -135,7 +177,7 @@ internal sealed class ConditionalQueueJournal(string path)
         var accept = eligible && !s.Operations.Values.Any(op => !op.Terminal);
         var records = members.Select(m => new QueueOperation(controller, m.OperationId, m.Digest,
             accept ? Guid.NewGuid().ToString("N") : null, accept ? "accepted" : "conflict", owner,
-            NeverDispatched: !accept)).ToArray();
+            NeverDispatched: !accept, Binding: accept ? m.Binding : null)).ToArray();
         foreach (var operation in records) s.Operations.Add(operation.OperationId, operation);
         Save(s);
         return (records, accept);

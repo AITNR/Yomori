@@ -10,6 +10,7 @@ pub mod logtail;
 pub mod monitor;
 pub mod proc;
 pub mod proto;
+mod recovery;
 pub mod runner;
 pub mod secret;
 pub mod session;
