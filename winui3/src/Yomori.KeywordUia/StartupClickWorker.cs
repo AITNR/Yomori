@@ -15,7 +15,6 @@ namespace Yomori.KeywordUia;
 internal static class StartupClickWorker
 {
     private const int GaRoot = 2;
-    private const uint GwOwner = 4;
     private const int SwRestore = 9;
     private const uint MouseMove = 0x0001;
     private const uint MouseLeftDown = 0x0002;
@@ -48,6 +47,16 @@ internal static class StartupClickWorker
                 default: response.Code = "invalid-request"; break;
             }
         }
+        catch (UnauthorizedAccessException) when (request.Action is "pick-window" or "pick-button")
+        {
+            response.Code = "access-denied";
+            response.Message = "Windows 无法读取此窗口的无障碍信息，请检查主控与目标软件的运行权限。";
+        }
+        catch (ElementNotAvailableException) when (request.Action is "pick-window" or "pick-button")
+        {
+            response.Code = "target-vanished";
+            response.Message = "目标窗口或控件已关闭，请打开目标软件后重新标注。";
+        }
         catch (Exception error)
         {
             // Keep UI text and process paths out of diagnostics. The result carries only a fixed code.
@@ -68,49 +77,54 @@ internal static class StartupClickWorker
 
     private static void PickWindow(StartupClickRequest request, StartupClickResponse response)
     {
-        var hwnd = TopWindowAt(request.X, request.Y);
-        if (!ReadWindow(hwnd, response))
-        {
-            response.Code = "no-window";
-            response.Message = "指针下没有可读取的窗口。";
-            return;
-        }
-        response.Code = "window";
+        if (ReadPickedWindow(request, response, out _)) response.Code = "window";
     }
 
     private static void PickButton(StartupClickRequest request, StartupClickResponse response)
     {
-        var hwnd = TopWindowAt(request.X, request.Y);
-        if (!ReadWindow(hwnd, response))
+        if (!ReadPickedWindow(request, response, out var hwnd)) return;
+        var root = AutomationElement.FromHandle(hwnd);
+        var hit = AutomationElement.FromPoint(new System.Windows.Point(request.X, request.Y));
+        if (hit is not null && TryFindInvokable(hit, root, WindowPid(hwnd), out var button) && FillButton(button, root, response))
         {
-            response.Code = "no-window";
-            response.Message = "指针下没有可读取的窗口。";
+            response.Code = "button";
             return;
         }
 
-        SaveRelativeLocation(hwnd, request.X, request.Y, response);
-        try
-        {
-            var element = AutomationElement.FromPoint(new System.Windows.Point(request.X, request.Y));
-            if (element is not null && TryFindInvokable(element, WindowPid(hwnd), out var button))
-            {
-                FillButton(button, hwnd, response);
-                response.Code = "button";
-                return;
-            }
-        }
-        catch (ElementNotAvailableException) { }
-        catch (InvalidOperationException) { }
-        catch (COMException) { }
+        response.Code = "button-unavailable";
+        response.Message = "指针下没有可读取名称的 Windows 无障碍控件。请拖到目标按钮上重试。";
+    }
 
-        response.Code = "position";
-        response.Message = "此处没有可调用的 UI 自动化按钮，已记录窗口内点击落点。";
+    private static bool ReadPickedWindow(StartupClickRequest request, StartupClickResponse response, out IntPtr hwnd)
+    {
+        hwnd = TopWindowAt(request.X, request.Y);
+        var pid = WindowPid(hwnd);
+        if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || pid <= 0 || pid == request.ExcludePid
+            || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()
+            || WindowClass(hwnd) is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "WorkerW" or "Progman")
+        {
+            response.Code = "no-window";
+            response.Message = "请把标注拖到主控桌面上打开的目标软件窗口。";
+            return false;
+        }
+
+        response.WindowTitle = StartupClickWindowTitle.Normalize(WindowTitle(hwnd));
+        if (response.WindowTitle.Length == 0)
+        {
+            response.Code = "no-window-keyword";
+            response.Message = "此窗口标题没有可用的关键词，请填写目标窗口关键词。";
+            return false;
+        }
+        response.WindowClass = StartupClickWindowTitle.ClassKey(WindowClass(hwnd));
+        response.WindowProcessPath = ImageOf(pid);
+        return true;
     }
 
     private static void Execute(StartupClickRequest request, StartupClickResponse response)
     {
         var target = request.Target;
-        if (target is null || string.IsNullOrWhiteSpace(target.WindowTitle)
+        var keywords = StartupClickWindowTitle.Normalize(target?.WindowKeywords ?? target?.WindowTitle);
+        if (target is null || keywords.Length == 0
             || (string.IsNullOrWhiteSpace(target.ButtonName) && !HasLocation(target)))
         {
             response.Code = "invalid-config";
@@ -123,7 +137,7 @@ internal static class StartupClickWorker
         while (watch.ElapsedMilliseconds < timeout)
         {
             if (IsCancelled(request)) { response.Code = "cancelled"; return; }
-            var windows = FindWindows(target, request.TargetPid);
+            var windows = FindWindows(target, keywords, request.TargetPid);
             if (windows.Count > 1)
             {
                 response.Code = "ambiguous-window";
@@ -133,7 +147,6 @@ internal static class StartupClickWorker
             if (windows.Count == 1)
             {
                 var hwnd = windows[0];
-                var pid = WindowPid(hwnd);
                 var resolution = ResolveTarget(hwnd, target);
                 if (resolution.Code == "ready")
                 {
@@ -198,10 +211,13 @@ internal static class StartupClickWorker
         var hasSelector = !string.IsNullOrWhiteSpace(target.ButtonAutomationId)
             || !string.IsNullOrWhiteSpace(target.ButtonControlType)
             || !string.IsNullOrWhiteSpace(target.ButtonClass)
+            || !string.IsNullOrWhiteSpace(target.ButtonFrameworkId)
             || target.ButtonPath is { Count: > 0 };
         if (hasSelector)
         {
-            var matches = nodes.Where(node => MatchesMarkedButton(target, node.Data, node.Path)).ToList();
+            var matches = nodes.Where(node => MatchesMarkedButton(target, node.Data, node.Path)
+                && (string.IsNullOrEmpty(target.ButtonFrameworkId)
+                    || string.Equals(target.ButtonFrameworkId, node.FrameworkId, StringComparison.Ordinal))).ToList();
             if (matches.Count > 1) return ("ambiguous-button", null, false);
             if (matches.Count == 1) return ("ready", matches[0].Element, false);
             return ("not-ready", null, false);
@@ -233,7 +249,8 @@ internal static class StartupClickWorker
                 var actual = path[i];
                 if (!string.Equals(marked.Type, actual.Type, StringComparison.Ordinal)
                     || !string.Equals(marked.AutomationId, actual.AutomationId, StringComparison.Ordinal)
-                    || !string.Equals(marked.Name, actual.Name, StringComparison.Ordinal)
+                    // The root Name can mirror the versioned window title.
+                    || (i != 0 && !string.Equals(marked.Name, actual.Name, StringComparison.Ordinal))
                     || !string.Equals(marked.Class, actual.Class, StringComparison.Ordinal)) return false;
             }
         }
@@ -313,55 +330,42 @@ internal static class StartupClickWorker
     private static bool IsCancelled(StartupClickRequest request) =>
         request.CancelPath.Length > 0 && File.Exists(request.CancelPath);
 
-    private static List<IntPtr> FindWindows(StartupClickTargetData target, int targetPid)
+    private static List<IntPtr> FindWindows(StartupClickTargetData target, string keywords, int targetPid)
     {
-        var identityMatches = new List<IntPtr>();
-        var titleMatches = new List<IntPtr>();
-        var hasIdentity = !string.IsNullOrWhiteSpace(target.WindowProcessPath) || !string.IsNullOrWhiteSpace(target.WindowClass);
-        var expectedTitle = (target.WindowTitle ?? string.Empty).Trim();
+        var matches = new List<IntPtr>();
+        var launchedMatches = new List<IntPtr>();
+        var hasImage = !string.IsNullOrWhiteSpace(target.WindowProcessPath);
+        var expectedClass = StartupClickWindowTitle.ClassKey(target.WindowClass);
+        // A controller and a channel can install the same script under different directories.
+        var matchExecutableName = target.MatchExecutableName && expectedClass.Length > 0;
+        var expectedImage = matchExecutableName ? Path.GetFileName(target.WindowProcessPath) : target.WindowProcessPath;
         EnumWindows((hwnd, _) =>
         {
             if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || GetAncestor(hwnd, GaRoot) != hwnd) return true;
             var pid = WindowPid(hwnd);
-            if (pid <= 0) return true;
-            if (!string.IsNullOrWhiteSpace(target.WindowProcessPath)
-                && !string.Equals(ImageOf(pid), target.WindowProcessPath, StringComparison.OrdinalIgnoreCase)) return true;
-            if (!string.IsNullOrWhiteSpace(target.WindowClass)
-                && !string.Equals(WindowClass(hwnd), target.WindowClass, StringComparison.Ordinal)) return true;
-            var title = WindowTitle(hwnd);
-            if (title.Length == 0) return true;
-            identityMatches.Add(hwnd);
-            if (string.Equals(title, expectedTitle, StringComparison.OrdinalIgnoreCase)) titleMatches.Add(hwnd);
-            return identityMatches.Count < 64;
+            if (pid <= 0 || (pid != targetPid && !hasImage)) return true;
+            if (!StartupClickWindowTitle.Matches(WindowTitle(hwnd), keywords)) return true;
+            if (expectedClass.Length > 0
+                && !string.Equals(StartupClickWindowTitle.ClassKey(WindowClass(hwnd)), expectedClass, StringComparison.Ordinal)) return true;
+            if (hasImage)
+            {
+                var image = ImageOf(pid);
+                if (matchExecutableName) image = Path.GetFileName(image);
+                if (!string.Equals(image, expectedImage, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            matches.Add(hwnd);
+            if (pid == targetPid) launchedMatches.Add(hwnd);
+            return launchedMatches.Count < 2;
         }, IntPtr.Zero);
-
-        // Prefer the exact process that launched this task when it owns a title-matched window.
-        if (targetPid > 0)
-        {
-            var pidTitleMatches = titleMatches.Where(hwnd => WindowPid(hwnd) == targetPid).ToList();
-            if (pidTitleMatches.Count > 0) return pidTitleMatches;
-        }
-        if (titleMatches.Count > 0) return titleMatches;
-        if (!hasIdentity) return new();
-
-        // A title change is tolerated only when one unowned top-level window uniquely matches
-        // the saved process/class identity. This prevents selecting a settings dialog or popup.
-        var uniqueRoots = identityMatches.Where(hwnd => GetWindow(hwnd, GwOwner) == IntPtr.Zero).ToList();
-        if (targetPid > 0)
-        {
-            var pidRoots = uniqueRoots.Where(hwnd => WindowPid(hwnd) == targetPid).ToList();
-            if (pidRoots.Count == 1) return pidRoots;
-        }
-        return uniqueRoots.Count == 1 ? uniqueRoots : new();
+        return launchedMatches.Count > 0 ? launchedMatches : matches;
     }
 
-    private static List<(AutomationElement Element, StartupClickPathPartData Data, List<StartupClickPathPartData> Path)> ReadButtons(IntPtr hwnd, int pid)
+    private static List<(AutomationElement Element, StartupClickPathPartData Data, List<StartupClickPathPartData> Path, string FrameworkId)> ReadButtons(IntPtr hwnd, int pid)
     {
-        var result = new List<(AutomationElement, StartupClickPathPartData, List<StartupClickPathPartData>)>();
+        var result = new List<(AutomationElement, StartupClickPathPartData, List<StartupClickPathPartData>, string)>();
         var root = AutomationElement.FromHandle(hwnd);
         var walker = TreeWalker.ControlViewWalker;
         var rootPath = new List<StartupClickPathPartData> { ToPathPart(root) };
-        var depth = 0;
         for (var element = walker.GetFirstChild(root); element is not null; element = walker.GetNextSibling(element))
             Visit(element, 0, rootPath);
         return result;
@@ -375,7 +379,7 @@ internal static class StartupClickWorker
                 if (info.ProcessId != pid || info.IsOffscreen || !info.IsEnabled) return;
                 var currentPath = new List<StartupClickPathPartData>(parentPath) { ToPathPart(info) };
                 if (element.TryGetCurrentPattern(InvokePattern.Pattern, out _))
-                    result.Add((element, currentPath[currentPath.Count - 1], currentPath));
+                    result.Add((element, currentPath[currentPath.Count - 1], currentPath, info.FrameworkId ?? string.Empty));
                 for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
                     Visit(child, level + 1, currentPath);
             }
@@ -395,86 +399,51 @@ internal static class StartupClickWorker
         Class = info.ClassName ?? string.Empty,
     };
 
-    private static bool TryFindInvokable(AutomationElement hit, int pid, out AutomationElement button)
+    private static bool TryFindInvokable(AutomationElement hit, AutomationElement root, int pid, out AutomationElement button)
     {
-        var current = hit;
-        for (var depth = 0; depth < 16 && current is not null; depth++)
+        var walker = TreeWalker.ControlViewWalker;
+        var current = walker.Normalize(hit);
+        for (var depth = 0; depth < 23 && current is not null && !current.Equals(root); depth++)
         {
-            try
+            var info = current.Current;
+            if (info.ProcessId != pid) break;
+            if (current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
             {
-                var info = current.Current;
-                if (info.ProcessId != pid) break;
-                if (info.IsEnabled && !info.IsOffscreen && current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
-                {
-                    button = current;
-                    return true;
-                }
-                current = TreeWalker.ControlViewWalker.GetParent(current);
+                button = current;
+                return info.IsEnabled && !info.IsOffscreen && !string.IsNullOrWhiteSpace(info.Name);
             }
-            catch (ElementNotAvailableException) { break; }
-            catch (InvalidOperationException) { break; }
-            catch (COMException) { break; }
+            current = walker.GetParent(current);
         }
         button = null!;
         return false;
     }
 
-    private static void FillButton(AutomationElement button, IntPtr hwnd, StartupClickResponse response)
+    private static bool FillButton(AutomationElement button, AutomationElement root, StartupClickResponse response)
     {
-        var pid = WindowPid(hwnd);
-        response.ButtonPath.Clear();
+        if (button.Current.ProcessId != root.Current.ProcessId) return false;
+        var path = new List<StartupClickPathPartData>();
         var walker = TreeWalker.ControlViewWalker;
-        var current = button;
-        for (var depth = 0; depth < 24 && current is not null; depth++)
+        for (var current = button; current is not null && path.Count < 24; current = walker.GetParent(current))
         {
-            var info = current.Current;
-            if (info.ProcessId != pid) break;
-            response.ButtonPath.Insert(0, new StartupClickPathPartData
-            {
-                Type = info.ControlType.ProgrammaticName.Replace("ControlType.", string.Empty),
-                AutomationId = info.AutomationId,
-                Name = info.Name,
-                Class = info.ClassName,
-            });
-            if (current.Equals(AutomationElement.FromHandle(hwnd))) break;
-            current = walker.GetParent(current);
+            var part = ToPathPart(current);
+            path.Add(part);
+            if (!current.Equals(root)) continue;
+            part.Name = string.Empty;
+            response.ButtonName = path[0].Name;
+            response.ButtonAutomationId = path[0].AutomationId;
+            response.ButtonControlType = path[0].Type;
+            response.ButtonClass = path[0].Class;
+            response.ButtonFrameworkId = button.Current.FrameworkId ?? string.Empty;
+            path.Reverse();
+            response.ButtonPath = path;
+            return !string.IsNullOrWhiteSpace(response.ButtonName);
         }
-        var selected = button.Current;
-        response.ButtonName = selected.Name ?? string.Empty;
-        response.ButtonAutomationId = selected.AutomationId ?? string.Empty;
-        response.ButtonControlType = selected.ControlType.ProgrammaticName.Replace("ControlType.", string.Empty);
-        response.ButtonClass = selected.ClassName ?? string.Empty;
-    }
-
-    private static void SaveRelativeLocation(IntPtr hwnd, int x, int y, StartupClickResponse response)
-    {
-        if (!GetClientRect(hwnd, out var client) || client.Right <= client.Left || client.Bottom <= client.Top) return;
-        var point = new POINT { X = x, Y = y };
-        if (!ScreenToClient(hwnd, ref point)) return;
-        var width = client.Right - client.Left;
-        var height = client.Bottom - client.Top;
-        if (point.X < 0 || point.Y < 0 || point.X >= width || point.Y >= height) return;
-        response.LocationX = Math.Max(0, Math.Min(1, (double)point.X / width));
-        response.LocationY = Math.Max(0, Math.Min(1, (double)point.Y / height));
-        response.ClientWidth = width;
-        response.ClientHeight = height;
-        response.Dpi = GetDpiForWindow(hwnd);
-    }
-
-    private static bool ReadWindow(IntPtr hwnd, StartupClickResponse response)
-    {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
-        var pid = WindowPid(hwnd);
-        if (pid <= 0) return false;
-        response.WindowTitle = WindowTitle(hwnd);
-        response.WindowClass = WindowClass(hwnd);
-        response.WindowProcessPath = ImageOf(pid);
-        return response.WindowTitle.Length > 0;
+        return false;
     }
 
     private static IntPtr TopWindowAt(int x, int y)
     {
-        var hwnd = WindowFromPoint(new POINT { X = x, Y = y });
+        var hwnd = WindowFromPhysicalPoint(new POINT { X = x, Y = y });
         return hwnd == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hwnd, GaRoot);
     }
 
@@ -500,9 +469,14 @@ internal static class StartupClickWorker
 
     private static string ImageOf(int pid)
     {
-        using var process = Process.GetProcessById(pid);
-        try { return process.MainModule?.FileName ?? string.Empty; }
-        catch { return string.Empty; }
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.MainModule?.FileName ?? string.Empty;
+        }
+        catch (ArgumentException) { return string.Empty; }
+        catch (System.ComponentModel.Win32Exception) { return string.Empty; }
+        catch (InvalidOperationException) { return string.Empty; }
     }
 
     private static void EnsurePerMonitorDpiAwareness()
@@ -530,11 +504,12 @@ internal static class StartupClickWorker
     private delegate bool EnumWindowProc(IntPtr hwnd, IntPtr lParam);
 
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowProc callback, IntPtr lParam);
-    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPhysicalPoint(POINT point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, int flags);
-    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] private static extern IntPtr GetDesktopWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
-    [DllImport("user32.dll")] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);

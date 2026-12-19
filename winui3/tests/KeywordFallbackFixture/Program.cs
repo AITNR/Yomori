@@ -13,7 +13,10 @@ internal static class Program
         if (args.Length != 2) return;
         var mode = args[0];
         var countFile = args[1];
-        var window = new Window { Title = "Yomori UIA isolated fixture", Width = 430, Height = 260,
+        var startupMarkFixture = mode == "startup-v1" || mode == "startup-v2";
+        var title = mode == "startup-v1" ? "Yomori UIA isolated fixture v2.36.0-beta.5 (build #328)"
+            : mode == "startup-v2" ? "Yomori UIA isolated fixture - v3.11.0" : "Yomori UIA isolated fixture";
+        var window = new Window { Title = title, Width = 430, Height = 260,
             WindowStartupLocation = WindowStartupLocation.CenterScreen, Topmost = true };
         var board = new GroupBox { Header = "测试任务", Margin = new Thickness(20) };
         AutomationProperties.SetAutomationId(board, "fixture.task");
@@ -40,6 +43,20 @@ internal static class Program
             File.WriteAllText(countFile, (++invocations).ToString());
             if (mode != "timeout") Running();
         };
+        if (startupMarkFixture)
+        {
+            panel.Children.Remove(start);
+            start.Margin = new Thickness(0);
+            start.Width = 160;
+            start.Height = 50;
+            start.HorizontalAlignment = HorizontalAlignment.Center;
+            start.VerticalAlignment = VerticalAlignment.Center;
+            start.Content = new TextBlock { Text = "执行任务" };
+            AutomationProperties.SetName(start, "执行任务");
+            var grid = new Grid();
+            grid.Children.Add(start);
+            window.Content = grid;
+        }
         if (mode == "running") Running();
         if (mode == "disabled") start.IsEnabled = false;
         if (mode == "duplicate")

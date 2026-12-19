@@ -550,14 +550,10 @@ public sealed partial class AgentSessionServer : IDisposable
     }
 
     internal const string MinimumModelLogErrorCaptureVersion = "3.2.8";
-    internal const string MinimumStartupClickAgentVersion = "3.2.11";
-    private const string StartupClickCapability = "startup_click_v1";
+    internal const string MinimumStartupClickAgentVersion = "3.2.12";
 
     internal bool SupportsModelLogErrorCapture => _session is { IsFresh: true } session &&
         session.Implementation == "rust" && AgentVersionInfo.IsAtLeast(session.Version, MinimumModelLogErrorCaptureVersion);
-
-    internal bool SupportsStartupClick => _session is { IsFresh: true } session &&
-        session.Implementation == "rust" && AgentVersionInfo.IsAtLeast(session.Version, MinimumStartupClickAgentVersion);
 
     internal bool SendLogErrorCapture(string id, string task, string captureId, ulong tailToken, string? connectionGeneration)
     {
@@ -633,100 +629,6 @@ public sealed partial class AgentSessionServer : IDisposable
             FailureLog.Write(stage, correlation: id, level: FailureLog.Level.Warning);
             return (new McpReplyFrame { Id = id, Error = message }, null);
         }
-    }
-
-    internal async Task<(McpReplyFrame Reply, string? Generation)> CaptureStartupClickDesktopAsync(
-        string expectedGeneration, CancellationToken cancellation)
-    {
-        var id = Guid.NewGuid().ToString("N")[..12];
-        if (_session is not { IsFresh: true } session || session.Generation != expectedGeneration
-            || !session.SupportsMcpDesktop || session.Implementation != "rust"
-            || !AgentVersionInfo.IsAtLeast(session.Version, MinimumStartupClickAgentVersion))
-            return (new McpReplyFrame { Id = id, Error = "目標会话不支持启动点击远程标注，请更新代理并重新登录。" }, null);
-        if (!await TryEnterWindowGateAsync(session.WindowCaptureGate, cancellation,
-            "agent-server.startup-click-capture-cancelled", id).ConfigureAwait(false))
-            return (new McpReplyFrame { Id = id, Error = "此通道正在采集窗口，请稍后重试。" }, null);
-        try
-        {
-            var reply = await CallMcpAsync(session, new McpCallFrame
-            {
-                Id = id,
-                Op = "startup_click_observe",
-                MaxWidth = 2048,
-            }, TimeSpan.FromSeconds(10), cancellation).ConfigureAwait(false);
-            if (!IsCurrent(session) || session.Generation != expectedGeneration)
-                return (new McpReplyFrame { Id = id, Error = "代理连接已变化；请重新打开远程标注。" }, null);
-            return reply.Ok && reply.Width > 0 && reply.Height > 0 && reply.SourceWidth > 0 && reply.SourceHeight > 0
-                && TryDesktopOrigin(reply.WindowBinding, out _, out _)
-                ? (reply, session.Generation)
-                : (new McpReplyFrame { Id = id, Error = string.IsNullOrEmpty(reply.Error) ? "读取远程桌面画面失败。" : reply.Error }, null);
-        }
-        finally { session.WindowCaptureGate.Release(); }
-    }
-
-    internal async Task<(McpReplyFrame Reply, string? Generation)> PickStartupClickAsync(
-        string expectedGeneration, string action, int x, int y, int sourceWidth, int sourceHeight,
-        int sourceX, int sourceY, CancellationToken cancellation)
-    {
-        var id = Guid.NewGuid().ToString("N")[..12];
-        if (_session is not { IsFresh: true } session || session.Generation != expectedGeneration)
-            return (new McpReplyFrame { Id = id, Error = "代理连接已变化；请重新打开远程标注。" }, null);
-        if (session.Implementation != "rust" || !AgentVersionInfo.IsAtLeast(session.Version, MinimumStartupClickAgentVersion))
-            return (new McpReplyFrame { Id = id, Error = $"远程标注需要 Rust 会话代理 {MinimumStartupClickAgentVersion} 或更新版本。" }, null);
-        if (!session.SupportsMcpDesktop)
-            return (new McpReplyFrame { Id = id, Error = "当前代理没有桌面操作能力；请重新部署后登录目标账户。" }, null);
-        if (!await TryEnterWindowGateAsync(session.WindowCaptureGate, cancellation,
-            "agent-server.startup-click-pick-cancelled", id).ConfigureAwait(false))
-            return (new McpReplyFrame { Id = id, Error = "此通道正在采集窗口，请稍后重试。" }, null);
-
-        try
-        {
-            if (!IsCurrent(session) || session.Generation != expectedGeneration)
-                return (new McpReplyFrame { Id = id, Error = "代理连接已变化；请重新打开远程标注。" }, null);
-            var capability = await CallMcpAsync(session,
-                new McpCallFrame { Id = id, Op = "startup_click_capabilities" }, TimeSpan.FromSeconds(5), cancellation)
-                .ConfigureAwait(false);
-            if (!IsCurrent(session) || session.Generation != expectedGeneration)
-                return (new McpReplyFrame { Id = id, Error = "代理连接已变化；请重新打开远程标注。" }, null);
-            if (!capability.Ok || capability.Data != StartupClickCapability)
-                return (new McpReplyFrame { Id = id, Error = "远程代理不支持启动点击标注，请更新代理后重新登录目标账户。" }, null);
-
-            // Reject a stale screenshot if the remote desktop changed resolution or monitor origin.
-            var currentScreen = await CallMcpAsync(session, new McpCallFrame
-            {
-                Id = Guid.NewGuid().ToString("N")[..12],
-                Op = "startup_click_observe",
-                MaxWidth = 2048,
-            }, TimeSpan.FromSeconds(10), cancellation).ConfigureAwait(false);
-            if (!IsCurrent(session) || session.Generation != expectedGeneration)
-                return (new McpReplyFrame { Id = id, Error = "代理连接已变化；请重新打开远程标注。" }, null);
-            if (!currentScreen.Ok || currentScreen.SourceWidth != sourceWidth || currentScreen.SourceHeight != sourceHeight
-                || !TryDesktopOrigin(currentScreen.WindowBinding, out var currentX, out var currentY)
-                || currentX != sourceX || currentY != sourceY)
-                return (new McpReplyFrame { Id = id, Error = "远程桌面尺寸或显示器布局已变化，请重新标注。" }, null);
-
-            var reply = await CallMcpAsync(session, new McpCallFrame
-            {
-                Id = Guid.NewGuid().ToString("N")[..12],
-                Op = "startup_click_pick",
-                X = x,
-                Y = y,
-                Button = action,
-            }, TimeSpan.FromSeconds(15), cancellation).ConfigureAwait(false);
-            return IsCurrent(session) && session.Generation == expectedGeneration
-                ? (reply, session.Generation)
-                : (new McpReplyFrame { Id = reply.Id, Error = "拾取期间代理连接已变化；请重新标注。" }, null);
-        }
-        finally { session.WindowCaptureGate.Release(); }
-    }
-
-    internal static bool TryDesktopOrigin(string? binding, out int x, out int y)
-    {
-        x = 0;
-        y = 0;
-        if (binding is null || !binding.StartsWith("startup_click_desktop_origin:", StringComparison.Ordinal)) return false;
-        var values = binding["startup_click_desktop_origin:".Length..].Split(':');
-        return values.Length == 2 && int.TryParse(values[0], out x) && int.TryParse(values[1], out y);
     }
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
