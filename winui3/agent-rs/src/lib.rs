@@ -7,6 +7,7 @@ mod gui_replay;
 pub mod integrity;
 pub mod log;
 pub mod logtail;
+pub mod mas;
 pub mod monitor;
 pub mod proc;
 pub mod proto;

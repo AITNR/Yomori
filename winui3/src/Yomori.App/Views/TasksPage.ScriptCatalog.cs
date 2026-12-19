@@ -106,6 +106,10 @@ public sealed partial class TasksPage
         var searchRow = new Grid { ColumnSpacing = 8 };
         searchRow.ColumnDefinitions.Add(new ColumnDefinition());
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var mas = new Button { Content = "MAS 插件中心" };
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(mas, 2);
+        searchRow.Children.Add(mas);
         searchRow.Children.Add(search);
         Grid.SetColumn(updateAdaptation, 1);
         searchRow.Children.Add(updateAdaptation);
@@ -143,6 +147,17 @@ public sealed partial class TasksPage
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
         content.Children.Add(searchControls);
         content.Children.Add(results);
+        var plugins = new ListView { Height = Math.Max(105, list.Height - 96), Visibility = Visibility.Collapsed };
+        var details = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxLines = 4, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(plugins, "MAS 官方插件目录");
+        plugins.SelectionChanged += (_, _) => details.Text = (plugins.SelectedItem as MasListing)?.Details ?? "";
+        content.Children.Add(plugins);
+        content.Children.Add(details);
+        using var catalogLifetime = new CancellationTokenSource();
+        bool browsingMas = false;
+        int catalogGeneration = 0;
+        MasListing[]? listings = MasCatalog.Last;
+        string localSearch = "";
         var title = new TextBlock
         {
             Text = "选择脚本",
@@ -194,6 +209,15 @@ public sealed partial class TasksPage
         void Filter()
         {
             var words = search.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (browsingMas)
+            {
+                var filtered = (listings ?? Array.Empty<MasListing>()).Where(item => words.All(word =>
+                    $"{item} {item.Description}".Contains(word, StringComparison.OrdinalIgnoreCase))).ToArray();
+                plugins.ItemsSource = filtered;
+                plugins.SelectedIndex = filtered.Length > 0 ? 0 : -1;
+                if (filtered.Length == 0 && listings != null) details.Text = "没有找到匹配的插件";
+                return;
+            }
             var selectedId = (list.SelectedItem as ScriptCatalogItem)?.Project.Id;
             var matches = catalog.Where(item => words.All(word =>
                 item.SearchText.Contains(word, StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -213,6 +237,7 @@ public sealed partial class TasksPage
                 catalog = BuildCatalog(current);
                 Filter();
             }
+            if (browsingMas) return;
             adaptationStatus.Text = updateResult.Length == 0 ? $"脚本适配 v{library.Rev}"
                 : $"脚本适配 v{library.Rev} · {updateResult}";
         }
@@ -262,7 +287,39 @@ public sealed partial class TasksPage
             })) FailureLog.Write("script-catalog.enqueue-adaptation-result", correlation: correlation, level: FailureLog.Level.Warning);
         };
 
-        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem;
+        mas.Click += async (_, _) =>
+        {
+            var generation = ++catalogGeneration;
+            browsingMas = !browsingMas;
+            if (browsingMas) localSearch = search.Text;
+            title.Text = browsingMas ? "MAS 插件中心" : "选择脚本";
+            mas.Content = browsingMas ? "返回脚本" : "MAS 插件中心";
+            search.PlaceholderText = browsingMas ? "搜索插件或包名" : "搜索游戏、脚本或框架";
+            results.Visibility = manualAdd.Visibility = updateAdaptation.Visibility = browsingMas ? Visibility.Collapsed : Visibility.Visible;
+            plugins.Visibility = details.Visibility = browsingMas ? Visibility.Visible : Visibility.Collapsed;
+            dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
+            search.Text = browsingMas ? "" : localSearch;
+            Filter();
+            if (!browsingMas) { RefreshCatalog(); return; }
+            const string hint = "仅浏览官方目录，暂不支持安装或加入队列。";
+            adaptationStatus.Text = "正在获取插件目录…";
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            var resultText = hint;
+            MasListing[]? loaded = null;
+            try { loaded = await MasCatalog.ReadAsync(UpdateNetworkSettings.FromConfig(VM.Config), timeout.Token); }
+            catch (Exception ex)
+            {
+                if (catalogLifetime.IsCancellationRequested) return;
+                FailureLog.Write("mas.catalog", ex);
+                resultText = listings == null ? "获取失败，请检查网络或代理后重新进入。" : "刷新失败，显示上次目录。" + hint;
+            }
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration || !browsingMas || !_isPageLoaded) return;
+            listings = loaded ?? listings;
+            adaptationStatus.Text = resultText;
+            Filter();
+        };
+        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
         list.Loaded += (_, _) => SizeColumns();
         list.SizeChanged += (_, _) => SizeColumns();
         search.TextChanged += (_, _) => Filter();
@@ -273,7 +330,7 @@ public sealed partial class TasksPage
             SizeColumns();
             search.Focus(FocusState.Programmatic);
         };
-        dialog.Closed += (_, _) => dialogOpen = false;
+        dialog.Closed += (_, _) => { dialogOpen = false; catalogLifetime.Cancel(); };
         Filter();
 
         _scriptCatalogOpen = true;
@@ -284,7 +341,7 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
-            var selected = result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
+            var selected = !browsingMas && result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
             var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
                 candidate.Id.Equals(selected.Project.Id, StringComparison.OrdinalIgnoreCase));
             if (project is null && !(addManually && result == ContentDialogResult.None)) return;

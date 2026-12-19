@@ -34,6 +34,56 @@ permissions:
   contents: read
 
 jobs:
+  mas-compatibility:
+    name: MAS 执行器与 BetterGI 兼容验证
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: 0fa1cbabc0df397ab80b0ad5622f52da9601f18c
+          path: upstream/mas
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-BetterGI-Adapter
+          ref: 53683fc707f85769c0d412fc15ab8b6b854683b3
+          path: upstream/bettergi
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 测试分帧与非法输入
+        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::wire
+      - name: 准备固定版本依赖
+        working-directory: upstream/mas
+        run: |
+          python -m pip install uv
+          uv export --frozen --no-emit-project --output-file requirements-ci.txt
+          uv pip install --system -r requirements-ci.txt
+      - name: 原版 Worker 握手与 BetterGI 类型校验
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path upstream/mas).Path
+          $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP mas-work)).FullName
+          $env:MAS_PYTHON = (Get-Command python).Source
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path) -join ';'
+          $env:MAS_ROOTS = python -c "import json,sys; print(json.dumps(sys.path))"
+          $env:MAS_PATHS = @{source_root=$root; work_path=$work; cwd=$work; data_path=$work} | ConvertTo-Json -Compress
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::bettergi_worker -- --ignored --nocapture
+      - name: 上游合成任务端到端回归
+        working-directory: upstream/mas
+        run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
+
   adaptations:
     name: 校验脚本适配
     runs-on: windows-latest
