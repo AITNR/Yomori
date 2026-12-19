@@ -320,9 +320,9 @@ public sealed class MasProfile
     {
         get
         {
-            var field = _schema.AccountEnabledField;
-            var alias = LegacyAlias(field);
-            if (InfoHas(field, alias)) return GetInfoBool(field, alias) ?? true;
+            var fieldName = _schema.AccountEnabledField;
+            var alias = LegacyAlias(fieldName);
+            if (InfoHas(fieldName, alias)) return GetInfoBool(fieldName, alias) ?? true;
             return true;
         }
         set => SetInfoBool(_schema.AccountEnabledField, LegacyAlias(_schema.AccountEnabledField), value);
@@ -335,16 +335,16 @@ public sealed class MasProfile
         get
         {
             if (!UsesPlanMap) return string.Empty;
-            var field = _schema.AccountPlanField;
-            var value = GetInfoString(field, LegacyAlias(field));
+            var fieldName = _schema.AccountPlanField;
+            var value = GetInfoString(fieldName, LegacyAlias(fieldName));
             return string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!;
         }
         set
         {
             if (!UsesPlanMap) return;
             var normalized = string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!.Trim();
-            var field = _schema.AccountPlanField;
-            SetInfoString(field, LegacyAlias(field), normalized);
+            var fieldName = _schema.AccountPlanField;
+            SetInfoString(fieldName, LegacyAlias(fieldName), normalized);
         }
     }
 
@@ -361,13 +361,13 @@ public sealed class MasProfile
         {
             if (!SupportsBetterGiPlan) return;
             var group = EnsureObject(_user, _schema.AccountPlanJsonGroup);
-            var field = _schema.AccountPlanJsonField;
+            var fieldName = _schema.AccountPlanJsonField;
             var text = value ?? string.Empty;
-            if (text.Trim().Length == 0) group[field] = string.Empty;
+            if (text.Trim().Length == 0) group[fieldName] = string.Empty;
             else
             {
                 ParseObject(text, "一条龙计划必须是 JSON 对象。");
-                group[field] = text.Trim();
+                group[fieldName] = text.Trim();
             }
         }
     }
