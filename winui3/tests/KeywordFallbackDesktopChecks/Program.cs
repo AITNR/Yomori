@@ -40,6 +40,24 @@ bool FocusFixture(Process p)
     return FixtureFocus.ActivateOwnedFixture(h);
 }
 
+async Task<string?> ReadCountAfterClickAsync()
+{
+    for (var attempt = 0; attempt < 20; attempt++)
+    {
+        try
+        {
+            if (File.Exists(countFile))
+            {
+                var value = File.ReadAllText(countFile);
+                if (value.Length > 0) return value;
+            }
+        }
+        catch (IOException) { }
+        await Task.Delay(50);
+    }
+    return null;
+}
+
 void Close(Process p)
 {
     if (!p.HasExited) p.Kill(entireProcessTree: false);
@@ -56,7 +74,15 @@ try
     KeywordFallbackResult idle;
     using (var child = Start("idle"))
     {
-        try { idle = await Preview(child); }
+        try
+        {
+            idle = await Preview(child);
+            var center = FixtureFocus.ClientCenter(child);
+            var picked = await StartupClickBroker.PickAtPhysicalPointAsync(
+                "pick-window", center.X, center.Y, CancellationToken.None);
+            Verify(picked.Code == "window" && picked.WindowTitle == "Yomori UIA isolated fixture"
+                && !File.Exists(countFile), "startup-click window pick is read-only and selects only the fixture");
+        }
         finally { Close(child); }
     }
 
@@ -77,6 +103,35 @@ try
     };
     Verify(rule.IsComplete() && idle.LimitedTarget && running.LimitedTarget && !File.Exists(countFile),
         "two real read-only UIA previews, no invocation");
+
+    foreach (var mode in new[] { "idle", "timeout" })
+    {
+        if (File.Exists(countFile)) File.Delete(countFile);
+        using var child = Start(mode);
+        try
+        {
+            for (var pass = 0; pass < 30 && !FocusFixture(child); pass++) await Task.Delay(100);
+            var settings = new StartupClickSettings
+            {
+                Enabled = true,
+                WindowTitle = "Yomori UIA isolated fixture",
+                ButtonName = "执行任务",
+            };
+            var result = await StartupClickBroker.ExecuteLocalAsync(settings, child.Id, CancellationToken.None);
+            var actualClicks = await ReadCountAfterClickAsync();
+            Verify(result.Code == "sent" && actualClicks == "1",
+                $"startup-click {mode}: title+button name sends exactly once; code={result.Code}, count={actualClicks ?? "0"}");
+
+            if (mode == "timeout")
+            {
+                var state = await Preview(child);
+                Verify(state.Code == "preview" && state.Markers.Any(marker => marker.Name == "已就绪")
+                    && state.Markers.All(marker => marker.Name != "任务运行中"),
+                    "startup-click timeout fixture has no run-page acknowledgement but still returns sent");
+            }
+        }
+        finally { Close(child); }
+    }
 
     foreach (var item in new (string Mode, string Result)[] { ("duplicate", "idle-not-confirmed"), ("disabled", "idle-not-confirmed"), ("running", "already-running"), ("idle", "confirmed"), ("timeout", "invoked-unconfirmed") })
     {
@@ -114,6 +169,16 @@ internal static class FixtureFocus
     // Test harness only: place its own inert window in front. Production never grabs focus.
     internal static IntPtr Foreground => GetForegroundWindow();
     internal static int Pid(IntPtr h) { GetWindowThreadProcessId(h, out var pid); return pid; }
+    internal static (int X, int Y) ClientCenter(Process process)
+    {
+        process.Refresh();
+        var window = process.MainWindowHandle;
+        if (window == IntPtr.Zero || Pid(window) != process.Id || !GetClientRect(window, out var rect))
+            throw new InvalidOperationException("Fixture client area is unavailable.");
+        var point = new POINT { X = (rect.Right - rect.Left) / 2, Y = (rect.Bottom - rect.Top) / 2 };
+        if (!ClientToScreen(window, ref point)) throw new InvalidOperationException("Fixture point could not be mapped to screen.");
+        return (point.X, point.Y);
+    }
     internal static bool ActivateOwnedFixture(IntPtr h)
     {
         if (Foreground == h) return true;
@@ -127,9 +192,13 @@ internal static class FixtureFocus
         finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
     }
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref POINT point);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint from, uint to, bool attach);
     [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { internal int X; internal int Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { internal int Left; internal int Top; internal int Right; internal int Bottom; }
 }

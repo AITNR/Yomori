@@ -196,7 +196,6 @@ public sealed class ScriptRunner
     /// </summary>
     private readonly ManualResetEventSlim _stopSignal = new(false);
     private volatile bool _pauseRequested;
-    private readonly ConcurrentDictionary<KeywordFallbackBroker.Session, byte> _keywordFallbackAttempts = new();
     private int _liveTaskWorkers;
     private volatile bool _runFinished;
 
@@ -549,7 +548,6 @@ public sealed class ScriptRunner
     public void RequestPause()
     {
         _pauseRequested = true;
-        foreach (var attempt in _keywordFallbackAttempts.Keys) attempt.Cancel();
         RaiseStatus("已暂停");
         Log("收到暂停请求：任务队列会暂停计时和后续检查，已启动的外部脚本不会被强制暂停。");
     }
@@ -1301,6 +1299,8 @@ public sealed class ScriptRunner
         }
 
         var name = task.DisplayName;
+        // Settings are edited live while a queue is running. This task uses the launch-time snapshot.
+        var startupClick = task.StartupClick?.Clone();
         var scriptText = task.ScriptPath.Trim();
         var timeoutSeconds = task.TimeoutSeconds;
 
@@ -1329,6 +1329,17 @@ public sealed class ScriptRunner
             Log(message);
             MarkTaskError(message, name);
             RaiseTaskCompleted(name, index, total, 0, "脚本路径为空，已跳过", abnormal: true);
+            return RunOutcome.Continue;
+        }
+
+        if (startupClick?.Enabled == true && !startupClick.IsComplete)
+        {
+            const string detail = "启动后点击配置不完整：请填写或标注目标窗口名称，以及按钮名称或点击落点。";
+            var message = $"任务「{name}」{detail}";
+            Log(message);
+            MarkTaskError(message, name);
+            _stats.AddRecord(name, 0, detail, task.WaitMode);
+            RaiseTaskCompleted(name, index, total, 0, detail, abnormal: true);
             return RunOutcome.Continue;
         }
 
@@ -1399,34 +1410,6 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        KeywordFallbackBroker.Session? fallback = null;
-        if (task.KeywordFallbackEnabled)
-        {
-            if (_runsInRemoteSession || !KeywordFallbackBroker.CanConfigure(task) ||
-                sourceRoot is not null || launchOkAp || monitorOkWindow || arguments.Length != 0)
-            {
-                Log("[控件兜底] 当前使用既有启动方式或非本地直接 EXE；不触发控件。");
-            }
-            else
-            {
-                try
-                {
-                    fallback = KeywordFallbackBroker.Begin(task.KeywordFallback ??
-                        throw new InvalidOperationException("尚未校准启动控件。"), scriptPath, _stopCancellation.Token);
-                }
-                catch (Exception error)
-                {
-                    FailureLog.Write("script-runner.keyword-fallback-preflight", error, _correlation, localOnly: true);
-                    if (_stopRequested) return RunOutcome.StopRequested;
-                    var detail = error is InvalidOperationException ? error.Message : "无法核验规则或有其他实例正在使用。";
-                    Log("[控件兜底] " + detail);
-                    MarkTaskError(detail, name);
-                    RaiseTaskCompleted(name, index, total, 0, detail, abnormal: true);
-                    return RunOutcome.Continue;
-                }
-            }
-        }
-        using var fallbackScope = fallback;
         var logTail = StartExternalLogTail(task, workingDirectory);
 
         IMonitoredProcess process;
@@ -1434,8 +1417,7 @@ public sealed class ScriptRunner
         var launchedAt = launchOkAp || monitorOkWindow ? DateTime.UtcNow.ToFileTimeUtc() : 0;
         try
         {
-            process = fallback is null ? ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp)
-                : KeywordFallbackBroker.StartScript(scriptPath, workingDirectory);
+            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp);
         }
         catch (Exception ex)
         {
@@ -1452,7 +1434,7 @@ public sealed class ScriptRunner
         }
 
         if (!trackOkAp) gameTracker?.Begin(process.Pid);
-        if (fallback is null) started();
+        started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
         if (logTail is not null)
@@ -1461,8 +1443,7 @@ public sealed class ScriptRunner
             logTail.AwaitingScreenshotProcess = false;
         }
 
-        Log(fallback is null ? $"任务「{name}」已启动，PID：{process.Pid}"
-            : $"任务「{name}」已打开程序，正在核验控件和运行状态。");
+        Log($"任务「{name}」已启动，PID：{process.Pid}");
 
 
         if (processNames.Count > 0)
@@ -1472,41 +1453,7 @@ public sealed class ScriptRunner
 
         var stopwatch = Stopwatch.StartNew();
         var confirmed = false;
-        if (fallback is not null)
-        {
-            string result;
-            _keywordFallbackAttempts.TryAdd(fallback, 0);
-            try
-            {
-                if (_pauseRequested) fallback.Cancel();
-                result = fallback.Trigger(process.Pid);
-            }
-            catch (Exception error)
-            {
-                FailureLog.Write("script-runner.keyword-fallback-attempt", error, _correlation, localOnly: true);
-                result = KeywordFallbackBroker.HasUnconfirmed(scriptPath) ? "invoked-unconfirmed" : "probe-unavailable";
-            }
-            finally { _keywordFallbackAttempts.TryRemove(fallback, out _); }
-
-            if (_stopRequested) return RunOutcome.StopRequested; // leave tracked process to existing cleanup
-            if (result is not ("confirmed" or "already-running"))
-            {
-                var reason = KeywordFallbackBroker.Explain(result);
-                Log("[控件兜底] " + reason);
-                MarkTaskError(reason, name);
-                StopExternalLogTail(task);
-                UntrackProcess(process);
-                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, reason, task.WaitMode);
-                RaiseTaskCompleted(name, index, total, (int)stopwatch.Elapsed.TotalSeconds, reason, abnormal: true);
-                return RunOutcome.Continue;
-            }
-
-            Log(result == "confirmed" ? "[控件兜底] 单次触发后已确认任务开始。"
-                : "[控件兜底] 已检测到运行状态，没有点击。");
-            started();
-            confirmed = true;
-        }
-        else if (trackOkAp)
+        if (trackOkAp)
         {
             Log($"任务「{name}」正在等待 ok-ap 便携版启动工作进程。");
             while (stopwatch.Elapsed.TotalSeconds < LaunchRelayGraceSeconds)
@@ -1564,7 +1511,47 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
+        if (startupClick?.Enabled == true)
+        {
+            StartupClickResponse result;
+            try
+            {
+                Log("[启动后点击] 正在等待标注的窗口和按钮。");
+                result = StartupClickBroker.ExecuteLocalAsync(startupClick, process.Pid, _stopCancellation.Token)
+                    .GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (_stopRequested) { return RunOutcome.StopRequested; }
+            catch (Exception error)
+            {
+                FailureLog.Write("script-runner.startup-click", error, _correlation, localOnly: true);
+                result = new StartupClickResponse { Code = "read-failed" };
+            }
+
+            if (_stopRequested || result.Code == "cancelled") return RunOutcome.StopRequested;
+            if (result.Code is not ("sent" or "sent-unconfirmed"))
+            {
+                var reason = StartupClickBroker.Explain(result.Code);
+                var message = $"任务「{name}」启动后点击失败：{reason}";
+                Log("[启动后点击] " + message);
+                MarkTaskError(message, name);
+                if (TerminateTrackedProcess(process)) Log($"[启动后点击] 已结束本次脚本进程 PID：{process.Pid}。");
+                StopExternalLogTail(task);
+                UntrackProcess(process);
+                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, reason, task.WaitMode);
+                RaiseTaskCompleted(name, index, total, (int)stopwatch.Elapsed.TotalSeconds, reason, abnormal: true);
+                return RunOutcome.Continue;
+            }
+            Log(result.Code == "sent" ? "[启动后点击] 已发送一次控件调用，继续按任务完成判断监控。"
+                : "[启动后点击] 输入结果无法确认；本次不重试，继续按任务完成判断监控。");
+        }
+
         if (!monitorOkWindow) InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
+
+        if (task.ConfirmEnterDelaySeconds > 0
+            && (task.WaitMode != WaitModes.FireAndContinue || startupClick?.Enabled == true))
+        {
+            SchedulePressEnter(task.ConfirmEnterDelaySeconds, name);
+        }
 
         if (task.WaitMode == WaitModes.FireAndContinue)
         {
@@ -1574,11 +1561,6 @@ public sealed class ScriptRunner
             _stats.AddRecord(name, 0, "启动后不等待", task.WaitMode);
             RaiseTaskCompleted(name, index, total, 0, "已启动（启动后不等待）", abnormal: false);
             return RunOutcome.Continue;
-        }
-
-        if (task.ConfirmEnterDelaySeconds > 0)
-        {
-            SchedulePressEnter(task.ConfirmEnterDelaySeconds, name);
         }
 
         var lastEmitSecond = -1;

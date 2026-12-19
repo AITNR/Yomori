@@ -377,7 +377,8 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
                 let request_started = Instant::now();
                 let window_operation = matches!(call.op.as_str(), "windows_list" | "window_v2_action"
-                    | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
+                    | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input"
+                    | "startup_click_pick" | "startup_click_capabilities");
                 let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
                     | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm");
                 let reply = match call.op.as_str() {
@@ -402,6 +403,15 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
                     "window_input_capabilities" => desktop::reply_data(call.id, window_input::CAPABILITY.to_string()),
+                    "startup_click_capabilities" => desktop::reply_data(call.id, "startup_click_v1".to_string()),
+                    "startup_click_pick" => {
+                        let result = crate::startup_click::pick(&call.button, call.x, call.y, &abort_mcp);
+                        match result.data {
+                            Some(data) if matches!(result.code.as_str(), "window" | "button" | "position") =>
+                                desktop::reply_data(call.id, data),
+                            _ => desktop::fail_reply(&call.id, if result.message.is_empty() { "远程标注失败" } else { &result.message }),
+                        }
+                    }
                     "window_activate_capabilities" => {
                         let state = owner.window_input.lock().unwrap();
                         if state.blocks_legacy() || owner.busy.load(Ordering::SeqCst) {

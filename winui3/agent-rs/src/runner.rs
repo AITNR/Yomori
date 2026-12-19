@@ -1387,6 +1387,16 @@ impl Runner {
             return RunOutcome::Continue;
         }
 
+        if task.startup_click.as_ref().is_some_and(|settings| settings.enabled && !settings.is_complete()) {
+            let detail = "启动后点击配置不完整：请填写或标注目标窗口名称，以及按钮名称或点击落点。";
+            let message = format!("任务「{name}」{detail}");
+            self.log(&message);
+            self.mark_task_error(&message);
+            self.stats.add(&self.config.command_id, &name, 0, detail, &task.wait_mode);
+            self.raise_task_completed(&name, index, total, 0, detail, true);
+            return RunOutcome::Continue;
+        }
+
         let script_path = match expand_path(&script_text) {
             Some(path) => path,
             None => {
@@ -1572,6 +1582,37 @@ impl Runner {
             self.log(&format!("任务「{name}」启动确认期内无法核验进程状态，继续按配置监控。"));
         }
 
+        if let Some(settings) = task.startup_click.as_ref().filter(|settings| settings.enabled) {
+            if self.stop.is_stopped() { return RunOutcome::StopRequested; }
+            self.log("[启动后点击] 正在等待标注的窗口和按钮。");
+            let click = crate::startup_click::execute(settings, pid, &self.stop);
+            if self.stop.is_stopped() || click.code == "cancelled" { return RunOutcome::StopRequested; }
+            match click.code.as_str() {
+                "sent" => self.log("[启动后点击] 已发送一次控件调用，继续按任务完成判断监控。"),
+                "sent-unconfirmed" => self.log("[启动后点击] 输入结果无法确认；本次不重试，继续按任务等待方式监控。"),
+                _ => {
+                    let reason = if click.message.is_empty() { format!("启动后点击失败（{}）。", click.code) }
+                        else { click.message };
+                    let message = format!("任务「{name}」启动后点击失败：{reason}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.terminate_tracked_tree(pid, "启动后点击失败");
+                    self.untrack(pid);
+                    self.set_log_shot_process(log_token, None);
+                    let elapsed = self.stop.elapsed(started).as_secs() as i32;
+                    self.stats.add(&self.config.command_id, &name, elapsed as i64, &reason, &task.wait_mode);
+                    self.raise_task_completed(&name, index, total, elapsed, &reason, true);
+                    return RunOutcome::Continue;
+                }
+            }
+        }
+
+        if task.confirm_enter_delay_seconds > 0
+            && (!fire_and_continue || task.startup_click.as_ref().is_some_and(|settings| settings.enabled))
+        {
+            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
+        }
+
         if fire_and_continue {
             self.set_log_shot_process(log_token, None);
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
@@ -1579,10 +1620,6 @@ impl Runner {
             self.stats.add(&self.config.command_id, &name, 0, "启动后不等待", &task.wait_mode);
             self.raise_task_completed(&name, index, total, 0, "已启动（启动后不等待）", false);
             return RunOutcome::Continue;
-        }
-
-        if task.confirm_enter_delay_seconds > 0 {
-            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
         }
 
         let mut last_emit_second = -1;

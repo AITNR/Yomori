@@ -162,6 +162,7 @@ internal static class ScriptSetup
         to.LaunchPresetRev = from.LaunchPresetRev;
         to.TimeoutMinutes = from.TimeoutMinutes;
         to.WaitMode = from.WaitMode;
+        to.StartupClick = from.StartupClick?.Clone();
         to.WindowProcessKeyword = from.WindowProcessKeyword;
         to.WindowKeywords = new(from.WindowKeywords);
         to.ProcessKeywords = new(from.ProcessKeywords);

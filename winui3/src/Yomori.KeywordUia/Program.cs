@@ -23,6 +23,8 @@ internal static class Program
     [MTAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "startup-click")
+            return StartupClickWorker.Run(args[1], args[2]);
         if (args.Length != 3 || args[0] is not ("preview" or "execute")) return 1;
         var result = new KeywordFallbackResult();
         var attempted = false;

@@ -3090,9 +3090,6 @@ public sealed partial class MainWindow : Window
                     tasksPage.SetNarrowLayout(_isNarrowLayout);
                 }
                 break;
-            case "script-settings":
-                ContentFrame.Navigate(typeof(Views.ScriptSettingsPage));
-                break;
             case "daily-orchestration":
                 ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage));
                 break;

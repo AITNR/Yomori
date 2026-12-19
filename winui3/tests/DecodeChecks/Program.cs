@@ -22,6 +22,7 @@ var tests = new (string Name, Action Run)[]
     ("native callback exceptions are journaled without stopping subscribers or disconnect cleanup", TestNativeCallbacks),
     ("native synchronous connect failure diagnostics preserve their ABI", TestConnectDiagnostics),
     ("native teardown diagnostics retain the stage, errors and eventual completion", TestTeardownDiagnostics),
+    ("startup-click settings migrate, clone and round-trip through the agent protocol", TestStartupClickConfigAndProtocol),
 };
 
 var failures = new List<string>();
@@ -51,6 +52,93 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+static void TestStartupClickConfigAndProtocol()
+{
+    var missing = JsonSerializer.Deserialize<TaskConfig>("{}")!;
+    missing.Sanitize(1);
+    Equal<StartupClickSettings?>(null, missing.StartupClick, "missing optional setting stays absent");
+
+    var legacy = new TaskConfig
+    {
+        ScriptPath = "C:\\games\\launcher.exe",
+        KeywordFallbackEnabled = true,
+        KeywordFallback = new KeywordFallbackRule
+        {
+            Version = KeywordFallbackRule.CurrentVersion,
+            Key = "0123456789abcdef0123456789abcdef",
+            ImagePath = "C:\\games\\launcher.exe",
+            ImageSha256 = new string('a', 64),
+            WindowClass = "GameWindow",
+            WindowName = "Game",
+            Button = new KeywordFallbackNode
+            {
+                Name = "开始",
+                Type = "Button",
+                Visible = true,
+                Enabled = true,
+                Invokable = true,
+                Path = new[]
+                {
+                    new KeywordFallbackPart { Type = "Window", Id = "root", Name = "Game", Class = "GameWindow" },
+                    new KeywordFallbackPart { Type = "Button", Id = "start", Name = "开始", Class = "Button" },
+                },
+            },
+        },
+    };
+    legacy.Sanitize(1);
+    var settings = legacy.StartupClick ?? throw new InvalidOperationException("legacy setting was not migrated");
+    Equal(true, settings.Enabled, "legacy enable flag migrates");
+    Equal("Game", settings.WindowTitle, "legacy window title migrates");
+    Equal("C:\\games\\launcher.exe", settings.WindowProcessPath, "legacy process path migrates");
+    Equal("开始", settings.ButtonName, "legacy button name migrates");
+    Equal("start", settings.ButtonAutomationId, "legacy automation id migrates");
+    Equal(2, settings.ButtonPath.Count, "legacy button path migrates");
+    Equal(false, legacy.KeywordFallbackEnabled, "legacy enable flag is cleared");
+    Equal<KeywordFallbackRule?>(null, legacy.KeywordFallback, "legacy object is cleared");
+
+    var clone = legacy.Clone();
+    clone.StartupClick!.ButtonPath[1].Name = "changed";
+    Equal("开始", legacy.StartupClick!.ButtonPath[1].Name, "clone does not share path objects");
+    var saved = JsonSerializer.Serialize(legacy);
+    var reloaded = JsonSerializer.Deserialize<TaskConfig>(saved)!;
+    reloaded.Sanitize(1);
+    Equal("开始", reloaded.StartupClick!.ButtonPath[1].Name, "startup click survives task JSON round trip");
+    var stable = JsonSerializer.Serialize(reloaded);
+    reloaded.Sanitize(1);
+    Equal(stable, JsonSerializer.Serialize(reloaded), "sanitize is idempotent after migration");
+
+    var target = StartupClickProtocolMapper.FromSettings(reloaded.StartupClick!);
+    var request = new StartupClickRequest { Id = "0123456789abcdef0123456789abcdef", Action = "execute", Target = target };
+    using var requestStream = new MemoryStream();
+    new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(StartupClickRequest))
+        .WriteObject(requestStream, request);
+    var requestJson = System.Text.Encoding.UTF8.GetString(requestStream.ToArray());
+    Assert(requestJson.Contains("\"buttonPath\"", StringComparison.Ordinal), "wire request uses camel-case buttonPath");
+    Assert(requestJson.Contains("\"automationId\"", StringComparison.Ordinal), "wire request uses camel-case automationId");
+    requestStream.Position = 0;
+    var decodedRequest = (StartupClickRequest)new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(StartupClickRequest))
+        .ReadObject(requestStream)!;
+    Equal("开始", decodedRequest.Target!.ButtonName, "wire target name round trips");
+    Equal("start", decodedRequest.Target.ButtonPath[1].AutomationId, "wire target path round trips");
+
+    var reply = new StartupClickResponse
+    {
+        Id = request.Id,
+        Code = "button",
+        WindowTitle = target.WindowTitle,
+        WindowProcessPath = target.WindowProcessPath,
+        WindowClass = target.WindowClass,
+        ButtonName = target.ButtonName,
+        ButtonAutomationId = target.ButtonAutomationId,
+        ButtonControlType = target.ButtonControlType,
+        ButtonClass = target.ButtonClass,
+        ButtonPath = target.ButtonPath,
+    };
+    var mapped = StartupClickProtocolMapper.ToSettings(reply);
+    Equal("Game", mapped.WindowTitle, "helper reply maps window identity");
+    Equal("start", mapped.ButtonPath[1].AutomationId, "helper reply maps full button path");
+}
 
 static void TestNativeSendDiagnostic()
 {
