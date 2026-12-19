@@ -1,5 +1,7 @@
 """Pure-Python protocol checks for yomori_worker; no MAS runtime packages required."""
 import asyncio
+import contextlib
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -238,6 +240,746 @@ def component_failure_checks():
         finally:
             worker.HOME = old_home
 
+
+async def terminal_and_settlement_checks():
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        for code in sorted(worker._TERMINAL_CODES):
+            for settled_ok in (True, False):
+                wire = Wire()
+                channel = worker.Channel(wire, work)
+                channel.write(frame({'type': 'terminal', 'code': code, 'message': 'result'}))
+                wire.feed({'type': 'settled', 'ok': settled_ok})
+                reader = asyncio.create_task(channel.readexactly(1))
+                await asyncio.wait_for(channel.drain(), 1)
+                expected = 0 if code == 'ok' and settled_ok else 1
+                assert channel.result == expected, (code, settled_ok, channel.result)
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                channel.close()
+
+        for label, body in (
+            ('missing code', {'type': 'terminal', 'message': ''}),
+            ('unknown code', {'type': 'terminal', 'code': 'cancelled_by_user', 'message': ''}),
+            ('uppercase code', {'type': 'terminal', 'code': 'OK', 'message': ''}),
+            ('non-string code', {'type': 'terminal', 'code': 0, 'message': ''}),
+            ('missing message', {'type': 'terminal', 'code': 'ok'}),
+            ('non-string message', {'type': 'terminal', 'code': 'error', 'message': 1}),
+        ):
+            wire = Wire()
+            channel = worker.Channel(wire, work)
+            try:
+                channel.write(frame(body))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(('invalid terminal frame accepted', label))
+            assert not channel.terminal and not channel.terminal_sent, label
+            assert channel.result == 1, label
+            channel.close()
+
+        wire = Wire()
+        channel = worker.Channel(wire, work)
+        channel.write(frame({'type': 'terminal', 'code': 'error', 'message': 'failed'}))
+        try:
+            channel.write(frame({'type': 'terminal', 'code': 'ok', 'message': ''}))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('duplicate non-ok terminal accepted')
+        channel.close()
+
+
+def setting_sanitization_checks():
+    proxy_cases = (
+        ('http://127.0.0.1:7890', 'http://127.0.0.1:7890'),
+        (' https://proxy.example:8443 ', 'https://proxy.example:8443'),
+        ('127.0.0.1:7890', 'http://127.0.0.1:7890'),
+        ('socks5h://proxy.example:1080', 'socks5h://proxy.example:1080'),
+        ('socks4://10.0.0.2:1080', 'socks4://10.0.0.2:1080'),
+    )
+    for raw, expected in proxy_cases:
+        assert worker._sanitize_proxy_address(raw) == expected, raw
+    for raw in (
+        None,
+        123,
+        '',
+        '   ',
+        'http://',
+        'http://user:hunter2@127.0.0.1:7890',
+        'user@127.0.0.1:7890',
+        'https://token@proxy.example:443',
+        '://broken',
+    ):
+        assert worker._sanitize_proxy_address(raw) is None, raw
+
+    canary = 'SETTING-CANARY-91c2'
+    raw = {
+        'Replay': {'path': canary},
+        'Data': {'ShareAppearanceUploads': canary, 'IfShowNotice': True},
+        'Notify': {
+            'IfSendStatistic': True,
+            'IfSendSixStar': False,
+            'IfPushPlyer': 'invalid',
+            'SendTaskResultTime': '仅失败时',
+            'ServerChanKey': canary,
+            'KoishiToken': canary,
+            'IfSendMail': True,
+            'Nested': {'Token': canary, 'Visible': 'kept'},
+        },
+        'notify': {'Secret': canary},
+        'custom_webhooks': [{'url': f'https://invalid.example/{canary}'}],
+        'Notify_CustomWebhooks': {'webhook': canary},
+        'Update': {
+            'ProxyAddress': '127.0.0.1:7897',
+            'MirrorChyanCDK': canary,
+            'LastUpdateHistory': [{'path': canary}],
+            'Channel': 'beta',
+        },
+        'Plugin': {'max_operations': 8},
+    }
+    sanitized = worker._sanitize_global_setting_fallback(raw)
+    assert raw['Replay']['path'] == canary, 'fallback mutated input'
+    assert 'Replay' not in sanitized
+    assert sanitized['Data'] == {'IfShowNotice': True}, sanitized['Data']
+    assert sanitized['Notify'] == {
+        'IfSendStatistic': True,
+        'IfSendSixStar': False,
+        'SendTaskResultTime': '仅失败时',
+    }, sanitized['Notify']
+    assert sanitized['Update'] == {
+        'ProxyAddress': 'http://127.0.0.1:7897',
+        'Channel': 'beta',
+    }, sanitized['Update']
+    assert sanitized['Plugin'] == {'max_operations': 8}
+    assert canary not in json.dumps(sanitized, ensure_ascii=False)
+    for group in worker._SETTING_SOURCE_GROUPS - {'Notify'}:
+        assert group not in sanitized, group
+
+    invalid_proxy = worker._sanitize_global_setting_fallback({
+        'Update': {'ProxyAddress': 'user:hunter2@127.0.0.1:7890'},
+    })
+    assert invalid_proxy['Update']['ProxyAddress'] == ''
+    assert worker._sanitize_global_setting_fallback('not-an-object') == {}
+    assert worker._sanitize_global_setting_fallback({
+        'Update': 'invalid',
+    }) == {'Notify': {}, 'Update': {'ProxyAddress': ''}}
+
+
+@contextlib.contextmanager
+def blocked_app_imports():
+    names = (
+        'app',
+        'app.execution_session',
+        'app.execution_session.remote_runner',
+        'app.models',
+        'app.models.config',
+        'app.models.notification',
+        'app.models.notification.report_view',
+    )
+    saved = {name: sys.modules.get(name) for name in names}
+    for name in names:
+        sys.modules[name] = None
+    try:
+        yield
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+@contextlib.contextmanager
+def stubbed_app_modules():
+    names = (
+        'app',
+        'app.execution_session',
+        'app.execution_session.remote_runner',
+        'app.models',
+        'app.models.config',
+        'app.models.notification',
+        'app.models.notification.report_view',
+    )
+    saved = {name: sys.modules.get(name) for name in names}
+    app = types.ModuleType('app')
+    app.__path__ = []
+    session = types.ModuleType('app.execution_session')
+    session.__path__ = []
+    remote = types.ModuleType('app.execution_session.remote_runner')
+    models = types.ModuleType('app.models')
+    models.__path__ = []
+    config = types.ModuleType('app.models.config')
+    notification = types.ModuleType('app.models.notification')
+    notification.__path__ = []
+    report_view = types.ModuleType('app.models.notification.report_view')
+
+    class FakeSetting:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def activate(self):
+            return None
+
+    class GlobalConfig:
+        @classmethod
+        def build(cls, payload=None):
+            return FakeSetting(payload or {})
+
+    def sanitize_config_entry(_entry):
+        return {
+            'Replay': {'path': 'stub'},
+            'Data': {'ShareAppearanceUploads': 'stub'},
+            'Notify': {'ServerChanKey': 'stub'},
+            'notify': {'secret': 'stub'},
+            'custom_webhooks': [{'url': 'stub'}],
+            'Update': {
+                'ProxyAddress': '127.0.0.1:7897',
+                'MirrorChyanCDK': 'stub',
+                'LastUpdateHistory': [{'path': 'stub'}],
+            },
+        }
+
+    def global_view(_entry):
+        return {
+            'Notify': {
+                'IfSendStatistic': True,
+                'IfSendSixStar': False,
+                'IfPushPlyer': True,
+                'SendTaskResultTime': '仅失败时',
+                'ServerChanKey': 'stub',
+            }
+        }
+
+    remote.sanitize_config_entry = sanitize_config_entry
+    config.GlobalConfig = GlobalConfig
+    report_view.global_view = global_view
+    sys.modules.update({
+        'app': app,
+        'app.execution_session': session,
+        'app.execution_session.remote_runner': remote,
+        'app.models': models,
+        'app.models.config': config,
+        'app.models.notification': notification,
+        'app.models.notification.report_view': report_view,
+    })
+    try:
+        yield
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+async def request_setting_checks():
+    canary = 'REQUEST-CANARY-b8e1'
+    raw_setting = {
+        'Replay': {'path': canary},
+        'Data': {'ShareAppearanceUploads': canary, 'IfShowNotice': False},
+        'Notify': {
+            'IfSendStatistic': True,
+            'IfSendSixStar': False,
+            'IfPushPlyer': True,
+            'SendTaskResultTime': '任何时刻',
+            'KoishiToken': canary,
+        },
+        'custom_webhooks': [{'url': canary}],
+        'Update': {
+            'ProxyAddress': '127.0.0.1:7897',
+            'MirrorChyanCDK': canary,
+            'LastUpdateHistory': [{'path': canary}],
+        },
+    }
+    with blocked_app_imports():
+        request = {'setting': raw_setting}
+        await worker._sanitize_request_setting(request)
+        assert request['proxy'] == 'http://127.0.0.1:7897'
+        assert request['setting']['Update']['ProxyAddress'] == 'http://127.0.0.1:7897'
+        assert request['setting']['Notify'] == {
+            'IfSendStatistic': True,
+            'IfSendSixStar': False,
+            'IfPushPlyer': True,
+            'SendTaskResultTime': '任何时刻',
+        }, request['setting']['Notify']
+        assert canary not in json.dumps(request['setting'], ensure_ascii=False)
+        assert request['setting'] is not raw_setting
+        assert raw_setting['Replay']['path'] == canary
+
+        request = {
+            'setting': raw_setting,
+            'proxy': ' socks5://127.0.0.1:1080 ',
+        }
+        await worker._sanitize_request_setting(request)
+        assert request['proxy'] == 'socks5://127.0.0.1:1080'
+        assert request['setting']['Update']['ProxyAddress'] == 'http://127.0.0.1:7897'
+
+        request = {
+            'setting': raw_setting,
+            'proxy': 'http://user@127.0.0.1:7890',
+        }
+        await worker._sanitize_request_setting(request)
+        assert request['proxy'] is None
+
+        request = {'proxy': '127.0.0.1:7897'}
+        await worker._sanitize_request_setting(request)
+        assert request['proxy'] == 'http://127.0.0.1:7897'
+        assert request['setting'] == {'Notify': {}, 'Update': {'ProxyAddress': ''}}
+
+    with stubbed_app_modules():
+        request = {'setting': raw_setting, 'proxy': ' 127.0.0.1:7897 '}
+        await worker._sanitize_request_setting(request)
+        assert request['proxy'] == 'http://127.0.0.1:7897'
+        assert request['setting']['Notify'] == {
+            'IfSendStatistic': True,
+            'IfSendSixStar': False,
+            'IfPushPlyer': True,
+            'SendTaskResultTime': '仅失败时',
+        }, request['setting']['Notify']
+        assert request['setting']['Update']['ProxyAddress'] == 'http://127.0.0.1:7897'
+        assert 'Replay' not in request['setting']
+        assert 'ShareAppearanceUploads' not in request['setting']['Data']
+        for group in worker._SETTING_SOURCE_GROUPS - {'Notify'}:
+            assert group not in request['setting'], group
+        assert canary not in json.dumps(request['setting'], ensure_ascii=False)
+
+
+def service_plugin_checks():
+    old_home = worker.HOME
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        runtime = 'a' * 64
+        worker.HOME = root / 'mas-runtime' / runtime
+        worker.HOME.mkdir(parents=True)
+        main_root = root / 'auto-mas-main' / ('1' * 64) / 'src'
+        (main_root / 'main_mod').mkdir(parents=True)
+        (main_root / 'main_mod' / '__init__.py').write_text('', 'utf8')
+        (main_root / 'local_svc.py').write_text('class Service: pass\n', 'utf8')
+        try:
+            assert worker._validate_service_plugins({}, 'main_mod', main_root) == []
+            assert worker._validate_service_plugins({'service_plugins': []}, 'main_mod', main_root) == []
+
+            plan = worker._validate_service_plugins({
+                'service_plugins': [{
+                    'name': 'local',
+                    'module': 'local_svc:Service',
+                    'config': {'x': 1},
+                }],
+            }, 'main_mod', main_root)
+            assert len(plan) == 1
+            assert plan[0] == {
+                'name': 'local',
+                'module': 'local_svc:Service',
+                'phase': 'before',
+                'config': {'x': 1},
+                'module_name': 'local_svc',
+                'class_name': 'Service',
+                'root': main_root.resolve(),
+            }, plan
+
+            exact_digest = 'c' * 64
+            exact_pkg = root / 'auto-mas-exact' / exact_digest
+            (exact_pkg / 'src' / 'svc_pkg').mkdir(parents=True)
+            (exact_pkg / 'src' / 'svc_pkg' / '__init__.py').write_text('', 'utf8')
+            (exact_pkg / 'src' / 'svc_pkg' / 'sub.py').write_text('class Nested: pass\n', 'utf8')
+            (exact_pkg / '.ready').write_text(exact_digest, 'utf8')
+            plan = worker._validate_service_plugins({
+                'service_plugins': [{
+                    'name': 'exact',
+                    'module': 'svc_pkg.sub:Nested',
+                    'phase': 'after',
+                    'plugin_package': 'auto-mas-exact',
+                    'plugin_hash': exact_digest,
+                }],
+            }, 'main_mod', main_root)
+            assert plan[0]['root'] == (exact_pkg / 'src').resolve(), plan
+            assert plan[0]['phase'] == 'after' and plan[0]['config'] is None
+
+            scan_digest = 'd' * 64
+            scan_pkg = root / 'auto-mas-scan' / scan_digest
+            (scan_pkg / 'src' / 'scan_svc').mkdir(parents=True)
+            (scan_pkg / 'src' / 'scan_svc' / '__init__.py').write_text('', 'utf8')
+            (scan_pkg / '.ready').write_text(scan_digest, 'utf8')
+            plan = worker._validate_service_plugins({
+                'service_plugins': [{'name': 'scan', 'module': 'scan_svc:Plugin'}],
+            }, 'main_mod', main_root)
+            assert plan[0]['root'] == (scan_pkg / 'src').resolve(), plan
+
+            ambiguous_digest = 'e' * 64
+            for package in ('auto-mas-scan-a', 'auto-mas-scan-b'):
+                ambiguous_pkg = root / package / ambiguous_digest
+                (ambiguous_pkg / 'src' / 'ambiguous_svc').mkdir(parents=True)
+                (ambiguous_pkg / 'src' / 'ambiguous_svc' / '__init__.py').write_text('', 'utf8')
+                (ambiguous_pkg / '.ready').write_text(ambiguous_digest, 'utf8')
+            bad_cases = [
+                ('non-list', {'service_plugins': {}}),
+                ('string list', {'service_plugins': 'local_svc:Service'}),
+                ('too many', {'service_plugins': [
+                    {'name': f'p{i}', 'module': 'local_svc:Service'} for i in range(worker._MAX_SERVICE_PLUGINS + 1)
+                ]}),
+                ('non-dict entry', {'service_plugins': ['local_svc:Service']}),
+                ('empty name', {'service_plugins': [{'name': '', 'module': 'local_svc:Service'}]}),
+                ('blank name', {'service_plugins': [{'name': '   ', 'module': 'local_svc:Service'}]}),
+                ('non-string name', {'service_plugins': [{'name': 3, 'module': 'local_svc:Service'}]}),
+                ('long name', {'service_plugins': [{'name': 'x' * 129, 'module': 'local_svc:Service'}]}),
+                ('control name', {'service_plugins': [{'name': 'bad\nname', 'module': 'local_svc:Service'}]}),
+                ('duplicate name', {'service_plugins': [
+                    {'name': 'same', 'module': 'local_svc:Service'},
+                    {'name': 'same', 'module': 'local_svc:Other'},
+                ]}),
+                ('non-string module', {'service_plugins': [{'name': 'x', 'module': 1}]}),
+                ('missing colon', {'service_plugins': [{'name': 'x', 'module': 'local_svc'}]}),
+                ('empty module', {'service_plugins': [{'name': 'x', 'module': ':Service'}]}),
+                ('empty class', {'service_plugins': [{'name': 'x', 'module': 'local_svc:'}]}),
+                ('bad module name', {'service_plugins': [{'name': 'x', 'module': 'local-svc:Service'}]}),
+                ('bad class name', {'service_plugins': [{'name': 'x', 'module': 'local_svc:Bad-Class'}]}),
+                ('too deep module', {'service_plugins': [{'name': 'x', 'module': 'a.b.c.d.e.f.g.h.i:Service'}]}),
+                ('main module duplicate', {'service_plugins': [{'name': 'x', 'module': 'main_mod:Other'}]}),
+                ('bad phase', {'service_plugins': [{'name': 'x', 'module': 'local_svc:Service', 'phase': 'during'}]}),
+                ('list config', {'service_plugins': [{'name': 'x', 'module': 'local_svc:Service', 'config': []}]}),
+                ('string config', {'service_plugins': [{'name': 'x', 'module': 'local_svc:Service', 'config': 'x'}]}),
+                ('package only', {'service_plugins': [{
+                    'name': 'x', 'module': 'svc_pkg:Plugin', 'plugin_package': 'auto-mas-exact',
+                }]}),
+                ('hash only', {'service_plugins': [{
+                    'name': 'x', 'module': 'svc_pkg:Plugin', 'plugin_hash': exact_digest,
+                }]}),
+                ('bad package', {'service_plugins': [{
+                    'name': 'x', 'module': 'svc_pkg:Plugin',
+                    'plugin_package': '../auto-mas-exact', 'plugin_hash': exact_digest,
+                }]}),
+                ('bad hash', {'service_plugins': [{
+                    'name': 'x', 'module': 'svc_pkg:Plugin',
+                    'plugin_package': 'auto-mas-exact', 'plugin_hash': 'C' * 64,
+                }]}),
+                ('missing exact module', {'service_plugins': [{
+                    'name': 'x', 'module': 'missing_svc:Plugin',
+                    'plugin_package': 'auto-mas-exact', 'plugin_hash': exact_digest,
+                }]}),
+                ('untrusted scan', {'service_plugins': [{'name': 'x', 'module': 'missing_svc:Plugin'}]}),
+                ('ambiguous scan', {'service_plugins': [{'name': 'x', 'module': 'ambiguous_svc:Plugin'}]}),
+            ]
+            for label, request in bad_cases:
+                try:
+                    worker._validate_service_plugins(request, 'main_mod', main_root)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(('bad service plugin accepted', label))
+
+            bad_marker_pkg = root / 'auto-mas-bad-marker' / ('f' * 64)
+            (bad_marker_pkg / 'src' / 'bad_marker').mkdir(parents=True)
+            (bad_marker_pkg / 'src' / 'bad_marker' / '__init__.py').write_text('', 'utf8')
+            (bad_marker_pkg / '.ready').write_text('e' * 64, 'utf8')
+            try:
+                worker._validate_service_plugins({'service_plugins': [{
+                    'name': 'x', 'module': 'bad_marker:Plugin',
+                    'plugin_package': 'auto-mas-bad-marker', 'plugin_hash': 'f' * 64,
+                }]}, 'main_mod', main_root)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('bad exact marker accepted')
+        finally:
+            worker.HOME = old_home
+
+
+@contextlib.contextmanager
+def fake_execution_session_modules():
+    names = (
+        'app',
+        'app.execution_session',
+        'app.execution_session.errors',
+        'app.models',
+        'app.models.task',
+        'app.plugin',
+        'app.plugin.base',
+        'app.plugin.base.script',
+    )
+    saved = {name: sys.modules.get(name) for name in names}
+    app = types.ModuleType('app')
+    execution_session = types.ModuleType('app.execution_session')
+    errors = types.ModuleType('app.execution_session.errors')
+    models = types.ModuleType('app.models')
+    task = types.ModuleType('app.models.task')
+    plugin = types.ModuleType('app.plugin')
+    base = types.ModuleType('app.plugin.base')
+    script = types.ModuleType('app.plugin.base.script')
+    for package in (app, execution_session, models, plugin, base):
+        package.__path__ = []
+
+    class SessionUnsupported(Exception):
+        pass
+
+    class ExecutionSessionSpec:
+        def __init__(self, kind='main', channel_id=None):
+            self.kind = kind
+            self.channel_id = channel_id
+
+        @classmethod
+        def model_validate(cls, raw):
+            if not isinstance(raw, dict):
+                raise ValueError('session spec must be object')
+            if set(raw) - {'kind', 'channel_id'}:
+                raise ValueError('unknown session spec field')
+            kind = raw.get('kind', 'main')
+            channel_id = raw.get('channel_id')
+            if kind not in ('main', 'child_session', 'local_user'):
+                raise ValueError('invalid session kind')
+            if (kind == 'local_user') != (channel_id is not None):
+                raise ValueError('invalid channel id')
+            if kind == 'local_user' and (
+                not isinstance(channel_id, str)
+                or not channel_id
+                or ':' in channel_id
+                or any(character.isspace() for character in channel_id)
+            ):
+                raise ValueError('invalid channel id')
+            return cls(kind, channel_id)
+
+    class TaskMode:
+        AUTO_PROXY = 'AUTO_PROXY'
+        SCRIPT_CONFIG = 'SCRIPT_CONFIG'
+        SCRIPT_VIEW = 'SCRIPT_VIEW'
+
+    class ExecutionSessionCheckContext:
+        def __init__(self, session):
+            self.session = session
+
+    errors.SessionUnsupported = SessionUnsupported
+    execution_session.ExecutionSessionSpec = ExecutionSessionSpec
+    task.TaskMode = TaskMode
+    script.ExecutionSessionCheckContext = ExecutionSessionCheckContext
+    app.execution_session = execution_session
+    app.models = models
+    app.plugin = plugin
+    execution_session.errors = errors
+    models.task = task
+    plugin.base = base
+    base.script = script
+    sys.modules.update({
+        'app': app,
+        'app.execution_session': execution_session,
+        'app.execution_session.errors': errors,
+        'app.models': models,
+        'app.models.task': task,
+        'app.plugin': plugin,
+        'app.plugin.base': base,
+        'app.plugin.base.script': script,
+    })
+    try:
+        yield types.SimpleNamespace(
+            SessionUnsupported=SessionUnsupported,
+            ExecutionSessionSpec=ExecutionSessionSpec,
+            TaskMode=TaskMode,
+            ExecutionSessionCheckContext=ExecutionSessionCheckContext,
+        )
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+async def execution_session_checks():
+    with fake_execution_session_modules() as stubs:
+        unsupported = stubs.SessionUnsupported
+        auto_proxy = stubs.TaskMode.AUTO_PROXY
+
+        def request_for(raw=None):
+            info = {} if raw is None else {'execution_session': raw}
+            return {'tree': {'info': info}}
+
+        async def validate(decl, config, raw=None):
+            return await worker._validate_execution_session(decl, config, request_for(raw))
+
+        def decl(**kwargs):
+            return types.SimpleNamespace(**kwargs)
+
+        local = {'kind': 'local_user', 'channel_id': 'one'}
+        main = await validate(decl(execution_session_check=None), object())
+        assert main.kind == 'main' and main.channel_id is None
+        await expect_failure(
+            unsupported,
+            'invalid execution session spec',
+            validate(decl(execution_session_check=None), object(), {'kind': 'bad'}),
+        )
+        for label, candidate in (
+            ('missing check', decl(execution_session_check=None, supported_modes=(auto_proxy,))),
+            ('non-callable check', decl(execution_session_check=True, supported_modes=(auto_proxy,))),
+            ('missing mode', decl(execution_session_check=lambda *_: None, supported_modes=())),
+        ):
+            await expect_failure(
+                unsupported, label, validate(candidate, object(), local)
+            )
+
+        seen = []
+
+        def accepts(config, context):
+            seen.append((config, context.session))
+            return None
+
+        candidate = decl(execution_session_check=accepts, supported_modes=(auto_proxy,))
+        spec = await validate(candidate, 'config', local)
+        assert spec.kind == 'local_user' and spec.channel_id == 'one'
+        assert seen == [('config', spec)]
+
+        candidate = decl(
+            execution_session_check=lambda *_: (lambda: None),
+            supported_modes=(auto_proxy,),
+        )
+        assert (await validate(candidate, object(), local)).kind == 'local_user'
+
+        candidate = decl(
+            execution_session_check=lambda *_: (lambda: 'unsupported_config'),
+            supported_modes=(auto_proxy,),
+        )
+        await expect_failure(unsupported, 'probe unsupported', validate(candidate, object(), local))
+
+        candidate = decl(
+            execution_session_check=lambda *_: 'unsupported_config',
+            supported_modes=(auto_proxy,),
+        )
+        await expect_failure(unsupported, 'check unsupported', validate(candidate, object(), local))
+
+        for invalid in ('other', True, 3, object()):
+            candidate = decl(
+                execution_session_check=lambda *_, value=invalid: value,
+                supported_modes=(auto_proxy,),
+            )
+            await expect_failure(
+                ValueError,
+                f'invalid check result {invalid!r}',
+                validate(candidate, object(), local),
+            )
+
+        async def unawaited():
+            await asyncio.sleep(0)
+
+        coroutine = unawaited()
+        candidate = decl(
+            execution_session_check=lambda *_: coroutine,
+            supported_modes=(auto_proxy,),
+        )
+        await expect_failure(ValueError, 'coroutine check result', validate(candidate, object(), local))
+        assert coroutine.cr_frame is None, 'invalid coroutine probe was not closed'
+
+        class BaseExpander:
+            def __init__(self, script, config, *, device=None):
+                self.script = script
+                self.config = config
+                self.device = device
+                self.original_calls = 0
+
+            async def main_task(self):
+                self.original_calls += 1
+
+        @dataclasses.dataclass
+        class Decl:
+            expander_class: object
+            execution_session_check: object = None
+            execution_session_prepare: object = None
+            supported_modes: tuple = (auto_proxy,)
+
+        class Plugin:
+            decl = None
+
+        async def install_and_run(
+            raw_session, *, check=None, prepare=None, calls=1
+        ):
+            Plugin.decl = None
+            original_decl = Decl(BaseExpander, check, prepare, (auto_proxy,))
+            request = request_for(raw_session)
+            worker._install_host_hooks(Plugin, original_decl, request)
+            expander = Plugin.decl.expander_class('script', 'config')
+            for _ in range(calls):
+                await expander.main_task()
+            return expander
+
+        main_check_calls = []
+        main_prepare_calls = []
+
+        async def fail_if_called(*args):
+            main_check_calls.append(args)
+            raise AssertionError('main session hook called')
+
+        async def main_prepare(*args):
+            main_prepare_calls.append(args)
+            raise AssertionError('main session prepare called')
+
+        expander = await install_and_run(
+            None, check=fail_if_called, prepare=main_prepare, calls=2
+        )
+        assert expander.original_calls == 2
+        assert not main_check_calls and not main_prepare_calls
+
+        prepare_calls = []
+
+        async def prepare(script, config):
+            prepare_calls.append((script, config))
+
+        expander = await install_and_run(
+            local, check=accepts, prepare=prepare, calls=2
+        )
+        assert expander.original_calls == 2
+        assert prepare_calls == [('script', 'config')], prepare_calls
+
+        expander = await install_and_run(local, check=accepts, prepare=None)
+        assert expander.original_calls == 1
+
+        prepare_attempts = []
+
+        async def flaky_prepare(script, config):
+            prepare_attempts.append((script, config))
+            if len(prepare_attempts) == 1:
+                raise RuntimeError('prepare failed')
+
+        expander = await install_and_run(local, check=accepts, prepare=flaky_prepare, calls=0)
+        await expect_failure(
+            RuntimeError, 'prepare failure', expander.main_task()
+        )
+        assert expander.original_calls == 0
+        await expander.main_task()
+        assert expander.original_calls == 1
+        assert len(prepare_attempts) == 2
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        cancelled_prepare_calls = []
+
+        async def blocking_prepare(script, config):
+            cancelled_prepare_calls.append((script, config))
+            if len(cancelled_prepare_calls) == 1:
+                started.set()
+                await release.wait()
+
+        expander = await install_and_run(local, check=accepts, prepare=blocking_prepare, calls=0)
+        task = asyncio.create_task(expander.main_task())
+        await started.wait()
+        task.cancel()
+        await expect_failure(asyncio.CancelledError, 'cancelled prepare', task)
+        assert expander.original_calls == 0
+        release.set()
+        await expander.main_task()
+        assert expander.original_calls == 1
+        assert len(cancelled_prepare_calls) == 2
+
+        prepare_never_called = []
+
+        async def should_not_prepare(*args):
+            prepare_never_called.append(args)
+
+        candidate = lambda *_: 'unsupported_config'
+        expander = await install_and_run(
+            local, check=candidate, prepare=should_not_prepare, calls=0
+        )
+        await expect_failure(
+            unsupported, 'unsupported check skips prepare', expander.main_task()
+        )
+        assert expander.original_calls == 0 and not prepare_never_called
+
 def policy_behavior_checks():
     """Exercise the executable worker side of config projection and constraint enforcement."""
     projection = {'Info': ['RootPath', 'Name'], 'Run': ['UseAdmin', 'Limit']}
@@ -356,8 +1098,13 @@ async def main():
     policy_behavior_checks()
     host_policy_checks()
     log_redaction_checks()
+    setting_sanitization_checks()
+    service_plugin_checks()
     await channel_failure_checks()
     component_failure_checks()
+    await terminal_and_settlement_checks()
+    await request_setting_checks()
+    await execution_session_checks()
     assert worker.parse_options([])['limited'] is False
     assert worker.parse_options(['--mas-package', 'auto-mas-bettergi-adapter', '--limited'])['limited'] is True
     for bad in (['--unknown'], ['--mas-package'], ['--mas-package', 'x', '--mas-module']):

@@ -238,6 +238,12 @@ jobs:
           dotnet run --project winui3/tests/MasProfileChecks/MasProfileChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw 'MAS 配置编辑器回归未通过' }
 
+      - name: 验证 MAS 宿主下载、维护与 OkNte 路径投影
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/MasHostServiceChecks/MasHostServiceChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 宿主服务回归未通过' }
+
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh
         run: |

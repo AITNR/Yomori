@@ -10,12 +10,26 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 HOME = Path(sys.executable).resolve().parent
 _PIPE = re.compile(r'YomoriMas_[0-9a-f]{32}')
 _PACKAGE = re.compile(r'auto-mas-[a-z0-9][a-z0-9-]{0,80}')
 _MODULE = re.compile(r'[a-z_][a-z0-9_]{0,63}')
 _DIGEST = re.compile(r'[a-f0-9]{64}')
+_TERMINAL_CODES = frozenset(('ok', 'error', 'cancelled', 'fluxdown_cancel_unconfirmed'))
+_MODULE_PATH = re.compile(
+    r'[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}')
+_CLASS_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+_SERVICE_SPEC = re.compile(_MODULE_PATH.pattern + r':(' + _CLASS_NAME.pattern + r')')
+_MAX_SERVICE_PLUGINS = 64
+_SETTING_SOURCE_GROUPS = frozenset(('Notify', 'notify', 'custom_webhooks', 'Notify_CustomWebhooks'))
+_GLOBAL_NOTIFY_BOOLS = frozenset(('IfSendStatistic', 'IfSendSixStar', 'IfPushPlyer'))
+_GLOBAL_NOTIFY_RESULT_TIMES = frozenset(('不推送', '任何时刻', '仅失败时'))
+_PROXY_URL_SCHEMES = ('http://', 'https://', 'socks5://', 'socks5h://', 'socks4://')
+_SECRET_KEY = re.compile(
+    r'(?i)(?:password|passwd|pwd|token|secret|cookie|authorization|credential'
+    r'|api[_-]?key|access[_-]?key|private[_-]?key|cdk|webhook|key$)')
 
 
 def _valid_token(value):
@@ -100,6 +114,7 @@ class Channel:
         self.result = 1
         self.terminal = False
         self.terminal_sent = False
+        self.terminal_code = None
         self.settled = asyncio.Event()
         self.buffer = b''
 
@@ -118,7 +133,7 @@ class Channel:
                 if not isinstance(reply, dict) or reply.get('type') != 'settled' or not isinstance(reply.get('ok'), bool):
                     self.settled.set()
                     raise ValueError('invalid settlement frame')
-                self.result = 0 if reply['ok'] else 1
+                self.result = 0 if self.terminal_code == 'ok' and reply['ok'] is True else 1
                 self.settled.set()
                 await asyncio.Future()  # serve() cancels this reader after outbox.join()
             self.buffer = header + body
@@ -148,8 +163,11 @@ class Channel:
         if is_terminal:
             if self.terminal_sent:
                 raise ValueError('duplicate MAS terminal frame')
+            if body.get('code') not in _TERMINAL_CODES or not isinstance(body.get('message'), str):
+                raise ValueError('invalid MAS terminal frame')
             self.terminal_sent = True
             self.terminal = True
+            self.terminal_code = body['code']
         try:
             while data:
                 n = self.wire.write(data)
@@ -180,6 +198,263 @@ def _within(path, root):
         return True
     except ValueError:
         return False
+
+
+def _sanitize_proxy_address(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if not text.lower().startswith(_PROXY_URL_SCHEMES):
+        text = 'http://' + text
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    return text
+
+
+def _strip_secret_fields(value):
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                continue
+            if _SECRET_KEY.search(key):
+                continue
+            result[key] = _strip_secret_fields(item)
+        return result
+    if isinstance(value, list):
+        return [_strip_secret_fields(item) for item in value]
+    return value
+
+
+def _sanitize_global_setting_fallback(raw):
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        data = json.loads(json.dumps(raw))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    data.pop('Replay', None)
+    data_group = data.get('Data')
+    if isinstance(data_group, dict):
+        data_group.pop('ShareAppearanceUploads', None)
+    for group in _SETTING_SOURCE_GROUPS:
+        data.pop(group, None)
+    notify_raw = raw.get('Notify') if isinstance(raw.get('Notify'), dict) else {}
+    notify = {}
+    for name in _GLOBAL_NOTIFY_BOOLS:
+        value = notify_raw.get(name)
+        if type(value) is bool:
+            notify[name] = value
+    result_time = notify_raw.get('SendTaskResultTime')
+    if isinstance(result_time, str) and result_time in _GLOBAL_NOTIFY_RESULT_TIMES:
+        notify['SendTaskResultTime'] = result_time
+    data['Notify'] = notify
+    update = data.get('Update')
+    if not isinstance(update, dict):
+        update = {}
+        data['Update'] = update
+    update.pop('MirrorChyanCDK', None)
+    update.pop('LastUpdateHistory', None)
+    update['ProxyAddress'] = _sanitize_proxy_address(update.get('ProxyAddress')) or ''
+    return _strip_secret_fields(data)
+
+
+async def _sanitize_request_setting(request):
+    raw = request.get('setting')
+    raw_dict = raw if isinstance(raw, dict) else {}
+    sanitized = None
+    try:
+        from app.execution_session.remote_runner import sanitize_config_entry
+        from app.models.config import GlobalConfig
+        from app.models.notification import report_view
+    except Exception:
+        sanitize_config_entry = None
+        GlobalConfig = None
+        report_view = None
+    if sanitize_config_entry is not None and GlobalConfig is not None and report_view is not None:
+        try:
+            setting = GlobalConfig.build(payload=raw_dict)
+            await setting.activate()
+            candidate = sanitize_config_entry(setting)
+            if isinstance(candidate, dict):
+                candidate.pop('Replay', None)
+                for group in _SETTING_SOURCE_GROUPS - {'Notify'}:
+                    candidate.pop(group, None)
+                candidate.update(report_view.global_view(setting) or {})
+                data = candidate.get('Data')
+                if isinstance(data, dict):
+                    data.pop('ShareAppearanceUploads', None)
+                update = candidate.get('Update')
+                if not isinstance(update, dict):
+                    update = {}
+                    candidate['Update'] = update
+                update.pop('MirrorChyanCDK', None)
+                update.pop('LastUpdateHistory', None)
+                update['ProxyAddress'] = _sanitize_proxy_address(update.get('ProxyAddress')) or ''
+                notify = candidate.get('Notify')
+                if not isinstance(notify, dict):
+                    notify = {}
+                candidate['Notify'] = {
+                    name: value
+                    for name, value in notify.items()
+                    if name in _GLOBAL_NOTIFY_BOOLS or name == 'SendTaskResultTime'
+                }
+                sanitized = candidate
+        except Exception:
+            sanitized = None
+    if sanitized is None:
+        sanitized = _sanitize_global_setting_fallback(raw_dict)
+    request['setting'] = sanitized
+    update = raw_dict.get('Update') if isinstance(raw_dict.get('Update'), dict) else {}
+    explicit_proxy = request.get('proxy')
+    proxy_source = explicit_proxy if explicit_proxy is not None else update.get('ProxyAddress')
+    request['proxy'] = _sanitize_proxy_address(proxy_source)
+
+
+def _module_exists(root, module_name):
+    target = root.joinpath(*module_name.split('.'))
+    if (target / '__init__.py').is_file():
+        return True
+    return target.with_suffix('.py').is_file()
+
+
+def _trusted_component_marker(package_root, digest):
+    marker = package_root / '.ready'
+    if not marker.is_file():
+        return False
+    try:
+        return marker.read_text('utf8').strip() == digest
+    except OSError:
+        return False
+
+
+def _exact_service_root(root, package, digest, module_name):
+    if not isinstance(package, str) or not _PACKAGE.fullmatch(package):
+        raise ValueError('bad service plugin package')
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise ValueError('bad service plugin hash')
+    package_root = (root / package / digest).resolve()
+    if not _within(package_root, root):
+        raise ValueError('bad service plugin path')
+    src = (package_root / 'src').resolve()
+    if not _within(src, root):
+        raise ValueError('bad service plugin path')
+    marker = package_root / '.ready'
+    if marker.is_file():
+        try:
+            if marker.read_text('utf8').strip() != digest:
+                raise ValueError('bad service plugin marker')
+        except OSError as error:
+            raise ValueError('bad service plugin marker') from error
+    if not _module_exists(src, module_name):
+        raise ValueError('service plugin module missing')
+    return src
+
+
+def _scan_service_root(root, module_name):
+    candidates = []
+    try:
+        packages = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        packages = []
+    for package_dir in packages:
+        try:
+            if not package_dir.is_dir() or not _PACKAGE.fullmatch(package_dir.name):
+                continue
+            versions = sorted(package_dir.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for version_dir in versions:
+            try:
+                if not version_dir.is_dir() or not _DIGEST.fullmatch(version_dir.name):
+                    continue
+                package_root = (root / package_dir.name / version_dir.name).resolve()
+            except OSError:
+                continue
+            if not _within(package_root, root):
+                continue
+            if not _trusted_component_marker(package_root, version_dir.name):
+                continue
+            src = (package_root / 'src').resolve()
+            if not _within(src, root) or not _module_exists(src, module_name):
+                continue
+            if src not in candidates:
+                candidates.append(src)
+    if not candidates:
+        raise ValueError('untrusted service plugin module')
+    if len(candidates) != 1:
+        raise ValueError('ambiguous service plugin module')
+    return candidates[0]
+
+
+def _validate_service_plugins(request, main_module, main_root):
+    raw = request.get('service_plugins')
+    if raw is None:
+        items = []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError('invalid service plugin list')
+    if len(items) > _MAX_SERVICE_PLUGINS:
+        raise ValueError('too many service plugins')
+    root = HOME.parent.parent.resolve()
+    main_root = Path(main_root).resolve()
+    names = set()
+    plan = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError('invalid service plugin entry')
+        name = item.get('name')
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or \
+                not all(ord(ch) >= 32 and ord(ch) != 127 for ch in name):
+            raise ValueError('invalid service plugin name')
+        if name in names:
+            raise ValueError('duplicate service plugin name')
+        names.add(name)
+        spec = item.get('module')
+        if not isinstance(spec, str):
+            raise ValueError('invalid service plugin module')
+        match = _SERVICE_SPEC.fullmatch(spec)
+        if match is None:
+            raise ValueError('invalid service plugin module')
+        module_name = spec.partition(':')[0]
+        class_name = match.group(1)
+        if module_name == main_module:
+            raise ValueError('service plugin duplicates main plugin')
+        phase = item.get('phase', 'before')
+        if phase not in ('before', 'after'):
+            raise ValueError('invalid service plugin phase')
+        config = item.get('config')
+        if config is not None and not isinstance(config, dict):
+            raise ValueError('invalid service plugin config')
+        has_package = 'plugin_package' in item
+        has_hash = 'plugin_hash' in item
+        if has_package or has_hash:
+            if not (has_package and has_hash):
+                raise ValueError('incomplete service plugin metadata')
+            src = _exact_service_root(root, item.get('plugin_package'), item.get('plugin_hash'), module_name)
+        elif _module_exists(main_root, module_name):
+            src = main_root
+        else:
+            src = _scan_service_root(root, module_name)
+        plan.append({
+            'name': name,
+            'module': spec,
+            'phase': phase,
+            'config': config,
+            'module_name': module_name,
+            'class_name': class_name,
+            'root': src,
+        })
+    return plan
 
 
 def _verify_component(request, options):
@@ -646,14 +921,18 @@ async def _validate_execution_session(decl, config, request):
     if spec.kind == 'main':
         return spec
     check = getattr(decl, 'execution_session_check', None)
-    if check is None or TaskMode.AUTO_PROXY not in getattr(decl, 'supported_modes', ()):
+    if not callable(check) or TaskMode.AUTO_PROXY not in getattr(decl, 'supported_modes', ()):
         raise SessionUnsupported('当前配置不支持目标执行会话（unsupported_config）')
     result = check(config, ExecutionSessionCheckContext(session=spec))
     if callable(result):
         result = await asyncio.to_thread(result)
-    if result is not None:
+    if result is None:
+        return spec
+    if result == 'unsupported_config':
         raise SessionUnsupported('当前配置不支持目标执行会话（unsupported_config）')
-    return spec
+    if asyncio.iscoroutine(result):
+        result.close()
+    raise ValueError('执行会话能力检查返回无效结果')
 
 
 def _install_host_hooks(plugin_cls, decl, request):
@@ -671,8 +950,8 @@ def _install_host_hooks(plugin_cls, decl, request):
                 nonlocal prepared
                 spec = await _validate_execution_session(decl, config, request)
                 if spec.kind != 'main' and not prepared and callable(prepare):
-                    prepared = True
                     await prepare(script, config)
+                    prepared = True
                 await original_main()
 
             expander.main_task = checked_main
@@ -684,25 +963,38 @@ def _install_host_hooks(plugin_cls, decl, request):
     try:
         from app.execution_session import rpc_bridge
         accounts = getattr(rpc_bridge, 'Accounts', None)
-        if accounts is not None and not getattr(accounts.used_slots, '_yomori_patched', False):
-            async def used_slots(self, users):
-                from app.execution_session.errors import SessionUnavailable, SessionUnsupported
-                selected = frozenset(str(uid) for uid in users)
-                mounted = {str(entry.uid) for entry in getattr(self, '_mounted_users', {}).values()
-                           if entry is not None}
-                if not selected or not selected.issubset(mounted):
-                    raise SessionUnavailable('共享槽查询超出账号租约')
-                callback = getattr(decl, 'execution_session_used_slots', None)
-                if not callable(callback):
-                    raise SessionUnsupported('专项未声明共享槽查询')
-                script_entry = getattr(self, 'script_entry', None)
-                if script_entry is None:
-                    raise SessionUnavailable('共享槽查询缺少脚本配置')
-                return set(callback(script_entry, selected))
-            used_slots._yomori_patched = True
-            accounts.used_slots = used_slots
-    except Exception:
-        pass
+    except Exception as error:
+        if callable(getattr(decl, 'execution_session_used_slots', None)):
+            raise RuntimeError('MAS 共享槽查询接入失败') from error
+        return
+    if accounts is None or getattr(accounts.used_slots, '_yomori_patched', False):
+        return
+
+    async def used_slots(self, users):
+        from app.execution_session.errors import SessionUnavailable, SessionUnsupported
+        if not isinstance(users, (list, tuple, set, frozenset)) or \
+                any(not isinstance(uid, str) or not uid for uid in users):
+            raise SessionUnavailable('共享槽查询账号列表无效')
+        selected = frozenset(users)
+        if not selected:
+            raise SessionUnavailable('共享槽查询账号列表无效')
+        mounted = {
+            str(entry.uid)
+            for entry in getattr(self, '_mounted_users', {}).values()
+            if entry is not None
+        }
+        if not selected.issubset(mounted):
+            raise SessionUnavailable('共享槽查询超出账号租约')
+        callback = getattr(decl, 'execution_session_used_slots', None)
+        if not callable(callback):
+            raise SessionUnsupported('专项未声明共享槽查询')
+        script_entry = getattr(self, 'script_entry', None)
+        if script_entry is None:
+            raise SessionUnavailable('共享槽查询缺少脚本配置')
+        return set(callback(script_entry, selected))
+
+    used_slots._yomori_patched = True
+    accounts.used_slots = used_slots
 
 
 def _full_runtime_snapshot(entry):
@@ -743,7 +1035,32 @@ async def run(wire, work, options=None, log=None):
     request_digest = request.get('plugin_hash')
     module, plugin = _verify_component(request, options)
     request['module'] = module
-    request['import_roots'] = [str(plugin), *sys.path]
+    service_plan = _validate_service_plugins(request, module, plugin)
+    request['service_plugins'] = [
+        {
+            'name': item['name'],
+            'module': item['module'],
+            'phase': item['phase'],
+            'config': item['config'],
+        }
+        for item in service_plan
+    ]
+    await _sanitize_request_setting(request)
+    import_roots = [str(plugin)]
+    for item in service_plan:
+        root = str(item['root'])
+        if root not in import_roots:
+            import_roots.append(root)
+    home_text = str(HOME)
+    if home_text not in import_roots:
+        import_roots.append(home_text)
+    for entry in sys.path:
+        if entry and entry not in import_roots:
+            import_roots.append(entry)
+    request['import_roots'] = import_roots
+    import_guard = {module: (Path(plugin).resolve(), module)}
+    for item in service_plan:
+        import_guard[item['module']] = (item['root'], item['module_name'])
     request['paths'] = dict(source_root=str(HOME), work_path=str(work), data_path=str(work / 'data'), cwd=str(work))
     (work / 'data').mkdir(exist_ok=True)
     original_import = getattr(_worker_entry, '_import_plugin_class', None)
@@ -771,7 +1088,19 @@ async def run(wire, work, options=None, log=None):
     if callable(original_import):
         def import_with_host_schema(spec):
             nonlocal schema_emitted
+            if not isinstance(spec, str) or spec not in import_guard:
+                raise ValueError('untrusted plugin import')
+            allowed_root, expected_module = import_guard[spec]
             plugin_cls = original_import(spec)
+            imported = sys.modules.get(expected_module)
+            origin = getattr(imported, '__file__', None)
+            if not isinstance(origin, str) or not _within(Path(origin).resolve(), allowed_root):
+                raise ValueError('plugin module path outside trusted component')
+            class_module = getattr(plugin_cls, '__module__', None)
+            owner = sys.modules.get(class_module) if isinstance(class_module, str) else None
+            owner_file = getattr(owner, '__file__', None)
+            if not isinstance(owner_file, str) or not _within(Path(owner_file).resolve(), allowed_root):
+                raise ValueError('plugin class path outside trusted component')
             if not schema_emitted and isinstance(spec, str) and spec == module:
                 schema_emitted = True
                 decl = getattr(plugin_cls, 'decl', None)

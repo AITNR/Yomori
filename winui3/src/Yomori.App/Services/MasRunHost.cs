@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -43,6 +44,7 @@ internal sealed class MasRunHost
     private const int MaxUsers = 32;
     private static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
 
     private sealed class UserSlot
     {
@@ -84,6 +86,7 @@ internal sealed class MasRunHost
     private readonly MasComponents.Package _package;
     private readonly string _channel;
     private readonly string _folder;
+    private readonly string _scriptFile;
     private readonly bool _remote;
     private readonly JsonObject _profileScript;
     private readonly JsonObject _plans;
@@ -93,6 +96,10 @@ internal sealed class MasRunHost
     private readonly string _scriptLockPath;
     private readonly string[] _redactions;
     private readonly string _pipeName = "YomoriMas_" + Guid.NewGuid().ToString("N");
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly object _stateGate = new();
+    private MasHostServices? _services;
+    private volatile bool _terminalSeen;
     private JsonObject _scriptPatch = new();
     private MasHostSchema? _schema;
     private string _scriptStatus = string.Empty;
@@ -147,8 +154,20 @@ internal sealed class MasRunHost
         _scriptName = ScriptDisplayName();
         var selected = (task.ScriptPath ?? string.Empty).Trim();
         if (selected.Length == 0) throw new FileNotFoundException("找不到目标脚本，请重新选择");
-        var rootIsFile = _package.Editor?.ScriptRootIsFile == true;
-        _folder = remote ? RemoteFolder(selected, rootIsFile) : LocalFolder(selected, rootIsFile);
+        if (MasScriptPathProjection.IsOkNte(_scriptType))
+        {
+            var resolved = remote
+                ? MasScriptPathProjection.ResolveRemoteOkNte(selected, _profileScript)
+                : MasScriptPathProjection.ResolveLocalOkNte(selected, _profileScript);
+            _folder = resolved.Folder;
+            _scriptFile = resolved.ScriptFile;
+        }
+        else
+        {
+            var rootIsFile = _package.Editor?.ScriptRootIsFile == true;
+            _folder = remote ? RemoteFolder(selected, rootIsFile) : LocalFolder(selected, rootIsFile);
+            _scriptFile = string.Empty;
+        }
 
         _accountRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS", "accounts");
         var scriptsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS", "scripts");
@@ -559,6 +578,8 @@ internal sealed class MasRunHost
 
     private JsonObject Request()
     {
+        var (setting, proxy) = _services?.WorkerRequestSettings(_remote)
+            ?? (MasHostServices.BuildWorkerSetting(null), null);
         var treeUsers = new JsonObject();
         foreach (var slot in _users.Values)
         {
@@ -575,6 +596,8 @@ internal sealed class MasRunHost
             ["plugin_package"] = _packageName,
             ["plugin_hash"] = _pluginHash,
             ["global_statistics"] = false,
+            ["setting"] = setting,
+            ["proxy"] = proxy is null ? null : JsonValue.Create(proxy),
             ["plans"] = _plans.DeepClone(),
             ["game"] = null,
             ["config"] = ProjectScript(),
@@ -613,6 +636,14 @@ internal sealed class MasRunHost
             config = schema.Project(config, script: true);
             ApplyScriptConstraints(config, schema);
         }
+        else if (MasScriptPathProjection.IsOkNte(_scriptType))
+        {
+            // 首次 run 请求早于 host_schema；OkNte 的双路径必须在发给 Worker 前就保持一致。
+            if (string.IsNullOrWhiteSpace(_scriptFile))
+                throw new NotSupportedException("OkNte 缺少可从任务脚本路径投影的程序文件");
+            Object(config, "Info")["RootPath"] = _folder;
+            Object(config, "Script")["ScriptPath"] = _scriptFile;
+        }
         return config;
     }
 
@@ -620,6 +651,13 @@ internal sealed class MasRunHost
     {
         if (schema.ScriptRoot is { } root && !string.IsNullOrWhiteSpace(_folder))
             Object(config, root.Group)[root.Field] = _folder;
+        if (MasScriptPathProjection.IsOkNte(_scriptType))
+        {
+            if (string.IsNullOrWhiteSpace(_scriptFile))
+                throw new NotSupportedException("OkNte 缺少可从任务脚本路径投影的程序文件");
+            MasScriptPathProjection.ApplyOkNte(config, _folder, _scriptFile,
+                source => schema.Project(source, script: true));
+        }
         foreach (var (group, field) in schema.ElevationFields)
             Object(config, group)[field] = false;
     }
@@ -683,6 +721,7 @@ internal sealed class MasRunHost
     {
         var schema = _schema;
         if (schema is null) return true;
+        if (MasScriptPathProjection.IsReservedScriptField(_scriptType, group, field)) return true;
         if (schema.ScriptRoot is { } root && root.Group == group && root.Field == field) return true;
         if (schema.ElevationFields.Any(item => item.Group == group && item.Field == field)) return true;
         return false;
@@ -828,6 +867,7 @@ internal sealed class MasRunHost
     private async Task ServeRemoteAsync(Stream duplex, CancellationToken lifetime)
     {
         var progress = new ProtocolProgress();
+        MasHostServices? services = null;
         try
         {
             using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(lifetime))
@@ -840,6 +880,8 @@ internal sealed class MasRunHost
                     (int?)ready["version"] != 1 || ready["pid"] is not JsonValue pidValue ||
                     !pidValue.TryGetValue<int>(out var pid) || pid <= 0)
                     throw new UnauthorizedAccessException("MAS 远端执行器握手不匹配");
+                services = MasHostServices.CreateDefault(remote: true);
+                _services = services;
                 await SendAsync(duplex, Request(), handshake.Token).ConfigureAwait(false);
             }
             await PumpAsync(duplex, progress, static () => true, lifetime).ConfigureAwait(false);
@@ -867,11 +909,33 @@ internal sealed class MasRunHost
         }
         finally
         {
-            ReleaseAllLeases();
+            _services = null;
+            try
+            {
+                if (services is not null) await services.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseAllLeases();
+            }
         }
     }
 
-    private static async Task SendAsync(Stream pipe, object value, CancellationToken token)
+    private async Task SendAsync(Stream pipe, object value, CancellationToken token, bool allowTerminal = false)
+    {
+        await _writeGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (_terminalSeen && !allowTerminal) return;
+            await SendCoreAsync(pipe, value, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    private static async Task SendCoreAsync(Stream pipe, object value, CancellationToken token)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(value);
         if (bytes.Length > Limit) throw new InvalidDataException("MAS 宿主帧过大");
@@ -922,6 +986,7 @@ internal sealed class MasRunHost
         using var stream = pipe;
         var progress = new ProtocolProgress();
         var stoppedBeforeConnect = false;
+        MasHostServices? services = null;
         try
         {
             using (var connect = CancellationTokenSource.CreateLinkedTokenSource(lifetime))
@@ -957,6 +1022,8 @@ internal sealed class MasRunHost
                 if ((string?)ready["type"] != "ready" || (string?)ready["token"] != token ||
                     (int?)ready["version"] != 1 || (int?)ready["pid"] != child.Id || !current())
                     throw new UnauthorizedAccessException("MAS 执行器握手不匹配");
+                services = MasHostServices.CreateDefault(remote: false);
+                _services = services;
                 await SendAsync(pipe, Request(), handshake.Token).ConfigureAwait(false);
             }
             await PumpAsync(pipe, progress, current, lifetime).ConfigureAwait(false);
@@ -992,96 +1059,216 @@ internal sealed class MasRunHost
         finally
         {
             if (_childPid > 0 && !progress.TerminalSeen) TryKillChild(_childPid, _childStartUtcTicks);
-            ReleaseAllLeases();
+            _services = null;
+            try
+            {
+                if (services is not null) await services.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseAllLeases();
+            }
         }
     }
 
     private async Task PumpAsync(Stream pipe, ProtocolProgress progress, Func<bool> current, CancellationToken lifetime)
     {
+        _terminalSeen = false;
         var stopSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var lifetimeRegistration = lifetime.Register(() => stopSignal.TrySetResult(true));
         using var poll = new Timer(_ => { if (!current()) stopSignal.TrySetResult(true); }, null, 250, 250);
         using var readCts = new CancellationTokenSource();
-        while (true)
+        using var callCts = CancellationTokenSource.CreateLinkedTokenSource(readCts.Token);
+        var inflight = new Dictionary<long, Task>();
+        var inflightGate = new object();
+        long nextCall = 0;
+
+        async Task Track(Func<Task> action)
         {
-            if (!progress.StopSent && (lifetime.IsCancellationRequested || !current()))
-                stopSignal.TrySetResult(true);
-            var reading = ReceiveAsync(pipe, readCts.Token);
-            if (!progress.StopSent)
+            var id = ++nextCall;
+            var task = action();
+            lock (inflightGate) inflight[id] = task;
+            _ = task.ContinueWith(_ =>
             {
-                var first = await Task.WhenAny(reading, stopSignal.Task).ConfigureAwait(false);
-                if (first == stopSignal.Task)
+                lock (inflightGate) inflight.Remove(id);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            await Task.CompletedTask.ConfigureAwait(false);
+        }
+
+        async Task DrainCalls()
+        {
+            callCts.Cancel();
+            Task[] pending;
+            lock (inflightGate) pending = inflight.Values.ToArray();
+            if (pending.Length == 0) return;
+            try
+            {
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Individual call handlers record failures and never fault the pump.
+                FailureLog.Write("mas.host.drain-failed", level: FailureLog.Level.Info);
+            }
+        }
+
+        try
+        {
+            while (true)
+            {
+                if (!progress.StopSent && (lifetime.IsCancellationRequested || !current()))
+                    stopSignal.TrySetResult(true);
+                var reading = ReceiveAsync(pipe, readCts.Token);
+                if (!progress.StopSent)
                 {
-                    progress.StopSent = true;
-                    try
+                    var first = await Task.WhenAny(reading, stopSignal.Task).ConfigureAwait(false);
+                    if (first == stopSignal.Task)
                     {
-                        using var send = CancellationTokenSource.CreateLinkedTokenSource(readCts.Token);
-                        send.CancelAfter(TimeSpan.FromSeconds(3));
-                        await SendAsync(pipe, new { type = "stop_requested" }, send.Token).ConfigureAwait(false);
+                        progress.StopSent = true;
+                        callCts.Cancel();
+                        try
+                        {
+                            using var send = CancellationTokenSource.CreateLinkedTokenSource(readCts.Token);
+                            send.CancelAfter(TimeSpan.FromSeconds(3));
+                            await SendAsync(pipe, new { type = "stop_requested" }, send.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
+                        {
+                            FailureLog.Write("mas.worker.stop-send", level: FailureLog.Level.Info);
+                        }
+                        readCts.CancelAfter(StopGrace);
                     }
-                    catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
+                }
+                var frame = await reading.ConfigureAwait(false);
+                switch ((string?)frame["type"])
+                {
+                    case "host_schema":
+                        lock (_stateGate) HandleSchema(frame);
+                        break;
+                    case "status":
+                        lock (_stateGate)
+                            ObserveStatus((string?)frame["uid"] ?? string.Empty,
+                                ((string?)frame["status"] ?? string.Empty).Trim());
+                        break;
+                    case "call":
                     {
-                        FailureLog.Write("mas.worker.stop-send", level: FailureLog.Level.Info);
+                        var method = (string?)frame["method"] ?? string.Empty;
+                        if (method.Length is 0 or > 64) throw new InvalidDataException("MAS 宿主调用名称无效");
+                        if (!frame.ContainsKey("id")) throw new InvalidDataException("MAS 宿主调用缺少标识");
+                        var captured = (JsonObject)frame.DeepClone();
+                        await Track(() => DispatchCallAsync(pipe, captured, callCts.Token)).ConfigureAwait(false);
+                        break;
                     }
-                    readCts.CancelAfter(StopGrace);
+                    case "terminal":
+                    {
+                        await _writeGate.WaitAsync(readCts.Token).ConfigureAwait(false);
+                        try
+                        {
+                            progress.TerminalSeen = true;
+                            _terminalSeen = true;
+                        }
+                        finally
+                        {
+                            _writeGate.Release();
+                        }
+                        progress.TerminalCode = (string?)frame["code"] ?? string.Empty;
+                        await DrainCalls().ConfigureAwait(false);
+                        bool settled;
+                        lock (_stateGate) settled = Settle(progress.TerminalCode);
+                        progress.TerminalSettled = settled;
+                        await SendAsync(pipe, new { type = "settled", ok = settled }, readCts.Token,
+                            allowTerminal: true).ConfigureAwait(false);
+                        return;
+                    }
+                    case "pong":
+                        break;
+                    case "recovery":
+                        if (frame["event"] is not JsonObject)
+                            throw new InvalidDataException("MAS 安装恢复事件无效");
+                        break;
+                    case "log":
+                    case "current":
+                    case "analysis":
+                    case "details":
+                    case "account_admission":
+                        // Worker state is intentionally not written into controller task files.
+                        break;
+                    default:
+                        throw new InvalidDataException("MAS 执行器发送了未知帧");
                 }
             }
-            var frame = await reading.ConfigureAwait(false);
-            switch ((string?)frame["type"])
+        }
+        finally
+        {
+            callCts.Cancel();
+            Task[] pending;
+            lock (inflightGate) pending = inflight.Values.ToArray();
+            if (pending.Length > 0)
             {
-                case "host_schema":
-                    HandleSchema(frame);
-                    break;
-                case "status":
-                    ObserveStatus((string?)frame["uid"] ?? string.Empty, ((string?)frame["status"] ?? string.Empty).Trim());
-                    break;
-                case "call":
+                try
                 {
-                    var method = (string?)frame["method"] ?? string.Empty;
-                    if (method.Length is 0 or > 64) throw new InvalidDataException("MAS 宿主调用名称无效");
-                    if (!frame.ContainsKey("id")) throw new InvalidDataException("MAS 宿主调用缺少标识");
-                    var id = frame["id"]?.DeepClone();
-                    var data = frame["data"] as JsonObject ?? new JsonObject();
-                    object? result = null;
-                    string? error = null;
-                    try
-                    {
-                        result = Dispatch(method, data);
-                    }
-                    catch (Exception callError) when (callError is InvalidDataException or InvalidOperationException or
-                        NotSupportedException or UnauthorizedAccessException or ArgumentException)
-                    {
-                        FailureLog.Write("mas.host.call-rejected", callError, level: FailureLog.Level.Warning);
-                        error = callError.Message;
-                    }
-                    if (error is null)
-                        await SendAsync(pipe, new { type = "reply", id, value = result }, readCts.Token).ConfigureAwait(false);
-                    else
-                        await SendAsync(pipe, new { type = "reply", id, error }, readCts.Token).ConfigureAwait(false);
-                    break;
+                    await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
                 }
-                case "terminal":
-                    progress.TerminalSeen = true;
-                    progress.TerminalCode = (string?)frame["code"] ?? string.Empty;
-                    progress.TerminalSettled = Settle(progress.TerminalCode);
-                    await SendAsync(pipe, new { type = "settled", ok = progress.TerminalSettled }, readCts.Token).ConfigureAwait(false);
-                    return;
-                case "pong":
-                    break;
-                case "recovery":
-                    if (frame["event"] is not JsonObject)
-                        throw new InvalidDataException("MAS 安装恢复事件无效");
-                    break;
-                case "log":
-                case "current":
-                case "analysis":
-                case "details":
-                case "account_admission":
-                    // Worker state is intentionally not written into controller task files.
-                    break;
-                default:
-                    throw new InvalidDataException("MAS 执行器发送了未知帧");
+                catch (Exception)
+                {
+                    FailureLog.Write("mas.host.call-drain-timeout", level: FailureLog.Level.Info);
+                }
             }
+            _terminalSeen = false;
+        }
+    }
+
+    private async Task DispatchCallAsync(Stream pipe, JsonObject frame, CancellationToken token)
+    {
+        var id = frame["id"]?.DeepClone();
+        var method = (string?)frame["method"] ?? string.Empty;
+        var data = frame["data"] as JsonObject ?? new JsonObject();
+        object? result = null;
+        string? error = null;
+        using var call = CancellationTokenSource.CreateLinkedTokenSource(token);
+        call.CancelAfter(CallTimeout);
+        try
+        {
+            result = await DispatchAsync(method, data, call.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            FailureLog.Write("mas.host.call-cancelled", level: FailureLog.Level.Info);
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            FailureLog.Write("mas.host.call-timeout", level: FailureLog.Level.Warning);
+            error = "MAS 宿主调用超时";
+        }
+        catch (Exception callError) when (callError is InvalidDataException or InvalidOperationException or
+            NotSupportedException or UnauthorizedAccessException or ArgumentException)
+        {
+            FailureLog.Write("mas.host.call-rejected", callError, level: FailureLog.Level.Warning);
+            error = callError.Message;
+        }
+        catch (Exception callError) when (callError is IOException or HttpRequestException or TimeoutException or
+            JsonException)
+        {
+            FailureLog.Write("mas.host.call-failed", level: FailureLog.Level.Warning,
+                code: callError.GetType().Name.GetHashCode(StringComparison.Ordinal));
+            error = "MAS 宿主服务暂不可用";
+        }
+        catch (Exception callError)
+        {
+            FailureLog.Write("mas.host.call-failed", callError, level: FailureLog.Level.Warning);
+            error = "MAS 宿主处理调用失败";
+        }
+        try
+        {
+            if (error is null)
+                await SendAsync(pipe, new { type = "reply", id, value = result }, token).ConfigureAwait(false);
+            else
+                await SendAsync(pipe, new { type = "reply", id, error }, token).ConfigureAwait(false);
+        }
+        catch (Exception sendError) when (sendError is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            FailureLog.Write("mas.host.reply", level: FailureLog.Level.Info);
         }
     }
 
@@ -1540,6 +1727,19 @@ internal sealed class MasRunHost
         return lines.Count > 0 ? string.Join("\n", lines) : "MAS 代理结果已生成";
     }
 
+    private async Task<object?> DispatchAsync(string method, JsonObject data, CancellationToken token)
+    {
+        if (method == "maintenance")
+        {
+            var services = _services ?? throw new InvalidOperationException("MAS 宿主服务尚未就绪");
+            return await services.HandleMaintenanceAsync(data, token).ConfigureAwait(false);
+        }
+        lock (_stateGate)
+        {
+            return Dispatch(method, data);
+        }
+    }
+
     private object? Dispatch(string method, JsonObject data)
     {
         var uid = data["uid"] is JsonValue idNode && idNode.TryGetValue<string>(out var idText) ? idText : null;
@@ -1605,9 +1805,39 @@ internal sealed class MasRunHost
                 return null;
             }
             case "used_slots":
-                throw new NotSupportedException("共享槽查询需由执行器插件计算");
+            {
+                if (data["users"] is not JsonArray users || users.Count is 0 or > 1024)
+                    throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+                var keys = new List<string>();
+                foreach (var item in users)
+                {
+                    if (item is not JsonValue scalar || !scalar.TryGetValue<string>(out var selectedUid) ||
+                        !Token(selectedUid, 64))
+                        throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+                    if (!keys.Contains(selectedUid, StringComparer.Ordinal)) keys.Add(selectedUid);
+                }
+                if (keys.Count > MaxUsers) throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+                if (_schema is not { UsedSlots: true })
+                    throw new NotSupportedException("当前插件未声明共享槽查询能力");
+                foreach (var selectedUid in keys)
+                {
+                    var slot = FindSlot(selectedUid);
+                    if (slot is null || !slot.Locked)
+                        throw new InvalidOperationException("共享槽查询超出账号租约");
+                }
+                throw new NotSupportedException("共享槽查询需由 Worker 内插件计算，当前宿主不跨任务汇总共享槽");
+            }
             case "download":
-                throw new NotSupportedException("当前宿主不提供 MAS 下载队列");
+            {
+                if (_remote)
+                    throw new NotSupportedException("跨机 MAS 下载结果无法保证目标端可读，当前版本不开放");
+                var services = _services ?? throw new InvalidOperationException("MAS 宿主服务尚未就绪");
+                var snapshot = services.HandleDownload(data);
+                if (snapshot["writer_unconfirmed"] is JsonValue unconfirmedNode &&
+                    unconfirmedNode.TryGetValue<bool>(out var unconfirmed) && unconfirmed)
+                    throw new InvalidOperationException("执行器下载未确认停写");
+                return snapshot;
+            }
             case "notice":
             {
                 var notice = data["notice"] as JsonObject
@@ -1630,7 +1860,7 @@ internal sealed class MasRunHost
                 return DeliverNotification("local_notice", title, message);
             }
             case "maintenance":
-                throw new NotSupportedException("当前宿主不提供 MAS 游戏维护时段查询");
+                throw new InvalidOperationException("MAS 维护查询入口无效");
             case "notify":
             {
                 ValidateNotifyTargets(data);

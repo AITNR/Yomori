@@ -57,7 +57,10 @@ class YomoriSessionProvider:
         if target.kind != self.kind or len(matches) != 1:
             raise SessionUnavailable("Yomori 通道离线或目标不唯一")
         b = matches[0]
-        if not b.sid or b.session_id <= 0 or b.logon_id <= 0 or not b.generation:
+        if not isinstance(b.sid, str) or not b.sid or \
+                not isinstance(b.session_id, int) or isinstance(b.session_id, bool) or b.session_id <= 0 or \
+                not isinstance(b.logon_id, int) or isinstance(b.logon_id, bool) or b.logon_id <= 0 or \
+                not isinstance(b.generation, str) or not b.generation:
             raise SessionUnavailable("通道登录身份不完整")
         return b
 
@@ -85,18 +88,48 @@ class YomoriSessionProvider:
         worker = await self.bridge.spawn(binding, worker_spec)
         try:
             self.current(session)
-            if worker.session != session or worker.pid <= 0:
+            if worker.session != session or not isinstance(worker.pid, int) or \
+                    isinstance(worker.pid, bool) or worker.pid <= 0:
                 raise SessionUnavailable("执行器与目标账户不匹配")
             return worker
         except BaseException:
-            await worker.terminate()
-            await worker.wait()
+            await self._reap(worker)
             raise
+
+    @staticmethod
+    async def _reap(worker):
+        async def cleanup():
+            try:
+                await worker.terminate()
+            except BaseException:
+                pass
+            try:
+                await worker.wait()
+            except BaseException:
+                pass
+
+        cancelled = None
+        task = asyncio.create_task(cleanup())
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+                continue
+            except BaseException:
+                break
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if cancelled is not None:
+            raise cancelled
 
     async def request_close(self, session, *, mode="logoff", force=False):
         # Release the logical binding only. Never log off a Yomori account.
         current = self.bound.get(session.target)
         if current is not None and current.session() != session:
             return CloseResult(False, "close_unverified")
+        if current is None:
+            return CloseResult(True)
         self.bound.pop(session.target, None)
         return CloseResult(True)

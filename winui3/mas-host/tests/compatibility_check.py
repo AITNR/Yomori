@@ -629,6 +629,92 @@ def _okww_user_snapshot(*, proxy_times=0, last_date=None):
     }
 
 
+def _oknte_script_payload(root, *, limit=0):
+    config_dir = root / 'configs'
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / 'config.json').write_text('{}', 'utf8')
+    log_dir = root / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / 'ok-nte.log').write_text('', 'utf8')
+    script_path = root / 'ok-nte.exe'
+    script_path.write_text('', 'utf8')
+    return {
+        'Info': {'Name': '验证', 'RootPath': str(root)},
+        'Game': {
+            'Enabled': False,
+            'Type': 'Client',
+            'LaunchBeforeTask': False,
+            'CloseOnFinish': False,
+            'LaunchMode': 'Autoplay',
+        },
+        'Run': {
+            'ProxyTimesLimit': limit,
+            'HardTimeLimit': 120,
+            'RunTimeLimit': 10,
+            'RunTimesLimit': 1,
+            'failure_replay_enabled': False,
+        },
+        'Script': {
+            'ScriptPath': str(script_path),
+            'LogPath': str(log_dir / 'ok-nte.log'),
+            'ConfigPath': str(config_dir),
+            'ConfigPathMode': 'Folder',
+            'UpdateConfigMode': 'Never',
+        },
+    }
+
+
+def _oknte_user_snapshot(*, proxy_times=0, last_date=None):
+    return {
+        'info': {
+            'name': '验证账号',
+            'remained_day': -1,
+            'enabled': True,
+            'plan_mode': 'Fixed',
+            'mode': 'shared',
+            'if_quick_config': True,
+            'id': '',
+            'server': '官服',
+        },
+        'Data': {
+            'LastTaskIndex': 0,
+            'LastProxyDate': last_date or _today(),
+            'ProxyTimes': proxy_times,
+            'LastProxyStatus': '未知',
+        },
+        'Task': {'ExitOnFinish': True, 'TaskIndex': 2},
+        'notify': {'push_log_mode': '关闭', 'if_send_statistic': False},
+        'custom_webhooks': [{'url': f'https://invalid.example/{CANARY}'}],
+    }
+
+
+def _global_setting_payload():
+    return {
+        'Replay': {'path': CANARY},
+        'Data': {'ShareAppearanceUploads': CANARY, 'IfShowNotice': True},
+        'Notify': {
+            'IfSendStatistic': False,
+            'IfSendSixStar': True,
+            'IfPushPlyer': False,
+            'SendTaskResultTime': '仅失败时',
+            'ServerChanKey': CANARY,
+            'KoishiToken': CANARY,
+        },
+        'notify': {'secret': CANARY},
+        'custom_webhooks': [{'url': f'https://invalid.example/{CANARY}'}],
+        'Notify_CustomWebhooks': {'webhook': CANARY},
+        'Update': {
+            'ProxyAddress': '127.0.0.1:7897',
+            'MirrorChyanCDK': CANARY,
+            'LastUpdateHistory': [{'path': CANARY}],
+            'Channel': 'beta',
+        },
+        'Plugin': {'max_operations': 8},
+        'Function': {'HistoryRetentionTime': 30},
+        'Download': {'max_running': 2},
+    }
+
+
 def _prepare_tree(root, *, module, script_type, config, snapshot, queued, info_mode='AutoProxy', plugin_package=None):
     root.mkdir(parents=True, exist_ok=True)
     plugin_package = plugin_package or PLUGIN_CONTRACTS[module]['package']
@@ -643,6 +729,9 @@ def _prepare_tree(root, *, module, script_type, config, snapshot, queued, info_m
         'plugin_hash': PLUGIN_DIGEST,
         'plugin_package': plugin_package,
         'global_statistics': False,
+        'setting': _global_setting_payload(),
+        'proxy': ' 127.0.0.1:7897 ',
+        'service_plugins': [],
         'config': config,
         'plans': {},
         'game': None,
@@ -722,6 +811,23 @@ def _build_scenario_specs(scratch):
         tree['plugin_package'] = 'auto-mas-okww-adapter'
         specs.append(tree)
 
+    oknte_root = base_root / 'OK-NTE test'
+    for scenario in ('oknte_success', 'oknte_skip', 'oknte_cancel', 'oknte_exception'):
+        skip = scenario == 'oknte_skip'
+        tree = _prepare_tree(
+            oknte_root, module='auto_mas_oknte_adapter', script_type='OkNte',
+            config=_oknte_script_payload(oknte_root, limit=1 if skip else 0),
+            snapshot=_oknte_user_snapshot(
+                proxy_times=1 if skip else 0,
+                last_date=_today(),
+            ),
+            queued=skip,
+        )
+        tree['scenario'] = scenario
+        tree['stop_on_log'] = scenario == 'oknte_cancel'
+        tree['plugin_package'] = 'auto-mas-oknte-adapter'
+        specs.append(tree)
+
     mismatch = _prepare_tree(
         base_root / 'MAA mismatch', module='maa_adapter', script_type='BetterGI',
         config={}, snapshot={}, queued=False,
@@ -791,6 +897,11 @@ class HostWire:
         self.active_locks = set()
         self.lock_events = []
         self.game_events = []
+        self.used_slot_calls = []
+        self.group_calls = []
+        self.download_calls = []
+        self.download_sessions = {}
+        self.maintenance_queries = []
         self.statuses = []
         self.account_admissions = []
         self.schema = None
@@ -905,10 +1016,60 @@ class HostWire:
             self.game_events.append(('release', uid))
             return None
         if method == 'used_slots':
-            return []
+            users = data.get('users')
+            if (
+                not isinstance(users, list)
+                or not users
+                or any(not isinstance(uid, str) or not uid for uid in users)
+                or len(set(users)) != len(users)
+            ):
+                raise ValueError('used_slots users invalid')
+            if not set(users).issubset(self.active_locks):
+                raise ValueError('used_slots outside leased accounts')
+            self.used_slot_calls.append(list(users))
+            slots = spec.get('used_slots', [])
+            if not isinstance(slots, list) or any(type(slot) is not int for slot in slots):
+                raise ValueError('used_slots response invalid')
+            return sorted(slots)
         if method == 'try_group':
-            rows = {uid: {'unsupported': '批量账号租约不在兼容性测试范围'} for uid in data.get('uids', [])}
-            return rows
+            uids = data.get('uids')
+            if (
+                not isinstance(uids, list)
+                or not uids
+                or any(not isinstance(uid, str) or not uid for uid in uids)
+                or len(set(uids)) != len(uids)
+            ):
+                raise ValueError('try_group uids invalid')
+            self.group_calls.append(list(uids))
+            acquired = []
+            try:
+                for uid in uids:
+                    if uid in self.active_locks:
+                        for previous in reversed(acquired):
+                            self.active_locks.remove(previous)
+                            self.lock_events.append(('release', previous))
+                        self.lock_events.append(('busy', uid))
+                        return 'busy'
+                    self.active_locks.add(uid)
+                    acquired.append(uid)
+                    self.lock_events.append(('lease', uid))
+                snapshots = spec.get('group_snapshots') or {}
+                rows = {}
+                for uid in uids:
+                    snapshot = snapshots.get(uid, spec['snapshot'])
+                    rows[uid] = {
+                        'plans': {},
+                        'snapshot': copy.deepcopy(snapshot),
+                        'report_policy': None,
+                        'statistics': False,
+                    }
+                return rows
+            except BaseException:
+                for previous in reversed(acquired):
+                    if previous in self.active_locks:
+                        self.active_locks.remove(previous)
+                        self.lock_events.append(('release', previous))
+                raise
         if method == 'patch_user':
             uid = data.get('uid')
             if uid not in self.active_locks:
@@ -1002,14 +1163,79 @@ class HostWire:
                 'failures': [],
             }
         if method == 'maintenance':
-            return None
+            game = data.get('game')
+            if not isinstance(game, str) or not game:
+                raise ValueError('maintenance game invalid')
+            self.maintenance_queries.append(game)
+            value = spec.get('maintenance')
+            if value is not None:
+                if (
+                    not isinstance(value, list)
+                    or len(value) != 2
+                    or any(not isinstance(item, str) for item in value)
+                ):
+                    raise ValueError('maintenance window invalid')
+                for item in value:
+                    if datetime.fromisoformat(item).utcoffset() is None:
+                        raise ValueError('maintenance window must be timezone aware')
+            return copy.deepcopy(value)
         if method == 'user_history':
             uid = data.get('uid')
             if uid not in self.active_locks:
                 raise ValueError(f'user_history without lease: {uid}')
             return None
         if method == 'download':
-            raise ValueError('download is not expected in compatibility scenarios')
+            request = data.get('request')
+            start = data.get('start')
+            if not isinstance(request, dict) or type(start) is not bool:
+                raise ValueError('download payload invalid')
+            url = request.get('url')
+            if not isinstance(url, str) or not url:
+                raise ValueError('download request missing url')
+            for key in ('key', 'rid', 'content_hash'):
+                value = request.get(key)
+                if value is not None and (not isinstance(value, str) or not value):
+                    raise ValueError(f'download request invalid {key}')
+            if request.get('downloader') not in (None, 'builtin', 'fluxdown'):
+                raise ValueError('download request invalid downloader')
+            cache_key = request.get('key') or url
+            session = self.download_sessions.get(cache_key)
+            if session is None:
+                if start is not True:
+                    raise ValueError('download poll before start')
+                session = {
+                    'request': copy.deepcopy(request),
+                    'generation': f'dl-{len(self.download_sessions) + 1}',
+                    'polls': 0,
+                }
+                self.download_sessions[cache_key] = session
+            elif session['request'] != request:
+                raise ValueError('download request changed for cache key')
+            self.download_calls.append({'request': copy.deepcopy(request), 'start': start})
+            sequence = spec.get('download_state_sequence') or ('pending', 'running', 'succeeded')
+            state = sequence[min(session['polls'], len(sequence) - 1)]
+            session['polls'] += 1
+            if request.get('rid') is not None:
+                identity_type, identity = 'rid', request['rid']
+            elif request.get('content_hash') is not None:
+                identity_type, identity = 'hash', request['content_hash']
+            else:
+                identity_type, identity = 'null', None
+            total = 1024 if state == 'succeeded' else 0
+            return {
+                'url': url,
+                'key': request.get('key'),
+                'identity_type': identity_type,
+                'identity': identity,
+                'generation': session['generation'],
+                'state': state,
+                'path': 'downloads/cache.bin' if state == 'succeeded' else None,
+                'error_code': None,
+                'writer_unconfirmed': bool(spec.get('download_writer_unconfirmed', False)),
+                'downloaded': total,
+                'total': total,
+                'speed': 0,
+            }
         raise ValueError(f'unknown host method: {method}')
 
     def write(self, data):
@@ -1127,6 +1353,10 @@ class HostWire:
             'active_locks': sorted(self.active_locks),
             'lock_events': self.lock_events,
             'game_events': self.game_events,
+            'used_slot_calls': self.used_slot_calls,
+            'group_calls': self.group_calls,
+            'download_calls': self.download_calls,
+            'maintenance_queries': self.maintenance_queries,
             'statuses': self.statuses,
             'account_admissions': self.account_admissions,
             'final_status': {key: value for key, value in final_status.items() if key},
@@ -1135,6 +1365,8 @@ class HostWire:
 
 
 def _scenario_patches(scenario):
+    if scenario.endswith('_mismatch'):
+        return
     if scenario.startswith('bgi_'):
         behavior = {
             'bgi_success': 'success',
@@ -1266,8 +1498,99 @@ def _scenario_patches(scenario):
         task_cls.run_account = fake_run_account
         return
 
-    if scenario.endswith('_mismatch'):
+    if scenario.startswith('oknte_'):
+        behavior = {
+            'oknte_success': 'success',
+            'oknte_skip': 'unexpected',
+            'oknte_cancel': 'cancel',
+            'oknte_exception': 'exception',
+        }[scenario]
+        expander = importlib.import_module('auto_mas_oknte_adapter.expander')
+        expander.archive_native_backup = lambda *args, **kwargs: None
+        runtime = importlib.import_module('auto_mas_oknte_adapter.tools.runtime')
+
+        async def confirm_stopped(self, *, all_sessions=False):
+            return True
+
+        async def open_oknte(self, *args, **kwargs):
+            return None
+
+        async def kill(self):
+            return None
+
+        async def is_running(self):
+            return False
+
+        runtime.OkNteProcessManager.confirm_stopped = confirm_stopped
+        runtime.OkNteProcessManager.open_oknte = open_oknte
+        runtime.OkNteProcessManager.kill = kill
+        runtime.OkNteProcessManager.is_running = is_running
+
+        auto = importlib.import_module('auto_mas_oknte_adapter.auto_proxy')
+        task_cls = auto.AutoProxyTask
+
+        async def noop(self, *args, **kwargs):
+            return None
+
+        async def ok_true(self, *args, **kwargs):
+            return True
+
+        async def unexpected_launch(self, *args, **kwargs):
+            raise AssertionError('OkNte 场景不应由 MAS 拉起游戏')
+
+        async def skip_maintenance(self, *args, **kwargs):
+            return False
+
+        def noop_prepare_details(self, *args, **kwargs):
+            return None
+
+        class _FakeLogMonitor:
+            def __init__(self, time_range, time_format, callback):
+                self.time_range = time_range
+                self.time_format = time_format
+                self.callback = callback
+                self.stopped = False
+
+            async def start_monitor_file(self, resolve_path, start_time):
+                if behavior == 'success':
+                    await self.callback(
+                        [
+                            'DailyRoutineTask:开始执行日常任务\n',
+                            "DailyRoutineTask:info_set success ['日常领取']\n",
+                            'DailyRoutineTask:info_set failed []\n',
+                            'DailyRoutineTask:info_set skipped []\n',
+                            'DailyRoutineTask:结束执行日常任务\n',
+                            'Successfully Executed Task, Exiting Game and App!\n',
+                        ],
+                        datetime.now(),
+                    )
+                    return
+                if behavior == 'exception':
+                    raise RuntimeError('受控异常')
+                await self.callback(['OK-NTE 正常运行中\n'], datetime.now())
+                await asyncio.Event().wait()
+
+            async def stop(self):
+                self.stopped = True
+
+        task_cls._mas_launch_game_before_task = unexpected_launch
+        task_cls.set_oknte = noop
+        task_cls.update_config = noop
+        task_cls.run_user_scripts_before = noop
+        task_cls.run_user_scripts_after = noop
+        task_cls._wait_game_exit_before_next_user = noop
+        task_cls._close_log_details = noop
+        task_cls._prepare_log_details = noop_prepare_details
+        task_cls.clear_maintenance_hit = noop
+        task_cls.watch_game_maintenance = noop
+        task_cls.skip_on_game_maintenance = skip_maintenance
+        task_cls._kill_oknte_process = ok_true
+        task_cls.kill_managed_process = ok_true
+        task_cls._kill_launcher_process = noop
+        task_cls._kill_game_process = noop
+        auto.LogMonitor = _FakeLogMonitor
         return
+
     raise AssertionError(f'unknown scenario: {scenario}')
 
 
@@ -1300,6 +1623,22 @@ def _worker_scenario(spec_path, result_path):
     work.mkdir(parents=True, exist_ok=True)
     result = asyncio.run(worker.run(wire, work))
     summary = wire.summary(result)
+    runtime_config = {}
+    try:
+        from app.core import Config
+
+        setting = getattr(Config, 'setting', None)
+        runtime_config = {
+            'proxy': getattr(Config, 'proxy', None),
+            'setting': (
+                setting.model_dump(mode='json')
+                if hasattr(setting, 'model_dump')
+                else None
+            ),
+        }
+    except Exception as error:
+        runtime_config = {'error': f'{type(error).__name__}: {error}'}
+    summary['runtime_config'] = runtime_config
     Path(result_path).write_text(json.dumps(summary, ensure_ascii=False, indent=1), 'utf8')
 
 
@@ -1389,9 +1728,31 @@ def _assert_base(item, summary, schema_expectation):
         'patches': summary['patches'],
         'script_patches': summary['script_patches'],
         'statuses': summary['statuses'],
+        'runtime_config': summary.get('runtime_config'),
     }, ensure_ascii=False)
     assert CANARY not in leaked, item['scenario']
     assert not summary['script_patches'], (item['scenario'], summary['script_patches'])
+    runtime = summary.get('runtime_config') or {}
+    assert 'error' not in runtime, (item['scenario'], runtime)
+    assert runtime.get('proxy') == 'http://127.0.0.1:7897', (item['scenario'], runtime)
+    setting = runtime.get('setting')
+    assert isinstance(setting, dict), (item['scenario'], setting)
+    assert setting.get('Update', {}).get('ProxyAddress') == 'http://127.0.0.1:7897', (
+        item['scenario'], setting.get('Update'))
+    notify = setting.get('Notify')
+    assert isinstance(notify, dict), (item['scenario'], notify)
+    assert notify.get('IfSendStatistic') is False, (item['scenario'], notify)
+    assert notify.get('IfSendSixStar') is True, (item['scenario'], notify)
+    assert notify.get('IfPushPlyer') is False, (item['scenario'], notify)
+    assert notify.get('SendTaskResultTime') == '仅失败时', (item['scenario'], notify)
+    assert notify.get('ServerChanKey') in ('', None), (item['scenario'], notify)
+    assert notify.get('KoishiToken') in ('', None), (item['scenario'], notify)
+    assert 'Replay' not in setting, (item['scenario'], setting)
+    assert 'notify' not in setting and 'custom_webhooks' not in setting, (
+        item['scenario'], set(setting))
+    custom_webhooks = setting.get('Notify_CustomWebhooks') or {}
+    assert custom_webhooks.get('data') == {} and custom_webhooks.get('order') == [], (
+        item['scenario'], custom_webhooks)
 
 
 def _patch_values(summary, group, field):
@@ -1581,6 +1942,78 @@ def _assert_scenario(item, summary, declaration_schemas):
             assert '验证账号' in local_notices[0]['message'], local_notices
             assert local_notices[0]['ticker'] == '异常' and local_notices[0]['duration_seconds'] == 3, local_notices
             assert len(proxy_results) == 1, proxy_results
+    elif scenario in ('oknte_success', 'oknte_skip', 'oknte_cancel', 'oknte_exception'):
+        assert module_name == 'auto_mas_oknte_adapter'
+        if scenario == 'oknte_success':
+            assert summary['result'] == 0 and terminal['code'] == 'ok', terminal
+            assert final_status.get(task_uid) == '完成', final_status
+            assert final_status.get(script_uid) == '完成', final_status
+            assert len(history) == 1 and history[0]['status'] == 'success', history
+            assert history[0]['username'] == '验证账号' and history[0]['script_name'] == 'CI 验证', history
+            assert history[0]['message'] == 'Success!', history
+            assert history[0]['logs'] == (
+                'DailyRoutineTask:开始执行日常任务\n'
+                "DailyRoutineTask:info_set success ['日常领取']\n"
+                'DailyRoutineTask:info_set failed []\n'
+                'DailyRoutineTask:info_set skipped []\n'
+                'DailyRoutineTask:结束执行日常任务\n'
+                'Successfully Executed Task, Exiting Game and App!\n'
+            ), history
+            assert _patched_fields(summary) == {
+                ('Data', 'LastTaskIndex'), ('Data', 'ProxyTimes'), ('Data', 'LastProxyStatus'),
+            }, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastTaskIndex')[-1] == 2, summary['patches']
+            assert _patch_values(summary, 'Data', 'ProxyTimes')[-1] == 1, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastProxyStatus')[-1] == '成功', summary['patches']
+            assert len(proxy_results) == 1, proxy_results
+            assert '自动代理任务报告' in proxy_results[0]['title'], proxy_results[0]
+            assert proxy_results[0]['report']['title'] == '自动代理任务报告', proxy_results[0]
+            assert '验证账号' in proxy_results[0]['report']['result'], proxy_results[0]
+            assert 'Success!' in proxy_results[0]['report']['result'], proxy_results[0]
+            assert not local_notices and not notices, (local_notices, notices)
+        elif scenario == 'oknte_skip':
+            assert summary['result'] == 0 and terminal['code'] == 'ok', terminal
+            assert final_status.get(task_uid) == '跳过', final_status
+            assert final_status.get(script_uid) == '完成', final_status
+            assert not history, history
+            assert not summary['patches'], summary['patches']
+            assert len(proxy_results) == 1, proxy_results
+            assert '今日代理次数已达上限, 跳过该账号' in proxy_results[0]['report']['result'], proxy_results[0]
+            assert not local_notices and not notices, (local_notices, notices)
+        elif scenario == 'oknte_cancel':
+            assert summary['result'] != 0, summary['result']
+            assert terminal['code'] == 'cancelled', terminal
+            assert summary['stop_sent'] is True, summary
+            assert final_status.get(task_uid) == '已取消', final_status
+            assert final_status.get(script_uid) == '已取消', final_status
+            assert len(history) == 1 and history[0]['status'] == 'cancelled', history
+            assert history[0]['message'] == '任务被用户手动中止', history
+            assert history[0]['logs'] == '任务被用户手动中止', history
+            assert _patched_fields(summary) == {
+                ('Data', 'LastTaskIndex'), ('Data', 'LastProxyStatus'),
+            }, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastTaskIndex')[-1] == 2, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastProxyStatus')[-1] == '失败', summary['patches']
+            assert len(proxy_results) == 1, proxy_results
+            assert not local_notices and not notices, (local_notices, notices)
+        elif scenario == 'oknte_exception':
+            assert summary['result'] == 0 and terminal['code'] == 'ok', terminal
+            assert final_status.get(task_uid) == '异常', final_status
+            assert final_status.get(script_uid) == '异常', final_status
+            assert len(history) == 1 and history[0]['status'] == 'error', history
+            assert history[0]['message'] == 'OK-NTE 运行异常: 受控异常', history
+            assert history[0]['logs'] == 'OK-NTE 运行异常: 受控异常', history
+            assert _patched_fields(summary) == {
+                ('Data', 'LastTaskIndex'), ('Data', 'LastProxyStatus'),
+            }, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastTaskIndex')[-1] == 2, summary['patches']
+            assert _patch_values(summary, 'Data', 'LastProxyStatus')[-1] == '失败', summary['patches']
+            assert len(notices) == 1 and notices[0].get('level') == 'error', notices
+            assert notices[0].get('message') == 'OK-NTE 自动代理任务出现异常: 受控异常', notices
+            assert len(local_notices) == 1 and local_notices[0]['title'] == 'OK-NTE 运行异常', local_notices
+            assert '验证账号' in local_notices[0]['message'], local_notices
+            assert local_notices[0]['ticker'] == '异常' and local_notices[0]['duration_seconds'] == 3, local_notices
+            assert len(proxy_results) == 1, proxy_results
     else:
         raise AssertionError(f'unknown scenario: {scenario}')
 
@@ -1594,15 +2027,318 @@ def _worker_scenario_cli(argv):
     _worker_scenario(args.spec, args.result)
 
 
+def _rpc_contract_checks():
+    _prepare_main_paths()
+    from types import SimpleNamespace
+
+    from app.execution_session.rpc_bridge import Accounts, Maintenance, WorkerDownloads
+    from app.models.game_maintenance import MaintenanceWindow
+    from app.models.schema import DownloadRequest, DownloadSnapshot
+
+    class FakeBridge:
+        def __init__(self, responder):
+            self.responder = responder
+            self.calls = []
+
+        async def call(self, method, **data):
+            self.calls.append((method, copy.deepcopy(data)))
+            value = self.responder(method, data)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+    class FakeTaskUser:
+        def __init__(self, uid):
+            self.uid = uid
+            self.info = SimpleNamespace(user_id=uid, name=uid)
+            self.states = []
+            self.logs = []
+
+        async def set_state(self, status):
+            self.states.append(status)
+
+        async def add_log_record(self, time, record):
+            self.logs.append(record)
+
+    async def run():
+        spec = {
+            'task_user_uid': 'u1',
+            'script_uid': 's1',
+            'snapshot': {'Data': {'ProxyTimes': 0}},
+            'group_snapshots': {'u2': {'Data': {'ProxyTimes': 2}}},
+            'used_slots': [3, 1],
+            'maintenance': [
+                '2026-12-20T00:00:00+00:00',
+                '2026-12-20T02:00:00+00:00',
+            ],
+        }
+        wire = HostWire(spec=spec, schema_expectation={})
+        try:
+            wire._rpc_value('used_slots', {'users': ['u1']})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('used_slots must reject unleased accounts')
+        wire.active_locks.add('u2')
+        assert wire._rpc_value('try_group', {'uids': ['u1', 'u2']}) == 'busy'
+        assert wire.active_locks == {'u2'}, wire.active_locks
+        assert wire.lock_events == [
+            ('lease', 'u1'), ('release', 'u1'), ('busy', 'u2'),
+        ], wire.lock_events
+        wire.active_locks.remove('u2')
+        rows = wire._rpc_value('try_group', {'uids': ['u1', 'u2']})
+        assert set(rows) == {'u1', 'u2'}, rows
+        assert rows['u1']['snapshot']['Data']['ProxyTimes'] == 0, rows
+        assert rows['u2']['snapshot']['Data']['ProxyTimes'] == 2, rows
+        assert wire._rpc_value('used_slots', {'users': ['u2', 'u1']}) == [1, 3]
+        for uid in ('u1', 'u2'):
+            wire._rpc_value('release_user', {'uid': uid})
+        assert wire.active_locks == set(), wire.active_locks
+
+        request = {
+            'url': 'https://example.invalid/asset.zip',
+            'key': 'asset-a',
+            'downloader': 'builtin',
+        }
+        first = wire._rpc_value('download', {'request': request, 'start': True})
+        assert first['state'] == 'pending' and first['writer_unconfirmed'] is False, first
+        second = wire._rpc_value('download', {'request': request, 'start': False})
+        assert second['state'] == 'running', second
+        third = wire._rpc_value('download', {'request': request, 'start': False})
+        assert third['state'] == 'succeeded' and third['downloaded'] == third['total'] > 0, third
+        assert [call['start'] for call in wire.download_calls] == [True, False, False]
+        assert wire._rpc_value('maintenance', {'game': 'zenless'}) == spec['maintenance']
+        assert wire.maintenance_queries == ['zenless']
+
+        used_calls = []
+
+        def used_responder(method, data):
+            used_calls.append((method, copy.deepcopy(data)))
+            if method == 'used_slots':
+                return [4, 2]
+            raise AssertionError(method)
+
+        used_bridge = FakeBridge(used_responder)
+        accounts = Accounts(used_bridge, object)
+        assert await accounts.used_slots(['u2', 'u1']) == {2, 4}
+        assert used_calls == [('used_slots', {'users': ['u2', 'u1']})], used_calls
+
+        group_calls = []
+        group_responses = ['busy', {'u1': {'plans': {}}, 'u2': None}]
+        released = []
+
+        def group_responder(method, data):
+            group_calls.append((method, copy.deepcopy(data)))
+            if method == 'try_group':
+                return group_responses.pop(0)
+            if method == 'release_user':
+                released.append(data['uid'])
+                return None
+            raise AssertionError(method)
+
+        group_bridge = FakeBridge(group_responder)
+        group_accounts = Accounts(group_bridge, object)
+        mounted = []
+
+        @contextlib.asynccontextmanager
+        async def fake_mount(user, row):
+            mounted.append(('enter', str(user.uid)))
+            try:
+                yield {'uid': str(user.uid)} if row is not None else None
+            finally:
+                mounted.append(('exit', str(user.uid)))
+                await group_bridge.call('release_user', uid=str(user.uid))
+
+        group_accounts._mount = fake_mount
+        users = (FakeTaskUser('u1'), FakeTaskUser('u2'))
+        original_sleep = asyncio.sleep
+
+        async def no_sleep(_seconds):
+            return None
+
+        asyncio.sleep = no_sleep
+        try:
+            async with group_accounts.group(users) as entries:
+                assert set(entries) == {'u1'}, entries
+                assert mounted == [('enter', 'u1')], mounted
+        finally:
+            asyncio.sleep = original_sleep
+        assert users[1].states == ['异常'], users[1].states
+        assert mounted == [('enter', 'u1'), ('exit', 'u1')], mounted
+        assert released == ['u1'], released
+        assert group_calls[:2] == [
+            ('try_group', {'uids': ['u1', 'u2']}),
+            ('try_group', {'uids': ['u1', 'u2']}),
+        ], group_calls
+        assert group_calls[2] == ('release_user', {'uid': 'u1'}), group_calls
+
+        download_responses = []
+
+        def download_responder(method, data):
+            assert method == 'download', method
+            state = download_responses.pop(0)
+            return {
+                'url': data['request']['url'],
+                'key': data['request'].get('key'),
+                'identity_type': 'null',
+                'identity': None,
+                'generation': 'gen-1',
+                'state': state[0],
+                'downloaded': 0,
+                'total': 0,
+                'speed': 0,
+                'writer_unconfirmed': state[1],
+            }
+
+        download_bridge = FakeBridge(lambda method, data: download_responder(method, data))
+        download_responses[:] = [('pending', False), ('running', False), ('succeeded', False)]
+        download_request = DownloadRequest(
+            url='https://example.invalid/asset.zip', key='asset-a'
+        )
+        asyncio.sleep = no_sleep
+        try:
+            snapshot = await WorkerDownloads(download_bridge).wait(download_request)
+        finally:
+            asyncio.sleep = original_sleep
+        assert isinstance(snapshot, DownloadSnapshot), snapshot
+        assert snapshot.state == 'succeeded' and snapshot.writer_unconfirmed is False, snapshot
+        assert [data['start'] for method, data in download_bridge.calls] == [True, False, False]
+        assert download_bridge.calls[0][1]['request'] == download_request.model_dump(mode='json')
+
+        unconfirmed_bridge = FakeBridge(lambda method, data: {
+            'url': data['request']['url'],
+            'key': data['request'].get('key'),
+            'identity_type': 'null',
+            'identity': None,
+            'generation': 'gen-2',
+            'state': 'cancelled',
+            'downloaded': 0,
+            'total': 0,
+            'speed': 0,
+            'writer_unconfirmed': True,
+        })
+        unconfirmed = await WorkerDownloads(unconfirmed_bridge).wait(download_request)
+        assert unconfirmed.state == 'cancelled' and unconfirmed.writer_unconfirmed is True
+
+        maintenance_calls = []
+        empty_bridge = FakeBridge(lambda method, data: maintenance_calls.append(
+            (method, copy.deepcopy(data))
+        ) or None)
+        assert await Maintenance(empty_bridge).get_active('zenless') is None
+        assert maintenance_calls == [('maintenance', {'game': 'zenless'})], maintenance_calls
+
+        window_bridge = FakeBridge(lambda method, data: [
+            '2026-12-20T00:00:00+00:00', '2026-12-20T02:00:00+00:00',
+        ])
+        window = await Maintenance(window_bridge).get_active('zenless')
+        assert isinstance(window, MaintenanceWindow), window
+        assert window.start == datetime.fromisoformat('2026-12-20T00:00:00+00:00')
+        assert window.end == datetime.fromisoformat('2026-12-20T02:00:00+00:00')
+        assert window_bridge.calls == [('maintenance', {'game': 'zenless'})]
+
+        import dataclasses
+        import yomori_worker as worker
+        from app.config.core.collection import CollectionOrderItem
+        from app.config.core.node import NodeState
+        from app.core import Config
+        from app.execution_session import rpc_bridge
+        from app.execution_session.errors import SessionUnavailable
+        from zzzod_adapter import PLUGIN as zzzod_plugin
+
+        with tempfile.TemporaryDirectory(prefix='MAS 共享槽 验证 ') as root:
+            if Config.ScriptConfig.activation_state == NodeState.INACTIVE:
+                await Config.ScriptConfig.activate()
+            script = zzzod_plugin.decl.script_type.build(
+                uid=_uuid(), payload={'Info': {'RootPath': root}},
+                parent=Config.ScriptConfig,
+            )
+            await script.activate()
+            account_uids = []
+            for slot in (3, 5):
+                user = zzzod_plugin.decl.user_type.build(
+                    uid=_uuid(),
+                    payload={
+                        'info': {'name': '共享槽账号', 'slot_idx': slot, 'enabled': True},
+                        'Data': {
+                            'LastProxyDate': _old_date(), 'ProxyTimes': 0,
+                            'LastProxyStatus': '未知', 'LauncherLastGood': '',
+                        },
+                    },
+                    parent=script.users,
+                )
+                await user.activate()
+                script.users.data[user.uid] = user
+                script.users.order.append(
+                    CollectionOrderItem(uid=user.uid, type=type(user).__name__)
+                )
+                account_uids.append(str(user.uid))
+            Config.ScriptConfig.data[script.uid] = script
+            Config.ScriptConfig.order.append(
+                CollectionOrderItem(uid=script.uid, type=type(script).__name__)
+            )
+
+            callback_calls = []
+            real_callback = zzzod_plugin.decl.execution_session_used_slots
+
+            def recording_callback(entry, selected):
+                callback_calls.append(frozenset(selected))
+                return real_callback(entry, selected)
+
+            decl = dataclasses.replace(
+                zzzod_plugin.decl, execution_session_used_slots=recording_callback
+            )
+
+            class DummyPlugin:
+                pass
+
+            worker._install_host_hooks(DummyPlugin, decl, {})
+            original_used_slots = rpc_bridge.Accounts.used_slots
+            try:
+                slots_bridge = FakeBridge(
+                    lambda method, data: (_ for _ in ()).throw(AssertionError(method))
+                )
+                slots_accounts = rpc_bridge.Accounts(
+                    slots_bridge, zzzod_plugin.decl.user_type, None,
+                    script_entry=script,
+                )
+                slots_accounts._mounted_users = {
+                    'task-u1': script.users[account_uids[0]],
+                    'task-u2': script.users[account_uids[1]],
+                }
+                assert await slots_accounts.used_slots([account_uids[0]]) == {5}
+                assert callback_calls == [frozenset({account_uids[0]})], callback_calls
+                assert await slots_accounts.used_slots(account_uids) == set()
+                assert len(callback_calls) == 2, callback_calls
+                try:
+                    await slots_accounts.used_slots([])
+                except SessionUnavailable:
+                    pass
+                else:
+                    raise AssertionError('used_slots must reject empty accounts')
+                try:
+                    await slots_accounts.used_slots(['99999999-9999-9999-9999-999999999999'])
+                except SessionUnavailable:
+                    pass
+                else:
+                    raise AssertionError('used_slots must reject unleased accounts')
+                assert not slots_bridge.calls, slots_bridge.calls
+            finally:
+                rpc_bridge.Accounts.used_slots = original_used_slots
+
+    asyncio.run(run())
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if '--worker-scenario' in argv:
         _worker_scenario_cli(argv)
         return
     declarations = _declaration_checks()
+    _rpc_contract_checks()
     specs = _build_scenario_specs(tempfile.mkdtemp(prefix='MAS 兼容性 规划 '))
     prepared = _run_scenarios(specs, declarations)
     print('plugin declaration checks: BetterGI, Okww, MAA, Whimbox, ZzzOd, OkNte, SRC, BAAH')
+    print('execution-session RPC contract checks passed')
     print(f'worker scenarios passed: {", ".join(item["scenario"] for item, _ in prepared)}')
     print(f'validation-canary absent from {len(prepared)} scenario outputs')
 
