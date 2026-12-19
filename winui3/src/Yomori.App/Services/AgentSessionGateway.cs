@@ -14,6 +14,8 @@
 // ExternalLogPipeline，不另写一份。
 
 using System.Collections.Generic;
+using System.IO;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Channels;
@@ -89,6 +91,12 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
     public int Port => _port;
 
+    internal UpdateNetworkSettings Network { get; init; } = new("system", "");
+
+    private sealed record RemoteAssetPlan(AgentMasAssetUpload Upload, bool Runtime);
+    private sealed record RemoteRun(TaskConfig Task, SecurityIdentifier Sid, AgentMasDuplexStream Stream,
+        IReadOnlyList<RemoteAssetPlan> Assets, string PackageName);
+
     /// <summary>会话是否建立且 20 秒内有消息（开跑闸门的唯一在线判据）。</summary>
     public bool IsOnline => Volatile.Read(ref _disposed) == 0 && _server.IsOnline;
 
@@ -149,30 +157,84 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         };
         var mas = command.Tasks.Any(t => t.Enabled && t.MasPlugin != null);
         CancellationTokenSource? round = null;
+        var remoteStreams = new List<AgentMasDuplexStream>();
+        var remoteAssets = new List<AgentMasAssetUpload>();
+        var remoteRuns = new List<RemoteRun>();
         try
         {
             if (mas)
             {
-                if (!RdpTargets.IsLocal(CaptureHost, command.Id))
-                    throw new InvalidOperationException("跨电脑 MAS 执行尚未验证，当前版本默认关闭；请在目标电脑上运行 Yomori，或改用本机通道。");
+                var localTarget = RdpTargets.IsLocal(CaptureHost, command.Id);
                 generation ??= _server.CurrentGeneration;
                 if (generation == null || !_server.IsCurrentGeneration(generation))
                     throw new InvalidOperationException("通道代理连接已变更，请重新连接后再执行 MAS 任务。");
-                if (_server.CurrentMasAgent(generation) <= 0)
-                    throw new InvalidOperationException("目标通道代理版本过旧，未提供 MAS 执行能力。请更新本机通道代理并重新连接。");
-                if (TaskConfig.BindMas == null)
-                    throw new InvalidOperationException("MAS 宿主未初始化");
+                if (localTarget)
+                {
+                    if (_server.CurrentMasAgent(generation) <= 0)
+                        throw new InvalidOperationException("目标通道代理版本过旧，未提供 MAS 执行能力。请更新本机通道代理并重新连接。");
+                    if (TaskConfig.BindMas == null)
+                        throw new InvalidOperationException("MAS 宿主未初始化");
+                }
+                else
+                {
+                    if (!MasRemoteTransport.Enabled)
+                        throw new InvalidOperationException("跨电脑 MAS 执行尚未完成真机验证，当前版本默认关闭；请在目标电脑上运行 Yomori，或改用本机通道。");
+                    var rejection = _server.DescribeRemoteMasRejection(generation);
+                    if (rejection.Length > 0) throw new InvalidOperationException(rejection);
+                    var sidText = _server.CurrentMasAccountSid(generation);
+                    if (sidText is null) throw new InvalidOperationException("目标代理未上报有效的账户 SID，无法绑定跨机执行账户。");
+                }
                 round = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
             }
             foreach (var task in command.Tasks)
             {
                 if (task.Enabled && task.MasPlugin != null)
                 {
-                    var bound = TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
-                        () => _server.IsCurrentGeneration(generation), round!.Token);
-                    if (ReferenceEquals(bound, task)) bound = task.Clone();
-                    bound.MasProfileJson = null;
-                    frame.Tasks.Add(bound);
+                    if (RdpTargets.IsLocal(CaptureHost, command.Id))
+                    {
+                        var bound = TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
+                            () => _server.IsCurrentGeneration(generation), round!.Token);
+                        if (ReferenceEquals(bound, task)) bound = task.Clone();
+                        bound.MasProfileJson = null;
+                        frame.Tasks.Add(bound);
+                    }
+                    else
+                    {
+                        var packageName = task.MasPlugin!;
+                        var targetPackage = MasComponents.FindTarget(packageName);
+                        if (targetPackage is null || !targetPackage.SupportsExecution)
+                            throw new InvalidOperationException($"插件 {packageName} 未声明可执行能力或不在当前组件清单中。");
+                        if (!MasRemoteTransport.IsDigest(targetPackage.Runtime.Hash) ||
+                            !MasRemoteTransport.IsDigest(targetPackage.Plugin.Hash))
+                            throw new InvalidOperationException("MAS 组件清单校验值无效。");
+                        _ = MasComponents.TrustedAssetUrl(packageName, runtime: true);
+                        _ = MasComponents.TrustedAssetUrl(packageName, runtime: false);
+                        var executionId = MasRemoteTransport.NewExecutionId();
+                        var prepared = MasRemoteTransport.PrepareRemoteTask(task, targetPackage.Name, targetPackage.Module,
+                            targetPackage.Runtime.Hash, targetPackage.Plugin.Hash, executionId);
+                        var sidText = _server.CurrentMasAccountSid(generation!);
+                        if (sidText is null) throw new InvalidOperationException("目标代理未上报有效的账户 SID，无法绑定跨机执行账户。");
+                        var sid = new SecurityIdentifier(sidText);
+                        var stream = _server.CreateRemoteMasStream(generation!, command.Id, executionId, sidText);
+                        remoteStreams.Add(stream);
+                        var plans = new List<RemoteAssetPlan>();
+                        foreach (var runtime in new[] { true, false })
+                        {
+                            var asset = runtime ? targetPackage.Runtime : targetPackage.Plugin;
+                            var upload = _server.CreateMasAssetUpload(generation!, command.Id, executionId, sidText,
+                                asset.Name, asset.Hash, asset.Bytes);
+                            remoteAssets.Add(upload);
+                            plans.Add(new RemoteAssetPlan(upload, runtime));
+                        }
+                        using (var beginTimeout = CancellationTokenSource.CreateLinkedTokenSource(round!.Token))
+                        {
+                            beginTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                            foreach (var plan in plans)
+                                _server.SendMasAssetBegin(plan.Upload, beginTimeout.Token);
+                        }
+                        frame.Tasks.Add(prepared);
+                        remoteRuns.Add(new RemoteRun(task.Clone(), sid, stream, plans, packageName));
+                    }
                 }
                 else
                 {
@@ -187,6 +249,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         catch (Exception prepareError)
         {
             FailureLog.Write("mas.dispatch.prepare", prepareError, command.Id);
+            CleanupRemoteAssets(remoteAssets);
+            CleanupRemoteStreams(remoteStreams);
             round?.Cancel();
             round?.Dispose();
             LastError = $"MAS 任务准备失败：{prepareError.Message}";
@@ -224,6 +288,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
         catch (Exception sendError)
         {
+            CleanupRemoteAssets(remoteAssets);
+            CleanupRemoteStreams(remoteStreams);
             round?.Cancel();
             round?.Dispose();
             FailureLog.Write("agent-gateway.send-command", sendError, command.Id, _port);
@@ -232,6 +298,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
         if (!sent)
         {
+            CleanupRemoteAssets(remoteAssets);
+            CleanupRemoteStreams(remoteStreams);
             round?.Cancel();
             round?.Dispose();
             LastError = $"向代理 {_endpoint} 下发指令失败：{error}";
@@ -252,7 +320,94 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             }
             previousRound?.Dispose();
         }
+        if (remoteRuns.Count > 0 && round is not null)
+        {
+            var token = round.Token;
+            foreach (var remote in remoteRuns)
+                _ = RunRemoteMasAsync(remote, generation!, command.Id, token);
+        }
         return true;
+    }
+
+    private static void CleanupRemoteStreams(List<AgentMasDuplexStream> streams)
+    {
+        foreach (var stream in streams)
+        {
+            try
+            {
+                stream.CancelFromServer("dispatch-failed", notifyPeer: false);
+                stream.Dispose();
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.remote.cleanup", error, stream.ExecutionId);
+            }
+        }
+        streams.Clear();
+    }
+
+    private static void CleanupRemoteAssets(List<AgentMasAssetUpload> uploads)
+    {
+        foreach (var upload in uploads)
+        {
+            try { upload.CancelFromServer("dispatch-failed", notifyPeer: true); }
+            catch (Exception error) { FailureLog.Write("mas.remote.asset-cleanup", error, upload.ExecutionId); }
+        }
+        uploads.Clear();
+    }
+
+    private async Task RunRemoteMasAsync(RemoteRun run, string generation, string commandId, CancellationToken token)
+    {
+        try
+        {
+            foreach (var plan in run.Assets)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!_server.IsCurrentGeneration(generation))
+                    throw new IOException("目标代理连接已变更，取消跨机 MAS 执行。");
+                var zip = Path.Combine(Path.GetTempPath(), $"yomori-mas-asset-{Guid.NewGuid():N}.zip");
+                try
+                {
+                    await MasComponents.DownloadTrustedAssetAsync(run.PackageName, plan.Runtime, zip, Network, token)
+                        .ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    await using var file = new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.Read,
+                        64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    await plan.Upload.UploadAsync(file, token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { File.Delete(zip); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        FailureLog.Write("mas.remote.asset-temp", error, plan.Upload.ExecutionId);
+                    }
+                }
+            }
+            await _server.WaitRemoteMasReadyAsync(run.Stream, token).ConfigureAwait(false);
+            if (!_server.IsCurrentGeneration(generation))
+                throw new IOException("目标代理连接已变更，取消跨机 MAS 执行。");
+            await MasRunHost.RunRemoteAsync(run.Task, run.Sid, run.Stream, token).ConfigureAwait(false);
+            run.Stream.MarkCompleted();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            FailureLog.Write("mas.remote.cancelled", correlation: commandId, code: _port, level: FailureLog.Level.Info);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("mas.remote.host", error, commandId, _port);
+        }
+        finally
+        {
+            foreach (var plan in run.Assets)
+            {
+                try { plan.Upload.CancelFromServer("run-cleanup", notifyPeer: true); }
+                catch (Exception error) { FailureLog.Write("mas.remote.asset-cleanup", error, plan.Upload.ExecutionId); }
+            }
+            try { run.Stream.Dispose(); }
+            catch (Exception error) { FailureLog.Write("mas.remote.dispose", error, commandId, _port); }
+        }
     }
 
     /// <summary>TCP 会话有 ack：代理收到指令立刻回一帧。</summary>
@@ -299,6 +454,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             if (!string.Equals(commandId, _currentId, StringComparison.Ordinal)) return;
+            _server.CancelRemoteMas(commandId, "round-ended");
             _masRound?.Cancel();
             _masRound?.Dispose();
             _masRound = null;
@@ -508,13 +664,23 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     {
         try
         {
+            bool terminalMas = false;
+            string? terminalMasId = null;
             lock (_gate)
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
                 switch (frame)
                 {
                     case StatusFrame status:
-                        if (string.Equals(status.Id, _currentId, StringComparison.Ordinal)) _latestStatus = status;
+                        if (string.Equals(status.Id, _currentId, StringComparison.Ordinal))
+                        {
+                            _latestStatus = status;
+                            if (CurrentRunIsTerminal)
+                            {
+                                terminalMas = true;
+                                terminalMasId = status.Id;
+                            }
+                        }
                         break;
                     case LogFrame log:
                         if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
@@ -546,6 +712,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             }
 
             // 落盘在锁外做，避免磁盘等待阻塞状态读取。
+            if (terminalMas && terminalMasId is not null)
+                _server.CancelRemoteMas(terminalMasId, "command-terminal");
             if (frame is StatsFrame statsToSave) _statsSink?.Invoke(statsToSave);
             if (frame is ShotFrame shotToSave) _shotSink?.Invoke(shotToSave);
         }
@@ -574,9 +742,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 FailureLog.Write("agent-gateway.stop-timeout", correlation: _server.ChannelId, code: _port, elapsedMs: 2_000);
         }
         catch (Exception error) { FailureLog.Write("agent-gateway.stop", error, _server.ChannelId, _port); }
+        string? activeCommand = null;
         lock (_gate)
         {
             _analyzeLogs = false;
+            activeCommand = _currentId;
             _masRound?.Cancel();
             _masRound?.Dispose();
             _masRound = null;
@@ -588,6 +758,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             try { _logProjector?.EndDiagnostics(); }
             catch (Exception error) { FailureLog.Write("agent-gateway.end-log-diagnostics", error, _server.ChannelId, _port); }
         }
+        if (!string.IsNullOrEmpty(activeCommand))
+            _server.CancelRemoteMas(activeCommand, "gateway-disposed");
         _cts.Dispose();
     }
 

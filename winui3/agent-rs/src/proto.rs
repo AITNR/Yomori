@@ -104,6 +104,8 @@ pub enum Frame {
         conditional_queue_terminal: bool,
         #[serde(rename = "masExecutor", default, skip_serializing_if = "is_zero_i32")]
         mas_executor: i32,
+        #[serde(rename = "accountSid", default, skip_serializing_if = "String::is_empty")]
+        account_sid: String,
     },
     HelloOk {
         #[serde(default)]
@@ -346,6 +348,101 @@ pub enum Frame {
         #[serde(rename = "frameTimingUs", default, skip_serializing_if = "Option::is_none")]
         frame_timing_us: Option<[Option<u64>; 5]>,
     },
+    MasData {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        seq: i64,
+        #[serde(default)]
+        data: String,
+    },
+    MasAck {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        seq: i64,
+    },
+    MasReady {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        pid: i32,
+    },
+    MasClosed {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "mas_component_begin")]
+    MasComponentBegin {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        hash: String,
+        #[serde(default)]
+        bytes: u64,
+    },
+    #[serde(rename = "mas_component_data")]
+    MasComponentData {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        seq: i64,
+        #[serde(default)]
+        data: String,
+    },
+    #[serde(rename = "mas_component_ack")]
+    MasComponentAck {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        seq: i64,
+    },
+    #[serde(rename = "mas_component_abort")]
+    MasComponentAbort {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "mas_component_result")]
+    MasComponentResult {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 fn default_level() -> String { "info".to_string() }
@@ -384,7 +481,16 @@ impl Frame {
             | Frame::Pong { id, .. }
             | Frame::Bye { id, .. }
             | Frame::McpCall { id, .. }
-            | Frame::McpReply { id, .. } => id,
+            | Frame::McpReply { id, .. }
+            | Frame::MasData { id, .. }
+            | Frame::MasAck { id, .. }
+            | Frame::MasReady { id, .. }
+            | Frame::MasClosed { id, .. }
+            | Frame::MasComponentBegin { id, .. }
+            | Frame::MasComponentData { id, .. }
+            | Frame::MasComponentAck { id, .. }
+            | Frame::MasComponentAbort { id, .. }
+            | Frame::MasComponentResult { id, .. } => id,
         }
     }
 }
@@ -446,5 +552,37 @@ mod tests {
             let value: Value = serde_json::from_str(&parse_line(&call).unwrap().to_line().unwrap()).unwrap();
             assert!(value.get("windowInput").is_none());
         }
+    }
+
+    #[test]
+    fn mas_wire_contract() {
+        let data = r#"{"type":"mas_data","id":"c1","executionId":"0123456789abcdef0123456789abcdef","seq":3,"data":"AQID"}"#;
+        assert_eq!(parse_line(data).unwrap().to_line().unwrap(), data);
+        let ack = r#"{"type":"mas_ack","id":"c1","executionId":"0123456789abcdef0123456789abcdef","seq":3}"#;
+        assert_eq!(parse_line(ack).unwrap().to_line().unwrap(), ack);
+        let ready = r#"{"type":"mas_ready","id":"c1","executionId":"0123456789abcdef0123456789abcdef","pid":42}"#;
+        assert_eq!(parse_line(ready).unwrap().to_line().unwrap(), ready);
+        let closed = r#"{"type":"mas_closed","id":"c1","executionId":"0123456789abcdef0123456789abcdef","reason":"eof"}"#;
+        assert_eq!(parse_line(closed).unwrap().to_line().unwrap(), closed);
+
+        let hello = Frame::Hello {
+            id: String::new(),
+            agent_version: "3.2.15".into(),
+            implementation: "rust".into(),
+            user: "u".into(),
+            session_id: 1,
+            integrity: String::new(),
+            pid: 2,
+            last_command_id: String::new(),
+            active_command_id: String::new(),
+            last_phase: String::new(),
+            supports_pause: true,
+            conditional_queue_terminal: true,
+            mas_executor: 2,
+            account_sid: "S-1-5-21-1".into(),
+        };
+        let line = hello.to_line().unwrap();
+        assert!(line.contains(r#""masExecutor":2"#));
+        assert!(line.ends_with(r#","accountSid":"S-1-5-21-1"}"#) || line.contains(r#""accountSid":"S-1-5-21-1""#));
     }
 }

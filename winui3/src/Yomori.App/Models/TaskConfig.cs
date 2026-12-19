@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -414,6 +416,29 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasScriptPath));
                 OnPropertyChanged(nameof(BadgeText));
             }
+        }
+    }
+
+    /// <summary>脚本路径变化后，把同一路径按插件声明同步到任务加密配置的脚本根字段。</summary>
+    internal void SynchronizeMasScriptRoot()
+    {
+        if (string.IsNullOrWhiteSpace(_masPlugin) || string.IsNullOrWhiteSpace(_masProfileJson)) return;
+        try
+        {
+            if (MasProfile.PluginSchemaResolver?.Invoke(_masPlugin!) is not { } resolved) return;
+            var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, resolved.Schema);
+            if (root is null) return;
+            var profile = MasProfile.Parse(MasProfile.ValidateJson(MasProfile.Decrypt(_masProfileJson!)),
+                resolved.ScriptType, resolved.Schema);
+            var before = profile.ToJson();
+            profile.SetScriptRootPath(root);
+            var after = profile.ToJson();
+            if (after != before)
+                _masProfileJson = MasProfile.Encrypt(MasProfile.ValidateJson(after));
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            FailureLog.Write("mas.profile.root-sync", error, level: FailureLog.Level.Info);
         }
     }
 

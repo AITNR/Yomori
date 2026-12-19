@@ -118,18 +118,65 @@ jobs:
         run: |
           $file = 'winui3/src/Yomori.App/mas-components.json'
           $data = $env:MAS_MANIFEST | ConvertFrom-Json
-          if ($data.schema -ne 2 -or -not $data.runtime.entry -or -not $data.runtime.license -or -not $data.runtime.source) {
+          if ($data.schema -ne 2 -or -not $data.sdk -or -not $data.runtime.entry -or -not $data.runtime.license -or -not $data.runtime.source) {
             throw 'MAS 组件清单缺少运行环境字段'
           }
+          $runtime = $data.runtime
+          if ($runtime.sha256 -notmatch '^[0-9a-f]{64}$' -or $runtime.bytes -lt 1 -or $runtime.bytes -gt 8589934592) {
+            throw 'MAS 运行环境摘要或大小无效'
+          }
           if ($null -eq $data.plugins) { throw 'MAS 组件清单缺少插件表' }
-          foreach ($name in 'auto-mas-bettergi-adapter','auto-mas-maa-adapter','auto-mas-okww-adapter') {
-            $plugin = $data.plugins.PSObject.Properties[$name].Value
+          $plugins = $data.plugins.PSObject.Properties
+          if ($null -eq $plugins -or @($plugins).Count -lt 1) { throw 'MAS 组件清单缺少插件表' }
+          $allowedModes = @('AutoProxy', 'ScriptConfig', 'ScriptView')
+          $hasSdkDependency = $false
+          foreach ($property in $plugins) {
+            $name = $property.Name
+            $plugin = $property.Value
+            if ($name -notmatch '^auto-mas-[a-z0-9][a-z0-9-]{0,70}$') { throw "MAS 插件包名无效：$name" }
             if ($null -eq $plugin -or -not $plugin.version -or -not $plugin.module -or -not $plugin.script_type -or
-                $null -eq $plugin.supports_execution -or -not $plugin.sha256 -or -not $plugin.license -or
-                -not $plugin.source -or -not $plugin.permissions) {
+                -not $plugin.plugin_id -or -not $plugin.entry -or -not $plugin.license -or -not $plugin.source -or
+                $null -eq $plugin.supports_execution) {
               throw "MAS 组件清单缺少插件字段：$name"
             }
+            if ($plugin.sha256 -notmatch '^[0-9a-f]{64}$' -or $plugin.bytes -lt 1 -or $plugin.bytes -gt 8589934592) {
+              throw "MAS 组件摘要或大小无效：$name"
+            }
+            if ($plugin.entry -ne "src/$($plugin.module)/__init__.py") { throw "MAS 插件入口与模块不符：$name" }
+            if ($plugin.plugin_id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') { throw "MAS 插件标识无效：$name" }
+            if ($plugin.source -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$') {
+              throw "MAS 插件来源未锁定到受信任的官方仓库提交：$name"
+            }
+            if ($plugin.repository -and $plugin.repository -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+$') {
+              throw "MAS 插件声明仓库不是受信任来源：$name"
+            }
+            $modes = @($plugin.supported_modes)
+            if ($modes.Count -lt 1 -or $modes.Count -gt $allowedModes.Count) { throw "MAS 插件支持模式无效：$name" }
+            foreach ($mode in $modes) {
+              if ($allowedModes -notcontains $mode) { throw "MAS 插件声明了未知支持模式：$name $mode" }
+            }
+            if (@($modes | Select-Object -Unique).Count -ne $modes.Count) { throw "MAS 插件支持模式重复：$name" }
+            if ($plugin.supports_execution -and $modes -notcontains 'AutoProxy') { throw "MAS 插件未声明 AutoProxy 却标记可执行：$name" }
+            if ($plugin.supports_execution -and $plugin.requires_elevation) { throw "MAS 插件要求管理员权限却标记可执行：$name" }
+            $dependencies = @($plugin.dependencies)
+            if ($dependencies.Count -lt 1) { throw "MAS 插件缺少声明依赖：$name" }
+            if ($dependencies -notcontains "auto-mas-core==$($data.sdk)") { throw "MAS 插件依赖与锁定 SDK 不符：$name" }
+            $hasSdkDependency = $true
+            $permissions = @($plugin.permissions)
+            if ($permissions.Count -lt 1) { throw "MAS 插件缺少权限说明：$name" }
+            $editor = $plugin.editor
+            if ($null -eq $editor -or -not $editor.account_group -or -not $editor.account_name_field -or
+                -not $editor.account_enabled_field) {
+              throw "MAS 插件缺少声明驱动的配置字段：$name"
+            }
+            if ($editor.script_root_group) {
+              if (-not $editor.script_root_field) { throw "MAS 插件脚本根字段不完整：$name" }
+              if (@('dir', 'file') -notcontains $editor.script_root_kind) { throw "MAS 插件脚本路径类型无效：$name" }
+            } elseif ($editor.script_root_field -or $editor.script_root_kind) {
+              throw "MAS 插件脚本根字段与分组不匹配：$name"
+            }
           }
+          if (-not $hasSdkDependency) { throw 'MAS 组件清单未声明锁定 SDK 依赖' }
           $data | Add-Member -NotePropertyName tag -NotePropertyValue "build-$env:GITHUB_RUN_NUMBER" -Force
           $data | ConvertTo-Json -Depth 8 | Set-Content $file -Encoding utf8NoBOM
       - name: 计算版本号
@@ -412,6 +459,15 @@ jobs:
 
       - name: 验证 MAS 代理启动参数和组件清单
         run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::'
+
+      - name: 验证 MAS 跨机传输窗口与标识
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_transport::tests::'
+
+      - name: 验证 MAS 组件同步校验
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_assets::tests::'
+
+      - name: 验证 ZIP 安全解压
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib zip_safe::tests::'
 
       - name: 验证 MAS 超时回收策略
         run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib runner::tests::mas_timeout_never_leaves_worker_running -- --exact

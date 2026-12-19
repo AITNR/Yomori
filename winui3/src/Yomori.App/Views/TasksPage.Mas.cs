@@ -27,16 +27,18 @@ public sealed partial class TasksPage
         var component = MasComponents.Find(task.MasPlugin) ?? MasComponents.FindTarget(task.MasPlugin);
         MasPluginTitle.Text = component is null
             ? $"MAS 任务 · {task.MasPlugin}"
-            : $"{component.DisplayName} · {component.ScriptType} · 验证版 {component.Version}";
+            : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version}";
         var lines = new List<string>();
         if (component is null)
-            lines.Add("当前 Yomori 构建未内置该插件组件，无法执行。");
+            lines.Add("当前 Yomori 构建未内置该插件的受信清单，无法安装执行；目录浏览或导入不等同于兼容。");
         else if (!component.Ready)
             lines.Add("尚未安装本版组件，请先在 MAS 插件中心安装。");
-        else if (!component.SupportsExecution)
-            lines.Add("该插件未声明 MAS 独立执行会话支持，当前仅可安装。");
+        else if (!component.SupportsExecution || !component.SupportsMode("AutoProxy"))
+            lines.Add("该插件未声明本地用户独立执行会话，或其运行权限无法由普通账户 Worker 满足，当前仅可安装。");
         if (ScriptRunsOnRemoteHost(task))
-            lines.Add("跨电脑执行尚未验证，当前仅支持本机通道。");
+            lines.Add(MasRemoteTransport.Enabled
+                ? "已显式开启跨电脑 MAS 执行；主控端与目标代理都需设置 YOMORI_ENABLE_REMOTE_MAS=1，且目标代理需为支持该能力的版本。"
+                : "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。");
 
         try
         {
@@ -47,7 +49,7 @@ public sealed partial class TasksPage
             }
             else
             {
-                var profile = MasProfile.Parse(json, component?.ScriptType ?? string.Empty);
+                var profile = MasProfile.Parse(json, component?.ScriptType ?? string.Empty, component?.Editor);
                 lines.Add(profile.Describe());
                 if (task.MasProfileJson is null && MasProfile.ReadLegacyFile(task.ScriptPath) is not null)
                     lines.Add("当前读取旧版 yomori-mas.json；编辑并保存后会加密写入任务配置，旧文件保持不变。");
@@ -59,7 +61,7 @@ public sealed partial class TasksPage
             lines.Add("现有 MAS 配置无法读取或已损坏，请重新编辑保存。");
         }
         MasProfileSummary.Text = string.Join("\n", lines);
-        MasProfileHint.Text = "账号 ID、密码与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
+        MasProfileHint.Text = "账号与计划字段按插件声明编辑；账号 ID、密码与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
         MasEditButton.IsEnabled = VM.CanEdit && !VM.IsRunning;
     }
 
@@ -75,7 +77,7 @@ public sealed partial class TasksPage
         var component = MasComponents.FindTarget(task.MasPlugin!) ?? MasComponents.Find(task.MasPlugin!);
         if (component is null)
         {
-            await DialogHelper.ShowMessageAsync("无法编辑 MAS 配置", "当前 Yomori 构建未内置该插件组件。");
+            await DialogHelper.ShowMessageAsync("无法编辑 MAS 配置", "当前 Yomori 构建未内置该插件的受信清单。");
             return;
         }
 
@@ -84,8 +86,9 @@ public sealed partial class TasksPage
         {
             var json = task.ReadMasProfileJson();
             profile = string.IsNullOrWhiteSpace(json)
-                ? MasProfile.CreateDefault(component.ScriptType, MasProfile.RootPathFromScriptPath(task.ScriptPath), task.Name)
-                : MasProfile.Parse(json, component.ScriptType);
+                ? MasProfile.CreateDefault(component.ScriptType,
+                    MasProfile.ScriptValueFromScriptPath(task.ScriptPath, component.Editor), task.Name, component.Editor)
+                : MasProfile.Parse(json, component.ScriptType, component.Editor);
         }
         catch (Exception error)
         {
@@ -114,14 +117,13 @@ public sealed partial class TasksPage
         var nameBox = new TextBox { Header = "账号名称", Text = profile.AccountName };
         var idBox = new TextBox
         {
-            Header = component.ScriptType == "Okww" ? "账号 ID（加密保存）" : "游戏账号 / 手机号（加密保存）",
+            Header = profile.FixedPlanValue == "Fixed" ? "账号 ID（加密保存）" : "游戏账号 / 手机号（加密保存）",
             Text = profile.AccountId,
         };
         var passwordBox = new PasswordBox
         {
             Header = "密码（加密保存）",
             Password = profile.AccountPassword,
-            Visibility = profile.UsesPassword ? Visibility.Visible : Visibility.Collapsed,
         };
         var enabledToggle = new ToggleSwitch
         {
@@ -132,8 +134,8 @@ public sealed partial class TasksPage
         };
         var content = new StackPanel { Spacing = 10 };
         content.Children.Add(nameBox);
-        content.Children.Add(idBox);
-        content.Children.Add(passwordBox);
+        if (profile.HasAccountId) content.Children.Add(idBox);
+        if (profile.UsesPassword) content.Children.Add(passwordBox);
         content.Children.Add(enabledToggle);
 
         ComboBox? planPicker = null;
@@ -144,7 +146,7 @@ public sealed partial class TasksPage
             var previous = preferred ?? (planPicker.SelectedItem as ComboBoxItem)?.Tag as string ?? profile.AccountPlanId;
             var items = new List<ComboBoxItem>
             {
-                new() { Content = component.ScriptType == "Okww" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
+                new() { Content = profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
             };
             foreach (var uid in profile.PlanIds)
                 items.Add(new ComboBoxItem { Content = profile.PlanName(uid), Tag = uid });
@@ -275,11 +277,12 @@ public sealed partial class TasksPage
             IsExpanded = false,
             Content = scriptBox,
         });
-        if (component.ScriptType == "Okww")
+        if (profile.Schema.HasScriptRoot)
         {
+            var rootTarget = profile.Schema.ScriptRootIsFile ? "任务脚本程序完整路径" : "任务脚本目录";
             content.Children.Add(new TextBlock
             {
-                Text = "ok-ww 需在“脚本配置”JSON 的 Game 中设置 Path（官方启动器）或 ClientPath（客户端），并确认 Enabled。",
+                Text = $"保存时会把{rootTarget}写入脚本配置 {profile.Schema.ScriptRootGroup}.{profile.Schema.ScriptRootField}；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。",
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
                 Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
@@ -321,7 +324,7 @@ public sealed partial class TasksPage
                 if (plansBox is not null) profile.SetPlansJson(plansBox.Text);
                 if (oneDragonBox is not null) profile.BetterGiPlanText = oneDragonBox.Text;
                 profile.AccountName = nameBox.Text.Trim();
-                profile.AccountId = idBox.Text.Trim();
+                if (profile.HasAccountId) profile.AccountId = idBox.Text.Trim();
                 if (profile.UsesPassword) profile.AccountPassword = passwordBox.Password;
                 profile.AccountEnabled = enabledToggle.IsOn;
                 if (planPicker is not null)
@@ -331,7 +334,7 @@ public sealed partial class TasksPage
                         throw new InvalidDataException("所选计划表不在计划配置中，请重新选择或新增计划表。");
                     profile.AccountPlanId = key;
                 }
-                profile.SetScriptRootPath(MasProfile.RootPathFromScriptPath(task.ScriptPath) ?? string.Empty);
+                profile.SetScriptRootPath(MasProfile.ScriptValueFromScriptPath(task.ScriptPath, profile.Schema) ?? string.Empty);
                 var json = profile.ToJson();
                 MasProfile.ValidateJson(json);
                 var previous = task.MasProfileJson;

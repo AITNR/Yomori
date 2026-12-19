@@ -4,13 +4,16 @@
 //! the host-selected runtime and plugin manifest, then launches the isolated Python Worker
 //! with private stdio and a separate stderr log.
 use crate::log::AgentLog;
+use crate::mas_transport::MasTransport;
 use crate::proc::{ProcessOwner, StartError};
+use crate::session::SessionOutput;
 use crate::task::TaskSpec;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -54,6 +57,21 @@ pub struct Launch {
     pub module: String,
     pub runtime_hash: String,
     pub plugin_hash: String,
+}
+
+/// 控制器跨机执行描述符：目标代理自行解析组件根、创建私有管道并拉起 Worker。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLaunch {
+    pub package: String,
+    pub module: String,
+    pub runtime_hash: String,
+    pub plugin_hash: String,
+    pub execution_id: String,
+}
+
+pub struct ResolvedRemote {
+    pub file: String,
+    pub working_directory: String,
 }
 
 fn split_arguments(arguments: &str) -> Vec<String> {
@@ -114,6 +132,47 @@ fn valid_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn valid_execution_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn is_remote_arguments(arguments: &str) -> bool {
+    split_arguments(arguments).first().is_some_and(|token| token == "--mas-remote")
+}
+
+pub fn parse_remote_arguments(arguments: &str) -> Result<RemoteLaunch, String> {
+    let tokens = split_arguments(arguments);
+    if tokens.len() != 11
+        || tokens[0] != "--mas-remote"
+        || tokens[1] != "--mas-package"
+        || tokens[3] != "--mas-module"
+        || tokens[5] != "--mas-runtime"
+        || tokens[7] != "--mas-hash"
+        || tokens[9] != "--mas-execution"
+    {
+        return Err("MAS 远端启动参数不受支持".to_string());
+    }
+    let launch = RemoteLaunch {
+        package: tokens[2].clone(),
+        module: tokens[4].clone(),
+        runtime_hash: tokens[6].clone(),
+        plugin_hash: tokens[8].clone(),
+        execution_id: tokens[10].clone(),
+    };
+    if !valid_package(&launch.package)
+        || !valid_module(&launch.module)
+        || !valid_digest(&launch.runtime_hash)
+        || !valid_digest(&launch.plugin_hash)
+        || !valid_execution_id(&launch.execution_id)
+    {
+        return Err("MAS 远端组件信息无效".to_string());
+    }
+    Ok(launch)
+}
+
 pub fn parse_launch(arguments: &str) -> Result<Launch, String> {
     let tokens = split_arguments(arguments);
     if tokens.len() != 15
@@ -171,17 +230,51 @@ fn check_marker(directory: &Path, digest: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_launch_at(root: &Path, task: &TaskSpec, file: &str, launch: &Launch, working_directory: &str) -> Result<PathBuf, String> {
-    if task.mas_plugin.as_deref().map(str::trim) != Some(launch.package.as_str()) {
+fn resolve_component_at(
+    root: &Path,
+    task: &TaskSpec,
+    package_name: &str,
+    module: &str,
+    runtime_hash: &str,
+    plugin_hash: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if task.mas_plugin.as_deref().map(str::trim) != Some(package_name) {
         return Err("MAS 插件包名与任务不符".to_string());
     }
     let root = canonical(root)?;
-    let runtime = canonical(&root.join("mas-runtime").join(&launch.runtime_hash))?;
+    let runtime = canonical(&root.join("mas-runtime").join(runtime_hash))?;
     if !runtime.starts_with(&root) {
         return Err("MAS 运行时路径无效".to_string());
     }
-    check_marker(&runtime, &launch.runtime_hash)?;
-    let expected_python = canonical(&runtime.join("python.exe"))?;
+    check_marker(&runtime, runtime_hash)?;
+    let python = canonical(&runtime.join("python.exe"))?;
+    if !runtime.join("python312._pth").is_file() {
+        return Err("MAS 运行时隔离配置缺失".to_string());
+    }
+    let package = canonical(&root.join(package_name).join(plugin_hash))?;
+    if !package.starts_with(&root) {
+        return Err("MAS 插件路径无效".to_string());
+    }
+    check_marker(&package, plugin_hash)?;
+    let plugin = canonical(&package.join("src"))?;
+    if !plugin.starts_with(&package) {
+        return Err("MAS 插件源码路径无效".to_string());
+    }
+    if !plugin.join(module).join("__init__.py").is_file() {
+        return Err("MAS 插件入口文件缺失".to_string());
+    }
+    Ok((runtime, python))
+}
+
+fn validate_launch_at(root: &Path, task: &TaskSpec, file: &str, launch: &Launch, working_directory: &str) -> Result<PathBuf, String> {
+    let (runtime, expected_python) = resolve_component_at(
+        root,
+        task,
+        &launch.package,
+        &launch.module,
+        &launch.runtime_hash,
+        &launch.plugin_hash,
+    )?;
     let actual_python = canonical(Path::new(file))?;
     if expected_python != actual_python {
         return Err("MAS 解释器与运行时清单不符".to_string());
@@ -190,22 +283,38 @@ fn validate_launch_at(root: &Path, task: &TaskSpec, file: &str, launch: &Launch,
     if working != runtime {
         return Err("MAS 工作目录与运行时清单不符".to_string());
     }
-    if !runtime.join("python312._pth").is_file() {
-        return Err("MAS 运行时隔离配置缺失".to_string());
-    }
-    let package = canonical(&root.join(&launch.package).join(&launch.plugin_hash))?;
-    if !package.starts_with(&root) {
-        return Err("MAS 插件路径无效".to_string());
-    }
-    check_marker(&package, &launch.plugin_hash)?;
-    let plugin = canonical(&package.join("src"))?;
-    if !plugin.starts_with(&package) {
-        return Err("MAS 插件源码路径无效".to_string());
-    }
-    if !plugin.join(&launch.module).join("__init__.py").is_file() {
-        return Err("MAS 插件入口文件缺失".to_string());
-    }
     Ok(runtime)
+}
+
+fn normal_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            format!(r"\\{unc}")
+        } else {
+            rest.to_string()
+        }
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn resolve_remote_launch(task: &TaskSpec, remote: &RemoteLaunch) -> Result<ResolvedRemote, String> {
+    crate::mas_assets::verify_remote_launch(
+        &remote.package,
+        &remote.module,
+        &remote.runtime_hash,
+        &remote.plugin_hash,
+    )?;
+    let (runtime, python) = resolve_component_at(
+        &component_root(),
+        task,
+        &remote.package,
+        &remote.module,
+        &remote.runtime_hash,
+        &remote.plugin_hash,
+    )?;
+    Ok(ResolvedRemote { file: normal_path(&python), working_directory: normal_path(&runtime) })
 }
 
 fn component_root() -> PathBuf {
@@ -218,6 +327,7 @@ fn component_root() -> PathBuf {
 
 /// Start the task's private Worker under the target account's existing token. Any failure is
 /// reported before a process is created; there is no generic elevation or interpreter fallback.
+#[allow(clippy::too_many_arguments)]
 pub fn start_worker(
     task: &TaskSpec,
     file: &str,
@@ -227,12 +337,63 @@ pub fn start_worker(
     command_id: &str,
     task_index: i32,
     report: &mut impl FnMut(&'static str, i32),
+    output: &Arc<SessionOutput>,
+    transport: &Arc<MasTransport>,
+    assets: &Arc<crate::mas_assets::MasAssets>,
 ) -> Result<ProcessOwner, StartError> {
-    let launch = parse_launch(arguments).map_err(StartError::Failed)?;
-    validate_launch_at(&component_root(), task, file, &launch, working_directory).map_err(|message| {
-        report("mas_worker_manifest_rejected", 0);
-        StartError::Failed(format!("MAS 执行前校验失败：{message}"))
-    })?;
+    let remote = if task.mas_plugin.is_some() && is_remote_arguments(arguments) {
+        Some(parse_remote_arguments(arguments).map_err(StartError::Failed)?)
+    } else {
+        None
+    };
+    if remote.is_none() {
+        let launch = parse_launch(arguments).map_err(StartError::Failed)?;
+        validate_launch_at(&component_root(), task, file, &launch, working_directory).map_err(|message| {
+            report("mas_worker_manifest_rejected", 0);
+            StartError::Failed(format!("MAS 执行前校验失败：{message}"))
+        })?;
+    }
+    let resolved_remote = if let Some(remote) = &remote {
+        if !crate::mas_assets::enabled() {
+            report("mas_worker_manifest_rejected", 0);
+            return Err(StartError::Failed("目标代理未开启跨机 MAS 执行".to_string()));
+        }
+        let resolved = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            loop {
+                match resolve_remote_launch(task, remote) {
+                    Ok(value) => break Ok(value),
+                    Err(error) => {
+                        if !assets.has_pending(command_id, &remote.execution_id)
+                            || std::time::Instant::now() >= deadline
+                        {
+                            break Err(error);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        };
+        let resolved = resolved.map_err(|message| {
+            report("mas_worker_manifest_rejected", 0);
+            StartError::Failed(format!("MAS 执行前校验失败：{message}"))
+        })?;
+        let expected_python = canonical(Path::new(&resolved.file)).ok();
+        let expected_work = canonical(Path::new(&resolved.working_directory)).ok();
+        let passed_python = canonical(Path::new(file)).ok();
+        let passed_work = canonical(Path::new(working_directory)).ok();
+        if expected_python.is_none()
+            || expected_python != passed_python
+            || expected_work.is_none()
+            || expected_work != passed_work
+        {
+            report("mas_worker_manifest_rejected", 0);
+            return Err(StartError::Failed("MAS 执行前校验失败：MAS 解释器或工作目录与清单不符".to_string()));
+        }
+        Some(resolved)
+    } else {
+        None
+    };
     let safe_id: String = command_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
@@ -248,6 +409,68 @@ pub fn start_worker(
         report("mas_worker_log_open_failed", error.raw_os_error().unwrap_or(-1));
         StartError::Failed("无法创建 MAS Worker 错误日志".to_string())
     })?;
+
+    if let (Some(remote), Some(resolved)) = (&remote, &resolved_remote) {
+        let pipe = crate::mas_transport::create_named_pipe(&remote.execution_id).map_err(|message| {
+            report("mas_remote_pipe_failed", 0);
+            StartError::Failed(message)
+        })?;
+        let worker_args = vec![
+            "-I".to_string(),
+            "-B".to_string(),
+            "-X".to_string(),
+            "utf8".to_string(),
+            "-m".to_string(),
+            "yomori_worker".to_string(),
+            pipe.name.clone(),
+            "--mas-package".to_string(),
+            remote.package.clone(),
+            "--mas-module".to_string(),
+            remote.module.clone(),
+            "--mas-runtime".to_string(),
+            remote.runtime_hash.clone(),
+            "--mas-hash".to_string(),
+            remote.plugin_hash.clone(),
+        ];
+        let mut command = Command::new(&resolved.file);
+        command
+            .args(&worker_args)
+            .current_dir(&resolved.working_directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        return match command.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                if let Err(error) = transport.start_execution(
+                    command_id,
+                    &remote.execution_id,
+                    pipe,
+                    pid,
+                    &resolved.file,
+                    Arc::clone(output),
+                ) {
+                    let _ = crate::proc::terminate_process_tree(pid);
+                    report("mas_remote_pipe_failed", 0);
+                    Err(StartError::Failed(error))
+                } else {
+                    report("mas_worker_spawn", 0);
+                    Ok(ProcessOwner::Child(child))
+                }
+            }
+            Err(error) => {
+                crate::mas_transport::close_pipe(pipe.handle);
+                report("mas_worker_spawn_failed", error.raw_os_error().unwrap_or(-1));
+                Err(StartError::Failed(format!("启动 MAS Worker 失败：{error}")))
+            }
+        };
+    }
+
     let mut command = Command::new(file);
     command
         .args(split_arguments(arguments))
@@ -365,6 +588,32 @@ mod tests {
         assert!(parse_launch(&format!("{args} extra")).is_err());
         let thirteen = "-I -B -X utf8 -m yomori_worker YomoriMas_0123456789abcdef0123456789abcdef --mas-package auto-mas-bettergi-adapter --mas-module bettergi_adapter";
         assert!(parse_launch(thirteen).is_err(), "all four component values are required");
+    }
+
+    #[test]
+    fn remote_launch_metadata_is_strict() {
+        let hash = "a".repeat(64);
+        let execution = "0123456789abcdef0123456789abcdef";
+        let args = format!(
+            "--mas-remote --mas-package auto-mas-bettergi-adapter --mas-module bettergi_adapter --mas-runtime {hash} --mas-hash {hash} --mas-execution {execution}"
+        );
+        assert!(is_remote_arguments(&args));
+        assert!(!is_remote_arguments("-I -B -X utf8 -m yomori_worker"));
+        let remote = parse_remote_arguments(&args).unwrap();
+        assert_eq!(remote.package, "auto-mas-bettergi-adapter");
+        assert_eq!(remote.module, "bettergi_adapter");
+        assert_eq!(remote.runtime_hash, hash);
+        assert_eq!(remote.plugin_hash, hash);
+        assert_eq!(remote.execution_id, execution);
+        assert!(parse_remote_arguments(&args.replace("--mas-execution", "--mas-other")).is_err());
+        assert!(parse_remote_arguments(&format!("{args} extra")).is_err());
+        assert!(parse_remote_arguments(&args.replace(execution, "0123")).is_err());
+        assert!(parse_remote_arguments(&args.replace(execution, "0123456789ABCDEF0123456789abcdef")).is_err());
+        assert!(parse_remote_arguments(&args.replace(&hash, &"A".repeat(64))).is_err());
+        assert!(parse_remote_arguments(&args.replace("auto-mas-bettergi-adapter", "bettergi-adapter")).is_err());
+        assert!(parse_remote_arguments(&args.replace("bettergi_adapter", "bettergi-adapter")).is_err());
+        assert!(parse_remote_arguments("--mas-remote").is_err());
+        assert!(parse_remote_arguments("--mas-remote --mas-remote").is_err());
     }
 
     #[test]

@@ -296,7 +296,10 @@ public sealed partial class TasksPage
             var installed = listing == null ? null : MasComponents.Find(listing.Package);
             var installedReady = installed is { Ready: true };
             var updateAvailable = target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
+            var remoteMas = remote && !MasRemoteTransport.Enabled;
             details.Text = listing?.Details ?? "";
+            if (remoteMas)
+                details.Text = "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。\n" + details.Text;
             if (target != null)
             {
                 var state = updateAvailable
@@ -305,7 +308,6 @@ public sealed partial class TasksPage
                 details.Text = state + "\n" + details.Text;
             }
             detailScroll.ChangeView(null, 0, null, true);
-            var executable = installedReady && installed!.SupportsExecution && !remote;
             if (target == null)
             {
                 dialog.PrimaryButtonText = "暂不兼容";
@@ -314,25 +316,25 @@ public sealed partial class TasksPage
             }
             else if (!installedReady)
             {
-                dialog.PrimaryButtonText = "安装验证版";
+                dialog.PrimaryButtonText = "安装受信版本";
                 dialog.SecondaryButtonText = string.Empty;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
             }
-            else if (!installed!.SupportsExecution)
+            else if (!installed!.SupportsExecution || !installed.SupportsMode("AutoProxy"))
             {
-                dialog.PrimaryButtonText = remote ? "跨机暂不可用" : "已安装（仅支持安装）";
+                dialog.PrimaryButtonText = "已安装（不可加入队列）";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = false;
             }
-            else if (remote)
+            else if (remoteMas)
             {
-                dialog.PrimaryButtonText = "跨机暂不可用";
+                dialog.PrimaryButtonText = "跨机默认关闭";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = false;
             }
             else
             {
-                dialog.PrimaryButtonText = "选择脚本并加入队列";
+                dialog.PrimaryButtonText = remote ? "选择远端程序并加入队列" : "选择脚本并加入队列";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
             }
@@ -408,7 +410,7 @@ public sealed partial class TasksPage
             Filter();
             if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
             ShowMasSelection();
-            const string hint = "安装会下载本次构建验证过的第三方代码及私有运行环境。";
+            const string hint = "安装会下载受信清单锁定的第三方代码及私有运行环境。";
             adaptationStatus.Text = "正在获取插件目录…";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -448,19 +450,31 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
-            if (browsingMas && result == ContentDialogResult.Primary && !remote &&
+            if (browsingMas && result == ContentDialogResult.Primary &&
+                (!remote || MasRemoteTransport.Enabled) &&
                 plugins.SelectedItem is MasListing adapter &&
-                MasComponents.Find(adapter.Package) is { Ready: true, SupportsExecution: true } component)
+                MasComponents.Find(adapter.Package) is { Ready: true, SupportsExecution: true } component &&
+                component.SupportsMode("AutoProxy"))
             {
-                var label = component.ScriptType switch
+                string? exe;
+                if (remote)
                 {
-                    "BetterGI" => "BetterGI 主程序",
-                    "Okww" => "ok-ww 主程序",
-                    _ => $"{component.DisplayName} 启动程序",
-                };
-                var exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
-                if (!await DialogHelper.ToUiThreadAsync(window) || exe is null || !_isPageLoaded ||
-                    VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
+                    exe = await PromptRemoteMasProgramPathAsync(component.DisplayName, taskPath: string.Empty);
+                    if (exe is null || !await DialogHelper.ToUiThreadAsync(window) || !_isPageLoaded ||
+                        VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
+                }
+                else
+                {
+                    var label = component.ScriptType switch
+                    {
+                        "BetterGI" => "BetterGI 主程序",
+                        "Okww" => "ok-ww 主程序",
+                        _ => $"{component.DisplayName} 启动程序",
+                    };
+                    exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
+                    if (!await DialogHelper.ToUiThreadAsync(window) || exe is null || !_isPageLoaded ||
+                        VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
+                }
                 var fileName = Path.GetFileName(exe);
                 if (component.ScriptType == "BetterGI" && !fileName.Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
                 {
@@ -469,16 +483,23 @@ public sealed partial class TasksPage
                 }
                 if (component.ScriptType == "Okww")
                 {
-                    var root = Path.GetDirectoryName(exe) ?? string.Empty;
-                    if (!fileName.Equals("ok-ww.exe", StringComparison.OrdinalIgnoreCase) ||
-                        !File.Exists(Path.Combine(root, "data", "apps", "ok-ww", "app.json")))
+                    if (!fileName.Equals("ok-ww.exe", StringComparison.OrdinalIgnoreCase))
                     {
-                        await DialogHelper.ShowMessageAsync("无法添加 MAS 任务",
-                            "请选择 ok-ww 安装目录中的 ok-ww.exe（同目录需包含 data/apps/ok-ww/app.json）。");
+                        await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "请选择 ok-ww 安装目录中的 ok-ww.exe。");
                         return;
                     }
+                    if (!remote)
+                    {
+                        var root = Path.GetDirectoryName(exe) ?? string.Empty;
+                        if (!File.Exists(Path.Combine(root, "data", "apps", "ok-ww", "app.json")))
+                        {
+                            await DialogHelper.ShowMessageAsync("无法添加 MAS 任务",
+                                "请选择 ok-ww 安装目录中的 ok-ww.exe（同目录需包含 data/apps/ok-ww/app.json）。");
+                            return;
+                        }
+                    }
                 }
-                if (!File.Exists(exe))
+                if (!remote && !File.Exists(exe))
                 {
                     await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "找不到所选脚本程序。");
                     return;
@@ -490,7 +511,7 @@ public sealed partial class TasksPage
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;
                     var profile = MasProfile.CreateDefault(component.ScriptType,
-                        MasProfile.RootPathFromScriptPath(exe), component.DisplayName);
+                        MasProfile.ScriptValueFromScriptPath(exe, component.Editor), component.DisplayName, component.Editor);
                     added.SetMasProfileJson(profile.ToJson());
                     RecordAddedTask(added);
                     TaskList.ScrollIntoView(added);
@@ -575,6 +596,35 @@ public sealed partial class TasksPage
     }
 
     private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(task.ChannelId);
+
+    private async Task<string?> PromptRemoteMasProgramPathAsync(string displayName, string taskPath)
+    {
+        if (App.MainWindow is not { } window) return null;
+        var box = new TextBox
+        {
+            Header = $"目标电脑上的 {displayName} 程序完整路径",
+            Text = taskPath,
+            PlaceholderText = @"C:\Games\BetterGI\BetterGI.exe",
+        };
+        var dialog = new ContentDialog
+        {
+            Title = $"选择 {displayName} 程序",
+            Content = box,
+            PrimaryButtonText = "使用此路径",
+            CloseButtonText = "取消",
+        };
+        var result = await DialogHelper.ShowAsync(dialog);
+        if (!await DialogHelper.ToUiThreadAsync(window)) return null;
+        if (result != ContentDialogResult.Primary) return null;
+        var path = box.Text.Trim().Trim('"');
+        if (path.Length == 0 || path.Any(char.IsControl) || !Path.IsPathFullyQualified(path) ||
+            !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            await DialogHelper.ShowMessageAsync("路径格式不正确", "请填写目标电脑上 .exe 程序的完整路径。");
+            return null;
+        }
+        return path;
+    }
 
     private bool ScriptRunsOnRemoteHost(string channelId)
     {
@@ -759,6 +809,7 @@ public sealed partial class TasksPage
             _suppressExternalLogEvents = previous;
         }
 
+        if (task.MasPlugin is not null) task.SynchronizeMasScriptRoot();
         if (ReferenceEquals(task, VM.SelectedTask)) SyncForm();
     }
 

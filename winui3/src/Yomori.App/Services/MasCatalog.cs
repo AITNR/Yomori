@@ -33,13 +33,20 @@ internal sealed record MasListing(
             var component = MasComponents.FindTarget(Package);
             if (component is null)
             {
-                lines.Add("当前 Yomori 构建未内置此插件的验证组件，仅可浏览。");
+                lines.Add("当前 Yomori 构建未内置此插件的验证组件，仅可浏览；目录浏览或导入不等同于兼容，不会安装或执行。");
                 return string.Join("\n", lines);
             }
             if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
-                lines.Add($"目录版本 {Version}；本构建验证版 {component.Version}，安装按验证版执行。");
+                lines.Add($"目录版本 {Version}；本构建受信清单版本 {component.Version}，安装按受信清单版本执行。");
             else
-                lines.Add($"本构建验证版 {component.Version}（{component.ScriptType} · {component.Module}）");
+                lines.Add($"本构建受信清单版本 {component.Version}（{component.ScriptType} · {component.Module}）");
+            var modes = component.SupportedModes.Length == 0
+                ? "未声明"
+                : string.Join("、", component.SupportedModes.Select(ModeLabel));
+            lines.Add($"插件 ID：{component.PluginId} · 入口：{component.Plugin.Entry.Replace((char)92, '/')}");
+            lines.Add($"支持模式：{modes}");
+            if (component.Dependencies.Length > 0)
+                lines.Add("声明依赖：" + string.Join("；", component.Dependencies));
             lines.Add($"组件许可证：{component.License}");
             lines.Add($"组件来源：{component.Source}");
             if (component.Permissions.Length > 0) lines.Add("运行权限：" + string.Join("；", component.Permissions));
@@ -47,12 +54,20 @@ internal sealed record MasListing(
             if (component.RuntimeSource.Length > 0) lines.Add($"私有运行环境来源：{component.RuntimeSource}");
             if (component.RuntimePermissions.Length > 0)
                 lines.Add("运行环境权限：" + string.Join("；", component.RuntimePermissions));
-            lines.Add(component.SupportsExecution
-                ? "会话限制：使用 Yomori 通道的当前登录会话运行，不接管或注销会话。"
-                : "会话限制：插件未声明 MAS 独立执行会话支持，仅可安装，不能加入执行队列。");
+            lines.Add(component.SupportsExecution && component.SupportsMode("AutoProxy")
+                ? "执行会话：插件声明支持本地用户独立执行会话，使用 Yomori 通道的当前登录会话运行，不接管或注销会话。"
+                : "执行会话：插件未声明可用的本地用户独立执行会话，或其运行权限无法由普通账户 Worker 满足（需同时声明 AutoProxy 模式与有效的执行会话检查），仅可安装，不能加入执行队列。");
             return string.Join("\n", lines);
         }
     }
+
+    private static string ModeLabel(string mode) => mode switch
+    {
+        "AutoProxy" => "自动代理（AutoProxy）",
+        "ScriptConfig" => "脚本配置（ScriptConfig）",
+        "ScriptView" => "脚本查看（ScriptView）",
+        _ => mode,
+    };
 }
 
 internal static class MasCatalog
@@ -67,8 +82,10 @@ internal static class MasCatalog
 
     internal static MasListing[] Bundled() => MasComponents.All().Select(package => new MasListing(
         package.Name, package.DisplayName, package.Version,
-        "当前 Yomori 构建的固定版本，可离线查看安装状态。",
-        string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
+        "当前 Yomori 构建受信清单内的固定版本，可离线查看安装状态。",
+        package.Dependencies.Length > 0
+            ? string.Join("、", package.Dependencies)
+            : string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
         package.License, "AUTO-MAS Team",
         package.Repository.Length > 0 ? package.Repository : package.Source, string.Empty,
         "脚本", string.Empty)).ToArray();

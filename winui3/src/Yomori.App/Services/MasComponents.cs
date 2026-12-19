@@ -7,11 +7,25 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Yomori.Models;
 
 namespace Yomori.Services;
 
 internal static class MasComponents
 {
+    private static readonly string[] AllModes = { "AutoProxy", "ScriptConfig", "ScriptView" };
+
+    static MasComponents()
+    {
+        MasProfile.PluginSchemaResolver = ResolveProfileSchema;
+    }
+
+    private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name)
+    {
+        if (Find(name) is not { } package) return null;
+        return (package.ScriptType, package.Editor ?? MasEditorSchema.Legacy(package.ScriptType));
+    }
+
     internal sealed record Asset(string Name, string Hash, long Bytes, string Entry)
     {
         internal string DirectoryPath => Path.Combine(Root, Name, Hash);
@@ -39,10 +53,12 @@ internal static class MasComponents
         Asset Runtime, Asset Plugin,
         string Module, string ScriptType, bool SupportsExecution,
         string License, string Source, string Repository, string[] Permissions,
-        string RuntimeLicense, string RuntimeSource, string[] RuntimePermissions)
+        string RuntimeLicense, string RuntimeSource, string[] RuntimePermissions,
+        string PluginId, string[] SupportedModes, string[] Dependencies, MasEditorSchema? Editor)
     {
         internal bool Ready => Runtime.Ready && Plugin.Ready;
         internal long MissingBytes => (Runtime.Ready ? 0 : Runtime.Bytes) + (Plugin.Ready ? 0 : Plugin.Bytes);
+        internal bool SupportsMode(string mode) => SupportedModes.Contains(mode, StringComparer.Ordinal);
     }
 
     // Components are shared by local accounts. Keep executable files outside writable task directories.
@@ -105,6 +121,8 @@ internal static class MasComponents
     {
         try
         {
+            var target = FindTarget(name);
+            if (target is null) return null;
             var parent = Path.Combine(Root, name);
             if (!Directory.Exists(parent)) return null;
             foreach (var directory in Directory.EnumerateDirectories(parent)
@@ -134,7 +152,9 @@ internal static class MasComponents
                 var version = ReadString(node, "version");
                 var module = ReadString(node, "module");
                 var scriptType = ReadString(node, "script_type");
-                var entry = ReadString(node, "entry");
+                var entry = ReadString(node, "entry").Replace('\\', '/');
+                var expectedEntry = $"src/{module}/__init__.py";
+                if (entry.Length == 0) entry = expectedEntry;
                 var plugin = new Asset(name, hash, ReadLong(node, "bytes"), entry);
                 var savedRuntimeHash = ReadString(node, "runtime_sha256");
                 var savedRuntimeBytes = ReadLong(node, "runtime_bytes");
@@ -142,16 +162,37 @@ internal static class MasComponents
                 var runtime = new Asset("mas-runtime", savedRuntimeHash, savedRuntimeBytes, "python.exe");
                 if (!runtime.Ready) continue;
                 if (version.Length == 0 || !IsModule(module) || scriptType.Length == 0 ||
-                    entry != Path.Combine("src", module, "__init__.py") || plugin.Bytes <= 0 || !plugin.Ready)
+                    entry != expectedEntry || plugin.Bytes <= 0 || !plugin.Ready)
                     continue;
-                var target = FindTarget(name);
-                if (target is null) return null;
                 if (module != target.Module || scriptType != target.ScriptType) continue;
+                var modes = ReadStrings(node, "supported_modes");
+                if (modes.Length == 0) modes = target.SupportedModes;
+                else modes = modes.Where(mode => target.SupportsMode(mode)).ToArray();
+                if (modes.Length == 0) modes = target.SupportedModes;
+                var supportsExecution = target.SupportsExecution && ReadBool(node, "supports_execution") &&
+                    modes.Contains("AutoProxy", StringComparer.Ordinal);
+                var dependencies = ReadStrings(node, "dependencies");
+                if (dependencies.Length == 0) dependencies = target.Dependencies;
+                var pluginId = ReadString(node, "plugin_id");
+                if (pluginId.Length == 0) pluginId = target.PluginId;
+                MasEditorSchema? editor = null;
+                try
+                {
+                    if (node["editor"] is JsonObject editorNode) editor = MasEditorSchema.Parse(editorNode);
+                }
+                catch (Exception error) when (error is InvalidOperationException or FormatException)
+                {
+                    FailureLog.Write("mas.find-installed.editor", error, level: FailureLog.Level.Info);
+                }
+                editor ??= target.Editor;
+                var permissions = ReadStrings(node, "permissions");
+                if (permissions.Length == 0) permissions = target.Permissions;
                 return new Package(name, ReadString(node, "display_name"), version, ReadString(node, "tag"),
-                    runtime, plugin, module, scriptType, target.SupportsExecution && ReadBool(node, "supports_execution"),
+                    runtime, plugin, module, scriptType, supportsExecution,
                     ReadString(node, "license"), ReadString(node, "source"), ReadString(node, "repository"),
-                    ReadStrings(node, "permissions"),
-                    target.RuntimeLicense, target.RuntimeSource, target.RuntimePermissions);
+                    permissions,
+                    target.RuntimeLicense, target.RuntimeSource, target.RuntimePermissions,
+                    pluginId, modes, dependencies, editor);
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
@@ -188,7 +229,9 @@ internal static class MasComponents
         var scriptType = ReadStringElement(plugin, "script_type");
         var version = ReadStringElement(plugin, "version");
         if (!IsModule(module) || !IsText(scriptType, 40) || !IsText(version, 80)) return false;
-        var entry = Path.Combine("src", module, "__init__.py");
+        var expectedEntry = $"src/{module}/__init__.py";
+        var entry = ReadStringElement(plugin, "entry");
+        if (entry != expectedEntry) return false;
         var pluginAsset = ReadAsset(name, plugin, entry);
         if (pluginAsset is null) return false;
         var displayName = ReadStringElement(plugin, "display_name");
@@ -196,14 +239,43 @@ internal static class MasComponents
         var license = ReadStringElement(plugin, "license");
         if (!IsText(license, 120)) return false;
         var source = ReadStringElement(plugin, "source");
-        if (!IsText(source, 400) || !IsHttpUrl(source)) return false;
+        if (!IsText(source, 400) || !IsTrustedPluginSource(source)) return false;
         var repository = ReadStringElement(plugin, "repository");
-        if (repository.Length > 0 && !IsHttpUrl(repository)) repository = string.Empty;
+        if (repository.Length > 0 && !IsTrustedRepository(repository)) return false;
         var permissions = ReadStringArray(plugin, "permissions");
+        if (permissions.Length == 0) return false;
+        var pluginId = ReadStringElement(plugin, "plugin_id");
+        if (!IsName(pluginId)) return false;
+        var modes = ReadStringArray(plugin, "supported_modes");
+        if (modes.Length == 0 || modes.Length > AllModes.Length ||
+            modes.Any(mode => !AllModes.Contains(mode, StringComparer.Ordinal)) ||
+            modes.Distinct(StringComparer.Ordinal).Count() != modes.Length)
+            return false;
+        var supportsExecution = ReadBoolElement(plugin, "supports_execution");
+        if (supportsExecution && !modes.Contains("AutoProxy", StringComparer.Ordinal)) return false;
+        if (supportsExecution && ReadBoolElement(plugin, "requires_elevation")) return false;
+        var sdk = ReadStringElement(root, "sdk");
+        if (!IsText(sdk, 40)) return false;
+        var dependencies = ReadStringArray(plugin, "dependencies");
+        if (!dependencies.Contains("auto-mas-core==" + sdk, StringComparer.Ordinal)) return false;
+        if (!plugin.TryGetProperty("editor", out var editorElement) ||
+            editorElement.ValueKind != JsonValueKind.Object) return false;
+        MasEditorSchema? editor = null;
+        try
+        {
+            editor = MasEditorSchema.Parse(JsonNode.Parse(editorElement.GetRawText()) as JsonObject);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
+        {
+            FailureLog.Write("mas.manifest.editor", error, level: FailureLog.Level.Warning);
+            return false;
+        }
+        if (editor is null) return false;
         package = new Package(name, displayName, version, tag, runtimeAsset, pluginAsset, module, scriptType,
-            ReadBoolElement(plugin, "supports_execution"), license, source, repository, permissions,
+            supportsExecution, license, source, repository, permissions,
             ReadStringElement(runtime, "license"), ReadStringElement(runtime, "source"),
-            ReadStringArray(runtime, "permissions"));
+            ReadStringArray(runtime, "permissions"),
+            pluginId, modes, dependencies, editor);
         return true;
     }
 
@@ -286,6 +358,42 @@ internal static class MasComponents
         }
     }
 
+    internal static string TrustedAssetUrl(string packageName, bool runtime)
+    {
+        var (package, asset) = ResolveTrustedAsset(packageName, runtime);
+        if (!IsSafeTag(package.Tag)) throw new InvalidDataException("组件发布标签包含不允许的字符");
+        return $"https://github.com/AITNR/Yomori/releases/download/{Uri.EscapeDataString(package.Tag)}/{Uri.EscapeDataString(asset.Name)}.zip";
+    }
+
+    internal static async Task DownloadTrustedAssetAsync(string packageName, bool runtime, string targetPath,
+        UpdateNetworkSettings network, CancellationToken token)
+    {
+        var (package, asset) = ResolveTrustedAsset(packageName, runtime);
+        var url = TrustedAssetUrl(packageName, runtime);
+        var result = await UpdateService.DownloadAsync(url, targetPath, network, null, token,
+            TimeSpan.FromMinutes(30), asset.Hash, readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false);
+        token.ThrowIfCancellationRequested();
+        if (!result.Ok) throw new IOException(result.Message);
+        if (!File.Exists(targetPath) || new FileInfo(targetPath).Length != asset.Bytes)
+            throw new InvalidDataException("组件文件大小与构建清单不一致");
+    }
+
+    private static (Package Package, Asset Asset) ResolveTrustedAsset(string packageName, bool runtime)
+    {
+        var package = FindTarget(packageName) ?? throw new InvalidDataException("组件不在当前构建清单中");
+        if (!package.SupportsExecution) throw new InvalidDataException("组件未声明跨机执行能力");
+        var asset = runtime ? package.Runtime : package.Plugin;
+        var expectedName = runtime ? "mas-runtime" : package.Name;
+        if (!string.Equals(asset.Name, expectedName, StringComparison.Ordinal) ||
+            !IsHash(asset.Hash) || asset.Bytes <= 0 || asset.Bytes > 8L * 1024 * 1024 * 1024)
+            throw new InvalidDataException("组件清单条目无效");
+        return (package, asset);
+    }
+
+    private static bool IsSafeTag(string? tag) =>
+        tag is { Length: > 0 and <= 120 } &&
+        tag.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '-' or '_' or '+');
+
     private static bool HasLicenseFile(string directory)
     {
         try
@@ -306,9 +414,14 @@ internal static class MasComponents
         {
             ["version"] = package.Version,
             ["tag"] = package.Tag,
+            ["plugin_id"] = package.PluginId,
             ["module"] = package.Module,
             ["script_type"] = package.ScriptType,
             ["supports_execution"] = package.SupportsExecution,
+            ["supported_modes"] = new JsonArray(package.SupportedModes
+                .Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
+            ["dependencies"] = new JsonArray(package.Dependencies
+                .Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
             ["display_name"] = package.DisplayName,
             ["license"] = package.License,
             ["source"] = package.Source,
@@ -318,6 +431,7 @@ internal static class MasComponents
             ["runtime_sha256"] = package.Runtime.Hash,
             ["runtime_bytes"] = package.Runtime.Bytes,
             ["permissions"] = new JsonArray(package.Permissions.Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
+            ["editor"] = package.Editor?.ToJsonObject(),
         };
         File.WriteAllText(Path.Combine(directory, ".component.json"), metadata.ToJsonString());
     }
@@ -334,7 +448,7 @@ internal static class MasComponents
     private static string[] ReadStrings(JsonObject node, string key) =>
         node[key] is JsonArray array
             ? array.OfType<JsonValue>().Select(item => item.TryGetValue<string>(out var text) ? text.Trim() : string.Empty)
-                .Where(text => text.Length > 0).ToArray()
+                .Where(text => text.Length > 0).Take(24).ToArray()
             : Array.Empty<string>();
 
     private static string ReadStringElement(JsonElement element, string key) =>
@@ -354,7 +468,7 @@ internal static class MasComponents
         if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(key, out var value) ||
             value.ValueKind != JsonValueKind.Array) return Array.Empty<string>();
         return value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
-            .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0).Take(8).ToArray();
+            .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0).Take(24).ToArray();
     }
 
     private static bool IsName(string? name) =>
@@ -372,4 +486,34 @@ internal static class MasComponents
 
     private static bool IsHttpUrl(string value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0;
+
+    private static bool IsTrustedPluginSource(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            !uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) || uri.UserInfo.Length != 0 ||
+            !uri.IsDefaultPort || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+            return false;
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length == 4 && parts[0].Equals("AUTO-MAS-Project", StringComparison.Ordinal) &&
+            parts[2].Equals("tree", StringComparison.Ordinal) && IsCommitSha(parts[3]) &&
+            IsRepoName(parts[1]);
+    }
+
+    private static bool IsTrustedRepository(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            !uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) || uri.UserInfo.Length != 0 ||
+            !uri.IsDefaultPort || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+            return false;
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length == 2 && parts[0].Equals("AUTO-MAS-Project", StringComparison.Ordinal) &&
+            IsRepoName(parts[1]);
+    }
+
+    private static bool IsRepoName(string value) =>
+        value is { Length: > 0 and <= 100 } &&
+        value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.');
+
+    private static bool IsCommitSha(string? value) =>
+        value is { Length: 40 } && value.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f');
 }

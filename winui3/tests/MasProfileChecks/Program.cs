@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Yomori.Models;
+using Yomori.Services;
 
 var assertions = 0;
 void Check(bool condition, string name)
@@ -10,6 +11,73 @@ void Check(bool condition, string name)
 }
 
 static string Json(TaskConfig task) => task.ReadMasProfileJson() ?? "{}";
+
+static JsonArray Arr(params string[] values)
+{
+    var array = new JsonArray();
+    foreach (var value in values) array.Add(value);
+    return array;
+}
+
+static JsonObject Wire(string wire, bool nullable = false) =>
+    new() { ["wire"] = wire, ["nullable"] = nullable };
+
+static JsonObject HostSchemaFrame()
+{
+    return new JsonObject
+    {
+        ["schema"] = new JsonObject
+        {
+            ["version"] = 1,
+            ["module"] = "probe_adapter",
+            ["script_type"] = "Probe",
+            ["plugin_hash"] = new string('a', 64),
+            ["capabilities"] = new JsonObject { ["used_slots"] = true },
+            ["script_root"] = new JsonObject { ["group"] = "Info", ["field"] = "RootPath" },
+            ["elevation_fields"] = new JsonArray(
+                new JsonObject { ["group"] = "Run", ["field"] = "UseAdmin" }),
+            ["identity_fields"] = new JsonArray(
+                new JsonObject { ["group"] = "Info", ["field"] = "id" },
+                new JsonObject { ["group"] = "Info", ["field"] = "name" }),
+            ["projection"] = new JsonObject
+            {
+                ["script"] = new JsonObject
+                {
+                    ["Info"] = Arr("RootPath", "Name"),
+                    ["Run"] = Arr("UseAdmin", "Limit")
+                },
+                ["user"] = new JsonObject
+                {
+                    ["Data"] = Arr("ProxyTimes", "LastProxyDate"),
+                    ["Info"] = Arr("id", "name")
+                }
+            },
+            ["writeback"] = new JsonObject
+            {
+                ["script"] = new JsonObject
+                {
+                    ["Run"] = new JsonObject { ["LastRun"] = Wire("string") }
+                },
+                ["user"] = new JsonObject
+                {
+                    ["Data"] = new JsonObject
+                    {
+                        ["ProxyTimes"] = Wire("int"),
+                        ["LastProxyDate"] = Wire("string", nullable: true)
+                    },
+                    ["Info"] = new JsonObject
+                    {
+                        ["id"] = Wire("string"),
+                        ["name"] = Wire("string"),
+                        ["password"] = Wire("string"),
+                        ["token"] = Wire("string"),
+                        ["plan_mode"] = Wire("string")
+                    }
+                }
+            }
+        }
+    };
+}
 
 var bettergi = MasProfile.CreateDefault("BetterGI", @"C:\Games\BetterGI", "测试托管");
 Check(bettergi.Script["Info"]!["RootPath"]!.GetValue<string>() == @"C:\Games\BetterGI", "default BetterGI root path");
@@ -138,5 +206,128 @@ if (OperatingSystem.IsWindows())
 }
 var nonMas = new TaskConfig { ScriptPath = Path.Combine(Path.GetTempPath(), "missing", "BetterGI.exe") };
 Check(nonMas.ReadMasProfileJson() is null, "non-MAS task has no profile");
+
+void Rejects(Action action, string name)
+{
+    try { action(); }
+    catch (InvalidDataException) { Check(true, name); return; }
+    catch (Exception error) { throw new InvalidOperationException(name + ": " + error.GetType().Name); }
+    throw new InvalidOperationException(name);
+}
+
+const string module = "probe_adapter";
+const string scriptType = "Probe";
+var pluginHash = new string('a', 64);
+var schema = MasHostSchema.Parse(HostSchemaFrame(), module, scriptType, pluginHash,
+    new[] { ("Info", "plan_mode") });
+Check(schema.ScriptRoot == ("Info", "RootPath"), "host schema script root parsed");
+Check(schema.ElevationFields.Contains(("Run", "UseAdmin")), "host schema elevation field parsed");
+Check(schema.IdentityFields.Contains(("Info", "id")), "host schema identity field parsed");
+Check(schema.AllowsWrite("script", "Run", "LastRun") && !schema.AllowsWrite("script", "Run", "lastrun"),
+    "host writeback whitelist is exact and case-sensitive");
+Check(schema.AllowsWrite("user", "Data", "ProxyTimes") && !schema.AllowsWrite("user", "Info", "id"),
+    "host user writeback whitelist excludes unrelated groups");
+Check(schema.ValidateValue("script", "Run", "LastRun", "ok") is null, "host script writeback accepts whitelisted value");
+Check(schema.ValidateValue("script", "Run", "LastRun", 7) is not null, "host script writeback rejects wrong wire type");
+Check(schema.ValidateValue("script", "Run", "Other", "ok") is not null, "host script writeback rejects unlisted field");
+Check(schema.ValidateValue("script", "Other", "LastRun", "ok") is not null, "host script writeback rejects unlisted group");
+Check(schema.ValidateValue("user", "Data", "ProxyTimes", 2) is null, "host user writeback accepts int");
+Check(schema.ValidateValue("user", "Data", "ProxyTimes", "2") is not null, "host user writeback rejects string for int");
+Check(schema.ValidateValue("user", "Data", "ProxyTimes", null) is not null, "host user writeback rejects null for non-nullable");
+Check(schema.ValidateValue("user", "Data", "LastProxyDate", null) is null, "host user writeback accepts null for nullable");
+Check(schema.ValidateValue("user", "Data", "ProxyTimes", new JsonObject()) is not null,
+    "host user writeback rejects object for int");
+Check(!schema.AllowsWrite("user", "Info", "name") && !schema.AllowsWrite("user", "Info", "password") &&
+      !schema.AllowsWrite("user", "Info", "token") && !schema.AllowsWrite("user", "Info", "plan_mode"),
+    "host user writeback blocks identity, credentials and controller account fields");
+Check(schema.ValidateValue("user", "Info", "id", "u") is not null &&
+      schema.ValidateValue("user", "Info", "name", "n") is not null &&
+      schema.ValidateValue("user", "Info", "password", "p") is not null &&
+      schema.ValidateValue("user", "Info", "plan_mode", "Fixed") is not null,
+    "host user writeback validation rejects reserved account fields");
+
+Rejects(() => MasHostSchema.Parse(HostSchemaFrame(), "other_adapter", scriptType, pluginHash),
+    "host schema rejects module mismatch");
+Rejects(() => MasHostSchema.Parse(HostSchemaFrame(), module, "Other", pluginHash),
+    "host schema rejects script type mismatch");
+Rejects(() => MasHostSchema.Parse(HostSchemaFrame(), module, scriptType, new string('b', 64)),
+    "host schema rejects plugin hash mismatch");
+var badVersion = HostSchemaFrame();
+badVersion["schema"]!["version"] = 2;
+Rejects(() => MasHostSchema.Parse(badVersion, module, scriptType, pluginHash),
+    "host schema rejects unknown version");
+var badWire = HostSchemaFrame();
+badWire["schema"]!["writeback"]!["script"]!["Run"]!["LastRun"]!["wire"] = "bytes";
+Rejects(() => MasHostSchema.Parse(badWire, module, scriptType, pluginHash),
+    "host schema rejects unknown wire kind");
+var badName = HostSchemaFrame();
+badName["schema"]!["writeback"]!["user"]!["Data"]!["Bad-Name"] = Wire("string");
+Rejects(() => MasHostSchema.Parse(badName, module, scriptType, pluginHash),
+    "host schema rejects invalid writeback field name");
+
+var projectedScript = schema.Project(new JsonObject
+{
+    ["Info"] = new JsonObject { ["RootPath"] = "redirected", ["Name"] = "任务", ["Secret"] = "drop" },
+    ["Run"] = new JsonObject { ["UseAdmin"] = true, ["Limit"] = 3, ["Extra"] = "drop" },
+    ["Other"] = new JsonObject { ["x"] = 1 }
+}, script: true);
+Check(projectedScript["Info"]?["RootPath"]?.GetValue<string>() == "redirected" &&
+      projectedScript["Info"]?["Name"]?.GetValue<string>() == "任务" &&
+      !projectedScript["Info"]!.AsObject().ContainsKey("Secret"), "host script projection drops unlisted fields");
+Check(projectedScript["Run"]?["Limit"]?.GetValue<int>() == 3 &&
+      !projectedScript["Run"]!.AsObject().ContainsKey("Extra"), "host script projection drops unlisted run fields");
+Check(!projectedScript.ContainsKey("Other"), "host script projection drops unlisted group");
+
+var projectedUser = schema.Project(new JsonObject
+{
+    ["Data"] = new JsonObject { ["ProxyTimes"] = 2, ["Password"] = "drop" },
+    ["Info"] = new JsonObject { ["id"] = "u", ["name"] = "n", ["token"] = "drop" }
+}, script: false);
+Check(projectedUser["Data"]?["ProxyTimes"]?.GetValue<int>() == 2 &&
+      !projectedUser["Data"]!.AsObject().ContainsKey("Password"), "host user projection drops unlisted fields");
+Check(projectedUser["Info"]?["id"]?.GetValue<string>() == "u" &&
+      !projectedUser["Info"]!.AsObject().ContainsKey("token"), "host user projection keeps identity only from allowlist");
+
+var filteredUser = schema.FilterState(new JsonObject
+{
+    ["Data"] = new JsonObject
+    {
+        ["ProxyTimes"] = 4,
+        ["LastProxyDate"] = "2026-12-19",
+        ["Unknown"] = "drop",
+        ["WrongType"] = 1
+    },
+    ["Other"] = new JsonObject { ["ProxyTimes"] = 9 }
+}, "user");
+Check(filteredUser["Data"]?["ProxyTimes"]?.GetValue<int>() == 4 &&
+      filteredUser["Data"]?["LastProxyDate"]?.GetValue<string>() == "2026-12-19",
+    "host user state filter keeps valid whitelisted fields");
+Check(!filteredUser["Data"]!.AsObject().ContainsKey("Unknown") &&
+      !filteredUser["Data"]!.AsObject().ContainsKey("WrongType") &&
+      !filteredUser.ContainsKey("Other"), "host user state filter drops unlisted fields and groups");
+
+var filteredScript = schema.FilterState(new JsonObject
+{
+    ["Run"] = new JsonObject { ["LastRun"] = "done", ["Extra"] = "drop" },
+    ["Info"] = new JsonObject { ["RootPath"] = "drop" }
+}, "script");
+Check(filteredScript["Run"]?["LastRun"]?.GetValue<string>() == "done" &&
+      !filteredScript["Run"]!.AsObject().ContainsKey("Extra") &&
+      !filteredScript.ContainsKey("Info"), "host script state filter drops unlisted fields and groups");
+var badTypeUser = schema.FilterState(new JsonObject
+{
+    ["Data"] = new JsonObject { ["ProxyTimes"] = "not-int" }
+}, "user");
+Check(!badTypeUser.ContainsKey("Data"), "host state filter drops wrong wire type");
+var filteredSensitive = schema.FilterState(new JsonObject
+{
+    ["Info"] = new JsonObject
+    {
+        ["id"] = "u", ["name"] = "n", ["password"] = "p", ["token"] = "t", ["plan_mode"] = "Fixed"
+    },
+    ["Data"] = new JsonObject { ["ProxyTimes"] = 3 }
+}, "user");
+Check(filteredSensitive["Data"]?["ProxyTimes"]?.GetValue<int>() == 3 && !filteredSensitive.ContainsKey("Info"),
+    "host user state filter drops credentials and controller account fields while keeping statistics");
 
 Console.WriteLine($"PASS {assertions} assertions");

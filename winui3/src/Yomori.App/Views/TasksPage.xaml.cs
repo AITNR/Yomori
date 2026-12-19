@@ -4141,6 +4141,7 @@ public sealed partial class TasksPage : Page
         }
 
         task.ScriptPath = path;
+        if (task.MasPlugin is not null) task.SynchronizeMasScriptRoot();
 
         if (string.IsNullOrWhiteSpace(task.Name) || task.Name.StartsWith("新任务", StringComparison.Ordinal))
         {

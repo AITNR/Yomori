@@ -537,6 +537,8 @@ pub struct Runner {
     dropped_log_frames: std::sync::atomic::AtomicUsize,
     log_drop_reasons: std::sync::atomic::AtomicUsize,
     snapshot_failures: Mutex<HashMap<proc::ProcessFailure, (u32, Instant)>>,
+    mas_transport: Arc<crate::mas_transport::MasTransport>,
+    mas_assets: Arc<crate::mas_assets::MasAssets>,
 }
 
 impl Runner {
@@ -548,6 +550,8 @@ impl Runner {
         stats: Arc<StatsRecorder>,
         shot_dir: PathBuf,
         status_cache: Arc<Mutex<Option<Frame>>>,
+        mas_transport: Arc<crate::mas_transport::MasTransport>,
+        mas_assets: Arc<crate::mas_assets::MasAssets>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -563,6 +567,8 @@ impl Runner {
             dropped_log_frames: std::sync::atomic::AtomicUsize::new(0),
             log_drop_reasons: std::sync::atomic::AtomicUsize::new(0),
             snapshot_failures: Mutex::new(HashMap::new()),
+            mas_transport,
+            mas_assets,
         })
     }
 
@@ -1364,6 +1370,7 @@ impl Runner {
 
         let name = task.display_name();
         let script_text = task.script_path.trim().to_string();
+        let remote_mas = task.mas_plugin.is_some() && crate::mas::is_remote_arguments(&task.args);
         let timeout_seconds = task.timeout_seconds();
 
         self.log(&format!("开始执行任务：{name}"));
@@ -1389,53 +1396,80 @@ impl Runner {
                 monitor_spec.describe(), MONITOR_ABSENT_GRACE_SECONDS as i32));
         }
 
-        if script_text.is_empty() {
-            self.log.trace("script_start_path_unset", &self.config.command_id, index, 0, 0);
-            let message = format!("任务「{name}」脚本路径为空，已跳过。");
-            self.log(&message);
-            self.mark_task_error(&message);
-            self.raise_task_completed(&name, index, total, 0, "脚本路径为空，已跳过", true);
-            return RunOutcome::Continue;
-        }
-
-        let script_path = match expand_path(&script_text) {
-            Some(path) => path,
-            None => {
-                self.log.trace("script_start_path_invalid", &self.config.command_id, index, 0, 0);
-                let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
+        let (script_path, file_name, arguments, working_directory) = if remote_mas {
+            let remote = match crate::mas::parse_remote_arguments(&task.args) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    self.log.trace("mas_worker_manifest_rejected", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」MAS 远端描述无效，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "MAS 执行前校验失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+            let resolved = match crate::mas::resolve_remote_launch(task, &remote) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    self.log.trace("mas_worker_manifest_rejected", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」MAS 执行前校验失败，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "MAS 执行前校验失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+            (resolved.file.clone(), resolved.file, task.args.clone(), resolved.working_directory)
+        } else {
+            if script_text.is_empty() {
+                self.log.trace("script_start_path_unset", &self.config.command_id, index, 0, 0);
+                let message = format!("任务「{name}」脚本路径为空，已跳过。");
                 self.log(&message);
                 self.mark_task_error(&message);
-                self.raise_task_completed(&name, index, total, 0, "脚本路径非法，已跳过", true);
+                self.raise_task_completed(&name, index, total, 0, "脚本路径为空，已跳过", true);
                 return RunOutcome::Continue;
             }
-        };
 
-        if let Err(error) = std::fs::metadata(&script_path) {
-            self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
-                i64::from(error.raw_os_error().unwrap_or(-1)), 0);
-            let cause = if error.kind() == std::io::ErrorKind::NotFound { "脚本不存在" } else { "无法访问脚本" };
-            let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
-            self.log(&message);
-            self.mark_task_error(&message);
-            self.raise_task_completed(&name, index, total, 0, &format!("{cause}，已跳过"), true);
-            return RunOutcome::Continue;
-        }
+            let script_path = match expand_path(&script_text) {
+                Some(path) => path,
+                None => {
+                    self.log.trace("script_start_path_invalid", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "脚本路径非法，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
 
-        let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
+            if let Err(error) = std::fs::metadata(&script_path) {
+                self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
+                    i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+                let cause = if error.kind() == std::io::ErrorKind::NotFound { "脚本不存在" } else { "无法访问脚本" };
+                let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
                 self.log(&message);
                 self.mark_task_error(&message);
-                self.raise_task_completed(&name, index, total, 0, "构建启动命令失败，已跳过", true);
+                self.raise_task_completed(&name, index, total, 0, &format!("{cause}，已跳过"), true);
                 return RunOutcome::Continue;
             }
-        };
 
-        let working_directory = std::path::Path::new(&script_path)
-            .parent()
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_default();
+            let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "构建启动命令失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+
+            let working_directory = std::path::Path::new(&script_path)
+                .parent()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (script_path, file_name, arguments, working_directory)
+        };
 
         let mut window_diagnostics = MonitorDiagnostics { runner: self, task_index: index, active: HashMap::new(),
             observed: HashSet::new(), commandline_failure: None };
@@ -1480,7 +1514,8 @@ impl Runner {
         let elevation = launch_ok_ap.then(|| crate::integrity::probe_with_log(&self.log, &self.config.command_id, index));
         let start = if task.mas_plugin.is_some() {
             crate::mas::start_worker(task, &file_name, &arguments, &working_directory,
-                &self.log, &self.config.command_id, index, &mut report)
+                &self.log, &self.config.command_id, index, &mut report, &self.tx, &self.mas_transport,
+                &self.mas_assets)
         } else if launch_ok_ap && elevation.flatten() != Some(true) {
             report("script_start_runas_selected", 0);
             proc::start_elevated(&file_name, &arguments, &working_directory, &mut report)

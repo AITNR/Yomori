@@ -41,17 +41,281 @@ class Wire:
     def close(self):
         pass
 
+
+class ChunkedWire(Wire):
+    def __init__(self, max_chunk=3):
+        Wire.__init__(self)
+        self.max_chunk = max_chunk
+
+    def write(self, data):
+        chunk = bytes(data[:self.max_chunk])
+        self.outgoing.append(chunk)
+        return len(chunk)
+
+
+class ZeroWriteWire(Wire):
+    def write(self, data):
+        return 0
+
+
+class OSErrorWriteWire(Wire):
+    def write(self, data):
+        raise OSError('broken pipe')
+
+
+def raw_frame(body):
+    return len(body).to_bytes(4, 'big') + body
+
+
+async def expect_failure(kinds, label, awaitable):
+    try:
+        await asyncio.wait_for(awaitable, 2)
+    except kinds:
+        return
+    except Exception as error:
+        raise AssertionError((label, type(error).__name__, str(error)))
+    raise AssertionError('expected failure: ' + label)
+
+
+async def channel_failure_checks():
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        for label, incoming in (
+            ('zero frame size', (0).to_bytes(4, 'big')),
+            ('oversized frame', (worker._MAX_FRAME + 1).to_bytes(4, 'big')),
+            ('truncated header', b'\x00\x00'),
+            ('truncated body', (10).to_bytes(4, 'big') + b'abc'),
+            ('empty stream', b''),
+        ):
+            wire = Wire()
+            wire.incoming.extend(incoming)
+            channel = worker.Channel(wire, work)
+            kinds = EOFError if label != 'zero frame size' and label != 'oversized frame' else ValueError
+            await expect_failure(kinds, label, channel.readexactly(1))
+            channel.close()
+
+        wire = ChunkedWire(max_chunk=2)
+        channel = worker.Channel(wire, work)
+        payload = frame({'type': 'ready', 'version': 1, 'token': 't'})
+        channel.write(payload)
+        assert b''.join(wire.outgoing) == payload
+        assert all(len(chunk) <= 2 for chunk in wire.outgoing)
+        before = len(wire.outgoing)
+        log_payload = frame({'type': 'log', 'content': 'x'})
+        channel.write(log_payload)
+        assert b''.join(wire.outgoing[before:]) == log_payload
+        channel.close()
+
+        for wire_type in (ZeroWriteWire, OSErrorWriteWire):
+            wire = wire_type()
+            channel = worker.Channel(wire, work)
+
+            async def invoke_write():
+                channel.write(frame({'type': 'ready', 'version': 1, 'token': 't'}))
+
+            await expect_failure(EOFError, wire_type.__name__, invoke_write())
+            channel.close()
+
+        for label, data in (
+            ('short output', b'abc'),
+            ('malformed output json', raw_frame(b'not-json')),
+            ('non-object output', raw_frame(b'[1,2]')),
+            ('missing output type', raw_frame(json.dumps({'value': 1}).encode())),
+            ('non-string output type', raw_frame(json.dumps({'type': 3}).encode())),
+            ('oversized output', b'\x00' * (4 + worker._MAX_FRAME + 1)),
+        ):
+            wire = Wire()
+            channel = worker.Channel(wire, work)
+            try:
+                channel.write(data)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(label)
+            channel.close()
+
+        # Invalid settlement frames must never settle the channel successfully.
+        for label, body, settles in (
+            ('malformed settlement json', b'{bad', False),
+            ('non-object settlement', b'[1]', True),
+            ('wrong settlement type', json.dumps({'type': 'terminal', 'ok': True}).encode(), True),
+            ('non-bool settlement ok', json.dumps({'type': 'settled', 'ok': 'yes'}).encode(), True),
+            ('missing settlement ok', json.dumps({'type': 'settled'}).encode(), True),
+        ):
+            wire = Wire()
+            channel = worker.Channel(wire, work)
+            channel.write(frame({'type': 'terminal', 'code': 'ok', 'message': ''}))
+            wire.incoming.extend(raw_frame(body))
+            await expect_failure(ValueError, label, channel.readexactly(1))
+            assert channel.settled.is_set() is settles, (label, channel.settled.is_set())
+            assert channel.result == 1, (label, channel.result)
+            channel.close()
+
+        wire = Wire()
+        channel = worker.Channel(wire, work)
+        channel.write(frame({'type': 'terminal', 'code': 'ok', 'message': ''}))
+        await expect_failure(EOFError, 'eof before settlement', channel.readexactly(1))
+        assert not channel.settled.is_set()
+        channel.close()
+
+
+def component_failure_checks():
+    old_home = worker.HOME
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        hash_value = 'a' * 64
+        home = root / 'mas-runtime' / hash_value
+        package = root / 'auto-mas-probe-adapter' / hash_value
+        module_dir = package / 'src' / 'probe_adapter'
+        module_dir.mkdir(parents=True)
+        home.mkdir(parents=True)
+        init = module_dir / '__init__.py'
+        init.write_text('', 'utf8')
+        worker.HOME = home
+        request = {'module': 'probe_adapter', 'plugin_hash': hash_value,
+                   'plugin_package': 'auto-mas-probe-adapter'}
+        try:
+            module, path = worker._verify_component(dict(request), {})
+            assert module == 'probe_adapter' and path == (package / 'src').resolve()
+            assert worker._verify_component(dict(request), {'--mas-package': 'auto-mas-probe-adapter',
+                '--mas-module': 'probe_adapter', '--mas-hash': hash_value,
+                '--mas-runtime': hash_value})[0] == 'probe_adapter'
+            for options in (
+                {'--mas-module': 'other_adapter'},
+                {'--mas-hash': 'b' * 64},
+                {'--mas-runtime': 'not-a-digest'},
+                {'--mas-runtime': 'b' * 64},
+            ):
+                try:
+                    worker._verify_component(dict(request), options)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(('options accepted', options))
+            marker = package / '.ready'
+            marker.write_text('b' * 64, 'utf8')
+            try:
+                worker._verify_component(dict(request), {})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('bad plugin marker accepted')
+            marker.write_text(hash_value, 'utf8')
+            assert worker._verify_component(dict(request), {})[0] == 'probe_adapter'
+            runtime_marker = home / '.ready'
+            runtime_marker.write_text('b' * 64, 'utf8')
+            try:
+                worker._verify_component(dict(request), {})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('bad runtime marker accepted')
+            runtime_marker.write_text(hash_value, 'utf8')
+            assert worker._verify_component(dict(request), {})[0] == 'probe_adapter'
+            init.unlink()
+            try:
+                worker._verify_component(dict(request), {})
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError('missing module init accepted')
+            init.write_text('', 'utf8')
+            for bad_request in (
+                {'module': 'Probe_Adapter', 'plugin_hash': hash_value, 'plugin_package': 'auto-mas-probe-adapter'},
+                {'module': 'a' * 65, 'plugin_hash': hash_value, 'plugin_package': 'auto-mas-probe-adapter'},
+                {'module': 'probe_adapter', 'plugin_hash': hash_value.upper(), 'plugin_package': 'auto-mas-probe-adapter'},
+                {'module': 'probe_adapter', 'plugin_hash': hash_value, 'plugin_package': 'Bad Package!'},
+                {'module': None, 'plugin_hash': hash_value},
+                {'module': 'probe_adapter', 'plugin_hash': None},
+                {'module': 'probe_adapter', 'plugin_hash': hash_value, 'plugin_package': '../probe'},
+            ):
+                try:
+                    worker._verify_component(dict(bad_request), {})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(('bad component accepted', bad_request))
+        finally:
+            worker.HOME = old_home
+
+def policy_behavior_checks():
+    """Exercise the executable worker side of config projection and constraint enforcement."""
+    projection = {'Info': ['RootPath', 'Name'], 'Run': ['UseAdmin', 'Limit']}
+    original = {
+        'Info': {'RootPath': 'redirected', 'Name': '任务', 'Secret': 'drop'},
+        'Run': {'UseAdmin': True, 'Limit': 3, 'Extra': 'drop'},
+        'Other': {'Value': 1},
+    }
+    projected = worker._project_section(original, projection)
+    assert projected == {
+        'Info': {'RootPath': 'redirected', 'Name': '任务'},
+        'Run': {'UseAdmin': True, 'Limit': 3},
+    }, projected
+    assert original['Info']['Secret'] == 'drop' and original['Run']['Extra'] == 'drop'
+    expected = {
+        'Info': {'RootPath': 'C:\\Verified Root', 'Name': '任务'},
+        'Run': {'UseAdmin': False, 'Limit': 3},
+    }
+    constrained = worker._apply_script_constraints(
+        projected,
+        {'script_root': {'group': 'Info', 'field': 'RootPath'},
+         'elevation_fields': [{'group': 'Run', 'field': 'UseAdmin'}]},
+        '  C:\\Verified Root  ')
+    assert constrained == expected, constrained
+    assert projected['Run']['UseAdmin'] is True, 'constraints must not mutate projected input'
+
+    malformed = worker._apply_script_constraints(
+        {'Info': {'RootPath': 'redirected'}},
+        {'script_root': {'group': 'bad-name', 'field': 'RootPath'},
+         'elevation_fields': [{'group': 'Run', 'field': 'UseAdmin'}]},
+        'C:\\Verified Root')
+    assert malformed == {'Info': {'RootPath': 'redirected'}, 'Run': {'UseAdmin': False}}, malformed
+    assert worker._project_section({'Info': {'RootPath': 'x'}}, {}) == {}
+    assert worker._project_section('not-an-object', projection) == {}
+
+
 def host_policy_checks():
-    """Guard the host-side invariants that cannot be executed without building the WinUI app."""
+    """Guard host-side wiring; executable MasHostSchema behavior is covered by MasProfileChecks."""
     root = Path(__file__).resolve().parents[3]
     host = (root / 'winui3/src/Yomori.App/Services/MasRunHost.cs').read_text('utf8')
     gateway = (root / 'winui3/src/Yomori.App/Services/AgentSessionGateway.cs').read_text('utf8')
     script_runner = (root / 'winui3/src/Yomori.App/Services/ScriptRunner.cs').read_text('utf8')
-    assert 'AllowedUserValue' in host and 'ReservedScriptField' in host
+    schema = (root / 'winui3/src/Yomori.App/Services/MasHostSchema.cs').read_text('utf8')
+    assert 'MasHostSchema' in host and 'ValidateValue' in schema
+    assert 'ValidateValue("script", group, field, value)' in host
+    assert 'ValidateValue("user", group, field, value)' in host
+    assert 'FilterState(' in host and 'schema.Project(' in host
+    assert 'ReservedScriptField' in host
+    validate_patch = host[host.index('private void ValidatePatch('):host.index('private static void MergeInto(')]
+    assert 'if (ReservedScriptField(group, field))' in validate_patch
+    assert validate_patch.index('ReservedScriptField(group, field)') < validate_patch.index(
+        'ValidateValue("script", group, field, value)')
+    assert 'ValidateValue("user", group, field, value)' in validate_patch
+    save_script = host[host.index('private void SaveScriptPatch('):host.index('private void HandleSchema(')]
+    assert 'ValidatePatch("script", patch)' in save_script
+    assert save_script.index('ValidatePatch("script", patch)') < save_script.index(
+        'schema.FilterState(next, "script")')
+    handle_schema = host[host.index('private void HandleSchema('):host.index('private static string UserDisplayName(')]
+    assert 'schema.FilterState(_scriptPatch, "script")' in handle_schema
+    assert 'schema.FilterState(new JsonObject { ["user"] = userPatch }, "user")' in handle_schema
+    load_user = host[host.index('private void LoadUserState('):host.index('private void SaveUserState(')]
+    assert 'schema.FilterState(new JsonObject { ["user"] = userPatch }, "user")' in load_user
+    assert 'FilterFallback(userPatch, "user")' in load_user
+    save_user = host[host.index('private void SaveUserPatch('):host.index('private JsonObject RecordHistory(')]
+    assert 'ValidatePatch("user", patch)' in save_user
+    assert 'schema.FilterState(new JsonObject { ["user"] = next["user"] }, "user")' in save_user
+    assert save_user.index('ValidatePatch("user", patch)') < save_user.index('schema.FilterState')
+    fallback = host[host.index('private static JsonObject FilterFallback('):host.index('private void LoadScriptPatch(')]
+    assert 'SensitiveName(field)' in fallback and 'ReservedScriptField' not in fallback
     assert 'case "patch_script" when uid == _script && _locked:' in host
-    projected = host[host.index('private JsonObject ProjectScript()'):host.index('private JsonObject UserSnapshot()')]
-    assert projected.index('_state["script"]') < projected.index('["RootPath"]')
-    assert projected.index('_state["script"]') < projected.index('["UseAdmin"] = false')
+    projected = host[host.index('private JsonObject ProjectScript()'):host.index('private (JsonObject Snapshot, JsonObject Policy, bool Statistics) BuildUserSnapshot(UserSlot slot)')]
+    assert projected.index('_scriptPatch') < projected.index('schema.Project(config, script: true)')
+    assert projected.index('schema.Project(config, script: true)') < projected.index('ApplyScriptConstraints(config, schema)')
+    constraints = host[host.index('private void ApplyScriptConstraints'):host.index('private static JsonObject ExtractReportPolicy')]
+    assert 'schema.ScriptRoot' in constraints and 'schema.ElevationFields' in constraints
+    assert '[field] = false' in constraints
+    snapshot = host[host.index('private (JsonObject Snapshot, JsonObject Policy, bool Statistics) BuildUserSnapshot(UserSlot slot)'):host.index('private JsonObject SnapshotResult')]
+    assert 'schema.Project(merged, script: false)' in snapshot
     history = host[host.index('private JsonObject RecordHistory'):host.index('private object? Dispatch')]
     assert 'HistoryRecordLimit' in history and '["storage_errors"]' in history
     dispatch = gateway[gateway.index('private bool WriteCommandCore'):gateway.index('public bool SupportsAck')]
@@ -89,8 +353,11 @@ def log_redaction_checks():
 
 
 async def main():
+    policy_behavior_checks()
     host_policy_checks()
     log_redaction_checks()
+    await channel_failure_checks()
+    component_failure_checks()
     assert worker.parse_options([])['limited'] is False
     assert worker.parse_options(['--mas-package', 'auto-mas-bettergi-adapter', '--limited'])['limited'] is True
     for bad in (['--unknown'], ['--mas-package'], ['--mas-package', 'x', '--mas-module']):
@@ -258,6 +525,28 @@ async def main():
                     pass
                 else:
                     raise AssertionError('out-of-order request accepted')
+                for bad_token in (None, 123, '', 'a' * 129, 'bad token\n'):
+                    try:
+                        await drive(wire_for(hello={'type': 'hello', 'version': 1, 'token': bad_token}))
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(('bad token accepted', bad_token))
+                for bad_request in (
+                    {'type': 'hello'},
+                    {'type': 'run'},
+                    {'type': 'run', 'module': '../bad', 'plugin_hash': hash_value},
+                    {'type': 'run', 'module': 'probe_adapter', 'plugin_hash': 'x'},
+                ):
+                    wire = wire_for(request=bad_request)
+                    try:
+                        await drive(wire)
+                    except (ValueError, FileNotFoundError):
+                        pass
+                    else:
+                        raise AssertionError(('bad request accepted', bad_request))
+                    assert len(wire.outgoing) == 1, (bad_request, wire.outgoing)
+                    assert json.loads(wire.outgoing[0][4:])['type'] == 'ready'
             finally:
                 for name, value in saved.items():
                     if value is None:

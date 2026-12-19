@@ -35,6 +35,8 @@ public sealed partial class AgentSessionServer : IDisposable
     private readonly Channel<LogFrame> _logs = Channel.CreateUnbounded<LogFrame>();
     private readonly Channel<StatsFrame> _stats = Channel.CreateUnbounded<StatsFrame>();
     private readonly Channel<ShotFrame> _shots = Channel.CreateUnbounded<ShotFrame>();
+    private readonly ConcurrentDictionary<string, AgentMasDuplexStream> _masStreams = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AgentMasAssetUpload> _masAssets = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
     private TcpListener? _listener;
@@ -243,6 +245,8 @@ public sealed partial class AgentSessionServer : IDisposable
                 FailureLog.Write("agent-server.connection-replaced", correlation: old.Id, code: old.Pid,
                     level: FailureLog.Level.Info, observations: BoundPort);
                 CompleteRequests(old);
+                RetireMasStreams(old.Generation, "会话代理连接已更换", notifyPeer: false);
+                RetireMasAssets(old.Generation, "会话代理连接已更换", notifyPeer: false);
                 _ = Task.Run(() => old.Close("被新连接替换"));
             }
 
@@ -283,12 +287,19 @@ public sealed partial class AgentSessionServer : IDisposable
         finally
         {
             bool closeHere;
+            string? retiredGeneration = null;
             lock (_gate)
             {
                 // Replacement and shutdown own the close once they retire a session.
                 closeHere = activeSession?.IsRetired != true;
                 activeSession?.Retire();
                 if (ReferenceEquals(_session, activeSession)) _session = null;
+                if (activeSession is not null) retiredGeneration = activeSession.Generation;
+            }
+            if (retiredGeneration is not null)
+            {
+                RetireMasStreams(retiredGeneration, "会话代理连接已断开", notifyPeer: false);
+                RetireMasAssets(retiredGeneration, "会话代理连接已断开", notifyPeer: false);
             }
             if (closeHere)
             {
@@ -395,6 +406,80 @@ public sealed partial class AgentSessionServer : IDisposable
                     // The agent announces an intended logoff before Windows accepts it.
                     // Keep reading the result and any remaining terminal frames until EOF.
                     FailureLog.Write("agent-server.peer-bye", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Info);
+                    break;
+                case MasReadyFrame ready:
+                    if (TryResolveMasStream(session, ready.ExecutionId, ready.Id, out var readyStream))
+                        readyStream!.AcceptReady(ready.Pid);
+                    else
+                        FailureLog.Write("agent-server.mas-ready-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                    break;
+                case MasDataFrame data:
+                    if (!TryResolveMasStream(session, data.ExecutionId, data.Id, out var dataStream))
+                    {
+                        FailureLog.Write("agent-server.mas-data-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!dataStream!.TryAcceptData(data, out var dataError))
+                    {
+                        FailureLog.Write("agent-server.mas-data-rejected", correlation: data.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝 MAS 数据帧：{dataError}", session.Id);
+                        break;
+                    }
+                    // 确认由执行流在宿主读取分片后按序发送，保证窗口真正约束内存与在途数据。
+                    break;
+                case MasAckFrame ack:
+                    if (!TryResolveMasStream(session, ack.ExecutionId, ack.Id, out var ackStream))
+                    {
+                        FailureLog.Write("agent-server.mas-ack-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!ackStream!.TryAcceptAck(ack, out var ackError))
+                    {
+                        FailureLog.Write("agent-server.mas-ack-rejected", correlation: ack.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝 MAS 确认帧：{ackError}", session.Id);
+                    }
+                    break;
+                case MasComponentAckFrame ack:
+                    if (!TryResolveMasAsset(session, ack.ExecutionId, ack.Id, ack.Name, out var ackUpload))
+                    {
+                        FailureLog.Write("agent-server.mas-component-ack-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!ackUpload!.TryAcceptAck(ack, out var componentAckError))
+                    {
+                        FailureLog.Write("agent-server.mas-component-ack-rejected", correlation: ack.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝组件确认帧：{componentAckError}", session.Id);
+                    }
+                    break;
+                case MasComponentResultFrame result:
+                    if (!TryResolveMasAsset(session, result.ExecutionId, result.Id, result.Name, out var resultUpload))
+                    {
+                        FailureLog.Write("agent-server.mas-component-result-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!resultUpload!.TryAcceptResult(result, out var componentResultError))
+                    {
+                        FailureLog.Write("agent-server.mas-component-result-rejected", correlation: result.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝组件结果帧：{componentResultError}", session.Id);
+                        break;
+                    }
+                    _masAssets.TryRemove(KeyValuePair.Create(resultUpload.Key, resultUpload));
+                    if (!result.Ok)
+                    {
+                        FailureLog.Write("agent-server.mas-component-failed", correlation: result.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"目标代理组件同步失败：{result.Error}", session.Id);
+                    }
+                    break;
+                case MasClosedFrame closed:
+                    if (TryResolveMasStream(session, closed.ExecutionId, closed.Id, out var closedStream))
+                    {
+                        _masStreams.TryRemove(KeyValuePair.Create(closed.ExecutionId, closedStream!));
+                        closedStream!.OnPeerClosed(closed.Reason);
+                    }
+                    else
+                    {
+                        FailureLog.Write("agent-server.mas-closed-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Info);
+                    }
                     break;
                 default:
                     FailureLog.Write("agent-server.unexpected-frame", correlation: session.Id, code: BoundPort,
@@ -650,10 +735,175 @@ public sealed partial class AgentSessionServer : IDisposable
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
 
     internal const int MinimumMasExecutor = 1;
+    internal const int MinimumRemoteMasExecutor = MasRemoteTransport.MinimumRemoteMasExecutor;
 
     internal int CurrentMasAgent(string generation) =>
         _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s &&
         s.Generation == generation && s.MasExecutor >= MinimumMasExecutor ? s.Pid : 0;
+
+    internal int CurrentRemoteMasAgent(string generation) =>
+        _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s &&
+        s.Generation == generation && s.MasExecutor >= MinimumRemoteMasExecutor &&
+        MasRemoteTransport.IsAccountSid(s.AccountSid) ? s.Pid : 0;
+
+    internal string? CurrentMasAccountSid(string generation) =>
+        _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s &&
+        s.Generation == generation && s.MasExecutor >= MinimumRemoteMasExecutor &&
+        MasRemoteTransport.IsAccountSid(s.AccountSid) ? s.AccountSid : null;
+
+    internal string DescribeRemoteMasRejection(string? generation)
+    {
+        var session = _session;
+        if (session is null || !session.IsFresh || generation is null || session.Generation != generation)
+            return "代理会话未连接或连接代次已变化，请重连后再试。";
+        if (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase))
+            return "跨电脑 MAS 执行需要新版 Rust 代理。";
+        if (session.MasExecutor < MinimumRemoteMasExecutor)
+            return "目标代理版本过旧，不支持跨电脑 MAS 执行；请更新并重新部署代理后重连。";
+        if (session.WindowsSession <= 0)
+            return "目标代理未上报有效的 Windows 会话。";
+        if (!MasRemoteTransport.IsAccountSid(session.AccountSid))
+            return "目标代理未上报有效的账户 SID，无法绑定执行账户。";
+        return string.Empty;
+    }
+
+    internal AgentMasDuplexStream CreateRemoteMasStream(string generation, string commandId, string executionId, string accountSid)
+    {
+        var session = _session;
+        var rejection = DescribeRemoteMasRejection(generation);
+        if (rejection.Length > 0) throw new InvalidOperationException(rejection);
+        if (session is null || !string.Equals(session.AccountSid, accountSid, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("目标代理账户与请求账户不一致。");
+        if (!MasRemoteTransport.IsExecutionId(executionId))
+            throw new InvalidOperationException("MAS 执行标识无效。");
+        AgentMasDuplexStream? stream = null;
+        stream = new AgentMasDuplexStream(generation, commandId, executionId, accountSid,
+            (frame, cancellation) => SendMasAsync(generation, frame, cancellation),
+            self => _masStreams.TryRemove(KeyValuePair.Create(executionId, self)));
+        if (!_masStreams.TryAdd(executionId, stream))
+            throw new InvalidOperationException("MAS 执行标识重复。");
+        return stream;
+    }
+
+    internal Task<int> WaitRemoteMasReadyAsync(AgentMasDuplexStream stream, CancellationToken cancellationToken)
+    {
+        if (!IsStreamCurrent(stream)) throw new InvalidOperationException("MAS 远端执行流已失效。");
+        return stream.WaitReadyAsync(cancellationToken);
+    }
+
+    internal void CancelRemoteMas(string commandId, string reason)
+    {
+        foreach (var stream in _masStreams.Values)
+        {
+            if (!string.Equals(stream.CommandId, commandId, StringComparison.Ordinal)) continue;
+            if (!_masStreams.TryRemove(KeyValuePair.Create(stream.ExecutionId, stream))) continue;
+            stream.CancelFromServer(reason, notifyPeer: true);
+        }
+    }
+
+    private bool IsStreamCurrent(AgentMasDuplexStream stream)
+    {
+        var session = _session;
+        return session is { IsFresh: true } && session.Generation == stream.Generation &&
+            string.Equals(session.AccountSid, stream.AccountSid, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool TryResolveMasStream(AgentSession session, string executionId, string commandId, out AgentMasDuplexStream? stream)
+    {
+        stream = null;
+        if (!IsCurrent(session) || !MasRemoteTransport.IsExecutionId(executionId)) return false;
+        if (!_masStreams.TryGetValue(executionId, out var candidate)) return false;
+        if (candidate.Generation != session.Generation ||
+            !string.Equals(candidate.CommandId, commandId, StringComparison.Ordinal) ||
+            !string.Equals(candidate.AccountSid, session.AccountSid, StringComparison.OrdinalIgnoreCase))
+            return false;
+        stream = candidate;
+        return true;
+    }
+
+    private Task<bool> SendMasAsync(string generation, AgentFrame frame, CancellationToken cancellationToken)
+    {
+        var session = _session;
+        if (session is null || session.Generation != generation) return Task.FromResult(false);
+        return session.SendAsync(frame, () => IsCurrent(session) && session.Generation == generation, cancellationToken);
+    }
+
+    internal AgentMasAssetUpload CreateMasAssetUpload(string generation, string commandId, string executionId,
+        string accountSid, string name, string hash, long bytes)
+    {
+        var session = _session;
+        var rejection = DescribeRemoteMasRejection(generation);
+        if (rejection.Length > 0) throw new InvalidOperationException(rejection);
+        if (session is null || !string.Equals(session.AccountSid, accountSid, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("目标代理账户与请求账户不一致。");
+        AgentMasAssetUpload? upload = null;
+        upload = new AgentMasAssetUpload(generation, commandId, executionId, accountSid, name, hash, bytes,
+            (frame, cancellation) => SendMasAsync(generation, frame, cancellation),
+            self => _masAssets.TryRemove(KeyValuePair.Create(self.Key, self)));
+        if (!_masAssets.TryAdd(upload.Key, upload))
+            throw new InvalidOperationException("同一执行和组件的同步正在进行。");
+        return upload;
+    }
+
+    internal void SendMasAssetBegin(AgentMasAssetUpload upload, CancellationToken cancellationToken)
+    {
+        var session = _session;
+        if (session is null || session.Generation != upload.Generation || !_masAssets.ContainsKey(upload.Key))
+            throw new InvalidOperationException("组件同步会话已变更，无法开始传输。");
+        upload.SendBeginAsync(cancellationToken).GetAwaiter().GetResult();
+    }
+
+    private bool TryResolveMasAsset(AgentSession session, string executionId, string commandId, string name,
+        out AgentMasAssetUpload? upload)
+    {
+        upload = null;
+        if (!IsCurrent(session) || !MasRemoteTransport.IsExecutionId(executionId)) return false;
+        if (!_masAssets.TryGetValue(executionId + "/" + name, out var candidate)) return false;
+        if (candidate.Generation != session.Generation ||
+            !string.Equals(candidate.CommandId, commandId, StringComparison.Ordinal) ||
+            !string.Equals(candidate.AccountSid, session.AccountSid, StringComparison.OrdinalIgnoreCase))
+            return false;
+        upload = candidate;
+        return true;
+    }
+
+    private void RetireMasAssets(string generation, string reason, bool notifyPeer)
+    {
+        foreach (var upload in _masAssets.Values)
+        {
+            if (upload.Generation != generation) continue;
+            if (!_masAssets.TryRemove(KeyValuePair.Create(upload.Key, upload))) continue;
+            upload.CancelFromServer(reason, notifyPeer);
+        }
+    }
+
+    private void RetireAllMasAssets(string reason)
+    {
+        foreach (var key in _masAssets.Keys.ToArray())
+        {
+            if (!_masAssets.TryRemove(key, out var upload)) continue;
+            upload.CancelFromServer(reason, notifyPeer: false);
+        }
+    }
+
+    private void RetireMasStreams(string generation, string reason, bool notifyPeer)
+    {
+        foreach (var stream in _masStreams.Values)
+        {
+            if (stream.Generation != generation) continue;
+            if (!_masStreams.TryRemove(KeyValuePair.Create(stream.ExecutionId, stream))) continue;
+            stream.CancelFromServer(reason, notifyPeer);
+        }
+    }
+
+    private void RetireAllMasStreams(string reason)
+    {
+        foreach (var executionId in _masStreams.Keys.ToArray())
+        {
+            if (!_masStreams.TryRemove(executionId, out var stream)) continue;
+            stream.CancelFromServer(reason, notifyPeer: false);
+        }
+    }
 
     internal int? CurrentWindowsSession(string? generation) =>
         _session is { IsFresh: true, WindowsSession: > 0 } current && current.Generation == generation ? current.WindowsSession : null;
@@ -902,6 +1152,8 @@ public sealed partial class AgentSessionServer : IDisposable
             session?.Retire();
             _session = null;
         }
+        RetireAllMasStreams("服务端关闭");
+        RetireAllMasAssets("服务端关闭");
         try { _cts?.Cancel(); } catch (Exception ex) { FailureLog.Write("agent-server.cancel", ex, _channelId, BoundPort); }
         try { _listener?.Stop(); } catch (Exception ex) { FailureLog.Write("agent-server.stop-listener", ex, _channelId, BoundPort); }
         if (session is not null)
@@ -950,6 +1202,7 @@ public sealed partial class AgentSessionServer : IDisposable
             SupportsPause = hello.SupportsPause;
             ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
             MasExecutor = hello.MasExecutor;
+            AccountSid = hello.AccountSid;
         }
 
         public TcpClient Tcp { get; }
@@ -978,6 +1231,7 @@ public sealed partial class AgentSessionServer : IDisposable
         public string LastPhase { get; }
         public bool SupportsPause { get; }
         public int MasExecutor { get; }
+        public string AccountSid { get; }
         public StatusFrame? LastStatus { get => _lastStatus; set => _lastStatus = value; }
 
         /// <summary>

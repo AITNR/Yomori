@@ -135,7 +135,8 @@ class Channel:
         return bytes(data)
 
     def write(self, data):
-        if len(data) < 4 or len(data) - 4 > _MAX_FRAME:
+        if len(data) < 4 or int.from_bytes(data[:4], 'big') != len(data) - 4 or \
+                len(data) - 4 > _MAX_FRAME:
             raise ValueError('invalid MAS frame size')
         try:
             body = json.loads(data[4:])
@@ -220,8 +221,510 @@ def _verify_component(request, options):
     return module, plugin
 
 
+_SCHEMA_VERSION = 1
+_SCHEMA_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,95}')
+_SCHEMA_MAX_GROUPS = 96
+_SCHEMA_MAX_FIELDS = 1024
+_SCHEMA_MAX_TOTAL = 8192
+
+
+def _annotation_meta(annotation, depth=0):
+    if depth > 8:
+        return ()
+    try:
+        from app.config.fields.ann import unwrap_ann
+    except Exception:
+        return ()
+    try:
+        core, metadata = unwrap_ann(annotation)
+    except Exception:
+        return ()
+    result = list(metadata)
+    try:
+        from types import UnionType
+        from typing import Union, get_args, get_origin
+        origin = get_origin(core)
+        if origin is Union or origin is UnionType:
+            for arg in get_args(core):
+                if arg is type(None):
+                    continue
+                result.extend(_annotation_meta(arg, depth + 1))
+    except Exception:
+        pass
+    return tuple(result)
+
+
+def _wire_kind(annotation):
+    try:
+        from decimal import Decimal
+        from datetime import date, datetime, time, timedelta
+        from enum import Enum
+        from pathlib import Path
+        from types import UnionType
+        from typing import Any, Literal, Union, get_args, get_origin
+        from uuid import UUID
+        from pydantic import BaseModel
+        from app.config.fields.ann import unwrap_ann
+    except Exception:
+        return 'any', True
+    current = annotation
+    nullable = False
+    for _ in range(8):
+        try:
+            core, _metadata = unwrap_ann(current)
+        except Exception:
+            return 'any', True
+        origin = get_origin(core)
+        if origin is Union or origin is UnionType:
+            args = list(get_args(core))
+            if type(None) in args:
+                nullable = True
+                args = [item for item in args if item is not type(None)]
+            if len(args) == 1:
+                current = args[0]
+                continue
+            return 'any', nullable
+        if core is type(None):
+            return 'any', True
+        if core is bool:
+            return 'bool', nullable
+        if core is int:
+            return 'int', nullable
+        if core is float or core is Decimal:
+            return 'number', nullable
+        if core in (str, UUID, date, datetime, time, timedelta, Path):
+            return 'string', nullable
+        if isinstance(core, type) and issubclass(core, Enum):
+            values = [member.value for member in core]
+            if values and all(isinstance(value, bool) for value in values):
+                return 'bool', nullable
+            if values and all(type(value) is int for value in values):
+                return 'int', nullable
+            if values and all(type(value) in (int, float) for value in values):
+                return 'number', nullable
+            return 'string', nullable
+        if origin is Literal:
+            values = get_args(core)
+            if values and all(isinstance(value, bool) for value in values):
+                return 'bool', nullable
+            if values and all(type(value) is int for value in values):
+                return 'int', nullable
+            if values and all(type(value) in (int, float) for value in values):
+                return 'number', nullable
+            if values and all(isinstance(value, str) for value in values):
+                return 'string', nullable
+            return 'any', nullable
+        if origin in (list, tuple, set, frozenset):
+            return 'array', nullable
+        if origin is dict or core is dict:
+            return 'object', nullable
+        if isinstance(core, type) and issubclass(core, BaseModel):
+            return 'object', nullable
+        if core is Any or core is object:
+            return 'any', True
+        return 'any', True
+    return 'any', True
+
+
+def _path_policy_kind(field):
+    try:
+        from app.config.types import PathPolicy
+    except Exception:
+        try:
+            from app.config import PathPolicy
+        except Exception:
+            return None
+    markers = list(getattr(field, 'metadata', ())) + list(_annotation_meta(field.annotation))
+    for marker in markers:
+        if isinstance(marker, PathPolicy):
+            return marker.kind
+    return None
+
+
+def _masked_visibility(cls, group, name):
+    spec = getattr(cls, '_cfg_ui_visibility', {}).get((group, name))
+    if spec is None or callable(spec):
+        return False
+    try:
+        from app.config.fields import UiVisibility
+    except Exception:
+        try:
+            from app.config import UiVisibility
+        except Exception:
+            return False
+    return isinstance(spec, UiVisibility) and spec == UiVisibility.MASKED
+
+
+def _legacy_task_json_result(cls, group_cls):
+    try:
+        from app.models.config import ScriptEntry, UserEntry
+    except Exception:
+        return False
+    if isinstance(cls, type) and issubclass(cls, UserEntry):
+        if getattr(cls, 'update', None) is getattr(UserEntry, 'update', None):
+            return True
+        try:
+            from app.models.config.shared import AccountDataFields
+            if isinstance(AccountDataFields, type) and isinstance(group_cls, type) and \
+                    issubclass(group_cls, AccountDataFields):
+                return True
+        except Exception:
+            pass
+        return False
+    if isinstance(cls, type) and issubclass(cls, ScriptEntry):
+        return getattr(cls, 'update', None) is getattr(ScriptEntry, 'update', None)
+    return False
+
+
+def _classify_model_field(cls, group, group_cls, name, field, private_groups):
+    from app.config.fields import is_reactive_model_field
+    from app.config.fields.exposure import can_project_field, is_secret_field
+    from app.config.task_fields import (
+        _TaskField, _contains_restricted_member, _field_roles, _field_specs, _group_roles,
+        _group_specs, _has_legacy_json_codec, _legacy_aliases,
+    )
+    roles = _group_roles(cls, group) | _field_roles(cls, group_cls, group, name)
+    host = group in private_groups or _TaskField.HOST in roles
+    secret = is_secret_field(field)
+    reactive = is_reactive_model_field(field)
+    excluded = bool(getattr(field, 'exclude', False)) or bool(getattr(field, 'frozen', False))
+    masked = _masked_visibility(cls, group, name)
+    restricted_private = _contains_restricted_member(field.annotation, private=True, metadata=field.metadata)
+    specs = _field_specs(cls, group_cls, group, name)
+    group_specs = _group_specs(cls, group)
+    restricted = any(
+        _contains_restricted_member(spec.annotation, private=False, metadata=spec.metadata)
+        for spec in specs
+    )
+    group_input = any(
+        spec.exclude or spec.frozen or is_secret_field(spec)
+        for spec in group_specs
+    )
+    field_input = any(
+        is_secret_field(spec) or is_reactive_model_field(spec) or spec.exclude or spec.frozen
+        or _contains_restricted_member(spec.annotation, private=False, metadata=spec.metadata)
+        for spec in specs
+    )
+    if host:
+        role = 'host'
+    elif _TaskField.PREPARED in roles:
+        role = 'prepared'
+    elif _TaskField.INPUT in roles:
+        role = 'input'
+    elif _TaskField.BINDING in roles:
+        role = 'binding'
+    elif secret or reactive or excluded or masked or restricted or group_input or field_input or \
+            (group, name) in _legacy_aliases(cls):
+        role = 'input'
+    elif _TaskField.RESULT not in roles and _has_legacy_json_codec(field):
+        role = 'result' if _legacy_task_json_result(cls, group_cls) else 'prepared'
+    else:
+        role = 'result'
+    script_project = (not host and not restricted_private and not masked and can_project_field(field))
+    user_project = (not host and not restricted_private and not reactive and not excluded)
+    return role, script_project, user_project
+
+
+def _group_models(cls):
+    from app.config.fields.ann import strip_optional, unwrap_ann
+    result = []
+    for group in getattr(cls, '_cfg_group_fields', ()):
+        field = getattr(cls, 'model_fields', {}).get(group)
+        if field is None:
+            continue
+        try:
+            core, _metadata = unwrap_ann(field.annotation)
+            core = strip_optional(core)
+        except Exception:
+            continue
+        if isinstance(core, type) and hasattr(core, 'model_fields'):
+            result.append((group, core))
+    return result
+
+
+def _add_projection_aliases(projection, field):
+    try:
+        from app.config.fields.hints import LegacyMarker
+    except Exception:
+        try:
+            from app.config.fields import LegacyMarker
+        except Exception:
+            return
+    markers = list(getattr(field, 'metadata', ())) + list(_annotation_meta(field.annotation))
+    for marker in markers:
+        if not isinstance(marker, LegacyMarker):
+            continue
+        group, name = marker.group, marker.name
+        if isinstance(group, str) and isinstance(name, str) and \
+                _SCHEMA_NAME.fullmatch(group) and _SCHEMA_NAME.fullmatch(name):
+            projection.setdefault(group, set()).add(name)
+
+
+def _describe_entry(cls, project_script, project_user):
+    from app.config.task_fields import _TaskField
+    projections = {
+        'script': {},
+        'user': {},
+    }
+    writeback = {}
+    root_candidates = []
+    elevation_fields = []
+    identity_fields = []
+    private_groups = frozenset(getattr(cls, '_task_host_private_groups', frozenset()))
+    total_groups = 0
+    total_fields = 0
+    for group, group_cls in _group_models(cls):
+        if not isinstance(group, str) or not _SCHEMA_NAME.fullmatch(group):
+            continue
+        total_groups += 1
+        if total_groups > _SCHEMA_MAX_GROUPS:
+            raise ValueError('too many config groups')
+        group_write = {}
+        group_fields = 0
+        for name, field in getattr(group_cls, 'model_fields', {}).items():
+            if not isinstance(name, str) or not _SCHEMA_NAME.fullmatch(name):
+                continue
+            total_fields += 1
+            group_fields += 1
+            if total_fields > _SCHEMA_MAX_TOTAL or group_fields > _SCHEMA_MAX_FIELDS:
+                raise ValueError('too many config fields')
+            role, script_ok, user_ok = _classify_model_field(
+                cls, group, group_cls, name, field, private_groups)
+            if project_script and script_ok:
+                projections['script'].setdefault(group, set()).add(name)
+                _add_projection_aliases(projections['script'], field)
+            if project_user and user_ok:
+                projections['user'].setdefault(group, set()).add(name)
+                _add_projection_aliases(projections['user'], field)
+            if role == 'result':
+                wire, nullable = _wire_kind(field.annotation)
+                try:
+                    from app.execution_session.projection import _round_trips
+                    round_trip = _round_trips(field.annotation, field.metadata)
+                except Exception:
+                    round_trip = True
+                if round_trip:
+                    group_write[name] = {'wire': wire, 'nullable': bool(nullable)}
+            if project_script and role != 'host':
+                lowered = name.lower()
+                path_kind = _path_policy_kind(field)
+                if path_kind is not None:
+                    if lowered == 'rootpath':
+                        root_candidates.append((0, group, name))
+                    elif lowered == 'path' and group.lower() == 'info':
+                        root_candidates.append((1, group, name))
+                    elif lowered.endswith('path') and group.lower() in ('info', 'script'):
+                        root_candidates.append((2, group, name))
+                    elif lowered.endswith('path'):
+                        root_candidates.append((3, group, name))
+                if lowered in ('useadmin', 'runasadmin', 'run_as_admin'):
+                    pair = {'group': group, 'field': name}
+                    if pair not in elevation_fields:
+                        elevation_fields.append(pair)
+            if project_user and role != 'host':
+                lowered = name.lower()
+                if lowered in ('id', 'user_id', 'uid', 'account_id', 'accountid'):
+                    pair = {'group': group, 'field': name}
+                    if pair not in identity_fields:
+                        identity_fields.insert(0, pair)
+                elif lowered == 'name' and len(identity_fields) < 12:
+                    pair = {'group': group, 'field': name}
+                    if pair not in identity_fields:
+                        identity_fields.append(pair)
+        if group_write:
+            writeback[group] = group_write
+    root = None
+    if root_candidates:
+        root_candidates.sort()
+        _, group, field = root_candidates[0]
+        root = {'group': group, 'field': field}
+    return {        'projection': {key: {group: sorted(fields) for group, fields in value.items()}
+                       for key, value in projections.items()},
+        'writeback': writeback,
+        'root': root,
+        'elevation': elevation_fields[:16],
+        'identity': identity_fields[:16],
+    }
+
+
+def _build_plugin_schema(plugin_cls, request, module, plugin_hash):
+    decl = getattr(plugin_cls, 'decl', None)
+    if decl is None:
+        raise ValueError('plugin declaration missing')
+    script_type = getattr(plugin_cls, 'script_type_key', '')
+    if not isinstance(script_type, str) or not script_type or len(script_type) > 80:
+        raise ValueError('plugin script type missing')
+    script_info = _describe_entry(decl.script_type, True, False)
+    user_info = _describe_entry(decl.user_type, False, True)
+    plan_info = None
+    if getattr(decl, 'plan_type', None) is not None:
+        plan_info = _describe_entry(decl.plan_type, False, False)
+    schema = {
+        'version': _SCHEMA_VERSION,
+        'module': module,
+        'script_type': script_type,
+        'plugin_hash': plugin_hash if isinstance(plugin_hash, str) else '',
+        'capabilities': {
+            'used_slots': getattr(decl, 'execution_session_used_slots', None) is not None,
+        },
+        'script_root': script_info['root'],
+        'elevation_fields': script_info['elevation'],
+        'identity_fields': user_info['identity'],
+        'projection': {
+            'script': script_info['projection']['script'],
+            'user': user_info['projection']['user'],
+            'plan': (plan_info or {}).get('projection', {}).get('script', {}),
+        },
+        'writeback': {
+            'script': script_info['writeback'],
+            'user': user_info['writeback'],
+        },
+    }
+    if len(json.dumps(schema, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 3 * 1024 * 1024:
+        raise ValueError('plugin schema too large')
+    return schema
+
+
+def _project_section(value, projection):
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for group, content in value.items():
+        allowed = projection.get(group)
+        if allowed is None:
+            continue
+        if isinstance(content, dict):
+            result[group] = {name: item for name, item in content.items() if name in allowed}
+        else:
+            result[group] = content
+    return result
+
+
+def _apply_script_constraints(config, schema, root):
+    if not isinstance(config, dict):
+        return {}
+    result = json.loads(json.dumps(config))
+    root_info = schema.get('script_root')
+    if isinstance(root, str) and root.strip() and isinstance(root_info, dict):
+        group_name = root_info.get('group')
+        field_name = root_info.get('field')
+        if isinstance(group_name, str) and isinstance(field_name, str) and \
+                _SCHEMA_NAME.fullmatch(group_name) and _SCHEMA_NAME.fullmatch(field_name):
+            group = result.get(group_name)
+            if not isinstance(group, dict):
+                group = {}
+            group[field_name] = root.strip()
+            result[group_name] = group
+    for item in schema.get('elevation_fields') or ():
+        if not isinstance(item, dict):
+            continue
+        group_name, field_name = item.get('group'), item.get('field')
+        if isinstance(group_name, str) and isinstance(field_name, str) and \
+                _SCHEMA_NAME.fullmatch(group_name) and _SCHEMA_NAME.fullmatch(field_name):
+            group = result.get(group_name)
+            if not isinstance(group, dict):
+                group = {}
+            group[field_name] = False
+            result[group_name] = group
+    return result
+
+
+async def _validate_execution_session(decl, config, request):
+    from app.execution_session import ExecutionSessionSpec
+    from app.execution_session.errors import SessionUnsupported
+    from app.models.task import TaskMode
+    from app.plugin.base.script import ExecutionSessionCheckContext
+    tree = request.get('tree') if isinstance(request, dict) else None
+    info = tree.get('info') if isinstance(tree, dict) else None
+    raw = info.get('execution_session') if isinstance(info, dict) else None
+    if not isinstance(raw, dict):
+        raw = {'kind': 'main'}
+    try:
+        spec = ExecutionSessionSpec.model_validate(raw)
+    except Exception as error:
+        raise SessionUnsupported('执行会话目标无效') from error
+    if spec.kind == 'main':
+        return spec
+    check = getattr(decl, 'execution_session_check', None)
+    if check is None or TaskMode.AUTO_PROXY not in getattr(decl, 'supported_modes', ()):
+        raise SessionUnsupported('当前配置不支持目标执行会话（unsupported_config）')
+    result = check(config, ExecutionSessionCheckContext(session=spec))
+    if callable(result):
+        result = await asyncio.to_thread(result)
+    if result is not None:
+        raise SessionUnsupported('当前配置不支持目标执行会话（unsupported_config）')
+    return spec
+
+
+def _install_host_hooks(plugin_cls, decl, request):
+    import dataclasses
+    try:
+        original_expander = decl.expander_class
+        prepare = getattr(decl, 'execution_session_prepare', None)
+
+        def expander_factory(script, config, *, device=None):
+            expander = original_expander(script, config, device=device)
+            original_main = expander.main_task
+            prepared = False
+
+            async def checked_main():
+                nonlocal prepared
+                spec = await _validate_execution_session(decl, config, request)
+                if spec.kind != 'main' and not prepared and callable(prepare):
+                    prepared = True
+                    await prepare(script, config)
+                await original_main()
+
+            expander.main_task = checked_main
+            return expander
+
+        plugin_cls.decl = dataclasses.replace(decl, expander_class=expander_factory)
+    except Exception as error:
+        raise RuntimeError('MAS 执行会话检查接入失败') from error
+    try:
+        from app.execution_session import rpc_bridge
+        accounts = getattr(rpc_bridge, 'Accounts', None)
+        if accounts is not None and not getattr(accounts.used_slots, '_yomori_patched', False):
+            async def used_slots(self, users):
+                from app.execution_session.errors import SessionUnavailable, SessionUnsupported
+                selected = frozenset(str(uid) for uid in users)
+                mounted = {str(entry.uid) for entry in getattr(self, '_mounted_users', {}).values()
+                           if entry is not None}
+                if not selected or not selected.issubset(mounted):
+                    raise SessionUnavailable('共享槽查询超出账号租约')
+                callback = getattr(decl, 'execution_session_used_slots', None)
+                if not callable(callback):
+                    raise SessionUnsupported('专项未声明共享槽查询')
+                script_entry = getattr(self, 'script_entry', None)
+                if script_entry is None:
+                    raise SessionUnavailable('共享槽查询缺少脚本配置')
+                return set(callback(script_entry, selected))
+            used_slots._yomori_patched = True
+            accounts.used_slots = used_slots
+    except Exception:
+        pass
+
+
+def _full_runtime_snapshot(entry):
+    """Build the complete model view so default result fields remain writable.
+
+    Yomori stores only the user's edited subset in the task profile; the plugin model
+    fills the rest with its own defaults. Upstream RuntimeChanges expects the full
+    projection that the main process used to send, so reconstruct it in the Worker.
+    """
+    from app.models.config import ScriptEntry, UserEntry
+    if isinstance(entry, UserEntry):
+        from app.config.task_projection import _export_task_input
+        return _export_task_input(entry)
+    if isinstance(entry, ScriptEntry):
+        from app.execution_session.remote_runner import project_worker_script
+        return project_worker_script(entry)
+    return None
+
+
 async def run(wire, work, options=None, log=None):
     from app.execution_session.protocol import VERSION, encode, receive
+    from app.execution_session import worker_entry as _worker_entry
     from app.execution_session.worker_entry import serve, Bridge
     options = options or {}
     channel = Channel(wire, work)
@@ -237,12 +740,57 @@ async def run(wire, work, options=None, log=None):
         raise ValueError('missing run request')
     if log is not None:
         log.add_secrets_from(request)
+    request_digest = request.get('plugin_hash')
     module, plugin = _verify_component(request, options)
     request['module'] = module
     request['import_roots'] = [str(plugin), *sys.path]
     request['paths'] = dict(source_root=str(HOME), work_path=str(work), data_path=str(work / 'data'), cwd=str(work))
     (work / 'data').mkdir(exist_ok=True)
-    await serve(request, Bridge(channel, channel))
+    original_import = getattr(_worker_entry, '_import_plugin_class', None)
+    schema_emitted = False
+    changes_module = None
+    original_runtime_paths = None
+    try:
+        from app.execution_session import changes as _changes
+        original_runtime_paths = _changes.runtime_paths
+
+        def complete_runtime_paths(entry, payload):
+            try:
+                full = _full_runtime_snapshot(entry)
+                if isinstance(full, dict):
+                    payload = full
+            except Exception:
+                pass
+            return original_runtime_paths(entry, payload)
+
+        _changes.runtime_paths = complete_runtime_paths
+        changes_module = _changes
+    except Exception:
+        changes_module = None
+        original_runtime_paths = None
+    if callable(original_import):
+        def import_with_host_schema(spec):
+            nonlocal schema_emitted
+            plugin_cls = original_import(spec)
+            if not schema_emitted and isinstance(spec, str) and spec == module:
+                schema_emitted = True
+                decl = getattr(plugin_cls, 'decl', None)
+                schema = _build_plugin_schema(plugin_cls, request, module, request_digest)
+                request['config'] = _apply_script_constraints(
+                    _project_section(request.get('config'), schema['projection']['script']),
+                    schema, request.get('yomori_script_root'))
+                if decl is not None:
+                    _install_host_hooks(plugin_cls, decl, request)
+                channel.write(encode({'type': 'host_schema', 'version': _SCHEMA_VERSION, 'schema': schema}))
+            return plugin_cls
+        _worker_entry._import_plugin_class = import_with_host_schema
+    try:
+        await serve(request, Bridge(channel, channel))
+    finally:
+        if callable(original_import):
+            _worker_entry._import_plugin_class = original_import
+        if changes_module is not None and original_runtime_paths is not None:
+            changes_module.runtime_paths = original_runtime_paths
     return channel.result
 
 
