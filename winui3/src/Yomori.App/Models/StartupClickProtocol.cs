@@ -16,6 +16,7 @@ public sealed class StartupClickRequest
     [DataMember(Name = "cancelPath", Order = 6)] public string CancelPath { get; set; } = string.Empty;
     [DataMember(Name = "attemptPath", Order = 7)] public string AttemptPath { get; set; } = string.Empty;
     [DataMember(Name = "target", Order = 8, EmitDefaultValue = false)] public StartupClickTargetData? Target { get; set; }
+    [DataMember(Name = "excludePid", Order = 9, EmitDefaultValue = false)] public int ExcludePid { get; set; }
 }
 
 [DataContract]
@@ -35,6 +36,9 @@ public sealed class StartupClickTargetData
     [DataMember(Name = "clientWidth", Order = 11)] public int ClientWidth { get; set; }
     [DataMember(Name = "clientHeight", Order = 12)] public int ClientHeight { get; set; }
     [DataMember(Name = "dpi", Order = 13)] public uint Dpi { get; set; }
+    [DataMember(Name = "windowKeywords", Order = 14, EmitDefaultValue = false)] public string? WindowKeywords { get; set; }
+    [DataMember(Name = "buttonFrameworkId", Order = 15, EmitDefaultValue = false)] public string? ButtonFrameworkId { get; set; }
+    [DataMember(Name = "matchExecutableName", Order = 16, EmitDefaultValue = false)] public bool MatchExecutableName { get; set; }
 }
 
 [DataContract]
@@ -65,4 +69,5 @@ public sealed class StartupClickResponse
     [DataMember(Name = "clientWidth", Order = 13)] public int ClientWidth { get; set; }
     [DataMember(Name = "clientHeight", Order = 14)] public int ClientHeight { get; set; }
     [DataMember(Name = "dpi", Order = 15)] public uint Dpi { get; set; }
+    [DataMember(Name = "buttonFrameworkId", Order = 16)] public string ButtonFrameworkId { get; set; } = string.Empty;
 }

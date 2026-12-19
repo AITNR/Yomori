@@ -191,7 +191,7 @@ try
     File.WriteAllText(keyPath, key);
     using var server = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
     server.Start();
-    using var legacy = await Connect();
+    using var legacy = await Connect(version: "3.2.11");
     var unsupportedStartupClick = new CommandFrame
     {
         Id = Guid.NewGuid().ToString("N")[..12],
@@ -202,7 +202,7 @@ try
         }],
     };
     Require(!server.SendCommand(unsupportedStartupClick, out var startupClickError) &&
-        startupClickError.Contains("3.2.11", StringComparison.Ordinal),
+        startupClickError.Contains("3.2.12", StringComparison.Ordinal),
         "An older Rust session must reject startup-click commands before dispatch");
     var absent = server.CaptureWindowAsync(processExe, deadline.Token);
     var capabilities = legacy.Expect("window_capabilities");
@@ -471,7 +471,7 @@ try
         !journal.Contains("private-confirmation-binding") && !journal.Contains("private-capture-source"), "Private window data reached the failure journal");
     Console.WriteLine("Window MCP session checks passed.");
 
-    async Task<FakeAgent> Connect(AgentSessionServer? target = null)
+    async Task<FakeAgent> Connect(AgentSessionServer? target = null, string version = "3.2.5")
     {
         var tcp = new TcpClient();
         try
@@ -479,7 +479,7 @@ try
             await tcp.ConnectAsync("127.0.0.1", (target ?? server).ListeningPort, deadline.Token);
             tcp.ReceiveTimeout = 5000;
             tcp.SendTimeout = 5000;
-            var fake = new FakeAgent(tcp, user, key);
+            var fake = new FakeAgent(tcp, user, key, version);
             // hello_ok is flushed before publication. The next ping confirms read-loop entry.
             fake.ConfirmReady();
             return fake;
@@ -595,7 +595,7 @@ sealed class FakeAgent : IDisposable
     private readonly AgentFrameReader _reader;
     private readonly AgentFrameWriter _writer;
 
-    public FakeAgent(TcpClient tcp, string user, string key)
+    public FakeAgent(TcpClient tcp, string user, string key, string version)
     {
         _tcp = tcp;
         var stream = tcp.GetStream();
@@ -604,7 +604,7 @@ sealed class FakeAgent : IDisposable
         var challenge = (ChallengeFrame)_reader.ReadFrame()!;
         var nonce = new byte[16];
         _writer.Write(new AuthFrame { Mac = Convert.ToBase64String(AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce)), AgentNonce = Convert.ToBase64String(nonce) });
-        _writer.Write(new HelloFrame { AgentVersion = "3.2.5", Impl = "rust", User = user, SessionId = 73 });
+        _writer.Write(new HelloFrame { AgentVersion = version, Impl = "rust", User = user, SessionId = 73 });
         if (_reader.ReadFrame() is not HelloOkFrame) throw new InvalidOperationException("Mock agent denied");
     }
 

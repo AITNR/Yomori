@@ -89,7 +89,7 @@ static void TestStartupClickConfigAndProtocol()
     legacy.Sanitize(1);
     var settings = legacy.StartupClick ?? throw new InvalidOperationException("legacy setting was not migrated");
     Equal(true, settings.Enabled, "legacy enable flag migrates");
-    Equal("Game", settings.WindowTitle, "legacy window title migrates");
+    Equal("Game", settings.WindowKeywords, "legacy window title migrates");
     Equal("C:\\games\\launcher.exe", settings.WindowProcessPath, "legacy process path migrates");
     Equal("开始", settings.ButtonName, "legacy button name migrates");
     Equal("start", settings.ButtonAutomationId, "legacy automation id migrates");
@@ -108,7 +108,22 @@ static void TestStartupClickConfigAndProtocol()
     reloaded.Sanitize(1);
     Equal(stable, JsonSerializer.Serialize(reloaded), "sanitize is idempotent after migration");
 
-    var target = StartupClickProtocolMapper.FromSettings(reloaded.StartupClick!);
+    var titleOnly = JsonSerializer.Deserialize<StartupClickSettings>(
+        """{"enabled":true,"window_title":"MaaEnd v2.36.0-beta.5 (build #328) | 2026-12-19 14:50","button_name":"开始"}""")!;
+    titleOnly.Sanitize();
+    Equal("MaaEnd", titleOnly.WindowKeywords, "legacy full title becomes stable keywords");
+    Assert(titleOnly.IsComplete, "migration preserves the enabled, valid selector");
+    Assert(!JsonSerializer.Serialize(titleOnly).Contains("window_title", StringComparison.Ordinal), "legacy title is omitted from saved JSON");
+    Equal("M9A Windows 11", StartupClickWindowTitle.Normalize("M9A Windows 11 - v1.2.3+qa.42"), "product digits survive normalization");
+    Equal(true, StartupClickWindowTitle.Matches("欢迎 - MaaEnd v3.0.0", titleOnly.WindowKeywords), "version-independent keyword matching");
+    Equal(false, StartupClickWindowTitle.Matches("其他软件 v3.0.0", titleOnly.WindowKeywords), "unrelated window is rejected");
+    Equal(false, StartupClickWindowTitle.Matches("MaaEnd", ""), "empty keywords cannot match any window");
+    var explicitKeywords = JsonSerializer.Deserialize<StartupClickSettings>(
+        """{"window_keywords":"新窗口","window_title":"旧窗口"}""")!;
+    Equal("新窗口", explicitKeywords.WindowKeywords, "new keywords take precedence");
+
+    reloaded.StartupClick!.ButtonFrameworkId = "WPF";
+    var target = StartupClickProtocolMapper.FromSettings(reloaded.StartupClick);
     var request = new StartupClickRequest { Id = "0123456789abcdef0123456789abcdef", Action = "execute", Target = target };
     using var requestStream = new MemoryStream();
     new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(StartupClickRequest))
@@ -120,13 +135,15 @@ static void TestStartupClickConfigAndProtocol()
     var decodedRequest = (StartupClickRequest)new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(StartupClickRequest))
         .ReadObject(requestStream)!;
     Equal("开始", decodedRequest.Target!.ButtonName, "wire target name round trips");
+    Equal("Game", decodedRequest.Target.WindowKeywords, "wire window keywords round trip");
+    Equal("WPF", decodedRequest.Target.ButtonFrameworkId, "wire framework id round trips");
     Equal("start", decodedRequest.Target.ButtonPath[1].AutomationId, "wire target path round trips");
 
     var reply = new StartupClickResponse
     {
         Id = request.Id,
         Code = "button",
-        WindowTitle = target.WindowTitle,
+        WindowTitle = target.WindowKeywords!,
         WindowProcessPath = target.WindowProcessPath,
         WindowClass = target.WindowClass,
         ButtonName = target.ButtonName,
@@ -136,7 +153,7 @@ static void TestStartupClickConfigAndProtocol()
         ButtonPath = target.ButtonPath,
     };
     var mapped = StartupClickProtocolMapper.ToSettings(reply);
-    Equal("Game", mapped.WindowTitle, "helper reply maps window identity");
+    Equal("Game", mapped.WindowKeywords, "helper reply maps window identity");
     Equal("start", mapped.ButtonPath[1].AutomationId, "helper reply maps full button path");
 }
 

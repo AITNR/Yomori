@@ -9,13 +9,15 @@ namespace Yomori.Models;
 public sealed class StartupClickSettings : ObservableObject
 {
     private bool _enabled;
-    private string _windowTitle = string.Empty;
+    private string? _windowKeywords;
+    private string? _legacyWindowTitle;
     private string _buttonName = string.Empty;
     private string _windowProcessPath = string.Empty;
     private string _windowClass = string.Empty;
     private string _buttonAutomationId = string.Empty;
     private string _buttonControlType = string.Empty;
     private string _buttonClass = string.Empty;
+    private string _buttonFrameworkId = string.Empty;
     private List<StartupClickPathPart> _buttonPath = new();
     private double? _locationX;
     private double? _locationY;
@@ -26,8 +28,16 @@ public sealed class StartupClickSettings : ObservableObject
     [JsonPropertyName("enabled")]
     public bool Enabled { get => _enabled; set => SetProperty(ref _enabled, value); }
 
+    [JsonPropertyName("window_keywords")]
+    public string WindowKeywords
+    {
+        get => _windowKeywords ?? StartupClickWindowTitle.Normalize(_legacyWindowTitle);
+        set => SetProperty(ref _windowKeywords, value ?? string.Empty);
+    }
+
     [JsonPropertyName("window_title")]
-    public string WindowTitle { get => _windowTitle; set => SetProperty(ref _windowTitle, value ?? string.Empty); }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyWindowTitle { get => null; set => _legacyWindowTitle = value; }
 
     [JsonPropertyName("button_name")]
     public string ButtonName { get => _buttonName; set => SetProperty(ref _buttonName, value ?? string.Empty); }
@@ -51,6 +61,10 @@ public sealed class StartupClickSettings : ObservableObject
     [JsonPropertyName("button_class")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public string ButtonClass { get => _buttonClass; set => SetProperty(ref _buttonClass, value ?? string.Empty); }
+
+    [JsonPropertyName("button_framework_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string ButtonFrameworkId { get => _buttonFrameworkId; set => SetProperty(ref _buttonFrameworkId, value ?? string.Empty); }
 
     [JsonPropertyName("button_path")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -82,19 +96,20 @@ public sealed class StartupClickSettings : ObservableObject
         && ClientWidth > 0 && ClientHeight > 0;
 
     [JsonIgnore]
-    public bool IsComplete => !string.IsNullOrWhiteSpace(WindowTitle)
+    public bool IsComplete => StartupClickWindowTitle.Normalize(WindowKeywords).Length > 0
         && (!string.IsNullOrWhiteSpace(ButtonName) || HasLocation);
 
     public StartupClickSettings Clone() => new()
     {
         Enabled = Enabled,
-        WindowTitle = WindowTitle,
+        WindowKeywords = WindowKeywords,
         ButtonName = ButtonName,
         WindowProcessPath = WindowProcessPath,
         WindowClass = WindowClass,
         ButtonAutomationId = ButtonAutomationId,
         ButtonControlType = ButtonControlType,
         ButtonClass = ButtonClass,
+        ButtonFrameworkId = ButtonFrameworkId,
         ButtonPath = ButtonPath?.Select(part => part?.Clone() ?? new StartupClickPathPart()).ToList() ?? new(),
         LocationX = LocationX,
         LocationY = LocationY,
@@ -105,13 +120,15 @@ public sealed class StartupClickSettings : ObservableObject
 
     internal void Sanitize()
     {
-        WindowTitle = (WindowTitle ?? string.Empty).Trim();
+        WindowKeywords = StartupClickWindowTitle.Normalize(WindowKeywords);
+        _legacyWindowTitle = null;
         ButtonName = (ButtonName ?? string.Empty).Trim();
         WindowProcessPath = (WindowProcessPath ?? string.Empty).Trim();
         WindowClass = (WindowClass ?? string.Empty).Trim();
         ButtonAutomationId = (ButtonAutomationId ?? string.Empty).Trim();
         ButtonControlType = (ButtonControlType ?? string.Empty).Trim();
-        ButtonClass = (ButtonClass ?? string.Empty).Trim();
+        ButtonClass = ButtonClass.Trim();
+        ButtonFrameworkId = ButtonFrameworkId.Trim();
         ButtonPath ??= new();
         for (var i = ButtonPath.Count - 1; i >= 0; i--)
         {
@@ -132,6 +149,7 @@ public sealed class StartupClickSettings : ObservableObject
             ButtonAutomationId = string.Empty;
             ButtonControlType = string.Empty;
             ButtonClass = string.Empty;
+            ButtonFrameworkId = string.Empty;
         }
     }
 
@@ -146,6 +164,7 @@ public sealed class StartupClickSettings : ObservableObject
         ButtonAutomationId = string.Empty;
         ButtonControlType = string.Empty;
         ButtonClass = string.Empty;
+        ButtonFrameworkId = string.Empty;
         ButtonPath = new();
         LocationX = null;
         LocationY = null;

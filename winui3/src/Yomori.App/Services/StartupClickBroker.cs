@@ -38,6 +38,7 @@ internal static class StartupClickBroker
         CancellationToken cancellation) => CallHelperAsync(new StartupClickRequest
         {
             Action = action,
+            ExcludePid = Environment.ProcessId,
             X = x,
             Y = y,
         }, TimeSpan.FromSeconds(8), cancellation);
@@ -53,7 +54,8 @@ internal static class StartupClickBroker
 
     internal static string Explain(string code) => code switch
     {
-        "invalid-config" => "启动后点击配置不完整，请填写窗口名称和按钮名称，或标注落点。",
+        "invalid-config" => "启动后点击配置不完整，请填写窗口关键词和按钮名称，或重新标注。",
+        "pick-timeout" => "读取标注目标超时，请在主控桌面重新标注。",
         "timeout" => "启动后未能在 25 秒内找到唯一目标窗口和按钮，请检查名称或重新标注。",
         "ambiguous-window" => "发现多个符合条件的窗口，请标注窗口或补充窗口身份。",
         "ambiguous-button" => "发现多个相同按钮，请重新标注具体控件。",
@@ -128,8 +130,8 @@ internal static class StartupClickBroker
                         if (cancellation.IsCancellationRequested && !attempted) throw;
                         return new StartupClickResponse
                         {
-                            Code = attempted ? "sent-unconfirmed" : "timeout",
-                            Message = Explain(attempted ? "sent-unconfirmed" : "timeout"),
+                            Code = attempted ? "sent-unconfirmed" : TimeoutCode(request),
+                            Message = Explain(attempted ? "sent-unconfirmed" : TimeoutCode(request)),
                         };
                     }
                 }
@@ -138,8 +140,8 @@ internal static class StartupClickBroker
                 if (cancellation.IsCancellationRequested) throw;
                 return new StartupClickResponse
                 {
-                    Code = "timeout",
-                    Message = Explain("timeout"),
+                    Code = TimeoutCode(request),
+                    Message = Explain(TimeoutCode(request)),
                 };
             }
 
@@ -180,6 +182,9 @@ internal static class StartupClickBroker
             }
         }
     }
+
+    private static string TimeoutCode(StartupClickRequest request) =>
+        request.Action == "execute" ? "timeout" : "pick-timeout";
 
     private static async Task<bool> WaitForExitBrieflyAsync(Process child)
     {

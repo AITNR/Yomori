@@ -46,6 +46,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\StartupClickSettings.cs" Link="Production\Models\StartupClickSettings.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\StartupClickWindowTitle.cs" Link="Production\Models\StartupClickWindowTitle.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\KeywordFallbackRule.cs" Link="Production\Models\KeywordFallbackRule.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\MonitorSpec.cs" Link="Production\Models\MonitorSpec.cs" />
