@@ -262,7 +262,7 @@ public sealed partial class YomoriMcpServer
                     {
                         lease.Dispose(); // installation and verification complete; settings writes recheck busy state
                         if (replacement == null || !Current() || !RefreshManagedBindings(replacement))
-                            job.Next = "脚本已更新，请在设置 → 开发者 → 管理脚本授权中核对入口。";
+                            job.Next = "脚本已更新，请在「设置 → 开发者 → 脚本授权」点击「管理」核对入口。";
                     }
                     if (job.EntryIds.Length == 0)
                         FailureLog.Write("mcp-script.no-entry-after-install", correlation: job.DiagnosticId, level: FailureLog.Level.Warning);

@@ -793,7 +793,10 @@
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="网络代理" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="网络代理" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="网络代理" Body="程序更新优先使用 Mirror 酱，脚本下载可在任务页单独选择。这里的代理只影响 Yomori 访问上游，不改变浏览器或其他程序的网络设置。" />
+                                </StackPanel>
                                 <ComboBox x:Name="UpdateProxyModeBox" Grid.Column="1" Width="190"
                                           ItemsSource="{x:Bind VM.UpdateProxyModeItems, Mode=OneWay}"
                                           DisplayMemberPath="Value" SelectedValuePath="Key"
@@ -802,11 +805,13 @@
                         </StackPanel>
                     </Border>
 
-                    <StackPanel Spacing="4">
-                        <TextBlock Text="程序更新优先使用 Mirror 酱；脚本可在任务页选择。程序内访问上游时使用此代理设置，浏览器和外部程序使用各自的网络设置。"
-                                   TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                        <TextBox x:Name="UpdateProxyUrlBox" Header="自定义代理地址" PlaceholderText="http://127.0.0.1:7890"
-                                 Visibility="Collapsed" LostFocus="OnUpdateProxyUrlLostFocus" />
+                    <StackPanel x:Name="CustomProxyPanel" Spacing="4" Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <TextBlock Text="自定义代理地址" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                            <yc:HelpTip Title="自定义代理地址" Body="留空表示直连。需要认证时可填写 http://user:pass@127.0.0.1:7890。密码保存在 Windows 凭据管理器中，不写入配置文件。下次查看时只显示用户名。" />
+                        </StackPanel>
+                        <TextBox x:Name="UpdateProxyUrlBox" AutomationProperties.Name="自定义代理地址" PlaceholderText="http://127.0.0.1:7890"
+                                 LostFocus="OnUpdateProxyUrlLostFocus" />
                         <TextBlock x:Name="UpdateProxyUrlHint" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                     </StackPanel>
@@ -873,10 +878,9 @@
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="整理任务面板和历史异常日志。需要支持 Vulkan 的显卡。导入另一个模型会替换当前模型；预览模型可能漏报或误报。"
-                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip Title="GPU 日志模型" Body="用显卡整理任务面板和历史异常日志，需要支持 Vulkan 的显卡。导入新模型会替换当前模型。预览模型可能漏报或误报。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelToggle" Grid.Column="1" AutomationProperties.Name="GPU 日志模型"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
@@ -885,10 +889,9 @@
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                    <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="在耗时统计中标出模型确认的任务异常。若同时开启「日志报错时截图」，从下一轮任务起由模型确认实时异常后触发。"
-                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip Title="模型辅助识别异常" Body="在耗时统计中标出模型确认的异常。同时开启「日志报错时截图」后，从下一轮任务起，模型确认异常后才会截图。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
@@ -899,15 +902,13 @@
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
-                                        <TextBlock Text="开启后将会上报使用统计和脚本原始日志，这将会帮助我们更好的改进软件"
-                                                   FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
+                                        <TextBlock Text="上报使用统计和原始脚本日志" Style="{StaticResource YomoriBodyStyle}" />
+                                    <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <ContentControl Template="{StaticResource YomoriTelemetryDetailsTemplate}" IsTabStop="False" VerticalAlignment="Center" />
-                                        <ToggleSwitch AutomationProperties.Name="使用数据统计与脚本日志上报"
+                                        <ToggleSwitch AutomationProperties.Name="上报使用统计和原始脚本日志"
                                                       OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                       IsOn="{x:Bind VM.Config.TelemetryUploadEnabled, Mode=OneWay}"
                                                       Toggled="OnTelemetryUploadToggled" />
@@ -977,10 +978,9 @@
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <StackPanel Spacing="4" VerticalAlignment="Center">
-                                    <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" />
-                                    <TextBlock Text="在 FreeRDP、显存直传和 mstscax 纹理画面的左上角显示每秒呈现的新帧数。"
-                                               FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="显示内嵌 RDP 帧率" Body="在内嵌画面左上角显示每秒呈现的新帧数。支持 FreeRDP、显存直传和 mstscax 纹理画面。" />
                                 </StackPanel>
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                               AutomationProperties.Name="显示内嵌 RDP 帧率"
@@ -992,27 +992,50 @@
                             <Grid x:Name="McpSettingRow" Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                    <TextBlock Text="本机 MCP 控制服务" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="通用 AI 客户端接入（127.0.0.1）" Body="默认关闭。开启后本机免密监听 http://127.0.0.1:&lt;端口&gt;/mcp/，支持截图、键鼠/文本输入、通道连接与任务队列控制；取消勾选「允许控制」可切为纯只读观察模式。" />
+                                    <TextBlock Text="本机 AI 接入（MCP）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="本机 AI 接入（MCP）" Body="开启后，本机 AI 客户端可以查看画面。勾选「允许控制」后还可发送键鼠输入、连接通道和管理任务。默认不需要令牌，同机其他会话也可能访问。需要验证时，请设置 YOMORI_MCP_TOKEN 并重启 Yomori。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <Button x:Name="McpCopyEndpointButton" Content="复制地址" Click="OnCopyMcpEndpoint" />
                                     <CheckBox x:Name="McpAllowControlBox" Content="允许控制" MinWidth="0"
                                               Checked="OnMcpAllowControlChanged" Unchecked="OnMcpAllowControlChanged" />
-                                    <NumberBox x:Name="McpPortBox" Minimum="1024" Maximum="65535" Width="112"
+                                    <NumberBox x:Name="McpPortBox" AutomationProperties.Name="MCP 端口" Minimum="1024" Maximum="65535" Width="112"
                                                SpinButtonPlacementMode="Compact" ValueChanged="OnMcpPortChanged" />
-                                    <ToggleSwitch x:Name="McpEnabledSwitch" OnContent="" OffContent="" MinWidth="0"
+                                    <ToggleSwitch x:Name="McpEnabledSwitch" AutomationProperties.Name="本机 AI 接入（MCP）" OnContent="" OffContent="" MinWidth="0"
                                                   Toggled="OnMcpEnabledToggled" />
                                 </StackPanel>
                             </Grid>
-                            <StackPanel Margin="16,0,16,12" Spacing="6">
-                                <TextBlock Text="默认本机免令牌，同机其他会话也可能访问。设置 YOMORI_MCP_TOKEN 并重启后，控制请求须携带令牌。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-                                <ToggleSwitch x:Name="McpQueueSwitch" Header="MCP 条件队列" Toggled="OnMcpPolicyToggled" />
-                                <TextBlock x:Name="McpQueueHint" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-                                <ToggleSwitch x:Name="McpConfirmSwitch" Header="普通脚本设置逐次确认" Toggled="OnMcpPolicyToggled" />
-                                <TextBlock Text="关闭后，允许控制的客户端可直接修改已授权任务的普通选项。保存不会启动脚本。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-                                <Button Content="管理脚本授权" Click="OnManageScriptAccess" />
-                            </StackPanel>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="允许 AI 按通道启动任务" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip x:Name="McpQueueHelp" Title="允许 AI 按通道启动任务" />
+                                    <TextBlock x:Name="McpQueueOverride" Text="由环境变量开启" Visibility="Collapsed"
+                                               Style="{StaticResource YomoriCaptionStyle}" VerticalAlignment="Center" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="McpQueueSwitch" Grid.Column="1" AutomationProperties.Name="允许 AI 按通道启动任务"
+                                              OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" Toggled="OnMcpPolicyToggled" />
+                            </Grid>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="AI 修改脚本设置时二次确认" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="谁来确认修改？" Body="开启后，AI 客户端先获取改动内容，再次提交确认后才会保存。Yomori 不会弹窗让你确认。关闭后，AI 可直接修改已授权的选项。保存不会启动脚本。" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="McpConfirmSwitch" Grid.Column="1" AutomationProperties.Name="AI 修改脚本设置时二次确认"
+                                              OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" Toggled="OnMcpPolicyToggled" />
+                            </Grid>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="脚本授权" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip Title="脚本授权" Body="选择允许 AI 修改设置的任务。目前仅支持 OKWW-DualPC 专用启动程序，不支持普通 OKWW 启动器。设置只在 AI 按通道启动任务时生效。" />
+                                </StackPanel>
+                                <Button Grid.Column="1" Content="管理" AutomationProperties.Name="管理脚本授权" Click="OnManageScriptAccess" />
+                            </Grid>
                             <Border x:Name="McpSettingDivider" Style="{StaticResource YomoriRowDividerStyle}" />
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">

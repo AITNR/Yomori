@@ -36,16 +36,30 @@ public sealed partial class SettingsPage
         async Task Notice(string message) => await DialogHelper.ShowAsync(new ContentDialog
             { Title = "脚本授权", Content = message, CloseButtonText = "知道了" });
         if (!Current()) { await Notice("请等待任务、下载或配置编辑结束后重试。"); return; }
-        if (tasks.Length == 0) { await Notice("没有可授权的本机通道任务。请添加支持受管参数的包装程序，普通 OKWW 启动器不支持此协议。"); return; }
+        if (tasks.Length == 0) { await Notice("没有可授权的本机通道任务。请添加 OKWW-DualPC 专用启动程序，普通 OKWW 启动器不支持这项功能。"); return; }
         var choices = ManagedScriptSettings.Adapters.SelectMany(a => a.Presets.Select(p => (Adapter: a, Preset: p))).ToArray();
         var picker = new ComboBox { Header = "通道 / 任务", HorizontalAlignment = HorizontalAlignment.Stretch,
             ItemsSource = tasks.Select(t => $"{t.ChannelId} / {t.DisplayName}" + (Existing(t) != null ? "（已授权）" : "")).ToArray() };
-        var contract = new ComboBox { Header = "包装程序协议 / 预设", HorizontalAlignment = HorizontalAlignment.Stretch,
+        var contract = new ComboBox { Header = "脚本版本和预设", HorizontalAlignment = HorizontalAlignment.Stretch,
             ItemsSource = choices.Select(c => $"{c.Adapter.Script} {c.Adapter.Version} / {c.Preset}").ToArray() };
-        var all = new ToggleSwitch { Header = "同时授权使用相同程序的全部兼容任务" };
+        var all = new ToggleSwitch { OnContent = "", OffContent = "", MinWidth = 0 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(all, "同时授权使用同一程序的兼容任务");
+        var scope = new Grid { ColumnSpacing = 8 };
+        scope.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        scope.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        scope.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var help = new Yomori.Views.Controls.HelpTip
+        {
+            Title = "批量授权范围",
+            Body = "仅授权本次核对通过、使用同一程序的任务，不包括以后新增的任务。请选择 OKWW-DualPC 专用启动程序，不要选择普通 OKWW 启动器。",
+        };
+        Grid.SetColumn(help, 1);
+        Grid.SetColumn(all, 2);
+        scope.Children.Add(new TextBlock { Text = "同时授权使用同一程序的兼容任务", TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
+        scope.Children.Add(help);
+        scope.Children.Add(all);
         var info = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-        var panel = new StackPanel { Spacing = 10, Children = { picker, info, contract, all,
-            new TextBlock { Text = "只选择已核对的包装程序，不要选择原版启动器。批量授权只包含本次匹配的任务，不含以后新增的任务。", TextWrapping = TextWrapping.Wrap } } };
+        var panel = new StackPanel { Spacing = 10, Children = { picker, info, contract, scope } };
         var dialog = new ContentDialog { Title = "管理脚本授权", Content = panel, PrimaryButtonText = "核对入口",
             SecondaryButtonText = "撤销选中任务", CloseButtonText = "取消" };
         picker.SelectionChanged += (_, _) =>
@@ -72,7 +86,7 @@ public sealed partial class SettingsPage
         }
         else
         {
-            if (contract.SelectedIndex < 0) { await Notice("请选择与包装程序一致的预设。"); return; }
+            if (contract.SelectedIndex < 0) { await Notice("请选择与启动程序匹配的脚本版本和预设。"); return; }
             var (adapter, preset) = choices[contract.SelectedIndex];
             var path = task.ScriptPath;
             var digest = await Task.Run(() => ManagedScriptSettings.EntryDigest(path));
@@ -109,7 +123,7 @@ public sealed partial class SettingsPage
             var changed = previous != null && previous != digest ? $"原摘要：{previous}\n入口已变化，请重新核对。\n" : "";
             var confirm = new ContentDialog { Title = $"确认授权 {selected.Count} 个任务？",
                 Content = new ScrollViewer { MaxHeight = 360, Content = new TextBlock { TextWrapping = TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true, Text = $"{adapter.Script} {adapter.Version} / {preset}\n{changed}SHA-256：{digest}\n{summary}\n设置仅在条件队列启动时传入。" } },
+                    IsTextSelectionEnabled = true, Text = $"{adapter.Script} {adapter.Version} / {preset}\n{changed}SHA-256：{digest}\n{summary}\n设置只在 AI 按通道启动任务时生效。" } },
                 PrimaryButtonText = "确认授权", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
             if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !Current()) return;
             if (!await Task.Run(() => selected.All(x => ManagedScriptSettings.CheckEntry(x.Profile, x.Path))) || !Current())
