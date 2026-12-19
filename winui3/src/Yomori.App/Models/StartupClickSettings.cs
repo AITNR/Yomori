@@ -124,7 +124,7 @@ public sealed class StartupClickSettings : ObservableObject
         _legacyWindowTitle = null;
         ButtonName = (ButtonName ?? string.Empty).Trim();
         WindowProcessPath = (WindowProcessPath ?? string.Empty).Trim();
-        WindowClass = (WindowClass ?? string.Empty).Trim();
+        WindowClass = StartupClickWindowTitle.ClassKey(WindowClass);
         ButtonAutomationId = (ButtonAutomationId ?? string.Empty).Trim();
         ButtonControlType = (ButtonControlType ?? string.Empty).Trim();
         ButtonClass = ButtonClass.Trim();

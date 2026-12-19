@@ -118,6 +118,9 @@ static void TestStartupClickConfigAndProtocol()
     Equal(true, StartupClickWindowTitle.Matches("欢迎 - MaaEnd v3.0.0", titleOnly.WindowKeywords), "version-independent keyword matching");
     Equal(false, StartupClickWindowTitle.Matches("其他软件 v3.0.0", titleOnly.WindowKeywords), "unrelated window is rejected");
     Equal(false, StartupClickWindowTitle.Matches("MaaEnd", ""), "empty keywords cannot match any window");
+    Equal("HwndWrapper[Fixture.exe;]", StartupClickWindowTitle.ClassKey("HwndWrapper[Fixture.exe;;d52034e0-68bc-4d4b-a735-46779e77ddb3]"),
+        "WPF window classes drop only the per-window GUID");
+    Equal("Qt5152QWindowIcon", StartupClickWindowTitle.ClassKey("Qt5152QWindowIcon"), "stable window classes remain intact");
     var explicitKeywords = JsonSerializer.Deserialize<StartupClickSettings>(
         """{"window_keywords":"新窗口","window_title":"旧窗口"}""")!;
     Equal("新窗口", explicitKeywords.WindowKeywords, "new keywords take precedence");

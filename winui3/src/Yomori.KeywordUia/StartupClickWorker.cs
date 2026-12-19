@@ -115,7 +115,7 @@ internal static class StartupClickWorker
             response.Message = "此窗口标题没有可用的关键词，请填写目标窗口关键词。";
             return false;
         }
-        response.WindowClass = WindowClass(hwnd);
+        response.WindowClass = StartupClickWindowTitle.ClassKey(WindowClass(hwnd));
         response.WindowProcessPath = ImageOf(pid);
         return true;
     }
@@ -335,8 +335,9 @@ internal static class StartupClickWorker
         var matches = new List<IntPtr>();
         var launchedMatches = new List<IntPtr>();
         var hasImage = !string.IsNullOrWhiteSpace(target.WindowProcessPath);
+        var expectedClass = StartupClickWindowTitle.ClassKey(target.WindowClass);
         // A controller and a channel can install the same script under different directories.
-        var matchExecutableName = target.MatchExecutableName && !string.IsNullOrWhiteSpace(target.WindowClass);
+        var matchExecutableName = target.MatchExecutableName && expectedClass.Length > 0;
         var expectedImage = matchExecutableName ? Path.GetFileName(target.WindowProcessPath) : target.WindowProcessPath;
         EnumWindows((hwnd, _) =>
         {
@@ -344,8 +345,8 @@ internal static class StartupClickWorker
             var pid = WindowPid(hwnd);
             if (pid <= 0 || (pid != targetPid && !hasImage)) return true;
             if (!StartupClickWindowTitle.Matches(WindowTitle(hwnd), keywords)) return true;
-            if (!string.IsNullOrWhiteSpace(target.WindowClass)
-                && !string.Equals(WindowClass(hwnd), target.WindowClass, StringComparison.Ordinal)) return true;
+            if (expectedClass.Length > 0
+                && !string.Equals(StartupClickWindowTitle.ClassKey(WindowClass(hwnd)), expectedClass, StringComparison.Ordinal)) return true;
             if (hasImage)
             {
                 var image = ImageOf(pid);

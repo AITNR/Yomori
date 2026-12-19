@@ -3515,7 +3515,7 @@ public sealed partial class TasksPage : Page
         if (!string.IsNullOrWhiteSpace(current.WindowProcessPath) && !string.IsNullOrWhiteSpace(marked.WindowProcessPath)
             && !string.Equals(current.WindowProcessPath, marked.WindowProcessPath, StringComparison.OrdinalIgnoreCase)) return false;
         if (!string.IsNullOrWhiteSpace(current.WindowClass) && !string.IsNullOrWhiteSpace(marked.WindowClass)
-            && !string.Equals(current.WindowClass, marked.WindowClass, StringComparison.Ordinal)) return false;
+            && !string.Equals(StartupClickWindowTitle.ClassKey(current.WindowClass), marked.WindowClass, StringComparison.Ordinal)) return false;
         return true;
     }
 

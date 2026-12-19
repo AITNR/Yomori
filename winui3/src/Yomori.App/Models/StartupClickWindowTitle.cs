@@ -24,6 +24,18 @@ internal static class StartupClickWindowTitle
         return Separators.Replace(stable, " ").Trim();
     }
 
+    internal static string ClassKey(string? windowClass)
+    {
+        var value = windowClass?.Trim() ?? string.Empty;
+        // WPF registers HwndWrapper[app;thread;guid] for each new window instance.
+        if (!value.StartsWith("HwndWrapper[", StringComparison.Ordinal) || !value.EndsWith("]", StringComparison.Ordinal))
+            return value;
+        var separator = value.LastIndexOf(';');
+        return value.IndexOf(';') < separator
+            && Guid.TryParseExact(value.Substring(separator + 1, value.Length - separator - 2), "D", out _)
+            ? value.Substring(0, separator) + "]" : value;
+    }
+
     internal static bool Matches(string? title, string keywords) => keywords.Length > 0
         && Normalize(title).IndexOf(keywords, StringComparison.OrdinalIgnoreCase) >= 0;
 }
