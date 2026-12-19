@@ -123,9 +123,10 @@ pub fn extract_zip(
     }
     let central_size = u32_at(&tail, eocd + 12)? as u64;
     let central_offset = u32_at(&tail, eocd + 16)? as u64;
+    let eocd_offset = length - tail_len as u64 + eocd as u64;
     if central_size == u64::from(u32::MAX) || central_offset == u64::from(u32::MAX)
         || central_size == 0 || central_size > MAX_CENTRAL_BYTES
-        || central_offset.saturating_add(central_size) > length - tail_len as u64
+        || central_offset.saturating_add(central_size) > eocd_offset
     {
         return Err(invalid("中央目录范围无效或不支持 Zip64"));
     }
