@@ -375,7 +375,7 @@ internal static class StartupClickWorker
                 if (info.ProcessId != pid || info.IsOffscreen || !info.IsEnabled) return;
                 var currentPath = new List<StartupClickPathPartData>(parentPath) { ToPathPart(info) };
                 if (element.TryGetCurrentPattern(InvokePattern.Pattern, out _))
-                    result.Add((element, currentPath[^1], currentPath));
+                    result.Add((element, currentPath[currentPath.Count - 1], currentPath));
                 for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
                     Visit(child, level + 1, currentPath);
             }
