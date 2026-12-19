@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "baas-tauri",
+  "dispatchModes": ["baas"],
   "name": "BAAS Tauri",
   "game": "蔚蓝档案",
   "entries": ["baas-tauri.exe"],

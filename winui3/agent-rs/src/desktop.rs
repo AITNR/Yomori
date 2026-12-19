@@ -133,6 +133,12 @@ pub struct CallParams {
 
 pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Frame {
     let op = call.op.trim().to_ascii_lowercase();
+    if op == "script_probe" {
+        return match crate::dispatch::invoke(&call.text, true, 15, "", || abort.load(Ordering::Relaxed)) {
+            Ok(value) => reply_data(call.id, value.to_string()),
+            Err(error) => fail_reply(&call.id, error),
+        };
+    }
     let diagnostics = DesktopCallLog { log, id: &call.id, started: Instant::now() };
     ensure_dpi_aware(&diagnostics);
     let desktop_reply = match op.as_str() {

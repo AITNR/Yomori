@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "StarRailAssistant",
+  "dispatchModes": ["sraCli", "sra"],
   "name": "SRA（StarRailAssistant）",
   "game": "崩坏：星穹铁道",
   "entries": [
@@ -7,7 +8,7 @@
   ],
   "source": "https://starrailassistant.top/",
   "checkedOn": "2026-10-28",
-  "manualHint": "先运行 SRA.exe 在界面里建好配置，再手写：-e run 配置名 + exit",
+  "manualHint": "在 SRA 中保存配置后，通过主动执行选择 SRA-cli.exe 或已启用的本机 MCP 服务。",
   "log": {
     "dirs": [
       "log"

@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "MAA_Punish",
+  "dispatchModes": ["mfw"],
   "name": "MAA_Punish",
   "game": "战双帕弥什",
   "entries": ["FOS.exe"],

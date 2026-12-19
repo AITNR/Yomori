@@ -205,7 +205,12 @@ def collect(rev, min_app_version):
         key = identifier(path.stem, item)
         require(key == path.stem and key not in projects, item, "项目文件名使用唯一的小写 ID")
         project = read(path)
-        fields(project, f"{COMMON} game frontend mirrorChyanRid download logRules", item)
+        fields(project, f"{COMMON} game frontend mirrorChyanRid download logRules dispatchModes", item)
+        if "dispatchModes" in project:
+            modes = array(project["dispatchModes"], f"{item}.dispatchModes")
+            supported = "mfaa mxu mfw bun oks baah man sraCli maaCli baas asu lalc nkasPy azurPy nikke maa sra zzz pilot".split()
+            require(0 < len(modes) <= 8 and all(mode in supported for mode in modes) and len(set(modes)) == len(modes),
+                    f"{item}.dispatchModes", "unknown or duplicate dispatch mode")
         common(project, item)
         text(project.get("game"), f"{item}.game", limit=120)
         require(bool(project.get("entries")), f"{item}.entries", "至少填写一个入口文件名")
@@ -289,6 +294,7 @@ def serialize(payload):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--legacy-v1", action="store_true", help="Omit dispatch metadata for strict older clients")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--icons-output", type=Path)
     parser.add_argument("--rev", type=int, default=3)
@@ -298,6 +304,9 @@ def main():
     require(0 < args.rev <= 2147483647, "rev", "超出版本号范围")
     require(re.fullmatch(r"\d+\.\d+\.\d+", args.min_app_version), "minAppVersion", "需要三段版本号")
     payload, frontends = collect(args.rev, args.min_app_version)
+    if args.legacy_v1:
+        for project in payload["projects"]:
+            project.pop("dispatchModes", None)
     data = serialize(payload)
     icon_payload = collect_icons(payload)
     icons = serialize(icon_payload)

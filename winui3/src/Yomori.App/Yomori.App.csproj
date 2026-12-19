@@ -52,6 +52,7 @@
 
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
+    <EmbeddedResource Include="../../tools/ScriptDispatch.ps1" LogicalName="Yomori.ScriptDispatch.ps1" />
     <EmbeddedResource Include="..\..\..\PRIVACY.md" LogicalName="Yomori.PrivacyPolicy.md" />
   </ItemGroup>
 

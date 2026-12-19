@@ -84,6 +84,36 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public string? McpTaskId { get; set; }
 
     private bool _enabled = true;
+    private string? _executionBinding;
+
+    // Immutable snapshot. Manual arguments remain intact when a binding is removed.
+    [JsonPropertyName("execution_binding")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExecutionBinding
+    {
+        get => _executionBinding;
+        set
+        {
+            if (!SetProperty(ref _executionBinding, value)) return;
+            OnPropertyChanged(nameof(ManualLaunch));
+            OnPropertyChanged(nameof(ExecutionSummary));
+        }
+    }
+
+    [JsonIgnore] public bool ManualLaunch => ExecutionBinding is null;
+    [JsonIgnore] public string ExecutionSummary
+    {
+        get
+        {
+            if (ExecutionBinding is null) return "保留当前启动设置，可选择由 Yomori 指定实例或任务。";
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(ExecutionBinding);
+                return "主动执行 · " + doc.RootElement.GetProperty("summary").GetString();
+            }
+            catch (Exception) { return "执行配置无效，请重新选择。"; }
+        }
+    }
 
     // ---------- 任务类型（见《任务类型与收尾计划书》§3） ----------
     // 三种类型共用这一张表，由 task_kind 决定"看哪些字段、跑什么行为"：

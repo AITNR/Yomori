@@ -187,6 +187,9 @@ public sealed class LaunchFrontend
 /// <summary>一个上游项目（三月七 / BetterGI / M9A …）。</summary>
 public sealed class LaunchProject
 {
+    [JsonPropertyName("dispatchModes")]
+    public List<string> DispatchModes { get; set; } = new();
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 

@@ -312,8 +312,169 @@
   ],
   "projects": [
     {
+      "id": "aalc",
+      "mirrorChyanRid": "AALC",
+      "name": "AALC",
+      "game": "边狱公司",
+      "entries": [
+        "AALC.exe"
+      ],
+      "source": "https://github.com/KIYI671/AhabAssistantLimbusCompany/tree/V1.6.2",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "KIYI671/AhabAssistantLimbusCompany",
+        "assetPatterns": [
+          "AALC_V*.7z"
+        ]
+      },
+      "commands": [
+        {
+          "id": "start-exit",
+          "name": "运行已配置任务，完成后退出 AALC",
+          "args": "start --exit 5",
+          "primary": true,
+          "precondition": "先在 AALC 内配置并保存任务，运行前关闭已有 AALC 实例。",
+          "monitor": {
+            "kind": "direct"
+          }
+        }
+      ],
+      "log": {
+        "dirs": [
+          "logs"
+        ],
+        "pattern": "debugLog.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "source": "https://github.com/KIYI671/AhabAssistantLimbusCompany/blob/V1.6.2/module/logger/my_log.py",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "asu",
+      "dispatchModes": [
+        "asu"
+      ],
+      "name": "ASU 模拟宇宙自动化",
+      "game": "崩坏：星穹铁道",
+      "entries": [
+        "gui.exe"
+      ],
+      "source": "https://github.com/CHNZYX/Auto_Simulated_Universe/releases",
+      "checkedOn": "2026-12-11",
+      "manualHint": "按机器配置从上游选择 CPU 或常规发行包，解压后绑定 gui.exe。打开 GUI 后选择并启动所需玩法。",
+      "log": {
+        "dirs": [
+          "logs"
+        ],
+        "pattern": "log.txt",
+        "encoding": "utf8",
+        "followTail": true,
+        "source": "https://github.com/CHNZYX/Auto_Simulated_Universe/blob/v8.044/utils/log.py",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "azurassistant",
+      "name": "蔚蓝助手（AzurAssistant）",
+      "game": "蓝色星原：旅谣",
+      "entries": [
+        "AzurAssistant.exe",
+        "AzurAssistant-compat.exe"
+      ],
+      "source": "https://github.com/1848639272/AzurAssistant",
+      "checkedOn": "2026-12-11",
+      "mirrorChyanRid": "AzurAssistant",
+      "download": {
+        "repository": "1848639272/AzurAssistant",
+        "assetPatterns": [
+          "AzurAssistant-*-win-x64-setup.exe"
+        ]
+      },
+      "commands": [
+        {
+          "id": "daily-exit",
+          "name": "运行默认一条龙，结束后退出",
+          "args": "--run-daily --exit-after-daily",
+          "primary": true,
+          "precondition": "先在助手内配置默认任务组，关闭同一 Windows 会话内已开的助手，并以管理员权限启动。",
+          "monitor": {
+            "kind": "direct"
+          }
+        }
+      ],
+      "manualHint": "指定已保存的任务组：--run-daily --task-group \"任务组名称\" --exit-after-daily。安装器若选择兼容入口，请绑定 AzurAssistant-compat.exe。",
+      "log": {
+        "dirs": [
+          "logs"
+        ],
+        "pattern": "AzurAssistant-????-??-??.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "正式安装包在程序同级 logs 按天写入。任务成败以日志的「最终结果」为准。",
+        "source": "https://github.com/1848639272/AzurAssistant/blob/v1.0.3.1796833194/AzurAssistant/Runtime/DailyLogStore.cs",
+        "confidence": "source"
+      },
+      "logRules": [
+        {
+          "file": "AzurAssistant-????-??-??.log",
+          "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[INFO\\] 自动运行：开始执行已保存的一条龙配置$",
+          "text": "▶ 开始运行一条龙",
+          "kind": "TaskStart"
+        },
+        {
+          "file": "AzurAssistant-????-??-??.log",
+          "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[INFO\\] 最终结果：成功；(?<result>.*)$",
+          "text": "✔ 一条龙成功 · ${result}",
+          "kind": "TaskDone"
+        },
+        {
+          "file": "AzurAssistant-????-??-??.log",
+          "regex": "^[^\\[]+\\[PID [0-9]+\\] \\[ERROR\\] 最终结果：失败；(?<result>.*)$",
+          "text": "✗ 一条龙失败 · ${result}",
+          "kind": "TaskFail"
+        }
+      ]
+    },
+    {
+      "id": "azurpilot",
+      "mirrorChyanRid": "AzurPilotLauncher",
+      "dispatchModes": [
+        "pilot",
+        "azurPy"
+      ],
+      "name": "AzurPilot",
+      "game": "碧蓝航线",
+      "entries": [
+        "AzurPilot.exe"
+      ],
+      "source": "https://github.com/wess09/AzurPilotLauncher/tree/3.1.4",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "wess09/AzurPilotLauncher",
+        "assetPatterns": [
+          "AzurPilot_Setup_*_x64.exe"
+        ]
+      },
+      "manualHint": "首次打开 AzurPilot 完成运行环境部署，在 WebUI 配置并启动实例。可在启动器设置中启用启动时运行服务。",
+      "log": {
+        "dirs": [
+          "log"
+        ],
+        "pattern": "????-??-??_*.txt",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "按日期和完整实例名写入。多实例同时运行时，可将文件模式收窄到所用实例。",
+        "source": "https://github.com/wess09/AzurPilot/blob/c7c865ce669ab04d0aec06677093984e1cc1f7d8/module/logger.py",
+        "confidence": "source"
+      }
+    },
+    {
       "id": "baah",
       "mirrorChyanRid": "BAAH",
+      "dispatchModes": [
+        "baah"
+      ],
       "name": "BAAH 爱丽丝助手",
       "game": "碧蓝档案",
       "entries": [
@@ -321,8 +482,47 @@
       ],
       "source": "https://github.com/BlueArchiveArisHelper/BAAH/tree/main/docs",
       "checkedOn": "2026-10-28",
-      "frontend": "mfaa",
-      "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+      "manualHint": "选择 BAAH_CONFIGS 中已保存的 JSON 配置文件名。"
+    },
+    {
+      "id": "baas",
+      "mirrorChyanRid": "baas-tauri",
+      "dispatchModes": [
+        "baas"
+      ],
+      "name": "BAAS Tauri",
+      "game": "蔚蓝档案",
+      "entries": [
+        "baas-tauri.exe"
+      ],
+      "source": "https://github.com/Kiramei/baas-tauri/tree/0.0.13",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "pur1fying/blue_archive_auto_script",
+        "assetPatterns": [
+          "BAAS.Tauri_*_win_x64-setup.exe"
+        ]
+      },
+      "manualHint": "请选择 BAAS Tauri 的 baas-tauri.exe。先在 BAAS 中完成模拟器连接和配置，再从 BAAS 运行任务。"
+    },
+    {
+      "id": "better-hsr-currency-wars",
+      "mirrorChyanRid": "Better-HSR-Currency-Wars",
+      "name": "Better HSR-Currency Wars",
+      "game": "崩坏：星穹铁道",
+      "entries": [
+        "Better HSR-Currency Wars.exe"
+      ],
+      "source": "https://github.com/439awsl-hue/Better-HSR-Currency-Wars/tree/V14.4",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "439awsl-hue/Better-HSR-Currency-Wars",
+        "assetPatterns": [
+          "Better-HSRCW-*-Portable.zip",
+          "Better-HSRCW-*-Setup.exe"
+        ]
+      },
+      "manualHint": "绑定发行包根目录的 Better HSR-Currency Wars.exe，在项目界面选择货币战争流程并开始。"
     },
     {
       "id": "bgi",
@@ -408,6 +608,39 @@
           "BetterGI_v*.7z"
         ]
       }
+    },
+    {
+      "id": "e7m",
+      "mirrorChyanRid": "E7M",
+      "name": "E7M",
+      "game": "第七史诗",
+      "entries": [
+        "MFAAvalonia.exe"
+      ],
+      "source": "https://github.com/Kirep-06/E7M/blob/v1.2.5/docs/tutorial-windows.md",
+      "checkedOn": "2026-12-11",
+      "frontend": "mfaa",
+      "download": {
+        "repository": "Kirep-06/E7M",
+        "assetPatterns": [
+          "E7M-Portable-Windows_x64-*.zip"
+        ]
+      },
+      "manualHint": "选择 E7M 便携包里的 MFAAvalonia.exe，先在界面连接支持 ADB 的安卓模拟器并保存任务。"
+    },
+    {
+      "id": "lalc",
+      "dispatchModes": [
+        "lalc"
+      ],
+      "name": "LALC",
+      "game": "边狱公司",
+      "entries": [
+        "LALC.exe"
+      ],
+      "source": "https://github.com/HSLix/LixAssistantLimbusCompany/releases",
+      "checkedOn": "2026-12-11",
+      "manualHint": "从上游选择与现有安装一致的 Windows x64 版本。常规工作流可用 without-agent 完整包。先在 LALC 导入工作流，再在主页运行；运行记录可在项目界面查看和导出。"
     },
     {
       "id": "m7a",
@@ -554,6 +787,10 @@
     {
       "id": "m9a",
       "mirrorChyanRid": "M9A",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "M9A",
       "game": "重返未来：1999",
       "entries": [
@@ -571,8 +808,115 @@
       }
     },
     {
+      "id": "maa-infinity-nikki",
+      "mirrorChyanRid": "MaaNikki",
+      "name": "MaaNikki（无限暖暖）",
+      "game": "无限暖暖",
+      "entries": [
+        "MaaNikki.exe"
+      ],
+      "source": "https://github.com/architect9331/MaaNikki/blob/v0.9.49/docs/manual.md",
+      "checkedOn": "2026-12-11",
+      "frontend": "mxu",
+      "manualHint": "在「设置 → 通用」选定自动执行实例并保存任务。无 Mirror 酱下载时，从上游 Releases 选择 Windows x64 完整压缩包。",
+      "log": {
+        "dirs": [
+          "debug/logs"
+        ],
+        "pattern": "*.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "采集程序目录下的客户端日志。",
+        "source": "https://github.com/architect9331/MaaNikki/blob/v0.9.49/client/src-tauri/src/lib.rs",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "maa-prts",
+      "mirrorChyanRid": "MAA-PRTS",
+      "name": "MAA-PRTS",
+      "game": "明日方舟",
+      "entries": [
+        "MAA-PRTS.exe"
+      ],
+      "source": "https://github.com/OriginiumLab/MAA-PRTS/tree/v2.9.7",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "OriginiumLab/MAA-PRTS",
+        "assetPatterns": [
+          "MAA-PRTS-v*-win-x64.zip"
+        ]
+      },
+      "manualHint": "在 MAA-PRTS 内绑定已有的 MAA 目录、配置账号及模拟器，再选择自动跑图或定时任务。已有上游 CLI 生成的方案时，可手填 --cli apply \"plan.json\" 启动作战。",
+      "log": {
+        "dirs": [
+          "debug"
+        ],
+        "pattern": "app.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "主程序运行日志。具体跑图的分任务记录由上游写入 debug/tasks。",
+        "source": "https://github.com/OriginiumLab/MAA-PRTS/blob/v2.9.7/docs/backend.md",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "maa-punish",
+      "mirrorChyanRid": "MAA_Punish",
+      "dispatchModes": [
+        "mfw"
+      ],
+      "name": "MAA_Punish",
+      "game": "战双帕弥什",
+      "entries": [
+        "FOS.exe"
+      ],
+      "source": "https://github.com/overflow65537/MAA_Punish/tree/v3.14.1",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "overflow65537/MAA_Punish",
+        "assetPatterns": [
+          "MPA-win-x86_64-*.zip"
+        ]
+      },
+      "manualHint": "解压 Windows x64 完整包并选择 FOS.exe。桌面端按上游要求以管理员身份启动，首次在界面配置控制器和任务。",
+      "log": {
+        "dirs": [
+          "debug"
+        ],
+        "pattern": "maafw.log;maa.log",
+        "encoding": "auto",
+        "followTail": true,
+        "source": "https://github.com/overflow65537/MAA_Punish/blob/v3.14.1/README.md",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "maa-verge",
+      "mirrorChyanRid": "maa-verge",
+      "name": "Maa Verge",
+      "game": "明日方舟",
+      "entries": [
+        "Maa Verge.exe"
+      ],
+      "source": "https://github.com/maa-verge/maa-verge/tree/v0.1.5",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "maa-verge/maa-verge",
+        "assetPatterns": [
+          "Maa-Verge_*_x64-full.zip",
+          "Maa-Verge_*_x64-setup.exe"
+        ]
+      },
+      "manualHint": "首次启动先导入或下载 MaaCore 和游戏资源，再连接模拟器并执行任务。实时日志在 Maa Verge 的设备日志中查看，可在设置里导出。"
+    },
+    {
       "id": "maa",
       "mirrorChyanRid": "MAA",
+      "dispatchModes": [
+        "maaCli",
+        "maa"
+      ],
       "name": "MAA",
       "game": "明日方舟",
       "entries": [
@@ -722,6 +1066,9 @@
     {
       "id": "maaend",
       "mirrorChyanRid": "MaaEnd",
+      "dispatchModes": [
+        "mxu"
+      ],
       "name": "MaaEnd",
       "game": "终末地",
       "entries": [
@@ -747,7 +1094,7 @@
         },
         {
           "id": "autostart",
-          "name": "命令行自启动（实测未生效）",
+          "name": "旧版未指定实例的启动参数（可能不执行）",
           "args": "--autostart -q",
           "verified": false,
           "timeoutMinutes": 180,
@@ -803,6 +1150,9 @@
     {
       "id": "maafgo",
       "mirrorChyanRid": "MaaFgo",
+      "dispatchModes": [
+        "mxu"
+      ],
       "name": "MaaFgo",
       "game": "FGO",
       "entries": [
@@ -845,6 +1195,10 @@
     {
       "id": "maagc",
       "mirrorChyanRid": "MAAGC",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "MaaGC（诸神皇冠）",
       "game": "诸神皇冠",
       "entries": [
@@ -858,6 +1212,9 @@
     {
       "id": "maagf2",
       "mirrorChyanRid": "MaaGF2Exilium",
+      "dispatchModes": [
+        "mxu"
+      ],
       "name": "MaaGF2Exilium",
       "game": "少女前线2：追放",
       "entries": [
@@ -884,6 +1241,10 @@
     {
       "id": "maakedr",
       "mirrorChyanRid": "MaaKEDR",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "MaaKEDR",
       "game": "雪松",
       "entries": [
@@ -923,6 +1284,10 @@
     {
       "id": "maamhxy",
       "mirrorChyanRid": "Maa_MHXY_MG",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "Maa_MHXY_MG",
       "game": "梦幻西游手游",
       "entries": [
@@ -947,8 +1312,87 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
+      "id": "maanop",
+      "mirrorChyanRid": "MaaNOP",
+      "dispatchModes": [
+        "bun"
+      ],
+      "name": "MaaNOP",
+      "game": "火影忍者 Online",
+      "entries": [
+        "Bunshin.exe"
+      ],
+      "source": "https://github.com/ArcherSore/MaaNOP/tree/v3.5.0",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "ArcherSore/MaaNOP",
+        "assetPatterns": [
+          "MaaNOP-win-x86_64-*.zip"
+        ]
+      },
+      "manualHint": "绑定完整包里的 Bunshin.exe，按上游说明准备桌面分身、登录游戏并选择任务。需要 .NET 10 桌面运行时。",
+      "log": {
+        "dirs": [
+          "logs"
+        ],
+        "pattern": "Bunshin-*.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "读取 Bunshin 在程序目录写入的日志。安装位置不可写时，请在 Bunshin 中查看实际目录。",
+        "source": "https://github.com/ArcherSore/NarutoAutoGUI/blob/v1.13.9/src/Gui/Infrastructure/AppLogger.cs",
+        "confidence": "source"
+      }
+    },
+    {
+      "id": "maante",
+      "mirrorChyanRid": "MaaNTE",
+      "name": "MaaNTE",
+      "game": "异环",
+      "entries": [
+        "MaaNTE.exe"
+      ],
+      "source": "https://docs.maante.org/",
+      "checkedOn": "2026-12-11",
+      "frontend": "mxu",
+      "download": {
+        "repository": "Maa-NTE/MaaNTE",
+        "assetPatterns": [
+          "MaaNTE-win-x86_64-*-MXU.zip"
+        ]
+      },
+      "manualHint": "选择 MXU 版 MaaNTE.exe，在脚本内配置游戏窗口并选定自动执行实例。"
+    },
+    {
+      "id": "maapetit",
+      "mirrorChyanRid": "MaaPetit",
+      "name": "MaaPetit",
+      "game": "星布谷地",
+      "entries": [
+        "MaaPetit.exe"
+      ],
+      "source": "https://github.com/architect9331/MaaPetit/blob/v0.2.6-beta.1/docs/zh-cn/manual/quick-start.md",
+      "checkedOn": "2026-12-11",
+      "frontend": "mxu",
+      "manualHint": "在「设置 → 通用」选定自动执行的配置页签。无 Mirror 酱下载时，从上游 Releases 选择 Windows x64 完整压缩包。",
+      "log": {
+        "dirs": [
+          "debug/logs"
+        ],
+        "pattern": "*.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "采集程序目录下的客户端日志。",
+        "source": "https://github.com/architect9331/MaaPetit/blob/v0.2.6-beta.1/client/src-tauri/src/lib.rs",
+        "confidence": "source"
+      }
+    },
+    {
       "id": "maapvz",
       "mirrorChyanRid": "MaaPVZ",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "MaaPVZ",
       "game": "植物大战僵尸2",
       "entries": [
@@ -975,6 +1419,9 @@
     {
       "id": "maaresonance",
       "mirrorChyanRid": "MaaResonance",
+      "dispatchModes": [
+        "mxu"
+      ],
       "name": "MaaResonance",
       "game": "雷索纳斯",
       "entries": [
@@ -1027,6 +1474,10 @@
     {
       "id": "maatree",
       "mirrorChyanRid": "MAATree",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "MAATree",
       "game": "悠久之树",
       "entries": [
@@ -1053,6 +1504,10 @@
     {
       "id": "maawoa",
       "mirrorChyanRid": "MaaWoA",
+      "dispatchModes": [
+        "mfaa",
+        "mxu"
+      ],
       "name": "MaaWoA",
       "game": "机场世界",
       "entries": [
@@ -1106,16 +1561,36 @@
       "manualHint": "没配「自启动实例」时手写：--autostart -i \"实例名\" -q（实例名照抄界面左侧）"
     },
     {
+      "id": "mak",
+      "dispatchModes": [
+        "mxu",
+        "mfaa"
+      ],
+      "name": "MAK 雪松小助手（MXU）",
+      "game": "雪松",
+      "entries": [
+        "MAK.exe"
+      ],
+      "source": "https://github.com/Hollow-YK/MaaAssistantKedrgame/releases",
+      "checkedOn": "2026-12-11",
+      "frontend": "mxu",
+      "manualHint": "从上游 Releases 选择 Windows x64 MXU 预览包并绑定其中的 MAK.exe。完成连接配置后，在 MXU 中选定自启动实例。"
+    },
+    {
       "id": "man",
       "mirrorChyanRid": "MaaAutoNaruto",
+      "dispatchModes": [
+        "man"
+      ],
       "name": "火影忍者手游MAA",
       "game": "火影忍者手游",
       "entries": [
+        "MaaAutoNaruto.exe",
         "MaaAutoNaruto_cli.exe"
       ],
       "source": "https://github.com/duorua/MaaAutoNaruto_cli",
       "checkedOn": "2026-10-28",
-      "manualHint": "命令行版是独立仓库 MaaAutoNaruto_cli，参数未在文档中展开，请参考其 README",
+      "manualHint": "先在命令行版保存配置，再选择主动执行，使用 -d 运行。",
       "log": {
         "dirs": [
           "debug"
@@ -1188,6 +1663,35 @@
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
     },
     {
+      "id": "met",
+      "mirrorChyanRid": "MET",
+      "name": "MET 悠久之树小助手",
+      "game": "悠久之树",
+      "entries": [
+        "MET.exe"
+      ],
+      "source": "https://github.com/Shaw-W/MET/blob/v1.2.1/docs/USAGE.md",
+      "checkedOn": "2026-12-11",
+      "frontend": "mxu",
+      "download": {
+        "repository": "Shaw-W/MET",
+        "assetPatterns": [
+          "MET-win-x86_64-*.zip"
+        ]
+      },
+      "manualHint": "先配置 Windows 游戏窗口或 ADB 模拟器，并在 MXU 内选定要自动执行的实例。",
+      "log": {
+        "dirs": [
+          "debug"
+        ],
+        "pattern": "maafw.log",
+        "encoding": "auto",
+        "followTail": true,
+        "source": "https://github.com/Shaw-W/MET/blob/v1.2.1/docs/FAQ.md",
+        "confidence": "source"
+      }
+    },
+    {
       "id": "mmleo",
       "mirrorChyanRid": "MMleo",
       "name": "MMleo",
@@ -1216,6 +1720,11 @@
     {
       "id": "mra",
       "mirrorChyanRid": "MaaJR",
+      "dispatchModes": [
+        "mfaa",
+        "mxu",
+        "mfw"
+      ],
       "name": "MRA（战舰少女R）",
       "game": "战舰少女R",
       "entries": [
@@ -1225,6 +1734,90 @@
       "checkedOn": "2026-10-28",
       "frontend": "mfaa",
       "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
+    },
+    {
+      "id": "nikkeautoscript",
+      "dispatchModes": [
+        "nikke",
+        "nkasPy"
+      ],
+      "name": "NIKKEAutoScript",
+      "game": "胜利女神：NIKKE",
+      "entries": [
+        "nkas.exe"
+      ],
+      "source": "https://github.com/megumiss/NIKKEAutoScript/releases",
+      "checkedOn": "2026-12-11",
+      "manualHint": "从上游选择适合地区的完整包，解压到英文路径并绑定 nkas.exe。先在助手里配置受支持的 PC 客户端并启动任务。已有安装请用助手自己的更新功能保留配置。",
+      "log": {
+        "dirs": [
+          "log"
+        ],
+        "pattern": "????-??-??_*.txt",
+        "encoding": "utf8",
+        "followTail": true,
+        "summary": "按日期和脚本配置名写入，跟踪时可把文件模式缩小到所用配置。",
+        "source": "https://github.com/megumiss/NIKKEAutoScript/blob/v1.2.0/module/logger.py",
+        "confidence": "source"
+      },
+      "logRules": [
+        {
+          "file": "????-??-??_*.txt",
+          "regex": "^[0-9-]+ [0-9:.]+ \\| INFO \\| Scheduler: Start task `(?<task>[^`]+)`$",
+          "text": "▶ ${task}",
+          "kind": "TaskStart"
+        },
+        {
+          "file": "????-??-??_*.txt",
+          "regex": "^[0-9-]+ [0-9:.]+ \\| INFO \\| Scheduler: End task `(?<task>[^`]+)`$",
+          "text": "任务结束 · ${task}",
+          "kind": "Notice"
+        },
+        {
+          "file": "????-??-??_*.txt",
+          "regex": "^[0-9-]+ [0-9:.]+ \\| CRITICAL \\| Task `(?<task>[^`]+)` failed 3 or more times\\.$",
+          "text": "✗ 多次执行失败 · ${task}",
+          "kind": "TaskFail"
+        }
+      ]
+    },
+    {
+      "id": "okap",
+      "name": "OK-AzurPromilia（ok-ap）",
+      "game": "蓝色星原：旅谣",
+      "entries": [
+        "ok-ap.exe",
+        "ok-ap.cmd"
+      ],
+      "source": "https://github.com/longer-sausage/ok-ap/releases",
+      "mirrorChyanRid": "OK-AzurPromilia",
+      "checkedOn": "2026-12-11",
+      "frontend": "oks",
+      "commands": [
+        {
+          "id": "task1-exit",
+          "name": "运行第 1 个一次性任务，完成后退出",
+          "args": "-t 1 -e",
+          "primary": true,
+          "volatile": true,
+          "precondition": "确认一次性任务列表中第 1 项正是要运行的任务，并保存任务设置。",
+          "monitor": {
+            "kind": "window",
+            "windowProcessKeyword": "ok"
+          }
+        }
+      ],
+      "manualHint": "Mirror 酱提供国服安装版。国际服安装版及两种区服的便携版请从上游发布页选择。安装版绑定 ok-ap.exe，便携版完整解压后绑定 ok-ap.cmd。-t 的数字对应一次性任务列表，版本升级后请复核序号。",
+      "log": {
+        "dirs": [
+          "data/apps/ok-ap/working/logs"
+        ],
+        "pattern": "ok-script.log",
+        "encoding": "auto",
+        "followTail": true,
+        "source": "https://github.com/longer-sausage/ok-ap/blob/v0.10.3/docs/index.md",
+        "confidence": "source"
+      }
     },
     {
       "id": "okef",
@@ -1353,7 +1946,7 @@
       "source": "https://ok-script.com/ok-nte/",
       "checkedOn": "2026-10-28",
       "frontend": "oks",
-      "manualHint": "跑第 N 个任务就把数字改成 N；-e 表示跑完退出",
+      "manualHint": "日常任务在已核实版本中是第 2 项，第 1 项只启动游戏。请核对本机顺序。",
       "download": {
         "repository": "BnanZ0/ok-nte",
         "assetPatterns": [
@@ -1426,6 +2019,34 @@
       }
     },
     {
+      "id": "onmyoji-desktop-assistant",
+      "mirrorChyanRid": "OnmyojiDesktopAssistant",
+      "name": "OnmyojiDesktopAssistant（阴阳师桌面助手）",
+      "game": "阴阳师",
+      "entries": [
+        "OnmyojiDesktopAssistant.exe"
+      ],
+      "source": "https://github.com/AquamarineCyan/OnmyojiDesktopAssistant/tree/v2.2.2",
+      "checkedOn": "2026-12-11",
+      "download": {
+        "repository": "AquamarineCyan/OnmyojiDesktopAssistant",
+        "assetPatterns": [
+          "OnmyojiDesktopAssistant-*.zip"
+        ]
+      },
+      "manualHint": "完整解压到英文路径。首次在助手内识别阴阳师桌面客户端并配置要执行的任务。",
+      "log": {
+        "dirs": [
+          "log"
+        ],
+        "pattern": "OnmyojiDesktopAssistant_????????.log",
+        "encoding": "utf8",
+        "followTail": true,
+        "source": "https://github.com/AquamarineCyan/OnmyojiDesktopAssistant/blob/v2.2.2/src/utils/log.py",
+        "confidence": "source"
+      }
+    },
+    {
       "id": "slimeim",
       "mirrorChyanRid": "SLIMEIM_Maa",
       "name": "SLIMEIM_Maa",
@@ -1442,6 +2063,10 @@
     {
       "id": "sra",
       "mirrorChyanRid": "StarRailAssistant",
+      "dispatchModes": [
+        "sraCli",
+        "sra"
+      ],
       "name": "SRA（StarRailAssistant）",
       "game": "崩坏：星穹铁道",
       "entries": [
@@ -1449,7 +2074,7 @@
       ],
       "source": "https://starrailassistant.top/",
       "checkedOn": "2026-10-28",
-      "manualHint": "先运行 SRA.exe 在界面里建好配置，再手写：-e run 配置名 + exit",
+      "manualHint": "在 SRA 中保存配置后，通过主动执行选择 SRA-cli.exe 或已启用的本机 MCP 服务。",
       "log": {
         "dirs": [
           "log"
@@ -1502,6 +2127,9 @@
     {
       "id": "zzz",
       "mirrorChyanRid": "ZZZ-OneDragon",
+      "dispatchModes": [
+        "zzz"
+      ],
       "name": "绝区零 一条龙",
       "game": "绝区零",
       "entries": [

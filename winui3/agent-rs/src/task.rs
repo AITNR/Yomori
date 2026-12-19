@@ -313,6 +313,10 @@ pub struct TaskSpec {
     #[serde(default)]
     pub script_project_id: Option<String>,
     #[serde(default)]
+    pub execution_binding: Option<String>,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
     pub order: i32,
     #[serde(default)]
     pub timeout_minutes: i32,
@@ -480,6 +484,16 @@ mod tests {
 
     fn spec(json: &str) -> TaskSpec {
         serde_json::from_str(json).expect("任务解析失败")
+    }
+
+    #[test]
+    fn dispatch_binding_is_optional_and_survives_sanitize() {
+        let mut task = spec(r#"{"channel_id":"scope","execution_binding":"snapshot","args":"manual"}"#);
+        task.sanitize(1);
+        assert_eq!(task.channel_id, "scope");
+        assert_eq!(task.execution_binding.as_deref(), Some("snapshot"));
+        assert_eq!(task.args, "manual");
+        assert!(spec("{}").execution_binding.is_none());
     }
 
     #[test]

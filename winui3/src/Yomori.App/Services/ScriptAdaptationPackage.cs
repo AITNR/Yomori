@@ -108,6 +108,10 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
                 && source.UserInfo.Length == 0, $"项目名称、启动文件或来源无效：{project.Id}。");
             Require(project.Frontend.Length == 0 || frontends.Contains(project.Frontend), $"未知前端：{project.Frontend}。");
             Require(project.MirrorChyanRid.Length == 0 || IdPattern.IsMatch(project.MirrorChyanRid), "Mirror 酱项目 ID 无效。");
+            Require(project.DispatchModes is { Count: <= 8 } && project.DispatchModes.Distinct().Count() == project.DispatchModes.Count
+                && project.DispatchModes.All(mode => mode is "mfaa" or "mxu" or "mfw" or "bun" or "oks" or "baah" or "man"
+                    or "sraCli" or "maaCli" or "baas" or "asu" or "lalc" or "nkasPy" or "azurPy" or "nikke" or "maa" or "sra" or "zzz" or "pilot"),
+                $"未知或重复的主动执行方式：{project.Id}。");
             ValidatePresets(project.Entries, project.Commands, project.Log, project.Cleanup);
             if (project.Download is { } download)
             {

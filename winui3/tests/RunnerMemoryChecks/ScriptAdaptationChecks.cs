@@ -65,6 +65,15 @@ internal static class ScriptAdaptationChecks
     internal static async Task Run()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var dispatchTask = new TaskConfig { Args = "manual", UseArgs = true };
+        Same("Old task does not write binding", false, JsonSerializer.Serialize(dispatchTask).Contains("execution_binding"));
+        dispatchTask.ExecutionBinding = "{\"summary\":\"demo\"}";
+        var copy = JsonSerializer.Deserialize<TaskConfig>(JsonSerializer.Serialize(dispatchTask.Clone()))!;
+        Same("Dispatch snapshot survives serialization", dispatchTask.ExecutionBinding, copy.ExecutionBinding);
+        copy.ExecutionBinding = null;
+        Same("Restore manual arguments", "manual", copy.Args);
+        Same("Restore manual toggle", true, copy.UseArgs);
+        Same("Independent dispatch undo", false, dispatchTask.ManualLaunch);
         var source = Path.Combine(AppContext.BaseDirectory, "launch_presets.json");
         var document = JsonNode.Parse(File.ReadAllText(source))!.AsObject();
         document["rev"] = LaunchPresetStore.Baseline.Rev + 1;

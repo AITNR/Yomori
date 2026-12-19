@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "MaaPVZ",
+  "dispatchModes": ["mfaa", "mxu"],
   "name": "MaaPVZ",
   "game": "植物大战僵尸2",
   "entries": [

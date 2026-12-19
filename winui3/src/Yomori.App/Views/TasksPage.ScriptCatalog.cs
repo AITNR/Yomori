@@ -56,7 +56,8 @@ public sealed partial class TasksPage
     {
         var resolution = LaunchPresetResolver.ForProject(library, project, scriptPath: null);
         var log = project.Log ?? resolution.Frontend?.Log;
-        var hasLaunchPreset = project.Commands.Count > 0 || resolution.Frontend?.Commands.Count > 0;
+        var dispatch = DispatchCandidates(project, resolution.Frontend?.Id).Length != 0;
+        var hasLaunchPreset = LaunchPresetResolver.BuildChoices(resolution, null, out _).Count != 0;
         var hasAutoDownload = !remote && (project.MirrorChyanRid.Length > 0 || ScriptPackageService.GetSource(project) is not null);
         var logBadge = log switch
         {
@@ -69,8 +70,8 @@ public sealed partial class TasksPage
 
         return new[]
         {
-            new ScriptCatalogBadge("启动", hasLaunchPreset ? "启动参数已适配" : "启动参数需手动配置",
-                hasLaunchPreset ? success : warning),
+            new ScriptCatalogBadge("启动", dispatch ? "支持主动执行，绑定后核实版本和配置" : hasLaunchPreset ? "启动参数已适配" : "启动参数需手动配置",
+                dispatch || hasLaunchPreset ? success : warning),
             logBadge,
             new ScriptCatalogBadge("下载", hasAutoDownload ? "支持在程序内下载" : "从项目页面下载",
                 hasAutoDownload ? success : warning),

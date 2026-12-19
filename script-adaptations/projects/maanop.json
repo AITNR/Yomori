@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "MaaNOP",
+  "dispatchModes": ["bun"],
   "name": "MaaNOP",
   "game": "火影忍者 Online",
   "entries": ["Bunshin.exe"],

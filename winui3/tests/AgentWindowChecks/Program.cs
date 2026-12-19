@@ -686,6 +686,7 @@ namespace Yomori.Models
     // Keep the command model narrow: the protocol checks only need the task flags read before dispatch.
     public sealed class TaskConfig
     {
+        public string? ExecutionBinding { get; set; }
         public bool HasEnabledSubtasks => false;
         public bool IsScriptTask { get; set; }
         public StartupClickSettings? StartupClick { get; set; }
