@@ -470,6 +470,8 @@ else:
                 'module': module,
                 'script_type': entry['script_type'] if scenario == 'maa_mismatch' else script_type,
                 'script_root': schema_roots[module],
+                'plugin_hash': entry['sha256'],
+                'used_slots': False,
                 'required_user_fields': required_user_fields[module],
             },
         }

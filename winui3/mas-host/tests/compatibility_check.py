@@ -1052,7 +1052,8 @@ class HostWire:
                 try:
                     _check_schema_common(
                         schema, module=expect['module'], script_type=expect['script_type'],
-                        plugin_hash=PLUGIN_DIGEST, used_slots=expect['used_slots'])
+                        plugin_hash=expect.get('plugin_hash', PLUGIN_DIGEST),
+                        used_slots=expect['used_slots'])
                     if schema.get('script_root') != expect['script_root']:
                         raise AssertionError(
                             f"script_root mismatch: {schema.get('script_root')!r} != {expect['script_root']!r}")
