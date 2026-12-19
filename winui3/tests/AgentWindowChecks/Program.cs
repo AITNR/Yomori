@@ -192,6 +192,18 @@ try
     using var server = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
     server.Start();
     using var legacy = await Connect();
+    var unsupportedStartupClick = new CommandFrame
+    {
+        Id = Guid.NewGuid().ToString("N")[..12],
+        Tasks = [new Yomori.Models.TaskConfig
+        {
+            IsScriptTask = true,
+            StartupClick = new Yomori.Models.StartupClickSettings { Enabled = true },
+        }],
+    };
+    Require(!server.SendCommand(unsupportedStartupClick, out var startupClickError) &&
+        startupClickError.Contains("3.2.11", StringComparison.Ordinal),
+        "An older Rust session must reject startup-click commands before dispatch");
     var absent = server.CaptureWindowAsync(processExe, deadline.Token);
     var capabilities = legacy.Expect("window_capabilities");
     Require(capabilities.ProcessExe is null, "Capability probe must use the old wire shape");
@@ -620,8 +632,14 @@ sealed class FakeAgent : IDisposable
 
 namespace Yomori.Models
 {
-    // This check links the production TCP protocol but does not submit task commands.
-    public sealed class TaskConfig { public bool HasEnabledSubtasks => false; }
+    // Keep the command model narrow: the protocol checks only need the task flags read before dispatch.
+    public sealed class TaskConfig
+    {
+        public bool HasEnabledSubtasks => false;
+        public bool IsScriptTask { get; set; }
+        public StartupClickSettings? StartupClick { get; set; }
+    }
+    public sealed class StartupClickSettings { public bool Enabled { get; set; } }
     public sealed class RdpTaskEvent { }
     public sealed class RdpCandidateProcess { }
     internal sealed class AnalyzedTaskError { }
