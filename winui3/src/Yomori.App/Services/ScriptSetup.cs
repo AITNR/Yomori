@@ -104,6 +104,19 @@ internal static class ScriptSetup
         };
     }
 
+    // Display only: a wrapper name does not authorize an entry, preset or settings adapter.
+    internal static object? ProjectHint(LaunchPresetLibrary library, TaskConfig task)
+    {
+        if (!string.IsNullOrEmpty(task.ScriptProjectId)) return null;
+        var leaf = Path.GetFileName(task.ScriptPath);
+        var words = Path.GetFileNameWithoutExtension(leaf).Split(['-', '_', '.', ' ', '(', ')'], StringSplitOptions.RemoveEmptyEntries);
+        var possible = library.Projects.Where(p => p.Entries.Contains(leaf, StringComparer.OrdinalIgnoreCase)
+            || (p.Id.Length >= 3 && words.Contains(p.Id, StringComparer.OrdinalIgnoreCase))
+            || (p.Game.Length >= 2 && task.Name.Contains(p.Game, StringComparison.OrdinalIgnoreCase))).Take(2).ToArray();
+        return possible is [var project] ? new { project_id = project.Id, game = project.Game, script = project.Name,
+            basis = "display_name_or_filename", verified = false } : null;
+    }
+
     internal static object Readiness(LaunchProject project, Entry entry)
     {
         var adapters = ManagedScriptSettings.Adapters.Where(a => a.Script == project.Id && a.Version == entry.Version
@@ -113,6 +126,8 @@ internal static class ScriptSetup
             needs_manual_setup = entry.Choices.Count == 0 ? "yes" : "unknown",
             available_presets = entry.Choices.Select(c => c.Key).ToArray(), available_tasks = Array.Empty<string>(),
             task_discovery = "unknown", settings_fields = adapters.Select(a => a.Field).ToArray(),
+            next = adapters.Length > 0 ? "query_enrolled_settings" : "verify_in_target_session",
+            checks = new[] { "first_launch", "runtime", "game_path", "session_access", "login", "daily_task_contents" },
             blockers = entry.Choices.Count == 0 ? new[] { "manual_setup_required" } : Array.Empty<string>() };
     }
 

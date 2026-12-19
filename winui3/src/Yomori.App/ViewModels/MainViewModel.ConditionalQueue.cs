@@ -163,6 +163,7 @@ public sealed partial class MainViewModel
             var project = LaunchPresetStore.Library.Projects.FirstOrDefault(p => p.Id == t.ScriptProjectId);
             var pin = managedPins.GetValueOrDefault(t.McpTaskId ?? "");
             return (object)new { task_id = t.McpTaskId, channel_id = t.ChannelId, name = t.Name, game = project?.Game,
+                project_hint = ScriptSetup.ProjectHint(LaunchPresetStore.Library, t),
                 script = project?.Name, project_id = t.ScriptProjectId, preset_id = t.LaunchPresetId, enabled = t.Enabled,
                 order = t.Order, timeout_minutes = t.TimeoutMinutes, managed = pin is not null, settings_revision = pin?.Revision };
         }).ToArray();

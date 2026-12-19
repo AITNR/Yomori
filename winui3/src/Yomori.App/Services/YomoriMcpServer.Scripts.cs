@@ -164,6 +164,7 @@ public sealed partial class YomoriMcpServer
         {
             var summaries = refs.Where(r => request.ProjectId is null || r.task.ScriptProjectId == request.ProjectId)
                 .Select(r => new { taskRef = r.id, taskId = r.task.McpTaskId, projectId = r.task.ScriptProjectId, channelId = r.task.ChannelId,
+                    projectHint = ScriptSetup.ProjectHint(library, r.task),
                     game = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Game,
                     script = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Name,
                     order = r.task.Order, timeoutMinutes = r.task.TimeoutMinutes,

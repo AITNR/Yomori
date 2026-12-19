@@ -279,6 +279,11 @@ public sealed partial class YomoriMcpServer
         Check(ScriptTaskIdentity.Migrate(legacyRows, [], null, () => throw new Exception("unnecessary save")), "migration replay");
         Check(ConditionalQueueScope.ValidSelection(["a", "b"]) && !ConditionalQueueScope.ValidSelection(["a", "A"])
             && !ConditionalQueueScope.ValidSelection([]) && !ConditionalQueueScope.ValidSelection(["bad id"]), "selection validation");
+        var wrapper = new TaskConfig { Name = "legacy", ScriptPath = "run-sra.cmd" };
+        var hint = JsonSerializer.SerializeToElement(ScriptSetup.ProjectHint(model, wrapper));
+        Check(Prop(hint, "project_id") == "sra" && !hint.GetProperty("verified").GetBoolean() && wrapper.ScriptProjectId is null, "display hint changed binding");
+        wrapper.ScriptPath = "run-sra-zzz.cmd";
+        Check(ScriptSetup.ProjectHint(model, wrapper) is null, "ambiguous wrapper");
         var ww = model.Projects.Single(p => p.Id == "okww");
         const string tag = "v3.8.35";
         object Asset(string name) => new { name, browser_download_url = $"https://github.com/ok-oldking/ok-wuthering-waves/releases/download/{tag}/{name}", digest = "sha256:" + new string('a', 64) };
