@@ -1585,28 +1585,17 @@ public sealed partial class SettingsPage : Page
         ApplyProxyMode(mode, DescribeStoredProxy(VM.Config.UpdateProxyUrl));
     }
 
-    /// <summary>「自定义代理」才显示地址框与它下面那行说明。状态文案为空时只显示固定写法提示。</summary>
     private void ApplyProxyMode(string mode, string status = "")
     {
         var custom = UpdateProxyModes.Normalize(mode) == UpdateProxyModes.Custom;
-        UpdateProxyUrlBox.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
-        UpdateProxyUrlHint.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
-
-        if (custom)
-        {
-            SetProxyHint(status);
-        }
+        CustomProxyPanel.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        if (custom) SetProxyHint(status);
     }
 
-    /// <summary>固定的写法提示（教怎么填认证）+ 一句当前状态。</summary>
     private void SetProxyHint(string status)
     {
-        const string usage =
-            "留空表示直连（不使用代理）。需要认证时把「用户名:密码@」写在主机前面，例如 " +
-            "http://user:pass@127.0.0.1:7890；密码在保存时存进 Windows 凭据管理器，不写进 config.json，" +
-            "所以框里回显的只有用户名。";
-
-        UpdateProxyUrlHint.Text = status.Length == 0 ? usage : usage + "\n" + status;
+        UpdateProxyUrlHint.Text = status;
+        UpdateProxyUrlHint.Visibility = string.IsNullOrWhiteSpace(status) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>页面打开时说明"现在存的是什么"（已配认证 / 地址可疑 / 没配）。</summary>
@@ -3620,8 +3609,31 @@ public sealed partial class SettingsPage : Page
         McpAllowControlBox.IsChecked = VM.Config.McpAllowControl;
         McpPortBox.Value = VM.Config.McpPort;
         McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
+        McpQueueSwitch.IsOn = VM.Config.ConditionalQueueEnabled;
+        McpQueueSwitch.IsEnabled = !AppConfig.QueueEnvironmentOverride;
+        McpQueueOverride.Visibility = AppConfig.QueueEnvironmentOverride ? Visibility.Visible : Visibility.Collapsed;
+        const string queueHelp = "例如，只启动通道 2 的任务。启动前会核对任务清单，清单有变就不会启动。关闭后仍可查询或取消已有运行，不影响原来的整队启动功能。";
+        McpQueueHelp.Body = AppConfig.QueueEnvironmentOverride
+            ? queueHelp + "\n\n移除环境变量 YOMORI_CONDITIONAL_QUEUE 后重启 Yomori，即可手动设置。"
+            : queueHelp;
+        McpConfirmSwitch.IsOn = VM.Config.McpConfirmScriptEdits;
         McpPortBox.IsEnabled = !mcpLocked;
         McpEnabledSwitch.IsEnabled = !mcpLocked;
+    }
+
+    private void OnMcpPolicyToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle) return;
+        var queue = toggle == McpQueueSwitch;
+        var config = VM.Config;
+        bool before = queue ? config.McpConditionalQueue : config.McpConfirmScriptEdits;
+        void Set(bool value)
+        {
+            if (queue) config.McpConditionalQueue = value;
+            else config.McpConfirmScriptEdits = value;
+        }
+        if (before != toggle.IsOn && !VM.TrySaveEdit("settings.mcp-policy", Guid.NewGuid().ToString("N"),
+            () => Set(toggle.IsOn), () => Set(before), syncStartup: false)) SyncMcpControls();
     }
 
     private void OnMcpAllowControlChanged(object sender, RoutedEventArgs e)

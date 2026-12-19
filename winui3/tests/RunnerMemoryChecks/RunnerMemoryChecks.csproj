@@ -22,6 +22,7 @@
     <Compile Include="McpConfigurationChecks.cs" />
     <Compile Include="McpConfigurationRpcChecks.cs" />
     <Compile Include="ManagedScriptSettingsRpcChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Services/LocalMcpAccess.cs" />
     <Compile Include="../../src/Yomori.App/Services/ManagedScriptSettings.cs" />
     <Compile Include="../../src/Yomori.App/Services/ManagedScriptSettingsStore.cs" />
     <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.ManagedScriptSettings.cs" />

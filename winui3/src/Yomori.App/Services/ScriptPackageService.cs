@@ -319,13 +319,8 @@ internal static class ScriptPackageService
         return Path.GetFullPath(path);
     }
 
-    public static void ApplyArchiveUpdate(LaunchProject project, Package package, string extracted, string installedEntry,
-        string stage, CancellationToken cancellationToken, string? correlation = null)
+    internal static string UpdateArchiveRoot(string extracted, CancellationToken cancellationToken)
     {
-        installedEntry = InstalledEntryPath(installedEntry);
-        if (UpdateAttributes(installedEntry) is not { } installedAttributes || installedAttributes.HasFlag(FileAttributes.Directory))
-            throw new FileNotFoundException("找不到已配置的脚本启动文件。", installedEntry);
-
         // 发布包可能多套了一层目录（例如 March7thAssistant_full）。只去掉单一外层，保留包内其他文件。
         var archiveRoot = extracted;
         while (Directory.GetFileSystemEntries(archiveRoot) is [var wrapper]
@@ -334,6 +329,18 @@ internal static class ScriptPackageService
             cancellationToken.ThrowIfCancellationRequested();
             archiveRoot = wrapper;
         }
+
+        return archiveRoot;
+    }
+
+    public static void ApplyArchiveUpdate(LaunchProject project, Package package, string extracted, string installedEntry,
+        string stage, CancellationToken cancellationToken, string? correlation = null)
+    {
+        installedEntry = InstalledEntryPath(installedEntry);
+        if (UpdateAttributes(installedEntry) is not { } installedAttributes || installedAttributes.HasFlag(FileAttributes.Directory))
+            throw new FileNotFoundException("找不到已配置的脚本启动文件。", installedEntry);
+
+        var archiveRoot = UpdateArchiveRoot(extracted, cancellationToken);
 
         var files = new List<string>();
         var directories = new List<string>();

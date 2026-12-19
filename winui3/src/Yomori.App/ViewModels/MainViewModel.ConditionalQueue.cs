@@ -138,27 +138,15 @@ public sealed partial class MainViewModel
         var enrolled = Config.ManagedScriptProfiles?.Where(profile => profile is not null
             && string.Equals(profile.TaskId, task.McpTaskId, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (enrolled is null || enrolled.Length == 0) return true;
-        if (enrolled.Length != 1 || Config.ManagedScriptProfiles is { Count: > 32 }) return false;
+        if (enrolled.Length != 1) return false;
         var profile = enrolled[0];
-        if (!string.Equals(profile.TaskId, task.McpTaskId, StringComparison.Ordinal)
-            || !string.Equals(profile.ChannelId, task.ChannelId, StringComparison.Ordinal)
-            || (!string.IsNullOrEmpty(task.ScriptProjectId) && task.ScriptProjectId != profile.ScriptId)
-            || (!string.IsNullOrEmpty(task.LaunchPresetId) && task.LaunchPresetId != profile.PresetId)
-            || !task.IsScriptTask || task.UseArgs || !string.IsNullOrEmpty(task.Args)
-            || task.WaitMode != WaitModes.DirectProcess || task.TimeoutAction != TimeoutActions.KillAndContinue
-            || task.CloseGameOnScriptExit || task.ExternalLogActive || task.HasSubtasks || !ManagedScriptSettings.Valid(profile))
-            return false;
+        if (ManagedScriptSettings.Conflict(task, profile) is not null) return false;
 
         try
         {
-            if (!Path.IsPathFullyQualified(task.ScriptPath) || task.ScriptPath.Contains('%')
-                || !string.Equals(Path.GetExtension(task.ScriptPath), ".exe", StringComparison.OrdinalIgnoreCase)
-                || !ManagedScriptSettings.CheckEntry(profile, task.ScriptPath)) return false;
+            if (!ManagedScriptSettings.CheckEntry(profile, task.ScriptPath)) return false;
             var revision = ManagedScriptSettings.Revision(profile);
             var args = ManagedScriptSettings.Arguments(profile);
-            if (!System.Text.RegularExpressions.Regex.IsMatch(revision, @"\A[0-9a-f]{64}\z")
-                || !System.Text.RegularExpressions.Regex.IsMatch(args, @"\A--yomori-managed-settings-v1 [A-Za-z0-9_-]{1,48} [0-9a-f]{64}\z")
-                || !args.EndsWith(" " + revision, StringComparison.Ordinal)) return false;
             pin = new(revision, args, task.ScriptPath);
             return true;
         }

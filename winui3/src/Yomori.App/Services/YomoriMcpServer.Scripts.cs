@@ -78,6 +78,25 @@ public sealed partial class YomoriMcpServer
         return Ok(job.Describe());
     }
 
+    private bool RefreshManagedBindings(ScriptPackageInstall.VerifiedReplacement proof)
+    {
+        if (_vm.Config.ManagedScriptProfiles is not { } profiles) return true;
+        var complete = true;
+        foreach (var old in profiles.Where(p => p?.ScriptId == proof.Project))
+        {
+            var tasks = _vm.Tasks.Where(t => string.Equals(t.McpTaskId, old.TaskId, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (tasks.Length != 1 || !string.Equals(tasks[0].ScriptPath, proof.Path, StringComparison.OrdinalIgnoreCase)) continue;
+            if (old.EntrySha256 != proof.Before || old.RevisionSequence == long.MaxValue
+                || profiles.Count(p => string.Equals(p?.TaskId, old.TaskId, StringComparison.OrdinalIgnoreCase)) != 1
+                || ManagedScriptSettings.Conflict(tasks[0], old) != null) { complete = false; continue; }
+            var next = old with { EntrySha256 = proof.After, PackageVersion = proof.Version, RevisionSequence = old.RevisionSequence + 1 };
+            if (!ManagedScriptSettings.CheckEntry(next, proof.Path) || !_vm.CanEditMcpConfiguration
+                || _vm.ReadManagedScriptSettingsBaseline() is not { } baseline || !_vm.SaveManagedScriptSettings(baseline, old, next))
+                complete = false;
+        }
+        return complete;
+    }
+
     private async Task<object> ScriptOnUiAsync(string tool, ScriptRequest request, CancellationToken lifetime, string diagnosticId)
     {
         lifetime.ThrowIfCancellationRequested();
@@ -216,6 +235,7 @@ public sealed partial class YomoriMcpServer
                     return;
                 }
                 if (!Current()) { job.State = "stale"; return; }
+                ScriptPackageInstall.VerifiedReplacement? replacement = null;
                 stage = "stage-package";
                 job.State = await Task.Run(() => ScriptPackageInstall.StageAsync(library, project, PackageRoot, file.Package,
                     entry?.Path, file.Sha256, async path => _scriptPackageTestTransport is { } testTransport
@@ -224,7 +244,7 @@ public sealed partial class YomoriMcpServer
                             job, token, job.DiagnosticId, mirrorDelivery: candidate.MirrorPlatform is not null)).Ok,
                     async () => (entry is null || ScriptSetup.Entries(library, project, PackageRoot, Array.Empty<string>())
                         .Any(e => e.Id == entry.Id)) && await OnUiAsync(Current), token, job.DiagnosticId,
-                    inferPackageName: candidate.MirrorPlatform is not null), token);
+                    inferPackageName: candidate.MirrorPlatform is not null, verified: proof => replacement = proof), token);
                 if (job.State == "manual_required")
                     job.Next = @"请在 %LOCALAPPDATA%\Yomori\ScriptPackages\Installers 核对安装包或目录："
                         + ScriptPackageInstall.InstallerKey(project, file.Package) + "，安装后在任务编排中选择实际入口。";
@@ -236,6 +256,14 @@ public sealed partial class YomoriMcpServer
                     job.EntryIds = await Task.Run(() => ScriptSetup.Entries(library, project, PackageRoot, [])
                         .Select(e => e.Id).ToArray());
                     job.State = job.EntryIds.Length == 0 ? "manual_required" : final;
+                    if (job.State == "updated" && entry != null && _vm.Config.ManagedScriptProfiles?.Any(p =>
+                        p?.ScriptId == project.Id && _vm.Tasks.Any(t => t.McpTaskId == p.TaskId &&
+                            string.Equals(t.ScriptPath, entry.Path, StringComparison.OrdinalIgnoreCase))) == true)
+                    {
+                        lease.Dispose(); // installation and verification complete; settings writes recheck busy state
+                        if (replacement == null || !Current() || !RefreshManagedBindings(replacement))
+                            job.Next = "脚本已更新，请在「设置 → 开发者 → 脚本授权」点击「管理」核对入口。";
+                    }
                     if (job.EntryIds.Length == 0)
                         FailureLog.Write("mcp-script.no-entry-after-install", correlation: job.DiagnosticId, level: FailureLog.Level.Warning);
                 }

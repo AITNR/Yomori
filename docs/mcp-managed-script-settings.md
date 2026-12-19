@@ -1,68 +1,19 @@
-# Managed script settings over MCP
+# MCP 受管脚本设置
 
-These changes add one opt-in, local Windows adapter for OKWW-DualPC 1.0.0. Keep tool discovery compact by extending the existing read and write configuration tools. Do not add a file editor, path override, package trust enrollment endpoint, arbitrary arguments, or an automatic run-on-save.
+## 授权与生效范围
 
-* A trusted local administrator enrolls a specific channel, stable task, adapter package version and reviewed entry digest out of band. Unenrolled tasks behave as before. Do not auto-enroll scripts by name.
-* Read shows the typed schema and current values. Write is preview, exact one-time confirmation, compare-and-save, and explicit rollback to the prior allowed value. Saving never starts a script. The one supported field chooses an already-supported Tacet domain; solvent, accounts/credentials, command lines and paths are not editable.
-* Build the conditional queue with a frozen profile. Its existing binding digest includes the managed settings revision; a stale start is rejected. Only the frozen command copy receives the fixed typed argument contract. The enrolled adapter must refuse missing or invalid arguments.
-* Verify the real C# handler with an isolated harmless fixture and an exact-revision output. The live program and games must remain untouched. Report build, fixture, and live-install status separately.
+1. 在「设置 → 开发者」开启「本机 AI 接入（MCP）」和「允许控制」。服务仅监听回环，默认免令牌；同机其他会话的程序也可能访问。主控启动前显式设置 `YOMORI_MCP_TOKEN` 后，条件队列、代理检查与部署、配置写入（含子任务绑定、启用和脚本设置）均需正确的 `Authorization: Bearer`。只读配置接口不变。代理部署仍需预检和单独确认。
+2. 在「脚本授权」一行点击「管理」，核对通道、任务、预设、路径及 SHA-256。仅选择自己确认支持该参数协议的包装程序，放在其他用户不可写的本地固定盘目录中。可同时授权同一摘要、符合预设和启动要求的其他任务，确认页列出本次范围，不自动授权以后新增的程序。确认时才补齐缺失的任务 ID。随时可撤销选中任务，无需手改 JSON。
+3. 支持既有 `managed_script_profiles`。当前适配器为 OKWW-DualPC 1.0.0 的 `daily-activity-v1`、`remaining-natural-sixty`，`tacet_domain` 可选 `chenxin`、`fangqing-xifeng`。原版 OKWW 不实现此协议，不能通过选择预设获得支持。要求直接等待进程、超时终止并继续；不接受已有启动参数、退出清理、外部日志和子任务。不会自动改写这些选项。
+4. 保存仅修改主控配置，不写第三方文件、不启动程序。开启「允许 AI 按通道启动任务」，重新取得快照后，冻结命令才接收 `--yomori-managed-settings-v1 <domain> <revision>`。包装程序应拒绝无效或缺失参数。普通启动不注入这些参数。「AI 修改脚本设置时二次确认」由客户端再次提交确认请求，不会弹窗要求用户批准。关闭它只影响受管设置更新与回滚，不取消版本检查或其他工具的确认。
 
-## Version 1 contract
+## 调用
 
-Use a separately approved, owner-controlled local executable that implements the
-argument contract. The enrollment is local controller configuration, not an MCP
-tool argument. Each controller has one list of an initial maximum of 32
-entries. An example shape (not a working or auto-enabled enrollment):
+- `yomori_config` 传 `section: "script_settings"` 和 `channel_id` 列登记项，支持 `limit` / `cursor`。列表只列标识，不代替实际入口校验。再带 `task_id`、`script_id`、`preset_id` 查 `settings`、`options`、`revision`、`confirm_edits`、`queue_enabled`、`applies_to`。
+- `yomori_config_edit` 传 `action: "script_settings_update"`、上述四个标识、`expected_revision` 和 `patch: {"tacet_domain":"fangqing-xifeng"}`。若返回 `confirmation_required`，核对预览后原样重发并附上 `confirmation`。回滚使用 `script_settings_rollback` 和最新版本，不带 patch。回滚产生新版本，旧队列快照不再有效。
+- `MCP_SCRIPT_SETTINGS_CONFLICT_*` 表示静态启动条件不兼容；`ENTRY_CHANGED` 表示入口无法验证，请重新核对。在线状态、队列忙碌和收尾方式仍由启动流程复查。
+- MCP 受管归档更新只有在来源和包摘要已校验、原入口符合旧授权、新入口匹配归档且适配器支持目标版本时才刷新原授权。不按版本标记或程序名称推断信任。当前目录没有 DualPC 包，手动更换包装程序后请在界面重新核对。
 
-```json
-{
-  "managed_script_profiles": [
-    {
-      "channel_id": "<local-channel-id>",
-      "task_id": "<existing-stable-task-id>",
-      "script_id": "okww-dualpc",
-      "preset_id": "daily-activity-v1",
-      "package_version": "1.0.0",
-      "entry_sha256": "<reviewed wrapper SHA-256>",
-      "domain": "chenxin",
-      "revision_sequence": 0
-    }
-  ]
-}
-```
+## 开发验证
 
-Keep the bound task's normal arguments empty, and do not attach side-effect
-cleanup, subtasks, or other launch modes. The enrolled wrapper must accept only
-the exact three arguments printed by the versioned contract and refuse missing
-or invalid arguments, including on launches outside the conditional queue.
-The queue checks the binding and pins the known enumerated value and revision
-inside its frozen command. The profile is not an executable or environment
-customization by MCP.
-
-1. Read using `yomori_config`, section `script_settings`, with exact
-   `channel_id`, `task_id`, `script_id`, and `preset_id`.
-2. Use `yomori_config_edit`, action `script_settings_update`, the same
-   identifiers plus `expected_revision` and `patch: {"tacet_domain":"fangqing-xifeng"}`.
-3. Repeat the identical request including the one-time `confirmation`.
-   A config or task change makes the approval stale. Compare the returned
-   revision before performing a separate conditional queue snapshot.
-4. To restore the previous domain, use `script_settings_rollback` with
-   the same identifiers and latest revision (no patch); then confirm.
-   Restoring a value advances the revision instead of reviving an obsolete one.
-
-Mutations use the configured localhost Bearer and the existing allow-control
-setting. No tool allows arbitrary paths, commands, credentials, paid-item
-settings, package authorization, or external script downloads through this API.
-
-The entry and its ancestor directories must be protected against writes from
-other accounts. The controller checks the digest and rejects links, streams and
-reparse paths at planning and immediately before sending. That is defense in
-depth, not authorization against a local administrator or another account
-that can replace the executable after checking. Do not enroll an executable
-in a shared writable or download directory. The original OKWW workbench does
-not implement this Yomori argument contract by itself.
-
-The Windows test links the C# MCP handlers, calls them over an isolated
-loopback transport, and exercises a harmless Windows process with the exact
-approved value and revision. It does not run the actual OKWW game task or
-start the installed WinUI instance.
+`ManagedScriptSettings.Adapters` 描述 v1 的单个枚举字段、预设、兼容版本和参数格式，工具 schema 与处理器共用。新增适配器需核对真实参数契约；不开放路径、命令或凭据。运行 `dotnet run --project winui3/tests/RunnerMemoryChecks` 检查本机访问策略、分页、确认、回滚、冲突、升级和无害进程参数。隔离测试不代表已运行真实游戏。
