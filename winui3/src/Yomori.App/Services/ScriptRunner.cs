@@ -1308,6 +1308,7 @@ public sealed class ScriptRunner
             }
             catch (Exception error)
             {
+                FailureLog.Write("mas.local.prepare", error, _correlation);
                 var failure = $"MAS 任务准备失败：{error.Message}";
                 Log(failure);
                 MarkTaskError(failure, name);
@@ -1321,7 +1322,7 @@ public sealed class ScriptRunner
         Log($"开始执行任务：{name}");
         Log(FileLogger.BuildSessionMarker(name, "START"));
         Log($"脚本路径：{scriptText}");
-        if (task.UseArgs && task.Args.Trim().Length > 0)
+        if (task.MasPlugin == null && task.UseArgs && task.Args.Trim().Length > 0)
         {
             Log($"启动参数：{task.Args.Trim()}");
         }

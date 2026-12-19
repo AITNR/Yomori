@@ -41,7 +41,7 @@ def limited_child(pipe):
     si = Startup()
     si.cb = ct.sizeof(si)
     pi = Process()
-    args = [sys.executable, '-I', '-B', '-m', 'yomori_worker', pipe, '--limited']
+    args = [sys.executable, '-I', '-B', '-X', 'utf8', '-m', 'yomori_worker', pipe, '--limited']
     cmd = ct.create_unicode_buffer(subprocess.list2cmdline(args))
     job = win32job.CreateJobObject(None, None)
     info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
@@ -142,7 +142,7 @@ async def run(wire, work):
     request['import_roots'] = [str(plugin), *sys.path]
     request['paths'] = dict(source_root=str(HOME), work_path=str(work), data_path=str(work / 'data'), cwd=str(work))
     (work / 'data').mkdir()
-    await serve(request, Bridge(channel))
+    await serve(request, Bridge(channel, channel))
     return channel.result
 
 

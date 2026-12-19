@@ -50,6 +50,7 @@ internal sealed class MasRunHost
         _folder = Path.GetDirectoryName(Path.GetFullPath(task.ScriptPath))!;
         var config = Path.Combine(_folder, "yomori-mas.json");
         if (!File.Exists(task.ScriptPath)) throw new FileNotFoundException("找不到目标脚本，请重新选择");
+        if (new Uri(Path.GetFullPath(task.ScriptPath)).IsUnc) throw new InvalidOperationException("请选择本机磁盘上的脚本");
         if (File.Exists(config) && new FileInfo(config).Length > 1024 * 1024) throw new InvalidDataException("MAS 配置超过 1 MiB");
         _profile = File.Exists(config) ? JsonNode.Parse(File.ReadAllBytes(config))!.AsObject() : new JsonObject();
     }
@@ -140,7 +141,7 @@ internal sealed class MasRunHost
     private async Task ServeAsync(NamedPipeServerStream pipe, SecurityIdentifier sid, int session, Func<bool> current, CancellationToken lifetime)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-        using var timer = new Timer(_ => { if (!current()) { try { stop.Cancel(); } catch (ObjectDisposedException) { } } }, null, 1000, 1000);
+        await using var timer = new Timer(_ => { if (!current()) stop.Cancel(); }, null, 1000, 1000);
         using var stream = pipe;
         var ct = stop.Token;
         async Task Send(object value)
@@ -199,7 +200,10 @@ internal sealed class MasRunHost
                 }
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            FailureLog.Write("mas.worker.cancelled", level: FailureLog.Level.Info);
+        }
         catch (Exception error) { FailureLog.Write("mas.worker", error); }
     }
 }

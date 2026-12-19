@@ -22,8 +22,11 @@ internal static class MasComponents
                     return File.Exists(Path.Combine(DirectoryPath, Entry)) && File.Exists(marker) &&
                         new FileInfo(marker).Length == 64 && File.ReadAllText(marker) == Hash;
                 }
-                catch (IOException) { return false; }
-                catch (UnauthorizedAccessException) { return false; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    FailureLog.Write("mas.check-marker", error);
+                    return false;
+                }
             }
         }
     }
@@ -80,7 +83,10 @@ internal static class MasComponents
                     if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
                     File.WriteAllText(Path.Combine(temp, ".ready"), asset.Hash);
                     try { Directory.Move(temp, asset.DirectoryPath); }
-                    catch (IOException) when (asset.Ready) { /* Another controller finished the same verified package. */ }
+                    catch (IOException) when (asset.Ready)
+                    {
+                        FailureLog.Write("mas.install.concurrent-completion", level: FailureLog.Level.Info);
+                    }
                 }, token);
             }
             finally

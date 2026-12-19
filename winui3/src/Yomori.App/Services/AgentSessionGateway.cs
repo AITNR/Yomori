@@ -168,6 +168,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         }
         catch (Exception prepareError)
         {
+            FailureLog.Write("mas.dispatch.prepare", prepareError, command.Id);
             round?.Cancel();
             round?.Dispose();
             LastError = $"MAS 任务准备失败：{prepareError.Message}";

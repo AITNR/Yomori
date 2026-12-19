@@ -240,6 +240,12 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     public bool WriteCommand(RdpCommand command)
     {
+        if (command.Tasks.Any(task => task.Enabled && task.MasPlugin != null))
+        {
+            LastError = "MAS 任务需要本机实时代理连接，文件桥无法处理执行器回执。请更新代理并重新连接。";
+            FailureLog.Write("mas.file-bridge.unsupported", correlation: command.Id);
+            return false;
+        }
         try
         {
             EnsureDirectory();

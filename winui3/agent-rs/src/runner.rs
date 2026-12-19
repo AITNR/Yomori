@@ -1369,7 +1369,7 @@ impl Runner {
         self.log(&format!("开始执行任务：{name}"));
         self.log(&session_marker(&name, "START"));
         self.log(&format!("脚本路径：{script_text}"));
-        if task.use_args && !task.args.trim().is_empty() {
+        if task.mas_plugin.is_none() && task.use_args && !task.args.trim().is_empty() {
             self.log(&format!("启动参数：{}", task.args.trim()));
         }
 

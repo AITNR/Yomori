@@ -331,7 +331,11 @@ public sealed partial class TasksPage
                 await MasComponents.InstallAsync(package, UpdateNetworkSettings.FromConfig(VM.Config), status, catalogLifetime.Token);
                 result = $"已安装 {listing.Name} {package.Version}，共用私有运行环境。";
             }
-            catch (OperationCanceledException) { result = "已取消安装"; }
+            catch (OperationCanceledException)
+            {
+                FailureLog.Write("mas.install.cancelled", level: FailureLog.Level.Info);
+                result = "已取消安装";
+            }
             catch (Exception ex)
             {
                 FailureLog.Write("mas.install", ex);
