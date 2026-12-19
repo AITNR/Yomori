@@ -18,8 +18,12 @@ namespace Yomori.Services
 {
     internal static class FailureLog
     {
-        internal static void Write(string name, Exception error, bool localOnly) =>
-            Console.Error.WriteLine($"{name}: {error.GetType().Name}");
+        internal enum Level { Error, Warning, Info }
+
+        internal static void Write(string operation, Exception? error = null, string? correlation = null, int? code = null,
+            Level level = Level.Error, int? observations = null, long? elapsedMs = null, bool localOnly = false,
+            bool coalesce = false, bool handledRoute = false) =>
+            Console.Error.WriteLine($"{operation}: {error?.GetType().Name ?? level.ToString()}");
     }
     internal interface IMonitoredProcess { }
     internal sealed class ManagedProcessAdapter(System.Diagnostics.Process process) : IMonitoredProcess
