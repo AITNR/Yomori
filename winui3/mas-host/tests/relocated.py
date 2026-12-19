@@ -476,7 +476,7 @@ else:
             },
         }
         return {'scenario': scenario, 'module': module, 'script_type': script_type,
-                'task_uid': task_uid, 'script_uid': script_uid, 'spec': spec}
+                'task_uid': task_uid, 'task_user_uid': task_user_uid, 'script_uid': script_uid, 'spec': spec}
 
     cases = []
     for prefix, module, script_type, root, make_config, make_snapshot in (
@@ -500,7 +500,7 @@ else:
 
     def verify(summary, case):
         scenario = case['scenario']
-        task_uid, script_uid = case['task_uid'], case['script_uid']
+        task_uid, script_uid = case['task_user_uid'], case['script_uid']
         assert summary['host_errors'] == [], (scenario, summary['host_errors'])
         assert summary['active_locks'] == [], scenario
         assert summary['terminal_count'] == 1, (scenario, summary['terminal_count'])
