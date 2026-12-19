@@ -412,14 +412,14 @@ public sealed class MasProfile
 
     public string AccountDisplayName(string uid)
     {
-        if (!_users.TryGetValue(uid, out var node) || node is not JsonObject user) return string.Empty;
+        if (!_users.TryGetPropertyValue(uid, out var node) || node is not JsonObject user) return string.Empty;
         return GetUserString(user, _schema.AccountNameField, LegacyAlias(_schema.AccountNameField))
                ?? string.Empty;
     }
 
     public bool SelectAccount(string uid)
     {
-        if (!_users.TryGetValue(uid, out var node) || node is not JsonObject user) return false;
+        if (!_users.TryGetPropertyValue(uid, out var node) || node is not JsonObject user) return false;
         _selectedAccountId = uid;
         _user = user;
         return true;
@@ -446,7 +446,7 @@ public sealed class MasProfile
         if (_users.Count <= 1) throw new InvalidDataException("MAS 任务至少需要保留一个账号。");
         _users.Remove(uid);
         if (string.Equals(_selectedAccountId, uid, StringComparison.Ordinal) ||
-            !_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+            !_users.TryGetPropertyValue(_selectedAccountId, out var current) || current is not JsonObject)
         {
             _selectedAccountId = _users.First().Key;
             _user = (JsonObject)_users[_selectedAccountId]!;
@@ -457,7 +457,7 @@ public sealed class MasProfile
     public string EnsureAccount()
     {
         if (_users.Count == 0) return AddAccount();
-        if (!_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+        if (!_users.TryGetPropertyValue(_selectedAccountId, out var current) || current is not JsonObject)
         {
             _selectedAccountId = _users.First().Key;
             _user = (JsonObject)_users[_selectedAccountId]!;
@@ -848,7 +848,7 @@ public sealed class MasProfile
             EnsureAccount();
             return _user;
         }
-        if (!_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+        if (!_users.TryGetPropertyValue(_selectedAccountId, out var current) || current is not JsonObject)
         {
             _selectedAccountId = _users.First().Key;
             _user = (JsonObject)_users[_selectedAccountId]!;
