@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -195,6 +196,7 @@ public sealed class ScriptRunner
     /// </summary>
     private readonly ManualResetEventSlim _stopSignal = new(false);
     private volatile bool _pauseRequested;
+    private readonly ConcurrentDictionary<KeywordFallbackBroker.Session, byte> _keywordFallbackAttempts = new();
     private int _liveTaskWorkers;
     private volatile bool _runFinished;
 
@@ -547,6 +549,7 @@ public sealed class ScriptRunner
     public void RequestPause()
     {
         _pauseRequested = true;
+        foreach (var attempt in _keywordFallbackAttempts.Keys) attempt.Cancel();
         RaiseStatus("已暂停");
         Log("收到暂停请求：任务队列会暂停计时和后续检查，已启动的外部脚本不会被强制暂停。");
     }
@@ -1396,6 +1399,34 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
+        KeywordFallbackBroker.Session? fallback = null;
+        if (task.KeywordFallbackEnabled)
+        {
+            if (_runsInRemoteSession || !KeywordFallbackBroker.CanConfigure(task) ||
+                sourceRoot is not null || launchOkAp || monitorOkWindow || arguments.Length != 0)
+            {
+                Log("[控件兜底] 当前使用既有启动方式或非本地直接 EXE；不触发控件。");
+            }
+            else
+            {
+                try
+                {
+                    fallback = KeywordFallbackBroker.Begin(task.KeywordFallback ??
+                        throw new InvalidOperationException("尚未校准启动控件。"), scriptPath, _stopCancellation.Token);
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("script-runner.keyword-fallback-preflight", error, _correlation, localOnly: true);
+                    if (_stopRequested) return RunOutcome.StopRequested;
+                    var detail = error is InvalidOperationException ? error.Message : "无法核验规则或有其他实例正在使用。";
+                    Log("[控件兜底] " + detail);
+                    MarkTaskError(detail, name);
+                    RaiseTaskCompleted(name, index, total, 0, detail, abnormal: true);
+                    return RunOutcome.Continue;
+                }
+            }
+        }
+        using var fallbackScope = fallback;
         var logTail = StartExternalLogTail(task, workingDirectory);
 
         IMonitoredProcess process;
@@ -1403,7 +1434,8 @@ public sealed class ScriptRunner
         var launchedAt = launchOkAp || monitorOkWindow ? DateTime.UtcNow.ToFileTimeUtc() : 0;
         try
         {
-            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp);
+            process = fallback is null ? ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp)
+                : KeywordFallbackBroker.StartScript(scriptPath, workingDirectory);
         }
         catch (Exception ex)
         {
@@ -1420,7 +1452,7 @@ public sealed class ScriptRunner
         }
 
         if (!trackOkAp) gameTracker?.Begin(process.Pid);
-        started();
+        if (fallback is null) started();
         var processNames = ProcessNamesForTask(task, scriptPath);
         TrackProcess(process, processNames, task);
         if (logTail is not null)
@@ -1429,7 +1461,8 @@ public sealed class ScriptRunner
             logTail.AwaitingScreenshotProcess = false;
         }
 
-        Log($"任务「{name}」已启动，PID：{process.Pid}");
+        Log(fallback is null ? $"任务「{name}」已启动，PID：{process.Pid}"
+            : $"任务「{name}」已打开程序，正在核验控件和运行状态。");
 
 
         if (processNames.Count > 0)
@@ -1439,7 +1472,41 @@ public sealed class ScriptRunner
 
         var stopwatch = Stopwatch.StartNew();
         var confirmed = false;
-        if (trackOkAp)
+        if (fallback is not null)
+        {
+            string result;
+            _keywordFallbackAttempts.TryAdd(fallback, 0);
+            try
+            {
+                if (_pauseRequested) fallback.Cancel();
+                result = fallback.Trigger(process.Pid);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("script-runner.keyword-fallback-attempt", error, _correlation, localOnly: true);
+                result = KeywordFallbackBroker.HasUnconfirmed(scriptPath) ? "invoked-unconfirmed" : "probe-unavailable";
+            }
+            finally { _keywordFallbackAttempts.TryRemove(fallback, out _); }
+
+            if (_stopRequested) return RunOutcome.StopRequested; // leave tracked process to existing cleanup
+            if (result is not ("confirmed" or "already-running"))
+            {
+                var reason = KeywordFallbackBroker.Explain(result);
+                Log("[控件兜底] " + reason);
+                MarkTaskError(reason, name);
+                StopExternalLogTail(task);
+                UntrackProcess(process);
+                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, reason, task.WaitMode);
+                RaiseTaskCompleted(name, index, total, (int)stopwatch.Elapsed.TotalSeconds, reason, abnormal: true);
+                return RunOutcome.Continue;
+            }
+
+            Log(result == "confirmed" ? "[控件兜底] 单次触发后已确认任务开始。"
+                : "[控件兜底] 已检测到运行状态，没有点击。");
+            started();
+            confirmed = true;
+        }
+        else if (trackOkAp)
         {
             Log($"任务「{name}」正在等待 ok-ap 便携版启动工作进程。");
             while (stopwatch.Elapsed.TotalSeconds < LaunchRelayGraceSeconds)

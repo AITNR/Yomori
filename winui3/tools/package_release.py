@@ -280,6 +280,7 @@ def _verify(
 
     need("Yomori.exe", "主程序")
     need("Yomori.dll", "主程序集")
+    need("keyword-uia/Yomori.KeywordUia.exe", "本地脚本控件助手")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")
     need("ycn_rdp.dll", "内嵌 RDP 原生层")
