@@ -21,6 +21,11 @@ on:
         type: string
         default: ''
         required: false
+      mas_tag:
+        description: 与 mas_manifest 对应的归档标签（写入组件清单并用于下载同标签资产）
+        type: string
+        default: ''
+        required: false
       version:
         description: 写入程序集版本（如 2.1.0，可带 -dev.1 这类后缀）。留空 = 最新正式版修订号 +1 再挂 -dev.<run_number>（如最新 v2.4.0 → 2.4.1-dev.412）
         type: string
@@ -115,9 +120,15 @@ jobs:
         shell: pwsh
         env:
           MAS_MANIFEST: ${{ inputs.mas_manifest }}
+          MAS_TAG: ${{ inputs.mas_tag }}
         run: |
           $file = 'winui3/src/Yomori.App/mas-components.json'
           $data = $env:MAS_MANIFEST | ConvertFrom-Json
+          $tag = "$($data.tag)".Trim()
+          if ($tag -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$') { throw 'MAS 组件清单缺少有效标签' }
+          if ([string]::IsNullOrWhiteSpace($env:MAS_TAG) -or $tag -ne $env:MAS_TAG) {
+            throw "MAS 组件清单标签与归档标签不一致：$tag / $($env:MAS_TAG)"
+          }
           if ($data.schema -ne 2 -or -not $data.sdk -or -not $data.runtime.entry -or -not $data.runtime.license -or -not $data.runtime.source) {
             throw 'MAS 组件清单缺少运行环境字段'
           }
@@ -125,9 +136,12 @@ jobs:
           if ($runtime.sha256 -notmatch '^[0-9a-f]{64}$' -or $runtime.bytes -lt 1 -or $runtime.bytes -gt 8589934592) {
             throw 'MAS 运行环境摘要或大小无效'
           }
+          if ($runtime.source -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$') {
+            throw 'MAS 运行环境来源未锁定到受信任的官方仓库提交'
+          }
           if ($null -eq $data.plugins) { throw 'MAS 组件清单缺少插件表' }
           $plugins = $data.plugins.PSObject.Properties
-          if ($null -eq $plugins -or @($plugins).Count -lt 1) { throw 'MAS 组件清单缺少插件表' }
+          if ($null -eq $plugins -or @($plugins).Count -ne 8) { throw 'MAS 组件清单必须包含八个插件' }
           $allowedModes = @('AutoProxy', 'ScriptConfig', 'ScriptView')
           $hasSdkDependency = $false
           foreach ($property in $plugins) {
@@ -177,7 +191,6 @@ jobs:
             }
           }
           if (-not $hasSdkDependency) { throw 'MAS 组件清单未声明锁定 SDK 依赖' }
-          $data | Add-Member -NotePropertyName tag -NotePropertyValue "build-$env:GITHUB_RUN_NUMBER" -Force
           $data | ConvertTo-Json -Depth 8 | Set-Content $file -Encoding utf8NoBOM
       - name: 计算版本号
         id: ver

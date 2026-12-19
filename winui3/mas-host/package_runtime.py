@@ -4,6 +4,7 @@ Trusted plugin checkouts are pinned by repository and commit. Module, entry,
 version, supported task modes, execution-session capability and dependencies
 are read from the real plugin declaration instead of a fixed plugin table.
 """
+import argparse
 import ast
 import hashlib
 import json
@@ -33,6 +34,7 @@ PACKAGE_NAME = re.compile(r'^auto-mas-[a-z0-9][a-z0-9-]{0,70}$')
 MODULE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 FIELD_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 REPOSITORY = re.compile(r'^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+$')
+TAG = re.compile(r'^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$')
 I18N_HEADER = re.compile(r'^\s*<!--\s*auto-mas:i18n\s+(.*?)\s*-->', re.S)
 
 # Trusted plugin sources. Only these repositories at these exact commits may
@@ -794,9 +796,12 @@ def inspect_plugin(source, spec, sdk, mas_root):
     }
 
 
-def build():
+def build(tag='unpublished'):
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 12):
         raise RuntimeError('Windows CPython 3.12 required')
+    tag = (tag or '').strip()
+    if not TAG.fullmatch(tag):
+        raise ValueError(f'Invalid component tag: {tag!r}')
     OUT.mkdir()
     RUNTIME.mkdir()
     base = Path(sys.base_prefix)
@@ -831,7 +836,7 @@ def build():
             '只读加载固定运行环境与插件，运行数据写入本次任务的私有目录',
         ],
     )
-    manifest = {'schema': 2, 'tag': 'unpublished', 'runtime': runtime, 'sdk': sdk, 'plugins': {}}
+    manifest = {'schema': 2, 'tag': tag, 'runtime': runtime, 'sdk': sdk, 'plugins': {}}
     for spec in TRUSTED_PLUGINS:
         source = UPSTREAM / spec['folder']
         verify_trusted_checkout(source, spec)
@@ -847,4 +852,6 @@ def build():
 
 
 if __name__ == '__main__':
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tag', default='unpublished', help='component archive tag')
+    build(parser.parse_args().tag)

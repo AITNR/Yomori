@@ -38,6 +38,7 @@ jobs:
     name: MAS 运行环境、执行器及插件验证
     outputs:
       manifest: ${{ steps.runtime.outputs.manifest }}
+      tag: ${{ steps.runtime.outputs.tag }}
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
     runs-on: windows-latest
     timeout-minutes: 18
@@ -143,12 +144,25 @@ jobs:
       - name: 创建私有 Python 和插件组件
         id: runtime
         shell: pwsh
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
-          python winui3/mas-host/package_runtime.py
+          if ($env:EVENT -eq 'pull_request') {
+            $tag = "pr-$($env:PR_NUM)-$($env:RUN_NUM)"
+          } else {
+            $tag = "build-$($env:RUN_NUM)"
+          }
+          python winui3/mas-host/package_runtime.py --tag $tag
           if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
           python winui3/mas-host/tests/relocated.py
           if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
-          $manifest = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 8
+          $manifestData = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json
+          if ($manifestData.tag -ne $tag) { throw "MAS 组件清单标签与归档标签不一致：$($manifestData.tag) / $tag" }
+          if (@($manifestData.plugins.PSObject.Properties).Count -ne 8) { throw 'MAS 组件清单必须包含八个插件' }
+          $manifest = $manifestData | ConvertTo-Json -Compress -Depth 8
+          "tag=$tag" >> $env:GITHUB_OUTPUT
           "manifest=$manifest" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
@@ -226,6 +240,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       mas_manifest: ${{ needs.mas-compatibility.outputs.manifest || '' }}
+      mas_tag: ${{ needs.mas-compatibility.outputs.tag || '' }}
       self_contained: true # 测试版也做成解压即用（只比框架依赖大 30MB 左右）
 
   # ─────────────────────────────────── 每一次编译都归档一份
@@ -260,9 +275,12 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUM: ${{ github.event.pull_request.number }}
           RUN_NUM: ${{ github.run_number }}
+          MAS_TAG: ${{ needs.mas-compatibility.outputs.tag || '' }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "pull_request" ]; then
+          if [ -n "$MAS_TAG" ]; then
+            tag="$MAS_TAG"
+          elif [ "$EVENT" = "pull_request" ]; then
             tag="pr-${PR_NUM}-${RUN_NUM}"
           else
             tag="build-${RUN_NUM}"
@@ -270,10 +288,50 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "::notice::本次构建的归档标签：$tag"
 
+      - name: 校验 MAS 归档清单与组件哈希
+        if: needs.mas-compatibility.result == 'success'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          manifest='mas-assets/mas-components.json'
+          test -f "$manifest"
+          jq -e --arg tag "$TAG" '
+            .schema == 2 and
+            .tag == $tag and
+            (.runtime.entry == "python.exe") and
+            (.runtime.sha256 | test("^[0-9a-f]{64}$")) and
+            (.runtime.bytes > 0 and .runtime.bytes <= 8589934592) and
+            (.runtime.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
+            ((.plugins | type) == "object") and
+            ((.plugins | length) == 8) and
+            (all(.plugins | to_entries[];
+              (.key | test("^auto-mas-[a-z0-9][a-z0-9-]{0,70}$")) and
+              ((.value.version | type) == "string") and
+              ((.value.version | length) > 0) and
+              (.value.sha256 | test("^[0-9a-f]{64}$")) and
+              (.value.bytes > 0 and .value.bytes <= 8589934592) and
+              (.value.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$"))
+            ))
+          ' "$manifest" >/dev/null
+          verify_asset() {
+            local name="$1" expected_bytes="$2" expected_sha="$3" file="mas-assets/$1.zip"
+            test -f "$file"
+            test "$(stat -c%s "$file")" = "$expected_bytes"
+            test "$(sha256sum "$file" | cut -d' ' -f1)" = "$expected_sha"
+          }
+          verify_asset mas-runtime \
+            "$(jq -r '.runtime.bytes' "$manifest")" \
+            "$(jq -r '.runtime.sha256' "$manifest")"
+          while IFS=$'\t' read -r name bytes sha; do
+            verify_asset "$name" "$bytes" "$sha"
+          done < <(jq -r '.plugins | to_entries[] | [.key, (.value.bytes | tostring), .value.sha256] | @tsv' "$manifest" | tr -d '\r')
+
       - name: 发布归档（预发布）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
           ZIP: ${{ needs.build.outputs.zip_name }}
           SETUP: ${{ needs.build.outputs.setup_name }}
           VER: ${{ needs.build.outputs.version }}
@@ -288,7 +346,7 @@ jobs:
           # 重跑同一轮 run 时 tag 会撞同名 —— 先删旧的（连 tag），保证留下来的是这一份
           gh release delete "$TAG" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
 
-          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SHORT_SHA="${BUILD_SHA:0:7}"
 
           # PR 事件没有 head_commit.message，兜一句说明，免得说明里空一块
           COMMIT_LINE="$COMMIT_MSG"
@@ -354,6 +412,7 @@ jobs:
           if [ -d mas-assets ]; then assets+=(mas-assets/*.zip mas-assets/mas-components.json); fi
           gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$BUILD_SHA" \
             --title "$TITLE" \
             --notes-file notes.md \
             --prerelease
