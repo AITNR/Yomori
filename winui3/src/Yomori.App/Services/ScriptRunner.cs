@@ -1338,6 +1338,7 @@ public sealed class ScriptRunner
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            FailureLog.Write("script-runner.check-entry", code: ex.HResult, level: FailureLog.Level.Warning, localOnly: true);
             var cause = ex switch
             {
                 FileNotFoundException or DirectoryNotFoundException => "脚本不存在",
