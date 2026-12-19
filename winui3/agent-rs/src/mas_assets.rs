@@ -44,7 +44,16 @@ fn valid_command_id(value: &str) -> bool {
 }
 
 fn valid_sid(value: &str) -> bool {
-    value.len() <= 184 && value.starts_with("S-1-") && value.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    if value.len() > 184 {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("S-1-") else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    rest.split('-').all(|part| {
+        !part.is_empty() && part.len() <= 10 && part.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn valid_package(value: &str) -> bool {
