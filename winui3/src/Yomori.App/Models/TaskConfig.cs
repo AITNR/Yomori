@@ -91,7 +91,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set => SetProperty(ref _masPlugin, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
-    // DPAPI 加密后的 {script,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
+    // DPAPI 加密后的 {script,users,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
     [JsonPropertyName("mas_profile_json")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? MasProfileJson
@@ -426,10 +426,11 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         try
         {
             if (MasProfile.PluginSchemaResolver?.Invoke(_masPlugin!) is not { } resolved) return;
-            var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, resolved.Schema);
+            var schema = MasProfile.NormalizeSchema(resolved.ScriptType, resolved.Schema);
+            var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, schema);
             if (root is null) return;
             var profile = MasProfile.Parse(MasProfile.ValidateJson(MasProfile.Decrypt(_masProfileJson!)),
-                resolved.ScriptType, resolved.Schema);
+                resolved.ScriptType, schema);
             var before = profile.ToJson();
             profile.SetScriptRootPath(root);
             var after = profile.ToJson();

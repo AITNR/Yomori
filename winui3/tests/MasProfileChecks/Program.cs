@@ -108,6 +108,136 @@ Check(migrated["user"]!["info"]!["id"]!.GetValue<string>() == "new", "writes mod
 Check(migrated["user"]!["Info"] is JsonObject oldInfo && !oldInfo.ContainsKey("Id") && !oldInfo.ContainsKey("Password"),
     "clears legacy credential aliases");
 
+const string accountA = "a1111111-1111-1111-1111-111111111111";
+const string accountB = "b2222222-2222-2222-2222-222222222222";
+var manifestOkNteSchema = MasEditorSchema.Legacy("OkNte").WithScriptRoot("Info", "RootPath", "dir");
+var normalizedOkNte = MasProfile.NormalizeSchema("OkNte", manifestOkNteSchema);
+Check(normalizedOkNte.ScriptRootGroup == "Script" &&
+      normalizedOkNte.ScriptRootField == "ScriptPath" &&
+      normalizedOkNte.ScriptRootIsFile, "OkNte normalizes script root to file declaration");
+var oknteRoot = Path.Combine(Path.GetTempPath(), "yomori-oknte-" + Guid.NewGuid().ToString("N"));
+var oknteExe = Path.Combine(oknteRoot, "ok-nte.exe");
+Check(MasProfile.ScriptValueFromScriptPath(oknteExe, normalizedOkNte) == Path.GetFullPath(oknteExe),
+    "OkNte derives executable path from selected script");
+var oknte = MasProfile.CreateDefault("OkNte", oknteExe, "异环", manifestOkNteSchema);
+Check(oknte.Schema.ScriptRootGroup == "Script" && oknte.Schema.ScriptRootIsFile,
+    "OkNte default profile uses normalized schema");
+Check(oknte.Script["Script"]!["ScriptPath"]!.GetValue<string>() == oknteExe,
+    "OkNte default script stores Script.ScriptPath");
+Check(oknte.Script["Info"]!["RootPath"]!.GetValue<string>() == oknteRoot,
+    "OkNte default script stores Info.RootPath directory");
+oknte.Script["Script"]!["Custom"] = "keep";
+oknte.Script["Script"]!["ScriptPath"] = "stale";
+oknte.SetScriptRootPath(oknteExe);
+Check(oknte.Script["Script"]!["ScriptPath"]!.GetValue<string>() == oknteExe &&
+      oknte.Script["Info"]!["RootPath"]!.GetValue<string>() == oknteRoot &&
+      oknte.Script["Script"]!["Custom"]!.GetValue<string>() == "keep",
+    "OkNte root sync updates both paths and keeps unknown script fields");
+
+var firstAccount = oknte.SelectedAccountId;
+Check(Guid.TryParse(firstAccount, out _) && char.IsAsciiLetter(firstAccount[0]) &&
+      firstAccount.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.'),
+    "new account id is both UUID and MAS token");
+oknte.AccountName = "甲";
+oknte.AccountId = "acct-id-1";
+oknte.AccountPassword = "pw-1";
+var firstPlan = oknte.AddPlan("周计划");
+var secondPlan = oknte.AddPlan("日活动");
+oknte.AccountPlanId = firstPlan;
+var secondAccount = oknte.AddAccount("乙");
+Check(secondAccount != firstAccount && oknte.AccountCount == 2 && oknte.SelectedAccountId == secondAccount,
+    "add account selects new account");
+Check(Guid.TryParse(secondAccount, out _) && char.IsAsciiLetter(secondAccount[0]),
+    "second account id is both UUID and MAS token");
+oknte.AccountId = "acct-id-2";
+oknte.AccountPassword = "pw-2";
+oknte.AccountPlanId = secondPlan;
+oknte.User["Custom"] = new JsonObject { ["Keep"] = "second-only" };
+Check(oknte.SelectAccount(firstAccount) && oknte.AccountName == "甲" &&
+      oknte.AccountId == "acct-id-1" && oknte.AccountPassword == "pw-1" &&
+      oknte.AccountPlanId == firstPlan, "selecting account restores its fields and plan");
+oknte.AccountName = "甲改";
+Check(oknte.SelectAccount(secondAccount) && oknte.AccountName == "乙" &&
+      oknte.AccountId == "acct-id-2" && oknte.AccountPlanId == secondPlan &&
+      oknte.User["Custom"]!["Keep"]!.GetValue<string>() == "second-only",
+    "account edits stay isolated and preserve unknown groups");
+
+oknte.SelectAccount(firstAccount);
+var multiRoot = JsonNode.Parse(oknte.ToJson())!.AsObject();
+Check(multiRoot["users"] is JsonObject usersMap && usersMap.Count == 2 &&
+      usersMap[firstAccount] is JsonObject && usersMap[secondAccount] is JsonObject,
+    "multi-account JSON writes complete users map");
+Check(multiRoot["user"] is JsonObject currentMirror &&
+      JsonNode.DeepEquals(currentMirror, multiRoot["users"]![firstAccount]),
+    "user field mirrors selected account for compatibility");
+var reparsedMulti = MasProfile.Parse(oknte.ToJson(), "OkNte", manifestOkNteSchema);
+Check(reparsedMulti.SelectedAccountId == firstAccount && reparsedMulti.AccountCount == 2,
+    "parse restores selected account from user mirror");
+
+Check(oknte.RemovePlan(firstPlan) && oknte.AccountPlanId == "Fixed",
+    "removing plan resets selected account");
+Check(oknte.SelectAccount(secondAccount) && oknte.AccountPlanId == secondPlan,
+    "removing one plan leaves other references");
+var remainingPlanJson = "{\"" + secondPlan +
+    "\":{\"Info\":{\"Name\":\"保留计划\",\"Mode\":\"Weekly\",\"Note\":\"keep\"},\"ALL\":{\"Key\":{\"Configs\":{\"day\":1}}}}}";
+oknte.SetPlansJson(remainingPlanJson);
+var preservedPlan = JsonNode.Parse(oknte.GetPlanJson(secondPlan))!.AsObject();
+Check(oknte.PlanName(secondPlan) == "保留计划" &&
+      preservedPlan["Info"]!["Note"]!.GetValue<string>() == "keep" &&
+      preservedPlan["ALL"]!["Key"]!["Configs"]!["day"]!.GetValue<int>() == 1,
+    "plan JSON edit preserves unedited plan fields");
+Check(oknte.AccountPlanId == secondPlan &&
+      oknte.SelectAccount(firstAccount) && oknte.AccountPlanId == "Fixed",
+    "plan edit keeps valid references and former removed references");
+oknte.AccountPlanId = secondPlan;
+oknte.SetPlansJson("{}");
+Check(oknte.AccountPlanId == "Fixed" &&
+      oknte.SelectAccount(secondAccount) && oknte.AccountPlanId == "Fixed",
+    "replacing plans resets every missing reference");
+oknte.SetPlansJson(remainingPlanJson);
+oknte.SelectAccount(firstAccount);
+oknte.AccountPlanId = secondPlan;
+oknte.SelectAccount(secondAccount);
+oknte.AccountPlanId = secondPlan;
+Check(oknte.RemovePlan(secondPlan) && oknte.AccountPlanId == "Fixed" &&
+      oknte.SelectAccount(firstAccount) && oknte.AccountPlanId == "Fixed",
+    "removing a shared plan resets all accounts");
+
+Check(oknte.RemoveAccount(firstAccount) && oknte.AccountCount == 1 &&
+      oknte.SelectedAccountId == secondAccount, "removing selected account selects remaining");
+try { oknte.RemoveAccount(secondAccount); Check(false, "last account cannot be removed"); }
+catch (InvalidDataException) { Check(true, "last account cannot be removed"); }
+
+var legacySingle = MasProfile.Parse(
+    "{\"top\":{\"keep\":1},\"script\":{\"Custom\":{\"x\":2}}," +
+    "\"user\":{\"info\":{\"name\":\"旧账号\"},\"Extra\":{\"keep\":3}},\"plans\":{}}",
+    "OkNte", manifestOkNteSchema);
+Check(legacySingle.AccountCount == 1 && legacySingle.AccountName == "旧账号",
+    "legacy single account migrates into users");
+var migratedLegacyRoot = JsonNode.Parse(legacySingle.ToJson())!.AsObject();
+var migratedUsers = migratedLegacyRoot["users"] as JsonObject;
+Check(migratedUsers is { Count: 1 }, "legacy single account saves as users map");
+var migratedAccountId = legacySingle.SelectedAccountId;
+Check(migratedUsers![migratedAccountId]!["Extra"]!["keep"]!.GetValue<int>() == 3 &&
+      migratedLegacyRoot["top"]!["keep"]!.GetValue<int>() == 1 &&
+      migratedLegacyRoot["script"]!["Custom"]!["x"]!.GetValue<int>() == 2,
+    "legacy migration keeps unknown root, script and account fields");
+
+var usersPriority = MasProfile.Parse(
+    "{\"script\":{},\"users\":{\"" + accountA + "\":{\"info\":{\"name\":\"甲\"}}," +
+    "\"" + accountB + "\":{\"info\":{\"name\":\"乙\"}}}," +
+    "\"user\":{\"info\":{\"name\":\"乙\"}},\"plans\":{}}",
+    "OkNte", manifestOkNteSchema);
+Check(usersPriority.AccountCount == 2 && usersPriority.SelectedAccountId == accountB &&
+      usersPriority.AccountName == "乙", "users take priority over legacy user mirror");
+
+try { MasProfile.ValidateJson("{\"users\":[]}"); Check(false, "users section must be object"); }
+catch (InvalidDataException) { Check(true, "users section must be object"); }
+try { MasProfile.ValidateJson("{\"users\":{\"" + accountA + "\":[]}}"); Check(false, "users values must be objects"); }
+catch (InvalidDataException) { Check(true, "users values must be objects"); }
+try { MasProfile.ValidateJson("{\"users\":{\"1bad\":{}}}"); Check(false, "users ids must be valid tokens"); }
+catch (InvalidDataException) { Check(true, "users ids must be valid tokens"); }
+
 var okww = MasProfile.CreateDefault("Okww", @"D:\ok-ww", "鸣潮");
 Check(!okww.UsesPassword && okww.UsesPlanMap, "Okww uses plans and no password field");
 okww.AccountPassword = "ignored";
@@ -203,6 +333,48 @@ if (OperatingSystem.IsWindows())
     var assigned = new TaskConfig { MasProfileJson = plain };
     Check(assigned.MasProfileJson is { Length: > 10 } && assigned.MasProfileJson != plain, "direct plaintext assignment is encrypted");
     Check(assigned.ReadMasProfileJson() == plain, "direct plaintext assignment roundtrips");
+
+    var secretProfile = MasProfile.CreateDefault("OkNte", oknteExe, "异环", manifestOkNteSchema);
+    secretProfile.AccountName = "隐藏账号-甲";
+    secretProfile.AccountId = "id-one";
+    secretProfile.AccountPassword = "zz" + "-alpha";
+    secretProfile.AddAccount("隐藏账号-乙");
+    secretProfile.AccountId = "id-two";
+    secretProfile.AccountPassword = "zz-beta";
+    var secretJson = secretProfile.ToJson();
+    var secretTask = new TaskConfig { MasPlugin = "auto-mas-oknte-adapter", ScriptPath = oknteExe };
+    secretTask.SetMasProfileJson(secretJson);
+    var cipherBytes = Convert.FromBase64String(secretTask.MasProfileJson!);
+    var cipherText = System.Text.Encoding.UTF8.GetString(cipherBytes);
+    Check(!cipherText.Contains("隐藏账号-甲") && !cipherText.Contains("id-one") &&
+          !cipherText.Contains("zz" + "-alpha") && !cipherText.Contains("zz-beta"),
+        "multi-account credentials encrypted at rest");
+    Check(secretTask.ReadMasProfileJson() == secretJson, "multi-account profile decrypts roundtrip");
+
+    var previousResolver = MasProfile.PluginSchemaResolver;
+    try
+    {
+        MasProfile.PluginSchemaResolver = name => name == "auto-mas-oknte-adapter"
+            ? ("OkNte", manifestOkNteSchema)
+            : null;
+        var syncProfile = MasProfile.CreateDefault("OkNte", oknteExe, "异环", manifestOkNteSchema);
+        syncProfile.Script["Script"]!["Custom"] = "keep";
+        var syncTask = new TaskConfig { MasPlugin = "auto-mas-oknte-adapter", ScriptPath = oknteExe };
+        syncTask.SetMasProfileJson(syncProfile.ToJson());
+        var syncExe = Path.Combine(Path.GetTempPath(), "yomori-oknte-sync-" + Guid.NewGuid().ToString("N"), "ok-nte.exe");
+        syncTask.ScriptPath = syncExe;
+        syncTask.SynchronizeMasScriptRoot();
+        var synced = MasProfile.Parse(syncTask.ReadMasProfileJson()!, "OkNte", manifestOkNteSchema);
+        Check(synced.Script["Script"]!["ScriptPath"]!.GetValue<string>() == syncExe &&
+              synced.Script["Info"]!["RootPath"]!.GetValue<string>() == Path.GetDirectoryName(syncExe),
+            "TaskConfig sync writes both OkNte paths");
+        Check(synced.Script["Script"]!["Custom"]!.GetValue<string>() == "keep",
+            "TaskConfig path sync keeps unknown script fields");
+    }
+    finally
+    {
+        MasProfile.PluginSchemaResolver = previousResolver;
+    }
 }
 var nonMas = new TaskConfig { ScriptPath = Path.Combine(Path.GetTempPath(), "missing", "BetterGI.exe") };
 Check(nonMas.ReadMasProfileJson() is null, "non-MAS task has no profile");

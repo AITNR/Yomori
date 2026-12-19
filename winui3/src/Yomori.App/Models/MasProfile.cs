@@ -93,7 +93,44 @@ public sealed class MasEditorSchema
             PlanNameGroup = "info",
             PlanNameField = "name",
         },
+        "OkNte" => new MasEditorSchema
+        {
+            ScriptRootGroup = "Script",
+            ScriptRootField = "ScriptPath",
+            ScriptRootKind = "file",
+            ScriptNameGroup = "Info",
+            ScriptNameField = "Name",
+            AccountGroup = "info",
+            AccountNameField = "name",
+            AccountIdField = "id",
+            AccountPasswordField = "password",
+            AccountEnabledField = "enabled",
+            AccountPlanField = "plan_mode",
+            AccountPlanFixed = "Fixed",
+            PlanNameGroup = "Info",
+            PlanNameField = "Name",
+        },
         _ => Generic(),
+    };
+
+    public MasEditorSchema WithScriptRoot(string group, string field, string kind) => new()
+    {
+        ScriptRootGroup = group,
+        ScriptRootField = field,
+        ScriptRootKind = kind,
+        ScriptNameGroup = ScriptNameGroup,
+        ScriptNameField = ScriptNameField,
+        AccountGroup = AccountGroup,
+        AccountNameField = AccountNameField,
+        AccountIdField = AccountIdField,
+        AccountPasswordField = AccountPasswordField,
+        AccountEnabledField = AccountEnabledField,
+        AccountPlanField = AccountPlanField,
+        AccountPlanFixed = AccountPlanFixed,
+        PlanNameGroup = PlanNameGroup,
+        PlanNameField = PlanNameField,
+        AccountPlanJsonGroup = AccountPlanJsonGroup,
+        AccountPlanJsonField = AccountPlanJsonField,
     };
 
     public static MasEditorSchema? Parse(JsonObject? node)
@@ -202,30 +239,50 @@ public sealed class MasEditorSchema
 }
 
 /// <summary>
-/// MAS 任务的私有配置体：<c>{ "script": {...}, "user": {...}, "plans": {...} }</c>。
-/// 落盘时由 <see cref="TaskConfig.MasProfileJson"/> 整体经 DPAPI 加密，界面只在用户主动
-/// 编辑时解密，日志与摘要绝不包含账号 ID、密码、令牌或配置正文。
+/// MAS 任务的私有配置体：<c>{ "script": {...}, "users": {...}, "user": {...}, "plans": {...} }</c>。
+/// <c>users</c> 是完整账号映射，<c>user</c> 是当前账号的兼容镜像；落盘时由
+/// <see cref="TaskConfig.MasProfileJson"/> 整体经 DPAPI 加密，界面只在用户主动编辑时解密，
+/// 日志与摘要绝不包含账号 ID、密码、令牌或配置正文。
 /// </summary>
 public sealed class MasProfile
 {
     public const int MaxBytes = 1024 * 1024;
+    public const int MaxAccounts = 32;
     public const string LegacyFileName = "yomori-mas.json";
 
     private JsonObject _script;
-    private JsonObject _user;
     private JsonObject _plans;
+    private readonly JsonObject _users;
+    private readonly JsonObject _extraRoot;
     private readonly MasEditorSchema _schema;
+    private JsonObject _user;
+    private string _selectedAccountId;
 
     // Bound by the WinUI component manifest. Test and legacy hosts fall back to legacy layouts.
     internal static Func<string, (string ScriptType, MasEditorSchema Schema)?>? PluginSchemaResolver { get; set; }
 
-    private MasProfile(string scriptType, JsonObject script, JsonObject user, JsonObject plans, MasEditorSchema? schema)
+    private MasProfile(string scriptType, JsonObject script, JsonObject plans, JsonObject users,
+        string? selectedAccountId, JsonObject? extraRoot, MasEditorSchema? schema)
     {
         ScriptType = scriptType;
         _script = script;
-        _user = user;
         _plans = plans;
-        _schema = schema ?? MasEditorSchema.Legacy(scriptType);
+        _users = users;
+        _extraRoot = extraRoot ?? new JsonObject();
+        _schema = NormalizeSchema(scriptType, schema);
+        if (_users.Count == 0)
+        {
+            _selectedAccountId = string.Empty;
+            _user = new JsonObject();
+            return;
+        }
+
+        _selectedAccountId = selectedAccountId is not null &&
+                             _users.TryGetPropertyValue(selectedAccountId, out var selected) &&
+                             selected is JsonObject
+            ? selectedAccountId
+            : _users.First().Key;
+        _user = (JsonObject)_users[_selectedAccountId]!;
     }
 
     public string ScriptType { get; }
@@ -236,49 +293,176 @@ public sealed class MasProfile
     public MasEditorSchema Schema => _schema;
 
     public static MasProfile Empty(string scriptType, MasEditorSchema? schema = null) =>
-        new(scriptType, new JsonObject(), new JsonObject(), new JsonObject(), schema);
+        new(scriptType, new JsonObject(), new JsonObject(), new JsonObject(), null, null, schema);
 
     public static MasProfile CreateDefault(string scriptType, string? rootPath, string? name = null,
         MasEditorSchema? schema = null)
     {
-        var resolved = schema ?? MasEditorSchema.Legacy(scriptType);
+        var resolved = NormalizeSchema(scriptType, schema);
+        var users = new JsonObject();
+        var uid = NewAccountUid(users);
+        users[uid] = DefaultUser(scriptType, resolved);
         return new MasProfile(scriptType, DefaultScript(scriptType, resolved, rootPath, name),
-            DefaultUser(scriptType, resolved), new JsonObject(), resolved);
+            new JsonObject(), users, uid, null, resolved);
     }
 
     public static MasProfile Parse(string? json, string scriptType, MasEditorSchema? schema = null)
     {
         if (string.IsNullOrWhiteSpace(json)) return Empty(scriptType, schema);
         var root = ParseObject(json, "MAS 配置不是有效的 JSON 对象。");
-        return new MasProfile(scriptType,
-            Section(root, "script"), Section(root, "user"), Section(root, "plans"), schema);
+        var script = Section(root, "script");
+        var plans = Section(root, "plans");
+        var extraRoot = new JsonObject();
+        foreach (var (key, value) in root)
+        {
+            if (key is "script" or "user" or "users" or "plans") continue;
+            extraRoot[key] = value?.DeepClone();
+        }
+
+        JsonObject? legacyUser = null;
+        if (root["user"] is JsonObject legacy)
+            legacyUser = (JsonObject)legacy.DeepClone();
+        else if (root["user"] is not null)
+            throw new InvalidDataException("MAS 配置的 user 字段必须是 JSON 对象。");
+
+        var users = new JsonObject();
+        if (root["users"] is { } usersNode)
+        {
+            if (usersNode is not JsonObject userMap)
+                throw new InvalidDataException("MAS 配置的 users 字段必须是 JSON 对象。");
+            if (userMap.Count > MaxAccounts)
+                throw new InvalidDataException($"MAS 任务最多支持 {MaxAccounts} 个账号。");
+            foreach (var (uid, node) in userMap)
+            {
+                if (!ValidAccountUid(uid))
+                    throw new InvalidDataException("MAS 配置包含无效的账号标识。");
+                if (node is not JsonObject user)
+                    throw new InvalidDataException("MAS 配置的 users 账号值必须是 JSON 对象。");
+                users[uid] = user.DeepClone();
+            }
+        }
+
+        string? selectedAccountId = null;
+        if (users.Count > 0)
+        {
+            if (legacyUser is not null)
+            {
+                foreach (var (uid, node) in users)
+                {
+                    if (!JsonNode.DeepEquals(node, legacyUser)) continue;
+                    selectedAccountId = uid;
+                    break;
+                }
+            }
+            selectedAccountId ??= users.First().Key;
+        }
+        else if (legacyUser is not null)
+        {
+            selectedAccountId = NewAccountUid(users);
+            users[selectedAccountId] = legacyUser;
+        }
+
+        return new MasProfile(scriptType, script, plans, users, selectedAccountId, extraRoot, schema);
     }
 
     public string ToJson()
     {
-        var root = new JsonObject
+        var root = new JsonObject();
+        foreach (var (key, value) in _extraRoot) root[key] = value?.DeepClone();
+        root["script"] = _script.DeepClone();
+        root["user"] = _user.DeepClone();
+        if (_users.Count > 0)
         {
-            ["script"] = _script.DeepClone(),
-            ["user"] = _user.DeepClone(),
-            ["plans"] = _plans.DeepClone(),
-        };
+            var users = new JsonObject();
+            foreach (var (uid, value) in _users) users[uid] = value?.DeepClone();
+            root["users"] = users;
+        }
+        root["plans"] = _plans.DeepClone();
         return root.ToJsonString(JsonOptions);
     }
 
     /// <summary>不含任何凭据值的界面摘要。</summary>
     public string Describe()
     {
-        var parts = new List<string>
-        {
-            string.IsNullOrWhiteSpace(AccountName) ? "账号：未命名" : $"账号：{AccountName}",
-            HasAccountId ? (string.IsNullOrEmpty(AccountId) ? "账号 ID：未填写" : "账号 ID：已填写") : "账号 ID：不使用",
-        };
+        var parts = new List<string>();
+        var accountName = string.IsNullOrWhiteSpace(AccountName) ? "未命名" : AccountName;
+        parts.Add(_users.Count > 1 ? $"账号 {_users.Count} 个（当前：{accountName}）" : $"账号：{accountName}");
+        parts.Add(HasAccountId
+            ? (string.IsNullOrEmpty(AccountId) ? "账号 ID：未填写" : "账号 ID：已填写")
+            : "账号 ID：不使用");
         if (UsesPassword) parts.Add(string.IsNullOrEmpty(AccountPassword) ? "密码：未填写" : "密码：已填写");
         parts.Add(AccountEnabled ? "已启用" : "已停用");
         if (UsesPlanMap) parts.Add($"计划表：{_plans.Count} 个");
         else if (SupportsBetterGiPlan)
             parts.Add(string.IsNullOrWhiteSpace(BetterGiPlanText) ? "一条龙计划：未填写" : "一条龙计划：已填写");
         return string.Join(" · ", parts);
+    }
+
+    public static MasEditorSchema NormalizeSchema(string scriptType, MasEditorSchema? schema)
+    {
+        var resolved = schema ?? MasEditorSchema.Legacy(scriptType);
+        return IsOkNte(scriptType)
+            ? resolved.WithScriptRoot("Script", "ScriptPath", "file")
+            : resolved;
+    }
+
+    public IReadOnlyList<string> AccountIds => _users.Select(pair => pair.Key).ToArray();
+    public string SelectedAccountId => _selectedAccountId;
+    public int AccountCount => _users.Count;
+
+    public string AccountDisplayName(string uid)
+    {
+        if (!_users.TryGetValue(uid, out var node) || node is not JsonObject user) return string.Empty;
+        return GetUserString(user, _schema.AccountNameField, LegacyAlias(_schema.AccountNameField))
+               ?? string.Empty;
+    }
+
+    public bool SelectAccount(string uid)
+    {
+        if (!_users.TryGetValue(uid, out var node) || node is not JsonObject user) return false;
+        _selectedAccountId = uid;
+        _user = user;
+        return true;
+    }
+
+    public string AddAccount(string? name = null)
+    {
+        if (_users.Count >= MaxAccounts)
+            throw new InvalidDataException($"MAS 任务最多支持 {MaxAccounts} 个账号。");
+        var user = DefaultUser(ScriptType, _schema);
+        var label = string.IsNullOrWhiteSpace(name) ? $"账号 {_users.Count + 1}" : name!.Trim();
+        SetUserString(user, _schema.AccountGroup, _schema.AccountNameField,
+            LegacyAlias(_schema.AccountNameField), label);
+        var uid = NewAccountUid(_users);
+        _users[uid] = user;
+        _selectedAccountId = uid;
+        _user = user;
+        return uid;
+    }
+
+    public bool RemoveAccount(string uid)
+    {
+        if (!_users.ContainsKey(uid)) return false;
+        if (_users.Count <= 1) throw new InvalidDataException("MAS 任务至少需要保留一个账号。");
+        _users.Remove(uid);
+        if (string.Equals(_selectedAccountId, uid, StringComparison.Ordinal) ||
+            !_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+        {
+            _selectedAccountId = _users.First().Key;
+            _user = (JsonObject)_users[_selectedAccountId]!;
+        }
+        return true;
+    }
+
+    public string EnsureAccount()
+    {
+        if (_users.Count == 0) return AddAccount();
+        if (!_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+        {
+            _selectedAccountId = _users.First().Key;
+            _user = (JsonObject)_users[_selectedAccountId]!;
+        }
+        return _selectedAccountId;
     }
 
     public bool HasAccountId => _schema.HasAccountId;
@@ -332,20 +516,8 @@ public sealed class MasProfile
 
     public string AccountPlanId
     {
-        get
-        {
-            if (!UsesPlanMap) return string.Empty;
-            var fieldName = _schema.AccountPlanField;
-            var value = GetInfoString(fieldName, LegacyAlias(fieldName));
-            return string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!;
-        }
-        set
-        {
-            if (!UsesPlanMap) return;
-            var normalized = string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!.Trim();
-            var fieldName = _schema.AccountPlanField;
-            SetInfoString(fieldName, LegacyAlias(fieldName), normalized);
-        }
+        get => GetUserPlanId(_user);
+        set => SetUserPlanId(EnsureCurrentUser(), value);
     }
 
     public string BetterGiPlanText
@@ -360,7 +532,8 @@ public sealed class MasProfile
         set
         {
             if (!SupportsBetterGiPlan) return;
-            var group = EnsureObject(_user, _schema.AccountPlanJsonGroup);
+            var user = EnsureCurrentUser();
+            var group = EnsureObject(user, _schema.AccountPlanJsonGroup);
             var fieldName = _schema.AccountPlanJsonField;
             var text = value ?? string.Empty;
             if (text.Trim().Length == 0) group[fieldName] = string.Empty;
@@ -412,8 +585,15 @@ public sealed class MasProfile
     public bool RemovePlan(string uid)
     {
         if (!_plans.Remove(uid)) return false;
-        if (UsesPlanMap && AccountPlanId == uid)
-            AccountPlanId = FixedPlanValue;
+        if (UsesPlanMap)
+        {
+            foreach (var (_, node) in _users)
+            {
+                if (node is not JsonObject user) continue;
+                if (string.Equals(GetUserPlanId(user), uid, StringComparison.Ordinal))
+                    SetUserPlanId(user, FixedPlanValue);
+            }
+        }
         return true;
     }
 
@@ -430,12 +610,20 @@ public sealed class MasProfile
     public void SetPlansJson(string json)
     {
         var parsed = ParseObject(json, "计划表配置必须是 JSON 对象。");
-        foreach (var pair in parsed.ToArray())
+        foreach (var (_, value) in parsed)
         {
-            if (pair.Value is not JsonObject)
-                throw new InvalidDataException($"计划表 {pair.Key} 必须是 JSON 对象。");
+            if (value is not JsonObject)
+                throw new InvalidDataException("计划表中的每个计划值都必须是 JSON 对象。");
         }
         _plans = parsed;
+        if (!UsesPlanMap) return;
+        foreach (var (_, node) in _users)
+        {
+            if (node is not JsonObject user) continue;
+            var current = GetUserPlanId(user);
+            if (current != FixedPlanValue && !_plans.ContainsKey(current))
+                SetUserPlanId(user, FixedPlanValue);
+        }
     }
 
     public string GetPlanJson(string uid)
@@ -457,6 +645,10 @@ public sealed class MasProfile
         var root = rootPath!.Trim();
         var group = EnsureObject(_script, _schema.ScriptRootGroup);
         group[_schema.ScriptRootField] = root;
+        if (!IsOkNte(ScriptType)) return;
+        var info = EnsureObject(_script, "Info");
+        var folder = _schema.ScriptRootIsFile ? RootPathFromScriptPath(root) : root;
+        info["RootPath"] = folder ?? string.Empty;
     }
 
     public static string? RootPathFromScriptPath(string? scriptPath)
@@ -514,6 +706,20 @@ public sealed class MasProfile
         ValidateOptionalObject(root, "script");
         ValidateOptionalObject(root, "user");
         ValidateOptionalObject(root, "plans");
+        if (root["users"] is { } usersNode)
+        {
+            if (usersNode is not JsonObject users)
+                throw new InvalidDataException("MAS 配置的 users 字段必须是 JSON 对象。");
+            if (users.Count > MaxAccounts)
+                throw new InvalidDataException($"MAS 任务最多支持 {MaxAccounts} 个账号。");
+            foreach (var (uid, node) in users)
+            {
+                if (!ValidAccountUid(uid))
+                    throw new InvalidDataException("MAS 配置包含无效的账号标识。");
+                if (node is not JsonObject)
+                    throw new InvalidDataException("MAS 配置的 users 账号值必须是 JSON 对象。");
+            }
+        }
         return json!;
     }
 
@@ -545,6 +751,11 @@ public sealed class MasProfile
         {
             var group = EnsureObject(script, schema.ScriptRootGroup);
             group[schema.ScriptRootField] = path;
+        }
+        if (IsOkNte(scriptType))
+        {
+            var info = EnsureObject(script, "Info");
+            info["RootPath"] = RootPathFromScriptPath(path) ?? string.Empty;
         }
         if (schema.HasScriptName)
         {
@@ -600,6 +811,9 @@ public sealed class MasProfile
                 info["server"] = "官服";
                 info["if_quick_config"] = true;
                 break;
+            case "OkNte":
+                info["mode"] = "shared";
+                break;
         }
         return new JsonObject { [schema.AccountGroup] = info };
     }
@@ -610,7 +824,7 @@ public sealed class MasProfile
         var plan = new JsonObject();
         var group = EnsureObject(plan, _schema.PlanNameGroup);
         group[_schema.PlanNameField] = name;
-        if (ScriptType == "Okww")
+        if (ScriptType is "Okww" or "OkNte")
         {
             group["Mode"] = "Weekly";
             group["RotateDays"] = 7;
@@ -626,6 +840,37 @@ public sealed class MasProfile
     private JsonObject? InfoObject =>
         _schema.AccountGroup.Length > 0 && _user[_schema.AccountGroup] is JsonObject group ? group : null;
     private JsonObject? LegacyInfoObject => _user["Info"] is JsonObject legacy ? legacy : null;
+
+    private JsonObject EnsureCurrentUser()
+    {
+        if (_users.Count == 0)
+        {
+            EnsureAccount();
+            return _user;
+        }
+        if (!_users.TryGetValue(_selectedAccountId, out var current) || current is not JsonObject)
+        {
+            _selectedAccountId = _users.First().Key;
+            _user = (JsonObject)_users[_selectedAccountId]!;
+        }
+        return _user;
+    }
+
+    private string GetUserPlanId(JsonObject user)
+    {
+        if (!UsesPlanMap) return string.Empty;
+        var fieldName = _schema.AccountPlanField;
+        var value = GetUserString(user, fieldName, LegacyAlias(fieldName));
+        return string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!;
+    }
+
+    private void SetUserPlanId(JsonObject user, string? value)
+    {
+        if (!UsesPlanMap) return;
+        var normalized = string.IsNullOrWhiteSpace(value) ? FixedPlanValue : value!.Trim();
+        var fieldName = _schema.AccountPlanField;
+        SetUserString(user, _schema.AccountGroup, fieldName, LegacyAlias(fieldName), normalized);
+    }
 
     private static string? LegacyAlias(string field) => field.ToLowerInvariant() switch
     {
@@ -645,18 +890,27 @@ public sealed class MasProfile
     }
 
     private string? GetInfoString(string modernKey, string? legacyKey)
+        => GetUserString(_user, modernKey, legacyKey);
+
+    private string? GetUserString(JsonObject user, string modernKey, string? legacyKey)
     {
         if (modernKey.Length == 0) return null;
-        if (InfoObject is { } info && TryString(info[modernKey], out var value)) return value;
-        if (legacyKey is not null && LegacyInfoObject is { } legacy && TryString(legacy[legacyKey], out value)) return value;
+        if (_schema.AccountGroup.Length > 0 && user[_schema.AccountGroup] is JsonObject info &&
+            TryString(info[modernKey], out var value)) return value;
+        if (legacyKey is not null && user["Info"] is JsonObject legacy &&
+            TryString(legacy[legacyKey], out value)) return value;
         return null;
     }
 
     private bool? GetInfoBool(string modernKey, string? legacyKey)
+        => GetUserBool(_user, modernKey, legacyKey);
+
+    private bool? GetUserBool(JsonObject user, string modernKey, string? legacyKey)
     {
         if (modernKey.Length == 0) return null;
-        if (InfoObject is { } info && info[modernKey] is JsonValue modern && modern.TryGetValue<bool>(out var value)) return value;
-        if (legacyKey is not null && LegacyInfoObject is { } legacy &&
+        if (_schema.AccountGroup.Length > 0 && user[_schema.AccountGroup] is JsonObject info &&
+            info[modernKey] is JsonValue modern && modern.TryGetValue<bool>(out var value)) return value;
+        if (legacyKey is not null && user["Info"] is JsonObject legacy &&
             legacy[legacyKey] is JsonValue old && old.TryGetValue<bool>(out value)) return value;
         return null;
     }
@@ -664,17 +918,35 @@ public sealed class MasProfile
     private void SetInfoString(string modernKey, string? legacyKey, string value)
     {
         if (modernKey.Length == 0) return;
-        var info = EnsureObject(_user, _schema.AccountGroup.Length > 0 ? _schema.AccountGroup : "info");
+        SetUserString(EnsureCurrentUser(), _schema.AccountGroup, modernKey, legacyKey, value);
+    }
+
+    private void SetUserString(JsonObject user, string group, string modernKey, string? legacyKey, string value)
+    {
+        if (modernKey.Length == 0) return;
+        var groupName = group.Length > 0 ? group : "info";
+        var info = EnsureObject(user, groupName);
         info[modernKey] = value ?? string.Empty;
-        if (legacyKey is not null && LegacyInfoObject is { } legacy) legacy.Remove(legacyKey);
+        if (legacyKey is not null && user["Info"] is JsonObject legacy &&
+            !(ReferenceEquals(info, legacy) && string.Equals(modernKey, legacyKey, StringComparison.Ordinal)))
+            legacy.Remove(legacyKey);
     }
 
     private void SetInfoBool(string modernKey, string? legacyKey, bool value)
     {
         if (modernKey.Length == 0) return;
-        var info = EnsureObject(_user, _schema.AccountGroup.Length > 0 ? _schema.AccountGroup : "info");
+        SetUserBool(EnsureCurrentUser(), _schema.AccountGroup, modernKey, legacyKey, value);
+    }
+
+    private void SetUserBool(JsonObject user, string group, string modernKey, string? legacyKey, bool value)
+    {
+        if (modernKey.Length == 0) return;
+        var groupName = group.Length > 0 ? group : "info";
+        var info = EnsureObject(user, groupName);
         info[modernKey] = value;
-        if (legacyKey is not null && LegacyInfoObject is { } legacy) legacy.Remove(legacyKey);
+        if (legacyKey is not null && user["Info"] is JsonObject legacy &&
+            !(ReferenceEquals(info, legacy) && string.Equals(modernKey, legacyKey, StringComparison.Ordinal)))
+            legacy.Remove(legacyKey);
     }
 
     private static JsonObject Section(JsonObject root, string key)
@@ -688,6 +960,24 @@ public sealed class MasProfile
     {
         if (root[key] is { } value && value is not JsonObject)
             throw new InvalidDataException($"MAS 配置的 {key} 字段必须是 JSON 对象。");
+    }
+
+    private static bool IsOkNte(string scriptType) =>
+        string.Equals(scriptType, "OkNte", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ValidAccountUid(string value) =>
+        value.Length is > 0 and <= 64 &&
+        char.IsAsciiLetter(value[0]) &&
+        value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.');
+
+    private static string NewAccountUid(JsonObject users)
+    {
+        while (true)
+        {
+            var seed = Guid.NewGuid().ToString("D");
+            var uid = new Guid("a" + seed[1..]).ToString("D");
+            if (!users.ContainsKey(uid)) return uid;
+        }
     }
 
     private static JsonObject ParseObject(string json, string error)

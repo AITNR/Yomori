@@ -61,7 +61,7 @@ public sealed partial class TasksPage
             lines.Add("现有 MAS 配置无法读取或已损坏，请重新编辑保存。");
         }
         MasProfileSummary.Text = string.Join("\n", lines);
-        MasProfileHint.Text = "账号与计划字段按插件声明编辑；账号 ID、密码与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
+        MasProfileHint.Text = "账号与计划字段按插件声明编辑；全部账号、ID、密码与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
         MasEditButton.IsEnabled = VM.CanEdit && !VM.IsRunning;
     }
 
@@ -84,11 +84,13 @@ public sealed partial class TasksPage
         MasProfile profile;
         try
         {
+            var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
             var json = task.ReadMasProfileJson();
             profile = string.IsNullOrWhiteSpace(json)
                 ? MasProfile.CreateDefault(component.ScriptType,
-                    MasProfile.ScriptValueFromScriptPath(task.ScriptPath, component.Editor), task.Name, component.Editor)
-                : MasProfile.Parse(json, component.ScriptType, component.Editor);
+                    MasProfile.ScriptValueFromScriptPath(task.ScriptPath, schema), task.Name, schema)
+                : MasProfile.Parse(json, component.ScriptType, schema);
+            profile.EnsureAccount();
         }
         catch (Exception error)
         {
@@ -114,6 +116,21 @@ public sealed partial class TasksPage
             errorText.Visibility = Visibility.Collapsed;
         }
 
+        var accountPicker = new ComboBox
+        {
+            Header = "选择账号",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var addAccountButton = new Button { Content = "新增账号" };
+        var removeAccountButton = new Button { Content = "删除当前账号" };
+        var accountButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+        };
+        accountButtons.Children.Add(addAccountButton);
+        accountButtons.Children.Add(removeAccountButton);
+
         var nameBox = new TextBox { Header = "账号名称", Text = profile.AccountName };
         var idBox = new TextBox
         {
@@ -132,41 +149,21 @@ public sealed partial class TasksPage
             OffContent = "停用",
             IsOn = profile.AccountEnabled,
         };
-        var content = new StackPanel { Spacing = 10 };
-        content.Children.Add(nameBox);
-        if (profile.HasAccountId) content.Children.Add(idBox);
-        if (profile.UsesPassword) content.Children.Add(passwordBox);
-        content.Children.Add(enabledToggle);
 
         ComboBox? planPicker = null;
+        StackPanel? planButtons = null;
+        Button? addPlanButton = null;
+        Button? removePlanButton = null;
         TextBox? plansBox = null;
-        void RefreshPlanPicker(string? preferred = null)
-        {
-            if (planPicker is null) return;
-            var previous = preferred ?? (planPicker.SelectedItem as ComboBoxItem)?.Tag as string ?? profile.AccountPlanId;
-            var items = new List<ComboBoxItem>
-            {
-                new() { Content = profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
-            };
-            foreach (var uid in profile.PlanIds)
-                items.Add(new ComboBoxItem { Content = profile.PlanName(uid), Tag = uid });
-            planPicker.ItemsSource = items;
-            planPicker.SelectedItem = items.FirstOrDefault(item => string.Equals(item.Tag as string, previous, StringComparison.Ordinal))
-                ?? items[0];
-        }
-
         if (profile.UsesPlanMap)
         {
             planPicker = new ComboBox { Header = "使用的计划表", HorizontalAlignment = HorizontalAlignment.Stretch };
-            RefreshPlanPicker();
-            content.Children.Add(planPicker);
-            var planButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var addPlan = new Button { Content = "新增计划表" };
-            var removePlan = new Button { Content = "删除所选计划表" };
-            planButtons.Children.Add(addPlan);
-            planButtons.Children.Add(removePlan);
-            content.Children.Add(planButtons);
-            var plansJsonBox = new TextBox
+            planButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            addPlanButton = new Button { Content = "新增计划表" };
+            removePlanButton = new Button { Content = "删除所选计划表" };
+            planButtons.Children.Add(addPlanButton);
+            planButtons.Children.Add(removePlanButton);
+            plansBox = new TextBox
             {
                 Header = "计划表配置（JSON）",
                 AcceptsReturn = true,
@@ -176,71 +173,6 @@ public sealed partial class TasksPage
                 MaxHeight = 190,
                 Text = profile.GetPlansJson(),
             };
-            plansBox = plansJsonBox;
-            plansJsonBox.LostFocus += (_, _) =>
-            {
-                try
-                {
-                    profile.SetPlansJson(plansJsonBox.Text);
-                    RefreshPlanPicker(profile.AccountPlanId);
-                    ClearError();
-                }
-                catch (InvalidDataException error)
-                {
-                    FailureLog.Write("mas.profile.plans-input", error, level: FailureLog.Level.Info);
-                    ShowError(error.Message);
-                }
-            };
-            addPlan.Click += (_, _) =>
-            {
-                try
-                {
-                    profile.SetPlansJson(plansJsonBox.Text);
-                    var uid = profile.AddPlan();
-                    plansJsonBox.Text = profile.GetPlansJson();
-                    RefreshPlanPicker(uid);
-                    ClearError();
-                }
-                catch (InvalidDataException error)
-                {
-                    FailureLog.Write("mas.profile.plan-add", error, level: FailureLog.Level.Info);
-                    ShowError(error.Message);
-                }
-            };
-            removePlan.Click += (_, _) =>
-            {
-                try
-                {
-                    profile.SetPlansJson(plansJsonBox.Text);
-                    var selected = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string;
-                    if (string.IsNullOrEmpty(selected) || selected == profile.FixedPlanValue)
-                    {
-                        ShowError("请先选择要删除的计划表。");
-                        return;
-                    }
-                    if (!profile.RemovePlan(selected))
-                    {
-                        ShowError("所选计划表不存在，请先保存当前 JSON 中的计划表。");
-                        return;
-                    }
-                    plansJsonBox.Text = profile.GetPlansJson();
-                    RefreshPlanPicker(profile.AccountPlanId);
-                    ClearError();
-                }
-                catch (InvalidDataException error)
-                {
-                    FailureLog.Write("mas.profile.plan-remove", error, level: FailureLog.Level.Info);
-                    ShowError(error.Message);
-                }
-            };
-            content.Children.Add(new Expander
-            {
-                Header = "计划表配置（JSON，可编辑每周/轮换设置）",
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                IsExpanded = false,
-                Content = plansJsonBox,
-            });
         }
 
         TextBox? oneDragonBox = null;
@@ -256,7 +188,6 @@ public sealed partial class TasksPage
                 MaxHeight = 150,
                 Text = profile.BetterGiPlanText,
             };
-            content.Children.Add(oneDragonBox);
         }
 
         var scriptBox = new TextBox
@@ -269,9 +200,272 @@ public sealed partial class TasksPage
             MaxHeight = 190,
             Text = profile.GetScriptJson(),
         };
+
+        var updatingAccountPicker = false;
+        void UpdateAccountButtons()
+        {
+            accountPicker.Header = $"选择账号（{profile.AccountCount} 个）";
+            addAccountButton.IsEnabled = profile.AccountCount < MasProfile.MaxAccounts;
+            removeAccountButton.IsEnabled = profile.AccountCount > 1;
+        }
+        string AccountLabel(string uid, int index)
+        {
+            var label = profile.AccountDisplayName(uid).Trim();
+            return label.Length == 0 ? $"账号 {index + 1}" : $"{index + 1}. {label}";
+        }
+        void RefreshAccountPicker(string? preferred = null)
+        {
+            updatingAccountPicker = true;
+            try
+            {
+                var selected = preferred ?? profile.SelectedAccountId;
+                var items = new List<ComboBoxItem>();
+                var ids = profile.AccountIds;
+                for (var index = 0; index < ids.Count; index++)
+                {
+                    var uid = ids[index];
+                    items.Add(new ComboBoxItem { Content = AccountLabel(uid, index), Tag = uid });
+                }
+                accountPicker.ItemsSource = items;
+                accountPicker.SelectedItem = items.FirstOrDefault(item =>
+                    string.Equals(item.Tag as string, selected, StringComparison.Ordinal)) ?? items.FirstOrDefault();
+                UpdateAccountButtons();
+            }
+            finally
+            {
+                updatingAccountPicker = false;
+            }
+        }
+        void RefreshPlanPicker(string? preferred = null)
+        {
+            if (planPicker is null) return;
+            var selectedTag = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+            var previous = preferred ?? selectedTag ?? profile.AccountPlanId;
+            var items = new List<ComboBoxItem>
+            {
+                new() { Content = profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
+            };
+            foreach (var uid in profile.PlanIds)
+                items.Add(new ComboBoxItem { Content = profile.PlanName(uid), Tag = uid });
+            planPicker.ItemsSource = items;
+            planPicker.SelectedItem = items.FirstOrDefault(item =>
+                string.Equals(item.Tag as string, previous, StringComparison.Ordinal)) ?? items[0];
+        }
+        void RefreshPlanPickerAfterPlanEdit()
+        {
+            var selected = (planPicker?.SelectedItem as ComboBoxItem)?.Tag as string;
+            var preferred = !string.IsNullOrEmpty(selected) &&
+                            (selected == profile.FixedPlanValue || profile.PlanIds.Contains(selected))
+                ? selected
+                : profile.AccountPlanId;
+            RefreshPlanPicker(preferred);
+        }
+        void LoadCurrentAccount()
+        {
+            nameBox.Text = profile.AccountName;
+            idBox.Text = profile.AccountId;
+            passwordBox.Password = profile.AccountPassword;
+            enabledToggle.IsOn = profile.AccountEnabled;
+            if (oneDragonBox is not null) oneDragonBox.Text = profile.BetterGiPlanText;
+            RefreshPlanPicker(profile.AccountPlanId);
+        }
+        void FlushEditors()
+        {
+            profile.SetScriptJson(scriptBox.Text);
+            if (plansBox is null) return;
+            profile.SetPlansJson(plansBox.Text);
+            RefreshPlanPickerAfterPlanEdit();
+        }
+        void FlushAccountForm()
+        {
+            profile.AccountName = nameBox.Text.Trim();
+            if (profile.HasAccountId) profile.AccountId = idBox.Text.Trim();
+            if (profile.UsesPassword) profile.AccountPassword = passwordBox.Password;
+            profile.AccountEnabled = enabledToggle.IsOn;
+            if (oneDragonBox is not null) profile.BetterGiPlanText = oneDragonBox.Text;
+            if (planPicker is not null)
+            {
+                var key = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string ?? profile.FixedPlanValue;
+                if (key != profile.FixedPlanValue && !profile.PlanIds.Contains(key))
+                    throw new InvalidDataException("所选计划表不在计划配置中，请重新选择或新增计划表。");
+                profile.AccountPlanId = key;
+            }
+        }
+        void FlushAll()
+        {
+            FlushEditors();
+            FlushAccountForm();
+        }
+
+        accountPicker.SelectionChanged += (_, _) =>
+        {
+            if (updatingAccountPicker) return;
+            var uid = (accountPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+            if (string.IsNullOrEmpty(uid) || string.Equals(uid, profile.SelectedAccountId, StringComparison.Ordinal))
+                return;
+            var previous = profile.SelectedAccountId;
+            try
+            {
+                FlushAll();
+                profile.SelectAccount(uid);
+                RefreshAccountPicker(uid);
+                LoadCurrentAccount();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.account-select", error, level: FailureLog.Level.Info);
+                RefreshAccountPicker(previous);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.profile.account-select", error);
+                RefreshAccountPicker(previous);
+                ShowError("切换账号失败，请检查当前填写内容后重试。");
+            }
+        };
+        addAccountButton.Click += (_, _) =>
+        {
+            try
+            {
+                FlushAll();
+                var uid = profile.AddAccount();
+                RefreshAccountPicker(uid);
+                LoadCurrentAccount();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.account-add", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.profile.account-add", error);
+                ShowError("新增账号失败，请检查当前填写内容后重试。");
+            }
+        };
+        removeAccountButton.Click += (_, _) =>
+        {
+            if (profile.AccountCount <= 1)
+            {
+                ShowError("至少保留一个账号。");
+                return;
+            }
+            try
+            {
+                FlushAll();
+                if (!profile.RemoveAccount(profile.SelectedAccountId))
+                    throw new InvalidDataException("当前账号不存在，无法删除。");
+                RefreshAccountPicker(profile.SelectedAccountId);
+                LoadCurrentAccount();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.account-remove", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.profile.account-remove", error);
+                ShowError("删除账号失败，请检查当前填写内容后重试。");
+            }
+        };
+        if (planPicker is { } plansPicker && plansBox is { } plansJson && addPlanButton is not null &&
+            removePlanButton is not null)
+        {
+            plansJson.LostFocus += (_, _) =>
+            {
+                try
+                {
+                    profile.SetPlansJson(plansJson.Text);
+                    RefreshPlanPickerAfterPlanEdit();
+                    ClearError();
+                }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.profile.plans-input", error, level: FailureLog.Level.Info);
+                    ShowError(error.Message);
+                }
+            };
+            addPlanButton.Click += (_, _) =>
+            {
+                try
+                {
+                    profile.SetPlansJson(plansJson.Text);
+                    RefreshPlanPickerAfterPlanEdit();
+                    var uid = profile.AddPlan();
+                    plansJson.Text = profile.GetPlansJson();
+                    RefreshPlanPicker(uid);
+                    ClearError();
+                }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.profile.plan-add", error, level: FailureLog.Level.Info);
+                    ShowError(error.Message);
+                }
+            };
+            removePlanButton.Click += (_, _) =>
+            {
+                try
+                {
+                    profile.SetPlansJson(plansJson.Text);
+                    var selected = (plansPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+                    if (string.IsNullOrEmpty(selected) || selected == profile.FixedPlanValue)
+                    {
+                        ShowError("请先选择要删除的计划表。");
+                        return;
+                    }
+                    if (!profile.RemovePlan(selected))
+                    {
+                        ShowError("所选计划表不存在，请先保存当前 JSON 中的计划表。");
+                        return;
+                    }
+                    plansJson.Text = profile.GetPlansJson();
+                    RefreshPlanPicker(profile.AccountPlanId);
+                    ClearError();
+                }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.profile.plan-remove", error, level: FailureLog.Level.Info);
+                    ShowError(error.Message);
+                }
+            };
+        }
+
+        var content = new StackPanel { Spacing = 10 };
+        content.Children.Add(accountPicker);
+        content.Children.Add(accountButtons);
+        content.Children.Add(new TextBlock
+        {
+            Text = "多个账号共享脚本配置与计划表，每个账号独立保存名称、ID、密码、启用状态和所选计划；新增、切换或删除前会校验当前表单。",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+        });
+        content.Children.Add(nameBox);
+        if (profile.HasAccountId) content.Children.Add(idBox);
+        if (profile.UsesPassword) content.Children.Add(passwordBox);
+        content.Children.Add(enabledToggle);
+        if (planPicker is not null) content.Children.Add(planPicker);
+        if (planButtons is not null) content.Children.Add(planButtons);
+        if (oneDragonBox is not null) content.Children.Add(oneDragonBox);
+        if (plansBox is not null)
+        {
+            content.Children.Add(new Expander
+            {
+                Header = "计划表配置（JSON，由所有账号共享）",
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                IsExpanded = false,
+                Content = plansBox,
+            });
+        }
         content.Children.Add(new Expander
         {
-            Header = "脚本配置（JSON，可编辑高级字段）",
+            Header = "脚本配置（JSON，由所有账号共享）",
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             IsExpanded = false,
@@ -279,10 +473,14 @@ public sealed partial class TasksPage
         });
         if (profile.Schema.HasScriptRoot)
         {
+            var rootField = $"{profile.Schema.ScriptRootGroup}.{profile.Schema.ScriptRootField}";
             var rootTarget = profile.Schema.ScriptRootIsFile ? "任务脚本程序完整路径" : "任务脚本目录";
+            var syncHint = string.Equals(profile.ScriptType, "OkNte", StringComparison.OrdinalIgnoreCase)
+                ? $"保存时会按所选脚本路径写入脚本配置 {rootField}（完整程序路径），并同步所在目录到 Info.RootPath；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。"
+                : $"保存时会把{rootTarget}写入脚本配置 {rootField}；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。";
             content.Children.Add(new TextBlock
             {
-                Text = $"保存时会把{rootTarget}写入脚本配置 {profile.Schema.ScriptRootGroup}.{profile.Schema.ScriptRootField}；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。",
+                Text = syncHint,
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
                 Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
@@ -290,12 +488,15 @@ public sealed partial class TasksPage
         }
         content.Children.Add(new TextBlock
         {
-            Text = "只填写本任务使用的账号与计划；保存时整体加密到任务配置，不会修改旧版 yomori-mas.json。",
+            Text = "全部账号与计划整体经当前 Windows 账户的 DPAPI 加密保存到任务配置，不会修改旧版 yomori-mas.json，也不写入日志。",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
         });
         content.Children.Add(errorText);
+
+        RefreshAccountPicker(profile.SelectedAccountId);
+        LoadCurrentAccount();
 
         var width = Math.Clamp(XamlRoot is { } root ? root.Size.Width - 96 : 560, 280, 620);
         content.Width = width;
@@ -320,20 +521,7 @@ public sealed partial class TasksPage
             args.Cancel = true;
             try
             {
-                profile.SetScriptJson(scriptBox.Text);
-                if (plansBox is not null) profile.SetPlansJson(plansBox.Text);
-                if (oneDragonBox is not null) profile.BetterGiPlanText = oneDragonBox.Text;
-                profile.AccountName = nameBox.Text.Trim();
-                if (profile.HasAccountId) profile.AccountId = idBox.Text.Trim();
-                if (profile.UsesPassword) profile.AccountPassword = passwordBox.Password;
-                profile.AccountEnabled = enabledToggle.IsOn;
-                if (planPicker is not null)
-                {
-                    var key = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string ?? profile.FixedPlanValue;
-                    if (key != profile.FixedPlanValue && !profile.PlanIds.Contains(key))
-                        throw new InvalidDataException("所选计划表不在计划配置中，请重新选择或新增计划表。");
-                    profile.AccountPlanId = key;
-                }
+                FlushAll();
                 profile.SetScriptRootPath(MasProfile.ScriptValueFromScriptPath(task.ScriptPath, profile.Schema) ?? string.Empty);
                 var json = profile.ToJson();
                 MasProfile.ValidateJson(json);
@@ -354,7 +542,7 @@ public sealed partial class TasksPage
             catch (Exception error)
             {
                 FailureLog.Write("mas.profile.save", error);
-                ShowError("保存失败：" + error.Message);
+                ShowError("保存失败，请检查填写内容后重试。");
             }
         };
 
@@ -362,7 +550,7 @@ public sealed partial class TasksPage
         if (!await DialogHelper.ToUiThreadAsync(window) || !_isPageLoaded) return;
         if (result == ContentDialogResult.Primary)
         {
-            VM.AppendLog("[MAS] 已更新本任务的加密账号与计划配置。");
+            VM.AppendLog($"[MAS] 已更新本任务的加密账号与计划配置（{profile.AccountCount} 个账号）。");
             RefreshMasSummary(VM.SelectedTask);
         }
         else

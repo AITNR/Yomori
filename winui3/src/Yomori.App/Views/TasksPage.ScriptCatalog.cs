@@ -469,6 +469,7 @@ public sealed partial class TasksPage
                     {
                         "BetterGI" => "BetterGI 主程序",
                         "Okww" => "ok-ww 主程序",
+                        "OkNte" => "ok-nte 主程序",
                         _ => $"{component.DisplayName} 启动程序",
                     };
                     exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
@@ -510,8 +511,9 @@ public sealed partial class TasksPage
                     added.Name = component.DisplayName;
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;
+                    var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
                     var profile = MasProfile.CreateDefault(component.ScriptType,
-                        MasProfile.ScriptValueFromScriptPath(exe, component.Editor), component.DisplayName, component.Editor);
+                        MasProfile.ScriptValueFromScriptPath(exe, schema), component.DisplayName, schema);
                     added.SetMasProfileJson(profile.ToJson());
                     RecordAddedTask(added);
                     TaskList.ScrollIntoView(added);
