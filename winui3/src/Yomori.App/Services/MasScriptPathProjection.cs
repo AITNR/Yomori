@@ -68,6 +68,8 @@ internal static class MasScriptPathProjection
     private static string NormalizeLocalPath(string raw)
     {
         var expanded = Environment.ExpandEnvironmentVariables(raw.Trim());
+        if (expanded.Length == 0 || expanded.Any(char.IsControl))
+            throw new ArgumentException("路径包含无效控制字符", nameof(raw));
         if (expanded.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
             expanded.StartsWith(@"\\.\", StringComparison.Ordinal))
             throw new InvalidOperationException("请选择本机磁盘上的 OkNte 脚本");
