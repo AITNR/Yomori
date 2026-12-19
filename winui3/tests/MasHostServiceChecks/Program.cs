@@ -557,7 +557,9 @@ static HttpResponseMessage BodyResponse(byte[] body, HttpStatusCode status = Htt
     }
     """);
     var parsed = MasMaintenanceService.Parse(payload);
-    Check(parsed.Count == 1 && parsed.TryGetValue("arknights", out var window), "maintenance parses supported games");
+    MasMaintenanceWindow? window = null;
+    Check(parsed.Count == 1 && parsed.TryGetValue("arknights", out window), "maintenance parses supported games");
+    if (window is null) throw new InvalidOperationException("maintenance window missing");
     Check(window!.Start.Offset == TimeSpan.FromHours(8) && window.End.Offset == TimeSpan.FromHours(8),
         "maintenance keeps explicit offset");
     Check(Regex.IsMatch(MasMaintenanceService.FormatIso(window.Start),
