@@ -313,6 +313,8 @@ pub enum Frame {
         process_exe: Option<String>,
         #[serde(rename = "windowInput", default, skip_serializing_if = "Option::is_none")]
         window_input: Option<WindowInput>,
+        #[serde(rename = "afterInputSequence", default, skip_serializing_if = "Option::is_none")]
+        after_input_sequence: Option<i64>,
         #[serde(rename = "frameTiming", default, skip_serializing_if = "std::ops::Not::not")]
         frame_timing: bool,
     },
@@ -425,6 +427,8 @@ mod tests {
         assert_eq!(parse_line(&timed).unwrap().to_line().unwrap(), timed);
         let request = r#"{"type":"mcp_call","id":"t","op":"gpu_read","frameTiming":true}"#;
         assert!(matches!(parse_line(request).unwrap(), Frame::McpCall { frame_timing: true, .. }));
+        let fenced = r#"{"type":"mcp_call","id":"s","op":"gpu_control","afterInputSequence":17}"#;
+        assert!(matches!(parse_line(fenced).unwrap(), Frame::McpCall { after_input_sequence: Some(17), .. }));
         let frame = parse_line(call).unwrap();
         assert!(matches!(frame, Frame::McpCall { process_exe: Some(ref exe), .. } if exe == "game.exe"));
         let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();

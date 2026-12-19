@@ -114,3 +114,9 @@ def read_one(call, consume, channel_id, process_exe):
 每个客户端单独 `open`、握手、借还和关闭。主控每次开流都重新向代理核验。仅同一监听周期、通道、代理连接与代次、停止代次、直连桥、账户 SID、进程名、窗口绑定、尺寸及硬件 LUID 完全一致的只读管道共用采集。新读者从首次请求之后开始的采集轮次加入，不补发历史帧。窗口或连接失效时整组停止；单个读者断开不撤销其他读者。
 
 N 个读者占用 N 个全局名额，像素预算为 `(1 + 2 × N) × 宽 × 高 × 4` 字节。每组只有一张代理输入纹理，每个读者两张独立只读输出，纯显存路径不建 CPU 暂存。旧版逐帧接口、显示器和控制帧不加入该组。预算不是驱动实测显存。
+
+## 只取点击释放后的窗口帧
+
+仅适用于窗口控制槽和 GPU 控制 PNG。`yomori_frames` 的 `acquire` 在原有 `stream` 与 `after_seq` 之外传 `after_input_sequence`（最近一次成功点击的正整数 `input_sequence`）。沿用同一控制流；归还槽时仍用 `source_seq`，确认后返回的 `frameSeq` 才能用于输入。`yomori_window_screenshot` 使用原控制 PNG 路径，同时传 `lease_id` 和 `after_input_sequence`。
+
+源帧时间必须严格晚于 `released_at_100ns`。同一租约内可复用该序号等待多帧，仍须推进流游标。超时不回退缓存。重连、关闭租约或后续点击后不要复用旧序号。只读 `yomori_frame_stream`、桌面、CPU 截图不支持该约束。

@@ -11,6 +11,11 @@ PreviewStallChecks.Run();
     var control = Fields("\"adapter_luid\":\"1\",\"access\":\"control\"");
     Require(WindowFrameOpen.TryParse(observer, out _) && !WindowFrameOpen.TryParse(control, out _), "Pipe access isolation");
     Require(WindowFrameOpen.TryParse(control, out _, "png") && WindowFrameOpen.TryParse(control, out _, "slot"), "Control negotiation");
+    const string pngFields = "\"adapter_luid\":\"1\",\"access\":\"control\",\"lease_id\":\"x\",\"after_input_sequence\":";
+    Require(WindowFrameOpen.TryParse(Fields(pngFields + "17"), out var fenced, "png") && fenced.AfterInputSequence == 17,
+        "Control PNG lost input sequence");
+    foreach (var invalidSeq in new[] { "0", "-1", "1.5", "null", "\"17\"", "1,\"after_input_sequence\":2" })
+        Require(!WindowFrameOpen.TryParse(Fields(pngFields + invalidSeq), out _, "png"), "Invalid input sequence accepted");
     Require(!WindowFrameOpen.TryParse(Fields("\"adapter_luid\":\"1\",\"access\":\"observe\",\"lease_id\":\"x\""), out _, "png"), "Observation with lease");
     Require(WindowActivation.TryParse(Fields("\"x\":0,\"y\":0"), out _, "pick"), "Explicit pick");
     Require(WindowActivation.TryParse(Fields("\"method\":\"restore\""), out _), "Explicit restore");
@@ -444,12 +449,38 @@ try
     second.Reply(up, true, "");
     Require((await release).Ok, "Explicit up reply not relayed");
 
+    McpCallFrame Click() => new() { Op = "window_input", Button = "left", X = 10, Y = 20, HoldMs = 60,
+        WindowInput = new() { Action = "click", LeaseId = "lease", Binding = "other-binding", FrameSeq = 2 } };
+    Require(!(await server.WindowInputAsync(generation2!, Click(), deadline.Token)).Ok, "v1 must reject click before dispatch");
     using var otherServer = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
     otherServer.Start();
     using var other = await Connect(otherServer);
     var (_, otherGeneration) = await Capture(other, negotiate: true, "other-binding", otherServer);
+    var caps = otherServer.WindowInputAsync(otherGeneration!, new McpCallFrame { Op = "window_input",
+        WindowInput = new() { Action = "capabilities" } }, deadline.Token);
+    var probeV2 = other.Expect("window_input_capabilities");
+    Require(probeV2.Text == "window_input_v2" && probeV2.WindowInput == null, "Missing explicit v2 probe");
+    other.Reply(probeV2, true, "window_input_v2");
+    Require((await caps).Data == "window_input_v2", "Input version lost");
+    var clickTask = otherServer.WindowInputAsync(otherGeneration!, Click(), deadline.Token);
+    var clickCall = other.Expect("window_input");
+    Require(clickCall.HoldMs == 60 && clickCall.WindowInput?.Action == "click", "Click wire fields");
+    other.Reply(clickCall, true, """{"requested_position":[10,20],"actual_position":[10,20],"position_verified":true,"clock":"qpc_100ns","input_sequence":17,"pressed_at_us":1,"released_at_us":60001,"released_at_100ns":600010,"hold_us":60000,"interrupted":false}""");
+    Require((await clickTask).Ok, "Valid click receipt rejected");
+    foreach (var time in new[] { 600009, 600010, 600011 })
+    {
+        var read = otherServer.CaptureGpuAsync(new McpCallFrame { Op = "gpu_control", AfterInputSequence = 17 }, otherGeneration, deadline.Token);
+        var capture = other.Expect("gpu_control");
+        Require(capture.AfterInputSequence == 17, "Input fence lost on wire");
+        other.Reply(capture, new McpReplyFrame { Ok = true, Data = time.ToString(), FrameSeq = time });
+        try { await read; Require(time > 600010, "Pre-release frame accepted"); }
+        catch (InvalidOperationException e) when (time <= 600010 && e.Message == "WINDOW_INPUT_FRAME_MISMATCH") { }
+    }
+    var incomplete = otherServer.WindowInputAsync(otherGeneration!, Click(), deadline.Token);
+    other.Reply(other.Expect("window_input"), true, "{}");
+    other.Reply(other.Expect("window_input_stop"), true, "");
+    Require((await incomplete) is { Ok: false, DeliveryUncertain: true, CleanupConfirmed: true }, "Missing receipt replayed or accepted");
     var otherInput = otherServer.WindowInputAsync(otherGeneration!, Press(), deadline.Token);
-    other.Reply(other.Expect("window_input_capabilities"), true, "window_input_v1");
     var otherDown = other.Expect("window_input");
     var stopSecond = server.WindowInputAsync(generation2!, new McpCallFrame { Op = "window_input_stop" }, deadline.Token);
     second.Reply(second.Expect("window_input_stop"), true, "");

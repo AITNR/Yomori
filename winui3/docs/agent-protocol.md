@@ -420,3 +420,11 @@ YomoriAgent_<账户名>_<通道 id>
 - 延迟以父进程成功创建为起点；等待任务则从进入等待算。子任务按 `delay_seconds` 升序排队，同延迟按列表顺序执行。父任务提前退出不取消子任务；若进程没有创建成功，则不安排子任务。停止会取消等待并尝试结束正在运行的子任务。含已启用子任务的并发组等待组内全部任务及其子任务完成后再继续。
 - 远程子任务通过状态帧中的 `subtask` 事件回传，`taskName` 为“父任务 / 子任务”，`elapsedSeconds` 表示从父任务起点经过的秒数，失败标记为 `isAbnormal`，但不改写父任务结果。
 - 自动回放只从主控或代理自身目录的 `gui` 子目录加载随包代码。定位 JSON 和模板图是用户数据，需由执行账户读取；路径不会通过任务指令自动传输。
+
+## 窗口输入扩展 v2（代理 3.2.15）
+
+主控发送 `window_input_capabilities`，用 `text=window_input_v2` 显式探测。新版代理仅对该标记返回 `data=window_input_v2`，无标记仍返回 `window_input_v1`。旧代理返回 v1 时主控不派发 click。协商结果仅在当前连接有效。
+
+`window_input` 的 `windowInput.action=click` 使用 `x/y/button/holdMs`。代理本地计时并松开，确认后才回复。v2 的 move 和 click 使用 `data` 内的 JSON 对象传落点；成功点击附带 `input_sequence`、`pressed_at_us`、`released_at_us`、`hold_us`、`released_at_100ns`、`clock=qpc_100ns`。偏移或中断时 `ok=false`，可附实测数据。不得重放。
+
+窗口控制 GPU 读取与确认都可携带 `afterInputSequence`。代理按当前租约解析精确时间下界；WGC 源时间与 QPC 同域，不用 UTC `capturedAtMs` 比较。省略字段保持原协议，纹理槽布局不变。

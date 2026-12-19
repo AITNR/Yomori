@@ -68,6 +68,9 @@ impl WindowFrames {
         } else {
             let png = c.op == "gpu_v2_png";
             let owner = if png { "" } else { c.text.as_str() };
+            if self.input_fence.is_some() && (g.observe || !leased) {
+                return Err("WINDOW_INPUT_FENCE_INVALID".into());
+            }
             if (width, height) != (c.width, c.height)
                 || !valid_slot(&c.text)
                 || (!c.button.is_empty() && (!png || !owns || g.observe))
@@ -91,7 +94,7 @@ impl WindowFrames {
             }
             g.target = now;
             g.pending = None;
-            let after = wgc_capture::export::ticks()?;
+            let after = wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
             if g.source.is_none() {
                 g.source = Some(WindowSource::new(g.target.window.hwnd, w, h, luid, report)?)
             }
@@ -108,6 +111,7 @@ impl WindowFrames {
             }
             if !g.observe {
                 g.pending = Some(Pending {
+                    fence: self.input_fence,
                     name: c.text.clone(),
                     lease: c.button.clone(),
                     owner: owner.into(),

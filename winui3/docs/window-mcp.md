@@ -74,3 +74,17 @@ AI 只需查看通道内的局部时，用 `yomori_screenshot`，例如 `{"chann
 若看门狗已释放全部键鼠，同一连接可用原租约 ID 再次调用 `close` 确认最近一份已清理的租约。新租约建立或代理断开后不再确认旧回执。该回执不会恢复输入权限或改变帧代次。请在关闭 MCP 控制权限前先释放键鼠、关闭租约和帧流；撤权后不能用控制接口补发清理操作。
 
 代理调用失败时，错误结果的 `structuredContent.delivery` 为 `rejected` 或 `uncertain`。`cleanupConfirmed` 为 `true` 时表示原代理确认该租约已清理；`false` 表示未确认；省略或 `null` 表示没有单独的清理确认。即使已确认清理，也不要把该错误当作游戏已执行或未执行的证明。
+
+## 租约内原位点击（窗口输入 v2）
+
+先用 `yomori_window_input` 传 `channel_id`、`session_generation` 和 `action: capabilities`。查询不申请租约、不发送输入。确认 `atomic_click`、`pointer_feedback`、`input_frame_sync` 和 `input_frame_paths`，不要根据版本号猜测当前截图路径。旧代理仍支持独立按放，不能自动降级重试点击。
+
+取得控制帧，`acquire` 后 `move` 到客户区物理像素坐标，检查 `actual_position` 和 `position_verified`，再取一张控制帧复核。下例的 `frame_seq` 来自复核帧：
+
+```json
+{"action":"click","channel_id":"<id>","session_generation":"<generation>","lease_id":"<lease>","window_binding":"<binding>","frame_seq":123,"x":305,"y":503,"button":"left","hold_ms":60}
+```
+
+按钮为 `left`、`right` 或 `middle`。`hold_ms` 为 1–1000 的整数，省略为 60。点击不移动鼠标，不续租；已有持键或租约余量不足时拒绝。`requested_position` 与按下前实测位置不符时不按下；读不到时实际位置为 null，验证为 false。`release_position` 是松开后的独立采样。`hold_us` 是实际注入间隔，不保证硬实时。
+
+成功后可用 `input_sequence` 约束同一路控制帧，再检查画面，最后 `close`。回执仅确认输入派发，不证明应用已处理。遇到中断、超时或 `delivery: uncertain` 不重放，核实清理状态，重新观察。更新主控和代理并重连后，重新查询能力、取帧并申请租约。

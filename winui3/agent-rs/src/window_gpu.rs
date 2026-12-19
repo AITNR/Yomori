@@ -14,6 +14,7 @@ pub(super) struct GpuWindow {
 }
 
 struct Pending {
+    fence: Option<(i64, i64)>,
     name: String,
     lease: String,
     owner: String,
@@ -43,11 +44,14 @@ impl WindowFrames {
                 else { self.gpu.as_mut() }.ok_or("窗口已失效")?;
             let pending = gpu.pending.as_ref().ok_or("没有待确认的窗口帧")?;
             if pending.name != call.text || pending.ticks.to_string() != call.key || pending.epoch != epoch
+                || pending.fence != self.input_fence || pending.fence.is_some_and(|(_, floor)| pending.ticks <= floor)
+                || (pending.fence.is_some() && self.input_gpu.as_ref() != Some(&gpu.token))
                 || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
                 || if v2 { gpu.pinned != Some(pending.luid) || gpu.source.as_ref().map(WindowSource::luid) != gpu.pinned
                     || (!pending.lease.is_empty() && (!owns || pending.lease != call.button)) || (leased && pending.owner.is_empty() && pending.lease.is_empty()) }
                 else { active_adapter(&call.id)? != pending.luid } { return Err("窗口帧确认已过期或不属于当前流".into()); }
             let target = gpu.target.clone();
+            let input_gpu = gpu.token.clone();
             let pending = gpu.pending.take().ok_or("窗口帧已确认")?;
             target.verify()?;
             let (_, _, crop) = target.window.geometry()?;
@@ -55,6 +59,7 @@ impl WindowFrames {
             let (token, seq) = self.record_bound(&target);
             self.latest_input = Some((target, pending.began));
             self.input_source = pending.owner;
+            self.input_gpu = Some(input_gpu);
             Ok(Frame::McpReply { id: call.id.clone(), ok: true, error: String::new(), width, height,
                 source_width: width, source_height: height, frame_seq: seq, captured_at_ms: pending.time,
                 frame_timing_us: None,
@@ -115,6 +120,9 @@ impl WindowFrames {
                             current: impl FnOnce(i64) -> bool) -> Frame {
         let owner = if call.op == "gpu_control" { call.text.as_str() } else { "" };
         let authorize = exe.is_some() && (call.op == "gpu_control" || (call.op == "gpu_png" && (!leased || png_owner)));
+        if self.input_fence.is_some() && (!leased || !authorize) {
+            return desktop::fail_reply(&call.id, "WINDOW_INPUT_FENCE_INVALID");
+        }
         if authorize && leased && self.input_source != owner {
             return desktop::fail_reply(&call.id, "此窗口输入租约属于另一个读取流");
         }
@@ -176,7 +184,7 @@ impl WindowFrames {
                 let gpu = state.as_mut().ok_or("未绑定窗口")?;
                 let (w,h,crop) = gpu.target.window.geometry()?;
                 if gpu.source.as_ref().is_some_and(|s| s.luid() != luid) { return Err("显卡已改变".into()); }
-                let after = wgc_capture::export::ticks()?;
+                let after = wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
                 if gpu.source.is_none() {
                     gpu.source = Some(WindowSource::new(gpu.target.window.hwnd, w, h, luid, report)?);
                 }
@@ -194,7 +202,7 @@ impl WindowFrames {
             let (ticks, time) = stamp.for_delivery(current)?;
             if authorize {
                 let gpu = state.as_mut().ok_or("窗口已失效")?;
-                gpu.pending = Some(Pending { name: call.text.clone(), owner: owner.into(), epoch, began, ticks, time, luid, lease: String::new() });
+                gpu.pending = Some(Pending { fence: self.input_fence, name: call.text.clone(), owner: owner.into(), epoch, began, ticks, time, luid, lease: String::new() });
                 // Withhold the input binding until the controller confirms delivery.
                 binding = None;
             }

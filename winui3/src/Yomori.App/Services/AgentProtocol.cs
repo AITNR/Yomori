@@ -404,6 +404,7 @@ public sealed class McpCallFrame : AgentFrame
     [JsonPropertyName("text")] public string Text { get; set; } = "";
     [JsonPropertyName("processExe")] public string? ProcessExe { get; set; }
     [JsonPropertyName("windowInput")] public WindowInputFrame? WindowInput { get; set; }
+    [JsonPropertyName("afterInputSequence")] public long? AfterInputSequence { get; set; }
     [JsonPropertyName("frameTiming")] public bool FrameTiming { get; set; }
 }
 
@@ -587,6 +588,7 @@ public static class AgentProtocol
                 fields["text"] = f.Text;
                 if (f.ProcessExe is not null) fields["processExe"] = f.ProcessExe;
                 if (f.WindowInput is not null) fields["windowInput"] = f.WindowInput;
+                if (f.AfterInputSequence is long sequence) fields["afterInputSequence"] = sequence;
                 if (f.FrameTiming) fields["frameTiming"] = true;
                 break;
             case McpReplyFrame f:

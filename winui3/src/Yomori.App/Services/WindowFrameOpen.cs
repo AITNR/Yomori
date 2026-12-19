@@ -4,15 +4,23 @@ using System.Text.Json;
 namespace Yomori.Services;
 
 internal readonly record struct WindowFrameOpen(string Channel, string Exe, long Luid,
-    string? Access = null, string? Reference = null, string Format = "d3d11", string? Lease = null)
+    string? Access = null, string? Reference = null, string Format = "d3d11", string? Lease = null, long? AfterInputSequence = null)
 {
     internal static bool TryParse(JsonElement args, out WindowFrameOpen request, string mode = "pipe")
     {
         request = default;
         if (args.ValueKind != JsonValueKind.Object) return false;
         string? channel = null, exe = null, adapter = null, access = null, reference = null, format = null, lease = null;
+        long? after = null;
         foreach (var field in args.EnumerateObject())
         {
+            if (field.Name == "after_input_sequence")
+            {
+                if (mode != "png" || after.HasValue || field.Value.ValueKind != JsonValueKind.Number ||
+                    !field.Value.TryGetInt64(out var sequence) || sequence <= 0) return false;
+                after = sequence;
+                continue;
+            }
             if (field.Value.ValueKind != JsonValueKind.String) return false;
             var value = field.Value.GetString();
             if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Any(char.IsControl)) return false;
@@ -33,7 +41,8 @@ internal readonly record struct WindowFrameOpen(string Channel, string Exe, long
             !long.TryParse(adapter, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var id) ||
             id == 0 || adapter != id.ToString(CultureInfo.InvariantCulture)) return false;
         if (access == null && (reference != null || format != null || mode == "png") || lease != null && access != "control") return false;
-        request = new(channel, exe, id, access, reference, format ?? "d3d11", lease);
+        if (after.HasValue && (access != "control" || lease == null)) return false;
+        request = new(channel, exe, id, access, reference, format ?? "d3d11", lease, after);
         return true;
     }
 }
