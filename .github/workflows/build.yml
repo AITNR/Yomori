@@ -292,8 +292,11 @@ jobs:
         shell: pwsh
         run: |
           $outDir = (Join-Path $env:GITHUB_WORKSPACE 'ci-build').Replace('\', '/') + '/'
-          dotnet build winui3/src/Yomori.App/Yomori.App.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
+          $app = 'winui3/src/Yomori.App/Yomori.App.csproj'
+          $buildArgs = @('-c', 'Release', '-p:Platform=x64', '-p:Version=${{ steps.ver.outputs.version }}', "-p:OutDir=$outDir")
+          # 自包含版的发布复用这次编译；构建配置、RID、自包含属性和 OutDir 必须与 publish 一致。
+          if ('${{ inputs.self_contained }}' -eq 'true') { $buildArgs += @('-r', 'win-x64', '--self-contained', 'true') }
+          dotnet build $app @buildArgs
           if ($LASTEXITCODE -ne 0) { throw '主控构建失败' }
 
           # 外置 UI 看门狗：独立进程，抓主控端假死现场。
@@ -367,10 +370,21 @@ jobs:
         if: inputs.self_contained
         shell: pwsh
         run: |
+          $outDir = (Join-Path $env:GITHUB_WORKSPACE 'ci-build').Replace('\', '/') + '/'
           $pub = Join-Path $env:GITHUB_WORKSPACE 'ci-publish'
           dotnet publish winui3/src/Yomori.App/Yomori.App.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
-            -r win-x64 --self-contained true -o $pub
+            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir `
+            -r win-x64 --self-contained true --no-build -o $pub
+          if ($LASTEXITCODE -ne 0) { throw '收集自包含发布产物失败' }
+          # 两边保持同一次编译的程序集及符号。WinUI 资源仍由原有包脚本从 build 目录补齐。
+          foreach ($name in 'Yomori.dll', 'Yomori.pdb') {
+            $built = Get-FileHash -LiteralPath (Join-Path $outDir $name) -Algorithm SHA256
+            $published = Get-FileHash -LiteralPath (Join-Path $pub $name) -Algorithm SHA256
+            if (!$built -or !$published -or $built.Hash -ne $published.Hash) {
+              throw "发布产物不是本次编译的文件：$name"
+            }
+          }
+          Write-Host '已复用主控编译产物，自包含发布没有重复编译。'
 
       - name: 验证窗口 MCP 与 Rust 代理协议
         shell: pwsh
