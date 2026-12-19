@@ -429,11 +429,41 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Rust 会话代理测试失败：$suite" }
           }
 
-      - name: 构建 Rust 会话代理
+      - name: 计算 Rust 会话代理复用键
+        id: rust_cache
+        if: >-
+          github.repository == 'AITNR/Yomori' && github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/shared-rdp-rollout/ci-build-speed')
         shell: pwsh
+        run: ./winui3/tools/rust_agent_cache.ps1 -Mode Prepare
+
+      - name: 恢复 Rust 会话代理 EXE 和 PDB
+        id: rust_restore
+        if: steps.rust_cache.outputs.key != ''
+        continue-on-error: true # Cache service failure must not stop a fresh build.
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/yomori-agent-release-v1
+          key: ${{ steps.rust_cache.outputs.key }}
+
+      - name: 校验或构建 Rust 会话代理
+        id: rust_agent
+        shell: pwsh
+        env:
+          AGENT_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+          AGENT_CACHE_HIT: ${{ steps.rust_restore.outputs.cache-hit }}
         run: |
-          cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }
+          $reused = $false
+          if ($env:AGENT_CACHE_KEY -and $env:AGENT_CACHE_HIT -eq 'true') {
+            $reused = ./winui3/tools/rust_agent_cache.ps1 -Mode Restore -Key $env:AGENT_CACHE_KEY
+          }
+          if ($reused) {
+            Write-Host 'RUST_AGENT_PATH=verified-cache'
+          } else {
+            cargo build --locked --release --manifest-path winui3/agent-rs/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }
+            Write-Host 'RUST_AGENT_PATH=compiled'
+          }
 
           # 产物名是 yomori-agent.exe（Cargo 不允许 crate 名带点号），
           # 打包时会被重命名为 Yomori.Agent.exe —— 与部署侧常量同名。
@@ -458,6 +488,11 @@ jobs:
             throw ("Rust 代理子系统 = $subsystem（期望 2 窗口子系统）—— 目标账户桌面会挂一个黑色终端")
           }
           Write-Host 'Rust 代理子系统 = 2（窗口，不会弹控制台）'
+
+          # An invalid cache is immutable; build normally and do not try to overwrite it.
+          if (!$reused -and $env:AGENT_CACHE_KEY -and $env:AGENT_CACHE_HIT -ne 'true') {
+            ./winui3/tools/rust_agent_cache.ps1 -Mode Stage -Key $env:AGENT_CACHE_KEY
+          }
 
       - name: 确认各组件的调试符号齐全
         shell: pwsh
@@ -772,3 +807,12 @@ jobs:
             dist/*.exe
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
+
+      # Only a successful, fully verified push may seed this exact branch-scoped cache.
+      - name: 保存已验收的 Rust 会话代理
+        if: success() && steps.rust_cache.outputs.key != '' && steps.rust_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/yomori-agent-release-v1
+          key: ${{ steps.rust_cache.outputs.key }}
