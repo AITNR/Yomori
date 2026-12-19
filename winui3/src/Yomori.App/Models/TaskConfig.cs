@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
 
@@ -102,9 +101,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     private string _timeoutAction = TimeoutActions.KillAndContinue;
     private bool _useArgs;
     private string _args = string.Empty;
-    private bool _keywordFallbackEnabled;
-    private KeywordFallbackRule? _keywordFallback;
-    private StartupClickSettings? _startupClick;
     private string _waitMode = WaitModes.DirectProcess;
     private string _waitProcessName = string.Empty;
     private string? _windowProcessKeyword;
@@ -429,25 +425,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     {
         get => _args;
         set => SetProperty(ref _args, value);
-    }
-
-    [JsonPropertyName("keyword_fallback_enabled")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool KeywordFallbackEnabled { get => _keywordFallbackEnabled; set => SetProperty(ref _keywordFallbackEnabled, value); }
-
-    [JsonPropertyName("keyword_fallback")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public KeywordFallbackRule? KeywordFallback { get => _keywordFallback; set => SetProperty(ref _keywordFallback, value); }
-
-    [JsonPropertyName("startup_click")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public StartupClickSettings? StartupClick
-    {
-        get => _startupClick;
-        // Startup-click edits use an explicit transaction in TasksPage. Do not bubble nested
-        // property changes into the task autosaver: that could persist an unfinished text edit
-        // before the page can roll it back after a failed save.
-        set => _startupClick = value;
     }
 
     [JsonPropertyName("wait_mode")]
@@ -902,8 +879,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         copy._processKeywords = new List<string>(_processKeywords);
         copy._windowKeywords = new List<string>(_windowKeywords);
         copy._externalLogKeywords = new List<string>(_externalLogKeywords);
-        copy._keywordFallback = _keywordFallback?.Clone();
-        copy.StartupClick = _startupClick?.Clone();
         return copy;
     }
 
@@ -934,10 +909,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 while (!ids.Add(step.Id)) step.Id = Guid.NewGuid().ToString("N");
             }
         }
-
-        MigrateLegacyStartupClick();
-        if (!IsScriptTask) StartupClick = null;
-        StartupClick?.Sanitize();
 
         WaitSeconds = Math.Clamp(WaitSeconds, 0, 3600);
         WaitTiming = WaitTimings.Normalize(WaitTiming);
@@ -973,45 +944,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         MainProcess = KeywordHelper.ToText(KeywordHelper.Normalize(MainProcess));
         GameProcess = KeywordHelper.ToText(KeywordHelper.Normalize(GameProcess));
 
-    }
-
-    private void MigrateLegacyStartupClick()
-    {
-        var legacyEnabled = KeywordFallbackEnabled;
-        var legacy = KeywordFallback;
-        if (StartupClick is null && (legacyEnabled || legacy is not null))
-        {
-            var migrated = new StartupClickSettings
-            {
-                Enabled = legacyEnabled,
-                WindowKeywords = StartupClickWindowTitle.Normalize(legacy?.WindowName),
-                WindowProcessPath = legacy?.ImagePath ?? string.Empty,
-                WindowClass = legacy?.WindowClass ?? string.Empty,
-                ButtonName = legacy?.Button?.Name ?? string.Empty,
-                ButtonAutomationId = legacy?.Button?.Path?.LastOrDefault()?.Id ?? string.Empty,
-                ButtonControlType = legacy?.Button?.Type ?? string.Empty,
-                ButtonClass = legacy?.Button?.Path?.LastOrDefault()?.Class ?? string.Empty,
-            };
-            if (legacy?.Button?.Path is { } path)
-            {
-                foreach (var part in path)
-                {
-                    if (part is null) continue;
-                    migrated.ButtonPath.Add(new StartupClickPathPart
-                    {
-                        Type = part.Type,
-                        AutomationId = part.Id,
-                        Name = part.Name,
-                        Class = part.Class,
-                    });
-                }
-            }
-            StartupClick = migrated;
-        }
-
-        // The legacy fields remain readable for one-time migration, but are not written back.
-        KeywordFallbackEnabled = false;
-        KeywordFallback = null;
     }
 
     /// <summary>

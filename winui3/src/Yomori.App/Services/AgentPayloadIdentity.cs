@@ -44,13 +44,6 @@ public static class AgentPayloadIdentity
                 if (File.Exists(source) && !SameFile(source, Path.Combine(targetDir, "gui", name))) return false;
             }
 
-            // The remote Rust runner shares the isolated UIA helper with the controller. It is
-            // deployed as a sidecar in the agent payload, so changing that helper must rebuild
-            // the deployed slot even when the Rust executable hash is unchanged.
-            var sourceClickHelper = Path.Combine(sourceDir, "Yomori.KeywordUia.exe");
-            if (File.Exists(sourceClickHelper)
-                && !SameFile(sourceClickHelper, Path.Combine(targetDir, "Yomori.KeywordUia.exe"))) return false;
-
             if (!File.Exists(Path.Combine(sourceDir, stem + ".dll")))
             {
                 return SameFile(sourceExe, targetExe);

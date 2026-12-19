@@ -18,9 +18,7 @@ internal static class ConditionalQueueScope
     internal static bool DistinctLiveSessions(int?[] sessions) => sessions.Length == ConditionalQueueJournal.GroupChannels
         && sessions.All(id => id is > 0) && sessions.Distinct().Count() == sessions.Length;
 
-    // Window startup clicks are a separately reviewed UI feature, not an approved queue effect.
-    internal static bool HasUnapprovedStartupInput(bool startupClick, bool legacyFallback)
-        => startupClick || legacyFallback;
+    internal static bool SupportsTaskKind(bool script, bool finish) => script || finish;
 
     // Explicit null is different from a missing field in the conditional queue wire contract.
     internal static JsonElement WireValue(object value) => JsonSerializer.SerializeToElement(value);

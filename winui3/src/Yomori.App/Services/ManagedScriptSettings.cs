@@ -78,7 +78,6 @@ internal static class ManagedScriptSettings
         if (task.CloseGameOnScriptExit) return "CLEANUP";
         if (task.ExternalLogActive) return "EXTERNAL_LOG";
         if (task.HasSubtasks) return "SUBTASKS";
-        if (task.StartupClick?.Enabled == true || task.KeywordFallbackEnabled) return "STARTUP_INPUT";
         return null;
     }
 

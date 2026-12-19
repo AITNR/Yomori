@@ -136,7 +136,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
     let diagnostics = DesktopCallLog { log, id: &call.id, started: Instant::now() };
     ensure_dpi_aware(&diagnostics);
     let desktop_reply = match op.as_str() {
-        "observe" | "startup_click_observe" => Some(capture_screen(&call, &diagnostics)),
+        "observe" => Some(capture_screen(&call, &diagnostics)),
         "move" => Some(mouse_move(&call, &diagnostics)),
         "click" => Some(mouse_click(&call, 1, abort, &diagnostics)),
         "double_click" => Some(mouse_click(&call, 2, abort, &diagnostics)),
@@ -322,9 +322,7 @@ fn capture_screen(call: &CallParams, diagnostics: &DesktopCallLog<'_>) -> Frame 
             width: out_w, height: out_h, source_width: sw, source_height: sh,
             frame_seq: FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
             captured_at_ms: now_ms(), data: secret::base64_encode(&png),
-            window_binding: if call.op == "startup_click_observe" {
-                Some(format!("startup_click_desktop_origin:{sx}:{sy}"))
-            } else { None },
+            window_binding: None,
             frame_timing_us: None,
         },
         Err(err) => fail_reply(&call.id, err),

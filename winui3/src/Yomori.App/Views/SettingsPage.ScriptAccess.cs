@@ -107,7 +107,7 @@ public sealed partial class SettingsPage
                 if (!Local(item) || conflict != null || (item != task && old != null && old.PresetId != preset))
                 {
                     if (item != task) continue;
-                    await Notice($"不兼容：{conflict ?? "CHANNEL"}。要求本机通道、预设一致、直接等待进程、超时终止并继续，无额外参数、退出清理、外部日志、子任务和启动输入。");
+                    await Notice($"不兼容：{conflict ?? "CHANNEL"}。要求本机通道、预设一致、直接等待进程、超时终止并继续，无额外参数、退出清理、外部日志和子任务。");
                     return;
                 }
                 var entry = item.ScriptPath;

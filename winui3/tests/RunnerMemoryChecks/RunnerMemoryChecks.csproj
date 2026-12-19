@@ -63,9 +63,6 @@
 
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\StartupClickSettings.cs" Link="Production\Models\StartupClickSettings.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\StartupClickWindowTitle.cs" Link="Production\Models\StartupClickWindowTitle.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\KeywordFallbackRule.cs" Link="Production\Models\KeywordFallbackRule.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\MonitorSpec.cs" Link="Production\Models\MonitorSpec.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpModels.cs" Link="Production\Models\RdpModels.cs" />
@@ -108,10 +105,6 @@
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\Services\NativeMethods.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsManager.cs" Link="Production\Services\RuntimeStatsManager.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptRunner.cs" Link="Production\Services\ScriptRunner.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\KeywordFallbackBroker.cs" Link="Production\Services\KeywordFallbackBroker.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\StartupClickBroker.cs" Link="Production\Services\StartupClickBroker.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\StartupClickProtocol.cs" Link="Production\Models\StartupClickProtocol.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\StartupClickProtocolMapper.cs" Link="Production\Models\StartupClickProtocolMapper.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\GuiReplayErrorCapture.cs" Link="Production\Services\GuiReplayErrorCapture.cs" />
   </ItemGroup>
 

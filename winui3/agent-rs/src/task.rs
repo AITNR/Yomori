@@ -193,93 +193,6 @@ pub struct SubtaskSpec {
     pub args: String,
 }
 
-/// 每条脚本任务可选的启动后点击配置。缺失字段保持关闭，兼容旧主控。
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct StartupClickSpec {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub window_title: String,
-    #[serde(default)]
-    pub window_keywords: Option<String>,
-    #[serde(default)]
-    pub button_name: String,
-    #[serde(default)]
-    pub window_process_path: String,
-    #[serde(default)]
-    pub window_class: String,
-    #[serde(default)]
-    pub button_automation_id: String,
-    #[serde(default)]
-    pub button_control_type: String,
-    #[serde(default)]
-    pub button_class: String,
-    #[serde(default)]
-    pub button_framework_id: String,
-    #[serde(default)]
-    pub button_path: Vec<StartupClickPathPart>,
-    #[serde(default)]
-    pub location_x: Option<f64>,
-    #[serde(default)]
-    pub location_y: Option<f64>,
-    #[serde(default)]
-    pub client_width: i32,
-    #[serde(default)]
-    pub client_height: i32,
-    #[serde(default)]
-    pub dpi: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct StartupClickPathPart {
-    #[serde(default)]
-    pub r#type: String,
-    #[serde(default)]
-    pub automation_id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub class: String,
-}
-
-impl StartupClickSpec {
-    pub fn is_complete(&self) -> bool {
-        !self.window_keywords.as_deref().unwrap_or(&self.window_title).trim().is_empty()
-            && (!self.button_name.trim().is_empty() || self.has_location())
-    }
-
-    fn has_location(&self) -> bool {
-        matches!(self.location_x, Some(value) if (0.0..=1.0).contains(&value))
-            && matches!(self.location_y, Some(value) if (0.0..=1.0).contains(&value))
-            && self.client_width > 0 && self.client_height > 0
-    }
-
-    fn sanitize(&mut self) {
-        self.window_title = self.window_title.trim().to_string();
-        self.button_name = self.button_name.trim().to_string();
-        self.window_process_path = self.window_process_path.trim().to_string();
-        self.window_class = self.window_class.trim().to_string();
-        self.button_automation_id = self.button_automation_id.trim().to_string();
-        self.button_control_type = self.button_control_type.trim().to_string();
-        self.button_class = self.button_class.trim().to_string();
-        self.button_path.truncate(24);
-        self.client_width = self.client_width.clamp(0, 32768);
-        self.client_height = self.client_height.clamp(0, 32768);
-        if !self.has_location() {
-            self.location_x = None;
-            self.location_y = None;
-            self.client_width = 0;
-            self.client_height = 0;
-            self.dpi = 0;
-        }
-        if self.button_name.is_empty() && self.button_path.is_empty() {
-            self.button_automation_id.clear();
-            self.button_control_type.clear();
-            self.button_class.clear();
-        }
-    }
-}
-
 impl SubtaskSpec {
     fn sanitize(&mut self) {
         self.delay_seconds = self.delay_seconds.clamp(0, 3600);
@@ -322,8 +235,6 @@ pub struct TaskSpec {
     pub use_args: bool,
     #[serde(default)]
     pub args: String,
-    #[serde(default)]
-    pub startup_click: Option<StartupClickSpec>,
     #[serde(default)]
     pub wait_mode: String,
     #[serde(default)]
@@ -390,10 +301,6 @@ impl TaskSpec {
     /// 与 `TaskConfig.Sanitize` 逐条对齐。
     pub fn sanitize(&mut self, fallback_order: i32) {
         self.task_kind = task_kind::normalize(&self.task_kind).to_string();
-        if let Some(startup_click) = self.startup_click.as_mut() {
-            startup_click.sanitize();
-        }
-        if !self.is_script() { self.startup_click = None; }
 
         // 收尾任务恒启用：配置里写着 enabled=false 也要收回来，否则就是
         // 「配置里写着跑完注销、实际没注销」这类静默回归。

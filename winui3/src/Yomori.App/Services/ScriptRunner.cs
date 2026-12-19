@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -1299,8 +1298,6 @@ public sealed class ScriptRunner
         }
 
         var name = task.DisplayName;
-        // Settings are edited live while a queue is running. This task uses the launch-time snapshot.
-        var startupClick = task.StartupClick?.Clone();
         var scriptText = task.ScriptPath.Trim();
         var timeoutSeconds = task.TimeoutSeconds;
 
@@ -1329,17 +1326,6 @@ public sealed class ScriptRunner
             Log(message);
             MarkTaskError(message, name);
             RaiseTaskCompleted(name, index, total, 0, "脚本路径为空，已跳过", abnormal: true);
-            return RunOutcome.Continue;
-        }
-
-        if (startupClick?.Enabled == true && !startupClick.IsComplete)
-        {
-            const string detail = "启动后点击配置不完整：请填写或标注目标窗口名称，以及按钮名称或点击落点。";
-            var message = $"任务「{name}」{detail}";
-            Log(message);
-            MarkTaskError(message, name);
-            _stats.AddRecord(name, 0, detail, task.WaitMode);
-            RaiseTaskCompleted(name, index, total, 0, detail, abnormal: true);
             return RunOutcome.Continue;
         }
 
@@ -1511,52 +1497,7 @@ public sealed class ScriptRunner
             return RunOutcome.Continue;
         }
 
-        if (startupClick?.Enabled == true)
-        {
-            StartupClickResponse result;
-            try
-            {
-                Log("[启动后点击] 正在等待标注的窗口和按钮。");
-                result = StartupClickBroker.ExecuteLocalAsync(startupClick, process.Pid, _stopCancellation.Token)
-                    .GetAwaiter().GetResult();
-            }
-            catch (OperationCanceledException error) when (_stopRequested)
-            {
-                FailureLog.Write("script-runner.startup-click-stop-requested", error, _correlation,
-                    level: FailureLog.Level.Info, localOnly: true);
-                return RunOutcome.StopRequested;
-            }
-            catch (Exception error)
-            {
-                FailureLog.Write("script-runner.startup-click", error, _correlation, localOnly: true);
-                result = new StartupClickResponse { Code = "read-failed" };
-            }
-
-            if (_stopRequested || result.Code == "cancelled") return RunOutcome.StopRequested;
-            if (result.Code is not ("sent" or "sent-unconfirmed"))
-            {
-                var reason = StartupClickBroker.Explain(result.Code);
-                var message = $"任务「{name}」启动后点击失败：{reason}";
-                Log("[启动后点击] " + message);
-                MarkTaskError(message, name);
-                if (TerminateTrackedProcess(process)) Log($"[启动后点击] 已结束本次脚本进程 PID：{process.Pid}。");
-                StopExternalLogTail(task);
-                UntrackProcess(process);
-                _stats.AddRecord(name, (long)stopwatch.Elapsed.TotalSeconds, reason, task.WaitMode);
-                RaiseTaskCompleted(name, index, total, (int)stopwatch.Elapsed.TotalSeconds, reason, abnormal: true);
-                return RunOutcome.Continue;
-            }
-            Log(result.Code == "sent" ? "[启动后点击] 已发送一次控件调用，继续按任务完成判断监控。"
-                : "[启动后点击] 输入结果无法确认；本次不重试，继续按任务完成判断监控。");
-        }
-
         if (!monitorOkWindow) InvokeSafely(TaskLaunchSucceeded, name, nameof(TaskLaunchSucceeded));
-
-        if (task.ConfirmEnterDelaySeconds > 0
-            && (task.WaitMode != WaitModes.FireAndContinue || startupClick?.Enabled == true))
-        {
-            SchedulePressEnter(task.ConfirmEnterDelaySeconds, name);
-        }
 
         if (task.WaitMode == WaitModes.FireAndContinue)
         {
@@ -1566,6 +1507,11 @@ public sealed class ScriptRunner
             _stats.AddRecord(name, 0, "启动后不等待", task.WaitMode);
             RaiseTaskCompleted(name, index, total, 0, "已启动（启动后不等待）", abnormal: false);
             return RunOutcome.Continue;
+        }
+
+        if (task.ConfirmEnterDelaySeconds > 0)
+        {
+            SchedulePressEnter(task.ConfirmEnterDelaySeconds, name);
         }
 
         var lastEmitSecond = -1;

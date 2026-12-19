@@ -4,9 +4,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
-using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -38,19 +35,6 @@ public sealed partial class TasksPage : Page
     private bool _syncingExpander;
     private TaskConfig? _expanderTask;
     private readonly Dictionary<TaskConfig, DetailExpandState> _expanderMemory = new();
-    private TaskConfig? _startupClickEditTask;
-    private StartupClickSettings? _startupClickBefore;
-    private StartupClickSettings? _startupClickDraft;
-    private TaskConfig? _startupClickPickTask;
-    private CancellationTokenSource? _startupClickPickCancellation;
-    private UIElement? _startupClickDragSource;
-    private Pointer? _startupClickDragPointer;
-    private uint? _startupClickDragPointerId;
-    private TaskConfig? _startupClickDragTask;
-    private string? _startupClickDragChannelId;
-    private string? _startupClickDragAction;
-    private StartupClickScreenPoint _startupClickDragOrigin;
-    private bool _startupClickDragMoved;
 
     private readonly record struct DetailExpandState(bool Basic, bool Judge, bool Advanced, bool Subtask);
 
@@ -63,9 +47,6 @@ public sealed partial class TasksPage : Page
     public TasksPage()
     {
         InitializeComponent();
-
-        AttachStartupClickPointerHandlers(StartupClickWindowMarkGrip, "pick-window");
-        AttachStartupClickPointerHandlers(StartupClickButtonMarkGrip, "pick-button");
 
         TimeoutActionBox.ItemsSource = VM.TimeoutActionItems;
         WaitModeBox.ItemsSource = VM.WaitModeItems;
@@ -176,7 +157,6 @@ public sealed partial class TasksPage : Page
 
     private void CommitAndDetachBeforeUnload()
     {
-        CancelStartupClickPick();
         CommitAndFlushBeforeLeaving();
         _isPageLoaded = false;
         if (ReferenceEquals(VM.ScriptEditor, this)) VM.ScriptEditor = null;
@@ -229,8 +209,6 @@ public sealed partial class TasksPage : Page
                 CommitNumberBoxText(ConfirmEnterBox, v => task.ConfirmEnterDelaySeconds = (int)Math.Max(0, Math.Round(v)));
             }
         }
-
-        if (!FinishStartupClickEdit()) return false;
 
         if (_editingSubtaskDraft is not null && _editingSubtaskParent is not null && SubtaskFormHost is not null)
         {
@@ -288,15 +266,11 @@ public sealed partial class TasksPage : Page
         switch (args.PropertyName)
         {
             case nameof(MainViewModel.SelectedTask):
-                CommitStartupClickEditBeforeSelectionChange();
-                CancelStartupClickPick();
                 SyncTaskSelection();
                 SyncForm();
                 break;
 
             case nameof(MainViewModel.SelectedScope):
-                CommitStartupClickEditBeforeSelectionChange();
-                CancelStartupClickPick();
                 SyncScopeSelection();
                 SyncTaskSelection();
                 SyncForm();
@@ -358,13 +332,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        if (!CommitPendingFormEdits())
-        {
-            SyncScopeSelection();
-            SyncTaskSelection();
-            return;
-        }
-        CancelStartupClickPick();
+        CommitPendingFormEdits();
         VM.SelectedScope = scope;
 
         // 切通道后默认看这条通道的第一个任务 —— 沿用上一条通道的选中项会指向别的通道，看着像串台
@@ -881,13 +849,6 @@ public sealed partial class TasksPage : Page
 
     private void OnTasksPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == Windows.System.VirtualKey.Escape
-            && (_startupClickDragSource is not null || _startupClickPickTask is not null))
-        {
-            CancelStartupClickPick();
-            e.Handled = true;
-            return;
-        }
         if (e.Key != Windows.System.VirtualKey.Z)
         {
             return;
@@ -1686,7 +1647,6 @@ public sealed partial class TasksPage : Page
 
     private void OnDeleteTask(object sender, RoutedEventArgs e)
     {
-        if (_startupClickPickTask is not null) CancelStartupClickPick();
         // 子任务编辑态下，工具栏删除作用于当前子任务。
         if (_editingSubtaskDraft is not null)
         {
@@ -2488,12 +2448,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        if (!CommitPendingFormEdits())
-        {
-            SyncTaskSelection();
-            return;
-        }
-        CancelStartupClickPick();
+        CommitPendingFormEdits();
         // 换选中项即离开子任务编辑态（同一个父任务下也退出，避免表单串台）。
         ClearSubtaskEditState();
         VM.SelectedTask = TaskList.SelectedItem as TaskConfig;
@@ -3098,7 +3053,6 @@ public sealed partial class TasksPage : Page
 
             if (task is null)
             {
-                SyncStartupClick(null);
                 if (VM.ScopeTasks.Count == 0)
                 {
                     EmptyTitle.Text = "此通道还没有任务";
@@ -3126,7 +3080,6 @@ public sealed partial class TasksPage : Page
             UpdateAdvancedModified(task);
 
             SyncTaskKindChrome(task);
-            SyncStartupClick(task);
 
             // 换任务或首次进入时刷新启动参数候选：候选依赖脚本路径，路径没变则走缓存（不重复读盘）。
             // 非脚本任务没有路径，直接跳过（否则每次切类型都白读一遍盘）。
@@ -3174,459 +3127,6 @@ public sealed partial class TasksPage : Page
         {
             SelectByKey(PostTaskActionBox, task.PostTaskAction);
         }
-    }
-
-    private void SyncStartupClick(TaskConfig? task)
-    {
-        var isScript = task?.IsScriptTask == true;
-        StartupClickSection.Visibility = isScript ? Visibility.Visible : Visibility.Collapsed;
-        var settings = GetStartupClickSettings(task);
-        StartupClickToggle.IsOn = settings?.Enabled == true;
-        StartupClickWindowBox.Text = settings?.WindowKeywords ?? string.Empty;
-        StartupClickButtonBox.Text = settings?.ButtonName ?? string.Empty;
-        StartupClickButtonBox.PlaceholderText = settings?.HasLocation == true
-            ? "按位置点击（可补填可读按钮名称）" : "填写按钮名称或拖动标注";
-        var isPicking = task is not null && ReferenceEquals(_startupClickPickTask, task);
-        StartupClickCancelPickButton.Visibility = isPicking
-            ? Visibility.Visible : Visibility.Collapsed;
-        StartupClickWindowMarkButton.IsEnabled = isScript && !isPicking;
-        StartupClickButtonMarkButton.IsEnabled = isScript && !isPicking;
-        MaaEndStartupClickHint.Visibility = isScript && settings?.Enabled == true
-            && string.Equals(task!.ScriptProjectId, "maaend", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(task.LaunchPresetId, "maaend:auto-on-launch", StringComparison.OrdinalIgnoreCase)
-            ? Visibility.Visible : Visibility.Collapsed;
-        UpdateStartupClickValidation(task);
-    }
-
-    private void UpdateStartupClickValidation(TaskConfig? task)
-    {
-        var settings = GetStartupClickSettings(task);
-        var enabled = settings?.Enabled == true;
-        var missingWindow = enabled && StartupClickWindowTitle.Normalize(settings?.WindowKeywords).Length == 0;
-        var missingButton = enabled && string.IsNullOrWhiteSpace(settings?.ButtonName) && settings?.HasLocation != true;
-        StartupClickWindowError.Text = "请填写或标注目标窗口关键词。";
-        StartupClickButtonError.Text = "请填写或标注按钮名称；标注使用 Windows 无障碍识别。";
-        StartupClickWindowError.Visibility = missingWindow ? Visibility.Visible : Visibility.Collapsed;
-        StartupClickButtonError.Visibility = missingButton ? Visibility.Visible : Visibility.Collapsed;
-        if (_startupClickDragMoved)
-            StartupClickStatus.Text = "拖到主控端的目标上松开，Esc 可取消。";
-        else if (_startupClickPickTask is not null)
-            StartupClickStatus.Text = "正在标注主控桌面，Esc 可取消。";
-        else if (settings?.HasLocation == true && string.IsNullOrWhiteSpace(settings.ButtonName))
-            StartupClickStatus.Text = "正在使用旧版落点，可重新标注 Windows 无障碍控件。";
-        else if (settings?.ButtonPath.Count > 0)
-            StartupClickStatus.Text = "已标注控件：启动时优先按控件身份匹配。";
-        else
-            StartupClickStatus.Text = string.Empty;
-    }
-
-    private void OnStartupClickToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing || !_isPageLoaded || sender is not ToggleSwitch toggle
-            || VM.SelectedTask is not { IsScriptTask: true } task) return;
-        if ((GetStartupClickSettings(task)?.Enabled == true) == toggle.IsOn) return;
-        if (!BeginStartupClickEdit(task))
-        {
-            SyncStartupClick(task);
-            return;
-        }
-        var settings = _startupClickDraft ??= new StartupClickSettings();
-        settings.Enabled = toggle.IsOn;
-        UpdateStartupClickValidation(task);
-        if (!FinishStartupClickEdit())
-        {
-            ShowToggleNotice("启动后点击设置保存失败，已恢复原值。", "知道了", null);
-            SyncForm();
-        }
-    }
-
-    private void OnStartupClickWindowTextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is not { IsScriptTask: true } task)
-            return;
-        var value = StartupClickWindowBox.Text ?? string.Empty;
-        if (string.Equals(GetStartupClickSettings(task)?.WindowKeywords ?? string.Empty, value, StringComparison.Ordinal)) return;
-        if (!BeginStartupClickEdit(task))
-        {
-            SyncStartupClick(task);
-            return;
-        }
-        var settings = _startupClickDraft ??= new StartupClickSettings();
-        settings.WindowKeywords = value;
-        settings.ClearWindowIdentity();
-        settings.ClearButtonIdentity();
-        UpdateStartupClickValidation(task);
-    }
-
-    private void OnStartupClickButtonTextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is not { IsScriptTask: true } task)
-            return;
-        var value = StartupClickButtonBox.Text ?? string.Empty;
-        if (string.Equals(GetStartupClickSettings(task)?.ButtonName ?? string.Empty, value, StringComparison.Ordinal)) return;
-        if (!BeginStartupClickEdit(task))
-        {
-            SyncStartupClick(task);
-            return;
-        }
-        var settings = _startupClickDraft ??= new StartupClickSettings();
-        settings.ButtonName = value;
-        settings.ClearButtonIdentity();
-        UpdateStartupClickValidation(task);
-    }
-
-    private void OnStartupClickFieldLostFocus(object sender, RoutedEventArgs e)
-    {
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (StartupClickWindowBox.FocusState != FocusState.Unfocused
-                || StartupClickButtonBox.FocusState != FocusState.Unfocused) return;
-            if (!FinishStartupClickEdit())
-            {
-                ShowToggleNotice("启动后点击设置保存失败，已恢复原值。", "知道了", null);
-                SyncForm();
-            }
-        });
-    }
-
-    private async void OnStartupClickMarkWindow(object sender, RoutedEventArgs e)
-    {
-        if (_startupClickDragSource is not null) return;
-        await StartStartupClickPickAsync("pick-window");
-    }
-
-    private async void OnStartupClickMarkButton(object sender, RoutedEventArgs e)
-    {
-        if (_startupClickDragSource is not null) return;
-        await StartStartupClickPickAsync("pick-button");
-    }
-
-    private void AttachStartupClickPointerHandlers(FrameworkElement source, string action)
-    {
-        source.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnStartupClickMarkPointerPressed), true);
-        source.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnStartupClickMarkPointerMoved), true);
-        source.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(OnStartupClickMarkPointerReleased), true);
-        source.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(OnStartupClickMarkPointerCaptureLost), true);
-        source.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(OnStartupClickMarkPointerCaptureLost), true);
-        source.Tag = action;
-    }
-
-    private void OnStartupClickMarkPointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement source || source.Tag is not string action
-            || _startupClickPickTask is not null || _startupClickDragSource is not null
-            || VM.SelectedTask is not { IsScriptTask: true } task
-            || e.GetCurrentPoint(source).Properties.PointerUpdateKind != Microsoft.UI.Input.PointerUpdateKind.LeftButtonPressed
-            || !GetPhysicalCursorPos(out var point)) return;
-        if (!source.CapturePointer(e.Pointer)) return;
-        // Capture on the button content before ButtonBase handles the mouse press.
-        e.Handled = true;
-        _startupClickDragSource = source;
-        _startupClickDragPointer = e.Pointer;
-        _startupClickDragPointerId = e.Pointer.PointerId;
-        _startupClickDragTask = task;
-        _startupClickDragChannelId = task.ChannelId;
-        _startupClickDragAction = action;
-        _startupClickDragOrigin = point;
-        _startupClickDragMoved = false;
-    }
-
-    private void OnStartupClickMarkPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (_startupClickDragSource is null || _startupClickDragPointerId != e.Pointer.PointerId
-            || !GetPhysicalCursorPos(out var point)) return;
-        var dx = point.X - _startupClickDragOrigin.X;
-        var dy = point.Y - _startupClickDragOrigin.Y;
-        if (!_startupClickDragMoved && dx * dx + dy * dy >= 64)
-        {
-            _startupClickDragMoved = true;
-            UpdateStartupClickValidation(VM.SelectedTask);
-        }
-        e.Handled = true;
-    }
-
-    private async void OnStartupClickMarkPointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (_startupClickDragSource is null || _startupClickDragPointerId != e.Pointer.PointerId
-            || e.GetCurrentPoint(_startupClickDragSource).Properties.PointerUpdateKind
-                != Microsoft.UI.Input.PointerUpdateKind.LeftButtonReleased) return;
-        var source = _startupClickDragSource;
-        var action = _startupClickDragAction;
-        var task = _startupClickDragTask;
-        var channelId = _startupClickDragChannelId;
-        var dragged = _startupClickDragMoved;
-        var hasPoint = GetPhysicalCursorPos(out var point);
-        var dx = point.X - _startupClickDragOrigin.X;
-        var dy = point.Y - _startupClickDragOrigin.Y;
-        dragged |= hasPoint && dx * dx + dy * dy >= 64;
-        e.Handled = true;
-        ResetStartupClickDrag();
-        UpdateStartupClickValidation(VM.SelectedTask);
-        source.ReleasePointerCapture(e.Pointer);
-        if (!hasPoint || task is null || !ReferenceEquals(VM.SelectedTask, task)
-            || !string.Equals(task.ChannelId, channelId, StringComparison.Ordinal)
-            || action is not ("pick-window" or "pick-button")) return;
-
-        // A short press still offers the two-step picker, as does keyboard activation.
-        StartupClickBroker.PhysicalPoint? dropPoint = dragged ? new(point.X, point.Y) : null;
-        await StartStartupClickPickAsync(action, dropPoint);
-    }
-
-    private void OnStartupClickMarkPointerCaptureLost(object sender, PointerRoutedEventArgs e)
-    {
-        if (_startupClickDragPointerId == e.Pointer.PointerId)
-        {
-            CancelStartupClickPick();
-        }
-    }
-
-    private void ResetStartupClickDrag()
-    {
-        _startupClickDragSource = null;
-        _startupClickDragPointer = null;
-        _startupClickDragPointerId = null;
-        _startupClickDragTask = null;
-        _startupClickDragChannelId = null;
-        _startupClickDragAction = null;
-        _startupClickDragMoved = false;
-    }
-
-    private void OnStartupClickCancelPick(object sender, RoutedEventArgs e) => CancelStartupClickPick();
-
-    private async Task StartStartupClickPickAsync(string action, StartupClickBroker.PhysicalPoint? directPoint = null)
-    {
-        if (!_isPageLoaded || _startupClickPickTask is not null
-            || VM.SelectedTask is not { IsScriptTask: true } task) return;
-        if (!FinishStartupClickEdit())
-        {
-            ShowToggleNotice("启动后点击设置保存失败，未开始标注。", "知道了", null);
-            return;
-        }
-
-        var channelId = task.ChannelId;
-        var cancellation = new CancellationTokenSource();
-        bool IsCurrentPick() => !cancellation.IsCancellationRequested && _isPageLoaded
-            && ReferenceEquals(VM.SelectedTask, task) && VM.Tasks.Contains(task)
-            && string.Equals(task.ChannelId, channelId, StringComparison.Ordinal);
-        _startupClickPickTask = task;
-        _startupClickPickCancellation = cancellation;
-        SyncStartupClick(task);
-        try
-        {
-            var response = directPoint is { } point
-                ? await StartupClickBroker.PickAtPhysicalPointAsync(action, point.X, point.Y, cancellation.Token)
-                : await StartupClickBroker.PickLocalAsync(action, cancellation.Token);
-            if (!IsCurrentPick()) return;
-
-            var success = response.Code == (action == "pick-window" ? "window" : "button");
-            if (!success)
-            {
-                FailureLog.Write("task-edit.startup-click-pick-" + response.Code,
-                    correlation: response.Id, level: FailureLog.Level.Warning, localOnly: true);
-                var detail = string.IsNullOrWhiteSpace(response.Message)
-                    ? StartupClickBroker.Explain(response.Code) : response.Message;
-                await DialogHelper.ShowMessageAsync("标注未完成", detail);
-                return;
-            }
-
-            var existing = task.StartupClick;
-            var shouldAdoptWindow = action == "pick-button"
-                && !string.IsNullOrWhiteSpace(existing?.WindowKeywords)
-                && !SameStartupClickWindow(existing!, response);
-            if (shouldAdoptWindow && !await ConfirmStartupClickWindowAdoptionAsync(response)) return;
-            if (!IsCurrentPick()) return;
-
-            if (!BeginStartupClickEdit(task)) return;
-            var wasEnabled = _startupClickDraft?.Enabled == true;
-            if (action == "pick-window")
-            {
-                var target = _startupClickDraft ??= new StartupClickSettings();
-                var changedWindow = target.WindowKeywords.Length > 0 && !SameStartupClickWindow(target, response);
-                target.WindowKeywords = response.WindowTitle;
-                target.WindowProcessPath = response.WindowProcessPath;
-                target.WindowClass = response.WindowClass;
-                if (changedWindow)
-                {
-                    target.ButtonName = string.Empty;
-                    target.ClearButtonIdentity();
-                }
-            }
-            else
-            {
-                var target = StartupClickProtocolMapper.ToSettings(response);
-                target.Enabled = wasEnabled;
-                if (existing is not null && SameStartupClickWindow(existing, response))
-                    target.WindowKeywords = existing.WindowKeywords;
-                _startupClickDraft = target;
-            }
-
-            if (!FinishStartupClickEdit())
-            {
-                ShowToggleNotice("标注结果未能保存，已恢复此前配置。", "知道了", null);
-                return;
-            }
-            SyncForm();
-        }
-        catch (OperationCanceledException error)
-        {
-            FailureLog.Write("task-edit.startup-click-pick-cancelled", error, level: FailureLog.Level.Info, localOnly: true);
-        }
-        catch (TimeoutException error)
-        {
-            if (!cancellation.IsCancellationRequested)
-            {
-                FailureLog.Write("task-edit.startup-click-pick-timeout", error, level: FailureLog.Level.Warning, localOnly: true);
-                await DialogHelper.ShowMessageAsync("标注超时", error.Message);
-            }
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("task-edit.startup-click-pick", error, localOnly: true);
-            if (!cancellation.IsCancellationRequested)
-                await DialogHelper.ShowMessageAsync("标注失败", "无法读取所选窗口或控件，请重试。" + Environment.NewLine + error.Message);
-        }
-        finally
-        {
-            if (ReferenceEquals(_startupClickPickCancellation, cancellation))
-            {
-                _startupClickPickTask = null;
-                _startupClickPickCancellation = null;
-                if (ReferenceEquals(VM.SelectedTask, task)) SyncStartupClick(task);
-            }
-            cancellation.Dispose();
-        }
-    }
-
-    private async Task<bool> ConfirmStartupClickWindowAdoptionAsync(StartupClickResponse marked)
-    {
-        var dialog = new ContentDialog
-        {
-            Title = "按钮属于另一个窗口",
-            Content = $"本次标注的按钮属于“{marked.WindowTitle}”。是否把窗口和按钮标注一起采用？",
-            CloseButtonText = "保留原配置",
-            PrimaryButtonText = "采用此窗口",
-        };
-        return await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary;
-    }
-
-    private static bool SameStartupClickWindow(StartupClickSettings current, StartupClickResponse marked)
-    {
-        if (!StartupClickWindowTitle.Matches(marked.WindowTitle, StartupClickWindowTitle.Normalize(current.WindowKeywords))) return false;
-        if (!string.IsNullOrWhiteSpace(current.WindowProcessPath) && !string.IsNullOrWhiteSpace(marked.WindowProcessPath)
-            && !string.Equals(current.WindowProcessPath, marked.WindowProcessPath, StringComparison.OrdinalIgnoreCase)) return false;
-        if (!string.IsNullOrWhiteSpace(current.WindowClass) && !string.IsNullOrWhiteSpace(marked.WindowClass)
-            && !string.Equals(StartupClickWindowTitle.ClassKey(current.WindowClass), marked.WindowClass, StringComparison.Ordinal)) return false;
-        return true;
-    }
-
-    private void CancelStartupClickPick()
-    {
-        var dragSource = _startupClickDragSource;
-        var dragPointer = _startupClickDragPointer;
-        ResetStartupClickDrag();
-        if (dragSource is not null && dragPointer is not null)
-        {
-            dragSource.ReleasePointerCapture(dragPointer);
-        }
-
-        if (_startupClickPickTask is null)
-        {
-            if (dragSource is not null) SyncStartupClick(VM.SelectedTask);
-            return;
-        }
-        var cancellation = _startupClickPickCancellation;
-        _startupClickPickTask = null;
-        _startupClickPickCancellation = null;
-        cancellation?.Cancel();
-        SyncStartupClick(VM.SelectedTask);
-    }
-
-    private bool BeginStartupClickEdit(TaskConfig task)
-    {
-        if (ReferenceEquals(_startupClickEditTask, task)) return true;
-        if (_startupClickEditTask is not null && !FinishStartupClickEdit()) return false;
-        _startupClickEditTask = task;
-        _startupClickBefore = task.StartupClick?.Clone();
-        _startupClickDraft = _startupClickBefore?.Clone();
-        return true;
-    }
-
-    private bool FinishStartupClickEdit()
-    {
-        if (_startupClickEditTask is not { } task) return true;
-        var before = _startupClickBefore?.Clone();
-        var draft = _startupClickDraft?.Clone();
-        draft?.Sanitize();
-        if (draft is not null && !HasStartupClickData(draft)) draft = null;
-
-        if (StartupClickEquals(before, draft))
-        {
-            ClearStartupClickEdit();
-            return true;
-        }
-
-        task.StartupClick = draft;
-        if (!VM.SaveConfig())
-        {
-            task.StartupClick = before;
-            ClearStartupClickEdit();
-            if (ReferenceEquals(VM.SelectedTask, task)) SyncForm();
-            return false;
-        }
-
-        ClearStartupClickEdit();
-        RecordUndo("startup-click", correlation => RestoreStartupClick(task, before, correlation));
-        return true;
-    }
-
-    private void ClearStartupClickEdit()
-    {
-        _startupClickEditTask = null;
-        _startupClickBefore = null;
-        _startupClickDraft = null;
-    }
-
-    private void CommitStartupClickEditBeforeSelectionChange()
-    {
-        if (_startupClickEditTask is not { } task || ReferenceEquals(task, VM.SelectedTask)) return;
-        if (VM.Tasks.Contains(task)) FinishStartupClickEdit();
-        else ClearStartupClickEdit();
-    }
-
-    private StartupClickSettings? GetStartupClickSettings(TaskConfig? task) =>
-        task is not null && ReferenceEquals(_startupClickEditTask, task)
-            ? _startupClickDraft
-            : task?.StartupClick;
-
-    private static bool HasStartupClickData(StartupClickSettings settings) =>
-        settings.Enabled
-        || !string.IsNullOrWhiteSpace(settings.WindowKeywords)
-        || !string.IsNullOrWhiteSpace(settings.ButtonName)
-        || !string.IsNullOrWhiteSpace(settings.WindowProcessPath)
-        || !string.IsNullOrWhiteSpace(settings.WindowClass)
-        || !string.IsNullOrWhiteSpace(settings.ButtonAutomationId)
-        || !string.IsNullOrWhiteSpace(settings.ButtonControlType)
-        || !string.IsNullOrWhiteSpace(settings.ButtonClass)
-        || !string.IsNullOrWhiteSpace(settings.ButtonFrameworkId)
-        || settings.ButtonPath.Count > 0
-        || settings.HasLocation;
-
-    private static bool StartupClickEquals(StartupClickSettings? left, StartupClickSettings? right) =>
-        string.Equals(JsonSerializer.Serialize(left), JsonSerializer.Serialize(right), StringComparison.Ordinal);
-
-    private bool RestoreStartupClick(TaskConfig task, StartupClickSettings? previous, string correlation)
-    {
-        if (!VM.Tasks.Contains(task)) return false;
-        var current = task.StartupClick?.Clone();
-        task.StartupClick = previous?.Clone();
-        if (VM.SaveConfig())
-        {
-            if (ReferenceEquals(VM.SelectedTask, task)) SyncForm();
-            return true;
-        }
-        task.StartupClick = current;
-        FailureLog.Write("task-edit.undo-startup-click-save", correlation: correlation, level: FailureLog.Level.Warning);
-        return false;
     }
 
     private void OnWaitSecondsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
@@ -4891,14 +4391,4 @@ public sealed partial class TasksPage : Page
             });
         }).Unwrap();
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct StartupClickScreenPoint
-    {
-        public int X;
-        public int Y;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool GetPhysicalCursorPos(out StartupClickScreenPoint point);
 }
