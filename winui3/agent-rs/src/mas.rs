@@ -110,4 +110,43 @@ mod tests {
         assert_eq!(terminal, json!({"type":"terminal","code":"error","message":"插件类型与托管不符"}));
         assert!(worker.child.wait().unwrap().success());
     }
+
+    #[test]
+    #[ignore = "requires pinned MAS and synthetic adapter"]
+    fn exercise_worker() {
+        for wait in [false, true] {
+            let mut cmd = Command::new(std::env::var_os("MAS_PYTHON").unwrap());
+            let mut worker = Worker::start(&mut cmd).unwrap();
+            worker.handshake("yomori-probe-ci").unwrap();
+            let paths: Value = serde_json::from_str(&std::env::var("MAS_PATHS").unwrap()).unwrap();
+            let roots: Value = serde_json::from_str(&std::env::var("MAS_ROOTS").unwrap()).unwrap();
+            worker.send(&json!({"type":"run","module":"yomori_probe","paths":paths,
+                "import_roots":roots,"global_statistics":false,"plans":{},"game":null,"config":{},
+                "tree":{"task":"00000000-0000-4000-8000-000000000001","task_info":{},
+                    "script":"00000000-0000-4000-8000-000000000002","users":{},"queued":false,
+                    "info":{"script_id":"00000000-0000-4000-8000-000000000003",
+                        "script_type":"YomoriProbe","params":{"wait":wait},
+                        "execution_session":{"kind":"local_user","channel_id":"one"}}}})).unwrap();
+            let mut observed = false;
+            loop {
+                let event = worker.receive().unwrap();
+                match event["type"].as_str().unwrap() {
+                    "probe" => {
+                        assert!(!observed);
+                        observed = true;
+                        println!("Probe memory (bytes): {event}");
+                        if wait { worker.send(&json!({"type":"stop_requested"})).unwrap(); }
+                    }
+                    "terminal" => {
+                        assert_eq!(event["code"], if wait {"cancelled"} else {"ok"}, "{event}");
+                        assert!(observed);
+                        break;
+                    }
+                    "call" => panic!("unexpected RPC: {event}"),
+                    _ => (),
+                }
+            }
+            assert!(worker.child.wait().unwrap().success());
+        }
+    }
 }

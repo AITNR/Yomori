@@ -148,11 +148,16 @@ public sealed partial class TasksPage
         content.Children.Add(searchControls);
         content.Children.Add(results);
         var plugins = new ListView { Height = Math.Max(105, list.Height - 96), Visibility = Visibility.Collapsed };
-        var details = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxLines = 4, Visibility = Visibility.Collapsed };
+        var details = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+        var detailScroll = new ScrollViewer { Content = details, Height = 84, Visibility = Visibility.Collapsed };
         AutomationProperties.SetName(plugins, "MAS 官方插件目录");
-        plugins.SelectionChanged += (_, _) => details.Text = (plugins.SelectedItem as MasListing)?.Details ?? "";
+        plugins.SelectionChanged += (_, _) =>
+        {
+            details.Text = (plugins.SelectedItem as MasListing)?.Details ?? "";
+            detailScroll.ChangeView(null, 0, null, true);
+        };
         content.Children.Add(plugins);
-        content.Children.Add(details);
+        content.Children.Add(detailScroll);
         using var catalogLifetime = new CancellationTokenSource();
         bool browsingMas = false;
         int catalogGeneration = 0;
@@ -296,7 +301,7 @@ public sealed partial class TasksPage
             mas.Content = browsingMas ? "返回脚本" : "MAS 插件中心";
             search.PlaceholderText = browsingMas ? "搜索插件或包名" : "搜索游戏、脚本或框架";
             results.Visibility = manualAdd.Visibility = updateAdaptation.Visibility = browsingMas ? Visibility.Collapsed : Visibility.Visible;
-            plugins.Visibility = details.Visibility = browsingMas ? Visibility.Visible : Visibility.Collapsed;
+            plugins.Visibility = detailScroll.Visibility = browsingMas ? Visibility.Visible : Visibility.Collapsed;
             dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
             search.Text = browsingMas ? "" : localSearch;
             Filter();
@@ -316,7 +321,7 @@ public sealed partial class TasksPage
             }
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration || !browsingMas || !_isPageLoaded) return;
             listings = loaded ?? listings;
-            adaptationStatus.Text = resultText;
+            adaptationStatus.Text = listings == null ? resultText : $"共 {listings.Length} 个插件 · {resultText}";
             Filter();
         };
         list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;

@@ -76,10 +76,12 @@ jobs:
           $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP mas-work)).FullName
           $env:MAS_PYTHON = (Get-Command python).Source
           $env:PYTHONUTF8 = '1'
-          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path) -join ';'
+          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path, (Resolve-Path winui3/mas-host).Path, (Resolve-Path winui3/mas-host/tests).Path) -join ';'
           $env:MAS_ROOTS = python -c "import json,sys; print(json.dumps(sys.path))"
           $env:MAS_PATHS = @{source_root=$root; work_path=$work; cwd=$work; data_path=$work} | ConvertTo-Json -Compress
-          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::bettergi_worker -- --ignored --nocapture
+          python winui3/mas-host/tests/provider_check.py
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 通道绑定检查失败' }
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests:: -- --ignored --nocapture --test-threads=1
       - name: 上游合成任务端到端回归
         working-directory: upstream/mas
         run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
