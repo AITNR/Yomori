@@ -27,7 +27,10 @@ internal sealed class MasRunHost
     private const int Limit = 32 * 1024 * 1024;
     private readonly string _script = Guid.NewGuid().ToString();
     private readonly string _user = Guid.NewGuid().ToString();
-    private readonly string _account = Guid.NewGuid().ToString();
+    private readonly string _account;
+    private readonly string _statePath;
+    private FileStream? _lease;
+    private JsonObject _state = new();
     private bool _locked;
     private bool _failed;
     private bool _scriptDone;
@@ -39,7 +42,7 @@ internal sealed class MasRunHost
     private readonly string _folder;
     private readonly string _pipeName = "YomoriMas_" + Guid.NewGuid().ToString("N");
 
-    private MasRunHost(TaskConfig task)
+    private MasRunHost(TaskConfig task, SecurityIdentifier sid)
     {
         _package = MasComponents.Find(task.MasPlugin!) ?? throw new InvalidOperationException("当前版本不支持该插件");
         if (task.MasPlugin != "auto-mas-bettergi-adapter" || !string.Equals(Path.GetFileName(task.ScriptPath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
@@ -53,6 +56,12 @@ internal sealed class MasRunHost
         if (new Uri(Path.GetFullPath(task.ScriptPath)).IsUnc) throw new InvalidOperationException("请选择本机磁盘上的脚本");
         if (File.Exists(config) && new FileInfo(config).Length > 1024 * 1024) throw new InvalidDataException("MAS 配置超过 1 MiB");
         _profile = File.Exists(config) ? JsonNode.Parse(File.ReadAllBytes(config))!.AsObject() : new JsonObject();
+        var key = JsonSerializer.SerializeToUtf8Bytes(new[] { sid.Value, _channel, _folder.ToUpperInvariant(),
+            _profile["user"]?["info"]?["id"]?.GetValue<string>() ?? "" });
+        var hash = System.Security.Cryptography.SHA256.HashData(key);
+        _account = new Guid(hash.AsSpan(0, 16)).ToString();
+        _statePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Yomori", "MAS", "accounts", _account + ".json");
     }
 
     private static SecurityIdentifier Identity(Process process, int session, bool limited)
@@ -73,7 +82,7 @@ internal sealed class MasRunHost
         if (pid <= 0 || session <= 0 || !current()) throw new InvalidOperationException("通道代理已变更");
         using var peer = Process.GetProcessById(pid);
         var sid = Identity(peer, session, false);
-        var host = new MasRunHost(task);
+        var host = new MasRunHost(task, sid);
         var bound = task.Clone();
         bound.ScriptPath = Path.Combine(host._package.Runtime.DirectoryPath, "python.exe");
         bound.UseArgs = true;
@@ -114,15 +123,77 @@ internal sealed class MasRunHost
         };
     }
 
+    private object AcquireAccount()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
+        try { _lease = new FileStream(_statePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException ex) when ((ex.HResult & 0xffff) == 32)
+        {
+            FailureLog.Write("mas.account.busy", level: FailureLog.Level.Info);
+            return "busy";
+        }
+        _locked = true;
+        if (File.Exists(_statePath)) _state = JsonNode.Parse(File.ReadAllBytes(_statePath))!.AsObject();
+        var snapshot = _profile["user"]?.DeepClone().AsObject() ?? new JsonObject();
+        snapshot["Data"] ??= new JsonObject();
+        snapshot["Data"]!["LastProxyDate"] ??= "2000-01-01T00:00:00+04:00";
+        snapshot["Data"]!["ProxyTimes"] ??= 0;
+        snapshot["Data"]!["LastProxyStatus"] ??= "未知";
+        snapshot["info"] ??= new JsonObject();
+        snapshot["info"]!["remained_day"] ??= -1;
+        snapshot["OneDragon"] ??= new JsonObject();
+        snapshot["OneDragon"]!["BossClaimCounts"] ??= "{}";
+        ApplyResults(snapshot, _state);
+        return new { snapshot, plans = _profile["plans"] ?? new JsonObject(), statistics = false };
+    }
+
+    private static void ApplyResults(JsonObject target, JsonObject patch)
+    {
+        foreach (var (group, fields) in patch)
+        {
+            foreach (var (field, value) in fields!.AsObject())
+            {
+                var valid = (group, field) switch
+                {
+                    ("Data", "LastProxyDate") => DateTimeOffset.TryParse((string?)value, out _),
+                    ("Data", "ProxyTimes") => (int?)value is >= 0 and <= 9999,
+                    ("Data", "LastProxyStatus") => (string?)value is "成功" or "失败" or "运行中" or "维护中" or "未知",
+                    ("info", "remained_day") => (int?)value is >= -1 and <= 9999,
+                    ("OneDragon", "BossClaimCounts") => (string?)value is { Length: <= 65536 } counts && JsonNode.Parse(counts) is JsonObject,
+                    _ => false
+                };
+                if (!valid) throw new InvalidDataException("MAS 返回的账号结果字段无效");
+                target[group] ??= new JsonObject();
+                target[group]![field] = value!.DeepClone();
+            }
+        }
+    }
+
+    private void SaveResults(JsonObject patch)
+    {
+        var next = _state.DeepClone().AsObject();
+        ApplyResults(next, patch);
+        var tmp = _statePath + ".tmp";
+        File.WriteAllText(tmp, next.ToJsonString());
+        File.Move(tmp, _statePath, overwrite: true);
+        _state = next;
+    }
+
     private object? Dispatch(string method, JsonObject data)
     {
         var uid = data["uid"]?.GetValue<string>();
         switch (method)
         {
             case "try_user" when uid == _user && !_locked:
-                _locked = true;
-                return new { snapshot = _profile["user"] ?? new JsonObject(), plans = _profile["plans"] ?? new JsonObject(), statistics = false };
-            case "release_user" when uid == _user && _locked: _locked = false; return null;
+                return AcquireAccount();
+            case "patch_user" when uid == _user && _locked:
+                SaveResults(data["patch"]!.AsObject());
+                return null;
+            case "release_user" when uid == _user && _locked:
+                _lease?.Dispose();
+                _lease = null;
+                _locked = false;
+                return null;
             case "acquire_user_game" when uid == _user && _locked: return new { game = (object?)null };
             case "release_user_game" when uid == _user && _locked: return null;
             case "record_history" when uid == _user && _locked:
@@ -141,7 +212,7 @@ internal sealed class MasRunHost
     private async Task ServeAsync(NamedPipeServerStream pipe, SecurityIdentifier sid, int session, Func<bool> current, CancellationToken lifetime)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-        await using var timer = new Timer(_ => { if (!current()) stop.Cancel(); }, null, 1000, 1000);
+        using var timer = new Timer(_ => { if (!current()) stop.Cancel(); }, null, 1000, 1000);
         using var stream = pipe;
         var ct = stop.Token;
         async Task Send(object value)
@@ -205,5 +276,6 @@ internal sealed class MasRunHost
             FailureLog.Write("mas.worker.cancelled", level: FailureLog.Level.Info);
         }
         catch (Exception error) { FailureLog.Write("mas.worker", error); }
+        finally { _lease?.Dispose(); }
     }
 }
