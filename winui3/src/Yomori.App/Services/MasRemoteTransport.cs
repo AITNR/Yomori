@@ -449,16 +449,15 @@ internal sealed class AgentMasDuplexStream : Stream
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_pending is not null && _pendingOffset < _pending.Length)
                 {
-                    var part = _pending.AsSpan(_pendingOffset);
-                    var copied = Math.Min(part.Length, buffer.Length);
-                    part[..copied].CopyTo(buffer.Span);
-                    _pendingOffset += copied;
+                    var pendingCopied = Math.Min(_pending.Length - _pendingOffset, buffer.Length);
+                    new ReadOnlyMemory<byte>(_pending, _pendingOffset, pendingCopied).CopyTo(buffer);
+                    _pendingOffset += pendingCopied;
                     if (_pendingOffset >= _pending.Length)
                     {
                         _pending = null;
                         _pendingOffset = 0;
                     }
-                    return copied;
+                    return pendingCopied;
                 }
                 _pending = null;
                 _pendingOffset = 0;
@@ -483,7 +482,7 @@ internal sealed class AgentMasDuplexStream : Stream
                 var chunk = item.Data;
                 if (chunk.Length == 0) continue;
                 var copied = Math.Min(chunk.Length, buffer.Length);
-                chunk.AsSpan(0, copied).CopyTo(buffer.Span);
+                chunk.AsMemory(0, copied).CopyTo(buffer);
                 if (copied < chunk.Length)
                 {
                     _pending = chunk;
