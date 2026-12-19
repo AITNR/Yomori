@@ -1302,7 +1302,7 @@ mod tests {
 // Runs on the serial desktop worker, after all older legacy input. Same lock order as Command.
 fn queue_evidence(shared: &Shared, call: &CallParams) -> Frame {
     let session = current_session_id(&shared.log);
-    let sample = crate::recovery::sample(&call.text, session.max(0) as u32);
+    let sample = crate::recovery::sample(&call.text, session.max(0) as u32, &shared.log.path());
     let input = shared.window_input.lock().unwrap();
     let idle = !shared.busy.load(Ordering::SeqCst)
         && shared.stop.lock().is_ok_and(|slot| slot.is_none())
