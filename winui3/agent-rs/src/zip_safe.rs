@@ -567,7 +567,9 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let zip = root.join("fixture.zip");
         let payload = b"hello deflate";
-        let compressed = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        let compressed = [
+            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x48, 0x49, 0x4d, 0xcb, 0x49, 0x2c, 0x49, 0x05, 0x00,
+        ];
         let mut crc = Crc32::new();
         crc.update(payload);
         let crc = crc.finish();
