@@ -589,8 +589,10 @@ impl MasAssets {
         }
         let worker_receiver = Arc::clone(&receiver);
         let worker_assets = Arc::clone(self);
+        let worker_zip_path = zip_path.clone();
+        let worker_temp_dir = temp_dir.clone();
         let spawn = thread::Builder::new().name("mas-asset".into()).spawn(move || {
-            asset_worker(worker_assets, worker_receiver, file, Some(tx), rx, zip_path, temp_dir);
+            asset_worker(worker_assets, worker_receiver, file, Some(tx), rx, worker_zip_path, worker_temp_dir);
         });
         if let Err(error) = spawn {
             self.remove(execution_id, &receiver.asset.name);
