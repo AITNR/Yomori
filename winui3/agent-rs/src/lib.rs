@@ -23,3 +23,5 @@ pub mod time;
 pub mod wgc_capture;
 pub mod winfs;
 pub mod wts;
+
+// CI experiment: Rust source cache-miss probe.
