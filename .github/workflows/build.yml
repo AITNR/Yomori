@@ -17,6 +17,10 @@ name: build
 on:
   workflow_call:
     inputs:
+      mas_manifest:
+        type: string
+        default: ''
+        required: false
       version:
         description: 写入程序集版本（如 2.1.0，可带 -dev.1 这类后缀）。留空 = 最新正式版修订号 +1 再挂 -dev.<run_number>（如最新 v2.4.0 → 2.4.1-dev.412）
         type: string
@@ -106,6 +110,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: 嵌入本次 MAS 组件校验清单
+        if: inputs.mas_manifest != ''
+        shell: pwsh
+        env:
+          MAS_MANIFEST: ${{ inputs.mas_manifest }}
+        run: |
+          $file = 'winui3/src/Yomori.App/mas-components.json'
+          $data = $env:MAS_MANIFEST | ConvertFrom-Json
+          $data | Add-Member -NotePropertyName tag -NotePropertyValue "build-$env:GITHUB_RUN_NUMBER"
+          $data | ConvertTo-Json -Depth 8 | Set-Content $file -Encoding utf8NoBOM
       - name: 计算版本号
         id: ver
         shell: pwsh

@@ -35,7 +35,9 @@ permissions:
 
 jobs:
   mas-compatibility:
-    name: MAS 执行器与 BetterGI 兼容验证
+    name: MAS 运行环境、执行器及插件验证
+    outputs:
+      manifest: ${{ steps.runtime.outputs.manifest }}
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
     runs-on: windows-latest
     timeout-minutes: 18
@@ -56,6 +58,12 @@ jobs:
           repository: AUTO-MAS-Project/AUTO-MAS-BetterGI-Adapter
           ref: 53683fc707f85769c0d412fc15ab8b6b854683b3
           path: upstream/bettergi
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MAA-Adapter
+          ref: 5ef50a4576407df22592cad7983c12b9c324d41f
+          path: upstream/maa
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -85,6 +93,23 @@ jobs:
       - name: 上游合成任务端到端回归
         working-directory: upstream/mas
         run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
+
+      - name: 创建私有 Python 和插件组件
+        id: runtime
+        shell: pwsh
+        run: |
+          python winui3/mas-host/package_runtime.py
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
+          python winui3/mas-host/tests/relocated.py
+          if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
+          $manifest = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 8
+          "manifest=$manifest" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mas-components
+          path: mas-assets/
+          compression-level: 0
+          if-no-files-found: error
 
   adaptations:
     name: 校验脚本适配
@@ -147,17 +172,22 @@ jobs:
 
   build:
     name: 编译
-    needs: adaptations
-    if: needs.adaptations.outputs.data_only != 'true'
+    needs: [adaptations, mas-compatibility]
+    if: >-
+      !cancelled() && needs.adaptations.result == 'success' &&
+      needs.adaptations.outputs.data_only != 'true' &&
+      (needs.mas-compatibility.result == 'success' || needs.mas-compatibility.result == 'skipped')
     uses: ./.github/workflows/build.yml
     with:
+      mas_manifest: ${{ needs.mas-compatibility.outputs.manifest || '' }}
       self_contained: true # 测试版也做成解压即用（只比框架依赖大 30MB 左右）
 
   # ─────────────────────────────────── 每一次编译都归档一份
   archive:
     name: 归档本次构建
-    needs: build
+    needs: [build, mas-compatibility]
     if: >-
+      !cancelled() &&
       needs.build.result == 'success' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
@@ -173,6 +203,11 @@ jobs:
           name: ${{ needs.build.outputs.artifact_name }}
           path: dist
 
+      - uses: actions/download-artifact@v4
+        if: needs.mas-compatibility.result == 'success'
+        with:
+          name: mas-components
+          path: mas-assets
       - name: 计算归档标签
         id: tag
         env:
@@ -270,6 +305,7 @@ jobs:
             assets=("dist/$SETUP" "dist/$ZIP")
           fi
 
+          if [ -d mas-assets ]; then assets+=(mas-assets/*.zip mas-assets/mas-components.json); fi
           gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TITLE" \

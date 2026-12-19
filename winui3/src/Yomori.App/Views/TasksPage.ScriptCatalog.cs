@@ -151,11 +151,6 @@ public sealed partial class TasksPage
         var details = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         var detailScroll = new ScrollViewer { Content = details, Height = 84, Visibility = Visibility.Collapsed };
         AutomationProperties.SetName(plugins, "MAS 官方插件目录");
-        plugins.SelectionChanged += (_, _) =>
-        {
-            details.Text = (plugins.SelectedItem as MasListing)?.Details ?? "";
-            detailScroll.ChangeView(null, 0, null, true);
-        };
         content.Children.Add(plugins);
         content.Children.Add(detailScroll);
         using var catalogLifetime = new CancellationTokenSource();
@@ -292,6 +287,53 @@ public sealed partial class TasksPage
             })) FailureLog.Write("script-catalog.enqueue-adaptation-result", correlation: correlation, level: FailureLog.Level.Warning);
         };
 
+        bool installingMas = false;
+        void ShowMasSelection()
+        {
+            if (!browsingMas) return;
+            var listing = plugins.SelectedItem as MasListing;
+            var component = listing == null ? null : MasComponents.Find(listing.Package);
+            details.Text = listing?.Details ?? "";
+            if (component != null)
+            {
+                var state = component.Ready ? "已安装" : $"需下载 {component.MissingBytes / 1048576d:F1} MiB";
+                details.Text = $"Yomori 验证版 {component.Version} · {state} · AUTO-MAS 官方源码（AGPL-3.0）\n" + details.Text;
+            }
+            detailScroll.ChangeView(null, 0, null, true);
+            dialog.PrimaryButtonText = component == null ? "暂不兼容" : component.Ready ? "已安装" : "安装验证版";
+            dialog.IsPrimaryButtonEnabled = !installingMas && component is { Ready: false };
+        }
+        plugins.SelectionChanged += (_, _) => ShowMasSelection();
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            if (!browsingMas) return;
+            args.Cancel = true;
+            if (installingMas || plugins.SelectedItem is not MasListing listing ||
+                MasComponents.Find(listing.Package) is not { Ready: false } package) return;
+            installingMas = true;
+            dialog.IsPrimaryButtonEnabled = search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = false;
+            var status = new Progress<string>(message =>
+            {
+                if (dialogOpen && installingMas) adaptationStatus.Text = message;
+            });
+            string result;
+            try
+            {
+                await MasComponents.InstallAsync(package, UpdateNetworkSettings.FromConfig(VM.Config), status, catalogLifetime.Token);
+                result = $"已安装 {listing.Name} {package.Version}，共用私有运行环境。";
+            }
+            catch (OperationCanceledException) { result = "已取消安装"; }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mas.install", ex);
+                result = ex is UnauthorizedAccessException ? "组件目录不可写，请以管理员身份重试。" : $"安装失败，请检查网络和磁盘后重试。{ex.Message}";
+            }
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !_isPageLoaded) return;
+            installingMas = false;
+            search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = true;
+            adaptationStatus.Text = result;
+            ShowMasSelection();
+        };
         mas.Click += async (_, _) =>
         {
             var generation = ++catalogGeneration;
@@ -305,8 +347,9 @@ public sealed partial class TasksPage
             dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
             search.Text = browsingMas ? "" : localSearch;
             Filter();
-            if (!browsingMas) { RefreshCatalog(); return; }
-            const string hint = "仅浏览官方目录，暂不支持安装或加入队列。";
+            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; RefreshCatalog(); return; }
+            ShowMasSelection();
+            const string hint = "安装会下载本次构建验证过的第三方代码及私有运行环境。";
             adaptationStatus.Text = "正在获取插件目录…";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -324,7 +367,7 @@ public sealed partial class TasksPage
             adaptationStatus.Text = listings == null ? resultText : $"共 {listings.Length} 个插件 · {resultText}";
             Filter();
         };
-        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
+        list.SelectionChanged += (_, _) => { if (!browsingMas) dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem; };
         list.Loaded += (_, _) => SizeColumns();
         list.SizeChanged += (_, _) => SizeColumns();
         search.TextChanged += (_, _) => Filter();
