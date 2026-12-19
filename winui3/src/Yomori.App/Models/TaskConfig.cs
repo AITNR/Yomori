@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -111,7 +112,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 using var doc = System.Text.Json.JsonDocument.Parse(ExecutionBinding);
                 return "主动执行 · " + doc.RootElement.GetProperty("summary").GetString();
             }
-            catch (Exception) { return "执行配置无效，请重新选择。"; }
+            catch (Exception ex) { FailureLog.Write("dispatch.summary", code: ex.HResult); return "执行配置无效，请重新选择。"; }
         }
     }
 

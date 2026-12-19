@@ -47,8 +47,8 @@ internal static class ScriptDispatch
                 }
                 process.Kill();
             }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
+            catch (InvalidOperationException ex) { FailureLog.Write("dispatch.process-exited", code: ex.HResult); }
+            catch (System.ComponentModel.Win32Exception ex) { FailureLog.Write("dispatch.kill", code: ex.NativeErrorCode); }
         });
         var stdout = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
@@ -57,6 +57,7 @@ internal static class ScriptDispatch
         try { await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false); }
         catch (OperationCanceledException)
         {
+            FailureLog.Write("dispatch.cancel-wait", code: stop.IsCancellationRequested ? 1 : 0);
             await Task.WhenAny(process.WaitForExitAsync(), Task.Delay(3500)).ConfigureAwait(false);
             if (!process.HasExited)
                 process.Kill();

@@ -1331,6 +1331,7 @@ public sealed class ScriptRunner
             }
             catch (Exception ex)
             {
+                FailureLog.Write("dispatch.run", correlation: _correlation, code: ex.HResult);
                 var dispatchError = ex is InvalidOperationException ? ex.Message : "无法读取执行配置，请检查 PowerShell 和脚本入口。";
                 Log(dispatchError);
                 MarkTaskError(dispatchError, name);

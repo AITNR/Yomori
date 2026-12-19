@@ -89,7 +89,7 @@ public sealed partial class TasksPage
     {
         if (VM.SelectedTask is not { } task || !VM.CanEdit || !CommitPendingFormEdits()) return;
         try { await ConfigureDispatchAsync(task); }
-        catch (Exception error) { await DialogHelper.ShowMessageAsync("无法配置主动执行", error.Message); }
+        catch (Exception error) { FailureLog.Write("dispatch.configure", code: error.HResult); await DialogHelper.ShowMessageAsync("无法配置主动执行", error.Message); }
     }
 
     private async Task ConfigureDispatchAsync(TaskConfig task)
@@ -112,7 +112,7 @@ public sealed partial class TasksPage
             return;
         }
         JsonElement prior = default;
-        try { if (previous != null) prior = JsonSerializer.Deserialize<JsonElement>(previous); } catch (JsonException) { }
+        try { if (previous != null) prior = JsonSerializer.Deserialize<JsonElement>(previous); } catch (JsonException ex) { FailureLog.Write("dispatch.read-binding", code: ex.HResult); }
         string Saved(string key) => prior.ValueKind == JsonValueKind.Object && prior.TryGetProperty(key, out var v) ? v.ToString() : "";
         var mode = new ComboBox { Header = "执行方式", ItemsSource = modes, HorizontalAlignment = HorizontalAlignment.Stretch };
         var entry = new TextBox { Header = "配套程序（留空自动查找）", PlaceholderText = "执行账户上的完整路径" };
@@ -248,7 +248,7 @@ public sealed partial class TasksPage
                 status.Text = fingerprint + Environment.NewLine + summary;
                 dialog.IsPrimaryButtonEnabled = true;
             }
-            catch (Exception error) { if (revision == epoch) status.Text = error.Message; }
+            catch (Exception error) { FailureLog.Write("dispatch.probe", code: error.HResult); if (revision == epoch) status.Text = error.Message; }
         }
         entry.TextChanged += (_, _) => Invalidate(true);
         profile.TextChanged += (_, _) => Invalidate(mode.SelectedItem is DispatchMode { Id: "asu" } && scanned);
