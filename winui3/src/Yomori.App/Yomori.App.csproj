@@ -52,7 +52,6 @@
 
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
-    <EmbeddedResource Include="../../tools/ScriptDispatch.ps1" LogicalName="Yomori.ScriptDispatch.ps1" />
     <EmbeddedResource Include="..\..\..\PRIVACY.md" LogicalName="Yomori.PrivacyPolicy.md" />
   </ItemGroup>
 
@@ -101,23 +100,6 @@
     <Compile Include="..\..\tools\GuiTemplateMatch.cs" Link="Models\GuiTemplateMatch.cs" />
     <Compile Include="..\Yomori.Watchdog\HangProbe.cs" Link="Services\HangProbe.cs" />
   </ItemGroup>
-
-  <!-- Only generated on Windows CI; helper remains isolated from WinUI and does not load a GPU/model. -->
-  <PropertyGroup>
-    <KeywordUiaFile>..\Yomori.KeywordUia\bin\$(Configuration)\net472\Yomori.KeywordUia.exe</KeywordUiaFile>
-  </PropertyGroup>
-  <ItemGroup Condition="Exists('$(KeywordUiaFile)')">
-    <None Include="$(KeywordUiaFile)" Link="keyword-uia/Yomori.KeywordUia.exe"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-  <Target Name="PinKeywordUiaHelper" BeforeTargets="GetAssemblyAttributes" Condition="Exists('$(KeywordUiaFile)')">
-    <GetFileHash Files="$(KeywordUiaFile)" Algorithm="SHA256">
-      <Output TaskParameter="Hash" PropertyName="KeywordUiaHash" />
-    </GetFileHash>
-    <ItemGroup>
-      <AssemblyMetadata Include="Yomori.KeywordUia.SHA256" Value="$(KeywordUiaHash)" />
-    </ItemGroup>
-  </Target>
 
   <!-- RdpNative：ycn_rdp.dll + FreeRDP 运行时（仅 x64；构建前置 = 先 build Yomori.RdpNative） -->
   <ItemGroup Condition="'$(Platform)'=='x64'">

@@ -1,6 +1,5 @@
 {
   "mirrorChyanRid": "BAAH",
-  "dispatchModes": ["baah"],
   "name": "BAAH 爱丽丝助手",
   "game": "碧蓝档案",
   "entries": [
@@ -8,5 +7,6 @@
   ],
   "source": "https://github.com/BlueArchiveArisHelper/BAAH/tree/main/docs",
   "checkedOn": "2026-10-28",
-  "manualHint": "选择 BAAH_CONFIGS 中已保存的 JSON 配置文件名。"
+  "frontend": "mfaa",
+  "manualHint": "多实例请手写：--autostart -i \"实例名\" -q"
 }

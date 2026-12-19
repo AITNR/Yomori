@@ -93,11 +93,6 @@ jobs:
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: 验证主动执行与本机模拟服务
-        if: steps.changes.outputs.data_only != 'true'
-        shell: pwsh
-        run: python -X utf8 winui3/tests/script_dispatch_checks.py
-
   build:
     name: 编译
     needs: adaptations

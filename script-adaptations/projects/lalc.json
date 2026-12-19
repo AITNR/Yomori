@@ -1,5 +1,4 @@
 {
-  "dispatchModes": ["lalc"],
   "name": "LALC",
   "game": "边狱公司",
   "entries": ["LALC.exe"],

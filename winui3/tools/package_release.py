@@ -33,7 +33,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -281,7 +280,6 @@ def _verify(
 
     need("Yomori.exe", "主程序")
     need("Yomori.dll", "主程序集")
-    need("keyword-uia/Yomori.KeywordUia.exe", "本地脚本控件助手")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")
     need("ycn_rdp.dll", "内嵌 RDP 原生层")
@@ -315,14 +313,6 @@ def _verify(
 
     if rust_agent_included:
         need("agent-rust/Yomori.Agent.exe", "Rust 会话代理主程序")
-        need("agent-rust/Yomori.KeywordUia.exe", "Rust 代理的启动点击 UIA 助手")
-        local_helper = app_dir / "keyword-uia" / "Yomori.KeywordUia.exe"
-        remote_helper = app_dir / "agent-rust" / "Yomori.KeywordUia.exe"
-        if local_helper.is_file() and remote_helper.is_file():
-            local_hash = hashlib.sha256(local_helper.read_bytes()).digest()
-            remote_hash = hashlib.sha256(remote_helper.read_bytes()).digest()
-            if local_hash != remote_hash:
-                problems.append("agent-rust/Yomori.KeywordUia.exe（必须与主控 UIA 助手为同一构建）")
         stray = sorted(
             p.name for p in (app_dir / "agent-rust").glob("*.dll")
         )
@@ -739,11 +729,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         (app_dir / "agent-rust").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(rust_exe, app_dir / "agent-rust" / "Yomori.Agent.exe")
-        copied += 1
-        click_helper = build_dir / "keyword-uia" / "Yomori.KeywordUia.exe"
-        if not click_helper.is_file():
-            raise SystemExit(f"构建输出缺少启动点击 UIA 助手：{click_helper}")
-        shutil.copyfile(click_helper, app_dir / "agent-rust" / "Yomori.KeywordUia.exe")
         copied += 1
 
     # 回放代码和用户配置分开。代理只从自身载荷目录加载随包代码。

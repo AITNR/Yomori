@@ -1,5 +1,4 @@
 {
-  "dispatchModes": ["asu"],
   "name": "ASU 模拟宇宙自动化",
   "game": "崩坏：星穹铁道",
   "entries": ["gui.exe"],

@@ -244,11 +244,11 @@ jobs:
           dotnet run --project winui3/tests/Yomori.LogChecks/Yomori.LogChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '文件桥或外部日志回归失败' }
 
-      - name: 验证内嵌 RDP、启动点击配置与代理协议
+      - name: 验证内嵌 RDP 编解码和输入诊断
         shell: pwsh
         run: |
           dotnet run --project winui3/tests/DecodeChecks/DecodeChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw 'RDP 或启动点击配置/代理协议回归失败' }
+          if ($LASTEXITCODE -ne 0) { throw '内嵌 RDP 编解码或输入诊断回归失败' }
 
       - name: 验证进程控制和代理登录自启诊断
         shell: pwsh
@@ -272,21 +272,6 @@ jobs:
           python winui3/tools/package_rdp_wrapper.py `
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
-
-      - name: 编译本地控件助手并运行受控 UIA 与启动点击冒烟
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet build winui3/src/Yomori.KeywordUia/Yomori.KeywordUia.csproj -c Release
-          if ($LASTEXITCODE -ne 0) { throw 'Keyword UIA worker build failed' }
-          dotnet run --project winui3/tests/KeywordFallbackChecks/KeywordFallbackChecks.csproj -c Release
-          if ($LASTEXITCODE -ne 0) { throw 'Keyword fallback checks failed' }
-          dotnet build winui3/tests/KeywordFallbackFixture/KeywordFallbackFixture.csproj -c Release
-          if ($LASTEXITCODE -ne 0) { throw 'Keyword fixture build failed' }
-          $helper = (Resolve-Path 'winui3/src/Yomori.KeywordUia/bin/Release/net472/Yomori.KeywordUia.exe').Path
-          $fixture = (Resolve-Path 'winui3/tests/KeywordFallbackFixture/bin/Release/net472/KeywordFallbackFixture.exe').Path
-          dotnet run --project winui3/tests/KeywordFallbackDesktopChecks/KeywordFallbackDesktopChecks.csproj -c Release "-p:KeywordFixtureHelper=$helper" -- $fixture
-          if ($LASTEXITCODE -ne 0) { throw 'UIA or startup-click desktop smoke failed' }
 
       - name: 编译（Release / x64）
         shell: pwsh

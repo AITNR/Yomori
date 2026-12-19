@@ -806,73 +806,6 @@
                                            Foreground="{ThemeResource YomoriDangerSemanticBrush}"
                                            Visibility="Collapsed" />
 
-                                <StackPanel x:Name="StartupClickSection" Spacing="8">
-                                    <ToggleSwitch x:Name="StartupClickToggle" Header="启动后点击"
-                                                  OnContent="开启" OffContent="关闭"
-                                                  Toggled="OnStartupClickToggled"
-                                                  AutomationProperties.AutomationId="Task.StartupClick.Enabled" />
-                                    <TextBlock Text="开启后，本任务运行时会点击指定窗口中的按钮。可先填写目标再开启；目标不完整时会保留开关并在派发前提示。"
-                                               FontSize="12" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                    <Grid ColumnSpacing="8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="StartupClickWindowBox" Grid.Column="0"
-                                                 Header="窗口名称关键词" PlaceholderText="填写关键词或拖拽标注"
-                                                 TextChanged="OnStartupClickWindowTextChanged"
-                                                 LostFocus="OnStartupClickFieldLostFocus"
-                                                 AutomationProperties.AutomationId="Task.StartupClick.WindowTitle" />
-                                        <Button x:Name="StartupClickWindowMarkButton" Grid.Column="1"
-                                                Padding="0" VerticalAlignment="Bottom"
-                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                                Click="OnStartupClickMarkWindow"
-                                                AutomationProperties.Name="标注目标窗口"
-                                                ToolTipService.ToolTip="先在主控打开目标软件，再按住拖到目标上松开。也可按 Enter 后在主控桌面选择。">
-                                            <Border x:Name="StartupClickWindowMarkGrip" Background="Transparent" Padding="11,5">
-                                                <TextBlock Text="标注" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            </Border>
-                                        </Button>
-                                    </Grid>
-                                    <TextBlock x:Name="StartupClickWindowError" FontSize="12" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriDangerSemanticBrush}"
-                                               Visibility="Collapsed" />
-                                    <Grid ColumnSpacing="8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="StartupClickButtonBox" Grid.Column="0"
-                                                 Header="按钮名称" PlaceholderText="填写按钮名称或拖动标注"
-                                                 TextChanged="OnStartupClickButtonTextChanged"
-                                                 LostFocus="OnStartupClickFieldLostFocus"
-                                                 AutomationProperties.AutomationId="Task.StartupClick.ButtonName" />
-                                        <Button x:Name="StartupClickButtonMarkButton" Grid.Column="1"
-                                                Padding="0" VerticalAlignment="Bottom"
-                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                                Click="OnStartupClickMarkButton"
-                                                AutomationProperties.Name="标注目标按钮"
-                                                ToolTipService.ToolTip="先在主控打开目标软件，再按住拖到目标上松开。也可按 Enter 后在主控桌面选择。">
-                                            <Border x:Name="StartupClickButtonMarkGrip" Background="Transparent" Padding="11,5">
-                                                <TextBlock Text="标注" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            </Border>
-                                        </Button>
-                                    </Grid>
-                                    <TextBlock x:Name="StartupClickButtonError" FontSize="12" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriDangerSemanticBrush}"
-                                               Visibility="Collapsed" />
-                                    <TextBlock x:Name="StartupClickStatus" FontSize="12" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}"
-                                               AutomationProperties.LiveSetting="Polite" />
-                                    <Button x:Name="StartupClickCancelPickButton" Content="取消标注" HorizontalAlignment="Left"
-                                            Visibility="Collapsed" Click="OnStartupClickCancelPick" />
-                                    <TextBlock x:Name="MaaEndStartupClickHint" Text="MaaEnd 的自动执行和这里的启动后点击会分别执行，可能触发两次启动动作。"
-                                               FontSize="12" TextWrapping="Wrap"
-                                               Foreground="{ThemeResource YomoriTextSecondaryBrush}"
-                                               Visibility="Collapsed" />
-                                </StackPanel>
-
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -893,12 +826,7 @@
                                            FontSize="12" TextWrapping="Wrap"
                                            Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
 
-                                <Button Content="选择主动执行方式" Click="OnConfigureDispatch" />
-                                <TextBlock Text="{Binding ExecutionSummary}" TextWrapping="Wrap" FontSize="12"
-                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                <ContentControl IsEnabled="{Binding ManualLaunch}" HorizontalContentAlignment="Stretch">
-                                <StackPanel Spacing="8">
-                                <ToggleSwitch IsEnabled="{Binding ManualLaunch}" Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
+                                <ToggleSwitch Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
                                               OnContent="启用" OffContent="关闭" />
 
                                 <!-- 启动命令 / 参数：**可写可下拉**（文本框 + 箭头 + 浮出列表）。
@@ -957,8 +885,6 @@
                                      走 CommandLine.BuildTaskCommand，与真实执行同一份拼装。 -->
                                 <TextBlock x:Name="ArgsCommandText" TextWrapping="Wrap" FontSize="11" Opacity="0.55"
                                            FontFamily="Consolas" IsTextSelectionEnabled="True" />
-                                </StackPanel>
-                                </ContentControl>
                             </StackPanel>
                         </Expander>
 

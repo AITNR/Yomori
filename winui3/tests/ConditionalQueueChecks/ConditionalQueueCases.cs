@@ -22,11 +22,10 @@ internal static class ConditionalQueueCases
         Check(ConditionalQueueScope.DistinctLiveSessions([10, 11]) && !ConditionalQueueScope.DistinctLiveSessions([10, 10])
             && !ConditionalQueueScope.DistinctLiveSessions([10, null]) && !ConditionalQueueScope.DistinctLiveSessions([10, 0]),
             "group prerequisites are two independently proven sessions");
-        Check(!ConditionalQueueScope.HasUnapprovedStartupInput(false, false), "ordinary scripts remain eligible");
-        Check(ConditionalQueueScope.HasUnapprovedStartupInput(true, false)
-            && ConditionalQueueScope.HasUnapprovedStartupInput(false, true)
-            && ConditionalQueueScope.HasUnapprovedStartupInput(true, true),
-            "startup click and legacy fallback must not enter an approved MCP queue");
+        Check(ConditionalQueueScope.SupportsTaskKind(true, false)
+            && ConditionalQueueScope.SupportsTaskKind(false, true)
+            && !ConditionalQueueScope.SupportsTaskKind(false, false),
+            "approved queues accept script and finish tasks only");
         var wire = ConditionalQueueScope.WireValue(new { executable = true, blocker = (string?)null, run_id = (string?)null });
         var omitNull = new System.Text.Json.JsonSerializerOptions {
             DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,

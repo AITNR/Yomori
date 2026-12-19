@@ -30,13 +30,10 @@ internal static class ScriptVersionChecks
                     "zzz" => ("src/one_dragon/version.py", $"__version__ = '{version}'"),
                     "sra" => ("SRACore/util/const.py", $"VERSION = '{version}'"),
                     "baah" => ("modules/configs/myversion.py", $"myversion = '{version}'"),
-                    _ when okNames.ContainsKey(project.Id) => ($"data/apps/{okNames[project.Id]}/app.json",
+                    "maa" or "bgi" => ("", ""), // Release EXEs carry PE version metadata.
+                    _ when project.Frontend == "oks" => ($"data/apps/{okNames[project.Id]}/app.json",
                         JsonSerializer.Serialize(new { name = okNames[project.Id], current_version = version })),
-                    "maaend" or "man" => ("assets/interface.jsonc", JsonSerializer.Serialize(new { name = project.Id, version })),
-                    _ when project.Frontend is "mfaa" or "mxu" or "picli" or "mfw" =>
-                        ("assets/interface.jsonc", JsonSerializer.Serialize(new { name = project.Id, version })),
-                    // Standalone entries without version metadata must use their own download receipt.
-                    _ => ("", ""),
+                    _ => ("assets/interface.jsonc", JsonSerializer.Serialize(new { name = project.Id, version })),
                 };
                 if (file.Length != 0) Write(Path.Combine(root, file), content);
                 Check(ScriptInstalledVersion.Read(project, entry) is { CanCompare: true } result

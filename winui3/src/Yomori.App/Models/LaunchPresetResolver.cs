@@ -235,8 +235,7 @@ public static class LaunchPresetResolver
             }
         }
 
-        if (resolution?.Frontend is { } frontend && !(frontend.Id == "mfaa" &&
-            resolution.ProjectId is "baah" or "maaash" or "maanikki" or "maayuan" or "maaqnzl" or "maafgo" or "maaresonance" or "maagf2"))
+        if (resolution?.Frontend is { } frontend)
         {
             AppendCommandList(choices, seen, frontend.Commands, resolution.ProjectId, frontend.Name, profile, frontend.Cleanup,
                 usesOkFrontend);
@@ -272,13 +271,6 @@ public static class LaunchPresetResolver
 
             var args = command.Args;
             var summary = command.Summary;
-            var label = command.Name;
-            if (projectId == "oknte" && usesOkFrontend && args is "-t 1" or "-t 1 -e")
-            {
-                args = args.Replace("-t 1", "-t 2", StringComparison.Ordinal);
-                label = "异环日常 · 第 2 项";
-                summary = args.EndsWith(" -e", StringComparison.Ordinal) ? "日常完成后退出，请核对任务顺序" : "日常完成后保留窗口，请核对任务顺序";
-            }
             var monitor = command.Monitor;
             // 旧在线适配包的版本可能高于内置基线，只修正它提供的这条候选。
             if (projectId == "m7a" && command.Id == "main" && args.Trim() == LegacyMarch7thMainArgs)
@@ -293,7 +285,7 @@ public static class LaunchPresetResolver
                 (monitor is null || monitor.Kind == MonitorKinds.Direct))
             {
                 monitor = new LaunchMonitor { Kind = MonitorKinds.Window, WindowProcessKeyword = "ok" };
-                if (command.Id == "task1" && projectId != "oknte") summary = "跑完停在界面，关闭脚本窗口后队列继续";
+                if (command.Id == "task1") summary = "跑完停在界面，关闭脚本窗口后队列继续";
             }
 
             var key = NormalizeArgs(args);
@@ -309,8 +301,8 @@ public static class LaunchPresetResolver
                 CommandId = command.Id,
                 Args = args,
                 Detail = string.IsNullOrWhiteSpace(summary)
-                    ? label
-                    : $"{label} · {summary}",
+                    ? command.Name
+                    : $"{command.Name} · {summary}",
                 Summary = summary,
                 Precondition = command.Precondition,
                 Primary = command.Primary,

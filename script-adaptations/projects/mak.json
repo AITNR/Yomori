@@ -1,5 +1,4 @@
 {
-  "dispatchModes": ["mxu", "mfaa"],
   "name": "MAK 雪松小助手（MXU）",
   "game": "雪松",
   "entries": ["MAK.exe"],

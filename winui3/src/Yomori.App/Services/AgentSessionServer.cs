@@ -459,14 +459,6 @@ public sealed partial class AgentSessionServer : IDisposable
             Trace("master_blocked", command.Id, 0, 1, Elapsed(started));
             return false;
         }
-        if (command.Tasks.Exists(task => task.ExecutionBinding is not null)
-            && (session.Implementation != "rust" || !Version.TryParse(session.Version, out var dispatchVersion)
-                || dispatchVersion < new Version(3, 2, 13)))
-        {
-            error = "主动执行需要 Rust 代理 3.2.13 或更高版本，请更新代理并重连目标通道。";
-            Trace("master_blocked", command.Id, 0, 3, Elapsed(started));
-            return false;
-        }
         if (command.Tasks.Exists(task => task.HasEnabledSubtasks)
             && (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase)
                 || !Version.TryParse(session.Version, out var version) || version < new Version(3, 0, 4)))
@@ -474,15 +466,6 @@ public sealed partial class AgentSessionServer : IDisposable
             error = "目标通道的代理不支持子任务。请部署 Rust 代理 3.0.4 或更高版本后重连。";
             FailureLog.Write("agent-server.command-subtasks-unsupported", correlation: command.Id, code: session.Pid);
             Trace("master_blocked", command.Id, 0, 2, Elapsed(started));
-            return false;
-        }
-        if (command.Tasks.Exists(task => task.IsScriptTask && task.StartupClick?.Enabled == true)
-            && (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase)
-                || !AgentVersionInfo.IsAtLeast(session.Version, MinimumStartupClickAgentVersion)))
-        {
-            error = $"目标通道的启动点击需要 Rust 代理 {MinimumStartupClickAgentVersion} 或更新版本；请部署代理并重新登录。";
-            FailureLog.Write("agent-server.command-startup-click-unsupported", correlation: command.Id, code: session.Pid);
-            Trace("master_blocked", command.Id, 0, 4, Elapsed(started));
             return false;
         }
         try { session.Send(command); }
@@ -574,7 +557,6 @@ public sealed partial class AgentSessionServer : IDisposable
     }
 
     internal const string MinimumModelLogErrorCaptureVersion = "3.2.8";
-    internal const string MinimumStartupClickAgentVersion = "3.2.12";
 
     internal bool SupportsModelLogErrorCapture => _session is { IsFresh: true } session &&
         session.Implementation == "rust" && AgentVersionInfo.IsAtLeast(session.Version, MinimumModelLogErrorCaptureVersion);

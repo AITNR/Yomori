@@ -8411,23 +8411,6 @@ public sealed partial class MainViewModel : ObservableObject
         return false;
     }
 
-    private bool EnsureAgentSupportsStartupClick(IRdpChannelGateway gateway, string tag)
-    {
-        var server = gateway is AgentSessionGateway tcpGateway ? tcpGateway.Server : null;
-        var reported = server?.AgentVersion ?? gateway.TryReadStatus()?.AgentVersion;
-        if (server?.Implementation == "rust"
-            && !string.IsNullOrWhiteSpace(reported)
-            && AgentVersionInfo.IsAtLeast(reported, AgentSessionServer.MinimumStartupClickAgentVersion))
-            return true;
-
-        var minimum = AgentSessionServer.MinimumStartupClickAgentVersion;
-        var current = string.IsNullOrWhiteSpace(reported) ? "未知" : reported;
-        var message = $"启动后点击需要 Rust 会话代理 {minimum} 或更新版本（当前 {current}）。请重新部署代理并重新登录目标账户。";
-        AppendLog($"[通道：{tag}] {message} 本轮未下发。开关和配置仍保留。");
-        _ = DialogHelper.ShowMessageAsync("请更新会话代理", $"通道「{tag}」{message}");
-        return false;
-    }
-
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, bool dailyOnlineOnly = false)
     {
         // Reserve the command ID before preflight so failures before sending can be matched
@@ -8576,14 +8559,6 @@ public sealed partial class MainViewModel : ObservableObject
         {
             FailureLog.Write("dispatch.agent-typed-tasks-unsupported", correlation: commandId);
             await FinishStartupOnUiAsync(session, "代理版本过旧", commandId);
-            return;
-        }
-
-        if (orderedEnabled.Any(t => t.IsScriptTask && t.StartupClick?.Enabled == true)
-            && !EnsureAgentSupportsStartupClick(gateway, tag))
-        {
-            FailureLog.Write("dispatch.agent-startup-click-unsupported", correlation: commandId);
-            await FinishStartupOnUiAsync(session, "需要更新启动点击代理", commandId);
             return;
         }
 

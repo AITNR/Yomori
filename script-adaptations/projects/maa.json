@@ -1,6 +1,5 @@
 {
   "mirrorChyanRid": "MAA",
-  "dispatchModes": ["maaCli", "maa"],
   "name": "MAA",
   "game": "明日方舟",
   "entries": [

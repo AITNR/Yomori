@@ -2,7 +2,6 @@
 mod window_capture;
 mod window_input;
 pub mod desktop;
-mod dispatch;
 pub mod gpu_direct_capture;
 mod gui_replay;
 pub mod integrity;
@@ -17,7 +16,6 @@ pub mod session;
 pub mod shot;
 pub mod single_instance;
 pub mod stats;
-mod startup_click;
 pub mod task;
 pub mod text;
 pub mod time;

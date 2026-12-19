@@ -1363,44 +1363,6 @@ impl Runner {
         }
 
         let name = task.display_name();
-        let mut effective;
-        let mut dispatch_directory = None;
-        let task = if let Some(binding) = task.execution_binding.as_deref() {
-            let begin = Instant::now();
-            let dispatch = || -> Result<serde_json::Value, String> {
-                let saved: serde_json::Value = serde_json::from_str(binding).map_err(|_| "执行配置无效")?;
-                if saved["path"].as_str() != Some(task.script_path.as_str())
-                    || saved["channel"].as_str() != Some(task.channel_id.as_str())
-                    || saved["source"].as_str() != Some(task.script_project_id.as_deref().unwrap_or("")) {
-                    return Err("脚本或通道已更换，请重新识别执行配置。".into());
-                }
-                if saved["service"] == true && task.subtasks.iter().any(|s| s.enabled) {
-                    return Err("服务执行不能同时启用启动后子任务，请检查任务设置。".into());
-                }
-                self.log(&format!("主动执行 · {name} · 正在核对目标和配置"));
-                crate::dispatch::invoke(binding, false, task.timeout_seconds(), &format!("{}/{index}", self.config.command_id), || self.stop.is_stopped())
-            };
-            match dispatch() {
-                Ok(value) if value["entry"].is_string() && value["arguments"].is_string() => {
-                    effective = task.clone();
-                    effective.script_path = value["entry"].as_str().unwrap_or_default().into();
-                    effective.args = value["arguments"].as_str().unwrap_or_default().into();
-                    effective.use_args = true;
-                    dispatch_directory = value["directory"].as_str().map(str::to_owned);
-                    if self.stop.is_stopped() { return RunOutcome::StopRequested; }
-                    &effective
-                }
-                result => {
-                    let status = result.and_then(|v| v["message"].as_str().map(str::to_owned).ok_or_else(|| "执行组件未返回结果".into()));
-                    let abnormal = status.is_err();
-                    let message = status.unwrap_or_else(|e| e);
-                    self.log(&message);
-                    if abnormal { self.mark_task_error(&message); }
-                    self.raise_task_completed(&name, index, total, begin.elapsed().as_secs() as i32, &message, abnormal);
-                    return RunOutcome::Continue;
-                }
-            }
-        } else { task };
         let script_text = task.script_path.trim().to_string();
         let timeout_seconds = task.timeout_seconds();
 
@@ -1432,16 +1394,6 @@ impl Runner {
             return RunOutcome::Continue;
         }
 
-        if task.startup_click.as_ref().is_some_and(|settings| settings.enabled && !settings.is_complete()) {
-            let detail = "启动后点击配置不完整：请填写或标注目标窗口名称，以及按钮名称或点击落点。";
-            let message = format!("任务「{name}」{detail}");
-            self.log(&message);
-            self.mark_task_error(&message);
-            self.stats.add(&self.config.command_id, &name, 0, detail, &task.wait_mode);
-            self.raise_task_completed(&name, index, total, 0, detail, true);
-            return RunOutcome::Continue;
-        }
-
         let script_path = match expand_path(&script_text) {
             Some(path) => path,
             None => {
@@ -1465,10 +1417,7 @@ impl Runner {
             return RunOutcome::Continue;
         }
 
-        let command = if dispatch_directory.is_some() && script_path.to_ascii_lowercase().ends_with(".exe") {
-            Ok((script_path.clone(), task.args.clone()))
-        } else { build_command(&script_path, task.use_args, &task.args) };
-        let (file_name, arguments) = match command {
+        let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
             Ok(pair) => pair,
             Err(error) => {
                 let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
@@ -1479,10 +1428,10 @@ impl Runner {
             }
         };
 
-        let working_directory = dispatch_directory.unwrap_or_else(|| std::path::Path::new(&script_path)
+        let working_directory = std::path::Path::new(&script_path)
             .parent()
             .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_default());
+            .unwrap_or_default();
 
         let mut window_diagnostics = MonitorDiagnostics { runner: self, task_index: index, active: HashMap::new(),
             observed: HashSet::new(), commandline_failure: None };
@@ -1630,37 +1579,6 @@ impl Runner {
             self.log(&format!("任务「{name}」启动确认期内无法核验进程状态，继续按配置监控。"));
         }
 
-        if let Some(settings) = task.startup_click.as_ref().filter(|settings| settings.enabled) {
-            if self.stop.is_stopped() { return RunOutcome::StopRequested; }
-            self.log("[启动后点击] 正在等待标注的窗口和按钮。");
-            let click = crate::startup_click::execute(settings, pid, &self.stop);
-            if self.stop.is_stopped() || click.code == "cancelled" { return RunOutcome::StopRequested; }
-            match click.code.as_str() {
-                "sent" => self.log("[启动后点击] 已发送一次控件调用，继续按任务完成判断监控。"),
-                "sent-unconfirmed" => self.log("[启动后点击] 输入结果无法确认；本次不重试，继续按任务等待方式监控。"),
-                _ => {
-                    let reason = if click.message.is_empty() { format!("启动后点击失败（{}）。", click.code) }
-                        else { click.message };
-                    let message = format!("任务「{name}」启动后点击失败：{reason}");
-                    self.log(&message);
-                    self.mark_task_error(&message);
-                    self.terminate_tracked_tree(pid, "启动后点击失败");
-                    self.untrack(pid);
-                    self.set_log_shot_process(log_token, None);
-                    let elapsed = self.stop.elapsed(started).as_secs() as i32;
-                    self.stats.add(&self.config.command_id, &name, elapsed as i64, &reason, &task.wait_mode);
-                    self.raise_task_completed(&name, index, total, elapsed, &reason, true);
-                    return RunOutcome::Continue;
-                }
-            }
-        }
-
-        if task.confirm_enter_delay_seconds > 0
-            && (!fire_and_continue || task.startup_click.as_ref().is_some_and(|settings| settings.enabled))
-        {
-            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
-        }
-
         if fire_and_continue {
             self.set_log_shot_process(log_token, None);
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
@@ -1668,6 +1586,10 @@ impl Runner {
             self.stats.add(&self.config.command_id, &name, 0, "启动后不等待", &task.wait_mode);
             self.raise_task_completed(&name, index, total, 0, "已启动（启动后不等待）", false);
             return RunOutcome::Continue;
+        }
+
+        if task.confirm_enter_delay_seconds > 0 {
+            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
         }
 
         let mut last_emit_second = -1;
@@ -1800,12 +1722,6 @@ impl Runner {
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
-                            self.mark_task_error(&message);
-                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
-                        }
-                        if task.execution_binding.is_some() && (code != 0 || task.args.starts_with("--direct-run --reuse-existing")) {
-                            let message = if code != 0 { format!("主动执行进程异常退出，退出码：{code}") }
-                                else { "MFW 转发进程已退出，任务结果未确认，请核对实例日志。".to_string() };
                             self.mark_task_error(&message);
                             return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
                         }

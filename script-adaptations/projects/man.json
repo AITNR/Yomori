@@ -1,15 +1,13 @@
 {
   "mirrorChyanRid": "MaaAutoNaruto",
-  "dispatchModes": ["man"],
   "name": "火影忍者手游MAA",
   "game": "火影忍者手游",
   "entries": [
-    "MaaAutoNaruto.exe",
     "MaaAutoNaruto_cli.exe"
   ],
   "source": "https://github.com/duorua/MaaAutoNaruto_cli",
   "checkedOn": "2026-10-28",
-  "manualHint": "先在命令行版保存配置，再选择主动执行，使用 -d 运行。",
+  "manualHint": "命令行版是独立仓库 MaaAutoNaruto_cli，参数未在文档中展开，请参考其 README",
   "log": {
     "dirs": [
       "debug"

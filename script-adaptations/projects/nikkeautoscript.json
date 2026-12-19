@@ -1,5 +1,4 @@
 {
-  "dispatchModes": ["nikke", "nkasPy"],
   "name": "NIKKEAutoScript",
   "game": "胜利女神：NIKKE",
   "entries": ["nkas.exe"],

@@ -1,6 +1,5 @@
 {
   "mirrorChyanRid": "MaaEnd",
-  "dispatchModes": ["mxu"],
   "name": "MaaEnd",
   "game": "终末地",
   "entries": [
@@ -26,7 +25,7 @@
     },
     {
       "id": "autostart",
-      "name": "旧版未指定实例的启动参数（可能不执行）",
+      "name": "命令行自启动（实测未生效）",
       "args": "--autostart -q",
       "verified": false,
       "timeoutMinutes": 180,
