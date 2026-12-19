@@ -48,7 +48,7 @@ public sealed partial class TasksPage : Page
     private AgentSessionServer? _startupClickPickServer;
     private string? _startupClickPickGeneration;
     private UIElement? _startupClickDragSource;
-    private Microsoft.UI.Input.Pointer? _startupClickDragPointer;
+    private Pointer? _startupClickDragPointer;
     private uint? _startupClickDragPointerId;
     private TaskConfig? _startupClickDragTask;
     private string? _startupClickDragChannelId;
