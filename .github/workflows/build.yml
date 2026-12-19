@@ -273,6 +273,21 @@ jobs:
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
+      - name: 编译本地控件助手并运行关键词兜底专项验证
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build winui3/src/Yomori.KeywordUia/Yomori.KeywordUia.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword UIA worker build failed' }
+          dotnet run --project winui3/tests/KeywordFallbackChecks/KeywordFallbackChecks.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword fallback checks failed' }
+          dotnet build winui3/tests/KeywordFallbackFixture/KeywordFallbackFixture.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword fixture build failed' }
+          $helper = (Resolve-Path 'winui3/src/Yomori.KeywordUia/bin/Release/net472/Yomori.KeywordUia.exe').Path
+          $fixture = (Resolve-Path 'winui3/tests/KeywordFallbackFixture/bin/Release/net472/KeywordFallbackFixture.exe').Path
+          dotnet run --project winui3/tests/KeywordFallbackDesktopChecks/KeywordFallbackDesktopChecks.csproj -c Release "-p:KeywordFixtureHelper=$helper" -- $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Keyword desktop smoke failed' }
+
       - name: 编译（Release / x64）
         shell: pwsh
         run: |

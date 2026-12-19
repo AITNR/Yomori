@@ -395,6 +395,13 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
+                <NavigationViewItem Tag="script-settings" Content="脚本设置" ToolTipService.ToolTip="为每条脚本设置启动兜底"
+                                    AutomationProperties.AutomationId="Navigation.ScriptSettings">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9F5;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
                 <NavigationViewItem Tag="daily-orchestration" Content="编排" ToolTipService.ToolTip="每日循环、每周循环与指定日期">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE787;" />
