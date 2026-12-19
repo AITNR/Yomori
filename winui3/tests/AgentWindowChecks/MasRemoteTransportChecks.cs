@@ -105,7 +105,7 @@ static class MasRemoteTransportChecks
         Require(cleanSent.Count == AgentProtocol.MasWindow, "Initial window size");
         Require(clean.TryAcceptAck(new MasAckFrame { ExecutionId = executionId, Seq = 1 }, out var ackError),
             "Cumulative ack rejected: " + ackError);
-        await cleanWrite.WaitAsync(TimeSpan.FromSeconds(2));
+        await cleanWrite.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         Require(cleanSent.Count == 5 && cleanSent.Select((frame, index) => frame.Seq == index + 1).All(ok => ok),
             "Chunk sequence after ack");
         Require(clean.TryAcceptAck(new MasAckFrame { ExecutionId = executionId, Seq = 3 }, out _), "Second ack");

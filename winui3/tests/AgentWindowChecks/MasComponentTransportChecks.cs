@@ -33,11 +33,11 @@ static class MasComponentTransportChecks
             { Id = CommandId, ExecutionId = executionId, Name = Name, Ok = false, Error = "校验失败" })) is MasComponentResultFrame
             { Ok: false, Error: "校验失败" }, "Component result round-trip");
 
-        RequireThrows<ArgumentException>(() => CreateUpload(executionId, "mas-runtime/../evil", hash, 16, (_, _) => Task.FromResult(true), _ => { }));
-        RequireThrows<ArgumentException>(() => CreateUpload(executionId, "Auto-Mas-BetterGI", hash, 16, (_, _) => Task.FromResult(true), _ => { }));
-        RequireThrows<ArgumentException>(() => CreateUpload(executionId, Name, hash.ToUpperInvariant(), 16, (_, _) => Task.FromResult(true), _ => { }));
-        RequireThrows<ArgumentException>(() => CreateUpload(executionId, Name, hash, 0, (_, _) => Task.FromResult(true), _ => { }));
-        RequireThrows<ArgumentException>(() => CreateUpload("not-an-execution", Name, hash, 16, (_, _) => Task.FromResult(true), _ => { }));
+        RequireThrows<ArgumentException>(() => CreateUpload(executionId, "mas-runtime/../evil", hash, 16, (_, _) => Task.FromResult(true), _ => { }), "Invalid component name accepted");
+        RequireThrows<ArgumentException>(() => CreateUpload(executionId, "Auto-Mas-BetterGI", hash, 16, (_, _) => Task.FromResult(true), _ => { }), "Uppercase component name accepted");
+        RequireThrows<ArgumentException>(() => CreateUpload(executionId, Name, hash.ToUpperInvariant(), 16, (_, _) => Task.FromResult(true), _ => { }), "Uppercase component hash accepted");
+        RequireThrows<ArgumentException>(() => CreateUpload(executionId, Name, hash, 0, (_, _) => Task.FromResult(true), _ => { }), "Zero component size accepted");
+        RequireThrows<ArgumentException>(() => CreateUpload("not-an-execution", Name, hash, 16, (_, _) => Task.FromResult(true), _ => { }), "Invalid execution id accepted");
 
         await CheckBeginAndWindowAsync(executionId, hash);
         await CheckFailureAndCancelAsync(executionId, hash);
@@ -155,7 +155,7 @@ static class MasComponentTransportChecks
                     faulty!.TryAcceptResult(new MasComponentResultFrame
                     {
                         Id = CommandId, ExecutionId = executionId, Name = Name, Ok = false, Error = "目标校验失败",
-                    }, out _);
+                    }, out var resultError);
                 return Task.FromResult(true);
             },
             _ => { });
