@@ -5,6 +5,11 @@ namespace Yomori.Services;
 
 public sealed partial class YomoriMcpServer
 {
+    internal sealed record ScriptPackageTestTransport(
+        Func<LaunchProject, UpdateNetworkSettings, CancellationToken, string?, Task<ScriptPackageService.Release?>> ReadRelease,
+        Func<ScriptPackageService.Package, string, CancellationToken, Task<bool>> Download);
+
+    private readonly ScriptPackageTestTransport? _scriptPackageTestTransport;
     private readonly ScriptConfirmations _scriptConfirmations = new();
     private readonly Dictionary<string, ScriptJob> _scriptJobs = new();
 
@@ -102,7 +107,7 @@ public sealed partial class YomoriMcpServer
         var refs = _vm.Tasks.Select((task, index) => (task, index))
             .Where(r => r.task.IsScriptTask && channels.Any(c => c.Id == r.task.ChannelId)
                 && (request.ChannelId is null || r.task.ChannelId == request.ChannelId))
-            .Select(r => new { r.task, id = ScriptSetup.Digest(new { r.index, r.task }) }).ToArray();
+            .Select(r => new { r.task, id = ScriptSetup.LegacyTaskRef(r.index, r.task) }).ToArray();
         var tasks = refs.Select(r => r.task).ToArray();
         var paths = _vm.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null && channels.Any(c => c.Id == t.ChannelId))
             .ToLookup(t => t.ScriptProjectId!, t => t.ScriptPath);
@@ -171,14 +176,18 @@ public sealed partial class YomoriMcpServer
         var network = UpdateNetworkSettings.FromConfig(_vm.Config);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
-        var candidate = await Task.Run(() => ScriptPackageTransfer.ResolveAsync(project, network, mirror, entry?.Path, timeout.Token), timeout.Token);
+        var candidate = await Task.Run(() => ScriptPackageTransfer.ResolveAsync(project, network, mirror, entry?.Path,
+            timeout.Token, _scriptPackageTestTransport?.ReadRelease), timeout.Token);
         if (!Current() || ScriptTransferGate.Busy) return ScriptError("stale", "请重新检查队列和脚本目录。");
         if (candidate is null) return ScriptError("manual_required", "没有可用的自动下载源，请在任务编排中选择安装目录或官方成品。");
         var package = candidate.Package;
+        if (candidate.MirrorPlatform is null && package.Sha256 is null)
+            return ScriptError("unverified_package", "该官方发布资产没有可校验的 SHA-256，未执行自动安装。");
         if (entry is not null && ScriptInstalledVersion.Normalize(entry.Version) is { } local &&
             ScriptInstalledVersion.NormalizeRelease(project, package.Version) is { } published && UpdateService.CompareVersions(local, published) >= 0)
             return Ok(new { status = "up_to_date" });
         var summary = new { projectId = project.Id, version = package.Version, source = candidate.Source,
+            asset = candidate.MirrorPlatform is null ? package.Name : null, sha256 = package.Sha256,
             previousVersion = entry?.Version, updatesExisting = entry is not null, autoRun = false };
         if (Confirm(new { summary, candidate }, summary) is { } pending)
             return pending;
@@ -209,10 +218,13 @@ public sealed partial class YomoriMcpServer
                 if (!Current()) { job.State = "stale"; return; }
                 stage = "stage-package";
                 job.State = await Task.Run(() => ScriptPackageInstall.StageAsync(library, project, PackageRoot, file.Package,
-                    entry?.Path, file.Sha256, async path => (await ScriptPackageTransfer.DownloadAsync(file.Package,
-                        path, network, file.Sha256, job, token, job.DiagnosticId)).Ok,
+                    entry?.Path, file.Sha256, async path => _scriptPackageTestTransport is { } testTransport
+                        ? await testTransport.Download(file.Package, path, token)
+                        : (await ScriptPackageTransfer.DownloadAsync(file.Package, path, network, file.Sha256,
+                            job, token, job.DiagnosticId, mirrorDelivery: candidate.MirrorPlatform is not null)).Ok,
                     async () => (entry is null || ScriptSetup.Entries(library, project, PackageRoot, Array.Empty<string>())
-                        .Any(e => e.Id == entry.Id)) && await OnUiAsync(Current), token, job.DiagnosticId), token);
+                        .Any(e => e.Id == entry.Id)) && await OnUiAsync(Current), token, job.DiagnosticId,
+                    inferPackageName: candidate.MirrorPlatform is not null), token);
                 if (job.State == "manual_required")
                     job.Next = @"请在 %LOCALAPPDATA%\Yomori\ScriptPackages\Installers 核对安装包或目录："
                         + ScriptPackageInstall.InstallerKey(project, file.Package) + "，安装后在任务编排中选择实际入口。";
@@ -246,7 +258,7 @@ public sealed partial class YomoriMcpServer
             }
             finally
             {
-                if (job.State is "stale" or "download_failed" or "unsupported_package" or "invalid_package"
+                if (job.State is "stale" or "download_failed" or "hash_mismatch" or "unsupported_package" or "invalid_package"
                     or "invalid_directory" or "no_entry" or "incompatible_package")
                     FailureLog.Write("mcp-script." + job.State.Replace('_', '-'), correlation: job.DiagnosticId, level: FailureLog.Level.Warning);
                 job.FinishedAt = Environment.TickCount64;

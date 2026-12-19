@@ -48,6 +48,7 @@ pub struct CandidateProcess {
 }
 
 fn is_zero(value: &u64) -> bool { *value == 0 }
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -92,10 +93,14 @@ pub enum Frame {
         pid: i32,
         #[serde(rename = "lastCommandId", default)]
         last_command_id: String,
+        #[serde(rename = "activeCommandId", default, skip_serializing_if = "String::is_empty")]
+        active_command_id: String,
         #[serde(rename = "lastPhase", default)]
         last_phase: String,
-        #[serde(rename = "supportsPause", default)]
+        #[serde(rename = "supportsPause", default, skip_serializing_if = "is_false")]
         supports_pause: bool,
+        #[serde(rename = "conditionalQueueTerminal", default, skip_serializing_if = "is_false")]
+        conditional_queue_terminal: bool,
     },
     HelloOk {
         #[serde(default)]
@@ -154,6 +159,8 @@ pub enum Frame {
         agent_version: String,
         #[serde(default)]
         phase: String,
+        #[serde(rename = "terminalOutcome", default, skip_serializing_if = "String::is_empty")]
+        terminal_outcome: String,
         #[serde(rename = "statusText", default)]
         status_text: String,
         #[serde(rename = "currentTask", default)]

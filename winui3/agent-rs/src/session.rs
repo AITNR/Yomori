@@ -298,6 +298,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         .map(|pair| pair.clone())
         .map_err(|_| "读取最近任务标记失败：锁已损坏")?;
 
+    // Only the active stop slot identifies a command that may still be running.
+    let active_command_id = shared.stop.lock().ok()
+        .and_then(|slot| slot.as_ref().map(|(id, _)| id.clone()))
+        .unwrap_or_default();
+
     // 协议顺序固定：challenge → auth → hello → hello_ok。
     tx.send(Frame::Hello {
         id: String::new(),
@@ -308,8 +313,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         integrity: config.integrity.clone(),
         pid: std::process::id() as i32,
         last_command_id,
+        active_command_id,
         last_phase,
         supports_pause: true,
+        conditional_queue_terminal: true,
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
@@ -380,9 +387,15 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input"
                     | "startup_click_pick" | "startup_click_capabilities");
                 let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
-                    | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm");
+                    | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm"
+                    | "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png");
                 let reply = match call.op.as_str() {
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
+                    "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png" => {
+                        let epoch = owner.window_input.lock().unwrap().epoch();
+                        windows.gpu_desktop_snapshot(&call, || !closed.load(Ordering::Acquire)
+                            && !abort_mcp.load(Ordering::Acquire) && owner.window_input.lock().unwrap().epoch() == epoch)
+                    }
                     "windows_list" | "window_v2_action" => {
                         let exe=process_exe.as_deref().unwrap_or_default();
                         let result=if call.op=="windows_list" {windows.list_windows(exe)} else {
@@ -956,7 +969,7 @@ fn start_command(
 
         let phase = match (summary.stopped, summary.had_error) {
             (true, _) => "stopped",
-            (false, true) => "done",
+            (false, true) => "error",
             _ => "done",
         };
         match shared_for_task.last_command.lock() {

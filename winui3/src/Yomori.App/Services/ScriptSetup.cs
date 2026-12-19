@@ -55,6 +55,13 @@ internal sealed class ScriptConfirmations
 
 internal static class ScriptSetup
 {
+    internal static string LegacyTaskRef(int index, TaskConfig task)
+    {
+        var copy = task.Clone();
+        copy.McpTaskId = null;
+        return Digest(new { index, task = copy });
+    }
+
     internal static string Digest(object value) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
 
     internal static string EntryType(string path) => Path.GetExtension(path).ToLowerInvariant() switch

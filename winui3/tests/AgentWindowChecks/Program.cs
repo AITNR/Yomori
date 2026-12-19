@@ -346,6 +346,15 @@ try
     Require((await desktop).Data == "desktop", "Legacy desktop calls must still work");
 
     using var first = await Connect();
+    var originalGeneration = server.CurrentGeneration ?? throw new InvalidOperationException("Missing authenticated session");
+    first.Write(new StatusFrame { Id = "round6-check", Phase = "stopped", TerminalOutcome = "cancelled",
+        SourceGeneration = "client-cannot-assert-generation" });
+    var originalStatus = await server.Statuses.ReadAsync(deadline.Token);
+    Require(originalStatus.SourceGeneration == originalGeneration && originalStatus.TerminalOutcome == "cancelled", "Status source must be set by receiving socket");
+    first.Write(new AckFrame { Id = "round6-check", Ok = false });
+    first.ConfirmReady();
+    Require(server.ReadConditionalAck(originalGeneration, "round6-check") is { Ok: false },
+        "Negative ACK must remain available on its own session");
     replacedBinding.Complete(900, ready);
     Require(replacedBinding.AdapterLuid == 0 && binding.AdapterLuid == 0 && !fatal.IsCurrentGeneration,
         "GPU identity or a terminal probe survived reconnect");
@@ -359,6 +368,13 @@ try
     var replaced = server.CaptureWindowAsync(processExe, deadline.Token);
     first.Expect("observe_window"); // The capability is cached only for this TCP connection.
     using var second = await Connect();
+    Require(server.ReadConditionalAck(server.CurrentGeneration!, "round6-check") is null,
+        "A new session must not inherit the previous socket's ACK");
+    Require(!server.SendConditionalStop(originalGeneration, "previous-completed"),
+        "Reconnect must not receive stop for an unrelated command");
+    Require(server.SendConditionalStop(originalGeneration, "round6-check")
+        && second.Read() is StopFrame { Id: "round6-check", Emergency: true },
+        "Authenticated Rust reconnect reporting the same command must receive exact stop");
     var (discarded, discardedGeneration) = await replaced;
     Require(!discarded.Ok && discardedGeneration is null && !server.IsCurrentGeneration(generation1), "An interrupted connection retained its generation");
 
@@ -453,6 +469,27 @@ try
     other.Reply(otherDown, true, "");
     Require((await otherInput).Ok, "Directed stop must not invalidate input on another connection");
 
+    // A stopped connection's pending monitor frame never gets attributed to a
+    // healthy neighboring channel. These use the actual authenticated TCP dispatcher.
+    var snapEpoch = server.CaptureEpoch(generation2!)!.Value;
+    var otherSnapEpoch = otherServer.CaptureEpoch(otherGeneration!)!.Value;
+    McpCallFrame Snapshot() => new() { Op = "gpu_desktop_snapshot_png", Text = "fixture-private-slot", Key = "123", Width = 320, Height = 180 };
+    var firstSnapshot = server.CaptureGpuAsync(Snapshot(), generation2, deadline.Token, snapEpoch);
+    var firstSnapshotCall = second.Expect("gpu_desktop_snapshot_png");
+    var otherSnapshot = otherServer.CaptureGpuAsync(Snapshot(), otherGeneration, deadline.Token, otherSnapEpoch,
+        validateReply: r => FrameReplyValidation.CheckCapture(r, 320, 180, 0, null, false));
+    var otherSnapshotCall = other.Expect("gpu_desktop_snapshot_png");
+    Require(firstSnapshotCall.ProcessExe is null && otherSnapshotCall.ProcessExe is null
+        && firstSnapshotCall.WindowInput is null && otherSnapshotCall.WindowInput is null,
+        "Monitor snapshot must not contain a window or input operation");
+    server.RevokeCaptures();
+    McpReplyFrame Packet() => new() { Ok = true, Width = 320, Height = 180, SourceWidth = 320, SourceHeight = 180,
+        FrameSeq = 19, Data = "19", CapturedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+    second.Reply(firstSnapshotCall, Packet());
+    other.Reply(otherSnapshotCall, Packet());
+    await ExpectRejection(firstSnapshot);
+    Require((await otherSnapshot).Generation == otherGeneration, "Another channel's snapshot was retired with the stopped channel");
+
     var inFlight = server.WindowInputAsync(generation2!, Press(), deadline.Token);
     second.Expect("window_input");
     using var third = await Connect();
@@ -540,6 +577,16 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     ExpectFailure(() => FrameReplyValidation.CheckCapture(source, width, height, 17, "expected-binding", allowMissingBinding: false));
     var probe = new McpReplyFrame { Id = "bbb222bbb222", Data = "123", Width = width, Height = height, SourceWidth = width, SourceHeight = height };
     Require(FrameReplyValidation.CheckProbe(probe, 123, false, width, height) == 123, "Valid GPU probe rejected");
+    Require(FrameReplyValidation.CheckDesktopSnapshotProbe(probe) == 123, "Agent hardware snapshot probe rejected");
+    probe.Data = "0123";
+    ExpectFailure(() => FrameReplyValidation.CheckDesktopSnapshotProbe(probe));
+    probe.Data = "123";
+    probe.WindowBinding = "old-window";
+    ExpectFailure(() => FrameReplyValidation.CheckDesktopSnapshotProbe(probe));
+    probe.WindowBinding = null;
+    probe.FrameSeq = 1;
+    ExpectFailure(() => FrameReplyValidation.CheckDesktopSnapshotProbe(probe));
+    probe.FrameSeq = 0;
     probe.Width = probe.SourceWidth = int.MaxValue;
     ExpectFailure(() => FrameReplyValidation.CheckProbe(probe, 456, true, 0, 0));
 
@@ -604,7 +651,8 @@ sealed class FakeAgent : IDisposable
         var challenge = (ChallengeFrame)_reader.ReadFrame()!;
         var nonce = new byte[16];
         _writer.Write(new AuthFrame { Mac = Convert.ToBase64String(AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce)), AgentNonce = Convert.ToBase64String(nonce) });
-        _writer.Write(new HelloFrame { AgentVersion = version, Impl = "rust", User = user, SessionId = 73 });
+        _writer.Write(new HelloFrame { AgentVersion = version, Impl = "rust", User = user, SessionId = 73,
+            ConditionalQueueTerminal = true, LastCommandId = "previous-completed", ActiveCommandId = "round6-check" });
         if (_reader.ReadFrame() is not HelloOkFrame) throw new InvalidOperationException("Mock agent denied");
     }
 
@@ -614,6 +662,9 @@ sealed class FakeAgent : IDisposable
         if (_reader.ReadFrame() is not PingFrame { Type: AgentMessageTypes.Pong, T: 42 })
             throw new InvalidOperationException("Mock agent handshake incomplete");
     }
+
+    public void Write(AgentFrame frame) => _writer.Write(frame);
+    public AgentFrame? Read() => _reader.ReadFrame();
 
     public McpCallFrame Expect(string op) => _reader.ReadFrame() is McpCallFrame call && call.Op == op
         ? call : throw new InvalidOperationException($"Expected {op}");

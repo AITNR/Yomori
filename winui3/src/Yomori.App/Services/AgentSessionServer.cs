@@ -323,6 +323,7 @@ public sealed partial class AgentSessionServer : IDisposable
                     switch (frame)
                     {
                         case StatusFrame status:
+                            status.SourceGeneration = session.Generation;
                             session.LastStatus = status;
                             routed = _statuses.Writer.TryWrite(status);
                             break;
@@ -443,13 +444,13 @@ public sealed partial class AgentSessionServer : IDisposable
 
     public bool SendCommand(CommandFrame command) => SendCommand(command, out _);
 
-    public bool SendCommand(CommandFrame command, out string error)
+    public bool SendCommand(CommandFrame command, out string error, string? expectedGeneration = null)
     {
         error = string.Empty;
         var started = Stopwatch.GetTimestamp();
         var session = _session;
         Trace("master_send", command.Id, 0, session?.Pid ?? 0, 0);
-        if (session is null || !session.IsFresh)
+        if (session is null || !session.IsFresh || (expectedGeneration != null && session.Generation != expectedGeneration))
         {
             error = $"{_slug} 的代理未连接。";
             Log($"无法下发指令：{error}", command.Id);
@@ -520,6 +521,21 @@ public sealed partial class AgentSessionServer : IDisposable
             FailureLog.Write("agent-server.stop-offline", correlation: id);
             return false;
         }
+        return SendStopTo(session, id, emergency);
+    }
+
+    internal bool SendConditionalStop(string generation, string id)
+    {
+        var session = _session;
+        if (session is not { IsFresh: true, ConditionalQueueTerminal: true, Implementation: "rust" }) return false;
+        // A reconnect may stop the original command only if the authenticated
+        // Rust agent claims it in Hello. This is not evidence of cancellation.
+        if (session.Generation != generation && session.ActiveCommandId != id) return false;
+        return SendStopTo(session, id, emergency: true);
+    }
+
+    private bool SendStopTo(AgentSession session, string id, bool emergency)
+    {
         try { session.Send(new StopFrame { Id = id, Emergency = emergency }); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
@@ -631,7 +647,20 @@ public sealed partial class AgentSessionServer : IDisposable
         }
     }
 
+    internal bool SupportsConditionalTerminal => _session is { IsFresh: true, ConditionalQueueTerminal: true };
+
+    internal AckFrame? ReadConditionalAck(string generation, string id)
+    {
+        var session = _session;
+        if (session is not { IsFresh: true, ConditionalQueueTerminal: true } || session.Generation != generation)
+            return null;
+        return session.LastAck is { } ack && ack.Id == id ? ack : null;
+    }
+
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
+
+    internal int? CurrentWindowsSession(string? generation) =>
+        _session is { IsFresh: true, WindowsSession: > 0 } current && current.Generation == generation ? current.WindowsSession : null;
 
     internal bool IsCurrentGeneration(string? generation) =>
         generation is not null && _session is { IsFresh: true } session && session.Generation == generation;
@@ -919,7 +948,11 @@ public sealed partial class AgentSessionServer : IDisposable
             Integrity = hello.Integrity;
             Pid = hello.Pid;
             WindowsSession = hello.SessionId;
+            LastCommandId = hello.LastCommandId;
+            ActiveCommandId = hello.ActiveCommandId;
+            LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
+            ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
         }
 
         public TcpClient Tcp { get; }
@@ -927,6 +960,7 @@ public sealed partial class AgentSessionServer : IDisposable
         public string Generation { get; } = Guid.NewGuid().ToString("N");
         public int WindowsSession { get; }
         public SemaphoreSlim WindowCaptureGate { get; } = new(1, 1);
+        public bool ConditionalQueueTerminal { get; }
         public bool SupportsMcpDesktop => string.Equals(Implementation, "rust", StringComparison.OrdinalIgnoreCase)
             && System.Version.TryParse(Version, out var version) && version >= new System.Version(3, 1, 0);
         public bool WindowCaptureNegotiated { get; set; }
@@ -942,6 +976,9 @@ public sealed partial class AgentSessionServer : IDisposable
         public string Implementation { get; }
         public string Integrity { get; }
         public int Pid { get; }
+        public string LastCommandId { get; }
+        public string ActiveCommandId { get; }
+        public string LastPhase { get; }
         public bool SupportsPause { get; }
         public StatusFrame? LastStatus { get => _lastStatus; set => _lastStatus = value; }
 

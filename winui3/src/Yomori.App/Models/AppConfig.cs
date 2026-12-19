@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -326,6 +327,11 @@ public sealed class AppConfig : ObservableObject
 
     [JsonPropertyName("tasks")]
     public List<TaskConfig> Tasks { get; set; } = new();
+
+    // Local trust enrollment, never accepted by MCP or imported/exported through the UI.
+    [JsonPropertyName("managed_script_profiles")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ManagedScriptProfile>? ManagedScriptProfiles { get; set; }
 
     /// <summary>RDP 跨用户会话相关设置。密码不落盘，只存账户名与"是否已保存凭据"。</summary>
     [JsonPropertyName("rdp")]

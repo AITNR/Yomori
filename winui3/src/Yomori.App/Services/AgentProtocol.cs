@@ -63,6 +63,9 @@ public sealed class AuthFrame : AgentFrame
 
 public sealed class HelloFrame : AgentFrame
 {
+    [JsonPropertyName("conditionalQueueTerminal")]
+    public bool ConditionalQueueTerminal { get; set; }
+
     [JsonPropertyName("agentVersion")]
     public string AgentVersion { get; set; } = "";
 
@@ -83,6 +86,9 @@ public sealed class HelloFrame : AgentFrame
 
     [JsonPropertyName("lastCommandId")]
     public string LastCommandId { get; set; } = "";
+
+    [JsonPropertyName("activeCommandId")]
+    public string ActiveCommandId { get; set; } = "";
 
     [JsonPropertyName("lastPhase")]
     public string LastPhase { get; set; } = "";
@@ -175,6 +181,11 @@ internal sealed class CaptureLogErrorFrame : AgentFrame
 
 public sealed class StatusFrame : AgentFrame
 {
+    [JsonIgnore]
+    internal string SourceGeneration { get; set; } = "";
+    [JsonPropertyName("terminalOutcome")]
+    public string TerminalOutcome { get; set; } = "";
+
     [JsonPropertyName("agentUser")]
     public string AgentUser { get; set; } = "";
 
@@ -463,6 +474,7 @@ public static class AgentProtocol
                 fields["agentNonce"] = f.AgentNonce;
                 break;
             case HelloFrame f:
+                if (f.ConditionalQueueTerminal) fields["conditionalQueueTerminal"] = true;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["impl"] = f.Impl;
                 fields["user"] = f.User;
@@ -470,6 +482,7 @@ public static class AgentProtocol
                 fields["integrity"] = f.Integrity;
                 fields["pid"] = f.Pid;
                 fields["lastCommandId"] = f.LastCommandId;
+                if (!string.IsNullOrEmpty(f.ActiveCommandId)) fields["activeCommandId"] = f.ActiveCommandId;
                 fields["lastPhase"] = f.LastPhase;
                 fields["supportsPause"] = f.SupportsPause;
                 break;
@@ -509,6 +522,7 @@ public static class AgentProtocol
                 fields["tailToken"] = f.TailToken;
                 break;
             case StatusFrame f:
+                if (!string.IsNullOrEmpty(f.TerminalOutcome)) fields["terminalOutcome"] = f.TerminalOutcome;
                 fields["agentUser"] = f.AgentUser;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["phase"] = f.Phase;

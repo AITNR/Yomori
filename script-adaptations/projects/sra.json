@@ -38,6 +38,7 @@
     "checkedOn": "2026-10-29"
   },
   "download": {
-    "repository": "Shasnow/StarRailAssistant"
+    "repository": "Shasnow/StarRailAssistant",
+    "assetPatterns": ["StarRailAssistant_{tag}.zip"]
   }
 }

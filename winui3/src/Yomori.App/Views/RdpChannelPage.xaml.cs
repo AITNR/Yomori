@@ -1538,7 +1538,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         VM.MarkSurfacePoppedOut(channelId, true);
         RefreshSurface();
 
-        var window = new RdpChannelWindow(client, VM.ChannelDisplayName(channelId));
+        var window = new RdpChannelWindow(client, channelId);
 
         window.Closed += (_, _) =>
         {

@@ -744,7 +744,7 @@ public sealed partial class TasksPage
                 if (folder is null || !CanContinue()) return;
                 token.ThrowIfCancellationRequested();
 
-                string? expectedSha256 = null;
+                string? expectedSha256 = package?.Sha256;
                 if (viaMirror && mirror is not null)
                 {
                     phase = "query-mirror-delivery";
@@ -779,7 +779,7 @@ public sealed partial class TasksPage
                 }
                 download = Path.Combine(stage, package.Name);
                 phase = "download-package";
-                var result = await DownloadScriptCandidateAsync(package, download, network, expectedSha256, transfer,
+                var result = await DownloadScriptCandidateAsync(package, download, network, expectedSha256, viaMirror, transfer,
                     window.DispatcherQueue, correlation);
                 if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 token.ThrowIfCancellationRequested();
@@ -1023,10 +1023,9 @@ public sealed partial class TasksPage
     }
 
     private async Task<(bool Ok, string Message)> DownloadScriptCandidateAsync(ScriptPackageService.Package package,
-        string path, UpdateNetworkSettings network, string? expectedSha256, CancellationTokenSource transfer,
+        string path, UpdateNetworkSettings network, string? expectedSha256, bool viaMirror, CancellationTokenSource transfer,
         Microsoft.UI.Dispatching.DispatcherQueue dispatcher, string correlation)
     {
-        var viaMirror = expectedSha256 is not null;
         ReportScriptTransfer(viaMirror ? "正在通过 Mirror 酱下载…" : $"正在从上游下载 {package.Name}…");
         var progressClock = Stopwatch.StartNew();
         long lastProgressTick = -250;
@@ -1045,7 +1044,8 @@ public sealed partial class TasksPage
             });
         });
 
-        var result = await ScriptPackageTransfer.DownloadAsync(package, path, network, expectedSha256, progress, transfer.Token, correlation);
+        var result = await ScriptPackageTransfer.DownloadAsync(package, path, network, expectedSha256, progress,
+            transfer.Token, correlation, mirrorDelivery: viaMirror);
         isDownloading = false;
         return result;
     }

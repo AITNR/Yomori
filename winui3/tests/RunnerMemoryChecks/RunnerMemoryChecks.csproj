@@ -11,10 +11,27 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="../ConditionalQueueChecks/ConditionalQueueCases.cs" Link="ConditionalQueueCases.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ConditionalQueueJournal.cs" Link="ConditionalQueueJournal.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ConditionalQueueScope.cs" Link="ConditionalQueueScope.cs" />
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
     <Compile Include="ScriptMcpChecks.cs" />
+    <Compile Include="McpBrowseChecks.cs" />
+    <Compile Include="McpConfigurationChecks.cs" />
+    <Compile Include="McpConfigurationRpcChecks.cs" />
+    <Compile Include="ManagedScriptSettingsRpcChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ManagedScriptSettings.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ManagedScriptSettingsStore.cs" />
+    <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.ManagedScriptSettings.cs" />
+    <Compile Include="McpChannelAgentRpcChecks.cs" />
+    <Compile Include="..\\..\\src\\Yomori.App\\Services\\YomoriMcpServer.ChannelAgent.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpBrowse.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpConfiguration.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpConfiguration.Layout.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpSubtaskMaterial.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Configuration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptSetup.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptTransferGate.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageInstall.cs" />

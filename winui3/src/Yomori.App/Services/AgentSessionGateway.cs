@@ -117,7 +117,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         // TCP 没有共享目录；保留方法只为与文件桥同接口。
     }
 
-    public bool WriteCommand(RdpCommand command)
+    public bool WriteCommand(RdpCommand command) => WriteCommandCore(command, null);
+    internal bool WriteConditionalCommand(RdpCommand command, string generation) => WriteCommandCore(command, generation);
+
+    private bool WriteCommandCore(RdpCommand command, string? generation)
     {
         LastError = string.Empty;
         if (!IsOnline)
@@ -161,7 +164,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             }
         }
 
-        if (!_server.SendCommand(frame, out var error))
+        if (!_server.SendCommand(frame, out var error, generation))
         {
             LastError = $"向代理 {_endpoint} 下发指令失败：{error}";
             return false;
@@ -247,6 +250,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 AgentUser = frame.AgentUser,
                 AgentVersion = frame.AgentVersion,
                 Phase = frame.Phase,
+                TerminalOutcome = frame.TerminalOutcome,
+                SourceGeneration = frame.SourceGeneration,
                 StatusText = frame.StatusText,
                 CurrentTask = frame.CurrentTask,
                 Progress = frame.Progress,

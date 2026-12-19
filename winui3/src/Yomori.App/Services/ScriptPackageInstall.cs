@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Yomori.Models;
 using Package = Yomori.Services.ScriptPackageService.Package;
 
@@ -12,7 +13,7 @@ internal static class ScriptPackageInstall
     internal static async Task<string> StageAsync(LaunchPresetLibrary library, LaunchProject project,
         string root, Package package, string? installed, string? hash,
         Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token,
-        string? correlation = null)
+        string? correlation = null, bool inferPackageName = false)
     {
         var folder = ScriptSetup.Folder(root, project);
         if (!ScriptSetup.LocalPath(folder) || (installed is null && Directory.Exists(folder))) return "stale";
@@ -23,11 +24,17 @@ internal static class ScriptPackageInstall
         Directory.CreateDirectory(stage);
         try
         {
-            var archive = Path.Combine(stage, "package" + (hash is not null ? ".download" :
+            var archive = Path.Combine(stage, "package" + (inferPackageName ? ".download" :
                 package.IsArchive ? Path.GetExtension(package.Name) : ".exe"));
             if (!await download(archive)) { token.ThrowIfCancellationRequested(); return "download_failed"; }
             token.ThrowIfCancellationRequested();
             if (hash is not null)
+            {
+                await using var input = File.OpenRead(archive);
+                var actual = await SHA256.HashDataAsync(input, token).ConfigureAwait(false);
+                if (!Convert.ToHexString(actual).Equals(hash, StringComparison.OrdinalIgnoreCase)) return "hash_mismatch";
+            }
+            if (inferPackageName)
             {
                 var name = ScriptPackageService.MirrorPackageName(project, package.Version, archive);
                 if (name is null) return "unsupported_package";

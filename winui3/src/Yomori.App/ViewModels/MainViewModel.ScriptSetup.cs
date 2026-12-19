@@ -11,6 +11,7 @@ public sealed partial class MainViewModel
 
     internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId)
     {
+        if (current is null) draft.McpTaskId = Guid.NewGuid().ToString("N");
         if (!CanEditScripts || !ScriptSetup.SaveEdit(Tasks, Config.Rdp.Channels, current, draft, () => SaveConfig(diagnosticId), out var undo))
         {
             FailureLog.Write("mcp-script.save-edit-rejected", correlation: diagnosticId, level: FailureLog.Level.Warning);

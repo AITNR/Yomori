@@ -16,7 +16,7 @@ internal static class ScriptPackageService
 {
     internal sealed record Release(string Version, Package? Package);
 
-    internal sealed record Package(string Version, string Name, string Url)
+    internal sealed record Package(string Version, string Name, string Url, string? Sha256 = null)
     {
         public bool IsArchive => Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
                               || Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
@@ -74,7 +74,7 @@ internal static class ScriptPackageService
     internal static Release? ReadRelease(LaunchProject project, JsonElement release, string? installedEntry)
     {
         var version = release.GetProperty("tag_name").GetString() ?? string.Empty;
-        if (version.Length == 0) return null;
+        if (version.Length == 0 || version.IndexOfAny(['/', '\\']) >= 0 || version.Any(char.IsControl)) return null;
         if (GetSource(project) is not { } source) return new Release(version, null);
 
         bool? requiresOneDragonRuntime = null;
@@ -101,18 +101,38 @@ internal static class ScriptPackageService
                     && !name.EndsWith('.') && !name.EndsWith(' ')
                     && (requiresOneDragonRuntime is null ||
                         name.Contains("-WithRuntime", StringComparison.OrdinalIgnoreCase) == requiresOneDragonRuntime)
-                    && System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true)
-                    && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == "https" && uri.Host == "github.com"
-                    && uri.AbsolutePath.StartsWith($"/{source.Repository}/releases/download/", StringComparison.OrdinalIgnoreCase)
-                    && Uri.UnescapeDataString(uri.Segments[^1]) == name)
+                    && AssetMatches(pattern, version, name)
+                    && MatchesReleaseUrl(url, source.Repository, version, name))
                 {
-                    return new Release(version, new Package(version, name, url!));
+                    var digest = asset.TryGetProperty("digest", out var value) && value.ValueKind == JsonValueKind.String
+                        && value.GetString() is { } declared && declared.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                        ? NormalizeSha256(declared[7..]) : null;
+                    return new Release(version, new Package(version, name, url!, digest));
                 }
             }
         }
 
         return new Release(version, null);
     }
+
+    private static bool AssetMatches(string pattern, string version, string name) =>
+        pattern.Contains("{tag}", StringComparison.Ordinal)
+            ? name.Equals(pattern.Replace("{tag}", version, StringComparison.Ordinal), StringComparison.Ordinal)
+            : System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true);
+
+    private static bool MatchesReleaseUrl(string? url, string repository, string version, string name)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "github.com"
+            || !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0
+            || uri.Segments.Length != 7) return false;
+        var prefix = $"/{repository}/releases/download/";
+        return uri.AbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && Uri.UnescapeDataString(uri.Segments[5].TrimEnd('/')) == version
+            && Uri.UnescapeDataString(uri.Segments[6]) == name;
+    }
+
+    internal static string? NormalizeSha256(string? hex) =>
+        hex is { Length: 64 } && hex.All(Uri.IsHexDigit) ? hex.ToUpperInvariant() : null;
 
     internal static string? MirrorPackageName(LaunchProject project, string version, string verifiedPath)
     {

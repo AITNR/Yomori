@@ -2507,7 +2507,7 @@ public static class RdpSessionService
     /// </summary>
     public static bool IsAgentPayloadCurrent() => FindCurrentAgentPayload() is not null;
 
-    private static string? FindCurrentAgentPayload(string? correlation = null)
+    internal static string? FindCurrentAgentPayload(string? correlation = null)
     {
         var shippedExe = Path.Combine(ShippedAgentDir, AgentExeName);
         return PayloadSlotDirs().Select(slot => Path.Combine(slot, AgentExeName)).FirstOrDefault(exe =>

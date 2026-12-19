@@ -7,6 +7,14 @@ using System.Text;
 using Yomori.Models;
 using Yomori.Services;
 
+if (args.Length > 0 && args[0] == "--yomori-managed-settings-v1")
+{
+    if (args is not [_, "chenxin" or "fangqing-xifeng", { Length: 64 } digest]
+        || digest.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f'))) return 64;
+    Console.WriteLine(JsonSerializer.Serialize(new { domain = args[1], revision = digest, fixture = true }));
+    return 0;
+}
+
 if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
     ScriptAdaptationChecks.ValidatePayload(args[1], args.Length == 3 ? args[2] : null);
@@ -21,6 +29,7 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Conditional queue requires bound ACK and explicit terminal", () => { ConditionalQueueCases.Run(); return Task.CompletedTask; }),
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
     ("Agent frame reads honor cancellation and preserve buffered frames", TestAgentFrameReadCancellation),
     ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),
@@ -50,6 +59,11 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Script MCP catalog, transfer, confirmation, save and undo", YomoriMcpServer.CheckAsync),
+    ("MCP browse scope, summaries and stale cursors", McpBrowseChecks.Run),
+    ("MCP settings and managed config strict scope", McpConfigurationChecks.Run),
+    ("MCP channel agent plans fail closed, require fresh confirmation and never overwrite", YomoriMcpServer.CheckChannelAgentAsync),
+    ("MCP real config handlers save isolated positive cases and roll back failures", YomoriMcpServer.CheckConfigurationAsync),
+    ("Managed script settings confirm checked local edits and freeze benign execution", YomoriMcpServer.CheckManagedScriptSettingsAsync),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),

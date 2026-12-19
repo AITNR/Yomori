@@ -580,6 +580,50 @@ public static class AgentAutoStartTask
             : new(TaskXmlQueryStatus.Error, Error: "读取任务计划服务超时");
     }
 
+    // For the scoped MCP installation: create only, never replace an existing task if
+    // another process wins the check/create race. No password, and never trigger a run here.
+    internal static bool TryCreateProductTask(AutoStartTarget target, string exe, string arguments, string owner)
+    {
+        object? service = null, folder = null, task = null;
+        try
+        {
+            var name = TaskName(target.User, target.ChannelId);
+            if (!OperatingSystem.IsWindows() || !IsLocalRootAgentTask(name)) return false;
+            var cls = Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!;
+            service = Activator.CreateInstance(cls)!;
+            ((dynamic)service).Connect();
+            folder = ((dynamic)service).GetFolder(@"\");
+            var xml = BuildXml(target.User, exe, arguments, Path.GetDirectoryName(exe)!, target.ChannelId, owner)
+                .Replace("<RunLevel>HighestAvailable</RunLevel>", "<RunLevel>LeastPrivilege</RunLevel>", StringComparison.Ordinal);
+            // Microsoft Task Scheduler: TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS,
+            // TASK_LOGON_INTERACTIVE_TOKEN. The API enforces caller permissions.
+            task = ((dynamic)folder).RegisterTask(name, xml, 0x22, QualifiedUser(target.User), null, 3, null);
+            InvalidateCache();
+            return task is not null;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("agent-autostart.create-product-scope", code: error.HResult, correlation: target.ChannelId,
+                level: FailureLog.Level.Warning, localOnly: true);
+            return false;
+        }
+        finally
+        {
+            Release(task);
+            Release(folder);
+            Release(service);
+        }
+
+        static void Release(object? value)
+        {
+            if (value is not null && Marshal.IsComObject(value))
+            {
+                try { Marshal.FinalReleaseComObject(value); }
+                catch (Exception error) { FailureLog.Write("agent-autostart.release-product-task", code: error.HResult, localOnly: true); }
+            }
+        }
+    }
+
     private static TaskXmlQueryResult ReadTaskService(string taskName)
     {
         object? service = null, folder = null, task = null;

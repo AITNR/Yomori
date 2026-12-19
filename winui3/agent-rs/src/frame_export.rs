@@ -190,7 +190,13 @@ pub(crate) struct WindowSource {
 }
 impl WindowSource {
     pub(crate) fn new(hwnd: isize, width: i32, height: i32, luid: i64, report: WgcReporter) -> Result<Self,String> {
-        if luid == 0 { return Err("窗口 GPU 适配器标识无效".into()); }
+        Self::new_source(hwnd, width, height, luid, report, true)
+    }
+    pub(crate) fn new_monitor(monitor: isize, width: i32, height: i32, luid: i64, report: WgcReporter) -> Result<Self,String> {
+        Self::new_source(monitor, width, height, luid, report, false)
+    }
+    fn new_source(target: isize, width: i32, height: i32, luid: i64, report: WgcReporter, window: bool) -> Result<Self,String> {
+        if luid == 0 { return Err("GPU 适配器标识无效".into()); }
         let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         if hr < 0 {
             return Err(native_failure(&report, "export_initialize_winrt", hr, "无法初始化窗口 GPU 采集"));
@@ -198,39 +204,41 @@ impl WindowSource {
         let apartment = Apartment;
         let wake = Arc::new((Mutex::new(0),Condvar::new()));
         let size = SizeInt32 { width, height };
-        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), hwnd, Some(size), false, report, None)?;
-        if capture.adapter_luid() != luid { return Err("窗口显卡发生变化".into()); }
+        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, report, None)?;
+        if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
         Ok(Self { capture, wake, size, _apartment: apartment })
     }
     pub(crate) fn luid(&self) -> i64 { self.capture.adapter_luid() }
-    fn wait_candidate(&self, after: i64, deadline: Instant) -> Result<(Frame, Candidate), String> {
-        while Instant::now() < deadline {
+    fn wait_candidate(&self, after: i64, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Frame, Candidate), String> {
+        wait_fresh(deadline, cancelled, |wait| {
             let generation = *self.wake.0.lock().map_err(|_| "帧通知失败")?;
             let mut raw = std::ptr::null_mut();
             unsafe {
                 let pool = self.capture.frame_pool;
                 let next: unsafe extern "system" fn(*mut c_void,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(pool).add(7));
                 let hr = next(pool, &mut raw);
-                if hr < 0 { return Err(self.capture.native_error("export_next_frame", hr, "无法读取窗口帧")); }
+                if hr < 0 { return Err(self.capture.native_error("export_next_frame", hr, "无法读取 GPU 帧")); }
             }
             if raw.is_null() {
                 let lock = self.wake.0.lock().map_err(|_| "帧通知失败")?;
-                let _wait = self.wake.1.wait_timeout_while(lock,deadline.saturating_duration_since(Instant::now()),|v| *v == generation).map_err(|_| "帧通知失败")?;
-                continue;
+                let _wait = self.wake.1.wait_timeout_while(lock,wait,|v| *v == generation).map_err(|_| "帧通知失败")?;
+                return Ok(None);
             }
             let frame = Frame(raw, Arc::clone(&self.capture.report));
-            let Some(candidate) = source_time(&self.capture, frame.0, after)? else { continue };
-            return Ok((frame, candidate));
-        }
-        Err("未等到新的窗口 GPU 帧".into())
+            Ok(source_time(&self.capture, frame.0, after)?.map(|candidate| (frame, candidate)))
+        })
     }
 
     pub(crate) fn next(&mut self, after: i64, crop: [usize;4], name: &str, persistent: bool,
-                       mut timing: Option<&mut CaptureTimes>,
+                       timing: Option<&mut CaptureTimes>,
                        verify: impl Fn() -> Result<(),String>) -> Result<Stamp,String> {
-        let deadline = Instant::now() + Duration::from_millis(1200);
+        self.next_until(after, crop, name, persistent, timing, Instant::now() + Duration::from_millis(1200), verify, None)
+    }
+    pub(crate) fn next_until(&mut self, after: i64, crop: [usize;4], name: &str, persistent: bool,
+                       mut timing: Option<&mut CaptureTimes>, deadline: Instant,
+                       verify: impl Fn() -> Result<(),String>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Stamp,String> {
         let (frame, candidate) = measured(timing.as_deref_mut().map(|t| &mut t.wait), ||
-            self.wait_candidate(after, deadline))?;
+            self.wait_candidate(after, deadline, cancelled))?;
         let stamp = measured(timing.as_deref_mut().map(|t| &mut t.clock), || candidate.finish(deadline))?;
         {
             measured(timing.as_deref_mut().map(|t| &mut t.identity), &verify)?;
@@ -265,6 +273,51 @@ impl WindowSource {
         }
         Ok(stamp)
     }
+}
+
+// Native waiting is behind a narrow callback so we can exercise empty and delayed
+// frame pools, cancellation and timeouts without creating any Windows UI surface.
+fn wait_fresh<T>(deadline: Instant, cancelled: Option<&dyn Fn() -> bool>,
+    mut next: impl FnMut(Duration) -> Result<Option<T>, String>) -> Result<T, String> {
+    loop {
+        if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err("未等到新的 GPU 帧".into()); }
+        let wait = if cancelled.is_some() { remaining.min(Duration::from_millis(50)) } else { remaining };
+        if let Some(frame) = next(wait)? {
+            if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
+            if Instant::now() >= deadline { return Err("未等到新的 GPU 帧".into()); }
+            return Ok(frame);
+        }
+    }
+}
+
+#[test]
+fn first_snapshot_frame_on_static_source_without_preview_must_be_new() {
+    let mut timestamps = [None, Some(100), Some(101)].into_iter();
+    let frame = wait_fresh(Instant::now() + Duration::from_secs(1), None, |_| {
+        let candidate = timestamps.next().flatten().map(|t| Candidate::new(t, 100, 102)).transpose()?.flatten();
+        Ok(candidate.map(|_| "new first frame"))
+    });
+    assert_eq!(frame.unwrap(), "new first frame");
+}
+
+#[test]
+fn snapshot_waits_bounded_and_rejects_a_frame_after_cancel_or_timeout() {
+    let cancelled = std::cell::Cell::new(false);
+    let test = || cancelled.get();
+    let frame = wait_fresh(Instant::now() + Duration::from_secs(1), Some(&test), |wait| {
+        assert!(wait <= Duration::from_millis(50));
+        cancelled.set(true);
+        Ok(Some(1))
+    });
+    assert_eq!(frame.unwrap_err(), "MCP_DESKTOP_SESSION_CHANGED");
+
+    let frame = wait_fresh(Instant::now() + Duration::from_millis(1), None, |wait| {
+        std::thread::sleep(wait);
+        Ok(None::<i32>)
+    });
+    assert_eq!(frame.unwrap_err(), "未等到新的 GPU 帧");
 }
 
 #[test]
