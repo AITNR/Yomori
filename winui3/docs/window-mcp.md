@@ -88,3 +88,21 @@ AI 只需查看通道内的局部时，用 `yomori_screenshot`，例如 `{"chann
 按钮为 `left`、`right` 或 `middle`。`hold_ms` 为 1–1000 的整数，省略为 60。点击不移动鼠标，不续租；已有持键或租约余量不足时拒绝。`requested_position` 与按下前实测位置不符时不按下；读不到时实际位置为 null，验证为 false。`release_position` 是松开后的独立采样。`hold_us` 是实际注入间隔，不保证硬实时。
 
 成功后可用 `input_sequence` 约束同一路控制帧，再检查画面，最后 `close`。回执仅确认输入派发，不证明应用已处理。遇到中断、超时或 `delivery: uncertain` 不重放，核实清理状态，重新观察。更新主控和代理并重连后，重新查询能力、取帧并申请租约。
+
+## 可选诊断与移动同步（代理 3.2.16）
+
+更新两端，重连并重新取控制帧。先调用 `yomori_window_input` 的 `capabilities`，逐项检查 `input_diagnostics`、`move_frame_sync`、`frame_diagnostics`。字段缺失按不支持处理。未做扩展协商时按原 v2 使用；扩展请求被拒绝时不要自动重发输入。
+
+```json
+{"action":"move","channel_id":"<id>","session_generation":"<generation>","lease_id":"<lease>","window_binding":"<binding>","frame_seq":123,"x":160,"y":120,"diagnostics":true}
+```
+
+`diagnostics` 是可选布尔值，仅用于 `move`、`click` 或支持诊断的控制帧 `acquire`。移动同步不要求开启诊断。`move_sync_available:true` 时以 `input_sequence` 约束同源控制帧，`moved_at_100ns` 和 `moved_at_us` 是系统移动调用成功返回附近的 QPC 时间，不是目标窗口收到消息的时间。复核帧后使用新的 `frameSeq` 点击。移动与点击各保留最近一次记录，后续移动不覆盖上次点击；新点击会撤销上次移动。
+
+输入回执 `diagnostics`：`queue_us` 是代理工作线程取件前耗时，`dispatch_us` 是移动或按下路径耗时，不含按住时间。`move_dispatched`、`down_dispatched`、`up_dispatched` 反映投递结果，未尝试或未知为 null。`interrupted` 标示点击中断。`foreground_verified_before/after`、`position_verified_before/after`、`sample_before_100ns`、`sample_after_100ns` 为离散采样。`window_geometry_changed` 表示与绑定几何比较的结果，`pointer_drift_px` 是最近有效采样到请求点的欧氏距离。`capture_before/after` 的 `target`、`other`、`none_on_thread` 仅描述目标 GUI 线程捕获情况。未知数据为 null 或省略。比较 move 后与 click 前的采样只能判断这些时点是否匹配；不能证明持续稳定、窗口收件或绘制完成。
+
+### 隔离验证
+
+从同次 CI 的 `window-input-probe` 取出测试工具（需要 .NET 8 Windows Desktop 运行时），在独占的测试副会话运行 `WindowInputProbe.exe delayed > probe.jsonl`。仅对该窗口操作，使用客户区 `(160,120)`。对照 `immediate`、`delayed`、`unchanged`：松键后的第 1 次、第 4 次绘制或始终不改变 marker。独立的 paint 计数用于识别绘制轮次，不保证每轮都被采集。按 run、seq 和 qpc_100ns 比较窗口消息、绘制、代理回执及实际控制帧。测试窗口不监听其他进程。未协调独占时不要向现场发送输入。
+
+在新版主控已监听时运行 `python winui3/tests/WindowInputProbe/check_http.py --expect control`，仅检查工具声明和必定无效的输入参数，不请求租约。只读模式改用 `--expect readonly`，允许控制但需要令牌时用 `--expect token` 验证缺少授权会被拒绝。脚本不读取令牌、不更改设置。

@@ -25,11 +25,24 @@ struct Pending {
     luid: i64,
 }
 
+fn source_expired(idle: Duration, pending_age: Option<Duration>) -> bool {
+    idle >= Duration::from_secs(3) && pending_age.is_none_or(|age| age >= Duration::from_secs(5))
+}
+
+#[test]
+fn pending_frame_keeps_source_until_confirmation_deadline() {
+    assert!(!source_expired(Duration::from_secs(4), Some(Duration::from_millis(4999))));
+    assert!(source_expired(Duration::from_secs(5), Some(Duration::from_secs(5))));
+    assert!(source_expired(Duration::from_secs(3), None));
+    assert!(!source_expired(Duration::from_secs(2), None));
+}
+
 impl WindowFrames {
     pub(crate) fn expire_capture(&mut self) {
         selection::pump();
         self.sources.retain_mut(|g| {
-            if g.last_use.elapsed() >= Duration::from_secs(3) { g.source = None; }
+            // Confirmation needs the same WGC device until the pending frame expires.
+            if source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
             g.last_use.elapsed() < Duration::from_secs(35)
         });
         for gpu in [&mut self.gpu, &mut self.independent].into_iter().flatten() {

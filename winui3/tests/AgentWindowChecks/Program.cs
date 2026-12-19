@@ -452,6 +452,9 @@ try
     McpCallFrame Click() => new() { Op = "window_input", Button = "left", X = 10, Y = 20, HoldMs = 60,
         WindowInput = new() { Action = "click", LeaseId = "lease", Binding = "other-binding", FrameSeq = 2 } };
     Require(!(await server.WindowInputAsync(generation2!, Click(), deadline.Token)).Ok, "v1 must reject click before dispatch");
+    Require(InputExtensions.Parse(null) == InputExtensions.None &&
+        InputExtensions.Parse(AgentSessionServer.InputDetails("""{"version":2,"move_frame_sync":true}""")) == InputExtensions.None,
+        "Unknown extension versions must fail closed");
     using var otherServer = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
     otherServer.Start();
     using var other = await Connect(otherServer);
@@ -461,12 +464,42 @@ try
     var probeV2 = other.Expect("window_input_capabilities");
     Require(probeV2.Text == "window_input_v2" && probeV2.WindowInput == null, "Missing explicit v2 probe");
     other.Reply(probeV2, true, "window_input_v2");
-    Require((await caps).Data == "window_input_v2", "Input version lost");
+    var extensionProbe = other.Expect("window_input_capabilities");
+    Require(extensionProbe.Text == InputExtensions.Probe && !extensionProbe.Diagnostics, "Extension probe must be read-only");
+    other.Reply(extensionProbe, true, """{"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}""");
+    Require((await caps) is { Data: "window_input_v2", Extensions: { InputDiagnostics: true, MoveSync: true, FrameDiagnostics: true } }, "Input version lost");
     var clickTask = otherServer.WindowInputAsync(otherGeneration!, Click(), deadline.Token);
     var clickCall = other.Expect("window_input");
     Require(clickCall.HoldMs == 60 && clickCall.WindowInput?.Action == "click", "Click wire fields");
     other.Reply(clickCall, true, """{"requested_position":[10,20],"actual_position":[10,20],"position_verified":true,"clock":"qpc_100ns","input_sequence":17,"pressed_at_us":1,"released_at_us":60001,"released_at_100ns":600010,"hold_us":60000,"interrupted":false}""");
     Require((await clickTask).Ok, "Valid click receipt rejected");
+    async Task MoveWithFence(long sequence)
+    {
+        var pendingMove = otherServer.WindowInputAsync(otherGeneration!, new McpCallFrame { Op = "window_input", Diagnostics = true,
+            X = 10, Y = 20, WindowInput = new() { Action = "move", LeaseId = "lease", Binding = "other-binding", FrameSeq = 2 } }, deadline.Token);
+        var moveCall = other.Expect("window_input");
+        Require(moveCall.Diagnostics && moveCall.Text == InputExtensions.Probe, "Move diagnostics missing on wire");
+        other.Reply(moveCall, true, System.Text.Json.JsonSerializer.Serialize(new { input_sequence = sequence, moved_at_100ns = 700015,
+            moved_at_us = 70001, clock = "qpc_100ns", move_sync_available = true, diagnostics = new { move_dispatched = true } }));
+        Require((await pendingMove).Ok, "Move fence rejected");
+    }
+    await MoveWithFence(18);
+    var timedRead = otherServer.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_read", Diagnostics = true, AfterInputSequence = 18 }, otherGeneration, deadline.Token);
+    var timedCall = other.Expect("gpu_v2_read");
+    Require(timedCall is { Diagnostics: true, FrameTiming: true, AfterInputSequence: 18 }, "Timed read lost wire fields");
+    other.Reply(timedCall, new McpReplyFrame { Ok = true, FrameSeq = 700045, FrameTimingUs = [1, 12, 5, 2, 3],
+        Data = """{"source":"700045","source_to_dequeue_us":null}""" });
+    var timedReply = (await timedRead).Reply;
+    Require(timedReply.Data == "700045" && timedReply.FrameDiagnostics is { } spans && spans["input_to_source_us"] == 3 &&
+        spans["capture_wait_us"] == 5 && spans["source_to_dequeue_us"] == null, "Clock or timing fields misinterpreted");
+    await MoveWithFence(19);
+    try
+    {
+        await otherServer.CaptureGpuAsync(new McpCallFrame { Op = "gpu_control", AfterInputSequence = 18 }, otherGeneration, deadline.Token);
+        throw new Exception("Stale move accepted");
+    }
+    catch (InvalidOperationException e) when (e.Message == "WINDOW_INPUT_FENCE_INVALID") { }
+    // A later move cannot invalidate the most recent successful click.
     foreach (var time in new[] { 600009, 600010, 600011 })
     {
         var read = otherServer.CaptureGpuAsync(new McpCallFrame { Op = "gpu_control", AfterInputSequence = 17 }, otherGeneration, deadline.Token);

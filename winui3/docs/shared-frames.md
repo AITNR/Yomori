@@ -115,8 +115,12 @@ def read_one(call, consume, channel_id, process_exe):
 
 N 个读者占用 N 个全局名额，像素预算为 `(1 + 2 × N) × 宽 × 高 × 4` 字节。每组只有一张代理输入纹理，每个读者两张独立只读输出，纯显存路径不建 CPU 暂存。旧版逐帧接口、显示器和控制帧不加入该组。预算不是驱动实测显存。
 
-## 只取点击释放后的窗口帧
+## 移动或点击释放后的窗口帧
 
-仅适用于窗口控制槽和 GPU 控制 PNG。`yomori_frames` 的 `acquire` 在原有 `stream` 与 `after_seq` 之外传 `after_input_sequence`（最近一次成功点击的正整数 `input_sequence`）。沿用同一控制流；归还槽时仍用 `source_seq`，确认后返回的 `frameSeq` 才能用于输入。`yomori_window_screenshot` 使用原控制 PNG 路径，同时传 `lease_id` 和 `after_input_sequence`。
+仅适用于窗口控制槽和 GPU 控制 PNG。`yomori_frames` 的 `acquire` 在原有 `stream` 与 `after_seq` 之外传 `after_input_sequence`（最近一次成功点击，或已协商 `move_frame_sync` 且 `move_sync_available:true` 的移动序号）。沿用同一控制流；归还槽时仍用 `source_seq`，确认后返回的 `frameSeq` 才能用于输入。`yomori_window_screenshot` 使用原控制 PNG 路径，同时传 `lease_id` 和 `after_input_sequence`。
 
-源帧时间必须严格晚于 `released_at_100ns`。同一租约内可复用该序号等待多帧，仍须推进流游标。超时不回退缓存。重连、关闭租约或后续点击后不要复用旧序号。只读 `yomori_frame_stream`、桌面、CPU 截图不支持该约束。
+源帧时间必须严格晚于 `moved_at_100ns` 或 `released_at_100ns` 和本次代理取帧采样时间。同一租约内可复用该序号等待多帧，仍须推进流游标。新移动替换旧移动，新点击撤销旧移动和旧点击；停止、换代、关闭或过期后不得复用。超时不回退缓存。只读 `yomori_frame_stream`、桌面、CPU 截图不支持该约束。
+
+协商 `frame_diagnostics` 后，窗口控制槽 `acquire` 可加 `diagnostics:true`，无须设置环境变量。响应 `diagnostics` 中 `acquire_work_us` 包含主控取帧和交付；`capture_rpc_us` 包含代理排队 `queue_us` 和工作 `agent_work_us`，不要累加。`capture_wait_us`、`clock_us`、`copy_submit_us` 分别为等待候选、时钟复核、代理导出调用的 CPU 侧耗时，不是 GPU 执行完成时间。`frame_delivery_us` 是主控交付调用耗时；归还时另报 `confirmation_us`，包含确认和复核。端到端往返由调用方自行计时。
+
+`source_to_dequeue_us` 是读出候选源时间后采样的 QPC 与源时间之差，源时间领先时为 null。`input_to_source_us` 是本张帧的源时间减指定输入下界，未指定为 null。首次成功交付不等于合成器的第一帧。固定适配器、尺寸、负载和可见状态，把冷启动和预热分开，各记录至少 100 个有效样本并另记超时和重建次数。

@@ -374,7 +374,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
             loop {
                 let work = mcp_rx.recv_timeout(Duration::from_secs(1));
                 windows.expire_capture();
-                let McpWork { call, process_exe, window_input, after_input_sequence, queued, timing_start } = match work {
+                let McpWork { call, process_exe, window_input, after_input_sequence, queued, timing_start, diagnostics } = match work {
                     Ok(work) => work,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -395,19 +395,21 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     | "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png");
                 windows.input_fence = after_input_sequence.and_then(|seq| {
                     let state = owner.window_input.lock().unwrap();
-                    let source = state.release_gpu.as_ref()?;
+                    let (source, time) = state.fence(seq)?;
                     if windows.input_gpu.as_ref() != Some(source) ||
                         (!matches!(call.op.as_str(), "gpu_confirm" | "gpu_v2_confirm") && &call.key != source) {
                         return None;
                     }
-                    state.release_floor(seq).map(|time| (seq, time))
+                    Some((seq, time))
                 });
                 if after_input_sequence.is_some() && (windows.input_fence.is_none() || !matches!(call.op.as_str(),
                     "gpu_control" | "gpu_png" | "gpu_confirm" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm")) {
                     if tx_mcp.send(desktop::fail_reply(&call.id, "WINDOW_INPUT_FENCE_INVALID")).is_err() { break; }
                     continue;
                 }
-                let reply = match call.op.as_str() {
+                let timed_frame = diagnostics && matches!(call.op.as_str(), "gpu_control" | "gpu_v2_read");
+                let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
+                let mut reply = match call.op.as_str() {
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
                     "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png" => {
                         let epoch = owner.window_input.lock().unwrap().epoch();
@@ -428,11 +430,13 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             let r=windows.confirm_gpu(&call,epoch,leased,owns);
                             if matches!(&r,Frame::McpReply{ok:true,..}){observed_epoch=Some(epoch)} r
                         }else{
-                            windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,|_| !closed.load(Ordering::Acquire)&&!abort_mcp.load(Ordering::Acquire)&&owner.window_input.lock().unwrap().epoch()==epoch)
+                            windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),|_| !closed.load(Ordering::Acquire)&&!abort_mcp.load(Ordering::Acquire)&&owner.window_input.lock().unwrap().epoch()==epoch)
                                 .unwrap_or_else(|e|desktop::fail_reply(&call.id,e))
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "window_input_extensions_v1" => desktop::reply_data(call.id,
+                        serde_json::json!({"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}).to_string()),
                     "window_input_capabilities" => desktop::reply_data(call.id,
                         if call.text == window_input::V2 { window_input::V2 } else { window_input::CAPABILITY }.into()),
                     "window_activate_capabilities" => {
@@ -459,7 +463,6 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     }
                     "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm" => {
                         let started = Instant::now();
-                        let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
                         let mut cancelled_by = None;
                         let (epoch, leased, png_owner) = {
                             let input = owner.window_input.lock().unwrap();
@@ -485,10 +488,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                 true
                             })
                         };
-                        if let (Some(enqueued), Some(t), Frame::McpReply { frame_timing_us, .. }) =
-                            (timing_start, timing, &mut reply) {
-                            *frame_timing_us = Some([Some(started.duration_since(enqueued).as_micros() as u64),
-                                Some(started.elapsed().as_micros() as u64), t.wait, t.clock, t.export]);
+                        if let Some(t) = &timing {
                             if let Some(us) = t.identity.filter(|_| matches!(call.op.as_str(), "gpu_read" | "gpu_window_read")) {
                                 identity_samples.push(us);
                                 if identity_samples.len() == 100 {
@@ -528,13 +528,20 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     }
                     "window_input" => {
                         let mut state = owner.window_input.lock().unwrap();
+                        let mut trace = diagnostics.then(|| serde_json::json!({
+                            "queue_us": queued.map(|(_, at)| request_started.saturating_duration_since(at).as_micros() as u64),
+                            "down_dispatched": null, "up_dispatched": null, "move_dispatched": null,
+                            "position_verified_before": null, "position_verified_after": null,
+                            "foreground_verified_before": null, "foreground_verified_after": null,
+                            "pointer_drift_px": null, "window_geometry_changed": null, "interrupted": null
+                        }));
                         let result = match (window_input, queued) {
                             (Some(input), Some((epoch, received))) if input.action == "click" => {
                                 if closed.load(Ordering::Acquire) || received.elapsed() >= Duration::from_millis(1500) {
                                     Err("WINDOW_CLICK_EXPIRED".into())
                                 } else {
                                     match state.begin_click(&windows, &input, &call, epoch, observed_epoch,
-                                        owner.busy.load(Ordering::SeqCst), tx_mcp.clone()) {
+                                        owner.busy.load(Ordering::SeqCst), tx_mcp.clone(), &mut trace) {
                                         Ok(()) => { owner.input_wake.notify_one(); continue; }
                                         Err(error) => Err(error),
                                     }
@@ -542,15 +549,18 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             }
                             (Some(input), Some((epoch, received))) if !closed.load(Ordering::Acquire)
                                 && received.elapsed() < Duration::from_secs(2) =>
-                                state.execute(&windows, &input, &call, epoch, observed_epoch, owner.busy.load(Ordering::SeqCst))
-                                    .map(|data| if input.action == "move" && call.text == window_input::V2 {
-                                        state.feedback(&call)
-                                    } else { data }),
+                                state.execute(&windows, &input, &call, epoch, observed_epoch, owner.busy.load(Ordering::SeqCst), &mut trace),
                             _ => Err("窗口输入请求缺少参数、已断开或排队超时".to_string()),
                         };
                         match result {
                             Ok(data) => desktop::reply_data(call.id, data),
-                            Err(error) => desktop::fail_reply(&call.id, error),
+                            Err(error) => {
+                                let mut failed = desktop::fail_reply(&call.id, error);
+                                if let (Some(t), Frame::McpReply { data, .. }) = (trace, &mut failed) {
+                                    *data = serde_json::json!({"diagnostics": t}).to_string();
+                                }
+                                failed
+                            }
                         }
                     }
                     _ => {
@@ -563,6 +573,15 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                 };
+                if let (Some(enqueued), Some(t), Frame::McpReply { frame_timing_us, data, ok, frame_seq, .. }) =
+                    (timing_start, timing, &mut reply) {
+                    *frame_timing_us = Some([Some(request_started.saturating_duration_since(enqueued).as_micros() as u64),
+                        Some(request_started.elapsed().as_micros() as u64), t.wait, t.clock, t.export]);
+                    if timed_frame && *ok {
+                        *data = serde_json::json!({"source": data.as_str(), "source_to_dequeue_us": t.source_to_dequeue_us,
+                            "input_to_source_us": windows.input_fence.map(|(_, time)| (*frame_seq - time) / 10)}).to_string();
+                    }
+                }
                 if window_operation && matches!(&reply, Frame::McpReply { ok: false, .. }) {
                     owner.log.trace("agent_window_request_rejected", reply.id(), 0, 0, request_started.elapsed().as_millis() as u64);
                 }
@@ -740,6 +759,7 @@ struct McpWork {
     after_input_sequence: Option<i64>,
     queued: Option<(u64, Instant)>,
     timing_start: Option<Instant>,
+    diagnostics: bool,
 }
 
 fn send_frame(tx: &Sender<Frame>, frame: Frame, stage: &str) -> Result<(), String> {
@@ -844,13 +864,15 @@ fn read_loop<R: std::io::Read>(
             Frame::McpCall {
                 id, op, x, y, end_x, end_y, width, height, max_width,
                 delta, scancode, extended, hold_ms, button, key, text,
-                process_exe, window_input, after_input_sequence, frame_timing,
+                process_exe, window_input, after_input_sequence, frame_timing, diagnostics,
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
                 let requires_window = matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
+                    else if diagnostics && !matches!(normalized.as_str(), "gpu_control" | "gpu_v2_read") &&
+                        !(normalized == "window_input" && window_input.as_ref().is_some_and(|i| matches!(i.action.as_str(), "click" | "move"))) { 4 }
                     else { 0 };
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
@@ -874,7 +896,8 @@ fn read_loop<R: std::io::Read>(
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,
                         delta, scancode, extended, hold_ms, button, key, text,
-                    }, process_exe, window_input, after_input_sequence, queued, timing_start: frame_timing.then(Instant::now) }).map_err(|err| {
+                    }, process_exe, window_input, after_input_sequence, queued, diagnostics,
+                        timing_start: (frame_timing || (diagnostics && normalized != "window_input")).then(Instant::now) }).map_err(|err| {
                         shared.log.trace("agent_mcp_request_queue_failed", &err.0.call.id, 0, 0, 0);
                         "投递桌面操作失败：工作线程已退出"
                     })?;

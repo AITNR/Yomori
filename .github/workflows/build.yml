@@ -357,6 +357,17 @@ jobs:
             -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
             -r win-x64 --self-contained true -o $pub
 
+      - name: 验证受控窗口绘制对照（不发送输入）
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -- --self-test
+          if ($LASTEXITCODE -ne 0) { throw '受控窗口绘制对照失败' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window-input-probe
+          path: winui3/tests/WindowInputProbe/bin/Release/net8.0-windows/
+          if-no-files-found: error
+
       - name: 验证窗口 MCP 与 Rust 代理协议
         shell: pwsh
         run: |
@@ -364,6 +375,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 主控回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
           if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
+          if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
+          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline
+          if ($LASTEXITCODE -ne 0) { throw '控制帧确认期限回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::clock::tests | Tee-Object -Variable clockTests
           if ($LASTEXITCODE -ne 0 -or -not ($clockTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw 'WGC 源时间回归失败或未执行' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost | Tee-Object -Variable timingTests

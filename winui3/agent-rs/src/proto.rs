@@ -317,6 +317,8 @@ pub enum Frame {
         after_input_sequence: Option<i64>,
         #[serde(rename = "frameTiming", default, skip_serializing_if = "std::ops::Not::not")]
         frame_timing: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        diagnostics: bool,
     },
     McpReply {
         #[serde(default)]
@@ -427,6 +429,9 @@ mod tests {
         assert_eq!(parse_line(&timed).unwrap().to_line().unwrap(), timed);
         let request = r#"{"type":"mcp_call","id":"t","op":"gpu_read","frameTiming":true}"#;
         assert!(matches!(parse_line(request).unwrap(), Frame::McpCall { frame_timing: true, .. }));
+        let diagnostic = r#"{"type":"mcp_call","id":"d","op":"gpu_v2_read","diagnostics":true}"#;
+        assert!(matches!(parse_line(diagnostic).unwrap(), Frame::McpCall { diagnostics: true, .. }));
+        assert!(!parse_line(request).unwrap().to_line().unwrap().contains("diagnostics"));
         let fenced = r#"{"type":"mcp_call","id":"s","op":"gpu_control","afterInputSequence":17}"#;
         assert!(matches!(parse_line(fenced).unwrap(), Frame::McpCall { after_input_sequence: Some(17), .. }));
         let frame = parse_line(call).unwrap();

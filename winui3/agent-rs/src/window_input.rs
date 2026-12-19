@@ -139,6 +139,7 @@ pub(crate) struct InputState {
     sequence: i64,
     last_release: Option<(i64, i64)>,
     pub(crate) release_gpu: Option<String>,
+    last_move: Option<(i64, i64, String)>,
     epoch: u64,
     last_closed: Option<String>,
     log: Option<Arc<AgentLog>>,
@@ -198,12 +199,13 @@ impl InputState {
         self.epoch = self.epoch.wrapping_add(1);
         self.last_release = None;
         self.release_gpu = None;
+        self.last_move = None;
         let interrupted = self.click.take();
         if let Some(lease) = &mut self.lease {
             lease.releasing = true;
             let failures = lease.held.clear(send);
             if let Some(click) = interrupted {
-                click.interrupt(failures.is_empty());
+                click.interrupt(failures.is_empty(), &lease.target);
             }
             if !failures.is_empty() {
                 lease.report_release_failures(self.log.as_deref(), &failures, now);
@@ -249,12 +251,18 @@ impl InputState {
         Ok(target)
     }
 
-    pub(crate) fn feedback(&self, call: &CallParams) -> String {
-        self.move_feedback(call, &self.lease.as_ref().unwrap().target)
+    pub(crate) fn fence(&self, seq: i64) -> Option<(&String, i64)> {
+        if let Some((n, time, source)) = &self.last_move {
+            if *n == seq && self.owns_lease(&self.lease.as_ref()?.id) && self.click.is_none() {
+                return Some((source, *time));
+            }
+        }
+        Some((self.release_gpu.as_ref()?, self.release_floor(seq)?))
     }
 
     pub(crate) fn execute(
         &mut self, frames: &WindowFrames, input: &WindowInput, call: &CallParams, epoch: u64, observed_epoch: Option<u64>, busy: bool,
+        trace: &mut Option<serde_json::Value>,
     ) -> Result<String, String> {
         self.tick()?;
         // This is only a receipt. Never dispatch, renew or revive an old frame.
@@ -317,7 +325,7 @@ impl InputState {
                     Held::Key(..) => send_logged(key, false, Held::dispatch),
                 })?;
             }
-            "move" => target.pointer(call.x, call.y, WindowPointer::Move)?,
+            "move" => return self.move_pointer(frames, call, target, trace),
             "wheel" => target.pointer(call.x, call.y, WindowPointer::Wheel(call.delta))?,
             _ => unreachable!(),
         }
@@ -425,12 +433,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn move_and_click_fences_are_independent_and_revoked_together() {
+        let mut state = holding(Instant::now() + LEASE_TERM);
+        state.lease.as_mut().unwrap().held = HeldInputs::default();
+        state.last_release = Some((1, 101));
+        state.release_gpu = Some("gpu".into());
+        state.last_move = Some((2, 202, "gpu".into()));
+        assert_eq!(state.fence(1).map(|(_, t)| t), Some(101));
+        assert_eq!(state.fence(2).map(|(_, t)| t), Some(202));
+        state.last_move = Some((3, 303, "other".into()));
+        assert!(state.fence(2).is_none());
+        assert_eq!(state.fence(3).unwrap().0, "other");
+        assert_eq!(state.fence(1).unwrap().0, "gpu");
+        state.disconnect_with(|_, _| panic!()).unwrap();
+        assert!(state.fence(1).is_none() && state.fence(3).is_none());
+    }
+
     fn request(state: &mut InputState, action: &str, id: &str, epoch: u64) -> Result<String, String> {
         let input = WindowInput { action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
             button: String::new(), key: String::new(), text: String::new() };
-        state.execute(&WindowFrames::default(), &input, &call, epoch, None, false)
+        state.execute(&WindowFrames::default(), &input, &call, epoch, None, false, &mut None)
     }
 
     #[test]

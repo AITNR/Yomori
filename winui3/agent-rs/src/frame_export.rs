@@ -17,6 +17,7 @@ pub(crate) struct CaptureTimes {
     pub clock: Option<u64>,
     pub export: Option<u64>,
     pub identity: Option<u64>,
+    pub source_to_dequeue_us: Option<u64>,
 }
 
 pub(crate) fn measured<T>(slot: Option<&mut Option<u64>>, work: impl FnOnce() -> T) -> T {
@@ -239,6 +240,7 @@ impl WindowSource {
                        verify: impl Fn() -> Result<(),String>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Stamp,String> {
         let (frame, candidate) = measured(timing.as_deref_mut().map(|t| &mut t.wait), ||
             self.wait_candidate(after, deadline, cancelled))?;
+        if let Some(t) = timing.as_deref_mut() { t.source_to_dequeue_us = candidate.source_to_dequeue_us(); }
         let stamp = measured(timing.as_deref_mut().map(|t| &mut t.clock), || candidate.finish(deadline))?;
         {
             measured(timing.as_deref_mut().map(|t| &mut t.identity), &verify)?;

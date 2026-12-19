@@ -36,6 +36,10 @@ impl Stamp {
 }
 
 impl Candidate {
+    pub(super) fn source_to_dequeue_us(&self) -> Option<u64> {
+        u64::try_from(self.observed - self.source).ok().map(|ticks| ticks / 10)
+    }
+
     pub(super) fn new(source: i64, after: i64, observed: i64) -> Result<Option<Self>, String> {
         if source <= 0 {
             return Err("缺少 WGC 源时间".into());
@@ -131,6 +135,8 @@ mod tests {
 
     #[test]
     fn ordinary_frame_keeps_source_and_age() {
+        assert_eq!(Candidate::new(101, 100, 124).unwrap().unwrap().source_to_dequeue_us(), Some(2));
+        assert_eq!(Candidate::new(124, 100, 101).unwrap().unwrap().source_to_dequeue_us(), None);
         let frame = Candidate::new(101, 100, 101).unwrap().unwrap();
         let stamp = frame.finish_with(|| Ok(25_101), budget, no_wait, || 1000).unwrap();
         assert_eq!((stamp.source, stamp.captured_ms, stamp.lead), (101, 998, 0));

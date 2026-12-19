@@ -10,7 +10,9 @@ pub(super) struct Pending {
     deadline: Instant,
     pressed: Option<i64>,
     position: [i32; 2],
+    actual_before: Option<[i32; 2]>,
     sequence: i64,
+    trace: Option<Value>,
 }
 
 fn position(requested: [i32; 2], actual: Option<[i32; 2]>) -> Value {
@@ -29,13 +31,14 @@ fn reply(tx: Sender<Frame>, id: String, data: Value, error: &str) {
 }
 
 impl Pending {
-    pub(super) fn interrupt(self, released: bool) {
+    pub(super) fn interrupt(self, released: bool, target: &BoundWindow) {
         let end = if released { ticks().ok() } else { None };
-        self.finish(end, None, if released { "WINDOW_CLICK_INTERRUPTED" } else { "WINDOW_RELEASE_UNCERTAIN" });
+        self.finish(end, target, if released { "WINDOW_CLICK_INTERRUPTED" } else { "WINDOW_RELEASE_UNCERTAIN" });
     }
 
-    fn finish(self, end: Option<i64>, after: Option<[i32; 2]>, error: &str) {
-        let mut data = position(self.position, Some(self.position));
+    fn finish(self, end: Option<i64>, target: &BoundWindow, error: &str) {
+        let after = target.pointer_position();
+        let mut data = position(self.position, self.actual_before);
         data["release_position"] = json!(after);
         data["input_sequence"] = json!(self.sequence);
         data["clock"] = json!("qpc_100ns");
@@ -44,6 +47,12 @@ impl Pending {
         data["released_at_100ns"] = json!(end);
         data["hold_us"] = json!(self.pressed.zip(end).map(|(a,b)| (b-a)/10));
         data["interrupted"] = json!(!error.is_empty());
+        if let Some(mut trace) = self.trace {
+            trace["up_dispatched"] = json!(error != "WINDOW_RELEASE_UNCERTAIN");
+            trace["interrupted"] = json!(!error.is_empty());
+            target.sample(&mut trace, "after", self.position, after);
+            data["diagnostics"] = trace;
+        }
         reply(self.tx, self.id, data, error);
     }
 }
@@ -65,12 +74,48 @@ impl InputState {
         self.last_release.filter(|&(n, _)| n == seq).map(|(_, time)| time)
     }
 
-    pub(super) fn move_feedback(&self, call: &CallParams, target: &BoundWindow) -> String {
-        position([call.x, call.y], target.pointer_position()).to_string()
+    pub(super) fn move_pointer(&mut self, frames: &WindowFrames, call: &CallParams, target: &BoundWindow,
+        trace: &mut Option<Value>) -> Result<String, String> {
+        let requested = [call.x, call.y];
+        let extended = call.text == "window_input_extensions_v1";
+        if let Some(t) = trace.as_mut() {
+            target.sample(t, "before", requested, target.pointer_position());
+            target.verify()?;
+        }
+        if !self.owns_lease(&self.lease.as_ref().ok_or("WINDOW_LEASE_CHANGED")?.id) { return Err("WINDOW_LEASE_CHANGED".into()); }
+        let started = trace.as_ref().map(|_| Instant::now());
+        let sent = target.pointer(call.x, call.y, WindowPointer::Move);
+        let moved = if extended && sent.is_ok() { ticks().ok() } else { None };
+        if let (Some(t), Some(start)) = (trace.as_mut(), started) {
+            t["dispatch_us"] = json!(start.elapsed().as_micros() as u64);
+            t["move_dispatched"] = json!(sent.is_ok());
+        }
+        sent?;
+        self.last_move = None;
+        crate::gpu_direct_capture::notify_input_activity();
+        if !extended && call.text != V2 { return Ok(String::new()); }
+        let actual = target.pointer_position();
+        let mut data = position(requested, actual);
+        if extended {
+            if let (Some(time), Some(seq)) = (moved, self.sequence.checked_add(1)) {
+                self.sequence = seq;
+                self.last_move = frames.input_gpu.clone().map(|source| (seq, time, source));
+                data["input_sequence"] = json!(seq);
+                data["moved_at_100ns"] = json!(time);
+                data["moved_at_us"] = json!(time / 10);
+                data["clock"] = json!("qpc_100ns");
+            }
+            data["move_sync_available"] = json!(self.last_move.is_some());
+        }
+        if let Some(mut t) = trace.take() {
+            target.sample(&mut t, "after", requested, actual);
+            data["diagnostics"] = t;
+        }
+        Ok(data.to_string())
     }
 
     pub(crate) fn begin_click(&mut self, frames: &WindowFrames, input: &WindowInput, call: &CallParams,
-        epoch: u64, observed: Option<u64>, busy: bool, tx: Sender<Frame>) -> Result<(), String> {
+        epoch: u64, observed: Option<u64>, busy: bool, tx: Sender<Frame>, trace: &mut Option<Value>) -> Result<(), String> {
         self.tick()?;
         let hold = duration(call.hold_ms)?;
         let button = Held::parse("mouse_down", call)?;
@@ -79,10 +124,9 @@ impl InputState {
         }
         let target = self.checked_target(frames, input, epoch, observed, busy)?;
         let requested = [call.x, call.y];
-        let actual = target.click_position(call.x, call.y)?;
-        if actual != Some(requested) {
-            reply(tx, call.id.clone(), position(requested, actual), "WINDOW_POINTER_MISMATCH");
-            return Ok(());
+        if let Some(t) = trace.as_mut() {
+            target.sample(t, "before", requested, target.pointer_position());
+            target.verify()?;
         }
         let lease = self.lease.as_mut().ok_or("WINDOW_LEASE_CHANGED")?;
         if !lease.held.0.is_empty() || lease.expires <= Instant::now() + hold {
@@ -90,13 +134,28 @@ impl InputState {
         }
         let sequence = self.sequence.checked_add(1).ok_or("WINDOW_SEQUENCE_EXHAUSTED")?;
         ticks()?;
-        lease.held.press(button, |key, up| send_logged(key, up, Held::dispatch))?;
+        let actual = target.click_position(call.x, call.y)?;
+        if actual != Some(requested) {
+            let mut data = position(requested, actual);
+            if let Some(t) = trace.take() { data["diagnostics"] = t; }
+            reply(tx, call.id.clone(), data, "WINDOW_POINTER_MISMATCH");
+            return Ok(());
+        }
+        let started = trace.as_ref().map(|_| Instant::now());
+        let sent = lease.held.press(button, |key, up| send_logged(key, up, Held::dispatch));
         let pressed = ticks().ok();
+        let deadline = Instant::now() + hold;
+        if let (Some(t), Some(start)) = (trace.as_mut(), started) {
+            t["dispatch_us"] = json!(start.elapsed().as_micros() as u64);
+            t["down_dispatched"] = json!(sent.is_ok());
+        }
+        sent?;
+        self.last_move = None;
         self.sequence = sequence;
         self.last_release = None;
         self.release_gpu = frames.input_gpu.clone();
-        self.click = Some(Pending { id: call.id.clone(), tx, deadline: Instant::now() + hold,
-            pressed, position: requested, sequence });
+        self.click = Some(Pending { id: call.id.clone(), tx, deadline, trace: trace.take(),
+            pressed, position: requested, actual_before: actual, sequence });
         crate::gpu_direct_capture::notify_input_activity();
         Ok(())
     }
@@ -110,7 +169,7 @@ impl InputState {
         if !failures.is_empty() {
             lease.releasing = true;
             lease.report_release_failures(self.log.as_deref(), &failures, now);
-            click.interrupt(false);
+            click.interrupt(false, &lease.target);
             return Err(RELEASE_PENDING.into());
         }
         let error = match (click.pressed, end) {
@@ -120,7 +179,7 @@ impl InputState {
             }
             _ => "WINDOW_CLICK_UNCERTAIN",
         };
-        click.finish(end, lease.target.pointer_position(), error);
+        click.finish(end, &lease.target, error);
         crate::gpu_direct_capture::notify_input_activity();
         Ok(())
     }
@@ -136,6 +195,6 @@ pub(super) fn fixture(state: &mut InputState, deadline: Instant, ms: i32) -> std
     let lease = state.lease.as_mut().unwrap();
     lease.held = HeldInputs::default();
     lease.held.press(Held::Button(WindowButton::Left), |_, up| { assert!(!up); Ok(()) }).unwrap();
-    state.click = Some(Pending { id: "click".into(), tx, deadline, pressed: ticks().ok(), position: [1, 2], sequence: 7 });
+    state.click = Some(Pending { id: "click".into(), tx, deadline, pressed: ticks().ok(), position: [1, 2], actual_before: Some([1, 2]), sequence: 7, trace: None });
     rx
 }

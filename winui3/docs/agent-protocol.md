@@ -428,3 +428,9 @@ YomoriAgent_<账户名>_<通道 id>
 `window_input` 的 `windowInput.action=click` 使用 `x/y/button/holdMs`。代理本地计时并松开，确认后才回复。v2 的 move 和 click 使用 `data` 内的 JSON 对象传落点；成功点击附带 `input_sequence`、`pressed_at_us`、`released_at_us`、`hold_us`、`released_at_100ns`、`clock=qpc_100ns`。偏移或中断时 `ok=false`，可附实测数据。不得重放。
 
 窗口控制 GPU 读取与确认都可携带 `afterInputSequence`。代理按当前租约解析精确时间下界；WGC 源时间与 QPC 同域，不用 UTC `capturedAtMs` 比较。省略字段保持原协议，纹理槽布局不变。
+
+### v2 可选诊断（3.2.16）
+
+仅在初次 v2 协商成功且调用方查询 capabilities 后，主控用 `window_input_capabilities` 和 `text=window_input_extensions_v1` 只读探测。`data` 为 `version:1` 的 JSON 对象及三个独立布尔值 `input_diagnostics`、`move_frame_sync`、`frame_diagnostics`。旧代理的 v1 字符串不启用扩展。缓存只对当前连接有效。
+
+支持移动同步时 `move` 使用相同扩展标记，成功移动记录新 QPC 时间和递增输入号；无有效 GPU 源或时钟则 `move_sync_available:false`。`afterInputSequence` 既能标识点击释放也能标识移动完成。`diagnostics:true` 仅按请求发送。输入 `data` 可附 `diagnostics`；控制读取的诊断 `data` 使用 JSON 封装 `source` 字符串及源时间差，主控核实后还原原始数字字符串再走原确认流程。未请求诊断时仍是原始数字字符串。保留 `frameTimingUs` 五项顺序和槽 ABI。

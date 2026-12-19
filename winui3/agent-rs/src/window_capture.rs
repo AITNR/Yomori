@@ -250,6 +250,8 @@ fn identify(expected: &str) -> Result<Window, String> {
 
 #[path = "window_selection.rs"]
 mod selection;
+#[path = "window_diagnostics.rs"]
+mod diagnostics;
 fn inspect(expected: &str, foreground: Option<isize>) -> Result<Window, String> {
     inspect_selected(expected, foreground, None)
 }

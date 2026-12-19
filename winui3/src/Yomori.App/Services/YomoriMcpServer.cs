@@ -48,7 +48,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             """{"type":"object","properties":{"channel_id":{"type":"string"},"process_exe":{"type":"string"},"adapter_luid":{"type":"string"},"access":{"enum":["observe","control"]},"window_ref":{"type":"string"},"format":{"enum":["d3d11","bgra8"]}},"required":["channel_id","process_exe","adapter_luid"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_frames", "本机显存帧订阅", "仅支持本机 direct_gpu，默认只读 D3D11。按 yomori_status.frameAccess 判断是否需要 Bearer。AI 看图请使用 yomori_screenshot 的 xywh。",
-            """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000}},"required":["action"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"diagnostics":{"type":"boolean","description":"仅控制帧 acquire；需先协商 frame_diagnostics"},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_connect", "连接或断开远程通道",
             "发起或断开指定通道的远程桌面会话，连接后自动等待会话代理就绪。",
@@ -69,7 +69,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             readOnly: false, destructive: true, idempotent: false),
         Tool("yomori_window_input", "在绑定窗口中按下和松开键鼠",
             "capabilities 查询当前连接。acquire 取得 5 秒租约，renew 续约；move 后复核新帧，click 在原位按住并松开，不移动、不重试。保留独立按放；close 释放租约，stop 定向清理。",
-            """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1},"session_generation":{"type":"string","minLength":1},"action":{"type":"string","enum":["capabilities","click","acquire","renew","close","key_down","key_up","mouse_down","mouse_up","move","wheel","stop"]},"hold_ms":{"type":"integer","minimum":1,"maximum":1000,"default":60},"window_binding":{"type":"string"},"frame_seq":{"type":"integer","minimum":1},"lease_id":{"type":"string"},"key":{"type":"string","maxLength":64},"scancode":{"type":"integer","minimum":1,"maximum":255},"extended":{"type":"boolean"},"button":{"type":"string","enum":["left","right","middle"]},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"delta":{"type":"integer","minimum":-24,"maximum":24}},"required":["channel_id","session_generation","action"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1},"session_generation":{"type":"string","minLength":1},"action":{"type":"string","enum":["capabilities","click","acquire","renew","close","key_down","key_up","mouse_down","mouse_up","move","wheel","stop"]},"diagnostics":{"type":"boolean","description":"仅 move/click；需先协商 input_diagnostics"},"hold_ms":{"type":"integer","minimum":1,"maximum":1000,"default":60},"window_binding":{"type":"string"},"frame_seq":{"type":"integer","minimum":1},"lease_id":{"type":"string"},"key":{"type":"string","maxLength":64},"scancode":{"type":"integer","minimum":1,"maximum":255},"extended":{"type":"boolean"},"button":{"type":"string","enum":["left","right","middle"]},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"delta":{"type":"integer","minimum":-24,"maximum":24}},"required":["channel_id","session_generation","action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_scripts", "查询脚本目录、入口和进度",
             "catalog 查项目，installed 查已识别入口和脚本任务，inspect 需 operationId。不会下载或运行。",
@@ -623,8 +623,10 @@ public sealed partial class YomoriMcpServer : IDisposable
             return Err("未知窗口输入动作");
         if (names.Contains("hold_ms") && (action != "click" || args.HoldMs is null or < 1 or > 1000))
             return Err("hold_ms 仅用于点击，范围为 1–1000 毫秒");
+        if (names.Contains("diagnostics") && (action is not ("move" or "click") || args.Diagnostics == null))
+            return Err("diagnostics 仅用于移动或点击，必须为布尔值");
         if (action == "capabilities" && names.Length != 3 || action == "click" &&
-            names.Any(n => n is not ("action" or "channel_id" or "session_generation" or "lease_id" or "window_binding" or "frame_seq" or "x" or "y" or "button" or "hold_ms")))
+            names.Any(n => n is not ("action" or "channel_id" or "session_generation" or "lease_id" or "window_binding" or "frame_seq" or "x" or "y" or "button" or "hold_ms" or "diagnostics")))
             return Err("窗口输入动作包含无关字段");
         if (action is not ("capabilities" or "acquire" or "stop") && string.IsNullOrWhiteSpace(args.LeaseId))
             return Err("此动作需要有效 lease_id");
@@ -647,6 +649,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             Op = action == "stop" ? "window_input_stop" : "window_input",
             HoldMs = action == "click" ? args.HoldMs ?? 60 : 0,
+            Diagnostics = args.Diagnostics == true,
             WindowInput = action == "stop" ? null : new WindowInputFrame
             { Action = action, Binding = args.WindowBinding, FrameSeq = args.FrameSeq, LeaseId = args.LeaseId },
             X = args.X ?? 0, Y = args.Y ?? 0, Delta = args.Delta ?? 0, Button = args.Button ?? "",
@@ -666,6 +669,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             var v2 = reply.Data == "window_input_v2";
             return Ok(new { channelId = channel.Id, sessionGeneration = generation, action, window_input_version = v2 ? 2 : 1,
                 atomic_click = v2, pointer_feedback = v2, input_frame_sync = v2, max_hold_ms = v2 ? 1000 : 0,
+                input_diagnostics = reply.Extensions.InputDiagnostics, move_frame_sync = reply.Extensions.MoveSync,
+                frame_diagnostics = reply.Extensions.FrameDiagnostics,
                 input_frame_paths = v2 ? new[] { "yomori_frames:control", "yomori_window_screenshot:gpu_control" } : Array.Empty<string>() });
         }
         if (action is "click" or "move" && AgentSessionServer.InputDetails(reply.Data) is { } details)
@@ -674,8 +679,27 @@ public sealed partial class YomoriMcpServer : IDisposable
                 ["action"] = action, ["leaseId"] = args.LeaseId };
             foreach (var pair in details)
                 if (pair.Key is "requested_position" or "actual_position" or "position_verified" or "release_position" or
+                    "moved_at_us" or "moved_at_100ns" or "move_sync_available" or
                     "input_sequence" or "pressed_at_us" or "released_at_us" or "released_at_100ns" or "hold_us" or "clock" or "interrupted")
                     result[pair.Key] = pair.Value;
+            if (call.Diagnostics && details.TryGetValue("diagnostics", out var trace) && trace.ValueKind == JsonValueKind.Object)
+            {
+                var safe = new Dictionary<string, JsonElement>();
+                foreach (var field in trace.EnumerateObject())
+                {
+                    var kind = field.Value.ValueKind;
+                    var valid = field.Name switch
+                    {
+                        "capture_before" or "capture_after" => kind == JsonValueKind.String && field.Value.GetString() is "target" or "other" or "none_on_thread",
+                        "sample_before_100ns" or "sample_after_100ns" or "queue_us" or "dispatch_us" or "pointer_drift_px" => kind == JsonValueKind.Number,
+                        "position_verified_before" or "position_verified_after" or "foreground_verified_before" or "foreground_verified_after" or
+                        "window_geometry_changed" or "down_dispatched" or "up_dispatched" or "move_dispatched" or "interrupted" => kind is JsonValueKind.True or JsonValueKind.False,
+                        _ => (bool?)null,
+                    };
+                    if (valid == true || valid.HasValue && kind == JsonValueKind.Null) safe[field.Name] = field.Value;
+                }
+                result["diagnostics"] = safe;
+            }
             if (reply.Ok) return Ok(result);
             result["delivery"] = reply.DeliveryUncertain ? "uncertain" : "rejected";
             result["cleanupConfirmed"] = reply.CleanupConfirmed;
@@ -693,6 +717,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         [JsonPropertyName("channel_id")] public string? ChannelId { get; init; }
         [JsonPropertyName("session_generation")] public string? Generation { get; init; }
+        [JsonPropertyName("diagnostics")] public bool? Diagnostics { get; init; }
         [JsonPropertyName("hold_ms")] public int? HoldMs { get; init; }
         [JsonPropertyName("action")] public string? Action { get; init; }
         [JsonPropertyName("window_binding")] public string? WindowBinding { get; init; }

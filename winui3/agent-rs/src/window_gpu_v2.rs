@@ -15,6 +15,7 @@ impl WindowFrames {
         epoch: u64,
         leased: bool,
         owns: bool,
+        timing: Option<&mut wgc_capture::export::CaptureTimes>,
         current: impl FnOnce(i64) -> bool,
     ) -> Result<Frame, String> {
         let _dpi = PhysicalPixels::enter()?;
@@ -99,7 +100,7 @@ impl WindowFrames {
                 g.source = Some(WindowSource::new(g.target.window.hwnd, w, h, luid, report)?)
             }
             let source = g.source.as_mut().ok_or("WINDOW_SOURCE_CHANGED")?;
-            let stamp = source.next(after, crop, &c.text, !png, None, || {
+            let stamp = source.next(after, crop, &c.text, !png, timing, || {
                 g.target.verify_mode(g.observe)
             });
             if stamp.is_err() {

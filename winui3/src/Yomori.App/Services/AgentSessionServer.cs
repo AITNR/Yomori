@@ -652,6 +652,15 @@ public sealed partial class AgentSessionServer : IDisposable
     internal int? CurrentWindowsSession(string? generation) =>
         _session is { IsFresh: true, WindowsSession: > 0 } current && current.Generation == generation ? current.WindowsSession : null;
 
+    internal bool HasFrameDiagnostics(string generation) => _session is { IsFresh: true } session &&
+        session.Generation == generation && session.Extensions?.FrameDiagnostics == true;
+
+    internal bool HasInputFence(string generation, int epoch, long sequence) =>
+        _session is { IsFresh: true } session && session.Generation == generation &&
+        Volatile.Read(ref session.WindowInputStopEpoch) == epoch &&
+        (session.LastMove is { } move && move.Sequence == sequence && move.Epoch == epoch ||
+         session.LastRelease is { } release && release.Sequence == sequence && release.Epoch == epoch);
+
     internal bool IsCurrentGeneration(string? generation) =>
         generation is not null && _session is { IsFresh: true } session && session.Generation == generation;
 
@@ -701,21 +710,42 @@ public sealed partial class AgentSessionServer : IDisposable
         }
         try
         {
-            call.FrameTiming = timings != null;
+            if (call.Diagnostics && (session.Extensions?.FrameDiagnostics != true || call.Op is not ("gpu_control" or "gpu_v2_read")))
+                throw Reject("agent-server.frame-diagnostics-unavailable", "WINDOW_DIAGNOSTICS_UNAVAILABLE");
+            call.FrameTiming = timings != null || call.Diagnostics;
             var confirm = call.Op is "gpu_confirm" or "gpu_v2_confirm";
-            var fence = call.AfterInputSequence.HasValue ? session.LastRelease : null;
+            var move = session.LastMove;
+            var fence = call.AfterInputSequence is long n ? (move?.Sequence == n ? move : session.LastRelease) : null;
             if (call.AfterInputSequence is long seq && (fence == null || fence.Sequence != seq || fence.Epoch != epoch ||
                 (call.Op is "gpu_png" or "gpu_v2_png" && call.Button != fence.Lease)))
                 throw Reject("agent-server.input-fence-invalid", "WINDOW_INPUT_FENCE_INVALID");
             bool Valid() => epoch == Volatile.Read(ref session.WindowInputStopEpoch) && IsCurrent(session)
-                && (fence == null || ReferenceEquals(fence, session.LastRelease));
+                && (fence == null || ReferenceEquals(fence, session.LastRelease) || ReferenceEquals(fence, session.LastMove));
             McpReplyFrame reply;
+            var rpcStart = call.Diagnostics ? Stopwatch.GetTimestamp() : 0;
             using (new FrameTimings.Span(timings, confirm ? FrameTimings.Stage.ConfirmRpc : FrameTimings.Stage.CaptureRpc))
                 reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(4), cancellation, Valid).ConfigureAwait(false);
+            var rpcUs = call.Diagnostics ? Stopwatch.GetElapsedTime(rpcStart).Ticks / 10 : 0;
             timings?.Agent(reply.FrameTimingUs, confirm);
             if (!Valid()) throw Reject(IsCurrent(session) ? "agent-server.gpu-reply-revoked" : "agent-server.gpu-reply-replaced",
                 "取帧已取消或代理已换代");
             if (!reply.Ok) throw new InvalidOperationException($"显存取帧失败，请核对代理版本和窗口：{reply.Error}");
+            if (call.Diagnostics)
+            {
+                var fields = InputDetails(reply.Data);
+                if (fields == null || !fields.TryGetValue("source", out var source) || source.ValueKind != JsonValueKind.String ||
+                    source.GetString() != reply.FrameSeq.ToString(System.Globalization.CultureInfo.InvariantCulture) || reply.WindowBinding != null)
+                    throw Reject("agent-server.frame-diagnostics-invalid", "WINDOW_DIAGNOSTICS_INVALID");
+                reply.Data = source.GetString()!;
+                long? Stage(int i) => reply.FrameTimingUs is { Length: 5 } t && t[i] is >= 0 ? t[i] : null;
+                reply.FrameDiagnostics = new()
+                {
+                    ["capture_rpc_us"] = rpcUs, ["queue_us"] = Stage(0), ["agent_work_us"] = Stage(1),
+                    ["capture_wait_us"] = Stage(2), ["clock_us"] = Stage(3), ["copy_submit_us"] = Stage(4),
+                    ["source_to_dequeue_us"] = fields.TryGetValue("source_to_dequeue_us", out var age) && age.ValueKind == JsonValueKind.Number && age.TryGetInt64(out var us) && us >= 0 ? us : null,
+                    ["input_to_source_us"] = fence == null || reply.FrameSeq <= fence.Ticks ? null : (reply.FrameSeq - fence.Ticks) / 10,
+                };
+            }
             if (fence != null && (!long.TryParse(reply.Data, out var ticks) || ticks <= fence.Ticks ||
                 (confirm ? reply.Data != call.Key || reply.WindowBinding != fence.Binding : reply.WindowBinding != null)))
                 throw Reject("agent-server.input-frame-mismatch", "WINDOW_INPUT_FRAME_MISMATCH");
@@ -779,6 +809,7 @@ public sealed partial class AgentSessionServer : IDisposable
         {
             Interlocked.Increment(ref session.WindowInputStopEpoch);
             session.LastRelease = null;
+            session.LastMove = null;
             if (!session.WindowInputNegotiated && !session.ActivationInFlight && !session.V2Available)
                 return Reject("agent-server.window-stop-unnegotiated", "此连接尚未协商窗口输入能力；尚未派发的窗口输入已取消");
             var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation, () => true).ConfigureAwait(false);
@@ -809,12 +840,46 @@ public sealed partial class AgentSessionServer : IDisposable
             }
             var action = call.WindowInput?.Action;
             if (action == "capabilities")
-                return new McpReplyFrame { Id = call.Id, Ok = true, Data = session.InputV2 ? "window_input_v2" : "window_input_v1" };
+            {
+                if (session.InputV2 && session.Extensions == null)
+                {
+                    var ext = await CallMcpAsync(session, new McpCallFrame { Op = "window_input_capabilities", Text = InputExtensions.Probe },
+                        TimeSpan.FromSeconds(3), cancellation, StillCurrent).ConfigureAwait(false);
+                    if (!IsCurrent(session) || !StillCurrent() || ext.DeliveryUncertain)
+                        return Reject("agent-server.window-extensions-retired", "扩展能力探测未完成，未派发动作");
+                    session.Extensions = ext.Ok && ext.Data.StartsWith('{') ? InputExtensions.Parse(InputDetails(ext.Data)) : InputExtensions.None;
+                }
+                return new McpReplyFrame { Id = call.Id, Ok = true, Data = session.InputV2 ? "window_input_v2" : "window_input_v1",
+                    Extensions = session.Extensions ?? InputExtensions.None };
+            }
+            if (call.Diagnostics && (session.Extensions?.InputDiagnostics != true || action is not ("move" or "click")))
+                return Reject("agent-server.input-diagnostics-unavailable", "WINDOW_DIAGNOSTICS_UNAVAILABLE");
             if (action == "click" && !session.InputV2)
                 return Reject("agent-server.click-unsupported", "当前代理不支持租约内点击，请更新代理并重新连接");
             if (session.InputV2 && action is "move" or "click") call.Text = "window_input_v2";
+            if (action == "move" && session.Extensions?.MoveSync == true) call.Text = InputExtensions.Probe;
             var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation, StillCurrent).ConfigureAwait(false);
             if (!IsCurrent(session)) return Replaced();
+            if (action == "move" && reply.Ok && StillCurrent())
+            {
+                session.LastMove = null;
+                if (call.Text == InputExtensions.Probe)
+                {
+                    var fields = InputDetails(reply.Data);
+                    JsonElement Get(string key) => fields != null && fields.TryGetValue(key, out var value) ? value : default;
+                    long Read(string key) => Get(key) is { ValueKind: JsonValueKind.Number } number && number.TryGetInt64(out var v) ? v : -1;
+                    var sequence = Read("input_sequence");
+                    var moved = Read("moved_at_100ns");
+                    if (Get("move_sync_available").ValueKind == JsonValueKind.True && sequence > session.LastInputSequence &&
+                        moved > 0 && moved / 10 == Read("moved_at_us") && Get("clock").ValueKind == JsonValueKind.String && Get("clock").GetString() == "qpc_100ns")
+                    {
+                        session.LastInputSequence = sequence;
+                        session.LastMove = new(sequence, moved, call.WindowInput?.LeaseId, call.WindowInput?.Binding, epoch);
+                    }
+                    else if (Get("move_sync_available").ValueKind != JsonValueKind.False)
+                        return Reject("agent-server.move-receipt-invalid", "移动回执不完整，不能关联后续帧；不要重放", uncertain: true);
+                }
+            }
             var missingLease = call.WindowInput?.Action == "acquire" && reply.Ok && string.IsNullOrWhiteSpace(reply.Data);
             var release = action == "click" && reply.Ok ? ValidateClick(call, reply.Data, epoch) : null;
             var missingClick = action == "click" && reply.Ok && (release == null || release.Sequence <= session.LastInputSequence);
@@ -822,11 +887,13 @@ public sealed partial class AgentSessionServer : IDisposable
             {
                 session.LastInputSequence = release.Sequence;
                 session.LastRelease = release;
+                session.LastMove = null;
             }
-            if (reply.Ok && action is "close" or "acquire") session.LastRelease = null;
+            if (reply.Ok && action is "close" or "acquire") session.LastMove = session.LastRelease = null;
             if (action == "click" && reply.Error is "WINDOW_RELEASE_UNCERTAIN" or "WINDOW_CLICK_UNCERTAIN" or "WINDOW_CLICK_INTERRUPTED")
             {
                 session.LastRelease = null;
+                session.LastMove = null;
                 return new McpReplyFrame { Id = call.Id, Error = reply.Error, Data = reply.Data, DeliveryUncertain = true,
                     CleanupConfirmed = reply.Error == "WINDOW_CLICK_INTERRUPTED" };
             }
@@ -835,6 +902,7 @@ public sealed partial class AgentSessionServer : IDisposable
                     "动作与停止并发；请确认停止回执并重新观察", uncertain: true);
 
             session.LastRelease = null;
+            session.LastMove = null;
             if (missingLease) FailureLog.Write("agent-server.window-input-missing-lease", correlation: call.Id, level: FailureLog.Level.Warning);
 
             // Never replay a down whose reply may have been lost. Cleanup uses only this connection.
@@ -1024,6 +1092,8 @@ public sealed partial class AgentSessionServer : IDisposable
         public bool InputV2;
         public long LastInputSequence;
         public volatile InputRelease? LastRelease;
+        public volatile InputRelease? LastMove;
+        public volatile InputExtensions? Extensions;
         public volatile bool V2Available;
         public volatile string? V2Binding;
         public volatile bool ActivationInFlight;
