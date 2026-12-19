@@ -75,7 +75,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: 测试分帧与非法输入
-        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::'
       - name: Worker 协议与组件路径校验
         run: python winui3/mas-host/tests/worker_protocol_check.py
       - name: 准备固定版本依赖

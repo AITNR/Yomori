@@ -411,7 +411,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 协议回归失败' }
 
       - name: 验证 MAS 代理启动参数和组件清单
-        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::'
 
       - name: 验证 MAS 超时回收策略
         run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib runner::tests::mas_timeout_never_leaves_worker_running -- --exact
