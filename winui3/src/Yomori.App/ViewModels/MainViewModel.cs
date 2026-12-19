@@ -186,6 +186,16 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.LoadForStartup(initializationCompleted);
+        try
+        {
+            if (!ScriptTaskIdentity.Migrate(Config.Tasks, Config.ManagedScriptProfiles?.Select(p => p?.TaskId) ?? [], null,
+                () => { _configManager.Save(Config, Guid.NewGuid().ToString("N")); return true; }))
+                FailureLog.Write("mcp.task-identity-conflict", level: FailureLog.Level.Warning);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("mcp.task-identity-migration", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
         TaskLogModel.SetEnabled(Config.UseTaskLogModel, Config.UseTaskLogModelForErrors);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
@@ -1099,6 +1109,7 @@ public sealed partial class MainViewModel : ObservableObject
             ChannelId = scope.Id,
         };
 
+        task.McpTaskId = Guid.NewGuid().ToString("N");
         Tasks.Add(task);
 
         // 这条通道第一次有任务 → 同时补上那条固定的收尾任务（每通道恰好一条，见 §3 D4）
@@ -1152,6 +1163,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
+        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
         Tasks.Insert(insertAt, task);
 
         var created = TaskScopePlanner.EnsureFinishTask(Tasks, scope.Id, Config.Rdp.Channels);
@@ -2358,6 +2370,8 @@ public sealed partial class MainViewModel : ObservableObject
                     Tasks.Clear();
                     foreach (var task in imported.Tasks)
                     {
+                        // Imported copies must not inherit an existing local settings grant.
+                        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
                         Tasks.Add(task);
                     }
                 }
@@ -9275,6 +9289,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void ApplyChannelTick(RdpChannelSession session, RdpChannelTick tick)
     {
+        ObserveQueueProgress(session, tick);
         var tag = session.DisplayName;
 
         // ① 归属不匹配：桥里还是上一轮指令的状态（或本指令尚未落地）→

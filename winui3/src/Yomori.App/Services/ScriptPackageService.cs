@@ -14,7 +14,7 @@ namespace Yomori.Services;
 
 internal static class ScriptPackageService
 {
-    internal sealed record Release(string Version, Package? Package);
+    internal sealed record Release(string Version, Package? Package, string? Failure = null);
 
     internal sealed record Package(string Version, string Name, string Url, string? Sha256 = null)
     {
@@ -91,10 +91,14 @@ internal static class ScriptPackageService
 
         foreach (var pattern in source.AssetPatterns)
         {
+            Package? matched = null;
             foreach (var asset in release.GetProperty("assets").EnumerateArray())
             {
-                var name = asset.GetProperty("name").GetString();
-                var url = asset.GetProperty("browser_download_url").GetString();
+                if (asset.ValueKind != JsonValueKind.Object || !asset.TryGetProperty("name", out var fileNameField)
+                    || fileNameField.ValueKind != JsonValueKind.String || !asset.TryGetProperty("browser_download_url", out var urlField)
+                    || urlField.ValueKind != JsonValueKind.String) continue;
+                var name = fileNameField.GetString();
+                var url = urlField.GetString();
                 // v*-Full.zip 也能匹配 -WithRuntime-Full.zip，必须检查资产名本身。
                 if (!string.IsNullOrEmpty(name) && Path.GetFileName(name) == name
                     && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
@@ -107,9 +111,11 @@ internal static class ScriptPackageService
                     var digest = asset.TryGetProperty("digest", out var value) && value.ValueKind == JsonValueKind.String
                         && value.GetString() is { } declared && declared.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
                         ? NormalizeSha256(declared[7..]) : null;
-                    return new Release(version, new Package(version, name, url!, digest));
+                    if (matched is not null) return new Release(version, null, "ambiguous_asset");
+                    matched = new Package(version, name, url!, digest);
                 }
             }
+            if (matched is not null) return new Release(version, matched);
         }
 
         return new Release(version, null);

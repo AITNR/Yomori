@@ -12,6 +12,8 @@ public sealed partial class YomoriMcpServer
     private string McpMaterialRoot => Path.Combine(PackageRoot, "gui_profiles");
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _listenerCts = new();
+    private string? _selectedLocalScript;
+    private Task<string?> PickLocalScriptAsync(string project) => Task.FromResult(_selectedLocalScript);
     private readonly TestVm _vm = new();
     private static void _log(string text) => Console.WriteLine(text);
     private static object Ok(object data) => new { structuredContent = data };
@@ -23,6 +25,7 @@ public sealed partial class YomoriMcpServer
         internal RdpConfig RdpSettings => Config.Rdp;
         internal List<TaskConfig> Tasks => Config.Tasks;
         internal bool CanEditScripts = true;
+        internal string? ScriptEditBlocker => CanEditScripts ? null : "editor_dirty";
         internal bool SaveOk = true;
         internal bool CanEditMcpConfiguration => CanEditScripts && !ScriptTransferGate.BlocksStart;
         internal ConfigManager? ConfigStore;
@@ -264,6 +267,59 @@ public sealed partial class YomoriMcpServer
         Check(!pins.Consume(id, "b") && !pins.Consume(id, "a"), "stale confirmation reused");
         id = pins.Issue("a");
         Check(pins.Consume(id, "a") && !pins.Consume(id, "a"), "confirmation replay");
+
+        var original = new TaskConfig { ChannelId = "a", McpTaskId = "existing" };
+        var duplicate = new TaskConfig { ChannelId = "b", McpTaskId = "EXISTING" };
+        var blank = new TaskConfig { ChannelId = "b", Enabled = false };
+        TaskConfig[] legacyRows = [duplicate, original, blank];
+        Check(!ScriptTaskIdentity.Migrate(legacyRows, ["existing"], "b", () => true), "ambiguous grant");
+        Check(!ScriptTaskIdentity.Migrate(legacyRows, [], "b", () => false) && blank.McpTaskId is null && duplicate.McpTaskId == "EXISTING", "migration rollback");
+        Check(ScriptTaskIdentity.Migrate(legacyRows, [], "b", () => true) && original.McpTaskId == "existing" &&
+            legacyRows.All(t => ConditionalQueueJournal.Token(t.McpTaskId)) && legacyRows.Select(t => t.McpTaskId).Distinct().Count() == 3, "scoped migration");
+        Check(ScriptTaskIdentity.Migrate(legacyRows, [], null, () => throw new Exception("unnecessary save")), "migration replay");
+        Check(ConditionalQueueScope.ValidSelection(["a", "b"]) && !ConditionalQueueScope.ValidSelection(["a", "A"])
+            && !ConditionalQueueScope.ValidSelection([]) && !ConditionalQueueScope.ValidSelection(["bad id"]), "selection validation");
+        var ww = model.Projects.Single(p => p.Id == "okww");
+        const string tag = "v3.8.35";
+        object Asset(string name) => new { name, browser_download_url = $"https://github.com/ok-oldking/ok-wuthering-waves/releases/download/{tag}/{name}", digest = "sha256:" + new string('a', 64) };
+        var full = Asset($"ok-ww-win32-China-full-{tag}.zip");
+        var release = ScriptPackageService.ReadRelease(ww, JsonSerializer.SerializeToElement(new { tag_name = tag,
+            assets = new[] { Asset($"ok-ww-win32-China-update-{tag}.zip"), Asset($"ok-ww-win32-Global-full-{tag}.zip"), full } }), null);
+        Check(release?.Package?.Name == $"ok-ww-win32-China-full-{tag}.zip", "regional full build");
+        Check(ScriptPackageService.ReadRelease(ww, JsonSerializer.SerializeToElement(new { tag_name = tag, assets = new[] { full, full } }), null)?.Failure == "ambiguous_asset", "duplicate assets");
+        _vm.CanEditScripts = false;
+        Check(Prop(await Call(package, new { action = "download", projectId }), "reason") == "editor_dirty", "edit protection");
+        _vm.CanEditScripts = true;
+        Status(await Call(package, new { action = "import_preview", projectId, path = "not-allowed" }), "invalid_arguments");
+        _selectedLocalScript = Path.Combine(PackageRoot, "unsafe.zip");
+        using (var bad = ZipFile.Open(_selectedLocalScript, ZipArchiveMode.Create)) bad.CreateEntry("../escaped");
+        Status(await Call(package, new { action = "import_preview", projectId = "okww" }), "unavailable");
+        Check(!File.Exists(Path.Combine(PackageRoot, "escaped")) && !ScriptTransferGate.Busy, "zip escape or gate leak");
+        foreach (var key in new[] { "okww", "okef", "sra", "zzz" })
+        {
+            if (key != "zzz")
+            {
+                var exe = model.Projects.Single(p => p.Id == key).Entries.First();
+                _selectedLocalScript = Path.Combine(PackageRoot, key + ".zip");
+                using (var local = ZipFile.Open(_selectedLocalScript, ZipArchiveMode.Create)) local.CreateEntryFromFile(Environment.ProcessPath!, exe);
+                var preview = await Call(package, new { action = "import_preview", projectId = key });
+                Status(preview, "confirmation_required");
+                var import = new { action = "import", projectId = key, confirmation = Prop(preview, "confirmation") };
+                Status(await Call(package, import), "registered");
+                Status(await Call(package, import), "stale");
+            }
+            var info = (await Call(query, new { action = "installed", projectId = key })).GetProperty("entries")[0];
+            Check(Prop(info.GetProperty("readiness"), "runnable") == "unknown", "inferred readiness");
+            var activeEntry = info.GetProperty("entry");
+            var fields = new Dictionary<string, string> { ["action"] = "create", ["projectId"] = key, ["channelId"] = channelId,
+                ["entryId"] = Prop(activeEntry, "entryId") };
+            if (activeEntry.GetProperty("presets").GetArrayLength() > 0) fields["presetId"] = Prop(activeEntry.GetProperty("presets")[0], "presetId");
+            var edit = await Call(task, fields);
+            Status(edit, "confirmation_required");
+            fields["confirmation"] = Prop(edit, "confirmation");
+            Status(await Call(task, fields), "saved");
+            Check(!ScriptTransferGate.Busy, "edit left transfer busy");
+        }
     }
 }
 

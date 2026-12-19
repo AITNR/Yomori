@@ -1421,7 +1421,8 @@
       "download": {
         "repository": "ok-oldking/ok-wuthering-waves",
         "assetPatterns": [
-          "ok-ww-win32-China-*.7z"
+          "ok-ww-win32-China-full-{tag}.zip",
+          "ok-ww-win32-China-full-{tag}.7z"
         ]
       }
     },

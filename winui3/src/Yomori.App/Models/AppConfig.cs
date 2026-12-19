@@ -345,6 +345,11 @@ public sealed class AppConfig : ObservableObject
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<ManagedScriptProfile>? ManagedScriptProfiles { get; set; }
 
+    // Local picker registrations only. Never copied from configuration imports.
+    [JsonPropertyName("local_script_entries")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, List<string>>? LocalScriptEntries { get; set; }
+
     /// <summary>RDP 跨用户会话相关设置。密码不落盘，只存账户名与"是否已保存凭据"。</summary>
     [JsonPropertyName("rdp")]
     public RdpConfig Rdp { get; set; } = new();

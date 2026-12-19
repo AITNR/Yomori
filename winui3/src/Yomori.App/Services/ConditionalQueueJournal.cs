@@ -4,8 +4,11 @@ using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
 
+internal sealed record QueueTaskReceipt(string task_id, string? project_id, string stage = "unknown", int? elapsed_seconds = null);
+
 internal sealed record QueueOperation(string Controller, string OperationId, string? RequestDigest, string? RunId,
-    string Status, string Owner, string? CommandId = null, bool Running = false, bool NeverDispatched = false, bool Sent = false)
+    string Status, string Owner, string? CommandId = null, bool Running = false, bool NeverDispatched = false, bool Sent = false,
+    QueueTaskReceipt[]? TaskReceipts = null)
 {
     internal bool MatchesRun(string? expectedRun) => expectedRun is null || RunId == expectedRun;
     public bool Terminal => Status is "completed" or "failed" or "cancelled" or "conflict" or "rejected";
@@ -13,6 +16,8 @@ internal sealed record QueueOperation(string Controller, string OperationId, str
     {
         controller_id = Controller, operation_id = OperationId, run_id = RunId,
         status = !Terminal && Owner != owner ? "unknown" : Status,
+        tasks = TaskReceipts ?? [], process_running = "unknown", business_result = "unknown",
+        safe_to_continue = NeverDispatched ? "yes" : "unknown", user_action_required = !Terminal && Owner != owner,
         terminal = Terminal, is_running = !Terminal && Owner == owner && Running, never_dispatched = NeverDispatched,
         dispatch_stage = NeverDispatched ? "not_dispatched" : Terminal ? "agent_terminal"
             : Owner != owner ? "send_unconfirmed" : Running ? "agent_accepted"
@@ -69,6 +74,9 @@ internal sealed class ConditionalQueueJournal(string path)
 
     private void Save(Store state)
     {
+        // Keep every operation key and terminal result; detailed telemetry is bounded independently.
+        foreach (var old in state.Operations.Values.Where(x => x.Terminal && x.TaskReceipts is not null).Reverse().Skip(32).ToArray())
+            state.Operations[old.OperationId] = old with { TaskReceipts = null };
         var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {

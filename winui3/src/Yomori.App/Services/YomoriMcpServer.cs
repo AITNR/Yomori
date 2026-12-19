@@ -71,13 +71,17 @@ public sealed partial class YomoriMcpServer : IDisposable
             "capabilities 查询当前连接。acquire 取得 5 秒租约，renew 续约；move 后复核新帧，click 在原位按住并松开，不移动、不重试。保留独立按放；close 释放租约，stop 定向清理。",
             """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1},"session_generation":{"type":"string","minLength":1},"action":{"type":"string","enum":["capabilities","click","acquire","renew","close","key_down","key_up","mouse_down","mouse_up","move","wheel","stop"]},"diagnostics":{"type":"boolean","description":"仅 move/click；需先协商 input_diagnostics"},"hold_ms":{"type":"integer","minimum":1,"maximum":1000,"default":60},"window_binding":{"type":"string"},"frame_seq":{"type":"integer","minimum":1},"lease_id":{"type":"string"},"key":{"type":"string","maxLength":64},"scancode":{"type":"integer","minimum":1,"maximum":255},"extended":{"type":"boolean"},"button":{"type":"string","enum":["left","right","middle"]},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"delta":{"type":"integer","minimum":-24,"maximum":24}},"required":["channel_id","session_generation","action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
+        Tool("yomori_diagnostics", "查询运行能力与脚本诊断",
+            "只读。可用 diagnosticId 查询本次启动期间的脱敏失败详情。",
+            """{"type":"object","properties":{"diagnosticId":{"type":"string","maxLength":64}},"additionalProperties":false}""",
+            readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_scripts", "查询脚本目录、入口和进度",
             "catalog 查项目，installed 查已识别入口和脚本任务，inspect 需 operationId。不会下载或运行。",
             """{"type":"object","properties":{"action":{"type":"string","enum":["catalog","installed","inspect"]},"projectId":{"type":"string","minLength":1,"maxLength":256},"channelId":{"type":"string","minLength":1,"maxLength":256},"operationId":{"type":"string","minLength":1,"maxLength":256}},"required":["action"],"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_script_package", "下载或更新目录脚本",
             "download 需 projectId，update 另需受管 entryId。先预览，用户确认后原样重发并附 confirmation；cancel 仅传 operationId。安装器不自动执行。",
-            """{"type":"object","properties":{"action":{"type":"string","enum":["download","update","cancel"]},"projectId":{"type":"string","minLength":1,"maxLength":256},"entryId":{"type":"string","minLength":1,"maxLength":256},"confirmation":{"type":"string","minLength":1,"maxLength":256},"operationId":{"type":"string","minLength":1,"maxLength":256}},"required":["action"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"action":{"type":"string","enum":["download","update","cancel","import_preview","import"]},"projectId":{"type":"string","minLength":1,"maxLength":256},"entryId":{"type":"string","minLength":1,"maxLength":256},"confirmation":{"type":"string","minLength":1,"maxLength":256},"operationId":{"type":"string","minLength":1,"maxLength":256}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: true, idempotent: false, openWorld: true),
         Tool("yomori_script_task", "配置禁用的脚本任务",
             "create/update 需 projectId、channelId、entryId，有预设时需 presetId；update 另需 taskRef。预览后经用户确认再附 confirmation 重发。不启用、不启动。",
@@ -115,9 +119,9 @@ public sealed partial class YomoriMcpServer : IDisposable
     };
 
     private static readonly object ConditionalQueueTool = Tool("yomori_conditional_queue", "预览、按版本启动、查询与取消队列",
-            "需开启 MCP 控制，配置了令牌时需 Bearer。单通道 snapshot/start；两条已连接独立副会话 group_snapshot/group_start；receipt/cancel 按操作和运行查停。prepare 经授权保存任务 ID。",
+            "单通道 snapshot/start；snapshot_selected 需 scope_channel 和 task_ids，start_selected 按快照有序 tasks 提交。group_snapshot/group_start 双通道；receipt/cancel 查停。prepare 可按通道保存任务 ID。",
             """
-            {"type":"object","properties":{"action":{"enum":["snapshot","prepare","identity","start","receipt","cancel","group_snapshot","group_start"]},"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"scope_channels":{"type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":{"$ref":"#/$defs/channel"}},"operations":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/member"}},"run_id":{"type":["string","null"]},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["action"],"additionalProperties":false,
+            {"type":"object","properties":{"action":{"enum":["snapshot","snapshot_selected","prepare","identity","start","start_selected","receipt","cancel","group_snapshot","group_start"]},"task_ids":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"scope_channels":{"type":"array","minItems":2,"maxItems":2,"uniqueItems":true,"items":{"$ref":"#/$defs/channel"}},"operations":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/member"}},"run_id":{"type":["string","null"]},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["action"],"additionalProperties":false,
              "$defs":{"channel":{"type":"string","minLength":1,"maxLength":128},
                        "tasks":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","properties":{"task_id":{"type":"string"},"channel_id":{"type":"string"},"binding_digest":{"type":"string"}},"required":["task_id","channel_id","binding_digest"],"additionalProperties":false}},
                        "member":{"type":"object","properties":{"contract":{"type":"string"},"controller_id":{"type":"string"},"operation_id":{"type":"string"},"scope_channel":{"$ref":"#/$defs/channel"},"revision":{"type":"string"},"finish_digest":{"type":"string"},"tasks":{"$ref":"#/$defs/tasks"}},"required":["contract","controller_id","operation_id","scope_channel","revision","finish_digest","tasks"],"additionalProperties":false}}}
@@ -402,6 +406,11 @@ public sealed partial class YomoriMcpServer : IDisposable
                 return await StartFrameAsync(request.Channel, request.Exe, "window", request.Format, request.Access == "control", request.Luid, request).ConfigureAwait(false);
             }
             return await FramesAsync(a).ConfigureAwait(false);
+        }
+        if (tool == "yomori_diagnostics")
+        {
+            if (!_access.Authorized(http.Headers["Authorization"])) return Err("MCP_DIAGNOSTICS_BEARER_REQUIRED");
+            return await OnUiAsync(() => RuntimeDiagnostics(a)).ConfigureAwait(false);
         }
         if (tool is "yomori_conditional_queue" or "yomori_channel_agent" or "yomori_config_edit")
         {
@@ -822,10 +831,12 @@ public sealed partial class YomoriMcpServer : IDisposable
         string? scope = null;
         if (args.TryGetProperty("scope_channel", out var scopeField))
         {
-            if (action is not ("snapshot" or "start") || scopeField.ValueKind != JsonValueKind.String ||
+            if (action is not ("snapshot" or "start" or "prepare" or "snapshot_selected" or "start_selected") || scopeField.ValueKind != JsonValueKind.String ||
                 !ConditionalQueueJournal.Token(scopeField.GetString())) return Err("CONDITIONAL_QUEUE_INVALID_SCOPE");
             scope = scopeField.GetString();
         }
+        if (action is "snapshot_selected" or "start_selected" && scope is null) return Err("CONDITIONAL_QUEUE_INVALID_SCOPE");
+        if (action != "snapshot_selected" && args.TryGetProperty("task_ids", out _)) return Err("CONDITIONAL_QUEUE_INVALID_SELECTION");
         var controller = Text(args, "controller_id");
         var operation = Text(args, "operation_id");
         string? run = null;
@@ -834,7 +845,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             run = Text(args, "run_id");
             if (!ConditionalQueueJournal.Token(run)) return Err("CONDITIONAL_QUEUE_INVALID_IDENTITY");
         }
-        if (action is not ("snapshot" or "prepare" or "identity" or "group_snapshot" or "group_start")
+        if (action is not ("snapshot" or "snapshot_selected" or "prepare" or "identity" or "group_snapshot" or "group_start")
             && (!ConditionalQueueJournal.Token(controller) || !ConditionalQueueJournal.Token(operation)))
             return Err("CONDITIONAL_QUEUE_INVALID_IDENTITY");
         try
@@ -842,10 +853,14 @@ public sealed partial class YomoriMcpServer : IDisposable
             object? value = action switch
             {
                 "snapshot" => _vm.ConditionalSnapshot(scopeChannel: scope),
-                "prepare" => _vm.ConditionalSnapshot(prepare: true),
+                "snapshot_selected" => McpConfiguration.Fields(args, "action", "scope_channel", "task_ids")
+                    && args.TryGetProperty("task_ids", out var ids) && ids.ValueKind == JsonValueKind.Array
+                    && ids.GetArrayLength() is >= 1 and <= 128 && ids.EnumerateArray().All(i => i.ValueKind == JsonValueKind.String)
+                    ? _vm.ConditionalSnapshot(scopeChannel: scope, selected: ids.Deserialize<string[]>()) : null,
+                "prepare" => _vm.ConditionalSnapshot(prepare: true, scopeChannel: scope),
                 "identity" => _vm.ConditionalIdentity(),
-                "start" => args.Deserialize<MainViewModel.QueueRequest>(JsonRead) is { } request
-                    ? _vm.ConditionalStart(request) : null,
+                "start" or "start_selected" => args.Deserialize<MainViewModel.QueueRequest>(JsonRead) is { } request
+                    ? _vm.ConditionalStart(request, action == "start_selected") : null,
                 "group_snapshot" => McpConfiguration.Fields(args, "action", "scope_channels")
                     && args.TryGetProperty("scope_channels", out var channels) && channels.ValueKind == JsonValueKind.Array
                     && channels.GetArrayLength() == ConditionalQueueJournal.GroupChannels

@@ -14,6 +14,7 @@
     <Compile Include="../ConditionalQueueChecks/ConditionalQueueCases.cs" Link="ConditionalQueueCases.cs" />
     <Compile Include="../../src/Yomori.App/Services/ConditionalQueueJournal.cs" Link="ConditionalQueueJournal.cs" />
     <Compile Include="../../src/Yomori.App/Services/ConditionalQueueScope.cs" Link="ConditionalQueueScope.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ScriptTaskIdentity.cs" />
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
@@ -38,6 +39,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageInstall.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageTransfer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Scripts.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Import.cs" />
     <Compile Include="ScriptAdaptationChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />

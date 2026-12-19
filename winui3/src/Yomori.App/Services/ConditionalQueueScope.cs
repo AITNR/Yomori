@@ -12,6 +12,9 @@ internal static class ConditionalQueueScope
     internal static bool Includes(string? requested, string? channel)
         => requested is null || string.Equals(requested, channel, StringComparison.Ordinal);
 
+    internal static bool ValidSelection(string[] ids) => ids.Length is >= 1 and <= 128
+        && ids.All(ConditionalQueueJournal.Token) && ids.Distinct(StringComparer.OrdinalIgnoreCase).Count() == ids.Length;
+
     internal static bool ValidGroup(string?[] ids) => ids.Length == ConditionalQueueJournal.GroupChannels
         && ids.All(ConditionalQueueJournal.Token) && ids.Distinct(StringComparer.OrdinalIgnoreCase).Count() == ids.Length;
 
