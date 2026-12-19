@@ -78,6 +78,13 @@ public sealed class SubtaskConfig : ObservableObject
 /// </summary>
 public sealed class TaskConfig : ObservableObject, ICloneable
 {
+    [JsonPropertyName("mas_plugin")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MasPlugin { get; set; }
+
+    // Bound only by the WinUI controller. Test and legacy hosts fail closed.
+    internal static Func<TaskConfig, int, int, Func<bool>, System.Threading.CancellationToken, TaskConfig>? BindMas { get; set; }
+
     [JsonPropertyName("mcp_task_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? McpTaskId { get; set; }

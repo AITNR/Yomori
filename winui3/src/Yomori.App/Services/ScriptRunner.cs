@@ -1298,6 +1298,23 @@ public sealed class ScriptRunner
         }
 
         var name = task.DisplayName;
+        if (task.MasPlugin != null)
+        {
+            try
+            {
+                using var current = Process.GetCurrentProcess();
+                task = (TaskConfig.BindMas ?? throw new InvalidOperationException("MAS 宿主未初始化"))(
+                    task, current.Id, current.SessionId, () => true, _stopCancellation.Token);
+            }
+            catch (Exception error)
+            {
+                var failure = $"MAS 任务准备失败：{error.Message}";
+                Log(failure);
+                MarkTaskError(failure, name);
+                RaiseTaskCompleted(name, index, total, 0, failure, abnormal: true);
+                return RunOutcome.Continue;
+            }
+        }
         var scriptText = task.ScriptPath.Trim();
         var timeoutSeconds = task.TimeoutSeconds;
 
@@ -1474,7 +1491,7 @@ public sealed class ScriptRunner
         else
         {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
-            confirmed = monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker, windowDiagnostics);
+            confirmed = task.MasPlugin != null || monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker, windowDiagnostics);
         }
 
         if (!confirmed)
@@ -1674,6 +1691,12 @@ public sealed class ScriptRunner
             else if (exitCode is not null)
             {
                 scriptExited = true;
+                if (task.MasPlugin != null && exitCode != 0)
+                {
+                    var reason = $"MAS 插件执行失败，退出码：{exitCode}。请检查脚本目录、账号和权限。";
+                    MarkTaskError(reason, name);
+                    return FinishWithLog(reason, abnormal: true);
+                }
                 if (trackOkAp && exitCode != 0)
                 {
                     var message = $"ok-ap 工作进程异常退出，退出码：{exitCode}";

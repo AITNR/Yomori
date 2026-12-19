@@ -649,6 +649,10 @@ public sealed partial class AgentSessionServer : IDisposable
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
 
+    internal int CurrentMasAgent(string generation) =>
+        _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s && s.Generation == generation
+        && System.Version.TryParse(s.Version, out var version) && version >= new System.Version(3, 2, 15) ? s.Pid : 0;
+
     internal int? CurrentWindowsSession(string? generation) =>
         _session is { IsFresh: true, WindowsSession: > 0 } current && current.Generation == generation ? current.WindowsSession : null;
 

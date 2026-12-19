@@ -1549,7 +1549,7 @@ impl Runner {
                 self.mark_task_error(&message);
             }
             if found { LaunchConfirmation::Confirmed } else { LaunchConfirmation::Failed }
-        } else if monitor_ok_window {
+        } else if monitor_ok_window || task.mas_plugin.is_some() {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
             LaunchConfirmation::Confirmed
         } else {
@@ -1720,6 +1720,11 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
+                        if task.mas_plugin.is_some() && code != 0 {
+                            let message = format!("MAS 插件执行失败，退出码：{code}。请检查脚本目录、账号和权限。");
+                            self.mark_task_error(&message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                        }
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
                             self.mark_task_error(&message);

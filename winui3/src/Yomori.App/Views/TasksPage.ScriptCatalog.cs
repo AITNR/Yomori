@@ -300,8 +300,12 @@ public sealed partial class TasksPage
                 details.Text = $"Yomori 验证版 {component.Version} · {state} · AUTO-MAS 官方源码（AGPL-3.0）\n" + details.Text;
             }
             detailScroll.ChangeView(null, 0, null, true);
-            dialog.PrimaryButtonText = component == null ? "暂不兼容" : component.Ready ? "已安装" : "安装验证版";
-            dialog.IsPrimaryButtonEnabled = !installingMas && component is { Ready: false };
+            var executable = listing?.Package == "auto-mas-bettergi-adapter" && !remote;
+            if (component != null && !executable)
+                details.Text += remote ? "\n跨电脑执行需要同步运行环境，当前不可用。" : "\n该插件未声明 MAS 独立执行会话支持，仅可安装。";
+            dialog.PrimaryButtonText = component == null ? "暂不兼容" : !component.Ready ? "安装验证版" :
+                executable ? "选择脚本并加入队列" : "已安装";
+            dialog.IsPrimaryButtonEnabled = !installingMas && component != null && (!component.Ready || executable);
         }
         plugins.SelectionChanged += (_, _) => ShowMasSelection();
         dialog.PrimaryButtonClick += async (_, args) =>
@@ -309,7 +313,12 @@ public sealed partial class TasksPage
             if (!browsingMas) return;
             args.Cancel = true;
             if (installingMas || plugins.SelectedItem is not MasListing listing ||
-                MasComponents.Find(listing.Package) is not { Ready: false } package) return;
+                MasComponents.Find(listing.Package) is not { } package) return;
+            if (package.Ready)
+            {
+                args.Cancel = remote || listing.Package != "auto-mas-bettergi-adapter";
+                return;
+            }
             installingMas = true;
             dialog.IsPrimaryButtonEnabled = search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = false;
             var status = new Progress<string>(message =>
@@ -389,6 +398,28 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
+            if (browsingMas && result == ContentDialogResult.Primary && !remote &&
+                plugins.SelectedItem is MasListing { Package: "auto-mas-bettergi-adapter" } adapter)
+            {
+                var exe = await DialogHelper.PickOpenFileAsync(("BetterGI 主程序", ".exe"));
+                if (!await DialogHelper.ToUiThreadAsync(window) || exe == null || !_isPageLoaded ||
+                    VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
+                if (!Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "请选择已安装的 BetterGI.exe。");
+                    return;
+                }
+                if (VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true) is { } added)
+                {
+                    added.MasPlugin = adapter.Package;
+                    added.Name = "BetterGI · MAS";
+                    added.ScriptPath = exe;
+                    added.WaitMode = WaitModes.DirectProcess;
+                    RecordAddedTask(added);
+                    TaskList.ScrollIntoView(added);
+                }
+                return;
+            }
             var selected = !browsingMas && result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
             var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
                 candidate.Id.Equals(selected.Project.Id, StringComparison.OrdinalIgnoreCase));

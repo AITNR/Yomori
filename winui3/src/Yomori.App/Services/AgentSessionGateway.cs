@@ -27,6 +27,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     private readonly string _endpoint;
     private readonly int _port;
     private readonly CancellationTokenSource _cts = new();
+    private CancellationTokenSource? _masRound;
     private readonly object _gate = new();
 
     private string _currentId = string.Empty;
@@ -146,14 +147,37 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             NotifyOnAllDone = false,
             IncludeStatsRuns = true,
         };
-        foreach (var task in command.Tasks)
+        var mas = command.Tasks.Any(t => t.Enabled && t.MasPlugin != null);
+        CancellationTokenSource? round = null;
+        try
         {
-            frame.Tasks.Add(task.Clone());
+            if (mas)
+            {
+                generation ??= _server.CurrentGeneration;
+                if (generation == null || _server.CurrentMasAgent(generation) <= 0 || TaskConfig.BindMas == null)
+                    throw new InvalidOperationException("请更新本机通道代理并重新连接，再执行 MAS 任务。");
+                round = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            }
+            foreach (var task in command.Tasks)
+            {
+                frame.Tasks.Add(task.Enabled && task.MasPlugin != null
+                    ? TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
+                        () => _server.IsCurrentGeneration(generation), round!.Token)
+                    : task.Clone());
+            }
+        }
+        catch (Exception prepareError)
+        {
+            round?.Cancel();
+            round?.Dispose();
+            LastError = $"MAS 任务准备失败：{prepareError.Message}";
+            return false;
         }
 
         lock (_gate)
         {
             ResetStatus(command.Id);
+            _masRound = round;
             _captureModelErrors = command.EnableModelLogErrorScreenshot;
             if (_logProjector is not null)
             {
@@ -166,6 +190,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
         if (!_server.SendCommand(frame, out var error, generation))
         {
+            round?.Cancel();
             LastError = $"向代理 {_endpoint} 下发指令失败：{error}";
             return false;
         }
@@ -217,6 +242,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             if (!string.Equals(commandId, _currentId, StringComparison.Ordinal)) return;
+            _masRound?.Cancel();
+            _masRound?.Dispose();
+            _masRound = null;
             _captureModelErrors = false;
             if (_logProjector is null) return;
             _analyzeLogs = false;
