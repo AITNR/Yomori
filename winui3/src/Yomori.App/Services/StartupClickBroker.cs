@@ -73,8 +73,9 @@ internal static class StartupClickBroker
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
         try { return await hooks.WaitAsync(timeout.Token); }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested)
         {
+            FailureLog.Write("startup-click.pick-timeout", error, level: FailureLog.Level.Warning, localOnly: true);
             throw new TimeoutException("等待标注选择超过 90 秒。\nEsc 或取消按钮可提前退出。");
         }
     }
@@ -106,8 +107,12 @@ internal static class StartupClickBroker
             timer.Token.ThrowIfCancellationRequested();
             child = StartHelper(input, output);
             try { await child.WaitForExitAsync(timer.Token); }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException cancellationError)
             {
+                var callerCancelled = cancellation.IsCancellationRequested;
+                FailureLog.Write(callerCancelled ? "startup-click.helper-cancelled" : "startup-click.helper-wait-timeout",
+                    cancellationError, correlation: key, level: callerCancelled ? FailureLog.Level.Info : FailureLog.Level.Warning,
+                    localOnly: true);
                 try { File.WriteAllText(request.CancelPath, string.Empty); }
                 catch (Exception error) { FailureLog.Write("startup-click.cancel-marker", error, localOnly: true); }
                 if (!child.HasExited)
@@ -183,8 +188,16 @@ internal static class StartupClickBroker
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
             return true;
         }
-        catch (TimeoutException) { return false; }
-        catch (InvalidOperationException) { return true; }
+        catch (TimeoutException error)
+        {
+            FailureLog.Write("startup-click.helper-cleanup-timeout", error, level: FailureLog.Level.Warning, localOnly: true);
+            return false;
+        }
+        catch (InvalidOperationException error)
+        {
+            FailureLog.Write("startup-click.helper-cleanup-already-exited", error, level: FailureLog.Level.Info, localOnly: true);
+            return true;
+        }
     }
 
     private static async Task CleanupAfterExitAsync(Process child, string dir, string input, string output,

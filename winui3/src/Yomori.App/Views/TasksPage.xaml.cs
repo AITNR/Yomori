@@ -3453,11 +3453,17 @@ public sealed partial class TasksPage : Page
             }
             SyncForm();
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException error)
+        {
+            FailureLog.Write("task-edit.startup-click-pick-cancelled", error, level: FailureLog.Level.Info, localOnly: true);
+        }
         catch (TimeoutException error)
         {
             if (!cancellation.IsCancellationRequested)
+            {
+                FailureLog.Write("task-edit.startup-click-pick-timeout", error, level: FailureLog.Level.Warning, localOnly: true);
                 await DialogHelper.ShowMessageAsync("标注超时", error.Message);
+            }
         }
         catch (Exception error)
         {
@@ -3595,8 +3601,10 @@ public sealed partial class TasksPage : Page
                 picked.TrySetResult(response);
                 dialog.Hide();
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException error)
             {
+                FailureLog.Write("task-edit.startup-click-remote-pick-cancelled", error,
+                    level: FailureLog.Level.Info, localOnly: true);
                 picked.TrySetResult(null);
                 dialog.Hide();
             }

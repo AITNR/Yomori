@@ -1520,7 +1520,12 @@ public sealed class ScriptRunner
                 result = StartupClickBroker.ExecuteLocalAsync(startupClick, process.Pid, _stopCancellation.Token)
                     .GetAwaiter().GetResult();
             }
-            catch (OperationCanceledException) when (_stopRequested) { return RunOutcome.StopRequested; }
+            catch (OperationCanceledException error) when (_stopRequested)
+            {
+                FailureLog.Write("script-runner.startup-click-stop-requested", error, _correlation,
+                    level: FailureLog.Level.Info, localOnly: true);
+                return RunOutcome.StopRequested;
+            }
             catch (Exception error)
             {
                 FailureLog.Write("script-runner.startup-click", error, _correlation, localOnly: true);
