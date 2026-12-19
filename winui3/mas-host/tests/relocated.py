@@ -19,7 +19,9 @@ with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
 import sys, importlib
 from pathlib import Path
 assert sys.flags.isolated and sys.flags.ignore_environment
-assert all(Path(p).resolve().is_relative_to(Path(sys.executable).parent) for p in sys.path)
+root = Path(sys.executable).resolve().parent
+outside = [p for p in sys.path if not Path(p).resolve().is_relative_to(root)]
+assert not outside, (root, outside)
 sys.path.insert(0, sys.argv[1])
 from app.execution_session.services import WorkerServices, install_worker_services
 install_worker_services(WorkerServices(*(object() for _ in range(7))))

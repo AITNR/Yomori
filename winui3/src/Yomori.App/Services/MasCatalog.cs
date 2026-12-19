@@ -23,6 +23,14 @@ internal static class MasCatalog
     private static MasListing[]? _last;
     internal static MasListing[]? Last => Volatile.Read(ref _last);
 
+    internal static MasListing[] Bundled() => new[]
+        {
+            (Id: "auto-mas-bettergi-adapter", Name: "BetterGI 专项"),
+            (Id: "auto-mas-maa-adapter", Name: "MAA 专项")
+        }.Where(p => MasComponents.Find(p.Id) != null)
+        .Select(p => new MasListing(p.Id, p.Name, MasComponents.Find(p.Id)!.Version,
+            "当前 Yomori 构建的固定版本，可离线查看安装状态。", "auto-mas-core 5.10.0b2.dev6")).ToArray();
+
     internal static async Task<MasListing[]> ReadAsync(UpdateNetworkSettings settings, CancellationToken token)
     {
         var client = UpdateService.NetworkClient(settings, allowAutoRedirect: false);

@@ -156,7 +156,7 @@ public sealed partial class TasksPage
         using var catalogLifetime = new CancellationTokenSource();
         bool browsingMas = false;
         int catalogGeneration = 0;
-        MasListing[]? listings = MasCatalog.Last;
+        MasListing[]? listings = MasCatalog.Last ?? MasCatalog.Bundled();
         string localSearch = "";
         var title = new TextBlock
         {
@@ -360,7 +360,7 @@ public sealed partial class TasksPage
             {
                 if (catalogLifetime.IsCancellationRequested) return;
                 FailureLog.Write("mas.catalog", ex);
-                resultText = listings == null ? "获取失败，请检查网络或代理后重新进入。" : "刷新失败，显示上次目录。" + hint;
+                resultText = listings.Length == 0 ? "获取失败，请检查网络或代理后重新进入。" : "刷新失败，显示本地目录。" + hint;
             }
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration || !browsingMas || !_isPageLoaded) return;
             listings = loaded ?? listings;
