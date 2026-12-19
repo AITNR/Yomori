@@ -173,3 +173,5 @@ public partial class App : Application
     /// <summary>UI 崩溃通知只发一次（1 = 已发过）。</summary>
     private static int _uiCrashNotified;
 }
+
+// CI experiment: WinUI-only cache-reuse probe.
