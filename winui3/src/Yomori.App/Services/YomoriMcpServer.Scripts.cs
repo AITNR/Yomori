@@ -156,8 +156,8 @@ public sealed partial class YomoriMcpServer
         var tasks = refs.Select(r => r.task).ToArray();
         var paths = _vm.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null && channels.Any(c => c.Id == t.ChannelId))
             .ToLookup(t => t.ScriptProjectId!, t => t.ScriptPath);
-        var local = _vm.Config.LocalScriptEntries;
-        IEnumerable<string> Known(string id) => paths[id].Concat(local?.GetValueOrDefault(id) ?? []);
+        var registrations = _vm.Config.LocalScriptEntries;
+        IEnumerable<string> Known(string id) => paths[id].Concat(registrations?.GetValueOrDefault(id) ?? []);
         if (request.Action is "import_preview" or "import")
             return await ImportScriptAsync(request, projects.Single(), library, lifetime);
         if (read)
