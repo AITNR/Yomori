@@ -67,7 +67,10 @@ internal static class MasScriptPathProjection
 
     private static string NormalizeLocalPath(string raw)
     {
-        var expanded = Environment.ExpandEnvironmentVariables(raw.Trim());
+        var trimmed = raw.Trim();
+        if (trimmed.Length == 0 || trimmed.Any(char.IsControl))
+            throw new ArgumentException("路径包含无效控制字符", nameof(raw));
+        var expanded = Environment.ExpandEnvironmentVariables(trimmed);
         if (expanded.Length == 0 || expanded.Any(char.IsControl))
             throw new ArgumentException("路径包含无效控制字符", nameof(raw));
         if (expanded.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
