@@ -1368,7 +1368,11 @@ impl Runner {
 
         self.log(&format!("开始执行任务：{name}"));
         self.log(&session_marker(&name, "START"));
-        self.log(&format!("脚本路径：{script_text}"));
+        if task.mas_plugin.is_some() {
+            self.log(&format!("MAS 插件：{}", task.mas_plugin.as_deref().unwrap_or_default()));
+        } else {
+            self.log(&format!("脚本路径：{script_text}"));
+        }
         if task.mas_plugin.is_none() && task.use_args && !task.args.trim().is_empty() {
             self.log(&format!("启动参数：{}", task.args.trim()));
         }
@@ -1474,10 +1478,15 @@ impl Runner {
         let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, index,
             i64::from(code), startup.elapsed().as_millis() as u64);
         let elevation = launch_ok_ap.then(|| crate::integrity::probe_with_log(&self.log, &self.config.command_id, index));
-        let start = if launch_ok_ap && elevation.flatten() != Some(true) {
+        let start = if task.mas_plugin.is_some() {
+            crate::mas::start_worker(task, &file_name, &arguments, &working_directory,
+                &self.log, &self.config.command_id, index, &mut report)
+        } else if launch_ok_ap && elevation.flatten() != Some(true) {
             report("script_start_runas_selected", 0);
             proc::start_elevated(&file_name, &arguments, &working_directory, &mut report)
-        } else { proc::start_process(&file_name, &arguments, &working_directory, &mut report) };
+        } else {
+            proc::start_process(&file_name, &arguments, &working_directory, &mut report)
+        };
         let owner = match start {
             Ok(owner) => owner,
             Err(error) => {
@@ -1721,7 +1730,7 @@ impl Runner {
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
                         if task.mas_plugin.is_some() && code != 0 {
-                            let message = format!("MAS 插件执行失败，退出码：{code}。请检查脚本目录、账号和权限。");
+                            let message = format!("MAS 插件执行失败，退出码：{code}。未通过业务终态校验或异常退出，请查看插件日志、脚本目录、账号和权限。");
                             self.mark_task_error(&message);
                             return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
                         }
@@ -2068,8 +2077,24 @@ impl Runner {
         Some(file_name)
     }
 
+    fn should_reap_mas_on_timeout(task: &TaskSpec) -> bool {
+        timeout_action::normalize(&task.timeout_action) == timeout_action::SKIP_AND_CONTINUE
+            && task.mas_plugin.is_some()
+    }
+
     fn handle_timeout(&self, task: &TaskSpec, pid: u32, name: &str) -> RunOutcome {
-        match timeout_action::normalize(&task.timeout_action) {
+        let action = timeout_action::normalize(&task.timeout_action);
+        if Self::should_reap_mas_on_timeout(task) {
+            // A MAS Worker left running keeps the account lock and pipe alive; the next task
+            // would either fail busy or race the old execution. Always reap it on timeout.
+            self.log(&format!(
+                "任务「{name}」超时：MAS 任务不允许保留旧 Worker（会继续占用账号锁和管道），正在强制收尾本次进程树后继续下一个任务。"));
+            self.terminate_tracked_tree(pid, "超时处理");
+            self.untrack(pid);
+            self.raise_status("运行中");
+            return RunOutcome::Continue;
+        }
+        match action {
             timeout_action::SKIP_AND_CONTINUE => {
                 self.log(&format!(
                     "任务「{name}」超时：按照配置不结束当前脚本，直接继续下一个任务。注意：这可能导致多个脚本同时运行。"));
@@ -2928,10 +2953,15 @@ fn build_cleanup_plan(task: &TaskSpec, script_path: Option<&str>) -> Vec<(&'stat
         }
     };
 
-    if let Some(path) = script_path {
-        if path.to_lowercase().ends_with(".exe") {
-            if let Some(name) = std::path::Path::new(path).file_name() {
-                push(&mut launcher, &name.to_string_lossy());
+    // MAS tasks execute the private runtime interpreter, not the selected game script.
+    // Never register python.exe for name-based cleanup: another channel or account may be
+    // running its own Worker. MAS cleanup relies on the tracked process tree instead.
+    if task.mas_plugin.is_none() {
+        if let Some(path) = script_path {
+            if path.to_lowercase().ends_with(".exe") {
+                if let Some(name) = std::path::Path::new(path).file_name() {
+                    push(&mut launcher, &name.to_string_lossy());
+                }
             }
         }
     }
@@ -3103,6 +3133,17 @@ fn schedule_shutdown(delay_seconds: i32, log: Arc<AgentLog>, command_id: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mas_timeout_never_leaves_worker_running() {
+        let task = |value: &str| serde_json::from_str::<TaskSpec>(value).unwrap();
+        assert!(Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"skip_and_continue","mas_plugin":"auto-mas-bettergi-adapter"}"#)));
+        assert!(!Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"skip_and_continue"}"#)));
+        assert!(!Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"kill_and_continue","mas_plugin":"auto-mas-bettergi-adapter"}"#)));
+    }
 
     #[test]
     fn log_pump_flushes_once_when_runner_releases_its_sender() {

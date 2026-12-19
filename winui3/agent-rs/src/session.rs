@@ -317,6 +317,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         last_phase,
         supports_pause: true,
         conditional_queue_terminal: true,
+        mas_executor: 1,
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;

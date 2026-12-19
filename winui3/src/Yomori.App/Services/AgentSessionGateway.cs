@@ -153,17 +153,35 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         {
             if (mas)
             {
+                if (!RdpTargets.IsLocal(CaptureHost, command.Id))
+                    throw new InvalidOperationException("跨电脑 MAS 执行尚未验证，当前版本默认关闭；请在目标电脑上运行 Yomori，或改用本机通道。");
                 generation ??= _server.CurrentGeneration;
-                if (generation == null || _server.CurrentMasAgent(generation) <= 0 || TaskConfig.BindMas == null)
-                    throw new InvalidOperationException("请更新本机通道代理并重新连接，再执行 MAS 任务。");
+                if (generation == null || !_server.IsCurrentGeneration(generation))
+                    throw new InvalidOperationException("通道代理连接已变更，请重新连接后再执行 MAS 任务。");
+                if (_server.CurrentMasAgent(generation) <= 0)
+                    throw new InvalidOperationException("目标通道代理版本过旧，未提供 MAS 执行能力。请更新本机通道代理并重新连接。");
+                if (TaskConfig.BindMas == null)
+                    throw new InvalidOperationException("MAS 宿主未初始化");
                 round = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
             }
             foreach (var task in command.Tasks)
             {
-                frame.Tasks.Add(task.Enabled && task.MasPlugin != null
-                    ? TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
-                        () => _server.IsCurrentGeneration(generation), round!.Token)
-                    : task.Clone());
+                if (task.Enabled && task.MasPlugin != null)
+                {
+                    var bound = TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
+                        () => _server.IsCurrentGeneration(generation), round!.Token);
+                    if (ReferenceEquals(bound, task)) bound = task.Clone();
+                    bound.MasProfileJson = null;
+                    frame.Tasks.Add(bound);
+                }
+                else
+                {
+                    // Disabled MAS tasks and ordinary tasks can still carry an old encrypted
+                    // profile in their source object. Never forward it or mutate the original.
+                    var copy = task.Clone();
+                    copy.MasProfileJson = null;
+                    frame.Tasks.Add(copy);
+                }
             }
         }
         catch (Exception prepareError)
@@ -175,27 +193,65 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             return false;
         }
 
-        lock (_gate)
+        var sent = false;
+        var error = string.Empty;
+        CancellationTokenSource? previousRound = null;
+        try
         {
-            ResetStatus(command.Id);
-            _masRound = round;
-            _captureModelErrors = command.EnableModelLogErrorScreenshot;
-            if (_logProjector is not null)
+            lock (_gate)
             {
-                _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot, command.Id);
-                _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
-                    .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
-                _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
+                sent = _server.SendCommand(frame, out error, generation);
+                if (sent)
+                {
+                    // Keep the gate until the gateway knows the new command id, so a fast status
+                    // frame cannot be dropped between SendCommand and ResetStatus.
+                    previousRound = _masRound;
+                    // ResetStatus calls EndLogAnalysis for the old id; detach the old round
+                    // first so it is cancelled once, after the new command was accepted.
+                    _masRound = null;
+                    ResetStatus(command.Id);
+                    _masRound = round;
+                    _captureModelErrors = command.EnableModelLogErrorScreenshot;
+                    if (_logProjector is not null)
+                    {
+                        _logProjector.ConfigureTasks(command.Tasks, command.EnableModelLogErrorScreenshot, command.Id);
+                        _logProjector.SetKeywords(command.Tasks.SelectMany(task => task.ExternalLogKeywords ?? new List<string>())
+                            .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
+                        _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
+                    }
+                }
             }
         }
-
-        if (!_server.SendCommand(frame, out var error, generation))
+        catch (Exception sendError)
         {
             round?.Cancel();
+            round?.Dispose();
+            FailureLog.Write("agent-gateway.send-command", sendError, command.Id, _port);
+            LastError = $"向代理 {_endpoint} 下发指令失败：{sendError.Message}";
+            return false;
+        }
+        if (!sent)
+        {
+            round?.Cancel();
+            round?.Dispose();
             LastError = $"向代理 {_endpoint} 下发指令失败：{error}";
             return false;
         }
 
+        // Only after the new command was accepted by the server do we stop the previous MAS
+        // round. A rejected/offline send must leave the old round and its account lock intact.
+        if (!ReferenceEquals(previousRound, round))
+        {
+            // Cancellation asks the old host to send stop_requested and release its account lock.
+            // A new worker that arrives earlier sees "busy" and retries through the normal
+            // account-lease handshake until the old lock is released.
+            try { previousRound?.Cancel(); }
+            catch (ObjectDisposedException)
+            {
+                FailureLog.Write("agent-gateway.cancel-old-round", level: FailureLog.Level.Info);
+            }
+            previousRound?.Dispose();
+        }
         return true;
     }
 
@@ -521,6 +577,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             _analyzeLogs = false;
+            _masRound?.Cancel();
+            _masRound?.Dispose();
+            _masRound = null;
             if (_logProjector is not null) ReleaseLogModel(_logProjector);
             _unreadLogOverflow.End();
             _malformedStatusCollections.End();

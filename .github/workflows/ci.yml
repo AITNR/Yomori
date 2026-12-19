@@ -65,11 +65,19 @@ jobs:
           ref: 5ef50a4576407df22592cad7983c12b9c324d41f
           path: upstream/maa
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Okww-Adapter
+          ref: 735e6331b3e1db2a0c9a2aea740aaacfd11820ba
+          path: upstream/okww
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: 测试分帧与非法输入
-        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::wire
+        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::
+      - name: Worker 协议与组件路径校验
+        run: python winui3/mas-host/tests/worker_protocol_check.py
       - name: 准备固定版本依赖
         working-directory: upstream/mas
         run: |
@@ -84,7 +92,7 @@ jobs:
           $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP mas-work)).FullName
           $env:MAS_PYTHON = (Get-Command python).Source
           $env:PYTHONUTF8 = '1'
-          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path, (Resolve-Path winui3/mas-host).Path, (Resolve-Path winui3/mas-host/tests).Path) -join ';'
+          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path, (Resolve-Path upstream/okww/src).Path, (Resolve-Path winui3/mas-host).Path, (Resolve-Path winui3/mas-host/tests).Path) -join ';'
           $env:MAS_ROOTS = python -c "import json,sys; print(json.dumps(sys.path))"
           $env:MAS_PATHS = @{source_root=$root; work_path=$work; cwd=$work; data_path=$work} | ConvertTo-Json -Compress
           python winui3/mas-host/tests/provider_check.py

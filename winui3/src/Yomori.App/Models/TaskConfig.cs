@@ -78,9 +78,48 @@ public sealed class SubtaskConfig : ObservableObject
 /// </summary>
 public sealed class TaskConfig : ObservableObject, ICloneable
 {
+    private string? _masPlugin;
+    private string? _masProfileJson;
+
     [JsonPropertyName("mas_plugin")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? MasPlugin { get; set; }
+    public string? MasPlugin
+    {
+        get => _masPlugin;
+        set => SetProperty(ref _masPlugin, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    // DPAPI 加密后的 {script,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
+    [JsonPropertyName("mas_profile_json")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MasProfileJson
+    {
+        get => _masProfileJson;
+        set
+        {
+            var text = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            // Older callers may assign plaintext JSON; never keep credentials unencrypted on disk.
+            if (text is not null && text.StartsWith('{'))
+                text = MasProfile.Encrypt(MasProfile.ValidateJson(text));
+            SetProperty(ref _masProfileJson, text);
+        }
+    }
+
+    /// <summary>解密 MAS 任务配置；未配置时回落旧版 yomori-mas.json，二者都没有返回 null。</summary>
+    public string? ReadMasProfileJson()
+    {
+        if (!string.IsNullOrWhiteSpace(MasProfileJson))
+        {
+            var json = MasProfile.Decrypt(MasProfileJson!);
+            return MasProfile.ValidateJson(json);
+        }
+        return MasPlugin is null ? null : MasProfile.ReadLegacyFile(ScriptPath);
+    }
+
+    /// <summary>写入明文 JSON 并以当前 Windows 账户的 DPAPI 加密保存；null 清空。</summary>
+    public void SetMasProfileJson(string? profileJson) => MasProfileJson = string.IsNullOrWhiteSpace(profileJson)
+        ? null
+        : MasProfile.Encrypt(MasProfile.ValidateJson(profileJson));
 
     // Bound only by the WinUI controller. Test and legacy hosts fail closed.
     internal static Func<TaskConfig, int, int, Func<bool>, System.Threading.CancellationToken, TaskConfig>? BindMas { get; set; }

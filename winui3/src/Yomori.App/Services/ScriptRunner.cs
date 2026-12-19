@@ -1321,7 +1321,7 @@ public sealed class ScriptRunner
 
         Log($"开始执行任务：{name}");
         Log(FileLogger.BuildSessionMarker(name, "START"));
-        Log($"脚本路径：{scriptText}");
+        Log(task.MasPlugin == null ? $"脚本路径：{scriptText}" : $"MAS 插件：{task.MasPlugin}");
         if (task.MasPlugin == null && task.UseArgs && task.Args.Trim().Length > 0)
         {
             Log($"启动参数：{task.Args.Trim()}");
@@ -1694,7 +1694,7 @@ public sealed class ScriptRunner
                 scriptExited = true;
                 if (task.MasPlugin != null && exitCode != 0)
                 {
-                    var reason = $"MAS 插件执行失败，退出码：{exitCode}。请检查脚本目录、账号和权限。";
+                    var reason = $"MAS 插件执行失败，退出码：{exitCode}。未通过业务终态校验或异常退出，请查看插件日志、脚本目录、账号和权限。";
                     MarkTaskError(reason, name);
                     return FinishWithLog(reason, abnormal: true);
                 }
@@ -1876,6 +1876,13 @@ public sealed class ScriptRunner
     {
         switch (task.TimeoutAction)
         {
+            case TimeoutActions.SkipAndContinue when task.MasPlugin != null:
+                Log($"任务「{name}」超时：MAS 任务不允许保留旧 Worker（会继续占用账号锁和管道），正在强制收尾本次进程树后继续下一个任务。");
+                CleanupProcessesForTasks(new List<TaskConfig> { task }, new List<IMonitoredProcess> { process }, "超时处理", includeWindowKeywords: true);
+                UntrackProcess(process);
+                RaiseStatus("运行中");
+                return RunOutcome.Continue;
+
             case TimeoutActions.SkipAndContinue:
                 Log($"任务「{name}」超时：按照配置不结束当前脚本，直接继续下一个任务。注意：这可能导致多个脚本同时运行。");
                 UntrackProcess(process);
@@ -2904,7 +2911,11 @@ public sealed class ScriptRunner
         var mainNames = new List<string>();
         var gameNames = new List<string>();
 
-        if (scriptPath is not null && Path.GetExtension(scriptPath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        // MAS tasks execute the private runtime interpreter, not the selected game script.
+        // Never register python.exe for name-based cleanup: another channel or account may be
+        // running its own Worker. MAS cleanup relies on the tracked process tree instead.
+        if (task.MasPlugin == null && scriptPath is not null &&
+            Path.GetExtension(scriptPath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
         {
             AddUnique(launcherNames, Path.GetFileName(scriptPath));
         }

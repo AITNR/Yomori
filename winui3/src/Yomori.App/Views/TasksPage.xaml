@@ -806,6 +806,21 @@
                                            Foreground="{ThemeResource YomoriDangerSemanticBrush}"
                                            Visibility="Collapsed" />
 
+                                <Border x:Name="MasSection" Padding="12" Visibility="Collapsed"
+                                        Style="{StaticResource YomoriCardStyle}">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="MasPluginTitle" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="MasProfileSummary" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <TextBlock x:Name="MasProfileHint" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button x:Name="MasEditButton" Content="编辑账号与计划…"
+                                                    Click="OnEditMasProfile" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
                                 <Grid ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />

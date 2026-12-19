@@ -48,6 +48,7 @@ pub struct CandidateProcess {
 }
 
 fn is_zero(value: &u64) -> bool { *value == 0 }
+fn is_zero_i32(value: &i32) -> bool { *value == 0 }
 fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,6 +102,8 @@ pub enum Frame {
         supports_pause: bool,
         #[serde(rename = "conditionalQueueTerminal", default, skip_serializing_if = "is_false")]
         conditional_queue_terminal: bool,
+        #[serde(rename = "masExecutor", default, skip_serializing_if = "is_zero_i32")]
+        mas_executor: i32,
     },
     HelloOk {
         #[serde(default)]

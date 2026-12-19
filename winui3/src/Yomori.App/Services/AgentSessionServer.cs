@@ -649,9 +649,11 @@ public sealed partial class AgentSessionServer : IDisposable
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
 
+    internal const int MinimumMasExecutor = 1;
+
     internal int CurrentMasAgent(string generation) =>
-        _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s && s.Generation == generation
-        && System.Version.TryParse(s.Version, out var version) && version >= new System.Version(3, 2, 15) ? s.Pid : 0;
+        _session is { IsFresh: true, WindowsSession: > 0, Implementation: "rust" } s &&
+        s.Generation == generation && s.MasExecutor >= MinimumMasExecutor ? s.Pid : 0;
 
     internal int? CurrentWindowsSession(string? generation) =>
         _session is { IsFresh: true, WindowsSession: > 0 } current && current.Generation == generation ? current.WindowsSession : null;
@@ -947,6 +949,7 @@ public sealed partial class AgentSessionServer : IDisposable
             LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
             ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
+            MasExecutor = hello.MasExecutor;
         }
 
         public TcpClient Tcp { get; }
@@ -974,6 +977,7 @@ public sealed partial class AgentSessionServer : IDisposable
         public string ActiveCommandId { get; }
         public string LastPhase { get; }
         public bool SupportsPause { get; }
+        public int MasExecutor { get; }
         public StatusFrame? LastStatus { get => _lastStatus; set => _lastStatus = value; }
 
         /// <summary>

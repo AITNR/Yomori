@@ -333,6 +333,10 @@ impl TaskSpec {
         self.game_process = normalize_keywords(&split_text(&self.game_process)).join("; ");
         self.external_log_path = self.external_log_path.trim().to_string();
         self.external_log_keywords = normalize_keywords(&self.external_log_keywords);
+        self.mas_plugin = self.mas_plugin.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+        if !self.is_script() {
+            self.mas_plugin = None;
+        }
     }
 
     pub fn is_finish(&self) -> bool { task_kind::normalize(&self.task_kind) == task_kind::FINISH }

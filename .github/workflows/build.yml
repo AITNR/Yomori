@@ -118,7 +118,19 @@ jobs:
         run: |
           $file = 'winui3/src/Yomori.App/mas-components.json'
           $data = $env:MAS_MANIFEST | ConvertFrom-Json
-          $data | Add-Member -NotePropertyName tag -NotePropertyValue "build-$env:GITHUB_RUN_NUMBER"
+          if ($data.schema -ne 2 -or -not $data.runtime.entry -or -not $data.runtime.license -or -not $data.runtime.source) {
+            throw 'MAS 组件清单缺少运行环境字段'
+          }
+          if ($null -eq $data.plugins) { throw 'MAS 组件清单缺少插件表' }
+          foreach ($name in 'auto-mas-bettergi-adapter','auto-mas-maa-adapter','auto-mas-okww-adapter') {
+            $plugin = $data.plugins.PSObject.Properties[$name].Value
+            if ($null -eq $plugin -or -not $plugin.version -or -not $plugin.module -or -not $plugin.script_type -or
+                $null -eq $plugin.supports_execution -or -not $plugin.sha256 -or -not $plugin.license -or
+                -not $plugin.source -or -not $plugin.permissions) {
+              throw "MAS 组件清单缺少插件字段：$name"
+            }
+          }
+          $data | Add-Member -NotePropertyName tag -NotePropertyValue "build-$env:GITHUB_RUN_NUMBER" -Force
           $data | ConvertTo-Json -Depth 8 | Set-Content $file -Encoding utf8NoBOM
       - name: 计算版本号
         id: ver
@@ -160,6 +172,12 @@ jobs:
           dotnet run --project winui3/tests/DailyOrchestrationChecks/DailyOrchestrationChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '每日与每周编排回归未通过' }
 
+      - name: 验证 MAS 配置编辑器与凭据隔离
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/MasProfileChecks/MasProfileChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 配置编辑器回归未通过' }
+
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh
         run: |
@@ -169,6 +187,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: 验证 MAS Worker 协议
+        run: python winui3/mas-host/tests/worker_protocol_check.py
 
       - name: 还原 NuGet 缓存
         uses: actions/cache@v4
@@ -388,6 +409,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口输入租约回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib proto::tests::window_mcp_wire_contract
           if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 协议回归失败' }
+
+      - name: 验证 MAS 代理启动参数和组件清单
+        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::
+
+      - name: 验证 MAS 超时回收策略
+        run: cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib runner::tests::mas_timeout_never_leaves_worker_running -- --exact
 
       - name: 验证 Rust 显存直传诊断
         shell: pwsh

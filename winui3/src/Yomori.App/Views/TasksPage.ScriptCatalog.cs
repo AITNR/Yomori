@@ -156,7 +156,7 @@ public sealed partial class TasksPage
         using var catalogLifetime = new CancellationTokenSource();
         bool browsingMas = false;
         int catalogGeneration = 0;
-        MasListing[]? listings = MasCatalog.Last ?? MasCatalog.Bundled();
+        MasListing[]? listings = MasCatalog.Last ?? MasCatalog.Cached() ?? MasCatalog.Bundled();
         string localSearch = "";
         var title = new TextBlock
         {
@@ -292,35 +292,58 @@ public sealed partial class TasksPage
         {
             if (!browsingMas) return;
             var listing = plugins.SelectedItem as MasListing;
-            var component = listing == null ? null : MasComponents.Find(listing.Package);
+            var target = listing == null ? null : MasComponents.FindTarget(listing.Package);
+            var installed = listing == null ? null : MasComponents.Find(listing.Package);
+            var installedReady = installed is { Ready: true };
+            var updateAvailable = target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
             details.Text = listing?.Details ?? "";
-            if (component != null)
+            if (target != null)
             {
-                var state = component.Ready ? "已安装" : $"需下载 {component.MissingBytes / 1048576d:F1} MiB";
-                details.Text = $"Yomori 验证版 {component.Version} · {state} · AUTO-MAS 官方源码（AGPL-3.0）\n" + details.Text;
+                var state = updateAvailable
+                    ? $"已安装 {installed!.Version}，可更新到 {target.Version}"
+                    : installedReady ? $"已安装 {target.Version}" : $"需下载 {target.MissingBytes / 1048576d:F1} MiB";
+                details.Text = state + "\n" + details.Text;
             }
             detailScroll.ChangeView(null, 0, null, true);
-            var executable = listing?.Package == "auto-mas-bettergi-adapter" && !remote;
-            if (component != null && !executable)
-                details.Text += remote ? "\n跨电脑执行需要同步运行环境，当前不可用。" : "\n该插件未声明 MAS 独立执行会话支持，仅可安装。";
-            dialog.PrimaryButtonText = component == null ? "暂不兼容" : !component.Ready ? "安装验证版" :
-                executable ? "选择脚本并加入队列" : "已安装";
-            dialog.IsPrimaryButtonEnabled = !installingMas && component != null && (!component.Ready || executable);
-        }
-        plugins.SelectionChanged += (_, _) => ShowMasSelection();
-        dialog.PrimaryButtonClick += async (_, args) =>
-        {
-            if (!browsingMas) return;
-            args.Cancel = true;
-            if (installingMas || plugins.SelectedItem is not MasListing listing ||
-                MasComponents.Find(listing.Package) is not { } package) return;
-            if (package.Ready)
+            var executable = installedReady && installed!.SupportsExecution && !remote;
+            if (target == null)
             {
-                args.Cancel = remote || listing.Package != "auto-mas-bettergi-adapter";
-                return;
+                dialog.PrimaryButtonText = "暂不兼容";
+                dialog.SecondaryButtonText = string.Empty;
+                dialog.IsPrimaryButtonEnabled = false;
             }
+            else if (!installedReady)
+            {
+                dialog.PrimaryButtonText = "安装验证版";
+                dialog.SecondaryButtonText = string.Empty;
+                dialog.IsPrimaryButtonEnabled = !installingMas;
+            }
+            else if (!installed!.SupportsExecution)
+            {
+                dialog.PrimaryButtonText = remote ? "跨机暂不可用" : "已安装（仅支持安装）";
+                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
+                dialog.IsPrimaryButtonEnabled = false;
+            }
+            else if (remote)
+            {
+                dialog.PrimaryButtonText = "跨机暂不可用";
+                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
+                dialog.IsPrimaryButtonEnabled = false;
+            }
+            else
+            {
+                dialog.PrimaryButtonText = "选择脚本并加入队列";
+                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
+                dialog.IsPrimaryButtonEnabled = !installingMas;
+            }
+        }
+
+        async Task InstallMasAsync(MasListing listing)
+        {
+            if (installingMas || MasComponents.FindTarget(listing.Package) is not { } package) return;
             installingMas = true;
-            dialog.IsPrimaryButtonEnabled = search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = false;
+            dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
+            search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = false;
             var status = new Progress<string>(message =>
             {
                 if (dialogOpen && installingMas) adaptationStatus.Text = message;
@@ -339,13 +362,36 @@ public sealed partial class TasksPage
             catch (Exception ex)
             {
                 FailureLog.Write("mas.install", ex);
-                result = ex is UnauthorizedAccessException ? "组件目录不可写，请以管理员身份重试。" : $"安装失败，请检查网络和磁盘后重试。{ex.Message}";
+                result = ex is UnauthorizedAccessException ? "组件目录不可写，请以管理员身份重试。" : $"安装失败，已保留原有可用版本。{ex.Message}";
             }
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !_isPageLoaded) return;
             installingMas = false;
             search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = true;
             adaptationStatus.Text = result;
             ShowMasSelection();
+        }
+
+        plugins.SelectionChanged += (_, _) => ShowMasSelection();
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            if (!browsingMas) return;
+            args.Cancel = true;
+            if (installingMas || plugins.SelectedItem is not MasListing listing ||
+                MasComponents.FindTarget(listing.Package) is null) return;
+            if (MasComponents.Find(listing.Package) is not { Ready: true })
+            {
+                await InstallMasAsync(listing);
+                return;
+            }
+            // Installed and executable: allow the dialog to close so the caller can bind a script.
+            args.Cancel = false;
+        };
+        dialog.SecondaryButtonClick += async (_, args) =>
+        {
+            if (!browsingMas) return;
+            args.Cancel = true;
+            if (installingMas || plugins.SelectedItem is not MasListing listing) return;
+            await InstallMasAsync(listing);
         };
         mas.Click += async (_, _) =>
         {
@@ -360,7 +406,7 @@ public sealed partial class TasksPage
             dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
             search.Text = browsingMas ? "" : localSearch;
             Filter();
-            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; RefreshCatalog(); return; }
+            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
             ShowMasSelection();
             const string hint = "安装会下载本次构建验证过的第三方代码及私有运行环境。";
             adaptationStatus.Text = "正在获取插件目录…";
@@ -403,24 +449,52 @@ public sealed partial class TasksPage
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
             if (browsingMas && result == ContentDialogResult.Primary && !remote &&
-                plugins.SelectedItem is MasListing { Package: "auto-mas-bettergi-adapter" } adapter)
+                plugins.SelectedItem is MasListing adapter &&
+                MasComponents.Find(adapter.Package) is { Ready: true, SupportsExecution: true } component)
             {
-                var exe = await DialogHelper.PickOpenFileAsync(("BetterGI 主程序", ".exe"));
-                if (!await DialogHelper.ToUiThreadAsync(window) || exe == null || !_isPageLoaded ||
+                var label = component.ScriptType switch
+                {
+                    "BetterGI" => "BetterGI 主程序",
+                    "Okww" => "ok-ww 主程序",
+                    _ => $"{component.DisplayName} 启动程序",
+                };
+                var exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
+                if (!await DialogHelper.ToUiThreadAsync(window) || exe is null || !_isPageLoaded ||
                     VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
-                if (!Path.GetFileName(exe).Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+                var fileName = Path.GetFileName(exe);
+                if (component.ScriptType == "BetterGI" && !fileName.Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
                 {
                     await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "请选择已安装的 BetterGI.exe。");
                     return;
                 }
+                if (component.ScriptType == "Okww")
+                {
+                    var root = Path.GetDirectoryName(exe) ?? string.Empty;
+                    if (!fileName.Equals("ok-ww.exe", StringComparison.OrdinalIgnoreCase) ||
+                        !File.Exists(Path.Combine(root, "data", "apps", "ok-ww", "app.json")))
+                    {
+                        await DialogHelper.ShowMessageAsync("无法添加 MAS 任务",
+                            "请选择 ok-ww 安装目录中的 ok-ww.exe（同目录需包含 data/apps/ok-ww/app.json）。");
+                        return;
+                    }
+                }
+                if (!File.Exists(exe))
+                {
+                    await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "找不到所选脚本程序。");
+                    return;
+                }
                 if (VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true) is { } added)
                 {
-                    added.MasPlugin = adapter.Package;
-                    added.Name = "BetterGI · MAS";
+                    added.MasPlugin = component.Name;
+                    added.Name = component.DisplayName;
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;
+                    var profile = MasProfile.CreateDefault(component.ScriptType,
+                        MasProfile.RootPathFromScriptPath(exe), component.DisplayName);
+                    added.SetMasProfileJson(profile.ToJson());
                     RecordAddedTask(added);
                     TaskList.ScrollIntoView(added);
+                    await EditMasProfileAsync(added);
                 }
                 return;
             }
@@ -457,6 +531,7 @@ public sealed partial class TasksPage
         var project = FindScriptProject(task, library);
         ScriptSummaryCard.Visibility = project is not null ? Visibility.Visible : Visibility.Collapsed;
         LegacyScriptPathRow.Visibility = project is null ? Visibility.Visible : Visibility.Collapsed;
+        RefreshMasSummary(task);
         if (project is null || task is null) return;
 
         var resolution = LaunchPresetResolver.ForProject(library, project, task.ScriptPath);

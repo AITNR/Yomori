@@ -2,19 +2,33 @@
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import zipfile
 
 assets = Path(__file__).resolve().parents[3] / 'mas-assets'
 manifest = json.loads((assets / 'mas-components.json').read_text('utf8'))
+assert manifest['schema'] == 2, manifest
+assert manifest['runtime']['entry'] == 'python.exe'
+assert manifest['runtime']['license'] and manifest['runtime']['source'].startswith('https://')
+assert set(manifest['plugins']) == {
+    'auto-mas-bettergi-adapter', 'auto-mas-maa-adapter', 'auto-mas-okww-adapter',
+}, manifest['plugins'].keys()
 with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
     home = Path(scratch) / 'mas-runtime' / manifest['runtime']['sha256']
     with zipfile.ZipFile(assets / 'mas-runtime.zip') as archive:
         archive.extractall(home)
+    assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in home.iterdir())
     for name, entry in manifest['plugins'].items():
+        for field in ('version', 'module', 'script_type', 'sha256', 'bytes', 'license', 'source', 'permissions'):
+            assert entry.get(field), (name, field)
+        assert isinstance(entry['supports_execution'], bool)
+        assert entry['source'].startswith('https://')
+        root = Path(scratch) / name / entry['sha256']
         with zipfile.ZipFile(assets / (name + '.zip')) as archive:
-            archive.extractall(Path(scratch) / name / entry['sha256'])
+            assert archive.testzip() is None
+            archive.extractall(root)
+        assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in root.iterdir()), name
+        assert (root / 'src' / entry['module'] / '__init__.py').is_file(), name
         code = '''
 import sys, importlib
 from pathlib import Path
@@ -36,8 +50,17 @@ except SessionUnsupported as exc:
     print('Isolated Worker imported:', sys.argv[2], flush=True)
 else:
     raise AssertionError('Worker accepted mismatched task')
+module = importlib.import_module(sys.argv[2]).PLUGIN
+assert module.script_type_key == sys.argv[3], (module.script_type_key, sys.argv[3])
+check = module.decl.execution_session_check
+if sys.argv[4] == '1':
+    assert callable(check), sys.argv[2]
+else:
+    assert check is None, sys.argv[2]
 '''
-        subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code, Path(scratch) / name / entry['sha256'] / 'src', entry['module']],
+        subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code,
+                        str(root / 'src'), entry['module'], entry['script_type'],
+                        '1' if entry['supports_execution'] else '0'],
                        cwd=home, check=True, timeout=60)
     # Drive the shipped entry and a real BetterGI task through preparation. No game is installed.
     code = r'''

@@ -95,6 +95,10 @@ public sealed class HelloFrame : AgentFrame
 
     [JsonPropertyName("supportsPause")]
     public bool SupportsPause { get; set; }
+
+    /// <summary>MAS 按任务执行能力版本。0 = 旧代理，不支持受控 Worker 拉起与清单校验。</summary>
+    [JsonPropertyName("masExecutor")]
+    public int MasExecutor { get; set; }
 }
 
 public sealed class HelloOkFrame : AgentFrame
@@ -485,6 +489,7 @@ public static class AgentProtocol
                 if (!string.IsNullOrEmpty(f.ActiveCommandId)) fields["activeCommandId"] = f.ActiveCommandId;
                 fields["lastPhase"] = f.LastPhase;
                 fields["supportsPause"] = f.SupportsPause;
+                if (f.MasExecutor > 0) fields["masExecutor"] = f.MasExecutor;
                 break;
             case HelloOkFrame f:
                 fields["serverVersion"] = f.ServerVersion;
