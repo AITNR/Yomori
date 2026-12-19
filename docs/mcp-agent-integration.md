@@ -86,3 +86,15 @@
 | `source_unreachable` / `proxy_error` / `api_rate_limited` | 检查应用网络、代理或限流；不更改全局代理。 |
 | `release_not_found` / `asset_not_matched` / `ambiguous_asset` | 核对官方版本、地区和包类型，不猜测下载地址。 |
 | `checksum_unavailable` / `hash_mismatch` / `directory_conflict` / `permission_denied` | 不绕过校验；核对来源、已有安装或权限。预览失败编号只在当前进程有限期内可查，过期重新预览。 |
+## 全屏观察与绑定输入
+
+在现有 `yomori_status` 确认通道在线后，先调用 `yomori_access_capabilities`。能力结果按当前连接返回，不从 `config.json` 或版本号猜测；离线、未就绪或旧代理只报告不可用。
+
+调用顺序固定为：
+
+1. `yomori_fullscreen_observe`，传 `channel_id`，可选 `region: [x,y,width,height]`。
+2. 保存返回的 PNG、`frame_id`、`frame_digest`、`session_generation` 和宽高。
+3. 用户明确确认后调用 `yomori_fullscreen_input`，传同一凭据、`action`、`position`、`confirm_input: true`。点击和按键都绑定到最近一帧；不接受裸坐标。
+4. 输入成功只表示已派发，不表示应用完成了业务动作。遇到 `FRAME_STALE`、`FRAME_DIGEST_MISMATCH`、`SESSION_GENERATION_CHANGED`、`INPUT_UNCERTAIN` 或释放未知，不要自动重试；重新观察并由用户决定下一步。
+
+`yomori_window_inspect` 可按 `process_exe` 只读枚举可见窗口结构。它不会根据标题、文本或未知控件猜测操作，也不会自动点击弹窗、登录、验证码或游戏业务按钮。旧的 `yomori_screenshot`、`yomori_windows_list`、`yomori_window_input` 接口继续保留。

@@ -106,3 +106,12 @@ AI 只需查看通道内的局部时，用 `yomori_screenshot`，例如 `{"chann
 从同次 CI 的 `window-input-probe` 取出测试工具（需要 .NET 8 Windows Desktop 运行时），在独占的测试副会话运行 `WindowInputProbe.exe delayed > probe.jsonl`。仅对该窗口操作，使用客户区 `(160,120)`。对照 `immediate`、`delayed`、`unchanged`：松键后的第 1 次、第 4 次绘制或始终不改变 marker。独立的 paint 计数用于识别绘制轮次，不保证每轮都被采集。按 run、seq 和 qpc_100ns 比较窗口消息、绘制、代理回执及实际控制帧。测试窗口不监听其他进程。未协调独占时不要向现场发送输入。
 
 在新版主控已监听时运行 `python winui3/tests/WindowInputProbe/check_http.py --expect control`，仅检查工具声明和必定无效的输入参数，不请求租约。只读模式改用 `--expect readonly`，允许控制但需要令牌时用 `--expect token` 验证缺少授权会被拒绝。脚本不读取令牌、不更改设置。
+## 全屏完全访问模式
+
+全屏工具只针对已经连接且代理在线的通道，不启动任务、不自动重连，也不根据窗口标题猜测业务按钮。先调用 `yomori_access_capabilities`，确认目标通道的 `full_frame_observe`、`window_inspect` 和（需要输入时）`full_frame_control`。
+
+调用 `yomori_fullscreen_observe` 获取副会话完整 PNG。返回的 `frame_id`、`frame_digest` 和 `session_generation` 是短期、一次性输入凭据；`region` 可选且坐标仍以返回 PNG 的左上角为原点。
+
+只有在用户明确确认后，才调用 `yomori_fullscreen_input`，并同时传回上述三项凭据、`position` 和 `confirm_input: true`。屏幕摘要变化、代理重连/代次变化、凭据过期、坐标越界、控制权限关闭或回执不确定都会拒绝输入；对 `INPUT_UNCERTAIN` 不要自动重发。
+
+`yomori_window_inspect` 只读返回指定 `process_exe` 的可见窗口结构。未知文本、按钮或控件保持 `unknown`，不会自动激活、点击、登录、处理验证码或判断游戏业务结果。
