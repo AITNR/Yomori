@@ -411,6 +411,23 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
                 let mut reply = match call.op.as_str() {
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
+                    "fullscreen_capabilities" => desktop::reply_data(call.id, "fullscreen_v1".into()),
+                    "fullscreen_inspect" | "fullscreen_bind" => {
+                        let result = if call.op == "fullscreen_bind" {
+                            let state = owner.window_input.lock().unwrap();
+                            if state.blocks_legacy() || owner.busy.load(Ordering::SeqCst) {
+                                Err("WINDOW_BUSY".into())
+                            } else {
+                                let bound = windows.fullscreen_bind(&call.key, call.x, call.y);
+                                if bound.is_ok() { observed_epoch = Some(state.epoch()); }
+                                bound
+                            }
+                        } else { windows.fullscreen_inspect(&call.text, &call.key) };
+                        match result {
+                            Ok(data) => desktop::reply_data(call.id, data),
+                            Err(e) => desktop::fail_reply(&call.id, e),
+                        }
+                    }
                     "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png" => {
                         let epoch = owner.window_input.lock().unwrap().epoch();
                         windows.gpu_desktop_snapshot(&call, || !closed.load(Ordering::Acquire)
@@ -536,7 +553,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             "pointer_drift_px": null, "window_geometry_changed": null, "interrupted": null
                         }));
                         let result = match (window_input, queued) {
-                            (Some(input), Some((epoch, received))) if input.action == "click" => {
+                            (Some(input), Some((epoch, received))) if matches!(input.action.as_str(), "click" | "fullscreen_key") => {
                                 if closed.load(Ordering::Acquire) || received.elapsed() >= Duration::from_millis(1500) {
                                     Err("WINDOW_CLICK_EXPIRED".into())
                                 } else {

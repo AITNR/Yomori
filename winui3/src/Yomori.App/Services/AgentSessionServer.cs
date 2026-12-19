@@ -799,7 +799,8 @@ public sealed partial class AgentSessionServer : IDisposable
         return new(seq, ticks, call.WindowInput?.LeaseId, call.WindowInput?.Binding, epoch);
     }
 
-    internal async Task<McpReplyFrame> WindowInputAsync(string generation, McpCallFrame call, CancellationToken cancellation)
+    internal async Task<McpReplyFrame> WindowInputAsync(string generation, McpCallFrame call, CancellationToken cancellation,
+        Func<bool>? dispatchAllowed = null)
     {
         if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         if (_session is not { IsFresh: true } session || session.Generation != generation)
@@ -858,7 +859,8 @@ public sealed partial class AgentSessionServer : IDisposable
                 return Reject("agent-server.click-unsupported", "当前代理不支持租约内点击，请更新代理并重新连接");
             if (session.InputV2 && action is "move" or "click") call.Text = "window_input_v2";
             if (action == "move" && session.Extensions?.MoveSync == true) call.Text = InputExtensions.Probe;
-            var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation, StillCurrent).ConfigureAwait(false);
+            var reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(3), cancellation,
+                () => StillCurrent() && (dispatchAllowed?.Invoke() ?? true)).ConfigureAwait(false);
             if (!IsCurrent(session)) return Replaced();
             if (action == "move" && reply.Ok && StillCurrent())
             {

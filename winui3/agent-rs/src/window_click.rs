@@ -118,7 +118,8 @@ impl InputState {
         epoch: u64, observed: Option<u64>, busy: bool, tx: Sender<Frame>, trace: &mut Option<Value>) -> Result<(), String> {
         self.tick()?;
         let hold = duration(call.hold_ms)?;
-        let button = Held::parse("mouse_down", call)?;
+        let keyboard = input.action == "fullscreen_key";
+        let button = Held::parse(if keyboard { "key_down" } else { "mouse_down" }, call)?;
         if self.click.is_some() || !input.lease_id.as_deref().is_some_and(|id| self.owns_lease(id)) {
             return Err("WINDOW_LEASE_CHANGED".into());
         }
@@ -134,8 +135,8 @@ impl InputState {
         }
         let sequence = self.sequence.checked_add(1).ok_or("WINDOW_SEQUENCE_EXHAUSTED")?;
         ticks()?;
-        let actual = target.click_position(call.x, call.y)?;
-        if actual != Some(requested) {
+        let actual = if keyboard { target.verify()?; None } else { target.click_position(call.x, call.y)? };
+        if !keyboard && actual != Some(requested) {
             let mut data = position(requested, actual);
             if let Some(t) = trace.take() { data["diagnostics"] = t; }
             reply(tx, call.id.clone(), data, "WINDOW_POINTER_MISMATCH");

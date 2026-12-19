@@ -4,7 +4,13 @@ using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
 
-internal sealed record QueueTaskReceipt(string task_id, string? project_id, string stage = "unknown", int? elapsed_seconds = null);
+internal sealed record QueueTaskReceipt(string task_id, string? project_id, string stage = "unknown", int? elapsed_seconds = null)
+{
+    // No window identity is carried by a task event. Never infer ownership from the current foreground.
+    public string current_phase => stage;
+    public string foreground_window => "unknown";
+    public string script_window => "unknown";
+}
 
 internal sealed record QueueOperation(string Controller, string OperationId, string? RequestDigest, string? RunId,
     string Status, string Owner, string? CommandId = null, bool Running = false, bool NeverDispatched = false, bool Sent = false,

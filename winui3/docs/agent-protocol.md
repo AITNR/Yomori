@@ -434,3 +434,9 @@ YomoriAgent_<账户名>_<通道 id>
 仅在初次 v2 协商成功且调用方查询 capabilities 后，主控用 `window_input_capabilities` 和 `text=window_input_extensions_v1` 只读探测。`data` 为 `version:1` 的 JSON 对象及三个独立布尔值 `input_diagnostics`、`move_frame_sync`、`frame_diagnostics`。旧代理的 v1 字符串不启用扩展。缓存只对当前连接有效。
 
 支持移动同步时 `move` 使用相同扩展标记，成功移动记录新 QPC 时间和递增输入号；无有效 GPU 源或时钟则 `move_sync_available:false`。`afterInputSequence` 既能标识点击释放也能标识移动完成。`diagnostics:true` 仅按请求发送。输入 `data` 可附 `diagnostics`；控制读取的诊断 `data` 使用 JSON 封装 `source` 字符串及源时间差，主控核实后还原原始数字字符串再走原确认流程。未请求诊断时仍是原始数字字符串。保留 `frameTimingUs` 五项顺序和槽 ABI。
+
+### 全屏观察与绑定（代理 3.2.17）
+
+`fullscreen_capabilities` 仅在返回 `fullscreen_v1` 时可用。`fullscreen_inspect` 以 `text` 和 `key` 分别传可选进程文件名和窗口引用，返回 `windows` 与 `partial`。引用不授予控制。`fullscreen_bind` 在无租约、无任务时核对引用、前台、几何及桌面物理像素命中，返回内部窗口绑定、序号和客户区坐标，不发送输入。
+
+主控只在最新一次观察后 5 秒内使用该绑定，按原 `window_input` 协议申请独占租约。`fullscreen_key` 是租约内单键定时按放，复用点击的释放定时器和清理路径，不把键盘动作当作鼠标命中。超时、回执不全或清理未确认时不得重放。旧代理不降级派发。

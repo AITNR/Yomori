@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--expect', choices=['control', 'readonly', 'token'], required=True)
     args = parser.parse_args()
     listed = rpc(args.port, 'tools/list', {})['result']['tools']
-    tools = {t['name']: t['inputSchema']['properties'] for t in listed}
+    tools = {t['name']: t['inputSchema'].get('properties', {}) for t in listed}
     for name in ['yomori_window_input', 'yomori_frames']:
         if tools[name].get('diagnostics', {}).get('type') != 'boolean':
             raise RuntimeError(f'{name}: diagnostics schema unavailable')
@@ -49,9 +49,14 @@ def main():
             raise RuntimeError('unexpected access/argument result')
     bad_fullscreen = dict(channel_id=uuid.uuid4().hex, frame_id='expired', frame_digest='sha256:' + '0' * 64,
                           session_generation=uuid.uuid4().hex, action='click', position=[0, 0])
-    missing_confirmation = rpc(args.port, 'tools/call', dict(name='yomori_fullscreen_input', arguments=bad_fullscreen))
-    if args.expect == 'control' and not missing_confirmation['result'].get('isError'):
-        raise RuntimeError('fullscreen input without confirmation was accepted')
+    for arguments, code in [(bad_fullscreen, 'INPUT_CONFIRM_REQUIRED'),
+                            (dict(bad_fullscreen, confirm_input=False), 'INPUT_CONFIRM_REQUIRED'),
+                            (dict(bad_fullscreen, confirm_input=True), 'FRAME_STALE'),
+                            (dict(bad_fullscreen, confirm_input=True, x=0), 'INPUT_ARGUMENTS_INVALID')]:
+        result = rpc(args.port, 'tools/call', dict(name='yomori_fullscreen_input', arguments=arguments))['result']
+        expected = {'control': code, 'readonly': 'CONTROL_DISABLED', 'token': '令牌'}[args.expect]
+        if not result.get('isError') or expected not in result['content'][0]['text']:
+            raise RuntimeError(f'fullscreen input did not reject with {expected}')
     print('Window/fullscreen access schemas and negative calls passed:', args.expect)
 
 

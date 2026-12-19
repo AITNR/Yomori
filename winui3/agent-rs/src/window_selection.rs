@@ -232,6 +232,22 @@ fn same_identity(a: &Window, b: &Window) -> bool {
         == (b.hwnd, b.pid, b.tid, b.started_at, b.session)
 }
 impl WindowFrames {
+    pub(crate) fn fullscreen_bind(&mut self, key: &str, x: i32, y: i32) -> Result<String, String> {
+        let _dpi = PhysicalPixels::enter()?;
+        self.selection.prepare()?;
+        let (at, target) = self.selection.refs.get(key).cloned().ok_or("FRAME_STALE")?;
+        if at.elapsed() >= Duration::from_secs(30) { return Err("FRAME_STALE".into()); }
+        target.verify_mode(false)?;
+        let rect = target.window.client;
+        let cx = x.checked_sub(rect.left).ok_or("POSITION_OUT_OF_BOUNDS")?;
+        let cy = y.checked_sub(rect.top).ok_or("POSITION_OUT_OF_BOUNDS")?;
+        target.check_point(cx, cy)?;
+        let (binding, seq) = self.record_bound(&target);
+        self.latest_input = Some((target, Instant::now()));
+        self.input_source.clear();
+        self.input_gpu = None;
+        Ok(json!({"binding":binding,"seq":seq,"x":cx,"y":cy}).to_string())
+    }
     pub(crate) fn list_windows(&mut self, exe: &str) -> Result<String, String> {
         let _dpi = PhysicalPixels::enter()?;
         let rows = self.selection.candidates(exe, true)?;
@@ -261,3 +277,6 @@ fn destruction_retires_even_reused_handles() {
     b.started_at += 1;
     assert!(!same_identity(&a, &b));
 }
+
+#[path = "fullscreen.rs"]
+mod fullscreen;

@@ -73,7 +73,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_access_capabilities", "查询全屏观察和输入能力",
             "只读返回每个通道已协商的全屏观察、窗口检查和绑定输入能力，不返回凭据或路径。",
-            """{"type":"object","additionalProperties":false}""",
+            """{"type":"object","properties":{},"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_fullscreen_observe", "获取绑定凭据的完整屏幕",
             "返回完整副会话 PNG 和短期 frame_id/frame_digest。后续输入必须使用同一凭据；可选 region 为 [x,y,width,height]。",
@@ -84,9 +84,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1,"maxLength":128},"frame_id":{"type":"string","minLength":1,"maxLength":64},"frame_digest":{"type":"string","minLength":16,"maxLength":80},"session_generation":{"type":"string","minLength":1,"maxLength":128},"action":{"enum":["click","double_click","key"]},"position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"button":{"enum":["left","right","middle"]},"hold_ms":{"type":"integer","minimum":1,"maximum":1000},"key":{"type":"string","maxLength":64},"confirm_input":{"const":true}},"required":["channel_id","frame_id","frame_digest","session_generation","action","position","confirm_input"],"additionalProperties":false}""",
             readOnly: false, destructive: true, idempotent: false),
         Tool("yomori_window_inspect", "检查通道窗口结构",
-            "只读返回已协商代理可读取的窗口结构；无法可靠读取的文本或按钮返回 unknown，不自动点击。当前按进程文件名检查。",
-            """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1,"maxLength":128},"process_exe":{"type":"string","pattern":"^[^\\\\/:*?\"<>|]+\\.exe$"}},"required":["channel_id","process_exe"],"additionalProperties":false}""",
-            readOnly: true, destructive: false, idempotent: true),
+            "只读枚举可核验窗口，可按进程文件名或短期引用筛选。未知控件不推断、不点击。",
+            """{"type":"object","properties":{"channel_id":{"type":"string","minLength":1,"maxLength":128},"process_exe":{"type":"string","minLength":5,"maxLength":255},"window_ref":{"type":"string","pattern":"^[a-zA-Z0-9+/]{32}$"}},"required":["channel_id"],"additionalProperties":false}""",
+            readOnly: true, destructive: false, idempotent: false),
         Tool("yomori_diagnostics", "查询运行能力与脚本诊断",
             "只读。可用 diagnosticId 查询本次启动期间的脱敏失败详情。",
             """{"type":"object","properties":{"diagnosticId":{"type":"string","maxLength":64}},"additionalProperties":false}""",
@@ -256,6 +256,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         try { _listenerCts?.Cancel(); }
         catch (Exception error) { FailureLog.Write("mcp-server.cancel-listener", error); }
         _frameTimer?.Dispose(); _frameTimer = null;
+        _fullscreenTickets.Clear();
         ReapFrames(all: true);
         try { _listener?.Stop(); _listener?.Close(); }
         catch (Exception error) { FailureLog.Write("mcp-server.close-listener", error); }
@@ -427,7 +428,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             if (!hasArgs && tool != "yomori_access_capabilities") return Err("缺少工具参数");
             if (_access.TokenRequired && !_access.Authorized(http.Headers["Authorization"])) return Err("需要有效 Bearer 令牌");
-            if (tool == "yomori_fullscreen_input" && !_vm.Config.McpAllowControl) return Err("CONTROL_DISABLED");
+            if (tool == "yomori_fullscreen_input" && !_vm.Config.McpAllowControl) return AccessError("CONTROL_DISABLED");
             return await FullAccessAsync(tool, hasArgs ? a : default).ConfigureAwait(false);
         }
         if (tool == "yomori_diagnostics")

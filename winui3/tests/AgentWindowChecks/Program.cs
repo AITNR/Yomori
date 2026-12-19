@@ -3,6 +3,18 @@ using System.Net.Sockets;
 using Yomori.Services;
 
 PreviewStallChecks.Run();
+{
+    var ticket = new FullscreenTicket("id", "ch", "g", 1, "hash", "full", 8, 6, 10, 20, 5000, "ref", "mode", "user");
+    Require(ticket.Validate("id", "g", "hash", 7, 5, 4999, true) == null, "Last pixel");
+    Require(ticket.Validate("id", "g", "hash", 7, 5, 5000, true) == "FRAME_STALE", "Deadline");
+    Require(ticket.Validate("old", "g", "hash", 0, 0, 1, true) == "FRAME_STALE", "Superseded frame");
+    Require(ticket.Validate("id", "old", "hash", 0, 0, 1, true) == "SESSION_GENERATION_CHANGED", "Reconnect");
+    Require(ticket.Validate("id", "g", "other", 0, 0, 1, true) == "FRAME_DIGEST_MISMATCH", "Digest");
+    Require(ticket.Validate("id", "g", "hash", 8, 0, 1, true) == "POSITION_OUT_OF_BOUNDS", "Crop bounds");
+    Require(ticket.Validate("id", "g", "hash", 0, 0, 1, false) == "CONTROL_DISABLED", "Read only");
+    using var duplicate = System.Text.Json.JsonDocument.Parse("""{"confirm_input":false,"confirm_input":true}""");
+    Require(!FullscreenTicket.Fields(duplicate.RootElement, "confirm_input"), "Duplicate confirmation");
+}
 
 {
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
