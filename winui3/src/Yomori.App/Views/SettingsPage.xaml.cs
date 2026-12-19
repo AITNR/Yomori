@@ -3620,8 +3620,29 @@ public sealed partial class SettingsPage : Page
         McpAllowControlBox.IsChecked = VM.Config.McpAllowControl;
         McpPortBox.Value = VM.Config.McpPort;
         McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
+        McpQueueSwitch.IsOn = VM.Config.ConditionalQueueEnabled;
+        McpQueueSwitch.IsEnabled = !AppConfig.QueueEnvironmentOverride;
+        McpQueueHint.Text = AppConfig.QueueEnvironmentOverride
+            ? "环境变量 YOMORI_CONDITIONAL_QUEUE=1 已启用队列。移除后重启可在此设置。"
+            : "允许客户端按快照启动指定通道。关闭后仍可凭操作号查询和取消已有运行。";
+        McpConfirmSwitch.IsOn = VM.Config.McpConfirmScriptEdits;
         McpPortBox.IsEnabled = !mcpLocked;
         McpEnabledSwitch.IsEnabled = !mcpLocked;
+    }
+
+    private void OnMcpPolicyToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle) return;
+        var queue = toggle == McpQueueSwitch;
+        var config = VM.Config;
+        bool before = queue ? config.McpConditionalQueue : config.McpConfirmScriptEdits;
+        void Set(bool value)
+        {
+            if (queue) config.McpConditionalQueue = value;
+            else config.McpConfirmScriptEdits = value;
+        }
+        if (before != toggle.IsOn && !VM.TrySaveEdit("settings.mcp-policy", Guid.NewGuid().ToString("N"),
+            () => Set(toggle.IsOn), () => Set(before), syncStartup: false)) SyncMcpControls();
     }
 
     private void OnMcpAllowControlChanged(object sender, RoutedEventArgs e)

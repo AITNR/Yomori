@@ -1005,6 +1005,14 @@
                                                   Toggled="OnMcpEnabledToggled" />
                                 </StackPanel>
                             </Grid>
+                            <StackPanel Margin="16,0,16,12" Spacing="6">
+                                <TextBlock Text="默认本机免令牌，同机其他会话也可能访问。设置 YOMORI_MCP_TOKEN 并重启后，控制请求须携带令牌。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                                <ToggleSwitch x:Name="McpQueueSwitch" Header="MCP 条件队列" Toggled="OnMcpPolicyToggled" />
+                                <TextBlock x:Name="McpQueueHint" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                                <ToggleSwitch x:Name="McpConfirmSwitch" Header="普通脚本设置逐次确认" Toggled="OnMcpPolicyToggled" />
+                                <TextBlock Text="关闭后，允许控制的客户端可直接修改已授权任务的普通选项。保存不会启动脚本。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                                <Button Content="管理脚本授权" Click="OnManageScriptAccess" />
+                            </StackPanel>
                             <Border x:Name="McpSettingDivider" Style="{StaticResource YomoriRowDividerStyle}" />
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">

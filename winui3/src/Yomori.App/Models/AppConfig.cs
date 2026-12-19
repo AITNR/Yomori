@@ -208,6 +208,18 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _mcpAllowControl, value);
     }
 
+    [JsonPropertyName("mcp_conditional_queue")]
+    public bool McpConditionalQueue { get; set; }
+
+    [JsonPropertyName("mcp_confirm_script_edits")]
+    public bool McpConfirmScriptEdits { get; set; } = true;
+
+    [JsonIgnore]
+    public bool ConditionalQueueEnabled => McpConditionalQueue || QueueEnvironmentOverride;
+
+    internal static bool QueueEnvironmentOverride =>
+        Environment.GetEnvironmentVariable("YOMORI_CONDITIONAL_QUEUE")?.Trim() == "1";
+
     [JsonPropertyName("mcp_port")]
     public int McpPort
     {
@@ -535,6 +547,8 @@ public sealed class AppConfig : ObservableObject
         McpEnabled = McpEnabled,
         McpAllowControl = McpAllowControl,
         McpPort = McpPort,
+        McpConditionalQueue = McpConditionalQueue,
+        McpConfirmScriptEdits = McpConfirmScriptEdits,
         UpdateChannel = UpdateChannel,
         PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,
         UpdateCheckMode = UpdateCheckMode,
