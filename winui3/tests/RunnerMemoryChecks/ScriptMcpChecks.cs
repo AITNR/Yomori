@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Yomori.Models;
 
@@ -8,11 +9,13 @@ namespace Yomori.Services;
 public sealed partial class YomoriMcpServer
 {
     private readonly string PackageRoot = Directory.CreateTempSubdirectory("yomori-script-check-").FullName;
+    private string McpMaterialRoot => Path.Combine(PackageRoot, "gui_profiles");
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _listenerCts = new();
     private readonly TestVm _vm = new();
     private static void _log(string text) => Console.WriteLine(text);
     private static object Ok(object data) => new { structuredContent = data };
+    private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
     private static Task<T> OnUiAsync<T>(Func<T> fn) => Task.FromResult(fn());
     private sealed class TestVm
     {
@@ -21,10 +24,54 @@ public sealed partial class YomoriMcpServer
         internal List<TaskConfig> Tasks => Config.Tasks;
         internal bool CanEditScripts = true;
         internal bool SaveOk = true;
+        internal bool CanEditMcpConfiguration => CanEditScripts && !ScriptTransferGate.BlocksStart;
+        internal ConfigManager? ConfigStore;
+        internal byte[]? ReadManagedScriptSettingsBaseline() => ConfigStore is { } store && Config.ManagedScriptProfiles is { } profiles
+            ? ManagedScriptSettingsStore.Capture(store.ConfigPath, profiles) : null;
+        internal bool SaveManagedScriptSettings(byte[] baseline, ManagedScriptProfile current, ManagedScriptProfile next)
+        {
+            if (!SaveOk || ConfigStore is not { } store || Config.ManagedScriptProfiles is not { } profiles) return false;
+            var index = profiles.IndexOf(current);
+            if (index < 0) return false;
+            var updated = profiles.ToList();
+            updated[index] = next;
+            if (!ManagedScriptSettingsStore.Commit(store.ConfigPath, baseline, updated)) return false;
+            Config.ManagedScriptProfiles = updated;
+            return true;
+        }
+        internal int RefreshDisplayCalls;
+        internal int RefreshAppearanceCalls;
+        internal void RefreshMcpDisplayPreferences(bool clientModeChanged) => RefreshDisplayCalls++;
+        internal void RefreshMcpAppearance() => RefreshAppearanceCalls++;
+        internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> draft, bool fromMcp)
+        {
+            if (!fromMcp || parent.IsFinishTask || !Tasks.Contains(parent)) return false;
+            var before = parent.Subtasks;
+            return SaveMcpConfiguration(() => parent.Subtasks = draft, () => parent.Subtasks = before, tasksChanged: true);
+        }
+        internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false, bool tasksChanged = false)
+        {
+            var orders = Tasks.Select(t => (t, t.Order)).ToArray();
+            apply();
+            TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
+            if (SaveOk)
+            {
+                ConfigStore?.Save(Config, "fixture");
+                return true;
+            }
+            rollback();
+            foreach (var (task, order) in orders) task.Order = order;
+            return false;
+        }
         internal Func<bool> Undo = () => false;
         internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId) => ScriptSetup.SaveEdit(
             Tasks, Config.Rdp.Channels, current, draft, () => SaveOk, out Undo);
     }
+    private readonly HashSet<string> _syntheticOnline = new(StringComparer.Ordinal);
+    private sealed record SyntheticRuntime(string State, bool AgentOnline, bool McpReady = false);
+    private SyntheticRuntime BuildRuntime(RdpChannel channel, string mode, bool createAgent = true) => _syntheticOnline.Contains(channel.Id)
+        ? new("Connected", true) : new("Disconnected", false);
+    private IEnumerable<SyntheticRuntime> ListRuntimesUnsafe() => _vm.Config.Rdp.Channels.Select(c => BuildRuntime(c, _vm.RdpSettings.ClientMode));
     private static void Check(bool ok, string why)
     {
         if (!ok) throw new InvalidOperationException(why);
@@ -76,7 +123,24 @@ public sealed partial class YomoriMcpServer
         Status(await Call(task, new { action = "create", projectId, channelId, entryId = "x", args = "ignored" }), "invalid_arguments");
         Status(await Call(task, new { action = "create", projectId, channelId = "missing", entryId = "x" }), "invalid_channel");
         using (ScriptTransferGate.TryEnter()) Status(await Call(package, new { action = "download", projectId }), "busy");
+        var sra = await Call(package, new { action = "download", projectId = "sra" });
+        Status(sra, "confirmation_required");
+        var sraPreview = sra.GetProperty("preview");
+        Check(Prop(sraPreview, "asset") == "StarRailAssistant_v1.0.0.zip"
+            && Prop(sraPreview, "sha256").Length == 64, "official SRA full package");
+        UpdateService.ForeignAsset = true;
         Status(await Call(package, new { action = "download", projectId = "sra" }), "manual_required");
+        UpdateService.ForeignAsset = false;
+        UpdateService.MissingDigest = true;
+        Status(await Call(package, new { action = "download", projectId }), "unverified_package");
+        UpdateService.MissingDigest = false;
+        var firstPin = Prop(await Call(package, new { action = "download", projectId }), "confirmation");
+        UpdateService.DigestOverride = new string('A', 64);
+        Status(await Call(package, new { action = "download", projectId, confirmation = firstPin }), "stale");
+        var badPin = Prop(await Call(package, new { action = "download", projectId }), "confirmation");
+        Status(await Wait(await Call(package, new { action = "download", projectId, confirmation = badPin })), "hash_mismatch");
+        Check(!Directory.EnumerateFileSystemEntries(PackageRoot).Any(), "bad digest left files");
+        UpdateService.DigestOverride = null;
         _vm.Config.PreferMirrorChyanForScripts = true;
         var mirror = await Call(package, new { action = "download", projectId = "sra" });
         Status(mirror, "confirmation_required");
@@ -217,7 +281,23 @@ internal static class MirrorChyanUpdate
 internal static class UpdateService
 {
     internal static string Version = "v1.0.0";
-    internal static bool BlockDownload;
+    internal static bool BlockDownload, ForeignAsset, MissingDigest;
+    internal static string? DigestOverride;
+
+    private static byte[] Payload(bool executable)
+    {
+        if (executable) return File.ReadAllBytes(Environment.ProcessPath!);
+        using var stream = new MemoryStream();
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry(OneDragonInstallation.RuntimeLauncher);
+            entry.LastWriteTime = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            using var output = entry.Open();
+            using var input = File.OpenRead(Environment.ProcessPath!);
+            input.CopyTo(output);
+        }
+        return stream.ToArray();
+    }
     internal static HttpClient NetworkClient(UpdateNetworkSettings network, bool allowAutoRedirect = true) =>
         throw new InvalidOperationException("Runner checks do not fetch adaptation releases.");
 
@@ -229,23 +309,33 @@ internal static class UpdateService
         {
             "AliceJump/ok-end-field" => $"ok-ef-win32-China-setup-{Version}.exe",
             "OneDragon-Anything/ZenlessZoneZero-OneDragon" => $"ZenlessZoneZero-OneDragon-{Version}-WithRuntime-Full.zip",
+            "Shasnow/StarRailAssistant" => $"StarRailAssistant_{Version}.zip",
             _ => throw new InvalidOperationException("Unexpected repository"),
         };
-        var url = $"https://github.com/{repository}/releases/download/{Version}/{name}";
+        var url = $"https://github.com/{(ForeignAsset ? "another/project" : repository)}/releases/download/{Version}/{name}";
+        var sha = DigestOverride ?? Convert.ToHexString(SHA256.HashData(Payload(name.EndsWith(".exe", StringComparison.Ordinal))));
+        var digest = MissingDigest ? null : "sha256:" + sha;
+        if (repository == "Shasnow/StarRailAssistant")
+        {
+            var variant = $"StarRailAssistant_Core_{Version}.zip";
+            return Task.FromResult<JsonDocument?>(JsonSerializer.SerializeToDocument(new
+            {
+                tag_name = Version,
+                assets = new[] { new { name = variant, browser_download_url = $"https://github.com/{repository}/releases/download/{Version}/{variant}", digest },
+                    new { name, browser_download_url = url, digest } }
+            }));
+        }
         return Task.FromResult<JsonDocument?>(JsonSerializer.SerializeToDocument(new
-            { tag_name = Version, assets = new[] { new { name, browser_download_url = url } } }));
+            { tag_name = Version, assets = new[] { new { name, browser_download_url = url, digest } } }));
     }
     internal static async Task<(bool Ok, string Message)> DownloadAsync(string url, string path,
         UpdateNetworkSettings network, IProgress<double> progress, CancellationToken token, TimeSpan timeout,
-        string? expectedSha256, string? correlation = null)
+        string? expectedSha256, string? correlation = null, bool? mirrorDelivery = null)
     {
         if (BlockDownload) await Task.Delay(Timeout.Infinite, token);
-        if (url.EndsWith(".exe", StringComparison.Ordinal)) File.Copy(Environment.ProcessPath!, path);
-        else
-        {
-            using var zip = ZipFile.Open(path, ZipArchiveMode.Create);
-            zip.CreateEntryFromFile(Environment.ProcessPath!, OneDragonInstallation.RuntimeLauncher);
-        }
+        if (expectedSha256 is null || mirrorDelivery is not false)
+            throw new InvalidOperationException("An upstream transfer must be pinned and not be marked as a mirror download.");
+        await File.WriteAllBytesAsync(path, Payload(url.EndsWith(".exe", StringComparison.Ordinal)), token);
         return (true, "");
     }
 }

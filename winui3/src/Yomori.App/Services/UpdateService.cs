@@ -1292,7 +1292,8 @@ public static class UpdateService
         TimeSpan? timeout = null,
         string? expectedSha256 = null,
         string? correlation = null,
-        TimeSpan? readIdleTimeout = null)
+        TimeSpan? readIdleTimeout = null,
+        bool? mirrorDelivery = null)
     {
         var attempt = Guid.NewGuid().ToString("N");
         var id = correlation ?? attempt;
@@ -1300,7 +1301,7 @@ public static class UpdateService
         var clock = Stopwatch.StartNew();
         var phase = "connect";
         var cleanupPartial = correlation is null;
-        var viaMirror = expectedSha256 is not null;
+        var viaMirror = mirrorDelivery ?? (expectedSha256 is not null);
         long received = 0;
 
         try
@@ -1334,7 +1335,7 @@ public static class UpdateService
                 Directory.CreateDirectory(directory);
             }
 
-            using var hash = viaMirror ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+            using var hash = expectedSha256 is not null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
             using var readDeadline = readIdleTimeout.HasValue ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
             phase = "open-response";
             await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
@@ -1396,7 +1397,7 @@ public static class UpdateService
                     expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
                 FailureLog.Write("update.download-hash-mismatch", correlation: id, elapsedMs: clock.ElapsedMilliseconds);
-                return (false, "Mirror 酱安装包 SHA-256 校验失败。");
+                return (false, "下载包 SHA-256 校验失败。");
             }
 
             phase = "publish-file";
@@ -1423,7 +1424,7 @@ public static class UpdateService
         catch (Exception ex)
         {
             FailureLog.Write($"update.download-{phase}", ex, id, elapsedMs: clock.ElapsedMilliseconds);
-            return (false, expectedSha256 is null ? $"下载失败：{ex.Message}" : "Mirror 酱下载失败。");
+            return (false, viaMirror ? "Mirror 酱下载失败。" : expectedSha256 is null ? $"下载失败：{ex.Message}" : "下载失败。");
         }
         finally
         {

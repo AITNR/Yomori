@@ -659,6 +659,17 @@ public sealed partial class MainWindow : Window
     /// <summary>当前系统是否支持亚克力（真模糊）。同样要 Windows 11 22H2 起。</summary>
     public static bool IsAcrylicSupported => DesktopAcrylicController.IsSupported();
 
+    internal void ApplyThemePreference(string theme)
+    {
+        if (Content is not FrameworkElement root) return;
+        root.RequestedTheme = theme switch
+        {
+            "light" => ElementTheme.Light,
+            "dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+    }
+
     public void ApplyBackdrop()
     {
         var config = App.ViewModel?.Config;

@@ -307,6 +307,7 @@ public sealed partial class SettingsPage : Page
             _themeHintCts?.Cancel();
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
+            VM.McpDisplayPreferencesChanged -= OnMcpDisplayPreferencesChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
             if (_latestUpdateNotification is { } update)
@@ -318,6 +319,8 @@ public sealed partial class SettingsPage : Page
         {
             var queue = DispatcherQueue;
             _unloaded = false;
+            VM.McpDisplayPreferencesChanged -= OnMcpDisplayPreferencesChanged;
+            VM.McpDisplayPreferencesChanged += OnMcpDisplayPreferencesChanged;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
             ScriptAdaptationUpdates.Changed += OnScriptAdaptationChanged;
             SetUpdateNotification(_latestUpdateNotification);
@@ -709,19 +712,7 @@ public sealed partial class SettingsPage : Page
     }
 
     private static void ApplyTheme(string theme)
-    {
-        if (App.MainWindow?.Content is not FrameworkElement root)
-        {
-            return;
-        }
-
-        root.RequestedTheme = theme switch
-        {
-            "light" => ElementTheme.Light,
-            "dark" => ElementTheme.Dark,
-            _ => ElementTheme.Default,
-        };
-    }
+        => App.MainWindow?.ApplyThemePreference(theme);
 
     /// <summary>
     /// 开发者模式：改完立刻生效（主控端 <c>Config.PropertyChanged</c> 那边重排日志页）
@@ -2178,14 +2169,13 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var render = ClientModes.ResolveRenderBackend(item.Key, VM.RdpSettings.RenderBackend);
+        var autoSwitchedRender = render != RenderBackends.Normalize(VM.RdpSettings.RenderBackend);
         VM.RdpSettings.ClientMode = item.Key;
-        var autoSwitchedRender = false;
-        if (item.Key == ClientModes.DirectGpu &&
-            RenderBackends.Normalize(VM.RdpSettings.RenderBackend) == RenderBackends.Software)
+        if (autoSwitchedRender)
         {
-            VM.RdpSettings.RenderBackend = RenderBackends.Auto;
+            VM.RdpSettings.RenderBackend = render;
             SyncRenderBackendSelection();
-            autoSwitchedRender = true;
         }
         if (!ClientModes.UsesMstscax(item.Key))
         {
@@ -2211,6 +2201,24 @@ public sealed partial class SettingsPage : Page
         {
             RenderBackendCombo.SelectedValue = key;
         }
+    }
+
+    private void OnMcpDisplayPreferencesChanged()
+    {
+        if (_unloaded || !IsLoaded) return;
+        var previous = _syncing;
+        _syncing = true;
+        try
+        {
+            SyncClientModeSelection();
+            SyncRenderBackendSelection();
+            SyncDecodeBackendSelection();
+            ThemeBox.SelectedIndex = IndexOfItem(AppConfig.ThemeItems, VM.Config.Theme);
+            BackdropBox.SelectedIndex = IndexOfItem(WindowBackdrops.Items, WindowBackdrops.Normalize(VM.Config.Backdrop));
+            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(VM.Config.BackdropOpacity);
+            UpdateBackdropUi();
+        }
+        finally { _syncing = previous; }
     }
 
     /// <summary>解码方式下拉框与渲染后端一样受 x:Bind 求值顺序影响，ctor 和 Loaded 都补一次。</summary>

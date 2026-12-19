@@ -801,6 +801,26 @@ pub(crate) fn verify_hardware_adapter(luid: i64) -> Result<(), String> {
     Ok(())
 }
 
+// A probe creates only a hardware device, never a WGC session or preview.
+pub(crate) fn desktop_snapshot_luid(report: &WgcReporter) -> Result<i64, String> {
+    let mut device = std::ptr::null_mut();
+    let mut level = 0;
+    let hr = unsafe { D3D11CreateDevice(std::ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE,
+        0, D3D11_CREATE_DEVICE_BGRA_SUPPORT, std::ptr::null(), 0, D3D11_SDK_VERSION,
+        &mut device, &mut level, std::ptr::null_mut()) };
+    if hr < 0 || device.is_null() {
+        unsafe { com_release(device) };
+        return Err(native_failure(report, "snapshot_adapter_device", hr, "无法选择硬件采集适配器"));
+    }
+    let dxgi = unsafe { com_qi(device, &IID_IDXGIDEVICE) };
+    unsafe { com_release(device) };
+    let dxgi = dxgi.map_err(|hr| native_failure(report, "snapshot_adapter_query", hr, "无法核对硬件采集适配器"))?;
+    let (_, luid) = unsafe { query_adapter_info(dxgi, report) };
+    unsafe { com_release(dxgi) };
+    if luid == 0 { return Err("硬件采集适配器无效".into()); }
+    Ok(luid)
+}
+
 impl WgcCapturer {
     pub(crate) fn new(wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>,
         report: WgcReporter, lifecycle: WgcLifecycleReporter) -> Result<Self, String> {

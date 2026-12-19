@@ -83,6 +83,10 @@ public static class ClientModes
     /// <summary>是否为本机显存直传模式（跨会话 DXGI 共享纹理 + RDPEGFX FrameAck 流控停帧）。</summary>
     public static bool IsDirectGpu(string? value) => Normalize(value) == DirectGpu;
 
+    // A display preference change must use the same Direct GPU compatibility rule in WinUI and MCP.
+    public static string ResolveRenderBackend(string? mode, string? backend) =>
+        IsDirectGpu(mode) ? RenderBackends.Auto : RenderBackends.Normalize(backend);
+
     /// <summary>是否 mstscax 纹理模式（宿主窗口 DWM 隐身 + WGC 取纹理）。</summary>
     public static bool IsCaptureTexture(string? value) => Normalize(value) == MstscaxCapture;
 
@@ -1424,6 +1428,8 @@ public sealed class RdpCandidateProcess
 /// <summary>Agent 的运行状态快照。</summary>
 public sealed class RdpStatus
 {
+    internal string SourceGeneration { get; set; } = "";
+    public string TerminalOutcome { get; set; } = "";
     public string CommandId { get; set; } = string.Empty;
     public string AgentUser { get; set; } = string.Empty;
     /// <summary>状态中记录的代理版本。空值表示版本未知。</summary>

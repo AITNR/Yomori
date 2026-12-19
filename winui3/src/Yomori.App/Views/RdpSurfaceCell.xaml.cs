@@ -858,8 +858,9 @@ public sealed partial class RdpSurfaceCell : UserControl
         //    反过来会把「已静音 / 已锁定」的强调色又刷回灰色。
         ApplyIconButtonChrome();
 
-        // 锁定 / 静音都有状态，且都按通道记忆 —— 每拍都从 VM 取，不缓存
-        ApplyLockChrome(hasClient && VM.IsSurfaceInputLocked(_channelId));
+        // 状态源是通道。全屏期间仍可能改变手动锁，归位时画面闸门也要同步。
+        SurfaceView.IsInputLocked = hasClient && VM.IsSurfaceInputLocked(_channelId);
+        ApplyLockChrome(SurfaceView.IsInputLocked);
         ApplyMuteChrome(hasClient && VM.IsSurfaceMuted(_channelId));
 
         StateText.Text = ComposeStateText(VM.SurfaceStateText(_channelId));

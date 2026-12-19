@@ -202,6 +202,7 @@ pub struct RunSummary {
 
 #[derive(Default)]
 struct StatusState {
+    terminal_outcome: String,
     phase: String,
     status_text: String,
     current_task: String,
@@ -916,6 +917,7 @@ impl Runner {
             agent_user: self.config.agent_user.clone(),
             agent_version: self.config.agent_version.clone(),
             phase: state.status.phase.clone(),
+            terminal_outcome: state.status.terminal_outcome.clone(),
             status_text: state.status.status_text.clone(),
             current_task: state.status.current_task.clone(),
             progress: state.status.progress,
@@ -1196,11 +1198,16 @@ impl Runner {
 
         // 终态先发，调用方随后才做会话处置（协议 3.9：不能等原生回调）。
         self.push_status(|state| {
-            state.status.phase = "done".to_string();
+            let (phase, outcome) = terminal_phase(stopped, had_error);
+            state.status.phase = phase.into();
+            state.status.terminal_outcome = outcome.into();
             state.status.status_text = summary.to_string();
-            state.status.current_task = String::new();
+            state.status.current_task.clear();
+            let index = state.status.progress;
+            let total = state.status.total;
+            let elapsed = state.status.elapsed_seconds;
+            push_event(state, "finished", summary, "", index, total, elapsed, had_error && !stopped);
         });
-        self.append_event("finished", summary, had_error);
 
         if session_finish != finish_mode::KEEP {
             self.log(&format!("[收尾] 本通道任务已结束，按收尾任务配置执行：{}。",
@@ -3281,4 +3288,21 @@ mod tests {
         assert_eq!(split_arguments("--a \"b c\" --d"), vec!["--a", "b c", "--d"]);
         assert_eq!(quote_join(&["b c".to_string()]), "\"b c\"");
     }
+}
+
+fn terminal_phase(stopped: bool, had_error: bool) -> (&'static str, &'static str) {
+    match (stopped, had_error) {
+        (true, _) => ("stopped", "cancelled"),
+        (false, true) => ("error", "failed"),
+        _ => ("done", "completed"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn conditional_terminal_outcomes_do_not_infer_completion_on_stop() {
+    assert_eq!(terminal_phase(true, false), ("stopped", "cancelled"));
+    assert_eq!(terminal_phase(true, true), ("stopped", "cancelled"));
+    assert_eq!(terminal_phase(false, true), ("error", "failed"));
+    assert_eq!(terminal_phase(false, false), ("done", "completed"));
 }

@@ -63,6 +63,53 @@ impl WindowFrames {
         result.unwrap_or_else(|error| desktop::fail_reply(&call.id, error))
     }
 
+    // Authenticated, read-only whole-monitor snapshot. A fresh WGC session is scoped
+    // to this request: it can provide a first frame for an otherwise static desktop.
+    // No main-controller renderer, preview consumer, cached frame or input binding.
+    pub(crate) fn gpu_desktop_snapshot(&self, call: &desktop::CallParams, current: impl Fn() -> bool) -> Frame {
+        let result = (|| -> Result<Frame,String> {
+            let info = call.op == "gpu_desktop_snapshot_info";
+            if !valid_desktop_snapshot_request(call) { return Err("MCP_DESKTOP_INVALID_REQUEST".into()); }
+            let _dpi = PhysicalPixels::enter()?;
+            let report = self.capture_report();
+            let verify_desktop = || {
+                if !current() { return Err("MCP_DESKTOP_SESSION_CHANGED".to_string()); }
+                if !crate::gpu_direct_capture::interactive_desktop(|_, _| {}) {
+                    return Err("MCP_DESKTOP_NOT_INTERACTIVE".into());
+                }
+                Ok(())
+            };
+            verify_desktop()?;
+            let (monitor, w, h) = wgc_capture::query_primary_monitor_info().monitor.ok_or("MCP_DESKTOP_MONITOR_UNAVAILABLE")?;
+            let (width, height) = (w as i32, h as i32);
+            if info {
+                let luid = wgc_capture::desktop_snapshot_luid(&report)?;
+                verify_desktop()?;
+                return Ok(desktop_snapshot_reply(call, width, height, 0, desktop::now_ms(), luid));
+            }
+            let luid = parse_adapter(&call.key)?;
+            if (width, height) != (call.width, call.height) { return Err("MCP_DESKTOP_SIZE_CHANGED".into()); }
+            let same_target = || {
+                verify_desktop()?;
+                if wgc_capture::query_primary_monitor_info().monitor != Some((monitor, w, h)) {
+                    return Err("MCP_DESKTOP_SIZE_CHANGED".into());
+                }
+                Ok(())
+            };
+            // Take the clock before subscribing. An older surface or an expired/cancelled
+            // request must never be presented as a fresh frame.
+            let after = wgc_capture::export::ticks()?;
+            let deadline = Instant::now() + Duration::from_millis(2300);
+            let mut source = WindowSource::new_monitor(monitor, width, height, luid, report)?;
+            let cancelled = || !current();
+            let stamp = source.next_until(after, [0,0,w as usize,h as usize], &call.text, false, None, deadline,
+                same_target, Some(&cancelled))?;
+            let (seq, time) = stamp.for_delivery(|_| current())?;
+            Ok(desktop_snapshot_reply(call, width, height, seq, time, seq))
+        })();
+        result.unwrap_or_else(|error| desktop::fail_reply(&call.id, error))
+    }
+
     pub(crate) fn gpu_frame(&mut self, call: &desktop::CallParams, exe: Option<&str>, epoch: u64,
                             leased: bool, png_owner: bool, mut timing: Option<&mut wgc_capture::export::CaptureTimes>,
                             current: impl FnOnce(i64) -> bool) -> Frame {
@@ -164,6 +211,40 @@ impl WindowFrames {
         })
     }
 }
+fn valid_desktop_snapshot_request(call: &desktop::CallParams) -> bool {
+    if !call.button.is_empty() { return false; }
+    match call.op.as_str() {
+        "gpu_desktop_snapshot_info" => call.text.is_empty() && call.key.is_empty() && call.width == 0 && call.height == 0,
+        "gpu_desktop_snapshot_png" => valid_slot(&call.text) && parse_adapter(&call.key).is_ok() && call.width > 0 && call.height > 0,
+        _ => false,
+    }
+}
+
+#[test]
+fn desktop_snapshot_is_read_only_and_never_accepts_an_arbitrary_writer() {
+    let mut request = desktop::CallParams { id: String::new(), op: "gpu_desktop_snapshot_info".into(),
+        x: 0, y: 0, end_x: 0, end_y: 0, width: 0, height: 0, max_width: 0, delta: 0,
+        scancode: 0, extended: false, hold_ms: 0, button: String::new(), key: String::new(), text: String::new() };
+    assert!(valid_desktop_snapshot_request(&request));
+    request.op = "gpu_desktop_snapshot_png".into();
+    request.key = "42".into();
+    request.width = 64;
+    request.height = 64;
+    request.text = r"Global\YomoriFrame_00112233445566778899aabbccddeeff".into();
+    assert!(valid_desktop_snapshot_request(&request));
+    request.button = "fixture-lease".into();
+    assert!(!valid_desktop_snapshot_request(&request));
+    request.button.clear();
+    request.text = r"Global\other application's resource".into();
+    assert!(!valid_desktop_snapshot_request(&request));
+}
+
+fn desktop_snapshot_reply(call: &desktop::CallParams, width: i32, height: i32, frame_seq: i64, captured_at_ms: i64, data: i64) -> Frame {
+    Frame::McpReply { id: call.id.clone(), ok: true, error: String::new(), width, height,
+        source_width: width, source_height: height, frame_seq, captured_at_ms, frame_timing_us: None,
+        data: data.to_string(), window_binding: None }
+}
+
 #[path = "window_gpu_v2.rs"]
 mod v2;
 fn parse_adapter(value: &str) -> Result<i64, String> {

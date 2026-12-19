@@ -118,6 +118,8 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             _log("无法打开独立全屏窗口，画面保留在当前页面。");
             return;
         }
+        var stopFollowingLock = window.View.FollowManualInputLock(client.DiagnosticChannelId,
+            () => ReleaseInput(window.View));
         _fullWindow = window;
         s_active = this;
         window.View.FullScreenToggleRequested += OnFullScreenViewToggleRequested;
@@ -148,6 +150,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         // Alt+F4 / 系统关闭：与 Exit() 走同一条复位路径（免得出现"窗口没了但钩子还在"）
         window.Closed += (_, _) =>
         {
+            stopFollowingLock();
             client.Disconnected -= OnDisconnected;
             window.View.FullScreenToggleRequested -= OnFullScreenViewToggleRequested;
             RunStep("rdp-fullscreen.remove-hook", hook.Remove, client.DiagnosticChannelId);

@@ -79,6 +79,10 @@ public sealed class SubtaskConfig : ObservableObject
 /// </summary>
 public sealed class TaskConfig : ObservableObject, ICloneable
 {
+    [JsonPropertyName("mcp_task_id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? McpTaskId { get; set; }
+
     private bool _enabled = true;
 
     // ---------- 任务类型（见《任务类型与收尾计划书》§3） ----------

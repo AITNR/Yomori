@@ -200,6 +200,7 @@ public sealed partial class RdpMultiViewPage : Page
         {
             if (_pageAlive)
             {
+                SyncLayoutModeFromModel();
                 LayoutSurfaces();
             }
         });
@@ -245,6 +246,7 @@ public sealed partial class RdpMultiViewPage : Page
         VM.EmbedClientChanged += OnEmbedClientChanged;
 
         _pageAlive = true;
+        SyncLayoutModeFromModel();
         LayoutSurfaces();
 
         // 拖动窗口边框 / 拖分隔条时，XAML 每帧重排，但原生宿主（mstscax 是真实 HWND）
@@ -564,10 +566,20 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        _layoutMode = mode;
         VM.Config.Window.SurfaceLayoutMode = mode;
         SaveSurfaceLayoutPreference("surface-layout.save-mode");
+        SyncLayoutModeFromModel();
 
+        // 换布局也走 FLIP：每格从旧形态插值到新形态，比整块淡入更能说明
+        // 「谁被挪到哪了」—— 从 2×2 切到主画面+缩略栏时尤其明显。
+        RelayoutWithFlip(announce: $"布局已切换为{LayoutModeLabel(mode)}");
+    }
+
+    private void SyncLayoutModeFromModel()
+    {
+        var mode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
+        if (_layoutMode == mode) return;
+        _layoutMode = mode;
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(mode)}";
         AutomationProperties.SetName(LayoutButton, $"布局，当前{LayoutModeLabel(mode)}");
         _modeBeforeNarrow = mode;
@@ -575,10 +587,6 @@ public sealed partial class RdpMultiViewPage : Page
         _effectiveLayoutMode = mode;
         ApplyNarrowLayoutPolicy();
         _lastLayoutSignature = string.Empty;
-
-        // 换布局也走 FLIP：每格从旧形态插值到新形态，比整块淡入更能说明
-        // 「谁被挪到哪了」—— 从 2×2 切到主画面+缩略栏时尤其明显。
-        RelayoutWithFlip(announce: $"布局已切换为{LayoutModeLabel(mode)}");
     }
 
     /// <summary>
@@ -2964,7 +2972,7 @@ public sealed partial class RdpMultiViewPage : Page
         VM.MarkSurfacePoppedOut(channelId, true);
         LayoutSurfaces();
 
-        var window = new RdpChannelWindow(client, VM.ChannelDisplayName(channelId));
+        var window = new RdpChannelWindow(client, channelId);
 
         window.Closed += (_, _) =>
         {

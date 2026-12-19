@@ -33,6 +33,16 @@ internal static class FrameReplyValidation
         return luid;
     }
 
+    internal static long CheckDesktopSnapshotProbe(McpReplyFrame reply)
+    {
+        // The headless hardware device is negotiated by the authenticated agent instead
+        // of by a UI renderer. Keep every other probe/binding check.
+        if (!long.TryParse(reply.Data, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var luid) ||
+            reply.Data != luid.ToString(CultureInfo.InvariantCulture))
+            luid = 0;
+        return CheckProbe(reply, luid, window: false, width: reply.Width, height: reply.Height);
+    }
+
     internal static void CheckCapture(McpReplyFrame reply, int width, int height, long previous,
         string? expectedBinding, bool allowMissingBinding)
     {
