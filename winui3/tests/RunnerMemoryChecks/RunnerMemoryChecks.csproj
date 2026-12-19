@@ -108,4 +108,8 @@
     <EmbeddedResource Include="task-log-model-gpu-reference.json" LogicalName="Yomori.TaskLogModelGpuReference.json" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelPackage.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.App/Services/ScriptDispatch.cs" />
+    <EmbeddedResource Include="../../tools/ScriptDispatch.ps1" LogicalName="Yomori.ScriptDispatch.ps1" />
+  </ItemGroup>
 </Project>

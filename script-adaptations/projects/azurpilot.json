@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "AzurPilotLauncher",
+  "dispatchModes": ["pilot", "azurPy"],
   "name": "AzurPilot",
   "game": "碧蓝航线",
   "entries": ["AzurPilot.exe"],

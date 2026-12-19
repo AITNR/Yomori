@@ -76,7 +76,7 @@ internal static class ScriptSetup
     {
         var first = task.ScriptPath.Length == 0;
         task.ScriptPath = path;
-        if (choice is not null)
+        if (choice is not null && task.ManualLaunch)
             LaunchPresetResolver.Apply(choice, task, applyRecommended: true, log, rev);
         else if (first || task.ExternalLogPresetId.Length > 0)
             LaunchPresetResolver.ApplyLog(task, log, rev, clearMissingDirectory: true);
@@ -155,6 +155,7 @@ internal static class ScriptSetup
     internal static void CopyBinding(TaskConfig from, TaskConfig to)
     {
         to.ScriptProjectId = from.ScriptProjectId;
+        to.ExecutionBinding = from.ExecutionBinding;
         to.ScriptPath = from.ScriptPath;
         to.UseArgs = from.UseArgs;
         to.Args = from.Args;

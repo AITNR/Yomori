@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "MaaJR",
+  "dispatchModes": ["mfaa", "mxu", "mfw"],
   "name": "MRA（战舰少女R）",
   "game": "战舰少女R",
   "entries": [

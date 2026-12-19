@@ -893,7 +893,12 @@
                                            FontSize="12" TextWrapping="Wrap"
                                            Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
 
-                                <ToggleSwitch Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
+                                <Button Content="选择主动执行方式" Click="OnConfigureDispatch" />
+                                <TextBlock Text="{Binding ExecutionSummary}" TextWrapping="Wrap" FontSize="12"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                <ContentControl IsEnabled="{Binding ManualLaunch}" HorizontalContentAlignment="Stretch">
+                                <StackPanel Spacing="8">
+                                <ToggleSwitch IsEnabled="{Binding ManualLaunch}" Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
                                               OnContent="启用" OffContent="关闭" />
 
                                 <!-- 启动命令 / 参数：**可写可下拉**（文本框 + 箭头 + 浮出列表）。
@@ -952,6 +957,8 @@
                                      走 CommandLine.BuildTaskCommand，与真实执行同一份拼装。 -->
                                 <TextBlock x:Name="ArgsCommandText" TextWrapping="Wrap" FontSize="11" Opacity="0.55"
                                            FontFamily="Consolas" IsTextSelectionEnabled="True" />
+                                </StackPanel>
+                                </ContentControl>
                             </StackPanel>
                         </Expander>
 

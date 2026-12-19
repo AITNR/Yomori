@@ -4022,7 +4022,7 @@ public sealed partial class TasksPage : Page
                 ArgsDropButton.IsEnabled = _argsChoices.Count > 0;
 
                 // 只在参数为空时才预填主推项：绝不因为换了脚本就重写用户已经填好的参数。
-                if (autoFillPrimary && string.IsNullOrWhiteSpace(task.Args))
+                if (autoFillPrimary && task.ManualLaunch && string.IsNullOrWhiteSpace(task.Args))
                 {
                     var primary = LaunchPresetResolver.Primary(project is null ? _argsChoices :
                         _argsChoices.Where(choice => choice.Verified).ToList());

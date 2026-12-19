@@ -37,7 +37,7 @@ jobs:
           $payload = Join-Path $env:RUNNER_TEMP 'script-adaptation-payload.json'
           $icons = Join-Path $env:RUNNER_TEMP 'script-adaptation-icons-payload.json'
           $revision = (Get-Content winui3/src/Yomori.App/Presets/launch_presets.json -Raw | ConvertFrom-Json).rev + 1
-          python script-adaptations/build.py --rev $revision --min-app-version $env:MIN_APP_VERSION --output $payload --icons-output $icons
+          python script-adaptations/build.py --legacy-v1 --rev $revision --min-app-version $env:MIN_APP_VERSION --output $payload --icons-output $icons
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -85,7 +85,7 @@ jobs:
           fi
           rev=$((baseline + GITHUB_RUN_NUMBER))
           if (( rev <= previous )); then rev=$((previous + 1)); fi
-          python script-adaptations/build.py --rev "$rev" --min-app-version "$MIN_APP_VERSION" --output "$dir/payload.json" --icons-output "$dir/icons-payload.json"
+          python script-adaptations/build.py --legacy-v1 --rev "$rev" --min-app-version "$MIN_APP_VERSION" --output "$dir/payload.json" --icons-output "$dir/icons-payload.json"
           python script-adaptations/sign.py "$dir/payload.json" "$dir/$ASSET"
           python script-adaptations/sign.py "$dir/icons-payload.json" "$dir/$ICON_ASSET" --icons
           hash="$(sha256sum "$dir/$ASSET" | cut -d ' ' -f 1)"

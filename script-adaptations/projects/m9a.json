@@ -1,5 +1,6 @@
 {
   "mirrorChyanRid": "M9A",
+  "dispatchModes": ["mfaa", "mxu"],
   "name": "M9A",
   "game": "重返未来：1999",
   "entries": [

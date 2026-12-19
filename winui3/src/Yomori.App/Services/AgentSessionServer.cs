@@ -458,6 +458,14 @@ public sealed partial class AgentSessionServer : IDisposable
             Trace("master_blocked", command.Id, 0, 1, Elapsed(started));
             return false;
         }
+        if (command.Tasks.Exists(task => task.ExecutionBinding is not null)
+            && (session.Implementation != "rust" || !Version.TryParse(session.Version, out var dispatchVersion)
+                || dispatchVersion < new Version(3, 2, 13)))
+        {
+            error = "主动执行需要 Rust 代理 3.2.13 或更高版本，请更新代理并重连目标通道。";
+            Trace("master_blocked", command.Id, 0, 3, Elapsed(started));
+            return false;
+        }
         if (command.Tasks.Exists(task => task.HasEnabledSubtasks)
             && (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase)
                 || !Version.TryParse(session.Version, out var version) || version < new Version(3, 0, 4)))

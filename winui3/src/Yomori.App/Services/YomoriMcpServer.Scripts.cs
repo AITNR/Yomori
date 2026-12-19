@@ -146,7 +146,7 @@ public sealed partial class YomoriMcpServer
                 t.ScriptPath.Equals(entry!.Path, StringComparison.OrdinalIgnoreCase))))
                 return ScriptError("conflict", "此通道已存在该项目或入口，请核对已有任务。");
             if (current is not null && (current.Enabled || current.ScriptProjectId is not null && current.ScriptProjectId != project.Id
-                || current.HasSubtasks || (current.UseArgs || current.Args.Length != 0) && !entry!.Choices.Any(c =>
+                || current.ExecutionBinding is not null || current.HasSubtasks || (current.UseArgs || current.Args.Length != 0) && !entry!.Choices.Any(c =>
                     c.Key == current.LaunchPresetId && c.Args == current.Args)))
                 return ScriptError("manual_required", "请先停用任务；不同项目、子任务或自定义参数需在界面核对。");
             var choice = entry!.Choices.SingleOrDefault(c => c.Key == request.PresetId);
