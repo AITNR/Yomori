@@ -194,15 +194,12 @@ fn target_json(settings: &StartupClickSpec) -> serde_json::Value {
     json!({
         "enabled": settings.enabled,
         "windowTitle": settings.window_title,
-        "windowKeywords": settings.window_keywords,
-        "matchExecutableName": true,
         "buttonName": settings.button_name,
         "windowProcessPath": settings.window_process_path,
         "windowClass": settings.window_class,
         "buttonAutomationId": settings.button_automation_id,
         "buttonControlType": settings.button_control_type,
         "buttonClass": settings.button_class,
-        "buttonFrameworkId": settings.button_framework_id,
         "buttonPath": settings.button_path.iter().map(|part| json!({
             "type": part.r#type,
             "automationId": part.automation_id,

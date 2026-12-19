@@ -9,7 +9,6 @@
     <Compile Include="../../src/Yomori.App/Helpers/ObservableObject.cs" Link="ObservableObject.cs" />
     <Compile Include="../../src/Yomori.App/Models/KeywordFallbackRule.cs" Link="KeywordFallbackRule.cs" />
     <Compile Include="../../src/Yomori.App/Models/StartupClickSettings.cs" Link="StartupClickSettings.cs" />
-    <Compile Include="../../src/Yomori.App/Models/StartupClickWindowTitle.cs" Link="StartupClickWindowTitle.cs" />
     <Compile Include="../../src/Yomori.App/Models/StartupClickProtocol.cs" Link="StartupClickProtocol.cs" />
     <Compile Include="../../src/Yomori.App/Models/StartupClickProtocolMapper.cs" Link="StartupClickProtocolMapper.cs" />
     <Compile Include="../../src/Yomori.App/Services/KeywordFallbackBroker.cs" Link="KeywordFallbackBroker.cs" />

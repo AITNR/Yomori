@@ -201,8 +201,6 @@ pub struct StartupClickSpec {
     #[serde(default)]
     pub window_title: String,
     #[serde(default)]
-    pub window_keywords: Option<String>,
-    #[serde(default)]
     pub button_name: String,
     #[serde(default)]
     pub window_process_path: String,
@@ -214,8 +212,6 @@ pub struct StartupClickSpec {
     pub button_control_type: String,
     #[serde(default)]
     pub button_class: String,
-    #[serde(default)]
-    pub button_framework_id: String,
     #[serde(default)]
     pub button_path: Vec<StartupClickPathPart>,
     #[serde(default)]
@@ -244,7 +240,7 @@ pub struct StartupClickPathPart {
 
 impl StartupClickSpec {
     pub fn is_complete(&self) -> bool {
-        !self.window_keywords.as_deref().unwrap_or(&self.window_title).trim().is_empty()
+        !self.window_title.trim().is_empty()
             && (!self.button_name.trim().is_empty() || self.has_location())
     }
 

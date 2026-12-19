@@ -86,40 +86,6 @@ try
         finally { Close(child); }
     }
 
-    StartupClickSettings marked;
-    using (var child = Start("startup-v1"))
-    {
-        try
-        {
-            for (var pass = 0; pass < 30 && !FocusFixture(child); pass++) await Task.Delay(100);
-            var center = FixtureFocus.ClientCenter(child);
-            var window = await StartupClickBroker.PickAtPhysicalPointAsync("pick-window", center.X, center.Y, CancellationToken.None);
-            Verify(window.Code == "window" && window.WindowTitle == "Yomori UIA isolated fixture",
-                "window pick excludes the version and build suffix");
-            var button = await StartupClickBroker.PickAtPhysicalPointAsync("pick-button", center.X, center.Y, CancellationToken.None);
-            Verify(button.Code == "button" && button.ButtonName == "执行任务" && button.ButtonAutomationId == "fixture.start"
-                && button.ButtonPath.Count > 1 && button.ButtonFrameworkId.Length > 0 && button.LocationX is null
-                && !File.Exists(countFile), "read-only UIA pick resolves the button under its child text");
-            var blank = await StartupClickBroker.PickAtPhysicalPointAsync("pick-button", center.X, center.Y + 60, CancellationToken.None);
-            Verify(blank.Code == "button-unavailable" && blank.LocationX is null && !File.Exists(countFile),
-                "UIA cannot mark a blank area as a click position");
-            marked = StartupClickProtocolMapper.ToSettings(button);
-            marked.Enabled = true;
-        }
-        finally { Close(child); }
-    }
-    using (var child = Start("startup-v2"))
-    {
-        try
-        {
-            for (var pass = 0; pass < 30 && !FocusFixture(child); pass++) await Task.Delay(100);
-            var result = await StartupClickBroker.ExecuteLocalAsync(marked, child.Id, CancellationToken.None);
-            Verify(result.Code == "sent" && await ReadCountAfterClickAsync() == "1",
-                $"the marked UIA path still resolves after the window version changes: {result.Code}");
-        }
-        finally { Close(child); File.Delete(countFile); }
-    }
-
     KeywordFallbackResult running;
     using (var child = Start("running"))
     {
@@ -148,7 +114,7 @@ try
             var settings = new StartupClickSettings
             {
                 Enabled = true,
-                WindowKeywords = "Yomori UIA isolated fixture",
+                WindowTitle = "Yomori UIA isolated fixture",
                 ButtonName = "执行任务",
             };
             var result = await StartupClickBroker.ExecuteLocalAsync(settings, child.Id, CancellationToken.None);

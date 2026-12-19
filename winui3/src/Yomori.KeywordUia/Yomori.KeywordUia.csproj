@@ -17,6 +17,5 @@
     <Reference Include="System.Runtime.Serialization" />
     <Compile Include="../Yomori.App/Models/KeywordFallbackRule.cs" Link="KeywordFallbackRule.cs" />
     <Compile Include="../Yomori.App/Models/StartupClickProtocol.cs" Link="StartupClickProtocol.cs" />
-    <Compile Include="../Yomori.App/Models/StartupClickWindowTitle.cs" Link="StartupClickWindowTitle.cs" />
   </ItemGroup>
 </Project>

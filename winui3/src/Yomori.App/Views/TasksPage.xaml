@@ -820,20 +820,15 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <TextBox x:Name="StartupClickWindowBox" Grid.Column="0"
-                                                 Header="窗口名称关键词" PlaceholderText="填写关键词或拖拽标注"
+                                                 Header="窗口名称" PlaceholderText="填写窗口标题或拖动标注"
                                                  TextChanged="OnStartupClickWindowTextChanged"
                                                  LostFocus="OnStartupClickFieldLostFocus"
                                                  AutomationProperties.AutomationId="Task.StartupClick.WindowTitle" />
                                         <Button x:Name="StartupClickWindowMarkButton" Grid.Column="1"
-                                                Padding="0" VerticalAlignment="Bottom"
-                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                                Content="标注" VerticalAlignment="Bottom"
                                                 Click="OnStartupClickMarkWindow"
                                                 AutomationProperties.Name="标注目标窗口"
-                                                ToolTipService.ToolTip="先在主控打开目标软件，再按住拖到目标上松开。也可按 Enter 后在主控桌面选择。">
-                                            <Border x:Name="StartupClickWindowMarkGrip" Background="Transparent" Padding="11,5">
-                                                <TextBlock Text="标注" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            </Border>
-                                        </Button>
+                                                ToolTipService.ToolTip="本地可按住本按钮拖到目标后松开；短按或按 Enter 可打开两步标注。远程通道会打开只读桌面供选择。" />
                                     </Grid>
                                     <TextBlock x:Name="StartupClickWindowError" FontSize="12" TextWrapping="Wrap"
                                                Foreground="{ThemeResource YomoriDangerSemanticBrush}"
@@ -849,15 +844,10 @@
                                                  LostFocus="OnStartupClickFieldLostFocus"
                                                  AutomationProperties.AutomationId="Task.StartupClick.ButtonName" />
                                         <Button x:Name="StartupClickButtonMarkButton" Grid.Column="1"
-                                                Padding="0" VerticalAlignment="Bottom"
-                                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                                Content="标注" VerticalAlignment="Bottom"
                                                 Click="OnStartupClickMarkButton"
                                                 AutomationProperties.Name="标注目标按钮"
-                                                ToolTipService.ToolTip="先在主控打开目标软件，再按住拖到目标上松开。也可按 Enter 后在主控桌面选择。">
-                                            <Border x:Name="StartupClickButtonMarkGrip" Background="Transparent" Padding="11,5">
-                                                <TextBlock Text="标注" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            </Border>
-                                        </Button>
+                                                ToolTipService.ToolTip="本地可按住本按钮拖到目标后松开；短按或按 Enter 可打开两步标注。远程通道会打开只读桌面供选择。" />
                                     </Grid>
                                     <TextBlock x:Name="StartupClickButtonError" FontSize="12" TextWrapping="Wrap"
                                                Foreground="{ThemeResource YomoriDangerSemanticBrush}"

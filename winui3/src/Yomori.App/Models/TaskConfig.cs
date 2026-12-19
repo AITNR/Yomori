@@ -980,7 +980,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
             var migrated = new StartupClickSettings
             {
                 Enabled = legacyEnabled,
-                WindowKeywords = StartupClickWindowTitle.Normalize(legacy?.WindowName),
+                WindowTitle = legacy?.WindowName ?? string.Empty,
                 WindowProcessPath = legacy?.ImagePath ?? string.Empty,
                 WindowClass = legacy?.WindowClass ?? string.Empty,
                 ButtonName = legacy?.Button?.Name ?? string.Empty,
