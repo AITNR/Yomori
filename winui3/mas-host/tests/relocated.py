@@ -45,7 +45,7 @@ import asyncio, json, sys, tempfile, uuid
 from pathlib import Path
 from yomori_worker import run
 from app.execution_session.protocol import encode
-from collections import deque
+mode = sys.argv[2]
 
 uid = lambda: str(uuid.uuid4())
 class Wire:
@@ -65,22 +65,45 @@ class Wire:
         if frame['type'] == 'terminal':
             self.queue.put(encode(dict(type='settled', ok=False)))
         elif frame['type'] == 'call':
-            self.queue.put(encode(dict(type='reply', id=frame['id'], value=None)))
+            method = frame['method']
+            value = None
+            if method == 'try_user':
+                value = dict(snapshot={'Data': {'LastProxyDate': '2000-01-01T00:00:00+04:00',
+                    'ProxyTimes': 3, 'LastProxyStatus': '未知'}, 'info': {'remained_day': -1},
+                    'OneDragon': {'BossClaimCounts': '{}'}}, plans={}, statistics=False)
+            elif method == 'acquire_user_game':
+                value = {'game': None}
+            elif method == 'record_history':
+                value = dict(frame['data']['record'], id=uid())
+            elif method in ('statistics', 'notify', 'proxy_result'):
+                value = dict(attempted=False, queued=False, succeeded=[], failed=[], succeeded_ids=[], failures=[])
+            self.queue.put(encode(dict(type='reply', id=frame['id'], value=value)))
         return len(data)
     def flush(self): pass
 
 wire = Wire()
+users = {uid(): {'user_id': uid(), 'name': 'CI'}} if mode == 'AutoProxy' else {}
 wire.queue.put(encode(dict(type='hello', version=1, token='test')))
 wire.queue.put(encode(dict(type='run', module='bettergi_adapter', global_statistics=False,
     plugin_hash=sys.argv[1], config={}, plans={}, game=None,
-    tree=dict(task=uid(), task_info=dict(mode='ScriptView'), script=uid(), queued=False,
-        info=dict(script_type='BetterGI', script_id=uid(), execution_session=dict(kind='local_user',channel_id='one')), users={}))))
+    tree=dict(task=uid(), task_info=dict(mode=mode), script=uid(), queued=False,
+        info=dict(script_type='BetterGI', script_id=uid(), execution_session=dict(kind='local_user',channel_id='one')), users=users))))
 work = Path(tempfile.mkdtemp())
 assert asyncio.run(run(wire, work)) != 0
 assert wire.sent[0]['type'] == 'ready'
 last = wire.sent[-1]
 print('BetterGI preparation:', last)
-assert last['type'] == 'terminal' and last['code'] == 'error' and 'BetterGI' in last['message'] and '路径' in last['message'], wire.sent
+if mode == 'ScriptView':
+    assert last['type'] == 'terminal' and last['code'] == 'error' and 'BetterGI' in last['message'] and '路径' in last['message'], wire.sent
+else:
+    calls = [f for f in wire.sent if f['type'] == 'call']
+    methods = [f['method'] for f in calls]
+    print('BetterGI account lifecycle:', methods)
+    assert methods.count('try_user') == methods.count('release_user') == 1, wire.sent
+    patches = [f['data']['patch'].get('Data', {}) for f in calls if f['method'] == 'patch_user']
+    assert any('LastProxyDate' in p for p in patches) and any(p.get('ProxyTimes') == 0 for p in patches), wire.sent
+    assert last['type'] == 'terminal' and not any(f.get('uid') in users and f.get('status') == '完成' for f in wire.sent), wire.sent
 '''
-    subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code,
-                    manifest['plugins']['auto-mas-bettergi-adapter']['sha256']], cwd=home, check=True, timeout=75)
+    for mode in ('ScriptView', 'AutoProxy'):
+        subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code,
+                        manifest['plugins']['auto-mas-bettergi-adapter']['sha256'], mode], cwd=home, check=True, timeout=75)

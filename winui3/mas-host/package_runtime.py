@@ -20,7 +20,13 @@ def package(source, name):
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
         for file in sorted(source.rglob('*')):
             if file.is_file() and not set(file.parts).intersection({'.git', '__pycache__', '.venv'}):
-                archive.write(file, file.relative_to(source))
+                # Checkout times differ on every runner. The archive hash is also the install key.
+                entry = zipfile.ZipInfo(file.relative_to(source).as_posix())
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                entry.create_system = 0
+                entry.external_attr = 0x20
+                with file.open('rb') as src, archive.open(entry, 'w') as dest:
+                    shutil.copyfileobj(src, dest, length=1024 * 1024)
     with path.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     print(name, path.stat().st_size, digest)
@@ -48,7 +54,7 @@ def build():
     shutil.copytree(MAS / 'plugins/auto_mas_core/src', RUNTIME / 'sdk')
     for file in ('LICENSE', 'pyproject.toml', 'uv.lock', 'interface.json'):
         shutil.copy2(MAS / file, RUNTIME / file)
-    for file in (ROOT / 'winui3/mas-host').glob('*.py'):
+    for file in (ROOT / 'winui3/mas-host').glob('yomori_*.py'):
         shutil.copy2(file, RUNTIME / file.name)
     sdk = tomllib.loads((MAS / 'plugins/auto_mas_core/pyproject.toml').read_text('utf8'))['project']['version']
     manifest = {'runtime': package(RUNTIME, 'mas-runtime'), 'sdk': sdk, 'plugins': {}}

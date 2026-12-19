@@ -82,10 +82,26 @@ internal static class MasComponents
                     token.ThrowIfCancellationRequested();
                     if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
                     File.WriteAllText(Path.Combine(temp, ".ready"), asset.Hash);
+                    using var guard = new FileStream(Path.Combine(parent, asset.Hash + ".install"),
+                        FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+                    if (asset.Ready) return;
+                    var previous = temp + ".previous";
+                    if (Directory.Exists(asset.DirectoryPath)) Directory.Move(asset.DirectoryPath, previous);
                     try { Directory.Move(temp, asset.DirectoryPath); }
-                    catch (IOException) when (asset.Ready)
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                     {
-                        FailureLog.Write("mas.install.concurrent-completion", level: FailureLog.Level.Info);
+                        FailureLog.Write("mas.install.activate", error);
+                        if (Directory.Exists(previous) && !Directory.Exists(asset.DirectoryPath))
+                            Directory.Move(previous, asset.DirectoryPath);
+                        throw;
+                    }
+                    if (Directory.Exists(previous))
+                    {
+                        try { Directory.Delete(previous, true); }
+                        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                        {
+                            FailureLog.Write("mas.install.previous-in-use", error);
+                        }
                     }
                 }, token);
             }
