@@ -22,13 +22,20 @@ assert sys.flags.isolated and sys.flags.ignore_environment
 root = Path(sys.executable).resolve().parent
 outside = [p for p in sys.path if not Path(p).resolve().is_relative_to(root)]
 assert not outside, (root, outside)
-sys.path.insert(0, sys.argv[1])
-from app.execution_session.services import WorkerServices, install_worker_services
-install_worker_services(WorkerServices(*(object() for _ in range(7))))
-from app.plugin.base.script import ScriptAdapterPlugin
-plugin = importlib.import_module(sys.argv[2]).PLUGIN
-assert issubclass(plugin, ScriptAdapterPlugin)
-print(plugin.script_type_key, plugin.decl.expander_class, flush=True)
+import asyncio, os
+from app.execution_session.worker_entry import execute
+from app.execution_session.errors import SessionUnsupported
+from app.execution_session.rpc_bridge import Bridge
+request = dict(paths=dict(source_root=str(root), work_path=str(root), data_path=str(root / 'data'), cwd=str(root)),
+               import_roots=[sys.argv[1], *sys.path], global_statistics=False, module=sys.argv[2],
+               tree={'info': {'script_type': 'InvalidType'}})
+try:
+    asyncio.run(execute(request, Bridge(None, None)))
+except SessionUnsupported as exc:
+    assert str(exc) == '插件类型与托管不符', str(exc)
+    print('Isolated Worker imported:', sys.argv[2], flush=True)
+else:
+    raise AssertionError('Worker accepted mismatched task')
 '''
-        subprocess.run([home / 'python.exe', '-I', '-B', '-c', code, home / name / 'src', entry['module']],
+        subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code, home / name / 'src', entry['module']],
                        cwd=home, check=True, timeout=60)

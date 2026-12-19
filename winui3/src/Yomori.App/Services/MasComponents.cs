@@ -12,7 +12,20 @@ internal static class MasComponents
     internal sealed record Asset(string Name, string Hash, long Bytes, string Entry)
     {
         internal string DirectoryPath => Path.Combine(Root, Name, Hash);
-        internal bool Ready => File.Exists(Path.Combine(DirectoryPath, Entry)) && File.Exists(Path.Combine(DirectoryPath, ".ready"));
+        internal bool Ready
+        {
+            get
+            {
+                try
+                {
+                    var marker = Path.Combine(DirectoryPath, ".ready");
+                    return File.Exists(Path.Combine(DirectoryPath, Entry)) && File.Exists(marker) &&
+                        new FileInfo(marker).Length == 64 && File.ReadAllText(marker) == Hash;
+                }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+            }
+        }
     }
     internal sealed record Package(string Version, string Tag, Asset Runtime, Asset Plugin)
     {
