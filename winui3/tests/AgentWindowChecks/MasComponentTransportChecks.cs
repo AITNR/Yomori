@@ -24,11 +24,11 @@ static class MasComponentTransportChecks
         {
             Id = CommandId, ExecutionId = executionId, Name = Name, Seq = 2, Data = "AQID",
         });
-        Require(AgentProtocol.Deserialize(dataLine) is MasComponentDataFrame { Seq: 2, Data = "AQID" }, "Component data round-trip");
+        Require(AgentProtocol.Deserialize(dataLine) is MasComponentDataFrame { Seq: 2, Data: "AQID" }, "Component data round-trip");
         Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(new MasComponentAckFrame
             { Id = CommandId, ExecutionId = executionId, Name = Name, Seq = 2 })) is MasComponentAckFrame { Seq: 2 }, "Component ack round-trip");
         Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(new MasComponentAbortFrame
-            { Id = CommandId, ExecutionId = executionId, Name = Name, Reason = "cancelled" })) is MasComponentAbortFrame { Reason = "cancelled" }, "Component abort round-trip");
+            { Id = CommandId, ExecutionId = executionId, Name = Name, Reason = "cancelled" })) is MasComponentAbortFrame { Reason: "cancelled" }, "Component abort round-trip");
         Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(new MasComponentResultFrame
             { Id = CommandId, ExecutionId = executionId, Name = Name, Ok = false, Error = "校验失败" })) is MasComponentResultFrame
             { Ok: false, Error: "校验失败" }, "Component result round-trip");
