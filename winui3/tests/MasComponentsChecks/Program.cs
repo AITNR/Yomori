@@ -1016,13 +1016,13 @@ try
     MasComponents.ComponentRoot = fallbackRoot;
     MasComponents.ResetCatalogForTests();
     await RefreshAsync(remote);
-    var fallbackTarget = MasComponents.FindTarget(MainPackage) ??
+    var runtimeFallbackTarget = MasComponents.FindTarget(MainPackage) ??
         throw new InvalidOperationException("bundled fallback target missing");
     var fallbackUrls = new List<string>();
     ConfigureDownloads(downloads, fallbackUrls);
-    await MasComponents.InstallAsync(fallbackTarget, new UpdateNetworkSettings("none", string.Empty),
+    await MasComponents.InstallAsync(runtimeFallbackTarget, new UpdateNetworkSettings("none", string.Empty),
         new NoProgress(), CancellationToken.None);
-    Check(fallbackTarget.Ready &&
+    Check(runtimeFallbackTarget.Ready &&
           fallbackUrls.Count == 3 &&
           fallbackUrls[0].EndsWith("/build-test/mas-runtime.zip", StringComparison.Ordinal),
         "corrupted bundled runtime falls back to the trusted online runtime archive");
