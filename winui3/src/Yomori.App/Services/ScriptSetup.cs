@@ -77,6 +77,7 @@ internal static class ScriptSetup
 
     internal static TaskConfig NewScript(LaunchProject project, string channelId, bool enabled = true) => new()
     {
+        McpTaskId = Guid.NewGuid().ToString("N"),
         Enabled = enabled, TaskKind = TaskKinds.Script, Name = project.Name, ScriptProjectId = project.Id,
         ChannelId = channelId, TimeoutMinutes = 30, TimeoutAction = TimeoutActions.KillAndContinue,
         WaitMode = WaitModes.DirectProcess, ConcurrentPolicy = ConcurrentPolicies.WaitAll,

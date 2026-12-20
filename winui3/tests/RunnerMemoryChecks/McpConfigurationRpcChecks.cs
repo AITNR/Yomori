@@ -121,10 +121,12 @@ public sealed partial class YomoriMcpServer
         Check(Text(subUpd.GetProperty("items")[0], "name") == "click-ok-2", "direct subtask update");
 
         Directory.CreateDirectory(McpMaterialRoot);
-        var materialFile = Path.Combine(McpMaterialRoot, "sample.json");
-        File.WriteAllText(materialFile, """{"clicks":[{"x":10,"y":20}]}""");
+        var materialGuid = Guid.NewGuid().ToString("N");
+        var materialFile = Path.Combine(McpMaterialRoot, materialGuid + ".json");
+        File.WriteAllText(materialFile, """{"version":2,"window":{"process":"game.exe","titleContains":"Game"},"imageSize":{"w":1920,"h":1080},"coordinateSpace":"windowRect","steps":[{"kind":"annotated","xRel":0.5,"yRel":0.5,"ms":0}]}""");
         var materials = await Call(new { action = "get", section = "materials" });
-        var materialId = Text(materials.GetProperty("items")[0], "id");
+        var materialId = Text(materials.GetProperty("items")[0], "material_id");
+        Check(materialId == materialGuid, "material discovery returns material_id");
         var bound = await Call(new { action = "subtask_bind", channel_id = a, task_id = "a1", subtask_id = subId, material_id = materialId });
         Check(bound.GetProperty("items")[0].GetProperty("bound").GetBoolean(), "direct subtask bind");
 

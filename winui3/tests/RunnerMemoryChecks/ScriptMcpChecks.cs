@@ -12,8 +12,7 @@ public sealed partial class YomoriMcpServer
     private string McpMaterialRoot => Path.Combine(PackageRoot, "gui_profiles");
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _listenerCts = new();
-    private string? _selectedLocalScript;
-    private Task<string?> PickLocalScriptAsync(string project) => Task.FromResult(_selectedLocalScript);
+    private Task<string?> PickLocalScriptAsync(string project) => Task.FromResult<string?>(null);
     private readonly TestVm _vm = new();
     private static void _log(string text) => Console.WriteLine(text);
     private static object Ok(object data) => new { structuredContent = data };
