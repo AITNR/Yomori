@@ -51,6 +51,20 @@ public sealed partial class TasksPage
         _ => "独立项目",
     };
 
+    private static MasListing[] MergeMasListings(IEnumerable<MasListing> preferred, IEnumerable<MasListing> fallback)
+    {
+        var result = new List<MasListing>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in preferred.Concat(fallback))
+        {
+            if (seen.Add(item.Package)) result.Add(item);
+        }
+        return result
+            .OrderBy(item => item.Category switch { "脚本" => 0, "模拟器" => 1, "服务" => 2, _ => 3 })
+            .ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToArray();
+    }
+
     private static ScriptCatalogBadge[] ScriptCompatibilityBadges(LaunchPresetLibrary library, LaunchProject project, bool remote,
         Brush success, Brush warning, Brush danger)
     {
@@ -83,6 +97,7 @@ public sealed partial class TasksPage
             || VM.SelectedScope is not { CanAddTask: true } scope) return;
 
         var remote = ScriptRunsOnRemoteHost(scope.Id);
+        var mainSession = IsControllerMainMasSession(scope.Id);
         var theme = Application.Current.Resources;
         var success = (Brush)theme["YomoriSuccessBrush"];
         var warning = (Brush)theme["YomoriWarningBrush"];
@@ -150,9 +165,20 @@ public sealed partial class TasksPage
         var plugins = new ListView { Height = Math.Max(105, list.Height - 96), Visibility = Visibility.Collapsed };
         var details = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         var detailScroll = new ScrollViewer { Content = details, Height = 84, Visibility = Visibility.Collapsed };
+        var masConfirmText = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+        var masConfirmPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+        masConfirmPanel.Children.Add(new TextBlock
+        {
+            Text = "确认前请核对来源、权限和运行模式",
+            FontSize = 12,
+            Foreground = (Brush)theme["YomoriTextSecondaryBrush"],
+            TextWrapping = TextWrapping.Wrap,
+        });
+        masConfirmPanel.Children.Add(masConfirmText);
         AutomationProperties.SetName(plugins, "MAS 官方插件目录");
         content.Children.Add(plugins);
         content.Children.Add(detailScroll);
+        content.Children.Add(masConfirmPanel);
         using var catalogLifetime = new CancellationTokenSource();
         bool browsingMas = false;
         int catalogGeneration = 0;
@@ -288,61 +314,117 @@ public sealed partial class TasksPage
         };
 
         bool installingMas = false;
+        MasListing? pendingMasListing = null;
+        MasComponents.Package? pendingMasPackage = null;
+        bool pendingMasRemoteConfirmation = false;
+        void ExitMasConfirmation(bool refreshSelection = true)
+        {
+            pendingMasListing = null;
+            pendingMasPackage = null;
+            pendingMasRemoteConfirmation = false;
+            masConfirmPanel.Visibility = Visibility.Collapsed;
+            searchControls.Visibility = Visibility.Visible;
+            if (browsingMas)
+            {
+                plugins.Visibility = detailScroll.Visibility = Visibility.Visible;
+                if (refreshSelection) ShowMasSelection();
+            }
+        }
+        void EnterMasConfirmation(MasListing listing, MasComponents.Package package, bool remoteSelection = false)
+        {
+            if (installingMas) return;
+            pendingMasListing = listing;
+            pendingMasPackage = package;
+            pendingMasRemoteConfirmation = remoteSelection;
+            var installed = remoteSelection ? null : MasComponents.Find(listing.Package);
+            masConfirmText.Text = MasInstallConfirmationText(listing, package, installed, remote, mainSession, remoteSelection);
+            searchControls.Visibility = Visibility.Collapsed;
+            plugins.Visibility = detailScroll.Visibility = Visibility.Collapsed;
+            masConfirmPanel.Visibility = Visibility.Visible;
+            var update = !remoteSelection && installed is { Ready: true } && installed.Plugin.Hash != package.Plugin.Hash;
+            dialog.PrimaryButtonText = remoteSelection ? "确认来源并选择远端程序"
+                : update ? $"确认更新到 {package.Version}" : "确认安装";
+            dialog.SecondaryButtonText = "返回";
+            dialog.IsPrimaryButtonEnabled = true;
+            dialog.IsSecondaryButtonEnabled = true;
+        }
         void ShowMasSelection()
         {
-            if (!browsingMas) return;
+            if (!browsingMas || pendingMasListing is not null) return;
             var listing = plugins.SelectedItem as MasListing;
             var target = listing == null ? null : MasComponents.FindTarget(listing.Package);
-            var installed = listing == null ? null : MasComponents.Find(listing.Package);
+            var installed = !remote && listing != null ? MasComponents.Find(listing.Package) : null;
             var installedReady = installed is { Ready: true };
-            var updateAvailable = target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
-            var remoteMas = remote && !MasRemoteTransport.Enabled;
-            details.Text = listing?.Details ?? "";
-            if (remoteMas)
-                details.Text = "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。\n" + details.Text;
-            if (target != null)
+            var updateAvailable = !remote && target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
+            var executionSource = remote ? target : installedReady ? installed : target;
+            (bool CanRun, string Reason, string Summary) execution = executionSource is null
+                ? (false, string.Empty, string.Empty)
+                : MasExecutionState(executionSource, remote, mainSession);
+            var prefix = new List<string>();
+            if (remote)
             {
-                var state = updateAvailable
-                    ? $"已安装 {installed!.Version}，可更新到 {target.Version}"
-                    : installedReady ? $"已安装 {target.Version}" : $"需下载 {target.MissingBytes / 1048576d:F1} MiB";
-                details.Text = state + "\n" + details.Text;
+                if (target != null)
+                {
+                    prefix.Add(MasRemoteTransport.Enabled
+                        ? $"跨机执行：目标声明版本 {target.Version}（无需主控本地安装）"
+                        : $"跨机默认关闭：受信目标声明版本 {target.Version}，需显式开启跨机 MAS 后才可加入队列");
+                }
             }
+            else if (target != null)
+            {
+                prefix.Add(updateAvailable
+                    ? $"已安装 {installed!.Version}，可更新到 {target.Version}"
+                    : installedReady ? $"已安装 {target.Version}" : $"需下载 {target.MissingBytes / 1048576d:F1} MiB");
+            }
+            if (execution.Summary.Length > 0) prefix.Add(execution.Summary);
+            if (execution.Reason.Length > 0) prefix.Add("运行限制：" + execution.Reason);
+            var detail = listing?.Details ?? string.Empty;
+            if (execution.Summary.Length > 0)
+                detail = string.Join("\n", detail.Split('\n').Where(line =>
+                    !line.StartsWith("执行会话：", StringComparison.Ordinal)));
+            details.Text = prefix.Count > 0 ? string.Join("\n", prefix) + (detail.Length > 0 ? "\n" + detail : string.Empty) : detail;
             detailScroll.ChangeView(null, 0, null, true);
             if (target == null)
             {
                 dialog.PrimaryButtonText = "暂不兼容";
                 dialog.SecondaryButtonText = string.Empty;
                 dialog.IsPrimaryButtonEnabled = false;
+                dialog.IsSecondaryButtonEnabled = false;
+            }
+            else if (remote)
+            {
+                dialog.PrimaryButtonText = !MasRemoteTransport.Enabled ? "跨机默认关闭" : "不可加入队列";
+                dialog.SecondaryButtonText = string.Empty;
+                dialog.IsPrimaryButtonEnabled = MasRemoteTransport.Enabled && execution.CanRun && !installingMas;
+                dialog.IsSecondaryButtonEnabled = false;
             }
             else if (!installedReady)
             {
                 dialog.PrimaryButtonText = "安装受信版本";
                 dialog.SecondaryButtonText = string.Empty;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
+                dialog.IsSecondaryButtonEnabled = false;
             }
-            else if (!installed!.SupportsExecution || !installed.SupportsMode("AutoProxy"))
+            else if (!execution.CanRun)
             {
                 dialog.PrimaryButtonText = "已安装（不可加入队列）";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = false;
-            }
-            else if (remoteMas)
-            {
-                dialog.PrimaryButtonText = "跨机默认关闭";
-                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
-                dialog.IsPrimaryButtonEnabled = false;
+                dialog.IsSecondaryButtonEnabled = !installingMas && updateAvailable;
             }
             else
             {
-                dialog.PrimaryButtonText = remote ? "选择远端程序并加入队列" : "选择脚本并加入队列";
+                dialog.PrimaryButtonText = "选择脚本并加入队列";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
+                dialog.IsSecondaryButtonEnabled = !installingMas && updateAvailable;
             }
         }
 
-        async Task InstallMasAsync(MasListing listing)
+        async Task InstallMasAsync(MasListing listing, MasComponents.Package package)
         {
-            if (installingMas || MasComponents.FindTarget(listing.Package) is not { } package) return;
+            if (installingMas) return;
+            var installedBefore = MasComponents.Find(listing.Package);
             installingMas = true;
             dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
             search.IsEnabled = plugins.IsEnabled = mas.IsEnabled = false;
@@ -354,17 +436,36 @@ public sealed partial class TasksPage
             try
             {
                 await MasComponents.InstallAsync(package, UpdateNetworkSettings.FromConfig(VM.Config), status, catalogLifetime.Token);
-                result = $"已安装 {listing.Name} {package.Version}，共用私有运行环境。";
+                var updated = installedBefore is { Ready: true } && installedBefore.Plugin.Hash != package.Plugin.Hash;
+                result = updated
+                    ? $"已更新 {listing.Name} 至 {package.Version}，共用私有运行环境。"
+                    : $"已安装 {listing.Name} {package.Version}，共用私有运行环境。";
             }
             catch (OperationCanceledException)
             {
                 FailureLog.Write("mas.install.cancelled", level: FailureLog.Level.Info);
-                result = "已取消安装";
+                result = installedBefore is { Ready: true }
+                    ? $"已取消安装，原版本 {installedBefore.Version} 保持不变。"
+                    : "已取消安装，未写入组件。";
             }
             catch (Exception ex)
             {
                 FailureLog.Write("mas.install", ex);
-                result = ex is UnauthorizedAccessException ? "组件目录不可写，请以管理员身份重试。" : $"安装失败，已保留原有可用版本。{ex.Message}";
+                var fallback = MasComponents.Find(listing.Package);
+                if (ex is UnauthorizedAccessException)
+                {
+                    result = installedBefore is { Ready: true }
+                        ? $"组件目录不可写，已保留原可用版本 {installedBefore.Version}，请以管理员身份重试。"
+                        : "组件目录不可写，请以管理员身份重试。";
+                }
+                else if (installedBefore is { Ready: true } && fallback is { Ready: true })
+                {
+                    result = $"安装失败，已保留原可用版本 {fallback.Version}。{ex.Message}";
+                }
+                else
+                {
+                    result = $"安装失败，未替换现有组件。{ex.Message}";
+                }
             }
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !_isPageLoaded) return;
             installingMas = false;
@@ -378,26 +479,60 @@ public sealed partial class TasksPage
         {
             if (!browsingMas) return;
             args.Cancel = true;
-            if (installingMas || plugins.SelectedItem is not MasListing listing ||
-                MasComponents.FindTarget(listing.Package) is null) return;
-            if (MasComponents.Find(listing.Package) is not { Ready: true })
+            if (installingMas) return;
+            if (pendingMasListing is { } pendingListing && pendingMasPackage is { } pendingPackage)
             {
-                await InstallMasAsync(listing);
+                var remoteConfirmation = pendingMasRemoteConfirmation;
+                ExitMasConfirmation(refreshSelection: false);
+                if (remoteConfirmation)
+                {
+                    args.Cancel = false;
+                    return;
+                }
+                await InstallMasAsync(pendingListing, pendingPackage);
                 return;
             }
+            if (plugins.SelectedItem is not MasListing listing ||
+                MasComponents.FindTarget(listing.Package) is not { } target) return;
+            if (remote)
+            {
+                var remoteExecution = MasExecutionState(target, remote, mainSession);
+                if (!remoteExecution.CanRun) return;
+                EnterMasConfirmation(listing, target, remoteSelection: true);
+                return;
+            }
+            var installed = MasComponents.Find(listing.Package);
+            if (installed is not { Ready: true })
+            {
+                EnterMasConfirmation(listing, target);
+                return;
+            }
+            var execution = MasExecutionState(installed!, remote, mainSession);
+            if (!execution.CanRun) return;
             // Installed and executable: allow the dialog to close so the caller can bind a script.
             args.Cancel = false;
         };
-        dialog.SecondaryButtonClick += async (_, args) =>
+        dialog.SecondaryButtonClick += (_, args) =>
         {
             if (!browsingMas) return;
             args.Cancel = true;
-            if (installingMas || plugins.SelectedItem is not MasListing listing) return;
-            await InstallMasAsync(listing);
+            if (installingMas) return;
+            if (pendingMasListing is not null)
+            {
+                ExitMasConfirmation();
+                return;
+            }
+            if (remote) return;
+            if (plugins.SelectedItem is not MasListing listing ||
+                MasComponents.FindTarget(listing.Package) is not { } target) return;
+            var existing = MasComponents.Find(listing.Package);
+            if (existing is null || !existing.Ready || existing.Plugin.Hash == target.Plugin.Hash) return;
+            EnterMasConfirmation(listing, target);
         };
         mas.Click += async (_, _) =>
         {
             var generation = ++catalogGeneration;
+            ExitMasConfirmation(refreshSelection: false);
             browsingMas = !browsingMas;
             if (browsingMas) localSearch = search.Text;
             title.Text = browsingMas ? "MAS 插件中心" : "选择脚本";
@@ -410,22 +545,60 @@ public sealed partial class TasksPage
             Filter();
             if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
             ShowMasSelection();
-            const string hint = "安装会下载受信清单锁定的第三方代码及私有运行环境。";
-            adaptationStatus.Text = "正在获取插件目录…";
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            var resultText = hint;
-            MasListing[]? loaded = null;
-            try { loaded = await MasCatalog.ReadAsync(UpdateNetworkSettings.FromConfig(VM.Config), timeout.Token); }
-            catch (Exception ex)
+            var hint = remote
+                ? (MasRemoteTransport.Enabled
+                    ? "跨机执行按目标受信清单校验来源与权限；主控无需本地安装。"
+                    : "跨机 MAS 执行默认关闭，需显式开启后才可选择远端程序。")
+                : "安装会下载受信清单锁定的第三方代码及私有运行环境。";
+            adaptationStatus.Text = "正在刷新受信组件目录与插件目录…";
+            var network = UpdateNetworkSettings.FromConfig(VM.Config);
+            var notes = new List<string>();
+            using (var trustedTimeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token))
             {
-                if (catalogLifetime.IsCancellationRequested) return;
-                FailureLog.Write("mas.catalog", ex);
-                resultText = listings.Length == 0 ? "获取失败，请检查网络或代理后重新进入。" : "刷新失败，显示本地目录。" + hint;
+                trustedTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    await MasComponents.RefreshCatalogAsync(network, trustedTimeout.Token);
+                }
+                catch (OperationCanceledException) when (!catalogLifetime.IsCancellationRequested)
+                {
+                    notes.Add("受信组件目录刷新超时，已回退内嵌组件目录");
+                    FailureLog.Write("mas.catalog.trusted-timeout", level: FailureLog.Level.Warning);
+                }
+                catch (Exception ex)
+                {
+                    if (catalogLifetime.IsCancellationRequested) return;
+                    notes.Add("受信组件目录不可用，已回退内嵌组件目录");
+                    FailureLog.Write("mas.catalog.trusted", ex);
+                }
             }
+            if (catalogLifetime.IsCancellationRequested) return;
+            MasListing[]? loaded = null;
+            using (var catalogTimeout = CancellationTokenSource.CreateLinkedTokenSource(catalogLifetime.Token))
+            {
+                catalogTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    var official = await MasCatalog.ReadAsync(network, catalogTimeout.Token);
+                    loaded = MergeMasListings(official, MasCatalog.Bundled());
+                }
+                catch (OperationCanceledException) when (!catalogLifetime.IsCancellationRequested)
+                {
+                    notes.Add("插件目录刷新超时，已回退内嵌目录");
+                    FailureLog.Write("mas.catalog.timeout", level: FailureLog.Level.Warning);
+                }
+                catch (Exception ex)
+                {
+                    if (catalogLifetime.IsCancellationRequested) return;
+                    notes.Add("插件目录不可用，已回退内嵌目录");
+                    FailureLog.Write("mas.catalog", ex);
+                }
+            }
+            if (catalogLifetime.IsCancellationRequested) return;
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration || !browsingMas || !_isPageLoaded) return;
-            listings = loaded ?? listings;
-            adaptationStatus.Text = listings == null ? resultText : $"共 {listings.Length} 个插件 · {resultText}";
+            listings = loaded ?? MasCatalog.Bundled();
+            var suffix = notes.Count == 0 ? hint : string.Join("；", notes) + "。" + hint;
+            adaptationStatus.Text = $"共 {listings.Length} 个插件 · {suffix}";
             Filter();
         };
         list.SelectionChanged += (_, _) => { if (!browsingMas) dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem; };
@@ -450,11 +623,15 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
 
+            MasComponents.Package? component = null;
             if (browsingMas && result == ContentDialogResult.Primary &&
-                (!remote || MasRemoteTransport.Enabled) &&
-                plugins.SelectedItem is MasListing adapter &&
-                MasComponents.Find(adapter.Package) is { Ready: true, SupportsExecution: true } component &&
-                component.SupportsMode("AutoProxy"))
+                plugins.SelectedItem is MasListing adapter)
+            {
+                if (remote) component = MasComponents.FindTarget(adapter.Package);
+                else if (MasComponents.Find(adapter.Package) is { Ready: true } localComponent)
+                    component = localComponent;
+            }
+            if (component is not null && MasExecutionState(component, remote, mainSession).CanRun)
             {
                 string? exe;
                 if (remote)

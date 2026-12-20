@@ -12,6 +12,13 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from yomori_worker_runtime import (
+    execution_session_spec,
+    normalize_slot_indexes,
+    validate_session_envelope,
+    verify_loaded_plugin_class,
+)
+
 HOME = Path(sys.executable).resolve().parent
 _PIPE = re.compile(r'YomoriMas_[0-9a-f]{32}')
 _PACKAGE = re.compile(r'auto-mas-[a-z0-9][a-z0-9-]{0,80}')
@@ -23,6 +30,9 @@ _MODULE_PATH = re.compile(
 _CLASS_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 _SERVICE_SPEC = re.compile(_MODULE_PATH.pattern + r':(' + _CLASS_NAME.pattern + r')')
 _MAX_SERVICE_PLUGINS = 64
+_SERVICE_PLUGIN_KEYS = frozenset((
+    'name', 'module', 'phase', 'config', 'plugin_package', 'plugin_hash',
+))
 _SETTING_SOURCE_GROUPS = frozenset(('Notify', 'notify', 'custom_webhooks', 'Notify_CustomWebhooks'))
 _GLOBAL_NOTIFY_BOOLS = frozenset(('IfSendStatistic', 'IfSendSixStar', 'IfPushPlyer'))
 _GLOBAL_NOTIFY_RESULT_TIMES = frozenset(('不推送', '任何时刻', '仅失败时'))
@@ -30,6 +40,17 @@ _PROXY_URL_SCHEMES = ('http://', 'https://', 'socks5://', 'socks5h://', 'socks4:
 _SECRET_KEY = re.compile(
     r'(?i)(?:password|passwd|pwd|token|secret|cookie|authorization|credential'
     r'|api[_-]?key|access[_-]?key|private[_-]?key|cdk|webhook|key$)')
+_LOG_SECRET_EXTRA = re.compile(r'(?i)(?:cdk|webhook|session[_-]?id)')
+_LOG_SECRET_KEYS = frozenset(('id', 'uid', 'user_id', 'account_id', 'accountid', 'key'))
+
+
+def _is_secret_key(name):
+    if not isinstance(name, str) or not name.strip():
+        return False
+    lower = name.strip().lower()
+    if lower in _LOG_SECRET_KEYS:
+        return True
+    return _SECRET_KEY.search(name) is not None or _LOG_SECRET_EXTRA.search(name) is not None
 
 
 def _valid_token(value):
@@ -320,10 +341,16 @@ async def _sanitize_request_setting(request):
 
 
 def _module_exists(root, module_name):
+    root = Path(root).resolve()
     target = root.joinpath(*module_name.split('.'))
-    if (target / '__init__.py').is_file():
-        return True
-    return target.with_suffix('.py').is_file()
+    for candidate in (target / '__init__.py', target.with_suffix('.py')):
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if _within(resolved, root) and resolved.is_file():
+            return True
+    return False
 
 
 def _trusted_component_marker(package_root, digest):
@@ -345,15 +372,10 @@ def _exact_service_root(root, package, digest, module_name):
     if not _within(package_root, root):
         raise ValueError('bad service plugin path')
     src = (package_root / 'src').resolve()
-    if not _within(src, root):
+    if not _within(src, package_root):
         raise ValueError('bad service plugin path')
-    marker = package_root / '.ready'
-    if marker.is_file():
-        try:
-            if marker.read_text('utf8').strip() != digest:
-                raise ValueError('bad service plugin marker')
-        except OSError as error:
-            raise ValueError('bad service plugin marker') from error
+    if not _trusted_component_marker(package_root, digest):
+        raise ValueError('bad service plugin marker')
     if not _module_exists(src, module_name):
         raise ValueError('service plugin module missing')
     return src
@@ -408,10 +430,13 @@ def _validate_service_plugins(request, main_module, main_root):
     root = HOME.parent.parent.resolve()
     main_root = Path(main_root).resolve()
     names = set()
+    module_roots = {}
     plan = []
     for item in items:
         if not isinstance(item, dict):
             raise ValueError('invalid service plugin entry')
+        if set(item) - _SERVICE_PLUGIN_KEYS:
+            raise ValueError('invalid service plugin field')
         name = item.get('name')
         if not isinstance(name, str) or not name.strip() or len(name) > 128 or \
                 not all(ord(ch) >= 32 and ord(ch) != 127 for ch in name):
@@ -445,6 +470,10 @@ def _validate_service_plugins(request, main_module, main_root):
             src = main_root
         else:
             src = _scan_service_root(root, module_name)
+        previous_root = module_roots.get(module_name)
+        if previous_root is not None and previous_root != src:
+            raise ValueError('ambiguous service plugin module')
+        module_roots[module_name] = src
         plan.append({
             'name': name,
             'module': spec,
@@ -482,9 +511,10 @@ def _verify_component(request, options):
     root = HOME.parent.parent.resolve()
     package_root = (root / package / digest).resolve()
     plugin = (package_root / 'src').resolve()
-    if not _within(package_root, root) or not _within(plugin, root):
+    if not _within(package_root, root) or not _within(plugin, package_root):
         raise ValueError('bad plugin path')
-    if not (plugin / module / '__init__.py').is_file():
+    init_file = (plugin / module / '__init__.py').resolve()
+    if not _within(init_file, plugin) or not init_file.is_file():
         raise FileNotFoundError(package)
     marker = package_root / '.ready'
     if marker.is_file() and marker.read_text('utf8').strip() != digest:
@@ -675,6 +705,7 @@ def _classify_model_field(cls, group, group_cls, name, field, private_groups):
         spec.exclude or spec.frozen or is_secret_field(spec)
         for spec in group_specs
     )
+    secret_like = secret or masked or any(is_secret_field(spec) for spec in specs)
     field_input = any(
         is_secret_field(spec) or is_reactive_model_field(spec) or spec.exclude or spec.frozen
         or _contains_restricted_member(spec.annotation, private=False, metadata=spec.metadata)
@@ -697,7 +728,7 @@ def _classify_model_field(cls, group, group_cls, name, field, private_groups):
         role = 'result'
     script_project = (not host and not restricted_private and not masked and can_project_field(field))
     user_project = (not host and not restricted_private and not reactive and not excluded)
-    return role, script_project, user_project
+    return role, script_project, user_project, secret_like
 
 
 def _group_models(cls):
@@ -745,6 +776,8 @@ def _describe_entry(cls, project_script, project_user):
     root_candidates = []
     elevation_fields = []
     identity_fields = []
+    secret_fields = []
+    seen_secret_fields = set()
     private_groups = frozenset(getattr(cls, '_task_host_private_groups', frozenset()))
     total_groups = 0
     total_fields = 0
@@ -763,8 +796,13 @@ def _describe_entry(cls, project_script, project_user):
             group_fields += 1
             if total_fields > _SCHEMA_MAX_TOTAL or group_fields > _SCHEMA_MAX_FIELDS:
                 raise ValueError('too many config fields')
-            role, script_ok, user_ok = _classify_model_field(
+            role, script_ok, user_ok, secret_like = _classify_model_field(
                 cls, group, group_cls, name, field, private_groups)
+            if secret_like or _is_secret_key(name):
+                key = (group, name)
+                if key not in seen_secret_fields:
+                    seen_secret_fields.add(key)
+                    secret_fields.append({'group': group, 'field': name})
             if project_script and script_ok:
                 projections['script'].setdefault(group, set()).add(name)
                 _add_projection_aliases(projections['script'], field)
@@ -819,6 +857,7 @@ def _describe_entry(cls, project_script, project_user):
         'root': root,
         'elevation': elevation_fields[:16],
         'identity': identity_fields[:16],
+        'secret': secret_fields,
     }
 
 
@@ -845,6 +884,11 @@ def _build_plugin_schema(plugin_cls, request, module, plugin_hash):
         'script_root': script_info['root'],
         'elevation_fields': script_info['elevation'],
         'identity_fields': user_info['identity'],
+        'secret_fields': {
+            'script': script_info['secret'],
+            'user': user_info['secret'],
+            'plan': (plan_info or {}).get('secret', []),
+        },
         'projection': {
             'script': script_info['projection']['script'],
             'user': user_info['projection']['user'],
@@ -909,15 +953,7 @@ async def _validate_execution_session(decl, config, request):
     from app.execution_session.errors import SessionUnsupported
     from app.models.task import TaskMode
     from app.plugin.base.script import ExecutionSessionCheckContext
-    tree = request.get('tree') if isinstance(request, dict) else None
-    info = tree.get('info') if isinstance(tree, dict) else None
-    raw = info.get('execution_session') if isinstance(info, dict) else None
-    if not isinstance(raw, dict):
-        raw = {'kind': 'main'}
-    try:
-        spec = ExecutionSessionSpec.model_validate(raw)
-    except Exception as error:
-        raise SessionUnsupported('执行会话目标无效') from error
+    spec = execution_session_spec(request, ExecutionSessionSpec, SessionUnsupported)
     if spec.kind == 'main':
         return spec
     check = getattr(decl, 'execution_session_check', None)
@@ -925,7 +961,11 @@ async def _validate_execution_session(decl, config, request):
         raise SessionUnsupported('当前配置不支持目标执行会话（unsupported_config）')
     result = check(config, ExecutionSessionCheckContext(session=spec))
     if callable(result):
-        result = await asyncio.to_thread(result)
+        to_thread = getattr(asyncio, 'to_thread', None)
+        if to_thread is None:
+            result = await asyncio.get_running_loop().run_in_executor(None, result)
+        else:
+            result = await to_thread(result)
     if result is None:
         return spec
     if result == 'unsupported_config':
@@ -991,7 +1031,14 @@ def _install_host_hooks(plugin_cls, decl, request):
         script_entry = getattr(self, 'script_entry', None)
         if script_entry is None:
             raise SessionUnavailable('共享槽查询缺少脚本配置')
-        return set(callback(script_entry, selected))
+        local_slots = normalize_slot_indexes(
+            callback(script_entry, selected), SessionUnavailable, '共享槽计算结果无效')
+        merged = await self.bridge.call(
+            'used_slots',
+            local_slots=local_slots,
+            uids=sorted(selected),
+        )
+        return set(normalize_slot_indexes(merged, SessionUnavailable, '共享槽合并结果无效'))
 
     used_slots._yomori_patched = True
     accounts.used_slots = used_slots
@@ -1014,6 +1061,39 @@ def _full_runtime_snapshot(entry):
     return None
 
 
+def _bind_log_bridge(bridge, log):
+    if log is None:
+        return bridge
+    original = getattr(bridge, 'call', None)
+    if not callable(original):
+        return bridge
+
+    async def call(method, *args, **kwargs):
+        log.add_secrets_from(kwargs)
+        result = await original(method, *args, **kwargs)
+        log.add_secrets_from(result)
+        return result
+
+    try:
+        bridge.call = call
+        return bridge
+    except (AttributeError, TypeError):
+        class _LogBridge:
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def call(self, method, *args, **kwargs):
+                log.add_secrets_from(kwargs)
+                result = await self._inner.call(method, *args, **kwargs)
+                log.add_secrets_from(result)
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        return _LogBridge(bridge)
+
+
 async def run(wire, work, options=None, log=None):
     from app.execution_session.protocol import VERSION, encode, receive
     from app.execution_session import worker_entry as _worker_entry
@@ -1031,7 +1111,13 @@ async def run(wire, work, options=None, log=None):
     if request.get('type') != 'run':
         raise ValueError('missing run request')
     if log is not None:
+        log.add_secret_fields(request)
         log.add_secrets_from(request)
+    try:
+        from app.execution_session.errors import SessionUnsupported as _SessionUnsupported
+    except Exception:
+        _SessionUnsupported = ValueError
+    validate_session_envelope(request, _SessionUnsupported)
     request_digest = request.get('plugin_hash')
     module, plugin = _verify_component(request, options)
     request['module'] = module
@@ -1092,15 +1178,7 @@ async def run(wire, work, options=None, log=None):
                 raise ValueError('untrusted plugin import')
             allowed_root, expected_module = import_guard[spec]
             plugin_cls = original_import(spec)
-            imported = sys.modules.get(expected_module)
-            origin = getattr(imported, '__file__', None)
-            if not isinstance(origin, str) or not _within(Path(origin).resolve(), allowed_root):
-                raise ValueError('plugin module path outside trusted component')
-            class_module = getattr(plugin_cls, '__module__', None)
-            owner = sys.modules.get(class_module) if isinstance(class_module, str) else None
-            owner_file = getattr(owner, '__file__', None)
-            if not isinstance(owner_file, str) or not _within(Path(owner_file).resolve(), allowed_root):
-                raise ValueError('plugin class path outside trusted component')
+            verify_loaded_plugin_class(plugin_cls, expected_module, allowed_root)
             if not schema_emitted and isinstance(spec, str) and spec == module:
                 schema_emitted = True
                 decl = getattr(plugin_cls, 'decl', None)
@@ -1108,13 +1186,19 @@ async def run(wire, work, options=None, log=None):
                 request['config'] = _apply_script_constraints(
                     _project_section(request.get('config'), schema['projection']['script']),
                     schema, request.get('yomori_script_root'))
+                if log is not None:
+                    log.add_secret_fields(schema)
+                    log.add_secrets_from(request)
                 if decl is not None:
                     _install_host_hooks(plugin_cls, decl, request)
                 channel.write(encode({'type': 'host_schema', 'version': _SCHEMA_VERSION, 'schema': schema}))
             return plugin_cls
         _worker_entry._import_plugin_class = import_with_host_schema
     try:
-        await serve(request, Bridge(channel, channel))
+        bridge = Bridge(channel, channel)
+        if log is not None:
+            bridge = _bind_log_bridge(bridge, log)
+        await serve(request, bridge)
     finally:
         if callable(original_import):
             _worker_entry._import_plugin_class = original_import
@@ -1123,7 +1207,9 @@ async def run(wire, work, options=None, log=None):
     return channel.result
 
 
-_safe_secret_key = r'(?:password|passwd|pwd|token|secret|cookie|authorization|credential|api[_-]?key|session[_-]?token)'
+_safe_secret_key = (
+    r'(?:password|passwd|pwd|token|secret|cookie|authorization|credential'
+    r'|api[_-]?key|access[_-]?key|private[_-]?key|cdk|webhook|session[_-]?token)')
 _quoted_secret = re.compile(
     r'(?i)((?:["\']?(?:' + _safe_secret_key + r'|id)["\']?)\s*[:=]\s*)(["\'])(.*?)\2')
 _unquoted_secret = re.compile(
@@ -1150,6 +1236,9 @@ class _SafeBinaryLog:
 class _SafeLog:
     """Bounded, redacted writer for third-party stdout/stderr inside the Worker."""
 
+    MAX_SECRETS = 1024
+    MAX_SECRET_CHARS = 512 * 1024
+    MAX_SECRET_DEPTH = 64
     encoding = 'utf-8'
     errors = 'replace'
 
@@ -1159,6 +1248,12 @@ class _SafeLog:
         self._written = 0
         self._buffer = ''
         self._secrets = []
+        self._secret_set = set()
+        self._secret_chars = 0
+        self._max_secret_length = 0
+        self._secrets_dirty = False
+        self._secret_paths = {'script': set(), 'user': set(), 'plan': set()}
+        self._overflow = False
         self._truncated = False
         self._closed = False
         self.buffer = _SafeBinaryLog(self)
@@ -1169,28 +1264,189 @@ class _SafeLog:
     def writable(self):
         return True
 
-    def add_secret(self, value):
-        if isinstance(value, str) and len(value) >= 3 and value not in self._secrets:
-            self._secrets.append(value)
-            self._secrets.sort(key=len, reverse=True)
-            self._secrets = self._secrets[:32]
+    @property
+    def overflow(self):
+        return self._overflow
 
-    def add_secrets_from(self, node, depth=0):
-        if depth > 8:
+    def _mark_overflow(self):
+        self._overflow = True
+        self._secrets = []
+        self._secret_set = set()
+        self._secret_chars = 0
+        self._max_secret_length = 0
+        self._secrets_dirty = False
+
+    def add_secret(self, value):
+        if self._overflow or not isinstance(value, str):
             return
-        if isinstance(node, dict):
-            for key, value in node.items():
-                name = str(key).lower()
-                if name in ('password', 'passwd', 'pwd', 'token', 'secret', 'cookie', 'id'):
-                    if isinstance(value, str):
-                        self.add_secret(value)
-                else:
-                    self.add_secrets_from(value, depth + 1)
+        if not value or not value.strip() or value in self._secret_set:
+            return
+        if len(self._secrets) >= self.MAX_SECRETS or \
+                len(value) > self.MAX_SECRET_CHARS - self._secret_chars:
+            self._mark_overflow()
+            return
+        self._secret_set.add(value)
+        self._secrets.append(value)
+        self._secret_chars += len(value)
+        if len(value) > self._max_secret_length:
+            self._max_secret_length = len(value)
+        self._secrets_dirty = True
+
+    def add_secret_fields(self, schema):
+        if self._overflow or not isinstance(schema, dict):
+            return
+
+        def add(section, group, field):
+            if not isinstance(section, str) or not isinstance(group, str) or not isinstance(field, str):
+                return
+            normalized = section.strip().lower()
+            if normalized in ('user', 'users', 'account', 'accounts'):
+                normalized = 'user'
+            elif normalized in ('plan', 'plans'):
+                normalized = 'plan'
+            elif normalized in ('script', 'scripts'):
+                normalized = 'script'
+            else:
+                return
+            group = group.strip()
+            field = field.strip()
+            if group and field:
+                self._secret_paths.setdefault(normalized, set()).add((group, field))
+
+        def add_entry(section, item):
+            if isinstance(item, dict):
+                group = item.get('group') or item.get('group_name')
+                field = item.get('field') or item.get('field_name') or item.get('name')
+                path = item.get('path')
+                if (not isinstance(group, str) or not isinstance(field, str)) and isinstance(path, str):
+                    parts = path.split('.')
+                    if len(parts) == 2:
+                        group, field = parts[0], parts[1]
+                add(section, group, field)
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                add(section, item[0], item[1])
+
+        declared = schema.get('secret_fields')
+        if isinstance(declared, dict):
+            for section, items in declared.items():
+                if isinstance(items, (list, tuple)):
+                    for item in items:
+                        add_entry(section, item)
+        elif isinstance(declared, list):
+            for item in declared:
+                if isinstance(item, dict):
+                    section = item.get('section') or item.get('scope')
+                    if isinstance(section, str):
+                        add_entry(section, item)
+
+        entries = schema.get('fields')
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                section = item.get('section') or item.get('scope')
+                if not isinstance(section, str):
+                    continue
+                field = item.get('field') or item.get('field_name') or item.get('name')
+                kind = str(item.get('kind') or item.get('type') or '').strip().lower()
+                secret = item.get('secret') is True or kind == 'secret' or \
+                    _is_secret_key(field if isinstance(field, str) else '') or \
+                    _is_secret_key(kind)
+                if secret:
+                    add_entry(section, item)
+
+    def _collect_value(self, node, depth):
+        if self._overflow:
+            return
+        if depth > self.MAX_SECRET_DEPTH:
+            self._mark_overflow()
+            return
+        if isinstance(node, str):
+            self.add_secret(node)
+        elif isinstance(node, dict):
+            for value in node.values():
+                self._collect_value(value, depth + 1)
         elif isinstance(node, (list, tuple)):
             for value in node:
-                self.add_secrets_from(value, depth + 1)
+                self._collect_value(value, depth + 1)
+
+    def _scan_section_collection(self, node, depth, section):
+        if self._overflow:
+            return
+        if depth > self.MAX_SECRET_DEPTH:
+            self._mark_overflow()
+            return
+        if isinstance(node, dict):
+            for value in node.values():
+                self._scan(value, depth + 1, section, None)
+        elif isinstance(node, (list, tuple)):
+            for value in node:
+                self._scan(value, depth + 1, section, None)
+        else:
+            self._scan(node, depth + 1, None, None)
+
+    def _scan(self, node, depth, section, group):
+        if self._overflow:
+            return
+        if depth > self.MAX_SECRET_DEPTH:
+            self._mark_overflow()
+            return
+        if isinstance(node, dict):
+            if section is None:
+                for key, value in node.items():
+                    name = str(key)
+                    lower = name.lower()
+                    if lower == 'config':
+                        self._scan(value, depth + 1, 'script', None)
+                    elif lower in ('snapshot', 'user', 'account'):
+                        self._scan(value, depth + 1, 'user', None)
+                    elif lower == 'users':
+                        self._scan_section_collection(value, depth + 1, 'user')
+                    elif lower == 'plans':
+                        self._scan_section_collection(value, depth + 1, 'plan')
+                    elif _is_secret_key(name):
+                        self._collect_value(value, depth + 1)
+                    else:
+                        self._scan(value, depth + 1, None, None)
+            elif group is None:
+                for key, value in node.items():
+                    name = str(key)
+                    if _is_secret_key(name):
+                        self._collect_value(value, depth + 1)
+                    elif isinstance(value, dict):
+                        self._scan(value, depth + 1, section, name)
+                    else:
+                        self._scan(value, depth + 1, None, None)
+            else:
+                paths = self._secret_paths.get(section, ())
+                for key, value in node.items():
+                    name = str(key)
+                    if _is_secret_key(name) or (group, name) in paths:
+                        self._collect_value(value, depth + 1)
+                    else:
+                        self._scan(value, depth + 1, None, None)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                if self._overflow:
+                    return
+                if section is None:
+                    self._scan(item, depth + 1, None, None)
+                elif group is None:
+                    self._scan_section_collection(item, depth + 1, section)
+                else:
+                    self._scan(item, depth + 1, None, None)
+
+    def add_secrets_from(self, node, depth=0):
+        self._scan(node, depth, None, None)
 
     def _redact(self, text):
+        if self._overflow:
+            if not text:
+                return text
+            return '***\n' if text.endswith('\n') else '***'
+        if self._secrets_dirty:
+            self._secrets.sort(key=len, reverse=True)
+            self._secrets_dirty = False
         for secret in self._secrets:
             text = text.replace(secret, '***')
         text = _quoted_secret.sub(lambda m: m.group(1) + m.group(2) + '***' + m.group(2), text)

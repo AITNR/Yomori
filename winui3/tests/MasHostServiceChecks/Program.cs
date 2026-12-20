@@ -966,6 +966,212 @@ static HttpResponseMessage BodyResponse(byte[] body, HttpStatusCode status = Htt
         "oknte apply rejects missing folder");
 }
 
+// ---------- MAS service plugin bridge ----------
+{
+    Check(MasServicePlugins.Normalize(null).Count == 0, "service plugins null normalizes to empty");
+    var source = new JsonArray(new JsonObject
+    {
+        ["name"] = "obs save replay",
+        ["module"] = "obs_service.plugin:ReplayPlugin",
+        ["phase"] = "after",
+        ["config"] = new JsonObject { ["mode"] = "original", ["retries"] = 2 },
+        ["plugin_package"] = "auto-mas-obs-service",
+        ["plugin_hash"] = new string('a', 64),
+    });
+    var normalized = MasServicePlugins.Normalize(source);
+    Check(normalized.Count == 1, "service plugin count preserved");
+    var entry = (JsonObject)normalized[0]!;
+    Check(entry.Count == 6 &&
+          entry["name"]!.GetValue<string>() == "obs save replay" &&
+          entry["module"]!.GetValue<string>() == "obs_service.plugin:ReplayPlugin" &&
+          entry["phase"]!.GetValue<string>() == "after" &&
+          entry["plugin_package"]!.GetValue<string>() == "auto-mas-obs-service" &&
+          entry["plugin_hash"]!.GetValue<string>() == new string('a', 64),
+        "service plugin keeps exactly six fields");
+    Check(entry["config"]!["mode"]!.GetValue<string>() == "original", "service plugin config preserved");
+    var sourceConfig = (JsonObject)source[0]!["config"]!;
+    sourceConfig["mode"] = "mutated";
+    Check(entry["config"]!["mode"]!.GetValue<string>() == "original", "service plugin config deep cloned");
+
+    var defaults = MasServicePlugins.Normalize(new JsonArray(new JsonObject
+    {
+        ["name"] = "provider",
+        ["module"] = "provider_main:Plugin",
+        ["plugin_package"] = "auto-mas-provider",
+        ["plugin_hash"] = new string('b', 64),
+    }));
+    var defaultEntry = (JsonObject)defaults[0]!;
+    Check(defaultEntry["phase"]!.GetValue<string>() == "before" &&
+          defaultEntry.ContainsKey("config") && defaultEntry["config"] is null,
+        "service plugin defaults phase and null config");
+
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["plugin_package"] = "auto-mas-provider",
+        })),
+        "service plugin rejects incomplete package metadata");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+            ["path"] = @"C:\outside",
+        })),
+        "service plugin rejects unknown fields");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        }, new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Other",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        })),
+        "service plugin rejects duplicate names");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider-main:Plugin",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        })),
+        "service plugin rejects invalid module");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["phase"] = "during",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        })),
+        "service plugin rejects invalid phase");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('B', 64),
+        })),
+        "service plugin rejects uppercase hash");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["config"] = new JsonArray(),
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        })),
+        "service plugin rejects non-object config");
+    Throws<InvalidDataException>(
+        () => MasServicePlugins.Normalize(new JsonArray(new JsonObject
+        {
+            ["name"] = "provider",
+            ["module"] = "provider_main:Plugin",
+            ["config"] = new JsonObject { ["blob"] = new string('x', 512 * 1024) },
+            ["plugin_package"] = "auto-mas-provider",
+            ["plugin_hash"] = new string('b', 64),
+        })),
+        "service plugin rejects oversized config");
+}
+
+// ---------- MAS shared slots across hosts ----------
+{
+    const string sid = "S-1-5-21-1-2-3-1001";
+    const string package = "auto-mas-shared-slots";
+    const string folder = @"C:\Games\SharedScript";
+
+    using var first = new MasSharedSlots("local", sid, package, folder);
+    using var second = new MasSharedSlots("local", sid, package, folder);
+    var initial = first.PublishAndMerge(new[] { "user-a" }, new[] { 4, 2, 2 });
+    Check(initial.SequenceEqual(new[] { 2, 4 }), "shared slots deduplicate and sort");
+
+    var merged = second.PublishAndMerge(new[] { "user-b" }, new[] { 3, 4 });
+    Check(merged.SequenceEqual(new[] { 2, 3, 4 }), "shared slots merge across hosts");
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>())
+              .SequenceEqual(new[] { 2, 3, 4 }),
+        "shared slot query without owner preserves existing claims");
+
+    first.PublishAndMerge(new[] { "user-a" }, new[] { 5 });
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>())
+              .SequenceEqual(new[] { 3, 4, 5 }),
+        "shared slot republish replaces that owner's old claim");
+
+    first.ReleaseUser("user-a");
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>())
+              .SequenceEqual(new[] { 3, 4 }),
+        "shared slot release removes only the released owner");
+
+    first.PublishAndMerge(new[] { "user-a", "user-c" }, new[] { 7 });
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>()).Contains(7),
+        "shared slots publish to every leased owner");
+    first.ReleaseUser("user-a");
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>()).Contains(7),
+        "shared slot survives while another owner still holds it");
+    first.ReleaseUser("user-c");
+    Check(!second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>()).Contains(7),
+        "shared slot disappears after every owner releases");
+
+    using var otherFolder = new MasSharedSlots("local", sid, package, @"C:\Games\Other");
+    using var otherPackage = new MasSharedSlots("local", sid, "auto-mas-other", folder);
+    using var otherSid = new MasSharedSlots("local", "S-1-5-21-1-2-3-1002", package, folder);
+    using var remote = new MasSharedSlots("remote", sid, package, folder);
+    otherFolder.PublishAndMerge(new[] { "folder" }, new[] { 11 });
+    otherPackage.PublishAndMerge(new[] { "package" }, new[] { 12 });
+    otherSid.PublishAndMerge(new[] { "sid" }, new[] { 13 });
+    remote.PublishAndMerge(new[] { "remote" }, new[] { 14 });
+    var isolated = second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>());
+    Check(isolated.SequenceEqual(new[] { 3, 4 }) &&
+          !isolated.Contains(11) && !isolated.Contains(12) &&
+          !isolated.Contains(13) && !isolated.Contains(14),
+        "shared slots isolate folder, package, SID and local/remote scope");
+
+    using var remoteHostA = new MasSharedSlots("remote:generation-a", sid, package, folder);
+    using var remoteHostATask = new MasSharedSlots("remote:generation-a", sid, package, folder);
+    using var remoteHostB = new MasSharedSlots("remote:generation-b", sid, package, folder);
+    remoteHostA.PublishAndMerge(new[] { "remote-a" }, new[] { 21 });
+    Check(remoteHostATask.PublishAndMerge(new[] { "remote-a-task" }, new[] { 22 })
+              .SequenceEqual(new[] { 21, 22 }),
+        "remote shared slots merge within the same agent generation");
+    Check(remoteHostB.PublishAndMerge(new[] { "remote-b" }, new[] { 23 })
+              .SequenceEqual(new[] { 23 }),
+        "remote shared slots isolate identical SID on different agent connections");
+
+    first.Dispose();
+    Check(second.PublishAndMerge(Array.Empty<string>(), Array.Empty<int>())
+              .SequenceEqual(new[] { 3, 4 }),
+        "dispose reclaims all shared slots from one host");
+    Throws<ObjectDisposedException>(
+        () => first.PublishAndMerge(new[] { "user-a" }, new[] { 8 }),
+        "disposed shared slot coordinator rejects publication");
+    first.ReleaseUser("user-a");
+}
+{
+    using var coordinator = new MasSharedSlots("local", "sid", "auto-mas-test", @"C:\Test");
+    Throws<ArgumentException>(
+        () => coordinator.PublishAndMerge(Array.Empty<string>(), new[] { 1 }),
+        "shared slots require an owner for non-empty slots");
+    Throws<ArgumentException>(
+        () => new MasSharedSlots("", "sid", "auto-mas-test", @"C:\Test"),
+        "shared slots reject empty scope");
+    Throws<ArgumentException>(
+        () => new MasSharedSlots("local", "sid", "auto-mas-test", " "),
+        "shared slots reject empty folder");
+}
+
 Console.WriteLine($"MasHostServiceChecks passed: {assertions} assertions");
 
 sealed class DelegateHandler : HttpMessageHandler

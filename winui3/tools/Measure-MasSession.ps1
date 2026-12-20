@@ -7,10 +7,19 @@
   Windows 进程性能计数器以及测量时间。不会读取命令行、环境变量、令牌、MAS 配置、
   日志正文或任何凭据，也不会启动、停止、连接或注销任何进程与设备。
 
+  原始用户 SID 只在内存中用于归属与一致性核对，输出仅保留本次测量内的匿名分组
+  （sid-1、sid-2... 或 sid-unknown），不会写入原始 SID、账号名、主机名或绝对路径。
+
   按 PID 记录角色：Controller（主控 Yomori）、Backend（独立 MAS 后端）、Agent、Worker、
   Script、Game、Unclassified。记录专用工作集、专用提交、峰值（总工作集峰值与提交峰值）、
   进程创建时间相对测量起点的偏移。load/cancel/exception 场景在观察到 Worker 全部退出
   （或等待超时）后，继续采样 -ResidualSeconds（默认 60 秒）的残留窗口。
+
+  跨机验收时分别在主控机和各目标机运行本脚本：主控机使用 -HostRole controller，
+  目标机使用 -HostRole target，并共享 -RunGroup 与各自的 -HostLabel，随后用
+  -AuditPaths 合并核对。主控机在任务场景按 -DurationSeconds 固定窗口采样，避免把
+  远端 Worker 误判为缺失；跨机总路数以主控摘要的 -RouteCount 为准，各目标摘要的
+  -RouteCount 为分配到该目标机的本地路数。
 
   使用 -SelfTest 可在不访问本机进程的情况下，用内部合成数据验证分类、聚合、残留判定、
   单至四路对照和隐私字段。真实设备上的任务执行、取消与异常场景需按
@@ -29,6 +38,12 @@
   # 对照单路、双路、四路结果
   powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
       -ComparePaths run-load1\summary.json,run-load2\summary.json,run-load4\summary.json
+
+.EXAMPLE
+  # 合并核对主控机与目标机的跨机摘要
+  powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
+      -AuditPaths run-controller\summary.json,run-target-a\summary.json,run-target-b\summary.json `
+      -OutputDirectory winui3\tests\build\mas-measure\cross-machine
 #>
 [CmdletBinding()]
 param(
@@ -51,12 +66,19 @@ param(
     [string[]]$GameProcessNames = @('YuanShen', 'GenshinImpact'),
     [int]$ControllerSessionId = 0,
     [bool]$ClassifyWorkerDescendantsAsScript = $true,
+    [ValidateSet('standalone', 'controller', 'target')]
+    [string]$HostRole = 'standalone',
+    [string]$HostLabel = '',
+    [string]$RunGroup = '',
     [switch]$SelfTest,
-    [string[]]$ComparePaths = @()
+    [string[]]$ComparePaths = @(),
+    [string[]]$AuditPaths = @()
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Schema = 'yomori.mas.measure.v1'
+$script:Schema = 'yomori.mas.measure.v2'
+$script:EvidenceSchema = 'yomori.mas.evidence.v1'
+$script:CrossMachineSchema = 'yomori.mas.cross-machine-audit.v1'
 $script:AllRoles = @('Controller', 'Backend', 'Agent', 'Worker', 'Script', 'Game', 'Unclassified')
 $script:InterestingRoles = @('Controller', 'Backend', 'Agent', 'Worker', 'Script', 'Game', 'Unclassified')
 $script:TargetRouteRoles = @('Agent', 'Worker', 'Script', 'Game', 'Unclassified')
@@ -64,7 +86,7 @@ $script:TaskScenarios = @('load', 'cancel', 'exception')
 $script:CsvColumns = @(
     'timestamp_utc', 'elapsed_seconds', 'phase', 'scenario', 'route_count',
     'pid', 'identity', 'role', 'role_reason', 'image_name',
-    'session_id', 'owner_sid', 'parent_pid', 'agent_pid', 'worker_root_pid', 'route_key',
+    'session_id', 'owner_sid_group', 'parent_pid', 'agent_pid', 'worker_root_pid', 'route_key',
     'created_utc', 'startup_creation_offset_seconds', 'first_seen_lag_seconds',
     'private_working_set_bytes', 'working_set_bytes', 'commit_bytes',
     'peak_working_set_bytes', 'peak_commit_bytes',
@@ -108,6 +130,24 @@ function Convert-NullableInt32 {
     param($Value)
     if ($null -eq $Value -or '' -eq $Value) { return $null }
     try { return [int]$Value } catch { return $null }
+}
+
+function Get-MasFileSha256 {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.File]::Exists($Path)) { return $null }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-MasScriptSha256 {
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath) -or -not [IO.File]::Exists($PSCommandPath)) { return $null }
+    return Get-MasFileSha256 -Path $PSCommandPath
 }
 
 function Get-MasMember {
@@ -195,8 +235,12 @@ function New-MasOptions {
         [int]$IntervalSeconds = 1,
         [int]$TaskTimeoutSeconds = 900,
         [int]$ResidualSeconds = 60,
-        [bool]$ClassifyWorkerDescendantsAsScript = $true
+        [bool]$ClassifyWorkerDescendantsAsScript = $true,
+        [string]$HostRole = 'standalone',
+        [string]$HostLabel = '',
+        [string]$RunGroup = ''
     )
+    $effectiveLabel = if ([string]::IsNullOrWhiteSpace($HostLabel)) { $HostRole } else { $HostLabel.Trim() }
     return @{
         Scenario = $Scenario
         RouteCount = $RouteCount
@@ -213,6 +257,9 @@ function New-MasOptions {
         IntervalSeconds = $IntervalSeconds
         TaskTimeoutSeconds = $TaskTimeoutSeconds
         ResidualSeconds = $ResidualSeconds
+        HostRole = $HostRole
+        HostLabel = $effectiveLabel
+        RunGroup = $RunGroup
     }
 }
 
@@ -398,7 +445,7 @@ function Add-LiveOwnerSid {
         $pidValue = [int]$process['pid']
         if ($pidValue -le 0) { continue }
         $key = [string]$process['identity']
-        if ($SidCache.ContainsKey($key)) {
+        if ($SidCache.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace([string]$SidCache[$key])) {
             $process['owner_sid'] = $SidCache[$key]
         }
         else {
@@ -418,12 +465,27 @@ function Add-LiveOwnerSid {
             catch {
                 $sid = $null
             }
-            $SidCache[$key] = $sid
-            $process['owner_sid'] = $sid
+            if (-not [string]::IsNullOrWhiteSpace([string]$sid)) {
+                $SidCache[$key] = [string]$sid
+                $process['owner_sid'] = [string]$sid
+            }
+            else {
+                $process['owner_sid'] = $null
+            }
         }
         $sidText = if ($null -eq $process['owner_sid'] -or [string]::IsNullOrWhiteSpace([string]$process['owner_sid'])) { 'unknown' } else { [string]$process['owner_sid'] }
         $process['session_owner_key'] = ('session:{0}|sid:{1}' -f $process['session_id'], $sidText)
     }
+}
+
+function Get-MasSidGroup {
+    param($State, $Sid)
+    if ($null -eq $Sid -or [string]::IsNullOrWhiteSpace([string]$Sid)) { return 'sid-unknown' }
+    $raw = [string]$Sid
+    if ($State.SidGroups.ContainsKey($raw)) { return [string]$State.SidGroups[$raw] }
+    $label = 'sid-{0}' -f ($State.SidGroups.Count + 1)
+    $State.SidGroups[$raw] = $label
+    return $label
 }
 
 function New-MasMeasurementState {
@@ -450,12 +512,24 @@ function New-MasMeasurementState {
         WorkerSidMismatchIdentities = New-Object 'System.Collections.Generic.HashSet[string]'
         WorkerSidUnknownIdentities = New-Object 'System.Collections.Generic.HashSet[string]'
         PidIdentitySeen = @{}
+        SidGroups = @{}
         PidReuseEvents = 0
         SnapshotFailures = 0
         ResidualSnapshotFailures = 0
+        ControllerBackendPeak = 0
+        TargetBackendPeak = 0
+        ActiveSampleCount = 0
+        ResidualSampleCount = 0
+        LastObservationElapsed = $null
+        MaxSampleGapSeconds = 0.0
+        ResidualMaxSampleGapSeconds = 0.0
+        MaxSnapshotDurationSeconds = 0.0
         SawWorker = $false
         TaskEnded = $false
         TaskEndObservedUtc = $null
+        TaskEndObservedElapsedSeconds = $null
+        ResidualStartedUtc = $null
+        ResidualFinishedUtc = $null
         ResidualReason = $null
         ResidualElapsedSeconds = 0.0
     }
@@ -474,14 +548,35 @@ function Add-MasObservation {
     if ($ResidualElapsedSeconds -gt [double]$State.ResidualElapsedSeconds) {
         $State.ResidualElapsedSeconds = [double]$ResidualElapsedSeconds
     }
+    if ($null -ne $State.LastObservationElapsed) {
+        $gap = $ElapsedSeconds - [double]$State.LastObservationElapsed
+        if ($gap -gt [double]$State.MaxSampleGapSeconds) { $State.MaxSampleGapSeconds = $gap }
+        if ($Phase -eq 'residual' -and $gap -gt [double]$State.ResidualMaxSampleGapSeconds) {
+            $State.ResidualMaxSampleGapSeconds = $gap
+        }
+    }
+    $State.LastObservationElapsed = $ElapsedSeconds
+    if ($Phase -eq 'active') { $State.ActiveSampleCount++ } else { $State.ResidualSampleCount++ }
     $interesting = @((ConvertTo-MasArray $Processes) | Where-Object { $script:InterestingRoles -contains $_['role'] })
     $tickRole = @{}
     $tickRoute = @{}
+    $tickControllerBackend = 0
+    $tickTargetBackend = 0
+    $controllerSession = [int]$State.Options['ControllerSessionId']
+    $hostRoleForBackend = [string]$State.Options['HostRole']
     foreach ($process in $interesting) {
         $identity = [string]$process['identity']
         $pidValue = [int]$process['pid']
         $role = [string]$process['role']
         $isNew = -not $State.Processes.ContainsKey($identity)
+        $sidGroup = Get-MasSidGroup -State $State -Sid $process['owner_sid']
+        $sessionOwnerKey = ('session:{0}|sid:{1}' -f [int]$process['session_id'], $sidGroup)
+        if ($role -eq 'Backend') {
+            if ($hostRoleForBackend -eq 'target') { $tickTargetBackend++ }
+            elseif ($hostRoleForBackend -eq 'controller') { $tickControllerBackend++ }
+            elseif ($controllerSession -le 0 -or [int]$process['session_id'] -eq $controllerSession) { $tickControllerBackend++ }
+            else { $tickTargetBackend++ }
+        }
         if ($isNew) {
             $entry = [ordered]@{
                 pid = $pidValue
@@ -490,12 +585,12 @@ function Add-MasObservation {
                 role_reason = [string]$process['role_reason']
                 image_name = [string]$process['name']
                 session_id = [int]$process['session_id']
-                owner_sid = $process['owner_sid']
+                owner_sid_group = $sidGroup
                 parent_pid = [int]$process['parent_pid']
                 agent_pid = $process['agent_pid']
                 worker_root_pid = $process['worker_root_pid']
                 route_key = $process['route_key']
-                session_owner_key = [string]$process['session_owner_key']
+                session_owner_key = $sessionOwnerKey
                 created_utc_ticks = [long]$process['created_utc_ticks']
                 created_utc = [string]$process['created_utc']
                 startup_creation_offset_seconds = $null
@@ -539,6 +634,10 @@ function Add-MasObservation {
             if ($role -eq 'Unclassified') { [void]$State.UnclassifiedIdentities.Add($identity) }
         }
         $entry = $State.Processes[$identity]
+        if ($entry['owner_sid_group'] -eq 'sid-unknown' -and $sidGroup -ne 'sid-unknown') {
+            $entry['owner_sid_group'] = $sidGroup
+            $entry['session_owner_key'] = $sessionOwnerKey
+        }
         $entry['last_seen_elapsed_seconds'] = [math]::Round($ElapsedSeconds, 3)
         $entry['last_seen_utc'] = $TimestampUtc.ToString('o')
 
@@ -575,7 +674,7 @@ function Add-MasObservation {
                         [void]$State.WorkerSessionMismatchIdentities.Add($identity)
                     }
                     $agentSid = [string]$agent['owner_sid']
-                    $workerSid = [string]$entry['owner_sid']
+                    $workerSid = [string]$process['owner_sid']
                     if ([string]::IsNullOrWhiteSpace($agentSid) -or [string]::IsNullOrWhiteSpace($workerSid)) {
                         [void]$State.WorkerSidUnknownIdentities.Add($identity)
                     }
@@ -654,7 +753,7 @@ function Add-MasObservation {
             role_reason = $entry['role_reason']
             image_name = $entry['image_name']
             session_id = $entry['session_id']
-            owner_sid = $entry['owner_sid']
+            owner_sid_group = $entry['owner_sid_group']
             parent_pid = $entry['parent_pid']
             agent_pid = $entry['agent_pid']
             worker_root_pid = $entry['worker_root_pid']
@@ -708,6 +807,13 @@ function Add-MasObservation {
                 }
             }
         }
+    }
+
+    if ($tickControllerBackend -gt [int]$State.ControllerBackendPeak) {
+        $State.ControllerBackendPeak = $tickControllerBackend
+    }
+    if ($tickTargetBackend -gt [int]$State.TargetBackendPeak) {
+        $State.TargetBackendPeak = $tickTargetBackend
     }
 
     foreach ($role in @($tickRole.Keys)) {
@@ -776,7 +882,7 @@ function Add-MasObservation {
                 route_key = $routeKey
                 agent_pid = $null
                 session_id = $null
-                owner_sid = $null
+                owner_sid_group = $null
                 role_identities = @{}
                 worker_root_pids = New-Object 'System.Collections.Generic.HashSet[int]'
                 peak_concurrent_processes = 0
@@ -814,7 +920,7 @@ function Add-MasObservation {
         $entry = $State.Processes[$identity]
         if ($null -eq $routeStat['session_id']) {
             $routeStat['session_id'] = [int]$entry['session_id']
-            $routeStat['owner_sid'] = $entry['owner_sid']
+            $routeStat['owner_sid_group'] = $entry['owner_sid_group']
         }
         if ($role -eq 'Agent' -and $null -eq $routeStat['agent_pid']) {
             $routeStat['agent_pid'] = [int]$entry['pid']
@@ -854,7 +960,8 @@ function Get-MasPhaseDecision {
         [double]$ResidualSeconds,
         [bool]$SawWorker,
         [int]$CurrentWorkerCount,
-        [bool]$SnapshotSucceeded
+        [bool]$SnapshotSucceeded,
+        [string]$HostRole = 'standalone'
     )
     $result = [ordered]@{
         Phase = $Phase
@@ -864,7 +971,7 @@ function Get-MasPhaseDecision {
         Issue = $null
         Complete = $false
     }
-    $taskScenario = ($script:TaskScenarios -contains $Scenario)
+    $taskScenario = (($script:TaskScenarios -contains $Scenario) -and ($HostRole -ne 'controller'))
     if ($Phase -eq 'active') {
         if ($taskScenario) {
             if ($SnapshotSucceeded -and $CurrentWorkerCount -gt 0) { $result['SawWorker'] = $true }
@@ -893,13 +1000,15 @@ function Get-MasPhaseDecision {
 }
 
 function Update-MasPhaseTransition {
-    param($State, $Decision, [DateTimeOffset]$TimestampUtc)
+    param($State, $Decision, [DateTimeOffset]$TimestampUtc, [double]$ElapsedSeconds = 0.0)
     $State.SawWorker = [bool]$Decision['SawWorker']
     if ([string]$Decision['Phase'] -eq 'residual' -and $null -eq $State.ResidualReason) {
         $State.ResidualReason = [string]$Decision['ResidualReason']
+        $State.ResidualStartedUtc = $TimestampUtc
         if ($Decision['TaskEnded']) {
             $State.TaskEnded = $true
             $State.TaskEndObservedUtc = $TimestampUtc
+            $State.TaskEndObservedElapsedSeconds = $ElapsedSeconds
         }
         if ($Decision['Issue']) {
             Add-MasIssue -State $State -Stage ([string]$Decision['Issue']) -Detail ('residual_reason={0}' -f $Decision['ResidualReason']) -Severity 'error' | Out-Null
@@ -912,18 +1021,32 @@ function Get-MasChecks {
     $options = $State.Options
     $scenario = [string]$options['Scenario']
     $expectedRoutes = [int]$options['RouteCount']
-    $taskScenario = ($script:TaskScenarios -contains $scenario)
+    $hostRole = [string]$options['HostRole']
+    $taskScenario = (($script:TaskScenarios -contains $scenario) -and ($hostRole -ne 'controller'))
     $controllerSession = [int]$options['ControllerSessionId']
     $workerSeen = $State.AllWorkerIdentities.Count -gt 0
     $backendIdentities = @((ConvertTo-MasArray $State.Processes.Values) | Where-Object { $_['role'] -eq 'Backend' })
-    $controllerBackendCount = @($backendIdentities | Where-Object {
-        $controllerSession -le 0 -or [int]$_['session_id'] -eq $controllerSession
-    }).Count
-    $targetBackendCount = @($backendIdentities | Where-Object {
-        $controllerSession -gt 0 -and [int]$_['session_id'] -ne $controllerSession
-    }).Count
+    if ($hostRole -eq 'target') {
+        $controllerBackendCount = 0
+        $targetBackendCount = $backendIdentities.Count
+    }
+    elseif ($hostRole -eq 'controller') {
+        $controllerBackendCount = $backendIdentities.Count
+        $targetBackendCount = 0
+    }
+    else {
+        $controllerBackendCount = @($backendIdentities | Where-Object {
+            $controllerSession -le 0 -or [int]$_['session_id'] -eq $controllerSession
+        }).Count
+        $targetBackendCount = @($backendIdentities | Where-Object {
+            $controllerSession -gt 0 -and [int]$_['session_id'] -ne $controllerSession
+        }).Count
+    }
     $routeGroupCount = $State.RouteStats.Count
-    $routeMatches = if ($taskScenario) { $routeGroupCount -eq $expectedRoutes } else { $true }
+    $activeRouteGroupCount = @($State.RouteStats.Values | Where-Object {
+        $_.role_identities.ContainsKey('Worker') -and [int]$_.role_identities['Worker']['count'] -gt 0
+    }).Count
+    $routeMatches = if ($taskScenario) { $activeRouteGroupCount -eq $expectedRoutes } else { $true }
     $residualWindowComplete = (-not $taskScenario) -or ([double]$State.ResidualElapsedSeconds -ge ([double]$options['ResidualSeconds'] - 0.001))
     $residualNoWorker = if (-not $taskScenario) {
         $null
@@ -945,7 +1068,7 @@ function Get-MasChecks {
         $critical['residual_no_worker'] = [bool]$residualNoWorker
         $critical['residual_no_new_worker'] = [bool]$residualNoNewWorker
         $critical['residual_no_unclassified'] = [bool]$residualNoUnclassified
-        $critical['controller_backend_single'] = ($controllerBackendCount -le 1)
+        $critical['controller_backend_single'] = ([int]$State.ControllerBackendPeak -le 1)
         $critical['target_no_full_backend'] = ($targetBackendCount -eq 0)
         $critical['route_count_matches'] = $routeMatches
         $critical['worker_session_matches_agent'] = $workerSessionOk
@@ -963,7 +1086,7 @@ function Get-MasChecks {
     }
     else {
         $critical['worker_absent'] = (-not $workerSeen)
-        $critical['controller_backend_single'] = ($controllerBackendCount -le 1)
+        $critical['controller_backend_single'] = ([int]$State.ControllerBackendPeak -le 1)
         $critical['target_no_full_backend'] = ($targetBackendCount -eq 0)
         if ($scenario -eq 'disabled') {
             $critical['backend_absent'] = ($backendIdentities.Count -eq 0)
@@ -975,14 +1098,32 @@ function Get-MasChecks {
             $warnings.Add(('进程快照失败 {0} 次' -f $State.SnapshotFailures))
         }
     }
+    if ($controllerBackendCount -gt [int]$State.ControllerBackendPeak -and [int]$State.ControllerBackendPeak -gt 0) {
+        $warnings.Add(('主控端观察到 {0} 个后端进程身份，但并发峰值为 {1}，可能存在后端重启或替换' -f $controllerBackendCount, [int]$State.ControllerBackendPeak))
+    }
+    $interval = [double]$options['IntervalSeconds']
+    $gapThreshold = ($interval * 2.0) + 1.0
+    if ([double]$State.ResidualMaxSampleGapSeconds -gt $gapThreshold) {
+        $warnings.Add(('残留采样最大间隔 {0:F2}s 超过阈值 {1:F2}s，请结合采样时长核对' -f [double]$State.ResidualMaxSampleGapSeconds, $gapThreshold))
+    }
+    if ([double]$State.MaxSampleGapSeconds -gt $gapThreshold) {
+        $warnings.Add(('全程采样最大间隔 {0:F2}s 超过阈值 {1:F2}s' -f [double]$State.MaxSampleGapSeconds, $gapThreshold))
+    }
+    if ([double]$State.MaxSnapshotDurationSeconds -gt $interval) {
+        $warnings.Add(('单次进程快照最长 {0:F2}s，超过配置采样间隔 {1:F2}s，实际采样频率受快照耗时限制' -f [double]$State.MaxSnapshotDurationSeconds, $interval))
+    }
     $failures = New-Object System.Collections.Generic.List[string]
     foreach ($key in @($critical.Keys)) {
         if (-not [bool]$critical[$key]) { $failures.Add([string]$key) }
     }
     $checks = [ordered]@{
         scenario = $scenario
+        host_role = $hostRole
+        host_label = [string]$options['HostLabel']
+        run_group = [string]$options['RunGroup']
         route_count_expected = $expectedRoutes
         route_group_count = $routeGroupCount
+        active_route_group_count = $activeRouteGroupCount
         route_count_matches = $routeMatches
         worker_observed = $workerSeen
         task_end_detected = [bool]$State.TaskEnded
@@ -995,8 +1136,10 @@ function Get-MasChecks {
         residual_no_unclassified = $residualNoUnclassified
         residual_script_or_game_count = $State.ResidualScriptIdentities.Count + $State.ResidualGameIdentities.Count
         controller_backend_process_count = $controllerBackendCount
-        controller_backend_single = ($controllerBackendCount -le 1)
+        controller_backend_peak_concurrent = [int]$State.ControllerBackendPeak
+        controller_backend_single = ([int]$State.ControllerBackendPeak -le 1)
         target_full_backend_process_count = $targetBackendCount
+        target_full_backend_peak_concurrent = [int]$State.TargetBackendPeak
         target_no_full_backend = ($targetBackendCount -eq 0)
         worker_session_matches_agent = $workerSessionOk
         worker_sid_matches_agent = $workerSidOk
@@ -1030,7 +1173,7 @@ function New-MasSummary {
             role_reason = [string]$entry['role_reason']
             image_name = [string]$entry['image_name']
             session_id = [int]$entry['session_id']
-            owner_sid = $entry['owner_sid']
+            owner_sid_group = [string]$entry['owner_sid_group']
             parent_pid = [int]$entry['parent_pid']
             agent_pid = $entry['agent_pid']
             worker_root_pid = $entry['worker_root_pid']
@@ -1117,9 +1260,10 @@ function New-MasSummary {
             route_key = [string]$routeKey
             agent_pid = $stat['agent_pid']
             session_id = $stat['session_id']
-            owner_sid = $stat['owner_sid']
+            owner_sid_group = [string]$stat['owner_sid_group']
             process_count = $total
             role_counts = $roleCounts
+            has_worker = ([int]$roleCounts['Worker'] -gt 0)
             worker_root_pids = @($stat['worker_root_pids'] | Sort-Object)
             peak_concurrent_processes = [int]$stat['peak_concurrent_processes']
             peak_sum_private_working_set_bytes = $stat['peak_sum_private_working_set_bytes']
@@ -1134,7 +1278,7 @@ function New-MasSummary {
         if (-not $sessionMap.ContainsKey($key)) {
             $sessionMap[$key] = [ordered]@{
                 session_id = [int]$item['session_id']
-                owner_sid = $item['owner_sid']
+                owner_sid_group = [string]$item['owner_sid_group']
                 roles = New-Object 'System.Collections.Generic.HashSet[string]'
                 identities = New-Object 'System.Collections.Generic.HashSet[string]'
                 pids = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -1151,7 +1295,7 @@ function New-MasSummary {
         $sessionGroups.Add([ordered]@{
             session_owner_key = [string]$key
             session_id = [int]$group['session_id']
-            owner_sid = $group['owner_sid']
+            owner_sid_group = [string]$group['owner_sid_group']
             roles = @($group['roles'] | Sort-Object)
             process_count = $group['identities'].Count
             pids = @($group['pids'] | Sort-Object)
@@ -1168,6 +1312,9 @@ function New-MasSummary {
         status = $status
         scenario = [string]$options['Scenario']
         route_count = [int]$options['RouteCount']
+        host_role = [string]$options['HostRole']
+        host_label = [string]$options['HostLabel']
+        run_group = [string]$options['RunGroup']
         started_utc = $RunStartedUtc.ToString('o')
         finished_utc = $FinishedUtc.ToString('o')
         parameters = [ordered]@{
@@ -1181,6 +1328,9 @@ function New-MasSummary {
             script_process_names = @($options['ScriptNames'])
             game_process_names = @($options['GameNames'])
             classify_worker_descendants_as_script = [bool]$options['ClassifyWorkerDescendantsAsScript']
+            host_role = [string]$options['HostRole']
+            host_label = [string]$options['HostLabel']
+            run_group = [string]$options['RunGroup']
         }
         privacy = [ordered]@{
             command_line_collected = $false
@@ -1189,7 +1339,11 @@ function New-MasSummary {
             credentials_or_config_content_collected = $false
             log_content_collected = $false
             executable_path_persisted = $false
-            collected_fields = @('pid', 'parent_pid', 'image_name', 'session_id', 'owner_sid', 'created_utc', 'role', 'process_memory_counters')
+            original_sid_persisted = $false
+            sid_pseudonymized_within_run = $true
+            hostname_persisted = $false
+            absolute_paths_persisted = $false
+            collected_fields = @('pid', 'parent_pid', 'image_name', 'session_id', 'owner_sid_group', 'created_utc', 'role', 'process_memory_counters')
         }
         metric_definitions = [ordered]@{
             private_working_set = 'Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate'
@@ -1203,12 +1357,24 @@ function New-MasSummary {
         route_groups = (ConvertTo-MasArray $routeGroups)
         session_groups = (ConvertTo-MasArray $sessionGroups)
         processes = (ConvertTo-MasArray $processes)
+        sampling = [ordered]@{
+            interval_seconds = [int]$options['IntervalSeconds']
+            active_samples = [int]$State.ActiveSampleCount
+            residual_samples = [int]$State.ResidualSampleCount
+            max_gap_seconds = [math]::Round([double]$State.MaxSampleGapSeconds, 3)
+            residual_max_gap_seconds = [math]::Round([double]$State.ResidualMaxSampleGapSeconds, 3)
+            snapshot_duration_max_seconds = [math]::Round([double]$State.MaxSnapshotDurationSeconds, 3)
+        }
         residual = [ordered]@{
             applicable = [bool]$checks['residual_applicable']
             reason = $State.ResidualReason
+            started_utc = if ($State.ResidualStartedUtc) { ([DateTimeOffset]$State.ResidualStartedUtc).ToString('o') } else { $null }
+            finished_utc = if ($State.ResidualFinishedUtc) { ([DateTimeOffset]$State.ResidualFinishedUtc).ToString('o') } else { $null }
             task_end_observed_utc = if ($State.TaskEndObservedUtc) { ([DateTimeOffset]$State.TaskEndObservedUtc).ToString('o') } else { $null }
+            task_end_observed_elapsed_seconds = if ($null -ne $State.TaskEndObservedElapsedSeconds) { [math]::Round([double]$State.TaskEndObservedElapsedSeconds, 3) } else { $null }
             required_seconds = [int]$checks['residual_required_seconds']
             sampled_seconds = [math]::Round([double]$State.ResidualElapsedSeconds, 3)
+            residual_samples = [int]$State.ResidualSampleCount
             worker_identities = @($State.ResidualWorkerIdentities | Sort-Object)
             new_worker_identities = @($State.ResidualNewWorkerIdentities | Sort-Object)
             unclassified_identities = @($State.ResidualUnclassifiedIdentities | Sort-Object)
@@ -1226,9 +1392,17 @@ function New-MasSummary {
         }
         checks = $checks
         issues = (ConvertTo-MasArray $State.Issues)
+        collector = [ordered]@{
+            host_role = [string]$options['HostRole']
+            host_label = [string]$options['HostLabel']
+            run_group = [string]$options['RunGroup']
+            script_name = 'Measure-MasSession.ps1'
+            script_sha256 = Get-MasScriptSha256
+        }
         output = [ordered]@{
-            samples_csv = if (@($OutputFiles).Count -gt 0) { $OutputFiles[0] } else { $null }
-            summary_json = if (@($OutputFiles).Count -gt 1) { $OutputFiles[1] } else { $null }
+            samples_csv = 'samples.csv'
+            summary_json = 'summary.json'
+            evidence_json = 'evidence.json'
         }
     }
     return $summary
@@ -1269,6 +1443,47 @@ function Write-MasSummaryJson {
     [IO.File]::WriteAllText($Path, $json, [Text.UTF8Encoding]::new($false))
 }
 
+function Write-MasEvidence {
+    param(
+        [string]$Path,
+        $Summary,
+        [string]$SummaryPath,
+        [string]$CsvPath
+    )
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($pair in @(
+        @{ name = 'summary.json'; path = $SummaryPath },
+        @{ name = 'samples.csv'; path = $CsvPath }
+    )) {
+        $filePath = [string]$pair['path']
+        if (-not [IO.File]::Exists($filePath)) { continue }
+        $item = Get-Item -LiteralPath $filePath
+        $files.Add([ordered]@{
+            name = [string]$pair['name']
+            bytes = [long]$item.Length
+            sha256 = Get-MasFileSha256 -Path $filePath
+        })
+    }
+    $evidence = [ordered]@{
+        schema = $script:EvidenceSchema
+        generated_utc = [DateTimeOffset]::UtcNow.ToString('o')
+        run_id = [string](Get-MasMember $Summary 'run_id')
+        run_group = [string](Get-MasMember $Summary 'run_group')
+        host_role = [string](Get-MasMember $Summary 'host_role')
+        host_label = [string](Get-MasMember $Summary 'host_label')
+        scenario = [string](Get-MasMember $Summary 'scenario')
+        route_count = [int](Get-MasMember $Summary 'route_count')
+        status = [string](Get-MasMember $Summary 'status')
+        script = [ordered]@{
+            name = 'Measure-MasSession.ps1'
+            sha256 = Get-MasScriptSha256
+        }
+        files = (ConvertTo-MasArray $files)
+        privacy = Get-MasMember $Summary 'privacy'
+    }
+    Write-MasSummaryJson -Path $Path -Summary $evidence
+}
+
 function Compare-MasSummaries {
     param([object[]]$Summaries)
     $rows = New-Object System.Collections.Generic.List[object]
@@ -1286,12 +1501,18 @@ function Compare-MasSummaries {
         $residual = Get-MasMember $summary 'residual'
         $rows.Add([ordered]@{
             run_id = [string](Get-MasMember $summary 'run_id')
+            host_role = [string](Get-MasMember $summary 'host_role')
+            host_label = [string](Get-MasMember $summary 'host_label')
+            run_group = [string](Get-MasMember $summary 'run_group')
             scenario = [string](Get-MasMember $summary 'scenario')
             route_count = [int](Get-MasMember $summary 'route_count')
+            active_route_group_count = [int](Get-MasMember $checks 'active_route_group_count')
             status = [string](Get-MasMember $summary 'status')
             controller_process_count = if ($controller) { [int](Get-MasMember $controller 'process_count') } else { 0 }
             controller_backend_process_count = [int](Get-MasMember $checks 'controller_backend_process_count')
+            controller_backend_peak_concurrent = [int](Get-MasMember $checks 'controller_backend_peak_concurrent')
             target_full_backend_process_count = [int](Get-MasMember $checks 'target_full_backend_process_count')
+            target_full_backend_peak_concurrent = [int](Get-MasMember $checks 'target_full_backend_peak_concurrent')
             agent_process_count = if ($agent) { [int](Get-MasMember $agent 'process_count') } else { 0 }
             worker_process_count = if ($worker) { [int](Get-MasMember $worker 'process_count') } else { 0 }
             script_process_count = if ($scriptRole) { [int](Get-MasMember $scriptRole 'process_count') } else { 0 }
@@ -1316,8 +1537,8 @@ function Format-BytesMB {
 
 function Format-MasComparisonTable {
     param([object[]]$Rows)
-    $header = ('{0,-16} {1,-9} {2,-6} {3,-6} {4,-6} {5,-8} {6,-7} {7,-8} {8,-8} {9,-8} {10,-9} {11,-8} {12,-9}' -f
-        'run_id', 'scenario', 'routes', 'status', 'ctrlBk', 'tgtBk', 'agents', 'workers', 'wPrivMB', 'wCmtMB', 'wStartS', 'residOk', 'residSec')
+    $header = ('{0,-14} {1,-16} {2,-9} {3,-5} {4,-5} {5,-6} {6,-7} {7,-6} {8,-7} {9,-8} {10,-8} {11,-8} {12,-9} {13,-8} {14,-9}' -f
+        'run_id', 'host', 'scenario', 'rt', 'aRt', 'status', 'ctrlBk', 'ctrlPk', 'tgtBk', 'agents', 'workers', 'wPrivMB', 'wCmtMB', 'wStartS', 'residOk')
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add($header)
     foreach ($row in (ConvertTo-MasArray $Rows)) {
@@ -1327,15 +1548,287 @@ function Format-MasComparisonTable {
         $startText = if ($null -eq $start) { 'n/a' } else { ([double]$start).ToString('F2', [Globalization.CultureInfo]::InvariantCulture) }
         $residualSec = $row['residual_sampled_seconds']
         $residualSecText = if ($null -eq $residualSec) { 'n/a' } else { ([double]$residualSec).ToString('F1', [Globalization.CultureInfo]::InvariantCulture) }
-        $lines.Add(('{0,-16} {1,-9} {2,-6} {3,-6} {4,-6} {5,-8} {6,-7} {7,-8} {8,-8} {9,-8} {10,-9} {11,-8} {12,-9}' -f
-            $row['run_id'], $row['scenario'], $row['route_count'], $row['status'],
-            $row['controller_backend_process_count'], $row['target_full_backend_process_count'],
+        $hostText = ('{0}/{1}' -f $row['host_role'], $row['host_label'])
+        $lines.Add(('{0,-14} {1,-16} {2,-9} {3,-5} {4,-5} {5,-6} {6,-7} {7,-6} {8,-7} {9,-8} {10,-8} {11,-8} {12,-9} {13,-8} {14,-9}' -f
+            $row['run_id'], $hostText, $row['scenario'], $row['route_count'], $row['active_route_group_count'], $row['status'],
+            $row['controller_backend_process_count'], $row['controller_backend_peak_concurrent'], $row['target_full_backend_process_count'],
             $row['agent_process_count'], $row['worker_process_count'],
             (Format-BytesMB $row['worker_peak_sum_private_working_set_bytes']),
             (Format-BytesMB $row['worker_peak_sum_commit_bytes']),
-            $startText, $residualText, $residualSecText))
+            $startText, $residualText))
     }
     return ($lines -join [Environment]::NewLine)
+}
+
+function Test-MasEvidenceFiles {
+    param([string]$SummaryPath)
+    $directory = [IO.Path]::GetDirectoryName($SummaryPath)
+    $issues = New-Object System.Collections.Generic.List[string]
+    $result = [ordered]@{
+        evidence_present = $false
+        evidence_verified = $false
+        issues = @()
+    }
+    $evidencePath = Join-Path $directory 'evidence.json'
+    if (-not [IO.File]::Exists($evidencePath)) {
+        $issues.Add('evidence-missing')
+        $result['issues'] = (ConvertTo-MasArray $issues)
+        return $result
+    }
+    $result['evidence_present'] = $true
+    try {
+        $evidence = [IO.File]::ReadAllText($evidencePath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+    }
+    catch {
+        $issues.Add('evidence-unreadable')
+        $result['issues'] = (ConvertTo-MasArray $issues)
+        return $result
+    }
+    if ([string](Get-MasMember $evidence 'schema') -ne $script:EvidenceSchema) {
+        $issues.Add('evidence-schema-mismatch')
+    }
+    foreach ($fileName in @('summary.json', 'samples.csv')) {
+        $filePath = Join-Path $directory $fileName
+        $expected = @((ConvertTo-MasArray (Get-MasMember $evidence 'files')) | Where-Object {
+            [string](Get-MasMember $_ 'name') -eq $fileName
+        }) | Select-Object -First 1
+        if ($null -eq $expected) {
+            $issues.Add(('evidence-file-missing:{0}' -f $fileName))
+            continue
+        }
+        if (-not [IO.File]::Exists($filePath)) {
+            $issues.Add(('output-missing:{0}' -f $fileName))
+            continue
+        }
+        $item = Get-Item -LiteralPath $filePath
+        $actualBytes = [long](Get-MasMember $expected 'bytes')
+        $actualSha = Get-MasFileSha256 -Path $filePath
+        $expectedSha = [string](Get-MasMember $expected 'sha256')
+        if ($item.Length -ne $actualBytes) {
+            $issues.Add(('evidence-size-mismatch:{0}' -f $fileName))
+        }
+        if ([string]::IsNullOrWhiteSpace($expectedSha) -or $expectedSha -ne $actualSha) {
+            $issues.Add(('evidence-hash-mismatch:{0}' -f $fileName))
+        }
+    }
+    $result['evidence_verified'] = ($issues.Count -eq 0)
+    $result['issues'] = (ConvertTo-MasArray $issues)
+    return $result
+}
+
+function Invoke-MasCrossMachineAudit {
+    param(
+        [string[]]$Paths,
+        [string]$ExpectedRunGroup = '',
+        [string]$OutputDirectory = ''
+    )
+    $entries = New-Object System.Collections.Generic.List[object]
+    $failures = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $resolvedPaths = New-Object System.Collections.Generic.List[string]
+
+    foreach ($pathValue in @($Paths)) {
+        foreach ($part in ([string]$pathValue -split '[,;]')) {
+            if (-not [string]::IsNullOrWhiteSpace($part)) { $resolvedPaths.Add($part.Trim()) }
+        }
+    }
+    if ($resolvedPaths.Count -eq 0) { throw '没有可审计的摘要文件' }
+
+    foreach ($pathValue in $resolvedPaths) {
+        $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathValue)
+        if (-not [IO.File]::Exists($resolvedPath)) { throw "找不到摘要文件：$pathValue" }
+        try {
+            $summary = [IO.File]::ReadAllText($resolvedPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+        }
+        catch {
+            $failures.Add(('summary-unreadable:{0}' -f [IO.Path]::GetFileName($resolvedPath)))
+            continue
+        }
+        if ([string](Get-MasMember $summary 'schema') -ne $script:Schema) {
+            $failures.Add(('summary-schema-mismatch:{0}' -f [IO.Path]::GetFileName($resolvedPath)))
+            continue
+        }
+        $entries.Add([ordered]@{
+            path = $resolvedPath
+            summary = $summary
+            evidence = Test-MasEvidenceFiles -SummaryPath $resolvedPath
+        })
+    }
+    if ($entries.Count -lt 2) { $failures.Add('need-at-least-two-hosts') }
+
+    $controllerEntries = @((ConvertTo-MasArray $entries) | Where-Object {
+        [string](Get-MasMember $_['summary'] 'host_role') -eq 'controller'
+    })
+    $targetEntries = @((ConvertTo-MasArray $entries) | Where-Object {
+        [string](Get-MasMember $_['summary'] 'host_role') -eq 'target'
+    })
+    foreach ($entry in (ConvertTo-MasArray $entries)) {
+        $summary = $entry['summary']
+        $role = [string](Get-MasMember $summary 'host_role')
+        if ($role -notin @('controller', 'target')) {
+            $failures.Add(('host-role-not-cross-machine:{0}:{1}' -f [string](Get-MasMember $summary 'host_label'), $role))
+        }
+        if ([string]::IsNullOrWhiteSpace([string](Get-MasMember $summary 'host_label'))) {
+            $failures.Add(('host-label-missing:{0}' -f [string](Get-MasMember $summary 'run_id')))
+        }
+        if ([string]::IsNullOrWhiteSpace([string](Get-MasMember $summary 'run_group'))) {
+            $failures.Add(('run-group-missing:{0}' -f [string](Get-MasMember $summary 'host_label')))
+        }
+        if ([string](Get-MasMember $summary 'status') -ne 'pass') {
+            $failures.Add(('summary-not-pass:{0}' -f [string](Get-MasMember $summary 'host_label')))
+        }
+        if (-not [bool]$entry['evidence']['evidence_verified']) {
+            $failures.Add(('evidence-not-verified:{0}:{1}' -f [string](Get-MasMember $summary 'host_label'), (@($entry['evidence']['issues']) -join '+')))
+        }
+    }
+    if ($controllerEntries.Count -ne 1) {
+        $failures.Add(('controller-count:{0}' -f $controllerEntries.Count))
+    }
+    if ($targetEntries.Count -lt 1) {
+        $failures.Add('target-count:0')
+    }
+
+    $runGroups = @((ConvertTo-MasArray $entries) | ForEach-Object { [string](Get-MasMember $_['summary'] 'run_group') } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($runGroups.Count -gt 1) { $failures.Add('run-group-mismatch') }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedRunGroup) -and $runGroups.Count -eq 1 -and $runGroups[0] -ne $ExpectedRunGroup) {
+        $failures.Add('run-group-unexpected')
+    }
+    $scenarios = @((ConvertTo-MasArray $entries) | ForEach-Object { [string](Get-MasMember $_['summary'] 'scenario') } | Sort-Object -Unique)
+    if ($scenarios.Count -ne 1) { $failures.Add('scenario-mismatch') }
+    $intervals = @((ConvertTo-MasArray $entries) | ForEach-Object {
+        [string](Get-MasMember (Get-MasMember $_['summary'] 'parameters') 'interval_seconds')
+    } | Sort-Object -Unique)
+    if ($intervals.Count -ne 1) { $failures.Add('interval-mismatch') }
+    $residualRequirements = @((ConvertTo-MasArray $entries) | ForEach-Object {
+        [string](Get-MasMember (Get-MasMember $_['summary'] 'parameters') 'residual_seconds')
+    } | Sort-Object -Unique)
+    if ($residualRequirements.Count -ne 1) { $failures.Add('residual-seconds-mismatch') }
+
+    $labels = @((ConvertTo-MasArray $entries) | ForEach-Object { [string](Get-MasMember $_['summary'] 'host_label') } | Sort-Object -Unique)
+    if ($labels.Count -ne $entries.Count) { $failures.Add('host-label-not-unique') }
+    $runIds = @((ConvertTo-MasArray $entries) | ForEach-Object { [string](Get-MasMember $_['summary'] 'run_id') } | Sort-Object -Unique)
+    if ($runIds.Count -ne $entries.Count) { $failures.Add('run-id-not-unique') }
+
+    $maxStart = [DateTimeOffset]::MinValue
+    $minFinish = [DateTimeOffset]::MaxValue
+    foreach ($entry in (ConvertTo-MasArray $entries)) {
+        $summary = $entry['summary']
+        $start = [DateTimeOffset]::Parse([string](Get-MasMember $summary 'started_utc'), [Globalization.CultureInfo]::InvariantCulture)
+        $finish = [DateTimeOffset]::Parse([string](Get-MasMember $summary 'finished_utc'), [Globalization.CultureInfo]::InvariantCulture)
+        if ($start -gt $maxStart) { $maxStart = $start }
+        if ($finish -lt $minFinish) { $minFinish = $finish }
+    }
+    $windowsOverlap = ($maxStart -lt $minFinish)
+    if (-not $windowsOverlap) { $failures.Add('measurement-windows-not-overlapping') }
+
+    $expectedTotalRoutes = $null
+    if ($controllerEntries.Count -eq 1) {
+        $controller = $controllerEntries[0]['summary']
+        $expectedTotalRoutes = [int](Get-MasMember $controller 'route_count')
+        $checks = Get-MasMember $controller 'checks'
+        if ([int](Get-MasMember $checks 'controller_backend_peak_concurrent') -gt 1) { $failures.Add('controller-backend-over-one') }
+        if ([int](Get-MasMember $checks 'target_full_backend_process_count') -ne 0) { $failures.Add('controller-host-has-target-backend') }
+        if ([int](Get-MasMember $checks 'active_route_group_count') -ne 0) { $failures.Add('controller-host-has-worker-routes') }
+        if ($scenarios.Count -eq 1 -and ($script:TaskScenarios -contains $scenarios[0]) -and [int]$expectedTotalRoutes -lt 1) {
+            $failures.Add('controller-total-routes-must-be-positive')
+        }
+    }
+
+    $activeRouteKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    $sumTargetActiveRoutes = 0
+    foreach ($entry in $targetEntries) {
+        $summary = $entry['summary']
+        $label = [string](Get-MasMember $summary 'host_label')
+        $checks = Get-MasMember $summary 'checks'
+        $activeCount = [int](Get-MasMember $checks 'active_route_group_count')
+        $sumTargetActiveRoutes += $activeCount
+        foreach ($group in (ConvertTo-MasArray (Get-MasMember $summary 'route_groups'))) {
+            if (-not [bool](Get-MasMember $group 'has_worker')) { continue }
+            $routeKey = [string](Get-MasMember $group 'route_key')
+            $combinedKey = $label + '|' + $routeKey
+            if (-not $activeRouteKeys.Add($combinedKey)) {
+                $failures.Add(('duplicate-active-route:{0}' -f $combinedKey))
+            }
+        }
+        if ([int](Get-MasMember $checks 'controller_backend_peak_concurrent') -ne 0) {
+            $failures.Add(('target-has-controller-backend:{0}' -f $label))
+        }
+        if ([int](Get-MasMember $checks 'target_full_backend_process_count') -ne 0) {
+            $failures.Add(('target-has-full-backend:{0}' -f $label))
+        }
+        if ($scenarios.Count -eq 1 -and ($script:TaskScenarios -contains $scenarios[0])) {
+            if (-not [bool](Get-MasMember $checks 'residual_window_complete')) {
+                $failures.Add(('residual-window-incomplete:{0}' -f $label))
+            }
+            if (-not [bool](Get-MasMember $checks 'residual_no_worker')) {
+                $failures.Add(('residual-worker-present:{0}' -f $label))
+            }
+            if (-not [bool](Get-MasMember $checks 'residual_no_new_worker')) {
+                $failures.Add(('residual-new-worker:{0}' -f $label))
+            }
+        }
+    }
+    if ($scenarios.Count -eq 1 -and ($script:TaskScenarios -contains $scenarios[0]) -and $null -ne $expectedTotalRoutes) {
+        if ($sumTargetActiveRoutes -ne $expectedTotalRoutes) {
+            $failures.Add(('target-route-sum-mismatch:actual={0},expected={1}' -f $sumTargetActiveRoutes, $expectedTotalRoutes))
+        }
+    }
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in (ConvertTo-MasArray $entries)) {
+        $summary = $entry['summary']
+        $checks = Get-MasMember $summary 'checks'
+        $residual = Get-MasMember $summary 'residual'
+        $rows.Add([ordered]@{
+            run_id = [string](Get-MasMember $summary 'run_id')
+            run_group = [string](Get-MasMember $summary 'run_group')
+            host_role = [string](Get-MasMember $summary 'host_role')
+            host_label = [string](Get-MasMember $summary 'host_label')
+            scenario = [string](Get-MasMember $summary 'scenario')
+            route_count = [int](Get-MasMember $summary 'route_count')
+            active_route_group_count = [int](Get-MasMember $checks 'active_route_group_count')
+            status = [string](Get-MasMember $summary 'status')
+            controller_backend_peak_concurrent = [int](Get-MasMember $checks 'controller_backend_peak_concurrent')
+            target_full_backend_process_count = [int](Get-MasMember $checks 'target_full_backend_process_count')
+            residual_no_worker = Get-MasMember $checks 'residual_no_worker'
+            residual_sampled_seconds = if ($residual) { Get-MasMember $residual 'sampled_seconds' } else { $null }
+            evidence_present = [bool]$entry['evidence']['evidence_present']
+            evidence_verified = [bool]$entry['evidence']['evidence_verified']
+            evidence_issues = @($entry['evidence']['issues'])
+        })
+    }
+    $status = if ($failures.Count -eq 0) { 'pass' } else { 'fail' }
+    $audit = [ordered]@{
+        schema = $script:CrossMachineSchema
+        status = $status
+        generated_utc = [DateTimeOffset]::UtcNow.ToString('o')
+        run_group = if ($runGroups.Count -eq 1) { $runGroups[0] } else { $null }
+        expected_total_routes = $expectedTotalRoutes
+        sum_target_active_routes = $sumTargetActiveRoutes
+        measurement_windows_overlap = $windowsOverlap
+        controller_count = $controllerEntries.Count
+        target_count = $targetEntries.Count
+        rows = (ConvertTo-MasArray $rows)
+        failures = (ConvertTo-MasArray $failures)
+        warnings = (ConvertTo-MasArray $warnings)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+        [void][IO.Directory]::CreateDirectory($resolvedOut)
+        Write-MasSummaryJson -Path (Join-Path $resolvedOut 'cross-machine-audit.json') -Summary $audit
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add(('status={0} run_group={1} expected_total_routes={2} target_active_sum={3} overlap={4}' -f
+            $status, $audit['run_group'], $expectedTotalRoutes, $sumTargetActiveRoutes, $windowsOverlap))
+        foreach ($row in (ConvertTo-MasArray $rows)) {
+            $lines.Add(('{0,-12} {1,-10} {2,-9} {3,-5} {4,-5} {5,-6} {6,-3} {7,-3} {8,-6} {9,-6}' -f
+                $row['host_label'], $row['host_role'], $row['scenario'], $row['route_count'], $row['active_route_group_count'],
+                $row['status'], $row['controller_backend_peak_concurrent'], $row['target_full_backend_process_count'],
+                $row['evidence_verified'], $row['residual_sampled_seconds']))
+        }
+        foreach ($failure in @($failures)) { $lines.Add(('FAIL: ' + [string]$failure)) }
+        [IO.File]::WriteAllText((Join-Path $resolvedOut 'cross-machine-audit.md'), (($lines -join [Environment]::NewLine) + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
+    }
+    return $audit
 }
 
 # -------------------- 合成数据自检 --------------------
@@ -1414,13 +1907,18 @@ function Invoke-SyntheticScenario {
         [switch]$LeaveWorkerThroughResidual,
         [switch]$NewWorkerInResidual,
         [switch]$BreakWorkerSession,
-        [switch]$NoSid
+        [switch]$NoSid,
+        [string]$HostRole = 'standalone',
+        [string]$HostLabel = '',
+        [string]$RunGroup = '',
+        [int]$ExtraIdleAgents = 0
     )
     $runStart = [DateTimeOffset]::Parse('2026-01-01T00:00:00Z', [Globalization.CultureInfo]::InvariantCulture)
     $options = New-MasOptions -Scenario $Scenario -RouteCount $RouteCount -ControllerSessionId 1 `
-        -DurationSeconds $DurationSeconds -IntervalSeconds 1 -TaskTimeoutSeconds $TaskTimeoutSeconds -ResidualSeconds $ResidualSeconds
+        -DurationSeconds $DurationSeconds -IntervalSeconds 1 -TaskTimeoutSeconds $TaskTimeoutSeconds -ResidualSeconds $ResidualSeconds `
+        -HostRole $HostRole -HostLabel $HostLabel -RunGroup $RunGroup
     $state = New-MasMeasurementState -Options $options -RunStartedUtc $runStart
-    $taskScenario = ($script:TaskScenarios -contains $Scenario)
+    $taskScenario = (($script:TaskScenarios -contains $Scenario) -and ($HostRole -ne 'controller'))
     $phase = 'active'
     $sawWorker = $false
     $residualStartElapsed = $null
@@ -1434,7 +1932,7 @@ function Invoke-SyntheticScenario {
         $all = New-Object System.Collections.Generic.List[object]
         $controllerSid = if ($NoSid) { $null } else { 'S-1-5-21-1000-1001' }
         $all.Add((New-SyntheticProcess -ProcessId 100 -ParentPid 4 -Name 'Yomori.exe' -Path 'C:\SYNTHETIC-PATH-MARKER\Program Files\Yomori\Yomori.exe' -SessionId 1 -OwnerSid $controllerSid -CreatedUtcTicks ($baseTicks - 10 * 10000000)))
-        $agentAlive = ($taskScenario -or $Scenario -eq 'idle')
+        $agentAlive = (($taskScenario -or $Scenario -eq 'idle') -and ($HostRole -ne 'controller'))
         if ($agentAlive) {
             $routeTotal = if ($taskScenario) { $RouteCount } else { 1 }
             for ($index = 0; $index -lt $routeTotal; $index++) {
@@ -1442,6 +1940,11 @@ function Invoke-SyntheticScenario {
                 $sid = if ($NoSid) { $null } else { 'S-1-5-21-2000-{0}' -f (2001 + $index) }
                 $agentPid = 200 + $index
                 $all.Add((New-SyntheticProcess -ProcessId $agentPid -ParentPid 1 -Name 'Yomori.Agent.exe' -Path 'C:\SYNTHETIC-PATH-MARKER\ProgramData\Yomori\agent\Yomori.Agent.exe' -SessionId $sessionId -OwnerSid $sid -CreatedUtcTicks ($baseTicks - 5 * 10000000)))
+            }
+            for ($idleIndex = 0; $idleIndex -lt $ExtraIdleAgents; $idleIndex++) {
+                $idleSession = 50 + $idleIndex
+                $idleSid = if ($NoSid) { $null } else { 'S-1-5-21-9000-{0}' -f (9001 + $idleIndex) }
+                $all.Add((New-SyntheticProcess -ProcessId (700 + $idleIndex) -ParentPid 1 -Name 'Yomori.Agent.exe' -Path 'C:\SYNTHETIC-PATH-MARKER\ProgramData\Yomori\agent\Yomori.Agent.exe' -SessionId $idleSession -OwnerSid $idleSid -CreatedUtcTicks ($baseTicks - 5 * 10000000)))
             }
         }
         if ($taskScenario) {
@@ -1486,12 +1989,12 @@ function Invoke-SyntheticScenario {
         $decision = Get-MasPhaseDecision -Scenario $Scenario -Phase $phase -ElapsedSeconds $elapsed `
             -TaskTimeoutSeconds $TaskTimeoutSeconds -DurationSeconds $DurationSeconds `
             -ResidualElapsedSeconds $residualElapsed -ResidualSeconds $ResidualSeconds `
-            -SawWorker $sawWorker -CurrentWorkerCount $currentWorkers.Count -SnapshotSucceeded $true
+            -SawWorker $sawWorker -CurrentWorkerCount $currentWorkers.Count -SnapshotSucceeded $true -HostRole $HostRole
         $wasPhase = $phase
         $phase = [string]$decision['Phase']
         $sawWorker = [bool]$decision['SawWorker']
         if ($wasPhase -eq 'active' -and $phase -eq 'residual') { $residualStartElapsed = $elapsed }
-        Update-MasPhaseTransition -State $state -Decision $decision -TimestampUtc $timestamp
+        Update-MasPhaseTransition -State $state -Decision $decision -TimestampUtc $timestamp -ElapsedSeconds $elapsed
         $perf = @{}
         foreach ($process in $resolved) {
             if ($script:InterestingRoles -notcontains $process['role']) { continue }
@@ -1516,7 +2019,9 @@ function Invoke-SyntheticScenario {
         $t++
     }
     $finished = $runStart.AddSeconds($t)
-    $summary = New-MasSummary -State $state -RunId ('synthetic-{0}-{1}' -f $Scenario, $RouteCount) -RunStartedUtc $runStart -FinishedUtc $finished
+    if ($null -ne $state.ResidualStartedUtc) { $state.ResidualFinishedUtc = $finished }
+    $labelPart = if ([string]::IsNullOrWhiteSpace($HostLabel)) { '' } else { '-' + $HostLabel }
+    $summary = New-MasSummary -State $state -RunId ('synthetic-{0}-{1}{2}' -f $Scenario, $RouteCount, $labelPart) -RunStartedUtc $runStart -FinishedUtc $finished
     return [ordered]@{ Summary = $summary; State = $state }
 }
 
@@ -1577,11 +2082,18 @@ function Invoke-MasSelfTest {
     Assert-MasTrue ($s1['role_summary']['Worker']['peak_sum_commit_bytes'] -eq (360MB)) 'Worker 峰值提交合计'
     Assert-MasTrue ($s1['role_summary']['Worker']['max_single_private_working_set_bytes'] -eq (130MB)) 'Worker 单 PID 峰值专用工作集'
     Assert-MasTrue ($s1['route_groups'].Count -eq 1 -and $s1['route_groups'][0]['role_counts']['Worker'] -eq 2) '路由组 Worker 计数'
-    Assert-MasTrue ($s1['route_groups'][0]['session_id'] -eq 2 -and $s1['route_groups'][0]['owner_sid'] -eq 'S-1-5-21-2000-2001') '路由组会话与 SID'
+    Assert-MasTrue ($s1['route_groups'][0]['session_id'] -eq 2 -and $s1['route_groups'][0]['owner_sid_group'] -eq 'sid-2') '路由组会话与匿名 SID 分组'
+    Assert-MasTrue ($s1['route_groups'][0]['has_worker'] -eq $true) '路由组 has_worker'
+    Assert-MasTrue ($s1['checks']['active_route_group_count'] -eq 1) 'load 1 路活动路由数'
     Assert-MasTrue ($s1['checks']['controller_backend_process_count'] -eq 0) '主控后端进程计数'
     Assert-MasTrue ($s1['checks']['target_no_full_backend'] -eq $true) '目标端无完整后端'
     Assert-MasTrue ($s1['checks']['worker_session_matches_agent'] -eq $true) 'Worker 会话关联'
     Assert-MasTrue ($s1['checks']['worker_sid_matches_agent'] -eq $true) 'Worker SID 关联'
+
+    $withIdle = Invoke-SyntheticScenario -Scenario 'load' -RouteCount 1 -ExtraIdleAgents 3
+    Assert-MasTrue ($withIdle['Summary']['status'] -eq 'pass') '存在空闲 Agent 时 1 路负载仍应通过'
+    Assert-MasTrue ($withIdle['Summary']['checks']['route_group_count'] -eq 4 -and $withIdle['Summary']['checks']['active_route_group_count'] -eq 1) '空闲 Agent 不应计入活动任务路数'
+    Assert-MasTrue ($withIdle['Summary']['checks']['route_count_matches'] -eq $true) '活动路数匹配'
 
     $cancel1 = Invoke-SyntheticScenario -Scenario 'cancel' -RouteCount 1
     Assert-MasTrue ($cancel1['Summary']['status'] -eq 'pass') 'cancel 1 路应通过'
@@ -1634,8 +2146,11 @@ function Invoke-MasSelfTest {
     $jsonText = $s1 | ConvertTo-Json -Depth 14
     Assert-MasTrue ($jsonText -notmatch 'SYNTHETIC-PATH-MARKER') '摘要不得包含可执行文件路径'
     Assert-MasTrue ($jsonText -notmatch '"(exe_path|command_line|CommandLine|password|secret|token)"\s*:') '摘要不得包含凭据或命令行字段'
+    Assert-MasTrue ($jsonText -notmatch 'S-1-5-21-') '摘要不得包含原始 SID'
+    Assert-MasTrue ($jsonText -notmatch 'sid-unknown') '已知 SID 不应被标为未知'
     foreach ($processEntry in @($s1['processes'])) {
         Assert-MasTrue (-not $processEntry.Contains('exe_path')) '进程条目不得持久化路径'
+        Assert-MasTrue (-not $processEntry.Contains('owner_sid')) '进程条目不得持久化原始 SID'
     }
     $roundTrip = $jsonText | ConvertFrom-Json
     $roundTripRows = Compare-MasSummaries -Summaries @($roundTrip)
@@ -1652,10 +2167,49 @@ function Invoke-MasSelfTest {
         Assert-MasTrue ($csvLines.Count -eq ($load1['State'].Rows.Count + 1)) 'CSV 行数'
         Assert-MasTrue ($csvLines[0] -eq ($script:CsvColumns -join ',')) 'CSV 表头'
         Assert-MasTrue (($csvLines -join "`n") -notmatch 'SYNTHETIC-PATH-MARKER') 'CSV 不得包含可执行文件路径'
+        Assert-MasTrue (($csvLines -join "`n") -notmatch 'S-1-5-21-') 'CSV 不得包含原始 SID'
         $loaded = Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
         Assert-MasTrue ($loaded.schema -eq $script:Schema -and $loaded.status -eq 'pass') 'JSON 文件往返'
         $loadedRows = Compare-MasSummaries -Summaries @($loaded)
         Assert-MasTrue ($loadedRows.Count -eq 1) 'JSON 文件对照'
+
+        Write-MasEvidence -Path (Join-Path $tempDir 'evidence.json') -Summary $s1 -SummaryPath $jsonPath -CsvPath $csvPath
+        $evidenceCheck = Test-MasEvidenceFiles -SummaryPath $jsonPath
+        Assert-MasTrue ($evidenceCheck['evidence_verified'] -eq $true) '证据文件哈希校验'
+
+        $controllerDir = Join-Path $tempDir 'controller'
+        $targetADir = Join-Path $tempDir 'target-a'
+        $targetBDir = Join-Path $tempDir 'target-b'
+        foreach ($dir in @($controllerDir, $targetADir, $targetBDir)) { [void][IO.Directory]::CreateDirectory($dir) }
+        $crossController = Invoke-SyntheticScenario -Scenario 'load' -RouteCount 2 -DurationSeconds 3 -HostRole 'controller' -HostLabel 'ctrl' -RunGroup 'cg-1'
+        $crossTargetA = Invoke-SyntheticScenario -Scenario 'load' -RouteCount 1 -HostRole 'target' -HostLabel 'tgt-a' -RunGroup 'cg-1'
+        $crossTargetB = Invoke-SyntheticScenario -Scenario 'load' -RouteCount 1 -HostRole 'target' -HostLabel 'tgt-b' -RunGroup 'cg-1'
+        foreach ($pair in @(
+            @{ dir = $controllerDir; run = $crossController },
+            @{ dir = $targetADir; run = $crossTargetA },
+            @{ dir = $targetBDir; run = $crossTargetB }
+        )) {
+            $dir = [string]$pair['dir']
+            $run = $pair['run']
+            $csvFile = Join-Path $dir 'samples.csv'
+            $summaryFile = Join-Path $dir 'summary.json'
+            Write-MasCsv -Path $csvFile -Rows $run['State'].Rows
+            Write-MasSummaryJson -Path $summaryFile -Summary $run['Summary']
+            Write-MasEvidence -Path (Join-Path $dir 'evidence.json') -Summary $run['Summary'] -SummaryPath $summaryFile -CsvPath $csvFile
+        }
+        $crossPaths = @((Join-Path $controllerDir 'summary.json'), (Join-Path $targetADir 'summary.json'), (Join-Path $targetBDir 'summary.json'))
+        $auditDir = Join-Path $tempDir 'audit'
+        $audit = Invoke-MasCrossMachineAudit -Paths $crossPaths -ExpectedRunGroup 'cg-1' -OutputDirectory $auditDir
+        Assert-MasTrue ($audit['status'] -eq 'pass') ('跨机审计应通过，失败项：' + (@($audit['failures']) -join ','))
+        Assert-MasTrue ($audit['controller_count'] -eq 1 -and $audit['target_count'] -eq 2) '跨机审计主机计数'
+        Assert-MasTrue ($audit['expected_total_routes'] -eq 2 -and $audit['sum_target_active_routes'] -eq 2) '跨机路由汇总'
+        Assert-MasTrue ([IO.File]::Exists((Join-Path $auditDir 'cross-machine-audit.json')) -and [IO.File]::Exists((Join-Path $auditDir 'cross-machine-audit.md'))) '跨机审计输出'
+        Assert-MasTrue ((Get-Content -LiteralPath (Join-Path $auditDir 'cross-machine-audit.json') -Raw) -notmatch 'SYNTHETIC-PATH-MARKER') '跨机审计不得包含路径标记'
+
+        Add-Content -LiteralPath (Join-Path $targetADir 'samples.csv') -Value 'tampered'
+        $tamperedAudit = Invoke-MasCrossMachineAudit -Paths $crossPaths -ExpectedRunGroup 'cg-1'
+        Assert-MasTrue ($tamperedAudit['status'] -eq 'fail') '证据被篡改时跨机审计应失败'
+        Assert-MasTrue (@($tamperedAudit['failures'] | Where-Object { $_ -match 'evidence-not-verified:tgt-a' }).Count -eq 1) '应指出证据校验失败主机'
     }
     finally {
         if ([IO.Directory]::Exists($tempDir)) {
@@ -1676,6 +2230,20 @@ if ($SelfTest) {
         Write-Error ($_.Exception.GetBaseException().ToString() + [Environment]::NewLine + $_.ScriptStackTrace)
         exit 1
     }
+}
+
+if (@($AuditPaths).Count -gt 0) {
+    $audit = Invoke-MasCrossMachineAudit -Paths $AuditPaths -ExpectedRunGroup $RunGroup -OutputDirectory $OutputDirectory
+    Write-Output ('Cross-machine audit {0}: run_group={1} controller={2} targets={3} expected_routes={4} target_active_routes={5}' -f
+        $audit['status'], $audit['run_group'], $audit['controller_count'], $audit['target_count'],
+        $audit['expected_total_routes'], $audit['sum_target_active_routes'])
+    foreach ($failure in @($audit['failures'])) { Write-Output ('FAIL: ' + [string]$failure) }
+    foreach ($warning in @($audit['warnings'])) { Write-Warning $warning }
+    if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        Write-Output ('Audit: ' + (Join-Path $OutputDirectory 'cross-machine-audit.json'))
+    }
+    if ($audit['status'] -ne 'pass') { exit 1 }
+    exit 0
 }
 
 if (@($ComparePaths).Count -gt 0) {
@@ -1717,6 +2285,7 @@ $resolvedOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathF
 [void][IO.Directory]::CreateDirectory($resolvedOutput)
 $csvPath = Join-Path $resolvedOutput 'samples.csv'
 $summaryPath = Join-Path $resolvedOutput 'summary.json'
+$evidencePath = Join-Path $resolvedOutput 'evidence.json'
 
 function Resolve-LiveControllerSessionId {
     param([int]$Requested, [string]$ControllerName)
@@ -1809,7 +2378,8 @@ $options = New-MasOptions -Scenario $Scenario -RouteCount $RouteCount `
     -ScriptProcessNames $ScriptProcessNames -GameProcessNames $GameProcessNames `
     -ControllerSessionId $resolvedControllerSession -DurationSeconds $DurationSeconds `
     -IntervalSeconds $IntervalSeconds -TaskTimeoutSeconds $TaskTimeoutSeconds `
-    -ResidualSeconds $ResidualSeconds -ClassifyWorkerDescendantsAsScript $ClassifyWorkerDescendantsAsScript
+    -ResidualSeconds $ResidualSeconds -ClassifyWorkerDescendantsAsScript $ClassifyWorkerDescendantsAsScript `
+    -HostRole $HostRole -HostLabel $HostLabel -RunGroup $RunGroup
 
 $runStartedUtc = [DateTimeOffset]::UtcNow
 $state = New-MasMeasurementState -Options $options -RunStartedUtc $runStartedUtc
@@ -1818,14 +2388,13 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $phase = 'active'
 $sawWorker = $false
 $residualClock = $null
-$taskScenario = ($script:TaskScenarios -contains $Scenario)
+$taskScenario = (($script:TaskScenarios -contains $Scenario) -and ($HostRole -ne 'controller'))
 
-Write-Output ('MAS measurement start: run_id={0} scenario={1} routes={2} controller_session={3} residual_seconds={4}' -f $runId, $Scenario, $RouteCount, $resolvedControllerSession, $ResidualSeconds)
+Write-Output ('MAS measurement start: run_id={0} scenario={1} routes={2} host_role={3} host_label={4} run_group={5} controller_session={6} residual_seconds={7}' -f
+    $runId, $Scenario, $RouteCount, $HostRole, $options['HostLabel'], $RunGroup, $resolvedControllerSession, $ResidualSeconds)
 
 while ($true) {
-    $sampleUtc = [DateTimeOffset]::UtcNow
-    $elapsed = $clock.Elapsed.TotalSeconds
-    $residualElapsed = if ($residualClock) { $residualClock.Elapsed.TotalSeconds } else { 0.0 }
+    $snapshotStartElapsed = $clock.Elapsed.TotalSeconds
     $snapshotOk = $true
     $resolved = @()
     $perf = @{}
@@ -1841,20 +2410,25 @@ while ($true) {
         $snapshotOk = $false
         if ($phase -eq 'residual') { $state.ResidualSnapshotFailures++ }
         $state.SnapshotFailures++
-        Add-MasIssue -State $state -Stage 'snapshot-failed' -Detail ('phase={0} elapsed={1:F1}' -f $phase, $elapsed) -Failure $_ -Severity 'error' | Out-Null
+        Add-MasIssue -State $state -Stage 'snapshot-failed' -Detail ('phase={0} elapsed={1:F1}' -f $phase, $snapshotStartElapsed) -Failure $_ -Severity 'error' | Out-Null
     }
+    $snapshotDuration = $clock.Elapsed.TotalSeconds - $snapshotStartElapsed
+    if ($snapshotDuration -gt [double]$state.MaxSnapshotDurationSeconds) { $state.MaxSnapshotDurationSeconds = $snapshotDuration }
+    $sampleUtc = [DateTimeOffset]::UtcNow
+    $elapsed = $clock.Elapsed.TotalSeconds
+    $residualElapsed = if ($residualClock) { $residualClock.Elapsed.TotalSeconds } else { 0.0 }
     $currentWorkers = @($resolved | Where-Object { $_['role'] -eq 'Worker' })
     $decision = Get-MasPhaseDecision -Scenario $Scenario -Phase $phase -ElapsedSeconds $elapsed `
         -TaskTimeoutSeconds $TaskTimeoutSeconds -DurationSeconds $DurationSeconds `
         -ResidualElapsedSeconds $residualElapsed -ResidualSeconds $ResidualSeconds `
-        -SawWorker $sawWorker -CurrentWorkerCount $currentWorkers.Count -SnapshotSucceeded $snapshotOk
+        -SawWorker $sawWorker -CurrentWorkerCount $currentWorkers.Count -SnapshotSucceeded $snapshotOk -HostRole $HostRole
     $wasPhase = $phase
     $phase = [string]$decision['Phase']
     $sawWorker = [bool]$decision['SawWorker']
     if ($wasPhase -eq 'active' -and $phase -eq 'residual') {
         $residualClock = [Diagnostics.Stopwatch]::StartNew()
     }
-    Update-MasPhaseTransition -State $state -Decision $decision -TimestampUtc $sampleUtc
+    Update-MasPhaseTransition -State $state -Decision $decision -TimestampUtc $sampleUtc -ElapsedSeconds $elapsed
     if ($snapshotOk) {
         $residualElapsedForObs = if ($residualClock) { $residualClock.Elapsed.TotalSeconds } else { 0.0 }
         try {
@@ -1885,16 +2459,19 @@ while ($true) {
 }
 
 $finishedUtc = [DateTimeOffset]::UtcNow
+if ($null -ne $state.ResidualStartedUtc) { $state.ResidualFinishedUtc = $finishedUtc }
 $summary = New-MasSummary -State $state -RunId $runId -RunStartedUtc $runStartedUtc -FinishedUtc $finishedUtc -OutputFiles @($csvPath, $summaryPath)
 try {
     Write-MasCsv -Path $csvPath -Rows $state.Rows
     Write-MasSummaryJson -Path $summaryPath -Summary $summary
+    Write-MasEvidence -Path $evidencePath -Summary $summary -SummaryPath $summaryPath -CsvPath $csvPath
 }
 catch {
     Add-MasIssue -State $state -Stage 'write-output' -Detail ('dir={0}' -f $resolvedOutput) -Failure $_ -Severity 'error' | Out-Null
     throw
 }
-Write-Output ('MAS measurement {0}: run_id={1} scenario={2} routes={3} samples={4}' -f $summary['status'], $runId, $Scenario, $RouteCount, $state.Rows.Count)
+$totalSampleCount = [int]$summary['sampling']['active_samples'] + [int]$summary['sampling']['residual_samples']
+Write-Output ('MAS measurement {0}: run_id={1} scenario={2} routes={3} rows={4} samples={5}' -f $summary['status'], $runId, $Scenario, $RouteCount, $state.Rows.Count, $totalSampleCount)
 Write-Output ('Checks: worker_observed={0} task_end={1} residual_no_worker={2} residual_seconds={3} route_groups={4} backend={5} target_backend={6}' -f
     $summary['checks']['worker_observed'], $summary['checks']['task_end_detected'], $summary['checks']['residual_no_worker'],
     $summary['residual']['sampled_seconds'], $summary['checks']['route_group_count'],
@@ -1905,4 +2482,5 @@ if (@($summary['checks']['critical_failures']).Count -gt 0) {
 foreach ($warning in @($summary['checks']['warnings'])) { Write-Warning $warning }
 Write-Output ('Summary: ' + $summaryPath)
 Write-Output ('Samples: ' + $csvPath)
+Write-Output ('Evidence: ' + $evidencePath)
 if ($summary['status'] -ne 'pass') { exit 1 }

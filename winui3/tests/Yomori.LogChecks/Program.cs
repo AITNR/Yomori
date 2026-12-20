@@ -34,6 +34,7 @@ var tests = new (string Name, Action Run)[]
         () => TestAgentSessionReplacement(failureLogs.Path).GetAwaiter().GetResult()),
     ("Model-confirmed screenshot requests keep their live command and connection",
         () => TestModelLogErrorCapture().GetAwaiter().GetResult()),
+    ("Remote MAS dispatch syncs declared service plugin assets", TestRemoteMasAssets),
     ("Agent listener startup isolates credential and log callback faults", () => TestAgentManagerStartup(failureLogs.Path)),
     ("Agent gateway continues processing after a statistics sink failure",
         () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
@@ -1712,6 +1713,106 @@ static async Task TestModelLogErrorCapture()
             if (logs.Count != 0) return logs.Single();
             await Task.Delay(10, token);
         }
+    }
+}
+
+static void TestRemoteMasAssets()
+{
+    const string mainName = "auto-mas-main-plugin";
+    const string dependencyName = "auto-mas-service-plugin";
+    const string nestedName = "auto-mas-nested-service";
+    const string elevatedName = "auto-mas-elevated-service";
+    var runtime = new MasComponents.Asset("mas-runtime", new string('a', 64), 1024);
+    var mainAsset = new MasComponents.Asset(mainName, new string('b', 64), 2048);
+    var dependencyAsset = new MasComponents.Asset(dependencyName, new string('c', 64), 3072);
+    var elevatedAsset = new MasComponents.Asset(elevatedName, new string('d', 64), 4096);
+    var nestedAsset = new MasComponents.Asset(nestedName, new string('f', 64), 5120);
+
+    MasComponents.Package Package(string name, string module, MasComponents.Asset plugin, bool supportsExecution,
+        bool elevation, params MasComponents.ServicePlugin[] services) =>
+        new(name, module, "mas-catalog-v1", runtime, plugin, supportsExecution)
+        {
+            RequiresElevation = elevation,
+            ServicePlugins = services,
+        };
+
+    var dependency = Package(dependencyName, "service_module", dependencyAsset, false, false,
+        new MasComponents.ServicePlugin("nested", "nested_module.plugin:Plugin", "after", null,
+            nestedName, nestedAsset.Hash));
+    var elevated = Package(elevatedName, "elevated_module", elevatedAsset, false, true);
+    var nested = Package(nestedName, "nested_module", nestedAsset, false, false);
+    var main = Package(mainName, "main_module", mainAsset, true, false,
+        new MasComponents.ServicePlugin("obs", "service_module.plugin:Plugin", "after", null,
+            dependencyName, dependencyAsset.Hash),
+        new MasComponents.ServicePlugin("obs-alias", "service_module.other:Plugin", "before", null,
+            dependencyName, dependencyAsset.Hash));
+    MasComponents.SetTargetsForTests(main, dependency, nested, elevated);
+    try
+    {
+        var assets = AgentSessionGateway.ResolveRemoteAssets(main);
+        Assert(assets.Count == 4 &&
+               assets[0].PackageName == mainName && assets[0].Runtime &&
+               assets[0].Asset.Name == "mas-runtime" && assets[0].Asset.Hash == runtime.Hash &&
+               assets[1].PackageName == mainName && !assets[1].Runtime &&
+               assets[1].Asset.Hash == mainAsset.Hash &&
+               assets[2].PackageName == dependencyName && !assets[2].Runtime &&
+               assets[2].Asset.Name == dependencyName && assets[2].Asset.Hash == dependencyAsset.Hash &&
+               assets[2].Asset.Bytes == dependencyAsset.Bytes &&
+               assets[3].PackageName == nestedName && !assets[3].Runtime &&
+               assets[3].Asset.Name == nestedName && assets[3].Asset.Hash == nestedAsset.Hash &&
+               assets[3].Asset.Bytes == nestedAsset.Bytes,
+            "remote MAS syncs runtime, main plugin and each declared service dependency once");
+
+        MasComponents.SetTargetsForTests(main);
+        var missing = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(main));
+        Assert(missing.Contains("必需依赖", StringComparison.Ordinal),
+            "missing remote service dependency fails before dispatch");
+
+        MasComponents.SetTargetsForTests(main, dependency);
+        var missingNested = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(main));
+        Assert(missingNested.Contains(nestedName, StringComparison.Ordinal),
+            "missing transitive remote service dependency fails before dispatch");
+
+        var elevatedMain = Package(mainName, "main_module", mainAsset, true, false,
+            new MasComponents.ServicePlugin("elevated", "elevated_module.plugin:Plugin", "before", null,
+                elevatedName, elevatedAsset.Hash));
+        MasComponents.SetTargetsForTests(elevatedMain, elevated);
+        var elevation = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(elevatedMain));
+        Assert(elevation.Contains("需要提权", StringComparison.Ordinal),
+            "elevated remote service dependency is rejected");
+
+        var mismatchMain = Package(mainName, "main_module", mainAsset, true, false,
+            new MasComponents.ServicePlugin("mismatch", "service_module.plugin:Plugin", "before", null,
+                dependencyName, new string('e', 64)));
+        MasComponents.SetTargetsForTests(mismatchMain, dependency);
+        var mismatch = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(mismatchMain));
+        Assert(mismatch.Contains("摘要不匹配", StringComparison.Ordinal),
+            "remote service dependency version hash mismatch is rejected");
+
+        var wrongModuleMain = Package(mainName, "main_module", mainAsset, true, false,
+            new MasComponents.ServicePlugin("wrong-module", "outside_module.plugin:Plugin", "before", null,
+                dependencyName, dependencyAsset.Hash));
+        MasComponents.SetTargetsForTests(wrongModuleMain, dependency);
+        var wrongModule = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(wrongModuleMain));
+        Assert(wrongModule.Contains("模块不属于", StringComparison.Ordinal),
+            "remote service dependency module ownership is enforced");
+    }
+    finally
+    {
+        MasComponents.SetTargetsForTests();
+    }
+
+    static string ThrowsInvalidOperation(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (InvalidOperationException error)
+        {
+            return error.Message;
+        }
+        throw new InvalidOperationException("expected InvalidOperationException");
     }
 }
 

@@ -9,6 +9,7 @@ pub mod log;
 pub mod logtail;
 pub mod mas;
 pub mod mas_assets;
+pub mod mas_downloads;
 pub mod mas_transport;
 pub mod monitor;
 pub mod proc;

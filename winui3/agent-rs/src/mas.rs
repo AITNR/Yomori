@@ -453,6 +453,9 @@ pub fn start_worker(
                     pipe,
                     pid,
                     &resolved.file,
+                    &remote.package,
+                    &remote.module,
+                    &remote.plugin_hash,
                     Arc::clone(output),
                 ) {
                     let _ = crate::proc::terminate_process_tree(pid);

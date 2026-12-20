@@ -37,7 +37,6 @@ jobs:
   mas-compatibility:
     name: MAS 运行环境、执行器及插件验证
     outputs:
-      manifest: ${{ steps.runtime.outputs.manifest }}
       tag: ${{ steps.runtime.outputs.tag }}
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
     runs-on: windows-latest
@@ -102,6 +101,54 @@ jobs:
           ref: 2a369074f4d620e1a788673adc6f4205a700b766
           path: upstream/baah
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-General-Emulator-Adapter
+          ref: 53234a935e0983b7f6ec13cfe747cd4c962c5b23
+          path: upstream/general_emulator
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter
+          ref: 01547a9027e6568e60a90ab5de1dee5707efd28d
+          path: upstream/ldplayer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-ModAVD-Adapter
+          ref: 3257203ae6d45c7ccde84fe9793e22117587ff3b
+          path: upstream/mod_avd
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MuMu-Adapter
+          ref: 78a6fa13845b62695a2ed6db247df3579c010b1b
+          path: upstream/mumu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Win-Process-Adapter
+          ref: b8767724815a393c2177367011e604bb1ee828ee
+          path: upstream/win_process
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Running-Overview
+          ref: afaca6f2c2ac10289818eb60c43e3489693db654
+          path: upstream/running_overview
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-obs-replay
+          ref: b7d399445f2005d10b6ecfb25da8ea616cad1cdc
+          path: upstream/obs_replay
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-virtual-display
+          ref: 603ab17b0455e9400b83f16254ca39212e7bfd20
+          path: upstream/virtual_display
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -113,8 +160,16 @@ jobs:
         run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_assets::tests::'
       - name: 测试 ZIP 安全解压
         run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib zip_safe::tests::'
+      - name: 测试 MAS 下载安全校验
+        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_downloads::tests::'
       - name: Worker 协议与组件路径校验
         run: python winui3/mas-host/tests/worker_protocol_check.py
+      - name: Worker 日志脱敏与动态凭据校验
+        run: python winui3/mas-host/tests/redaction_check.py
+      - name: 编辑字段元数据校验
+        run: python winui3/mas-host/tests/editor_fields_check.py
+      - name: MAS 服务依赖目录校验
+        run: python winui3/mas-host/tests/service_catalog_check.py
       - name: 准备固定版本依赖
         working-directory: upstream/mas
         run: |
@@ -148,6 +203,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUM: ${{ github.event.pull_request.number }}
           RUN_NUM: ${{ github.run_number }}
+          PYTHONUTF8: '1'
         run: |
           if ($env:EVENT -eq 'pull_request') {
             $tag = "pr-$($env:PR_NUM)-$($env:RUN_NUM)"
@@ -156,14 +212,15 @@ jobs:
           }
           python winui3/mas-host/package_runtime.py --tag $tag
           if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
+          python winui3/mas-host/package_runtime.py --verify-manifest mas-assets/mas-components.json --assets mas-assets --tag $tag
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 组件清单校验失败' }
           python winui3/mas-host/tests/relocated.py
           if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
           $manifestData = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json
           if ($manifestData.tag -ne $tag) { throw "MAS 组件清单标签与归档标签不一致：$($manifestData.tag) / $tag" }
-          if (@($manifestData.plugins.PSObject.Properties).Count -ne 8) { throw 'MAS 组件清单必须包含八个插件' }
-          $manifest = $manifestData | ConvertTo-Json -Compress -Depth 8
+          if ($null -eq $manifestData.plugins -or @($manifestData.plugins.PSObject.Properties).Count -eq 0) { throw 'MAS 组件清单缺少插件' }
+          if ($null -eq $manifestData.services) { throw 'MAS 组件清单缺少根 services 表' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "manifest=$manifest" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
           name: mas-components
@@ -239,7 +296,6 @@ jobs:
       (needs.mas-compatibility.result == 'success' || needs.mas-compatibility.result == 'skipped')
     uses: ./.github/workflows/build.yml
     with:
-      mas_manifest: ${{ needs.mas-compatibility.outputs.manifest || '' }}
       mas_tag: ${{ needs.mas-compatibility.outputs.tag || '' }}
       self_contained: true # 测试版也做成解压即用（只比框架依赖大 30MB 左右）
 
@@ -297,21 +353,79 @@ jobs:
           manifest='mas-assets/mas-components.json'
           test -f "$manifest"
           jq -e --arg tag "$TAG" '
+            . as $root |
             .schema == 2 and
             .tag == $tag and
+            (.sdk | type == "string" and length > 0) and
             (.runtime.entry == "python.exe") and
+            (.runtime.sdk == $root.sdk) and
+            (.runtime.license | type == "string" and length > 0 and length <= 120) and
             (.runtime.sha256 | test("^[0-9a-f]{64}$")) and
             (.runtime.bytes > 0 and .runtime.bytes <= 8589934592) and
             (.runtime.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
+            ((.runtime.permissions | type) == "array") and
+            ((.runtime.permissions | length) > 0) and
+            (all(.runtime.permissions[]; type == "string" and length > 0 and length <= 400)) and
             ((.plugins | type) == "object") and
-            ((.plugins | length) == 8) and
+            ((.plugins | length) > 0) and
+            ((.services | type) == "object") and
+            (all(.services | to_entries[];
+              (.value | type) == "object" and
+              .value.plugin_package == .key and
+              ($root.plugins[.value.plugin_package] != null) and
+              (.value.plugin_hash | test("^[0-9a-f]{64}$")) and
+              .value.plugin_hash == $root.plugins[.value.plugin_package].sha256
+            )) and
             (all(.plugins | to_entries[];
+              .key as $name | .value as $plugin |
               (.key | test("^auto-mas-[a-z0-9][a-z0-9-]{0,70}$")) and
-              ((.value.version | type) == "string") and
-              ((.value.version | length) > 0) and
-              (.value.sha256 | test("^[0-9a-f]{64}$")) and
-              (.value.bytes > 0 and .value.bytes <= 8589934592) and
-              (.value.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$"))
+              ($plugin.version | type == "string" and length > 0) and
+              ($plugin.module | type == "string" and test("^[A-Za-z_][A-Za-z0-9_]{0,63}$")) and
+              ($plugin.entry == "src/\($plugin.module)/__init__.py") and
+              ($plugin.script_type | type == "string" and length <= 80) and
+              ($plugin.supported_modes | type == "array") and
+              (all($plugin.supported_modes[]; . == "AutoProxy" or . == "ScriptConfig" or . == "ScriptView")) and
+              (($plugin.supported_modes | length) == ($plugin.supported_modes | unique | length)) and
+              (($plugin.script_type | length) > 0 or ($plugin.supported_modes | length) == 0) and
+              (($plugin.script_type | length) == 0 or ($plugin.supported_modes | length) > 0) and
+              ($plugin.declared_supports_execution | type == "boolean") and
+              ($plugin.supports_execution | type == "boolean") and
+              ($plugin.supports_main_execution | type == "boolean") and
+              ($plugin.requires_elevation | type == "boolean") and
+              ($plugin.supports_execution == (($plugin.declared_supports_execution) and (($plugin.requires_elevation | not)))) and
+              (($plugin.declared_supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
+              (($plugin.requires_elevation | not) or (($plugin.supports_execution | not) and ($plugin.supports_main_execution | not))) and
+              (($plugin.supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
+              (($plugin.supports_main_execution | not) or (($plugin.script_type | length) > 0 and ($plugin.requires_elevation | not))) and
+              (($plugin.script_type | length) == 0 or ($plugin.supports_main_execution == ($plugin.requires_elevation | not))) and
+              (($plugin.script_type | length) > 0 or (($plugin.supports_execution | not) and ($plugin.supports_main_execution | not))) and
+              ($plugin.dependencies | type == "array") and
+              (all($plugin.dependencies[]; . == "auto-mas-core==" + $root.sdk or (startswith("auto-mas-core") | not))) and
+              (($plugin.script_type | length) == 0 or ($plugin.dependencies | index("auto-mas-core==" + $root.sdk) != null)) and
+              ($plugin.sha256 | test("^[0-9a-f]{64}$")) and
+              ($plugin.bytes > 0 and $plugin.bytes <= 8589934592) and
+              ($plugin.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
+              ($plugin.repository | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+$")) and
+              ($plugin.license | type == "string" and length > 0 and length <= 120) and
+              ($plugin.permissions | type == "array" and length > 0) and
+              (all($plugin.permissions[]; type == "string" and length > 0 and length <= 400)) and
+              (($plugin.service_plugins // []) | type == "array") and
+              (all(($plugin.service_plugins // [])[];
+                . as $service |
+                ((keys | sort) == ["config","module","name","phase","plugin_hash","plugin_package"]) and
+                ($service.name | type == "string" and length > 0) and
+                ($service.phase == "before" or $service.phase == "after") and
+                ($service.module | test("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")) and
+                ($service.config == null or ($service.config | type) == "object") and
+                ($service.plugin_package != $name) and
+                ($root.plugins[$service.plugin_package] != null) and
+                ($service.plugin_hash == $root.plugins[$service.plugin_package].sha256) and
+                ($root.plugins[$service.plugin_package].requires_elevation | not) and
+                (($service.module | split(":")[0]) as $moduleRoot |
+                  $moduleRoot == $root.plugins[$service.plugin_package].module or
+                  ($moduleRoot | startswith($root.plugins[$service.plugin_package].module + "."))) and
+                ([$root.services[] | select(.plugin_package == $service.plugin_package and .plugin_hash == $service.plugin_hash)] | length == 1)
+              ))
             ))
           ' "$manifest" >/dev/null
           verify_asset() {

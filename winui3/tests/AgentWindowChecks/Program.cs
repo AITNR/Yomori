@@ -5,6 +5,7 @@ using Yomori.Services;
 PreviewStallChecks.Run();
 MasRemoteTransportChecks.Run().GetAwaiter().GetResult();
 MasComponentTransportChecks.Run().GetAwaiter().GetResult();
+MasRemoteDownloadChecks.Run().GetAwaiter().GetResult();
 
 {
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(

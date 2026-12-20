@@ -691,6 +691,7 @@ def fake_execution_session_modules():
         'app',
         'app.execution_session',
         'app.execution_session.errors',
+        'app.execution_session.rpc_bridge',
         'app.models',
         'app.models.task',
         'app.plugin',
@@ -701,6 +702,7 @@ def fake_execution_session_modules():
     app = types.ModuleType('app')
     execution_session = types.ModuleType('app.execution_session')
     errors = types.ModuleType('app.execution_session.errors')
+    rpc_bridge = types.ModuleType('app.execution_session.rpc_bridge')
     models = types.ModuleType('app.models')
     task = types.ModuleType('app.models.task')
     plugin = types.ModuleType('app.plugin')
@@ -710,6 +712,9 @@ def fake_execution_session_modules():
         package.__path__ = []
 
     class SessionUnsupported(Exception):
+        pass
+
+    class SessionUnavailable(Exception):
         pass
 
     class ExecutionSessionSpec:
@@ -748,7 +753,14 @@ def fake_execution_session_modules():
             self.session = session
 
     errors.SessionUnsupported = SessionUnsupported
+    errors.SessionUnavailable = SessionUnavailable
+
+    class Accounts:
+        used_slots = None
+
+    rpc_bridge.Accounts = Accounts
     execution_session.ExecutionSessionSpec = ExecutionSessionSpec
+    execution_session.rpc_bridge = rpc_bridge
     task.TaskMode = TaskMode
     script.ExecutionSessionCheckContext = ExecutionSessionCheckContext
     app.execution_session = execution_session
@@ -762,6 +774,7 @@ def fake_execution_session_modules():
         'app': app,
         'app.execution_session': execution_session,
         'app.execution_session.errors': errors,
+        'app.execution_session.rpc_bridge': rpc_bridge,
         'app.models': models,
         'app.models.task': task,
         'app.plugin': plugin,
@@ -771,9 +784,11 @@ def fake_execution_session_modules():
     try:
         yield types.SimpleNamespace(
             SessionUnsupported=SessionUnsupported,
+            SessionUnavailable=SessionUnavailable,
             ExecutionSessionSpec=ExecutionSessionSpec,
             TaskMode=TaskMode,
             ExecutionSessionCheckContext=ExecutionSessionCheckContext,
+            rpc_bridge=rpc_bridge,
         )
     finally:
         for name, module in saved.items():
@@ -788,19 +803,54 @@ async def execution_session_checks():
         unsupported = stubs.SessionUnsupported
         auto_proxy = stubs.TaskMode.AUTO_PROXY
 
-        def request_for(raw=None):
-            info = {} if raw is None else {'execution_session': raw}
-            return {'tree': {'info': info}}
+        for label, request in (
+            ('empty envelope', {}),
+            ('missing tree', {'session_kind': 'main'}),
+            ('missing info', {'session_kind': 'main', 'tree': {}}),
+            ('missing session', {'session_kind': 'main', 'tree': {'info': {}}}),
+        ):
+            try:
+                worker.validate_session_envelope(request, ValueError)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(('invalid session envelope accepted', label))
 
-        async def validate(decl, config, raw=None):
-            return await worker._validate_execution_session(decl, config, request_for(raw))
+        def request_for(raw=None, session_kind=None):
+            info = {} if raw is None else {'execution_session': raw}
+            request = {'tree': {'info': info}}
+            if session_kind is not None:
+                request['session_kind'] = session_kind
+            return request
+
+        async def validate(decl, config, raw=None, session_kind=None):
+            return await worker._validate_execution_session(
+                decl, config, request_for(raw, session_kind))
 
         def decl(**kwargs):
             return types.SimpleNamespace(**kwargs)
 
         local = {'kind': 'local_user', 'channel_id': 'one'}
-        main = await validate(decl(execution_session_check=None), object())
+        main = await validate(
+            decl(execution_session_check=None), object(), {'kind': 'main'}, 'main')
         assert main.kind == 'main' and main.channel_id is None
+        for label, raw, session_kind in (
+            ('missing execution session', None, 'main'),
+            ('missing execution session kind', {}, 'main'),
+            ('empty execution session kind', {'kind': ''}, 'main'),
+            ('missing main declaration', {'kind': 'main'}, None),
+            ('empty main declaration', {'kind': 'main'}, ''),
+            ('conflicting session kind', local, 'main'),
+        ):
+            await expect_failure(
+                unsupported,
+                label,
+                validate(decl(execution_session_check=None), object(), raw, session_kind),
+            )
+        accepting = decl(
+            execution_session_check=lambda *_: None, supported_modes=(auto_proxy,))
+        assert (await validate(accepting, object(), local)).kind == 'local_user'
+        assert (await validate(accepting, object(), local, 'local_user')).kind == 'local_user'
         await expect_failure(
             unsupported,
             'invalid execution session spec',
@@ -887,11 +937,11 @@ async def execution_session_checks():
             decl = None
 
         async def install_and_run(
-            raw_session, *, check=None, prepare=None, calls=1
+            raw_session, *, check=None, prepare=None, calls=1, session_kind=None
         ):
             Plugin.decl = None
             original_decl = Decl(BaseExpander, check, prepare, (auto_proxy,))
-            request = request_for(raw_session)
+            request = request_for(raw_session, session_kind)
             worker._install_host_hooks(Plugin, original_decl, request)
             expander = Plugin.decl.expander_class('script', 'config')
             for _ in range(calls):
@@ -910,7 +960,8 @@ async def execution_session_checks():
             raise AssertionError('main session prepare called')
 
         expander = await install_and_run(
-            None, check=fail_if_called, prepare=main_prepare, calls=2
+            {'kind': 'main'}, check=fail_if_called, prepare=main_prepare, calls=2,
+            session_kind='main',
         )
         assert expander.original_calls == 2
         assert not main_check_calls and not main_prepare_calls
@@ -979,6 +1030,149 @@ async def execution_session_checks():
             unsupported, 'unsupported check skips prepare', expander.main_task()
         )
         assert expander.original_calls == 0 and not prepare_never_called
+
+
+async def used_slots_hook_checks():
+    with fake_execution_session_modules() as stubs:
+        available = stubs.SessionUnavailable
+        unsupported = stubs.SessionUnsupported
+        auto_proxy = stubs.TaskMode.AUTO_PROXY
+        rpc_bridge = stubs.rpc_bridge
+
+        class BaseExpander:
+            def __init__(self, script, config, *, device=None):
+                pass
+
+            async def main_task(self):
+                pass
+
+        @dataclasses.dataclass
+        class Decl:
+            expander_class: object
+            execution_session_used_slots: object
+            supported_modes: tuple = (auto_proxy,)
+
+        class Plugin:
+            decl = None
+
+        class FakeBridge:
+            def __init__(self, replies):
+                self.replies = list(replies)
+                self.calls = []
+
+            async def call(self, method, **data):
+                self.calls.append((method, data))
+                reply = self.replies.pop(0)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+        class FakeAccounts:
+            def __init__(self, bridge, script_entry=None, mounted=None):
+                self.bridge = bridge
+                self.script_entry = script_entry
+                self._mounted_users = mounted or {}
+
+        script_entry = object()
+        mounted = {
+            't1': types.SimpleNamespace(uid='u1'),
+            't2': types.SimpleNamespace(uid='u2'),
+            't3': None,
+        }
+        original = rpc_bridge.Accounts.used_slots
+        try:
+            def install(callback):
+                rpc_bridge.Accounts.used_slots = original
+                Plugin.decl = None
+                worker._install_host_hooks(
+                    Plugin, Decl(BaseExpander, callback), {})
+                return rpc_bridge.Accounts.used_slots
+
+            calls = []
+
+            def callback(entry, selected):
+                calls.append((entry, selected))
+                return [5, 2, 5]
+
+            patched = install(callback)
+            assert patched is not original
+
+            bridge = FakeBridge([[9, 2, 2]])
+            accounts = FakeAccounts(bridge, script_entry, mounted)
+            result = await patched(accounts, ['u2', 'u1'])
+            assert result == {2, 9}, result
+            assert calls == [(script_entry, frozenset({'u1', 'u2'}))], calls
+            assert bridge.calls == [
+                ('used_slots', {'local_slots': [2, 5], 'uids': ['u1', 'u2']}),
+            ], bridge.calls
+
+            bridge = FakeBridge([[]])
+            accounts = FakeAccounts(bridge, script_entry, mounted)
+            assert await patched(accounts, ['u1']) == set()
+            assert bridge.calls == [
+                ('used_slots', {'local_slots': [2, 5], 'uids': ['u1']}),
+            ], bridge.calls
+            assert calls[-1] == (script_entry, frozenset({'u1'})), calls[-1]
+
+            bridge = FakeBridge([])
+            for label, selected in (
+                ('empty users', []),
+                ('blank uid', ['']),
+                ('non-string uid', [3]),
+                ('unleased uid', ['u1', 'u9']),
+                ('removed mount', []),
+            ):
+                if label == 'removed mount':
+                    accounts = FakeAccounts(
+                        bridge, script_entry,
+                        {'t1': types.SimpleNamespace(uid='u1'), 't2': None},
+                    )
+                    await expect_failure(
+                        available, label, patched(accounts, ['u2'])
+                    )
+                else:
+                    accounts = FakeAccounts(bridge, script_entry, mounted)
+                    await expect_failure(
+                        available, label, patched(accounts, selected)
+                    )
+            assert not bridge.calls, bridge.calls
+
+            accounts = FakeAccounts(FakeBridge([]), None, mounted)
+            await expect_failure(
+                available, 'missing script entry', patched(accounts, ['u1'])
+            )
+
+            patched = install(None)
+            await expect_failure(
+                unsupported, 'missing callback',
+                patched(FakeAccounts(FakeBridge([]), script_entry, mounted), ['u1']),
+            )
+
+            for label, returned in (
+                ('negative', [-1]),
+                ('bool', [True]),
+                ('string', '3'),
+                ('non-list', 3),
+            ):
+                patched = install(lambda *_, value=returned: value)
+                await expect_failure(
+                    available, 'callback ' + label,
+                    patched(FakeAccounts(FakeBridge([]), script_entry, mounted), ['u1']),
+                )
+
+            for label, merged in (
+                ('negative merge', [-1]),
+                ('bool merge', [True]),
+                ('string merge', ['2']),
+                ('non-list merge', {}),
+            ):
+                patched = install(lambda *_: [1])
+                await expect_failure(
+                    available, label,
+                    patched(FakeAccounts(FakeBridge([merged]), script_entry, mounted), ['u1']),
+                )
+        finally:
+            rpc_bridge.Accounts.used_slots = original
 
 def policy_behavior_checks():
     """Exercise the executable worker side of config projection and constraint enforcement."""
@@ -1062,6 +1256,22 @@ def host_policy_checks():
     assert 'HistoryRecordLimit' in history and '["storage_errors"]' in history
     dispatch = gateway[gateway.index('private bool WriteCommandCore'):gateway.index('public bool SupportsAck')]
     assert dispatch.index('_server.SendCommand(') < dispatch.index('previousRound?.Cancel()')
+    assert 'ResolveRemoteAssets(targetPackage)' in dispatch
+    assert 'DownloadTrustedAssetAsync(plan.PackageName, plan.Runtime' in gateway
+    remote_assets = gateway[gateway.index('internal static List<'):gateway.index('private static bool ServiceModuleBelongs')]
+    assert 'Queue<MasComponents.Package>' in remote_assets
+    assert 'owner.ServicePlugins' in remote_assets
+    assert 'MasComponents.FindTarget(service.Package)' in remote_assets
+    assert 'dependency.RequiresElevation' in remote_assets
+    remote_services = host[host.index('private static JsonArray ResolveRemoteServicePlugins'):
+                          host.index('private static bool ServiceModuleBelongs')]
+    assert 'main.ServicePlugins' in remote_services
+    assert 'Queue<MasComponents.Package>' in remote_services
+    assert 'ResolveRemoteServiceDependency(owner, item)' in remote_services
+    assert 'MasComponents.FindTarget(item.Package)' in remote_services
+    assert 'dependency.RequiresElevation' in remote_services
+    assert '? ResolveRemoteServicePlugins(_package)' in host
+    assert ': MasServicePlugins.Normalize(MasComponents.ServicePluginsFor(_packageName))' in host
     timeout = script_runner[script_runner.index('private RunOutcome HandleTimeout'):script_runner.index('// ---------------- 进程清理 ----------------')]
     assert 'TimeoutActions.SkipAndContinue when task.MasPlugin != null' in timeout
     assert timeout.index('TimeoutActions.SkipAndContinue when task.MasPlugin != null') < timeout.index('case TimeoutActions.SkipAndContinue:')
@@ -1105,6 +1315,7 @@ async def main():
     await terminal_and_settlement_checks()
     await request_setting_checks()
     await execution_session_checks()
+    await used_slots_hook_checks()
     assert worker.parse_options([])['limited'] is False
     assert worker.parse_options(['--mas-package', 'auto-mas-bettergi-adapter', '--limited'])['limited'] is True
     for bad in (['--unknown'], ['--mas-package'], ['--mas-package', 'x', '--mas-module']):
@@ -1192,6 +1403,12 @@ async def main():
         home = root / 'mas-runtime' / hash_value
         package = root / 'auto-mas-probe-adapter' / hash_value
         (package / 'src' / 'probe_adapter').mkdir(parents=True)
+        service_hash = 'c' * 64
+        service_package = root / 'auto-mas-probe-service' / service_hash
+        (service_package / 'src').mkdir(parents=True)
+        (service_package / 'src' / 'probe_service.py').write_text(
+            'class Service:\n    pass\n', 'utf8')
+        (service_package / '.ready').write_text(service_hash, 'utf8')
         home.mkdir(parents=True)
         (package / 'src' / 'probe_adapter' / '__init__.py').write_text('', 'utf8')
         worker.HOME = home
@@ -1214,7 +1431,10 @@ async def main():
                 def __init__(self, reader, writer):
                     self.reader, self.writer = reader, writer
 
+            served = []
+
             async def serve(request, bridge):
+                served.append(json.loads(json.dumps(request)))
                 reader = asyncio.create_task(receive(bridge.reader))
                 bridge.writer.write(frame({'type': 'terminal', 'code': 'ok', 'message': ''}))
                 try:
@@ -1236,7 +1456,9 @@ async def main():
                     wire = Wire()
                     wire.feed(hello if hello is not None else {'type': 'hello', 'version': 1, 'token': 'token'})
                     wire.feed(request if request is not None else {'type': 'run', 'module': 'probe_adapter',
-                        'plugin_hash': hash_value, 'plugin_package': 'auto-mas-probe-adapter'})
+                        'plugin_hash': hash_value, 'plugin_package': 'auto-mas-probe-adapter',
+                        'session_kind': 'main',
+                        'tree': {'info': {'execution_session': {'kind': 'main'}}}})
                     result = {}
 
                     def write(data):
@@ -1257,6 +1479,35 @@ async def main():
                 wire = wire_for(settle_ok=True)
                 assert await drive(wire) == 0
                 assert json.loads(wire.outgoing[1][4:])['type'] == 'terminal'
+
+                # The six-field service metadata is validated to resolve the trusted
+                # package; only the cleaned four-field projection reaches serve().
+                requested_services = [{
+                    'name': 'probe.greeting.v1',
+                    'module': 'probe_service:Service',
+                    'phase': 'before',
+                    'config': {'Greeting': 'hello'},
+                    'plugin_package': 'auto-mas-probe-service',
+                    'plugin_hash': service_hash,
+                }]
+                expected_services = [{
+                    'name': 'probe.greeting.v1',
+                    'module': 'probe_service:Service',
+                    'phase': 'before',
+                    'config': {'Greeting': 'hello'},
+                }]
+                service_wire = wire_for(request={
+                    'type': 'run', 'module': 'probe_adapter',
+                    'plugin_hash': hash_value, 'plugin_package': 'auto-mas-probe-adapter',
+                    'session_kind': 'main',
+                    'service_plugins': requested_services,
+                    'tree': {'info': {'execution_session': {'kind': 'main'}}},
+                })
+                served.clear()
+                assert await drive(service_wire) == 0
+                assert served and served[-1]['service_plugins'] == expected_services, served
+                assert any(str(service_package / 'src') == root_path
+                           for root_path in served[-1]['import_roots']), served[-1]['import_roots']
                 assert await drive(wire_for(settle_ok=False)) == 1
                 for bad_hello in ({'type': 'hello', 'version': 2, 'token': 'token'},
                                   {'type': 'hello', 'version': 1, 'token': ''}):

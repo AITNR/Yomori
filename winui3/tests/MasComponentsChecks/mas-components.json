@@ -1,0 +1,85 @@
+{
+  "schema": 2,
+  "tag": "build-test",
+  "sdk": "5.10.0b2",
+  "runtime": {
+    "sha256": "bfa2477f28053ff57271b345f7e989c84f6fb93b2d1072c11ee7ff4ee1132f01",
+    "bytes": 211,
+    "entry": "python.exe",
+    "sdk": "5.10.0b2",
+    "license": "PSF-2.0 AND AGPL-3.0-or-later",
+    "source": "https://github.com/AUTO-MAS-Project/AUTO-MAS/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "permissions": [
+      "测试专用私有运行时"
+    ]
+  },
+  "services": {
+    "sample_dependency": {
+      "plugin_package": "auto-mas-sample-dependency",
+      "plugin_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  "plugins": {
+    "auto-mas-sample-adapter": {
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bytes": 2048,
+      "plugin_id": "sample_adapter",
+      "display_name": "样例专项",
+      "version": "1.0.0",
+      "module": "sample_adapter",
+      "entry": "src/sample_adapter/__init__.py",
+      "script_type": "Sample",
+      "supported_modes": [
+        "AutoProxy",
+        "ScriptConfig",
+        "ScriptView"
+      ],
+      "supports_execution": true,
+      "dependencies": [
+        "auto-mas-core==5.10.0b2"
+      ],
+      "license": "MIT",
+      "source": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter/tree/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter",
+      "permissions": [
+        "测试专用样例插件"
+      ],
+      "service_plugins": [
+        {
+          "name": "sample_dependency",
+          "module": "sample_dependency.plugin:Plugin",
+          "phase": "before",
+          "config": {
+            "limit": 3
+          }
+        }
+      ],
+      "editor": {
+        "account_group": "info",
+        "account_name_field": "name",
+        "account_enabled_field": "enabled",
+        "account_id_field": "id"
+      }
+    },
+    "auto-mas-sample-dependency": {
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "bytes": 1024,
+      "plugin_id": "sample_dependency",
+      "display_name": "样例依赖",
+      "version": "0.9.0",
+      "module": "sample_dependency",
+      "entry": "src/sample_dependency/__init__.py",
+      "supported_modes": [],
+      "supports_execution": false,
+      "dependencies": [
+        "auto-mas-core==5.10.0b2"
+      ],
+      "license": "MIT",
+      "source": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter/tree/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter",
+      "permissions": [
+        "测试专用依赖"
+      ]
+    }
+  }
+}

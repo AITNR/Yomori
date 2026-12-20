@@ -7,9 +7,11 @@
 // 跨机链路尚未真机验证，默认关闭，由网关显式检查开关后使用。
 
 using System.IO;
+using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Yomori.Models;
 
@@ -17,7 +19,8 @@ namespace Yomori.Services;
 
 internal static class MasRemoteTransport
 {
-    public const int MinimumRemoteMasExecutor = 2;
+    public const int MinimumRemoteMasExecutor = 3;
+    public const int MinimumRemoteMasDownloadExecutor = 3;
     private const string EnvironmentSwitch = "YOMORI_ENABLE_REMOTE_MAS";
 
     /// <summary>跨机 MAS 执行开关。未设置环境变量时保持关闭。</summary>
@@ -101,8 +104,11 @@ internal sealed class AgentMasDuplexStream : Stream
     });
     private readonly TaskCompletionSource<int> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _window = new(AgentProtocol.MasWindow, AgentProtocol.MasWindow);
+    private readonly SemaphoreSlim _downloadProjectionGate = new(1, 1);
     private readonly SemaphoreSlim _readGate = new(1, 1);
     private readonly object _gate = new();
+    private readonly Dictionary<string, AgentMasRemoteDownload> _downloads = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _downloadProjections = new(StringComparer.Ordinal);
     private readonly Func<AgentFrame, CancellationToken, Task<bool>> _sendAsync;
     private readonly Action<AgentMasDuplexStream> _release;
     private long _nextSendSeq;
@@ -120,14 +126,17 @@ internal sealed class AgentMasDuplexStream : Stream
     private int _pendingOffset;
 
     public AgentMasDuplexStream(string generation, string commandId, string executionId, string accountSid,
-        Func<AgentFrame, CancellationToken, Task<bool>> sendAsync, Action<AgentMasDuplexStream> release)
+        Func<AgentFrame, CancellationToken, Task<bool>> sendAsync, Action<AgentMasDuplexStream> release,
+        int masExecutor = MasRemoteTransport.MinimumRemoteMasExecutor)
     {
         if (!MasRemoteTransport.IsExecutionId(executionId)) throw new ArgumentException("执行标识无效", nameof(executionId));
         if (!MasRemoteTransport.IsAccountSid(accountSid)) throw new ArgumentException("账户 SID 无效", nameof(accountSid));
+        if (masExecutor <= 0) throw new ArgumentException("MAS 执行能力版本无效", nameof(masExecutor));
         Generation = generation;
         CommandId = commandId;
         ExecutionId = executionId;
         AccountSid = accountSid;
+        MasExecutor = masExecutor;
         _sendAsync = sendAsync;
         _release = release;
     }
@@ -136,6 +145,128 @@ internal sealed class AgentMasDuplexStream : Stream
     public string CommandId { get; }
     public string ExecutionId { get; }
     public string AccountSid { get; }
+    public int MasExecutor { get; }
+    internal bool SupportsRemoteDownloads => MasExecutor >= MasRemoteTransport.MinimumRemoteMasDownloadExecutor;
+
+    internal Task<JsonObject> ProjectDownloadAsync(JsonObject snapshot, CancellationToken cancellationToken) =>
+        MasRemoteDownloads.ProjectOnStreamAsync(this, snapshot, cancellationToken);
+
+    internal bool TryAddDownload(AgentMasRemoteDownload download)
+    {
+        lock (_gate)
+        {
+            if (_closed || _faulted || !SupportsRemoteDownloads) return false;
+            return _downloads.TryAdd(download.TransferId, download);
+        }
+    }
+
+    internal void RemoveDownload(AgentMasRemoteDownload download)
+    {
+        lock (_gate)
+        {
+            if (_downloads.TryGetValue(download.TransferId, out var current) &&
+                ReferenceEquals(current, download))
+                _downloads.Remove(download.TransferId);
+        }
+    }
+
+    internal async Task<bool> SendDownloadFrameAsync(AgentFrame frame, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (_closed) throw new ObjectDisposedException(nameof(AgentMasDuplexStream), "MAS 远端执行流已关闭");
+            if (_faulted) ThrowFaultLocked();
+            if (!SupportsRemoteDownloads)
+                throw new NotSupportedException("目标代理版本过旧，不支持跨机下载结果传输");
+        }
+        return await _sendAsync(frame, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<string> ReuseOrProjectDownloadAsync(string cacheKey,
+        Func<CancellationToken, Task<string>> project, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(cacheKey)) throw new ArgumentException("下载缓存键无效", nameof(cacheKey));
+        if (project is null) throw new ArgumentNullException(nameof(project));
+        await _downloadProjectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
+            {
+                if (_closed) throw new ObjectDisposedException(nameof(AgentMasDuplexStream), "MAS 远端执行流已关闭");
+                if (_faulted) ThrowFaultLocked();
+                if (_downloadProjections.TryGetValue(cacheKey, out var cached)) return cached;
+            }
+            var projected = await project(cancellationToken).ConfigureAwait(false);
+            lock (_gate)
+            {
+                if (_closed) throw new ObjectDisposedException(nameof(AgentMasDuplexStream), "MAS 远端执行流已关闭");
+                if (_faulted) ThrowFaultLocked();
+                _downloadProjections[cacheKey] = projected;
+            }
+            return projected;
+        }
+        finally
+        {
+            _downloadProjectionGate.Release();
+        }
+    }
+
+    internal bool TryAcceptDownloadAck(MasDownloadAckFrame frame, out string error)
+    {
+        error = string.Empty;
+        AgentMasRemoteDownload? download;
+        lock (_gate)
+        {
+            if (_closed || _faulted)
+            {
+                error = "MAS 远端执行流已关闭";
+                return false;
+            }
+            if (!_downloads.TryGetValue(frame.TransferId, out download))
+            {
+                error = "MAS 下载传输不存在或已结束";
+                return false;
+            }
+        }
+        return download.TryAcceptAck(frame, out error);
+    }
+
+    internal bool TryAcceptDownloadResult(MasDownloadResultFrame frame, out string error)
+    {
+        error = string.Empty;
+        AgentMasRemoteDownload? download;
+        lock (_gate)
+        {
+            if (_closed || _faulted)
+            {
+                error = "MAS 远端执行流已关闭";
+                return false;
+            }
+            if (!_downloads.TryGetValue(frame.TransferId, out download))
+            {
+                error = "MAS 下载传输不存在或已结束";
+                return false;
+            }
+        }
+        return download.TryAcceptResult(frame, out error);
+    }
+
+    private void CancelDownloads(string reason, bool notifyPeer)
+    {
+        List<AgentMasRemoteDownload> active;
+        lock (_gate)
+        {
+            _downloadProjections.Clear();
+            if (_downloads.Count == 0) return;
+            active = new List<AgentMasRemoteDownload>(_downloads.Values);
+            _downloads.Clear();
+        }
+        foreach (var download in active)
+        {
+            try { download.CancelFromServer(reason, notifyPeer); }
+            catch (Exception error) { FailureLog.Write("agent-mas.download-release", error, CommandId, 0); }
+        }
+    }
 
     public Task<int> WaitReadyAsync(CancellationToken cancellationToken) => _ready.Task.WaitAsync(cancellationToken);
 
@@ -170,6 +301,7 @@ internal sealed class AgentMasDuplexStream : Stream
         }
 
         bool full = false;
+        bool sequenceInvalid = false;
         lock (_gate)
         {
             if (_closed || _faulted)
@@ -180,10 +312,9 @@ internal sealed class AgentMasDuplexStream : Stream
             if (frame.Seq <= 0 || frame.Seq != _nextReceiveSeq + 1)
             {
                 error = $"MAS 数据序号不连续：期望 {_nextReceiveSeq + 1}，收到 {frame.Seq}";
-                FaultLocked(new InvalidDataException(error), notifyPeer: true);
-                return false;
+                sequenceInvalid = true;
             }
-            if (!_inbound.Writer.TryWrite((frame.Seq, data)))
+            else if (!_inbound.Writer.TryWrite((frame.Seq, data)))
             {
                 full = true;
             }
@@ -191,6 +322,11 @@ internal sealed class AgentMasDuplexStream : Stream
             {
                 _nextReceiveSeq = frame.Seq;
             }
+        }
+        if (sequenceInvalid)
+        {
+            Fault(new InvalidDataException(error), notifyPeer: true);
+            return false;
         }
         if (full)
         {
@@ -209,6 +345,7 @@ internal sealed class AgentMasDuplexStream : Stream
             error = "MAS 确认帧执行标识不匹配";
             return false;
         }
+        bool invalid = false;
         lock (_gate)
         {
             if (_closed || _faulted)
@@ -219,12 +356,19 @@ internal sealed class AgentMasDuplexStream : Stream
             if (frame.Seq <= _ackedSeq || frame.Seq > _nextSendSeq)
             {
                 error = $"MAS 确认序号无效：已确认 {_ackedSeq}，已发送 {_nextSendSeq}，收到 {frame.Seq}";
-                FaultLocked(new InvalidDataException(error), notifyPeer: true);
-                return false;
+                invalid = true;
             }
-            var newly = (int)(frame.Seq - _ackedSeq);
-            _ackedSeq = frame.Seq;
-            _window.Release(newly);
+            else
+            {
+                var newly = (int)(frame.Seq - _ackedSeq);
+                _ackedSeq = frame.Seq;
+                _window.Release(newly);
+            }
+        }
+        if (invalid)
+        {
+            Fault(new InvalidDataException(error), notifyPeer: true);
+            return false;
         }
         return true;
     }
@@ -253,6 +397,7 @@ internal sealed class AgentMasDuplexStream : Stream
             _closed = true;
         }
         _inbound.Writer.TryComplete();
+        CancelDownloads("stream-completed", notifyPeer: true);
         ReleaseOnce();
     }
 
@@ -265,6 +410,7 @@ internal sealed class AgentMasDuplexStream : Stream
             _peerClosed = true;
         }
         _inbound.Writer.TryComplete();
+        CancelDownloads("peer-closed", notifyPeer: false);
         if (!_ready.Task.IsCompleted)
             _ready.TrySetException(new IOException(string.IsNullOrWhiteSpace(reason)
                 ? "MAS 远端执行已关闭" : $"MAS 远端执行已关闭：{reason}"));
@@ -281,6 +427,7 @@ internal sealed class AgentMasDuplexStream : Stream
             _error = error;
         }
         _inbound.Writer.TryComplete(error);
+        CancelDownloads(reason, notifyPeer: false);
         _ready.TrySetException(error);
         ReleaseOnce();
         if (notifyPeer) SendClosedBestEffort(reason);
@@ -290,11 +437,14 @@ internal sealed class AgentMasDuplexStream : Stream
 
     private void Fault(Exception error, bool notifyPeer)
     {
+        bool faulted = false;
         lock (_gate)
         {
             if (_closed || _faulted) return;
             FaultLocked(error, notifyPeer);
+            faulted = true;
         }
+        if (faulted) CancelDownloads(FaultReason, notifyPeer: false);
     }
 
     private void FaultLocked(Exception error, bool notifyPeer)
@@ -534,6 +684,7 @@ internal sealed class AgentMasDuplexStream : Stream
             var error = new ObjectDisposedException(nameof(AgentMasDuplexStream), "MAS 远端执行流已释放");
             _inbound.Writer.TryComplete(completed ? null : error);
             if (!completed) _ready.TrySetException(error);
+            CancelDownloads("stream-disposed", notifyPeer: false);
             ReleaseOnce();
             if (notifyPeer) SendClosedBestEffort("disposed");
         }

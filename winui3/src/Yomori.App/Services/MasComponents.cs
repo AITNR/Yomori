@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -13,12 +15,52 @@ namespace Yomori.Services;
 
 internal static class MasComponents
 {
+    private const string TrustedCatalogTag = "mas-catalog-v1";
+    private const string TrustedCatalogUrl =
+        "https://github.com/AITNR/Yomori/releases/download/mas-catalog-v1/mas-components.json";
+    private const int MaxManifestBytes = 8 * 1024 * 1024;
+    private const int MaxCatalogCacheBytes = 16 * 1024 * 1024;
+    private const long MaxArchiveBytes = 8L * 1024 * 1024 * 1024;
+    private const long MaxExtractedBytes = 16L * 1024 * 1024 * 1024;
+    private const long MaxArchiveEntryBytes = 4L * 1024 * 1024 * 1024;
+    private const int MaxArchiveEntries = 100_000;
+    private const int MaxServicePlugins = 64;
+    private const int MaxServiceConfigBytes = 512 * 1024;
+    private const int MaxInstallGraphNodes = 512;
     private static readonly string[] AllModes = { "AutoProxy", "ScriptConfig", "ScriptView" };
+    private static readonly string[] TrustedCatalogAssetHosts =
+    {
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "github-production-release-asset-2e65be.s3.amazonaws.com",
+    };
+
+    private static readonly SemaphoreSlim RefreshGate = new(1, 1);
+    private static string _componentRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Yomori.Components", "MAS");
+    private static Catalog? _active;
+    private static Lazy<Catalog?> _initialCatalog = new(LoadInitialCatalog, isThreadSafe: true);
 
     static MasComponents()
     {
         MasProfile.PluginSchemaResolver = ResolveProfileSchema;
     }
+
+    internal static string ComponentRoot
+    {
+        get => Volatile.Read(ref _componentRoot);
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value))
+                throw new ArgumentException("组件根目录必须是绝对路径", nameof(value));
+            Volatile.Write(ref _componentRoot, Path.GetFullPath(value));
+            ResetCatalog();
+        }
+    }
+
+    internal static string CatalogCachePath =>
+        Path.Combine(ComponentRoot, ".catalog", "mas-catalog-v1.json");
 
     private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name)
     {
@@ -28,7 +70,7 @@ internal static class MasComponents
 
     internal sealed record Asset(string Name, string Hash, long Bytes, string Entry)
     {
-        internal string DirectoryPath => Path.Combine(Root, Name, Hash);
+        internal string DirectoryPath => Path.Combine(ComponentRoot, Name, Hash);
         internal bool Ready
         {
             get
@@ -48,6 +90,9 @@ internal static class MasComponents
         }
     }
 
+    internal sealed record ServicePlugin(
+        string Name, string Module, string Phase, JsonObject? Config, string Package, string Hash);
+
     internal sealed record Package(
         string Name, string DisplayName, string Version, string Tag,
         Asset Runtime, Asset Plugin,
@@ -56,143 +101,689 @@ internal static class MasComponents
         string RuntimeLicense, string RuntimeSource, string[] RuntimePermissions,
         string PluginId, string[] SupportedModes, string[] Dependencies, MasEditorSchema? Editor)
     {
-        internal bool Ready => Runtime.Ready && Plugin.Ready;
-        internal long MissingBytes => (Runtime.Ready ? 0 : Runtime.Bytes) + (Plugin.Ready ? 0 : Plugin.Bytes);
+        internal bool SupportsMainExecution { get; init; }
+        internal bool RequiresElevation { get; init; }
+        internal IReadOnlyList<ServicePlugin> ServicePlugins { get; init; } = Array.Empty<ServicePlugin>();
+        internal bool CoreReady => Runtime.Ready && Plugin.Ready;
+        internal bool Ready => MasComponents.IsPackageReady(this);
+        internal long MissingBytes => MasComponents.MissingPackageBytes(this);
         internal bool SupportsMode(string mode) => SupportedModes.Contains(mode, StringComparer.Ordinal);
     }
 
-    // Components are shared by local accounts. Keep executable files outside writable task directories.
-    private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Yomori.Components", "MAS");
-    private static readonly Lazy<JsonDocument?> Manifest = new(() =>
+    private sealed record ServiceRef(string PackageName, string Hash);
+
+    private sealed class Catalog
+    {
+        internal Catalog(string runtimeTag, string sdk, Asset runtime, string runtimeLicense, string runtimeSource,
+            string[] runtimePermissions, IReadOnlyDictionary<string, Package> packages)
+        {
+            RuntimeTag = runtimeTag;
+            Sdk = sdk;
+            Runtime = runtime;
+            RuntimeLicense = runtimeLicense;
+            RuntimeSource = runtimeSource;
+            RuntimePermissions = runtimePermissions;
+            Packages = packages;
+        }
+
+        internal string RuntimeTag { get; }
+        internal string Sdk { get; }
+        internal Asset Runtime { get; }
+        internal string RuntimeLicense { get; }
+        internal string RuntimeSource { get; }
+        internal string[] RuntimePermissions { get; }
+        internal IReadOnlyDictionary<string, Package> Packages { get; }
+    }
+
+    private static readonly Lazy<Catalog?> Embedded = new(LoadEmbedded);
+
+    private static Catalog? Current =>
+        Volatile.Read(ref _active) ?? Volatile.Read(ref _initialCatalog).Value;
+
+    private static Catalog? LoadInitialCatalog()
+    {
+        if (Embedded.Value is not { } baseline) return null;
+        try
+        {
+            return ReadCatalogCache(baseline) ?? baseline;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            FailureLog.Write("mas.manifest.cache", error, level: FailureLog.Level.Warning);
+            return baseline;
+        }
+    }
+
+    private static Catalog? ReadCatalogCache(Catalog baseline)
+    {
+        var path = CatalogCachePath;
+        if (!File.Exists(path)) return null;
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("组件目录缓存不能是符号链接或重解析点。");
+        if (new FileInfo(path).Length is <= 0 or > MaxCatalogCacheBytes)
+            throw new InvalidDataException("组件目录缓存大小无效。");
+        var bytes = ReadBoundedFile(path, MaxCatalogCacheBytes);
+        JsonDocument envelope;
+        try
+        {
+            envelope = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
+        }
+        catch (JsonException error)
+        {
+            FailureLog.Write("mas.catalog.cache-json", error, level: FailureLog.Level.Warning);
+            throw new InvalidDataException("组件目录缓存不是有效的 JSON。", error);
+        }
+        using (envelope)
+        {
+            var root = envelope.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("schema", out var schema) ||
+                schema.ValueKind != JsonValueKind.Number || !schema.TryGetInt32(out var version) || version != 1 ||
+                !string.Equals(ReadStringElement(root, "tag"), TrustedCatalogTag, StringComparison.Ordinal) ||
+                !root.TryGetProperty("bytes", out var byteCount) ||
+                byteCount.ValueKind != JsonValueKind.Number || !byteCount.TryGetInt64(out var expectedBytes) ||
+                expectedBytes is <= 0 or > MaxManifestBytes ||
+                !root.TryGetProperty("manifest", out var manifestElement) ||
+                manifestElement.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("组件目录缓存封装无效。");
+            var digest = ReadStringElement(root, "sha256");
+            if (!IsHash(digest)) throw new InvalidDataException("组件目录缓存摘要无效。");
+            byte[] manifest;
+            try
+            {
+                manifest = Convert.FromBase64String(manifestElement.GetString() ?? string.Empty);
+            }
+            catch (FormatException error)
+            {
+                FailureLog.Write("mas.catalog.cache-base64", error, level: FailureLog.Level.Warning);
+                throw new InvalidDataException("组件目录缓存内容无效。", error);
+            }
+            if (manifest.Length != expectedBytes || manifest.Length > MaxManifestBytes ||
+                !HashMatches(manifest, digest))
+                throw new InvalidDataException("组件目录缓存大小或摘要不匹配。");
+            return Merge(baseline, ParseCatalog(manifest, TrustedCatalogTag, baseline, strict: true));
+        }
+    }
+
+    private static byte[] ReadBoundedFile(string path, int limit)
+    {
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920,
+            FileOptions.SequentialScan);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        while (true)
+        {
+            var read = input.Read(chunk, 0, chunk.Length);
+            if (read == 0) break;
+            if (buffer.Length + read > limit) throw new InvalidDataException("组件目录缓存过大。");
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
+    }
+
+    private static void SaveCatalogCache(byte[] manifest)
+    {
+        if (manifest.Length is <= 0 or > MaxManifestBytes) return;
+        var path = CatalogCachePath;
+        var directory = Path.GetDirectoryName(path)!;
+        var temp = Path.Combine(directory, $".catalog-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            Directory.CreateDirectory(directory);
+            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0 ||
+                (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
+                throw new IOException("组件目录缓存路径不能是符号链接或重解析点。");
+            var envelope = new JsonObject
+            {
+                ["schema"] = 1,
+                ["tag"] = TrustedCatalogTag,
+                ["sha256"] = Convert.ToHexString(SHA256.HashData(manifest)).ToLowerInvariant(),
+                ["bytes"] = manifest.Length,
+                ["manifest"] = Convert.ToBase64String(manifest),
+            };
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(envelope);
+            if (bytes.Length > MaxCatalogCacheBytes)
+                throw new InvalidDataException("组件目录缓存封装过大。");
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920,
+                       FileOptions.WriteThrough))
+            {
+                output.Write(bytes, 0, bytes.Length);
+                output.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            FailureLog.Write("mas.manifest.cache-write", error, level: FailureLog.Level.Warning);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("mas.manifest.cache-cleanup", error, level: FailureLog.Level.Info);
+            }
+        }
+    }
+
+    private static Catalog? LoadEmbedded()
     {
         try
         {
             using var stream = typeof(MasComponents).Assembly.GetManifestResourceStream("Yomori.MasComponents");
-            return stream == null ? null : JsonDocument.Parse(stream);
+            if (stream is null) return null;
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            return ParseCatalog(buffer.ToArray(), requiredTag: null, baseline: null, strict: false);
         }
-        catch (Exception error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             FailureLog.Write("mas.manifest", error);
             return null;
         }
-    });
-
-    internal static string SdkVersion
-    {
-        get
-        {
-            if (Manifest.Value is not { } doc || doc.RootElement.ValueKind != JsonValueKind.Object)
-                return string.Empty;
-            return ReadStringElement(doc.RootElement, "sdk");
-        }
     }
+
+    internal static string SdkVersion => Current?.Sdk ?? string.Empty;
 
     internal static IReadOnlyList<Package> All()
     {
-        if (Manifest.Value is not { } doc || doc.RootElement.ValueKind != JsonValueKind.Object ||
-            !doc.RootElement.TryGetProperty("plugins", out var plugins) || plugins.ValueKind != JsonValueKind.Object)
-            return Array.Empty<Package>();
-        var result = new List<Package>();
-        foreach (var entry in plugins.EnumerateObject())
-        {
-            if (TryReadPackage(doc.RootElement, entry.Name, entry.Value, out var package))
-                result.Add(package);
-            else
-                FailureLog.Write("mas.manifest.entry", level: FailureLog.Level.Warning);
-        }
-        return result;
+        var catalog = Current;
+        return catalog is null ? Array.Empty<Package>() : catalog.Packages.Values.ToArray();
     }
 
-    internal static Package? Find(string name) => FindTarget(name) is { } target
-        ? (target.Ready ? target : FindInstalled(name) ?? target)
-        : null;
+    internal static Package? Find(string name) =>
+        FindTarget(name) is { } target ? SelectInstalledOrTarget(target) : null;
 
-    /// <summary>本次构建清单中的目标版本；用于插件中心显示与安装更新。</summary>
+    private static Package SelectInstalledOrTarget(Package target) =>
+        target.Ready ? target : FindInstalled(target) ?? target;
+
+    private static bool IsPackageReady(Package package)
+    {
+        if (!package.CoreReady) return false;
+        if (package.ServicePlugins.Count == 0) return true;
+        if (Current is not { } catalog) return false;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(package) };
+        var pending = new Stack<Package>();
+        pending.Push(package);
+        while (pending.Count > 0)
+        {
+            var owner = pending.Pop();
+            foreach (var item in owner.ServicePlugins)
+            {
+                if (!TryResolveTrustedServiceDependency(owner, item, catalog, out var dependency, out _))
+                    return false;
+                if (visited.Add(PackageNodeKey(dependency))) pending.Push(dependency);
+            }
+        }
+        return true;
+    }
+
+    private static long MissingPackageBytes(Package package)
+    {
+        long total = package.Runtime.Ready ? 0 : package.Runtime.Bytes;
+        if (!package.Plugin.Ready) total += package.Plugin.Bytes;
+        if (Current is not { } catalog || package.ServicePlugins.Count == 0) return total;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(package) };
+        var pending = new Stack<Package>();
+        pending.Push(package);
+        while (pending.Count > 0)
+        {
+            var owner = pending.Pop();
+            foreach (var item in owner.ServicePlugins)
+            {
+                if (!TryGetTrustedServiceTarget(owner, item, catalog, out var target, out _, out _))
+                    continue;
+                if (string.Equals(item.Hash, target.Plugin.Hash, StringComparison.Ordinal))
+                {
+                    if (!visited.Add(PackageNodeKey(target))) continue;
+                    if (!target.Plugin.Ready)
+                        total += target.Plugin.Bytes;
+                    pending.Push(target);
+                    continue;
+                }
+                if (!visited.Add(target.Name + "\0" + item.Hash)) continue;
+                if (!TryReadInstalledPackage(target, item.Hash, out var installed, out _, requireRuntime: false))
+                    continue;
+                if (!installed.Plugin.Ready) total += installed.Plugin.Bytes;
+                pending.Push(installed);
+            }
+        }
+        return total;
+    }
+
+    private static string PackageNodeKey(Package package) => package.Name + "\0" + package.Plugin.Hash;
+
+    /// <summary>合并内置清单与本次已验证在线清单后的目标版本。</summary>
     internal static Package? FindTarget(string name)
     {
-        if (!IsName(name) || Manifest.Value is not { } doc || doc.RootElement.ValueKind != JsonValueKind.Object ||
-            !doc.RootElement.TryGetProperty("plugins", out var plugins) ||
-            !plugins.TryGetProperty(name, out var plugin))
+        if (!IsName(name) || Current is not { } catalog || !catalog.Packages.TryGetValue(name, out var package))
             return null;
-        return TryReadPackage(doc.RootElement, name, plugin, out var package) ? package : null;
+        return package;
     }
 
-    private static Package? FindInstalled(string name)
+    /// <summary>
+    /// 从固定 GitHub Release 下载并验证 schema 2 组件清单，替换当前内存中的在线目录。
+    /// 失败时不修改现有结果，调用方可继续使用在线目录或内嵌清单。
+    /// </summary>
+    internal static async Task<int> RefreshCatalogAsync(UpdateNetworkSettings network, CancellationToken token)
+    {
+        if (Embedded.Value is not { } baseline)
+            throw new InvalidDataException("当前构建缺少内嵌受信清单，无法验证在线组件目录。");
+        await RefreshGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var bytes = await DownloadTrustedCatalogAsync(network, token).ConfigureAwait(false);
+            var remote = ParseCatalog(bytes, TrustedCatalogTag, baseline, strict: true);
+            var merged = Merge(baseline, remote);
+            SaveCatalogCache(bytes);
+            Volatile.Write(ref _active, merged);
+            return merged.Packages.Count;
+        }
+        finally
+        {
+            RefreshGate.Release();
+        }
+    }
+
+    internal static void ResetCatalogForTests() => ResetCatalog();
+
+    private static void ResetCatalog()
+    {
+        Volatile.Write(ref _active, null);
+        Volatile.Write(ref _initialCatalog, new Lazy<Catalog?>(LoadInitialCatalog, isThreadSafe: true));
+    }
+
+    private static async Task<byte[]> DownloadTrustedCatalogAsync(UpdateNetworkSettings network, CancellationToken token)
+    {
+        var client = UpdateService.NetworkClient(network, allowAutoRedirect: false);
+        var uri = new Uri(TrustedCatalogUrl);
+        for (var hop = 0; hop < 5; hop++)
+        {
+            using var response = await client
+                .GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token)
+                .ConfigureAwait(false);
+            if ((int)response.StatusCode is >= 300 and < 400)
+            {
+                if (hop == 4 || response.Headers.Location is not { } location)
+                    throw new InvalidDataException("受信组件目录重定向无效或次数过多。");
+                var next = new Uri(uri, location);
+                if (!IsTrustedCatalogLocation(next))
+                    throw new InvalidDataException("受信组件目录跳转到了未受信任的地址。");
+                uri = next;
+                continue;
+            }
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is > MaxManifestBytes)
+                throw new InvalidDataException("受信组件目录过大。");
+            await response.Content.LoadIntoBufferAsync(MaxManifestBytes).WaitAsync(token).ConfigureAwait(false);
+            var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
+            if (bytes.Length is <= 0 or > MaxManifestBytes)
+                throw new InvalidDataException("受信组件目录大小无效。");
+            return bytes;
+        }
+        throw new InvalidDataException("受信组件目录重定向次数过多。");
+    }
+
+    private static bool IsTrustedCatalogLocation(Uri next)
+    {
+        if (next.Scheme != Uri.UriSchemeHttps || !next.IsDefaultPort || next.UserInfo.Length != 0 ||
+            next.Fragment.Length != 0)
+            return false;
+        if (next.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+            return next.Query.Length == 0 &&
+                next.AbsolutePath.Equals("/AITNR/Yomori/releases/download/mas-catalog-v1/mas-components.json",
+                    StringComparison.Ordinal);
+        return TrustedCatalogAssetHosts.Contains(next.Host, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static Catalog Merge(Catalog baseline, Catalog remote)
+    {
+        var packages = new Dictionary<string, Package>(baseline.Packages, StringComparer.Ordinal);
+        foreach (var (name, package) in remote.Packages) packages[name] = package;
+        return new Catalog(baseline.RuntimeTag, baseline.Sdk, baseline.Runtime, baseline.RuntimeLicense, baseline.RuntimeSource,
+            baseline.RuntimePermissions, packages);
+    }
+
+    private static Catalog ParseCatalog(byte[] bytes, string? requiredTag, Catalog? baseline, bool strict)
+    {
+        if (bytes.Length is <= 0 or > MaxManifestBytes)
+            throw new InvalidDataException("组件清单大小无效。");
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 64 });
+        }
+        catch (JsonException error)
+        {
+            FailureLog.Write("mas.manifest.json", error, level: FailureLog.Level.Info);
+            throw new InvalidDataException("组件清单不是有效的 JSON。", error);
+        }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("schema", out var schema) ||
+                schema.ValueKind != JsonValueKind.Number || !schema.TryGetInt32(out var schemaVersion) ||
+                schemaVersion != 2)
+                throw new InvalidDataException("组件清单版本不是受支持的 schema 2。");
+            var tag = ReadStringElement(root, "tag");
+            if (!IsSafeTag(tag)) throw new InvalidDataException("组件清单发布标签无效。");
+            if (requiredTag is not null && !string.Equals(tag, requiredTag, StringComparison.Ordinal))
+                throw new InvalidDataException("组件清单发布标签与受信标签不一致。");
+            var sdk = ReadStringElement(root, "sdk");
+            if (!IsText(sdk, 40)) throw new InvalidDataException("组件清单缺少有效 SDK 版本。");
+            if (!root.TryGetProperty("runtime", out var runtime) || runtime.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("组件清单缺少私有运行时。");
+            var runtimeAsset = ReadAsset("mas-runtime", runtime, "python.exe");
+            if (runtimeAsset is null || !IsText(ReadStringElement(runtime, "license"), 120) ||
+                !IsTrustedPluginSource(ReadStringElement(runtime, "source")))
+                throw new InvalidDataException("组件清单私有运行时条目无效。");
+            var runtimePermissions = ReadStringArray(runtime, "permissions");
+            if (runtimePermissions.Length == 0 || runtimePermissions.Any(item => !IsText(item, 400)))
+                throw new InvalidDataException("组件清单私有运行时权限无效。");
+            if (!string.Equals(ReadStringElement(runtime, "sdk"), sdk, StringComparison.Ordinal))
+                throw new InvalidDataException("组件清单私有运行时 SDK 与清单不一致。");
+
+            if (baseline is not null)
+            {
+                if (!string.Equals(sdk, baseline.Sdk, StringComparison.Ordinal) ||
+                    runtimeAsset.Hash != baseline.Runtime.Hash ||
+                    runtimeAsset.Bytes != baseline.Runtime.Bytes ||
+                    !string.Equals(runtimeAsset.Entry, baseline.Runtime.Entry, StringComparison.Ordinal))
+                    throw new InvalidDataException("在线组件清单与当前构建的 SDK 或运行时哈希不兼容。");
+            }
+
+            if (!root.TryGetProperty("plugins", out var plugins) || plugins.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("组件清单缺少 plugins 表。");
+            var remotePackages = new Dictionary<string, Package>(StringComparer.Ordinal);
+            var rawPlugins = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var entry in plugins.EnumerateObject())
+            {
+                if (!IsPackageName(entry.Name))
+                {
+                    if (strict) throw new InvalidDataException($"组件包名无效：{entry.Name}");
+                    FailureLog.Write("mas.manifest.entry", level: FailureLog.Level.Warning);
+                    continue;
+                }
+                if (TryReadPackage(root, entry.Name, entry.Value, out var package))
+                {
+                    remotePackages[entry.Name] = package;
+                    rawPlugins[entry.Name] = entry.Value;
+                }
+                else if (strict)
+                {
+                    throw new InvalidDataException($"组件清单条目无效：{entry.Name}");
+                }
+                else
+                {
+                    FailureLog.Write("mas.manifest.entry", level: FailureLog.Level.Warning);
+                }
+            }
+
+            var available = new Dictionary<string, Package>(StringComparer.Ordinal);
+            if (baseline is not null)
+            {
+                foreach (var (name, package) in baseline.Packages) available[name] = package;
+            }
+            foreach (var (name, package) in remotePackages) available[name] = package;
+            var refs = ReadServiceRefs(root, available, strict);
+            foreach (var (name, raw) in rawPlugins)
+            {
+                try
+                {
+                    var servicePlugins = ReadServicePlugins(raw, name, available, refs);
+                    remotePackages[name] = remotePackages[name] with { ServicePlugins = servicePlugins };
+                }
+                catch (InvalidDataException error) when (!strict)
+                {
+                    FailureLog.Write("mas.manifest.service-plugins", error, level: FailureLog.Level.Warning);
+                }
+            }
+            return new Catalog(tag, sdk, runtimeAsset, ReadStringElement(runtime, "license"),
+                ReadStringElement(runtime, "source"), runtimePermissions, remotePackages);
+        }
+    }
+
+    private static Dictionary<string, ServiceRef> ReadServiceRefs(JsonElement root,
+        IReadOnlyDictionary<string, Package> packages, bool strict)
+    {
+        var refs = new Dictionary<string, ServiceRef>(StringComparer.Ordinal);
+        if (!root.TryGetProperty("services", out var services) || services.ValueKind == JsonValueKind.Null)
+            return refs;
+
+        var moduleIndex = new Dictionary<string, Package>(StringComparer.Ordinal);
+        foreach (var group in packages.Values.GroupBy(package => package.Module, StringComparer.Ordinal))
+        {
+            if (group.Key.Length > 0 && group.Count() == 1) moduleIndex[group.Key] = group.First();
+        }
+
+        Package? ResolvePackage(string value)
+        {
+            if (packages.TryGetValue(value, out var package)) return package;
+            if (moduleIndex.TryGetValue(value, out package)) return package;
+            var matches = packages.Values.Where(item => item.PluginId == value).Take(2).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
+        }
+
+        bool Register(string alias, Package package, string? hashHint = null)
+        {
+            if (string.IsNullOrWhiteSpace(alias)) return true;
+            if (!string.IsNullOrEmpty(hashHint))
+            {
+                if (!IsHash(hashHint) || !string.Equals(hashHint, package.Plugin.Hash, StringComparison.Ordinal))
+                    return false;
+            }
+            var reference = new ServiceRef(package.Name, package.Plugin.Hash);
+            if (refs.TryGetValue(alias, out var previous) && previous != reference) return false;
+            refs[alias] = reference;
+            return true;
+        }
+
+        bool RegisterPackage(string alias, Package package, string? hashHint, string? extraAlias)
+        {
+            if (!Register(alias, package, hashHint) || !Register(package.Name, package) ||
+                !Register(package.Module, package) || !Register(package.PluginId, package))
+                return false;
+            return string.IsNullOrWhiteSpace(extraAlias) || Register(extraAlias, package);
+        }
+
+        bool AddString(string alias, string value)
+        {
+            var package = ResolvePackage(value);
+            if (package is not null) return RegisterPackage(alias, package, null, null);
+            if (packages.TryGetValue(alias, out package) && IsHash(value))
+                return RegisterPackage(alias, package, value, null);
+            package = ResolvePackage(alias);
+            return package is not null && IsHash(value) && RegisterPackage(alias, package, value, null);
+        }
+
+        bool AddObject(string alias, JsonElement value, int depth)
+        {
+            if (depth > 2 || value.ValueKind != JsonValueKind.Object) return false;
+            var packageText = ReadFirstString(value, "plugin_package", "package", "package_name", "packageName");
+            var hashText = ReadFirstString(value, "plugin_hash", "hash", "sha256", "pluginHash");
+            var extraAlias = ReadFirstString(value, "plugin_name", "service", "service_name", "name");
+            Package? package = packageText.Length > 0 ? ResolvePackage(packageText) : null;
+            if (package is null && packages.TryGetValue(alias, out var byAlias)) package = byAlias;
+            if (package is null && ReadFirstString(value, "module").Length > 0)
+                package = ResolvePackage(ReadFirstString(value, "module"));
+            if (package is not null)
+                return RegisterPackage(alias, package, hashText, extraAlias);
+
+            var found = false;
+            foreach (var property in value.EnumerateObject())
+            {
+                if (property.Value.ValueKind == JsonValueKind.String)
+                {
+                    if (!AddString(property.Name, ReadString(property.Value))) return false;
+                    found = true;
+                }
+                else if (property.Value.ValueKind == JsonValueKind.Object)
+                {
+                    if (!AddObject(property.Name, property.Value, depth + 1)) return false;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        bool AddEntry(string alias, JsonElement value)
+        {
+            return value.ValueKind switch
+            {
+                JsonValueKind.String => AddString(alias, ReadString(value)),
+                JsonValueKind.Object => AddObject(alias, value, 0),
+                _ => false,
+            };
+        }
+
+        if (services.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in services.EnumerateObject())
+            {
+                if (AddEntry(property.Name, property.Value)) continue;
+                if (strict) throw new InvalidDataException("组件清单 services 表条目无效。");
+                FailureLog.Write("mas.manifest.services", level: FailureLog.Level.Warning);
+            }
+        }
+        else if (services.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in services.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    if (strict) throw new InvalidDataException("组件清单 services 表条目无效。");
+                    continue;
+                }
+                var alias = ReadFirstString(item, "service", "service_name", "plugin_name", "name",
+                    "plugin_package", "package");
+                if (alias.Length > 0 && AddEntry(alias, item)) continue;
+                if (strict) throw new InvalidDataException("组件清单 services 表条目无效。");
+                FailureLog.Write("mas.manifest.services", level: FailureLog.Level.Warning);
+            }
+        }
+        else
+        {
+            throw new InvalidDataException("组件清单 services 表不是有效的对象或数组。");
+        }
+        return refs;
+    }
+
+    private static ServicePlugin[] ReadServicePlugins(JsonElement plugin, string mainPackage,
+        IReadOnlyDictionary<string, Package> packages, IReadOnlyDictionary<string, ServiceRef> refs)
+    {
+        if (!plugin.TryGetProperty("service_plugins", out var raw) || raw.ValueKind == JsonValueKind.Null)
+            return Array.Empty<ServicePlugin>();
+        if (raw.ValueKind != JsonValueKind.Array || raw.GetArrayLength() > MaxServicePlugins)
+            throw new InvalidDataException("组件 service_plugins 元数据无效。");
+        var result = new List<ServicePlugin>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in raw.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("组件 service_plugins 条目无效。");
+            var name = ReadStringElement(item, "name");
+            if (!IsText(name, 128) || !names.Add(name))
+                throw new InvalidDataException("组件 service_plugins 名称无效或重复。");
+            var module = ReadStringElement(item, "module");
+            if (!IsServiceSpec(module, out var moduleRoot))
+                throw new InvalidDataException("组件 service_plugins 模块入口无效。");
+            var phase = ReadStringElement(item, "phase");
+            if (phase.Length == 0) phase = "before";
+            if (phase is not ("before" or "after"))
+                throw new InvalidDataException("组件 service_plugins 阶段无效。");
+            JsonObject? config = null;
+            if (item.TryGetProperty("config", out var configElement) && configElement.ValueKind != JsonValueKind.Null)
+            {
+                if (configElement.ValueKind != JsonValueKind.Object ||
+                    configElement.GetRawText().Length > MaxServiceConfigBytes)
+                    throw new InvalidDataException("组件 service_plugins config 无效。");
+                try
+                {
+                    config = JsonNode.Parse(configElement.GetRawText()) as JsonObject;
+                }
+                catch (JsonException error)
+                {
+                    FailureLog.Write("mas.service-plugins.config-json", error, level: FailureLog.Level.Warning);
+                    throw new InvalidDataException("组件 service_plugins config 无效。", error);
+                }
+                if (config is null) throw new InvalidDataException("组件 service_plugins config 无效。");
+            }
+
+            var packageHint = ReadFirstString(item, "plugin_package", "package", "package_name");
+            var hashHint = ReadFirstString(item, "plugin_hash", "hash", "sha256");
+            var serviceHint = ReadFirstString(item, "service", "service_name", "provider");
+            ServiceRef? reference = null;
+            if (serviceHint.Length > 0 && refs.TryGetValue(serviceHint, out var byService)) reference = byService;
+            if (reference is null && packageHint.Length > 0 && refs.TryGetValue(packageHint, out var byPackage))
+                reference = byPackage;
+            if (reference is null && refs.TryGetValue(name, out var byName)) reference = byName;
+            if (reference is null && packageHint.Length > 0)
+            {
+                var package = ResolvePackage(packages, packageHint);
+                if (package is not null && refs.Values.Contains(new ServiceRef(package.Name, package.Plugin.Hash)))
+                    reference = new ServiceRef(package.Name, package.Plugin.Hash);
+            }
+            if (reference is null && TryResolveModuleRef(moduleRoot, packages, refs, out var byModule))
+                reference = byModule;
+            if (reference is null)
+                throw new InvalidDataException("组件 service_plugins 未在根 services 表中登记。");
+            if (!packages.TryGetValue(reference.PackageName, out var dependency) ||
+                !string.Equals(reference.Hash, dependency.Plugin.Hash, StringComparison.Ordinal))
+                throw new InvalidDataException("组件 service_plugins 依赖与受信包哈希不一致。");
+            if (packageHint.Length > 0 && !string.Equals(packageHint, dependency.Name, StringComparison.Ordinal))
+                throw new InvalidDataException("组件 service_plugins 依赖包名不一致。");
+            if (hashHint.Length > 0 && (!IsHash(hashHint) ||
+                !string.Equals(hashHint, dependency.Plugin.Hash, StringComparison.Ordinal)))
+                throw new InvalidDataException("组件 service_plugins 依赖哈希不一致。");
+            if (string.Equals(dependency.Name, mainPackage, StringComparison.Ordinal))
+                throw new InvalidDataException("组件 service_plugins 不能引用自身。");
+            if (!string.Equals(moduleRoot, dependency.Module, StringComparison.Ordinal) &&
+                !moduleRoot.StartsWith(dependency.Module + ".", StringComparison.Ordinal))
+                throw new InvalidDataException("组件 service_plugins 模块不属于已登记的受信依赖。");
+            result.Add(new ServicePlugin(name, module, phase, config, dependency.Name, dependency.Plugin.Hash));
+        }
+        return result.ToArray();
+    }
+
+    private static Package? ResolvePackage(IReadOnlyDictionary<string, Package> packages, string value)
+    {
+        if (packages.TryGetValue(value, out var package)) return package;
+        var matches = packages.Values.Where(item => item.Module == value || item.PluginId == value).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
+    }
+
+    private static bool TryResolveModuleRef(string moduleRoot, IReadOnlyDictionary<string, Package> packages,
+        IReadOnlyDictionary<string, ServiceRef> refs, out ServiceRef reference)
+    {
+        reference = null!;
+        var matches = refs.Values.Distinct().Where(item =>
+        {
+            if (!packages.TryGetValue(item.PackageName, out var package)) return false;
+            return moduleRoot == package.Module || moduleRoot.StartsWith(package.Module + ".", StringComparison.Ordinal);
+        }).ToArray();
+        if (matches.Length != 1) return false;
+        reference = matches[0];
+        return true;
+    }
+
+    private static Package? FindInstalled(Package target, bool requireReady = true)
     {
         try
         {
-            var target = FindTarget(name);
-            if (target is null) return null;
-            var parent = Path.Combine(Root, name);
+            var parent = Path.Combine(ComponentRoot, target.Name);
             if (!Directory.Exists(parent)) return null;
             foreach (var directory in Directory.EnumerateDirectories(parent)
                          .OrderByDescending(path => SafeWriteTime(Path.Combine(path, ".component.json"))))
             {
                 var hash = Path.GetFileName(directory);
-                if (!IsHash(hash)) continue;
-                var marker = Path.Combine(directory, ".ready");
-                var metadataPath = Path.Combine(directory, ".component.json");
-                if (!File.Exists(marker) || !File.Exists(metadataPath)) continue;
-                string markerText;
-                try { markerText = File.ReadAllText(marker); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    FailureLog.Write("mas.find-installed.marker", error, level: FailureLog.Level.Info);
-                    continue;
-                }
-                if (markerText != hash) continue;
-                JsonObject? node;
-                try { node = JsonNode.Parse(File.ReadAllText(metadataPath)) as JsonObject; }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
-                {
-                    FailureLog.Write("mas.find-installed.metadata", error, level: FailureLog.Level.Info);
-                    continue;
-                }
-                if (node is null) continue;
-                var version = ReadString(node, "version");
-                var module = ReadString(node, "module");
-                var scriptType = ReadString(node, "script_type");
-                var entry = ReadString(node, "entry").Replace('\\', '/');
-                var expectedEntry = $"src/{module}/__init__.py";
-                if (entry.Length == 0) entry = expectedEntry;
-                var plugin = new Asset(name, hash, ReadLong(node, "bytes"), entry);
-                var savedRuntimeHash = ReadString(node, "runtime_sha256");
-                var savedRuntimeBytes = ReadLong(node, "runtime_bytes");
-                if (!IsHash(savedRuntimeHash) || savedRuntimeBytes <= 0) continue;
-                var runtime = new Asset("mas-runtime", savedRuntimeHash, savedRuntimeBytes, "python.exe");
-                if (!runtime.Ready) continue;
-                if (version.Length == 0 || !IsModule(module) || scriptType.Length == 0 ||
-                    entry != expectedEntry || plugin.Bytes <= 0 || !plugin.Ready)
-                    continue;
-                if (module != target.Module || scriptType != target.ScriptType) continue;
-                var modes = ReadStrings(node, "supported_modes");
-                if (modes.Length == 0) modes = target.SupportedModes;
-                else modes = modes.Where(mode => target.SupportsMode(mode)).ToArray();
-                if (modes.Length == 0) modes = target.SupportedModes;
-                var supportsExecution = target.SupportsExecution && ReadBool(node, "supports_execution") &&
-                    modes.Contains("AutoProxy", StringComparer.Ordinal);
-                var dependencies = ReadStrings(node, "dependencies");
-                if (dependencies.Length == 0) dependencies = target.Dependencies;
-                var pluginId = ReadString(node, "plugin_id");
-                if (pluginId.Length == 0) pluginId = target.PluginId;
-                MasEditorSchema? editor = null;
-                try
-                {
-                    if (node["editor"] is JsonObject editorNode) editor = MasEditorSchema.Parse(editorNode);
-                }
-                catch (Exception error) when (error is InvalidOperationException or FormatException)
-                {
-                    FailureLog.Write("mas.find-installed.editor", error, level: FailureLog.Level.Info);
-                }
-                editor ??= target.Editor;
-                var permissions = ReadStrings(node, "permissions");
-                if (permissions.Length == 0) permissions = target.Permissions;
-                return new Package(name, ReadString(node, "display_name"), version, ReadString(node, "tag"),
-                    runtime, plugin, module, scriptType, supportsExecution,
-                    ReadString(node, "license"), ReadString(node, "source"), ReadString(node, "repository"),
-                    permissions,
-                    target.RuntimeLicense, target.RuntimeSource, target.RuntimePermissions,
-                    pluginId, modes, dependencies, editor);
+                if (TryReadInstalledPackage(target, hash, out var package, out _) &&
+                    (!requireReady || IsPackageReady(package)))
+                    return package;
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
@@ -200,6 +791,195 @@ internal static class MasComponents
             FailureLog.Write("mas.find-installed", error);
         }
         return null;
+    }
+
+    private static bool TryReadInstalledPackage(Package target, string hash, out Package package, out string reason,
+        bool requireRuntime = true)
+    {
+        package = null!;
+        reason = string.Empty;
+        if (!IsHash(hash))
+        {
+            reason = "版本摘要无效";
+            return false;
+        }
+        var directory = Path.Combine(ComponentRoot, target.Name, hash);
+        if (!Directory.Exists(directory))
+        {
+            reason = "未安装该版本";
+            return false;
+        }
+        var marker = Path.Combine(directory, ".ready");
+        var metadataPath = Path.Combine(directory, ".component.json");
+        if (!File.Exists(marker) || !File.Exists(metadataPath))
+        {
+            reason = "缺少安装完成标记或元数据";
+            return false;
+        }
+        string markerText;
+        try
+        {
+            markerText = File.ReadAllText(marker);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("mas.find-installed.marker", error, level: FailureLog.Level.Info);
+            reason = "无法读取安装完成标记";
+            return false;
+        }
+        if (markerText != hash)
+        {
+            reason = "安装完成标记与版本摘要不匹配";
+            return false;
+        }
+        JsonObject? node;
+        try
+        {
+            node = JsonNode.Parse(File.ReadAllText(metadataPath)) as JsonObject;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            FailureLog.Write("mas.find-installed.metadata", error, level: FailureLog.Level.Info);
+            reason = "组件元数据损坏";
+            return false;
+        }
+        if (node is null)
+        {
+            reason = "组件元数据无效";
+            return false;
+        }
+        var version = ReadString(node, "version");
+        var module = ReadString(node, "module");
+        var scriptType = ReadString(node, "script_type");
+        var entry = ReadString(node, "entry").Replace('\\', '/');
+        var expectedEntry = $"src/{module}/__init__.py";
+        if (entry.Length == 0) entry = expectedEntry;
+        var plugin = new Asset(target.Name, hash, ReadLong(node, "bytes"), entry);
+        var savedRuntimeHash = ReadString(node, "runtime_sha256");
+        var savedRuntimeBytes = ReadLong(node, "runtime_bytes");
+        var runtime = new Asset("mas-runtime", savedRuntimeHash, savedRuntimeBytes, "python.exe");
+        if (!IsHash(savedRuntimeHash) || savedRuntimeBytes <= 0 || (requireRuntime && !runtime.Ready))
+        {
+            reason = "运行环境未安装或文件校验失败";
+            return false;
+        }
+        if (version.Length == 0 || !IsModule(module) || module != target.Module ||
+            scriptType != target.ScriptType || entry != expectedEntry || plugin.Bytes <= 0 || !plugin.Ready)
+        {
+            reason = "版本、模块、入口或文件校验与受信目录不一致";
+            return false;
+        }
+        var source = ReadString(node, "source");
+        if (source.Length == 0) source = target.Source;
+        if (!IsTrustedPluginSource(source))
+        {
+            reason = "来源未受信任";
+            return false;
+        }
+        var repository = ReadString(node, "repository");
+        if (repository.Length == 0) repository = target.Repository;
+        if (repository.Length > 0 && !IsTrustedRepository(repository))
+        {
+            reason = "仓库来源未受信任";
+            return false;
+        }
+        if (!TryReadInstalledServicePlugins(node, target, hash, out var servicePlugins))
+        {
+            reason = "服务插件元数据无效或与受信目录不一致";
+            return false;
+        }
+        var modes = ReadStrings(node, "supported_modes");
+        modes = modes.Where(mode => target.SupportsMode(mode)).ToArray();
+        if (modes.Length == 0) modes = target.SupportedModes;
+        var requiresElevation = target.RequiresElevation || ReadBool(node, "requires_elevation");
+        var supportsExecution = target.SupportsExecution && ReadBool(node, "supports_execution") &&
+            !requiresElevation && modes.Contains("AutoProxy", StringComparer.Ordinal);
+        var supportsMainExecution = target.SupportsMainExecution &&
+            ReadBool(node, "supports_main_execution") && !requiresElevation;
+        var dependencies = ReadStrings(node, "dependencies");
+        if (dependencies.Length == 0) dependencies = target.Dependencies;
+        var pluginId = ReadString(node, "plugin_id");
+        if (pluginId.Length == 0) pluginId = target.PluginId;
+        MasEditorSchema? editor = null;
+        try
+        {
+            if (node["editor"] is JsonObject editorNode) editor = MasEditorSchema.Parse(editorNode);
+        }
+        catch (Exception error) when (error is InvalidOperationException or FormatException)
+        {
+            FailureLog.Write("mas.find-installed.editor", error, level: FailureLog.Level.Info);
+        }
+        editor ??= target.Editor;
+        var permissions = ReadStrings(node, "permissions");
+        if (permissions.Length == 0) permissions = target.Permissions;
+        var displayName = ReadString(node, "display_name");
+        if (displayName.Length == 0) displayName = target.DisplayName;
+        var license = ReadString(node, "license");
+        if (license.Length == 0) license = target.License;
+        var tag = ReadString(node, "tag");
+        if (!IsSafeTag(tag)) tag = target.Tag;
+        package = new Package(target.Name, displayName, version, tag,
+            runtime, plugin, module, scriptType, supportsExecution,
+            license, source, repository, permissions,
+            target.RuntimeLicense, target.RuntimeSource, target.RuntimePermissions,
+            pluginId, modes, dependencies, editor)
+        {
+            SupportsMainExecution = supportsMainExecution,
+            RequiresElevation = requiresElevation,
+            ServicePlugins = servicePlugins,
+        };
+        return true;
+    }
+
+    private static bool TryReadInstalledServicePlugins(JsonObject node, Package target, string hash,
+        out ServicePlugin[] plugins)
+    {
+        plugins = Array.Empty<ServicePlugin>();
+        if (!node.TryGetPropertyValue("service_plugins", out var raw))
+        {
+            if (hash == target.Plugin.Hash) plugins = target.ServicePlugins.ToArray();
+            return true;
+        }
+        if (raw is null) return true;
+        if (raw is not JsonArray array || array.Count > MaxServicePlugins) return false;
+        var result = new List<ServicePlugin>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in array)
+        {
+            if (item is not JsonObject entry) return false;
+            var name = ReadString(entry, "name");
+            if (!IsText(name, 128) || !names.Add(name)) return false;
+            var module = ReadString(entry, "module");
+            if (!IsServiceSpec(module, out _)) return false;
+            var phase = ReadString(entry, "phase");
+            if (phase.Length == 0) phase = "before";
+            if (phase is not ("before" or "after")) return false;
+            JsonObject? config = null;
+            if (entry.TryGetPropertyValue("config", out var configNode) && configNode is not null)
+            {
+                if (configNode is not JsonObject configObject) return false;
+                int length;
+                try
+                {
+                    length = JsonSerializer.SerializeToUtf8Bytes(configObject).Length;
+                }
+                catch (JsonException error)
+                {
+                    FailureLog.Write("mas.service-plugins.serialize", error, level: FailureLog.Level.Warning);
+                    return false;
+                }
+                if (length > MaxServiceConfigBytes) return false;
+                config = configObject.DeepClone().AsObject();
+            }
+            var packageName = ReadString(entry, "plugin_package");
+            var pluginHash = ReadString(entry, "plugin_hash");
+            if (!IsPackageName(packageName) || !IsHash(pluginHash) ||
+                string.Equals(packageName, target.Name, StringComparison.Ordinal))
+                return false;
+            result.Add(new ServicePlugin(name, module, phase, config, packageName, pluginHash));
+        }
+        plugins = result.ToArray();
+        return true;
     }
 
     private static DateTime SafeWriteTime(string path)
@@ -215,12 +995,9 @@ internal static class MasComponents
     private static bool TryReadPackage(JsonElement root, string name, JsonElement plugin, out Package package)
     {
         package = null!;
-        if (!IsName(name) || plugin.ValueKind != JsonValueKind.Object) return false;
-        if (!root.TryGetProperty("tag", out var tagElement) || tagElement.ValueKind != JsonValueKind.String)
-            return false;
-        var tag = tagElement.GetString()?.Trim() ?? string.Empty;
-        if (tag.Length is 0 or > 120 || tag.Any(ch => char.IsControl(ch) || char.IsWhiteSpace(ch) || ch is '/' or '\\'))
-            return false;
+        if (!IsPackageName(name) || plugin.ValueKind != JsonValueKind.Object) return false;
+        var tag = ReadStringElement(root, "tag");
+        if (!IsSafeTag(tag)) return false;
         if (!root.TryGetProperty("runtime", out var runtime) || runtime.ValueKind != JsonValueKind.Object)
             return false;
         var runtimeAsset = ReadAsset("mas-runtime", runtime, "python.exe");
@@ -228,7 +1005,8 @@ internal static class MasComponents
         var module = ReadStringElement(plugin, "module");
         var scriptType = ReadStringElement(plugin, "script_type");
         var version = ReadStringElement(plugin, "version");
-        if (!IsModule(module) || !IsText(scriptType, 40) || !IsText(version, 80)) return false;
+        var isScript = scriptType.Length > 0;
+        if (!IsModule(module) || !IsText(version, 80) || (isScript && !IsText(scriptType, 80))) return false;
         var expectedEntry = $"src/{module}/__init__.py";
         var entry = ReadStringElement(plugin, "entry");
         if (entry != expectedEntry) return false;
@@ -243,39 +1021,52 @@ internal static class MasComponents
         var repository = ReadStringElement(plugin, "repository");
         if (repository.Length > 0 && !IsTrustedRepository(repository)) return false;
         var permissions = ReadStringArray(plugin, "permissions");
-        if (permissions.Length == 0) return false;
+        if (permissions.Length == 0 || permissions.Any(item => !IsText(item, 400))) return false;
         var pluginId = ReadStringElement(plugin, "plugin_id");
+        if (pluginId.Length == 0) pluginId = module;
         if (!IsName(pluginId)) return false;
         var modes = ReadStringArray(plugin, "supported_modes");
-        if (modes.Length == 0 || modes.Length > AllModes.Length ||
+        if (modes.Length > AllModes.Length ||
             modes.Any(mode => !AllModes.Contains(mode, StringComparer.Ordinal)) ||
             modes.Distinct(StringComparer.Ordinal).Count() != modes.Length)
             return false;
-        var supportsExecution = ReadBoolElement(plugin, "supports_execution");
+        if (isScript && modes.Length == 0) return false;
+        var rawSupportsExecution = ReadBoolElement(plugin, "supports_execution");
+        var requiresElevation = ReadBoolElement(plugin, "requires_elevation");
+        if (rawSupportsExecution && requiresElevation) return false;
+        var supportsExecution = rawSupportsExecution && !requiresElevation;
         if (supportsExecution && !modes.Contains("AutoProxy", StringComparer.Ordinal)) return false;
-        if (supportsExecution && ReadBoolElement(plugin, "requires_elevation")) return false;
+        var supportsMainExecution = ReadBoolElement(plugin, "supports_main_execution") && !requiresElevation;
         var sdk = ReadStringElement(root, "sdk");
         if (!IsText(sdk, 40)) return false;
         var dependencies = ReadStringArray(plugin, "dependencies");
-        if (!dependencies.Contains("auto-mas-core==" + sdk, StringComparer.Ordinal)) return false;
-        if (!plugin.TryGetProperty("editor", out var editorElement) ||
-            editorElement.ValueKind != JsonValueKind.Object) return false;
+        var coreDependencies = dependencies.Where(item => item.StartsWith("auto-mas-core", StringComparison.Ordinal)).ToArray();
+        if (isScript && !dependencies.Contains("auto-mas-core==" + sdk, StringComparer.Ordinal)) return false;
+        if (coreDependencies.Any(item => !item.Equals("auto-mas-core==" + sdk, StringComparison.Ordinal))) return false;
         MasEditorSchema? editor = null;
-        try
+        if (plugin.TryGetProperty("editor", out var editorElement) && editorElement.ValueKind != JsonValueKind.Null)
         {
-            editor = MasEditorSchema.Parse(JsonNode.Parse(editorElement.GetRawText()) as JsonObject);
+            if (editorElement.ValueKind != JsonValueKind.Object) return false;
+            try
+            {
+                editor = MasEditorSchema.Parse(JsonNode.Parse(editorElement.GetRawText()) as JsonObject);
+            }
+            catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
+            {
+                FailureLog.Write("mas.manifest.editor", error, level: FailureLog.Level.Warning);
+                return false;
+            }
+            if (editor is null) return false;
         }
-        catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
-        {
-            FailureLog.Write("mas.manifest.editor", error, level: FailureLog.Level.Warning);
-            return false;
-        }
-        if (editor is null) return false;
+        if (isScript && editor is null) return false;
         package = new Package(name, displayName, version, tag, runtimeAsset, pluginAsset, module, scriptType,
             supportsExecution, license, source, repository, permissions,
             ReadStringElement(runtime, "license"), ReadStringElement(runtime, "source"),
-            ReadStringArray(runtime, "permissions"),
-            pluginId, modes, dependencies, editor);
+            ReadStringArray(runtime, "permissions"), pluginId, modes, dependencies, editor)
+        {
+            SupportsMainExecution = supportsMainExecution,
+            RequiresElevation = requiresElevation,
+        };
         return true;
     }
 
@@ -283,112 +1074,507 @@ internal static class MasComponents
     {
         var hash = ReadStringElement(element, "sha256");
         var bytes = ReadLongElement(element, "bytes");
-        if (!IsHash(hash) || bytes <= 0 || bytes > 8L * 1024 * 1024 * 1024) return null;
+        if (!IsHash(hash) || bytes <= 0 || bytes > MaxArchiveBytes) return null;
         return new Asset(name, hash, bytes, entry);
     }
 
     internal static async Task InstallAsync(Package package, UpdateNetworkSettings network, IProgress<string> status, CancellationToken token)
     {
-        if (FindTarget(package.Name) is not { } target || target.Plugin.Hash != package.Plugin.Hash)
-            throw new InvalidDataException("组件清单与本次构建不一致");
-        foreach (var asset in new[] { package.Runtime, package.Plugin })
+        if (FindTarget(package.Name) is not { } target ||
+            target.Plugin.Hash != package.Plugin.Hash || target.Plugin.Bytes != package.Plugin.Bytes ||
+            target.Plugin.Entry != package.Plugin.Entry ||
+            target.Runtime.Hash != package.Runtime.Hash || target.Runtime.Bytes != package.Runtime.Bytes ||
+            target.Runtime.Entry != package.Runtime.Entry ||
+            target.Tag != package.Tag || target.Module != package.Module || target.ScriptType != package.ScriptType ||
+            !string.Equals(target.Source, package.Source, StringComparison.Ordinal))
+            throw new InvalidDataException("组件清单与当前受信目录不一致");
+        if (Current is not { } catalog) throw new InvalidDataException("当前受信组件目录不可用");
+        package = target;
+        var plan = BuildInstallPlan(package, catalog);
+        var runtime = catalog.Runtime;
+        if (!string.Equals(runtime.Hash, package.Runtime.Hash, StringComparison.Ordinal) ||
+            runtime.Bytes != package.Runtime.Bytes ||
+            !string.Equals(runtime.Entry, package.Runtime.Entry, StringComparison.Ordinal))
+            throw new InvalidDataException("运行时与当前受信目标不一致");
+        await InstallAssetAsync(runtime, catalog.RuntimeTag, "私有 Python 和 MAS SDK", null,
+            network, status, token).ConfigureAwait(false);
+        foreach (var item in plan)
         {
-            if (asset.Ready) continue;
-            token.ThrowIfCancellationRequested();
-            var parent = Directory.CreateDirectory(Path.Combine(Root, asset.Name)).FullName;
-            var temp = Path.Combine(parent, Guid.NewGuid().ToString("N"));
-            var zip = temp + ".zip";
-            try
+            await InstallAssetAsync(item.Plugin, item.Tag, item.DisplayName, item,
+                network, status, token).ConfigureAwait(false);
+        }
+    }
+
+    private static List<Package> BuildInstallPlan(Package root, Catalog catalog)
+    {
+        var plan = new List<Package>();
+        var visiting = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var stack = new List<string>();
+
+        void Visit(Package package)
+        {
+            if (visited.Contains(package.Name)) return;
+            if (plan.Count + visiting.Count >= MaxInstallGraphNodes)
+                throw new InvalidDataException("MAS 服务依赖数量过多，拒绝安装");
+            if (!visiting.Add(package.Name))
             {
-                var label = asset == package.Runtime ? "私有 Python 和 MAS SDK" : package.DisplayName;
-                status.Report($"正在下载 {label}…");
-                var progress = new Progress<double>(p => status.Report($"正在下载 {label} · {p:P0}"));
-                var result = await UpdateService.DownloadAsync(
-                    $"https://github.com/AITNR/Yomori/releases/download/{package.Tag}/{asset.Name}.zip", zip, network,
-                    progress, token, TimeSpan.FromMinutes(30), asset.Hash, readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false);
-                token.ThrowIfCancellationRequested();
-                if (!result.Ok) throw new IOException(result.Message);
-                if (new FileInfo(zip).Length != asset.Bytes) throw new InvalidDataException("组件文件大小不匹配");
-                status.Report($"正在解压 {label}…");
-                await Task.Run(() =>
-                {
-                    ZipFile.ExtractToDirectory(zip, temp);
-                    token.ThrowIfCancellationRequested();
-                    if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
-                    if (!HasLicenseFile(temp)) throw new InvalidDataException("组件缺少许可文件");
-                    if (asset == package.Plugin) WriteMetadata(temp, package);
-                    File.WriteAllText(Path.Combine(temp, ".ready"), asset.Hash);
-                    using var guard = new FileStream(Path.Combine(parent, asset.Hash + ".install"),
-                        FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-                    if (asset.Ready) return;
-                    var previous = temp + ".previous";
-                    if (Directory.Exists(asset.DirectoryPath)) Directory.Move(asset.DirectoryPath, previous);
-                    try
-                    {
-                        Directory.Move(temp, asset.DirectoryPath);
-                        if (!asset.Ready) throw new IOException("组件安装校验失败");
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                    {
-                        FailureLog.Write("mas.install.activate", error);
-                        if (Directory.Exists(previous) && !Directory.Exists(asset.DirectoryPath))
-                            Directory.Move(previous, asset.DirectoryPath);
-                        throw;
-                    }
-                    if (Directory.Exists(previous))
-                    {
-                        try { Directory.Delete(previous, true); }
-                        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                        {
-                            FailureLog.Write("mas.install.previous-in-use", error);
-                        }
-                    }
-                }, token);
+                var start = stack.IndexOf(package.Name);
+                var cycle = string.Join(" -> ", stack.Skip(Math.Max(0, start)).Append(package.Name));
+                throw new InvalidDataException($"MAS 服务依赖存在循环，拒绝安装：{cycle}");
             }
-            finally
+            stack.Add(package.Name);
+            foreach (var item in package.ServicePlugins)
             {
+                if (!IsServiceSpec(item.Module, out var moduleRoot))
+                    throw new InvalidDataException($"MAS 服务插件 {item.Name} 模块入口无效，拒绝安装");
+                if (!catalog.Packages.TryGetValue(item.Package, out var dependency))
+                    throw new InvalidDataException(
+                        $"MAS 服务插件 {item.Name} 依赖 {item.Package} 不在当前受信组件目录中，拒绝安装");
+                if (string.Equals(dependency.Name, package.Name, StringComparison.Ordinal))
+                    throw new InvalidDataException($"MAS 服务依赖存在循环，拒绝安装：{package.Name} -> {dependency.Name}");
+                if (!IsHash(item.Hash) ||
+                    !string.Equals(item.Hash, dependency.Plugin.Hash, StringComparison.Ordinal))
+                    throw new InvalidDataException(
+                        $"MAS 服务插件 {item.Name} 依赖 {dependency.Name} 的摘要与受信目标不匹配，拒绝安装");
+                if (!IsServiceModuleRoot(moduleRoot, dependency.Module))
+                    throw new InvalidDataException(
+                        $"MAS 服务插件 {item.Name} 模块 {item.Module} 不属于受信依赖 {dependency.Name}");
+                if (!IsTrustedPluginSource(dependency.Source))
+                    throw new InvalidDataException($"MAS 服务依赖 {dependency.Name} 来源未受信任，拒绝安装");
+                if (dependency.RequiresElevation)
+                    throw new InvalidDataException($"MAS 服务依赖 {dependency.Name} 需要提权，拒绝安装");
+                if (!string.Equals(dependency.Runtime.Hash, root.Runtime.Hash, StringComparison.Ordinal) ||
+                    dependency.Runtime.Bytes != root.Runtime.Bytes)
+                    throw new InvalidDataException($"MAS 服务依赖 {dependency.Name} 的运行时摘要与受信目标不一致");
+                Visit(dependency);
+            }
+            stack.RemoveAt(stack.Count - 1);
+            visiting.Remove(package.Name);
+            visited.Add(package.Name);
+            plan.Add(package);
+        }
+
+        Visit(root);
+        return plan;
+    }
+
+    private static async Task InstallAssetAsync(Asset asset, string tag, string label, Package? metadataPackage,
+        UpdateNetworkSettings network, IProgress<string> status, CancellationToken token)
+    {
+        if (asset.Ready) return;
+        token.ThrowIfCancellationRequested();
+        var parent = Directory.CreateDirectory(Path.Combine(ComponentRoot, asset.Name)).FullName;
+        var temp = Path.Combine(parent, Guid.NewGuid().ToString("N"));
+        var zip = temp + ".zip";
+        try
+        {
+            status.Report($"正在下载 {label}…");
+            var progress = new Progress<double>(p => status.Report($"正在下载 {label} · {p:P0}"));
+            var url = AssetUrl(tag, asset.Name);
+            var result = await UpdateService.DownloadAsync(
+                url, zip, network, progress, token, TimeSpan.FromMinutes(30), asset.Hash,
+                readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!result.Ok) throw new IOException(result.Message);
+            if (!File.Exists(zip) || new FileInfo(zip).Length != asset.Bytes)
+                throw new InvalidDataException("组件文件大小不匹配");
+            if (!HashMatches(zip, asset.Hash))
+                throw new InvalidDataException("组件文件哈希不匹配");
+            status.Report($"正在解压 {label}…");
+            await Task.Run(() =>
+            {
+                ExtractArchive(zip, temp, token);
+                token.ThrowIfCancellationRequested();
+                if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
+                if (!HasLicenseFile(temp)) throw new InvalidDataException("组件缺少许可文件");
+                if (metadataPackage is not null) WriteMetadata(temp, metadataPackage);
+                File.WriteAllText(Path.Combine(temp, ".ready"), asset.Hash);
+                using var guard = new FileStream(Path.Combine(parent, asset.Hash + ".install"),
+                    FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+                if (asset.Ready) return;
+                var previous = temp + ".previous";
+                if (Directory.Exists(asset.DirectoryPath)) Directory.Move(asset.DirectoryPath, previous);
                 try
                 {
-                    File.Delete(zip);
-                    File.Delete(zip + ".part");
-                    if (Directory.Exists(temp)) Directory.Delete(temp, true);
+                    Directory.Move(temp, asset.DirectoryPath);
+                    if (!asset.Ready) throw new IOException("组件安装校验失败");
                 }
-                catch (Exception error) { FailureLog.Write("mas.cleanup", error); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    FailureLog.Write("mas.install.activate", error);
+                    if (Directory.Exists(previous) && !Directory.Exists(asset.DirectoryPath))
+                        Directory.Move(previous, asset.DirectoryPath);
+                    throw;
+                }
+                if (Directory.Exists(previous))
+                {
+                    try { Directory.Delete(previous, true); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        FailureLog.Write("mas.install.previous-in-use", error);
+                    }
+                }
+            }, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(zip);
+                File.Delete(zip + ".part");
+                if (Directory.Exists(temp)) Directory.Delete(temp, true);
             }
+            catch (Exception error) { FailureLog.Write("mas.cleanup", error); }
+        }
+    }
+
+    private static string AssetUrl(string tag, string assetName)
+    {
+        if (!IsSafeTag(tag) || !(assetName == "mas-runtime" || IsPackageName(assetName)))
+            throw new InvalidDataException("组件下载地址无效");
+        return $"https://github.com/AITNR/Yomori/releases/download/{Uri.EscapeDataString(tag)}/{Uri.EscapeDataString(assetName)}.zip";
+    }
+
+    private static bool HashMatches(string path, string expected)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var actual = SHA256.HashData(stream);
+            var wanted = Convert.FromHexString(expected);
+            return CryptographicOperations.FixedTimeEquals(actual, wanted);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException)
+        {
+            FailureLog.Write("mas.install.hash", error, level: FailureLog.Level.Info);
+            return false;
+        }
+    }
+
+    private static bool HashMatches(byte[] data, string expected)
+    {
+        try
+        {
+            var actual = SHA256.HashData(data);
+            var wanted = Convert.FromHexString(expected);
+            return wanted.Length == actual.Length && CryptographicOperations.FixedTimeEquals(actual, wanted);
+        }
+        catch (FormatException error)
+        {
+            FailureLog.Write("mas.install.hash-format", error, level: FailureLog.Level.Info);
+            return false;
+        }
+    }
+
+    private static void ExtractArchive(string zipPath, string destination, CancellationToken token)
+    {
+        Directory.CreateDirectory(destination);
+        var root = Path.GetFullPath(destination);
+        if (!root.EndsWith(Path.DirectorySeparatorChar)) root += Path.DirectorySeparatorChar;
+        using var archive = ZipFile.OpenRead(zipPath);
+        if (archive.Entries.Count > MaxArchiveEntries)
+            throw new InvalidDataException("组件归档文件数量过多");
+        long total = 0;
+        foreach (var entry in archive.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            var rawName = entry.FullName.Replace('\\', '/');
+            if (rawName.Length == 0 || rawName[0] == '/' || rawName.Contains(':') ||
+                rawName.Any(ch => ch < 32 || ch == '\u007f'))
+                throw new InvalidDataException("组件归档包含不安全的路径");
+            var isDirectory = rawName.EndsWith('/');
+            var trimmed = isDirectory ? rawName[..^1] : rawName;
+            if (trimmed.Length == 0) throw new InvalidDataException("组件归档包含空路径");
+            var segments = trimmed.Split('/');
+            if (segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
+                throw new InvalidDataException("组件归档包含越界路径");
+            if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                throw new InvalidDataException("组件归档包含符号链接");
+            var target = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
+            if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("组件归档路径越界");
+            if (isDirectory)
+            {
+                Directory.CreateDirectory(target);
+                continue;
+            }
+            if (entry.Length < 0 || entry.Length > MaxArchiveEntryBytes)
+                throw new InvalidDataException("组件归档单个文件过大");
+            total += entry.Length;
+            if (total > MaxExtractedBytes)
+                throw new InvalidDataException("组件归档解压后过大");
+            if (entry.CompressedLength > 0 && entry.Length > 1024 * 1024 &&
+                entry.Length > entry.CompressedLength * 1000L)
+                throw new InvalidDataException("组件归档压缩比异常");
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            using var input = entry.Open();
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920);
+            var buffer = new byte[81920];
+            long written = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var read = input.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                output.Write(buffer, 0, read);
+                written += read;
+                if (written > entry.Length) throw new InvalidDataException("组件归档条目长度不一致");
+            }
+            if (written != entry.Length) throw new InvalidDataException("组件归档条目长度不一致");
         }
     }
 
     internal static string TrustedAssetUrl(string packageName, bool runtime)
     {
-        var (package, asset) = ResolveTrustedAsset(packageName, runtime);
-        if (!IsSafeTag(package.Tag)) throw new InvalidDataException("组件发布标签包含不允许的字符");
-        return $"https://github.com/AITNR/Yomori/releases/download/{Uri.EscapeDataString(package.Tag)}/{Uri.EscapeDataString(asset.Name)}.zip";
+        var (_, asset, tag) = ResolveTrustedAsset(packageName, runtime);
+        if (!IsSafeTag(tag)) throw new InvalidDataException("组件发布标签包含不允许的字符");
+        return AssetUrl(tag, asset.Name);
     }
 
     internal static async Task DownloadTrustedAssetAsync(string packageName, bool runtime, string targetPath,
         UpdateNetworkSettings network, CancellationToken token)
     {
-        var (package, asset) = ResolveTrustedAsset(packageName, runtime);
-        var url = TrustedAssetUrl(packageName, runtime);
+        var (_, asset, tag) = ResolveTrustedAsset(packageName, runtime);
+        if (!IsSafeTag(tag)) throw new InvalidDataException("组件发布标签包含不允许的字符");
+        var url = AssetUrl(tag, asset.Name);
         var result = await UpdateService.DownloadAsync(url, targetPath, network, null, token,
             TimeSpan.FromMinutes(30), asset.Hash, readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false);
         token.ThrowIfCancellationRequested();
         if (!result.Ok) throw new IOException(result.Message);
-        if (!File.Exists(targetPath) || new FileInfo(targetPath).Length != asset.Bytes)
-            throw new InvalidDataException("组件文件大小与构建清单不一致");
+        if (!File.Exists(targetPath) || new FileInfo(targetPath).Length != asset.Bytes ||
+            !HashMatches(targetPath, asset.Hash))
+            throw new InvalidDataException("组件文件大小或哈希与受信清单不一致");
     }
 
-    private static (Package Package, Asset Asset) ResolveTrustedAsset(string packageName, bool runtime)
+    private static (Package Package, Asset Asset, string Tag) ResolveTrustedAsset(string packageName, bool runtime)
     {
-        var package = FindTarget(packageName) ?? throw new InvalidDataException("组件不在当前构建清单中");
-        if (!package.SupportsExecution) throw new InvalidDataException("组件未声明跨机执行能力");
-        var asset = runtime ? package.Runtime : package.Plugin;
+        var package = FindTarget(packageName) ?? throw new InvalidDataException("组件不在当前受信清单中");
+        if (Current is not { } catalog) throw new InvalidDataException("当前受信组件目录不可用");
+        var asset = runtime ? catalog.Runtime : package.Plugin;
+        var tag = runtime ? catalog.RuntimeTag : package.Tag;
+        if (runtime)
+        {
+            if (!package.SupportsExecution) throw new InvalidDataException("组件未声明跨机执行能力");
+            if (!string.Equals(package.Runtime.Hash, asset.Hash, StringComparison.Ordinal) ||
+                package.Runtime.Bytes != asset.Bytes)
+                throw new InvalidDataException("组件运行时与当前受信目标不一致");
+        }
+        else if (!package.SupportsExecution && !IsDeclaredServiceDependency(package, catalog))
+        {
+            throw new InvalidDataException("组件未声明跨机执行能力，也未被受信跨机主包声明为服务依赖");
+        }
         var expectedName = runtime ? "mas-runtime" : package.Name;
         if (!string.Equals(asset.Name, expectedName, StringComparison.Ordinal) ||
-            !IsHash(asset.Hash) || asset.Bytes <= 0 || asset.Bytes > 8L * 1024 * 1024 * 1024)
+            !IsHash(asset.Hash) || asset.Bytes <= 0 || asset.Bytes > MaxArchiveBytes)
             throw new InvalidDataException("组件清单条目无效");
-        return (package, asset);
+        return (package, asset, tag);
     }
+
+    private static bool IsDeclaredServiceDependency(Package target, Catalog catalog)
+    {
+        if (target.RequiresElevation || !IsTrustedPluginSource(target.Source)) return false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>();
+        foreach (var main in catalog.Packages.Values)
+        {
+            if (main.Name == target.Name || !main.SupportsExecution || !main.SupportsMode("AutoProxy") ||
+                main.RequiresElevation || !IsTrustedPluginSource(main.Source))
+                continue;
+            foreach (var item in main.ServicePlugins)
+            {
+                if (TryMatchServiceDependency(main, item, catalog, out var dependency))
+                    queue.Enqueue(dependency.Name);
+            }
+        }
+        while (queue.Count > 0)
+        {
+            var name = queue.Dequeue();
+            if (string.Equals(name, target.Name, StringComparison.Ordinal)) return true;
+            if (seen.Count >= MaxInstallGraphNodes || !seen.Add(name)) continue;
+            if (!catalog.Packages.TryGetValue(name, out var owner) || owner.RequiresElevation ||
+                !IsTrustedPluginSource(owner.Source))
+                continue;
+            foreach (var item in owner.ServicePlugins)
+            {
+                if (TryMatchServiceDependency(owner, item, catalog, out var dependency))
+                    queue.Enqueue(dependency.Name);
+            }
+        }
+        return false;
+    }
+
+    private static bool TryMatchServiceDependency(Package owner, ServicePlugin item, Catalog catalog,
+        out Package dependency)
+    {
+        dependency = null!;
+        if (!catalog.Packages.TryGetValue(item.Package, out var found) ||
+            string.Equals(found.Name, owner.Name, StringComparison.Ordinal) ||
+            !IsHash(item.Hash) || !string.Equals(item.Hash, found.Plugin.Hash, StringComparison.Ordinal) ||
+            found.RequiresElevation || !IsTrustedPluginSource(found.Source) ||
+            !IsServiceSpec(item.Module, out var moduleRoot) ||
+            !IsServiceModuleRoot(moduleRoot, found.Module))
+            return false;
+        dependency = found;
+        return true;
+    }
+
+    /// <summary>
+    /// 读取当前已安装主插件所需的受信任服务插件，供 Worker 的 service_plugins 字段使用。
+    /// 每个服务依赖都必须来自受信目录并按清单摘要实际安装且无需提权；缺失或不匹配时拒绝执行。
+    /// 不执行或加载任何市场代码。
+    /// </summary>
+    internal static JsonArray ServicePluginsFor(string packageName)
+    {
+        var result = new JsonArray();
+        if (!IsName(packageName) || Current is not { } catalog ||
+            FindTarget(packageName) is not { } target) return result;
+        var main = SelectInstalledOrTarget(target);
+        if (!main.CoreReady)
+        {
+            main = FindInstalled(target, requireReady: false);
+            if (main is null) return result;
+        }
+        if (!main.CoreReady) return result;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(main) };
+        var pending = new Queue<Package>();
+        foreach (var item in main.ServicePlugins)
+        {
+            if (!names.Add(item.Name))
+                throw new InvalidDataException($"MAS 服务插件 {item.Name} 名称重复，拒绝执行");
+            if (!TryResolveTrustedServiceDependency(main, item, catalog, out var dependency, out var reason))
+                throw new InvalidDataException(reason);
+            result.Add(new JsonObject
+            {
+                ["name"] = item.Name,
+                ["module"] = item.Module,
+                ["phase"] = item.Phase,
+                ["config"] = item.Config?.DeepClone(),
+                ["plugin_package"] = dependency.Name,
+                ["plugin_hash"] = dependency.Plugin.Hash,
+            });
+            if (visited.Add(PackageNodeKey(dependency))) pending.Enqueue(dependency);
+        }
+        while (pending.Count > 0)
+        {
+            var owner = pending.Dequeue();
+            foreach (var item in owner.ServicePlugins)
+            {
+                if (!TryResolveTrustedServiceDependency(owner, item, catalog, out var dependency, out var reason))
+                    throw new InvalidDataException(reason);
+                if (visited.Add(PackageNodeKey(dependency))) pending.Enqueue(dependency);
+            }
+        }
+        return result;
+    }
+
+    private static bool TryResolveTrustedServiceDependency(Package owner, ServicePlugin item, Catalog catalog,
+        out Package dependency, out string reason)
+    {
+        dependency = null!;
+        reason = string.Empty;
+        if (!TryGetTrustedServiceTarget(owner, item, catalog, out var target, out _, out reason))
+            return false;
+        if (!TryResolveInstalledDependency(target, item.Hash, out dependency, out var detail))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：{detail}";
+            return false;
+        }
+        if (dependency.RequiresElevation)
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 的已安装版本需要提权";
+            return false;
+        }
+        if (!IsTrustedPluginSource(dependency.Source))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 的已安装版本来源未受信任";
+            return false;
+        }
+        if (!string.Equals(dependency.Plugin.Hash, item.Hash, StringComparison.Ordinal))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 的已安装版本摘要不匹配";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryGetTrustedServiceTarget(Package owner, ServicePlugin item, Catalog catalog,
+        out Package target, out string moduleRoot, out string reason)
+    {
+        target = null!;
+        moduleRoot = string.Empty;
+        reason = string.Empty;
+        if (!IsServiceSpec(item.Module, out moduleRoot))
+        {
+            reason = $"MAS 服务插件 {item.Name} 模块入口无效，拒绝执行";
+            return false;
+        }
+        if (!catalog.Packages.TryGetValue(item.Package, out var found))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：必需依赖 {item.Package} 不在当前受信组件目录中";
+            return false;
+        }
+        target = found;
+        if (string.Equals(target.Name, owner.Name, StringComparison.Ordinal))
+        {
+            reason = $"MAS 服务插件 {item.Name} 不能引用所属组件 {owner.Name} 自身";
+            return false;
+        }
+        if (target.RequiresElevation)
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：依赖 {target.Name} 需要提权，普通权限会话不可用";
+            return false;
+        }
+        if (!IsTrustedPluginSource(target.Source))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：依赖 {target.Name} 的来源未受信任";
+            return false;
+        }
+        if (!IsServiceModuleRoot(moduleRoot, target.Module))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：模块 {item.Module} 不属于依赖 {target.Name}";
+            return false;
+        }
+        if (!IsHash(item.Hash))
+        {
+            reason = $"MAS 服务插件 {item.Name} 无法执行：必需依赖 {target.Name} 的版本摘要无效";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryResolveInstalledDependency(Package target, string hash, out Package dependency,
+        out string reason)
+    {
+        dependency = null!;
+        reason = string.Empty;
+        if (!IsHash(hash))
+        {
+            reason = $"必需依赖 {target.Name} 的版本摘要无效";
+            return false;
+        }
+        if (string.Equals(hash, target.Plugin.Hash, StringComparison.Ordinal))
+        {
+            if (target.CoreReady)
+            {
+                dependency = target;
+                return true;
+            }
+            reason = $"必需依赖 {target.Name}（{hash[..12]}）未安装或文件校验失败";
+            return false;
+        }
+        if (!TryReadInstalledPackage(target, hash, out dependency, out var detail))
+        {
+            reason = $"必需依赖 {target.Name}（{hash[..12]}）{detail}";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsServiceModuleRoot(string moduleRoot, string packageModule) =>
+        string.Equals(moduleRoot, packageModule, StringComparison.Ordinal) ||
+        moduleRoot.StartsWith(packageModule + ".", StringComparison.Ordinal);
 
     private static bool IsSafeTag(string? tag) =>
         tag is { Length: > 0 and <= 120 } &&
@@ -410,6 +1596,19 @@ internal static class MasComponents
 
     private static void WriteMetadata(string directory, Package package)
     {
+        var servicePlugins = new JsonArray();
+        foreach (var item in package.ServicePlugins)
+        {
+            servicePlugins.Add(new JsonObject
+            {
+                ["name"] = item.Name,
+                ["module"] = item.Module,
+                ["phase"] = item.Phase,
+                ["config"] = item.Config?.DeepClone(),
+                ["plugin_package"] = item.Package,
+                ["plugin_hash"] = item.Hash,
+            });
+        }
         var metadata = new JsonObject
         {
             ["version"] = package.Version,
@@ -418,6 +1617,8 @@ internal static class MasComponents
             ["module"] = package.Module,
             ["script_type"] = package.ScriptType,
             ["supports_execution"] = package.SupportsExecution,
+            ["supports_main_execution"] = package.SupportsMainExecution,
+            ["requires_elevation"] = package.RequiresElevation,
             ["supported_modes"] = new JsonArray(package.SupportedModes
                 .Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
             ["dependencies"] = new JsonArray(package.Dependencies
@@ -432,12 +1633,16 @@ internal static class MasComponents
             ["runtime_bytes"] = package.Runtime.Bytes,
             ["permissions"] = new JsonArray(package.Permissions.Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
             ["editor"] = package.Editor?.ToJsonObject(),
+            ["service_plugins"] = servicePlugins,
         };
         File.WriteAllText(Path.Combine(directory, ".component.json"), metadata.ToJsonString());
     }
 
     private static string ReadString(JsonObject node, string key) =>
         node[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text.Trim() : string.Empty;
+
+    private static string ReadString(JsonElement value) =>
+        value.ValueKind == JsonValueKind.String ? (value.GetString() ?? string.Empty).Trim() : string.Empty;
 
     private static bool ReadBool(JsonObject node, string key) =>
         node[key] is JsonValue value && value.TryGetValue<bool>(out var result) && result;
@@ -448,12 +1653,22 @@ internal static class MasComponents
     private static string[] ReadStrings(JsonObject node, string key) =>
         node[key] is JsonArray array
             ? array.OfType<JsonValue>().Select(item => item.TryGetValue<string>(out var text) ? text.Trim() : string.Empty)
-                .Where(text => text.Length > 0).Take(24).ToArray()
+                .Where(text => text.Length > 0).Take(64).ToArray()
             : Array.Empty<string>();
 
     private static string ReadStringElement(JsonElement element, string key) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) &&
         value.ValueKind == JsonValueKind.String ? (value.GetString() ?? string.Empty).Trim() : string.Empty;
+
+    private static string ReadFirstString(JsonElement element, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            var value = ReadStringElement(element, key);
+            if (value.Length > 0) return value;
+        }
+        return string.Empty;
+    }
 
     private static bool ReadBoolElement(JsonElement element, string key) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) &&
@@ -468,17 +1683,41 @@ internal static class MasComponents
         if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(key, out var value) ||
             value.ValueKind != JsonValueKind.Array) return Array.Empty<string>();
         return value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
-            .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0).Take(24).ToArray();
+            .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0).Take(64).ToArray();
     }
 
     private static bool IsName(string? name) =>
         name is { Length: > 0 and <= 80 } && name.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.');
+
+    private static bool IsPackageName(string? value) =>
+        value is { Length: > 9 and <= 90 } &&
+        value.StartsWith("auto-mas-", StringComparison.Ordinal) &&
+        char.IsAsciiLetterOrDigit(value[9]) &&
+        value.All(ch => char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch == '-');
 
     private static bool IsHash(string? value) =>
         value is { Length: 64 } && value.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private static bool IsModule(string? value) =>
         value is { Length: > 0 and <= 80 } && (char.IsAsciiLetter(value[0]) || value[0] == '_') &&
+        value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_');
+
+    private static bool IsServiceSpec(string? value, out string moduleRoot)
+    {
+        moduleRoot = string.Empty;
+        if (value is not { Length: > 3 and <= 180 } || value.Count(ch => ch == ':') != 1) return false;
+        var separator = value.IndexOf(':');
+        if (separator <= 0 || separator == value.Length - 1) return false;
+        moduleRoot = value[..separator];
+        var segments = moduleRoot.Split('.');
+        if (segments.Length is 0 or > 8 || segments.Any(segment => !IsIdentifier(segment)) ||
+            !IsIdentifier(value[(separator + 1)..]))
+            return false;
+        return true;
+    }
+
+    private static bool IsIdentifier(string? value) =>
+        value is { Length: > 0 and <= 64 } && (char.IsAsciiLetter(value[0]) || value[0] == '_') &&
         value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_');
 
     private static bool IsText(string? value, int max) =>

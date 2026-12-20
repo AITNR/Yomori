@@ -4,7 +4,14 @@
 
 ## 当前状态
 
-- **真实设备尚未实测。** 仓库目前只完成了脚本的 PowerShell 语法解析与内部合成数据自检；真实环境下的单路至四路任务、取消、异常收尾、60 秒残留、内存数字、启动耗时、结果展示与通知均未在本流程下实测。
+- **真实设备尚未实测，当前没有合规真实测试数据。** 仓库只完成了脚本的 PowerShell 语法解析与内部合成数据自检；真实环境下的单路至四路任务、取消、异常收尾、60 秒残留、跨机映射、内存数字、启动耗时、结果展示与通知均未在本流程下实测。
+- 2026-12-20 本机只读元数据核查结果：
+  - 已安装 `Yomori 2.6.6-dev.352`（`C:\Program Files\Yomori\Yomori.exe` 产品版本 `2.6.6-dev.352+b244c27cbcc5701e857dc19437b162978feaaa6f`），安装位置与卸载登记一致。
+  - 实际组件根路径按生产代码（`MasComponents.ComponentRoot` 与 `winui3/agent-rs/src/mas_assets.rs` 的 `component_root()`）为 `C:\Program Files\Yomori.Components\MAS`（`%ProgramFiles%\Yomori.Components\MAS`）；本机该目录不存在，因此没有已部署的 `mas-runtime\<hash>\python.exe`、插件包或受信组件目录缓存 `.catalog\mas-catalog-v1.json`，测量脚本识别的 `\Yomori.Components\MAS\mas-runtime\` 路径规则与生产代码一致。`%LOCALAPPDATA%\Yomori\MAS` 仅有官方插件目录缓存 `catalog-cache.json`（`MasCatalog`），不是组件安装根目录，不能据此判断组件是否已安装；`winui3/tests/build/mas-measure` 不存在。
+  - 已安装配置未发现 MAS/插件执行配置键；核查时没有运行中的 Yomori、Agent、MAS 后端、Worker、BetterGI 或游戏进程。
+  - 本机另有独立安装的 `AUTO-MAS v5.10.0-beta.1`（`C:\Program Files\AUTO-MAS`）和用户既有 `%APPDATA%\AUTO-MAS` 数据；其日志是既有测试/启动日志，不是 Yomori MAS 宿主任务，不能作为本计划第一阶段或第三阶段的真实验收数据。
+  - 未发现第二个 Windows 账户、已连接目标会话或第二台测试机的运行证据。
+- 当前缺失的实测条件：已部署并由 Yomori 管理的 MAS 运行时与固定插件、可用测试账号与脚本/游戏环境、获授权的真实任务派发与取消/异常场景、目标端文件可读性/权限核验条件，以及至少一台受控目标机用于跨机验收。缺少这些条件时不得给出通过结论。
 - 禁止在未获授权时操作设备、结束进程、重复登录或注销账号；测量脚本本身只读，不会启动、停止、连接或注销任何进程与设备。
 - 本文中的通过条件和验收步骤需由操作者在真实测试机上逐项执行并留存输出。未执行的项目应在验收记录中明确写为「未实测」，不能以合成自检替代真实结论。
 
@@ -21,15 +28,20 @@
 | 四路负载 | `-Scenario load -RouteCount 4` | 4 路并行对照 |
 | 取消验收 | `-Scenario cancel -RouteCount 1..4` | 任务执行中取消后的收尾与残留 |
 | 异常验收 | `-Scenario exception -RouteCount 1..4` | 任务异常收尾后的状态、残留与不自动重跑 |
+| 跨机主控采样 | `-HostRole controller -RouteCount <总路数> -DurationSeconds <窗口>` | 主控端固定窗口采样，核对最多一份后端且无本地 Worker |
+| 跨机目标采样 | `-HostRole target -RouteCount <本机路数>` | 各目标机独立采样本地 Worker、会话与残留 |
+| 跨机合并审计 | `-AuditPaths <摘要列表> -RunGroup <组名>` | 核对多机时间窗、总路数、后端、残留与证据哈希 |
 
-脚本把「负载 / 取消 / 异常」视为任务场景：必须先观察到至少一个 `Worker` 进程；当某次采样中 `Worker` 数量回到 0 时判定任务进程结束，随后继续按 `-ResidualSeconds`（默认 60 秒）采样残留窗口。若超过 `-TaskTimeoutSeconds` 仍未结束，则进入残留窗口并记录问题。
+脚本把「负载 / 取消 / 异常」视为任务场景（`-HostRole controller` 除外）：必须先观察到至少一个 `Worker` 进程；当某次采样中 `Worker` 数量回到 0 时判定任务进程结束，随后继续按 `-ResidualSeconds`（默认 60 秒）采样残留窗口。若超过 `-TaskTimeoutSeconds` 仍未结束，则进入残留窗口并记录问题。
+
+「任务路数」以实际观察到 `Worker` 的路由组（`active_route_group_count`）为准，空闲的在线 Agent 不计入任务路数；`route_group_count` 仍保留全部已观察路由组（包括空闲 Agent）用于核对现场。跨机时主控端按 `-DurationSeconds` 固定窗口采样，不把远端 Worker 不可见误判为缺失；目标端仍执行完整的 Worker 退出与 60 秒残留判定。
 
 ## 只读与隐私边界
 
 脚本只读取以下信息：
 
 - `Win32_Process` 的 `ProcessId`、`ParentProcessId`、`Name`、`SessionId`、`CreationDate`；
-- `Win32_Process.GetOwnerSid` 返回的用户 SID；
+- `Win32_Process.GetOwnerSid` 返回的用户 SID（仅在内存中用于归属和一致性核对）；
 - `Win32_PerfRawData_PerfProc_Process` 的 `WorkingSetPrivate`、`WorkingSet`、`PrivateBytes`、`WorkingSetPeak`、`PageFileBytesPeak`、`ThreadCount`、`HandleCount`，计数器不可用时回退到 `Get-Process` 的部分计数；
 - 本机 UTC 时间与采样相对时间。
 
@@ -37,8 +49,11 @@
 
 - 不读取、不保存进程命令行、环境变量、访问令牌、MAS 配置内容、账号信息、日志正文或任何凭据；
 - `ExecutablePath` 只在内存中用于角色分类，不写入 CSV/JSON 的 `processes`、`route_groups` 或 `session_groups`，输出也不包含该字段；
+- 原始用户 SID 不写入 CSV/JSON；输出只保留本次测量内的匿名分组 `owner_sid_group`（`sid-1`、`sid-2`… 或 `sid-unknown`），同一 SID 在同一 `run_id` 内映射到同一分组，Worker 与 Agent 的 SID 是否一致仍通过内存中的原始值判断；
+- 不自动采集主机名、用户名、绝对输出路径或脚本外的文件路径；`host_label`、`run_group` 仅使用操作者显式传入的标签；
+- `-HostLabel` 与 `-RunGroup` 应使用不含账号名、IP 地址或真实主机名的中性标签；
 - 不读取任务日志来判断结果，不修改、注入或结束任何进程；
-- 输出仅包含 PID、父 PID、镜像名、会话 ID、SID、创建时间、角色、路由归属及内存/句柄/线程计数。摘要中的 `privacy` 段会记录上述采集边界，便于核对。
+- 输出仅包含 PID、父 PID、镜像名、会话 ID、匿名 SID 分组、创建时间、角色、路由归属及内存/句柄/线程计数。摘要中的 `privacy` 段与 `evidence.json` 会记录上述采集边界，便于核对。
 
 ## 角色分类与会话关联
 
@@ -47,7 +62,7 @@
 1. 镜像名为 `Yomori.Agent` / `yomori-agent`（忽略 `.exe` 等可执行后缀）的进程：`Agent`（`agent-image`）。
 2. 镜像名为 `Yomori` 的进程：路径包含 `\Yomori\agent\` 或 `\Yomori\agent_b\` 时为旧式 `Agent`（`legacy-agent-path`）；否则为 `Controller`（`controller-image`，路径不可读时按 `-ControllerSessionId` 或主控会话判断）。
 3. 路径包含 `\Yomori.Components\MAS\mas-runtime\` 的 `python.exe`：`Worker`（`mas-runtime-path`）。提升权限启动时，初始 Worker 与通过受限令牌创建的子 Worker 会同时出现，两者都归为 `Worker`，并按最上层 Worker 归入同一个 `worker_root_pid`。
-4. 路径包含 `auto-mas\` 的 `python.exe`：`Backend`（`mas-backend-path`），用于检查主控端与目标端是否存在完整后端。
+4. 路径包含 `auto-mas\` 的 `python.exe`：`Backend`（`mas-backend-path`），用于检查主控端与目标端是否存在完整后端。`-HostRole controller` 时所有 `Backend` 计入主控后端并发峰值；`-HostRole target` 时所有 `Backend` 计入目标端完整后端（任何一份都判失败）；`standalone` 按 `ControllerSessionId` 区分主控会话与目标会话。
 5. 命中 `-GameProcessNames` 的进程：`Game`；命中 `-ScriptProcessNames` 的进程：`Script`。
 6. 其他普通 `python.exe`：路径可读时为 `Other`，路径不可读时标为 `Unclassified`，不会凭猜测归为 Worker 或脚本。
 7. 默认 `-ClassifyWorkerDescendantsAsScript $true` 时，Worker 后代中的 `Other` 进程按 `worker-descendant` 归为 `Script`，用于观察脚本及其子进程。
@@ -57,12 +72,14 @@
 - `agent_pid`：目标侧最近祖先 `Agent` 的 PID；
 - `worker_root_pid`：同一任务链最上层 `Worker` 的 PID（初始 Worker 本身为其自身）；
 - `route_key`：优先为 `agent:<PID>`，没有 Agent 祖先时回退为 `session:<会话ID>`；
-- 每路路由输出 `route_groups`（Agent/Worker/Script/Game/Unclassified 计数、Worker 根 PID 列表、会话 ID、SID、峰值汇总），摘要另含 `session_groups` 按 `会话 ID + SID` 分组。
+- 每路路由输出 `route_groups`（Agent/Worker/Script/Game/Unclassified 计数、`has_worker`、Worker 根 PID 列表、会话 ID、匿名 SID 分组、峰值汇总），摘要另含 `session_groups` 按 `会话 ID + 匿名 SID 分组` 分组。
 
 Worker 新出现时会核对：
 
 - Worker 的 `SessionId` 是否与所属 Agent 相同；
 - Worker 的 `owner_sid` 是否与所属 Agent 相同（SID 不可读时记录警告与计数，不误判为不一致）。
+
+主控端最多一份后端的判定使用同采样时刻的并发峰值 `controller_backend_peak_concurrent`，不再把先后出现的不同 PID 直接当成并发多份；若出现多个后端进程身份但峰值仅一份，摘要会给出重启/替换警告。`disabled` 仍要求全程未观察到任何完整后端。
 
 ## 指标口径
 
@@ -85,16 +102,20 @@ Worker 新出现时会核对：
 - 已有独立 MAS 后端的历史采样不能当作 Worker 预算；Worker 的基准与峰值必须取本脚本按 `mas-runtime` 路径识别出的进程。
 - 性能计数器不可用时会记录 `metric_missing_samples`、`metric_source` 与 `metric_error`；回退到 `Get-Process` 时没有 `WorkingSetPrivate`，该字段会为空，需在结论中注明。
 - 采集到的内存是采样观测值，不是连续精确峰值；同一采样时刻的并发进程之和也可能因进程启动/退出落在两次采样之间而偏低。对照时应保持相同 `-IntervalSeconds`、分辨率、通道可见数和预热/启动阶段。
+- 摘要 `sampling` 段记录有效采样次数、全窗口最大间隔、残留窗口最大间隔和单次快照最长耗时；若最大间隔超过 `2 × IntervalSeconds + 1` 秒，或单次快照耗时超过 `IntervalSeconds`，会写入 `warnings`，说明采样曾受阻或实际采样频率受 WMI 快照耗时限制，需结合有效采样次数与原始 CSV 复核。
+- 摘要 `residual` 段记录残留窗口起止 UTC、任务结束观察时刻（UTC 与相对测量起点秒数）、残余 Worker 身份和新 Worker 身份，用于与 `samples.csv` 和人工操作时间对齐。
 
 ## 输出文件
 
-每次测量在 `-OutputDirectory`（未指定时默认 `winui3/tests/build/mas-measure/<时间>-<run_id>`）生成：
+测量摘要 schema 为 `yomori.mas.measure.v2`。每次测量在 `-OutputDirectory`（未指定时默认 `winui3/tests/build/mas-measure/<时间>-<run_id>`）生成：
 
-- `samples.csv`：逐采样点、逐 PID 的固定列明细（`schema` 版本对应摘要中的 `yomori.mas.measure.v1`）；
-- `summary.json`：`yomori.mas.measure.v1`，包含参数、隐私声明、指标定义、角色汇总、路由组、会话组、进程摘要、残留结果、启动耗时、检查项与问题列表；
-- 使用 `-ComparePaths` 时额外写出 `comparison.md` 与 `comparison.json`（`yomori.mas.compare.v1`）。
+- `samples.csv`：逐采样点、逐 PID 的固定列明细，包含 `phase`、`owner_sid_group`、角色、路由、内存计数与指标来源；
+- `summary.json`：包含主机角色/标签、运行组、参数、隐私声明、指标定义、角色汇总、采样间隔、路由组、会话组、进程摘要、残留时间线与结果、启动耗时、检查项、问题列表与采集器脚本 SHA-256；
+- `evidence.json`（`yomori.mas.evidence.v1`）：记录 `summary.json` 和 `samples.csv` 的字节数与 SHA-256、脚本 SHA-256、主机角色/标签和运行组；文件内只写文件名，不写绝对路径；
+- 使用 `-ComparePaths` 时额外写出 `comparison.md` 与 `comparison.json`（`yomori.mas.compare.v1`），表格包含主机、期望路数、活动路数、主控后端身份数/并发峰值、目标后端、Worker 指标与残留结果；
+- 使用 `-AuditPaths` 时写出 `cross-machine-audit.json` 与 `cross-machine-audit.md`（`yomori.mas.cross-machine-audit.v1`）。
 
-脚本不修改仓库中其他文件，也不要求本地编译。
+脚本不修改仓库中其他文件，也不要求本地编译。摘要中的 `output` 只记录固定文件名，不记录用户目录绝对路径。
 
 ## 真实设备执行步骤（待执行，未实测）
 
@@ -102,7 +123,7 @@ Worker 新出现时会核对：
 
 ### 1. 准备与基线检查
 
-1. 确认测试机当前安装的 Yomori 版本、代理通道（`agent` / `agent_b`）、已安装的 MAS 运行时与插件包标记，并确认没有遗留的 Worker 或旧测量任务。
+1. 确认测试机当前安装的 Yomori 版本、代理通道（`agent` / `agent_b`）、`C:\Program Files\Yomori.Components\MAS` 下的 MAS 运行时与插件包安装标记（`%LOCALAPPDATA%\Yomori\MAS\catalog-cache.json` 仅是官方插件目录缓存，不等同于组件已安装），并确认没有遗留的 Worker 或旧测量任务。
 2. 确认 BetterGI 及测试脚本、测试账号可用；记录分辨率、显示/可见通道数、主控是否内嵌 RDP 等环境信息，便于同负载对照。
 3. 先运行未启用基线：
 
@@ -142,15 +163,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 # 双路
 powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
     -Scenario load -RouteCount 2 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostRole standalone -HostLabel local-host -RunGroup mas-load2 `
     -OutputDirectory winui3\tests\build\mas-measure\load2
 
 # 四路
 powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
     -Scenario load -RouteCount 4 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostRole standalone -HostLabel local-host -RunGroup mas-load4 `
     -OutputDirectory winui3\tests\build\mas-measure\load4
 ```
 
-对照时确认每次 `route_group_count` 分别为 1、2、4，且 `route_count_matches` 为 `true`；记录每路的路由组、Worker 进程数（提升场景通常为初始 Worker + 受限子 Worker 两个 PID）、`peak_sum_private_working_set_bytes`、`peak_sum_commit_bytes` 与 `worker_earliest_creation_offset_seconds`。
+对照时确认每次 `active_route_group_count` 分别为 1、2、4（不是空闲 Agent 的总数），且 `route_count_matches` 为 `true`；记录每路的路由组、Worker 进程数（提升场景通常为初始 Worker + 受限子 Worker 两个 PID）、`peak_sum_private_working_set_bytes`、`peak_sum_commit_bytes` 与 `worker_earliest_creation_offset_seconds`。`route_group_count` 可大于任务路数，用于记录同时存在的空闲 Agent。
 
 ### 4. 取消验收
 
@@ -159,6 +182,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
     -Scenario cancel -RouteCount 1 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostRole standalone -HostLabel local-host -RunGroup mas-cancel1 `
     -OutputDirectory winui3\tests\build\mas-measure\cancel1
 ```
 
@@ -167,9 +191,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 4. 预期行为：
    - 任务进入取消/停止收尾，Worker 在退出时限内全部退出；
    - `task_end_detected=true`，`residual_window_complete=true`，`residual_no_worker=true`，`residual_no_new_worker=true`；
-   - 60 秒残留窗口内不出现自动重启的新 Worker（`new_worker_identities` 为空）；
+   - `residual.sampled_seconds >= 60` 且 `residual.residual_samples` 与 `samples.csv` 中 `phase=residual` 的行一致；60 秒残留窗口内不出现自动重启的新 Worker（`new_worker_identities` 为空）；
    - 核对任务终态为已取消，通知不重复，无账号锁或队列重复结算；结果展示与 `terminal` 语义需结合应用日志确认。
-5. 若取消后 60 秒内仍有 Worker 或出现新 Worker，记录失败及 `issues`，保留 CSV/JSON 与相关日志。
+5. 若取消后 60 秒内仍有 Worker 或出现新 Worker，记录失败及 `issues`，保留 CSV/JSON/证据文件与相关日志；核对 `residual.task_end_observed_utc` 与取消操作时间的先后关系。
 
 ### 5. 异常验收
 
@@ -178,6 +202,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
     -Scenario exception -RouteCount 1 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostRole standalone -HostLabel local-host -RunGroup mas-exception1 `
     -OutputDirectory winui3\tests\build\mas-measure\exception1
 ```
 
@@ -200,12 +225,54 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 
 `-ComparePaths` 支持传入多个摘要路径字符串，或以逗号/分号分隔的列表。输出表格列含义：
 
-- `run_id`、`scenario`、`routes`、`status`：运行标识、场景、预期路数、通过状态；
-- `ctrlBk` / `tgtBk`：主控端/目标端完整后端进程计数；
+- `run_id`、`host`、`scenario`、`rt`、`aRt`、`status`：运行标识、主机角色/标签、场景、期望路数、活动任务路数、通过状态；
+- `ctrlBk` / `ctrlPk` / `tgtBk`：主控端完整后端进程身份数、同采样时刻并发峰值、目标端完整后端身份数；
 - `agents` / `workers` / `wPrivMB` / `wCmtMB` / `wStartS`：Agent 进程数、Worker 进程数、Worker 峰值专用工作集合计（MB）、Worker 峰值提交合计（MB）、Worker 最早创建偏移（秒）；
-- `residOk` / `residSec`：结束后残留窗口是否无 Worker、已采样秒数。
+- `residOk`：结束后残留窗口是否完整且无 Worker；精确残留秒数、采样次数和间隔见 `summary.json`。
 
 表格结果应整理为验收记录；当前尚无真实设备数据。
+
+### 7. 跨机验收（主控机 + 一台或多台目标机）
+
+跨机时每台机器独立运行只读采集器，必须使用相同的 `-RunGroup`、相同的 `-Scenario`、`-IntervalSeconds` 和 `-ResidualSeconds`，并给每台机器不同的 `-HostLabel`。主控机 `-RouteCount` 填写全部目标机的总路数，`-DurationSeconds` 覆盖任务及残留采样的完整时段（建议不小于最长任务耗时 + 残留 + 30 秒余量）；各目标机 `-RouteCount` 填写分配给该目标机的本地路数。
+
+1. 先在主控机启动采集（示例为 2 路总计，采样窗口 960 秒）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
+    -Scenario load -HostRole controller -RouteCount 2 `
+    -HostLabel controller-pc -RunGroup cross-load2 -DurationSeconds 960 -IntervalSeconds 1 `
+    -OutputDirectory winui3\tests\build\mas-measure\cross-load2\controller
+```
+
+2. 在目标机 A 启动采集（示例分配 1 路），再在目标机 B 启动采集（示例分配 1 路）；二者需在派发前同时运行：
+
+```powershell
+# 目标机 A
+powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
+    -Scenario load -HostRole target -RouteCount 1 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostLabel target-a -RunGroup cross-load2 `
+    -OutputDirectory winui3\tests\build\mas-measure\cross-load2\target-a
+
+# 目标机 B
+powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
+    -Scenario load -HostRole target -RouteCount 1 -TaskTimeoutSeconds 900 -ResidualSeconds 60 `
+    -HostLabel target-b -RunGroup cross-load2 `
+    -OutputDirectory winui3\tests\build\mas-measure\cross-load2\target-b
+```
+
+3. 在主控机派发任务；目标机各自等待本地 Worker 退出并完成 60 秒残留采样。取消与异常场景按相同方式使用 `-Scenario cancel` 或 `-Scenario exception`。
+4. 将各机 `summary.json`（连同同目录 `samples.csv`、`evidence.json`）汇总到审计机后执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSession.ps1 `
+    -AuditPaths run-controller\summary.json,run-target-a\summary.json,run-target-b\summary.json `
+    -RunGroup cross-load2 -OutputDirectory winui3\tests\build\mas-measure\cross-machine
+```
+
+审计必须满足：恰好 1 台 `controller` 和至少 1 台 `target`；所有主机 `run_group` 一致且主机标签唯一；各摘要测量时间窗存在共同重叠；主控摘要无本地活动 Worker 路由且主控后端峰值不超过 1；目标摘要均 `status=pass`、无完整后端、完整覆盖 60 秒残留且无残留/新增 Worker；各目标 `active_route_group_count` 之和等于主控摘要的 `route_count`；每份摘要的 `evidence.json` 存在且 `summary.json`、`samples.csv` 的大小与 SHA-256 校验通过。任一条件失败时 `cross-machine-audit` 为 `fail`，不得手工忽略。
+
+跨机文件映射还需人工核对并在验收记录中逐项填写：各目标机 `import_roots`、工作目录、资源与脚本路径是否已按该机安装位置映射；目标端 MAS 运行时/插件版本是否与主控记录一致；目标账户对下载目录与脚本目录是否有读写权限；下载产物在目标端是否实际可读；各目标机的 RDP/会话与 Worker 的 SID 关系是否正确。进程采集器不能代替这些文件与权限证据。
 
 ## 通过条件
 
@@ -215,18 +282,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 - `task_end_detected=true`；
 - `residual_window_complete=true` 且 `residual_sampled_seconds >= residual_required_seconds`（默认 60 秒）；
 - `residual_no_worker=true`、`residual_no_new_worker=true`、`residual_no_unclassified=true`；
-- `controller_backend_process_count <= 1`（主控后端最多一份）；
+- `controller_backend_single=true`（`controller_backend_peak_concurrent <= 1`，主控后端同采样时刻最多一份）；
 - `target_full_backend_process_count == 0`（目标端无完整后端）；
-- `route_count_matches=true`（路由组数量等于预期 1 至 4）；
+- `route_count_matches=true`（`active_route_group_count` 等于预期 1 至 4，空闲 Agent 不计入）；
 - `worker_session_matches_agent=true`、`worker_sid_matches_agent=true`（关联 Agent 的会话与 SID 一致，SID 不可读仅记警告）；
 - `snapshot_failure_count == 0` 且 `residual_snapshot_failure_count == 0`。
 
 基线场景：
 
-- `disabled`：`worker_absent=true`、`backend_absent=true`、`controller_backend_process_count <= 1`、`target_full_backend_process_count == 0`；
-- `idle`：`worker_absent=true`、`controller_backend_process_count <= 1`、`target_full_backend_process_count == 0`。
+- `disabled`：`worker_absent=true`、`backend_absent=true`、`controller_backend_single=true`、`target_full_backend_process_count == 0`；
+- `idle`：`worker_absent=true`、`controller_backend_single=true`、`target_full_backend_process_count == 0`。
 
-任何 `warnings`（例如快照失败、Worker SID 不可读、残留窗口仍见脚本/游戏进程）都需要在验收记录中说明。
+跨机场景除上述各机条件外，还必须通过 `-AuditPaths` 生成 `status=pass` 的跨机审计，并完成文件映射、版本与权限人工核对。任何 `warnings`（例如采样间隔超阈值、快照耗时超过采样间隔、后端重启/替换、Worker SID 不可读、残留窗口仍见脚本或游戏进程）都需要在验收记录中说明。
 
 ## 脚本无法单独验证、需人工核对的项目
 
@@ -235,9 +302,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 - 通知是否只触发一次、是否与被控会话静默兼容规则一致；
 - 队列是否只结算一次、账号是否出现锁定或登录异常；
 - 外部脚本与游戏的实际行为、日志错误内容与截图判定；脚本只按进程名/路径/后代关系分类，不读取日志正文；
-- MAS 插件与运行时的安装标记、HTTP/组件校验日志以及云端构建结果（本项目不在本地编译，编译验证由 GitHub Actions 完成）。
+- `C:\Program Files\Yomori.Components\MAS` 下的 MAS 运行时与插件安装标记、HTTP/组件校验日志以及云端构建结果（本项目不在本地编译，编译验证由 GitHub Actions 完成）。
+- 跨机时的 `import_roots`、工作目录、资源/脚本路径映射、目标端组件版本、目标账户权限和下载文件在目标端可读性。
 
-## 自检与验证记录（2026-12-19）
+## 自检与验证记录（2026-12-20）
 
 目前已执行的验证仅限本地 PowerShell 解析与合成数据自检，未操作设备、未编译、未提交推送、未运行 CI：
 
@@ -245,14 +313,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File winui3\tools\Measure-MasSess
 - Windows PowerShell 5.1 与 PowerShell 7 的 `Parser::ParseFile` 均无语法错误；
 - 两个版本的 `-SelfTest` 均通过（PASS），合成数据覆盖：
   - 角色分类（含旧式 `Yomori.exe` 代理路径、Agent、初始/受限 Worker、脚本、Worker 后代脚本、游戏、后端、路径不可读 Python、无关进程）；
-  - Agent/Worker 根进程与路由分组、会话与 SID 归属；
+  - Agent/Worker 根进程与路由分组、匿名 SID 分组与 Worker/Agent 归属；
+  - 存在 3 个空闲 Agent 时，1 路负载仍按 `active_route_group_count=1` 通过，空闲 Agent 不计入任务路数；
   - 单路负载、取消、异常残留新 Worker 失败、超时仍存活 Worker 失败、未出现 Worker 失败、会话不一致失败；
   - `disabled` / `idle` 基线；
   - 单路、双路、四路 Worker 峰值聚合与对照表；
-  - 摘要与 CSV 不含可执行文件路径及凭据字段，JSON 往返比较正常；
-  - 60 秒残留采样判定。
+  - 摘要与 CSV 不含可执行文件路径、原始 SID、账号或凭据字段，JSON 往返比较正常；
+  - 60 秒残留采样判定、采样间隔与残留时间线字段；
+  - `evidence.json` 文件大小/哈希校验通过，篡改 `samples.csv` 后跨机审计失败；
+  - 主控机 + 两台目标机的跨机合并审计通过，路由合计、时间窗重叠、后端与残留条件均被检查。
 
-**仍待执行：** 真实设备上的 `disabled`、`idle`、`load`(1/2/4)、`cancel`、`exception` 测量与验收，以及对应的云端构建与运行验证。当前没有真实设备测量数据或通过结论。
+**仍待执行：** 真实设备上的 `disabled`、`idle`、`load`(1/2/4)、`cancel`、`exception` 测量与验收，跨机主控 + 目标机实测与人工文件/权限核对，以及对应的云端构建与运行验证。当前没有真实设备测量数据或通过结论；上述 PASS 仅为脚本内部合成数据自检，不能替代真实验收。
 
 ## 真实插件声明与运行契约验证（2026-12-19）
 

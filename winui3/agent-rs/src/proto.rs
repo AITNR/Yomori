@@ -443,6 +443,73 @@ pub enum Frame {
         #[serde(default)]
         error: String,
     },
+    #[serde(rename = "mas_download_begin")]
+    MasDownloadBegin {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(rename = "transferId", default)]
+        transfer_id: String,
+        #[serde(rename = "accountSid", default)]
+        account_sid: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        hash: String,
+        #[serde(default)]
+        bytes: u64,
+    },
+    #[serde(rename = "mas_download_data")]
+    MasDownloadData {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(rename = "transferId", default)]
+        transfer_id: String,
+        #[serde(default)]
+        seq: i64,
+        #[serde(default)]
+        data: String,
+    },
+    #[serde(rename = "mas_download_ack")]
+    MasDownloadAck {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(rename = "transferId", default)]
+        transfer_id: String,
+        #[serde(default)]
+        seq: i64,
+    },
+    #[serde(rename = "mas_download_abort")]
+    MasDownloadAbort {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(rename = "transferId", default)]
+        transfer_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "mas_download_result")]
+    MasDownloadResult {
+        #[serde(default)]
+        id: String,
+        #[serde(rename = "executionId", default)]
+        execution_id: String,
+        #[serde(rename = "transferId", default)]
+        transfer_id: String,
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        path: String,
+    },
 }
 
 fn default_level() -> String { "info".to_string() }
@@ -490,7 +557,12 @@ impl Frame {
             | Frame::MasComponentData { id, .. }
             | Frame::MasComponentAck { id, .. }
             | Frame::MasComponentAbort { id, .. }
-            | Frame::MasComponentResult { id, .. } => id,
+            | Frame::MasComponentResult { id, .. }
+            | Frame::MasDownloadBegin { id, .. }
+            | Frame::MasDownloadData { id, .. }
+            | Frame::MasDownloadAck { id, .. }
+            | Frame::MasDownloadAbort { id, .. }
+            | Frame::MasDownloadResult { id, .. } => id,
         }
     }
 }
@@ -567,7 +639,7 @@ mod tests {
 
         let hello = Frame::Hello {
             id: String::new(),
-            agent_version: "3.2.15".into(),
+            agent_version: "3.2.16".into(),
             implementation: "rust".into(),
             user: "u".into(),
             session_id: 1,
@@ -578,11 +650,11 @@ mod tests {
             last_phase: String::new(),
             supports_pause: true,
             conditional_queue_terminal: true,
-            mas_executor: 2,
+            mas_executor: 3,
             account_sid: "S-1-5-21-1".into(),
         };
         let line = hello.to_line().unwrap();
-        assert!(line.contains(r#""masExecutor":2"#));
+        assert!(line.contains(r#""masExecutor":3"#));
         assert!(line.ends_with(r#","accountSid":"S-1-5-21-1"}"#) || line.contains(r#""accountSid":"S-1-5-21-1""#));
     }
 }

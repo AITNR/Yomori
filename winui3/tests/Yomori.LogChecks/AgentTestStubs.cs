@@ -1,4 +1,5 @@
 using System.Security.Principal;
+using System.Text.Json.Nodes;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -21,9 +22,25 @@ internal static class MasComponents
 {
     internal sealed record Asset(string Name, string Hash, long Bytes);
 
-    internal sealed record Package(string Name, string Module, string Tag, Asset Runtime, Asset Plugin, bool SupportsExecution);
+    internal sealed record ServicePlugin(
+        string Name, string Module, string Phase, JsonObject? Config, string Package, string Hash);
 
-    internal static Package? FindTarget(string name) => null;
+    internal sealed record Package(string Name, string Module, string Tag, Asset Runtime, Asset Plugin, bool SupportsExecution)
+    {
+        internal bool RequiresElevation { get; init; }
+        internal IReadOnlyList<ServicePlugin> ServicePlugins { get; init; } = Array.Empty<ServicePlugin>();
+    }
+
+    private static readonly Dictionary<string, Package> Targets = new(StringComparer.Ordinal);
+
+    internal static void SetTargetsForTests(params Package[] packages)
+    {
+        Targets.Clear();
+        foreach (var package in packages) Targets[package.Name] = package;
+    }
+
+    internal static Package? FindTarget(string name) =>
+        Targets.TryGetValue(name, out var package) ? package : null;
 
     internal static string TrustedAssetUrl(string packageName, bool runtime) =>
         throw new InvalidOperationException("Use a synthetic MAS manifest.");

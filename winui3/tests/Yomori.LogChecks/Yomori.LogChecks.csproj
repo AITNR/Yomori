@@ -44,6 +44,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\RdpBridge.cs" Link="Production\Services\RdpBridge.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\Services\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasRemoteTransport.cs" Link="Production\Services\MasRemoteTransport.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasRemoteDownloads.cs" Link="Production\Services\MasRemoteDownloads.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasComponentTransport.cs" Link="Production\Services\MasComponentTransport.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MstscaxHostIpc.cs" Link="Production\Services\MstscaxHostIpc.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs;..\..\src\Yomori.App\Services\AgentSessionServer.cs" />

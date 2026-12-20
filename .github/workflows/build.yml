@@ -17,12 +17,8 @@ name: build
 on:
   workflow_call:
     inputs:
-      mas_manifest:
-        type: string
-        default: ''
-        required: false
       mas_tag:
-        description: 与 mas_manifest 对应的归档标签（写入组件清单并用于下载同标签资产）
+        description: 本次 MAS 组件归档标签；非空时下载同次运行的 mas-components 工件并写入组件清单
         type: string
         default: ''
         required: false
@@ -115,83 +111,566 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: 取回本次 MAS 组件工件
+        if: inputs.mas_tag != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: mas-components
+          path: mas-assets
+
       - name: 嵌入本次 MAS 组件校验清单
-        if: inputs.mas_manifest != ''
+        if: inputs.mas_tag != ''
         shell: pwsh
         env:
-          MAS_MANIFEST: ${{ inputs.mas_manifest }}
           MAS_TAG: ${{ inputs.mas_tag }}
         run: |
+          $manifestSource = 'mas-assets/mas-components.json'
           $file = 'winui3/src/Yomori.App/mas-components.json'
-          $data = $env:MAS_MANIFEST | ConvertFrom-Json
-          $tag = "$($data.tag)".Trim()
-          if ($tag -notmatch '^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$') { throw 'MAS 组件清单缺少有效标签' }
-          if ([string]::IsNullOrWhiteSpace($env:MAS_TAG) -or $tag -ne $env:MAS_TAG) {
-            throw "MAS 组件清单标签与归档标签不一致：$tag / $($env:MAS_TAG)"
-          }
-          if ($data.schema -ne 2 -or -not $data.sdk -or -not $data.runtime.entry -or -not $data.runtime.license -or -not $data.runtime.source) {
-            throw 'MAS 组件清单缺少运行环境字段'
-          }
-          $runtime = $data.runtime
-          if ($runtime.sha256 -notmatch '^[0-9a-f]{64}$' -or $runtime.bytes -lt 1 -or $runtime.bytes -gt 8589934592) {
-            throw 'MAS 运行环境摘要或大小无效'
-          }
-          if ($runtime.source -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$') {
-            throw 'MAS 运行环境来源未锁定到受信任的官方仓库提交'
-          }
-          if ($null -eq $data.plugins) { throw 'MAS 组件清单缺少插件表' }
-          $plugins = $data.plugins.PSObject.Properties
-          if ($null -eq $plugins -or @($plugins).Count -ne 8) { throw 'MAS 组件清单必须包含八个插件' }
+          $requiredPlugins = @(
+            'auto-mas-bettergi-adapter',
+            'auto-mas-maa-adapter',
+            'auto-mas-okww-adapter',
+            'auto-mas-whimbox-adapter',
+            'auto-mas-zzzod-adapter',
+            'auto-mas-oknte-adapter',
+            'auto-mas-src-adapter',
+            'auto-mas-baah-adapter'
+          )
           $allowedModes = @('AutoProxy', 'ScriptConfig', 'ScriptView')
-          $hasSdkDependency = $false
-          foreach ($property in $plugins) {
-            $name = $property.Name
-            $plugin = $property.Value
-            if ($name -notmatch '^auto-mas-[a-z0-9][a-z0-9-]{0,70}$') { throw "MAS 插件包名无效：$name" }
-            if ($null -eq $plugin -or -not $plugin.version -or -not $plugin.module -or -not $plugin.script_type -or
-                -not $plugin.plugin_id -or -not $plugin.entry -or -not $plugin.license -or -not $plugin.source -or
-                $null -eq $plugin.supports_execution) {
-              throw "MAS 组件清单缺少插件字段：$name"
+          $ordinal = [System.StringComparer]::Ordinal
+          $maxManifestBytes = 8 * 1024 * 1024
+          $maxArchiveBytes = 8L * 1024 * 1024 * 1024
+          $maxServiceConfigBytes = 512 * 1024
+
+          function Test-Object($value) {
+            return ($null -ne $value -and $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object)
+          }
+
+          function Get-Field($element, [string]$name) {
+            $value = [System.Text.Json.JsonElement]::new()
+            if ((Test-Object $element) -and $element.TryGetProperty($name, [ref]$value)) {
+              return ,$value
             }
-            if ($plugin.sha256 -notmatch '^[0-9a-f]{64}$' -or $plugin.bytes -lt 1 -or $plugin.bytes -gt 8589934592) {
-              throw "MAS 组件摘要或大小无效：$name"
+            return $null
+          }
+
+          function Read-String($value) {
+            if ($null -eq $value -or $value.ValueKind -ne [System.Text.Json.JsonValueKind]::String) {
+              return $null
             }
-            if ($plugin.entry -ne "src/$($plugin.module)/__init__.py") { throw "MAS 插件入口与模块不符：$name" }
-            if ($plugin.plugin_id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') { throw "MAS 插件标识无效：$name" }
-            if ($plugin.source -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$') {
-              throw "MAS 插件来源未锁定到受信任的官方仓库提交：$name"
+            return $value.GetString()
+          }
+
+          function Read-Trimmed($value) {
+            $text = Read-String $value
+            if ($null -eq $text) { return '' }
+            return $text.Trim()
+          }
+
+          function Read-Text($value, [int]$maxLength) {
+            $text = Read-String $value
+            if ($null -eq $text) { return $null }
+            $text = $text.Trim()
+            if ($text.Length -eq 0 -or $text.Length -gt $maxLength -or $text -match '[\p{Cc}]') {
+              return $null
             }
-            if ($plugin.repository -and $plugin.repository -notmatch '^https://github\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+$') {
-              throw "MAS 插件声明仓库不是受信任来源：$name"
+            return $text
+          }
+
+          function Read-FirstString($element, [string[]]$names) {
+            foreach ($name in $names) {
+              $text = Read-Trimmed (Get-Field $element $name)
+              if ($text.Length -gt 0) { return $text }
             }
-            $modes = @($plugin.supported_modes)
-            if ($modes.Count -lt 1 -or $modes.Count -gt $allowedModes.Count) { throw "MAS 插件支持模式无效：$name" }
-            foreach ($mode in $modes) {
-              if ($allowedModes -notcontains $mode) { throw "MAS 插件声明了未知支持模式：$name $mode" }
+            return ''
+          }
+
+          function Read-Int64($value) {
+            if ($null -eq $value -or $value.ValueKind -ne [System.Text.Json.JsonValueKind]::Number) {
+              return $null
             }
-            if (@($modes | Select-Object -Unique).Count -ne $modes.Count) { throw "MAS 插件支持模式重复：$name" }
-            if ($plugin.supports_execution -and $modes -notcontains 'AutoProxy') { throw "MAS 插件未声明 AutoProxy 却标记可执行：$name" }
-            if ($plugin.supports_execution -and $plugin.requires_elevation) { throw "MAS 插件要求管理员权限却标记可执行：$name" }
-            $dependencies = @($plugin.dependencies)
-            if ($dependencies.Count -lt 1) { throw "MAS 插件缺少声明依赖：$name" }
-            if ($dependencies -notcontains "auto-mas-core==$($data.sdk)") { throw "MAS 插件依赖与锁定 SDK 不符：$name" }
-            $hasSdkDependency = $true
-            $permissions = @($plugin.permissions)
-            if ($permissions.Count -lt 1) { throw "MAS 插件缺少权限说明：$name" }
-            $editor = $plugin.editor
-            if ($null -eq $editor -or -not $editor.account_group -or -not $editor.account_name_field -or
-                -not $editor.account_enabled_field) {
+            $number = [long]0
+            if ($value.TryGetInt64([ref]$number)) { return $number }
+            return $null
+          }
+
+          function Read-Boolean($value, [string]$label) {
+            if ($null -eq $value -or $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) {
+              return $false
+            }
+            if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) { return $true }
+            if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::False) { return $false }
+            throw "$label 不是布尔值"
+          }
+
+          function Read-TextList($value, [string]$label, [int]$maxLength, [int]$maxCount) {
+            if ($null -eq $value -or $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) {
+              return
+            }
+            if ($value.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) {
+              throw "$label 不是数组"
+            }
+            $count = 0
+            foreach ($item in $value.EnumerateArray()) {
+              $text = Read-Text $item $maxLength
+              if ($null -eq $text) { throw "$label 含无效条目" }
+              $count++
+              if ($count -gt $maxCount) { throw "$label 条目过多" }
+              Write-Output $text
+            }
+          }
+
+          function Test-Hash([string]$value) {
+            return $null -ne $value -and $value -cmatch '^[0-9a-f]{64}$'
+          }
+
+          function Test-TrustedSource([string]$value) {
+            if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+            $uri = $null
+            if (-not [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri)) { return $false }
+            if ($uri.Scheme -cne 'https' -or -not $uri.Host.Equals('github.com', [StringComparison]::OrdinalIgnoreCase) -or
+                $uri.UserInfo.Length -ne 0 -or -not $uri.IsDefaultPort -or
+                $uri.Query.Length -ne 0 -or $uri.Fragment.Length -ne 0) {
+              return $false
+            }
+            $parts = @($uri.AbsolutePath.Split('/') | Where-Object { $_.Length -gt 0 })
+            return $parts.Count -eq 4 -and $parts[0] -ceq 'AUTO-MAS-Project' -and
+              $parts[1] -cmatch '^[A-Za-z0-9._-]{1,100}$' -and $parts[2] -ceq 'tree' -and
+              $parts[3] -cmatch '^[0-9a-f]{40}$'
+          }
+
+          function Test-TrustedRepository([string]$value) {
+            if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+            $uri = $null
+            if (-not [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri)) { return $false }
+            if ($uri.Scheme -cne 'https' -or -not $uri.Host.Equals('github.com', [StringComparison]::OrdinalIgnoreCase) -or
+                $uri.UserInfo.Length -ne 0 -or -not $uri.IsDefaultPort -or
+                $uri.Query.Length -ne 0 -or $uri.Fragment.Length -ne 0) {
+              return $false
+            }
+            $parts = @($uri.AbsolutePath.Split('/') | Where-Object { $_.Length -gt 0 })
+            return $parts.Count -eq 2 -and $parts[0] -ceq 'AUTO-MAS-Project' -and
+              $parts[1] -cmatch '^[A-Za-z0-9._-]{1,100}$'
+          }
+
+          function Test-ServiceSpec([string]$value) {
+            return $null -ne $value -and $value.Length -gt 3 -and $value.Length -le 180 -and
+              $value -cmatch '^(?:[A-Za-z_][A-Za-z0-9_]{0,63}\.){0,7}[A-Za-z_][A-Za-z0-9_]{0,63}:[A-Za-z_][A-Za-z0-9_]{0,63}$'
+          }
+
+          function Test-ModuleOwned([string]$moduleRoot, [string]$packageModule) {
+            return $moduleRoot -ceq $packageModule -or
+              $moduleRoot.StartsWith($packageModule + '.', [StringComparison]::Ordinal)
+          }
+
+          function Assert-Editor($editor, [string]$name) {
+            if (-not (Test-Object $editor)) { throw "MAS 插件缺少声明驱动的配置字段：$name" }
+            $scriptRootGroup = Read-Trimmed (Get-Field $editor 'script_root_group')
+            $scriptRootField = Read-Trimmed (Get-Field $editor 'script_root_field')
+            $scriptRootKind = Read-Trimmed (Get-Field $editor 'script_root_kind')
+            if ($scriptRootGroup.Length -gt 0 -and $scriptRootField.Length -gt 0) {
+              if ($scriptRootKind.Length -eq 0) { $scriptRootKind = 'dir' }
+              if ($scriptRootKind -cnotin @('dir', 'file')) {
+                throw "MAS 插件脚本路径类型无效：$name"
+              }
+            } else {
+              $scriptRootKind = ''
+            }
+            $accountGroup = Read-Trimmed (Get-Field $editor 'account_group')
+            $accountName = Read-Trimmed (Get-Field $editor 'account_name_field')
+            $accountEnabled = Read-Trimmed (Get-Field $editor 'account_enabled_field')
+            if ($accountGroup.Length -eq 0 -or $accountName.Length -eq 0 -or $accountEnabled.Length -eq 0) {
               throw "MAS 插件缺少声明驱动的配置字段：$name"
             }
-            if ($editor.script_root_group) {
-              if (-not $editor.script_root_field) { throw "MAS 插件脚本根字段不完整：$name" }
-              if (@('dir', 'file') -notcontains $editor.script_root_kind) { throw "MAS 插件脚本路径类型无效：$name" }
-            } elseif ($editor.script_root_field -or $editor.script_root_kind) {
-              throw "MAS 插件脚本根字段与分组不匹配：$name"
+            $fieldNames = @(
+              $scriptRootGroup, $scriptRootField, $accountGroup, $accountName, $accountEnabled,
+              (Read-Trimmed (Get-Field $editor 'script_name_group')),
+              (Read-Trimmed (Get-Field $editor 'script_name_field')),
+              (Read-Trimmed (Get-Field $editor 'account_id_field')),
+              (Read-Trimmed (Get-Field $editor 'account_password_field')),
+              (Read-Trimmed (Get-Field $editor 'account_plan_field')),
+              (Read-Trimmed (Get-Field $editor 'plan_name_group')),
+              (Read-Trimmed (Get-Field $editor 'plan_name_field')),
+              (Read-Trimmed (Get-Field $editor 'account_plan_json_group')),
+              (Read-Trimmed (Get-Field $editor 'account_plan_json_field'))
+            )
+            foreach ($fieldName in $fieldNames) {
+              if ($fieldName.Length -gt 0 -and $fieldName -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,63}$') {
+                throw "MAS 插件配置字段名无效：$name $fieldName"
+              }
+            }
+            $planFixed = Read-Trimmed (Get-Field $editor 'account_plan_fixed')
+            if ($planFixed.Length -gt 40 -or $planFixed -match '[\p{Cc}]') {
+              throw "MAS 插件固定计划配置无效：$name"
+            }
+            $pairs = @(
+              @($scriptRootGroup, $scriptRootField),
+              @((Read-Trimmed (Get-Field $editor 'script_name_group')), (Read-Trimmed (Get-Field $editor 'script_name_field'))),
+              @((Read-Trimmed (Get-Field $editor 'account_plan_field')), $planFixed),
+              @((Read-Trimmed (Get-Field $editor 'plan_name_group')), (Read-Trimmed (Get-Field $editor 'plan_name_field'))),
+              @((Read-Trimmed (Get-Field $editor 'account_plan_json_group')), (Read-Trimmed (Get-Field $editor 'account_plan_json_field')))
+            )
+            foreach ($pair in $pairs) {
+              if (($pair[0].Length -gt 0) -ne ($pair[1].Length -gt 0)) {
+                throw "MAS 插件配置字段配对不完整：$name"
+              }
             }
           }
-          if (-not $hasSdkDependency) { throw 'MAS 组件清单未声明锁定 SDK 依赖' }
-          $data | ConvertTo-Json -Depth 8 | Set-Content $file -Encoding utf8NoBOM
+
+          if (-not (Test-Path -LiteralPath $manifestSource -PathType Leaf)) { throw 'MAS 组件清单不存在' }
+          $manifestInfo = Get-Item -LiteralPath $manifestSource
+          if ($manifestInfo.Length -le 0) { throw 'MAS 组件清单为空' }
+          if ($manifestInfo.Length -gt $maxManifestBytes) { throw 'MAS 组件清单过大' }
+          try {
+            $manifestText = [System.IO.File]::ReadAllText($manifestInfo.FullName, [System.Text.Encoding]::UTF8)
+            $options = [System.Text.Json.JsonDocumentOptions]::new()
+            $options.MaxDepth = 64
+            $document = [System.Text.Json.JsonDocument]::Parse($manifestText, $options)
+          } catch {
+            throw "MAS 组件清单不是有效的 JSON：$($_.Exception.Message)"
+          }
+          $root = $document.RootElement
+          if (-not (Test-Object $root)) { throw 'MAS 组件清单必须是 JSON 对象' }
+          $tag = Read-Text (Get-Field $root 'tag') 120
+          if ($tag -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$') { throw 'MAS 组件清单缺少有效标签' }
+          if ([string]::IsNullOrWhiteSpace($env:MAS_TAG) -or $tag -cne $env:MAS_TAG) {
+            throw "MAS 组件清单标签与归档标签不一致：$tag / $($env:MAS_TAG)"
+          }
+          if ((Read-Int64 (Get-Field $root 'schema')) -ne 2) { throw 'MAS 组件清单版本不是受支持的 schema 2' }
+          $sdk = Read-Text (Get-Field $root 'sdk') 40
+          if ($null -eq $sdk) { throw 'MAS 组件清单缺少有效 SDK 版本' }
+          $runtime = Get-Field $root 'runtime'
+          if (-not (Test-Object $runtime)) {
+            throw 'MAS 组件清单缺少运行环境字段'
+          }
+          $runtimeHash = Read-String (Get-Field $runtime 'sha256')
+          $runtimeBytes = Read-Int64 (Get-Field $runtime 'bytes')
+          $runtimeEntry = Read-String (Get-Field $runtime 'entry')
+          $runtimeSdk = Read-Text (Get-Field $runtime 'sdk') 40
+          $runtimeLicense = Read-Text (Get-Field $runtime 'license') 120
+          $runtimeSource = Read-Text (Get-Field $runtime 'source') 400
+          if (-not (Test-Hash $runtimeHash) -or $null -eq $runtimeBytes -or
+              $runtimeBytes -lt 1 -or $runtimeBytes -gt $maxArchiveBytes) {
+            throw 'MAS 运行环境摘要或大小无效'
+          }
+          if ($runtimeEntry -cne 'python.exe' -or $runtimeSdk -cne $sdk -or
+              $null -eq $runtimeLicense -or $null -eq $runtimeSource) {
+            throw 'MAS 运行环境字段无效'
+          }
+          if (-not (Test-TrustedSource $runtimeSource)) {
+            throw 'MAS 运行环境来源未锁定到受信任的官方仓库提交'
+          }
+          $runtimePermissions = @(Read-TextList (Get-Field $runtime 'permissions') 'MAS 运行环境权限' 400 64)
+          if ($runtimePermissions.Count -eq 0) { throw 'MAS 运行环境缺少权限说明' }
+
+          $plugins = Get-Field $root 'plugins'
+          if (-not (Test-Object $plugins)) { throw 'MAS 组件清单缺少 plugins 表' }
+          $knownPlugins = [System.Collections.Generic.HashSet[string]]::new($ordinal)
+          $rawPlugins = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new($ordinal)
+          $packages = [System.Collections.Generic.Dictionary[string, object]]::new($ordinal)
+          foreach ($property in $plugins.EnumerateObject()) {
+            $name = $property.Name
+            $plugin = $property.Value
+            if ($name -cnotmatch '^auto-mas-[a-z0-9][a-z0-9-]{0,80}$') { throw "MAS 插件包名无效：$name" }
+            if (-not $knownPlugins.Add($name)) { throw "MAS 插件包名重复：$name" }
+            if (-not (Test-Object $plugin)) { throw "MAS 插件条目不是对象：$name" }
+            $module = Read-Text (Get-Field $plugin 'module') 80
+            if ($null -eq $module -or $module -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,79}$') {
+              throw "MAS 插件模块名无效：$name"
+            }
+            $version = Read-Text (Get-Field $plugin 'version') 80
+            if ($null -eq $version) { throw "MAS 插件版本无效：$name" }
+            $scriptTypeValue = Get-Field $plugin 'script_type'
+            $scriptTypeText = Read-String $scriptTypeValue
+            if ($null -eq $scriptTypeText) {
+              if ($null -ne $scriptTypeValue -and $scriptTypeValue.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) {
+                throw "MAS 插件脚本类型无效：$name"
+              }
+              $scriptType = ''
+            } else {
+              $scriptType = $scriptTypeText.Trim()
+              if ($scriptType.Length -gt 0 -and ($scriptType.Length -gt 80 -or $scriptType -match '[\p{Cc}]')) {
+                throw "MAS 插件脚本类型无效：$name"
+              }
+            }
+            $isScript = $scriptType.Length -gt 0
+            $entry = Read-Trimmed (Get-Field $plugin 'entry')
+            if ($entry -cne "src/$module/__init__.py") { throw "MAS 插件入口与模块不符：$name" }
+            $hash = Read-String (Get-Field $plugin 'sha256')
+            $bytes = Read-Int64 (Get-Field $plugin 'bytes')
+            if (-not (Test-Hash $hash) -or $null -eq $bytes -or $bytes -lt 1 -or $bytes -gt $maxArchiveBytes) {
+              throw "MAS 组件摘要或大小无效：$name"
+            }
+            $license = Read-Text (Get-Field $plugin 'license') 120
+            if ($null -eq $license) { throw "MAS 插件许可无效：$name" }
+            $source = Read-Text (Get-Field $plugin 'source') 400
+            if ($null -eq $source -or -not (Test-TrustedSource $source)) {
+              throw "MAS 插件来源未锁定到受信任的官方仓库提交：$name"
+            }
+            $repository = Read-Trimmed (Get-Field $plugin 'repository')
+            if ($repository.Length -gt 0 -and -not (Test-TrustedRepository $repository)) {
+              throw "MAS 插件声明仓库不是受信任来源：$name"
+            }
+            $permissions = @(Read-TextList (Get-Field $plugin 'permissions') "MAS 插件权限 $name" 400 64)
+            if ($permissions.Count -eq 0) { throw "MAS 插件缺少权限说明：$name" }
+            $modes = @(Read-TextList (Get-Field $plugin 'supported_modes') "MAS 插件支持模式 $name" 80 3)
+            foreach ($mode in $modes) {
+              if ($allowedModes -cnotcontains $mode) { throw "MAS 插件声明了未知支持模式：$name $mode" }
+            }
+            if (@($modes | Select-Object -Unique).Count -ne $modes.Count) { throw "MAS 插件支持模式重复：$name" }
+            if ($isScript -and $modes.Count -eq 0) { throw "MAS 脚本插件缺少支持模式：$name" }
+            $rawSupportsExecution = Read-Boolean (Get-Field $plugin 'supports_execution') "MAS 插件 supports_execution：$name"
+            $requiresElevation = Read-Boolean (Get-Field $plugin 'requires_elevation') "MAS 插件 requires_elevation：$name"
+            $rawSupportsMain = Read-Boolean (Get-Field $plugin 'supports_main_execution') "MAS 插件 supports_main_execution：$name"
+            $supportsExecution = $rawSupportsExecution -and -not $requiresElevation
+            $supportsMainExecution = $rawSupportsMain -and -not $requiresElevation
+            if ($supportsExecution -and $modes -cnotcontains 'AutoProxy') {
+              throw "MAS 插件未声明 AutoProxy 却标记可执行：$name"
+            }
+            $dependencies = @(Read-TextList (Get-Field $plugin 'dependencies') "MAS 插件依赖 $name" 500 64)
+            if ($isScript -and $dependencies -cnotcontains "auto-mas-core==$sdk") {
+              throw "MAS 脚本插件依赖与锁定 SDK 不符：$name"
+            }
+            foreach ($dependency in $dependencies) {
+              if ($dependency.StartsWith('auto-mas-core', [StringComparison]::Ordinal) -and
+                  $dependency -cne "auto-mas-core==$sdk") {
+                throw "MAS 插件依赖与锁定 SDK 不符：$name $dependency"
+              }
+            }
+            $pluginIdText = Read-Trimmed (Get-Field $plugin 'plugin_id')
+            if ($pluginIdText.Length -eq 0) {
+              $pluginId = $module
+            } else {
+              if ($pluginIdText -cnotmatch '^[A-Za-z0-9._-]{1,80}$') { throw "MAS 插件标识无效：$name" }
+              $pluginId = $pluginIdText
+            }
+            $editor = Get-Field $plugin 'editor'
+            if ($isScript -or ($null -ne $editor -and $editor.ValueKind -ne [System.Text.Json.JsonValueKind]::Null)) {
+              Assert-Editor $editor $name
+            }
+            $rawPlugins[$name] = $plugin
+            $packages[$name] = [pscustomobject]@{
+              Name = $name
+              Module = $module
+              PluginId = $pluginId
+              Hash = $hash
+              Source = $source
+              RequiresElevation = $requiresElevation
+              SupportsExecution = $supportsExecution
+              SupportsMainExecution = $supportsMainExecution
+            }
+          }
+          foreach ($required in $requiredPlugins) {
+            if (-not $knownPlugins.Contains($required)) {
+              throw "MAS 组件清单缺少原定插件：$required"
+            }
+          }
+
+          function Resolve-PackageName([string]$value) {
+            if ([string]::IsNullOrEmpty($value)) { return $null }
+            if ($packages.ContainsKey($value)) { return $value }
+            $matches = @()
+            foreach ($candidate in $packages.Values) {
+              if ($candidate.Module -ceq $value -or $candidate.PluginId -ceq $value) {
+                $matches += $candidate.Name
+              }
+            }
+            if ($matches.Count -eq 1) { return $matches[0] }
+            return $null
+          }
+
+          $refs = [System.Collections.Generic.Dictionary[string, string]]::new($ordinal)
+
+          function Register-Ref([string]$alias, [string]$packageName, [string]$hashHint) {
+            if ([string]::IsNullOrEmpty($alias)) { return $true }
+            $package = $packages[$packageName]
+            if (-not [string]::IsNullOrEmpty($hashHint)) {
+              if (-not (Test-Hash $hashHint) -or $hashHint -cne $package.Hash) { return $false }
+            }
+            $reference = $packageName + [char]0 + $package.Hash
+            if ($refs.ContainsKey($alias) -and $refs[$alias] -cne $reference) { return $false }
+            $refs[$alias] = $reference
+            return $true
+          }
+
+          function Register-PackageRef([string]$alias, [string]$packageName, [string]$hashHint, [string]$extraAlias) {
+            $package = $packages[$packageName]
+            if (-not (Register-Ref $alias $packageName $hashHint)) { return $false }
+            if (-not (Register-Ref $package.Name $packageName '')) { return $false }
+            if (-not (Register-Ref $package.Module $packageName '')) { return $false }
+            if (-not (Register-Ref $package.PluginId $packageName '')) { return $false }
+            if (-not [string]::IsNullOrEmpty($extraAlias) -and
+                -not (Register-Ref $extraAlias $packageName '')) { return $false }
+            return $true
+          }
+
+          function Add-RefString([string]$alias, [string]$text) {
+            $target = Resolve-PackageName $text
+            if ($null -ne $target) { return (Register-PackageRef $alias $target '' '') }
+            if ($packages.ContainsKey($alias) -and (Test-Hash $text)) {
+              return (Register-PackageRef $alias $alias $text '')
+            }
+            $target = Resolve-PackageName $alias
+            if ($null -ne $target -and (Test-Hash $text)) {
+              return (Register-PackageRef $alias $target $text '')
+            }
+            return $false
+          }
+
+          function Add-RefObject([string]$alias, $value, [int]$depth) {
+            if ($depth -gt 2 -or -not (Test-Object $value)) { return $false }
+            $packageText = Read-FirstString $value @('plugin_package', 'package', 'package_name', 'packageName')
+            $hashText = Read-FirstString $value @('plugin_hash', 'hash', 'sha256', 'pluginHash')
+            $extraAlias = Read-FirstString $value @('plugin_name', 'service', 'service_name', 'name')
+            $target = Resolve-PackageName $packageText
+            if ($null -eq $target -and $packages.ContainsKey($alias)) { $target = $alias }
+            if ($null -eq $target) {
+              $moduleText = Read-FirstString $value @('module')
+              if ($moduleText.Length -gt 0) { $target = Resolve-PackageName $moduleText }
+            }
+            if ($null -ne $target) {
+              return (Register-PackageRef $alias $target $hashText $extraAlias)
+            }
+            $found = $false
+            foreach ($property in $value.EnumerateObject()) {
+              if ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                if (-not (Add-RefString $property.Name (Read-Trimmed $property.Value))) { return $false }
+                $found = $true
+              } elseif ($property.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                if (-not (Add-RefObject $property.Name $property.Value ($depth + 1))) { return $false }
+                $found = $true
+              }
+            }
+            return $found
+          }
+
+          function Add-RefEntry([string]$alias, $value) {
+            if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+              return (Add-RefString $alias (Read-Trimmed $value))
+            }
+            if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+              return (Add-RefObject $alias $value 0)
+            }
+            return $false
+          }
+
+          $services = Get-Field $root 'services'
+          if ($null -ne $services -and $services.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) {
+            if ($services.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+              foreach ($property in $services.EnumerateObject()) {
+                if (-not (Add-RefEntry $property.Name $property.Value)) {
+                  throw "MAS 组件 services 表条目无效：$($property.Name)"
+                }
+              }
+            } elseif ($services.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+              foreach ($item in $services.EnumerateArray()) {
+                if (-not (Test-Object $item)) { throw 'MAS 组件 services 表条目无效' }
+                $alias = Read-FirstString $item @('service', 'service_name', 'plugin_name', 'name', 'plugin_package', 'package')
+                if ($alias.Length -eq 0 -or -not (Add-RefEntry $alias $item)) {
+                  throw 'MAS 组件 services 表条目无效'
+                }
+              }
+            } else {
+              throw 'MAS 组件 services 表不是有效的对象或数组'
+            }
+          }
+
+          function Resolve-ModuleRef([string]$moduleRoot) {
+            $matches = [System.Collections.Generic.HashSet[string]]::new($ordinal)
+            foreach ($reference in $refs.Values) {
+              $separator = $reference.IndexOf([char]0)
+              $packageName = $reference.Substring(0, $separator)
+              $package = $packages[$packageName]
+              if (Test-ModuleOwned $moduleRoot $package.Module) { [void]$matches.Add($reference) }
+            }
+            if ($matches.Count -eq 1) { return @($matches)[0] }
+            return $null
+          }
+
+          foreach ($name in $rawPlugins.Keys) {
+            $plugin = $rawPlugins[$name]
+            $servicePlugins = Get-Field $plugin 'service_plugins'
+            if ($null -eq $servicePlugins -or $servicePlugins.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) {
+              continue
+            }
+            if ($servicePlugins.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or
+                $servicePlugins.GetArrayLength() -gt 64) {
+              throw "MAS 插件 service_plugins 无效：$name"
+            }
+            $serviceNames = [System.Collections.Generic.HashSet[string]]::new($ordinal)
+            foreach ($item in $servicePlugins.EnumerateArray()) {
+              if (-not (Test-Object $item)) { throw "MAS 插件 service_plugins 条目无效：$name" }
+              $serviceName = Read-Text (Get-Field $item 'name') 128
+              if ($null -eq $serviceName -or -not $serviceNames.Add($serviceName)) {
+                throw "MAS 插件 service_plugins 名称无效或重复：$name"
+              }
+              $moduleSpec = Read-Trimmed (Get-Field $item 'module')
+              if (-not (Test-ServiceSpec $moduleSpec)) {
+                throw "MAS 插件 service_plugins 模块入口无效：$name $serviceName"
+              }
+              $moduleRoot = $moduleSpec.Substring(0, $moduleSpec.IndexOf(':'))
+              $phase = Read-Trimmed (Get-Field $item 'phase')
+              if ($phase.Length -eq 0) { $phase = 'before' }
+              if ($phase -cnotin @('before', 'after')) {
+                throw "MAS 插件 service_plugins 阶段无效：$name $serviceName"
+              }
+              $config = Get-Field $item 'config'
+              if ($null -ne $config -and $config.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) {
+                if ($config.ValueKind -ne [System.Text.Json.JsonValueKind]::Object -or
+                    $config.GetRawText().Length -gt $maxServiceConfigBytes) {
+                  throw "MAS 插件 service_plugins config 无效：$name $serviceName"
+                }
+              }
+              $packageHint = Read-FirstString $item @('plugin_package', 'package', 'package_name')
+              $hashHint = Read-FirstString $item @('plugin_hash', 'hash', 'sha256')
+              $serviceHint = Read-FirstString $item @('service', 'service_name', 'provider')
+              $reference = ''
+              if ($serviceHint.Length -gt 0 -and $refs.ContainsKey($serviceHint)) {
+                $reference = $refs[$serviceHint]
+              } elseif ($packageHint.Length -gt 0 -and $refs.ContainsKey($packageHint)) {
+                $reference = $refs[$packageHint]
+              } elseif ($refs.ContainsKey($serviceName)) {
+                $reference = $refs[$serviceName]
+              }
+              if ($reference.Length -eq 0 -and $packageHint.Length -gt 0) {
+                $hintPackage = Resolve-PackageName $packageHint
+                if ($null -ne $hintPackage) {
+                  $candidate = $hintPackage + [char]0 + $packages[$hintPackage].Hash
+                  if ($refs.Values -ccontains $candidate) { $reference = $candidate }
+                }
+              }
+              if ($reference.Length -eq 0) {
+                $moduleReference = Resolve-ModuleRef $moduleRoot
+                if ($null -ne $moduleReference) { $reference = $moduleReference }
+              }
+              if ($reference.Length -eq 0) {
+                throw "MAS 插件 service_plugins 未在根 services 表中登记：$name $serviceName"
+              }
+              $separator = $reference.IndexOf([char]0)
+              $dependencyName = $reference.Substring(0, $separator)
+              $dependencyHash = $reference.Substring($separator + 1)
+              if (-not $packages.ContainsKey($dependencyName) -or
+                  $packages[$dependencyName].Hash -cne $dependencyHash) {
+                throw "MAS 插件 service_plugins 依赖与受信包哈希不一致：$name $serviceName"
+              }
+              if ($packageHint.Length -gt 0 -and $packageHint -cne $dependencyName) {
+                throw "MAS 插件 service_plugins 依赖包名不一致：$name $serviceName"
+              }
+              if ($hashHint.Length -gt 0 -and
+                  (-not (Test-Hash $hashHint) -or $hashHint -cne $dependencyHash)) {
+                throw "MAS 插件 service_plugins 依赖哈希不一致：$name $serviceName"
+              }
+              if ($dependencyName -ceq $name) {
+                throw "MAS 插件 service_plugins 不能引用自身：$name"
+              }
+              if (-not (Test-ModuleOwned $moduleRoot $packages[$dependencyName].Module)) {
+                throw "MAS 插件 service_plugins 模块不属于已登记的受信依赖：$name $serviceName"
+              }
+            }
+          }
+          $document.Dispose()
+          $target = Join-Path (Get-Location).Path $file
+          [System.IO.File]::Copy($manifestInfo.FullName, $target, $true)
       - name: 计算版本号
         id: ver
         shell: pwsh
@@ -244,6 +723,24 @@ jobs:
           dotnet run --project winui3/tests/MasHostServiceChecks/MasHostServiceChecks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw 'MAS 宿主服务回归未通过' }
 
+      - name: 验证 MAS 组件清单、离线缓存与依赖安装
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/MasComponentsChecks/MasComponentsChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 组件清单回归未通过' }
+
+      - name: 验证 MAS 通知归档
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/MasNotificationArchiveChecks/MasNotificationArchiveChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 通知归档回归未通过' }
+
+      - name: 验证 MAS 日志与通知脱敏
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/MasRedactionChecks/MasRedactionChecks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 日志脱敏回归未通过' }
+
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh
         run: |
@@ -255,7 +752,9 @@ jobs:
           python-version: '3.12'
 
       - name: 验证 MAS Worker 协议
-        run: python winui3/mas-host/tests/worker_protocol_check.py
+        run: |
+          python winui3/mas-host/tests/worker_protocol_check.py
+          python winui3/mas-host/tests/redaction_check.py
 
       - name: 还原 NuGet 缓存
         uses: actions/cache@v4

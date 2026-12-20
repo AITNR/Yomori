@@ -13,11 +13,33 @@ using Yomori.Services;
 namespace Yomori.Models;
 
 /// <summary>
+/// 插件声明中的一个可编辑配置项。旧清单没有字段表时，界面仍可按现有 JSON 自动发现为只读/通用编辑项。
+/// </summary>
+public sealed class MasConfigField
+{
+    public string Section { get; init; } = string.Empty;
+    public string Group { get; init; } = string.Empty;
+    public string Field { get; init; } = string.Empty;
+    public string Kind { get; init; } = "string";
+    public string Label { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public string[] Options { get; init; } = Array.Empty<string>();
+    public bool Required { get; init; }
+    public bool Secret { get; init; }
+
+    public string Path => Group.Length > 0 && Field.Length > 0 ? $"{Group}.{Field}" : Field;
+    public string DisplayLabel => Label.Length > 0 ? Label : Path;
+    public bool HasOptions => Options.Length > 0;
+}
+
+/// <summary>
 /// 插件声明驱动的配置字段定位。字段名来自受信组件清单中的真实插件声明，
 /// 旧任务没有清单时回落原有 BetterGI / Okww / MAA 兼容布局。
 /// </summary>
 public sealed class MasEditorSchema
 {
+    public const int MaxFields = 1024;
+
     public string ScriptRootGroup { get; init; } = string.Empty;
     public string ScriptRootField { get; init; } = string.Empty;
     public string ScriptRootKind { get; init; } = string.Empty;
@@ -34,6 +56,7 @@ public sealed class MasEditorSchema
     public string PlanNameField { get; init; } = string.Empty;
     public string AccountPlanJsonGroup { get; init; } = string.Empty;
     public string AccountPlanJsonField { get; init; } = string.Empty;
+    public IReadOnlyList<MasConfigField> Fields { get; init; } = Array.Empty<MasConfigField>();
 
     public bool HasScriptRoot => ScriptRootGroup.Length > 0 && ScriptRootField.Length > 0;
     public bool ScriptRootIsFile => ScriptRootKind == "file";
@@ -43,6 +66,15 @@ public sealed class MasEditorSchema
     public bool HasPlanMap => AccountPlanField.Length > 0 && AccountPlanFixed.Length > 0 &&
                               PlanNameGroup.Length > 0 && PlanNameField.Length > 0;
     public bool HasPlanJson => AccountPlanJsonGroup.Length > 0 && AccountPlanJsonField.Length > 0;
+    public string ScriptRootPath => HasScriptRoot ? $"{ScriptRootGroup}.{ScriptRootField}" : string.Empty;
+    public string ScriptNamePath => HasScriptName ? $"{ScriptNameGroup}.{ScriptNameField}" : string.Empty;
+    public string AccountPath => AccountGroup.Length > 0 ? AccountGroup : "info";
+    public string PlanPath =>
+        HasPlanMap && PlanNameGroup.Length > 0 && PlanNameField.Length > 0
+            ? $"{PlanNameGroup}.{PlanNameField}"
+            : HasPlanJson
+                ? $"{AccountPlanJsonGroup}.{AccountPlanJsonField}"
+                : string.Empty;
 
     public static MasEditorSchema Generic() => new() { AccountIdField = "id" };
 
@@ -131,6 +163,7 @@ public sealed class MasEditorSchema
         PlanNameField = PlanNameField,
         AccountPlanJsonGroup = AccountPlanJsonGroup,
         AccountPlanJsonField = AccountPlanJsonField,
+        Fields = Fields,
     };
 
     public static MasEditorSchema? Parse(JsonObject? node)
@@ -174,6 +207,7 @@ public sealed class MasEditorSchema
             PlanNameField = Text("plan_name_field"),
             AccountPlanJsonGroup = Text("account_plan_json_group"),
             AccountPlanJsonField = Text("account_plan_json_field"),
+            Fields = ParseFields(source),
         };
         if (schema.AccountGroup.Length == 0 || schema.AccountNameField.Length == 0 ||
             schema.AccountEnabledField.Length == 0)
@@ -206,10 +240,156 @@ public sealed class MasEditorSchema
         return schema;
     }
 
+    private static IReadOnlyList<MasConfigField> ParseFields(JsonObject source)
+    {
+        var result = new List<MasConfigField>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(string section, string group, string field, JsonObject? item)
+        {
+            if (!IsFieldName(group) || !IsFieldName(field)) return;
+            var key = $"{section}.{group}.{field}";
+            if (!seen.Add(key)) return;
+            if (result.Count >= MaxFields)
+                throw new InvalidOperationException($"MAS 插件声明字段超过 {MaxFields} 项。");
+            var kind = item is null ? string.Empty : FirstText(item, "kind", "type").ToLowerInvariant();
+            var secret = item?["secret"] is JsonValue secretValue &&
+                         secretValue.TryGetValue<bool>(out var markedSecret) && markedSecret;
+            kind = NormalizeFieldKind(kind, secret, field);
+            if (kind == "secret") secret = true;
+            var label = item is null ? string.Empty : FirstText(item, "label", "title");
+            var description = item is null ? string.Empty : FirstText(item, "description", "help");
+            var required = item?["required"] is JsonValue requiredValue &&
+                           requiredValue.TryGetValue<bool>(out var markedRequired) && markedRequired;
+            var options = item is null ? Array.Empty<string>() : ReadFieldOptions(item);
+            result.Add(new MasConfigField
+            {
+                Section = section,
+                Group = group,
+                Field = field,
+                Kind = kind,
+                Label = label.Length <= 80 ? label : label[..80],
+                Description = description.Length <= 240 ? description : description[..240],
+                Options = options,
+                Required = required,
+                Secret = secret,
+            });
+        }
+
+        void AddNode(string section, JsonNode? node)
+        {
+            if (node is JsonObject item)
+            {
+                var group = FirstText(item, "group", "group_name");
+                var field = FirstText(item, "field", "field_name", "name");
+                var path = FirstText(item, "path");
+                if ((group.Length == 0 || field.Length == 0) && path.Length > 0)
+                {
+                    var separator = path.IndexOf('.');
+                    if (separator > 0 && separator == path.LastIndexOf('.'))
+                    {
+                        group = path[..separator].Trim();
+                        field = path[(separator + 1)..].Trim();
+                    }
+                }
+                if (group.Length > 0 && field.Length > 0) Add(section, group, field, item);
+                return;
+            }
+            if (node is JsonValue value && value.TryGetValue<string>(out var text))
+            {
+                var trimmed = text.Trim();
+                var separator = trimmed.IndexOf('.');
+                if (separator > 0 && separator == trimmed.LastIndexOf('.'))
+                    Add(section, trimmed[..separator].Trim(), trimmed[(separator + 1)..].Trim(), null);
+            }
+        }
+
+        void AddList(string key, string section)
+        {
+            if (source[key] is not JsonArray array) return;
+            foreach (var item in array) AddNode(section, item);
+        }
+
+        AddList("script_fields", "script");
+        AddList("account_fields", "account");
+        AddList("plan_fields", "plan");
+        if (source["fields"] is JsonArray fields)
+        {
+            foreach (var item in fields)
+            {
+                if (item is not JsonObject entry) continue;
+                var section = FirstText(entry, "section", "scope").ToLowerInvariant();
+                if (section is "user" or "users") section = "account";
+                if (section is "script" or "account" or "plan") AddNode(section, entry);
+            }
+        }
+        return result;
+    }
+
+    private static string FirstText(JsonObject node, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (node[key] is JsonValue value && value.TryGetValue<string>(out var text))
+            {
+                text = text.Trim();
+                if (text.Length > 0) return text;
+            }
+        }
+        return string.Empty;
+    }
+
+    private static string NormalizeFieldKind(string kind, bool secret, string field)
+    {
+        if (secret || kind is "secret" or "password" or "password") return "secret";
+        var normalized = kind switch
+        {
+            "bool" or "boolean" or "switch" => "bool",
+            "int" or "integer" or "integer32" or "integer64" => "int",
+            "float" or "double" or "number" or "decimal" => "number",
+            "enum" or "select" or "choice" => "enum",
+            "path" or "directory" or "folder" or "file" => "path",
+            "json" or "object" or "array" or "list" => "json",
+            _ => IsSensitiveFieldName(field) ? "secret" : "string",
+        };
+        return normalized;
+    }
+
+    private static string[] ReadFieldOptions(JsonObject item)
+    {
+        JsonArray? array = item["options"] as JsonArray ?? item["choices"] as JsonArray;
+        if (array is null) return Array.Empty<string>();
+        return array.OfType<JsonValue>()
+            .Select(value => value.TryGetValue<string>(out var text) ? text.Trim() : string.Empty)
+            .Where(text => text.Length is > 0 and <= 120)
+            .Distinct(StringComparer.Ordinal)
+            .Take(32)
+            .ToArray();
+    }
+
+    internal static bool IsSensitiveFieldName(string field)
+    {
+        var lower = field.ToLowerInvariant();
+        return lower.Contains("password", StringComparison.Ordinal) ||
+               lower.Contains("pwd", StringComparison.Ordinal) ||
+               lower.Contains("passwd", StringComparison.Ordinal) ||
+               lower.Contains("secret", StringComparison.Ordinal) ||
+               lower.Contains("token", StringComparison.Ordinal) ||
+               lower.Contains("cookie", StringComparison.Ordinal) ||
+               lower.Contains("credential", StringComparison.Ordinal) ||
+               lower.Contains("authorization", StringComparison.Ordinal) ||
+               lower.Contains("密码", StringComparison.Ordinal) ||
+               lower.Contains("密钥", StringComparison.Ordinal) ||
+               lower.Contains("令牌", StringComparison.Ordinal) ||
+               lower.Contains("凭据", StringComparison.Ordinal);
+    }
+
     internal JsonObject ToJsonObject()
     {
+        if (Fields.Count > MaxFields)
+            throw new InvalidOperationException($"MAS 插件声明字段超过 {MaxFields} 项。");
         static JsonNode? Node(string value) => value.Length > 0 ? (JsonNode?)JsonValue.Create(value) : null;
-        return new JsonObject
+        var editor = new JsonObject
         {
             ["script_root_group"] = Node(ScriptRootGroup),
             ["script_root_field"] = Node(ScriptRootField),
@@ -228,9 +408,35 @@ public sealed class MasEditorSchema
             ["account_plan_json_group"] = Node(AccountPlanJsonGroup),
             ["account_plan_json_field"] = Node(AccountPlanJsonField),
         };
+        if (Fields.Count > 0)
+        {
+            var fields = new JsonArray();
+            foreach (var field in Fields)
+            {
+                var item = new JsonObject
+                {
+                    ["section"] = field.Section,
+                    ["group"] = field.Group,
+                    ["field"] = field.Field,
+                    ["kind"] = field.Kind,
+                };
+                if (field.Label.Length > 0) item["label"] = field.Label;
+                if (field.Description.Length > 0) item["description"] = field.Description;
+                if (field.Options.Length > 0)
+                {
+                    item["options"] = new JsonArray(field.Options
+                        .Select(option => (JsonNode)JsonValue.Create(option)!).ToArray());
+                }
+                if (field.Required) item["required"] = true;
+                if (field.Secret) item["secret"] = true;
+                fields.Add(item);
+            }
+            editor["fields"] = fields;
+        }
+        return editor;
     }
 
-    private static bool IsFieldName(string value)
+    internal static bool IsFieldName(string value)
     {
         if (value.Length is 0 or > 64) return false;
         if (!char.IsAsciiLetter(value[0]) && value[0] != '_') return false;
@@ -291,6 +497,136 @@ public sealed class MasProfile
     public JsonObject User => _user;
     public JsonObject Plans => _plans;
     public MasEditorSchema Schema => _schema;
+    public IReadOnlyList<MasConfigField> AvailableScriptFields => DiscoverFields("script");
+    public IReadOnlyList<MasConfigField> AvailableAccountFields => DiscoverFields("account");
+
+    public IReadOnlyList<MasConfigField> AvailablePlanFields(string uid)
+    {
+        if (string.IsNullOrEmpty(uid) || !_plans.TryGetPropertyValue(uid, out var node) ||
+            node is not JsonObject plan) return Array.Empty<MasConfigField>();
+        var result = new List<MasConfigField>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(MasConfigField field)
+        {
+            if (!MasEditorSchema.IsFieldName(field.Group) ||
+                !MasEditorSchema.IsFieldName(field.Field) ||
+                IsManagedConfigField("plan", field.Group, field.Field)) return;
+            if (!seen.Add($"{field.Group}.{field.Field}")) return;
+            if (result.Count >= MasEditorSchema.MaxFields)
+                throw new InvalidDataException($"MAS 计划配置字段超过 {MasEditorSchema.MaxFields} 项。");
+            result.Add(field);
+        }
+
+        foreach (var declared in _schema.Fields)
+        {
+            if (declared.Section == "plan") Add(declared);
+        }
+        foreach (var (groupName, groupNode) in plan)
+        {
+            if (groupNode is not JsonObject group) continue;
+            foreach (var (fieldName, value) in group)
+            {
+                if (value is null) continue;
+                var kind = FieldKind(value, fieldName);
+                Add(new MasConfigField
+                {
+                    Section = "plan",
+                    Group = groupName,
+                    Field = fieldName,
+                    Kind = kind,
+                    Secret = kind == "secret",
+                });
+            }
+        }
+        return result;
+    }
+
+    public string ScriptName
+    {
+        get
+        {
+            if (!_schema.HasScriptName) return string.Empty;
+            return _script[_schema.ScriptNameGroup] is JsonObject group &&
+                   TryString(group[_schema.ScriptNameField], out var value)
+                ? value
+                : string.Empty;
+        }
+        set
+        {
+            if (!_schema.HasScriptName) return;
+            var group = EnsureObject(_script, _schema.ScriptNameGroup);
+            group[_schema.ScriptNameField] = (value ?? string.Empty).Trim();
+        }
+    }
+
+    public string ScriptRootValue
+    {
+        get
+        {
+            if (!_schema.HasScriptRoot) return string.Empty;
+            return _script[_schema.ScriptRootGroup] is JsonObject group &&
+                   TryString(group[_schema.ScriptRootField], out var value)
+                ? value
+                : string.Empty;
+        }
+    }
+
+    public JsonNode? GetConfigValue(string section, string group, string field)
+    {
+        if (!MasEditorSchema.IsFieldName(group) || !MasEditorSchema.IsFieldName(field))
+            throw new InvalidDataException("MAS 配置字段名无效。");
+        JsonObject root = section switch
+        {
+            "script" => _script,
+            "account" => _user,
+            _ => throw new InvalidDataException("MAS 配置字段分组无效。"),
+        };
+        if (root[group] is not JsonObject container ||
+            !container.TryGetPropertyValue(field, out var value)) return null;
+        return value?.DeepClone();
+    }
+
+    public void SetConfigValue(string section, string group, string field, JsonNode? value)
+    {
+        if (!MasEditorSchema.IsFieldName(group) || !MasEditorSchema.IsFieldName(field))
+            throw new InvalidDataException("MAS 配置字段名无效。");
+        JsonObject root = section switch
+        {
+            "script" => _script,
+            "account" => EnsureCurrentUser(),
+            _ => throw new InvalidDataException("MAS 配置字段分组无效。"),
+        };
+        if (value is null)
+        {
+            if (root[group] is JsonObject existing) existing.Remove(field);
+            return;
+        }
+        EnsureObject(root, group)[field] = value.DeepClone();
+    }
+
+    public JsonNode? GetPlanConfigValue(string uid, string group, string field)
+    {
+        if (!MasEditorSchema.IsFieldName(group) || !MasEditorSchema.IsFieldName(field))
+            throw new InvalidDataException("MAS 计划配置字段名无效。");
+        var plan = GetPlanObject(uid);
+        if (plan[group] is not JsonObject container ||
+            !container.TryGetPropertyValue(field, out var value)) return null;
+        return value?.DeepClone();
+    }
+
+    public void SetPlanConfigValue(string uid, string group, string field, JsonNode? value)
+    {
+        if (!MasEditorSchema.IsFieldName(group) || !MasEditorSchema.IsFieldName(field))
+            throw new InvalidDataException("MAS 计划配置字段名无效。");
+        var plan = GetPlanObject(uid);
+        if (value is null)
+        {
+            if (plan[group] is JsonObject existing) existing.Remove(field);
+            return;
+        }
+        EnsureObject(plan, group)[field] = value.DeepClone();
+    }
 
     public static MasProfile Empty(string scriptType, MasEditorSchema? schema = null) =>
         new(scriptType, new JsonObject(), new JsonObject(), new JsonObject(), null, null, schema);
@@ -404,6 +740,101 @@ public sealed class MasProfile
         return IsOkNte(scriptType)
             ? resolved.WithScriptRoot("Script", "ScriptPath", "file")
             : resolved;
+    }
+
+    private IReadOnlyList<MasConfigField> DiscoverFields(string section)
+    {
+        var result = new List<MasConfigField>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(MasConfigField field)
+        {
+            if (!MasEditorSchema.IsFieldName(field.Group) ||
+                !MasEditorSchema.IsFieldName(field.Field) ||
+                IsManagedConfigField(section, field.Group, field.Field)) return;
+            if (!seen.Add($"{field.Group}.{field.Field}")) return;
+            if (result.Count >= MasEditorSchema.MaxFields)
+                throw new InvalidDataException($"MAS 配置字段超过 {MasEditorSchema.MaxFields} 项。");
+            result.Add(field);
+        }
+
+        foreach (var declared in _schema.Fields)
+        {
+            if (declared.Section == section) Add(declared);
+        }
+        var root = section == "script" ? _script : _user;
+        foreach (var (groupName, groupNode) in root)
+        {
+            if (groupNode is not JsonObject group) continue;
+            if (section == "account" && string.Equals(groupName, "Info", StringComparison.Ordinal) &&
+                !string.Equals(_schema.AccountGroup, "Info", StringComparison.Ordinal)) continue;
+            foreach (var (fieldName, value) in group)
+            {
+                if (value is null) continue;
+                var kind = FieldKind(value, fieldName);
+                Add(new MasConfigField
+                {
+                    Section = section,
+                    Group = groupName,
+                    Field = fieldName,
+                    Kind = kind,
+                    Secret = kind == "secret",
+                });
+            }
+        }
+        return result;
+    }
+
+    private bool IsManagedConfigField(string section, string group, string field)
+    {
+        if (section == "plan")
+        {
+            if (_schema.PlanNameGroup.Length > 0 && _schema.PlanNameField.Length > 0 &&
+                group == _schema.PlanNameGroup && field == _schema.PlanNameField) return true;
+            return string.Equals(group, "Info", StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(field, "Name", StringComparison.OrdinalIgnoreCase);
+        }
+        if (section == "script")
+        {
+            if (_schema.HasScriptRoot && group == _schema.ScriptRootGroup && field == _schema.ScriptRootField)
+                return true;
+            if (_schema.HasScriptName && group == _schema.ScriptNameGroup && field == _schema.ScriptNameField)
+                return true;
+            return IsOkNte(ScriptType) && group == "Info" && field == "RootPath";
+        }
+        if (section != "account") return false;
+        if (group == _schema.AccountGroup)
+        {
+            if (field == _schema.AccountNameField || field == _schema.AccountEnabledField ||
+                field == _schema.AccountIdField || field == _schema.AccountPasswordField ||
+                (_schema.HasPlanMap && field == _schema.AccountPlanField)) return true;
+        }
+        if (_schema.HasPlanJson && group == _schema.AccountPlanJsonGroup &&
+            field == _schema.AccountPlanJsonField) return true;
+        if (group == "Info" && !string.Equals(_schema.AccountGroup, "Info", StringComparison.Ordinal))
+        {
+            var lower = field.ToLowerInvariant();
+            if (lower is "id" or "name" or "password" or "status" or "plan_mode") return true;
+        }
+        return false;
+    }
+
+    private JsonObject GetPlanObject(string uid)
+    {
+        if (string.IsNullOrEmpty(uid) || !_plans.TryGetPropertyValue(uid, out var node) ||
+            node is not JsonObject plan)
+            throw new InvalidDataException("所选计划表不存在。");
+        return plan;
+    }
+
+    private static string FieldKind(JsonNode value, string fieldName)
+    {
+        if (MasEditorSchema.IsSensitiveFieldName(fieldName)) return "secret";
+        if (value is not JsonValue json) return "json";
+        if (json.TryGetValue<bool>(out _)) return "bool";
+        if (json.TryGetValue<long>(out _)) return "int";
+        if (json.TryGetValue<double>(out _)) return "number";
+        return "string";
     }
 
     public IReadOnlyList<string> AccountIds => _users.Select(pair => pair.Key).ToArray();

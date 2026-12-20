@@ -20,6 +20,7 @@ use std::thread;
 pub const MAS_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAS_WINDOW: i64 = 4;
 pub const MAS_INBOUND_CAPACITY: usize = (MAS_WINDOW as usize) * 2;
+const MAX_MAS_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 const INVALID_HANDLE: isize = -1;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -96,6 +97,93 @@ fn valid_execution_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+struct RunPolicy {
+    package: String,
+    module: String,
+    plugin_hash: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerPhase {
+    AwaitHello,
+    AwaitRun,
+    Running,
+}
+
+fn valid_handshake_token(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|token| {
+        !token.is_empty()
+            && token.len() <= 128
+            && token.bytes().all(|byte| (32..=126).contains(&byte))
+    })
+}
+
+fn validate_controller_frame_with<F>(
+    value: &serde_json::Value,
+    policy: &RunPolicy,
+    phase: &mut ControllerPhase,
+    verify_run: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&serde_json::Value, &RunPolicy) -> Result<(), String>,
+{
+    let frame_type = value.get("type").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "MAS Worker 请求帧缺少类型".to_string())?;
+    match *phase {
+        ControllerPhase::AwaitHello => {
+            if frame_type != "hello" {
+                return Err("MAS Worker 首帧不是 hello 握手请求".to_string());
+            }
+            if value.get("version").and_then(serde_json::Value::as_i64) != Some(1) {
+                return Err("MAS Worker 握手协议版本不受支持".to_string());
+            }
+            if !valid_handshake_token(value.get("token").unwrap_or(&serde_json::Value::Null)) {
+                return Err("MAS Worker 握手令牌无效".to_string());
+            }
+            *phase = ControllerPhase::AwaitRun;
+        }
+        ControllerPhase::AwaitRun => {
+            if frame_type == "hello" {
+                return Err("重复的 MAS hello 握手请求".to_string());
+            }
+            if frame_type != "run" {
+                return Err("MAS Worker 在 run 请求前收到乱序帧".to_string());
+            }
+            verify_run(value, policy)?;
+            *phase = ControllerPhase::Running;
+        }
+        ControllerPhase::Running => {
+            if frame_type == "hello" {
+                return Err("重复的 MAS hello 握手请求".to_string());
+            }
+            if frame_type == "run" {
+                return Err("重复的 MAS run 请求".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_controller_frame(
+    value: &serde_json::Value,
+    policy: &RunPolicy,
+    phase: &mut ControllerPhase,
+) -> Result<(), String> {
+    validate_controller_frame_with(value, policy, phase, |value, policy| {
+        crate::mas_assets::verify_remote_run_request(
+            value,
+            &policy.package,
+            &policy.module,
+            &policy.plugin_hash,
+        )
+    })
 }
 
 fn token_user_sid(token: isize) -> String {
@@ -601,6 +689,13 @@ impl MasTransport {
         map.remove(execution_id);
     }
 
+    pub fn has_active(&self, command_id: &str, execution_id: &str) -> bool {
+        let map = self.executions.lock().unwrap_or_else(|error| error.into_inner());
+        map.get(execution_id).is_some_and(|execution| {
+            execution.command_id == command_id && !execution.is_closed()
+        })
+    }
+
     /// 接收控制器发来的 mas_data，严格按连续序号写入有界队列。
     pub fn accept_data(&self, command_id: &str, execution_id: &str, seq: i64, data: &str) -> Result<i64, String> {
         let execution = self.lookup(command_id, execution_id)?;
@@ -675,9 +770,20 @@ impl MasTransport {
         pipe: RemotePipe,
         spawned_pid: u32,
         expected_python: &str,
+        package: &str,
+        module: &str,
+        plugin_hash: &str,
         output: Arc<SessionOutput>,
     ) -> Result<(), String> {
-        if !valid_execution_id(execution_id) || command_id.is_empty() || spawned_pid == 0 {
+        if !valid_execution_id(execution_id)
+            || command_id.is_empty()
+            || spawned_pid == 0
+            || package.is_empty()
+            || package.len() > 91
+            || module.is_empty()
+            || module.len() > 64
+            || !valid_digest(plugin_hash)
+        {
             close_pipe(pipe.handle);
             return Err("MAS 远端执行参数无效".to_string());
         }
@@ -703,9 +809,14 @@ impl MasTransport {
             map.insert(execution_id.to_string(), Arc::clone(&execution));
             drop(map);
             let expected = expected_python.to_string();
+            let policy = RunPolicy {
+                package: package.to_string(),
+                module: module.to_string(),
+                plugin_hash: plugin_hash.to_string(),
+            };
             let driver_exec = Arc::clone(&execution);
             let spawned = thread::Builder::new().name("mas-pipe".into()).spawn(move || {
-                pipe_driver(driver_exec, receiver, expected);
+                pipe_driver(driver_exec, receiver, expected, policy);
             });
             if let Err(error) = spawned {
                 execution.finish("pipe-thread-failed", false, false);
@@ -716,7 +827,12 @@ impl MasTransport {
     }
 }
 
-fn pipe_driver(execution: Arc<Execution>, receiver: Receiver<(i64, Vec<u8>)>, expected_python: String) {
+fn pipe_driver(
+    execution: Arc<Execution>,
+    receiver: Receiver<(i64, Vec<u8>)>,
+    expected_python: String,
+    policy: RunPolicy,
+) {
     let handle = execution.handle();
     let event = match Event::new() {
         Ok(event) => event,
@@ -773,16 +889,22 @@ fn pipe_driver(execution: Arc<Execution>, receiver: Receiver<(i64, Vec<u8>)>, ex
         }
     };
 
-    while let Ok((seq, data)) = receiver.recv() {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut phase = ControllerPhase::AwaitHello;
+    let mut fatal: Option<String> = None;
+    'receive: while let Ok((seq, data)) = receiver.recv() {
         if execution.is_closed() {
             break;
         }
-        if let Err(code) = write_all_pipe(handle, &data, event.handle(), &execution) {
-            if !execution.is_closed() {
-                execution.log.trace("agent_mas_pipe_write_failed", &execution.command_id, 0, i64::from(code), 0);
-                execution.finish(&format!("pipe-write-failed:{code}"), true, true);
+        pending.extend_from_slice(&data);
+        if pending.len() >= 4 {
+            let length = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+            if length == 0 || length > MAX_MAS_FRAME_BYTES {
+                execution.log.trace("agent_mas_frame_rejected", &execution.command_id, 0, 0, 0);
+                execution.log.diagnostic("拒绝控制器发往 MAS Worker 的超长或空帧。");
+                fatal = Some("invalid-frame-length".to_string());
+                break;
             }
-            break;
         }
         if execution.is_closed() {
             break;
@@ -797,6 +919,51 @@ fn pipe_driver(execution: Arc<Execution>, receiver: Receiver<(i64, Vec<u8>)>, ex
                 execution.finish("output-offline", true, false);
             }
             break;
+        }
+        loop {
+            if pending.len() < 4 {
+                break;
+            }
+            let length = u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+            if length == 0 || length > MAX_MAS_FRAME_BYTES {
+                fatal = Some("invalid-frame-length".to_string());
+                break 'receive;
+            }
+            let total = 4 + length;
+            if pending.len() < total {
+                break;
+            }
+            let frame_bytes: Vec<u8> = pending.drain(..total).collect();
+            let value: serde_json::Value = match serde_json::from_slice(&frame_bytes[4..]) {
+                Ok(value) => value,
+                Err(_) => {
+                    execution.log.trace("agent_mas_run_request_rejected", &execution.command_id, 0, 1, 0);
+                    execution.log.diagnostic("拒绝无法解析的 MAS Worker 请求帧。");
+                    fatal = Some("invalid-json".to_string());
+                    break 'receive;
+                }
+            };
+            if let Err(error) = validate_controller_frame(&value, &policy, &mut phase) {
+                execution.log.trace("agent_mas_run_request_rejected", &execution.command_id, 0, 5, 0);
+                execution.log.diagnostic(&format!("拒绝未通过目标清单校验的 MAS 请求：{error}"));
+                fatal = Some(error);
+                break 'receive;
+            }
+            if let Err(code) = write_all_pipe(handle, &frame_bytes, event.handle(), &execution) {
+                if !execution.is_closed() {
+                    execution.log.trace("agent_mas_pipe_write_failed", &execution.command_id, 0, i64::from(code), 0);
+                    execution.finish(&format!("pipe-write-failed:{code}"), true, true);
+                }
+                break 'receive;
+            }
+            if execution.is_closed() {
+                break 'receive;
+            }
+        }
+    }
+    if let Some(reason) = fatal {
+        if !execution.is_closed() {
+            execution.finish(&reason, true, true);
         }
     }
     if !execution.is_closed() {
@@ -909,6 +1076,130 @@ mod tests {
         assert!(!handle.is_finished(), "window should be blocked before cancel");
         flow.cancel();
         assert_eq!(handle.join().unwrap(), None, "cancel must release blocked window waiter");
+    }
+
+    fn controller_frame_policy() -> RunPolicy {
+        RunPolicy {
+            package: "auto-mas-main".to_string(),
+            module: "main_mod".to_string(),
+            plugin_hash: "b".repeat(64),
+        }
+    }
+
+    fn controller_hello() -> serde_json::Value {
+        serde_json::json!({
+            "type": "hello",
+            "version": 1,
+            "token": "0123456789abcdef0123456789abcdef"
+        })
+    }
+
+    fn controller_run() -> serde_json::Value {
+        serde_json::json!({
+            "type": "run",
+            "module": "main_mod",
+            "plugin_package": "auto-mas-main",
+            "plugin_hash": "b".repeat(64)
+        })
+    }
+
+    #[test]
+    fn controller_hello_run_business_order_is_strict() {
+        let policy = controller_frame_policy();
+        let hello = controller_hello();
+        let run = controller_run();
+        let mut phase = ControllerPhase::AwaitHello;
+        validate_controller_frame_with(&hello, &policy, &mut phase, |_, _| {
+            panic!("hello must not run manifest verification")
+        })
+        .unwrap();
+        assert_eq!(phase, ControllerPhase::AwaitRun);
+
+        let mut verified = false;
+        validate_controller_frame_with(&run, &policy, &mut phase, |value, actual| {
+            assert_eq!(value.get("type").and_then(serde_json::Value::as_str), Some("run"));
+            assert_eq!(actual.package, "auto-mas-main");
+            assert_eq!(actual.module, "main_mod");
+            assert_eq!(actual.plugin_hash, "b".repeat(64));
+            verified = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(verified, "run must be verified by the production manifest checker");
+        assert_eq!(phase, ControllerPhase::Running);
+
+        validate_controller_frame_with(
+            &serde_json::json!({"type": "stop_requested"}),
+            &policy,
+            &mut phase,
+            |_, _| panic!("business frame must not trigger run verification"),
+        )
+        .unwrap();
+        assert_eq!(phase, ControllerPhase::Running);
+    }
+
+    #[test]
+    fn controller_frame_out_of_order_and_duplicates_are_rejected() {
+        let policy = controller_frame_policy();
+        let hello = controller_hello();
+        let run = controller_run();
+
+        let mut phase = ControllerPhase::AwaitHello;
+        let error = validate_controller_frame_with(&run, &policy, &mut phase, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("hello"), "unexpected error: {error}");
+        assert_eq!(phase, ControllerPhase::AwaitHello);
+
+        validate_controller_frame_with(&hello, &policy, &mut phase, |_, _| Ok(())).unwrap();
+        let error = validate_controller_frame_with(&hello, &policy, &mut phase, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("重复") && error.contains("hello"), "unexpected error: {error}");
+        assert_eq!(phase, ControllerPhase::AwaitRun);
+
+        let error = validate_controller_frame_with(
+            &serde_json::json!({"type": "stop_requested"}),
+            &policy,
+            &mut phase,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.contains("乱序"), "unexpected error: {error}");
+        assert_eq!(phase, ControllerPhase::AwaitRun);
+
+        validate_controller_frame_with(&run, &policy, &mut phase, |_, _| Ok(())).unwrap();
+        assert_eq!(phase, ControllerPhase::Running);
+        let error = validate_controller_frame_with(&run, &policy, &mut phase, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("重复") && error.contains("run"), "unexpected error: {error}");
+        let error = validate_controller_frame_with(&hello, &policy, &mut phase, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("重复") && error.contains("hello"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn malformed_hello_and_rejected_run_do_not_advance_phase() {
+        let policy = controller_frame_policy();
+        let mut phase = ControllerPhase::AwaitHello;
+        for hello in [
+            serde_json::json!({"type": "hello", "version": 2, "token": "token"}),
+            serde_json::json!({"type": "hello", "version": 1, "token": ""}),
+            serde_json::json!({"type": "hello", "version": 1, "token": "bad token\n"}),
+            serde_json::json!({"type": "hello", "version": 1, "token": "a".repeat(129)}),
+            serde_json::json!({"type": "hello", "version": 1, "token": 7}),
+            serde_json::json!({}),
+        ] {
+            assert!(validate_controller_frame_with(&hello, &policy, &mut phase, |_, _| Ok(())).is_err());
+            assert_eq!(phase, ControllerPhase::AwaitHello);
+        }
+
+        validate_controller_frame_with(&controller_hello(), &policy, &mut phase, |_, _| Ok(()))
+            .unwrap();
+        let error = validate_controller_frame_with(&controller_run(), &policy, &mut phase, |_, _| {
+            Err("目标清单拒绝主插件".to_string())
+        })
+        .unwrap_err();
+        assert!(error.contains("目标清单拒绝"), "unexpected error: {error}");
+        assert_eq!(phase, ControllerPhase::AwaitRun);
     }
 
     #[test]

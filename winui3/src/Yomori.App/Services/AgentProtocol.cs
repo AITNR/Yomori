@@ -44,6 +44,11 @@ public static class AgentMessageTypes
     public const string MasComponentAck = "mas_component_ack";
     public const string MasComponentAbort = "mas_component_abort";
     public const string MasComponentResult = "mas_component_result";
+    public const string MasDownloadBegin = "mas_download_begin";
+    public const string MasDownloadData = "mas_download_data";
+    public const string MasDownloadAck = "mas_download_ack";
+    public const string MasDownloadAbort = "mas_download_abort";
+    public const string MasDownloadResult = "mas_download_result";
 }
 
 public abstract class AgentFrame
@@ -549,6 +554,84 @@ public sealed class MasComponentResultFrame : AgentFrame
     public string Error { get; set; } = "";
 }
 
+public sealed class MasDownloadBeginFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("accountSid")]
+    public string AccountSid { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("hash")]
+    public string Hash { get; set; } = "";
+
+    [JsonPropertyName("bytes")]
+    public long Bytes { get; set; }
+}
+
+public sealed class MasDownloadDataFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = "";
+}
+
+public sealed class MasDownloadAckFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+}
+
+public sealed class MasDownloadAbortFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public sealed class MasDownloadResultFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
+
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = "";
+}
+
 public static class AgentProtocol
 {
     /// <summary>普通帧单行上限 1 MB。</summary>
@@ -774,6 +857,37 @@ public static class AgentProtocol
                 fields["ok"] = f.Ok;
                 fields["error"] = f.Error;
                 break;
+            case MasDownloadBeginFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["accountSid"] = f.AccountSid;
+                fields["name"] = f.Name;
+                fields["hash"] = f.Hash;
+                fields["bytes"] = f.Bytes;
+                break;
+            case MasDownloadDataFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["seq"] = f.Seq;
+                fields["data"] = f.Data;
+                break;
+            case MasDownloadAckFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["seq"] = f.Seq;
+                break;
+            case MasDownloadAbortFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["reason"] = f.Reason;
+                break;
+            case MasDownloadResultFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["ok"] = f.Ok;
+                fields["error"] = f.Error;
+                fields["path"] = f.Path;
+                break;
             default:
                 throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}");
         }
@@ -810,6 +924,11 @@ public static class AgentProtocol
         MasComponentAckFrame => AgentMessageTypes.MasComponentAck,
         MasComponentAbortFrame => AgentMessageTypes.MasComponentAbort,
         MasComponentResultFrame => AgentMessageTypes.MasComponentResult,
+        MasDownloadBeginFrame => AgentMessageTypes.MasDownloadBegin,
+        MasDownloadDataFrame => AgentMessageTypes.MasDownloadData,
+        MasDownloadAckFrame => AgentMessageTypes.MasDownloadAck,
+        MasDownloadAbortFrame => AgentMessageTypes.MasDownloadAbort,
+        MasDownloadResultFrame => AgentMessageTypes.MasDownloadResult,
         _ => throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}"),
     };
 
@@ -850,6 +969,11 @@ public static class AgentProtocol
             AgentMessageTypes.MasComponentAck => JsonSerializer.Deserialize<MasComponentAckFrame>(line, ReadOptions)!,
             AgentMessageTypes.MasComponentAbort => JsonSerializer.Deserialize<MasComponentAbortFrame>(line, ReadOptions)!,
             AgentMessageTypes.MasComponentResult => JsonSerializer.Deserialize<MasComponentResultFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadBegin => JsonSerializer.Deserialize<MasDownloadBeginFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadData => JsonSerializer.Deserialize<MasDownloadDataFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadAck => JsonSerializer.Deserialize<MasDownloadAckFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadAbort => JsonSerializer.Deserialize<MasDownloadAbortFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadResult => JsonSerializer.Deserialize<MasDownloadResultFrame>(line, ReadOptions)!,
             _ => throw new InvalidDataException("未知协议消息类型"),
         };
     }

@@ -439,6 +439,36 @@ public sealed partial class AgentSessionServer : IDisposable
                         Log($"拒绝 MAS 确认帧：{ackError}", session.Id);
                     }
                     break;
+                case MasDownloadAckFrame ack:
+                    if (!TryResolveMasStream(session, ack.ExecutionId, ack.Id, out var downloadAckStream))
+                    {
+                        FailureLog.Write("agent-server.mas-download-ack-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!downloadAckStream!.TryAcceptDownloadAck(ack, out var downloadAckError))
+                    {
+                        FailureLog.Write("agent-server.mas-download-ack-rejected", correlation: ack.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝下载确认帧：{downloadAckError}", session.Id);
+                    }
+                    break;
+                case MasDownloadResultFrame result:
+                    if (!TryResolveMasStream(session, result.ExecutionId, result.Id, out var downloadResultStream))
+                    {
+                        FailureLog.Write("agent-server.mas-download-result-unmatched", correlation: session.Id, code: session.Pid, level: FailureLog.Level.Warning);
+                        break;
+                    }
+                    if (!downloadResultStream!.TryAcceptDownloadResult(result, out var downloadResultError))
+                    {
+                        FailureLog.Write("agent-server.mas-download-result-rejected", correlation: result.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"拒绝下载结果帧：{downloadResultError}", session.Id);
+                        break;
+                    }
+                    if (!result.Ok)
+                    {
+                        FailureLog.Write("agent-server.mas-download-failed", correlation: result.ExecutionId, code: session.Pid, level: FailureLog.Level.Warning);
+                        Log($"目标代理下载结果传输失败：{result.Error}", session.Id);
+                    }
+                    break;
                 case MasComponentAckFrame ack:
                     if (!TryResolveMasAsset(session, ack.ExecutionId, ack.Id, ack.Name, out var ackUpload))
                     {
@@ -779,7 +809,8 @@ public sealed partial class AgentSessionServer : IDisposable
         AgentMasDuplexStream? stream = null;
         stream = new AgentMasDuplexStream(generation, commandId, executionId, accountSid,
             (frame, cancellation) => SendMasAsync(generation, frame, cancellation),
-            self => _masStreams.TryRemove(KeyValuePair.Create(executionId, self)));
+            self => _masStreams.TryRemove(KeyValuePair.Create(executionId, self)),
+            session.MasExecutor);
         if (!_masStreams.TryAdd(executionId, stream))
             throw new InvalidOperationException("MAS 执行标识重复。");
         return stream;

@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -14,6 +17,394 @@ namespace Yomori.Views;
 
 public sealed partial class TasksPage
 {
+    private sealed class MasFieldBinding
+    {
+        internal MasConfigField Field { get; init; } = null!;
+        internal FrameworkElement Input { get; init; } = null!;
+        internal Action Save { get; init; } = static () => { };
+    }
+
+    private static string MasModeLabel(string mode) => mode switch
+    {
+        "AutoProxy" => "自动代理（AutoProxy）",
+        "ScriptConfig" => "脚本配置（ScriptConfig）",
+        "ScriptView" => "脚本查看（ScriptView）",
+        _ => mode,
+    };
+
+    private static bool MasRequiresElevation(MasComponents.Package component) =>
+        component.RequiresElevation || component.Permissions.Any(permission =>
+            permission.Contains("管理员", StringComparison.Ordinal) ||
+            permission.Contains("admin", StringComparison.OrdinalIgnoreCase) ||
+            permission.Contains("elevat", StringComparison.OrdinalIgnoreCase) ||
+            permission.Contains("UAC", StringComparison.OrdinalIgnoreCase) ||
+            permission.Contains("提权", StringComparison.Ordinal));
+
+    private bool IsControllerMainMasSession(string channelId) =>
+        string.IsNullOrWhiteSpace(channelId) && !ScriptRunsOnRemoteHost(channelId);
+
+    private static (bool CanRun, string Reason, string Summary) MasExecutionState(
+        MasComponents.Package component, bool remote, bool mainSession)
+    {
+        var summary = mainSession
+            ? "执行方式：主控本机真实主会话"
+            : remote
+                ? "执行方式：目标电脑的独立用户会话"
+                : "执行方式：当前目标账户的独立用户会话";
+        if (component.ScriptType.Length == 0 || component.Editor is null)
+            return (false, "该目录项不是可执行的脚本插件，只能作为工具、服务或依赖浏览，不能加入任务队列。", summary);
+        if (MasRequiresElevation(component))
+        {
+            return (false, mainSession
+                ? "该插件声明需要管理员权限或 UAC 提权；Yomori 不会提升 Worker 权限，不能加入主控本机主会话队列。"
+                : "该插件声明要求管理员权限或 UAC 提权，无法由普通账户 Worker 满足；仅可安装，不能加入执行队列。", summary);
+        }
+        if (mainSession)
+        {
+            if (component.SupportsMainExecution)
+                return (true, string.Empty, summary + "（插件声明支持主控主会话执行）。");
+            if (component.SupportsExecution)
+                return (false, "该插件仅声明独立用户执行会话，不能加入主控本机主会话队列；请改用带会话代理的通道。", summary);
+            return (false, "该插件未声明主控本机主会话执行，仅可安装，不能加入执行队列。", summary);
+        }
+        if (remote && !MasRemoteTransport.Enabled)
+            return (false, "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。", summary);
+        if (!component.SupportsExecution)
+            return (false, "该插件未通过本地用户独立执行会话声明（需同时声明 AutoProxy 与有效的 execution_session_check），仅可安装，不能加入执行队列。", summary);
+        if (!component.SupportsMode("AutoProxy"))
+            return (false, "该插件未声明 AutoProxy 执行模式，仅可安装，不能加入执行队列。", summary);
+        return (true, string.Empty, summary + "（插件声明支持 AutoProxy 与 execution_session_check）。");
+    }
+
+    private static string MasDeclarationSummary(MasComponents.Package component, MasProfile? profile,
+        TaskConfig? task, bool remote, bool mainSession)
+    {
+        var state = MasExecutionState(component, remote, mainSession);
+        var lines = new List<string> { state.Summary };
+        if (state.Reason.Length > 0) lines.Add("运行限制：" + state.Reason);
+        var modes = component.SupportedModes.Length == 0
+            ? "未声明"
+            : string.Join("、", component.SupportedModes.Select(MasModeLabel));
+        lines.Add($"声明模式：{modes} · 独立用户会话：{(component.SupportsExecution ? "支持" : "不支持")} · 主控主会话：{(component.SupportsMainExecution ? "支持" : "不支持")}");
+        lines.Add($"入口模块：{component.Plugin.Entry}（{component.Module} · {component.ScriptType}）");
+        if (task is { ScriptPath.Length: > 0 })
+            lines.Add($"任务入口路径：{task.ScriptPath}");
+        lines.Add("声明依赖：" + (component.Dependencies.Length == 0 ? "未声明" : string.Join("；", component.Dependencies)));
+        lines.Add($"许可与来源：{component.License} · {component.Source}");
+        if (component.Permissions.Length > 0)
+            lines.Add("运行权限：" + string.Join("；", component.Permissions));
+        var fields = MasFieldSummary(profile, component.Editor ?? MasEditorSchema.Legacy(component.ScriptType));
+        if (fields.Length > 0) lines.Add("可用配置：" + fields);
+        if (profile is not null)
+        {
+            var planText = profile.UsesPlanMap
+                ? $"{profile.PlanIds.Count} 个计划表"
+                : profile.SupportsBetterGiPlan ? "一条龙计划已解析" : "不使用计划表";
+            lines.Add($"已解析账号/计划：{profile.AccountCount} 个账号 · {planText}");
+        }
+        return string.Join("\n", lines);
+    }
+
+    private static string MasFieldSummary(MasProfile? profile, MasEditorSchema schema)
+    {
+        var parts = new List<string>();
+        if (schema.HasScriptRoot)
+            parts.Add($"脚本根 {schema.ScriptRootPath}（{(schema.ScriptRootIsFile ? "文件" : "目录")}）");
+        if (schema.HasScriptName) parts.Add($"脚本名称 {schema.ScriptNamePath}");
+        parts.Add($"账号组 {schema.AccountPath}");
+        if (schema.HasAccountId) parts.Add($"账号 ID {schema.AccountGroup}.{schema.AccountIdField}");
+        if (schema.HasAccountPassword) parts.Add("密码字段（加密保存）");
+        if (schema.HasPlanMap)
+            parts.Add($"计划引用 {schema.AccountGroup}.{schema.AccountPlanField} → {schema.PlanNameGroup}.{schema.PlanNameField}");
+        else if (schema.HasPlanJson)
+            parts.Add($"计划字段 {schema.AccountPlanJsonGroup}.{schema.AccountPlanJsonField}");
+        if (profile is not null)
+        {
+            var scriptFieldCount = profile.AvailableScriptFields.Count;
+            if (scriptFieldCount > 0) parts.Add($"声明脚本字段 {scriptFieldCount} 项");
+            var accountFieldCount = profile.AvailableAccountFields.Count;
+            if (accountFieldCount > 0) parts.Add($"声明账号字段 {accountFieldCount} 项");
+            var planFieldCount = profile.PlanIds
+                .SelectMany(uid => profile.AvailablePlanFields(uid))
+                .Select(field => field.Path)
+                .Distinct(StringComparer.Ordinal)
+                .Count();
+            if (planFieldCount > 0) parts.Add($"声明计划字段 {planFieldCount} 项");
+        }
+        return string.Join("；", parts);
+    }
+
+    private static string MasInstallConfirmationText(MasListing listing, MasComponents.Package package,
+        MasComponents.Package? installed, bool remote, bool mainSession, bool remoteSelection = false)
+    {
+        var state = MasExecutionState(package, remote, mainSession);
+        var modes = package.SupportedModes.Length == 0
+            ? "未声明"
+            : string.Join("、", package.SupportedModes.Select(MasModeLabel));
+        var runtimePermissions = package.RuntimePermissions.Length == 0
+            ? "未声明"
+            : string.Join("；", package.RuntimePermissions);
+        var lines = new List<string>
+        {
+            $"插件：{listing.Name} · {package.Version}",
+            $"包名：{package.Name}",
+            $"入口模块：{package.Module} · {package.Plugin.Entry}",
+            $"来源：{package.Source}",
+            $"许可证：{package.License}",
+            "依赖：" + (package.Dependencies.Length == 0 ? "未声明" : string.Join("；", package.Dependencies)),
+            "运行权限：" + (package.Permissions.Length == 0 ? "未声明" : string.Join("；", package.Permissions)),
+            "运行环境权限：" + runtimePermissions,
+            $"声明模式：{modes}",
+            state.Summary,
+        };
+        if (state.Reason.Length > 0) lines.Add("运行限制：" + state.Reason);
+        if (remoteSelection)
+        {
+            lines.Add("跨机执行由目标代理按同一受信组件清单核对来源、权限与哈希，并下载所需运行时与插件；主控端无需本地安装。");
+        }
+        else
+        {
+            lines.Add($"本次预计下载：{package.MissingBytes / 1048576d:F1} MiB；已就绪的私有运行时或组件不会重复下载。");
+            if (installed is { Ready: true } && installed.Plugin.Hash != package.Plugin.Hash)
+            {
+                lines.Add($"将更新已安装的 {installed.Version}。新版本先写入独立目录并核对哈希；正在运行的任务继续使用旧版，" +
+                    "安装失败或验证不通过时保留原可用版本，不覆盖正在使用的文件。");
+            }
+            else
+            {
+                lines.Add("安装先写入独立版本目录并核对哈希；失败时不会替换现有可用组件。");
+            }
+        }
+        return string.Join("\n", lines);
+    }
+
+    private static string MasFieldText(JsonNode? node)
+    {
+        if (node is null) return string.Empty;
+        if (node is JsonValue value && value.TryGetValue<string>(out var text)) return text;
+        return node.ToJsonString();
+    }
+
+    private static bool MasFieldNumber(JsonNode? node, out double value)
+    {
+        value = 0;
+        if (node is not JsonValue json) return false;
+        if (json.TryGetValue<double>(out value)) return true;
+        if (json.TryGetValue<long>(out var integer))
+        {
+            value = integer;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryReadMasNumber(NumberBox box, out double value)
+    {
+        value = box.Value;
+        if (!double.IsNaN(value)) return true;
+        var text = (box.Text ?? string.Empty).Trim();
+        if (text.Length == 0) return false;
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+               double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value);
+    }
+
+    private static JsonNode? ValidateMasField(MasConfigField field, JsonNode? value)
+    {
+        if (!field.Required) return value;
+        var empty = value is null || value is JsonValue json &&
+            json.TryGetValue<string>(out var text) && string.IsNullOrWhiteSpace(text);
+        if (empty) throw new InvalidDataException($"“{field.DisplayLabel}”为必填项。");
+        return value;
+    }
+
+    private static MasFieldBinding BuildMasFieldBinding(MasConfigField field,
+        Func<MasConfigField, JsonNode?> read, Action<MasConfigField, JsonNode?> write)
+    {
+        var current = read(field);
+        var header = field.DisplayLabel;
+        FrameworkElement input;
+        Action save;
+        switch (field.Kind)
+        {
+            case "bool":
+            {
+                var initial = current is JsonValue boolNode &&
+                              boolNode.TryGetValue<bool>(out var value) && value;
+                var toggle = new ToggleSwitch
+                {
+                    Header = header,
+                    OnContent = "开启",
+                    OffContent = "关闭",
+                    IsOn = initial,
+                };
+                input = toggle;
+                save = () => write(field, ValidateMasField(field, JsonValue.Create(toggle.IsOn)));
+                break;
+            }
+            case "enum" when field.HasOptions:
+            {
+                var text = MasFieldText(current);
+                var options = field.Options.ToList();
+                if (text.Length > 0 && !options.Contains(text, StringComparer.Ordinal)) options.Insert(0, text);
+                var picker = new ComboBox
+                {
+                    Header = header,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    PlaceholderText = "未选择",
+                    ItemsSource = options,
+                    SelectedItem = options.Contains(text, StringComparer.Ordinal) ? text : null,
+                };
+                input = picker;
+                save = () =>
+                {
+                    var selected = (picker.SelectedItem as string ?? string.Empty).Trim();
+                    JsonNode? value = selected.Length == 0 ? null : JsonValue.Create(selected);
+                    write(field, ValidateMasField(field, value));
+                };
+                break;
+            }
+            case "secret":
+            {
+                var box = new PasswordBox { Header = header, Password = MasFieldText(current) };
+                input = box;
+                save = () =>
+                {
+                    var value = box.Password ?? string.Empty;
+                    JsonNode? node = value.Length == 0 ? null : JsonValue.Create(value);
+                    write(field, ValidateMasField(field, node));
+                };
+                break;
+            }
+            case "int":
+            case "number":
+            {
+                var number = MasFieldNumber(current, out var parsedNumber) ? parsedNumber : double.NaN;
+                var box = new NumberBox
+                {
+                    Header = header,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    AcceptsExpression = false,
+                    SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+                    SmallChange = field.Kind == "int" ? 1 : 0.1,
+                    Value = number,
+                };
+                input = box;
+                save = () =>
+                {
+                    if (!TryReadMasNumber(box, out var parsed))
+                    {
+                        write(field, ValidateMasField(field, null));
+                        return;
+                    }
+                    if (!double.IsFinite(parsed))
+                        throw new InvalidDataException($"“{field.DisplayLabel}”不是有效的数值。");
+                    JsonNode? value;
+                    if (field.Kind == "int")
+                    {
+                        if (Math.Truncate(parsed) != parsed || parsed < long.MinValue || parsed > long.MaxValue)
+                            throw new InvalidDataException($"“{field.DisplayLabel}”必须是整数。");
+                        value = JsonValue.Create((long)parsed);
+                    }
+                    else
+                    {
+                        value = JsonValue.Create(parsed);
+                    }
+                    write(field, ValidateMasField(field, value));
+                };
+                break;
+            }
+            case "json":
+            {
+                var box = new TextBox
+                {
+                    Header = header,
+                    AcceptsReturn = true,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    MinHeight = 72,
+                    Text = current is null ? string.Empty : current.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
+                };
+                input = box;
+                save = () =>
+                {
+                    var text = (box.Text ?? string.Empty).Trim();
+                    if (text.Length == 0)
+                    {
+                        write(field, ValidateMasField(field, null));
+                        return;
+                    }
+                    JsonNode? parsed;
+                    try
+                    {
+                        parsed = JsonNode.Parse(text, nodeOptions: new JsonNodeOptions { PropertyNameCaseInsensitive = false },
+                            documentOptions: new JsonDocumentOptions { MaxDepth = 64 });
+                    }
+                    catch (JsonException error)
+                    {
+                        FailureLog.Write("mas.profile.field-json", error, level: FailureLog.Level.Info);
+                        throw new InvalidDataException($"“{field.DisplayLabel}”不是有效的 JSON。", error);
+                    }
+                    write(field, ValidateMasField(field, parsed));
+                };
+                break;
+            }
+            default:
+            {
+                var box = new TextBox
+                {
+                    Header = header,
+                    Text = MasFieldText(current),
+                    PlaceholderText = field.Kind == "path" ? "输入完整路径" : string.Empty,
+                };
+                input = box;
+                save = () =>
+                {
+                    var raw = box.Text ?? string.Empty;
+                    var value = field.Kind == "path" ? raw.Trim() : raw;
+                    JsonNode? node = value.Length == 0 ? null : JsonValue.Create(value);
+                    write(field, ValidateMasField(field, node));
+                };
+                break;
+            }
+        }
+        return new MasFieldBinding { Field = field, Input = input, Save = save };
+    }
+
+    private static void AddMasFieldControls(StackPanel panel, List<MasFieldBinding> bindings,
+        IEnumerable<MasConfigField> fields, Func<MasConfigField, JsonNode?> read,
+        Action<MasConfigField, JsonNode?> write)
+    {
+        string? group = null;
+        foreach (var field in fields)
+        {
+            if (!string.Equals(group, field.Group, StringComparison.Ordinal))
+            {
+                group = field.Group;
+                panel.Children.Add(new TextBlock
+                {
+                    Text = group,
+                    FontSize = 12,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+                });
+            }
+            var binding = BuildMasFieldBinding(field, read, write);
+            bindings.Add(binding);
+            panel.Children.Add(binding.Input);
+            var hint = field.Description.Length > 0
+                ? $"{field.Path} · {field.Description}"
+                : field.Path;
+            panel.Children.Add(new TextBlock
+            {
+                Text = hint,
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11,
+                Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+            });
+        }
+    }
+
     private void RefreshMasSummary(TaskConfig? task)
     {
         if (MasSection is null) return;
@@ -24,21 +415,42 @@ public sealed partial class TasksPage
         }
 
         MasSection.Visibility = Visibility.Visible;
-        var component = MasComponents.Find(task.MasPlugin) ?? MasComponents.FindTarget(task.MasPlugin);
+        var remote = ScriptRunsOnRemoteHost(task);
+        var component = remote
+            ? MasComponents.FindTarget(task.MasPlugin)
+            : MasComponents.Find(task.MasPlugin) ?? MasComponents.FindTarget(task.MasPlugin);
+        var mainSession = IsControllerMainMasSession(task.ChannelId);
         MasPluginTitle.Text = component is null
             ? $"MAS 任务 · {task.MasPlugin}"
             : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version}";
         var lines = new List<string>();
         if (component is null)
             lines.Add("当前 Yomori 构建未内置该插件的受信清单，无法安装执行；目录浏览或导入不等同于兼容。");
-        else if (!component.Ready)
-            lines.Add("尚未安装本版组件，请先在 MAS 插件中心安装。");
-        else if (!component.SupportsExecution || !component.SupportsMode("AutoProxy"))
-            lines.Add("该插件未声明本地用户独立执行会话，或其运行权限无法由普通账户 Worker 满足，当前仅可安装。");
-        if (ScriptRunsOnRemoteHost(task))
-            lines.Add(MasRemoteTransport.Enabled
-                ? "已显式开启跨电脑 MAS 执行；主控端与目标代理都需设置 YOMORI_ENABLE_REMOTE_MAS=1，且目标代理需为支持该能力的版本。"
-                : "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。");
+        else
+        {
+            var state = MasExecutionState(component, remote, mainSession);
+            if (!remote && !component.Ready)
+                lines.Add("尚未安装本版组件，请先在 MAS 插件中心安装。");
+            else if (!state.CanRun)
+                lines.Add(state.Reason);
+            else
+                lines.Add(state.Summary);
+            var modes = component.SupportedModes.Length == 0
+                ? "未声明"
+                : string.Join("、", component.SupportedModes.Select(MasModeLabel));
+            lines.Add($"声明模式：{modes} · 独立用户会话：{(component.SupportsExecution ? "支持" : "不支持")} · 主控主会话：{(component.SupportsMainExecution ? "支持" : "不支持")}");
+            lines.Add($"入口：{component.Module} · {component.ScriptType} · {component.Plugin.Entry.Replace((char)92, '/')}");
+            if (component.Dependencies.Length > 0)
+                lines.Add("依赖：" + string.Join("；", component.Dependencies));
+            if (component.Permissions.Length > 0)
+                lines.Add("运行权限：" + string.Join("；", component.Permissions));
+            if (remote)
+            {
+                lines.Add(MasRemoteTransport.Enabled
+                    ? "跨电脑 MAS 执行已显式开启，采用目标受信声明版本；主控本地是否安装不影响。主控端与目标代理都需设置 YOMORI_ENABLE_REMOTE_MAS=1，且目标代理需为支持该能力的版本。"
+                    : "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。");
+            }
+        }
 
         try
         {
@@ -61,7 +473,7 @@ public sealed partial class TasksPage
             lines.Add("现有 MAS 配置无法读取或已损坏，请重新编辑保存。");
         }
         MasProfileSummary.Text = string.Join("\n", lines);
-        MasProfileHint.Text = "账号与计划字段按插件声明编辑；全部账号、ID、密码与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
+        MasProfileHint.Text = "账号、声明的配置字段与计划按插件声明编辑；全部账号、ID、凭据与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
         MasEditButton.IsEnabled = VM.CanEdit && !VM.IsRunning;
     }
 
@@ -74,7 +486,10 @@ public sealed partial class TasksPage
     private async Task EditMasProfileAsync(TaskConfig task)
     {
         if (App.MainWindow is not { } window || !_isPageLoaded || !VM.CanEdit || VM.IsRunning) return;
-        var component = MasComponents.FindTarget(task.MasPlugin!) ?? MasComponents.Find(task.MasPlugin!);
+        var remote = ScriptRunsOnRemoteHost(task);
+        var component = remote
+            ? MasComponents.FindTarget(task.MasPlugin!)
+            : MasComponents.Find(task.MasPlugin!) ?? MasComponents.FindTarget(task.MasPlugin!);
         if (component is null)
         {
             await DialogHelper.ShowMessageAsync("无法编辑 MAS 配置", "当前 Yomori 构建未内置该插件的受信清单。");
@@ -96,6 +511,18 @@ public sealed partial class TasksPage
         {
             FailureLog.Write("mas.profile.open", error);
             await DialogHelper.ShowMessageAsync("无法读取 MAS 配置", "现有配置无法解密或格式无效，请重新创建 MAS 任务或恢复配置备份。");
+            return;
+        }
+        var mainSession = IsControllerMainMasSession(task.ChannelId);
+        string declarationSummary;
+        try
+        {
+            declarationSummary = MasDeclarationSummary(component, profile, task, remote, mainSession);
+        }
+        catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
+        {
+            FailureLog.Write("mas.profile.declaration", error, level: FailureLog.Level.Info);
+            await DialogHelper.ShowMessageAsync("无法编辑 MAS 配置", error.Message);
             return;
         }
 
@@ -200,8 +627,103 @@ public sealed partial class TasksPage
             MaxHeight = 190,
             Text = profile.GetScriptJson(),
         };
+        TextBox? scriptNameBox = null;
+        if (profile.Schema.HasScriptName)
+        {
+            scriptNameBox = new TextBox
+            {
+                Header = $"脚本配置名称（{profile.Schema.ScriptNamePath}）",
+                Text = profile.ScriptName,
+            };
+        }
+        var scriptFieldsHeader = new TextBlock
+        {
+            Text = "插件声明脚本配置（所有账号共享）",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        var scriptFieldsPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+        var accountFieldsHeader = new TextBlock
+        {
+            Text = "插件声明账号配置（当前账号专属）",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        var accountFieldsPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+        var scriptFieldBindings = new List<MasFieldBinding>();
+        var accountFieldBindings = new List<MasFieldBinding>();
+        var planFieldBindings = new List<MasFieldBinding>();
+        var planFieldsHeader = new TextBlock
+        {
+            Text = "插件声明计划配置（所选计划表专属）",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        var planFieldsPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+        const int fieldPageSize = 24;
+        var scriptFieldPage = 0;
+        var accountFieldPage = 0;
+        var planFieldPage = 0;
+
+        static StackPanel CreateFieldPager(out Button previous, out Button next, out TextBlock status)
+        {
+            status = new TextBlock
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 12,
+                Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+            };
+            previous = new Button { Content = "上一页" };
+            next = new Button { Content = "下一页" };
+            var pager = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                Visibility = Visibility.Collapsed,
+            };
+            pager.Children.Add(status);
+            pager.Children.Add(previous);
+            pager.Children.Add(next);
+            return pager;
+        }
+
+        var scriptFieldsPager = CreateFieldPager(out var scriptPreviousButton,
+            out var scriptNextButton, out var scriptFieldPageText);
+        var accountFieldsPager = CreateFieldPager(out var accountPreviousButton,
+            out var accountNextButton, out var accountFieldPageText);
+        var planFieldsPager = CreateFieldPager(out var planPreviousButton,
+            out var planNextButton, out var planFieldPageText);
+        int FieldPageCount(int fieldCount) => (fieldCount + fieldPageSize - 1) / fieldPageSize;
+        int ClampFieldPage(int page, int fieldCount) =>
+            fieldCount == 0 ? 0 : Math.Min(Math.Max(0, page), FieldPageCount(fieldCount) - 1);
+        void UpdateFieldPager(StackPanel pager, Button previous, Button next, TextBlock status,
+            int fieldCount, int page)
+        {
+            var pageCount = FieldPageCount(fieldCount);
+            var paginated = pageCount > 1;
+            pager.Visibility = paginated ? Visibility.Visible : Visibility.Collapsed;
+            if (!paginated)
+            {
+                status.Text = string.Empty;
+                previous.IsEnabled = false;
+                next.IsEnabled = false;
+                return;
+            }
+            status.Text = $"第 {page + 1} / {pageCount} 页 · 共 {fieldCount} 项";
+            previous.IsEnabled = page > 0;
+            next.IsEnabled = page + 1 < pageCount;
+        }
 
         var updatingAccountPicker = false;
+        var updatingPlanPicker = false;
+        var updatingPlansJson = false;
+        var plansJsonDirty = false;
+        var updatingScriptJson = false;
+        var scriptJsonDirty = false;
+        string? loadedPlanId = null;
         void UpdateAccountButtons()
         {
             accountPicker.Header = $"选择账号（{profile.AccountCount} 个）";
@@ -239,17 +761,25 @@ public sealed partial class TasksPage
         void RefreshPlanPicker(string? preferred = null)
         {
             if (planPicker is null) return;
-            var selectedTag = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string;
-            var previous = preferred ?? selectedTag ?? profile.AccountPlanId;
-            var items = new List<ComboBoxItem>
+            updatingPlanPicker = true;
+            try
             {
-                new() { Content = profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
-            };
-            foreach (var uid in profile.PlanIds)
-                items.Add(new ComboBoxItem { Content = profile.PlanName(uid), Tag = uid });
-            planPicker.ItemsSource = items;
-            planPicker.SelectedItem = items.FirstOrDefault(item =>
-                string.Equals(item.Tag as string, previous, StringComparison.Ordinal)) ?? items[0];
+                var selectedTag = (planPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+                var previous = preferred ?? selectedTag ?? profile.AccountPlanId;
+                var items = new List<ComboBoxItem>
+                {
+                    new() { Content = profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表", Tag = profile.FixedPlanValue },
+                };
+                foreach (var uid in profile.PlanIds)
+                    items.Add(new ComboBoxItem { Content = profile.PlanName(uid), Tag = uid });
+                planPicker.ItemsSource = items;
+                planPicker.SelectedItem = items.FirstOrDefault(item =>
+                    string.Equals(item.Tag as string, previous, StringComparison.Ordinal)) ?? items[0];
+            }
+            finally
+            {
+                updatingPlanPicker = false;
+            }
         }
         void RefreshPlanPickerAfterPlanEdit()
         {
@@ -268,13 +798,150 @@ public sealed partial class TasksPage
             enabledToggle.IsOn = profile.AccountEnabled;
             if (oneDragonBox is not null) oneDragonBox.Text = profile.BetterGiPlanText;
             RefreshPlanPicker(profile.AccountPlanId);
+            LoadAccountFields(resetPage: true);
+            LoadPlanFields(resetPage: true);
+        }
+        void LoadScriptFields(bool resetPage = false)
+        {
+            var fields = profile.AvailableScriptFields;
+            if (resetPage) scriptFieldPage = 0;
+            scriptFieldPage = ClampFieldPage(scriptFieldPage, fields.Count);
+            scriptFieldBindings.Clear();
+            scriptFieldsPanel.Children.Clear();
+            if (fields.Count > 0)
+            {
+                var pageFields = fields.Skip(scriptFieldPage * fieldPageSize).Take(fieldPageSize);
+                AddMasFieldControls(scriptFieldsPanel, scriptFieldBindings, pageFields,
+                    field => profile.GetConfigValue(field.Section, field.Group, field.Field),
+                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value));
+            }
+            var visible = fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            scriptFieldsHeader.Visibility = scriptFieldsPanel.Visibility = visible;
+            UpdateFieldPager(scriptFieldsPager, scriptPreviousButton, scriptNextButton, scriptFieldPageText,
+                fields.Count, scriptFieldPage);
+        }
+        void LoadAccountFields(bool resetPage = false)
+        {
+            var fields = profile.AvailableAccountFields;
+            if (resetPage) accountFieldPage = 0;
+            accountFieldPage = ClampFieldPage(accountFieldPage, fields.Count);
+            accountFieldBindings.Clear();
+            accountFieldsPanel.Children.Clear();
+            if (fields.Count > 0)
+            {
+                var pageFields = fields.Skip(accountFieldPage * fieldPageSize).Take(fieldPageSize);
+                AddMasFieldControls(accountFieldsPanel, accountFieldBindings, pageFields,
+                    field => profile.GetConfigValue(field.Section, field.Group, field.Field),
+                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value));
+            }
+            var visible = fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            accountFieldsHeader.Visibility = accountFieldsPanel.Visibility = visible;
+            UpdateFieldPager(accountFieldsPager, accountPreviousButton, accountNextButton, accountFieldPageText,
+                fields.Count, accountFieldPage);
+        }
+        string? SelectedPlanId()
+        {
+            var key = (planPicker?.SelectedItem as ComboBoxItem)?.Tag as string;
+            return key is not null && key != profile.FixedPlanValue && profile.PlanIds.Contains(key) ? key : null;
+        }
+        void LoadPlanFields(bool resetPage = false)
+        {
+            loadedPlanId = SelectedPlanId();
+            IReadOnlyList<MasConfigField> fields = loadedPlanId is null
+                ? Array.Empty<MasConfigField>()
+                : profile.AvailablePlanFields(loadedPlanId);
+            if (resetPage) planFieldPage = 0;
+            planFieldPage = ClampFieldPage(planFieldPage, fields.Count);
+            planFieldBindings.Clear();
+            planFieldsPanel.Children.Clear();
+            if (loadedPlanId is { } planUid && fields.Count > 0)
+            {
+                var pageFields = fields.Skip(planFieldPage * fieldPageSize).Take(fieldPageSize);
+                AddMasFieldControls(planFieldsPanel, planFieldBindings, pageFields,
+                    field => profile.GetPlanConfigValue(planUid, field.Group, field.Field),
+                    (field, value) => profile.SetPlanConfigValue(planUid, field.Group, field.Field, value));
+            }
+            var visible = loadedPlanId is not null && fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            planFieldsHeader.Visibility = planFieldsPanel.Visibility = visible;
+            UpdateFieldPager(planFieldsPager, planPreviousButton, planNextButton, planFieldPageText,
+                fields.Count, planFieldPage);
+        }
+        void FlushScriptFields()
+        {
+            foreach (var binding in scriptFieldBindings) binding.Save();
+        }
+        void FlushAccountFields()
+        {
+            foreach (var binding in accountFieldBindings) binding.Save();
+        }
+        void FlushDeclaredFields()
+        {
+            FlushScriptFields();
+            FlushAccountFields();
+        }
+        void FlushPlanFields()
+        {
+            foreach (var binding in planFieldBindings) binding.Save();
+        }
+        void SyncPlansEditorFromProfile()
+        {
+            if (plansBox is null || plansJsonDirty || updatingPlansJson) return;
+            var text = profile.GetPlansJson();
+            if (string.Equals(plansBox.Text, text, StringComparison.Ordinal)) return;
+            updatingPlansJson = true;
+            try
+            {
+                plansBox.Text = text;
+            }
+            finally
+            {
+                updatingPlansJson = false;
+            }
+        }
+        void ApplyPlansEditor()
+        {
+            if (plansBox is null || !plansJsonDirty) return;
+            profile.SetPlansJson(plansBox.Text);
+            plansJsonDirty = false;
+            RefreshPlanPickerAfterPlanEdit();
+            LoadPlanFields(resetPage: true);
+        }
+        void SyncScriptEditorFromProfile()
+        {
+            if (scriptJsonDirty || updatingScriptJson) return;
+            var text = profile.GetScriptJson();
+            if (string.Equals(scriptBox.Text, text, StringComparison.Ordinal)) return;
+            updatingScriptJson = true;
+            try
+            {
+                scriptBox.Text = text;
+            }
+            finally
+            {
+                updatingScriptJson = false;
+            }
+        }
+        void ApplyScriptEditor()
+        {
+            if (!scriptJsonDirty) return;
+            profile.SetScriptJson(scriptBox.Text);
+            scriptJsonDirty = false;
+        }
+        void FlushPlans()
+        {
+            if (plansBox is null) return;
+            if (plansJsonDirty)
+            {
+                ApplyPlansEditor();
+                return;
+            }
+            FlushPlanFields();
+            SyncPlansEditorFromProfile();
         }
         void FlushEditors()
         {
-            profile.SetScriptJson(scriptBox.Text);
-            if (plansBox is null) return;
-            profile.SetPlansJson(plansBox.Text);
-            RefreshPlanPickerAfterPlanEdit();
+            if (scriptJsonDirty) ApplyScriptEditor();
+            else SyncScriptEditorFromProfile();
         }
         void FlushAccountForm()
         {
@@ -293,9 +960,97 @@ public sealed partial class TasksPage
         }
         void FlushAll()
         {
+            FlushPlans();
             FlushEditors();
             FlushAccountForm();
+            FlushDeclaredFields();
         }
+        void NavigateScriptFields(int delta)
+        {
+            if (scriptFieldPage + delta < 0) return;
+            var previous = scriptFieldPage;
+            try
+            {
+                FlushScriptFields();
+                scriptFieldPage += delta;
+                LoadScriptFields();
+                SyncScriptEditorFromProfile();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                scriptFieldPage = previous;
+                FailureLog.Write("mas.profile.script-page", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                scriptFieldPage = previous;
+                FailureLog.Write("mas.profile.script-page", error);
+                ShowError("切换脚本字段页失败，请检查当前填写内容后重试。");
+            }
+        }
+        void NavigateAccountFields(int delta)
+        {
+            if (accountFieldPage + delta < 0) return;
+            var previous = accountFieldPage;
+            try
+            {
+                FlushAccountFields();
+                accountFieldPage += delta;
+                LoadAccountFields();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                accountFieldPage = previous;
+                FailureLog.Write("mas.profile.account-page", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                accountFieldPage = previous;
+                FailureLog.Write("mas.profile.account-page", error);
+                ShowError("切换账号字段页失败，请检查当前填写内容后重试。");
+            }
+        }
+        void NavigatePlanFields(int delta)
+        {
+            if (planFieldPage + delta < 0) return;
+            var previous = planFieldPage;
+            try
+            {
+                if (plansJsonDirty)
+                {
+                    ApplyPlansEditor();
+                    ClearError();
+                    return;
+                }
+                FlushPlanFields();
+                SyncPlansEditorFromProfile();
+                planFieldPage += delta;
+                LoadPlanFields();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                planFieldPage = previous;
+                FailureLog.Write("mas.profile.plan-page", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                planFieldPage = previous;
+                FailureLog.Write("mas.profile.plan-page", error);
+                ShowError("切换计划字段页失败，请检查当前填写内容后重试。");
+            }
+        }
+        scriptPreviousButton.Click += (_, _) => NavigateScriptFields(-1);
+        scriptNextButton.Click += (_, _) => NavigateScriptFields(1);
+        accountPreviousButton.Click += (_, _) => NavigateAccountFields(-1);
+        accountNextButton.Click += (_, _) => NavigateAccountFields(1);
+        planPreviousButton.Click += (_, _) => NavigatePlanFields(-1);
+        planNextButton.Click += (_, _) => NavigatePlanFields(1);
 
         accountPicker.SelectionChanged += (_, _) =>
         {
@@ -376,12 +1131,61 @@ public sealed partial class TasksPage
         if (planPicker is { } plansPicker && plansBox is { } plansJson && addPlanButton is not null &&
             removePlanButton is not null)
         {
+            plansPicker.SelectionChanged += (_, _) =>
+            {
+                if (updatingPlanPicker) return;
+                var previous = loadedPlanId;
+                try
+                {
+                    if (plansJsonDirty)
+                    {
+                        ApplyPlansEditor();
+                        ClearError();
+                        return;
+                    }
+                    FlushPlanFields();
+                    SyncPlansEditorFromProfile();
+                    LoadPlanFields(resetPage: true);
+                    ClearError();
+                }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.profile.plan-select", error, level: FailureLog.Level.Info);
+                    RefreshPlanPicker(previous ?? profile.AccountPlanId);
+                    LoadPlanFields(resetPage: true);
+                    ShowError(error.Message);
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("mas.profile.plan-select", error);
+                    RefreshPlanPicker(previous ?? profile.AccountPlanId);
+                    LoadPlanFields(resetPage: true);
+                    ShowError("切换计划表失败，请检查当前填写内容后重试。");
+                }
+            };
+            plansJson.TextChanged += (_, _) =>
+            {
+                if (!updatingPlansJson) plansJsonDirty = true;
+            };
+            plansJson.GotFocus += (_, _) =>
+            {
+                if (plansJsonDirty) return;
+                try
+                {
+                    FlushPlanFields();
+                    SyncPlansEditorFromProfile();
+                }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.profile.plans-focus", error, level: FailureLog.Level.Info);
+                    ShowError(error.Message);
+                }
+            };
             plansJson.LostFocus += (_, _) =>
             {
                 try
                 {
-                    profile.SetPlansJson(plansJson.Text);
-                    RefreshPlanPickerAfterPlanEdit();
+                    ApplyPlansEditor();
                     ClearError();
                 }
                 catch (InvalidDataException error)
@@ -394,11 +1198,16 @@ public sealed partial class TasksPage
             {
                 try
                 {
-                    profile.SetPlansJson(plansJson.Text);
-                    RefreshPlanPickerAfterPlanEdit();
+                    if (plansJsonDirty) ApplyPlansEditor();
+                    else
+                    {
+                        FlushPlanFields();
+                        SyncPlansEditorFromProfile();
+                    }
                     var uid = profile.AddPlan();
-                    plansJson.Text = profile.GetPlansJson();
+                    SyncPlansEditorFromProfile();
                     RefreshPlanPicker(uid);
+                    LoadPlanFields(resetPage: true);
                     ClearError();
                 }
                 catch (InvalidDataException error)
@@ -411,9 +1220,14 @@ public sealed partial class TasksPage
             {
                 try
                 {
-                    profile.SetPlansJson(plansJson.Text);
-                    var selected = (plansPicker.SelectedItem as ComboBoxItem)?.Tag as string;
-                    if (string.IsNullOrEmpty(selected) || selected == profile.FixedPlanValue)
+                    if (plansJsonDirty) ApplyPlansEditor();
+                    else
+                    {
+                        FlushPlanFields();
+                        SyncPlansEditorFromProfile();
+                    }
+                    var selected = SelectedPlanId();
+                    if (selected is null)
                     {
                         ShowError("请先选择要删除的计划表。");
                         return;
@@ -423,8 +1237,9 @@ public sealed partial class TasksPage
                         ShowError("所选计划表不存在，请先保存当前 JSON 中的计划表。");
                         return;
                     }
-                    plansJson.Text = profile.GetPlansJson();
+                    SyncPlansEditorFromProfile();
                     RefreshPlanPicker(profile.AccountPlanId);
+                    LoadPlanFields(resetPage: true);
                     ClearError();
                 }
                 catch (InvalidDataException error)
@@ -434,6 +1249,38 @@ public sealed partial class TasksPage
                 }
             };
         }
+
+        scriptBox.TextChanged += (_, _) =>
+        {
+            if (!updatingScriptJson) scriptJsonDirty = true;
+        };
+        scriptBox.GotFocus += (_, _) =>
+        {
+            if (scriptJsonDirty) return;
+            try
+            {
+                FlushScriptFields();
+                SyncScriptEditorFromProfile();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.script-focus", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+        };
+        scriptBox.LostFocus += (_, _) =>
+        {
+            try
+            {
+                ApplyScriptEditor();
+                ClearError();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.script-input", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+        };
 
         var content = new StackPanel { Spacing = 10 };
         content.Children.Add(accountPicker);
@@ -445,12 +1292,36 @@ public sealed partial class TasksPage
             FontSize = 12,
             Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
         });
+        content.Children.Add(new TextBlock
+        {
+            Text = declarationSummary,
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            FontSize = 12,
+            Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+        });
         content.Children.Add(nameBox);
         if (profile.HasAccountId) content.Children.Add(idBox);
         if (profile.UsesPassword) content.Children.Add(passwordBox);
         content.Children.Add(enabledToggle);
-        if (planPicker is not null) content.Children.Add(planPicker);
+        content.Children.Add(accountFieldsHeader);
+        content.Children.Add(accountFieldsPanel);
+        content.Children.Add(accountFieldsPager);
+        if (planPicker is not null)
+        {
+            content.Children.Add(planPicker);
+            content.Children.Add(new TextBlock
+            {
+                Text = "所选计划表的声明字段与下方计划 JSON 共用同一份计划配置；切换计划或账号前会自动保存，未声明的已有字段保留，不会写入账号。",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 12,
+                Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
+            });
+        }
         if (planButtons is not null) content.Children.Add(planButtons);
+        content.Children.Add(planFieldsHeader);
+        content.Children.Add(planFieldsPanel);
+        content.Children.Add(planFieldsPager);
         if (oneDragonBox is not null) content.Children.Add(oneDragonBox);
         if (plansBox is not null)
         {
@@ -463,6 +1334,10 @@ public sealed partial class TasksPage
                 Content = plansBox,
             });
         }
+        if (scriptNameBox is not null) content.Children.Add(scriptNameBox);
+        content.Children.Add(scriptFieldsHeader);
+        content.Children.Add(scriptFieldsPanel);
+        content.Children.Add(scriptFieldsPager);
         content.Children.Add(new Expander
         {
             Header = "脚本配置（JSON，由所有账号共享）",
@@ -476,8 +1351,8 @@ public sealed partial class TasksPage
             var rootField = $"{profile.Schema.ScriptRootGroup}.{profile.Schema.ScriptRootField}";
             var rootTarget = profile.Schema.ScriptRootIsFile ? "任务脚本程序完整路径" : "任务脚本目录";
             var syncHint = string.Equals(profile.ScriptType, "OkNte", StringComparison.OrdinalIgnoreCase)
-                ? $"保存时会按所选脚本路径写入脚本配置 {rootField}（完整程序路径），并同步所在目录到 Info.RootPath；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。"
-                : $"保存时会把{rootTarget}写入脚本配置 {rootField}；插件专属字段可在脚本配置、账号或计划表 JSON 中编辑。";
+                ? $"保存时会按所选脚本路径写入脚本配置 {rootField}（完整程序路径），并同步所在目录到 Info.RootPath。表单中的声明字段优先于 JSON 中的同名字段，其余插件字段仍可在 JSON 中编辑。"
+                : $"保存时会把{rootTarget}写入脚本配置 {rootField}。表单中的声明字段优先于 JSON 中的同名字段，其余插件字段仍可在 JSON 中编辑。";
             content.Children.Add(new TextBlock
             {
                 Text = syncHint,
@@ -496,7 +1371,16 @@ public sealed partial class TasksPage
         content.Children.Add(errorText);
 
         RefreshAccountPicker(profile.SelectedAccountId);
-        LoadCurrentAccount();
+        try
+        {
+            LoadScriptFields(resetPage: true);
+            LoadCurrentAccount();
+        }
+        catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
+        {
+            FailureLog.Write("mas.profile.load-fields", error, level: FailureLog.Level.Info);
+            ShowError(error.Message);
+        }
 
         var width = Math.Clamp(XamlRoot is { } root ? root.Size.Width - 96 : 560, 280, 620);
         content.Width = width;
@@ -509,7 +1393,7 @@ public sealed partial class TasksPage
         };
         var dialog = new ContentDialog
         {
-            Title = $"编辑 {component.DisplayName} 账号与计划",
+            Title = $"编辑 {component.DisplayName} 账号、配置与计划",
             Content = scroll,
             PrimaryButtonText = "保存加密配置",
             CloseButtonText = "取消",
@@ -522,6 +1406,7 @@ public sealed partial class TasksPage
             try
             {
                 FlushAll();
+                if (scriptNameBox is not null) profile.ScriptName = scriptNameBox.Text.Trim();
                 profile.SetScriptRootPath(MasProfile.ScriptValueFromScriptPath(task.ScriptPath, profile.Schema) ?? string.Empty);
                 var json = profile.ToJson();
                 MasProfile.ValidateJson(json);
@@ -550,7 +1435,7 @@ public sealed partial class TasksPage
         if (!await DialogHelper.ToUiThreadAsync(window) || !_isPageLoaded) return;
         if (result == ContentDialogResult.Primary)
         {
-            VM.AppendLog($"[MAS] 已更新本任务的加密账号与计划配置（{profile.AccountCount} 个账号）。");
+            VM.AppendLog($"[MAS] 已更新本任务的加密账号、声明配置与计划（{profile.AccountCount} 个账号）。");
             RefreshMasSummary(VM.SelectedTask);
         }
         else

@@ -96,6 +96,13 @@ PLUGIN_CONTRACTS = {
     },
 }
 PLUGIN_BY_SCRIPT_TYPE = {item['script_type']: item for item in PLUGIN_CONTRACTS.values()}
+LEGACY_SCENARIOS = {
+    'bgi_success', 'bgi_skip', 'bgi_cancel', 'bgi_exception',
+    'okww_success', 'okww_skip', 'okww_cancel', 'okww_exception',
+    'oknte_success', 'oknte_skip', 'oknte_cancel', 'oknte_exception',
+    'maa_mismatch', 'whimbox_mismatch', 'zzzod_mismatch',
+    'oknte_mismatch', 'src_mismatch', 'baah_mismatch',
+}
 
 
 def _uuid():
@@ -171,13 +178,14 @@ def _schema_field(schema, section, group, field):
     return schema.get('writeback', {}).get(section, {}).get(group, {}).get(field)
 
 
-def _check_schema_common(schema, *, module, script_type, plugin_hash, used_slots):
+def _check_schema_common(schema, *, module, script_type, plugin_hash, used_slots, check_root=True):
     assert schema.get('version') == 1, schema
     assert schema.get('module') == module, schema.get('module')
     assert schema.get('script_type') == script_type, schema.get('script_type')
     assert schema.get('plugin_hash') == plugin_hash, schema.get('plugin_hash')
     assert schema.get('capabilities') == {'used_slots': used_slots}, schema.get('capabilities')
-    assert schema.get('script_root') and isinstance(schema['script_root'], dict), schema
+    if check_root:
+        assert schema.get('script_root') and isinstance(schema['script_root'], dict), schema
     assert isinstance(schema.get('projection'), dict), schema
     assert schema['projection'].get('script') and schema['projection'].get('user'), schema
     assert isinstance(schema.get('writeback'), dict), schema
@@ -216,17 +224,24 @@ def _declaration_checks():
         assert info['declared_supports_execution'] is contract['declared'], (module_name, info)
         assert info['requires_elevation'] is contract['elevation'], (module_name, info)
         assert info['supports_execution'] is contract['supports'], (module_name, info)
+        assert info['supports_main_execution'] is (not contract['elevation']), (module_name, info)
         assert info['dependencies'] == [f'auto-mas-core=={sdk}'], (module_name, info['dependencies'])
         permissions = info['permissions']
         if contract['elevation']:
             assert package_runtime.ELEVATION_NOTE in permissions, (module_name, permissions)
             assert package_runtime.INSTALL_ONLY_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.MAIN_SESSION_ONLY_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.NON_SCRIPT_NOTE not in permissions, (module_name, permissions)
         elif not contract['supports']:
-            assert package_runtime.INSTALL_ONLY_NOTE in permissions, (module_name, permissions)
+            assert package_runtime.MAIN_SESSION_ONLY_NOTE in permissions, (module_name, permissions)
+            assert package_runtime.INSTALL_ONLY_NOTE not in permissions, (module_name, permissions)
             assert package_runtime.ELEVATION_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.NON_SCRIPT_NOTE not in permissions, (module_name, permissions)
         else:
             assert package_runtime.INSTALL_ONLY_NOTE not in permissions, (module_name, permissions)
             assert package_runtime.ELEVATION_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.MAIN_SESSION_ONLY_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.NON_SCRIPT_NOTE not in permissions, (module_name, permissions)
 
     bettergi = importlib.import_module('bettergi_adapter').PLUGIN
     okww = importlib.import_module('okww_adapter').PLUGIN
@@ -527,6 +542,48 @@ def _declaration_checks():
     assert baah_user.Data.ProxyTimes == 0
     assert baah_user.Data.LastProxyDate.utcoffset() == timedelta(hours=4)
 
+    from app.execution_session.errors import SessionUnsupported
+
+    async def _check_strict_main_session_boundaries():
+        main_request = {
+            'session_kind': 'main',
+            'tree': {'info': {'execution_session': {'kind': 'main'}}},
+        }
+        local_request = {
+            'session_kind': 'local_user',
+            'tree': {'info': {'execution_session': {
+                'kind': 'local_user', 'channel_id': 'one',
+            }}},
+        }
+        for label, plugin, config in (
+            ('MAA', maa, maa_script),
+            ('SRC', src, src_script),
+            ('BAAH', baah, baah_script),
+        ):
+            accepted = await worker._validate_execution_session(
+                plugin.decl, config, main_request)
+            assert accepted.kind == 'main' and accepted.channel_id is None, (label, accepted)
+            for bad_label, request in (
+                ('local_user without execution_session_check', local_request),
+                ('main without explicit session_kind', {
+                    'tree': {'info': {'execution_session': {'kind': 'main'}}},
+                }),
+                ('conflicting session_kind', {
+                    'session_kind': 'main',
+                    'tree': {'info': {'execution_session': {
+                        'kind': 'local_user', 'channel_id': 'one',
+                    }}},
+                }),
+            ):
+                try:
+                    await worker._validate_execution_session(plugin.decl, config, request)
+                except SessionUnsupported:
+                    pass
+                else:
+                    raise AssertionError((label, bad_label))
+
+    asyncio.run(_check_strict_main_session_boundaries())
+
     return {
         'BetterGI': bgi_schema,
         'Okww': okww_schema,
@@ -715,19 +772,36 @@ def _global_setting_payload():
     }
 
 
-def _prepare_tree(root, *, module, script_type, config, snapshot, queued, info_mode='AutoProxy', plugin_package=None):
+def _prepare_tree(root, *, module, script_type, config, snapshot, queued, info_mode='AutoProxy',
+                  plugin_package=None, session_kind='local_user', users=1,
+                  user_snapshots=None):
     root.mkdir(parents=True, exist_ok=True)
     plugin_package = plugin_package or PLUGIN_CONTRACTS[module]['package']
-    task_uid = _uuid()
     script_uid = _uuid()
     script_id = _uuid()
-    task_user_uid = _uuid()
-    account_uid = _uuid()
+    task_user_uids = []
+    account_uids = []
+    tree_users = {}
+    for index in range(users):
+        task_user_uid = _uuid()
+        account_uid = _uuid()
+        task_user_uids.append(task_user_uid)
+        account_uids.append(account_uid)
+        tree_users[task_user_uid] = {
+            'user_id': account_uid,
+            'name': f'验证账号{index + 1}' if users > 1 else '验证账号',
+        }
+    task_uid = task_user_uids[0]
+    execution_session = (
+        {'kind': 'main'} if session_kind == 'main'
+        else {'kind': 'local_user', 'channel_id': 'one'}
+    )
     request = {
         'type': 'run',
         'module': module,
         'plugin_hash': PLUGIN_DIGEST,
         'plugin_package': plugin_package,
+        'session_kind': session_kind,
         'global_statistics': False,
         'setting': _global_setting_payload(),
         'proxy': ' 127.0.0.1:7897 ',
@@ -745,20 +819,21 @@ def _prepare_tree(root, *, module, script_type, config, snapshot, queued, info_m
                 'script_type': script_type,
                 'script_id': script_id,
                 'name': 'CI 验证',
-                'execution_session': {'kind': 'local_user', 'channel_id': 'one'},
+                'execution_session': execution_session,
             },
-            'users': {
-                task_user_uid: {'user_id': account_uid, 'name': '验证账号'},
-            },
+            'users': tree_users,
         },
     }
     return {
         'request': request,
         'task_uid': task_uid,
+        'task_user_uids': task_user_uids,
         'script_uid': script_uid,
         'script_id': script_id,
-        'task_user_uid': task_user_uid,
-        'account_uid': account_uid,
+        'task_user_uid': task_user_uids[0],
+        'account_uids': account_uids,
+        'user_snapshots': user_snapshots or {},
+        'account_uid': account_uids[0],
         'snapshot': snapshot,
         'root': root,
     }
@@ -794,6 +869,24 @@ def _build_scenario_specs(scratch):
         tree['stop_on_log'] = scenario == 'bgi_cancel'
         tree['plugin_package'] = 'auto-mas-bettergi-adapter'
         specs.append(tree)
+
+    multi = _prepare_tree(
+        bgi_root, module='bettergi_adapter', script_type='BetterGI',
+        config=_factory_script_payload(bgi_root, limit=1),
+        snapshot=_bgi_user_snapshot(proxy_times=0, last_date=None),
+        queued=False, users=2,
+    )
+    multi['user_snapshots'] = {}
+    for index, uid in enumerate(multi['task_user_uids']):
+        snapshot = _bgi_user_snapshot(
+            proxy_times=0 if index == 0 else 1,
+            last_date=None if index == 0 else _today())
+        snapshot['info']['name'] = f'验证账号{index + 1}'
+        multi['user_snapshots'][uid] = snapshot
+    multi['scenario'] = 'bgi_multi_account'
+    multi['stop_on_log'] = False
+    multi['plugin_package'] = 'auto-mas-bettergi-adapter'
+    specs.append(multi)
 
     for scenario in ('okww_success', 'okww_skip', 'okww_cancel', 'okww_exception'):
         skip = scenario == 'okww_skip'
@@ -980,19 +1073,20 @@ class HostWire:
 
     def _rpc_value(self, method, data):
         spec = self.spec
-        task_uid = spec['task_user_uid']
+        task_uids = spec.get('task_user_uids') or [spec['task_user_uid']]
         if method == 'try_user':
             uid = data.get('uid')
-            if uid != task_uid:
+            if uid not in task_uids:
                 raise ValueError(f'unexpected try_user uid: {uid}')
             if uid in self.active_locks:
                 self.lock_events.append(('busy', uid))
                 return 'busy'
             self.active_locks.add(uid)
             self.lock_events.append(('lease', uid))
+            snapshot = (spec.get('user_snapshots') or {}).get(uid, spec['snapshot'])
             return {
                 'plans': {},
-                'snapshot': copy.deepcopy(spec['snapshot']),
+                'snapshot': copy.deepcopy(snapshot),
                 'report_policy': None,
                 'statistics': False,
             }
@@ -1016,21 +1110,35 @@ class HostWire:
             self.game_events.append(('release', uid))
             return None
         if method == 'used_slots':
-            users = data.get('users')
+            if 'local_slots' not in data or 'uids' not in data:
+                raise ValueError('used_slots must carry local_slots and uids')
+            uids = data.get('uids')
+            local_slots = data.get('local_slots')
             if (
-                not isinstance(users, list)
-                or not users
-                or any(not isinstance(uid, str) or not uid for uid in users)
-                or len(set(users)) != len(users)
+                not isinstance(uids, list)
+                or not uids
+                or any(not isinstance(uid, str) or not uid for uid in uids)
+                or len(set(uids)) != len(uids)
+                or uids != sorted(uids)
             ):
-                raise ValueError('used_slots users invalid')
-            if not set(users).issubset(self.active_locks):
+                raise ValueError('used_slots uids invalid')
+            if (
+                not isinstance(local_slots, list)
+                or any(type(slot) is not int or slot < 0 or slot > 0x7FFFFFFF
+                       for slot in local_slots)
+                or local_slots != sorted(set(local_slots))
+            ):
+                raise ValueError('used_slots local_slots invalid')
+            if not set(uids).issubset(self.active_locks):
                 raise ValueError('used_slots outside leased accounts')
-            self.used_slot_calls.append(list(users))
-            slots = spec.get('used_slots', [])
-            if not isinstance(slots, list) or any(type(slot) is not int for slot in slots):
+            self.used_slot_calls.append({
+                'uids': list(uids),
+                'local_slots': list(local_slots),
+            })
+            shared = spec.get('shared_slots', [])
+            if not isinstance(shared, list) or any(type(slot) is not int for slot in shared):
                 raise ValueError('used_slots response invalid')
-            return sorted(slots)
+            return sorted(set(shared) | set(local_slots))
         if method == 'try_group':
             uids = data.get('uids')
             if (
@@ -1056,7 +1164,8 @@ class HostWire:
                 snapshots = spec.get('group_snapshots') or {}
                 rows = {}
                 for uid in uids:
-                    snapshot = snapshots.get(uid, spec['snapshot'])
+                    snapshot = snapshots.get(
+                        uid, (spec.get('user_snapshots') or {}).get(uid, spec['snapshot']))
                     rows[uid] = {
                         'plans': {},
                         'snapshot': copy.deepcopy(snapshot),
@@ -1279,8 +1388,10 @@ class HostWire:
                     _check_schema_common(
                         schema, module=expect['module'], script_type=expect['script_type'],
                         plugin_hash=expect.get('plugin_hash', PLUGIN_DIGEST),
-                        used_slots=expect['used_slots'])
-                    if schema.get('script_root') != expect['script_root']:
+                        used_slots=expect['used_slots'],
+                        check_root=expect.get('script_root') is not None)
+                    if expect.get('script_root') is not None and \
+                            schema.get('script_root') != expect['script_root']:
                         raise AssertionError(
                             f"script_root mismatch: {schema.get('script_root')!r} != {expect['script_root']!r}")
                     for field in expect.get('required_user_fields', ()):
@@ -1373,6 +1484,7 @@ def _scenario_patches(scenario):
             'bgi_skip': 'unexpected',
             'bgi_cancel': 'cancel',
             'bgi_exception': 'exception',
+            'bgi_multi_account': 'success',
         }[scenario]
         manager = importlib.import_module('bettergi_adapter.manager')
         manager.script_install.installation_access = lambda root: contextlib.nullcontext()
@@ -1675,6 +1787,8 @@ def _run_scenarios(specs, declaration_schemas):
                 'work': str(scratch_path / 'work'),
                 'request': item['request'],
                 'task_user_uid': item['task_user_uid'],
+                'task_user_uids': item.get('task_user_uids') or [item['task_user_uid']],
+                'user_snapshots': item.get('user_snapshots') or {},
                 'script_uid': item['script_uid'],
                 'snapshot': item['snapshot'],
                 'stop_on_log': item['stop_on_log'],
@@ -1810,6 +1924,39 @@ def _assert_scenario(item, summary, declaration_schemas):
         assert not summary['patches'] and not history and not proxy_results, summary
         assert not summary['statuses'], summary['statuses']
         assert not local_notices and not notices, summary
+        return
+
+    if scenario == 'bgi_multi_account':
+        assert module_name == 'bettergi_adapter'
+        assert summary['result'] == 0 and terminal['code'] == 'ok', terminal
+        task_uids = item['task_user_uids']
+        assert len(task_uids) == 2 and len(set(task_uids)) == 2, task_uids
+        assert {call['data']['uid'] for call in try_user} == set(task_uids), try_user
+        assert {call['data']['uid'] for call in release_user} == set(task_uids), release_user
+        assert len(try_user) == 2 and len(release_user) == 2, summary['calls']
+        assert {uid for name, uid in lock_events if name == 'lease'} == set(task_uids), lock_events
+        assert {uid for name, uid in lock_events if name == 'release'} == set(task_uids), lock_events
+        assert game_events == [
+            ('acquire', task_uids[0]), ('release', task_uids[0]),
+            ('acquire', task_uids[1]), ('release', task_uids[1]),
+        ], game_events
+        assert final_status.get(task_uid) == '完成', final_status
+        assert final_status.get(task_uids[1]) == '跳过', final_status
+        assert final_status.get(script_uid) == '完成', final_status
+        assert len(history) == 1, history
+        assert history[0]['username'] == '验证账号1' and history[0]['status'] == 'success', history
+        patches_by_uid = {}
+        for entry in summary['patches']:
+            merged = patches_by_uid.setdefault(entry['uid'], {})
+            for group, content in entry['patch'].items():
+                merged.setdefault(group, {}).update(content)
+        assert set(patches_by_uid) == {task_uids[0]}, patches_by_uid
+        assert patches_by_uid[task_uids[0]]['Data']['ProxyTimes'] == 1, patches_by_uid
+        assert patches_by_uid[task_uids[0]]['Data']['LastProxyStatus'] == '成功', patches_by_uid
+        assert len(proxy_results) == 1, proxy_results
+        assert len(notices) == 1 and notices[0]['level'] == 'error', notices
+        assert '今日代理次数已达上限' in notices[0]['message'], notices
+        assert not local_notices, local_notices
         return
 
     assert len(try_user) == 1 and len(release_user) == 1, (scenario, summary['calls'])
@@ -2027,6 +2174,345 @@ def _worker_scenario_cli(argv):
     _worker_scenario(args.spec, args.result)
 
 
+_PROBE_SERVICE_SOURCE = r'''
+from pydantic import Field
+from auto_mas_core import ConfigGroup, ExtensionPlugin, PluginConfig
+
+TRACE_PATH = __TRACE_PATH__
+
+
+def _record(line):
+    with open(TRACE_PATH, 'a', encoding='utf8') as stream:
+        stream.write(line + '\n')
+
+
+class ProbeServiceConfig(PluginConfig):
+    class InfoFields(ConfigGroup):
+        marker: str = Field(default='default')
+
+    info: InfoFields = Field(default_factory=InfoFields)
+
+
+class ProbeService(ExtensionPlugin):
+    config_class = ProbeServiceConfig
+    provides_services = {__SERVICE_NAME__: 'value'}
+
+    def value(self):
+        return self.config.info.marker
+
+    async def on_enable(self):
+        _record(__ENABLE_PREFIX__ + ':' + self.config.info.marker)
+
+    async def on_teardown(self):
+        _record(__TEARDOWN_LINE__)
+'''
+
+
+_PROBE_MAIN_SOURCE = r'''
+from auto_mas_core import (
+    ConfigCollection,
+    Plugin,
+    ScriptAdapterPlugin,
+    ScriptEntry,
+    ScriptTypeDecl,
+    TaskMode,
+    UserEntry,
+    UserExpander,
+    collection,
+)
+
+TRACE_PATH = __TRACE_PATH__
+
+
+def _record(line):
+    with open(TRACE_PATH, 'a', encoding='utf8') as stream:
+        stream.write(line + '\n')
+
+
+class ProbeUser(UserEntry):
+    pass
+
+
+class ProbeScript(ScriptEntry):
+    users: ConfigCollection[ProbeUser] = collection(ProbeUser)
+
+
+class ProbeExpander(UserExpander):
+    async def main_task(self):
+        _record('expander.enter')
+        before = Plugin.services.require('probe.before.v1.value')
+        after = Plugin.services.require('probe.after.v1.value')
+        _record('expander.before=' + before())
+        _record('expander.after=' + after())
+        _record('expander.script=' + Plugin.services.require('probe.script.v1.ready')())
+        users = tuple(self.script_info.users.values())
+        assert len(users) == 1, users
+        async with self.account_scope(users[0]) as mounted:
+            assert mounted is not None
+            _record('expander.user=' + mounted.info.name)
+
+    def build_worker(self, user, config, *, device):
+        raise NotImplementedError
+
+
+class ProbeScriptPlugin(ScriptAdapterPlugin):
+    script_type_key = 'ProbeRuntime'
+    requires = ('probe.before.v1.value',)
+    wants = ('probe.after.v1.value',)
+    provides_services = {'probe.script.v1.ready': 'ready'}
+    decl = ScriptTypeDecl(
+        script_type=ProbeScript,
+        user_type=ProbeUser,
+        expander_class=ProbeExpander,
+        supported_modes=(TaskMode.AUTO_PROXY,),
+        execution_session_check=None,
+    )
+
+    def ready(self):
+        return 'ready'
+
+    async def on_enable(self):
+        before = self.services.get('probe.before.v1.value')
+        after = self.services.get('probe.after.v1.value')
+        _record(
+            'main.enable:before=' + str(before is not None).lower()
+            + ',after=' + str(after is not None).lower()
+        )
+        assert callable(before) and after is None, (before, after)
+
+    async def on_teardown(self):
+        _record('main.teardown')
+
+
+PLUGIN = ProbeScriptPlugin
+'''
+
+
+def _runtime_proof(spec_path, result_path):
+    spec = json.loads(Path(spec_path).read_text('utf8'))
+    for root in reversed(spec['import_roots']):
+        if root not in sys.path:
+            sys.path.insert(0, root)
+    import yomori_worker as worker
+
+    worker.HOME = Path(spec['home'])
+    wire = HostWire(spec=spec, schema_expectation=spec['schema_expectation'])
+    wire.feed({'type': 'hello', 'version': 1, 'token': 'compat-token'})
+    wire.feed(spec['request'])
+    work = Path(spec['work'])
+    work.mkdir(parents=True, exist_ok=True)
+    result = asyncio.run(worker.run(wire, work))
+    summary = wire.summary(result)
+    trace_path = Path(spec['trace'])
+    summary['trace'] = (
+        trace_path.read_text('utf8').splitlines()
+        if trace_path.is_file() else []
+    )
+    Path(result_path).write_text(
+        json.dumps(summary, ensure_ascii=False, indent=1), 'utf8')
+
+
+def _runtime_contract_checks():
+    _prepare_main_paths()
+
+    def service_source(trace_path, service_name, enable_prefix, teardown_line):
+        source = _PROBE_SERVICE_SOURCE
+        return (
+            source
+            .replace('__TRACE_PATH__', repr(str(trace_path)))
+            .replace('__SERVICE_NAME__', repr(service_name))
+            .replace('__ENABLE_PREFIX__', repr(enable_prefix))
+            .replace('__TEARDOWN_LINE__', repr(teardown_line))
+        )
+
+    def run_case(scratch, case_name, session_kind):
+        case_root = Path(scratch) / case_name
+        case_root.mkdir(parents=True, exist_ok=True)
+        trace_path = case_root / 'trace.txt'
+        main_hash = '1' * 64
+        before_hash = '2' * 64
+        after_hash = '3' * 64
+        home = case_root / 'mas-runtime' / RUNTIME_DIGEST
+        home.mkdir(parents=True, exist_ok=True)
+        (home / '.ready').write_text(RUNTIME_DIGEST, 'utf8')
+
+        before_root = case_root / 'auto-mas-probe-before' / before_hash
+        (before_root / 'src' / 'probe_before_svc').mkdir(parents=True)
+        (before_root / 'src' / 'probe_before_svc' / '__init__.py').write_text(
+            service_source(
+                trace_path, 'probe.before.v1.value',
+                'before.enable', 'before.teardown'),
+            'utf8',
+        )
+        (before_root / '.ready').write_text(before_hash, 'utf8')
+
+        after_root = case_root / 'auto-mas-probe-after' / after_hash
+        (after_root / 'src' / 'probe_after_svc').mkdir(parents=True)
+        (after_root / 'src' / 'probe_after_svc' / '__init__.py').write_text(
+            service_source(
+                trace_path, 'probe.after.v1.value',
+                'after.enable', 'after.teardown'),
+            'utf8',
+        )
+        (after_root / '.ready').write_text(after_hash, 'utf8')
+
+        main_root = case_root / 'auto-mas-probe-runtime' / main_hash
+        (main_root / 'src' / 'probe_runtime').mkdir(parents=True)
+        (main_root / 'src' / 'probe_runtime' / '__init__.py').write_text(
+            _PROBE_MAIN_SOURCE.replace('__TRACE_PATH__', repr(str(trace_path))),
+            'utf8',
+        )
+        (main_root / '.ready').write_text(main_hash, 'utf8')
+
+        task_uid = _uuid()
+        script_uid = _uuid()
+        script_id = _uuid()
+        account_uid = _uuid()
+        execution_session = (
+            {'kind': 'main'} if session_kind == 'main'
+            else {'kind': 'local_user', 'channel_id': 'one'}
+        )
+        request = {
+            'type': 'run',
+            'module': 'probe_runtime',
+            'plugin_hash': main_hash,
+            'plugin_package': 'auto-mas-probe-runtime',
+            'plugin_name': 'probe_runtime',
+            'session_kind': session_kind,
+            'global_statistics': False,
+            'setting': _global_setting_payload(),
+            'proxy': '127.0.0.1:7897',
+            'service_plugins': [
+                {
+                    'name': 'probe.before',
+                    'module': 'probe_before_svc:ProbeService',
+                    'phase': 'before',
+                    'config': {'info': {'marker': 'before-config'}},
+                    'plugin_package': 'auto-mas-probe-before',
+                    'plugin_hash': before_hash,
+                },
+                {
+                    'name': 'probe.after',
+                    'module': 'probe_after_svc:ProbeService',
+                    'phase': 'after',
+                    'config': {'info': {'marker': 'after-config'}},
+                    'plugin_package': 'auto-mas-probe-after',
+                    'plugin_hash': after_hash,
+                },
+            ],
+            'config': {},
+            'plans': {},
+            'game': None,
+            'yomori_script_root': str(case_root),
+            'tree': {
+                'task': task_uid,
+                'task_info': {'mode': 'AutoProxy', 'name': 'Probe'},
+                'script': script_uid,
+                'queued': False,
+                'info': {
+                    'script_type': 'ProbeRuntime',
+                    'script_id': script_id,
+                    'name': 'Probe',
+                    'execution_session': execution_session,
+                },
+                'users': {
+                    task_uid: {'user_id': account_uid, 'name': 'ProbeAccount'},
+                },
+            },
+        }
+        import_roots = []
+        for root in (
+            str(home),
+            str(main_root / 'src'),
+            str(before_root / 'src'),
+            str(after_root / 'src'),
+            str(_worker_file().parent),
+            str(_package_root('auto_mas_core').parent),
+            str(_package_root('app').parent),
+        ):
+            if root not in import_roots:
+                import_roots.append(root)
+        spec = {
+            'task_user_uid': task_uid,
+            'task_user_uids': [task_uid],
+            'user_snapshots': {},
+            'script_uid': script_uid,
+            'snapshot': {'info': {'name': 'ProbeAccount'}},
+            'stop_on_log': False,
+            'home': str(home),
+            'trace': str(trace_path),
+            'work': str(case_root / 'work'),
+            'import_roots': import_roots,
+            'request': request,
+            'schema_expectation': {
+                'module': 'probe_runtime',
+                'script_type': 'ProbeRuntime',
+                'plugin_hash': main_hash,
+                'used_slots': False,
+                'script_root': None,
+                'required_user_fields': [],
+            },
+        }
+        spec_path = case_root / 'spec.json'
+        result_path = case_root / 'result.json'
+        spec_path.write_text(json.dumps(spec, ensure_ascii=False), 'utf8')
+        env = dict(**__import__('os').environ)
+        env['PYTHONUTF8'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        process = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), '--runtime-proof',
+             '--spec', str(spec_path), '--result', str(result_path)],
+            cwd=case_root, env=env, capture_output=True, text=True,
+            encoding='utf8', errors='replace', timeout=120,
+        )
+        if process.returncode != 0 or not result_path.is_file():
+            raise AssertionError(
+                f'runtime proof {case_name} failed: rc={process.returncode}\n'
+                f'STDOUT:\n{process.stdout[-4000:]}\nSTDERR:\n{process.stderr[-4000:]}')
+        return json.loads(result_path.read_text('utf8'))
+
+    with tempfile.TemporaryDirectory(prefix='MAS 运行时契约 ') as scratch:
+        main = run_case(scratch, 'main', 'main')
+        assert main['host_errors'] == [], main['host_errors']
+        assert main['result'] == 0 and main['terminal']['code'] == 'ok', main['terminal']
+        assert main['frame_types'][:2] == ['ready', 'host_schema'], main['frame_types']
+        assert main['frame_types'][-1] == 'terminal', main['frame_types']
+        assert main['schema']['module'] == 'probe_runtime', main['schema']
+        assert main['schema']['script_type'] == 'ProbeRuntime', main['schema']
+        assert main['schema']['capabilities'] == {'used_slots': False}, main['schema']
+        assert len(_calls_of(main, 'try_user')) == 1, main['calls']
+        assert len(_calls_of(main, 'release_user')) == 1, main['calls']
+        assert main['active_locks'] == [], main['active_locks']
+        assert main['trace'] == [
+            'before.enable:before-config',
+            'main.enable:before=true,after=false',
+            'after.enable:after-config',
+            'expander.enter',
+            'expander.before=before-config',
+            'expander.after=after-config',
+            'expander.script=ready',
+            'expander.user=ProbeAccount',
+            'after.teardown',
+            'main.teardown',
+            'before.teardown',
+        ], main['trace']
+
+        rejected = run_case(scratch, 'local_user_rejected', 'local_user')
+        assert rejected['host_errors'] == [], rejected['host_errors']
+        assert rejected['result'] != 0 and rejected['terminal']['code'] == 'error', rejected['terminal']
+        assert '当前配置不支持目标执行会话' in rejected['terminal']['message'], rejected['terminal']
+        assert not _calls_of(rejected, 'try_user') and not _calls_of(rejected, 'release_user'), rejected['calls']
+        assert rejected['active_locks'] == [], rejected['active_locks']
+        assert rejected['trace'] == [
+            'before.enable:before-config',
+            'main.enable:before=true,after=false',
+            'after.enable:after-config',
+            'after.teardown',
+            'main.teardown',
+            'before.teardown',
+        ], rejected['trace']
+
+
 def _rpc_contract_checks():
     _prepare_main_paths()
     from types import SimpleNamespace
@@ -2066,15 +2552,33 @@ def _rpc_contract_checks():
             'script_uid': 's1',
             'snapshot': {'Data': {'ProxyTimes': 0}},
             'group_snapshots': {'u2': {'Data': {'ProxyTimes': 2}}},
-            'used_slots': [3, 1],
+            'shared_slots': [3, 1],
             'maintenance': [
                 '2026-12-20T00:00:00+00:00',
                 '2026-12-20T02:00:00+00:00',
             ],
         }
         wire = HostWire(spec=spec, schema_expectation={})
+        for label, data in (
+            ('legacy users only', {'users': ['u1']}),
+            ('missing uids', {'local_slots': []}),
+            ('missing local_slots', {'uids': ['u1']}),
+            ('empty uids', {'local_slots': [], 'uids': []}),
+            ('unsorted uids', {'local_slots': [], 'uids': ['u2', 'u1']}),
+            ('duplicate uids', {'local_slots': [], 'uids': ['u1', 'u1']}),
+            ('negative local slot', {'local_slots': [-1], 'uids': ['u1']}),
+            ('duplicate local slot', {'local_slots': [1, 1], 'uids': ['u1']}),
+            ('unsorted local slot', {'local_slots': [2, 1], 'uids': ['u1']}),
+            ('bool local slot', {'local_slots': [True], 'uids': ['u1']}),
+        ):
+            try:
+                wire._rpc_value('used_slots', data)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(('used_slots accepted invalid request', label))
         try:
-            wire._rpc_value('used_slots', {'users': ['u1']})
+            wire._rpc_value('used_slots', {'local_slots': [1], 'uids': ['u1']})
         except ValueError:
             pass
         else:
@@ -2090,7 +2594,12 @@ def _rpc_contract_checks():
         assert set(rows) == {'u1', 'u2'}, rows
         assert rows['u1']['snapshot']['Data']['ProxyTimes'] == 0, rows
         assert rows['u2']['snapshot']['Data']['ProxyTimes'] == 2, rows
-        assert wire._rpc_value('used_slots', {'users': ['u2', 'u1']}) == [1, 3]
+        assert wire._rpc_value('used_slots', {
+            'local_slots': [2], 'uids': ['u1', 'u2'],
+        }) == [1, 2, 3]
+        assert wire.used_slot_calls == [
+            {'uids': ['u1', 'u2'], 'local_slots': [2]},
+        ], wire.used_slot_calls
         for uid in ('u1', 'u2'):
             wire._rpc_value('release_user', {'uid': uid})
         assert wire.active_locks == set(), wire.active_locks
@@ -2115,13 +2624,40 @@ def _rpc_contract_checks():
         def used_responder(method, data):
             used_calls.append((method, copy.deepcopy(data)))
             if method == 'used_slots':
-                return [4, 2]
+                return sorted({4, 2, *data['local_slots']})
             raise AssertionError(method)
 
         used_bridge = FakeBridge(used_responder)
-        accounts = Accounts(used_bridge, object)
-        assert await accounts.used_slots(['u2', 'u1']) == {2, 4}
-        assert used_calls == [('used_slots', {'users': ['u2', 'u1']})], used_calls
+        import dataclasses
+        import yomori_worker as shared_worker
+
+        @dataclasses.dataclass
+        class HookDecl:
+            expander_class: object
+            execution_session_used_slots: object = None
+            supported_modes: tuple = ()
+
+        class HookPlugin:
+            pass
+
+        original_used_slots = Accounts.used_slots
+        shared_worker._install_host_hooks(
+            HookPlugin,
+            HookDecl(lambda *args, **kwargs: None, lambda *_: [2, 2]),
+            {},
+        )
+        try:
+            accounts = Accounts(used_bridge, object, script_entry=object())
+            accounts._mounted_users = {
+                't1': SimpleNamespace(uid='u1'),
+                't2': SimpleNamespace(uid='u2'),
+            }
+            assert await accounts.used_slots(['u2', 'u1']) == {2, 4}
+            assert used_calls == [
+                ('used_slots', {'local_slots': [2], 'uids': ['u1', 'u2']}),
+            ], used_calls
+        finally:
+            Accounts.used_slots = original_used_slots
 
         group_calls = []
         group_responses = ['busy', {'u1': {'plans': {}}, 'u2': None}]
@@ -2254,7 +2790,7 @@ def _rpc_contract_checks():
             )
             await script.activate()
             account_uids = []
-            for slot in (3, 5):
+            for slot in (3, 5, 7):
                 user = zzzod_plugin.decl.user_type.build(
                     uid=_uuid(),
                     payload={
@@ -2294,9 +2830,14 @@ def _rpc_contract_checks():
             worker._install_host_hooks(DummyPlugin, decl, {})
             original_used_slots = rpc_bridge.Accounts.used_slots
             try:
-                slots_bridge = FakeBridge(
-                    lambda method, data: (_ for _ in ()).throw(AssertionError(method))
-                )
+                remote_slots = {1}
+
+                def slot_responder(method, data):
+                    if method != 'used_slots':
+                        raise AssertionError(method)
+                    return sorted(remote_slots | set(data['local_slots']))
+
+                slots_bridge = FakeBridge(slot_responder)
                 slots_accounts = rpc_bridge.Accounts(
                     slots_bridge, zzzod_plugin.decl.user_type, None,
                     script_entry=script,
@@ -2304,11 +2845,38 @@ def _rpc_contract_checks():
                 slots_accounts._mounted_users = {
                     'task-u1': script.users[account_uids[0]],
                     'task-u2': script.users[account_uids[1]],
+                    'task-u3': script.users[account_uids[2]],
                 }
-                assert await slots_accounts.used_slots([account_uids[0]]) == {5}
+                assert await slots_accounts.used_slots([account_uids[0]]) == {1, 5, 7}
                 assert callback_calls == [frozenset({account_uids[0]})], callback_calls
-                assert await slots_accounts.used_slots(account_uids) == set()
+                assert slots_bridge.calls[0] == (
+                    'used_slots',
+                    {
+                        'local_slots': [5, 7],
+                        'uids': sorted([account_uids[0]]),
+                    },
+                ), slots_bridge.calls
+
+                assert await slots_accounts.used_slots(
+                    [account_uids[2], account_uids[1]]) == {1, 3}
+                assert slots_bridge.calls[1] == (
+                    'used_slots',
+                    {
+                        'local_slots': [3],
+                        'uids': sorted([account_uids[1], account_uids[2]]),
+                    },
+                ), slots_bridge.calls
                 assert len(callback_calls) == 2, callback_calls
+
+                assert await slots_accounts.used_slots(account_uids) == {1}
+                assert slots_bridge.calls[2] == (
+                    'used_slots',
+                    {
+                        'local_slots': [],
+                        'uids': sorted(account_uids),
+                    },
+                ), slots_bridge.calls
+                assert len(callback_calls) == 3, callback_calls
                 try:
                     await slots_accounts.used_slots([])
                 except SessionUnavailable:
@@ -2321,7 +2889,7 @@ def _rpc_contract_checks():
                     pass
                 else:
                     raise AssertionError('used_slots must reject unleased accounts')
-                assert not slots_bridge.calls, slots_bridge.calls
+                assert len(slots_bridge.calls) == 3, slots_bridge.calls
             finally:
                 rpc_bridge.Accounts.used_slots = original_used_slots
 
@@ -2333,11 +2901,25 @@ def main(argv=None):
     if '--worker-scenario' in argv:
         _worker_scenario_cli(argv)
         return
+    if '--runtime-proof' in argv:
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--runtime-proof', action='store_true')
+        parser.add_argument('--spec', required=True)
+        parser.add_argument('--result', required=True)
+        args = parser.parse_args(argv)
+        _runtime_proof(args.spec, args.result)
+        return
     declarations = _declaration_checks()
+    _runtime_contract_checks()
     _rpc_contract_checks()
     specs = _build_scenario_specs(tempfile.mkdtemp(prefix='MAS 兼容性 规划 '))
+    scenario_names = [item['scenario'] for item in specs]
+    assert len(scenario_names) == len(set(scenario_names)), scenario_names
+    assert LEGACY_SCENARIOS <= set(scenario_names), LEGACY_SCENARIOS - set(scenario_names)
     prepared = _run_scenarios(specs, declarations)
     print('plugin declaration checks: BetterGI, Okww, MAA, Whimbox, ZzzOd, OkNte, SRC, BAAH')
+    print('legacy worker scenarios retained:', len(LEGACY_SCENARIOS))
+    print('execution-session main/local_user and service plugin phase checks passed')
     print('execution-session RPC contract checks passed')
     print(f'worker scenarios passed: {", ".join(item["scenario"] for item, _ in prepared)}')
     print(f'validation-canary absent from {len(prepared)} scenario outputs')

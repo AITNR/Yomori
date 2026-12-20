@@ -9,6 +9,7 @@
 use crate::desktop::{self, CallParams};
 use crate::log::AgentLog;
 use crate::mas_assets::MasAssets;
+use crate::mas_downloads::MasDownloads;
 use crate::mas_transport::MasTransport;
 use crate::proto::{self, Frame};
 use crate::proto::WindowInput;
@@ -140,6 +141,7 @@ struct Shared {
     output: Arc<SessionOutput>,
     mas_transport: Arc<MasTransport>,
     mas_assets: Arc<MasAssets>,
+    mas_downloads: Arc<MasDownloads>,
 }
 
 /// Task execution outlives a TCP connection and sends to the currently authenticated writer.
@@ -217,6 +219,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         window_input: Mutex::new(InputState::with_log(Arc::clone(&log))),
         mas_transport: MasTransport::new(Arc::clone(&log)),
         mas_assets: MasAssets::new(Arc::clone(&log)),
+        mas_downloads: MasDownloads::new(Arc::clone(&log)),
     });
     // Runs independently of the capture worker and keeps retrying cleanup across reconnects.
     thread::spawn({
@@ -323,7 +326,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         last_phase,
         supports_pause: true,
         conditional_queue_terminal: true,
-        mas_executor: 2,
+        mas_executor: 3,
         account_sid: crate::mas_transport::current_account_sid(),
     }).map_err(|_| "写线程已退出".to_string())?;
 
@@ -568,6 +571,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         }
     };
     shared.mas_assets.abort_all("connection-closed");
+    shared.mas_downloads.abort_all("connection-closed");
     if shared.mas_transport.abort_all("connection-closed") {
         if let Ok(slot) = shared.stop.lock() {
             if let Some((_, flag)) = slot.as_ref() {
@@ -791,6 +795,7 @@ fn read_loop<R: std::io::Read>(
             }
             Frame::Stop { id, emergency } => {
                 shared.mas_assets.abort_command(&id, "stop-requested");
+                shared.mas_downloads.abort_command(&id, "stop-requested");
                 let flag = command_control(shared, &id);
                 shared.log.trace("agent_stop", &id, 0, if flag.is_none() { 2 } else { i64::from(emergency) }, 0);
                 match flag {
@@ -885,6 +890,58 @@ fn read_loop<R: std::io::Read>(
                     }
                 }
             }
+            Frame::MasDownloadBegin { id, execution_id, transfer_id, account_sid, name, hash, bytes } => {
+                let result = if shared.mas_transport.has_active(&id, &execution_id) {
+                    shared.mas_downloads.begin(
+                        &id, &execution_id, &transfer_id, &account_sid, &name, &hash, bytes, &shared.output,
+                    )
+                } else {
+                    Err("MAS 执行不存在或已结束".to_string())
+                };
+                if let Err(error) = result {
+                    shared.log.trace("agent_mas_download_begin_rejected", &id, 0, 0, 0);
+                    shared.log.diagnostic(&format!("拒绝下载结果传输：{error}"));
+                    let _ = send_frame(tx, Frame::MasDownloadResult {
+                        id,
+                        execution_id,
+                        transfer_id,
+                        ok: false,
+                        error,
+                        path: String::new(),
+                    }, "发送下载结果拒绝");
+                }
+            }
+            Frame::MasDownloadData { id, execution_id, transfer_id, seq, data } => {
+                let result = if shared.mas_transport.has_active(&id, &execution_id) {
+                    shared.mas_downloads.accept_data(&id, &execution_id, &transfer_id, seq, &data)
+                } else {
+                    Err("MAS 执行已结束".to_string())
+                };
+                if let Err(error) = result {
+                    shared.log.trace("agent_mas_download_data_rejected", &id, 0, seq, 0);
+                    shared.log.diagnostic(&format!("拒绝下载数据分片：{error}"));
+                    let existed = shared.mas_downloads.abort(
+                        &id, &execution_id, &transfer_id, "data-protocol-error",
+                    );
+                    if !existed {
+                        let _ = send_frame(tx, Frame::MasDownloadResult {
+                            id,
+                            execution_id,
+                            transfer_id,
+                            ok: false,
+                            error,
+                            path: String::new(),
+                        }, "发送下载数据拒绝");
+                    }
+                }
+            }
+            Frame::MasDownloadAbort { id, execution_id, transfer_id, reason } => {
+                shared.log.trace("agent_mas_download_abort", &id, 0, 0, 0);
+                shared.mas_downloads.abort(&id, &execution_id, &transfer_id, &reason);
+            }
+            Frame::MasDownloadAck { id, .. } | Frame::MasDownloadResult { id, .. } => {
+                shared.log.trace("agent_mas_download_unexpected", &id, 0, 0, 0);
+            }
             Frame::MasComponentBegin { id, execution_id, name, hash, bytes } => {
                 if let Err(error) = shared.mas_assets.begin(
                     &id, &execution_id, &name, &hash, bytes, &shared.output,
@@ -916,6 +973,7 @@ fn read_loop<R: std::io::Read>(
             }
             Frame::MasClosed { id, execution_id, reason } => {
                 shared.log.trace("agent_mas_closed", &id, 0, 0, 0);
+                shared.mas_downloads.abort_execution(&id, &execution_id, "execution-closed");
                 if shared.mas_transport.cancel(&id, &execution_id, &reason) {
                     if let Some(flag) = command_control(shared, &id) {
                         flag.request(false);
@@ -997,6 +1055,7 @@ fn start_command(
     }
     shared.mas_transport.abort_all("command-superseded");
     shared.mas_assets.abort_except_command(&id, "command-superseded");
+    shared.mas_downloads.abort_except_command(&id, "command-superseded");
 
     let runner = Runner::new(
         RunnerConfig {
@@ -1091,6 +1150,7 @@ fn clear_command(shared: &Shared, id: &str) {
         Ok(mut slot) => *slot = None,
         Err(_) => shared.log.trace("agent_command_cleanup_failed", id, 0, 3, 0),
     }
+    shared.mas_downloads.finish_command(id);
     shared.busy.store(false, Ordering::SeqCst);
 }
 

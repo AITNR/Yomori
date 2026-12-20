@@ -23,6 +23,9 @@ use std::thread;
 pub const ASSET_CHUNK_BYTES: usize = 64 * 1024;
 const ASSET_QUEUE: usize = 8;
 const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_SERVICE_PLUGINS: usize = 64;
+const MAX_SERVICE_CONFIG_BYTES: usize = 512 * 1024;
+const MAX_TOTAL_SERVICE_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mas_components.json"));
 
 fn invalid(message: &str) -> String {
@@ -100,6 +103,7 @@ pub struct TrustedAsset {
 pub struct Manifest {
     runtime: Option<TrustedAsset>,
     plugins: HashMap<String, TrustedAsset>,
+    services: Option<Value>,
 }
 
 impl Manifest {
@@ -121,8 +125,19 @@ impl Manifest {
         Ok(asset.clone())
     }
 
+    pub fn resolve_identity(&self, name: &str, hash: &str) -> Result<TrustedAsset, String> {
+        if !valid_hash(hash) || !valid_package(name) {
+            return Err("受信组件身份无效".to_string());
+        }
+        let asset = self.plugins.get(name).ok_or_else(|| "组件不在当前构建清单中".to_string())?;
+        if asset.hash != hash {
+            return Err("组件摘要与当前构建清单不一致".to_string());
+        }
+        Ok(asset.clone())
+    }
+
     pub fn empty() -> Self {
-        Self { runtime: None, plugins: HashMap::new() }
+        Self { runtime: None, plugins: HashMap::new(), services: None }
     }
 }
 
@@ -165,6 +180,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if tag.is_empty() || tag.len() > 120 || tag.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\') {
         return Err("组件清单 tag 无效".to_string());
     }
+    let services = object.get("services").filter(|value| !value.is_null()).cloned();
     let mut plugins = HashMap::new();
     for (name, node) in plugins_node {
         if !valid_package(name) {
@@ -204,7 +220,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
             metadata: Some(metadata_text),
         });
     }
-    Ok(Manifest { runtime: Some(runtime), plugins })
+    Ok(Manifest { runtime: Some(runtime), plugins, services })
 }
 
 fn embedded_manifest() -> Result<Manifest, String> {
@@ -255,6 +271,16 @@ pub fn verify_remote_launch(
     plugin_hash: &str,
 ) -> Result<(), String> {
     let manifest = embedded_manifest()?;
+    verify_remote_launch_with_manifest(&manifest, package, module, runtime_hash, plugin_hash)
+}
+
+fn verify_remote_launch_with_manifest(
+    manifest: &Manifest,
+    package: &str,
+    module: &str,
+    runtime_hash: &str,
+    plugin_hash: &str,
+) -> Result<(), String> {
     let runtime = manifest.runtime.as_ref().ok_or_else(|| "嵌入的组件清单缺少运行环境".to_string())?;
     if runtime.hash != runtime_hash {
         return Err("MAS 远端运行环境摘要与构建清单不符".to_string());
@@ -264,7 +290,582 @@ pub fn verify_remote_launch(
     if plugin.hash != plugin_hash || plugin.module != module {
         return Err("MAS 远端插件摘要或模块与构建清单不符".to_string());
     }
+    verify_remote_plugin_capability(plugin)
+}
+
+fn asset_metadata(asset: &TrustedAsset) -> Result<Value, String> {
+    let text = asset.metadata.as_deref().ok_or_else(|| "组件缺少可信清单元数据".to_string())?;
+    serde_json::from_str(text).map_err(|_| "组件可信清单元数据无效".to_string())
+}
+
+fn asset_bool(metadata: &Value, key: &str) -> Result<Option<bool>, String> {
+    match metadata.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("组件可信清单字段 {key} 无效")),
+    }
+}
+
+fn asset_requires_elevation(asset: &TrustedAsset) -> Result<bool, String> {
+    let metadata = asset_metadata(asset)?;
+    Ok(asset_bool(&metadata, "requires_elevation")?.unwrap_or(false))
+}
+
+fn verify_remote_plugin_capability(asset: &TrustedAsset) -> Result<(), String> {
+    let metadata = asset_metadata(asset)?;
+    if asset_bool(&metadata, "requires_elevation")?.unwrap_or(false) {
+        return Err("MAS 远端插件需要提权，拒绝执行".to_string());
+    }
+    if asset_bool(&metadata, "supports_execution")? != Some(true) {
+        return Err("MAS 远端插件未声明 supports_execution".to_string());
+    }
+    let modes = match metadata.get("supported_modes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut modes: Vec<&str> = Vec::with_capacity(items.len());
+            for item in items {
+                let mode = item.as_str().ok_or_else(|| "MAS 远端插件支持模式无效".to_string())?;
+                if !matches!(mode, "AutoProxy" | "ScriptConfig" | "ScriptView") || modes.contains(&mode) {
+                    return Err("MAS 远端插件支持模式无效".to_string());
+                }
+                modes.push(mode);
+            }
+            modes
+        }
+        Some(_) => return Err("MAS 远端插件支持模式无效".to_string()),
+    };
+    if !modes.contains(&"AutoProxy") {
+        return Err("MAS 远端插件未声明 AutoProxy 模式".to_string());
+    }
     Ok(())
+}
+
+fn valid_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn service_module_root(spec: &str) -> Result<&str, String> {
+    if spec.len() > 180 {
+        return Err("服务插件模块入口过长".to_string());
+    }
+    let (module, class) = spec.split_once(':').ok_or_else(|| "服务插件模块入口无效".to_string())?;
+    if class.contains(':') || !valid_identifier(class) {
+        return Err("服务插件类名无效".to_string());
+    }
+    let parts: Vec<&str> = module.split('.').collect();
+    if parts.is_empty() || parts.len() > 8 || parts.iter().any(|part| !valid_identifier(part)) {
+        return Err("服务插件模块路径无效".to_string());
+    }
+    Ok(module)
+}
+
+fn valid_service_name(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= 128
+        && value.chars().all(|ch| !ch.is_control())
+}
+
+fn manifest_optional_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("组件清单字段 {key} 无效")),
+    }
+}
+
+fn manifest_required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    manifest_optional_string(object, key)?.ok_or_else(|| format!("组件清单缺少字段 {key}"))
+}
+
+fn first_manifest_string(object: &Map<String, Value>, keys: &[&str]) -> Result<Option<String>, String> {
+    for key in keys {
+        if let Some(value) = manifest_optional_string(object, key)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn request_optional_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("MAS 服务插件字段 {key} 无效")),
+    }
+}
+
+fn request_required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    request_optional_string(object, key)?.ok_or_else(|| format!("MAS 服务插件缺少字段 {key}"))
+}
+
+fn request_phase(object: &Map<String, Value>) -> Result<String, String> {
+    match object.get("phase") {
+        None => Ok("before".to_string()),
+        Some(Value::String(text)) if text == "before" || text == "after" => Ok(text.clone()),
+        _ => Err("MAS 服务插件阶段无效".to_string()),
+    }
+}
+
+fn read_service_config(
+    object: &Map<String, Value>,
+    total_config: &mut usize,
+) -> Result<Option<Value>, String> {
+    let Some(config) = object.get("config") else { return Ok(None) };
+    if config.is_null() {
+        return Ok(None);
+    }
+    if !config.is_object() {
+        return Err("MAS 服务插件配置无效".to_string());
+    }
+    let bytes = serde_json::to_vec(config).map_err(|_| "MAS 服务插件配置无法序列化".to_string())?;
+    if bytes.len() > MAX_SERVICE_CONFIG_BYTES
+        || (*total_config).saturating_add(bytes.len()) > MAX_TOTAL_SERVICE_CONFIG_BYTES
+    {
+        return Err("MAS 服务插件配置过大".to_string());
+    }
+    *total_config += bytes.len();
+    Ok(Some(config.clone()))
+}
+
+fn resolved_plugin_id(asset: &TrustedAsset) -> String {
+    asset_metadata(asset)
+        .ok()
+        .and_then(|metadata| metadata.get("plugin_id").and_then(Value::as_str).map(str::to_string))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| asset.module.clone())
+}
+
+fn resolve_package<'a>(manifest: &'a Manifest, value: &str) -> Option<&'a TrustedAsset> {
+    if let Some(package) = manifest.plugins.get(value) {
+        return Some(package);
+    }
+    let mut module_match: Option<&TrustedAsset> = None;
+    let mut module_count = 0usize;
+    for package in manifest.plugins.values() {
+        if package.module == value {
+            module_count += 1;
+            module_match = Some(package);
+        }
+    }
+    if module_count == 1 {
+        return module_match;
+    }
+    let mut id_match: Option<&TrustedAsset> = None;
+    let mut id_count = 0usize;
+    for package in manifest.plugins.values() {
+        if resolved_plugin_id(package) == value {
+            id_count += 1;
+            id_match = Some(package);
+        }
+    }
+    if id_count == 1 {
+        id_match
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServiceRef {
+    package: String,
+    hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ServiceDeclaration {
+    name: String,
+    module: String,
+    phase: String,
+    config: Option<Value>,
+    package: String,
+    hash: String,
+}
+
+struct ServiceRefResolver<'a> {
+    manifest: &'a Manifest,
+    refs: HashMap<String, ServiceRef>,
+}
+
+impl<'a> ServiceRefResolver<'a> {
+    fn new(manifest: &'a Manifest) -> Self {
+        Self { manifest, refs: HashMap::new() }
+    }
+
+    fn register(
+        &mut self,
+        alias: &str,
+        package_name: &str,
+        package_hash: &str,
+        hash_hint: Option<&str>,
+    ) -> Result<(), String> {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return Ok(());
+        }
+        if let Some(hash) = hash_hint {
+            if !valid_hash(hash) || hash != package_hash {
+                return Err("组件清单 services 表摘要不一致".to_string());
+            }
+        }
+        let reference = ServiceRef { package: package_name.to_string(), hash: package_hash.to_string() };
+        if let Some(previous) = self.refs.get(alias) {
+            if previous != &reference {
+                return Err("组件清单 services 表别名冲突".to_string());
+            }
+        }
+        self.refs.insert(alias.to_string(), reference);
+        Ok(())
+    }
+
+    fn register_package(
+        &mut self,
+        alias: &str,
+        package: &TrustedAsset,
+        hash_hint: Option<&str>,
+        extra_alias: Option<&str>,
+    ) -> Result<(), String> {
+        let package_name = package.name.clone();
+        let package_hash = package.hash.clone();
+        let module = package.module.clone();
+        let plugin_id = resolved_plugin_id(package);
+        self.register(alias, &package_name, &package_hash, hash_hint)?;
+        self.register(&package_name, &package_name, &package_hash, None)?;
+        self.register(&module, &package_name, &package_hash, None)?;
+        self.register(&plugin_id, &package_name, &package_hash, None)?;
+        if let Some(extra) = extra_alias {
+            self.register(extra, &package_name, &package_hash, None)?;
+        }
+        Ok(())
+    }
+
+    fn add_string(&mut self, alias: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        let manifest = self.manifest;
+        if let Some(package) = resolve_package(manifest, value) {
+            return self.register_package(alias, package, None, None);
+        }
+        if let Some(package) = manifest.plugins.get(alias) {
+            if valid_hash(value) {
+                return self.register_package(alias, package, Some(value), None);
+            }
+        }
+        if let Some(package) = resolve_package(manifest, alias) {
+            if valid_hash(value) {
+                return self.register_package(alias, package, Some(value), None);
+            }
+        }
+        Err("组件清单 services 表条目无效".to_string())
+    }
+
+    fn add_object(&mut self, alias: &str, object: &Map<String, Value>, depth: usize) -> Result<(), String> {
+        if depth > 2 {
+            return Err("组件清单 services 表嵌套过深".to_string());
+        }
+        let manifest = self.manifest;
+        let package_text = first_manifest_string(object, &["plugin_package", "package", "package_name", "packageName"])?;
+        let hash_text = first_manifest_string(object, &["plugin_hash", "hash", "sha256", "pluginHash"])?;
+        let extra_alias = first_manifest_string(object, &["plugin_name", "service", "service_name", "name"])?;
+        let mut package = package_text.as_deref().and_then(|value| resolve_package(manifest, value));
+        if package.is_none() {
+            package = manifest.plugins.get(alias);
+        }
+        if package.is_none() {
+            if let Some(module) = first_manifest_string(object, &["module"])? {
+                package = resolve_package(manifest, &module);
+            }
+        }
+        if let Some(package) = package {
+            return self.register_package(alias, package, hash_text.as_deref(), extra_alias.as_deref());
+        }
+        let mut found = false;
+        for (key, value) in object {
+            match value {
+                Value::String(text) => {
+                    self.add_string(key, text)?;
+                    found = true;
+                }
+                Value::Object(nested) => {
+                    self.add_object(key, nested, depth + 1)?;
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err("组件清单 services 表条目无效".to_string())
+        }
+    }
+
+    fn add_entry(&mut self, alias: &str, value: &Value) -> Result<(), String> {
+        match value {
+            Value::String(text) => self.add_string(alias, text),
+            Value::Object(object) => self.add_object(alias, object, 0),
+            _ => Err("组件清单 services 表条目无效".to_string()),
+        }
+    }
+}
+
+fn read_service_refs(manifest: &Manifest) -> Result<HashMap<String, ServiceRef>, String> {
+    let Some(raw) = manifest.services.as_ref() else { return Ok(HashMap::new()) };
+    if raw.is_null() {
+        return Ok(HashMap::new());
+    }
+    let mut resolver = ServiceRefResolver::new(manifest);
+    match raw {
+        Value::Object(entries) => {
+            for (alias, value) in entries {
+                resolver.add_entry(alias, value)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let object = item.as_object().ok_or_else(|| "组件清单 services 表条目无效".to_string())?;
+                let alias = first_manifest_string(
+                    object,
+                    &["service", "service_name", "plugin_name", "name", "plugin_package", "package"],
+                )?
+                .ok_or_else(|| "组件清单 services 表条目无效".to_string())?;
+                resolver.add_entry(&alias, item)?;
+            }
+        }
+        _ => return Err("组件清单 services 表不是有效的对象或数组".to_string()),
+    }
+    Ok(resolver.refs)
+}
+
+fn read_service_declarations(manifest: &Manifest, main: &TrustedAsset) -> Result<Vec<ServiceDeclaration>, String> {
+    let refs = read_service_refs(manifest)?;
+    let metadata = asset_metadata(main)?;
+    let raw = match metadata.get("service_plugins") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(value) => value,
+    };
+    let items = raw.as_array().ok_or_else(|| "组件 service_plugins 元数据无效".to_string())?;
+    if items.len() > MAX_SERVICE_PLUGINS {
+        return Err("组件 service_plugins 数量过多".to_string());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut total_config = 0usize;
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item.as_object().ok_or_else(|| "组件 service_plugins 条目无效".to_string())?;
+        let name = manifest_required_string(entry, "name")?;
+        if !valid_service_name(&name) || !names.insert(name.clone()) {
+            return Err("组件 service_plugins 名称无效或重复".to_string());
+        }
+        let module = manifest_required_string(entry, "module")?;
+        let module_root = service_module_root(&module)?;
+        let phase = manifest_optional_string(entry, "phase")?.unwrap_or_else(|| "before".to_string());
+        if !matches!(phase.as_str(), "before" | "after") {
+            return Err("组件 service_plugins 阶段无效".to_string());
+        }
+        let config = read_service_config(entry, &mut total_config)?;
+        let package_hint = first_manifest_string(entry, &["plugin_package", "package", "package_name"])?;
+        let hash_hint = first_manifest_string(entry, &["plugin_hash", "hash", "sha256"])?;
+        let service_hint = first_manifest_string(entry, &["service", "service_name", "provider"])?;
+        let mut reference = service_hint.as_deref().and_then(|hint| refs.get(hint).cloned());
+        if reference.is_none() {
+            reference = package_hint.as_deref().and_then(|hint| refs.get(hint).cloned());
+        }
+        if reference.is_none() {
+            reference = refs.get(&name).cloned();
+        }
+        if reference.is_none() {
+            if let Some(hint) = package_hint.as_deref() {
+                if let Some(package) = resolve_package(manifest, hint) {
+                    let candidate = ServiceRef { package: package.name.clone(), hash: package.hash.clone() };
+                    if refs.values().any(|value| value == &candidate) {
+                        reference = Some(candidate);
+                    }
+                }
+            }
+        }
+        if reference.is_none() {
+            let mut matches: Vec<ServiceRef> = Vec::new();
+            for value in refs.values() {
+                if matches.contains(value) {
+                    continue;
+                }
+                if let Some(package) = manifest.plugins.get(&value.package) {
+                    if module_root == package.module
+                        || module_root.starts_with(&format!("{}.", package.module))
+                    {
+                        matches.push(value.clone());
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                reference = matches.pop();
+            }
+        }
+        let reference = reference.ok_or_else(|| "组件 service_plugins 未在根 services 表中登记".to_string())?;
+        let dependency = manifest.plugins.get(&reference.package)
+            .ok_or_else(|| "组件 service_plugins 依赖不在当前受信清单中".to_string())?;
+        if reference.hash != dependency.hash {
+            return Err("组件 service_plugins 依赖与受信包哈希不一致".to_string());
+        }
+        if let Some(hint) = package_hint.as_deref() {
+            if hint != dependency.name {
+                return Err("组件 service_plugins 依赖包名不一致".to_string());
+            }
+        }
+        if let Some(hint) = hash_hint.as_deref() {
+            if !valid_hash(hint) || hint != dependency.hash {
+                return Err("组件 service_plugins 依赖哈希不一致".to_string());
+            }
+        }
+        if dependency.name == main.name {
+            return Err("组件 service_plugins 不能引用自身".to_string());
+        }
+        if asset_requires_elevation(dependency)? {
+            return Err("组件 service_plugins 依赖需要提权".to_string());
+        }
+        if module_root != dependency.module && !module_root.starts_with(&format!("{}.", dependency.module)) {
+            return Err("组件 service_plugins 模块不属于受信依赖".to_string());
+        }
+        result.push(ServiceDeclaration {
+            name,
+            module,
+            phase,
+            config,
+            package: dependency.name.clone(),
+            hash: dependency.hash.clone(),
+        });
+    }
+    Ok(result)
+}
+
+fn read_request_service_plugins(object: &Map<String, Value>) -> Result<Vec<ServiceDeclaration>, String> {
+    let Some(raw) = object.get("service_plugins") else { return Ok(Vec::new()) };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw.as_array().ok_or_else(|| "MAS 服务插件列表无效".to_string())?;
+    if items.len() > MAX_SERVICE_PLUGINS {
+        return Err("MAS 服务插件数量过多".to_string());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut total_config = 0usize;
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item.as_object().ok_or_else(|| "MAS 服务插件条目无效".to_string())?;
+        for key in entry.keys() {
+            if !matches!(key.as_str(), "name" | "module" | "phase" | "config" | "plugin_package" | "plugin_hash") {
+                return Err("MAS 服务插件字段无效".to_string());
+            }
+        }
+        let name = request_required_string(entry, "name")?;
+        if name.trim() != name || !valid_service_name(&name) || !names.insert(name.clone()) {
+            return Err("MAS 服务插件名称无效或重复".to_string());
+        }
+        let module = request_required_string(entry, "module")?;
+        service_module_root(&module)?;
+        let phase = request_phase(entry)?;
+        let config = read_service_config(entry, &mut total_config)?;
+        let package = request_required_string(entry, "plugin_package")?;
+        if !valid_package(&package) {
+            return Err("MAS 服务插件包名无效".to_string());
+        }
+        let hash = request_required_string(entry, "plugin_hash")?;
+        if !valid_hash(&hash) {
+            return Err("MAS 服务插件摘要无效".to_string());
+        }
+        result.push(ServiceDeclaration { name, module, phase, config, package, hash });
+    }
+    Ok(result)
+}
+
+fn verify_local_user_session(object: &Map<String, Value>) -> Result<(), String> {
+    let tree = object.get("tree").and_then(Value::as_object)
+        .ok_or_else(|| "MAS run 请求缺少任务树".to_string())?;
+    let info = tree.get("info").and_then(Value::as_object)
+        .ok_or_else(|| "MAS run 请求缺少任务信息".to_string())?;
+    let session = info.get("execution_session").and_then(Value::as_object)
+        .ok_or_else(|| "MAS run 请求缺少执行会话".to_string())?;
+    if session.is_empty() {
+        return Err("MAS run 请求缺少执行会话".to_string());
+    }
+    let kind = session.get("kind").and_then(Value::as_str)
+        .ok_or_else(|| "MAS run 执行会话类型无效".to_string())?;
+    if kind != "local_user" {
+        return Err("MAS 远端执行仅允许 local_user 会话".to_string());
+    }
+    let channel = session.get("channel_id").and_then(Value::as_str)
+        .ok_or_else(|| "MAS local_user 会话缺少通道标识".to_string())?;
+    if channel.is_empty() || channel.contains(':') || channel.chars().any(char::is_whitespace) {
+        return Err("MAS local_user 会话通道标识无效".to_string());
+    }
+    match object.get("session_kind") {
+        None => {}
+        Some(Value::String(declared)) if declared == "local_user" => {}
+        Some(Value::String(declared)) if declared == "main" =>
+            return Err("MAS 远端执行禁止 main 会话".to_string()),
+        Some(_) => return Err("MAS run 请求的会话类型无效".to_string()),
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_remote_run_request_with_manifest(
+    manifest: &Manifest,
+    request: &Value,
+    package: &str,
+    module: &str,
+    plugin_hash: &str,
+) -> Result<(), String> {
+    let object = request.as_object().ok_or_else(|| "MAS run 请求不是对象".to_string())?;
+    if object.get("type").and_then(Value::as_str) != Some("run")
+        || object.get("module").and_then(Value::as_str) != Some(module)
+        || object.get("plugin_package").and_then(Value::as_str) != Some(package)
+        || object.get("plugin_hash").and_then(Value::as_str) != Some(plugin_hash)
+    {
+        return Err("MAS run 请求的主插件身份与目标清单不一致".to_string());
+    }
+    let main = manifest.resolve_identity(package, plugin_hash)?;
+    if main.module != module {
+        return Err("MAS run 请求模块与目标清单不一致".to_string());
+    }
+    verify_local_user_session(object)?;
+    let declared = read_service_declarations(manifest, &main)?;
+    let requested = read_request_service_plugins(object)?;
+    if declared.len() != requested.len() {
+        return Err("MAS 服务插件数量与主插件声明不一致".to_string());
+    }
+    for (expected, actual) in declared.iter().zip(requested.iter()) {
+        if expected.name != actual.name
+            || expected.module != actual.module
+            || expected.phase != actual.phase
+            || expected.package != actual.package
+            || expected.hash != actual.hash
+            || expected.config != actual.config
+        {
+            return Err(format!("MAS 服务插件 {} 与主插件声明不一致", expected.name));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_remote_run_request(
+    request: &Value,
+    package: &str,
+    module: &str,
+    plugin_hash: &str,
+) -> Result<(), String> {
+    let manifest = embedded_manifest()?;
+    verify_remote_run_request_with_manifest(&manifest, request, package, module, plugin_hash)
 }
 
 pub fn asset_ready(asset: &TrustedAsset) -> bool {
@@ -800,5 +1401,263 @@ mod tests {
         assert!(is_lock_busy(&error), "unexpected lock error: {error}");
         drop(second);
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn remote_manifest_value() -> Value {
+        let main_hash = "b".repeat(64);
+        let dependency_hash = "c".repeat(64);
+        let elevated_hash = "d".repeat(64);
+        let unrelated_hash = "e".repeat(64);
+        json!({
+            "schema": 2,
+            "tag": "build-test",
+            "runtime": {
+                "sha256": "a".repeat(64), "bytes": 10, "entry": "python.exe",
+                "license": "PSF", "source": "https://example.invalid/runtime"
+            },
+            "services": {
+                "sample_dependency": {
+                    "plugin_package": "auto-mas-dep",
+                    "plugin_hash": dependency_hash.clone()
+                }
+            },
+            "plugins": {
+                "auto-mas-main": {
+                    "sha256": main_hash, "bytes": 20, "module": "main_mod",
+                    "entry": "src/main_mod/__init__.py", "version": "1.0", "script_type": "Probe",
+                    "plugin_id": "main_plugin",
+                    "supported_modes": ["AutoProxy", "ScriptConfig"],
+                    "supports_execution": true,
+                    "requires_elevation": false,
+                    "license": "MIT", "source": "https://example.invalid/main",
+                    "service_plugins": [{
+                        "name": "sample_dependency",
+                        "module": "dep_mod.plugin:Plugin",
+                        "phase": "before",
+                        "config": {"limit": 3}
+                    }]
+                },
+                "auto-mas-dep": {
+                    "sha256": dependency_hash, "bytes": 30, "module": "dep_mod",
+                    "entry": "src/dep_mod/__init__.py", "version": "1.0", "script_type": "Dep",
+                    "plugin_id": "sample_dependency",
+                    "supported_modes": [],
+                    "supports_execution": false,
+                    "requires_elevation": false,
+                    "license": "MIT", "source": "https://example.invalid/dep"
+                },
+                "auto-mas-elevated": {
+                    "sha256": elevated_hash, "bytes": 40, "module": "elevated_mod",
+                    "entry": "src/elevated_mod/__init__.py", "version": "1.0", "script_type": "Elevated",
+                    "plugin_id": "elevated_plugin",
+                    "supported_modes": ["AutoProxy"],
+                    "supports_execution": false,
+                    "requires_elevation": true,
+                    "license": "MIT", "source": "https://example.invalid/elevated"
+                },
+                "auto-mas-unrelated": {
+                    "sha256": unrelated_hash, "bytes": 50, "module": "unrelated_mod",
+                    "entry": "src/unrelated_mod/__init__.py", "version": "1.0", "script_type": "Unrelated",
+                    "plugin_id": "unrelated_plugin",
+                    "supported_modes": ["AutoProxy"],
+                    "supports_execution": true,
+                    "requires_elevation": false,
+                    "license": "MIT", "source": "https://example.invalid/unrelated"
+                }
+            }
+        })
+    }
+
+    fn remote_manifest(value: &Value) -> Manifest {
+        parse_manifest(value.to_string().as_bytes()).unwrap()
+    }
+
+    fn valid_remote_run_request() -> Value {
+        json!({
+            "type": "run",
+            "module": "main_mod",
+            "plugin_package": "auto-mas-main",
+            "plugin_hash": "b".repeat(64),
+            "session_kind": "local_user",
+            "service_plugins": [{
+                "name": "sample_dependency",
+                "module": "dep_mod.plugin:Plugin",
+                "phase": "before",
+                "config": {"limit": 3},
+                "plugin_package": "auto-mas-dep",
+                "plugin_hash": "c".repeat(64)
+            }],
+            "tree": {
+                "info": {
+                    "execution_session": {
+                        "kind": "local_user",
+                        "channel_id": "channel-1"
+                    }
+                }
+            }
+        })
+    }
+
+    fn verify_fixture_run(manifest: &Manifest, request: &Value) -> Result<(), String> {
+        verify_remote_run_request_with_manifest(
+            manifest,
+            request,
+            "auto-mas-main",
+            "main_mod",
+            &"b".repeat(64),
+        )
+    }
+
+    #[test]
+    fn remote_launch_requires_executable_non_elevated_autoproxy_plugin() {
+        let value = remote_manifest_value();
+        let manifest = remote_manifest(&value);
+        let runtime_hash = "a".repeat(64);
+        let plugin_hash = "b".repeat(64);
+        assert!(verify_remote_launch_with_manifest(
+            &manifest, "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
+        ).is_ok());
+
+        let mut missing_execution = value.clone();
+        let _ = missing_execution["plugins"]["auto-mas-main"].as_object_mut().unwrap()
+            .remove("supports_execution");
+        assert!(verify_remote_launch_with_manifest(
+            &remote_manifest(&missing_execution), "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
+        ).is_err());
+
+        let mut no_auto_proxy = value.clone();
+        no_auto_proxy["plugins"]["auto-mas-main"]["supported_modes"] = json!(["ScriptConfig"]);
+        assert!(verify_remote_launch_with_manifest(
+            &remote_manifest(&no_auto_proxy), "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
+        ).is_err());
+
+        let mut elevated = value;
+        elevated["plugins"]["auto-mas-main"]["requires_elevation"] = json!(true);
+        let error = verify_remote_launch_with_manifest(
+            &remote_manifest(&elevated), "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
+        ).unwrap_err();
+        assert!(error.contains("提权"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn remote_run_requires_local_user_session() {
+        let manifest = remote_manifest(&remote_manifest_value());
+        let request = valid_remote_run_request();
+        assert!(verify_fixture_run(&manifest, &request).is_ok());
+
+        let mut main_session = request.clone();
+        main_session["tree"]["info"]["execution_session"]["kind"] = json!("main");
+        assert!(verify_fixture_run(&manifest, &main_session).is_err());
+
+        let mut mismatched_kind = request.clone();
+        mismatched_kind["session_kind"] = json!("main");
+        assert!(verify_fixture_run(&manifest, &mismatched_kind).is_err());
+
+        let mut invalid_channel = request.clone();
+        invalid_channel["tree"]["info"]["execution_session"]["channel_id"] = json!("bad:channel");
+        assert!(verify_fixture_run(&manifest, &invalid_channel).is_err());
+
+        let mut missing_session = request.clone();
+        let _ = missing_session["tree"]["info"].as_object_mut().unwrap().remove("execution_session");
+        assert!(verify_fixture_run(&manifest, &missing_session).is_err());
+
+        let mut legacy_local_user = request;
+        let _ = legacy_local_user.as_object_mut().unwrap().remove("session_kind");
+        assert!(verify_fixture_run(&manifest, &legacy_local_user).is_ok());
+    }
+
+    #[test]
+    fn remote_run_services_must_match_main_declarations() {
+        let manifest = remote_manifest(&remote_manifest_value());
+        let request = valid_remote_run_request();
+        assert!(verify_fixture_run(&manifest, &request).is_ok());
+
+        let mut missing = request.clone();
+        let _ = missing.as_object_mut().unwrap().remove("service_plugins");
+        assert!(verify_fixture_run(&manifest, &missing).is_err());
+
+        let mut empty = request.clone();
+        empty["service_plugins"] = json!([]);
+        assert!(verify_fixture_run(&manifest, &empty).is_err());
+
+        let mut extra = request.clone();
+        extra["service_plugins"].as_array_mut().unwrap().push(json!({
+            "name": "unrelated",
+            "module": "unrelated_mod:Plugin",
+            "phase": "before",
+            "config": null,
+            "plugin_package": "auto-mas-unrelated",
+            "plugin_hash": "e".repeat(64)
+        }));
+        assert!(verify_fixture_run(&manifest, &extra).is_err());
+
+        for (field, replacement) in [
+            ("name", json!("other")),
+            ("module", json!("dep_mod.other:Plugin")),
+            ("phase", json!("after")),
+            ("plugin_package", json!("auto-mas-unrelated")),
+            ("plugin_hash", json!("e".repeat(64))),
+            ("config", json!({"limit": 4})),
+        ] {
+            let mut changed = request.clone();
+            changed["service_plugins"][0][field] = replacement;
+            assert!(verify_fixture_run(&manifest, &changed).is_err(), "field {field} was not verified");
+        }
+
+        let mut extra_field = request;
+        extra_field["service_plugins"][0]["path"] = json!("unexpected");
+        assert!(verify_fixture_run(&manifest, &extra_field).is_err());
+    }
+
+    #[test]
+    fn remote_run_rejects_untrusted_or_elevated_service_declarations() {
+        let mut unknown = remote_manifest_value();
+        let _ = unknown["services"].as_object_mut().unwrap().remove("sample_dependency");
+        assert!(verify_fixture_run(&remote_manifest(&unknown), &valid_remote_run_request()).is_err());
+
+        let mut self_reference = remote_manifest_value();
+        self_reference["plugins"]["auto-mas-main"]["service_plugins"][0]["name"] = json!("main_self");
+        self_reference["services"]["main_self"] = json!({
+            "plugin_package": "auto-mas-main",
+            "plugin_hash": "b".repeat(64)
+        });
+        assert!(verify_fixture_run(&remote_manifest(&self_reference), &valid_remote_run_request()).is_err());
+
+        let mut elevated_dependency = remote_manifest_value();
+        elevated_dependency["plugins"]["auto-mas-dep"]["requires_elevation"] = json!(true);
+        assert!(verify_fixture_run(&remote_manifest(&elevated_dependency), &valid_remote_run_request()).is_err());
+
+        let mut wrong_module = remote_manifest_value();
+        wrong_module["plugins"]["auto-mas-main"]["service_plugins"][0]["module"] = json!("unrelated_mod:Plugin");
+        assert!(verify_fixture_run(&remote_manifest(&wrong_module), &valid_remote_run_request()).is_err());
+
+        let mut wrong_hash = remote_manifest_value();
+        wrong_hash["services"]["sample_dependency"]["plugin_hash"] = json!("f".repeat(64));
+        assert!(verify_fixture_run(&remote_manifest(&wrong_hash), &valid_remote_run_request()).is_err());
+    }
+
+    #[test]
+    fn legacy_manifest_without_services_keeps_empty_service_declarations() {
+        let mut value = remote_manifest_value();
+        let _ = value["plugins"]["auto-mas-main"].as_object_mut().unwrap().remove("service_plugins");
+        let _ = value.as_object_mut().unwrap().remove("services");
+        let manifest = remote_manifest(&value);
+        let runtime_hash = "a".repeat(64);
+        let plugin_hash = "b".repeat(64);
+        assert!(verify_remote_launch_with_manifest(
+            &manifest, "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
+        ).is_ok());
+
+        let mut request = valid_remote_run_request();
+        let _ = request.as_object_mut().unwrap().remove("service_plugins");
+        assert!(verify_fixture_run(&manifest, &request).is_ok());
+
+        let extra = valid_remote_run_request();
+        assert!(verify_fixture_run(&manifest, &extra).is_err());
+
+        let mut forged = valid_remote_run_request();
+        forged["services"] = remote_manifest_value()["services"].clone();
+        forged["manifest"] = remote_manifest_value();
+        assert!(verify_fixture_run(&manifest, &forged).is_err());
     }
 }

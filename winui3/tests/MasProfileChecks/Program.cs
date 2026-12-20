@@ -386,6 +386,427 @@ void Rejects(Action action, string name)
     catch (Exception error) { throw new InvalidOperationException(name + ": " + error.GetType().Name); }
     throw new InvalidOperationException(name);
 }
+void RejectsWith(Action action, Type exceptionType, string name)
+{
+    try { action(); }
+    catch (Exception error) when (error.GetType() == exceptionType) { Check(true, name); return; }
+    catch (Exception error) { throw new InvalidOperationException(name + ": " + error.GetType().Name); }
+    throw new InvalidOperationException(name);
+}
+
+var accountPasswordKey = MasEditorSchema.Legacy("BetterGI").AccountPasswordField;
+Check(accountPasswordKey.Length > 0 && MasEditorSchema.IsSensitiveFieldName(accountPasswordKey),
+    "legacy password field is sensitive");
+Check(MasEditorSchema.IsSensitiveFieldName("apiToken") &&
+      MasEditorSchema.IsSensitiveFieldName("CookieHeader") &&
+      MasEditorSchema.IsSensitiveFieldName("用户密码") &&
+      MasEditorSchema.IsSensitiveFieldName("访问令牌"),
+    "sensitive field names are recognized");
+Check(!MasEditorSchema.IsSensitiveFieldName("passive") &&
+      !MasEditorSchema.IsSensitiveFieldName("bypass") &&
+      !MasEditorSchema.IsSensitiveFieldName("note"),
+    "passive and ordinary field names are not sensitive");
+
+var declaredEditorJson = new JsonObject
+{
+    ["script_root_group"] = "Script",
+    ["script_root_field"] = "RootPath",
+    ["script_root_kind"] = "dir",
+    ["script_name_group"] = "Info",
+    ["script_name_field"] = "Name",
+    ["account_group"] = "userinfo",
+    ["account_name_field"] = "name",
+    ["account_id_field"] = "id",
+    ["account_" + accountPasswordKey + "_field"] = accountPasswordKey,
+    ["account_enabled_field"] = "enabled",
+    ["account_plan_field"] = "plan",
+    ["account_plan_fixed"] = "Fixed",
+    ["plan_name_group"] = "Info",
+    ["plan_name_field"] = "Name",
+    ["script_fields"] = new JsonArray(
+        "Extras.Enabled",
+        new JsonObject { ["path"] = "Extras.Countdown", ["kind"] = "integer", ["label"] = "倒计时" },
+        new JsonObject
+        {
+            ["group"] = "Extras",
+            ["field"] = "Mode",
+            ["type"] = "select",
+            ["options"] = new JsonArray("auto", "manual"),
+        },
+        new JsonObject { ["group"] = "Extras", ["field"] = "Payload", ["kind"] = "object" },
+        new JsonObject { ["group"] = "Extras", ["field"] = "Token", ["kind"] = "string" },
+        new JsonObject { ["group"] = "Extras", ["field"] = "Passive" },
+        new JsonObject
+        {
+            ["group"] = "Extras",
+            ["field"] = "SecretValue",
+            ["secret"] = true,
+            ["required"] = true,
+        }),
+    ["account_fields"] = new JsonArray(
+        new JsonObject { ["group"] = "userinfo", ["field"] = "Limit", ["kind"] = "number" }),
+    ["plan_fields"] = new JsonArray(
+        new JsonObject
+        {
+            ["group"] = "Extra",
+            ["field"] = "Mode",
+            ["kind"] = "enum",
+            ["options"] = new JsonArray("weekly", "daily"),
+        }),
+    ["fields"] = new JsonArray(
+        new JsonObject
+        {
+            ["section"] = "account",
+            ["path"] = "userinfo.Region",
+            ["kind"] = "choice",
+            ["options"] = new JsonArray("cn", "global"),
+        },
+        new JsonObject { ["section"] = "plan", ["path"] = "Info.Note" }),
+};
+
+var declaredSchema = MasEditorSchema.Parse(declaredEditorJson);
+Check(declaredSchema is not null, "declarative editor schema parses");
+Check(declaredSchema!.ScriptRootGroup == "Script" && declaredSchema.ScriptRootField == "RootPath" &&
+      declaredSchema.HasScriptRoot && !declaredSchema.ScriptRootIsFile,
+    "declarative script root parsed");
+Check(declaredSchema.HasScriptName && declaredSchema.ScriptNamePath == "Info.Name" &&
+      declaredSchema.AccountGroup == "userinfo" && declaredSchema.HasAccountId &&
+      declaredSchema.AccountPasswordField == accountPasswordKey && declaredSchema.HasPlanMap,
+    "declarative script name, account and plan fields parsed");
+Check(declaredSchema.Fields.Count == 11, "declarative field lists are merged and deduplicated");
+var declaredCountdown = declaredSchema.Fields.FirstOrDefault(field =>
+    field.Section == "script" && field.Group == "Extras" && field.Field == "Countdown");
+Check(declaredCountdown is { Kind: "int", Label: "倒计时" } &&
+      declaredCountdown.Path == "Extras.Countdown" && declaredCountdown.DisplayLabel == "倒计时",
+    "path string and integer field normalized");
+var declaredMode = declaredSchema.Fields.First(field => field.Field == "Mode");
+Check(declaredMode.Kind == "enum" && declaredMode.HasOptions &&
+      declaredMode.Options.SequenceEqual(new[] { "auto", "manual" }),
+    "enum options parsed");
+Check(declaredSchema.Fields.First(field => field.Field == "Payload").Kind == "json",
+    "object field normalized to json");
+Check(declaredSchema.Fields.First(field => field.Field == "Token") is { Kind: "secret", Secret: true },
+    "sensitive field name becomes secret");
+Check(declaredSchema.Fields.First(field => field.Field == "Passive") is { Kind: "string", Secret: false },
+    "passive field stays ordinary string");
+Check(declaredSchema.Fields.First(field => field.Field == "SecretValue") is
+      { Kind: "secret", Secret: true, Required: true },
+    "secret and required metadata preserved");
+Check(declaredSchema.Fields.First(field => field.Field == "Region") is
+      { Section: "account", Kind: "enum" },
+    "sectioned fields entry parsed");
+Check(declaredSchema.Fields.Any(field => field.Section == "plan" && field.Field == "Note"),
+    "plan declared field parsed");
+
+var missingAccountName = (JsonObject)declaredEditorJson.DeepClone();
+missingAccountName.Remove("account_name_field");
+Check(MasEditorSchema.Parse(missingAccountName) is null, "schema without account name rejected");
+var badRootKind = (JsonObject)declaredEditorJson.DeepClone();
+badRootKind["script_root_kind"] = "archive";
+Check(MasEditorSchema.Parse(badRootKind) is null, "unknown script root kind rejected");
+var badPair = (JsonObject)declaredEditorJson.DeepClone();
+badPair["plan_name_field"] = "";
+Check(MasEditorSchema.Parse(badPair) is null, "partial plan name path rejected");
+var badFieldName = (JsonObject)declaredEditorJson.DeepClone();
+badFieldName["account_id_field"] = "bad-id";
+Check(MasEditorSchema.Parse(badFieldName) is null, "invalid account field name rejected");
+
+var declaredJson =
+    "{\"script\":{\"Script\":{\"RootPath\":\"C:\\\\Probe\"},\"Info\":{\"Name\":\"示例\"}," +
+    "\"Extras\":{\"Enabled\":false,\"Countdown\":5,\"Token\":\"tok\",\"Passive\":true,\"Unknown\":\"u\"}," +
+    "\"Unmanaged\":{\"Flag\":true}}," +
+    "\"users\":{\"" + accountA + "\":{\"userinfo\":{\"name\":\"甲\",\"id\":\"id-a\"," +
+    "\"enabled\":true,\"plan\":\"Fixed\",\"Limit\":2,\"Extra\":\"a\"},\"Notes\":{\"Keep\":1}}," +
+    "\"" + accountB + "\":{\"userinfo\":{\"name\":\"乙\",\"id\":\"id-b\"," +
+    "\"enabled\":true,\"plan\":\"Fixed\",\"Limit\":3}}}," +
+    "\"user\":{\"userinfo\":{\"name\":\"甲\"}},\"plans\":{}}";
+var declaredProfile = MasProfile.Parse(declaredJson, "Probe", declaredSchema);
+Check(declaredProfile.SelectedAccountId == accountA && declaredProfile.AccountName == "甲" &&
+      declaredProfile.AccountId == "id-a" && declaredProfile.AccountCount == 2,
+    "declarative profile reads accounts");
+
+var discoveredScriptFields = declaredProfile.AvailableScriptFields;
+Check(discoveredScriptFields.Any(field => field.Group == "Extras" && field.Field == "Countdown" &&
+                                          field.Kind == "int" && field.Label == "倒计时"),
+    "discovered script field keeps declaration");
+Check(discoveredScriptFields.Any(field => field.Field == "Mode" && field.Kind == "enum" &&
+                                          field.Options.Length == 2),
+    "missing declared field is still editable");
+Check(discoveredScriptFields.Any(field => field.Field == "Token" && field.Kind == "secret") &&
+      discoveredScriptFields.Any(field => field.Field == "Passive" && !field.Secret),
+    "discovered script fields distinguish secret and passive values");
+Check(discoveredScriptFields.Any(field => field.Group == "Unmanaged" && field.Field == "Flag" &&
+                                          field.Kind == "bool") &&
+      discoveredScriptFields.Any(field => field.Group == "Extras" && field.Field == "Unknown"),
+    "existing JSON fields are discovered alongside declarations");
+Check(!discoveredScriptFields.Any(field =>
+        (field.Group == "Script" && field.Field == "RootPath") ||
+        (field.Group == "Info" && field.Field == "Name")),
+    "managed script root and name fields are excluded");
+
+var discoveredAccountFields = declaredProfile.AvailableAccountFields;
+Check(discoveredAccountFields.Any(field => field.Group == "userinfo" && field.Field == "Limit" &&
+                                           field.Kind == "number") &&
+      discoveredAccountFields.Any(field => field.Group == "userinfo" && field.Field == "Region" &&
+                                           field.Kind == "enum") &&
+      discoveredAccountFields.Any(field => field.Group == "userinfo" && field.Field == "Extra"),
+    "account declared and existing fields are discovered");
+Check(discoveredAccountFields.Any(field => field.Group == "Notes" && field.Field == "Keep" &&
+                                           field.Kind == "int"),
+    "unknown account groups remain discoverable");
+var managedAccountFields = new[]
+{
+    "name", "id", "enabled", "plan", accountPasswordKey,
+};
+Check(!discoveredAccountFields.Any(field =>
+        field.Group == "userinfo" && managedAccountFields.Contains(field.Field)),
+    "managed account fields are excluded");
+
+Check(declaredProfile.GetConfigValue("script", "Extras", "Countdown")?.GetValue<int>() == 5 &&
+      declaredProfile.GetConfigValue("account", "userinfo", "Limit")?.GetValue<int>() == 2,
+    "config values are read from script and current account");
+declaredProfile.SetConfigValue("account", "userinfo", "Limit", 20);
+declaredProfile.SetConfigValue("account", "userinfo", "OnlyA", "a");
+declaredProfile.SetConfigValue("script", "Extras", "Nested", new JsonObject { ["keep"] = 1 });
+var nestedCopy = declaredProfile.GetConfigValue("script", "Extras", "Nested")!.AsObject();
+nestedCopy["keep"] = 2;
+Check(declaredProfile.GetConfigValue("account", "userinfo", "Limit")?.GetValue<int>() == 20 &&
+      declaredProfile.GetConfigValue("script", "Extras", "Nested")!.AsObject()["keep"]!.GetValue<int>() == 1,
+    "config values are isolated per account and returned as clones");
+Check(declaredProfile.SelectAccount(accountB) && declaredProfile.AccountName == "乙" &&
+      declaredProfile.GetConfigValue("account", "userinfo", "Limit")?.GetValue<int>() == 3 &&
+      declaredProfile.GetConfigValue("account", "userinfo", "OnlyA") is null &&
+      !declaredProfile.AvailableAccountFields.Any(field => field.Field == "OnlyA"),
+    "switching account isolates declared and existing account fields");
+declaredProfile.SetConfigValue("account", "userinfo", "OnlyB", "b");
+Check(declaredProfile.SelectAccount(accountA) &&
+      declaredProfile.GetConfigValue("account", "userinfo", "OnlyB") is null &&
+      declaredProfile.GetConfigValue("account", "userinfo", "OnlyA")?.GetValue<string>() == "a",
+    "account values roundtrip independently");
+declaredProfile.SetConfigValue("account", "userinfo", "OnlyA", null);
+declaredProfile.SetConfigValue("script", "Extras", "Countdown", null);
+Check(declaredProfile.GetConfigValue("account", "userinfo", "OnlyA") is null &&
+      declaredProfile.GetConfigValue("script", "Extras", "Countdown") is null,
+    "null config value removes field");
+Rejects(() => declaredProfile.GetConfigValue("plan", "Extras", "Countdown"),
+    "GetConfigValue rejects unknown section");
+Rejects(() => declaredProfile.GetConfigValue("script", "bad-group", "Countdown"),
+    "GetConfigValue rejects invalid group");
+Rejects(() => declaredProfile.GetConfigValue("script", "Extras", "bad-field"),
+    "GetConfigValue rejects invalid field");
+Rejects(() => declaredProfile.SetConfigValue("plan", "Extras", "Countdown", 1),
+    "SetConfigValue rejects unknown section");
+Rejects(() => declaredProfile.SetConfigValue("script", "Extras", "bad-field", 1),
+    "SetConfigValue rejects invalid field");
+
+var planA = declaredProfile.AddPlan("计划甲");
+var planB = declaredProfile.AddPlan("计划乙");
+var planFieldsA = declaredProfile.AvailablePlanFields(planA);
+Check(planFieldsA.Any(field => field.Section == "plan" && field.Group == "Info" &&
+                               field.Field == "Note" && field.Kind == "string") &&
+      planFieldsA.Any(field => field.Group == "Extra" && field.Field == "Mode" &&
+                               field.Kind == "enum" && field.Options.Length == 2) &&
+      !planFieldsA.Any(field => field.Group == "Info" && field.Field == "Name"),
+    "plan declared fields are editable and plan name stays managed");
+declaredProfile.SetPlanConfigValue(planA, "Info", "Note", "甲备注");
+declaredProfile.SetPlanConfigValue(planA, "Extra", "Custom", true);
+declaredProfile.SetPlanConfigValue(planB, "Info", "Note", "乙备注");
+Check(declaredProfile.GetPlanConfigValue(planA, "Info", "Note")?.GetValue<string>() == "甲备注" &&
+      declaredProfile.GetPlanConfigValue(planB, "Info", "Note")?.GetValue<string>() == "乙备注" &&
+      declaredProfile.GetPlanConfigValue(planB, "Extra", "Custom") is null,
+    "plan field values stay isolated per plan");
+Check(declaredProfile.AvailablePlanFields(planA).Any(field => field.Group == "Extra" &&
+                                                             field.Field == "Custom" &&
+                                                             field.Kind == "bool") &&
+      declaredProfile.AvailablePlanFields("missing-plan").Count == 0,
+    "plan fields discover existing JSON fields and missing plans return none");
+declaredProfile.SetPlanJson(planB,
+    "{\"Info\":{\"Name\":\"计划乙\",\"Note\":\"旧值\",\"Keep\":1}," +
+    "\"Extra\":{\"Unknown\":\"u\",\"Flag\":false}}");
+declaredProfile.SetPlanConfigValue(planB, "Info", "Note", "新值");
+var planBJson = JsonNode.Parse(declaredProfile.GetPlanJson(planB))!.AsObject();
+Check(planBJson["Info"]!["Note"]!.GetValue<string>() == "新值" &&
+      planBJson["Info"]!["Keep"]!.GetValue<int>() == 1 &&
+      planBJson["Extra"]!["Unknown"]!.GetValue<string>() == "u" &&
+      planBJson["Extra"]!["Flag"]!.GetValue<bool>() == false,
+    "plan field edits preserve unknown fields when plans JSON is edited");
+declaredProfile.SetPlanConfigValue(planB, "Extra", "Unknown", null);
+Check(JsonNode.Parse(declaredProfile.GetPlanJson(planB))!["Extra"]!["Unknown"] is null &&
+      JsonNode.Parse(declaredProfile.GetPlanJson(planB))!["Extra"]!["Flag"]!.GetValue<bool>() == false,
+    "null plan field removes only that field");
+var planJson = JsonNode.Parse(declaredProfile.ToJson())!.AsObject();
+var accountScope = planJson["users"]!.ToJsonString() + planJson["user"]!.ToJsonString();
+Check(!accountScope.Contains("甲备注") && !accountScope.Contains("乙备注") &&
+      declaredProfile.User["userinfo"]!["Note"] is null &&
+      !declaredProfile.AvailableAccountFields.Any(field => field.Group == "Info" && field.Field == "Note"),
+    "plan fields are never written into accounts");
+Check(declaredProfile.SelectAccount(accountB) &&
+      declaredProfile.GetPlanConfigValue(planA, "Info", "Note")?.GetValue<string>() == "甲备注" &&
+      declaredProfile.SelectAccount(accountA),
+    "switching accounts keeps shared plan field values");
+Rejects(() => declaredProfile.GetPlanConfigValue("missing-plan", "Info", "Note"),
+    "GetPlanConfigValue rejects missing plan");
+Rejects(() => declaredProfile.SetPlanConfigValue("missing-plan", "Info", "Note", "x"),
+    "SetPlanConfigValue rejects missing plan");
+Rejects(() => declaredProfile.SetPlanConfigValue(planA, "bad-group", "Note", "x"),
+    "SetPlanConfigValue rejects invalid plan group");
+Rejects(() => declaredProfile.SetPlanConfigValue(planA, "Info", "bad-field", "x"),
+    "SetPlanConfigValue rejects invalid plan field");
+
+Check(declaredProfile.ScriptName == "示例", "script name reads declared field");
+declaredProfile.ScriptName = "改名";
+declaredProfile.SetScriptRootPath(@"D:\ProbeScripts");
+Check(declaredProfile.ScriptName == "改名" &&
+      declaredProfile.ScriptRootValue == @"D:\ProbeScripts" &&
+      declaredProfile.GetConfigValue("script", "Script", "RootPath")?.GetValue<string>() == @"D:\ProbeScripts",
+    "script name and root write declared fields");
+
+var emittedEditor = declaredSchema.ToJsonObject();
+var parsedEditor = MasEditorSchema.Parse(emittedEditor);
+Check(parsedEditor is not null && parsedEditor.Fields.Count == declaredSchema.Fields.Count,
+    "editor schema metadata roundtrips");
+Check(parsedEditor!.ScriptRootGroup == "Script" && parsedEditor.ScriptRootField == "RootPath" &&
+      parsedEditor.AccountPasswordField == accountPasswordKey &&
+      parsedEditor.HasPlanMap && parsedEditor.PlanNameField == "Name",
+    "editor schema locations roundtrip");
+Check(parsedEditor.Fields.First(field => field.Field == "Countdown") is
+      { Kind: "int", Label: "倒计时" },
+    "editor field kind and label roundtrip");
+Check(parsedEditor.Fields.First(field => field.Field == "Mode").Options
+        .SequenceEqual(new[] { "auto", "manual" }),
+    "editor enum options roundtrip");
+Check(parsedEditor.Fields.First(field => field.Field == "SecretValue") is
+      { Kind: "secret", Secret: true, Required: true },
+    "editor secret and required flags roundtrip");
+
+var bulkEditorJson = (JsonObject)declaredEditorJson.DeepClone();
+bulkEditorJson.Remove("script_fields");
+bulkEditorJson.Remove("account_fields");
+bulkEditorJson.Remove("plan_fields");
+var bulkEditorFields = new JsonArray();
+for (var index = 0; index < 314; index++)
+{
+    bulkEditorFields.Add(new JsonObject
+    {
+        ["section"] = "script",
+        ["group"] = "Bulk",
+        ["field"] = $"Field{index:000}",
+        ["kind"] = "string",
+    });
+}
+bulkEditorFields.Add(new JsonObject
+{
+    ["section"] = "script",
+    ["group"] = "Bulk",
+    ["field"] = "DynamicAccessToken315",
+    ["kind"] = "string",
+});
+bulkEditorJson["fields"] = bulkEditorFields;
+var bulkSchema = MasEditorSchema.Parse(bulkEditorJson);
+Check(bulkSchema is not null && bulkSchema.Fields.Count == 315,
+    "315 declared fields parse without truncation");
+var bulkTrailing = bulkSchema!.Fields[314];
+Check(bulkTrailing is { Group: "Bulk", Field: "DynamicAccessToken315", Kind: "secret", Secret: true },
+    "315th declared field keeps trailing dynamic secret classification");
+var bulkEmitted = bulkSchema.ToJsonObject();
+var bulkEmittedFields = bulkEmitted["fields"] as JsonArray;
+Check(bulkEmittedFields is not null && bulkEmittedFields.Count == 315 &&
+      bulkEmittedFields[314]!["secret"]?.GetValue<bool>() == true,
+    "315 declared fields serialize without truncation and keep secret flag");
+var bulkSchemaRoundtrip = MasEditorSchema.Parse(bulkEmitted);
+Check(bulkSchemaRoundtrip is not null && bulkSchemaRoundtrip.Fields.Count == 315 &&
+      bulkSchemaRoundtrip.Fields[314] is
+          { Field: "DynamicAccessToken315", Kind: "secret", Secret: true },
+    "315 declared fields roundtrip through schema JSON");
+
+var bulkScript = new JsonObject
+{
+    ["Script"] = new JsonObject { ["RootPath"] = @"D:\BulkProbe" },
+    ["Info"] = new JsonObject { ["Name"] = "批量探针" },
+    ["Bulk"] = new JsonObject(),
+};
+var bulkScriptGroup = bulkScript["Bulk"]!.AsObject();
+for (var index = 0; index < 314; index++) bulkScriptGroup[$"Field{index:000}"] = $"value-{index}";
+bulkScriptGroup["DynamicAccessToken315"] = "secret-tail";
+var bulkProfileJson = new JsonObject
+{
+    ["script"] = bulkScript,
+    ["plans"] = new JsonObject(),
+}.ToJsonString();
+var bulkProfile = MasProfile.Parse(bulkProfileJson, "Probe", bulkSchema);
+var bulkDiscovered = bulkProfile.AvailableScriptFields;
+Check(bulkDiscovered.Count == 315 &&
+      bulkDiscovered[314] is { Field: "DynamicAccessToken315", Kind: "secret", Secret: true },
+    "315 discovered script fields keep trailing dynamic secret");
+var bulkProfileRoundtrip = MasProfile.Parse(bulkProfile.ToJson(), "Probe", bulkSchema);
+var bulkRediscovered = bulkProfileRoundtrip.AvailableScriptFields;
+Check(bulkRediscovered.Count == 315 &&
+      bulkRediscovered[314] is { Field: "DynamicAccessToken315", Kind: "secret", Secret: true } &&
+      bulkProfileRoundtrip.GetConfigValue("script", "Bulk", "DynamicAccessToken315")?.GetValue<string>() ==
+      "secret-tail",
+    "315 fields roundtrip through profile JSON and discovery");
+
+var bulkPlanProfile = MasProfile.CreateDefault("Probe", null, null, MasEditorSchema.Legacy("Probe"));
+var bulkPlanId = bulkPlanProfile.AddPlan("批量计划");
+var bulkPlanGroup = new JsonObject();
+for (var index = 0; index < 314; index++) bulkPlanGroup[$"Field{index:000}"] = $"plan-{index}";
+bulkPlanGroup["DynamicAccessToken315"] = "plan-secret-tail";
+bulkPlanProfile.Plans[bulkPlanId]!.AsObject()["Bulk"] = bulkPlanGroup;
+var bulkPlanFields = bulkPlanProfile.AvailablePlanFields(bulkPlanId);
+Check(bulkPlanFields.Count == 315 &&
+      bulkPlanFields[314] is { Field: "DynamicAccessToken315", Kind: "secret", Secret: true },
+    "315 plan fields keep trailing dynamic secret");
+
+var oversizedEditorJson = (JsonObject)bulkEditorJson.DeepClone();
+var oversizedEditorFields = oversizedEditorJson["fields"]!.AsArray();
+for (var index = 315; index <= MasEditorSchema.MaxFields; index++)
+{
+    oversizedEditorFields.Add(new JsonObject
+    {
+        ["section"] = "script",
+        ["group"] = "Bulk",
+        ["field"] = $"Overflow{index:0000}",
+        ["kind"] = "string",
+    });
+}
+RejectsWith(() => MasEditorSchema.Parse(oversizedEditorJson), typeof(InvalidOperationException),
+    "schema parse rejects more than 1024 declared fields");
+var oversizedSchema = new MasEditorSchema
+{
+    Fields = Enumerable.Range(0, MasEditorSchema.MaxFields + 1)
+        .Select(index => new MasConfigField
+        {
+            Section = "script",
+            Group = "Bulk",
+            Field = $"Field{index:0000}",
+            Kind = "string",
+        })
+        .ToArray(),
+};
+RejectsWith(() => oversizedSchema.ToJsonObject(), typeof(InvalidOperationException),
+    "editor serialization rejects more than 1024 declared fields");
+
+var oversizedScriptRoot = new JsonObject
+{
+    ["script"] = new JsonObject { ["Bulk"] = new JsonObject() },
+    ["plans"] = new JsonObject(),
+};
+var oversizedScriptGroup = oversizedScriptRoot["script"]!["Bulk"]!.AsObject();
+for (var index = 0; index <= MasEditorSchema.MaxFields; index++)
+    oversizedScriptGroup[$"Field{index:0000}"] = "v";
+var oversizedScriptProfile = MasProfile.Parse(oversizedScriptRoot.ToJsonString(), "Probe",
+    MasEditorSchema.Legacy("Probe"));
+RejectsWith(() => { _ = oversizedScriptProfile.AvailableScriptFields; }, typeof(InvalidDataException),
+    "script discovery rejects more than 1024 fields");
+
+var oversizedPlanProfile = MasProfile.CreateDefault("Probe", null, null, MasEditorSchema.Legacy("Probe"));
+var oversizedPlanId = oversizedPlanProfile.AddPlan("超限计划");
+var oversizedPlanGroup = new JsonObject();
+for (var index = 0; index <= MasEditorSchema.MaxFields; index++)
+    oversizedPlanGroup[$"Field{index:0000}"] = "v";
+oversizedPlanProfile.Plans[oversizedPlanId]!.AsObject()["Bulk"] = oversizedPlanGroup;
+RejectsWith(() => { _ = oversizedPlanProfile.AvailablePlanFields(oversizedPlanId); },
+    typeof(InvalidDataException), "plan discovery rejects more than 1024 fields");
 
 const string module = "probe_adapter";
 const string scriptType = "Probe";

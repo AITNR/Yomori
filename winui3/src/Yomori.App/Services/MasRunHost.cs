@@ -42,6 +42,7 @@ internal sealed class MasRunHost
     private const int HistoryDataLimit = 256 * 1024;
     private const int HistoryRecordLimit = 1024 * 1024;
     private const int MaxUsers = 32;
+    private const int MaxUsedSlots = 1024;
     private static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
@@ -94,14 +95,17 @@ internal sealed class MasRunHost
     private readonly string _accountRoot;
     private readonly string _scriptStatePath;
     private readonly string _scriptLockPath;
-    private readonly string[] _redactions;
+    private readonly MasSecretRedactor _redactor;
     private readonly string _pipeName = "YomoriMas_" + Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly object _stateGate = new();
+    private readonly JsonArray _servicePlugins;
     private MasHostServices? _services;
+    private MasSharedSlots? _sharedSlots;
     private volatile bool _terminalSeen;
     private JsonObject _scriptPatch = new();
     private MasHostSchema? _schema;
+    private string _sessionKind = "local_user";
     private string _scriptStatus = string.Empty;
     private readonly List<string> _historyStatuses = new();
     private int _historyCount;
@@ -120,7 +124,8 @@ internal sealed class MasRunHost
             ?? throw new InvalidOperationException("当前版本不支持该插件");
         _module = (_package.Module ?? string.Empty).Trim();
         _scriptType = (_package.ScriptType ?? string.Empty).Trim();
-        if (!_package.SupportsExecution || !Token(_module, 64) || !Token(_scriptType, 80) ||
+        if ((!_package.SupportsExecution && !_package.SupportsMainExecution) ||
+            !Token(_module, 64) || !Token(_scriptType, 80) ||
             !Hex(_package.Plugin.Hash) || !Hex(_package.Runtime.Hash))
             throw new InvalidOperationException("该插件未声明可用的 MAS 独立执行能力");
         _pluginHash = _package.Plugin.Hash;
@@ -146,7 +151,7 @@ internal sealed class MasRunHost
         var defaultUser = profile["user"]?.DeepClone().AsObject()
             ?? throw new InvalidDataException("MAS 任务配置缺少账号参数");
         _plans = profile["plans"]?.DeepClone().AsObject() ?? new JsonObject();
-        _redactions = CollectSecrets(profile);
+        _redactor = CollectSecrets(profile, _package.Editor);
 
         _channel = string.IsNullOrWhiteSpace(task.ChannelId) ? "local" : task.ChannelId.Trim();
         if (_channel.Length > 64 || _channel.Any(char.IsWhiteSpace) || _channel.Contains(':'))
@@ -178,9 +183,79 @@ internal sealed class MasRunHost
         var scriptKey = new Guid(scriptHash.AsSpan(0, 16)).ToString();
         _scriptStatePath = Path.Combine(scriptsRoot, scriptKey + ".json");
         _scriptLockPath = _scriptStatePath + ".lock";
+        _servicePlugins = _remote
+            ? ResolveRemoteServicePlugins(_package)
+            : MasServicePlugins.Normalize(MasComponents.ServicePluginsFor(_packageName));
 
         BuildUsers(profile, defaultUser, sid);
         LoadScriptPatch();
+    }
+
+    /// <summary>
+    /// 远端服务插件必须来自受信目标清单及其声明的依赖版本，不读取主控本机安装结果；
+    /// 缺失、提权、摘要或模块归属不符时拒绝执行。
+    /// </summary>
+    private static JsonArray ResolveRemoteServicePlugins(MasComponents.Package main)
+    {
+        var raw = new JsonArray();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { PackageKey(main) };
+        var pending = new Queue<MasComponents.Package>();
+        foreach (var item in main.ServicePlugins)
+        {
+            var dependency = ResolveRemoteServiceDependency(main, item);
+            raw.Add(new JsonObject
+            {
+                ["name"] = item.Name,
+                ["module"] = item.Module,
+                ["phase"] = item.Phase,
+                ["config"] = item.Config?.DeepClone(),
+                ["plugin_package"] = dependency.Name,
+                ["plugin_hash"] = dependency.Plugin.Hash,
+            });
+            if (visited.Add(PackageKey(dependency))) pending.Enqueue(dependency);
+        }
+        while (pending.TryDequeue(out var owner))
+        {
+            foreach (var item in owner.ServicePlugins)
+            {
+                var dependency = ResolveRemoteServiceDependency(owner, item);
+                if (visited.Add(PackageKey(dependency))) pending.Enqueue(dependency);
+            }
+        }
+        return MasServicePlugins.Normalize(raw);
+
+        static string PackageKey(MasComponents.Package package) =>
+            package.Name + "\0" + package.Plugin.Hash;
+    }
+
+    private static MasComponents.Package ResolveRemoteServiceDependency(
+        MasComponents.Package owner, MasComponents.ServicePlugin item)
+    {
+        if (string.Equals(item.Package, owner.Name, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                $"MAS 服务插件 {item.Name} 不能引用所属组件 {owner.Name} 自身，拒绝执行");
+        var dependency = MasComponents.FindTarget(item.Package)
+            ?? throw new InvalidDataException(
+                $"MAS 服务插件 {item.Name} 无法执行：必需依赖 {item.Package} 不在当前受信组件目录中");
+        if (dependency.RequiresElevation)
+            throw new InvalidDataException(
+                $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 需要提权，普通权限会话不可用");
+        if (!Hex(item.Hash) || !string.Equals(dependency.Plugin.Hash, item.Hash, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 的受信版本摘要不匹配");
+        if (!ServiceModuleBelongs(item.Module, dependency.Module))
+            throw new InvalidDataException(
+                $"MAS 服务插件 {item.Name} 无法执行：模块 {item.Module} 不属于依赖 {dependency.Name}");
+        return dependency;
+    }
+
+    private static bool ServiceModuleBelongs(string moduleSpec, string packageModule)
+    {
+        var separator = moduleSpec.IndexOf(':');
+        if (separator <= 0 || moduleSpec.IndexOf(':', separator + 1) >= 0) return false;
+        var moduleRoot = moduleSpec[..separator];
+        return string.Equals(moduleRoot, packageModule, StringComparison.Ordinal) ||
+            moduleRoot.StartsWith(packageModule + ".", StringComparison.Ordinal);
     }
 
     private static string LocalFolder(string selected, bool rootIsFile)
@@ -328,42 +403,15 @@ internal sealed class MasRunHost
         return null;
     }
 
-    private static string[] CollectSecrets(JsonNode node)
+    private static MasSecretRedactor CollectSecrets(JsonNode node, MasEditorSchema? editor)
     {
-        var found = new List<string>();
-        void Walk(JsonNode? current)
-        {
-            if (found.Count >= 64) return;
-            if (current is JsonObject obj)
-            {
-                foreach (var (name, value) in obj)
-                {
-                    var lower = name.ToLowerInvariant();
-                    if ((lower is "password" or "passwd" or "token" or "secret" or "id") &&
-                        value is JsonValue scalar && scalar.TryGetValue<string>(out var text) && text.Length >= 3 &&
-                        !found.Contains(text, StringComparer.Ordinal))
-                        found.Add(text);
-                    else
-                        Walk(value);
-                }
-            }
-            else if (current is JsonArray array)
-            {
-                foreach (var item in array) Walk(item);
-            }
-        }
-        Walk(node);
-        // Replace longer values first so a password containing the account id cannot leak a suffix.
-        found.Sort((left, right) => right.Length.CompareTo(left.Length));
-        return found.ToArray();
+        var redactor = MasSecretRedactor.Create(node, editor?.Fields);
+        if (redactor.Overflow)
+            FailureLog.Write("mas.redaction.limit", level: FailureLog.Level.Warning);
+        return redactor;
     }
 
-    private string Redact(string value)
-    {
-        foreach (var secret in _redactions)
-            value = value.Replace(secret, "***", StringComparison.Ordinal);
-        return value;
-    }
+    private string Redact(string value) => _redactor.Redact(value);
 
     private static string? FirstText(params JsonNode?[] values)
     {
@@ -589,12 +637,17 @@ internal sealed class MasRunHost
                 ["name"] = UserDisplayName(slot.Profile, _scriptType),
             };
         }
+        var executionSession = _sessionKind == "main"
+            ? new JsonObject { ["kind"] = "main" }
+            : new JsonObject { ["kind"] = "local_user", ["channel_id"] = _channel };
         return new JsonObject
         {
             ["type"] = "run",
             ["module"] = _module,
             ["plugin_package"] = _packageName,
             ["plugin_hash"] = _pluginHash,
+            ["session_kind"] = _sessionKind,
+            ["service_plugins"] = _servicePlugins.DeepClone(),
             ["global_statistics"] = false,
             ["setting"] = setting,
             ["proxy"] = proxy is null ? null : JsonValue.Create(proxy),
@@ -617,7 +670,7 @@ internal sealed class MasRunHost
                     ["script_id"] = Guid.NewGuid().ToString(),
                     ["script_type"] = _scriptType,
                     ["name"] = _scriptName,
-                    ["execution_session"] = new JsonObject { ["kind"] = "local_user", ["channel_id"] = _channel }
+                    ["execution_session"] = executionSession
                 },
                 ["users"] = treeUsers
             }
@@ -815,12 +868,40 @@ internal sealed class MasRunHost
         }
     }
 
+    private void ConfigureSession(SecurityIdentifier sid, int session, bool remote)
+    {
+        if (remote)
+        {
+            if (!_package.SupportsExecution)
+                throw new NotSupportedException("该插件仅支持与主控同一主会话，跨机执行不可用");
+            _sessionKind = "local_user";
+            return;
+        }
+        // main 只代表与主控进程当前登录用户、交互会话完全一致的真实会话；
+        // 不因为插件声明支持就伪造 main，也不把 main 当作绕过普通令牌限制的通道。
+        var useMain = _package.SupportsMainExecution && IsControllerMainSession(sid, session);
+        if (!useMain && !_package.SupportsExecution)
+            throw new InvalidOperationException("该插件仅支持主控主会话，当前目标不在同一用户会话");
+        _sessionKind = useMain ? "main" : "local_user";
+    }
+
+    private static bool IsControllerMainSession(SecurityIdentifier sid, int session)
+    {
+        if (!OperatingSystem.IsWindows() || session <= 0) return false;
+        using var current = Process.GetCurrentProcess();
+        var currentSession = current.SessionId;
+        if (currentSession <= 0 || currentSession != session) return false;
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User is { } currentSid && sid.Equals(currentSid);
+    }
+
     internal static TaskConfig Bind(TaskConfig task, int pid, int session, Func<bool> current, CancellationToken lifetime)
     {
         if (pid <= 0 || session <= 0 || !current()) throw new InvalidOperationException("通道代理已变更");
         using var peer = Process.GetProcessById(pid);
         var sid = Identity(peer, session, false);
         var host = new MasRunHost(task, sid, remote: false);
+        host.ConfigureSession(sid, session, remote: false);
         if (!Token(host._packageName, 80) || !Token(host._module, 64))
             throw new InvalidOperationException("MAS 组件标识无效");
         var bound = task.Clone();
@@ -861,10 +942,11 @@ internal sealed class MasRunHost
         if (duplex is null || !duplex.CanRead || !duplex.CanWrite)
             throw new ArgumentException("MAS 远端执行流不可用", nameof(duplex));
         var host = new MasRunHost(task, sid, remote: true);
-        await host.ServeRemoteAsync(duplex, cancellationToken).ConfigureAwait(false);
+        host.ConfigureSession(sid, 0, remote: true);
+        await host.ServeRemoteAsync(sid, duplex, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task ServeRemoteAsync(Stream duplex, CancellationToken lifetime)
+    private async Task ServeRemoteAsync(SecurityIdentifier sid, Stream duplex, CancellationToken lifetime)
     {
         var progress = new ProtocolProgress();
         MasHostServices? services = null;
@@ -880,6 +962,8 @@ internal sealed class MasRunHost
                     (int?)ready["version"] != 1 || ready["pid"] is not JsonValue pidValue ||
                     !pidValue.TryGetValue<int>(out var pid) || pid <= 0)
                     throw new UnauthorizedAccessException("MAS 远端执行器握手不匹配");
+                ConfigureSession(sid, 0, remote: true);
+                _sharedSlots = new MasSharedSlots(RemoteSlotScope(duplex), sid.Value, _packageName, _folder);
                 services = MasHostServices.CreateDefault(remote: true);
                 _services = services;
                 await SendAsync(duplex, Request(), handshake.Token).ConfigureAwait(false);
@@ -917,8 +1001,18 @@ internal sealed class MasRunHost
             finally
             {
                 ReleaseAllLeases();
+                _sharedSlots?.Dispose();
+                _sharedSlots = null;
             }
         }
+    }
+
+    private static string RemoteSlotScope(Stream duplex)
+    {
+        var generation = (duplex as AgentMasDuplexStream)?.Generation;
+        return string.IsNullOrWhiteSpace(generation)
+            ? "remote:" + Guid.NewGuid().ToString("N")
+            : "remote:" + generation.Trim();
     }
 
     private async Task SendAsync(Stream pipe, object value, CancellationToken token, bool allowTerminal = false)
@@ -1022,6 +1116,8 @@ internal sealed class MasRunHost
                 if ((string?)ready["type"] != "ready" || (string?)ready["token"] != token ||
                     (int?)ready["version"] != 1 || (int?)ready["pid"] != child.Id || !current())
                     throw new UnauthorizedAccessException("MAS 执行器握手不匹配");
+                ConfigureSession(sid, session, remote: false);
+                _sharedSlots = new MasSharedSlots("local", sid.Value, _packageName, _folder);
                 services = MasHostServices.CreateDefault(remote: false);
                 _services = services;
                 await SendAsync(pipe, Request(), handshake.Token).ConfigureAwait(false);
@@ -1067,6 +1163,8 @@ internal sealed class MasRunHost
             finally
             {
                 ReleaseAllLeases();
+                _sharedSlots?.Dispose();
+                _sharedSlots = null;
             }
         }
     }
@@ -1226,10 +1324,12 @@ internal sealed class MasRunHost
         object? result = null;
         string? error = null;
         using var call = CancellationTokenSource.CreateLinkedTokenSource(token);
-        call.CancelAfter(CallTimeout);
+        // 远端下载按实际字节流等待目标端确认，不应被普通 RPC 的 60 秒上限截断；
+        // 仍使用外层执行取消令牌，使停止、断连和换用户能立即终止传输。
+        if (method != "download") call.CancelAfter(CallTimeout);
         try
         {
-            result = await DispatchAsync(method, data, call.Token).ConfigureAwait(false);
+            result = await DispatchAsync(pipe, method, data, call.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -1273,6 +1373,46 @@ internal sealed class MasRunHost
     }
 
     private UserSlot? FindSlot(string uid) => _users.TryGetValue(uid, out var slot) ? slot : null;
+
+    private static List<string>? ReadUids(JsonObject data, string name, bool required)
+    {
+        if (!data.TryGetPropertyValue(name, out var node) || node is null)
+        {
+            if (required) throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+            return null;
+        }
+        if (node is not JsonArray array || array.Count is 0 or > MaxUsers)
+            throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+        var result = new List<string>(array.Count);
+        foreach (var item in array)
+        {
+            if (item is not JsonValue scalar || !scalar.TryGetValue<string>(out var uid) ||
+                !Token(uid, 64) || result.Contains(uid, StringComparer.Ordinal))
+                throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+            result.Add(uid);
+        }
+        return result;
+    }
+
+    private static int[] ReadLocalSlots(JsonObject data, bool required)
+    {
+        if (!data.TryGetPropertyValue("local_slots", out var node) || node is null)
+        {
+            if (required) throw new InvalidDataException("MAS 共享槽列表无效");
+            return Array.Empty<int>();
+        }
+        if (node is not JsonArray array || array.Count > MaxUsedSlots)
+            throw new InvalidDataException("MAS 共享槽列表无效");
+        var result = new HashSet<int>();
+        foreach (var item in array)
+        {
+            if (item is not JsonValue scalar || !scalar.TryGetValue<int>(out var slot) ||
+                slot < 0)
+                throw new InvalidDataException("MAS 共享槽列表无效");
+            result.Add(slot);
+        }
+        return result.Order().ToArray();
+    }
 
     private UserSlot RequireLockedUser(string uid)
     {
@@ -1382,6 +1522,7 @@ internal sealed class MasRunHost
 
     private void ReleaseLease(UserSlot slot)
     {
+        _sharedSlots?.ReleaseUser(slot.Uid);
         slot.GameAcquired = false;
         slot.Lease?.Dispose();
         slot.Lease = null;
@@ -1477,10 +1618,9 @@ internal sealed class MasRunHost
                 out var parsedTime))
             throw new InvalidDataException("MAS 历史记录时间无效");
         var time = parsedTime.ToString("o", CultureInfo.InvariantCulture);
-        var username = UserDisplayName(slot.Profile, _scriptType);
-        if (username.Length > 256) username = username[..256];
-        var scriptName = string.IsNullOrWhiteSpace(_scriptName) ? _scriptType : _scriptName;
-        if (scriptName.Length > 256) scriptName = scriptName[..256];
+        var username = _redactor.RedactAndTruncate(UserDisplayName(slot.Profile, _scriptType), 256);
+        var scriptName = _redactor.RedactAndTruncate(
+            string.IsNullOrWhiteSpace(_scriptName) ? _scriptType : _scriptName, 256);
         var rawMessage = RawText(input, "message", string.Empty);
         var rawLogs = RawText(input, "logs", string.Empty);
 
@@ -1488,14 +1628,16 @@ internal sealed class MasRunHost
         if (input["data"] is null) data = new JsonObject();
         else if (input["data"] is JsonObject supplied &&
                  JsonSerializer.SerializeToUtf8Bytes(supplied).Length <= HistoryDataLimit)
-            data = (JsonObject)supplied.DeepClone();
+            data = _redactor.RedactNode(supplied) as JsonObject ?? new JsonObject();
         else
             throw new InvalidDataException("MAS 历史记录数据无效");
 
-        var message = Redact(rawMessage);
-        if (message.Length > 4000) message = message[..4000];
-        var logs = Redact(rawLogs);
-        if (logs.Length > MaxHistoryLog) logs = logs[^MaxHistoryLog..];
+        var message = _redactor.RedactAndTruncate(rawMessage, 4000);
+        var logs = _redactor.RedactTail(rawLogs, MaxHistoryLog);
+        // 上游 record_history 不携带路径附件；这里只保留经过宿主校验的内联图片索引，
+        // 绝不把插件给出的附件路径写进历史或据其读取本机文件。
+        var attachments = MasNotificationArchive.Capture(
+            Path.Combine(_accountRoot, slot.AccountKey), input, _remote);
 
         // Rebuild from the fixed schema: arbitrary worker fields never enter persisted history
         // or the reply returned to the plugin.
@@ -1508,7 +1650,7 @@ internal sealed class MasRunHost
             ["message"] = message,
             ["logs"] = logs,
             ["data"] = data,
-            ["attachments"] = new JsonArray(),
+            ["attachments"] = attachments,
             ["storage_errors"] = new JsonArray(),
             ["storage_error_count"] = 0
         };
@@ -1569,7 +1711,8 @@ internal sealed class MasRunHost
         return record;
     }
 
-    private void AppendNotification(UserSlot? slot, string kind, string title, string body)
+    private void AppendNotification(UserSlot? slot, string kind, string title, string body,
+        JsonArray? attachments = null)
     {
         if (slot is null) return;
         try
@@ -1579,8 +1722,9 @@ internal sealed class MasRunHost
             {
                 ["time"] = DateTimeOffset.UtcNow.ToString("o"),
                 ["kind"] = kind,
-                ["title"] = Redact(title),
-                ["message"] = Redact(body),
+                ["title"] = title,
+                ["message"] = body,
+                ["attachments"] = attachments?.DeepClone() ?? new JsonArray(),
             }.ToJsonString();
             if (File.Exists(slot.NotificationsPath) && new FileInfo(slot.NotificationsPath).Length + line.Length + 16 > HistoryLimit)
                 File.Move(slot.NotificationsPath, slot.NotificationsPath + ".1", overwrite: true);
@@ -1592,26 +1736,29 @@ internal sealed class MasRunHost
         }
     }
 
-    private static string NoticeText(JsonObject notice, string name, int max)
+    private static string RawNoticeText(JsonObject notice, string name)
     {
         if (notice[name] is JsonValue scalar && scalar.TryGetValue<string>(out var text) && text is not null)
-            return text.Length <= max ? text : text[..max];
+            return text;
         return string.Empty;
     }
 
-    private static (string Title, string Body) ExtractNotification(JsonObject data)
+    private string SafeNoticeText(JsonObject notice, string name, int max) =>
+        _redactor.RedactAndTruncate(RawNoticeText(notice, name), max);
+
+    private (string Title, string Body) ExtractNotification(JsonObject data)
     {
         var payload = data["payload"] as JsonObject;
         if (payload is null) return (string.Empty, string.Empty);
-        var title = NoticeText(payload, "title", 200);
-        var body = NoticeText(payload, "text", 4000);
-        if (body.Length == 0) body = NoticeText(payload, "markdown", 4000);
-        if (body.Length == 0) body = NoticeText(payload, "html", 4000);
+        var title = RawNoticeText(payload, "title");
+        var body = RawNoticeText(payload, "text");
+        if (body.Length == 0) body = RawNoticeText(payload, "markdown");
+        if (body.Length == 0) body = RawNoticeText(payload, "html");
         if (body.Length == 0 && payload["summary"] is JsonObject summary)
-            body = NoticeText(summary, "text", 4000);
+            body = RawNoticeText(summary, "text");
         if (title.Length == 0 && payload["summary"] is JsonObject summaryTitle)
-            title = NoticeText(summaryTitle, "title", 200);
-        if (title.Length == 0) title = NoticeText(payload, "body_title", 200);
+            title = RawNoticeText(summaryTitle, "title");
+        if (title.Length == 0) title = RawNoticeText(payload, "body_title");
         return (title, body);
     }
 
@@ -1665,20 +1812,64 @@ internal sealed class MasRunHost
     private UserSlot? DefaultNotificationSlot() =>
         _users.Values.FirstOrDefault(item => item.Locked) ?? _users.Values.FirstOrDefault();
 
-    private object? DeliverNotification(string kind, string title, string body, UserSlot? slot = null)
+    private object? DeliverNotification(string kind, string title, string body, UserSlot? slot = null,
+        UserSlot? archiveSlot = null, JsonObject? archivePayload = null)
     {
         slot ??= DefaultNotificationSlot();
-        var safeTitle = Redact(title);
-        var safeBody = Redact(body);
+        var safeTitle = _redactor.RedactAndTruncate(title, 200);
+        var safeBody = _redactor.RedactAndTruncate(body, 4000);
         if (safeTitle.Length == 0 && safeBody.Length == 0)
             return EmptyDeliveryResult();
-        AppendNotification(slot, kind, safeTitle, safeBody);
+        var attachments = slot is not null && archiveSlot is not null && archivePayload is not null
+            ? MasNotificationArchive.Capture(
+                Path.Combine(_accountRoot, archiveSlot.AccountKey), archivePayload, _remote)
+            : null;
+        AppendNotification(slot, kind, safeTitle, safeBody, attachments);
         var shown = NotificationService.ShowSummary(
             safeTitle.Length > 0 ? safeTitle : "MAS 通知",
             safeBody.Length > 0 ? safeBody : safeTitle,
             "mas");
         return DeliveryResult(shown);
     }
+
+    private bool TryResolveNotificationAccount(JsonObject data, out UserSlot? slot)
+    {
+        var accountIds = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(string? accountId)
+        {
+            if (!string.IsNullOrWhiteSpace(accountId)) accountIds.Add(accountId);
+        }
+
+        if (data["uid"] is JsonValue uidNode && uidNode.TryGetValue<string>(out var uid)) Add(uid);
+        if (data["user_id"] is JsonValue userIdNode && userIdNode.TryGetValue<string>(out var userId))
+            Add(userId);
+        if (data["targets"] is JsonArray targets)
+        {
+            foreach (var item in targets)
+            {
+                if (item is JsonObject target && (string?)target["scope"] == "user" &&
+                    target["uid"] is JsonValue targetUid &&
+                    targetUid.TryGetValue<string>(out var targetAccountId))
+                    Add(targetAccountId);
+            }
+        }
+
+        if (accountIds.Count == 1)
+        {
+            var resolved = FindSlotByAccountId(accountIds.First());
+            if (resolved is { Locked: true })
+            {
+                slot = resolved;
+                return true;
+            }
+        }
+        slot = null;
+        return false;
+    }
+
+    private UserSlot? ProxyResultArchiveSlot() =>
+        _users.Count == 1 ? _users.Values.First() : null;
 
     private UserSlot? NotificationSlotFor(JsonObject data)
     {
@@ -1713,8 +1904,8 @@ internal sealed class MasRunHost
         var report = data["report"] as JsonObject;
         if (report is null) return "MAS 代理结果已生成";
         var lines = new List<string>();
-        var start = NoticeText(report, "start_time", 64);
-        var end = NoticeText(report, "end_time", 64);
+        var start = RawNoticeText(report, "start_time");
+        var end = RawNoticeText(report, "end_time");
         if (start.Length > 0) lines.Add("开始：" + start);
         if (end.Length > 0) lines.Add("结束：" + end);
         if (report["completed_count"] is JsonValue completedNode &&
@@ -1722,17 +1913,28 @@ internal sealed class MasRunHost
             report["uncompleted_count"] is JsonValue uncompletedNode &&
             uncompletedNode.TryGetValue<int>(out var uncompleted))
             lines.Add($"完成 {completed}，未完成 {uncompleted}");
-        var result = NoticeText(report, "result", 4000);
+        var result = RawNoticeText(report, "result");
         if (result.Length > 0) lines.Add(result);
         return lines.Count > 0 ? string.Join("\n", lines) : "MAS 代理结果已生成";
     }
 
-    private async Task<object?> DispatchAsync(string method, JsonObject data, CancellationToken token)
+    private async Task<object?> DispatchAsync(Stream pipe, string method, JsonObject data, CancellationToken token)
     {
         if (method == "maintenance")
         {
             var services = _services ?? throw new InvalidOperationException("MAS 宿主服务尚未就绪");
             return await services.HandleMaintenanceAsync(data, token).ConfigureAwait(false);
+        }
+        if (method == "download")
+        {
+            var services = _services ?? throw new InvalidOperationException("MAS 宿主服务尚未就绪");
+            var snapshot = services.HandleDownload(data);
+            if (snapshot["writer_unconfirmed"] is JsonValue unconfirmedNode &&
+                unconfirmedNode.TryGetValue<bool>(out var unconfirmed) && unconfirmed)
+                throw new InvalidOperationException("执行器下载未确认停写");
+            if (_remote)
+                return await MasRemoteDownloads.ProjectAsync(pipe, snapshot, token).ConfigureAwait(false);
+            return snapshot;
         }
         lock (_stateGate)
         {
@@ -1806,57 +2008,49 @@ internal sealed class MasRunHost
             }
             case "used_slots":
             {
-                if (data["users"] is not JsonArray users || users.Count is 0 or > 1024)
-                    throw new InvalidDataException("MAS 共享槽查询账号列表无效");
-                var keys = new List<string>();
-                foreach (var item in users)
-                {
-                    if (item is not JsonValue scalar || !scalar.TryGetValue<string>(out var selectedUid) ||
-                        !Token(selectedUid, 64))
-                        throw new InvalidDataException("MAS 共享槽查询账号列表无效");
-                    if (!keys.Contains(selectedUid, StringComparer.Ordinal)) keys.Add(selectedUid);
-                }
-                if (keys.Count > MaxUsers) throw new InvalidDataException("MAS 共享槽查询账号列表无效");
                 if (_schema is not { UsedSlots: true })
                     throw new NotSupportedException("当前插件未声明共享槽查询能力");
-                foreach (var selectedUid in keys)
+                var requested = ReadUids(data, "users", required: false);
+                var owners = ReadUids(data, "uids", required: false);
+                var hasUids = owners is not null;
+                if (requested is null && owners is null)
+                    throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+                requested ??= owners!;
+                owners ??= requested;
+                if (requested.Count == 0 || owners.Count == 0)
+                    throw new InvalidDataException("MAS 共享槽查询账号列表无效");
+                foreach (var selectedUid in requested.Concat(owners))
                 {
                     var slot = FindSlot(selectedUid);
                     if (slot is null || !slot.Locked)
                         throw new InvalidOperationException("共享槽查询超出账号租约");
                 }
-                throw new NotSupportedException("共享槽查询需由 Worker 内插件计算，当前宿主不跨任务汇总共享槽");
+                var shared = _sharedSlots ?? throw new InvalidOperationException("MAS 共享槽服务尚未就绪");
+                var localSlots = ReadLocalSlots(data, required: hasUids);
+                return shared.PublishAndMerge(owners, localSlots);
             }
             case "download":
-            {
-                if (_remote)
-                    throw new NotSupportedException("跨机 MAS 下载结果无法保证目标端可读，当前版本不开放");
-                var services = _services ?? throw new InvalidOperationException("MAS 宿主服务尚未就绪");
-                var snapshot = services.HandleDownload(data);
-                if (snapshot["writer_unconfirmed"] is JsonValue unconfirmedNode &&
-                    unconfirmedNode.TryGetValue<bool>(out var unconfirmed) && unconfirmed)
-                    throw new InvalidOperationException("执行器下载未确认停写");
-                return snapshot;
-            }
+                throw new InvalidOperationException("MAS 下载入口无效");
             case "notice":
             {
                 var notice = data["notice"] as JsonObject
                     ?? throw new InvalidDataException("MAS 任务提示无效");
-                var level = NoticeText(notice, "level", 16);
+                var level = RawNoticeText(notice, "level");
                 if (level is not ("info" or "warning" or "error"))
                     throw new InvalidDataException("MAS 任务提示级别无效");
-                var message = Redact(NoticeText(notice, "message", 4000));
-                AppendNotification(DefaultNotificationSlot(), "notice-" + level, _scriptName, message);
+                var message = SafeNoticeText(notice, "message", 4000);
+                var title = _redactor.RedactAndTruncate(_scriptName, 200);
+                AppendNotification(DefaultNotificationSlot(), "notice-" + level, title, message);
                 if (level is "warning" or "error" && message.Length > 0)
-                    NotificationService.ShowSummary($"MAS 插件提示 · {_scriptName}", message, "mas-notice");
+                    NotificationService.ShowSummary($"MAS 插件提示 · {title}", message, "mas-notice");
                 return null;
             }
             case "local_notice":
             {
                 var notice = data["notice"] as JsonObject
                     ?? throw new InvalidDataException("MAS 本地提示无效");
-                var title = NoticeText(notice, "title", 200);
-                var message = NoticeText(notice, "message", 4000);
+                var title = RawNoticeText(notice, "title");
+                var message = RawNoticeText(notice, "message");
                 return DeliverNotification("local_notice", title, message);
             }
             case "maintenance":
@@ -1867,7 +2061,12 @@ internal sealed class MasRunHost
                 if (data["operation"] is null && data["targets"] is JsonArray { Count: 0 })
                     return EmptyDeliveryResult();
                 var (title, body) = ExtractNotification(data);
-                return DeliverNotification("notify", title, body, NotificationSlotFor(data));
+                UserSlot? archiveSlot = null;
+                if ((string?)data["operation"] != "global" &&
+                    TryResolveNotificationAccount(data, out var resolved))
+                    archiveSlot = resolved;
+                return DeliverNotification("notify", title, body, NotificationSlotFor(data),
+                    archiveSlot, data);
             }
             case "statistics":
             {
@@ -1875,13 +2074,16 @@ internal sealed class MasRunHost
                     userIdNode.TryGetValue<string>(out var userId) && !string.IsNullOrEmpty(userId))
                     RequireLockedAccount(userId);
                 var (title, body) = ExtractNotification(data);
-                return DeliverNotification("statistics", title, body, NotificationSlotFor(data));
+                var archiveSlot = TryResolveNotificationAccount(data, out var resolved) ? resolved : null;
+                return DeliverNotification("statistics", title, body, NotificationSlotFor(data),
+                    archiveSlot, data);
             }
             case "proxy_result":
             {
-                var title = NoticeText(data, "title", 200);
+                var title = RawNoticeText(data, "title");
                 if (title.Length == 0) title = _scriptName + " 代理结果";
-                return DeliverNotification("proxy_result", title, ProxyResultBody(data));
+                return DeliverNotification("proxy_result", title, ProxyResultBody(data),
+                    archiveSlot: ProxyResultArchiveSlot(), archivePayload: data);
             }
             default:
                 throw new InvalidDataException("当前 MAS 任务需要尚未支持的宿主服务");

@@ -1,0 +1,649 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Yomori.Services;
+
+const string RuntimeHash = "bfa2477f28053ff57271b345f7e989c84f6fb93b2d1072c11ee7ff4ee1132f01";
+const long RuntimeBytes = 211;
+const string RuntimeZipBase64 =
+    "UEsDBBQAAAAAAN1OlF0AAAAAAAAAAAAAAAAKAAAAcHl0aG9uLmV4ZVBLAwQUAAAAAADdTpRdIKa+ygMAAAADAAAABwAAAExJQ0VOU0VNSVRQSwECFAAUAAAAAADdTpRdAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAcHl0aG9uLmV4ZVBLAQIUABQAAAAAAN1OlF0gpr7KAwAAAAMAAAAHAAAAAAAAAAAAAAAAACgAAABMSUNFTlNFUEsFBgAAAAACAAIAbQAAAFAAAAAAAA==";
+const string Sdk = "5.10.0b2";
+const string RuntimeSource =
+    "https://github.com/AUTO-MAS-Project/AUTO-MAS/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const string PluginSource =
+    "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter/tree/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const string PluginRepository = "https://github.com/AUTO-MAS-Project/AUTO-MAS-Sample-Adapter";
+const string MainPackage = "auto-mas-sample-adapter";
+const string DependencyPackage = "auto-mas-sample-dependency";
+const string ElevatedPackage = "auto-mas-sample-elevated";
+const string MainOnlyPackage = "auto-mas-sample-main-only";
+
+var assertions = 0;
+void Check(bool condition, string name)
+{
+    if (!condition) throw new InvalidOperationException(name);
+    assertions++;
+    Console.WriteLine($"PASS {name}");
+}
+
+async Task ThrowsAsync<T>(Func<Task> action, string name) where T : Exception
+{
+    try
+    {
+        await action();
+    }
+    catch (T)
+    {
+        assertions++;
+        Console.WriteLine($"PASS {name}");
+        return;
+    }
+    throw new InvalidOperationException(name);
+}
+
+void ThrowsContains<T>(Action action, string expected, string name) where T : Exception
+{
+    try
+    {
+        action();
+    }
+    catch (T error) when (error.Message.Contains(expected, StringComparison.Ordinal))
+    {
+        assertions++;
+        Console.WriteLine($"PASS {name}");
+        return;
+    }
+    catch (Exception error)
+    {
+        throw new InvalidOperationException($"{name}: {error.GetType().Name}: {error.Message}");
+    }
+    throw new InvalidOperationException(name);
+}
+
+async Task ThrowsContainsAsync<T>(Func<Task> action, string expected, string name) where T : Exception
+{
+    try
+    {
+        await action();
+    }
+    catch (T error) when (error.Message.Contains(expected, StringComparison.Ordinal))
+    {
+        assertions++;
+        Console.WriteLine($"PASS {name}");
+        return;
+    }
+    catch (Exception error)
+    {
+        throw new InvalidOperationException($"{name}: {error.GetType().Name}: {error.Message}");
+    }
+    throw new InvalidOperationException(name);
+}
+
+static string Sha256(byte[] bytes) =>
+    Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+static byte[] CacheEnvelope(byte[] manifest) =>
+    JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+    {
+        ["schema"] = 1,
+        ["tag"] = "mas-catalog-v1",
+        ["sha256"] = Sha256(manifest),
+        ["bytes"] = manifest.Length,
+        ["manifest"] = Convert.ToBase64String(manifest),
+    });
+
+static byte[] Zip(params (string Name, string Content)[] entries)
+{
+    using var stream = new MemoryStream();
+    using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+    {
+        foreach (var (name, content) in entries)
+        {
+            var entry = archive.CreateEntry(name, CompressionLevel.Fastest);
+            using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+            writer.Write(content);
+        }
+    }
+    return stream.ToArray();
+}
+
+static JsonObject Runtime(string hash = RuntimeHash, long bytes = RuntimeBytes, string sdk = Sdk) => new()
+{
+    ["sha256"] = hash,
+    ["bytes"] = bytes,
+    ["entry"] = "python.exe",
+    ["sdk"] = sdk,
+    ["display_name"] = "私有 Python 和 MAS SDK",
+    ["license"] = "PSF-2.0 AND AGPL-3.0-or-later",
+    ["source"] = RuntimeSource,
+    ["permissions"] = new JsonArray("仅用于测试"),
+};
+
+static JsonObject Plugin(string package, string module, string? scriptType, string version,
+    string hash, long bytes, bool supportsExecution = false, bool supportsMainExecution = false,
+    bool requiresElevation = false, JsonArray? servicePlugins = null)
+{
+    var modes = new JsonArray();
+    if (scriptType is not null)
+    {
+        modes.Add("AutoProxy");
+        modes.Add("ScriptConfig");
+        modes.Add("ScriptView");
+    }
+    var node = new JsonObject
+    {
+        ["sha256"] = hash,
+        ["bytes"] = bytes,
+        ["plugin_id"] = module,
+        ["display_name"] = package,
+        ["version"] = version,
+        ["module"] = module,
+        ["entry"] = $"src/{module}/__init__.py",
+        ["supported_modes"] = modes,
+        ["supports_execution"] = supportsExecution,
+        ["supports_main_execution"] = supportsMainExecution,
+        ["requires_elevation"] = requiresElevation,
+        ["dependencies"] = new JsonArray($"auto-mas-core=={Sdk}"),
+        ["license"] = "MIT",
+        ["source"] = PluginSource,
+        ["repository"] = PluginRepository,
+        ["permissions"] = new JsonArray("仅用于测试"),
+    };
+    if (scriptType is not null)
+    {
+        node["script_type"] = scriptType;
+        node["editor"] = new JsonObject
+        {
+            ["account_group"] = "info",
+            ["account_name_field"] = "name",
+            ["account_enabled_field"] = "enabled",
+            ["account_id_field"] = "id",
+        };
+    }
+    if (servicePlugins is not null) node["service_plugins"] = servicePlugins.DeepClone();
+    return node;
+}
+
+static JsonObject Manifest(string tag, string sdk, JsonObject runtime, JsonObject? services,
+    params (string Name, JsonObject Plugin)[] plugins)
+{
+    var table = new JsonObject();
+    foreach (var (name, plugin) in plugins) table[name] = plugin;
+    var root = new JsonObject
+    {
+        ["schema"] = 2,
+        ["tag"] = tag,
+        ["sdk"] = sdk,
+        ["runtime"] = runtime,
+        ["plugins"] = table,
+    };
+    if (services is not null) root["services"] = services;
+    return root;
+}
+
+static async Task<int> RefreshAsync(JsonObject manifest, bool redirect = false, string? redirectLocation = null)
+{
+    var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
+    UpdateService.NetworkClientFactory = (_, _) => new HttpClient(new ScriptedHandler(request =>
+    {
+        if (redirect && request.RequestUri!.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.Found);
+            response.Headers.Location = new Uri(redirectLocation ??
+                "https://release-assets.githubusercontent.com/github-production-release-asset/1?token=test");
+            return response;
+        }
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+    }));
+    return await MasComponents.RefreshCatalogAsync(new UpdateNetworkSettings("none", string.Empty), CancellationToken.None);
+}
+
+static void ConfigureDownloads(Dictionary<string, byte[]> assets, List<string>? urls = null)
+{
+    UpdateService.DownloadHandler = (url, targetPath, _, token) =>
+    {
+        token.ThrowIfCancellationRequested();
+        urls?.Add(url);
+        var fileName = Path.GetFileName(new Uri(url).AbsolutePath);
+        if (fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) fileName = fileName[..^4];
+        if (!assets.TryGetValue(fileName, out var bytes))
+            return Task.FromResult((false, "missing synthetic asset"));
+        File.WriteAllBytes(targetPath, bytes);
+        return Task.FromResult((true, string.Empty));
+    };
+}
+
+var root = Path.Combine(Path.GetTempPath(), "yomori-mas-components-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(root);
+MasComponents.ComponentRoot = root;
+MasComponents.ResetCatalogForTests();
+try
+{
+    var embedded = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("embedded fixture missing");
+    Check(embedded.Version == "1.0.0" && !embedded.SupportsMainExecution,
+        "embedded manifest is offline fallback and missing supports_main_execution defaults false");
+    var embeddedDependency = MasComponents.FindTarget(DependencyPackage) ??
+        throw new InvalidOperationException("embedded dependency fixture missing");
+    Check(embedded.ServicePlugins.Count == 1 &&
+          embedded.ServicePlugins[0].Package == DependencyPackage &&
+          embedded.ServicePlugins[0].Hash == embeddedDependency.Plugin.Hash,
+        "embedded manifest resolves declared service dependency");
+    Check(MasComponents.TrustedAssetUrl(MainPackage, runtime: true).Contains("/build-test/mas-runtime.zip",
+        StringComparison.Ordinal), "embedded runtime uses embedded release tag");
+    Check(MasComponents.All().Count == 2, "embedded manifest remains available without refresh");
+
+    var mainZip = Zip(
+        ("LICENSE", "MIT"),
+        ("src/sample_adapter/__init__.py", "# sample"));
+    var dependencyZip = Zip(
+        ("LICENSE", "MIT"),
+        ("src/sample_dependency/__init__.py", "# service"));
+    var dependencyZip2 = Zip(
+        ("LICENSE", "MIT"),
+        ("src/sample_dependency/__init__.py", "# service v2"));
+    var mainHash = Sha256(mainZip);
+    var dependencyHash = Sha256(dependencyZip);
+    var dependencyHash2 = Sha256(dependencyZip2);
+    const string elevatedHash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    var servicePlugins = new JsonArray(
+        new JsonObject
+        {
+            ["name"] = "sample_dependency",
+            ["module"] = "sample_dependency.plugin:Plugin",
+            ["phase"] = "before",
+            ["config"] = new JsonObject { ["limit"] = 3 },
+        });
+    var services = new JsonObject
+    {
+        ["sample_dependency"] = new JsonObject
+        {
+            ["plugin_package"] = DependencyPackage,
+            ["plugin_hash"] = dependencyHash,
+        },
+    };
+    var remote = Manifest("mas-catalog-v1", Sdk, Runtime(), services,
+        (MainPackage, Plugin(MainPackage, "sample_adapter", "Sample", "2.0.0", mainHash, mainZip.Length,
+            supportsExecution: true, supportsMainExecution: true, servicePlugins: servicePlugins)),
+        (DependencyPackage, Plugin(DependencyPackage, "sample_dependency", null, "1.0.0",
+            dependencyHash, dependencyZip.Length, supportsMainExecution: true)),
+        (ElevatedPackage, Plugin(ElevatedPackage, "sample_elevated", "Elevated", "1.0.0",
+            elevatedHash, 1024, supportsMainExecution: true, requiresElevation: true)),
+        (MainOnlyPackage, Plugin(MainOnlyPackage, "sample_main_only", "Sample", "1.0.0",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 1024,
+            supportsMainExecution: true)));
+
+    var mergedCount = await RefreshAsync(remote, redirect: true);
+    Check(mergedCount == 4, "refresh returns merged trusted catalog count");
+    Check(File.Exists(MasComponents.CatalogCachePath), "validated catalog is persisted");
+    Check(Directory.EnumerateFiles(Path.GetDirectoryName(MasComponents.CatalogCachePath)!)
+            .All(path => Path.GetFileName(path) == Path.GetFileName(MasComponents.CatalogCachePath)),
+        "catalog cache writes atomically without leftover temporary files");
+    var target = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("refreshed target missing");
+    Check(target.Version == "2.0.0" && target.Tag == "mas-catalog-v1", "remote manifest updates merged target");
+    Check(target.SupportsMainExecution, "supports_main_execution is read for trusted non-elevated plugin");
+    var dependencyTarget = MasComponents.FindTarget(DependencyPackage) ??
+        throw new InvalidOperationException("dependency target missing");
+    Check(dependencyTarget.SupportsMainExecution && !dependencyTarget.SupportsExecution,
+        "main-execution capability is not reused as independent-session capability");
+    var elevatedTarget = MasComponents.FindTarget(ElevatedPackage) ??
+        throw new InvalidOperationException("elevated target missing");
+    Check(elevatedTarget.RequiresElevation && !elevatedTarget.SupportsMainExecution &&
+          !elevatedTarget.SupportsExecution, "elevation blocks main and independent execution capabilities");
+    var targetService = target.ServicePlugins.SingleOrDefault();
+    Check(target.ServicePlugins.Count == 1 && targetService is not null &&
+          targetService.Package == DependencyPackage && targetService.Hash == dependencyHash,
+        "remote manifest resolves declared service dependency");
+    Check(!dependencyTarget.SupportsExecution && dependencyTarget.SupportsMainExecution,
+        "service package is not marked independently executable");
+    Check(MasComponents.All().Count == 4, "All reads merged catalog");
+    Check(MasComponents.TrustedAssetUrl(MainPackage, runtime: true).Contains("/build-test/mas-runtime.zip",
+        StringComparison.Ordinal), "runtime URL uses embedded release tag after remote refresh");
+    Check(MasComponents.TrustedAssetUrl(MainPackage, runtime: false).Contains("/mas-catalog-v1/",
+        StringComparison.Ordinal), "asset URL uses merged trusted release tag");
+    Check(MasComponents.TrustedAssetUrl(DependencyPackage, runtime: false).Contains(
+        "/mas-catalog-v1/auto-mas-sample-dependency.zip", StringComparison.Ordinal),
+        "declared trusted service package can be resolved as non-runtime asset");
+    ThrowsContains<InvalidDataException>(() => MasComponents.TrustedAssetUrl(DependencyPackage, runtime: true),
+        "跨机执行", "service package is not allowed as a runtime resolver root");
+    ThrowsContains<InvalidDataException>(() => MasComponents.TrustedAssetUrl(ElevatedPackage, runtime: false),
+        "跨机执行", "undeclared elevated package cannot be resolved for remote download");
+    ThrowsContains<InvalidDataException>(() => MasComponents.TrustedAssetUrl(MainOnlyPackage, runtime: false),
+        "跨机执行", "main-session-only package is not exposed as a deployable dependency asset");
+    var mainOnlyListing = new MasListing(
+        MainOnlyPackage, MainOnlyPackage, "1.0.0", "主会话专用测试插件", "未声明", "MIT",
+        "AUTO-MAS Team", string.Empty, string.Empty, "脚本", string.Empty);
+    Check(mainOnlyListing.Details.Contains("可加入本机队列", StringComparison.Ordinal) &&
+          !mainOnlyListing.Details.Contains("不能加入执行队列", StringComparison.Ordinal),
+        "main-session-only plugin is presented as eligible for the local queue");
+
+    var downloadUrls = new List<string>();
+    var downloads = new Dictionary<string, byte[]>
+    {
+        ["mas-runtime"] = Convert.FromBase64String(RuntimeZipBase64),
+        [MainPackage] = mainZip,
+        [DependencyPackage] = dependencyZip,
+    };
+    ConfigureDownloads(downloads, downloadUrls);
+    await MasComponents.InstallAsync(target, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+    Check(target.Ready && dependencyTarget.Ready &&
+          target.MissingBytes == 0 &&
+          MasComponents.Find(MainPackage)?.Version == "2.0.0" &&
+          MasComponents.Find(DependencyPackage)?.Version == "1.0.0" &&
+          File.Exists(Path.Combine(root, "mas-runtime", RuntimeHash, "python.exe")),
+        "install uses merged catalog, installs service dependencies and reports full readiness");
+    Check(downloadUrls.Count == 3 &&
+          downloadUrls[0].EndsWith("/build-test/mas-runtime.zip", StringComparison.Ordinal) &&
+          downloadUrls[1].EndsWith("/mas-catalog-v1/auto-mas-sample-dependency.zip", StringComparison.Ordinal) &&
+          downloadUrls[2].EndsWith("/mas-catalog-v1/auto-mas-sample-adapter.zip", StringComparison.Ordinal),
+        "install downloads embedded runtime tag, then dependencies before the main package");
+    var metadata = JsonNode.Parse(File.ReadAllText(Path.Combine(target.Plugin.DirectoryPath, ".component.json")))!.AsObject();
+    Check(metadata["supports_main_execution"]!.GetValue<bool>() &&
+          metadata["service_plugins"] is JsonArray { Count: 1 },
+        "installed metadata records main and service plugin declarations");
+    Check(MasComponents.ServicePluginsFor(MainPackage).Count == 1,
+        "auto-installed service dependency satisfies execution prerequisites");
+
+    var cachedCatalog = File.ReadAllBytes(MasComponents.CatalogCachePath);
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "2.0.0" &&
+          MasComponents.Find(MainPackage) is { Version: "2.0.0", Ready: true } &&
+          MasComponents.Find(DependencyPackage) is { Version: "1.0.0", Ready: true } &&
+          MasComponents.All().Count == 4 &&
+          MasComponents.ServicePluginsFor(MainPackage).Count == 1,
+        "offline restart restores validated catalog and installed plugin");
+    var runtimeMarker = Path.Combine(root, "mas-runtime", RuntimeHash, ".ready");
+    File.WriteAllText(runtimeMarker, new string('0', 64));
+    Check(!target.Ready && target.MissingBytes == RuntimeBytes,
+        "missing runtime is counted once without charging ready service dependencies");
+    File.WriteAllText(runtimeMarker, RuntimeHash);
+    var dependencyMarker = Path.Combine(dependencyTarget.Plugin.DirectoryPath, ".ready");
+    File.WriteAllText(dependencyMarker, new string('0', 64));
+    Check(!target.Ready && target.MissingBytes == dependencyZip.Length &&
+          MasComponents.Find(MainPackage) is { Version: "2.0.0", Ready: false } &&
+          MasComponents.Find(MainPackage)?.MissingBytes == dependencyZip.Length,
+        "damaged service dependency marker marks the package unready and includes missing bytes");
+    ThrowsContains<InvalidDataException>(() => MasComponents.ServicePluginsFor(MainPackage),
+        "未安装或文件校验失败", "missing required service dependency is rejected with a clear reason");
+    var repairUrls = new List<string>();
+    ConfigureDownloads(downloads, repairUrls);
+    await MasComponents.InstallAsync(target, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+    Check(target.Ready && repairUrls.Count == 1 &&
+          repairUrls[0].EndsWith($"/mas-catalog-v1/{DependencyPackage}.zip", StringComparison.Ordinal),
+        "reinstall repairs only the missing service dependency");
+
+    File.WriteAllText(MasComponents.CatalogCachePath, "{broken");
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "1.0.0" &&
+          MasComponents.FindTarget(DependencyPackage)?.Version == "0.9.0" &&
+          MasComponents.All().Count == 2,
+        "corrupt catalog cache falls back to embedded baseline");
+
+    var incompatibleCache = (JsonObject)remote.DeepClone();
+    incompatibleCache["sdk"] = "9.9.9";
+    ((JsonObject)incompatibleCache["runtime"]!)["sdk"] = "9.9.9";
+    File.WriteAllBytes(MasComponents.CatalogCachePath,
+        CacheEnvelope(JsonSerializer.SerializeToUtf8Bytes(incompatibleCache)));
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "1.0.0",
+        "cached catalog is revalidated against embedded SDK baseline");
+    var tamperedCache = JsonNode.Parse(File.ReadAllText(MasComponents.CatalogCachePath))!.AsObject();
+    tamperedCache["sha256"] = new string('0', 64);
+    File.WriteAllBytes(MasComponents.CatalogCachePath,
+        JsonSerializer.SerializeToUtf8Bytes(tamperedCache));
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "1.0.0",
+        "catalog cache digest mismatch falls back to embedded baseline");
+    File.WriteAllBytes(MasComponents.CatalogCachePath, cachedCatalog);
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "2.0.0",
+        "valid catalog cache restores target after restart");
+
+    await MasComponents.InstallAsync(dependencyTarget, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+    var servicesArray = MasComponents.ServicePluginsFor(MainPackage);
+    Check(servicesArray.Count == 1, "installed trusted service plugin is returned");
+    var serviceEntry = servicesArray[0]!.AsObject();
+    Check(serviceEntry.Count == 6 &&
+          serviceEntry["name"]!.GetValue<string>() == "sample_dependency" &&
+          serviceEntry["module"]!.GetValue<string>() == "sample_dependency.plugin:Plugin" &&
+          serviceEntry["phase"]!.GetValue<string>() == "before" &&
+          serviceEntry["config"]!["limit"]!.GetValue<int>() == 3 &&
+          serviceEntry["plugin_package"]!.GetValue<string>() == DependencyPackage &&
+          serviceEntry["plugin_hash"]!.GetValue<string>() == dependencyHash,
+        "service plugin metadata has the exact worker fields");
+    ConfigureDownloads(downloads);
+    var serviceDownload = Path.Combine(root, "service-download.zip");
+    await MasComponents.DownloadTrustedAssetAsync(DependencyPackage, runtime: false, serviceDownload,
+        new UpdateNetworkSettings("none", string.Empty), CancellationToken.None);
+    Check(File.ReadAllBytes(serviceDownload).SequenceEqual(dependencyZip),
+        "declared service package downloads through the trusted non-runtime asset API");
+    File.Delete(serviceDownload);
+    File.Delete(Path.Combine(dependencyTarget.Plugin.DirectoryPath, ".ready"));
+    ThrowsContains<InvalidDataException>(() => MasComponents.ServicePluginsFor(MainPackage),
+        "未安装或文件校验失败", "uninstalled service dependency is rejected instead of filtered");
+    File.WriteAllText(Path.Combine(dependencyTarget.Plugin.DirectoryPath, ".ready"), dependencyHash);
+
+    var elevatedDependency = (JsonObject)remote.DeepClone();
+    ((JsonObject)elevatedDependency["plugins"]![DependencyPackage]!)["requires_elevation"] = true;
+    await RefreshAsync(elevatedDependency);
+    ThrowsContains<InvalidDataException>(() => MasComponents.ServicePluginsFor(MainPackage),
+        "需要提权", "elevated service dependency is rejected");
+    await RefreshAsync(remote);
+
+    var badZip = Zip(
+        ("LICENSE", "MIT"),
+        ("src/sample_adapter/__init__.py", "# bad update"),
+        ("../escape.txt", "must not escape"));
+    var badHash = Sha256(badZip);
+    var services2 = new JsonObject
+    {
+        ["sample_dependency"] = new JsonObject
+        {
+            ["plugin_package"] = DependencyPackage,
+            ["plugin_hash"] = dependencyHash2,
+        },
+    };
+    var rollbackManifest = Manifest("mas-catalog-v1", Sdk, Runtime(), services2,
+        (MainPackage, Plugin(MainPackage, "sample_adapter", "Sample", "3.0.0", badHash, badZip.Length,
+            supportsExecution: true, supportsMainExecution: true, servicePlugins: servicePlugins)),
+        (DependencyPackage, Plugin(DependencyPackage, "sample_dependency", null, "2.0.0",
+            dependencyHash2, dependencyZip2.Length, supportsMainExecution: true)),
+        (ElevatedPackage, Plugin(ElevatedPackage, "sample_elevated", "Elevated", "1.0.0",
+            elevatedHash, 1024, supportsMainExecution: true, requiresElevation: true)));
+    await RefreshAsync(rollbackManifest);
+    var updatedTarget = MasComponents.FindTarget(MainPackage)!;
+    Check(updatedTarget.Version == "3.0.0" &&
+          MasComponents.FindTarget(DependencyPackage)?.Plugin.Hash == dependencyHash2,
+        "new catalog advances target versions without installing them");
+    Check(MasComponents.Find(MainPackage)?.Version == "2.0.0",
+        "installed older main plugin remains available as fallback");
+    Check(MasComponents.Find(MainPackage) is { Version: "2.0.0", Ready: true } &&
+          !updatedTarget.Ready &&
+          updatedTarget.MissingBytes == badZip.Length + dependencyZip2.Length,
+        "older installed version remains ready with its actual dependency and new target counts missing graph bytes");
+    var fallbackServices = MasComponents.ServicePluginsFor(MainPackage);
+    Check(fallbackServices.Count == 1 &&
+          fallbackServices[0]!["plugin_hash"]!.GetValue<string>() == dependencyHash &&
+          fallbackServices[0]!["plugin_hash"]!.GetValue<string>() != dependencyHash2,
+        "older plugin fallback keeps its actual installed dependency version");
+    downloads[MainPackage] = badZip;
+    downloads[DependencyPackage] = dependencyZip2;
+    ConfigureDownloads(downloads);
+    await ThrowsAsync<InvalidDataException>(() => MasComponents.InstallAsync(updatedTarget,
+        new UpdateNetworkSettings("none", string.Empty), new NoProgress(), CancellationToken.None),
+        "unsafe archive entry aborts update");
+    Check(MasComponents.Find(MainPackage)?.Version == "2.0.0" && target.Ready,
+        "failed update keeps the previous installed version usable");
+    Check(!File.Exists(Path.Combine(root, MainPackage, "escape.txt")),
+        "unsafe archive path cannot escape extraction root");
+
+    var wrongTag = rollbackManifest.DeepClone().AsObject();
+    wrongTag["tag"] = "other-tag";
+    await ThrowsAsync<InvalidDataException>(() => RefreshAsync(wrongTag), "non-trusted release tag is rejected");
+    var wrongSdk = rollbackManifest.DeepClone().AsObject();
+    wrongSdk["sdk"] = "9.9.9";
+    ((JsonObject)wrongSdk["runtime"]!)["sdk"] = "9.9.9";
+    await ThrowsAsync<InvalidDataException>(() => RefreshAsync(wrongSdk), "incompatible SDK is rejected");
+    var wrongRuntime = rollbackManifest.DeepClone().AsObject();
+    ((JsonObject)wrongRuntime["runtime"]!)["sha256"] =
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    await ThrowsAsync<InvalidDataException>(() => RefreshAsync(wrongRuntime), "incompatible runtime hash is rejected");
+    var untrustedSource = rollbackManifest.DeepClone().AsObject();
+    ((JsonObject)untrustedSource["plugins"]![MainPackage]!)["source"] =
+        "https://github.com/Evil-Project/AUTO-MAS/tree/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    await ThrowsAsync<InvalidDataException>(() => RefreshAsync(untrustedSource), "untrusted plugin source is rejected");
+    await ThrowsAsync<InvalidDataException>(() => RefreshAsync(rollbackManifest, redirect: true,
+        redirectLocation: "https://example.invalid/mas-components.json"),
+        "untrusted manifest redirect is rejected");
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "3.0.0" &&
+          MasComponents.Find(MainPackage)?.Version == "2.0.0",
+        "failed refreshes retain the previously validated catalog");
+    var mismatchedServices = rollbackManifest.DeepClone().AsObject();
+    ((JsonObject)mismatchedServices["services"]!["sample_dependency"]!)["plugin_hash"] = dependencyHash;
+    await ThrowsContainsAsync<InvalidDataException>(() => RefreshAsync(mismatchedServices),
+        "services", "service table hash mismatch is rejected");
+    var mismatchedServicePlugin = rollbackManifest.DeepClone().AsObject();
+    var mismatchedMain = (JsonObject)mismatchedServicePlugin["plugins"]![MainPackage]!;
+    ((JsonObject)((JsonArray)mismatchedMain["service_plugins"]!)[0]!)["plugin_hash"] = dependencyHash;
+    await ThrowsContainsAsync<InvalidDataException>(() => RefreshAsync(mismatchedServicePlugin),
+        "哈希", "service plugin hash mismatch is rejected");
+    var cycleMainServices = new JsonArray(new JsonObject
+    {
+        ["name"] = "sample_dependency",
+        ["module"] = "sample_dependency.plugin:Plugin",
+        ["plugin_package"] = DependencyPackage,
+        ["plugin_hash"] = dependencyHash2,
+    });
+    var cycleDependencyServices = new JsonArray(new JsonObject
+    {
+        ["name"] = "sample_adapter",
+        ["module"] = "sample_adapter.plugin:Plugin",
+        ["plugin_package"] = MainPackage,
+        ["plugin_hash"] = badHash,
+    });
+    var cycleServices = new JsonObject
+    {
+        ["sample_dependency"] = new JsonObject
+        {
+            ["plugin_package"] = DependencyPackage,
+            ["plugin_hash"] = dependencyHash2,
+        },
+        ["sample_adapter"] = new JsonObject
+        {
+            ["plugin_package"] = MainPackage,
+            ["plugin_hash"] = badHash,
+        },
+    };
+    var cycleManifest = Manifest("mas-catalog-v1", Sdk, Runtime(), cycleServices,
+        (MainPackage, Plugin(MainPackage, "sample_adapter", "Sample", "3.0.0", badHash, badZip.Length,
+            supportsExecution: true, supportsMainExecution: true, servicePlugins: cycleMainServices)),
+        (DependencyPackage, Plugin(DependencyPackage, "sample_dependency", null, "2.0.0",
+            dependencyHash2, dependencyZip2.Length, supportsMainExecution: true,
+            servicePlugins: cycleDependencyServices)));
+    await RefreshAsync(cycleManifest);
+    var cycleTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("cyclic target missing");
+    await ThrowsContainsAsync<InvalidDataException>(() => MasComponents.InstallAsync(cycleTarget,
+            new UpdateNetworkSettings("none", string.Empty), new NoProgress(), CancellationToken.None),
+        "循环", "cyclic service dependency graph is rejected before install");
+    await RefreshAsync(rollbackManifest);
+    MasComponents.ResetCatalogForTests();
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "3.0.0" &&
+          MasComponents.Find(MainPackage)?.Version == "2.0.0",
+        "failed refreshes retain the last validated cached catalog across restart");
+    Check(MasCatalog.Bundled().Length == 3 && MasCatalog.Bundled()
+        .Any(item => item.Package == MainPackage && item.Details.Contains("受信清单", StringComparison.Ordinal)),
+        "catalog fallback uses merged packages and updated wording");
+
+    var fallbackMainZip = Zip(
+        ("LICENSE", "MIT"),
+        ("src/sample_adapter/__init__.py", "# newer readable main"));
+    var fallbackMainHash = Sha256(fallbackMainZip);
+    var fallbackServices = new JsonObject
+    {
+        ["sample_dependency"] = new JsonObject
+        {
+            ["plugin_package"] = DependencyPackage,
+            ["plugin_hash"] = dependencyHash2,
+        },
+    };
+    var fallbackManifest = Manifest("mas-catalog-v1", Sdk, Runtime(), fallbackServices,
+        (MainPackage, Plugin(MainPackage, "sample_adapter", "Sample", "3.0.0",
+            fallbackMainHash, fallbackMainZip.Length, supportsExecution: true,
+            supportsMainExecution: true, servicePlugins: servicePlugins)),
+        (DependencyPackage, Plugin(DependencyPackage, "sample_dependency", null, "2.0.0",
+            dependencyHash2, dependencyZip2.Length, supportsMainExecution: true)));
+    await RefreshAsync(fallbackManifest);
+    var fallbackTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("fallback target missing");
+    downloads[MainPackage] = fallbackMainZip;
+    downloads[DependencyPackage] = dependencyZip2;
+    ConfigureDownloads(downloads);
+    await MasComponents.InstallAsync(fallbackTarget, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+
+    var dependencyV1Marker = Path.Combine(root, DependencyPackage, dependencyHash, ".ready");
+    var dependencyV2Marker = Path.Combine(root, DependencyPackage, dependencyHash2, ".ready");
+    File.WriteAllText(dependencyV2Marker, new string('0', 64));
+    var selectedFallback = MasComponents.Find(MainPackage);
+    var selectedFallbackServices = MasComponents.ServicePluginsFor(MainPackage);
+    Check(selectedFallback is { Version: "2.0.0", Ready: true } &&
+          selectedFallback.Plugin.Hash == mainHash &&
+          selectedFallbackServices.Count == 1 &&
+          selectedFallbackServices[0]!["plugin_hash"]!.GetValue<string>() == dependencyHash,
+        "newer readable main with damaged dependency falls back to the complete older version");
+
+    File.WriteAllText(dependencyV1Marker, new string('0', 64));
+    Check(MasComponents.Find(MainPackage) is { Version: "3.0.0", Ready: false } &&
+          MasComponents.FindTarget(MainPackage) is { Ready: false },
+        "when every installed version has a damaged dependency Find returns the current target");
+    ThrowsContains<InvalidDataException>(() => MasComponents.ServicePluginsFor(MainPackage),
+        "未安装或文件校验失败",
+        "when every installed version has a damaged dependency execution still fails clearly");
+    File.WriteAllText(dependencyV1Marker, dependencyHash);
+    File.WriteAllText(dependencyV2Marker, dependencyHash2);
+}
+finally
+{
+    MasComponents.ResetCatalogForTests();
+    try
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+    }
+    catch (IOException)
+    {
+    }
+    catch (UnauthorizedAccessException)
+    {
+    }
+}
+Console.WriteLine($"All {assertions} MAS component checks passed.");
+
+sealed class ScriptedHandler : HttpMessageHandler
+{
+    private readonly Func<HttpRequestMessage, HttpResponseMessage> _respond;
+
+    internal ScriptedHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) => _respond = respond;
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_respond(request));
+    }
+}
+
+sealed class NoProgress : IProgress<string>
+{
+    public void Report(string value)
+    {
+    }
+}

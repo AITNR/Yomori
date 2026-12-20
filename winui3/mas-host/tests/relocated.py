@@ -1,7 +1,10 @@
 """Verify relocated production archives without importing the runner's Python packages."""
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
+import re
 import subprocess
 import tempfile
 import uuid
@@ -11,7 +14,18 @@ UTC4 = timezone(timedelta(hours=4))
 CANARY = 'RELOCATED-CANARY-93ad'
 INSTALL_ONLY_NOTE = '插件未声明本地用户执行会话支持（需同时声明 AutoProxy 模式与有效的 execution_session_check），仅可安装检查文件，不会加入执行队列。'
 ELEVATION_NOTE = '插件运行时强制要求管理员权限或触发 UAC 提权，Yomori 仅以当前账户普通权限运行插件，无法满足该权限要求，因此仅可安装检查文件，不会加入执行队列。'
+MAIN_SESSION_ONLY_NOTE = '插件声明有效但仅支持与主控同一用户的主会话，可加入主控本机任务队列，不能用于独立用户会话或跨机执行。'
+NON_SCRIPT_NOTE = '该插件不是脚本适配插件，作为游戏、工具或服务依赖安装，不能直接加入任务队列。'
+NOTE_TEXTS = (INSTALL_ONLY_NOTE, ELEVATION_NOTE, MAIN_SESSION_ONLY_NOTE, NON_SCRIPT_NOTE)
 ALL_MODES = {'AutoProxy', 'ScriptConfig', 'ScriptView'}
+PACKAGE_NAME = re.compile(r'^auto-mas-[a-z0-9][a-z0-9-]{0,80}$')
+MODULE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,79}$')
+SHA256 = re.compile(r'^[0-9a-f]{64}$')
+SERVICE_SPEC = re.compile(
+    r'^(?:[A-Za-z_][A-Za-z0-9_]{0,63}\.){0,7}'
+    r'[A-Za-z_][A-Za-z0-9_]{0,63}:[A-Za-z_][A-Za-z0-9_]{0,63}$'
+)
+SERVICE_FIELDS = {'name', 'module', 'phase', 'config', 'plugin_package', 'plugin_hash'}
 EXPECTED_PLUGINS = {
     'auto-mas-bettergi-adapter': {
         'module': 'bettergi_adapter', 'script_type': 'BetterGI', 'modes': ALL_MODES,
@@ -47,52 +61,266 @@ EXPECTED_PLUGINS = {
     },
 }
 assets = Path(__file__).resolve().parents[3] / 'mas-assets'
+
+
+def verify_asset(path, entry, label):
+    assert path.is_file(), (label, path)
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+            size += len(chunk)
+    expected_hash = entry.get('sha256')
+    expected_bytes = entry.get('bytes')
+    assert isinstance(expected_hash, str) and SHA256.fullmatch(expected_hash), (
+        label, 'sha256', expected_hash)
+    assert type(expected_bytes) is int and expected_bytes > 0, (
+        label, 'bytes', expected_bytes)
+    assert size == expected_bytes, (label, 'bytes', size, expected_bytes)
+    assert digest.hexdigest() == expected_hash, (label, 'sha256', digest.hexdigest(), expected_hash)
+
+
+def safe_extract(archive, destination, label):
+    destination = Path(destination).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    seen = set()
+    for info in archive.infolist():
+        name = info.filename
+        assert isinstance(name, str) and name and '\x00' not in name, (label, 'zip entries', name)
+        assert '\\' not in name, (label, 'backslash entry', name)
+        pure = PurePosixPath(name)
+        windows = PureWindowsPath(name)
+        assert not pure.is_absolute() and not windows.drive and not windows.root, (
+            label, 'absolute entry', name)
+        parts = pure.parts
+        assert parts and all(
+            part not in ('', '.', '..') and ':' not in part and not part.endswith((' ', '.'))
+            for part in parts
+        ), (label, 'unsafe entry', name)
+        assert name not in seen, (label, 'duplicate entry', name)
+        seen.add(name)
+        assert info.flag_bits & 0x1 == 0, (label, 'encrypted entry', name)
+        mode = (info.external_attr >> 16) & 0o170000
+        assert mode != 0o120000, (label, 'symlink entry', name)
+        target = (destination.joinpath(*parts)).resolve()
+        assert target.is_relative_to(destination), (label, 'escaping entry', name)
+        if info.is_dir():
+            assert not target.exists() or target.is_dir(), (label, 'entry type conflict', name)
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        assert not target.exists(), (label, 'duplicate target', name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(info) as source, target.open('xb') as output:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+    return destination
+
+
+def read_root_services(manifest):
+    raw = manifest.get('services')
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        entries = list(raw.items())
+    elif isinstance(raw, list):
+        entries = []
+        for item in raw:
+            assert isinstance(item, dict), ('root services item', item)
+            alias = item.get('name') or item.get('plugin_package') or item.get('package')
+            entries.append((alias, item))
+    else:
+        raise AssertionError(('root services type', type(raw).__name__))
+    refs = {}
+    for alias, item in entries:
+        assert isinstance(alias, str) and alias and isinstance(item, dict), (
+            'root services entry', alias, item)
+        package = item.get('plugin_package') or item.get('package')
+        digest = item.get('plugin_hash') or item.get('hash') or item.get('sha256')
+        assert package in manifest['plugins'] and isinstance(digest, str), (
+            'root services package', alias, package, digest)
+        assert digest == manifest['plugins'][package]['sha256'], (
+            'root services hash', alias, digest, manifest['plugins'][package]['sha256'])
+        refs[alias] = (package, digest)
+        refs[package] = (package, digest)
+    return refs
+
+
+def validate_service_plugins(owner, plugin, manifest, service_refs):
+    raw = plugin.get('service_plugins')
+    if raw is None:
+        return
+    assert isinstance(raw, list) and len(raw) <= 64, (owner, 'service_plugins', raw)
+    names = set()
+    for index, item in enumerate(raw):
+        label = (owner, 'service_plugins', index)
+        assert isinstance(item, dict), (label, item)
+        assert set(item) == SERVICE_FIELDS, (label, set(item))
+        name = item.get('name')
+        assert isinstance(name, str) and name.strip() and len(name) <= 128 and \
+            all(ord(character) >= 32 and ord(character) != 127 for character in name), (
+                label, 'name', name)
+        assert name not in names, (label, 'duplicate name', name)
+        names.add(name)
+        spec = item.get('module')
+        assert isinstance(spec, str) and SERVICE_SPEC.fullmatch(spec), (label, 'module', spec)
+        module_root = spec.partition(':')[0]
+        phase = item['phase']
+        assert phase in ('before', 'after'), (label, 'phase', phase)
+        config = item.get('config')
+        if config is not None:
+            assert isinstance(config, dict), (label, 'config', type(config).__name__)
+            encoded = json.dumps(config, ensure_ascii=False, separators=(',', ':')).encode('utf8')
+            assert len(encoded) <= 512 * 1024, (label, 'config bytes', len(encoded))
+        package = item.get('plugin_package')
+        digest = item.get('plugin_hash')
+        assert isinstance(package, str) and PACKAGE_NAME.fullmatch(package), (
+            label, 'plugin_package', package)
+        assert isinstance(digest, str) and SHA256.fullmatch(digest), (
+            label, 'plugin_hash', digest)
+        assert package in manifest['plugins'], (label, 'unknown package', package)
+        assert package != owner, (label, 'self dependency', package)
+        target = manifest['plugins'][package]
+        assert digest == target['sha256'], (label, 'hash mismatch', digest, target['sha256'])
+        assert target.get('requires_elevation') is not True, (label, 'elevated dependency', package)
+        target_module = target['module']
+        assert module_root == target_module or module_root.startswith(target_module + '.'), (
+            label, 'module ownership', module_root, target_module)
+        reference = (
+            service_refs.get(package)
+            or service_refs.get(name)
+            or service_refs.get(target.get('plugin_id'))
+        )
+        assert reference == (package, digest), (
+            label, 'root services reference', reference, (package, digest))
+
+
+def validate_plugin_entry(name, entry, expected=None):
+    assert isinstance(name, str) and PACKAGE_NAME.fullmatch(name), ('package', name)
+    assert isinstance(entry, dict), (name, 'entry', type(entry).__name__)
+    for field in ('plugin_id', 'display_name', 'version', 'module', 'entry',
+                  'sha256', 'bytes', 'license', 'source', 'repository',
+                  'permissions', 'dependencies'):
+        assert field in entry and entry[field] is not None, (name, field)
+    script_type = entry.get('script_type') or ''
+    assert isinstance(script_type, str), (name, 'script_type', script_type)
+    if expected is not None:
+        for field in ('plugin_id', 'display_name', 'version', 'module', 'entry',
+                      'script_type', 'sha256', 'bytes', 'license', 'source',
+                      'repository', 'permissions', 'editor'):
+            assert entry.get(field), (name, field)
+    for field in ('plugin_id', 'display_name', 'version', 'module', 'entry',
+                  'license', 'source', 'repository'):
+        assert isinstance(entry[field], str) and entry[field].strip(), (name, field, entry[field])
+    assert MODULE_NAME.fullmatch(entry['module']), (name, 'module', entry['module'])
+    assert entry['entry'] == f"src/{entry['module']}/__init__.py", (name, entry['entry'])
+    assert isinstance(entry['sha256'], str) and SHA256.fullmatch(entry['sha256']), (
+        name, 'sha256', entry['sha256'])
+    assert type(entry['bytes']) is int and entry['bytes'] > 0, (name, 'bytes', entry['bytes'])
+    modes = entry.get('supported_modes', [])
+    assert isinstance(modes, list) and all(isinstance(item, str) for item in modes), (
+        name, 'supported_modes', modes)
+    assert len(set(modes)) == len(modes) and set(modes) <= ALL_MODES, (
+        name, 'supported_modes', modes)
+    if script_type:
+        assert modes, (name, 'supported_modes empty for script')
+    for field in ('declared_supports_execution', 'requires_elevation', 'supports_execution'):
+        assert type(entry.get(field)) is bool, (name, field, entry.get(field))
+    assert type(entry.get('supports_main_execution')) is bool, (
+        name, 'supports_main_execution', entry.get('supports_main_execution'))
+    assert entry['supports_execution'] == (
+        entry['declared_supports_execution'] and not entry['requires_elevation']
+    ), name
+    assert entry['supports_main_execution'] == (
+        bool(script_type) and not entry['requires_elevation']
+    ), (name, 'supports_main_execution', entry['supports_main_execution'])
+    if entry['supports_execution']:
+        assert 'AutoProxy' in modes, (name, 'supports_execution without AutoProxy', modes)
+    if not script_type and entry['supports_execution']:
+        raise AssertionError((name, 'service package cannot support script execution'))
+    permissions = entry['permissions']
+    assert isinstance(permissions, list) and permissions and all(
+        isinstance(item, str) and item.strip() for item in permissions
+    ), (name, 'permissions', permissions)
+    dependencies = entry['dependencies']
+    assert isinstance(dependencies, list) and all(
+        isinstance(item, str) and item.strip() for item in dependencies
+    ), (name, 'dependencies', dependencies)
+    if script_type:
+        assert isinstance(entry.get('editor'), dict), (name, 'editor', entry.get('editor'))
+    assert entry['source'].startswith('https://') and entry['repository'].startswith('https://'), name
+    if expected is not None:
+        assert entry['module'] == expected['module'], (name, entry['module'])
+        assert entry['script_type'] == expected['script_type'], (name, entry['script_type'])
+        assert entry['entry'] == f"src/{expected['module']}/__init__.py", (name, entry['entry'])
+        assert set(entry['supported_modes']) == expected['modes'], (name, entry['supported_modes'])
+        assert entry['dependencies'] == [f'auto-mas-core=={sdk}'], (name, entry['dependencies'])
+        assert entry['declared_supports_execution'] is expected['declared'], name
+        assert entry['requires_elevation'] is expected['elevation'], name
+        assert entry['supports_execution'] is expected['supports'], name
+        if expected['elevation']:
+            assert ELEVATION_NOTE in permissions, (name, permissions)
+            assert MAIN_SESSION_ONLY_NOTE not in permissions and NON_SCRIPT_NOTE not in permissions, name
+        elif not expected['supports']:
+            assert MAIN_SESSION_ONLY_NOTE in permissions, (name, permissions)
+            assert ELEVATION_NOTE not in permissions and NON_SCRIPT_NOTE not in permissions, name
+        else:
+            assert MAIN_SESSION_ONLY_NOTE not in permissions and ELEVATION_NOTE not in permissions, name
+            assert NON_SCRIPT_NOTE not in permissions, name
+    if expected is not None:
+        assert entry['supports_main_execution'] is (not expected['elevation']), name
+    for note in NOTE_TEXTS:
+        if expected is not None and note == INSTALL_ONLY_NOTE:
+            assert note not in permissions, (name, note, permissions)
+    if expected is None:
+        if entry['requires_elevation']:
+            expected_note = ELEVATION_NOTE
+        elif script_type and not entry['supports_execution']:
+            expected_note = MAIN_SESSION_ONLY_NOTE
+        elif not script_type:
+            expected_note = NON_SCRIPT_NOTE
+        else:
+            expected_note = None
+        if expected_note is not None:
+            assert expected_note in permissions, (name, permissions)
+        for note in NOTE_TEXTS:
+            if note != expected_note:
+                assert note not in permissions, (name, note, permissions)
+
+
 manifest = json.loads((assets / 'mas-components.json').read_text('utf8'))
 assert manifest['schema'] == 2, manifest
 assert manifest['runtime']['entry'] == 'python.exe'
 assert manifest['runtime']['license'] and manifest['runtime']['source'].startswith('https://')
 sdk = manifest.get('sdk')
 assert isinstance(sdk, str) and sdk.strip(), manifest.get('sdk')
-assert set(manifest['plugins']) == set(EXPECTED_PLUGINS), manifest['plugins'].keys()
+assert isinstance(manifest.get('plugins'), dict) and set(EXPECTED_PLUGINS) <= set(manifest['plugins']), (
+    manifest.get('plugins'))
+service_refs = read_root_services(manifest)
+for plugin_name, plugin_entry in manifest['plugins'].items():
+    validate_plugin_entry(
+        plugin_name, plugin_entry, EXPECTED_PLUGINS.get(plugin_name))
+for plugin_name, plugin_entry in manifest['plugins'].items():
+    validate_service_plugins(
+        plugin_name, plugin_entry, manifest, service_refs)
 with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
     home = Path(scratch) / 'mas-runtime' / manifest['runtime']['sha256']
-    with zipfile.ZipFile(assets / 'mas-runtime.zip') as archive:
-        archive.extractall(home)
+    runtime_archive = assets / 'mas-runtime.zip'
+    verify_asset(runtime_archive, manifest['runtime'], 'mas-runtime')
+    with zipfile.ZipFile(runtime_archive) as archive:
+        assert archive.testzip() is None, 'mas-runtime'
+        safe_extract(archive, home, 'mas-runtime')
     assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in home.iterdir())
     for name, entry in manifest['plugins'].items():
-        expected = EXPECTED_PLUGINS[name]
-        for field in ('plugin_id', 'display_name', 'version', 'module', 'entry', 'script_type',
-                      'sha256', 'bytes', 'license', 'source', 'repository', 'permissions', 'editor'):
-            assert entry.get(field), (name, field)
-        assert entry['module'] == expected['module'], (name, entry['module'])
-        assert entry['script_type'] == expected['script_type'], (name, entry['script_type'])
-        assert entry['entry'] == f"src/{expected['module']}/__init__.py", (name, entry['entry'])
-        assert set(entry['supported_modes']) == expected['modes'], (name, entry['supported_modes'])
-        assert entry['dependencies'] == [f'auto-mas-core=={sdk}'], (name, entry['dependencies'])
-        assert isinstance(entry['declared_supports_execution'], bool)
-        assert isinstance(entry['requires_elevation'], bool)
-        assert isinstance(entry['supports_execution'], bool)
-        assert entry['declared_supports_execution'] is expected['declared'], name
-        assert entry['requires_elevation'] is expected['elevation'], name
-        assert entry['supports_execution'] is expected['supports'], name
-        assert entry['supports_execution'] == (
-            entry['declared_supports_execution'] and not entry['requires_elevation']
-        ), name
-        permissions = entry['permissions']
-        assert isinstance(permissions, list) and all(isinstance(item, str) and item for item in permissions), name
-        if expected['elevation']:
-            assert ELEVATION_NOTE in permissions, (name, permissions)
-            assert INSTALL_ONLY_NOTE not in permissions, name
-        elif not expected['supports']:
-            assert INSTALL_ONLY_NOTE in permissions, (name, permissions)
-            assert ELEVATION_NOTE not in permissions, name
-        else:
-            assert INSTALL_ONLY_NOTE not in permissions and ELEVATION_NOTE not in permissions, name
-        assert entry['source'].startswith('https://') and entry['repository'].startswith('https://'), name
         root = Path(scratch) / name / entry['sha256']
-        with zipfile.ZipFile(assets / (name + '.zip')) as archive:
-            assert archive.testzip() is None
-            archive.extractall(root)
+        plugin_archive = assets / (name + '.zip')
+        verify_asset(plugin_archive, entry, name)
+        with zipfile.ZipFile(plugin_archive) as archive:
+            assert archive.testzip() is None, name
+            safe_extract(archive, root, name)
         assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in root.iterdir()), name
         module_entry = root / entry['entry']
         assert module_entry.is_file(), (name, entry['entry'])
@@ -115,43 +343,66 @@ entry_path = Path(sys.argv[6]).resolve()
 assert entry_path.is_file() and entry_path.is_relative_to(plugin_root), entry_path
 project = tomllib.loads((plugin_root / 'pyproject.toml').read_text('utf8'))['project']
 assert project['name'] == sys.argv[7], project['name']
-assert project['dependencies'] == ['auto-mas-core==' + sys.argv[8]], project['dependencies']
-request = dict(paths=dict(source_root=str(root), work_path=str(root), data_path=str(root / 'data'), cwd=str(root)),
-               import_roots=[sys.argv[1], *sys.path], global_statistics=False, module=sys.argv[2],
-               tree={'info': {'script_type': 'InvalidType'}})
-try:
-    asyncio.run(execute(request, Bridge(None, None)))
-except SessionUnsupported as exc:
-    assert str(exc) == '插件类型与托管不符', str(exc)
-    print('Isolated Worker imported:', sys.argv[2], flush=True)
-else:
-    raise AssertionError('Worker accepted mismatched task')
+is_script = sys.argv[11] == '1'
+supports_main = sys.argv[12]
+dependencies = project.get('dependencies') or []
+assert isinstance(dependencies, list) and all(isinstance(item, str) and item for item in dependencies), dependencies
+core_dependencies = [item for item in dependencies if item.startswith('auto-mas-core')]
+assert all(item == 'auto-mas-core==' + sys.argv[8] for item in core_dependencies), dependencies
+if is_script:
+    assert 'auto-mas-core==' + sys.argv[8] in dependencies, dependencies
+    request = dict(paths=dict(source_root=str(root), work_path=str(root), data_path=str(root / 'data'), cwd=str(root)),
+                   import_roots=[sys.argv[1], *sys.path], global_statistics=False, module=sys.argv[2],
+                   tree={'info': {'script_type': 'InvalidType'}})
+    try:
+        asyncio.run(execute(request, Bridge(None, None)))
+    except SessionUnsupported as exc:
+        assert str(exc) == '插件类型与托管不符', str(exc)
+        print('Isolated Worker imported:', sys.argv[2], flush=True)
+    else:
+        raise AssertionError('Worker accepted mismatched task')
 loaded = importlib.import_module(sys.argv[2])
 assert Path(loaded.__file__).resolve() == entry_path, (loaded.__file__, entry_path)
-module = loaded.PLUGIN
-assert module.script_type_key == sys.argv[3], (module.script_type_key, sys.argv[3])
-check = module.decl.execution_session_check
 declared = sys.argv[4] == '1'
 elevation = sys.argv[9] == '1'
 supports = sys.argv[10] == '1'
-if declared:
-    assert callable(check), sys.argv[2]
+if not is_script:
+    assert not elevation, 'service package must not require elevation'
+    assert not supports, 'service package must not claim script execution'
+    assert supports_main != '1', 'service package must not claim main execution'
+    plugin = getattr(loaded, 'PLUGIN', None)
+    if plugin is not None:
+        owner = sys.modules.get(getattr(plugin, '__module__', None))
+        owner_file = Path(getattr(owner, '__file__', '')).resolve()
+        assert owner_file.is_relative_to(plugin_root), (owner_file, plugin_root)
+    print('Isolated service package:', sys.argv[2], sys.argv[7], flush=True)
 else:
-    assert check is None, sys.argv[2]
-assert declared and not elevation if supports else True
-if elevation:
-    assert declared and not supports, 'elevation plugin must stay install-only'
-if not declared:
-    assert not elevation and not supports, 'undeclared plugin must stay install-only'
-print('Isolated plugin contract:', sys.argv[2], sys.argv[7], 'declared=', declared,
-      'elevation=', elevation, 'supports=', supports, flush=True)
+    module = loaded.PLUGIN
+    assert module.script_type_key == sys.argv[3], (module.script_type_key, sys.argv[3])
+    check = module.decl.execution_session_check
+    if declared:
+        assert callable(check), sys.argv[2]
+    else:
+        assert check is None, sys.argv[2]
+    assert declared and not elevation if supports else True
+    if elevation:
+        assert declared and not supports, 'elevation plugin must stay install-only'
+    if not declared:
+        assert not elevation and not supports, 'undeclared plugin must stay install-only'
+    if supports_main == '1':
+        assert not elevation, 'elevation plugin cannot support main execution'
+    print('Isolated plugin contract:', sys.argv[2], sys.argv[7], 'declared=', declared,
+          'elevation=', elevation, 'supports=', supports, 'main=', supports_main, flush=True)
 '''
         subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code,
-                        str(root / 'src'), entry['module'], entry['script_type'],
+                        str(root / 'src'), entry['module'], entry.get('script_type') or '',
                         '1' if entry['declared_supports_execution'] else '0',
                         str(root), str(module_entry), name, sdk,
                         '1' if entry['requires_elevation'] else '0',
-                        '1' if entry['supports_execution'] else '0'],
+                        '1' if entry['supports_execution'] else '0',
+                        '1' if entry.get('script_type') else '0',
+                        '1' if entry.get('supports_main_execution') is True
+                        else '0' if entry.get('supports_main_execution') is False else '?'],
                        cwd=home, check=True, timeout=60)
     # Failure boundaries in the shipped isolated worker: component validation and frame handling.
     code = r'''
