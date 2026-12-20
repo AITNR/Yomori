@@ -275,10 +275,10 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         return row;
     }
 
-    private static Grid Line(UIElement? left, UIElement body, UIElement? right = null)
+    private static Grid Line(FrameworkElement? left, FrameworkElement body, FrameworkElement? right = null)
     {
         var grid = new Grid { ColumnSpacing = 9 };
-        void Add(UIElement item, GridLength width)
+        void Add(FrameworkElement item, GridLength width)
         {
             Grid.SetColumn(item, grid.ColumnDefinitions.Count);
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
