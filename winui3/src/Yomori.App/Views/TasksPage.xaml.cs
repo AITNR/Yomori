@@ -137,9 +137,11 @@ public sealed partial class TasksPage : Page
         }
     }
 
-    private void OnManualSaveClicked(object sender, RoutedEventArgs e)
+    private async void OnManualSaveClicked(object sender, RoutedEventArgs e)
     {
-        if (CommitPendingFormEdits() && VM.SaveConfig()) return;
+        var savingMas = HasMasDraft;
+        if (!await SaveScriptSettingsDraftAsync() || savingMas) return;
+        if (VM.SaveConfig()) return;
         SaveStatusText.Text = "保存失败";
         SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
     }
@@ -205,7 +207,7 @@ public sealed partial class TasksPage : Page
             }
             else if (task.IsScriptTask)
             {
-                CommitNumberBoxText(TimeoutBox, v => task.TimeoutMinutes = (int)Math.Max(0, Math.Round(v)));
+                CommitNumberBoxText(TimeoutBox, v => task.TimeoutMinutes = (int)Math.Clamp(Math.Round(v), 0, int.MaxValue / 60));
                 CommitNumberBoxText(ConfirmEnterBox, v => task.ConfirmEnterDelaySeconds = (int)Math.Max(0, Math.Round(v)));
             }
         }
@@ -279,6 +281,11 @@ public sealed partial class TasksPage : Page
             // 任务视图被重建（增删 / 排序 / 改派）后要把列表选中态对回去
             case nameof(MainViewModel.ScopeTasks):
                 SyncTaskSelection();
+                if (_settingsTask is { } current)
+                {
+                    if (IsSettingsTarget(current)) SyncSettingsHeader(current);
+                    else SyncForm();
+                }
                 break;
 
             case nameof(MainViewModel.IsRunning):
@@ -317,6 +324,16 @@ public sealed partial class TasksPage : Page
     /// <summary>P1-A：窄窗时通道栏收进顶栏 Flyout，主区队列 40% + 详情 60%。</summary>
     public void SetNarrowLayout(bool narrow)
     {
+        _narrowTasks = narrow;
+        if (_settingsTask is not null)
+        {
+            ChannelColumn.MinWidth = QueueColumn.MinWidth = DetailColumn.MinWidth = 0;
+            ChannelColumn.Width = QueueColumn.Width = new GridLength(0);
+            DetailColumn.Width = new GridLength(1, GridUnitType.Star);
+            return;
+        }
+        QueueColumn.MinWidth = 276;
+        DetailColumn.MinWidth = 340;
         ChannelColumn.Width = narrow ? new GridLength(0) : new GridLength(0.24, GridUnitType.Star);
         ChannelColumn.MinWidth = narrow ? 0 : 150;
         QueueColumn.Width = new GridLength(narrow ? 0.4 : 0.38, GridUnitType.Star);
@@ -327,7 +344,7 @@ public sealed partial class TasksPage : Page
 
     private void OnScopeSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || ScopeList.SelectedItem is not ChannelScope scope)
+        if (_syncing || !_isPageLoaded || _settingsTask is not null || ScopeList.SelectedItem is not ChannelScope scope)
         {
             return;
         }
@@ -480,6 +497,8 @@ public sealed partial class TasksPage : Page
 
     private void FocusTaskName()
     {
+        if (VM.SelectedTask is { IsScriptTask: true, MasPlugin: null } script)
+            OpenScriptSettings(script, "script");
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!_isPageLoaded)
@@ -535,6 +554,7 @@ public sealed partial class TasksPage : Page
         OwnerBar.Visibility = Visibility.Collapsed;
         BreadcrumbBar.Visibility = Visibility.Visible;
         DetailTitle.Text = "子任务详情";
+        if (_settingsTask is not null) SettingsBackLabel.Text = "返回子任务";
         BreadcrumbParentButton.Content = parent.DisplayName;
         BreadcrumbSubtaskText.Text = $"子任务 {Math.Max(1, index + 1)}";
         FocusSubtaskName();
@@ -571,7 +591,7 @@ public sealed partial class TasksPage : Page
         SubtaskFormHost.DataContext = null;
         SubtaskFormHost.Visibility = Visibility.Collapsed;
         BreadcrumbBar.Visibility = Visibility.Collapsed;
-        DetailTitle.Text = "参数配置";
+        DetailTitle.Text = "快捷设置";
         SyncForm();
         PlayDetailTransition();
     }
@@ -849,7 +869,7 @@ public sealed partial class TasksPage : Page
 
     private void OnTasksPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key != Windows.System.VirtualKey.Z)
+        if (_settingsTask is not null || e.Key != Windows.System.VirtualKey.Z)
         {
             return;
         }
@@ -891,6 +911,17 @@ public sealed partial class TasksPage : Page
 
         var focused = FocusManager.GetFocusedElement() as DependencyObject;
         var textEntry = focused is TextBox or NumberBox or ComboBox or PasswordBox or AutoSuggestBox;
+
+        // 详情页不把删除、排序和添加的快捷键传给隐藏的队列。
+        if (_settingsTask is not null)
+        {
+            if (!textEntry && e.Key == Windows.System.VirtualKey.Escape && !e.KeyStatus.WasKeyDown)
+            {
+                e.Handled = true;
+                OnSettingsBack(sender, new RoutedEventArgs());
+            }
+            return;
+        }
 
         if (!textEntry && ctrlDown && e.Key == Windows.System.VirtualKey.N)
         {
@@ -1020,7 +1051,8 @@ public sealed partial class TasksPage : Page
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    internal string? ScriptEditBlocker => _editingSubtaskDraft is not null ? "subtask_draft"
+    internal string? ScriptEditBlocker => HasMasDraft || _changingSettings ? "editor_dirty"
+        : _editingSubtaskDraft is not null ? "subtask_draft"
         : _dragTask is not null || _dragSubtaskParent is not null ? "drag_active"
         : _scriptFolderTask is not null ? "folder_picker"
         : _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0 ? "toggle_pending"
@@ -2445,7 +2477,7 @@ public sealed partial class TasksPage : Page
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded)
+        if (_syncing || !_isPageLoaded || _settingsTask is not null)
         {
             return;
         }
@@ -2510,7 +2542,7 @@ public sealed partial class TasksPage : Page
             SubtaskFormHost.DataContext = null;
             SubtaskFormHost.Visibility = Visibility.Collapsed;
             BreadcrumbBar.Visibility = Visibility.Collapsed;
-            DetailTitle.Text = "参数配置";
+            DetailTitle.Text = "快捷设置";
         }
     }
 
@@ -2793,7 +2825,7 @@ public sealed partial class TasksPage : Page
             }
         }
 
-        if (current is null || !_followCurrentItem)
+        if (current is null || !_followCurrentItem || _settingsTask is not null)
         {
             return;
         }
@@ -2806,6 +2838,7 @@ public sealed partial class TasksPage : Page
 
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (_settingsTask is not null) return;
             TaskList.ScrollIntoView(current);
             if (!ReferenceEquals(VM.SelectedTask, current) && _followCurrentItem)
             {
@@ -2826,8 +2859,12 @@ public sealed partial class TasksPage : Page
 
     private void UpdateTimeoutHint(string action)
     {
-        TimeoutActionHint.Text = action switch
+        TimeoutActionHint.Text = VM.SelectedTask?.TimeoutMinutes == 0
+            ? "0 表示不限时。已保留超时动作，当前不会触发。"
+            : action switch
         {
+            TimeoutActions.SkipAndContinue when VM.SelectedTask?.MasPlugin is not null =>
+                "超时后先结束 MAS 托管，再执行下一项。",
             TimeoutActions.SkipAndContinue => "不结束：超时后不杀进程，直接执行下一项。",
             TimeoutActions.StopAll => "停止全部任务：超时后结束当前项并停止本轮执行。",
             _ => "强制结束并继续：超时后结束进程并执行下一项。",
@@ -2836,7 +2873,7 @@ public sealed partial class TasksPage : Page
 
     private void UpdatePathValidation(TaskConfig task, bool focusOnMissing = false)
     {
-        var missing = task.IsScriptTask
+        var missing = task.IsScriptTask && task.MasPlugin is null
                       && !string.IsNullOrWhiteSpace(task.ScriptPath)
                       && (task.ScriptProjectId is null || !ScriptRunsOnRemoteHost(task))
                       && !File.Exists(task.ScriptPath);
@@ -3036,6 +3073,18 @@ public sealed partial class TasksPage : Page
 
     private void SyncForm()
     {
+        if (_settingsTask is { } editing && !IsSettingsTarget(editing))
+        {
+            // 配置重载可能替换整个任务集合。原编辑会话不能重新绑定到同名的新任务上。
+            if (HasMasDraft)
+            {
+                MasGroupHost.IsEnabled = false;
+                ShowToggleNotice("原任务已移除或改派，不能继续写入。请返回编排并重新选择。", "知道了", null);
+                return;
+            }
+            ClearSubtaskEditState();
+            ResetSettingsLayout();
+        }
         _syncing = true;
         try
         {
@@ -3056,6 +3105,7 @@ public sealed partial class TasksPage : Page
 
             if (task is null)
             {
+                DetailTitle.Text = "快捷设置";
                 if (VM.ScopeTasks.Count == 0)
                 {
                     EmptyTitle.Text = "此通道还没有任务";
@@ -3079,14 +3129,14 @@ public sealed partial class TasksPage : Page
             SelectByTag(ExternalLogEncodingBox, ExternalLogEncodings.Normalize(task.ExternalLogEncoding));
             ApplyExpanderMemory(task);
             UpdateTimeoutHint(task.TimeoutAction);
-            UpdatePathValidation(task, focusOnMissing: task.ScriptProjectId is null);
+            UpdatePathValidation(task, focusOnMissing: _settingsGroup == "script" && task.MasPlugin is null && task.ScriptProjectId is null);
             UpdateAdvancedModified(task);
 
             SyncTaskKindChrome(task);
 
             // 换任务或首次进入时刷新启动参数候选：候选依赖脚本路径，路径没变则走缓存（不重复读盘）。
             // 非脚本任务没有路径，直接跳过（否则每次切类型都白读一遍盘）。
-            if (task.IsScriptTask)
+            if (task.IsScriptTask && task.MasPlugin is null)
             {
                 ReloadArgsForCurrentTask(autoFillPrimary: false);
             }
@@ -3115,10 +3165,7 @@ public sealed partial class TasksPage : Page
         WaitSection.Visibility = isWait ? Visibility.Visible : Visibility.Collapsed;
         FinishSection.Visibility = isFinish ? Visibility.Visible : Visibility.Collapsed;
 
-        var showScriptParts = task.IsScriptTask ? Visibility.Visible : Visibility.Collapsed;
-        BasicSection.Visibility = showScriptParts;
-        JudgeSection.Visibility = showScriptParts;
-        AdvancedSection.Visibility = showScriptParts;
+        SyncSettingsSections(task);
 
         if (isWait)
         {
@@ -3236,6 +3283,7 @@ public sealed partial class TasksPage : Page
         }
 
         VM.SelectedTask.TimeoutMinutes = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
+        UpdateTimeoutHint(VM.SelectedTask.TimeoutAction);
     }
 
     private void OnConfirmEnterChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
@@ -4199,7 +4247,7 @@ public sealed partial class TasksPage : Page
                 }
 
                 var task = vm.SelectedTask;
-                if (task is null || !task.IsScriptTask)
+                if (task is null || !task.IsScriptTask || task.MasPlugin is not null)
                 {
                     task = vm.AddTaskRelativeToSelection("script");
                 }
@@ -4211,6 +4259,15 @@ public sealed partial class TasksPage : Page
                 vm.SelectedTask = task;
                 page1.SyncForm();
 
+                if (page1.TaskTiming.Visibility != Visibility.Visible || page1.BasicSection.Visibility != Visibility.Collapsed)
+                    return "FAIL: quick settings did not isolate launch settings";
+                page1.OpenScriptSettings(task);
+                if (page1.SettingsOverview.Visibility != Visibility.Visible || page1.QueuePane.Visibility != Visibility.Collapsed)
+                    return "FAIL: missing script settings overview";
+                page1.EnterSettingsGroup("script");
+                if (page1.BasicSection.Visibility != Visibility.Visible || page1.MasGroupHost.Visibility != Visibility.Collapsed)
+                    return "FAIL: ordinary launch settings not isolated";
+
                 page1.TaskNameBox.Text = "星铁日常验证项";
                 page1.ScriptPathBox.Text = @"C:\Games\March7thAssistant\March7th Assistant.exe";
                 task.UseArgs = true;
@@ -4218,17 +4275,26 @@ public sealed partial class TasksPage : Page
                 page1.TimeoutBox.Value = 47;
                 SelectByKey(page1.WaitModeBox, WaitModes.WindowTitle);
                 page1.OnWaitModeChanged(page1.WaitModeBox, new SelectionChangedEventArgs(Array.Empty<object>(), new object[] { new KeyValuePair<string, string>(WaitModes.WindowTitle, "") }));
+                page1.EnterSettingsGroup("log");
+                if (page1.LogSection.Visibility != Visibility.Visible || page1.BasicSection.Visibility != Visibility.Collapsed)
+                    return "FAIL: log group did not replace launch form";
                 SelectByTag(page1.ExternalLogViewBox, "node");
                 page1.OnExternalLogViewChanged(page1.ExternalLogViewBox, new SelectionChangedEventArgs(Array.Empty<object>(), new object[] { page1.ExternalLogViewBox.Items[1] }));
                 SelectByTag(page1.ExternalLogEncodingBox, "gbk");
                 page1.OnExternalLogEncodingChanged(page1.ExternalLogEncodingBox, new SelectionChangedEventArgs(Array.Empty<object>(), new object[] { page1.ExternalLogEncodingBox.Items[2] }));
 
+                page1.EnterSettingsGroup("host");
+                if (page1.TaskTiming.Visibility != Visibility.Visible || page1.LogSection.Visibility != Visibility.Collapsed)
+                    return "FAIL: host timing controls not shared with quick settings";
                 // 展开高级面板并聚焦在未提交的 LostFocus 文本框中，模拟用户打完字不点空白处直接点左侧菜单切页！
                 page1.AdvancedRoot.IsExpanded = true;
                 page1.AdvancedSection.IsExpanded = true;
                 page1.UpdateLayout();
                 page1.WindowKeywordsBox.Focus(FocusState.Programmatic);
                 page1.WindowKeywordsBox.Text = "崩坏：星穹铁道; 绝区零";
+
+                if (!page1.CommitPendingFormEdits()) return "FAIL: host settings commit";
+                page1.CloseSettingsView();
 
                 // 添加一条子任务并通过行内开关关闭它（验证 Mode=OneWay 修复后子任务开关落盘）
                 var sub = vm.AddSubtaskToSelectedParent();
@@ -4293,6 +4359,7 @@ public sealed partial class TasksPage : Page
                 // 切回主验证项并重新写入未失焦的 LostFocus 文本框，覆盖跨页前未失焦自动提交
                 vm.SelectedTask = task;
                 page1.SyncForm();
+                page1.OpenScriptSettings(task, "host");
                 page1.AdvancedRoot.IsExpanded = true;
                 page1.AdvancedSection.IsExpanded = true;
                 page1.UpdateLayout();

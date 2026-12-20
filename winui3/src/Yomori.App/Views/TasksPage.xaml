@@ -116,7 +116,7 @@
         </Grid.ColumnDefinitions>
 
         <!-- ===== 左：01 选通道 ===== -->
-        <Grid Grid.Column="0">
+        <Grid x:Name="ChannelPane" Grid.Column="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -235,7 +235,7 @@
         </Grid>
 
         <!-- ===== 中：这条通道下的任务 ===== -->
-        <Grid Grid.Column="1">
+        <Grid x:Name="QueuePane" Grid.Column="1">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -629,8 +629,56 @@
             </Grid>
         </Grid>
 
-        <!-- ===== 右：03 参数配置 ===== -->
-        <ScrollViewer x:Name="DetailScrollViewer" Grid.Column="2" TabIndex="40" Padding="2,0,8,0">
+        <!-- 逐级设置页沿用同一份任务表单。标题和返回入口固定，不跟随长表单滚动。 -->
+        <Grid x:Name="DetailPane" Grid.Column="2" RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <Grid x:Name="SettingsHeader" Visibility="Collapsed" ColumnSpacing="12" RowSpacing="8" SizeChanged="OnSettingsHeaderSizeChanged">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Button x:Name="SettingsBack" Click="OnSettingsBack" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE72B;" FontSize="14" />
+                        <TextBlock x:Name="SettingsBackLabel" Text="返回编排" />
+                    </StackPanel>
+                </Button>
+                <Grid Grid.Column="1" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <yc:ScriptProjectIcon x:Name="SettingsIcon" Width="38" Height="38" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock x:Name="SettingsTaskName" Text="{x:Bind VM.SelectedTask.DisplayName, Mode=OneWay}"
+                                   FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="SettingsContext" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Grid>
+                <ComboBox x:Name="SettingsTaskPicker" Grid.Column="2" MinWidth="135" MaxWidth="255"
+                          AutomationProperties.Name="切换当前通道的脚本任务"
+                          SelectionChanged="OnSettingsTaskChanged" VerticalAlignment="Center" />
+                <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="8">
+                    <TextBlock x:Name="SettingsOverviewTitle" Text="设置总览" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <HyperlinkButton x:Name="SettingsHome" Content="设置总览" Padding="0,4" Click="OnSettingsHome" />
+                    <FontIcon x:Name="SettingsSeparator" Glyph="&#xE76C;" FontSize="11" Opacity="0.6" />
+                    <TextBlock x:Name="SettingsGroupTitle" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel x:Name="SettingsSavePanel" Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                    <TextBlock x:Name="SettingsSaveStatus" Text="{Binding Text, ElementName=SaveStatusText}" VerticalAlignment="Center" FontSize="12"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    <Button Content="保存" Padding="12,3" Click="OnManualSaveClicked" ToolTipService.ToolTip="立即保存 (Ctrl+S)" />
+                </StackPanel>
+            </Grid>
+            <ScrollViewer x:Name="DetailScrollViewer" Grid.Row="1" TabIndex="40" Padding="2,0,8,0" HorizontalContentAlignment="Stretch">
             <StackPanel x:Name="DetailContent" Spacing="10">
                 <StackPanel.RenderTransform>
                     <TranslateTransform x:Name="DetailTranslate" />
@@ -646,7 +694,7 @@
                                FontSize="11" Opacity="0.75" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <Grid Margin="0,0,0,2" ColumnSpacing="8">
+                <Grid x:Name="DetailHeading" Margin="0,0,0,2" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -656,9 +704,9 @@
                             <TextBlock Text="03" FontFamily="Cascadia Mono, Consolas, monospace" FontSize="11" FontWeight="Bold"
                                        Foreground="{ThemeResource YomoriPurpleAccentBrush}" />
                         </Border>
-                        <TextBlock x:Name="DetailTitle" Text="参数配置" Style="{StaticResource YomoriColumnTitleStyle}" VerticalAlignment="Center" />
-                        <yc:HelpTip Title="第三步：配置运行参数"
-                                    Body="编辑名称、脚本路径、命令行参数与等待模式时实时同步并自动落盘；也可随时按 Ctrl+S 或点右侧「保存」立即写入。" />
+                        <TextBlock x:Name="DetailTitle" Text="快捷设置" Style="{StaticResource YomoriColumnTitleStyle}" VerticalAlignment="Center" />
+                        <yc:HelpTip Title="快捷设置"
+                                    Body="在这里调整当前任务的启用状态和超时策略。打开脚本设置可编辑完整参数，按 Ctrl+S 保存。" />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                         <TextBlock x:Name="SaveStatusText"
@@ -689,6 +737,116 @@
                         </InfoBar.ActionButton>
                     </InfoBar>
                 </StackPanel>
+
+                <Grid x:Name="SettingsOverview" Visibility="Collapsed" ColumnSpacing="14" RowSpacing="14"
+                      SizeChanged="OnOverviewSizeChanged">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Button x:Name="LaunchCard" Grid.Row="0" Grid.Column="0" MinHeight="162"
+                            Style="{StaticResource OverviewCardStyle}" Click="OnSettingsCardClick">
+                        <Grid RowSpacing="5">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Border Width="44" Height="44" CornerRadius="12" HorizontalAlignment="Left"
+                                    Background="{ThemeResource YomoriAccentTintBrush}">
+                                <FontIcon x:Name="LaunchGlyph" Glyph="&#xE943;" FontSize="22" Foreground="{ThemeResource YomoriUiAccentBrush}" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="10">
+                                <Border Background="{ThemeResource YomoriAccentTintBrush}" Padding="8,3" CornerRadius="6">
+                                    <TextBlock x:Name="LaunchBadge" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                                <FontIcon Glyph="&#xE76C;" FontSize="12" Opacity="0.65" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="1" x:Name="LaunchTitle" Margin="0,8,0,0" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock Grid.Row="2" x:Name="LaunchSummary" FontSize="13" TextWrapping="Wrap" MaxLines="3"
+                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="AccountCard" Grid.Row="0" Grid.Column="1" MinHeight="162"
+                            Style="{StaticResource OverviewCardStyle}" Click="OnSettingsCardClick">
+                        <Grid RowSpacing="5">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Border Width="44" Height="44" CornerRadius="12" HorizontalAlignment="Left"
+                                    Background="{ThemeResource YomoriSuccessTintBrush}">
+                                <FontIcon x:Name="AccountGlyph" Glyph="&#xE77B;" FontSize="22" Foreground="{ThemeResource YomoriSuccessBrush}" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="10">
+                                <Border Background="{ThemeResource YomoriSuccessTintBrush}" Padding="8,3" CornerRadius="6">
+                                    <TextBlock x:Name="AccountBadge" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                                <FontIcon Glyph="&#xE76C;" FontSize="12" Opacity="0.65" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="1" x:Name="AccountTitle" Margin="0,8,0,0" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock Grid.Row="2" x:Name="AccountSummary" FontSize="13" TextWrapping="Wrap" MaxLines="3"
+                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="PlanCard" Grid.Row="1" Grid.Column="0" MinHeight="162"
+                            Style="{StaticResource OverviewCardStyle}" Click="OnSettingsCardClick">
+                        <Grid RowSpacing="5">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Border Width="44" Height="44" CornerRadius="12" HorizontalAlignment="Left"
+                                    Background="{ThemeResource YomoriWarningTintBrush}">
+                                <FontIcon x:Name="PlanGlyph" Glyph="&#xE787;" FontSize="22" Foreground="{ThemeResource YomoriWarningBrush}" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="10">
+                                <Border Background="{ThemeResource YomoriWarningTintBrush}" Padding="8,3" CornerRadius="6">
+                                    <TextBlock x:Name="PlanBadge" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                                <FontIcon Glyph="&#xE76C;" FontSize="12" Opacity="0.65" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="1" x:Name="PlanTitle" Margin="0,8,0,0" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock Grid.Row="2" x:Name="PlanSummary" FontSize="13" TextWrapping="Wrap" MaxLines="3"
+                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="HostCard" Grid.Row="1" Grid.Column="1" MinHeight="162"
+                            Style="{StaticResource OverviewCardStyle}" Click="OnSettingsCardClick">
+                        <Grid RowSpacing="5">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <Border Width="44" Height="44" CornerRadius="12" HorizontalAlignment="Left"
+                                    Background="{ThemeResource YomoriPurpleTintBrush}">
+                                <FontIcon x:Name="HostGlyph" Glyph="&#xE713;" FontSize="22" Foreground="{ThemeResource YomoriPurpleAccentBrush}" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="10">
+                                <Border Background="{ThemeResource YomoriPurpleTintBrush}" Padding="8,3" CornerRadius="6">
+                                    <TextBlock x:Name="HostBadge" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                                <FontIcon Glyph="&#xE76C;" FontSize="12" Opacity="0.65" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="1" x:Name="HostTitle" Margin="0,8,0,0" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock Grid.Row="2" x:Name="HostSummary" FontSize="13" TextWrapping="Wrap" MaxLines="3"
+                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                </Grid>
+                <ContentControl x:Name="MasGroupHost" Visibility="Collapsed" HorizontalContentAlignment="Stretch"
+                                Padding="18" CornerRadius="12" BorderThickness="1"
+                                Background="{ThemeResource YomoriSurface1TranslucentBrush}"
+                                BorderBrush="{ThemeResource YomoriSemanticBorderBrush}" />
 
                 <Border x:Name="OwnerBar" Padding="12,10" Style="{StaticResource YomoriCardStyle}">
                     <Grid ColumnSpacing="8">
@@ -760,12 +918,97 @@
                                       SelectionChanged="OnPostTaskActionChanged" />
                         </StackPanel>
 
+                        <TextBox x:Name="TaskNameBox" Header="游戏 / 脚本名称" Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        <StackPanel x:Name="TaskTiming" Spacing="10" Visibility="Collapsed">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel VerticalAlignment="Center" Spacing="2">
+                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="任务启用" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" MinWidth="0" OnContent="启用" OffContent="停用"
+                                              AutomationProperties.Name="任务启用" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}"
+                                              yc:SafeToggle.Model="{x:Bind VM.SelectedTask, Mode=OneWay}"
+                                              yc:SafeToggle.IsOn="{x:Bind VM.SelectedTask.Enabled, Mode=OneWay}"
+                                              Toggled="OnTaskEnabledToggled" />
+                            </Grid>
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <NumberBox x:Name="TimeoutBox" Grid.Column="0" Maximum="35791394"
+                                           Header="整项超时（分钟）"
+                                           Minimum="0" SpinButtonPlacementMode="Compact"
+                                           ValueChanged="OnTimeoutChanged" />
+                                <ComboBox x:Name="TimeoutActionBox" Grid.Column="1"
+                                          Header="超时处理方式"
+                                          HorizontalAlignment="Stretch"
+                                          DisplayMemberPath="Value" SelectedValuePath="Key"
+                                          SelectionChanged="OnTimeoutActionChanged" />
+                            </Grid>
+
+                            <TextBlock x:Name="TimeoutActionHint"
+                                       FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            <Button x:Name="OpenSettingsButton" Style="{StaticResource AccentButtonStyle}"
+                                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnOpenScriptSettings">
+                                <Grid ColumnSpacing="10" Padding="2,4">
+                                    <FontIcon Glyph="&#xE713;" FontSize="16" HorizontalAlignment="Left" />
+                                    <TextBlock Text="打开脚本设置" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <FontIcon Glyph="&#xE76C;" FontSize="12" HorizontalAlignment="Right" />
+                                </Grid>
+                            </Button>
+                        </StackPanel>
+
+                        <StackPanel x:Name="SettingsSteps" Visibility="Collapsed" Spacing="10">
+                            <TextBlock Text="子任务沿用父任务的超时设置。返回编排可拖动调整顺序。" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            <ItemsControl ItemsSource="{Binding Subtasks}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                                Margin="0,0,0,6" Padding="12,10" Click="OnSubtaskRowClick">
+                                            <TextBlock Text="{Binding RowText}" TextWrapping="Wrap" />
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <Button Content="添加子任务" Click="OnAddSubtaskClick" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="MasDetails" Visibility="Collapsed" Spacing="10">
+                            <TextBlock Text="托管程序" FontWeight="SemiBold" />
+                            <TextBlock Text="{Binding ScriptPath}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="更换程序" Click="OnChangeMasProgram" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
+                                <Button Content="MAS 插件中心" Click="OnManageMasComponents" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
+                            </StackPanel>
+                            <Expander Header="插件状态与运行权限" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Border x:Name="MasSection" Padding="12" Visibility="Collapsed"
+                                        Style="{StaticResource YomoriCardStyle}">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock x:Name="MasPluginTitle" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="MasProfileSummary" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <TextBlock x:Name="MasProfileHint" FontSize="12" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button x:Name="MasEditButton" Content="编辑脚本设置"
+                                                    Click="OnEditMasProfile" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </Expander>
+                        </StackPanel>
+
                         <!-- 基础 -->
                         <Expander x:Name="BasicSection" Header="基础设置" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                                   Expanding="OnDetailExpanderChanged" Collapsed="OnDetailExpanderChanged">
                             <StackPanel Spacing="12">
-                                <TextBox x:Name="TaskNameBox" Header="游戏 / 脚本名称" Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
                                 <Border x:Name="ScriptSummaryCard" Padding="12" Visibility="Collapsed"
                                         Style="{StaticResource YomoriCardStyle}">
                                     <StackPanel Spacing="8">
@@ -805,41 +1048,6 @@
                                 <TextBlock x:Name="PathErrorHint" FontSize="12" TextWrapping="Wrap"
                                            Foreground="{ThemeResource YomoriDangerSemanticBrush}"
                                            Visibility="Collapsed" />
-
-                                <Border x:Name="MasSection" Padding="12" Visibility="Collapsed"
-                                        Style="{StaticResource YomoriCardStyle}">
-                                    <StackPanel Spacing="8">
-                                        <TextBlock x:Name="MasPluginTitle" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        <TextBlock x:Name="MasProfileSummary" FontSize="12" TextWrapping="Wrap"
-                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <TextBlock x:Name="MasProfileHint" FontSize="12" TextWrapping="Wrap"
-                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <Button x:Name="MasEditButton" Content="编辑账号与计划…"
-                                                    Click="OnEditMasProfile" />
-                                        </StackPanel>
-                                    </StackPanel>
-                                </Border>
-
-                                <Grid ColumnSpacing="12">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <NumberBox x:Name="TimeoutBox" Grid.Column="0"
-                                               Header="最大运行时间（分钟）"
-                                               Minimum="0" SpinButtonPlacementMode="Compact"
-                                               ValueChanged="OnTimeoutChanged" />
-                                    <ComboBox x:Name="TimeoutActionBox" Grid.Column="1"
-                                              Header="超时处理方式"
-                                              HorizontalAlignment="Stretch"
-                                              DisplayMemberPath="Value" SelectedValuePath="Key"
-                                              SelectionChanged="OnTimeoutActionChanged" />
-                                </Grid>
-
-                                <TextBlock x:Name="TimeoutActionHint"
-                                           FontSize="12" TextWrapping="Wrap"
-                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
 
                                 <ToggleSwitch Header="启用命令 / 参数" IsOn="{Binding UseArgs, Mode=TwoWay}"
                                               OnContent="启用" OffContent="关闭" />
@@ -929,8 +1137,7 @@
                             </StackPanel>
                         </Expander>
 
-                        <!-- P0-B：二级折叠。进阶设置与外部脚本实时日志收进「高级」，默认折叠；
-                             有错误时只在 Header 上给 Danger 角标，不自动展开（角标显隐由 P0-C 接）。 -->
+                        <!-- 宿主管理保留监控与清理，外部日志由独立入口进入。 -->
                         <Expander x:Name="AdvancedRoot" IsExpanded="False"
                                   Expanding="OnDetailExpanderChanged" Collapsed="OnDetailExpanderChanged"
                                   HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
@@ -1043,8 +1250,10 @@
                             </StackPanel>
                         </Expander>
 
-                        <!-- 外部脚本实时日志：独立设置项，与进阶设置平级 -->
-                        <Expander Header="外部脚本实时日志"
+                            </StackPanel>
+                        </Expander>
+
+                        <Expander x:Name="LogSection" IsExpanded="True" Header="外部脚本实时日志"
                                   HorizontalAlignment="Stretch"
                                   HorizontalContentAlignment="Stretch">
                             <StackPanel Spacing="10">
@@ -1144,8 +1353,6 @@
                                 </TextBox>
                             </StackPanel>
                         </Expander>
-                            </StackPanel>
-                        </Expander>
                     </StackPanel>
                 </Border>
 
@@ -1239,6 +1446,7 @@
                     </StackPanel>
                 </Border>
             </StackPanel>
-        </ScrollViewer>
+            </ScrollViewer>
+        </Grid>
     </Grid>
 </Page>

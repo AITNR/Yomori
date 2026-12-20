@@ -1059,6 +1059,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_scriptSettingsTransitionActive)
+        {
+            return;
+        }
+
         _closeDialogOpen = true;
         _ = HandleCloseRequestAsync();
     }
@@ -1073,6 +1078,11 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            if (!await TryLeaveScriptSettingsBeforeCloseAsync())
+            {
+                return;
+            }
+
             var action = WindowConfig.NormalizeCloseAction(VM.Config.Window.CloseAction);
             var outcome = CloseDecision.Decide(action, VM.IsRunning);
 
@@ -1422,6 +1432,22 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        {
+            _ = RequestExitAfterScriptSettingsAsync(tasksPage!, diagnosticCorrelation);
+            return;
+        }
+
+        BeginRequestExit(diagnosticCorrelation);
+    }
+
+    private void BeginRequestExit(string? diagnosticCorrelation)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
         _exiting = true;
         var correlation = diagnosticCorrelation ?? Guid.NewGuid().ToString("N")[..12];
         Services.TelemetryService.FinalizeSession();
@@ -1515,12 +1541,17 @@ public sealed partial class MainWindow : Window
         if (running)
         {
             VM.Stop();
-        }
-        else
-        {
-            VM.Start();
+            UpdateTrayState();
+            return;
         }
 
+        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        {
+            _ = StartAfterSavingScriptSettingsAsync(tasksPage!, updateTrayState: true);
+            return;
+        }
+
+        VM.Start();
         UpdateTrayState();
     }
 
@@ -1905,13 +1936,16 @@ public sealed partial class MainWindow : Window
         if (!_didInitialRemoteScopeSelect && VM.Channels.Count > 0 && VM.ChannelScopes.Count > 1)
         {
             _didInitialRemoteScopeSelect = true;
-            var localScriptCount = VM.Config.Tasks.Count(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId));
-            if (localScriptCount == 0)
+            if (!TryGetScriptSettingsDraftTasksPage(out _))
             {
-                var firstRemote = VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.CanAddTask);
-                if (firstRemote is not null)
+                var localScriptCount = VM.Config.Tasks.Count(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId));
+                if (localScriptCount == 0)
                 {
-                    VM.SelectedScope = firstRemote;
+                    var firstRemote = VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.CanAddTask);
+                    if (firstRemote is not null)
+                    {
+                        VM.SelectedScope = firstRemote;
+                    }
                 }
             }
         }
@@ -1963,29 +1997,11 @@ public sealed partial class MainWindow : Window
                 BorderThickness = new Thickness(0),
             };
             ToolTipService.SetToolTip(select, title);
-            select.Click += (_, _) =>
-            {
-                var target = VM.ChannelScopes.FirstOrDefault(s => s.Enabled && s.CanAddTask &&
-                    string.Equals(s.Id, scope.Id, StringComparison.OrdinalIgnoreCase));
-                if (target is null) return;
-
-                if (ContentFrame.Content is Views.TasksPage) TryFlushAutoSave();
-                CurrentChannelFlyout.Hide();
-                VM.SelectedScope = target;
-                NavigateTo("tasks");
-                UpdateCurrentChannelButton();
-            };
+            select.Click += (_, _) => BeginSwitchCurrentChannelScope(scope.Id);
             row.Children.Add(select);
 
             var action = new Button { MinWidth = 68 };
-            action.Click += async (_, _) =>
-            {
-                if (VM.GetChannelRunControls(scope.Id).Action == ChannelRunAction.Start)
-                    await VM.StartScopeAsync(scope.Id);
-                else
-                    VM.ToggleScopePause(scope.Id);
-                RefreshChannelFlyoutControls();
-            };
+            action.Click += (_, _) => BeginCurrentChannelFlyoutAction(scope.Id);
             Grid.SetColumn(action, 1);
             row.Children.Add(action);
 
@@ -3004,6 +3020,11 @@ public sealed partial class MainWindow : Window
 
     private void OnNavigationSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
+        if (_restoringNavigationSelection)
+        {
+            return;
+        }
+
         if (args.SelectedItem is not NavigationViewItem item || item.Tag is not string tag)
         {
             return;
@@ -3041,6 +3062,16 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (string.Equals(tag, _currentTag, StringComparison.Ordinal))
+        {
+            if (!_scriptSettingsTransitionActive && TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+            {
+                _ = LeaveScriptSettingsWithoutNavigationAsync(tasksPage!);
+            }
+
+            return;
+        }
+
         NavigateTo(tag);
     }
 
@@ -3055,6 +3086,30 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void NavigateTo(string tag, bool animate = true)
     {
+        tag = NormalizeNavigationTag(tag);
+
+        if (string.Equals(_currentTag, tag, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_scriptSettingsTransitionActive)
+        {
+            RestoreNavigationSelection();
+            return;
+        }
+
+        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        {
+            _ = NavigateToAfterScriptSettingsAsync(tasksPage!, tag, animate);
+            return;
+        }
+
+        NavigateToCore(tag, animate);
+    }
+
+    private static string NormalizeNavigationTag(string tag)
+    {
         if (string.Equals(tag, "channels", StringComparison.Ordinal))
         {
             tag = MultiViewTag;
@@ -3064,11 +3119,11 @@ public sealed partial class MainWindow : Window
             tag = ChannelTagPrefix + tag["channel:".Length..];
         }
 
-        if (string.Equals(_currentTag, tag, StringComparison.Ordinal))
-        {
-            return;
-        }
+        return tag;
+    }
 
+    private void NavigateToCore(string tag, bool animate)
+    {
         // 切页前先把离开页面上未失焦的输入与 600ms 去抖改动完整落盘，杜绝切页返回后数据回退
         TryFlushAutoSave();
 
@@ -3284,7 +3339,16 @@ public sealed partial class MainWindow : Window
 
     // ---------------- 控制栏 ----------------
 
-    private void OnStartClicked(object sender, RoutedEventArgs e) => VM.Start();
+    private void OnStartClicked(object sender, RoutedEventArgs e)
+    {
+        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        {
+            _ = StartAfterSavingScriptSettingsAsync(tasksPage!);
+            return;
+        }
+
+        VM.Start();
+    }
 
     private void OnPauseClicked(object sender, RoutedEventArgs e) => VM.Pause();
 

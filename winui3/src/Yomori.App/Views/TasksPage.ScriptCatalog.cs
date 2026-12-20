@@ -91,13 +91,138 @@ public sealed partial class TasksPage
         };
     }
 
-    private async void OnAddScriptTaskClick(object sender, RoutedEventArgs e)
+    private bool IsMasHostTarget(TaskConfig? task = null)
     {
-        if (_scriptCatalogOpen || !_isPageLoaded || !VM.CanEdit || App.MainWindow is not { } window
-            || VM.SelectedScope is not { CanAddTask: true } scope) return;
+        task ??= _settingsTask;
+        return task is not null && _isPageLoaded && VM.CanEdit && !HasMasDraft
+            && _settingsGroup == "host"
+            && ReferenceEquals(_settingsTask, task)
+            && ReferenceEquals(VM.SelectedTask, task)
+            && IsSettingsTarget(task)
+            && task.MasPlugin is not null;
+    }
 
-        var remote = ScriptRunsOnRemoteHost(scope.Id);
-        var mainSession = IsControllerMainMasSession(scope.Id);
+    private async void OnAddScriptTaskClick(object sender, RoutedEventArgs e) =>
+        await ShowScriptCatalogAsync(managementTask: null);
+
+    private async void OnManageMasComponents(object sender, RoutedEventArgs e)
+    {
+        if (_scriptCatalogOpen || _settingsTask is not { } task || !IsMasHostTarget(task)) return;
+        await ShowScriptCatalogAsync(task);
+    }
+
+    private async void OnChangeMasProgram(object sender, RoutedEventArgs e)
+    {
+        if (_scriptCatalogOpen || App.MainWindow is not { } window
+            || _settingsTask is not { } task || !IsMasHostTarget(task)) return;
+
+        var pluginName = task.MasPlugin!;
+        var originalPath = task.ScriptPath;
+        var originalProfile = task.MasProfileJson;
+        var channelId = task.ChannelId;
+        var remote = ScriptRunsOnRemoteHost(task);
+        var component = remote
+            ? MasComponents.FindTarget(pluginName)
+            : MasComponents.Find(pluginName) ?? MasComponents.FindTarget(pluginName);
+        if (component is null)
+        {
+            await DialogHelper.ShowMessageAsync("无法更换 MAS 程序",
+                "当前 Yomori 构建未内置该插件的受信清单，无法校验所选程序。");
+            return;
+        }
+        if (component.ScriptType.Length == 0)
+        {
+            await DialogHelper.ShowMessageAsync("无法更换 MAS 程序", "当前插件未声明可执行脚本入口。");
+            return;
+        }
+
+        bool StillSameTarget() =>
+            IsMasHostTarget(task)
+            && string.Equals(task.MasPlugin, pluginName, StringComparison.Ordinal)
+            && task.ChannelId == channelId
+            && task.ScriptPath == originalPath
+            && string.Equals(task.MasProfileJson, originalProfile, StringComparison.Ordinal)
+            && remote == ScriptRunsOnRemoteHost(task);
+
+        var correlation = NewEditId();
+        try
+        {
+            var path = await PickMasProgramPathAsync(window, component, task.ScriptPath, remote,
+                "无法更换 MAS 程序", StillSameTarget);
+            if (!await DialogHelper.ToUiThreadAsync(window) || path is null || !StillSameTarget()) return;
+
+            string? updatedProfileJson = null;
+            try
+            {
+                var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
+                var existingJson = task.ReadMasProfileJson();
+                if (existingJson is null && originalProfile is not null)
+                    throw new InvalidDataException("现有加密配置无法读取。");
+                if (existingJson is not null)
+                {
+                    var profile = MasProfile.Parse(existingJson, component.ScriptType, schema);
+                    var before = profile.ToJson();
+                    var root = MasProfile.ScriptValueFromScriptPath(path, schema);
+                    if (root is null) throw new InvalidDataException("无法从所选程序路径生成脚本根目录。");
+                    profile.SetScriptRootPath(root);
+                    var after = profile.ToJson();
+                    if (originalProfile is null || !string.Equals(after, before, StringComparison.Ordinal))
+                        updatedProfileJson = MasProfile.ValidateJson(after);
+                }
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.program.profile", error, correlation);
+                await DialogHelper.ShowMessageAsync("无法更换 MAS 程序",
+                    "现有 MAS 配置无法解密或格式无效，原程序路径和配置保持不变。");
+                return;
+            }
+
+            if (!StillSameTarget()) return;
+            var previousPath = task.ScriptPath;
+            var previousProfile = task.MasProfileJson;
+            if (!VM.TrySaveEdit("mas-program", correlation, () =>
+                {
+                    task.ScriptPath = path;
+                    if (updatedProfileJson is not null) task.SetMasProfileJson(updatedProfileJson);
+                }, () =>
+                {
+                    task.ScriptPath = previousPath;
+                    task.MasProfileJson = previousProfile;
+                }))
+            {
+                if (_isPageLoaded && ReferenceEquals(VM.SelectedTask, task)) RefreshScriptSummary(task);
+                ShowEditFailure("未能更换 MAS 托管程序，已还原原配置", correlation);
+                return;
+            }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("mas.program.change", error, correlation);
+            if (await DialogHelper.ToUiThreadAsync(window) && _isPageLoaded)
+                ShowEditFailure("未能更换 MAS 托管程序", correlation);
+            return;
+        }
+        if (_isPageLoaded && ReferenceEquals(VM.SelectedTask, task)) RefreshScriptSummary(task);
+    }
+
+    private async Task ShowScriptCatalogAsync(TaskConfig? managementTask)
+    {
+        if (_scriptCatalogOpen || !_isPageLoaded || !VM.CanEdit || App.MainWindow is not { } window) return;
+        ChannelScope? scope = null;
+        if (managementTask is not null)
+        {
+            if (!IsMasHostTarget(managementTask)) return;
+        }
+        else
+        {
+            if (VM.SelectedScope is not { CanAddTask: true } selectedScope) return;
+            scope = selectedScope;
+        }
+
+        var channelId = managementTask?.ChannelId ?? scope!.Id;
+        var remote = ScriptRunsOnRemoteHost(channelId);
+        var mainSession = IsControllerMainMasSession(channelId);
         var theme = Application.Current.Resources;
         var success = (Brush)theme["YomoriSuccessBrush"];
         var warning = (Brush)theme["YomoriWarningBrush"];
@@ -109,19 +234,25 @@ public sealed partial class TasksPage
                 ScriptCompatibilityBadges(snapshot, project, remote, success, warning, danger))).ToArray();
 
         var catalog = BuildCatalog(library);
-        var search = new TextBox { PlaceholderText = "搜索游戏、脚本或框架" };
-        AutomationProperties.SetName(search, "搜索游戏、脚本或框架");
+        var searchPlaceholder = managementTask is not null ? "搜索插件或包名" : "搜索游戏、脚本或框架";
+        var search = new TextBox { PlaceholderText = searchPlaceholder };
+        AutomationProperties.SetName(search, searchPlaceholder);
         var updateAdaptation = new Button
         {
             Content = "更新适配",
             IsEnabled = ScriptAdaptationUpdates.IsConfigured,
+            Visibility = managementTask is null ? Visibility.Visible : Visibility.Collapsed,
             VerticalAlignment = VerticalAlignment.Center,
         };
         AutomationProperties.SetName(updateAdaptation, "检查脚本适配更新");
         var searchRow = new Grid { ColumnSpacing = 8 };
         searchRow.ColumnDefinitions.Add(new ColumnDefinition());
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var mas = new Button { Content = "MAS 插件中心" };
+        var mas = new Button
+        {
+            Content = "MAS 插件中心",
+            Visibility = managementTask is null ? Visibility.Visible : Visibility.Collapsed,
+        };
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(mas, 2);
         searchRow.Children.Add(mas);
@@ -158,13 +289,23 @@ public sealed partial class TasksPage
         var results = new Grid();
         results.Children.Add(list);
         results.Children.Add(noResults);
+        results.Visibility = managementTask is not null ? Visibility.Collapsed : Visibility.Visible;
         var dialogContentWidth = Math.Clamp(XamlRoot.Size.Width - 96, 240, 660);
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
         content.Children.Add(searchControls);
         content.Children.Add(results);
-        var plugins = new ListView { Height = Math.Max(105, list.Height - 96), Visibility = Visibility.Collapsed };
+        var plugins = new ListView
+        {
+            Height = Math.Max(105, list.Height - 96),
+            Visibility = managementTask is not null ? Visibility.Visible : Visibility.Collapsed,
+        };
         var details = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-        var detailScroll = new ScrollViewer { Content = details, Height = 84, Visibility = Visibility.Collapsed };
+        var detailScroll = new ScrollViewer
+        {
+            Content = details,
+            Height = 84,
+            Visibility = managementTask is not null ? Visibility.Visible : Visibility.Collapsed,
+        };
         var masConfirmText = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         var masConfirmPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
         masConfirmPanel.Children.Add(new TextBlock
@@ -180,19 +321,20 @@ public sealed partial class TasksPage
         content.Children.Add(detailScroll);
         content.Children.Add(masConfirmPanel);
         using var catalogLifetime = new CancellationTokenSource();
-        bool browsingMas = false;
+        bool browsingMas = managementTask is not null;
         int catalogGeneration = 0;
         MasListing[]? listings = MasCatalog.Last ?? MasCatalog.Cached() ?? MasCatalog.Bundled();
         string localSearch = "";
         var title = new TextBlock
         {
-            Text = "选择脚本",
+            Text = managementTask is not null ? "MAS 插件中心" : "选择脚本",
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         };
         var manualAdd = new Button
         {
             Content = "没有你的脚本？手动添加",
+            Visibility = managementTask is null ? Visibility.Visible : Visibility.Collapsed,
             VerticalAlignment = VerticalAlignment.Center,
         };
         var header = new Grid { Width = dialogContentWidth, ColumnSpacing = 8 };
@@ -204,8 +346,8 @@ public sealed partial class TasksPage
         var dialog = new ContentDialog
         {
             Title = header,
-            PrimaryButtonText = "选择并加入队列",
-            CloseButtonText = "取消",
+            PrimaryButtonText = managementTask is not null ? "正在读取组件…" : "选择并加入队列",
+            CloseButtonText = managementTask is not null ? "关闭" : "取消",
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
             Content = content,
@@ -252,6 +394,15 @@ public sealed partial class TasksPage
                 item.Project.Id.Equals(selectedId, StringComparison.OrdinalIgnoreCase));
             noResults.Visibility = matches.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             SizeColumns();
+        }
+
+        void SelectManagedMasListing()
+        {
+            if (managementTask?.MasPlugin is not { } plugin || !string.IsNullOrEmpty(search.Text) ||
+                plugins.ItemsSource is not IEnumerable<MasListing> current) return;
+            var selected = current.FirstOrDefault(item =>
+                item.Package.Equals(plugin, StringComparison.OrdinalIgnoreCase));
+            if (selected is not null) plugins.SelectedItem = selected;
         }
 
         void RefreshCatalog()
@@ -333,6 +484,7 @@ public sealed partial class TasksPage
         void EnterMasConfirmation(MasListing listing, MasComponents.Package package, bool remoteSelection = false)
         {
             if (installingMas) return;
+            if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
             pendingMasListing = listing;
             pendingMasPackage = package;
             pendingMasRemoteConfirmation = remoteSelection;
@@ -392,6 +544,31 @@ public sealed partial class TasksPage
                 dialog.IsPrimaryButtonEnabled = false;
                 dialog.IsSecondaryButtonEnabled = false;
             }
+            else if (managementTask is not null)
+            {
+                dialog.SecondaryButtonText = string.Empty;
+                dialog.IsSecondaryButtonEnabled = false;
+                if (remote)
+                {
+                    dialog.PrimaryButtonText = "远端由目标代理管理";
+                    dialog.IsPrimaryButtonEnabled = false;
+                }
+                else if (!installedReady)
+                {
+                    dialog.PrimaryButtonText = "安装受信版本";
+                    dialog.IsPrimaryButtonEnabled = !installingMas;
+                }
+                else if (updateAvailable)
+                {
+                    dialog.PrimaryButtonText = $"更新到 {target.Version}";
+                    dialog.IsPrimaryButtonEnabled = !installingMas;
+                }
+                else
+                {
+                    dialog.PrimaryButtonText = "已安装";
+                    dialog.IsPrimaryButtonEnabled = false;
+                }
+            }
             else if (remote)
             {
                 dialog.PrimaryButtonText = !MasRemoteTransport.Enabled ? "跨机默认关闭" : "不可加入队列";
@@ -425,6 +602,7 @@ public sealed partial class TasksPage
         async Task InstallMasAsync(MasListing listing, MasComponents.Package package)
         {
             if (installingMas) return;
+            if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
             var installedBefore = MasComponents.Find(listing.Package);
             installingMas = true;
             dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
@@ -481,9 +659,11 @@ public sealed partial class TasksPage
             if (!browsingMas) return;
             args.Cancel = true;
             if (installingMas) return;
+            if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
             if (pendingMasListing is { } pendingListing && pendingMasPackage is { } pendingPackage)
             {
                 var remoteConfirmation = pendingMasRemoteConfirmation;
+                if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
                 ExitMasConfirmation(refreshSelection: false);
                 if (remoteConfirmation)
                 {
@@ -495,6 +675,14 @@ public sealed partial class TasksPage
             }
             if (plugins.SelectedItem is not MasListing listing ||
                 MasComponents.FindTarget(listing.Package) is not { } target) return;
+            if (managementTask is not null)
+            {
+                if (!IsMasHostTarget(managementTask) || remote) return;
+                var managedInstalled = MasComponents.Find(listing.Package);
+                if (managedInstalled is { Ready: true } && managedInstalled.Plugin.Hash == target.Plugin.Hash) return;
+                EnterMasConfirmation(listing, target);
+                return;
+            }
             if (remote)
             {
                 var remoteExecution = MasExecutionState(target, remote, mainSession);
@@ -530,27 +718,18 @@ public sealed partial class TasksPage
             if (existing is null || !existing.Ready || existing.Plugin.Hash == target.Plugin.Hash) return;
             EnterMasConfirmation(listing, target);
         };
-        mas.Click += async (_, _) =>
+        async Task RefreshMasCatalogAsync()
         {
             var generation = ++catalogGeneration;
-            ExitMasConfirmation(refreshSelection: false);
-            browsingMas = !browsingMas;
-            if (browsingMas) localSearch = search.Text;
-            title.Text = browsingMas ? "MAS 插件中心" : "选择脚本";
-            mas.Content = browsingMas ? "返回脚本" : "MAS 插件中心";
-            search.PlaceholderText = browsingMas ? "搜索插件或包名" : "搜索游戏、脚本或框架";
-            results.Visibility = manualAdd.Visibility = updateAdaptation.Visibility = browsingMas ? Visibility.Collapsed : Visibility.Visible;
-            plugins.Visibility = detailScroll.Visibility = browsingMas ? Visibility.Visible : Visibility.Collapsed;
-            dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
-            search.Text = browsingMas ? "" : localSearch;
-            Filter();
-            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
-            ShowMasSelection();
-            var hint = remote
-                ? (MasRemoteTransport.Enabled
-                    ? "跨机执行按目标受信清单校验来源与权限；主控无需本地安装。"
-                    : "跨机 MAS 执行默认关闭，需显式开启后才可选择远端程序。")
-                : "安装会下载受信清单锁定的第三方代码及私有运行环境。";
+            var hint = managementTask is not null
+                ? remote
+                    ? "跨机组件由目标代理按受信清单安装；主控端此页只查看兼容版本。"
+                    : "可安装或更新受信清单锁定的组件，不会加入队列或添加脚本。"
+                : remote
+                    ? (MasRemoteTransport.Enabled
+                        ? "跨机执行按目标受信清单校验来源与权限；主控无需本地安装。"
+                        : "跨机 MAS 执行默认关闭，需显式开启后才可选择远端程序。")
+                    : "安装会下载受信清单锁定的第三方代码及私有运行环境。";
             adaptationStatus.Text = "正在刷新受信组件目录与插件目录…";
             var network = UpdateNetworkSettings.FromConfig(VM.Config);
             var notes = new List<string>();
@@ -596,11 +775,32 @@ public sealed partial class TasksPage
                 }
             }
             if (catalogLifetime.IsCancellationRequested) return;
-            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration || !browsingMas || !_isPageLoaded) return;
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration
+                || !browsingMas || !_isPageLoaded) return;
+            if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
             listings = loaded ?? MasCatalog.Bundled();
             var suffix = notes.Count == 0 ? hint : string.Join("；", notes) + "。" + hint;
             adaptationStatus.Text = $"共 {listings.Length} 个插件 · {suffix}";
             Filter();
+            SelectManagedMasListing();
+        }
+        mas.Click += async (_, _) =>
+        {
+            if (managementTask is not null) return;
+            ExitMasConfirmation(refreshSelection: false);
+            browsingMas = !browsingMas;
+            if (browsingMas) localSearch = search.Text;
+            title.Text = browsingMas ? "MAS 插件中心" : "选择脚本";
+            mas.Content = browsingMas ? "返回脚本" : "MAS 插件中心";
+            search.PlaceholderText = browsingMas ? "搜索插件或包名" : "搜索游戏、脚本或框架";
+            results.Visibility = manualAdd.Visibility = updateAdaptation.Visibility = browsingMas ? Visibility.Collapsed : Visibility.Visible;
+            plugins.Visibility = detailScroll.Visibility = browsingMas ? Visibility.Visible : Visibility.Collapsed;
+            dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
+            search.Text = browsingMas ? "" : localSearch;
+            Filter();
+            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
+            ShowMasSelection();
+            await RefreshMasCatalogAsync();
         };
         list.SelectionChanged += (_, _) => { if (!browsingMas) dialog.IsPrimaryButtonEnabled = list.SelectedItem is ScriptCatalogItem; };
         list.Loaded += (_, _) => SizeColumns();
@@ -611,10 +811,16 @@ public sealed partial class TasksPage
             dialogOpen = true;
             RefreshCatalog();
             SizeColumns();
+            if (managementTask is not null) _ = RefreshMasCatalogAsync();
             search.Focus(FocusState.Programmatic);
         };
         dialog.Closed += (_, _) => { dialogOpen = false; catalogLifetime.Cancel(); };
         Filter();
+        if (managementTask is not null)
+        {
+            SelectManagedMasListing();
+            ShowMasSelection();
+        }
 
         _scriptCatalogOpen = true;
         ScriptAdaptationUpdates.LibraryChanged += OnLibraryChanged;
@@ -622,7 +828,12 @@ public sealed partial class TasksPage
         {
             var result = await DialogHelper.ShowAsync(dialog);
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
-            if (!_isPageLoaded || VM.SelectedScope?.Id != scope.Id) return;
+            if (managementTask is not null)
+            {
+                if (IsMasHostTarget(managementTask)) RefreshScriptSummary(managementTask);
+                return;
+            }
+            if (!_isPageLoaded || scope is null || VM.SelectedScope?.Id != scope.Id) return;
 
             MasComponents.Package? component = null;
             if (browsingMas && result == ContentDialogResult.Primary &&
@@ -634,55 +845,10 @@ public sealed partial class TasksPage
             }
             if (component is not null && MasExecutionState(component, remote, mainSession).CanRun)
             {
-                string? exe;
-                if (remote)
-                {
-                    exe = await PromptRemoteMasProgramPathAsync(component.DisplayName, taskPath: string.Empty);
-                    if (exe is null || !await DialogHelper.ToUiThreadAsync(window) || !_isPageLoaded ||
-                        VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
-                }
-                else
-                {
-                    var label = component.ScriptType switch
-                    {
-                        "BetterGI" => "BetterGI 主程序",
-                        "Okww" => "ok-ww 主程序",
-                        "OkNte" => "ok-nte 主程序",
-                        _ => $"{component.DisplayName} 启动程序",
-                    };
-                    exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
-                    if (!await DialogHelper.ToUiThreadAsync(window) || exe is null || !_isPageLoaded ||
-                        VM.SelectedScope?.Id != scope.Id || !VM.CanEdit) return;
-                }
-                var fileName = Path.GetFileName(exe);
-                if (component.ScriptType == "BetterGI" && !fileName.Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "请选择已安装的 BetterGI.exe。");
-                    return;
-                }
-                if (component.ScriptType == "Okww")
-                {
-                    if (!fileName.Equals("ok-ww.exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "请选择 ok-ww 安装目录中的 ok-ww.exe。");
-                        return;
-                    }
-                    if (!remote)
-                    {
-                        var root = Path.GetDirectoryName(exe) ?? string.Empty;
-                        if (!File.Exists(Path.Combine(root, "data", "apps", "ok-ww", "app.json")))
-                        {
-                            await DialogHelper.ShowMessageAsync("无法添加 MAS 任务",
-                                "请选择 ok-ww 安装目录中的 ok-ww.exe（同目录需包含 data/apps/ok-ww/app.json）。");
-                            return;
-                        }
-                    }
-                }
-                if (!remote && !File.Exists(exe))
-                {
-                    await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "找不到所选脚本程序。");
-                    return;
-                }
+                var exe = await PickMasProgramPathAsync(window, component, taskPath: string.Empty, remote,
+                    "无法添加 MAS 任务",
+                    () => _isPageLoaded && VM.CanEdit && scope is not null && VM.SelectedScope?.Id == scope.Id);
+                if (exe is null) return;
                 var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
                 var profile = MasProfile.CreateDefault(component.ScriptType,
                     MasProfile.ScriptValueFromScriptPath(exe, schema), component.DisplayName, schema);
@@ -715,6 +881,7 @@ public sealed partial class TasksPage
                 RecordAddedTask(task);
                 TaskList.ScrollIntoView(task);
                 if (addManually) FocusTaskName();
+                else OpenScriptSettings(task, "script");
             }
         }
         catch (Exception ex)
@@ -810,6 +977,62 @@ public sealed partial class TasksPage
             return null;
         }
         return path;
+    }
+
+    private async Task<string?> PickMasProgramPathAsync(Window window, MasComponents.Package component,
+        string taskPath, bool remote, string errorTitle, Func<bool> canContinue)
+    {
+        string? exe;
+        if (remote)
+        {
+            exe = await PromptRemoteMasProgramPathAsync(component.DisplayName, taskPath);
+            if (exe is null || !await DialogHelper.ToUiThreadAsync(window) || !canContinue()) return null;
+        }
+        else
+        {
+            var label = component.ScriptType switch
+            {
+                "BetterGI" => "BetterGI 主程序",
+                "Okww" => "ok-ww 主程序",
+                "OkNte" => "ok-nte 主程序",
+                _ => $"{component.DisplayName} 启动程序",
+            };
+            exe = await DialogHelper.PickOpenFileAsync((label, ".exe"));
+            if (!await DialogHelper.ToUiThreadAsync(window) || exe is null || !canContinue()) return null;
+        }
+        if (exe is null) return null;
+
+        var fileName = Path.GetFileName(exe);
+        if (component.ScriptType == "BetterGI" &&
+            !fileName.Equals("BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            await DialogHelper.ShowMessageAsync(errorTitle, "请选择已安装的 BetterGI.exe。");
+            return null;
+        }
+        if (component.ScriptType == "Okww")
+        {
+            if (!fileName.Equals("ok-ww.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                await DialogHelper.ShowMessageAsync(errorTitle, "请选择 ok-ww 安装目录中的 ok-ww.exe。");
+                return null;
+            }
+            if (!remote)
+            {
+                var root = Path.GetDirectoryName(exe) ?? string.Empty;
+                if (!File.Exists(Path.Combine(root, "data", "apps", "ok-ww", "app.json")))
+                {
+                    await DialogHelper.ShowMessageAsync(errorTitle,
+                        "请选择 ok-ww 安装目录中的 ok-ww.exe（同目录需包含 data/apps/ok-ww/app.json）。");
+                    return null;
+                }
+            }
+        }
+        if (!remote && !File.Exists(exe))
+        {
+            await DialogHelper.ShowMessageAsync(errorTitle, "找不到所选脚本程序。");
+            return null;
+        }
+        return exe;
     }
 
     private bool ScriptRunsOnRemoteHost(string channelId)
