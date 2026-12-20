@@ -361,6 +361,8 @@ if is_script:
         print('Isolated Worker imported:', sys.argv[2], flush=True)
     else:
         raise AssertionError('Worker accepted mismatched task')
+if str(package_root) not in sys.path:
+    sys.path.insert(0, str(package_root))
 loaded = importlib.import_module(sys.argv[2])
 assert Path(loaded.__file__).resolve() == entry_path, (loaded.__file__, entry_path)
 declared = sys.argv[4] == '1'
