@@ -220,6 +220,10 @@ def _assert_parse_fields_shape(fields):
         "kind",
         "label",
         "description",
+        "label_i18n",
+        "description_i18n",
+        "group_label_i18n",
+        "option_labels",
         "options",
         "required",
         "secret",
@@ -245,11 +249,33 @@ def _assert_parse_fields_shape(fields):
         if "description" in field:
             assert isinstance(field["description"], str)
             assert 0 < len(field["description"]) <= 240
+        for key, limit in (
+            ("label_i18n", 80),
+            ("description_i18n", 240),
+            ("group_label_i18n", 80),
+        ):
+            if key in field:
+                localized = field[key]
+                assert isinstance(localized, dict) and set(localized) == {"zh-CN"}, field
+                assert isinstance(localized["zh-CN"], str)
+                assert 0 < len(localized["zh-CN"]) <= limit
         if "options" in field:
             assert isinstance(field["options"], list)
             assert 0 < len(field["options"]) <= 32
             assert len(field["options"]) == len(set(field["options"]))
             assert all(isinstance(option, str) and 0 < len(option) <= 120 for option in field["options"])
+            if "option_labels" in field:
+                labels = field["option_labels"]
+                assert isinstance(labels, dict) and set(labels) == {"zh-CN"}, field
+                localized_options = labels["zh-CN"]
+                assert isinstance(localized_options, dict) and localized_options, field
+                assert set(localized_options) <= set(field["options"])
+                assert all(
+                    isinstance(label, str) and 0 < len(label) <= 120
+                    for label in localized_options.values()
+                )
+        else:
+            assert "option_labels" not in field
         if field["kind"] == "secret":
             assert field.get("secret") is True
         if field.get("secret") is True:
@@ -264,6 +290,27 @@ def run_checks():
         module_root.mkdir(parents=True)
         (module_root / "__init__.py").write_text(MODULE_INIT, "utf8")
         (module_root / "config.py").write_text(MODULE_CONFIG, "utf8")
+        i18n_root = module_root / "i18n"
+        i18n_root.mkdir()
+        (i18n_root / "zh-CN.json").write_text(
+            json.dumps(
+                {
+                    "plugins.fake_adapter.script.config.Run.label": "运行分组",
+                    "plugins.fake_adapter.script.config.Run.Channel.label": "更新通道（中文）",
+                    "plugins.fake_adapter.script.config.Run.Channel.tip": "选择更新通道。",
+                    "plugins.fake_adapter.script.config.Run.Channel.options.stable": "稳定版",
+                    "plugins.fake_adapter.script.config.Run.Channel.valueLabels.beta": "测试版",
+                    "plugins.fake_adapter.user.config.info.notes.label": "本地化备注",
+                    "plugins.fake_adapter.user.config.info.notes.tip": "账号备注说明。",
+                    "plugins.fake_adapter.plan.config.Info.Mode.label": "计划模式（中文）",
+                    "plugins.fake_adapter.script.config.Run.Enabled.label": 42,
+                    "plugins.fake_adapter.script.config.Run.Retries.label": "长" * 81,
+                    "plugins.fake_adapter.script.config.Run.Timeout.label": "   ",
+                },
+                ensure_ascii=False,
+            ),
+            "utf8",
+        )
 
         mas_root = root / "mas"
         config_root = mas_root / "app" / "models" / "config"
@@ -297,6 +344,17 @@ def run_checks():
         assert fields[("script", "Run", "Timeout")]["kind"] == "number"
         assert fields[("script", "Run", "Channel")]["kind"] == "enum"
         assert fields[("script", "Run", "Channel")]["options"] == ["stable", "beta"]
+        channel = fields[("script", "Run", "Channel")]
+        assert channel["label_i18n"] == {"zh-CN": "更新通道（中文）"}
+        assert channel["description_i18n"] == {"zh-CN": "选择更新通道。"}
+        assert channel["group_label_i18n"] == {"zh-CN": "运行分组"}
+        assert channel["option_labels"] == {"zh-CN": {"stable": "稳定版", "beta": "测试版"}}
+        assert fields[("account", "info", "notes")]["label_i18n"] == {"zh-CN": "本地化备注"}
+        assert fields[("account", "info", "notes")]["description_i18n"] == {"zh-CN": "账号备注说明。"}
+        assert fields[("plan", "Info", "Mode")]["label_i18n"] == {"zh-CN": "计划模式（中文）"}
+        assert "label_i18n" not in fields[("script", "Run", "Enabled")]
+        assert "label_i18n" not in fields[("script", "Run", "Retries")]
+        assert "label_i18n" not in fields[("script", "Run", "Timeout")]
         assert fields[("script", "Run", "Mode")]["kind"] == "enum"
         assert fields[("script", "Run", "Mode")]["options"] == ["fast", "safe"]
         assert fields[("script", "Run", "Queue")]["kind"] == "string"
@@ -364,6 +422,10 @@ def run_checks():
         assert not any(
             item["field"] == "mode" for item in no_framework if item["section"] == "account"
         )
+
+        (i18n_root / "zh-CN.json").write_text("[" * 1200 + "]" * 1200, "utf8")
+        recursive_fields = _read_fields(collect_editor_fields(decl, module_root, mas_root))
+        assert "label_i18n" not in recursive_fields[("script", "Run", "Channel")]
 
 
 def main():

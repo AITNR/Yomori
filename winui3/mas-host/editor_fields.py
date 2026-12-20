@@ -6,6 +6,7 @@ enter the editor metadata attached to the component manifest.
 """
 
 import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -124,6 +125,12 @@ _NON_SECRET_KEY_NAMES = {
     "sort_key",
 }
 
+_I18N_FILENAMES = ("zh-CN.json", "zh_CN.json")
+_I18N_MAX_BYTES = 2 * 1024 * 1024
+_I18N_MAX_ENTRIES = 20000
+_I18N_MAX_KEY_LENGTH = 300
+_I18N_MAX_VALUE_LENGTH = 2000
+
 
 class _TypeInfo:
     __slots__ = (
@@ -156,6 +163,8 @@ class _FieldCollector:
         self.decl = decl if isinstance(decl, dict) else {}
         self.module_root = Path(module_root) if module_root else None
         self.mas_root = Path(mas_root) if mas_root else None
+        self.module_id = self.module_root.name if self.module_root else ""
+        self.i18n = self._load_i18n()
         self.module_classes = {}
         self.module_all_classes = {}
         self.framework_classes = {}
@@ -163,6 +172,83 @@ class _FieldCollector:
         self.framework_nested = {}
         self.framework_ids = set()
         self.aliases = {}
+
+    def _load_i18n(self):
+        """Load the optional flat Simplified Chinese catalogue shipped by a plugin.
+
+        The file is never imported or evaluated. Invalid entries and malformed
+        files are ignored so an optional translation cannot break schema
+        collection for an otherwise valid plugin.
+        """
+        if self.module_root is None or not self.module_root.is_dir():
+            return {}
+        i18n_root = self.module_root / "i18n"
+        if not i18n_root.is_dir():
+            return {}
+        for filename in _I18N_FILENAMES:
+            path = i18n_root / filename
+            try:
+                if not path.is_file() or path.stat().st_size > _I18N_MAX_BYTES:
+                    continue
+                data = json.loads(path.read_text("utf-8"))
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict) or len(data) > _I18N_MAX_ENTRIES:
+                continue
+            entries = {}
+            for key, value in data.items():
+                if (
+                    isinstance(key, str)
+                    and isinstance(value, str)
+                    and 0 < len(key) <= _I18N_MAX_KEY_LENGTH
+                    and 0 < len(value) <= _I18N_MAX_VALUE_LENGTH
+                ):
+                    entries[key] = value
+            if entries:
+                return entries
+        return {}
+
+    def _i18n_prefixes(self, section, group_name, field_name=None):
+        if not self.module_id:
+            return []
+        scopes = {
+            "script": ("script",),
+            "account": ("user", "account"),
+            "plan": ("plan",),
+        }.get(section, ())
+        prefixes = []
+        for scope in scopes:
+            prefix = f"plugins.{self.module_id}.{scope}.config.{group_name}"
+            if field_name:
+                prefix += "." + field_name
+            prefixes.append(prefix)
+        prefix = f"plugins.{self.module_id}.config.{group_name}"
+        if field_name:
+            prefix += "." + field_name
+        prefixes.append(prefix)
+        return prefixes
+
+    def _i18n_label(self, section, group_name, field_name, suffix):
+        for prefix in self._i18n_prefixes(section, group_name, field_name):
+            value = self.i18n.get(prefix + suffix)
+            if isinstance(value, str):
+                return value
+        return ""
+
+    def _i18n_group_label(self, section, group_name):
+        for prefix in self._i18n_prefixes(section, group_name):
+            value = self.i18n.get(prefix + ".label")
+            if isinstance(value, str):
+                return value
+        return ""
+
+    def _i18n_option_label(self, section, group_name, field_name, value):
+        for prefix in self._i18n_prefixes(section, group_name, field_name):
+            for suffix in (".options.", ".valueLabels."):
+                label = self.i18n.get(prefix + suffix + value)
+                if isinstance(label, str):
+                    return label
+        return ""
 
     def collect(self):
         if self.module_root is None or not self.module_root.is_dir():
@@ -486,12 +572,36 @@ class _FieldCollector:
         }
         label = self._clean_text(info.label, 80)
         description = self._clean_text(info.description, 240)
+        localized_label = self._clean_i18n_text(
+            self._i18n_label(section, group_name, field_name, ".label"), 80
+        )
+        localized_description = self._clean_i18n_text(
+            self._i18n_label(section, group_name, field_name, ".tip"), 240
+        )
+        localized_group = self._clean_i18n_text(
+            self._i18n_group_label(section, group_name), 80
+        )
         if label:
             field["label"] = label
         if description:
             field["description"] = description
+        if localized_label:
+            field["label_i18n"] = {"zh-CN": localized_label}
+        if localized_description:
+            field["description_i18n"] = {"zh-CN": localized_description}
+        if localized_group:
+            field["group_label_i18n"] = {"zh-CN": localized_group}
         if options:
             field["options"] = options
+            option_labels = {}
+            for option in options:
+                localized_option = self._clean_i18n_text(
+                    self._i18n_option_label(section, group_name, field_name, option), 120
+                )
+                if localized_option:
+                    option_labels[option] = localized_option
+            if option_labels:
+                field["option_labels"] = {"zh-CN": option_labels}
         if required:
             field["required"] = True
         if kind == "secret" or info.secret:
@@ -1016,6 +1126,14 @@ class _FieldCollector:
             return ""
         text = " ".join(value.split())
         return text[:limit]
+
+    def _clean_i18n_text(self, value, limit):
+        if not isinstance(value, str):
+            return ""
+        text = " ".join(value.split())
+        if not text or len(text) > limit:
+            return ""
+        return text
 
 
 def collect_editor_fields(decl, module_root, mas_root):

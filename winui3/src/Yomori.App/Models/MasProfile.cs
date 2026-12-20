@@ -24,6 +24,11 @@ public sealed class MasConfigField
     public string Label { get; init; } = string.Empty;
     public string Description { get; init; } = string.Empty;
     public string[] Options { get; init; } = Array.Empty<string>();
+    public string ChineseLabel { get; init; } = string.Empty;
+    public string ChineseDescription { get; init; } = string.Empty;
+    public string ChineseGroupLabel { get; init; } = string.Empty;
+    public IReadOnlyDictionary<string, string> ChineseOptionLabels { get; init; } =
+        new Dictionary<string, string>();
     public bool Required { get; init; }
     public bool Secret { get; init; }
 
@@ -262,6 +267,12 @@ public sealed class MasEditorSchema
             var required = item?["required"] is JsonValue requiredValue &&
                            requiredValue.TryGetValue<bool>(out var markedRequired) && markedRequired;
             var options = item is null ? Array.Empty<string>() : ReadFieldOptions(item);
+            var chineseLabel = ReadChineseLocalization(item, "label_i18n", 80, allowLineBreaks: false);
+            var chineseDescription = ReadChineseLocalization(
+                item, "description_i18n", 240, allowLineBreaks: true);
+            var chineseGroupLabel = ReadChineseLocalization(
+                item, "group_label_i18n", 80, allowLineBreaks: false);
+            var chineseOptionLabels = ReadChineseOptionLabels(item, options);
             result.Add(new MasConfigField
             {
                 Section = section,
@@ -271,6 +282,10 @@ public sealed class MasEditorSchema
                 Label = label.Length <= 80 ? label : label[..80],
                 Description = description.Length <= 240 ? description : description[..240],
                 Options = options,
+                ChineseLabel = chineseLabel,
+                ChineseDescription = chineseDescription,
+                ChineseGroupLabel = chineseGroupLabel,
+                ChineseOptionLabels = chineseOptionLabels,
                 Required = required,
                 Secret = secret,
             });
@@ -367,6 +382,68 @@ public sealed class MasEditorSchema
             .ToArray();
     }
 
+    private static string ReadChineseLocalization(
+        JsonObject? item, string key, int limit, bool allowLineBreaks)
+    {
+        if (item?[key] is not JsonObject localizations) return string.Empty;
+        foreach (var (language, node) in localizations)
+        {
+            if (!IsChineseLanguage(language)) continue;
+            if (node is not JsonValue value ||
+                !value.TryGetValue<string>(out var text) ||
+                !IsValidLocalizedText(text, limit, allowLineBreaks))
+                continue;
+            return text.Trim();
+        }
+        return string.Empty;
+    }
+
+    private static IReadOnlyDictionary<string, string> ReadChineseOptionLabels(
+        JsonObject? item, IReadOnlyList<string> options)
+    {
+        if (options.Count == 0 || item?["option_labels"] is not JsonObject translations)
+            return new Dictionary<string, string>();
+        var optionSet = options.ToHashSet(StringComparer.Ordinal);
+        foreach (var (language, node) in translations)
+        {
+            if (!IsChineseLanguage(language) || node is not JsonObject chinese) continue;
+            var candidate = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (rawValue, labelNode) in chinese)
+            {
+                if (candidate.Count >= 32 || !optionSet.Contains(rawValue) ||
+                    rawValue.Length is 0 or > 120 ||
+                    labelNode is not JsonValue value ||
+                    !value.TryGetValue<string>(out var label) ||
+                    !IsValidLocalizedText(label, 120, allowLineBreaks: false))
+                    continue;
+                candidate[rawValue] = label.Trim();
+            }
+            if (candidate.Count > 0) return candidate;
+        }
+        return new Dictionary<string, string>();
+    }
+
+    private static bool IsChineseLanguage(string language) =>
+        string.Equals(language, "zh-CN", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(language, "zh_CN", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidLocalizedText(string? text, int limit, bool allowLineBreaks)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var trimmed = text.Trim();
+        if (trimmed.Length > limit) return false;
+        foreach (var character in trimmed)
+        {
+            if (character is '\n' or '\r' or '\t')
+            {
+                if (!allowLineBreaks) return false;
+                continue;
+            }
+            if (char.IsControl(character)) return false;
+        }
+        return true;
+    }
+
     internal static bool IsSensitiveFieldName(string field)
     {
         var lower = field.ToLowerInvariant();
@@ -422,6 +499,20 @@ public sealed class MasEditorSchema
                 };
                 if (field.Label.Length > 0) item["label"] = field.Label;
                 if (field.Description.Length > 0) item["description"] = field.Description;
+                AddChineseLocalization(item, "label_i18n", field.ChineseLabel);
+                AddChineseLocalization(item, "description_i18n", field.ChineseDescription);
+                AddChineseLocalization(item, "group_label_i18n", field.ChineseGroupLabel);
+                if (field.ChineseOptionLabels.Count > 0)
+                {
+                    var labels = new JsonObject();
+                    foreach (var (rawValue, label) in field.ChineseOptionLabels)
+                    {
+                        if (label.Length > 0 && field.Options.Contains(rawValue, StringComparer.Ordinal))
+                            labels[rawValue] = label;
+                    }
+                    if (labels.Count > 0)
+                        item["option_labels"] = new JsonObject { ["zh-CN"] = labels };
+                }
                 if (field.Options.Length > 0)
                 {
                     item["options"] = new JsonArray(field.Options
@@ -434,6 +525,12 @@ public sealed class MasEditorSchema
             editor["fields"] = fields;
         }
         return editor;
+    }
+
+    private static void AddChineseLocalization(JsonObject item, string key, string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return;
+        item[key] = new JsonObject { ["zh-CN"] = value.Trim() };
     }
 
     internal static bool IsFieldName(string value)

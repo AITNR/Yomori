@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Yomori.Helpers;
@@ -236,15 +237,15 @@ public sealed partial class TasksPage
     {
         var parts = new List<string>();
         if (schema.HasScriptRoot)
-            parts.Add($"脚本根 {schema.ScriptRootPath}（{(schema.ScriptRootIsFile ? "文件" : "目录")}）");
-        if (schema.HasScriptName) parts.Add($"脚本名称 {schema.ScriptNamePath}");
-        parts.Add($"账号组 {schema.AccountPath}");
-        if (schema.HasAccountId) parts.Add($"账号 ID {schema.AccountGroup}.{schema.AccountIdField}");
+            parts.Add($"{(schema.ScriptRootIsFile ? "脚本文件" : "脚本根目录")}（{(schema.ScriptRootIsFile ? "文件" : "目录")}）");
+        if (schema.HasScriptName) parts.Add("脚本名称");
+        parts.Add($"账号配置：{MasEditorLocalization.GroupDisplay(schema.AccountPath)}");
+        if (schema.HasAccountId) parts.Add("账号标识");
         if (schema.HasAccountPassword) parts.Add("密码字段（加密保存）");
         if (schema.HasPlanMap)
-            parts.Add($"计划引用 {schema.AccountGroup}.{schema.AccountPlanField} → {schema.PlanNameGroup}.{schema.PlanNameField}");
+            parts.Add("关联计划 → 计划名称");
         else if (schema.HasPlanJson)
-            parts.Add($"计划字段 {schema.AccountPlanJsonGroup}.{schema.AccountPlanJsonField}");
+            parts.Add("计划配置");
         if (profile is not null)
         {
             var scriptFieldCount = profile.AvailableScriptFields.Count;
@@ -336,20 +337,26 @@ public sealed partial class TasksPage
                double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value);
     }
 
-    private static JsonNode? ValidateMasField(MasConfigField field, JsonNode? value)
+    private static JsonNode? ValidateMasField(MasConfigField field, string displayLabel, JsonNode? value)
     {
         if (!field.Required) return value;
         var empty = value is null || value is JsonValue json &&
             json.TryGetValue<string>(out var text) && string.IsNullOrWhiteSpace(text);
-        if (empty) throw new InvalidDataException($"“{field.DisplayLabel}”为必填项。");
+        if (empty) throw new InvalidDataException($"“{displayLabel}”为必填项。");
         return value;
     }
 
     private static MasFieldBinding BuildMasFieldBinding(MasConfigField field,
-        Func<MasConfigField, JsonNode?> read, Action<MasConfigField, JsonNode?> write)
+        MasFieldPresentation presentation,
+        Func<MasConfigField, JsonNode?> read, Action<MasConfigField, JsonNode?> write,
+        string? pluginId)
     {
         var current = read(field);
-        var header = field.DisplayLabel;
+        var header = presentation.Title;
+        var currentEnumValue = field.Kind == "enum" ? MasFieldText(current).Trim() : string.Empty;
+        var unknownEnumValue = field.Kind == "enum" && currentEnumValue.Length > 0 &&
+            !field.Options.Any(option =>
+                string.Equals(option, currentEnumValue, StringComparison.OrdinalIgnoreCase));
         FrameworkElement input;
         Action save;
         switch (field.Kind)
@@ -372,29 +379,37 @@ public sealed partial class TasksPage
                 save = () =>
                 {
                     JsonNode? value = !hasValue && !edited ? null : JsonValue.Create(toggle.IsOn);
-                    write(field, ValidateMasField(field, value));
+                    write(field, ValidateMasField(field, header, value));
                 };
                 break;
             }
             case "enum" when field.HasOptions:
             {
                 var text = MasFieldText(current);
-                var options = field.Options.ToList();
-                if (text.Length > 0 && !options.Contains(text, StringComparer.Ordinal)) options.Insert(0, text);
+                var options = presentation.Options.ToList();
+                if (text.Length > 0 &&
+                    !options.Any(option => string.Equals(option.Value, text, StringComparison.Ordinal)))
+                {
+                    options.Insert(0, MasEditorLocalization.PresentChoice(
+                        field, text, options.Count + 1, pluginId));
+                }
+                var selected = options.FirstOrDefault(option =>
+                    string.Equals(option.Value, text, StringComparison.Ordinal));
                 var picker = new ComboBox
                 {
                     Header = header,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     PlaceholderText = "未选择",
                     ItemsSource = options,
-                    SelectedItem = options.Contains(text, StringComparer.Ordinal) ? text : null,
+                    DisplayMemberPath = nameof(MasChoicePresentation.DisplayName),
+                    SelectedItem = selected,
                 };
                 input = picker;
                 save = () =>
                 {
-                    var selected = (picker.SelectedItem as string ?? string.Empty).Trim();
-                    JsonNode? value = selected.Length == 0 ? null : JsonValue.Create(selected);
-                    write(field, ValidateMasField(field, value));
+                    var valueText = ((picker.SelectedItem as MasChoicePresentation)?.Value ?? string.Empty).Trim();
+                    JsonNode? value = valueText.Length == 0 ? null : JsonValue.Create(valueText);
+                    write(field, ValidateMasField(field, header, value));
                 };
                 break;
             }
@@ -406,7 +421,7 @@ public sealed partial class TasksPage
                 {
                     var value = box.Password ?? string.Empty;
                     JsonNode? node = value.Length == 0 ? null : JsonValue.Create(value);
-                    write(field, ValidateMasField(field, node));
+                    write(field, ValidateMasField(field, header, node));
                 };
                 break;
             }
@@ -428,23 +443,23 @@ public sealed partial class TasksPage
                 {
                     if (!TryReadMasNumber(box, out var parsed))
                     {
-                        write(field, ValidateMasField(field, null));
+                        write(field, ValidateMasField(field, header, null));
                         return;
                     }
                     if (!double.IsFinite(parsed))
-                        throw new InvalidDataException($"“{field.DisplayLabel}”不是有效的数值。");
+                        throw new InvalidDataException($"“{header}”不是有效的数值。");
                     JsonNode? value;
                     if (field.Kind == "int")
                     {
                         if (Math.Truncate(parsed) != parsed || parsed < long.MinValue || parsed > long.MaxValue)
-                            throw new InvalidDataException($"“{field.DisplayLabel}”必须是整数。");
+                            throw new InvalidDataException($"“{header}”必须是整数。");
                         value = JsonValue.Create((long)parsed);
                     }
                     else
                     {
                         value = JsonValue.Create(parsed);
                     }
-                    write(field, ValidateMasField(field, value));
+                    write(field, ValidateMasField(field, header, value));
                 };
                 break;
             }
@@ -465,7 +480,7 @@ public sealed partial class TasksPage
                     var text = (box.Text ?? string.Empty).Trim();
                     if (text.Length == 0)
                     {
-                        write(field, ValidateMasField(field, null));
+                        write(field, ValidateMasField(field, header, null));
                         return;
                     }
                     JsonNode? parsed;
@@ -477,9 +492,9 @@ public sealed partial class TasksPage
                     catch (JsonException error)
                     {
                         FailureLog.Write("mas.profile.field-json", error, level: FailureLog.Level.Info);
-                        throw new InvalidDataException($"“{field.DisplayLabel}”不是有效的 JSON。", error);
+                        throw new InvalidDataException($"“{header}”不是有效的 JSON。", error);
                     }
-                    write(field, ValidateMasField(field, parsed));
+                    write(field, ValidateMasField(field, header, parsed));
                 };
                 break;
             }
@@ -497,42 +512,64 @@ public sealed partial class TasksPage
                     var raw = box.Text ?? string.Empty;
                     var value = field.Kind == "path" ? raw.Trim() : raw;
                     JsonNode? node = value.Length == 0 ? null : JsonValue.Create(value);
-                    write(field, ValidateMasField(field, node));
+                    write(field, ValidateMasField(field, header, node));
                 };
                 break;
             }
         }
+        AutomationProperties.SetName(input, header);
+        var helpText = unknownEnumValue
+            ? $"{presentation.InternalPath}；当前原始值：{currentEnumValue}"
+            : presentation.InternalPath;
+        AutomationProperties.SetHelpText(input, helpText);
         return new MasFieldBinding { Field = field, Input = input, Save = save };
     }
 
     private static void AddMasFieldControls(StackPanel panel, List<MasFieldBinding> bindings,
         IEnumerable<MasConfigField> fields, Func<MasConfigField, JsonNode?> read,
-        Action<MasConfigField, JsonNode?> write)
+        Action<MasConfigField, JsonNode?> write, string? pluginId,
+        IReadOnlyDictionary<string, int>? genericGroupOrdinals = null)
     {
         string? group = null;
+        var genericFieldCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var field in fields)
         {
+            var presentation = MasEditorLocalization.Present(field, pluginId: pluginId);
+            var fieldFallbackIndex = 1;
+            if (presentation.UsedGenericTitle)
+            {
+                var fieldKey = $"{field.Group}\u001f{field.Kind}";
+                fieldFallbackIndex = genericFieldCounts.TryGetValue(fieldKey, out var count) ? count + 1 : 1;
+                genericFieldCounts[fieldKey] = fieldFallbackIndex;
+            }
+            var groupFallbackIndex = 1;
+            if (presentation.UsedGenericGroup)
+            {
+                if (genericGroupOrdinals is null ||
+                    !genericGroupOrdinals.TryGetValue(field.Group, out groupFallbackIndex))
+                    groupFallbackIndex = 1;
+            }
+            if (fieldFallbackIndex > 1 || groupFallbackIndex > 1)
+                presentation = MasEditorLocalization.Present(
+                    field, fieldFallbackIndex, groupFallbackIndex, pluginId);
             if (!string.Equals(group, field.Group, StringComparison.Ordinal))
             {
                 group = field.Group;
                 panel.Children.Add(new TextBlock
                 {
-                    Text = group,
+                    Text = presentation.GroupLabel,
                     FontSize = 12,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     Margin = new Thickness(0, 4, 0, 0),
                     Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
                 });
             }
-            var binding = BuildMasFieldBinding(field, read, write);
+            var binding = BuildMasFieldBinding(field, presentation, read, write, pluginId);
             bindings.Add(binding);
             panel.Children.Add(binding.Input);
-            var hint = field.Description.Length > 0
-                ? $"{field.Path} · {field.Description}"
-                : field.Path;
             panel.Children.Add(new TextBlock
             {
-                Text = hint,
+                Text = presentation.Description,
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 11,
                 Foreground = ThemeBrush("YomoriTextSecondaryBrush"),
@@ -977,9 +1014,11 @@ public sealed partial class TasksPage
             if (fields.Count > 0)
             {
                 var pageFields = fields.Skip(scriptFieldPage * fieldPageSize).Take(fieldPageSize);
+                var groupOrdinals = MasEditorLocalization.BuildGenericGroupOrdinals(fields, component.Module);
                 AddMasFieldControls(scriptFieldsPanel, scriptFieldBindings, pageFields,
                     field => profile.GetConfigValue(field.Section, field.Group, field.Field),
-                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value));
+                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value),
+                    component.Module, groupOrdinals);
             }
             var visible = fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             scriptFieldsHeader.Visibility = scriptFieldsPanel.Visibility = visible;
@@ -996,9 +1035,11 @@ public sealed partial class TasksPage
             if (fields.Count > 0)
             {
                 var pageFields = fields.Skip(accountFieldPage * fieldPageSize).Take(fieldPageSize);
+                var groupOrdinals = MasEditorLocalization.BuildGenericGroupOrdinals(fields, component.Module);
                 AddMasFieldControls(accountFieldsPanel, accountFieldBindings, pageFields,
                     field => profile.GetConfigValue(field.Section, field.Group, field.Field),
-                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value));
+                    (field, value) => profile.SetConfigValue(field.Section, field.Group, field.Field, value),
+                    component.Module, groupOrdinals);
             }
             var visible = fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             accountFieldsHeader.Visibility = accountFieldsPanel.Visibility = visible;
@@ -1023,9 +1064,11 @@ public sealed partial class TasksPage
             if (loadedPlanId is { } planUid && fields.Count > 0)
             {
                 var pageFields = fields.Skip(planFieldPage * fieldPageSize).Take(fieldPageSize);
+                var groupOrdinals = MasEditorLocalization.BuildGenericGroupOrdinals(fields, component.Module);
                 AddMasFieldControls(planFieldsPanel, planFieldBindings, pageFields,
                     field => profile.GetPlanConfigValue(planUid, field.Group, field.Field),
-                    (field, value) => profile.SetPlanConfigValue(planUid, field.Group, field.Field, value));
+                    (field, value) => profile.SetPlanConfigValue(planUid, field.Group, field.Field, value),
+                    component.Module, groupOrdinals);
             }
             var visible = loadedPlanId is not null && fields.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             planFieldsHeader.Visibility = planFieldsPanel.Visibility = visible;

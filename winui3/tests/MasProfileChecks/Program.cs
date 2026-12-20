@@ -483,6 +483,271 @@ var declaredMode = declaredSchema.Fields.First(field => field.Field == "Mode");
 Check(declaredMode.Kind == "enum" && declaredMode.HasOptions &&
       declaredMode.Options.SequenceEqual(new[] { "auto", "manual" }),
     "enum options parsed");
+var accountModeField = new MasConfigField
+{
+    Section = "account",
+    Group = "info",
+    Field = "mode",
+    Kind = "enum",
+    Options = new[] { "shared", "independent", "native" },
+};
+var accountModePresentation = MasEditorLocalization.Present(accountModeField);
+Check(accountModePresentation.GroupLabel == "基本信息" &&
+      accountModePresentation.Title == "账号模式" &&
+      accountModePresentation.Description.Contains("共享账号共用"),
+    "framework account mode displays localized title and description");
+Check(accountModePresentation.Options.Select(option => option.Value)
+        .SequenceEqual(new[] { "shared", "independent", "native" }) &&
+      accountModePresentation.Options.Select(option => option.DisplayName)
+        .SequenceEqual(new[] { "共享账号", "独立账号", "原生模式" }),
+    "localized choices preserve original account mode values");
+var previewChoice = MasEditorLocalization.PresentChoice(accountModeField, "preview", 4);
+Check(previewChoice.Value == "preview" && previewChoice.DisplayName == "自定义选项 4",
+    "unknown enum retains its raw value behind a Chinese fallback");
+var unknownField = new MasConfigField
+{
+    Section = "script",
+    Group = "future_group",
+    Field = "internal_key",
+    Kind = "string",
+};
+var unknownPresentation = MasEditorLocalization.Present(unknownField, 2, 2);
+Check(unknownPresentation.Title == "文本配置项 2" &&
+      unknownPresentation.GroupLabel == "其他设置 2" &&
+      unknownPresentation.Description.Contains("原始内容") &&
+      !unknownPresentation.Title.Contains("internal_key") &&
+      unknownPresentation.InternalPath == "future_group.internal_key",
+    "unknown fields use numbered Chinese fallbacks and retain diagnostic path");
+var chineseField = new MasConfigField
+{
+    Section = "script",
+    Group = "Run",
+    Field = "Mode",
+    Kind = "enum",
+    Label = "自定义运行模式",
+    Description = "插件自己的说明",
+    Options = new[] { "fast", "safe" },
+};
+var chinesePresentation = MasEditorLocalization.Present(chineseField);
+Check(chinesePresentation.Title == "自定义运行模式" &&
+      chinesePresentation.Description == "插件自己的说明",
+    "plugin supplied Chinese metadata is not overridden");
+Check(chineseField.Options.SequenceEqual(new[] { "fast", "safe" }),
+    "localization does not mutate protocol option values");
+var planModeField = new MasConfigField
+{
+    Section = "plan",
+    Group = "Info",
+    Field = "Mode",
+    Kind = "enum",
+    Options = new[] { "ALL", "Weekly", "Rotate" },
+};
+Check(MasEditorLocalization.Present(planModeField).Options
+        .Select(option => option.DisplayName)
+        .SequenceEqual(new[] { "全部计划", "每周计划", "轮换计划" }),
+    "known plan modes display in Chinese");
+
+var localizedEditorJson = (JsonObject)declaredEditorJson.DeepClone();
+var localizedEditorField = localizedEditorJson["fields"]!.AsArray()
+    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
+                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+localizedEditorField["label_i18n"] = new JsonObject { ["zh-CN"] = "运行模式（本地化）" };
+localizedEditorField["description_i18n"] = new JsonObject { ["zh-CN"] = "插件提供的中文说明。" };
+localizedEditorField["group_label_i18n"] = new JsonObject { ["zh-CN"] = "扩展设置" };
+localizedEditorField["option_labels"] = new JsonObject
+{
+    ["zh-CN"] = new JsonObject { ["auto"] = "自动", ["manual"] = "手动" }
+};
+var localizedSchema = MasEditorSchema.Parse(localizedEditorJson);
+var localizedModeField = localizedSchema!.Fields.First(
+    field => field.Section == "script" && field.Field == "Mode");
+Check(localizedModeField is
+      {
+          ChineseLabel: "运行模式（本地化）",
+          ChineseDescription: "插件提供的中文说明。",
+          ChineseGroupLabel: "扩展设置",
+      } &&
+      localizedModeField.Options.SequenceEqual(new[] { "auto", "manual" }) &&
+      localizedModeField.ChineseOptionLabels.TryGetValue("AUTO", out var parsedAuto) &&
+      parsedAuto == "自动",
+    "optional Chinese field metadata parses while original enum values stay unchanged");
+
+var localizedSchemaAgain = MasEditorSchema.Parse(localizedSchema.ToJsonObject());
+var localizedModeAgain = localizedSchemaAgain!.Fields.First(
+    field => field.Section == "script" && field.Field == "Mode");
+Check(localizedModeAgain.ChineseLabel == "运行模式（本地化）" &&
+      localizedModeAgain.ChineseDescription == "插件提供的中文说明。" &&
+      localizedModeAgain.ChineseGroupLabel == "扩展设置" &&
+      localizedModeAgain.ChineseOptionLabels.TryGetValue("AUTO", out var localizedAuto) &&
+      localizedAuto == "自动",
+    "optional Chinese field metadata roundtrips and resolves values case-insensitively");
+
+var invalidLocalizationJson = (JsonObject)declaredEditorJson.DeepClone();
+var invalidLocalizationField = invalidLocalizationJson["fields"]!.AsArray()
+    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
+                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+invalidLocalizationField["label_i18n"] = "not-an-object";
+invalidLocalizationField["description_i18n"] = new JsonObject { ["zh-CN"] = new string('长', 241) };
+invalidLocalizationField["option_labels"] = new JsonObject
+{
+    ["zh-CN"] = new JsonObject { ["auto"] = new string('长', 121), ["unknown"] = "忽略" }
+};
+var invalidLocalizedSchema = MasEditorSchema.Parse(invalidLocalizationJson);
+var invalidLocalizedMode = invalidLocalizedSchema!.Fields.First(
+    field => field.Section == "script" && field.Field == "Mode");
+Check(invalidLocalizedMode.ChineseLabel == string.Empty &&
+      invalidLocalizedMode.ChineseDescription == string.Empty &&
+      invalidLocalizedMode.ChineseOptionLabels.Count == 0 &&
+      invalidLocalizedMode.Options.SequenceEqual(new[] { "auto", "manual" }),
+    "invalid or oversized localization metadata is ignored without breaking the schema");
+
+var fallbackOptionLocalizationJson = (JsonObject)declaredEditorJson.DeepClone();
+var fallbackOptionLocalizationField = fallbackOptionLocalizationJson["fields"]!.AsArray()
+    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
+                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+fallbackOptionLocalizationField["option_labels"] = new JsonObject
+{
+    ["zh-CN"] = new JsonObject { ["unknown"] = "无效条目" },
+    ["zh_CN"] = new JsonObject { ["auto"] = "自动（回退）" }
+};
+var fallbackOptionSchema = MasEditorSchema.Parse(fallbackOptionLocalizationJson);
+var fallbackOptionMode = fallbackOptionSchema!.Fields.First(
+    field => field.Section == "script" && field.Field == "Mode");
+Check(fallbackOptionMode.ChineseOptionLabels.Count == 1 &&
+      fallbackOptionMode.ChineseOptionLabels.TryGetValue("AUTO", out var fallbackAuto) &&
+      fallbackAuto == "自动（回退）",
+    "option labels use the first Chinese locale with at least one valid entry");
+
+var localizedCountdownPresentation = MasEditorLocalization.Present(
+    localizedModeField, pluginId: "probe_adapter");
+Check(localizedCountdownPresentation.Title == "运行模式（本地化）" &&
+      localizedCountdownPresentation.Description == "插件提供的中文说明。" &&
+      localizedCountdownPresentation.GroupLabel == "扩展设置",
+    "plugin supplied localized metadata takes precedence in presentation");
+Check(localizedCountdownPresentation.Options[0] is
+      { Value: "auto", DisplayName: "自动", UsedGenericLabel: false },
+    "localized enum labels retain raw protocol values");
+
+var caseInsensitiveChoice = MasEditorLocalization.PresentChoice(
+    new MasConfigField
+    {
+        Section = "account",
+        Group = "INFO",
+        Field = "MODE",
+        Kind = "enum",
+        Options = new[] { "Shared", "Independent", "Native" },
+    },
+    "SHARED",
+    pluginId: "unknown_adapter");
+Check(caseInsensitiveChoice.Value == "SHARED" &&
+      caseInsensitiveChoice.DisplayName == "共享账号" &&
+      !caseInsensitiveChoice.UsedGenericLabel,
+    "enum lookup is case-insensitive and preserves the original configured value");
+
+var genericChoice = MasEditorLocalization.PresentChoice(accountModeField, "preview", 3);
+Check(genericChoice is { Value: "preview", DisplayName: "自定义选项 3", UsedGenericLabel: true },
+    "unknown enum values are marked as generic while retaining the original value");
+
+var fallbackGroupFields = new[]
+{
+    unknownField,
+    new MasConfigField
+    {
+        Section = "script",
+        Group = "future_group",
+        Field = "another_key",
+        Kind = "bool",
+    },
+    new MasConfigField
+    {
+        Section = "script",
+        Group = "second_future_group",
+        Field = "third_key",
+        Kind = "int",
+    },
+};
+var fallbackGroupOrdinals = MasEditorLocalization.BuildGenericGroupOrdinals(fallbackGroupFields);
+Check(fallbackGroupOrdinals["future_group"] == 1 &&
+      fallbackGroupOrdinals["second_future_group"] == 2,
+    "unknown group numbers are assigned once per distinct group");
+
+var rawGroupTitles = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
+{
+    ["probe_adapter"] = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["Info"] = "基本信息",
+        ["info"] = "重复信息",
+        ["Game"] = "游戏配置",
+        ["game"] = "重复游戏",
+    },
+};
+var deduplicatedGroupTitles = MasEditorLocalizationCatalog.BuildGroupTitles(rawGroupTitles);
+Check(deduplicatedGroupTitles["probe_adapter"].Count == 2 &&
+      deduplicatedGroupTitles["probe_adapter"]["INFO"] == "基本信息" &&
+      deduplicatedGroupTitles["probe_adapter"]["GAME"] == "游戏配置",
+    "group titles are deduplicated case-insensitively during catalog generation");
+Check(MasEditorLocalizationCatalog.GroupTitles.All(plugin =>
+      plugin.Value.Keys.Distinct(StringComparer.OrdinalIgnoreCase).Count() == plugin.Value.Count),
+    "generated catalog group titles contain no case-insensitive duplicate keys");
+
+var fixturePath = Path.Combine(
+    AppContext.BaseDirectory, "Fixtures", "mas-editor-schema-dev.json");
+Check(File.Exists(fixturePath), "fixed plugin dev schema fixture is available");
+var devSchemaFixture = JsonNode.Parse(File.ReadAllText(fixturePath))!;
+var fixedPlugins = devSchemaFixture["plugins"]!.AsArray();
+Check(fixedPlugins.Count == 16, "fixed plugin inventory contains all 16 trusted entries");
+var devPluginCount = 0;
+var pinnedOnlyPluginCount = 0;
+var coverageFields = 0;
+var coverageChoices = 0;
+var missingLocalizations = new List<string>();
+foreach (var pluginNode in fixedPlugins)
+{
+    var plugin = pluginNode!.AsObject();
+    var module = plugin["module"]!.GetValue<string>();
+    var branch = plugin["branch"]!.GetValue<string>();
+    if (branch == "dev") devPluginCount++;
+    else if (branch == "pinned-only") pinnedOnlyPluginCount++;
+    foreach (var fieldNode in plugin["fields"]!.AsArray())
+    {
+        var item = fieldNode!.AsObject();
+        var options = item["options"]?.AsArray()
+            .Select(option => option!.GetValue<string>())
+            .ToArray() ?? Array.Empty<string>();
+        var field = new MasConfigField
+        {
+            Section = item["section"]!.GetValue<string>(),
+            Group = item["group"]!.GetValue<string>(),
+            Field = item["field"]!.GetValue<string>(),
+            Kind = item["kind"]!.GetValue<string>(),
+            Description = item["description"]?.GetValue<string>() ?? string.Empty,
+            Options = options,
+        };
+        coverageFields++;
+        var presentation = MasEditorLocalization.Present(field, pluginId: module);
+        var key = $"{field.Section}/{field.Group}/{field.Field}";
+        if (presentation.UsedGenericTitle)
+            missingLocalizations.Add($"{module} {key} title");
+        if (presentation.UsedGenericGroup)
+            missingLocalizations.Add($"{module} {key} group");
+        if (presentation.UsedGenericDescription)
+            missingLocalizations.Add($"{module} {key} description");
+        foreach (var choice in presentation.Options)
+        {
+            coverageChoices++;
+            if (choice.UsedGenericLabel)
+                missingLocalizations.Add($"{module} {key}={choice.Value} choice");
+        }
+    }
+}
+Check(devPluginCount == 3 && pinnedOnlyPluginCount == 13,
+    "schema fixture records three available dev branches and thirteen pinned-only plugins");
+Check(coverageFields == 709 && coverageChoices == 732,
+    "schema fixture contains all 709 fields and 732 enum values from the fixed sources");
+Check(missingLocalizations.Count == 0,
+    "fixed plugin dev schema coverage has explicit Chinese titles, groups, descriptions and choices" +
+    (missingLocalizations.Count == 0 ? string.Empty : ": " + string.Join("; ", missingLocalizations.Take(12))));
+
 Check(declaredSchema.Fields.First(field => field.Field == "Payload").Kind == "json",
     "object field normalized to json");
 Check(declaredSchema.Fields.First(field => field.Field == "Token") is { Kind: "secret", Secret: true },
