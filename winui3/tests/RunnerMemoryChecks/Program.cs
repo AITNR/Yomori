@@ -7,14 +7,6 @@ using System.Text;
 using Yomori.Models;
 using Yomori.Services;
 
-if (args.Length > 0 && args[0] == "--yomori-managed-settings-v1")
-{
-    if (args is not [_, "chenxin" or "fangqing-xifeng", { Length: 64 } digest]
-        || digest.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f'))) return 64;
-    Console.WriteLine(JsonSerializer.Serialize(new { domain = args[1], revision = digest, fixture = true }));
-    return 0;
-}
-
 if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
     ScriptAdaptationChecks.ValidatePayload(args[1], args.Length == 3 ? args[2] : null);
@@ -29,7 +21,6 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 
 var tests = new (string Name, Func<Task> Run)[]
 {
-    ("Conditional queue requires bound ACK and explicit terminal", () => { ConditionalQueueCases.Run(); return Task.CompletedTask; }),
     ("Missing scripts are skipped, not completed", () =>
     {
         var ev = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = "fixture", IsAbnormal = true,
@@ -73,12 +64,11 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
-    ("Script MCP catalog, transfer, confirmation, save and undo", YomoriMcpServer.CheckAsync),
+    ("Script MCP catalog, direct transfer, import, save and undo", YomoriMcpServer.CheckAsync),
     ("MCP browse scope, summaries and stale cursors", McpBrowseChecks.Run),
-    ("MCP settings and managed config strict scope", McpConfigurationChecks.Run),
-    ("MCP channel agent plans fail closed, require fresh confirmation and never overwrite", YomoriMcpServer.CheckChannelAgentAsync),
-    ("MCP real config handlers save isolated positive cases and roll back failures", YomoriMcpServer.CheckConfigurationAsync),
-    ("Managed script settings confirm checked local edits and freeze benign execution", YomoriMcpServer.CheckManagedScriptSettingsAsync),
+    ("MCP settings and full-access config editing", McpConfigurationChecks.Run),
+    ("MCP channel agent direct check and deploy", YomoriMcpServer.CheckChannelAgentAsync),
+    ("MCP real config handlers save directly and roll back failures", YomoriMcpServer.CheckConfigurationAsync),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),
@@ -1444,19 +1434,18 @@ static Task TestInstallMcp()
     var manager = new ConfigManager(path);
     Assert(manager.TryInstallMcpDefaults(), "fresh consent");
     var config = new ConfigManager(path).Load();
-    Assert(config.McpEnabled && config.McpAllowControl && config.McpPort == 23100, "deferred startup");
+    Assert(config.McpEnabled && config.McpPort == 23100, "deferred startup");
     Assert(!config.AutoStartTasks && config.Tasks.Count == 0 && config.Rdp.Channels.Count == 0
         && config.Window.ChannelEventsWidth == 311, "preserve clean defaults");
     foreach (var enabled in new[] { true, false })
     {
         config.McpEnabled = enabled;
-        config.McpAllowControl = false;
         config.McpPort = 23456;
         manager.Save(config);
         var before = File.ReadAllBytes(path);
         Assert(!manager.TryInstallMcpDefaults() && before.SequenceEqual(File.ReadAllBytes(path)), "no upgrade rewrite");
         var loaded = manager.Load();
-        Assert(loaded.McpEnabled == enabled && !loaded.McpAllowControl && loaded.McpPort == 23456, "restart");
+        Assert(loaded.McpEnabled == enabled && loaded.McpPort == 23456, "restart");
     }
     File.WriteAllText(path, "{");
     Assert(!manager.TryInstallMcpDefaults() && File.ReadAllText(path) == "{", "leave corruption untouched");

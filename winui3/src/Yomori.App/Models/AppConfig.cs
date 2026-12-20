@@ -42,7 +42,6 @@ public sealed class AppConfig : ObservableObject
     private bool _useTaskLogModel;
     private bool _useTaskLogModelForErrors;
     private bool _mcpEnabled;
-    private bool _mcpAllowControl = true;
     private int _mcpPort = 23100;
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
@@ -201,25 +200,6 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _telemetryScriptLogStatus, value);
     }
 
-    [JsonPropertyName("mcp_allow_control")]
-    public bool McpAllowControl
-    {
-        get => _mcpAllowControl;
-        set => SetProperty(ref _mcpAllowControl, value);
-    }
-
-    [JsonPropertyName("mcp_conditional_queue")]
-    public bool McpConditionalQueue { get; set; }
-
-    [JsonPropertyName("mcp_confirm_script_edits")]
-    public bool McpConfirmScriptEdits { get; set; } = true;
-
-    [JsonIgnore]
-    public bool ConditionalQueueEnabled => McpConditionalQueue || QueueEnvironmentOverride;
-
-    internal static bool QueueEnvironmentOverride =>
-        Environment.GetEnvironmentVariable("YOMORI_CONDITIONAL_QUEUE")?.Trim() == "1";
-
     [JsonPropertyName("mcp_port")]
     public int McpPort
     {
@@ -339,11 +319,6 @@ public sealed class AppConfig : ObservableObject
 
     [JsonPropertyName("tasks")]
     public List<TaskConfig> Tasks { get; set; } = new();
-
-    // Local trust enrollment, never accepted by MCP or imported/exported through the UI.
-    [JsonPropertyName("managed_script_profiles")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public List<ManagedScriptProfile>? ManagedScriptProfiles { get; set; }
 
     // Local picker registrations only. Never copied from configuration imports.
     [JsonPropertyName("local_script_entries")]
@@ -550,10 +525,7 @@ public sealed class AppConfig : ObservableObject
         DeveloperMode = DeveloperMode,
         ShowEmbeddedRdpFps = ShowEmbeddedRdpFps,
         McpEnabled = McpEnabled,
-        McpAllowControl = McpAllowControl,
         McpPort = McpPort,
-        McpConditionalQueue = McpConditionalQueue,
-        McpConfirmScriptEdits = McpConfirmScriptEdits,
         UpdateChannel = UpdateChannel,
         PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,
         UpdateCheckMode = UpdateCheckMode,

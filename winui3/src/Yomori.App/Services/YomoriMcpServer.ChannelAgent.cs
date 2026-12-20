@@ -21,21 +21,22 @@ public sealed partial class YomoriMcpServer
             RdpTargets.IsLocal(channel.Host), channel.IsConfigured, channel.Enabled);
     }
 
-    private async Task<object> ChannelAgentAsync(JsonElement args)
+    private async Task<object> ChannelAgentAsync(JsonElement args, string? overrideAction = null)
     {
-        var action = McpConfiguration.Text(args, "action");
+        var action = overrideAction ?? McpConfiguration.Text(args, "action");
         if (action is not ("check" or "deploy") ||
-            !(action == "check" ? McpConfiguration.Fields(args, "action", "channel_id") :
-                McpConfiguration.Fields(args, "action", "channel_id", "expected_revision", "confirmation")) ||
-            !ConditionalQueueJournal.Token(McpConfiguration.Text(args, "channel_id"))) return Err("MCP_AGENT_INVALID_ARGUMENTS");
-        if (!_mcpAgentProbe.Wait(0)) return Err("MCP_AGENT_BUSY");
+            !McpConfiguration.Fields(args, "action", "channel_id", "expected_revision") ||
+            !McpConfiguration.IsToken(McpConfiguration.Text(args, "channel_id")))
+            return Err("MCP_AGENT_INVALID_ARGUMENTS");
+        if (!await _mcpAgentProbe.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            return Err("MCP_AGENT_BUSY");
         try
         {
             var id = McpConfiguration.Text(args, "channel_id");
             var target = await OnUiAsync(() => AgentTargetFor(id)).ConfigureAwait(false);
             if (target is null) return Err("MCP_CONFIG_INVALID_CHANNEL");
             var probe = await Task.Run(() => InspectAgent(target)).ConfigureAwait(false);
-            var revision = ConditionalQueueJournal.Digest(new { target.ConfigRevision, probe.State, probe.PayloadDigest });
+            var revision = McpConfiguration.Digest(new { target.ConfigRevision, probe.State, probe.PayloadDigest });
             if (action == "check")
                 return Ok(new { channel_id = target.Id, revision, scope = target.Local ? "local" : "remote", configured = target.Configured,
                     desktop = target.Desktop, agent_online = target.AgentOnline, mcp_ready = target.Ready,
@@ -43,29 +44,15 @@ public sealed partial class YomoriMcpServer
                     rdp_enabled = probe.RdpEnabled, windows_session_id = probe.WindowsSession, windows_session_state = probe.SessionState,
                     payload_verified = probe.PayloadVerified, deployment = probe.State });
 
-            var gate = await OnUiAsync(() => !_vm.Config.McpAllowControl ? "MCP_AGENT_CONTROL_DISABLED" :
-                !_vm.CanEditMcpConfiguration ? "MCP_AGENT_BUSY" :
-                AgentTargetFor(id) != target ? "MCP_AGENT_STALE" : null).ConfigureAwait(false);
-            if (gate is not null) return Err(gate);
-            if (revision != McpConfiguration.Text(args, "expected_revision")) return Err("MCP_AGENT_STALE");
-            if (probe.State == "registered") return Ok(new { channel_id = target.Id, status = "already_registered", immediate_start = false });
+            var expected = McpConfiguration.Text(args, "expected_revision");
+            if (expected is not null && revision != expected) return Err("MCP_AGENT_STALE");
+            if (probe.State == "registered") return Ok(new { channel_id = target.Id, status = "already_registered" });
             if (probe.State != "can_register" || probe.Payload is null || probe.Arguments is null)
                 return Err("MCP_AGENT_" + probe.State.ToUpperInvariant());
-            if (target.Desktop != "Disconnected" || target.AgentOnline) return Err("MCP_AGENT_CHANNEL_ACTIVE");
-            var preview = new { action, channel_id = target.Id, revision, effect = "create_owned_yomori_login_task",
-                immediate_start = false, replaces_agents = false };
-            if (ConfirmConfigChange(preview, args) is { } pending) return pending;
-            var installed = await Task.Run(() =>
-            {
-                // Re-check fixed payload and owner; the Windows API below cannot overwrite
-                // a same-name task. The caller cannot supply a path, username or command.
-                if (InspectAgent(target) != probe) return false;
-                return CreateAgentLogin(target, probe.Payload, probe.Arguments);
-            }).ConfigureAwait(false);
+            var installed = await Task.Run(() => CreateAgentLogin(target, probe.Payload, probe.Arguments)).ConfigureAwait(false);
             if (!installed) return Err("MCP_AGENT_CREATE_NOT_CONFIRMED");
             var verified = await Task.Run(() => InspectAgent(target)).ConfigureAwait(false);
-            return Ok(new { channel_id = target.Id, status = verified.State == "registered" ? "registered" : "created_needs_verification",
-                immediate_start = false });
+            return Ok(new { channel_id = target.Id, status = verified.State == "registered" ? "registered" : "created_needs_verification" });
         }
         catch (Exception error)
         {
@@ -74,5 +61,4 @@ public sealed partial class YomoriMcpServer
         }
         finally { _mcpAgentProbe.Release(); }
     }
-
 }
