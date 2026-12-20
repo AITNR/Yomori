@@ -3606,43 +3606,10 @@ public sealed partial class SettingsPage : Page
     private void SyncMcpControlsUnsafe()
     {
         var mcpLocked = App.McpServer?.IsEnvOverridden == true;
-        McpAllowControlBox.IsChecked = VM.Config.McpAllowControl;
         McpPortBox.Value = VM.Config.McpPort;
         McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
-        McpQueueSwitch.IsOn = VM.Config.ConditionalQueueEnabled;
-        McpQueueSwitch.IsEnabled = !AppConfig.QueueEnvironmentOverride;
-        McpQueueOverride.Visibility = AppConfig.QueueEnvironmentOverride ? Visibility.Visible : Visibility.Collapsed;
-        const string queueHelp = "例如，只启动通道 2 的任务。启动前会核对任务清单，清单有变就不会启动。关闭后仍可查询或取消已有运行，不影响原来的整队启动功能。";
-        McpQueueHelp.Body = AppConfig.QueueEnvironmentOverride
-            ? queueHelp + "\n\n移除环境变量 YOMORI_CONDITIONAL_QUEUE 后重启 Yomori，即可手动设置。"
-            : queueHelp;
-        McpConfirmSwitch.IsOn = VM.Config.McpConfirmScriptEdits;
         McpPortBox.IsEnabled = !mcpLocked;
         McpEnabledSwitch.IsEnabled = !mcpLocked;
-    }
-
-    private void OnMcpPolicyToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing || _unloaded || sender is not ToggleSwitch toggle) return;
-        var queue = toggle == McpQueueSwitch;
-        var config = VM.Config;
-        bool before = queue ? config.McpConditionalQueue : config.McpConfirmScriptEdits;
-        void Set(bool value)
-        {
-            if (queue) config.McpConditionalQueue = value;
-            else config.McpConfirmScriptEdits = value;
-        }
-        if (before != toggle.IsOn && !VM.TrySaveEdit("settings.mcp-policy", Guid.NewGuid().ToString("N"),
-            () => Set(toggle.IsOn), () => Set(before), syncStartup: false)) SyncMcpControls();
-    }
-
-    private void OnMcpAllowControlChanged(object sender, RoutedEventArgs e)
-    {
-        if (_syncing || _unloaded || sender is not CheckBox box) return;
-        var allow = box.IsChecked == true;
-        if (VM.Config.McpAllowControl == allow) return;
-        VM.Config.McpAllowControl = allow;
-        VM.FlushAutoSave();
     }
 
     private void OnMcpEnabledToggled(object sender, RoutedEventArgs e)

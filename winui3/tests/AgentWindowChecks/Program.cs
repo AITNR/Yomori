@@ -7,19 +7,6 @@ MasRemoteTransportChecks.Run().GetAwaiter().GetResult();
 MasComponentTransportChecks.Run().GetAwaiter().GetResult();
 MasRemoteDownloadChecks.Run().GetAwaiter().GetResult();
 {
-    var ticket = new FullscreenTicket("id", "ch", "g", 1, "hash", "full", 8, 6, 10, 20, 5000, "ref", "mode", "user");
-    Require(ticket.Validate("id", "g", "hash", 7, 5, 4999, true) == null, "Last pixel");
-    Require(ticket.Validate("id", "g", "hash", 7, 5, 5000, true) == "FRAME_STALE", "Deadline");
-    Require(ticket.Validate("old", "g", "hash", 0, 0, 1, true) == "FRAME_STALE", "Superseded frame");
-    Require(ticket.Validate("id", "old", "hash", 0, 0, 1, true) == "SESSION_GENERATION_CHANGED", "Reconnect");
-    Require(ticket.Validate("id", "g", "other", 0, 0, 1, true) == "FRAME_DIGEST_MISMATCH", "Digest");
-    Require(ticket.Validate("id", "g", "hash", 8, 0, 1, true) == "POSITION_OUT_OF_BOUNDS", "Crop bounds");
-    Require(ticket.Validate("id", "g", "hash", 0, 0, 1, false) == "CONTROL_DISABLED", "Read only");
-    using var duplicate = System.Text.Json.JsonDocument.Parse("""{"confirm_input":false,"confirm_input":true}""");
-    Require(!FullscreenTicket.Fields(duplicate.RootElement, "confirm_input"), "Duplicate confirmation");
-}
-
-{
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
     var observer = Fields("\"adapter_luid\":\"1\",\"access\":\"observe\"");
@@ -129,8 +116,6 @@ Require(anonymous.FrameAccess == "loopback" && anonymous.Authorized(null), "Loca
 Require(protectedAccess.FrameAccess == "bearer" && !protectedAccess.Authorized(null) &&
     !protectedAccess.Authorized("Bearer wrong") && protectedAccess.Authorized("Bearer fixture") &&
     protectedAccess.Authorized(null, "fixture"), "Explicit token policy changed");
-Require(LocalMcpAccess.CanOpen(false, false, false) && !LocalMcpAccess.CanOpen(false, true, true) &&
-    !LocalMcpAccess.CanOpen(true, true, false) && LocalMcpAccess.CanOpen(true, true, true), "Frame input permission changed");
 var corner = DirectFrameLayout.Create(1920, 1080, "png", [1600, 900, 320, 180]);
 Require(corner == new DirectFrameLayout(1600, 900, 320, 180, 8524800) && corner.Scaled(160) == (160, 90), "ROI shape or budget");
 Require(DirectFrameLayout.Create(1920, 1080, "png", [1919, 1079, 1, 1]).Scaled(64) == (1, 1), "Last pixel lost");

@@ -4,57 +4,56 @@ using Yomori.Models;
 
 namespace Yomori.Services;
 
-// This contract deliberately contains no paths, command lines, URLs or enable/start switches.
 internal sealed record ScriptRequest(string Action, string? ProjectId, string? ChannelId, string? TaskRef,
-    string? EntryId, string? PresetId, string? Confirmation, string? OperationId)
+    string? TaskId, string? EntryId, string? PresetId, string? OperationId, string? Path,
+    string? Name, string? Args, bool? Enabled)
 {
-    internal static ScriptRequest Parse(string tool, JsonElement args)
+    internal static ScriptRequest Parse(JsonElement args)
     {
         if (args.ValueKind != JsonValueKind.Object) throw new ArgumentException();
-        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var property in args.EnumerateObject())
+        string? Str(string key, int maxLen = 256)
         {
-            if (property.Value.ValueKind != JsonValueKind.String || property.Value.GetString() is not { Length: > 0 and <= 256 } value
-                || value.Trim() != value || value.Any(char.IsControl) || !fields.TryAdd(property.Name, value))
-                throw new ArgumentException();
+            if (!args.TryGetProperty(key, out var v) || v.ValueKind == JsonValueKind.Null) return null;
+            if (v.ValueKind != JsonValueKind.String) throw new ArgumentException();
+            var text = v.GetString()?.Trim();
+            if (string.IsNullOrEmpty(text) || text.Length > maxLen || text.Any(char.IsControl)) throw new ArgumentException();
+            return text;
         }
-        string? Read(string key) => fields.Remove(key, out var value) ? value : null;
-        string Need(string key) => Read(key) ?? throw new ArgumentException();
-        var action = Need("action");
-        var request = (tool, action) switch
+        bool? Bool(string key)
         {
-            ("yomori_scripts", "catalog") => new ScriptRequest(action, Read("projectId"), null, null, null, null, null, null),
-            ("yomori_scripts", "installed") => new ScriptRequest(action, Read("projectId"), Read("channelId"), null, null, null, null, null),
-            ("yomori_scripts", "inspect") or ("yomori_script_package", "cancel") =>
-                new ScriptRequest(action, null, null, null, null, null, null, Need("operationId")),
-            ("yomori_script_package", "import_preview") => new ScriptRequest(action, Need("projectId"), null,
-                null, null, null, null, null),
-            ("yomori_script_package", "import") => new ScriptRequest(action, Need("projectId"), null,
-                null, null, null, Need("confirmation"), null),
-            ("yomori_script_package", "download" or "update") => new ScriptRequest(action, Need("projectId"), null,
-                null, action == "update" ? Need("entryId") : null, null, Read("confirmation"), null),
-            ("yomori_script_task", "create" or "update") => new ScriptRequest(action, Need("projectId"), Need("channelId"),
-                action == "update" ? Need("taskRef") : null, Need("entryId"), Read("presetId"), Read("confirmation"), null),
+            if (!args.TryGetProperty(key, out var v) || v.ValueKind == JsonValueKind.Null) return null;
+            if (v.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new ArgumentException();
+            return v.GetBoolean();
+        }
+        string Need(string key, int maxLen = 256) => Str(key, maxLen) ?? throw new ArgumentException();
+        var action = Need("action").ToLowerInvariant();
+        var projectId = Str("projectId") ?? Str("project_id");
+        var channelId = Str("channelId") ?? Str("channel_id") ?? Str("channel");
+        var taskRef = Str("taskRef") ?? Str("task_ref");
+        var taskId = Str("taskId") ?? Str("task_id");
+        var entryId = Str("entryId") ?? Str("entry_id");
+        var presetId = Str("presetId") ?? Str("preset_id");
+        var operationId = Str("operationId") ?? Str("operation_id");
+        var path = Str("path", 1024);
+        var name = Str("name", 64);
+        var rawArgs = Str("args", 2048);
+        var enabled = Bool("enabled");
+
+        return action switch
+        {
+            "catalog" => new(action, projectId, null, null, null, null, null, null, null, null, null, null),
+            "installed" => new(action, projectId, channelId, null, null, null, null, null, null, null, null, null),
+            "inspect" or "cancel" => new(action, null, null, null, null, null, null, operationId ?? throw new ArgumentException(), null, null, null, null),
+            "download" => new(action, projectId ?? throw new ArgumentException(), null, null, null, null, null, null, null, null, null, null),
+            "update" => new(action, projectId ?? throw new ArgumentException(), null, null, null, entryId ?? throw new ArgumentException(), null, null, null, null, null, null),
+            "import" => new(action, projectId ?? throw new ArgumentException(), null, null, null, null, null, null, path, null, null, null),
+            "task_create" => new(action, projectId ?? throw new ArgumentException(), channelId ?? throw new ArgumentException(),
+                null, null, entryId, presetId, null, path, name, rawArgs, enabled),
+            "task_update" => new(action, projectId ?? throw new ArgumentException(), channelId ?? throw new ArgumentException(),
+                taskRef, taskId, entryId, presetId, null, path, name, rawArgs, enabled),
             _ => throw new ArgumentException(),
         };
-        if (fields.Count != 0) throw new ArgumentException();
-        return request;
     }
-}
-
-// Accessed on the UI dispatcher only. Confirmation is one-use, not a permission substitute.
-internal sealed class ScriptConfirmations
-{
-    private readonly Dictionary<string, (string Digest, long Expires)> _pending = new();
-    public string Issue(string digest)
-    {
-        if (_pending.Count >= 32) _pending.Remove(_pending.Keys.First());
-        var id = Guid.NewGuid().ToString("N");
-        _pending.Add(id, (digest, Environment.TickCount64 + 120_000));
-        return id;
-    }
-    public bool Consume(string id, string digest) => _pending.Remove(id, out var pending)
-        && pending.Expires > Environment.TickCount64 && pending.Digest == digest;
 }
 
 internal static class ScriptSetup
@@ -76,9 +75,9 @@ internal static class ScriptSetup
         _ => "unknown",
     };
 
-    internal static TaskConfig NewScript(LaunchProject project, string channelId) => new()
+    internal static TaskConfig NewScript(LaunchProject project, string channelId, bool enabled = true) => new()
     {
-        Enabled = false, TaskKind = TaskKinds.Script, Name = project.Name, ScriptProjectId = project.Id,
+        Enabled = enabled, TaskKind = TaskKinds.Script, Name = project.Name, ScriptProjectId = project.Id,
         ChannelId = channelId, TimeoutMinutes = 30, TimeoutAction = TimeoutActions.KillAndContinue,
         WaitMode = WaitModes.DirectProcess, ConcurrentPolicy = ConcurrentPolicies.WaitAll,
     };
@@ -98,13 +97,12 @@ internal static class ScriptSetup
     {
         public object Describe() => new
         {
-            entryId = Id, file = System.IO.Path.GetFileName(Path), version = Version, managed = Managed,
+            entryId = Id, file = System.IO.Path.GetFileName(Path), path = Path, version = Version, managed = Managed,
             presets = Choices.Select(c => new { presetId = c.Key, label = c.Summary, primary = c.Primary }),
             needsManualSetup = Choices.Count == 0,
         };
     }
 
-    // Display only: a wrapper name does not authorize an entry, preset or settings adapter.
     internal static object? ProjectHint(LaunchPresetLibrary library, TaskConfig task)
     {
         if (!string.IsNullOrEmpty(task.ScriptProjectId)) return null;
@@ -117,19 +115,12 @@ internal static class ScriptSetup
             basis = "display_name_or_filename", verified = false } : null;
     }
 
-    internal static object Readiness(LaunchProject project, Entry entry)
+    internal static object Readiness(LaunchProject project, Entry entry) => new
     {
-        var adapters = ManagedScriptSettings.Adapters.Where(a => a.Script == project.Id && a.Version == entry.Version
-            && entry.Choices.Any(c => a.Presets.Contains(c.Key))).ToArray();
-        return new { installed = true, initialized = "unknown", game_configured = "unknown", runnable = "unknown",
-            supports_settings = adapters.Length > 0, supports_daily = "unknown", session_access = "unknown",
-            needs_manual_setup = entry.Choices.Count == 0 ? "yes" : "unknown",
-            available_presets = entry.Choices.Select(c => c.Key).ToArray(), available_tasks = Array.Empty<string>(),
-            task_discovery = "unknown", settings_fields = adapters.Select(a => a.Field).ToArray(),
-            next = adapters.Length > 0 ? "query_enrolled_settings" : "verify_in_target_session",
-            checks = new[] { "first_launch", "runtime", "game_path", "session_access", "login", "daily_task_contents" },
-            blockers = entry.Choices.Count == 0 ? new[] { "manual_setup_required" } : Array.Empty<string>() };
-    }
+        installed = true,
+        needs_manual_setup = entry.Choices.Count == 0,
+        available_presets = entry.Choices.Select(c => c.Key).ToArray(),
+    };
 
     internal static bool LocalPath(string path)
     {
@@ -153,7 +144,6 @@ internal static class ScriptSetup
         return true;
     }
 
-    // Never use a project ID as a path segment. A managed folder represents one installation.
     internal static string Folder(string root, LaunchProject project) => Path.Combine(root, Digest(project.Id));
 
     internal static IEnumerable<Entry> Entries(LaunchPresetLibrary library, LaunchProject project,
@@ -189,9 +179,10 @@ internal static class ScriptSetup
         }
     }
 
-    // Keep object identity: page bindings and earlier undo operations hold references.
     internal static void CopyBinding(TaskConfig from, TaskConfig to)
     {
+        to.Name = from.Name;
+        to.Enabled = from.Enabled;
         to.ScriptProjectId = from.ScriptProjectId;
         to.ScriptPath = from.ScriptPath;
         to.UseArgs = from.UseArgs;

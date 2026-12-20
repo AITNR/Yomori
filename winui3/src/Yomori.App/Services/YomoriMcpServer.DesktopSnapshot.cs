@@ -17,7 +17,8 @@ public sealed partial class YomoriMcpServer
 
         // One short-lived, read-only snapshot counts toward the same system-wide
         // cap as GPU streams. CaptureGpuAsync also serializes operations per agent.
-        if (!_frameLimit.Wait(0)) throw new InvalidOperationException("显存订阅数量已达上限");
+        if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
+            throw new InvalidOperationException("显存订阅数量已达上限");
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime);

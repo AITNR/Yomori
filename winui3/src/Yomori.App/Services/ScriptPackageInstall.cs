@@ -7,15 +7,13 @@ namespace Yomori.Services;
 // The input archive and the destination are local to this worker, never caller-supplied paths.
 internal static class ScriptPackageInstall
 {
-    internal sealed record VerifiedReplacement(string Project, string Version, string Path, string Before, string After);
-
     internal static string InstallerKey(LaunchProject project, Package package) =>
         ScriptSetup.Digest(new { project.Id, package.Version });
 
     internal static async Task<string> StageAsync(LaunchPresetLibrary library, LaunchProject project,
         string root, Package package, string? installed, string? hash,
         Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token,
-        string? correlation = null, bool inferPackageName = false, Action<VerifiedReplacement>? verified = null)
+        string? correlation = null, bool inferPackageName = false)
     {
         var folder = ScriptSetup.Folder(root, project);
         if (!ScriptSetup.LocalPath(folder) || (installed is null && Directory.Exists(folder))) return "stale";
@@ -71,19 +69,7 @@ internal static class ScriptPackageInstall
             {
                 if (!entries.Any(p => Path.GetFileName(p).Equals(Path.GetFileName(installed), StringComparison.OrdinalIgnoreCase)
                     && ScriptPackageService.IsWindowsExecutable(p))) return "incompatible_package";
-                // Bind inheritance to the checked archive, not to a version marker in a writable folder.
-                VerifiedReplacement? proof = null;
-                if (hash != null && verified != null && ManagedScriptSettings.Adapters.Any(a => a.Script == project.Id))
-                {
-                    var rootForUpdate = ScriptPackageService.UpdateArchiveRoot(extracted, token);
-                    var matching = entries.Where(p => installed.EndsWith(Path.DirectorySeparatorChar +
-                        Path.GetRelativePath(rootForUpdate, p), StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-                    if (matching.Length == 1 && ManagedScriptSettings.EntryDigest(installed, token) is { } before
-                        && ManagedScriptSettings.EntryDigest(matching[0], token) is { } after)
-                        proof = new(project.Id, package.Version.TrimStart('v', 'V'), installed, before, after);
-                }
                 ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installed, stage, token, correlation);
-                if (proof != null && ManagedScriptSettings.EntryDigest(installed) == proof.After) verified!(proof);
                 return "updated";
             }
             var runnable = entries.Any(p => ScriptSetup.EntryType(p) == "executable" && ScriptPackageService.IsWindowsExecutable(p)

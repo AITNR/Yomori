@@ -5,23 +5,7 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    internal bool CanEditMcpConfiguration => CanEditScripts && !IsRdpBusy
-        && !ScriptTransferGate.BlocksStart && !BlocksManualQueueStart();
-
-    internal byte[]? ReadManagedScriptSettingsBaseline() => Config.ManagedScriptProfiles is { } profiles
-        ? ManagedScriptSettingsStore.Capture(_configManager.ConfigPath, profiles) : null;
-
-    internal bool SaveManagedScriptSettings(byte[] expected, ManagedScriptProfile current, ManagedScriptProfile next)
-    {
-        if (!CanEditMcpConfiguration || Config.ManagedScriptProfiles is not { } profiles) return false;
-        var at = profiles.IndexOf(current);
-        if (at < 0) return false;
-        List<ManagedScriptProfile> updated = new(profiles);
-        updated[at] = next;
-        if (!ManagedScriptSettingsStore.Commit(_configManager.ConfigPath, expected, updated)) return false;
-        Config.ManagedScriptProfiles = updated;
-        return true;
-    }
+    internal bool CanEditMcpConfiguration => !_applyingConfig;
 
     internal event Action? McpDisplayPreferencesChanged;
 
@@ -58,5 +42,118 @@ public sealed partial class MainViewModel
             RefreshChannelScopes();
         }
         return true;
+    }
+
+    internal (bool Started, string Message, string[] Channels) StartFromMcp(string? channelId, IReadOnlyList<TaskConfig>? selectedTasks)
+    {
+        if (ScriptTransferGate.BlocksStart) return (false, "脚本正在下载或更新，请稍后再启动。", []);
+
+        SaveConfig();
+
+        IEnumerable<TaskConfig> source;
+        if (selectedTasks is { Count: > 0 })
+        {
+            var picked = new List<TaskConfig>(selectedTasks.Count + 4);
+            var scopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in selectedTasks)
+            {
+                var clone = t.Clone();
+                clone.Enabled = true;
+                picked.Add(clone);
+                scopes.Add(TaskScopePlanner.NormalizeId(t.ChannelId));
+            }
+            foreach (var finish in Tasks.Where(t => t.IsFinishTask && t.Enabled && scopes.Contains(TaskScopePlanner.NormalizeId(t.ChannelId))))
+                picked.Add(finish.Clone());
+            source = picked;
+        }
+        else if (!string.IsNullOrWhiteSpace(channelId))
+        {
+            var scope = TaskScopePlanner.NormalizeId(channelId);
+            source = Tasks.Where(t => string.Equals(TaskScopePlanner.NormalizeId(t.ChannelId), scope, StringComparison.OrdinalIgnoreCase));
+        }
+        else
+        {
+            source = Tasks;
+        }
+
+        var plan = RdpChannelPlanner.Plan(
+            source, Config.Rdp.Channels, RdpSettings.Enabled, localEnabled: Config.LocalExecutionEnabled);
+
+        if (plan.IsEmpty)
+        {
+            return (false, string.IsNullOrWhiteSpace(channelId)
+                ? "当前没有可执行的启用任务。"
+                : $"通道「{channelId}」没有可执行的任务。", []);
+        }
+
+        var launched = plan.ToLaunch.Select(p => p.Channel.Id).ToList();
+        if (plan.LocalTasks.Count > 0) launched.Add("local");
+
+        if (string.IsNullOrWhiteSpace(channelId) && selectedTasks is not { Count: > 0 })
+        {
+            if (IsRunning) return (false, "任务队列已在运行中。", launched.ToArray());
+            _ = StartWithChannelAgentsAsync(plan);
+            return (true, "已启动日常任务队列。", launched.ToArray());
+        }
+
+        if (!IsRunning)
+        {
+            _ = StartWithChannelAgentsAsync(plan);
+            return (true, "已启动指定任务。", launched.ToArray());
+        }
+
+        if (plan.ToLaunch.Count == 1 && plan.LocalTasks.Count == 0)
+        {
+            var target = plan.ToLaunch[0];
+            if (ActiveRunForScope(target.Channel.Id) is not null)
+                return (false, $"通道「{target.Channel.DisplayName}」已在运行中。", [target.Channel.Id]);
+            if (_runAbortRequested)
+                return (false, "当前队列正在停止，请稍后再试。", []);
+            _ = StartAdditionalScopeFromMcpAsync(target);
+            return (true, $"已为通道「{target.Channel.DisplayName}」追加启动任务。", [target.Channel.Id]);
+        }
+
+        return (false, "任务队列已在运行中，请先停止或按单个空闲通道启动。", []);
+    }
+
+    private async Task StartAdditionalScopeFromMcpAsync(ChannelPlan target)
+    {
+        var id = target.Channel.Id;
+        var previous = _sessions.FindIndex(s => string.Equals(s.ChannelId, id, StringComparison.OrdinalIgnoreCase));
+        var next = CreateRunSession(target.Channel, target.Tasks.Count);
+        if (previous >= 0)
+        {
+            var replaceActive = ReferenceEquals(_activeSession, _sessions[previous]);
+            _sessions[previous] = next;
+            if (replaceActive) ActiveSession = next;
+        }
+        else _sessions.Add(next);
+        RaiseSessionsChanged();
+
+        var run = ActiveRunForScope(id);
+        if (run is null || !_runBatch.Register(run))
+        {
+            FailureLog.Write("run.mcp-scope-registration-rejected", correlation: _runBatch.Id);
+            return;
+        }
+        RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
+        RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
+        var batchId = _runBatch.Id;
+        try
+        {
+            run.SetStatusText("正在检查通道代理…");
+            MirrorSessionIfActive(run);
+            if (!await EnsureChannelAgentsAsync([target.Channel]) || run.StopBeforeCommand)
+            {
+                await FinishStartupOnUiAsync(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪", batchId);
+                return;
+            }
+            await RunChannelsAsync([target], prevalidated: true);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("run.mcp-scope-start", error, batchId);
+            await FinishStartupOnUiAsync(run, "通道启动失败", batchId);
+        }
     }
 }

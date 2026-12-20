@@ -11,7 +11,6 @@
     <Compile Include="..\..\src\Yomori.App\Services\MasRemoteTransport.cs" Link="Production\MasRemoteTransport.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasRemoteDownloads.cs" Link="Production\MasRemoteDownloads.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasComponentTransport.cs" Link="Production\MasComponentTransport.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\FullscreenTicket.cs" Link="Production\FullscreenTicket.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowActivation.cs" Link="Production\WindowActivation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpResizePolicy.cs" Link="Production\RdpResizePolicy.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DirectGpuReadiness.cs" Link="Production\DirectGpuReadiness.cs" />

@@ -25,32 +25,12 @@ internal sealed class LocalMcpAccess
         return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) || name.SequenceEqual("127.0.0.1") || name.SequenceEqual("[::1]");
     }
 
-    // Frames accept Bearer only. Legacy control may also supply the original header/query argument.
-    internal bool Authorized(string? authorization, string? legacyControlToken = null)
+    internal bool Authorized(string? authorization, string? legacyToken = null)
     {
         if (!TokenRequired) return true;
         var auth = authorization?.Trim() ?? "";
         var value = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
-            ? auth[7..].Trim() : legacyControlToken?.Trim();
+            ? auth[7..].Trim() : legacyToken?.Trim();
         return !string.IsNullOrEmpty(value) && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(value), _token);
     }
-
-    // New control tools use only the optional Authorization header, never URL credentials.
-    internal string? ControlError(string tool, bool hasArguments, string? authorization)
-    {
-        var prefix = tool switch
-        {
-            "yomori_conditional_queue" => "CONDITIONAL_QUEUE",
-            "yomori_channel_agent" => "MCP_AGENT",
-            "yomori_config_edit" => "MCP_CONFIG",
-            _ => throw new ArgumentOutOfRangeException(nameof(tool)),
-        };
-        if (!hasArguments) return prefix + (tool == "yomori_conditional_queue" ? "_INVALID_REQUEST" : "_INVALID_ARGUMENTS");
-        return Authorized(authorization) ? null : prefix + "_BEARER_REQUIRED";
-    }
-
-    internal static bool QueueActionAllowed(bool enabled, string? action) =>
-        enabled || action is "receipt" or "cancel" or "recovery_list" or "recovery_inspect" or "recovery_resolve";
-
-    internal static bool CanOpen(bool window, bool control, bool allowControl) => !control || (window && allowControl);
 }

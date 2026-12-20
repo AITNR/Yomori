@@ -94,7 +94,6 @@ public sealed partial class MainViewModel
         if (_dailyStarting || _pendingScriptStarts > 0 || ScriptTransferGate.BlocksStart
             || (IsRunning && _runAbortRequested))
             return "当前正在启动、停止或传输脚本，请稍后再试。";
-        if (BlocksManualQueueStart()) return "有未确认的 MCP 运行，请先核对回执。";
         if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)) return "只可手动启动今天的安排。";
         _dailyStarting = true;
         _pendingScriptStarts++;
@@ -117,7 +116,7 @@ public sealed partial class MainViewModel
             await RunOnUiThreadAsync(() =>
             {
                 // Recheck after the async probe and before claiming the day or attaching work.
-                if (BlocksManualQueueStart() || ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
+                if (ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
                 {
                     result = "状态已变化，未启动。";
                     return;

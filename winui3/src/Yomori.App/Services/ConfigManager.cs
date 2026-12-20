@@ -167,7 +167,6 @@ public sealed class ConfigManager
             || Path.Exists(ConfigPath + ".tmp")) return false;
         var config = CreateDefaultConfig();
         config.McpEnabled = true;
-        config.McpAllowControl = true;
         try
         {
             SaveCore(config, correlation: null, overwrite: false);

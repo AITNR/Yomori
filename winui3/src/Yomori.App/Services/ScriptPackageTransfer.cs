@@ -51,13 +51,12 @@ internal static class ScriptPackageTransfer
         LaunchProject project, UpdateNetworkSettings network, CancellationToken token)
     {
         if (candidate.MirrorPlatform is null)
-            return candidate.Package.Sha256 is { } pinned ? (candidate.Package, pinned) : null;
+            return (candidate.Package, candidate.Package.Sha256);
         if (MirrorChyanUpdate.ReadCdk() is not { Length: > 0 } cdk) return null;
         var (file, _) = await MirrorChyanUpdate.QueryScriptAsync(project.MirrorChyanRid, network, cdk, token,
             candidate.MirrorPlatform);
-        if (file is not { Url: { Length: > 0 } url } || file.Version != candidate.Package.Version
-            || ScriptPackageService.NormalizeSha256(file.Sha256) is not { } hash)
+        if (file is not { Url: { Length: > 0 } url } || file.Version != candidate.Package.Version)
             return null;
-        return (candidate.Package with { Url = url }, hash);
+        return (candidate.Package with { Url = url }, ScriptPackageService.NormalizeSha256(file.Sha256));
     }
 }

@@ -97,8 +97,8 @@ public sealed partial class YomoriMcpServer
         using var elapsed = new FrameTimings.Span(stream.Slot.Timings, FrameTimings.Stage.Validate);
         if ((stream.V2 ? !await WindowConnectedAsync(stream.Channel, stream.Server).ConfigureAwait(false) :
             !ReferenceEquals(await FrameBridgeAsync(stream.Channel, stream.Server, stream.Independent).ConfigureAwait(false), stream.Bridge))
-            || stream.Invalid || (stream.Control && !_vm.Config.McpAllowControl))
-            throw new InvalidOperationException("显存连接或权限已改变");
+            || stream.Invalid)
+            throw new InvalidOperationException("显存连接已改变");
     }
 
     private void RetireFrame(FrameStream stream)
@@ -175,7 +175,8 @@ public sealed partial class YomoriMcpServer
     {
         CancellationToken lifetime;
         lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
-        if (!_frameLimit.Wait(0)) throw new InvalidOperationException("显存订阅数量已达上限");
+        if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
+            throw new InvalidOperationException("显存订阅数量已达上限");
         DirectFrameSlot? slot = null;
         FrameTimings? timing = null;
         try
@@ -184,8 +185,8 @@ public sealed partial class YomoriMcpServer
                 timing = new FrameTimings(_log, exe != null, control, format == "bgra8", id);
             using var elapsed = new FrameTimings.Span(timing, FrameTimings.Stage.Open);
             var (channel, active) = await ResolveExactChannelAsync(id).ConfigureAwait(false);
-            if (channel == null || active != server || !LocalMcpAccess.CanOpen(exe != null, control, _vm.Config.McpAllowControl))
-                throw new InvalidOperationException("目标通道或控制权限不可用");
+            if (channel == null || active != server)
+                throw new InvalidOperationException("目标通道不可用");
             if (pinned.HasValue && (pinned == 0 || exe == null || request?.Access == null && (control || format != "d3d11") || crop != null))
                 throw new InvalidOperationException("独立显存流仅支持只读窗口 D3D11");
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, exe, pinned, lifetime, request).ConfigureAwait(false);
@@ -321,13 +322,13 @@ public sealed partial class YomoriMcpServer
         if (bridge == null && request.Access == null) throw new InvalidOperationException("独立窗口通道不可用");
         CancellationToken lifetime;
         lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
-        if (!_frameLimit.Wait(0)) throw new InvalidOperationException("显存订阅数量已达上限");
+        if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
+            throw new InvalidOperationException("显存订阅数量已达上限");
         CaptureGroup? group = null;
         GroupKey? key = null;
         DirectFrameSlot.BufferedPair? pair = null;
         try
         {
-            if (!LocalMcpAccess.CanOpen(true, false, _vm.Config.McpAllowControl)) throw new UnauthorizedAccessException();
             var user = channel.User;
             var sid = DirectGpuControlBlock.TryResolveUserSid(user, channel.Id) ?? throw new InvalidOperationException("无法核验窗口账户");
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid, lifetime, request).ConfigureAwait(false);
@@ -434,10 +435,17 @@ public sealed partial class YomoriMcpServer
 
     private async Task<object> FramesAsync(JsonElement args)
     {
-        string? Text(string key) => args.TryGetProperty(key, out var value) ? value.GetString() : null;
+        string? Text(string key) => args.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
         var action = Text("action");
+        if (action is "pipe_open" or "pipe_status" or "pipe_close")
+        {
+            var mapped = new Dictionary<string, object?> { ["action"] = action[5..] };
+            foreach (var p in args.EnumerateObject())
+                if (p.Name != "action") mapped[p.Name] = p.Value;
+            return await FramePipeAsync(JsonSerializer.SerializeToElement(mapped)).ConfigureAwait(false);
+        }
         string[] keys = action switch {
-            "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input"],
+            "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input", "adapter_luid", "access", "window_ref"],
             "acquire" => ["action", "stream", "after_seq", "after_input_sequence", "timeout_ms", "diagnostics"],
             "release" => ["action", "stream", "source_seq"],
             "close" => ["action", "stream"], _ => [] };
@@ -445,11 +453,24 @@ public sealed partial class YomoriMcpServer
         if (fields.Any(k => !keys.Contains(k)) || fields.Distinct().Count() != fields.Length) return Err("帧操作参数错误");
         if (action == "open")
         {
+            if (args.TryGetProperty("adapter_luid", out _))
+            {
+                var openObj = new Dictionary<string, object?>();
+                foreach (var p in args.EnumerateObject())
+                    if (p.Name is "channel_id" or "process_exe" or "adapter_luid" or "access" or "window_ref" or "format")
+                        openObj[p.Name] = p.Value;
+                if (!openObj.ContainsKey("access") && args.TryGetProperty("for_input", out var fi) && fi.ValueKind == JsonValueKind.True)
+                    openObj["access"] = "control";
+                var openJson = JsonSerializer.SerializeToElement(openObj);
+                if (!WindowFrameOpen.TryParse(openJson, out var req, "slot")) return Err("WINDOW_ARGUMENTS_INVALID");
+                return await StartFrameAsync(req.Channel, req.Exe, "window", req.Format, req.Access == "control", req.Luid, req).ConfigureAwait(false);
+            }
             var id = Text("channel_id");
             var exe = Text("process_exe");
-            var scope = Text("scope");
+            var scope = Text("scope") ?? (string.IsNullOrWhiteSpace(exe) ? "channel" : "window");
             var format = Text("format") ?? "d3d11";
-            var control = args.TryGetProperty("for_input", out var flag) && flag.GetBoolean();
+            var control = (args.TryGetProperty("for_input", out var flag) && flag.ValueKind == JsonValueKind.True)
+                || Text("access") == "control";
             if (string.IsNullOrWhiteSpace(id) || format is not ("d3d11" or "bgra8") || scope is not ("window" or "channel") ||
                 (scope == "window" ? string.IsNullOrWhiteSpace(exe) : exe != null || control)) return Err("订阅范围或格式无效");
             return await StartFrameAsync(id, exe, scope, format, control, null).ConfigureAwait(false);
