@@ -18,6 +18,8 @@ public sealed partial class TaskWorkspacePage
     private DateOnly _date = Today;
     private int _weekday = DailyCalendar.Weekday(Today), _slotIndex;
     private bool _retainLocation;
+    private StackPanel? _calendarDetails;
+    private StackPanel? _calendarQueues;
     private bool Historical => _page == DateTag && _date < Today;
     private bool IsToday => _page == DateTag && _date == Today;
     private string Key => _page == DateTag ? DailyCalendar.Key(_date) : _page == WeekTag ? $"w{_weekday}" : "daily";
@@ -35,14 +37,22 @@ public sealed partial class TaskWorkspacePage
 
     internal void GoToday()
     {
-        _date = Today;
+        var today = Today;
+        var changed = _date != today || _slotIndex != 0;
+        _date = today;
         _slotIndex = 0;
-        if (_ready && !_busy) RenderPage();
+        if (_ready && !_busy)
+        {
+            RenderPage();
+            if (changed && _calendarDetails is { } details) _workspaceMotion.Show(details);
+        }
     }
 
     private void RenderCalendar()
     {
         Board.Children.Clear();
+        _calendarDetails = null;
+        _calendarQueues = null;
         CalendarFooter.Children.Clear();
         var undo = IconButton("撤销最近一次排期调整 (Ctrl+Z)", "\uE7A7", Undo);
         undo.IsEnabled = _calendar.CanUndo;
@@ -68,9 +78,12 @@ public sealed partial class TaskWorkspacePage
                 picker, IconButton("下一周", "\uE76C", () => SetDate(_date.AddDays(7))), Command("今天", GoToday)));
         }
         if (_page != DayTag) RenderWeek();
+        var details = new StackPanel { Spacing = Board.Spacing };
+        _calendarDetails = details;
+        Board.Children.Add(details);
         if (Historical)
         {
-            RenderRuns(true);
+            RenderRuns(details, true);
             return;
         }
 
@@ -81,16 +94,16 @@ public sealed partial class TaskWorkspacePage
             if (inherited) actions.Children.Add(Command("独立编辑", () => Edit(_ => { }), "\uE8C8", subtle: true));
             else actions.Children.Add(ActionButton("恢复继承", RestoreAsync, "\uE7A7", subtle: true));
             if (Slots.Count > 0) actions.Children.Add(ActionButton("当天休息", RestAsync, subtle: true));
-            Board.Children.Add(Line(null, Label(inherited ? $"沿用{RuleName(_calendar.SourceKey(Key))}" : "独立安排", 13, true), actions));
+            details.Children.Add(Line(null, Label(inherited ? $"沿用{RuleName(_calendar.SourceKey(Key))}" : "独立安排", 13, true), actions));
         }
 
         var slots = Slots;
         _slotIndex = Math.Clamp(_slotIndex, 0, Math.Max(0, slots.Count - 1));
-        Board.Children.Add(Line(null, Label("执行时段", bold: true),
+        details.Children.Add(Line(null, Label("执行时段", bold: true),
             ActionButton("添加时段", () => EditTimeAsync(true), "\uE710", subtle: true)));
         if (slots.Count == 0)
         {
-            Board.Children.Add(Card(Stack(Label(_page == DayTag ? "还没有每日安排" : "当天休息", 16, bold: true),
+            details.Children.Add(Card(Stack(Label(_page == DayTag ? "还没有每日安排" : "当天休息", 16, bold: true),
                 Label("添加时段后，选择执行通道和任务。", 13, true))));
         }
         else
@@ -99,21 +112,29 @@ public sealed partial class TaskWorkspacePage
             for (int n = 0; n < slots.Count; n++)
             {
                 var index = n;
-                times.Children.Add(Command(slots[n].Time ?? "手动启动", () => { _slotIndex = index; RenderPage(); },
+                times.Children.Add(Command(slots[n].Time ?? "手动启动", () => SelectSlot(index),
                     "\uE823", primary: index == _slotIndex));
             }
             times.Children.Add(ActionButton("编辑或删除选中时段", () => EditTimeAsync(false), "\uE70F", subtle: true, iconOnly: true));
-            Board.Children.Add(new ScrollViewer
+            details.Children.Add(new ScrollViewer
             {
                 Content = times, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
                 VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             });
             var slot = slots[_slotIndex];
-            Board.Children.Add(Line(null, Label("通道与任务", bold: true),
+            var queues = new StackPanel { Spacing = Board.Spacing };
+            _calendarQueues = queues;
+            details.Children.Add(queues);
+            queues.Children.Add(Line(null, Label("通道与任务", bold: true),
                 ActionButton("添加通道", AddChannelAsync, "\uE710", subtle: true)));
-            if (slot.Queues.Count == 0) Board.Children.Add(Card(Label("尚未选择执行通道", 13, true)));
-            for (var c = 0; c < slot.Queues.Count; c++) Board.Children.Add(QueueCard(slot.Queues[c], c));
-            if (IsToday) RenderRuns(false);
+            if (slot.Queues.Count == 0) queues.Children.Add(Card(Label("尚未选择执行通道", 13, true)));
+            for (var c = 0; c < slot.Queues.Count; c++)
+            {
+                var card = QueueCard(slot.Queues[c], c);
+                card.Tag = slot.Queues[c].ChannelId;
+                queues.Children.Add(card);
+            }
+            if (IsToday) RenderRuns(details, false);
         }
 
         var tools = Row(ActionButton("预览安排", PreviewAsync, "\uE8FD"));
@@ -126,12 +147,21 @@ public sealed partial class TaskWorkspacePage
             Label(_calendar.Document.CalendarMode ? "按主控时间触发，需保持程序运行" : "当前沿用旧版启动方式", 12, true)), tools));
     }
 
+    private void SelectSlot(int index)
+    {
+        if (_slotIndex == index) return;
+        _slotIndex = index;
+        RenderPage();
+        if (_calendarQueues is { } queues) _workspaceMotion.Show(queues);
+    }
+
     private void SetDate(DateOnly date)
     {
         if (date == _date) return;
         _date = date;
         _slotIndex = 0;
         RenderPage();
+        if (_calendarDetails is { } details) _workspaceMotion.Show(details);
     }
 
     private void RenderWeek()
@@ -154,7 +184,13 @@ public sealed partial class TaskWorkspacePage
             var button = Command(name, () =>
             {
                 if (_page == DateTag) SetDate(day);
-                else { _weekday = index; _slotIndex = 0; RenderPage(); }
+                else if (_weekday != index || _slotIndex != 0)
+                {
+                    _weekday = index;
+                    _slotIndex = 0;
+                    RenderPage();
+                    if (_calendarDetails is { } details) _workspaceMotion.Show(details);
+                }
             });
             button.Padding = new Thickness(1, 7, 1, 7);
             button.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -170,10 +206,10 @@ public sealed partial class TaskWorkspacePage
         Board.Children.Add(grid);
     }
 
-    private void RenderRuns(bool history)
+    private void RenderRuns(Panel target, bool history)
     {
         var runs = _calendar.Document.Runs.Where(x => x.Day == Key).OrderBy(x => x.ClaimedAt).ToList();
-        if (history && runs.Count == 0) Board.Children.Add(Card(Label("当天没有派发记录", 14, true)));
+        if (history && runs.Count == 0) target.Children.Add(Card(Label("当天没有派发记录", 14, true)));
         foreach (var run in runs)
         {
             var channel = run.ChannelId == "*" ? "旧版日历" : ChannelName(run.ChannelId);
@@ -182,7 +218,7 @@ public sealed partial class TaskWorkspacePage
                 "claimed" => "已登记，等待核实", "dispatched" => "已交给队列",
                 "dispatch_failed" => "派发失败", _ => "历史派发记录",
             };
-            Board.Children.Add(Card(Stack(Label($"{run.Time ?? "手动"} · {channel} · {state}", bold: true),
+            target.Children.Add(Card(Stack(Label($"{run.Time ?? "手动"} · {channel} · {state}", bold: true),
                 Label(string.Join(" → ", run.TaskNames), 12, true),
                 Label(run.BatchId == null ? "派发记录不代表已完成" : $"批次 {run.BatchId} · 请在运行态势查看结果", 12, true))));
         }

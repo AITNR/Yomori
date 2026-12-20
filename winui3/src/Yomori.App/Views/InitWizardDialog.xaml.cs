@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.System;
+using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -30,6 +31,8 @@ public sealed partial class InitWizardDialog : ContentDialog
     private bool _completing;
     private bool _replay;
     private bool _privacyPolicyLoaded;
+    private readonly ViewMotion _stepMotion = new();
+    private string? _visibleStep;
 
     private readonly Ellipse[] _stepDots;
     private readonly FontIcon[] _stepChecks;
@@ -47,6 +50,7 @@ public sealed partial class InitWizardDialog : ContentDialog
     {
         _state = state;
         InitializeComponent();
+        Unloaded += (_, _) => _stepMotion.Stop();
 
         _stepDots = new[] { WizardStepDot0, WizardStepDot1, WizardStepDot2, WizardStepDot3, WizardStepDot4 };
         _stepChecks = new[] { WizardStepCheck0, WizardStepCheck1, WizardStepCheck2, WizardStepCheck3, WizardStepCheck4 };
@@ -175,6 +179,8 @@ public sealed partial class InitWizardDialog : ContentDialog
     // ---- 步骤切换 ----
     private void ShowStep(string step)
     {
+        var shouldAnimate = _visibleStep is not null && _visibleStep != step;
+        _visibleStep = step;
         if (step == InitWizardPlan.WelcomeId)
         {
             RestoreWelcomeUploadChoice();
@@ -216,6 +222,20 @@ public sealed partial class InitWizardDialog : ContentDialog
             NextButton.IsEnabled = RdpChangeConfirm.IsOn;
         }
         if (step != InitWizardPlan.WelcomeId) SkipButton.IsEnabled = true;
+
+        if (shouldAnimate)
+        {
+            FrameworkElement? panel = step switch
+            {
+                InitWizardPlan.WelcomeId => PageWelcome,
+                InitWizardPlan.RdpConfirmId => PageRdpConfirm,
+                InitWizardPlan.DetectId => PageDetect,
+                InitWizardPlan.IniId => PageIni,
+                InitWizardPlan.DoneId => PageDone,
+                _ => null,
+            };
+            if (panel is not null) _stepMotion.Show(panel);
+        }
     }
 
     private void ShowDone()
@@ -225,6 +245,8 @@ public sealed partial class InitWizardDialog : ContentDialog
 
     private void ShowFailure(InitWizardFailureReport report)
     {
+        _stepMotion.Stop();
+        _visibleStep = null;
         PageWelcome.Visibility = Visibility.Collapsed;
         PageRdpConfirm.Visibility = Visibility.Collapsed;
         PageDetect.Visibility = Visibility.Collapsed;

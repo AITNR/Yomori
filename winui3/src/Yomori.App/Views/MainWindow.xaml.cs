@@ -3088,9 +3088,8 @@ public sealed partial class MainWindow : Window
     /// <summary>正在播入场动画的页面；收尾要摘掉它身上动画专用的 RenderTransform。</summary>
     private FrameworkElement? _channelPageEntranceTarget;
 
-    /// <summary>
-    /// 只给「会话通道」子菜单的三个目标页面加过渡，其它导航维持原样。
-    /// </summary>
+    private readonly Yomori.Helpers.ViewMotion _homeEntrance = new();
+
     private void NavigateTo(string tag, bool animate = true)
     {
         tag = NormalizeNavigationTag(tag);
@@ -3161,6 +3160,9 @@ public sealed partial class MainWindow : Window
 
     private void NavigateToCore(string tag, bool animate)
     {
+        var returningHome = ContentFrame.Content is not null and not Views.HomePage;
+        _homeEntrance.Stop();
+        CancelChannelPageEntrance();
         // 切页前先把离开页面上未失焦的输入与 600ms 去抖改动完整落盘，杜绝切页返回后数据回退
         TryFlushAutoSave();
 
@@ -3220,7 +3222,16 @@ public sealed partial class MainWindow : Window
             default:
                 _currentTag = "home";
                 SyncWallpaperVeilAndRunBar();
-                ContentFrame.Navigate(typeof(Views.HomePage));
+                if (animate && returningHome)
+                {
+                    // 已用自定义短淡入，不叠加 Frame 的默认入场。
+                    if (ContentFrame.Navigate(typeof(Views.HomePage), null, new SuppressNavigationTransitionInfo()) &&
+                        ContentFrame.Content is Views.HomePage home)
+                    {
+                        _homeEntrance.Show(home);
+                    }
+                }
+                else ContentFrame.Navigate(typeof(Views.HomePage));
                 isSubpage = false;
                 break;
         }
@@ -3271,7 +3282,7 @@ public sealed partial class MainWindow : Window
     /// <summary>真正播动画前复核页面还是当前内容（可能已经又切走了）。</summary>
     private void StartChannelPageEntrance(FrameworkElement page)
     {
-        if (!ReferenceEquals(ContentFrame.Content, page))
+        if (!ReferenceEquals(ContentFrame.Content, page) || !Yomori.Helpers.ViewMotion.IsEnabled())
         {
             CancelChannelPageEntrance();
             return;
@@ -3318,6 +3329,7 @@ public sealed partial class MainWindow : Window
     /// <summary>停掉页面入场动画并复原：撤 HoldEnd、摘掉动画专用的 RenderTransform。</summary>
     private void CancelChannelPageEntrance()
     {
+        var wasAnimating = _channelPageEntranceBoard is not null;
         if (_channelPageEntranceBoard is Storyboard board)
         {
             board.Completed -= OnChannelPageEntranceCompleted;
@@ -3328,7 +3340,7 @@ public sealed partial class MainWindow : Window
         if (_channelPageEntranceTarget is FrameworkElement page)
         {
             page.Loaded -= OnChannelPageEntranceLoaded;
-            if (page.IsLoaded)
+            if (wasAnimating)
             {
                 page.Opacity = 1;
                 page.RenderTransform = null;

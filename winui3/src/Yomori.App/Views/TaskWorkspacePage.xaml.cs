@@ -27,6 +27,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 {
     private MainViewModel VM => App.ViewModel;
     private readonly TasksPage _form = new();
+    private readonly ViewMotion _workspaceMotion = new();
     private TaskLibrarySession _library = null!;
     private CalendarEditor _calendar = null!;
     private string _page = "";
@@ -50,6 +51,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         };
         Unloaded += (_, _) =>
         {
+            _workspaceMotion.Stop();
             VM.SessionsChanged -= OnSessionsChanged;
             _form.SetLibraryActive(false);
         };
@@ -121,6 +123,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     internal async Task<bool> SwitchPageAsync(string tag)
     {
         if (!_ready) { _page = tag; LoadWorkspace(); return true; }
+        if (_page == tag) return true;
         if (_busy || _form.LibraryBusy) return false;
         if (_page == LibraryTag && !await LeaveLibraryAsync()) return false;
         if (tag == LibraryTag)
@@ -149,12 +152,14 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
             _createOnReturn = false;
             DispatcherQueue.TryEnqueue(async () => await RunAsync(NewTaskAsync));
         }
+        else _workspaceMotion.Show(_page == LibraryTag ? LibraryArea : CalendarArea);
         return true;
     }
 
     private void RenderPage()
     {
         if (!_ready) return;
+        _workspaceMotion.Stop();
         Heading.Text = _page switch
         {
             LibraryTag => "任务设置", WeekTag => "每周循环", DateTag => "指定日期", _ => "每日循环",

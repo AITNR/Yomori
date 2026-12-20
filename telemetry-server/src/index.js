@@ -237,6 +237,10 @@ th,td{border:1px solid #e5e7eb;padding:6px 10px;text-align:left;vertical-align:t
 th{background:#f0f2f5;font-weight:600}
 .wrap{overflow-x:auto}
 .empty{color:#6b7280;font-size:13px;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px}
+@media(prefers-reduced-motion:no-preference){
+  .cards{animation:summary-in .16s ease-out}
+  @keyframes summary-in{from{opacity:.8;transform:translateY(4px)}}
+}
 </style>
 <h1>Yomori 使用数据</h1>
 <div class="cards">

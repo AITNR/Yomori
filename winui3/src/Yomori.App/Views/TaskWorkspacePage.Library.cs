@@ -31,7 +31,12 @@ public sealed partial class TaskWorkspacePage
 
     private void RenderLibrary()
     {
-        _listSwitch = IconButton("切换列表与详情", "\uE8FD", () => { _showList = !_showList; ArrangeLibrary(); });
+        _listSwitch = IconButton("切换列表与详情", "\uE8FD", () =>
+        {
+            _showList = !_showList;
+            ArrangeLibrary();
+            _workspaceMotion.Show(_showList ? LibraryCard : Detail);
+        });
         Actions.Children.Add(_listSwitch);
         if (_returnTo != null) Actions.Children.Add(Command("返回编排", ReturnToCalendar, "\uE72B"));
         Actions.Children.Add(ActionButton("新建任务", NewTaskAsync, "\uE710", primary: true));
@@ -47,7 +52,12 @@ public sealed partial class TaskWorkspacePage
 
     private void OnFilter(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuFlyoutItem { Tag: string filter }) { _filter = filter; RenderList(); }
+        if (sender is MenuFlyoutItem { Tag: string filter } && _filter != filter)
+        {
+            _filter = filter;
+            RenderList();
+            _workspaceMotion.Show(LibraryItems);
+        }
     }
 
     private void RenderList()
@@ -66,7 +76,9 @@ public sealed partial class TaskWorkspacePage
             var entry = Tile(task.DisplayName, Line(Logo(task), Stack(Label(task.DisplayName, bold: true),
                 Label(subtitle, 12, true))), async () =>
             {
-                if (item.Id != _library.SelectedId)
+                var changed = item.Id != _library.SelectedId;
+                var wasListOnly = _compact && _showList;
+                if (changed)
                 {
                     if (!await LeaveLibraryAsync()) return;
                     _library.Select(item.Id);
@@ -76,6 +88,7 @@ public sealed partial class TaskWorkspacePage
                 ArrangeLibrary();
                 RenderList();
                 if (!_form.EditingLibraryGroup) ShowOverview();
+                if (changed || wasListOnly) _workspaceMotion.Show(Detail);
             });
             if (item.Id == _library.SelectedId)
             {
@@ -175,6 +188,7 @@ public sealed partial class TaskWorkspacePage
         LibraryFooter.Children.Clear();
         AddSaveButton();
         _form.EditLibraryGroup(group);
+        _workspaceMotion.Show(FormSlot);
     }
 
     internal async void BackFromEditor()
@@ -182,7 +196,11 @@ public sealed partial class TaskWorkspacePage
         try
         {
             if (_form.EditingStep) { _form.BackToSteps(); return; }
-            if (await _form.FinishLibraryGroupAsync()) ShowOverview();
+            if (await _form.FinishLibraryGroupAsync())
+            {
+                ShowOverview();
+                _workspaceMotion.Show(OverviewScroll);
+            }
         }
         catch (Exception ex) { FailureLog.Write("task-library.editor-back", ex); Report(ex); }
     }

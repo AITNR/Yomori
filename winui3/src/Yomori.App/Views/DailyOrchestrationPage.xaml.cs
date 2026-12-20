@@ -19,6 +19,7 @@ namespace Yomori.Views;
 public sealed partial class DailyOrchestrationPage : Page
 {
     private enum PlanScope { Date, Weekly, Daily }
+    private readonly ViewMotion _boardMotion = new();
 
     private static MainViewModel VM => App.ViewModel;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
@@ -84,6 +85,7 @@ public sealed partial class DailyOrchestrationPage : Page
     private void OnUnloaded(object sender, RoutedEventArgs args)
     {
         _clock.Stop();
+        _boardMotion.Stop();
         CancelDrag();
     }
 
@@ -291,6 +293,7 @@ public sealed partial class DailyOrchestrationPage : Page
                 if (result == ContentDialogResult.Primary && !await SaveAsync()) return;
             }
             ReadCurrent(nextScope: scope, nextDate: date);
+            if (_ready && !refresh) _boardMotion.Show(ChannelCards);
         });
     }
 

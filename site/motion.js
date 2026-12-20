@@ -78,6 +78,7 @@ initialize('初始化主题失败', () => {
   theme.addEventListener('click', () => {
     const enabled = !document.documentElement.classList.contains('light');
     try {
+      theme.dataset.interacted = '';
       setLight(enabled);
     } catch (error) {
       logFailure('切换主题失败', error);

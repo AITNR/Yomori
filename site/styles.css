@@ -378,6 +378,14 @@ dialog img { width: 100%; max-height: 72dvh; object-fit: contain; border-radius:
   .packages a:is(:hover, :focus-visible) svg:last-child { animation: nudge .45s ease-in-out; }
   @keyframes nudge { 50% { transform: translateY(4px); } }
   .examples figure:not([hidden]), dialog[open] { animation: fade-in .2s ease-out; }
+  .theme[data-interacted] svg { animation: theme-icon-in .16s ease-out; }
+  @keyframes theme-icon-in { from { opacity: .5; transform: rotate(-12deg) scale(.9); } }
+  @media (max-width: 900px) {
+    .navbar:has(.menu:not([hidden])[aria-expanded="true"]) nav {
+      animation: mobile-menu-in .16s ease-out;
+    }
+  }
+  @keyframes mobile-menu-in { from { opacity: .8; transform: translateY(-5px); } }
   @keyframes fade-in { from { opacity: 0; } }
 }
 @media (prefers-reduced-motion: reduce) {

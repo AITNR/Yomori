@@ -5,6 +5,7 @@ using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Yomori.Helpers;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -17,6 +18,7 @@ public sealed partial class LogsPage : Page
     private bool _active;
     private bool _scrollQueued;
     private bool _compactHeader;
+    private readonly ViewMotion _logMotion = new();
 
     public LogsPage()
     {
@@ -34,6 +36,7 @@ public sealed partial class LogsPage : Page
         Unloaded += (_, _) =>
         {
             if (!_active) return;
+            _logMotion.Stop();
             _active = false;
             FollowTailSwitch.Toggled -= OnFollowChanged;
             VM.FilteredLogLines.CollectionChanged -= OnRowsChanged;
@@ -77,9 +80,11 @@ public sealed partial class LogsPage : Page
 
     private void OnLevelSegmentedChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_active && LevelSegmented?.SelectedItem is SegmentedItem item && item.Tag is string filter)
+        if (_active && LevelSegmented?.SelectedItem is SegmentedItem item && item.Tag is string filter &&
+            !string.Equals(VM.LogLevelFilter ?? "all", filter, StringComparison.Ordinal))
         {
             VM.LogLevelFilter = filter;
+            _logMotion.Show(LogList);
         }
     }
 
@@ -116,6 +121,7 @@ public sealed partial class LogsPage : Page
         _clearedLines = saved;
         _clearNoticeTimer?.Stop();
         ClearNoticeBar.IsOpen = true;
+        _logMotion.Stop();
         _clearNoticeTimer = DispatcherQueue.CreateTimer();
         _clearNoticeTimer.Interval = TimeSpan.FromSeconds(5);
         _clearNoticeTimer.IsRepeating = false;
@@ -137,7 +143,11 @@ public sealed partial class LogsPage : Page
         _clearNoticeTimer = null;
         var saved = _clearedLines;
         _clearedLines = Array.Empty<string>();
-        if (saved.Length > 0) VM.RestoreClearedLogs(saved);
+        if (saved.Length > 0)
+        {
+            VM.RestoreClearedLogs(saved);
+            _logMotion.Show(LogList);
+        }
     }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.LogDir);

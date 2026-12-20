@@ -814,11 +814,14 @@ public sealed partial class ChannelsPage : Page
         return false;
     }
 
+    private readonly Yomori.Helpers.ViewMotion _saveStatusMotion = new();
+
     private void ShowSaveStatus()
     {
         _saveStatusTimer?.Stop();
         SaveStatusText.Text = $"已保存 {DateTime.Now:HH:mm}";
         SaveStatusText.Visibility = Visibility.Visible;
+        _saveStatusMotion.Show(SaveStatusText);
         _saveStatusTimer = DispatcherQueue.CreateTimer();
         _saveStatusTimer.Interval = TimeSpan.FromSeconds(2);
         _saveStatusTimer.IsRepeating = false;

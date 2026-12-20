@@ -14,6 +14,7 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
+using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
@@ -33,6 +34,7 @@ public sealed partial class HomePage : Page
 
     private bool _isPageActive;
     private bool _showingQueueTab;
+    private readonly ViewMotion _hudMotion = new();
     private bool _syncingDrawerSwitches;
     private DispatcherQueueTimer? _bannerNoticeTimer;
     private Storyboard? _drawerBoard;
@@ -172,14 +174,18 @@ public sealed partial class HomePage : Page
 
     private void OnHudTabChannelsClicked(object sender, RoutedEventArgs e)
     {
+        if (!_showingQueueTab) return;
         _showingQueueTab = false;
         UpdateHudTabVisuals();
+        _hudMotion.Show(HudChannelsScroller);
     }
 
     private void OnHudTabQueueClicked(object sender, RoutedEventArgs e)
     {
+        if (_showingQueueTab) return;
         _showingQueueTab = true;
         UpdateHudTabVisuals();
+        _hudMotion.Show(HudQueueScroller);
     }
 
     private void OnHudManageLinkClicked(object sender, RoutedEventArgs e)

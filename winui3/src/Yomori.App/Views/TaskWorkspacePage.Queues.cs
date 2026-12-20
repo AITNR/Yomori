@@ -48,6 +48,8 @@ public sealed partial class TaskWorkspacePage
         }
         if (!Yes(await Ask("选择执行通道", select, "添加")) || select.SelectedItem is not ComboBoxItem { Tag: string id }) return;
         Edit(list => list[_slotIndex].Queues.Add(new CalendarQueue { ChannelId = id, Enabled = true }));
+        if (_calendarQueues?.Children.OfType<Border>().FirstOrDefault(card => Equals(card.Tag, id)) is { } added)
+            _workspaceMotion.Show(added);
     }
 
     private void EditQueue(int index, Action<CalendarQueue> change) => Edit(list => change(list[_slotIndex].Queues[index]));
